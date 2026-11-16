@@ -23,7 +23,7 @@ tags: ["#prd", "#product", "#burrow", "#go", "#tunnel"]
 | **Target Release** | Phase J shipped (`acda03a`); further phases TBD |
 | **Priority** | Medium — personal side project with a hardened core |
 
-burrow is a small Go module (`burrow`) with two parts:
+burrow is a small Go module (`github.com/deagy/burrow`) with two parts:
 
 1. A deterministic seed-to-bytes library (`expand`, plus the `otp` XOR transform).
 2. A framed, pluggably encrypted point-to-point stream tunnel (`tunnel`, plus the `cmd/burrow` stdio forwarder).

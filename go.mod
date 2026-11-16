@@ -1,4 +1,4 @@
-module burrow
+module github.com/deagy/burrow
 
 go 1.27
 

@@ -16,7 +16,7 @@ import (
 	"sync"
 	"time"
 
-	"burrow"
+	"github.com/deagy/burrow"
 )
 
 var (

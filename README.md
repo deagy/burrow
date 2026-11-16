@@ -21,11 +21,11 @@ tokens, or addresses — and you need it to be **reproducible**: seed `X` + leng
 ## Install
 
 ```
-go get burrow
+go get github.com/deagy/burrow
 ```
 
 ```go
-import "burrow"
+import "github.com/deagy/burrow"
 ```
 
 ## API

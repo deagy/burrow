@@ -6,7 +6,7 @@ Encryption is a `Cipher` policy, so the framing, handshake, and close semantics 
 independent of the crypto.
 
 Built on the [`expand`](../README.md) keystream. Stdlib only; the module is
-`burrow` and the package path is `burrow/tunnel`.
+`github.com/deagy/burrow` and the package path is `github.com/deagy/burrow/tunnel`.
 
 ## Conn
 

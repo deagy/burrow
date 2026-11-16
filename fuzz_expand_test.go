@@ -11,7 +11,7 @@ import (
 // mapped into range (0..200) so the target stays fast; an empty seed is a valid
 // input that simply yields a (nil, error) from both functions.
 func FuzzExpand(f *testing.F) {
-	f.Add([]byte("burrow"), 0)
+	f.Add([]byte("github.com/deagy/burrow"), 0)
 	f.Add([]byte("correct horse battery staple"), 100)
 	f.Add([]byte("seed"), 32)
 	f.Add([]byte("a"), 1)

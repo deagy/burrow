@@ -1,6 +1,6 @@
 # burrow — Project Overview
 
-Module `burrow` · Go 1.27 · library packages stdlib-only; `cmd/burrow` uses
+Module `github.com/deagy/burrow` · Go 1.27 · library packages stdlib-only; `cmd/burrow` uses
 Cobra (a CLI-only dependency exception) · no external dependencies in the library packages.
 
 `burrow` is two things:

@@ -7,7 +7,7 @@ import (
 	"errors"
 	"fmt"
 
-	"burrow"
+	"github.com/deagy/burrow"
 )
 
 const (

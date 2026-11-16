@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"burrow"
+	"github.com/deagy/burrow"
 )
 
 func newPair(t *testing.T, policy string) (*Conn, *Conn) {

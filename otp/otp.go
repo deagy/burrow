@@ -14,7 +14,7 @@ import (
 	"errors"
 	"fmt"
 
-	"burrow"
+	"github.com/deagy/burrow"
 )
 
 // Transform XORs data with the keystream Expand(seed, len(data)) and returns a

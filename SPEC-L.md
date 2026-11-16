@@ -202,7 +202,7 @@ Status is `verified` when the implementation exists and a PASS row is recorded.
 | `go vet ./...` | exit 0, no output |
 | `go test -race -count=1 ./...` | `ok burrow`, `ok burrow/cmd/burrow`, `ok burrow/etsi`, `ok burrow/otp`, `ok burrow/seedlayer`, `ok burrow/tunnel`; exit 0 |
 | `make fuzz` | `FuzzExpand` PASS; `FuzzTunnelRoundTrip` PASS; exit 0 |
-| `go list -deps` | `./cmd/burrow` adds only `github.com/spf13/cobra` and `github.com/spf13/pflag`; `./etsi` and `./seedlayer` add no module outside `burrow` |
+| `go list -deps` | `./cmd/burrow` adds only `github.com/spf13/cobra` and `github.com/spf13/pflag`; `./etsi` and `./seedlayer` add no module outside `github.com/deagy/burrow` |
 
 ## Phase plan
 

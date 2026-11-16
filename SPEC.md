@@ -23,7 +23,7 @@ round-trips every policy.
   generalized to counter mode), `otp` (XOR via `expand`, plus `Stream`),
   `tunnel` (length-prefixed `Conn`, pluggable `Cipher`, mutual-key-handshake),
   `cmd/burrow` (TCP/unix stdio forwarder).
-- **Module** `burrow`, `go 1.27`, stdlib only.
+- **Module** `github.com/deagy/burrow`, `go 1.27`, stdlib only.
 - **Tests:** `gofmt -l .` empty; `go vet ./...` clean; `go test -race ./...`
   green; `make fuzz` passes both targets. `TestConnHandshake` is a positive
   parametrized assertion over `plain`/`otp`/`aesgcm`; `TestConnHandshakeFail`

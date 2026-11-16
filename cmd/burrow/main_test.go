@@ -19,8 +19,8 @@ import (
 	"testing"
 	"time"
 
-	"burrow/seedlayer"
-	"burrow/tunnel"
+	"github.com/deagy/burrow/seedlayer"
+	"github.com/deagy/burrow/tunnel"
 )
 
 func itoa(n int) string {

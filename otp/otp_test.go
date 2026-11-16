@@ -4,7 +4,7 @@ import (
 	"bytes"
 	"testing"
 
-	"burrow"
+	"github.com/deagy/burrow"
 )
 
 func TestRoundTrip(t *testing.T) {

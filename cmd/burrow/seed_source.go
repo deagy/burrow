@@ -12,8 +12,8 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"burrow/etsi"
-	"burrow/seedlayer"
+	"github.com/deagy/burrow/etsi"
+	"github.com/deagy/burrow/seedlayer"
 )
 
 // seedSourceOptions holds the seed-source flags.
