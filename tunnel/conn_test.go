@@ -1,0 +1,3130 @@
+package tunnel
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/binary"
+	"errors"
+	"io"
+	"net"
+	"sync"
+	"testing"
+	"time"
+
+	"burrow"
+)
+
+func newPair(t *testing.T, policy string) (*Conn, *Conn) {
+	t.Helper()
+	l, r := net.Pipe()
+	seed := []byte("test-seed-42")
+	p := NewPolicy()
+	// One role-aware Cipher per side: otp's pads are direction-specific, so the
+	// client must use the c2s enc / s2c dec streams and the server the opposite.
+	// plain/aesgcm are role-neutral.
+	cipherL, err := p.MakeFor(policy, seed, true)
+	if err != nil {
+		t.Fatalf("Make client: %v", err)
+	}
+	cipherR, err := p.MakeFor(policy, seed, false)
+	if err != nil {
+		t.Fatalf("Make server: %v", err)
+	}
+	c1, err := NewConn(l, cipherL, true)
+	if err != nil {
+		t.Fatalf("NewConn client: %v", err)
+	}
+	c1.SetSeed(seed)
+	c2, err := NewConn(r, cipherR, false)
+	if err != nil {
+		t.Fatalf("NewConn server: %v", err)
+	}
+	c2.SetSeed(seed)
+	return c1, c2
+}
+
+func handshake(t *testing.T, c1, c2 *Conn) {
+	t.Helper()
+	done := make(chan error, 1)
+	go func() { done <- c1.Handshake() }()
+	if err := c2.Handshake(); err != nil {
+		<-done
+		t.Fatalf("handshake: %v", err)
+	}
+	if err := <-done; err != nil {
+		t.Fatalf("handshake (client): %v", err)
+	}
+}
+
+func TestPlainCipher(t *testing.T) {
+	c, err := NewPolicy().Make("plain", nil)
+	if err != nil {
+		t.Fatalf("Make: %v", err)
+	}
+	pt := []byte("no-op encryption")
+	ct, err := c.Encrypt(pt, nil)
+	if err != nil {
+		t.Fatalf("Encrypt: %v", err)
+	}
+	got, err := c.Decrypt(ct, nil)
+	if err != nil {
+		t.Fatalf("Decrypt: %v", err)
+	}
+	if !bytes.Equal(got, pt) {
+		t.Fatalf("plain round trip: got %q want %q", got, pt)
+	}
+	if c.Name() != "plain" {
+		t.Fatalf("name = %q, want plain", c.Name())
+	}
+}
+
+func TestOTPCipher(t *testing.T) {
+	p := NewPolicy()
+	// Encrypt and Decrypt are direction-specific: a client cipher encrypts the
+	// c2s pad and decrypts the s2c pad, so its own ciphertext is decrypted by
+	// the opposite role.
+	client, err := p.MakeFor("otp", []byte("shared-secret"), true)
+	if err != nil {
+		t.Fatalf("MakeFor client: %v", err)
+	}
+	server, err := p.MakeFor("otp", []byte("shared-secret"), false)
+	if err != nil {
+		t.Fatalf("MakeFor server: %v", err)
+	}
+
+	pt := []byte("attack at dawn")
+	ct1, err := client.Encrypt(pt, nil)
+	if err != nil {
+		t.Fatalf("Encrypt: %v", err)
+	}
+	if bytes.Equal(ct1, pt) {
+		t.Fatalf("otp should change the bytes")
+	}
+	// The tunnel cipher's pad is continuous: repeating the same plaintext must
+	// advance to a different pad, not restart at offset 0.
+	ct2, err := client.Encrypt(pt, nil)
+	if err != nil {
+		t.Fatalf("Encrypt (second): %v", err)
+	}
+	if bytes.Equal(ct1, ct2) {
+		t.Fatalf("otp repeated plaintext produced identical ciphertext")
+	}
+	// The server's Decrypt advances the c2s pad, so each client ciphertext
+	// decrypts in order.
+	got1, err := server.Decrypt(ct1, nil)
+	if err != nil {
+		t.Fatalf("Decrypt: %v", err)
+	}
+	if !bytes.Equal(got1, pt) {
+		t.Fatalf("otp round trip 1: got %q want %q", got1, pt)
+	}
+	got2, err := server.Decrypt(ct2, nil)
+	if err != nil {
+		t.Fatalf("Decrypt (second): %v", err)
+	}
+	if !bytes.Equal(got2, pt) {
+		t.Fatalf("otp round trip 2: got %q want %q", got2, pt)
+	}
+	if client.Name() != "otp" {
+		t.Fatalf("name = %q, want otp", client.Name())
+	}
+	if client.Overhead() != 0 {
+		t.Fatalf("otp Overhead = %d, want 0", client.Overhead())
+	}
+}
+
+func TestOTPFrameUniqueness(t *testing.T) {
+	l, r := net.Pipe()
+	cipher, err := NewPolicy().Make("otp", []byte("seed"))
+	if err != nil {
+		t.Fatalf("Make: %v", err)
+	}
+	c, err := NewConn(l, cipher, true)
+	if err != nil {
+		t.Fatalf("NewConn: %v", err)
+	}
+	pt := []byte("duplicate plaintext")
+
+	done := make(chan error, 1)
+	go func() {
+		_, e1 := c.Write(pt)
+		_, e2 := c.Write(pt)
+		done <- errors.Join(e1, e2)
+	}()
+
+	var frames [][]byte
+	for i := 0; i < 2; i++ {
+		var hdr [9]byte
+		if _, err := io.ReadFull(r, hdr[:]); err != nil {
+			t.Fatalf("read header %d: %v", i, err)
+		}
+		if hdr[8] != opData {
+			t.Fatalf("frame %d opcode = 0x%02x, want 0x%02x", i, hdr[8], opData)
+		}
+		length := binary.BigEndian.Uint64(hdr[:8])
+		ct := make([]byte, length)
+		if _, err := io.ReadFull(r, ct); err != nil {
+			t.Fatalf("read ct %d: %v", i, err)
+		}
+		frames = append(frames, ct)
+	}
+	if err := <-done; err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	if bytes.Equal(frames[0], frames[1]) {
+		t.Fatalf("two identical plaintext frames produced identical ciphertext")
+	}
+	if bytes.Equal(frames[0], pt) {
+		t.Fatalf("otp frame equals plaintext")
+	}
+}
+
+func TestOTPStreamRoundTrip(t *testing.T) {
+	c1, c2 := newPair(t, "otp")
+	handshake(t, c1, c2)
+
+	frames := [][]byte{
+		[]byte("first frame"),
+		[]byte("second frame"),
+		[]byte("third frame"),
+	}
+	done := make(chan error, 1)
+	go func() {
+		var errs []error
+		for _, f := range frames {
+			if _, err := c1.Write(f); err != nil {
+				errs = append(errs, err)
+			}
+		}
+		errs = append(errs, c1.Close())
+		done <- errors.Join(errs...)
+	}()
+
+	for i, f := range frames {
+		buf := make([]byte, len(f))
+		if _, err := io.ReadFull(c2, buf); err != nil {
+			t.Fatalf("read frame %d: %v", i, err)
+		}
+		if !bytes.Equal(buf, f) {
+			t.Fatalf("frame %d mismatch: got %q want %q", i, buf, f)
+		}
+	}
+	if _, err := c2.Read(make([]byte, 1)); err != io.EOF {
+		t.Fatalf("expected io.EOF after frames, got %v", err)
+	}
+	if err := <-done; err != nil {
+		t.Fatalf("write/close: %v", err)
+	}
+}
+
+func TestPolicyMake(t *testing.T) {
+	p := NewPolicy()
+	if _, err := p.Make("otp", []byte("seed")); err != nil {
+		t.Fatalf("otp Make: %v", err)
+	}
+	if _, err := p.Make("plain", nil); err != nil {
+		t.Fatalf("plain Make: %v", err)
+	}
+	if _, err := p.Make("aesgcm", []byte("seed")); err != nil {
+		t.Fatalf("aesgcm Make: %v", err)
+	}
+	if _, err := p.Make("nope", []byte("seed")); err == nil {
+		t.Fatalf("expected error for unknown policy")
+	}
+	if _, err := p.Make("otp", nil); err == nil {
+		t.Fatalf("expected error for empty otp seed")
+	}
+	if _, err := p.Make("aesgcm", nil); err == nil {
+		t.Fatalf("expected error for empty aesgcm seed")
+	}
+	names := p.Names()
+	if len(names) != 3 || names[0] != "aesgcm" || names[1] != "otp" || names[2] != "plain" {
+		t.Fatalf("Names = %v, want [aesgcm otp plain]", names)
+	}
+}
+
+func TestConnRoundTrip(t *testing.T) {
+	for _, policy := range []string{"plain", "otp", "aesgcm"} {
+		c1, c2 := newPair(t, policy)
+		handshake(t, c1, c2)
+
+		pt := []byte("the quick brown fox jumps over the lazy dog")
+
+		// net.Pipe.Write blocks until the peer reads, so run the write
+		// concurrently with the read to avoid a single-goroutine deadlock.
+		writeDone := make(chan error, 1)
+		go func() {
+			_, err := c1.Write(pt)
+			writeDone <- err
+		}()
+
+		buf := make([]byte, len(pt))
+		n, err := io.ReadFull(c2, buf)
+		if err != nil {
+			t.Fatalf("%s Read: %v", policy, err)
+		}
+		if err := <-writeDone; err != nil {
+			t.Fatalf("%s Write: %v", policy, err)
+		}
+		if !bytes.Equal(buf[:n], pt) {
+			t.Fatalf("%s round trip: got %q want %q", policy, buf[:n], pt)
+		}
+	}
+}
+
+// TestConnHandshake asserts a successful handshake for every built-in policy
+// with matching seeds. (TestConnHandshakeFail covers the mismatched-seed path.)
+func TestConnHandshake(t *testing.T) {
+	for _, policy := range []string{"plain", "otp", "aesgcm"} {
+		t.Run(policy, func(t *testing.T) {
+			c1, c2 := newPair(t, policy)
+			handshake(t, c1, c2)
+		})
+	}
+}
+
+func TestConnHandshakeFail(t *testing.T) {
+	l, r := net.Pipe()
+	seed := []byte("shared-secret")
+	p := NewPolicy()
+	cipher, err := p.Make("otp", seed)
+	if err != nil {
+		t.Fatalf("Make: %v", err)
+	}
+	c1, err := NewConn(l, cipher, true)
+	if err != nil {
+		t.Fatalf("NewConn: %v", err)
+	}
+	c1.SetSeed(seed)
+	c2, err := NewConn(r, cipher, false)
+	if err != nil {
+		t.Fatalf("NewConn: %v", err)
+	}
+	c2.SetSeed([]byte("wrong-secret"))
+
+	done := make(chan error, 2)
+	go func() { done <- c1.Handshake() }()
+	done <- c2.Handshake()
+
+	// Both ends must report ErrHandshake: the server flushes mac2 before its
+	// mac1 check, so the client never blocks reading it.
+	if err := <-done; !errors.Is(err, ErrHandshake) {
+		t.Fatalf("server handshake = %v, want ErrHandshake", err)
+	}
+	if err := <-done; !errors.Is(err, ErrHandshake) {
+		t.Fatalf("client handshake = %v, want ErrHandshake", err)
+	}
+}
+
+func TestForward(t *testing.T) {
+	c1, c2 := newPair(t, "plain")
+	handshake(t, c1, c2)
+
+	payload := []byte("forwarded through the tunnel")
+	go func() {
+		io.Copy(c1, bytes.NewReader(payload))
+		c1.Close()
+	}()
+
+	buf := make([]byte, len(payload))
+	n, err := io.ReadFull(c2, buf)
+	if err != nil {
+		t.Fatalf("Read: %v", err)
+	}
+	if !bytes.Equal(buf[:n], payload) {
+		t.Fatalf("forward: got %q want %q", buf[:n], payload)
+	}
+}
+
+// TestWriteTooLarge verifies the sender rejects a frame larger than MaxFrame
+// before emitting any bytes.
+func TestWriteTooLarge(t *testing.T) {
+	var buf bytes.Buffer
+	cipher, err := NewPolicy().Make("plain", nil)
+	if err != nil {
+		t.Fatalf("Make: %v", err)
+	}
+	c, err := NewConn(&buf, cipher, true)
+	if err != nil {
+		t.Fatalf("NewConn: %v", err)
+	}
+	large := make([]byte, maxFrame+1)
+	if _, err := c.Write(large); !errors.Is(err, ErrFrameTooLarge) {
+		t.Fatalf("Write = %v, want ErrFrameTooLarge", err)
+	}
+	if buf.Len() != 0 {
+		t.Fatalf("sender wrote %d bytes despite ErrFrameTooLarge", buf.Len())
+	}
+}
+
+// TestReceiverOversizedFrame verifies a malicious oversized header is still
+// rejected by the receiver, with the drain bounded by drainTimeout.
+func TestReceiverOversizedFrame(t *testing.T) {
+	l, r := net.Pipe()
+	defer l.Close()
+	defer r.Close()
+
+	cipher, err := NewPolicy().Make("plain", nil)
+	if err != nil {
+		t.Fatalf("Make: %v", err)
+	}
+	c, err := NewConn(r, cipher, false)
+	if err != nil {
+		t.Fatalf("NewConn: %v", err)
+	}
+	c.SetDrainTimeout(50 * time.Millisecond)
+
+	length := uint64(maxFrame) + 1
+	writeDone := make(chan error, 1)
+	go func() {
+		var hdr [9]byte
+		binary.BigEndian.PutUint64(hdr[:8], length)
+		hdr[8] = opData
+		writeDone <- writeAll(l, hdr[:])
+	}()
+
+	start := time.Now()
+	if _, err := c.Read(make([]byte, 1)); !errors.Is(err, ErrFrameTooLarge) {
+		t.Fatalf("Read = %v, want ErrFrameTooLarge", err)
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("oversized drain took %s, want bounded", elapsed)
+	}
+	if err := <-writeDone; err != nil {
+		t.Fatalf("raw header write: %v", err)
+	}
+}
+
+// TestConnConcurrentReadWrite exercises the Conn mutexes under concurrency. It
+// runs concurrent Writes and concurrent Reads on a single Conn each; those paths
+// serialize on writeMu and readMu respectively and must not race under -race.
+// The two directions are tested separately so the synchronous net.Pipe can't
+// deadlock the single direction mutex (a Read blocking on the pipe while holding
+// readMu would starve another Read).
+func TestConnConcurrentReadWrite(t *testing.T) {
+	c1w, c2w := newPair(t, "plain")
+	handshake(t, c1w, c2w)
+	pt := []byte("concurrent tunnel traffic")
+
+	// --- concurrent Writers on one Conn, drained by the peer ---
+	writeDone := make(chan error, 4)
+	for i := 0; i < 3; i++ {
+		go func() { _, err := c1w.Write(pt); writeDone <- err }()
+	}
+	go func() {
+		buf := make([]byte, len(pt))
+		for i := 0; i < 3; i++ {
+			if _, err := io.ReadFull(c2w, buf); err != nil {
+				writeDone <- err
+				return
+			}
+			if !bytes.Equal(buf, pt) {
+				writeDone <- errors.New("write mismatch")
+				return
+			}
+		}
+		writeDone <- nil
+	}()
+	for i := 0; i < 4; i++ {
+		if err := <-writeDone; err != nil {
+			t.Fatalf("concurrent write: %v", err)
+		}
+	}
+
+	// --- concurrent Readers on one Conn, fed by the peer ---
+	c1r, c2r := newPair(t, "plain")
+	handshake(t, c1r, c2r)
+	readDone := make(chan error, 4)
+	go func() {
+		for i := 0; i < 3; i++ {
+			if _, err := c2r.Write(pt); err != nil {
+				readDone <- err
+				return
+			}
+		}
+		readDone <- nil
+	}()
+	for i := 0; i < 3; i++ {
+		go func() {
+			buf := make([]byte, len(pt))
+			n, err := io.ReadFull(c1r, buf)
+			if err != nil {
+				readDone <- err
+				return
+			}
+			if !bytes.Equal(buf[:n], pt) {
+				readDone <- errors.New("read mismatch")
+				return
+			}
+			readDone <- nil
+		}()
+	}
+	for i := 0; i < 4; i++ {
+		if err := <-readDone; err != nil {
+			t.Fatalf("concurrent read: %v", err)
+		}
+	}
+}
+
+// TestConnConcurrentReadWriteFullDuplex verifies Read and Write on the SAME Conn
+// proceed concurrently without deadlocking now that they guard separate mutexes.
+// c1 writes pt and reads the echo at the same time; c2 bridges the two
+// directions.
+func TestConnConcurrentReadWriteFullDuplex(t *testing.T) {
+	c1, c2 := newPair(t, "plain")
+	handshake(t, c1, c2)
+
+	pt := []byte("concurrent tunnel traffic")
+	done := make(chan error, 3)
+
+	// c1 writes pt (uses writeMu).
+	go func() { _, err := c1.Write(pt); done <- err }()
+
+	// c1 reads the echo concurrently (uses readMu).
+	go func() {
+		buf := make([]byte, len(pt))
+		_, err := io.ReadFull(c1, buf)
+		if err != nil {
+			done <- err
+			return
+		}
+		if !bytes.Equal(buf, pt) {
+			done <- errors.New("echo mismatch")
+			return
+		}
+		done <- nil
+	}()
+
+	// c2 echoes: reads pt from c1, writes it back.
+	go func() {
+		buf := make([]byte, len(pt))
+		if _, err := io.ReadFull(c2, buf); err != nil {
+			done <- err
+			return
+		}
+		_, err := c2.Write(buf)
+		done <- err
+	}()
+
+	for i := 0; i < 3; i++ {
+		if err := <-done; err != nil {
+			t.Fatalf("full-duplex concurrent rw: %v", err)
+		}
+	}
+}
+
+func TestWriteEmpty(t *testing.T) {
+	c1, c2 := newPair(t, "otp")
+	handshake(t, c1, c2)
+
+	// net.Pipe.Write blocks until the peer reads, so run the empty write
+	// concurrently with the read.
+	writeDone := make(chan error, 1)
+	go func() { _, e := c1.Write(nil); writeDone <- e }()
+
+	// Read exactly one frame into a 1-byte buffer: Conn.Read drives
+	// readFrame, which consumes the zero-length frame's 8-byte length
+	// prefix. io.ReadFull with a 0-length buffer returns immediately without
+	// reading, so it would never drain the length and Write would block.
+	if _, err := c2.Read(make([]byte, 1)); err != nil {
+		t.Fatalf("Read empty frame: %v", err)
+	}
+	if err := <-writeDone; err != nil {
+		t.Fatalf("Write(nil): %v", err)
+	}
+}
+
+// TestAEADRoundTrip verifies an aesgcm frame round-trips through the tunnel.
+func TestAEADRoundTrip(t *testing.T) {
+	c1, c2 := newPair(t, "aesgcm")
+	handshake(t, c1, c2)
+
+	pt := []byte("authenticated payload")
+	writeDone := make(chan error, 1)
+	go func() { _, err := c1.Write(pt); writeDone <- err }()
+
+	buf := make([]byte, len(pt))
+	if _, err := io.ReadFull(c2, buf); err != nil {
+		t.Fatalf("aesgcm Read: %v", err)
+	}
+	if err := <-writeDone; err != nil {
+		t.Fatalf("aesgcm Write: %v", err)
+	}
+	if !bytes.Equal(buf, pt) {
+		t.Fatalf("aesgcm round trip: got %q want %q", buf, pt)
+	}
+}
+
+// TestAEADOverhead verifies ciphertext is nonce+tag (28 bytes) longer than the
+// plaintext, is non-deterministic, and round-trips.
+func TestAEADOverhead(t *testing.T) {
+	c, err := NewPolicy().Make("aesgcm", []byte("seed"))
+	if err != nil {
+		t.Fatalf("Make: %v", err)
+	}
+	pt := []byte("hello world")
+	ct1, err := c.Encrypt(pt, nil)
+	if err != nil {
+		t.Fatalf("Encrypt: %v", err)
+	}
+	ct2, err := c.Encrypt(pt, nil)
+	if err != nil {
+		t.Fatalf("Encrypt: %v", err)
+	}
+	if bytes.Equal(ct1, ct2) {
+		t.Fatalf("aesgcm Encrypt not randomised across calls")
+	}
+	if len(ct1) != len(pt)+aeadOverhead {
+		t.Fatalf("ct len = %d, want %d", len(ct1), len(pt)+aeadOverhead)
+	}
+	empty, err := c.Encrypt(nil, nil)
+	if err != nil {
+		t.Fatalf("Encrypt(nil): %v", err)
+	}
+	if len(empty) != aeadOverhead {
+		t.Fatalf("empty Encrypt len = %d, want %d", len(empty), aeadOverhead)
+	}
+	got, err := c.Decrypt(ct1, nil)
+	if err != nil {
+		t.Fatalf("Decrypt: %v", err)
+	}
+	if !bytes.Equal(got, pt) {
+		t.Fatalf("aesgcm round trip: got %q want %q", got, pt)
+	}
+	if c.Overhead() != aeadOverhead {
+		t.Fatalf("Overhead = %d, want %d", c.Overhead(), aeadOverhead)
+	}
+}
+
+// TestAEADEOF verifies CloseWrite emits a length-28 authenticated EOF frame
+// under aesgcm, and that the peer receives io.EOF after data.
+func TestAEADEOF(t *testing.T) {
+	// Raw frame shape: length = overhead, op = opEOF, ct decrypts to empty.
+	var buf bytes.Buffer
+	cipher, err := NewPolicy().Make("aesgcm", []byte("seed"))
+	if err != nil {
+		t.Fatalf("Make: %v", err)
+	}
+	c, err := NewConn(&buf, cipher, true)
+	if err != nil {
+		t.Fatalf("NewConn: %v", err)
+	}
+	if err := c.writeControlEOF(); err != nil {
+		t.Fatalf("writeControlEOF: %v", err)
+	}
+	raw := buf.Bytes()
+	if len(raw) != 9+aeadOverhead {
+		t.Fatalf("EOF frame length = %d, want %d", len(raw), 9+aeadOverhead)
+	}
+	length := binary.BigEndian.Uint64(raw[:8])
+	if length != uint64(aeadOverhead) {
+		t.Fatalf("EOF length field = %d, want %d", length, aeadOverhead)
+	}
+	if raw[8] != opEOF {
+		t.Fatalf("EOF opcode = 0x%02x, want 0x%02x", raw[8], opEOF)
+	}
+	pt, err := cipher.Decrypt(raw[9:], raw[:9])
+	if err != nil {
+		t.Fatalf("EOF decrypt: %v", err)
+	}
+	if len(pt) != 0 {
+		t.Fatalf("EOF plaintext = %d bytes, want 0", len(pt))
+	}
+
+	// Full pair: data then authenticated EOF.
+	c1, c2 := newPair(t, "aesgcm")
+	handshake(t, c1, c2)
+	payload := []byte("data before authenticated eof")
+	done := make(chan error, 1)
+	go func() {
+		_, werr := c1.Write(payload)
+		cerr := c1.Close()
+		done <- errors.Join(werr, cerr)
+	}()
+	b := make([]byte, len(payload))
+	if _, err := io.ReadFull(c2, b); err != nil {
+		t.Fatalf("read data: %v", err)
+	}
+	if !bytes.Equal(b, payload) {
+		t.Fatalf("data mismatch: %q", b)
+	}
+	if _, err := c2.Read(make([]byte, 1)); err != io.EOF {
+		t.Fatalf("expected io.EOF after data, got %v", err)
+	}
+	if err := <-done; err != nil {
+		t.Fatalf("write/close: %v", err)
+	}
+}
+
+// TestForgedEOF verifies a bare [0, opEOF] frame is rejected under aesgcm and
+// still accepted as EOF under plain.
+func TestForgedEOF(t *testing.T) {
+	forged := func(length uint64) []byte {
+		var hdr [9]byte
+		binary.BigEndian.PutUint64(hdr[:8], length)
+		hdr[8] = opEOF
+		return hdr[:]
+	}
+
+	// aesgcm: length must be 28, so a bare [0, opEOF] is a protocol violation.
+	var buf bytes.Buffer
+	cipher, err := NewPolicy().Make("aesgcm", []byte("seed"))
+	if err != nil {
+		t.Fatalf("Make aesgcm: %v", err)
+	}
+	c, err := NewConn(&buf, cipher, false)
+	if err != nil {
+		t.Fatalf("NewConn aesgcm: %v", err)
+	}
+	if _, err := buf.Write(forged(0)); err != nil {
+		t.Fatalf("buffer write: %v", err)
+	}
+	if _, err := c.readFrame(); !errors.Is(err, ErrProtocol) {
+		t.Fatalf("forged aesgcm EOF = %v, want ErrProtocol", err)
+	}
+
+	// aesgcm: length 28 but an unauthenticated body fails auth.
+	var bufAuth bytes.Buffer
+	cipherAuth, err := NewPolicy().Make("aesgcm", []byte("seed"))
+	if err != nil {
+		t.Fatalf("Make aesgcm auth: %v", err)
+	}
+	cAuth, err := NewConn(&bufAuth, cipherAuth, false)
+	if err != nil {
+		t.Fatalf("NewConn aesgcm auth: %v", err)
+	}
+	if _, err := bufAuth.Write(forged(uint64(aeadOverhead))); err != nil {
+		t.Fatalf("buffer write header: %v", err)
+	}
+	if _, err := bufAuth.Write(make([]byte, aeadOverhead)); err != nil {
+		t.Fatalf("buffer write body: %v", err)
+	}
+	if _, err := cAuth.readFrame(); !errors.Is(err, ErrAuthFailed) {
+		t.Fatalf("forged aesgcm EOF body = %v, want ErrAuthFailed", err)
+	}
+
+	// plain: overhead 0, so the same 9-byte frame is the legitimate EOF.
+	var bufPlain bytes.Buffer
+	plain, err := NewPolicy().Make("plain", nil)
+	if err != nil {
+		t.Fatalf("Make plain: %v", err)
+	}
+	cPlain, err := NewConn(&bufPlain, plain, false)
+	if err != nil {
+		t.Fatalf("NewConn plain: %v", err)
+	}
+	if _, err := bufPlain.Write(forged(0)); err != nil {
+		t.Fatalf("buffer write: %v", err)
+	}
+	if _, err := cPlain.readFrame(); err != io.EOF {
+		t.Fatalf("plain EOF = %v, want io.EOF", err)
+	}
+}
+
+// TestFrameLengthMatchesCT verifies the header length equals the actual
+// ciphertext length for an expanding cipher.
+func TestFrameLengthMatchesCT(t *testing.T) {
+	var buf bytes.Buffer
+	cipher, err := NewPolicy().Make("aesgcm", []byte("seed"))
+	if err != nil {
+		t.Fatalf("Make: %v", err)
+	}
+	c, err := NewConn(&buf, cipher, true)
+	if err != nil {
+		t.Fatalf("NewConn: %v", err)
+	}
+	pt := []byte("framed payload")
+	if _, err := c.Write(pt); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	raw := buf.Bytes()
+	if len(raw) < 9 {
+		t.Fatalf("frame too short: %d bytes", len(raw))
+	}
+	length := binary.BigEndian.Uint64(raw[:8])
+	ct := raw[9:]
+	if length != uint64(len(ct)) {
+		t.Fatalf("header length = %d, actual ct = %d", length, len(ct))
+	}
+	if length != uint64(len(pt)+aeadOverhead) {
+		t.Fatalf("header length = %d, want %d", length, len(pt)+aeadOverhead)
+	}
+}
+
+// extraByteCipher claims zero overhead but returns one extra byte, so Write
+// must reject the frame instead of desynchronizing the receiver.
+type extraByteCipher struct{}
+
+func (c *extraByteCipher) Name() string  { return "extra" }
+func (c *extraByteCipher) Overhead() int { return 0 }
+func (c *extraByteCipher) Encrypt(pt, aad []byte) ([]byte, error) {
+	out := make([]byte, len(pt)+1)
+	copy(out, pt)
+	return out, nil
+}
+func (c *extraByteCipher) Decrypt(ct, aad []byte) ([]byte, error) {
+	if len(ct) == 0 {
+		return nil, nil
+	}
+	return ct[:len(ct)-1], nil
+}
+
+// TestCustomCipherFraming verifies Write rejects a cipher whose ciphertext
+// length disagrees with len(pt)+Overhead() before writing anything.
+func TestCustomCipherFraming(t *testing.T) {
+	var buf bytes.Buffer
+	c, err := NewConn(&buf, &extraByteCipher{}, true)
+	if err != nil {
+		t.Fatalf("NewConn: %v", err)
+	}
+	if _, err := c.Write([]byte("hello")); !errors.Is(err, ErrCipherFraming) {
+		t.Fatalf("Write = %v, want ErrCipherFraming", err)
+	}
+	if buf.Len() != 0 {
+		t.Fatalf("wrote %d bytes despite framing error", buf.Len())
+	}
+}
+
+// TestAEADOpcodeAuth verifies the 9-byte frame header is the GCM AAD: flipping
+// the opcode byte (or any header byte) changes the authenticated header, so
+// Decrypt fails auth rather than returning garbled plaintext.
+func TestAEADOpcodeAuth(t *testing.T) {
+	c, err := NewPolicy().Make("aesgcm", []byte("seed"))
+	if err != nil {
+		t.Fatalf("Make: %v", err)
+	}
+	pt := []byte("hello tunnel")
+	var hdr [9]byte
+	binary.BigEndian.PutUint64(hdr[:8], uint64(len(pt)+aeadOverhead))
+	hdr[8] = opData
+	ct, err := c.Encrypt(pt, hdr[:])
+	if err != nil {
+		t.Fatalf("Encrypt: %v", err)
+	}
+	// Sanity: the original header decrypts cleanly.
+	if _, err := c.Decrypt(ct, hdr[:]); err != nil {
+		t.Fatalf("Decrypt with original header: %v", err)
+	}
+	// Flip the opcode byte: the header is the AAD, so the tag no longer matches.
+	hdr[8] = opEOF
+	if _, err := c.Decrypt(ct, hdr[:]); !errors.Is(err, ErrAuthFailed) {
+		t.Fatalf("opcode flip: err = %v, want ErrAuthFailed", err)
+	}
+	// Any header byte change fails auth, not just the opcode.
+	hdr[8] = opData
+	hdr[0] ^= 0xFF
+	if _, err := c.Decrypt(ct, hdr[:]); !errors.Is(err, ErrAuthFailed) {
+		t.Fatalf("length flip: err = %v, want ErrAuthFailed", err)
+	}
+}
+
+// TestAEADKeyDomainSeparation verifies the AES key differs from the handshake
+// MAC key, which is now derived with the tunnel:handshake:v1 domain.
+func TestAEADKeyDomainSeparation(t *testing.T) {
+	seed := []byte("seed")
+	macKey, err := expand.ExpandWithInfo(seed, []byte(handshakeInfo), 32)
+	if err != nil {
+		t.Fatalf("mac key: %v", err)
+	}
+	aeadKey, err := expand.ExpandWithInfo(seed, []byte(aeadInfo), 32)
+	if err != nil {
+		t.Fatalf("aead key: %v", err)
+	}
+	if bytes.Equal(macKey, aeadKey) {
+		t.Fatalf("aesgcm key not domain-separated from handshake MAC key")
+	}
+	// The old unseparated derivation must differ from both.
+	naive, err := expand.Expand(seed, 32)
+	if err != nil {
+		t.Fatalf("naive key: %v", err)
+	}
+	if bytes.Equal(naive, macKey) || bytes.Equal(naive, aeadKey) {
+		t.Fatalf("unseparated expand key equals a domain-separated key")
+	}
+}
+
+// TestAEADShortFrame verifies short frames error instead of panicking (GCM.Open
+// panics on a nonce shorter than 12 bytes).
+func TestAEADShortFrame(t *testing.T) {
+	for _, length := range []uint64{0, 1, 11, 15, 27} {
+		l, r := net.Pipe()
+		cipherL, err := NewPolicy().Make("aesgcm", []byte("seed"))
+		if err != nil {
+			t.Fatalf("Make: %v", err)
+		}
+		cipherR, err := NewPolicy().Make("aesgcm", []byte("seed"))
+		if err != nil {
+			t.Fatalf("Make: %v", err)
+		}
+		c1, err := NewConn(l, cipherL, true)
+		if err != nil {
+			t.Fatalf("NewConn: %v", err)
+		}
+		_ = c1 // raw frame written directly on the pipe below
+		c2, err := NewConn(r, cipherR, false)
+		if err != nil {
+			t.Fatalf("NewConn: %v", err)
+		}
+		// Hand-write a DATA frame with `length` ciphertext bytes. Write
+		// concurrently with the read: net.Pipe.Write blocks until the peer
+		// reads, so a sequential write-then-read would deadlock.
+		writeDone := make(chan error, 1)
+		go func() {
+			var hdr [9]byte
+			binary.BigEndian.PutUint64(hdr[:8], length)
+			hdr[8] = opData
+			err1 := writeAll(l, hdr[:])
+			if length > 0 {
+				ct := make([]byte, length)
+				rand.Read(ct)
+				err1 = errors.Join(err1, writeAll(l, ct))
+			}
+			writeDone <- err1
+		}()
+
+		buf := make([]byte, 1)
+		_, err = c2.Read(buf)
+		if werr := <-writeDone; werr != nil {
+			t.Fatalf("raw write: %v", werr)
+		}
+		if !errors.Is(err, ErrFrameTooShort) {
+			t.Fatalf("length %d: read = %v, want ErrFrameTooShort", length, err)
+		}
+	}
+}
+
+// writeAll writes p and returns the first error, if any.
+func writeAll(l net.Conn, p []byte) error {
+	for len(p) > 0 {
+		n, err := l.Write(p)
+		if err != nil {
+			return err
+		}
+		p = p[n:]
+	}
+	return nil
+}
+
+// TestAEADTamper verifies a flipped ciphertext byte is rejected with
+// ErrAuthFailed and never decodes to the plaintext.
+func TestAEADTamper(t *testing.T) {
+	l, r := net.Pipe()
+	cipherL, err := NewPolicy().Make("aesgcm", []byte("seed"))
+	if err != nil {
+		t.Fatalf("Make: %v", err)
+	}
+	cipherR, err := NewPolicy().Make("aesgcm", []byte("seed"))
+	if err != nil {
+		t.Fatalf("Make: %v", err)
+	}
+	c1, err := NewConn(l, cipherL, true)
+	if err != nil {
+		t.Fatalf("NewConn: %v", err)
+	}
+	c2, err := NewConn(r, cipherR, false)
+	if err != nil {
+		t.Fatalf("NewConn: %v", err)
+	}
+	pt := []byte("authenticated payload")
+	done := make(chan error, 1)
+	go func() { _, err := c1.Write(pt); done <- err }()
+
+	var hdr [9]byte
+	if _, err := io.ReadFull(r, hdr[:]); err != nil {
+		t.Fatalf("read header: %v", err)
+	}
+	length := binary.BigEndian.Uint64(hdr[:8])
+	ct := make([]byte, length)
+	if _, err := io.ReadFull(r, ct); err != nil {
+		t.Fatalf("read ct: %v", err)
+	}
+	if err := <-done; err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	ct[len(ct)-1] ^= 0xFF // flip a byte in the tag region
+
+	// Feed the tampered frame back to c2 by writing to l, concurrently with
+	// c2's read (net.Pipe.Write blocks until the peer reads).
+	writeDone := make(chan error, 1)
+	go func() {
+		writeDone <- errors.Join(writeAll(l, hdr[:]), writeAll(l, ct))
+	}()
+
+	buf := make([]byte, len(pt))
+	_, err = io.ReadFull(c2, buf)
+	if err == nil {
+		t.Fatalf("expected auth error, read succeeded")
+	}
+	if werr := <-writeDone; werr != nil {
+		t.Fatalf("rewrite: %v", werr)
+	}
+	if !errors.Is(err, ErrAuthFailed) {
+		t.Fatalf("tamper read = %v, want ErrAuthFailed", err)
+	}
+}
+
+// TestEOFAfterData verifies Close() delivers io.EOF to the peer after all data.
+func TestEOFAfterData(t *testing.T) {
+	c1, c2 := newPair(t, "plain")
+	handshake(t, c1, c2)
+
+	pt := []byte("data before close")
+	done := make(chan error, 1)
+	go func() {
+		_, werr := c1.Write(pt)
+		cerr := c1.Close()
+		done <- errors.Join(werr, cerr)
+	}()
+
+	buf := make([]byte, len(pt))
+	if _, err := io.ReadFull(c2, buf); err != nil {
+		t.Fatalf("read data: %v", err)
+	}
+	if !bytes.Equal(buf, pt) {
+		t.Fatalf("data mismatch: %q", buf)
+	}
+	if _, err := c2.Read(make([]byte, 1)); err != io.EOF {
+		t.Fatalf("expected io.EOF after data, got %v", err)
+	}
+	if err := <-done; err != nil {
+		t.Fatalf("close: %v", err)
+	}
+}
+
+// TestEOFDistinctFromEmpty verifies an EOF frame is distinguishable from an
+// empty DATA frame.
+func TestEOFDistinctFromEmpty(t *testing.T) {
+	c1, c2 := newPair(t, "plain")
+	handshake(t, c1, c2)
+
+	done := make(chan error, 2)
+	go func() {
+		_, werr := c1.Write(nil) // empty DATA frame
+		cerr := c1.CloseWrite()  // EOF frame
+		done <- errors.Join(werr, cerr)
+	}()
+
+	// First read: empty DATA frame -> (0, nil).
+	if n, err := c2.Read(make([]byte, 1)); err != nil || n != 0 {
+		t.Fatalf("empty frame read = (%d, %v), want (0, nil)", n, err)
+	}
+	// Second read: EOF (this also unblocks CloseWrite on c1).
+	if _, err := c2.Read(make([]byte, 1)); err != io.EOF {
+		t.Fatalf("expected io.EOF, got %v", err)
+	}
+	if err := <-done; err != nil {
+		t.Fatalf("write+CloseWrite: %v", err)
+	}
+}
+
+// TestHalfClose verifies CloseWrite ends the read side but leaves it open to
+// read, even over net.Pipe (which has no CloseWrite).
+func TestHalfClose(t *testing.T) {
+	c1, c2 := newPair(t, "plain")
+	handshake(t, c1, c2)
+
+	// c1 signals EOF (blocks until c2 reads it).
+	go func() { _ = c1.CloseWrite() }()
+
+	if _, err := c2.Read(make([]byte, 1)); err != io.EOF {
+		t.Fatalf("c2 expected EOF, got %v", err)
+	}
+
+	// c2 writes a frame; c1 (still open) must read it.
+	writeDone := make(chan error, 1)
+	go func() { _, err := c2.Write([]byte("after eof")); writeDone <- err }()
+
+	buf := make([]byte, 9)
+	if _, err := c1.Read(buf); err != nil {
+		t.Fatalf("c1.Read after half-close: %v", err)
+	}
+	if !bytes.Equal(buf, []byte("after eof")) {
+		t.Fatalf("half-close data mismatch: %q", buf)
+	}
+	if err := <-writeDone; err != nil {
+		t.Fatalf("c2.Write: %v", err)
+	}
+}
+
+// TestCloseIdempotent verifies Close is idempotent and best-effort.
+func TestCloseIdempotent(t *testing.T) {
+	c1, c2 := newPair(t, "plain")
+	handshake(t, c1, c2)
+	// Drain c2 so the EOF-frame write in Close doesn't block on the pipe.
+	go func() {
+		buf := make([]byte, 1)
+		for {
+			if _, err := c2.Read(buf); err != nil {
+				return
+			}
+		}
+	}()
+	if err := c1.Close(); err != nil {
+		t.Fatalf("first Close: %v", err)
+	}
+	if err := c1.Close(); err != nil {
+		t.Fatalf("second Close (want nil): %v", err)
+	}
+}
+
+// TestFrameOverheadCached verifies Conn caches the cipher overhead at NewConn.
+func TestFrameOverheadCached(t *testing.T) {
+	c1, c2 := newPair(t, "aesgcm")
+	if c1.frameOverhead != aeadOverhead || c2.frameOverhead != aeadOverhead {
+		t.Fatalf("aesgcm frameOverhead = %d/%d, want %d", c1.frameOverhead, c2.frameOverhead, aeadOverhead)
+	}
+	p1, p2 := newPair(t, "plain")
+	if p1.frameOverhead != 0 || p2.frameOverhead != 0 {
+		t.Fatalf("plain frameOverhead = %d/%d, want 0", p1.frameOverhead, p2.frameOverhead)
+	}
+	o1, o2 := newPair(t, "otp")
+	if o1.frameOverhead != 0 || o2.frameOverhead != 0 {
+		t.Fatalf("otp frameOverhead = %d/%d, want 0", o1.frameOverhead, o2.frameOverhead)
+	}
+}
+
+// TestAEADCrossSessionReplay pins the documented one-key-per-seed behavior: a
+// frame encrypted under one aesgcm instance decrypts under a fresh instance on
+// the same seed, because the key is a pure function of the seed (no session
+// binding).
+func TestAEADCrossSessionReplay(t *testing.T) {
+	pt := []byte("session A payload")
+	cA, err := NewPolicy().Make("aesgcm", []byte("seed"))
+	if err != nil {
+		t.Fatalf("Make: %v", err)
+	}
+	ct, err := cA.Encrypt(pt, nil)
+	if err != nil {
+		t.Fatalf("Encrypt: %v", err)
+	}
+	cB, err := NewPolicy().Make("aesgcm", []byte("seed"))
+	if err != nil {
+		t.Fatalf("Make: %v", err)
+	}
+	got, err := cB.Decrypt(ct, nil)
+	if err != nil {
+		t.Fatalf("Decrypt on fresh instance: %v", err)
+	}
+	if !bytes.Equal(got, pt) {
+		t.Fatalf("cross-session decrypt = %q, want %q", got, pt)
+	}
+}
+
+// TestCloseIdempotentTCP verifies Close() returns nil on a second call over a
+// real TCP conn, where net.Conn.Close() yields a non-ErrClosedPipe error on a
+// double close (net.Pipe's Close() returns nil, hiding the bug).
+func TestCloseIdempotentTCP(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Skip("no tcp listen")
+	}
+	defer ln.Close()
+	go func() {
+		c, err := ln.Accept()
+		if err == nil {
+			defer c.Close()
+		}
+	}()
+	client, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Skip("dial failed")
+	}
+	defer client.Close()
+
+	plain, _ := NewPolicy().Make("plain", nil)
+	c, _ := NewConn(client, plain, true)
+	if err := c.Close(); err != nil {
+		t.Fatalf("first Close: %v", err)
+	}
+	if err := c.Close(); err != nil {
+		t.Fatalf("second Close over TCP = %v, want nil", err)
+	}
+}
+
+// TestMaxFrameBoundary pins the aesgcm framing behavior: maxFrame bounds ct
+// (not pt), so maxFrame-overhead bytes of plaintext pass and one more byte is
+// rejected by the sender before any bytes are written.
+func TestMaxFrameBoundary(t *testing.T) {
+	t.Run("passes at maxFrame-overhead", func(t *testing.T) {
+		c1, c2 := newPair(t, "aesgcm")
+		handshake(t, c1, c2)
+		pt := make([]byte, maxFrame-aeadOverhead)
+		done := make(chan error, 1)
+		go func() { _, err := c1.Write(pt); done <- err }()
+		drain(t, c2, len(pt))
+		if err := <-done; err != nil {
+			t.Fatalf("sender Write = %v, want nil", err)
+		}
+	})
+
+	t.Run("sender errors at maxFrame-overhead-plus-one", func(t *testing.T) {
+		c1, c2 := newPair(t, "aesgcm")
+		handshake(t, c1, c2)
+		pt := make([]byte, maxFrame-aeadOverhead+1)
+		if _, err := c1.Write(pt); !errors.Is(err, ErrFrameTooLarge) {
+			t.Fatalf("sender Write = %v, want ErrFrameTooLarge", err)
+		}
+		_ = c2 // no frame emitted, so the peer has nothing to read
+	})
+}
+
+// drain reads exactly want plaintext bytes from c, tolerating a trailing EOF.
+func drain(t *testing.T, c *Conn, want int) {
+	t.Helper()
+	buf := make([]byte, 65536)
+	got := 0
+	for got < want {
+		n, err := c.Read(buf)
+		if err != nil && err != io.EOF {
+			t.Fatalf("drain Read: %v", err)
+		}
+		got += n
+		if n == 0 {
+			break
+		}
+	}
+	if got != want {
+		t.Fatalf("drained %d bytes, want %d", got, want)
+	}
+}
+
+// TestReadName covers the fixed-width name field: names shorter than 8 bytes
+// are zero-padded and trailing padding is trimmed; a short stream is an error.
+func TestReadName(t *testing.T) {
+	cases := []struct {
+		field   []byte
+		want    string
+		wantErr bool
+	}{
+		{nameFieldBytes("plain"), "plain", false},
+		{nameFieldBytes("aesgcm!!"), "aesgcm!!", false},
+		{nameFieldBytes(""), "", false},
+		{[]byte("abc"), "", true}, // fewer than 8 bytes
+	}
+	for _, tc := range cases {
+		got, err := readName(bytes.NewReader(tc.field))
+		if tc.wantErr {
+			if err == nil {
+				t.Fatalf("readName(%q) = %q, want error", tc.field, got)
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatalf("readName(%q): %v", tc.field, err)
+		}
+		if got != tc.want {
+			t.Fatalf("readName(%q) = %q, want %q", tc.field, got, tc.want)
+		}
+	}
+}
+
+// TestOversizedLengths feeds headers with lengths that must not overflow int64
+// or trigger a length-sized allocation. A body-less buffer makes the drain
+// finite for the lengths that are drained, and exposes the MaxInt64 cutoff.
+func TestOversizedLengths(t *testing.T) {
+	lengths := []uint64{
+		uint64(maxFrame) + 1,
+		1 << 40,
+		1 << 63,
+		^uint64(0),
+	}
+	for _, length := range lengths {
+		buf := new(bytes.Buffer)
+		cipher, err := NewPolicy().Make("plain", nil)
+		if err != nil {
+			t.Fatalf("Make: %v", err)
+		}
+		c, err := NewConn(buf, cipher, false)
+		if err != nil {
+			t.Fatalf("NewConn: %v", err)
+		}
+		var hdr [9]byte
+		binary.BigEndian.PutUint64(hdr[:8], length)
+		hdr[8] = opData
+		if _, err := buf.Write(hdr[:]); err != nil {
+			t.Fatalf("buffer write: %v", err)
+		}
+		if _, err := c.readFrame(); !errors.Is(err, ErrFrameTooLarge) {
+			t.Fatalf("length %d: readFrame = %v, want ErrFrameTooLarge", length, err)
+		}
+	}
+}
+
+// TestPlainHandshakeNoSeed verifies plain ignores the seed and accepts an empty
+// one, unlike otp/aesgcm.
+func TestPlainHandshakeNoSeed(t *testing.T) {
+	l, r := net.Pipe()
+	p := NewPolicy()
+	cipherL, err := p.Make("plain", nil)
+	if err != nil {
+		t.Fatalf("Make client: %v", err)
+	}
+	cipherR, err := p.Make("plain", nil)
+	if err != nil {
+		t.Fatalf("Make server: %v", err)
+	}
+	c1, err := NewConn(l, cipherL, true)
+	if err != nil {
+		t.Fatalf("NewConn client: %v", err)
+	}
+	c1.SetSeed(nil)
+	c2, err := NewConn(r, cipherR, false)
+	if err != nil {
+		t.Fatalf("NewConn server: %v", err)
+	}
+	c2.SetSeed(nil)
+	handshake(t, c1, c2)
+}
+
+// TestConnHandshakePolicyMismatch verifies a policy mismatch is reported by
+// both ends, and the client reads the server's name+mac2 before failing.
+func TestConnHandshakePolicyMismatch(t *testing.T) {
+	l, r := net.Pipe()
+	seed := []byte("same-seed")
+	p := NewPolicy()
+	clientCipher, err := p.Make("aesgcm", seed)
+	if err != nil {
+		t.Fatalf("Make client: %v", err)
+	}
+	serverCipher, err := p.Make("plain", seed)
+	if err != nil {
+		t.Fatalf("Make server: %v", err)
+	}
+	c1, err := NewConn(l, clientCipher, true)
+	if err != nil {
+		t.Fatalf("NewConn client: %v", err)
+	}
+	c1.SetSeed(seed)
+	c2, err := NewConn(r, serverCipher, false)
+	if err != nil {
+		t.Fatalf("NewConn server: %v", err)
+	}
+	c2.SetSeed(seed)
+
+	clientDone := make(chan error, 1)
+	go func() { clientDone <- c1.Handshake() }()
+	serverErr := c2.Handshake()
+	if !errors.Is(serverErr, ErrHandshake) {
+		t.Fatalf("server handshake = %v, want ErrHandshake", serverErr)
+	}
+	if err := <-clientDone; !errors.Is(err, ErrHandshake) {
+		t.Fatalf("client handshake = %v, want ErrHandshake", err)
+	}
+}
+
+// TestNewConnWithPolicy verifies the safe constructor builds the cipher and the
+// handshake seed from the same seed, caches the cipher overhead, and rejects a
+// nil policy.
+func TestNewConnWithPolicy(t *testing.T) {
+	seed := []byte("policy-seed")
+	p := NewPolicy()
+	c, err := NewConnWithPolicy(new(bytes.Buffer), p, "aesgcm", seed, true)
+	if err != nil {
+		t.Fatalf("NewConnWithPolicy: %v", err)
+	}
+	if c.cipher.Name() != "aesgcm" {
+		t.Fatalf("cipher name = %q, want aesgcm", c.cipher.Name())
+	}
+	if c.frameOverhead != aeadOverhead {
+		t.Fatalf("cached overhead = %d, want %d", c.frameOverhead, aeadOverhead)
+	}
+	if !bytes.Equal(c.seed, seed) {
+		t.Fatalf("handshake seed = %q, want %q", c.seed, seed)
+	}
+	// The cipher must be derived from the same seed: a fresh cipher with that
+	// seed decrypts what this Conn's cipher encrypts.
+	ct, err := c.cipher.Encrypt([]byte("seed-coupling"), nil)
+	if err != nil {
+		t.Fatalf("Encrypt: %v", err)
+	}
+	fresh, err := p.Make("aesgcm", seed)
+	if err != nil {
+		t.Fatalf("Make fresh: %v", err)
+	}
+	pt, err := fresh.Decrypt(ct, nil)
+	if err != nil {
+		t.Fatalf("Decrypt fresh: %v", err)
+	}
+	if string(pt) != "seed-coupling" {
+		t.Fatalf("fresh cipher decrypted %q, want %q", pt, "seed-coupling")
+	}
+
+	if _, err := NewConnWithPolicy(new(bytes.Buffer), nil, "plain", nil, true); err == nil {
+		t.Fatalf("nil policy accepted")
+	}
+}
+
+// TestRegisterLongName pins the 8-byte handshake name field: 9 bytes is
+// rejected, 8 bytes is accepted.
+func TestRegisterLongName(t *testing.T) {
+	p := NewPolicy()
+	if err := p.Register("", NewPlain); err == nil {
+		t.Fatalf("empty policy name accepted")
+	}
+	if err := p.Register("123456789", NewPlain); err == nil {
+		t.Fatalf("9-byte policy name accepted")
+	}
+	if err := p.Register("12345678", NewPlain); err != nil {
+		t.Fatalf("8-byte policy name rejected: %v", err)
+	}
+	if _, err := p.Make("12345678", nil); err != nil {
+		t.Fatalf("8-byte policy not usable: %v", err)
+	}
+}
+
+// waitHandshakeLock waits until m is held (by Handshake) or the deadline
+// passes, so data can start after the handshake gate is actually engaged.
+func waitHandshakeLock(m *sync.Mutex) {
+	deadline := time.Now().Add(100 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		if !m.TryLock() {
+			return
+		}
+		m.Unlock()
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// TestHandshakeConcurrent starts a handshake and then data traffic on a pair.
+// The handshake gate serializes the data ops, so no frame interleaves with the
+// handshake fields; the payload still round-trips under -race.
+func TestHandshakeConcurrent(t *testing.T) {
+	seed := []byte("concurrent-handshake-seed")
+	l, r := net.Pipe()
+	p := NewPolicy()
+	c1, err := NewConnWithPolicy(l, p, "aesgcm", seed, true)
+	if err != nil {
+		t.Fatalf("NewConnWithPolicy client: %v", err)
+	}
+	c2, err := NewConnWithPolicy(r, p, "aesgcm", seed, false)
+	if err != nil {
+		t.Fatalf("NewConnWithPolicy server: %v", err)
+	}
+
+	h1 := make(chan error, 1)
+	h2 := make(chan error, 1)
+	go func() { h1 <- c1.Handshake() }()
+	go func() { h2 <- c2.Handshake() }()
+
+	waitHandshakeLock(&c1.handshakeMu)
+	waitHandshakeLock(&c2.handshakeMu)
+
+	pt := []byte("concurrent payload")
+	writeDone := make(chan error, 1)
+	go func() {
+		_, err := c1.Write(pt)
+		writeDone <- err
+	}()
+
+	buf := make([]byte, len(pt))
+	if _, err := io.ReadFull(c2, buf); err != nil {
+		t.Fatalf("read payload: %v", err)
+	}
+	if !bytes.Equal(buf, pt) {
+		t.Fatalf("payload = %q, want %q", buf, pt)
+	}
+	if err := <-writeDone; err != nil {
+		t.Fatalf("write payload: %v", err)
+	}
+	if err := <-h1; err != nil {
+		t.Fatalf("handshake client: %v", err)
+	}
+	if err := <-h2; err != nil {
+		t.Fatalf("handshake server: %v", err)
+	}
+}
+
+// appendFrame appends a frame header and body to buf.
+func appendFrame(buf *bytes.Buffer, length uint64, op byte, body []byte) {
+	var hdr [9]byte
+	binary.BigEndian.PutUint64(hdr[:8], length)
+	hdr[8] = op
+	buf.Write(hdr[:])
+	buf.Write(body)
+}
+
+// TestMalformedEOF verifies a length-mismatched EOF frame drains its body before
+// ErrProtocol, so the next DATA frame is still read at the right boundary.
+func TestMalformedEOF(t *testing.T) {
+	buf := new(bytes.Buffer)
+	cipher, err := NewPolicy().Make("plain", nil)
+	if err != nil {
+		t.Fatalf("Make: %v", err)
+	}
+	c, err := NewConn(buf, cipher, false)
+	if err != nil {
+		t.Fatalf("NewConn: %v", err)
+	}
+
+	// plain EOF overhead is 0; length 3 is malformed and carries a body.
+	appendFrame(buf, 3, opEOF, []byte("abc"))
+	appendFrame(buf, 5, opData, []byte("hello"))
+
+	if _, err := c.readFrame(); !errors.Is(err, ErrProtocol) {
+		t.Fatalf("malformed EOF: %v, want ErrProtocol", err)
+	}
+	n, err := c.readFrame()
+	if err != nil {
+		t.Fatalf("following DATA frame: %v", err)
+	}
+	if n != 5 || !bytes.Equal(c.buf, []byte("hello")) {
+		t.Fatalf("following DATA payload = %q (%d bytes), want %q", c.buf, n, "hello")
+	}
+}
+
+// TestUnknownOpcodeDrain verifies an unknown opcode drains its declared body
+// before ErrProtocol, so the next DATA frame is still read at the right boundary.
+func TestUnknownOpcodeDrain(t *testing.T) {
+	buf := new(bytes.Buffer)
+	cipher, err := NewPolicy().Make("plain", nil)
+	if err != nil {
+		t.Fatalf("Make: %v", err)
+	}
+	c, err := NewConn(buf, cipher, false)
+	if err != nil {
+		t.Fatalf("NewConn: %v", err)
+	}
+
+	appendFrame(buf, 4, 0x02, []byte("wxyz"))
+	appendFrame(buf, 5, opData, []byte("hello"))
+
+	if _, err := c.readFrame(); !errors.Is(err, ErrProtocol) {
+		t.Fatalf("unknown opcode: %v, want ErrProtocol", err)
+	}
+	n, err := c.readFrame()
+	if err != nil {
+		t.Fatalf("following DATA frame: %v", err)
+	}
+	if n != 5 || !bytes.Equal(c.buf, []byte("hello")) {
+		t.Fatalf("following DATA payload = %q (%d bytes), want %q", c.buf, n, "hello")
+	}
+}
+
+// failFirstRW injects one write error and then succeeds. It simulates a
+// timed-out EOF write without poisoning the underlying writer.
+type failFirstRW struct {
+	rw     io.ReadWriter
+	failed bool
+	err    error
+}
+
+func (f *failFirstRW) Read(p []byte) (int, error) { return f.rw.Read(p) }
+func (f *failFirstRW) Write(p []byte) (int, error) {
+	if !f.failed {
+		f.failed = true
+		return 0, f.err
+	}
+	return f.rw.Write(p)
+}
+
+// TestOTPDirectionSeparation verifies the two OTP directions use independent
+// pads: the same plaintext encrypted by client and server differs, and each
+// side decrypts the other's ciphertext.
+func TestOTPDirectionSeparation(t *testing.T) {
+	seed := []byte("direction-seed")
+	p := NewPolicy()
+	client, err := p.MakeFor("otp", seed, true)
+	if err != nil {
+		t.Fatalf("MakeFor client: %v", err)
+	}
+	server, err := p.MakeFor("otp", seed, false)
+	if err != nil {
+		t.Fatalf("MakeFor server: %v", err)
+	}
+
+	pt := []byte("same plaintext")
+	ctC, err := client.Encrypt(pt, nil)
+	if err != nil {
+		t.Fatalf("client Encrypt: %v", err)
+	}
+	ctS, err := server.Encrypt(pt, nil)
+	if err != nil {
+		t.Fatalf("server Encrypt: %v", err)
+	}
+	if bytes.Equal(ctC, ctS) {
+		t.Fatalf("client and server pads produced identical ciphertext")
+	}
+
+	// The server's outgoing ciphertext uses the s2c pad, which the client's
+	// Decrypt consumes.
+	got, err := client.Decrypt(ctS, nil)
+	if err != nil {
+		t.Fatalf("client Decrypt server ciphertext: %v", err)
+	}
+	if !bytes.Equal(got, pt) {
+		t.Fatalf("client Decrypt = %q, want %q", got, pt)
+	}
+
+	// And the client's outgoing ciphertext uses the c2s pad, which the server's
+	// Decrypt consumes.
+	got, err = server.Decrypt(ctC, nil)
+	if err != nil {
+		t.Fatalf("server Decrypt client ciphertext: %v", err)
+	}
+	if !bytes.Equal(got, pt) {
+		t.Fatalf("server Decrypt = %q, want %q", got, pt)
+	}
+}
+
+// TestOTPHandshakeKeySeparation verifies the handshake MAC key is distinct from
+// both OTP direction pads and from the unseparated expand derivation.
+func TestOTPHandshakeKeySeparation(t *testing.T) {
+	seed := []byte("key-seed")
+	macKey, err := expand.ExpandWithInfo(seed, []byte(handshakeInfo), macSize)
+	if err != nil {
+		t.Fatalf("handshake key: %v", err)
+	}
+	c2s, err := expand.ExpandWithInfo(seed, []byte(otpC2SInfo), macSize)
+	if err != nil {
+		t.Fatalf("c2s pad: %v", err)
+	}
+	s2c, err := expand.ExpandWithInfo(seed, []byte(otpS2CInfo), macSize)
+	if err != nil {
+		t.Fatalf("s2c pad: %v", err)
+	}
+	naive, err := expand.Expand(seed, macSize)
+	if err != nil {
+		t.Fatalf("naive key: %v", err)
+	}
+	if bytes.Equal(macKey, c2s) || bytes.Equal(macKey, s2c) || bytes.Equal(c2s, s2c) {
+		t.Fatalf("handshake key or OTP pads are not domain-separated")
+	}
+	if bytes.Equal(macKey, naive) || bytes.Equal(c2s, naive) || bytes.Equal(s2c, naive) {
+		t.Fatalf("a domain-separated key equals the unseparated expand key")
+	}
+}
+
+// TestPlainHandshakeDifferentSeeds verifies plain always uses the fixed zero MAC
+// key, so two peers with different non-empty seeds still handshake.
+func TestPlainHandshakeDifferentSeeds(t *testing.T) {
+	l, r := net.Pipe()
+	p := NewPolicy()
+	c1, err := NewConnWithPolicy(l, p, "plain", []byte("seed-a"), true)
+	if err != nil {
+		t.Fatalf("NewConnWithPolicy client: %v", err)
+	}
+	c2, err := NewConnWithPolicy(r, p, "plain", []byte("seed-b"), false)
+	if err != nil {
+		t.Fatalf("NewConnWithPolicy server: %v", err)
+	}
+	handshake(t, c1, c2)
+}
+
+// TestHandshakeTimeout verifies a stuck peer is bounded on a net.Conn.
+func TestHandshakeTimeout(t *testing.T) {
+	l, r := net.Pipe()
+	defer l.Close()
+	defer r.Close()
+
+	cipher, err := NewPolicy().Make("plain", nil)
+	if err != nil {
+		t.Fatalf("Make: %v", err)
+	}
+	c, err := NewConn(l, cipher, true)
+	if err != nil {
+		t.Fatalf("NewConn: %v", err)
+	}
+	c.SetSeed(nil)
+	c.SetHandshakeTimeout(50 * time.Millisecond)
+
+	start := time.Now()
+	if err := c.Handshake(); err == nil {
+		t.Fatalf("Handshake succeeded with no peer")
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("Handshake took %s, want bounded", elapsed)
+	}
+}
+
+// TestCloseTransportUnblocksHandshake verifies force-close unblocks a stuck
+// Handshake without waiting on handshakeMu.
+func TestCloseTransportUnblocksHandshake(t *testing.T) {
+	l, r := net.Pipe()
+	defer r.Close()
+
+	cipher, err := NewPolicy().Make("plain", nil)
+	if err != nil {
+		t.Fatalf("Make: %v", err)
+	}
+	c, err := NewConn(l, cipher, true)
+	if err != nil {
+		t.Fatalf("NewConn: %v", err)
+	}
+	c.SetSeed(nil)
+	c.SetHandshakeTimeout(5 * time.Second)
+
+	done := make(chan error, 1)
+	go func() { done <- c.Handshake() }()
+	time.Sleep(20 * time.Millisecond)
+
+	start := time.Now()
+	if err := c.CloseTransport(); err != nil {
+		t.Fatalf("CloseTransport: %v", err)
+	}
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatalf("Handshake returned nil after CloseTransport")
+		}
+		if elapsed := time.Since(start); elapsed > time.Second {
+			t.Fatalf("CloseTransport unblock took %s", elapsed)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("Handshake still blocked after CloseTransport")
+	}
+}
+
+// TestEOFWriteTimeoutDoesNotPoisonWriter verifies a failed EOF write does not
+// leave the buffered writer poisoned, so a later data Write succeeds.
+func TestEOFWriteTimeoutDoesNotPoisonWriter(t *testing.T) {
+	buf := new(bytes.Buffer)
+	flaky := &failFirstRW{rw: buf, err: errors.New("injected EOF write timeout")}
+	cipher, err := NewPolicy().Make("plain", nil)
+	if err != nil {
+		t.Fatalf("Make: %v", err)
+	}
+	c, err := NewConn(flaky, cipher, true)
+	if err != nil {
+		t.Fatalf("NewConn: %v", err)
+	}
+	c.SetSeed(nil)
+
+	if err := c.CloseWrite(); err == nil {
+		t.Fatalf("CloseWrite = nil, want injected error")
+	}
+	if _, err := c.Write([]byte("after-eof")); err != nil {
+		t.Fatalf("data Write after failed EOF: %v", err)
+	}
+	raw := buf.Bytes()
+	if len(raw) < 9 {
+		t.Fatalf("no data frame written: %d bytes", len(raw))
+	}
+	if raw[8] != opData {
+		t.Fatalf("opcode = 0x%02x, want opData", raw[8])
+	}
+	if binary.BigEndian.Uint64(raw[:8]) != 9 {
+		t.Fatalf("data frame length = %d, want 9", binary.BigEndian.Uint64(raw[:8]))
+	}
+	if string(raw[9:]) != "after-eof" {
+		t.Fatalf("data body = %q", raw[9:])
+	}
+}
+
+// TestCloseWriteRetry verifies closeSent is set only after a successful EOF
+// write, so a second CloseWrite retries and emits exactly one EOF frame.
+func TestCloseWriteRetry(t *testing.T) {
+	buf := new(bytes.Buffer)
+	flaky := &failFirstRW{rw: buf, err: errors.New("injected EOF write timeout")}
+	cipher, err := NewPolicy().Make("plain", nil)
+	if err != nil {
+		t.Fatalf("Make: %v", err)
+	}
+	c, err := NewConn(flaky, cipher, true)
+	if err != nil {
+		t.Fatalf("NewConn: %v", err)
+	}
+	c.SetSeed(nil)
+
+	if err := c.CloseWrite(); err == nil {
+		t.Fatalf("first CloseWrite = nil, want error")
+	}
+	if buf.Len() != 0 {
+		t.Fatalf("first CloseWrite wrote %d bytes", buf.Len())
+	}
+	if err := c.CloseWrite(); err != nil {
+		t.Fatalf("second CloseWrite: %v", err)
+	}
+	raw := buf.Bytes()
+	if len(raw) != 9 {
+		t.Fatalf("EOF frame length = %d, want 9", len(raw))
+	}
+	if raw[8] != opEOF {
+		t.Fatalf("opcode = 0x%02x, want opEOF", raw[8])
+	}
+	if binary.BigEndian.Uint64(raw[:8]) != 0 {
+		t.Fatalf("EOF length field = %d, want 0", binary.BigEndian.Uint64(raw[:8]))
+	}
+}
+
+// TestOversizedDrainDeadline verifies a hostile huge length cannot block a
+// drain forever on a net.Conn.
+func TestOversizedDrainDeadline(t *testing.T) {
+	l, r := net.Pipe()
+	defer l.Close()
+	defer r.Close()
+
+	cipher, err := NewPolicy().Make("plain", nil)
+	if err != nil {
+		t.Fatalf("Make: %v", err)
+	}
+	c, err := NewConn(r, cipher, false)
+	if err != nil {
+		t.Fatalf("NewConn: %v", err)
+	}
+	c.SetDrainTimeout(50 * time.Millisecond)
+
+	length := uint64(1 << 40)
+	writeDone := make(chan error, 1)
+	go func() {
+		var hdr [9]byte
+		binary.BigEndian.PutUint64(hdr[:8], length)
+		hdr[8] = opData
+		writeDone <- writeAll(l, hdr[:])
+	}()
+
+	start := time.Now()
+	if _, err := c.Read(make([]byte, 1)); !errors.Is(err, ErrFrameTooLarge) {
+		t.Fatalf("Read = %v, want ErrFrameTooLarge", err)
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("oversized drain took %s, want bounded", elapsed)
+	}
+	if err := <-writeDone; err != nil {
+		t.Fatalf("raw header write: %v", err)
+	}
+}
+
+// TestEOFAfterDataAllPolicies verifies Close() delivers io.EOF after data for
+// every built-in policy.
+func TestEOFAfterDataAllPolicies(t *testing.T) {
+	for _, policy := range []string{"plain", "otp", "aesgcm"} {
+		t.Run(policy, func(t *testing.T) {
+			c1, c2 := newPair(t, policy)
+			handshake(t, c1, c2)
+
+			pt := []byte("data before close")
+			done := make(chan error, 1)
+			go func() {
+				_, werr := c1.Write(pt)
+				cerr := c1.Close()
+				done <- errors.Join(werr, cerr)
+			}()
+
+			buf := make([]byte, len(pt))
+			if _, err := io.ReadFull(c2, buf); err != nil {
+				t.Fatalf("read data: %v", err)
+			}
+			if !bytes.Equal(buf, pt) {
+				t.Fatalf("data mismatch: %q", buf)
+			}
+			if _, err := c2.Read(make([]byte, 1)); err != io.EOF {
+				t.Fatalf("expected io.EOF after data, got %v", err)
+			}
+			if err := <-done; err != nil {
+				t.Fatalf("write/close: %v", err)
+			}
+		})
+	}
+}
+
+// TestEOFDistinctFromEmptyAllPolicies verifies an EOF frame is distinguishable
+// from an empty DATA frame for every built-in policy.
+func TestEOFDistinctFromEmptyAllPolicies(t *testing.T) {
+	for _, policy := range []string{"plain", "otp", "aesgcm"} {
+		t.Run(policy, func(t *testing.T) {
+			c1, c2 := newPair(t, policy)
+			handshake(t, c1, c2)
+
+			done := make(chan error, 1)
+			go func() {
+				_, werr := c1.Write(nil)
+				cerr := c1.CloseWrite()
+				done <- errors.Join(werr, cerr)
+			}()
+
+			if n, err := c2.Read(make([]byte, 1)); err != nil || n != 0 {
+				t.Fatalf("empty frame read = (%d, %v), want (0, nil)", n, err)
+			}
+			if _, err := c2.Read(make([]byte, 1)); err != io.EOF {
+				t.Fatalf("expected io.EOF, got %v", err)
+			}
+			if err := <-done; err != nil {
+				t.Fatalf("write/close: %v", err)
+			}
+		})
+	}
+}
+
+// statefulExtraCipher claims zero overhead but returns one extra byte and
+// advances a counter on every Encrypt.
+type statefulExtraCipher struct{ encCalls int }
+
+func (c *statefulExtraCipher) Name() string  { return "stateful-extra" }
+func (c *statefulExtraCipher) Overhead() int { return 0 }
+func (c *statefulExtraCipher) Encrypt(pt, aad []byte) ([]byte, error) {
+	c.encCalls++
+	out := make([]byte, len(pt)+1)
+	copy(out, pt)
+	return out, nil
+}
+func (c *statefulExtraCipher) Decrypt(ct, aad []byte) ([]byte, error) {
+	if len(ct) == 0 {
+		return nil, nil
+	}
+	return ct[:len(ct)-1], nil
+}
+
+// TestCustomCipherFramingStateful verifies a stateful custom cipher advances
+// before the framing error but still emits no bytes.
+func TestCustomCipherFramingStateful(t *testing.T) {
+	var buf bytes.Buffer
+	cipher := &statefulExtraCipher{}
+	c, err := NewConn(&buf, cipher, true)
+	if err != nil {
+		t.Fatalf("NewConn: %v", err)
+	}
+	if _, err := c.Write([]byte("hello")); !errors.Is(err, ErrCipherFraming) {
+		t.Fatalf("Write = %v, want ErrCipherFraming", err)
+	}
+	if cipher.encCalls != 1 {
+		t.Fatalf("Encrypt calls = %d, want 1", cipher.encCalls)
+	}
+	if buf.Len() != 0 {
+		t.Fatalf("wrote %d bytes despite framing error", buf.Len())
+	}
+}
+
+// TestWriteAfterCloseWrite verifies Write rejects a frame after a successful
+// CloseWrite, so the peer's sticky EOF does not silently discard data.
+func TestWriteAfterCloseWrite(t *testing.T) {
+	for _, policy := range []string{"plain", "otp", "aesgcm"} {
+		t.Run(policy, func(t *testing.T) {
+			c1, c2 := newPair(t, policy)
+			handshake(t, c1, c2)
+
+			closed := make(chan error, 1)
+			go func() { closed <- c1.CloseWrite() }()
+			if _, err := c2.Read(make([]byte, 1)); err != io.EOF {
+				t.Fatalf("peer Read after CloseWrite = %v, want io.EOF", err)
+			}
+			if err := <-closed; err != nil {
+				t.Fatalf("CloseWrite: %v", err)
+			}
+			n, err := c1.Write([]byte("late"))
+			if !errors.Is(err, ErrWriteAfterEOF) {
+				t.Fatalf("Write after CloseWrite = %v, want ErrWriteAfterEOF", err)
+			}
+			if n != 0 {
+				t.Fatalf("Write reported %d bytes, want 0", n)
+			}
+		})
+	}
+}
+
+// shortOnceRW writes only limit bytes of its first Write and reports a short
+// count, then writes normally.
+type shortOnceRW struct {
+	rw    io.ReadWriter
+	limit int
+	done  bool
+}
+
+func (s *shortOnceRW) Read(p []byte) (int, error) { return s.rw.Read(p) }
+func (s *shortOnceRW) Write(p []byte) (int, error) {
+	if s.done {
+		return s.rw.Write(p)
+	}
+	s.done = true
+	n := s.limit
+	if n > len(p) {
+		n = len(p)
+	}
+	if n > 0 {
+		_, _ = s.rw.Write(p[:n])
+	}
+	return n, nil
+}
+
+// TestEOFAtomicShortWrite verifies a short EOF write is reported as fatal and a
+// retry returns the stored error instead of duplicating the header.
+func TestEOFAtomicShortWrite(t *testing.T) {
+	var buf bytes.Buffer
+	raw := &shortOnceRW{rw: &buf, limit: 4}
+	cipher, err := NewPolicy().Make("plain", nil)
+	if err != nil {
+		t.Fatalf("Make: %v", err)
+	}
+	c, err := NewConn(raw, cipher, true)
+	if err != nil {
+		t.Fatalf("NewConn: %v", err)
+	}
+
+	if err := c.CloseWrite(); !errors.Is(err, io.ErrShortWrite) {
+		t.Fatalf("CloseWrite = %v, want io.ErrShortWrite", err)
+	}
+	if buf.Len() != 4 {
+		t.Fatalf("partial EOF frame wrote %d bytes, want 4", buf.Len())
+	}
+	if err := c.CloseWrite(); !errors.Is(err, io.ErrShortWrite) {
+		t.Fatalf("retry CloseWrite = %v, want stored short-write error", err)
+	}
+	if buf.Len() != 4 {
+		t.Fatalf("retry wrote %d more bytes, want 0", buf.Len()-4)
+	}
+}
+
+// TestCloseWriteRetryAfterZeroWrite verifies a zero-byte EOF write failure is
+// retryable and emits exactly one frame on success.
+func TestCloseWriteRetryAfterZeroWrite(t *testing.T) {
+	buf := new(bytes.Buffer)
+	flaky := &failFirstRW{rw: buf, err: errors.New("injected EOF write failure")}
+	cipher, err := NewPolicy().Make("plain", nil)
+	if err != nil {
+		t.Fatalf("Make: %v", err)
+	}
+	c, err := NewConn(flaky, cipher, true)
+	if err != nil {
+		t.Fatalf("NewConn: %v", err)
+	}
+
+	if err := c.CloseWrite(); err == nil {
+		t.Fatalf("first CloseWrite = nil, want error")
+	}
+	if buf.Len() != 0 {
+		t.Fatalf("first CloseWrite wrote %d bytes, want 0", buf.Len())
+	}
+	if err := c.CloseWrite(); err != nil {
+		t.Fatalf("second CloseWrite: %v", err)
+	}
+	if buf.Len() != 9 {
+		t.Fatalf("EOF frame length = %d, want 9", buf.Len())
+	}
+	if buf.Bytes()[8] != opEOF {
+		t.Fatalf("opcode = 0x%02x, want opEOF", buf.Bytes()[8])
+	}
+}
+
+// TestEOFFlushesPendingData verifies writeControlEOF flushes pending buffered
+// data before writing the EOF frame directly to raw.
+func TestEOFFlushesPendingData(t *testing.T) {
+	var buf bytes.Buffer
+	cipher, err := NewPolicy().Make("plain", nil)
+	if err != nil {
+		t.Fatalf("Make: %v", err)
+	}
+	c, err := NewConn(&buf, cipher, true)
+	if err != nil {
+		t.Fatalf("NewConn: %v", err)
+	}
+	if _, err := c.rw.Write([]byte("pending")); err != nil {
+		t.Fatalf("buffer pending data: %v", err)
+	}
+	if err := c.CloseWrite(); err != nil {
+		t.Fatalf("CloseWrite: %v", err)
+	}
+	raw := buf.Bytes()
+	if len(raw) != 16 {
+		t.Fatalf("raw length = %d, want 16 (7 pending + 9 EOF)", len(raw))
+	}
+	if string(raw[:7]) != "pending" {
+		t.Fatalf("pending data not flushed before EOF: %q", raw[:7])
+	}
+	if binary.BigEndian.Uint64(raw[7:15]) != 0 {
+		t.Fatalf("EOF length = %d, want 0", binary.BigEndian.Uint64(raw[7:15]))
+	}
+	if raw[15] != opEOF {
+		t.Fatalf("opcode = 0x%02x, want opEOF", raw[15])
+	}
+}
+
+// TestClosedTransportWrite verifies Write on a CloseTransport-ed Conn returns
+// ErrTransportClosed rather than writing to a closed raw connection.
+func TestClosedTransportWrite(t *testing.T) {
+	c1, c2 := newPair(t, "plain")
+	handshake(t, c1, c2)
+	if err := c1.CloseTransport(); err != nil {
+		t.Fatalf("CloseTransport: %v", err)
+	}
+	if n, err := c1.Write([]byte("late")); !errors.Is(err, ErrTransportClosed) {
+		t.Fatalf("Write = (%d, %v), want ErrTransportClosed", n, err)
+	}
+}
+
+// TestClosedTransportRead verifies Read on a CloseTransport-ed Conn returns
+// ErrTransportClosed unless the sticky EOF state is already set.
+func TestClosedTransportRead(t *testing.T) {
+	c1, c2 := newPair(t, "plain")
+	handshake(t, c1, c2)
+	if err := c1.CloseTransport(); err != nil {
+		t.Fatalf("CloseTransport: %v", err)
+	}
+	if _, err := c1.Read(make([]byte, 1)); !errors.Is(err, ErrTransportClosed) {
+		t.Fatalf("Read = %v, want ErrTransportClosed", err)
+	}
+}
+
+// TestClosedTransportCloseWrite verifies CloseWrite on a forced-closed
+// transport returns ErrTransportClosed.
+func TestClosedTransportCloseWrite(t *testing.T) {
+	c1, c2 := newPair(t, "plain")
+	handshake(t, c1, c2)
+	if err := c1.CloseTransport(); err != nil {
+		t.Fatalf("CloseTransport: %v", err)
+	}
+	if err := c1.CloseWrite(); !errors.Is(err, ErrTransportClosed) {
+		t.Fatalf("CloseWrite = %v, want ErrTransportClosed", err)
+	}
+}
+
+// TestListenContextCancel verifies a cancelled ListenContext closes the
+// listener and returns the cancellation error.
+func TestListenContextCancel(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(50 * time.Millisecond)
+		cancel()
+	}()
+
+	_, err := ListenContext(ctx, "tcp", "127.0.0.1:0", "plain", nil)
+	if err == nil {
+		t.Fatalf("ListenContext = nil error, want cancellation")
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("ListenContext = %v, want context.Canceled", err)
+	}
+}
+
+// TestDialContextCancel verifies a cancelled DialContext returns the
+// cancellation error instead of blocking.
+func TestDialContextCancel(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	_, err := DialContext(ctx, "tcp", "127.0.0.1:1", "plain", nil)
+	if err == nil {
+		t.Fatalf("DialContext = nil error, want cancellation")
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("DialContext = %v, want context.Canceled", err)
+	}
+}
+
+// TestConstructorClosesConn verifies newConnFromNet closes the connection when
+// cipher construction fails.
+func TestConstructorClosesConn(t *testing.T) {
+	l, r := net.Pipe()
+	defer r.Close()
+
+	if _, err := newConnFromNet(l, "bogus", nil, true); err == nil {
+		t.Fatalf("newConnFromNet = nil error, want unknown-policy error")
+	}
+	if _, err := r.Read(make([]byte, 1)); err != io.EOF {
+		t.Fatalf("peer Read = %v, want io.EOF after constructor close", err)
+	}
+}
+
+// TestDialConstructorCloses verifies DialContext closes the dialed connection
+// when policy construction fails.
+func TestDialConstructorCloses(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer ln.Close()
+
+	peerErr := make(chan error, 1)
+	go func() {
+		nc, err := ln.Accept()
+		if err != nil {
+			peerErr <- err
+			return
+		}
+		defer nc.Close()
+		if _, err := nc.Read(make([]byte, 1)); err != io.EOF {
+			peerErr <- err
+			return
+		}
+		peerErr <- nil
+	}()
+
+	if _, err := DialContext(context.Background(), "tcp", ln.Addr().String(), "bogus", nil); err == nil {
+		t.Fatalf("DialContext = nil error, want unknown-policy error")
+	}
+	if err := <-peerErr; err != nil {
+		t.Fatalf("peer Read: %v, want io.EOF", err)
+	}
+}
+
+// TestPolicyMakeForCustomRole verifies MakeFor uses a custom role-aware
+// constructor for "otp" while Make keeps the one-argument registration.
+func TestPolicyMakeForCustomRole(t *testing.T) {
+	p := NewPolicy()
+	if err := p.RegisterRole("otp", func(seed []byte, isClient bool) (Cipher, error) {
+		return NewPlain(seed)
+	}); err != nil {
+		t.Fatalf("RegisterRole: %v", err)
+	}
+
+	c, err := p.MakeFor("otp", []byte("seed"), true)
+	if err != nil {
+		t.Fatalf("MakeFor: %v", err)
+	}
+	if c.Name() != "plain" {
+		t.Fatalf("MakeFor custom otp name = %q, want plain", c.Name())
+	}
+
+	c2, err := p.Make("otp", []byte("seed"))
+	if err != nil {
+		t.Fatalf("Make: %v", err)
+	}
+	if c2.Name() != "otp" {
+		t.Fatalf("Make otp name = %q, want otp", c2.Name())
+	}
+}
+
+// changingOverheadCipher reports a different overhead after construction, to
+// prove Conn uses its cached frameOverhead.
+type changingOverheadCipher struct{ overhead int }
+
+func (c *changingOverheadCipher) Name() string                           { return "changing-overhead" }
+func (c *changingOverheadCipher) Encrypt(pt, aad []byte) ([]byte, error) { return pt, nil }
+func (c *changingOverheadCipher) Decrypt(ct, aad []byte) ([]byte, error) { return ct, nil }
+func (c *changingOverheadCipher) Overhead() int                          { return c.overhead }
+
+// TestOverheadCacheConsistent verifies Write uses the cached frameOverhead,
+// matching readFrame, even if the cipher's Overhead() changes later.
+func TestOverheadCacheConsistent(t *testing.T) {
+	var buf bytes.Buffer
+	cipher := &changingOverheadCipher{}
+	c, err := NewConn(&buf, cipher, true)
+	if err != nil {
+		t.Fatalf("NewConn: %v", err)
+	}
+	cipher.overhead = 5
+
+	if _, err := c.Write([]byte("abc")); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	raw := buf.Bytes()
+	if len(raw) != 12 {
+		t.Fatalf("frame length = %d, want 12", len(raw))
+	}
+	if binary.BigEndian.Uint64(raw[:8]) != 3 {
+		t.Fatalf("header length = %d, want 3", binary.BigEndian.Uint64(raw[:8]))
+	}
+}
+
+// TestFrameReadTimeout verifies a header-only stall is bounded by SetReadTimeout.
+func TestFrameReadTimeout(t *testing.T) {
+	l, r := net.Pipe()
+	defer l.Close()
+	defer r.Close()
+
+	cipher, err := NewPolicy().Make("plain", nil)
+	if err != nil {
+		t.Fatalf("Make: %v", err)
+	}
+	c, err := NewConn(r, cipher, false)
+	if err != nil {
+		t.Fatalf("NewConn: %v", err)
+	}
+	c.SetReadTimeout(50 * time.Millisecond)
+
+	go func() {
+		var hdr [9]byte
+		binary.BigEndian.PutUint64(hdr[:8], 3)
+		hdr[8] = opData
+		_ = writeAll(l, hdr[:])
+	}()
+
+	start := time.Now()
+	if _, err := c.Read(make([]byte, 1)); err == nil {
+		t.Fatalf("Read = nil, want a timeout error")
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("Read timeout took %s, want bounded", elapsed)
+	}
+}
+
+// TestFrameWriteTimeout verifies a peer that does not read is bounded by
+// SetWriteTimeout.
+func TestFrameWriteTimeout(t *testing.T) {
+	l, r := net.Pipe()
+	defer l.Close()
+	defer r.Close()
+
+	cipher, err := NewPolicy().Make("plain", nil)
+	if err != nil {
+		t.Fatalf("Make: %v", err)
+	}
+	c, err := NewConn(l, cipher, true)
+	if err != nil {
+		t.Fatalf("NewConn: %v", err)
+	}
+	c.SetWriteTimeout(50 * time.Millisecond)
+
+	start := time.Now()
+	if _, err := c.Write([]byte("abc")); err == nil {
+		t.Fatalf("Write = nil, want a timeout error")
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("Write timeout took %s, want bounded", elapsed)
+	}
+}
+
+// TestProtocolDrainErrorJoins verifies a malformed EOF frame whose body drain
+// fails still satisfies errors.Is(err, ErrProtocol).
+func TestProtocolDrainErrorJoins(t *testing.T) {
+	l, r := net.Pipe()
+	defer l.Close()
+	defer r.Close()
+
+	cipher, err := NewPolicy().Make("plain", nil)
+	if err != nil {
+		t.Fatalf("Make: %v", err)
+	}
+	c, err := NewConn(r, cipher, false)
+	if err != nil {
+		t.Fatalf("NewConn: %v", err)
+	}
+	c.SetDrainTimeout(50 * time.Millisecond)
+
+	go func() {
+		var hdr [9]byte
+		binary.BigEndian.PutUint64(hdr[:8], 5)
+		hdr[8] = opEOF
+		_ = writeAll(l, hdr[:])
+	}()
+
+	start := time.Now()
+	_, err = c.Read(make([]byte, 1))
+	if !errors.Is(err, ErrProtocol) {
+		t.Fatalf("Read = %v, want ErrProtocol", err)
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("drain took %s, want bounded", elapsed)
+	}
+}
+
+// TestUnknownOpcodeDrainError verifies an unknown opcode whose body drain fails
+// still satisfies errors.Is(err, ErrProtocol).
+func TestUnknownOpcodeDrainError(t *testing.T) {
+	l, r := net.Pipe()
+	defer l.Close()
+	defer r.Close()
+
+	cipher, err := NewPolicy().Make("plain", nil)
+	if err != nil {
+		t.Fatalf("Make: %v", err)
+	}
+	c, err := NewConn(r, cipher, false)
+	if err != nil {
+		t.Fatalf("NewConn: %v", err)
+	}
+	c.SetDrainTimeout(50 * time.Millisecond)
+
+	go func() {
+		var hdr [9]byte
+		binary.BigEndian.PutUint64(hdr[:8], 3)
+		hdr[8] = 0x02
+		_ = writeAll(l, hdr[:])
+	}()
+
+	start := time.Now()
+	_, err = c.Read(make([]byte, 1))
+	if !errors.Is(err, ErrProtocol) {
+		t.Fatalf("Read = %v, want ErrProtocol", err)
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("drain took %s, want bounded", elapsed)
+	}
+}
+
+// TestCloseTransportRaceWrite verifies a concurrent CloseTransport turns a raw
+// write error into ErrTransportClosed rather than leaking io.ErrClosedPipe.
+func TestCloseTransportRaceWrite(t *testing.T) {
+	for i := 0; i < 50; i++ {
+		c1, c2 := newPair(t, "plain")
+		handshake(t, c1, c2)
+
+		closed := make(chan struct{})
+		go func() {
+			_ = c1.CloseTransport()
+			close(closed)
+		}()
+		_, err := c1.Write([]byte("race-write"))
+		<-closed
+		if err != nil && !errors.Is(err, ErrTransportClosed) {
+			t.Fatalf("Write race = %v, want ErrTransportClosed or nil", err)
+		}
+		_ = c2.Close()
+	}
+}
+
+// TestCloseTransportRaceRead verifies a concurrent CloseTransport turns a raw
+// read error into ErrTransportClosed.
+func TestCloseTransportRaceRead(t *testing.T) {
+	for i := 0; i < 50; i++ {
+		c1, c2 := newPair(t, "plain")
+		handshake(t, c1, c2)
+
+		writeDone := make(chan struct{})
+		go func() {
+			_, _ = c2.Write([]byte("race-read"))
+			close(writeDone)
+		}()
+		closed := make(chan struct{})
+		go func() {
+			_ = c1.CloseTransport()
+			close(closed)
+		}()
+		_, err := c1.Read(make([]byte, 16))
+		<-closed
+		<-writeDone
+		if err != nil && !errors.Is(err, ErrTransportClosed) {
+			t.Fatalf("Read race = %v, want ErrTransportClosed or nil", err)
+		}
+		_ = c2.Close()
+	}
+}
+
+// TestCloseTransportRaceCloseWrite verifies a concurrent CloseTransport turns a
+// raw EOF-write error into ErrTransportClosed.
+func TestCloseTransportRaceCloseWrite(t *testing.T) {
+	for i := 0; i < 50; i++ {
+		c1, c2 := newPair(t, "plain")
+		handshake(t, c1, c2)
+
+		closed := make(chan struct{})
+		go func() {
+			_ = c1.CloseTransport()
+			close(closed)
+		}()
+		err := c1.CloseWrite()
+		<-closed
+		if err != nil && !errors.Is(err, ErrTransportClosed) {
+			t.Fatalf("CloseWrite race = %v, want ErrTransportClosed or nil", err)
+		}
+		_ = c2.Close()
+	}
+}
+
+// TestClosedTransportStickyEOF verifies Read keeps returning io.EOF after the
+// sticky EOF state is set, even after CloseTransport.
+func TestClosedTransportStickyEOF(t *testing.T) {
+	c1, c2 := newPair(t, "plain")
+	handshake(t, c1, c2)
+
+	closed := make(chan error, 1)
+	go func() { closed <- c1.CloseWrite() }()
+	if _, err := c2.Read(make([]byte, 1)); err != io.EOF {
+		t.Fatalf("peer Read after CloseWrite = %v, want io.EOF", err)
+	}
+	if err := <-closed; err != nil {
+		t.Fatalf("CloseWrite: %v", err)
+	}
+	if err := c2.CloseTransport(); err != nil {
+		t.Fatalf("CloseTransport: %v", err)
+	}
+	if _, err := c2.Read(make([]byte, 1)); err != io.EOF {
+		t.Fatalf("sticky Read after CloseTransport = %v, want io.EOF", err)
+	}
+}
+
+// TestDeadlineClearedAfterFrame verifies the read deadline is cleared after a
+// successful frame. A raw read on the underlying conn after a wait succeeds
+// only if the previous frame's deadline was removed.
+func TestDeadlineClearedAfterFrame(t *testing.T) {
+	l, r := net.Pipe()
+	defer l.Close()
+	defer r.Close()
+
+	cipher, err := NewPolicy().Make("plain", nil)
+	if err != nil {
+		t.Fatalf("Make: %v", err)
+	}
+	c, err := NewConn(r, cipher, false)
+	if err != nil {
+		t.Fatalf("NewConn: %v", err)
+	}
+	c.SetReadTimeout(50 * time.Millisecond)
+
+	go func() {
+		var hdr [9]byte
+		binary.BigEndian.PutUint64(hdr[:8], 3)
+		hdr[8] = opData
+		_ = writeAll(l, append(hdr[:], []byte("abc")...))
+	}()
+
+	if _, err := c.Read(make([]byte, 3)); err != nil {
+		t.Fatalf("first Read: %v", err)
+	}
+
+	// Wait past the first frame's deadline, then read a raw byte directly.
+	time.Sleep(100 * time.Millisecond)
+	readDone := make(chan error, 1)
+	go func() {
+		_, err := c.nc.Read(make([]byte, 1))
+		readDone <- err
+	}()
+	go func() { _ = writeAll(l, []byte("x")) }()
+
+	select {
+	case err := <-readDone:
+		if err != nil {
+			t.Fatalf("raw Read after frame = %v, want a cleared deadline", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatalf("raw Read after frame did not complete")
+	}
+}
+
+// TestWriteDeadlineClearedAfterFrame verifies the write deadline is cleared
+// after a successful frame. A raw write on the underlying conn after a wait
+// succeeds only if the previous frame's deadline was removed.
+func TestWriteDeadlineClearedAfterFrame(t *testing.T) {
+	l, r := net.Pipe()
+	defer l.Close()
+	defer r.Close()
+
+	cipher, err := NewPolicy().Make("plain", nil)
+	if err != nil {
+		t.Fatalf("Make: %v", err)
+	}
+	c, err := NewConn(l, cipher, true)
+	if err != nil {
+		t.Fatalf("NewConn: %v", err)
+	}
+	c.SetWriteTimeout(50 * time.Millisecond)
+
+	readDone := make(chan error, 1)
+	go func() {
+		_, err := io.ReadFull(r, make([]byte, 12))
+		readDone <- err
+	}()
+	if _, err := c.Write([]byte("abc")); err != nil {
+		t.Fatalf("first Write: %v", err)
+	}
+	if err := <-readDone; err != nil {
+		t.Fatalf("peer read: %v", err)
+	}
+
+	// Wait past the first frame's deadline, then write a raw byte directly.
+	time.Sleep(100 * time.Millisecond)
+	peerRead := make(chan error, 1)
+	go func() {
+		_, err := io.ReadFull(r, make([]byte, 1))
+		peerRead <- err
+	}()
+	writeDone := make(chan error, 1)
+	go func() {
+		_, err := c.nc.Write([]byte("x"))
+		writeDone <- err
+	}()
+	select {
+	case err := <-writeDone:
+		if err != nil {
+			t.Fatalf("raw Write after frame = %v, want a cleared deadline", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatalf("raw Write after frame did not complete")
+	}
+	if err := <-peerRead; err != nil {
+		t.Fatalf("peer raw read: %v", err)
+	}
+}
+
+// TestNegativeTimeoutDisables verifies negative timeout setters disable the
+// deadline instead of setting a deadline in the past.
+func TestNegativeTimeoutDisables(t *testing.T) {
+	l, r := net.Pipe()
+	defer l.Close()
+	defer r.Close()
+
+	cipher, err := NewPolicy().Make("plain", nil)
+	if err != nil {
+		t.Fatalf("Make: %v", err)
+	}
+	c, err := NewConn(r, cipher, false)
+	if err != nil {
+		t.Fatalf("NewConn: %v", err)
+	}
+	c.SetReadTimeout(-time.Second)
+
+	go func() {
+		var hdr [9]byte
+		binary.BigEndian.PutUint64(hdr[:8], 3)
+		hdr[8] = opData
+		_ = writeAll(l, append(hdr[:], []byte("abc")...))
+	}()
+	if _, err := c.Read(make([]byte, 3)); err != nil {
+		t.Fatalf("Read with negative timeout = %v, want success", err)
+	}
+
+	l2, r2 := net.Pipe()
+	defer l2.Close()
+	defer r2.Close()
+	c2, err := NewConn(l2, cipher, true)
+	if err != nil {
+		t.Fatalf("NewConn: %v", err)
+	}
+	c2.SetWriteTimeout(-time.Second)
+	readDone := make(chan error, 1)
+	go func() {
+		_, err := io.ReadFull(r2, make([]byte, 12))
+		readDone <- err
+	}()
+	if _, err := c2.Write([]byte("abc")); err != nil {
+		t.Fatalf("Write with negative timeout = %v, want success", err)
+	}
+	if err := <-readDone; err != nil {
+		t.Fatalf("peer read: %v", err)
+	}
+}
+
+// TestPolicyNamesIncludesRoleOnly verifies Names() includes role-only policies
+// and dedupes built-in names registered in both maps.
+func TestPolicyNamesIncludesRoleOnly(t *testing.T) {
+	p := NewPolicy()
+	if err := p.RegisterRole("role", func(seed []byte, isClient bool) (Cipher, error) {
+		return NewPlain(seed)
+	}); err != nil {
+		t.Fatalf("RegisterRole: %v", err)
+	}
+	names := p.Names()
+	seen := map[string]int{}
+	for _, name := range names {
+		seen[name]++
+	}
+	if seen["role"] != 1 {
+		t.Fatalf("Names() = %v, want role included once", names)
+	}
+	if seen["otp"] != 1 {
+		t.Fatalf("Names() = %v, want otp deduped", names)
+	}
+}
+
+// zeroNilOnceRW returns 0,nil on its first Write, then behaves normally.
+type zeroNilOnceRW struct {
+	rw    io.ReadWriter
+	first bool
+}
+
+func (z *zeroNilOnceRW) Read(p []byte) (int, error) { return z.rw.Read(p) }
+func (z *zeroNilOnceRW) Write(p []byte) (int, error) {
+	if !z.first {
+		z.first = true
+		return 0, nil
+	}
+	return z.rw.Write(p)
+}
+
+// TestEOFZeroNilWriteRetry verifies a zero-byte, error-free EOF write is
+// reported as a short write but remains retryable.
+func TestEOFZeroNilWriteRetry(t *testing.T) {
+	buf := new(bytes.Buffer)
+	raw := &zeroNilOnceRW{rw: buf}
+	cipher, err := NewPolicy().Make("plain", nil)
+	if err != nil {
+		t.Fatalf("Make: %v", err)
+	}
+	c, err := NewConn(raw, cipher, true)
+	if err != nil {
+		t.Fatalf("NewConn: %v", err)
+	}
+
+	if err := c.CloseWrite(); !errors.Is(err, io.ErrShortWrite) {
+		t.Fatalf("first CloseWrite = %v, want io.ErrShortWrite", err)
+	}
+	if buf.Len() != 0 {
+		t.Fatalf("first CloseWrite wrote %d bytes, want 0", buf.Len())
+	}
+	if err := c.CloseWrite(); err != nil {
+		t.Fatalf("second CloseWrite: %v", err)
+	}
+	if buf.Len() != 9 {
+		t.Fatalf("EOF frame length = %d, want 9", buf.Len())
+	}
+}
+
+// fullFrameErrorRW writes the whole frame and reports an error.
+type fullFrameErrorRW struct {
+	rw    io.ReadWriter
+	err   error
+	first bool
+}
+
+func (f *fullFrameErrorRW) Read(p []byte) (int, error) { return f.rw.Read(p) }
+func (f *fullFrameErrorRW) Write(p []byte) (int, error) {
+	if !f.first {
+		f.first = true
+		n, _ := f.rw.Write(p)
+		return n, f.err
+	}
+	return f.rw.Write(p)
+}
+
+// TestEOFFullWriteWithError verifies a full-frame EOF write stores the writer
+// error and a retry returns it without duplicating the frame.
+func TestEOFFullWriteWithError(t *testing.T) {
+	wantErr := errors.New("writer reported error after full frame")
+	buf := new(bytes.Buffer)
+	raw := &fullFrameErrorRW{rw: buf, err: wantErr}
+	cipher, err := NewPolicy().Make("plain", nil)
+	if err != nil {
+		t.Fatalf("Make: %v", err)
+	}
+	c, err := NewConn(raw, cipher, true)
+	if err != nil {
+		t.Fatalf("NewConn: %v", err)
+	}
+
+	if err := c.CloseWrite(); !errors.Is(err, wantErr) {
+		t.Fatalf("first CloseWrite = %v, want %v", err, wantErr)
+	}
+	if buf.Len() != 9 {
+		t.Fatalf("EOF frame length = %d, want 9", buf.Len())
+	}
+	if err := c.CloseWrite(); !errors.Is(err, wantErr) {
+		t.Fatalf("retry CloseWrite = %v, want stored error %v", err, wantErr)
+	}
+	if buf.Len() != 9 {
+		t.Fatalf("retry wrote %d more bytes, want 0", buf.Len()-9)
+	}
+}
+
+// corruptingRW flips one byte at a cumulative write offset, simulating an
+// in-transit handshake field corruption.
+type corruptingRW struct {
+	rw        io.ReadWriter
+	offset    int
+	at        int
+	corrupted bool
+}
+
+func (c *corruptingRW) Read(p []byte) (int, error) { return c.rw.Read(p) }
+
+func (c *corruptingRW) Write(p []byte) (int, error) {
+	if !c.corrupted && c.offset <= c.at && c.at < c.offset+len(p) {
+		p[c.at-c.offset] ^= 0xff
+		c.corrupted = true
+	}
+	c.offset += len(p)
+	return c.rw.Write(p)
+}
+
+// TestConnHandshakeCorruptedClientField verifies a corrupted client name makes
+// both ends return ErrHandshake instead of the client accepting while the server
+// fails.
+func TestConnHandshakeCorruptedClientField(t *testing.T) {
+	l, r := net.Pipe()
+	defer l.Close()
+	defer r.Close()
+
+	seed := []byte("test-seed-42")
+	p := NewPolicy()
+	cipherL, err := p.MakeFor("plain", seed, true)
+	if err != nil {
+		t.Fatalf("Make client: %v", err)
+	}
+	cipherR, err := p.MakeFor("plain", seed, false)
+	if err != nil {
+		t.Fatalf("Make server: %v", err)
+	}
+
+	// Offset 3 is inside the client's fixed-width policy name field.
+	cw := &corruptingRW{rw: l, at: 3}
+	c1, err := NewConn(cw, cipherL, true)
+	if err != nil {
+		t.Fatalf("NewConn client: %v", err)
+	}
+	c1.SetSeed(seed)
+	c2, err := NewConn(r, cipherR, false)
+	if err != nil {
+		t.Fatalf("NewConn server: %v", err)
+	}
+	c2.SetSeed(seed)
+
+	done := make(chan error, 2)
+	go func() { done <- c1.Handshake() }()
+	done <- c2.Handshake()
+
+	for i := 0; i < 2; i++ {
+		if err := <-done; !errors.Is(err, ErrHandshake) {
+			t.Fatalf("handshake side %d = %v, want ErrHandshake", i, err)
+		}
+	}
+}
+
+// TestConnHandshakeCorruptedServerField verifies a corrupted server name makes
+// both ends return ErrHandshake.
+func TestConnHandshakeCorruptedServerField(t *testing.T) {
+	l, r := net.Pipe()
+	defer l.Close()
+	defer r.Close()
+
+	seed := []byte("test-seed-42")
+	p := NewPolicy()
+	cipherL, err := p.MakeFor("plain", seed, true)
+	if err != nil {
+		t.Fatalf("Make client: %v", err)
+	}
+	cipherR, err := p.MakeFor("plain", seed, false)
+	if err != nil {
+		t.Fatalf("Make server: %v", err)
+	}
+
+	// Offset 3 is inside the server's fixed-width policy name field.
+	cw := &corruptingRW{rw: r, at: 3}
+	c1, err := NewConn(l, cipherL, true)
+	if err != nil {
+		t.Fatalf("NewConn client: %v", err)
+	}
+	c1.SetSeed(seed)
+	c2, err := NewConn(cw, cipherR, false)
+	if err != nil {
+		t.Fatalf("NewConn server: %v", err)
+	}
+	c2.SetSeed(seed)
+
+	done := make(chan error, 2)
+	go func() { done <- c1.Handshake() }()
+	done <- c2.Handshake()
+
+	for i := 0; i < 2; i++ {
+		if err := <-done; !errors.Is(err, ErrHandshake) {
+			t.Fatalf("handshake side %d = %v, want ErrHandshake", i, err)
+		}
+	}
+}
+
+// TestConnHandshakeCorruptedClientStatus verifies a flipped client status byte
+// is detected by its status MAC, so both ends return ErrHandshake.
+func TestConnHandshakeCorruptedClientStatus(t *testing.T) {
+	l, r := net.Pipe()
+	defer l.Close()
+	defer r.Close()
+
+	seed := []byte("test-seed-42")
+	p := NewPolicy()
+	cipherL, err := p.MakeFor("plain", seed, true)
+	if err != nil {
+		t.Fatalf("Make client: %v", err)
+	}
+	cipherR, err := p.MakeFor("plain", seed, false)
+	if err != nil {
+		t.Fatalf("Make server: %v", err)
+	}
+
+	// Offset 72 is the client's status byte; the fixed-width name is 0-7,
+	// nonce 8-39, mac1 40-71, status 72, status MAC 73-104.
+	cw := &corruptingRW{rw: l, at: 72}
+	c1, err := NewConn(cw, cipherL, true)
+	if err != nil {
+		t.Fatalf("NewConn client: %v", err)
+	}
+	c1.SetSeed(seed)
+	c2, err := NewConn(r, cipherR, false)
+	if err != nil {
+		t.Fatalf("NewConn server: %v", err)
+	}
+	c2.SetSeed(seed)
+
+	done := make(chan error, 2)
+	go func() { done <- c1.Handshake() }()
+	done <- c2.Handshake()
+
+	for i := 0; i < 2; i++ {
+		if err := <-done; !errors.Is(err, ErrHandshake) {
+			t.Fatalf("handshake side %d = %v, want ErrHandshake", i, err)
+		}
+	}
+}
+
+// TestConnHandshakeCorruptedFinalStatus verifies a flipped final status byte is
+// detected by the client's final MAC and acknowledged, so both ends fail.
+func TestConnHandshakeCorruptedFinalStatus(t *testing.T) {
+	l, r := net.Pipe()
+	defer l.Close()
+	defer r.Close()
+
+	seed := []byte("test-seed-42")
+	p := NewPolicy()
+	cipherL, err := p.MakeFor("plain", seed, true)
+	if err != nil {
+		t.Fatalf("Make client: %v", err)
+	}
+	cipherR, err := p.MakeFor("plain", seed, false)
+	if err != nil {
+		t.Fatalf("Make server: %v", err)
+	}
+
+	// Offset 40 is the server's final status byte; the fixed-width name is 0-7,
+	// mac2 8-39, final status 40, final MAC 41-72.
+	cw := &corruptingRW{rw: r, at: 40}
+	c1, err := NewConn(l, cipherL, true)
+	if err != nil {
+		t.Fatalf("NewConn client: %v", err)
+	}
+	c1.SetSeed(seed)
+	c2, err := NewConn(cw, cipherR, false)
+	if err != nil {
+		t.Fatalf("NewConn server: %v", err)
+	}
+	c2.SetSeed(seed)
+
+	done := make(chan error, 2)
+	go func() { done <- c1.Handshake() }()
+	done <- c2.Handshake()
+
+	for i := 0; i < 2; i++ {
+		if err := <-done; !errors.Is(err, ErrHandshake) {
+			t.Fatalf("handshake side %d = %v, want ErrHandshake", i, err)
+		}
+	}
+}
+
+// TestConnHandshakeCorruptedNameNoDeadlock verifies a corrupted fixed-width
+// policy name makes both ends fail promptly instead of leaving a generic
+// io.ReadWriter peer blocked forever.
+func TestConnHandshakeCorruptedNameNoDeadlock(t *testing.T) {
+	l, r := net.Pipe()
+	defer l.Close()
+	defer r.Close()
+
+	seed := []byte("test-seed-42")
+	p := NewPolicy()
+	cipherL, err := p.MakeFor("plain", seed, true)
+	if err != nil {
+		t.Fatalf("Make client: %v", err)
+	}
+	cipherR, err := p.MakeFor("plain", seed, false)
+	if err != nil {
+		t.Fatalf("Make server: %v", err)
+	}
+
+	// Offset 3 is inside the client's fixed-width name field. The wrapper is not
+	// a net.Conn, so no handshake deadline applies.
+	cw := &corruptingRW{rw: l, at: 3}
+	c1, err := NewConn(cw, cipherL, true)
+	if err != nil {
+		t.Fatalf("NewConn client: %v", err)
+	}
+	c1.SetSeed(seed)
+	c2, err := NewConn(r, cipherR, false)
+	if err != nil {
+		t.Fatalf("NewConn server: %v", err)
+	}
+	c2.SetSeed(seed)
+
+	clientDone := make(chan error, 1)
+	go func() { clientDone <- c1.Handshake() }()
+	serverErr := c2.Handshake()
+	if !errors.Is(serverErr, ErrHandshake) {
+		t.Fatalf("server handshake = %v, want ErrHandshake", serverErr)
+	}
+	select {
+	case clientErr := <-clientDone:
+		if !errors.Is(clientErr, ErrHandshake) {
+			t.Fatalf("client handshake = %v, want ErrHandshake", clientErr)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("client remained blocked after a corrupted name")
+	}
+}
+
+// TestForwardNilInputs verifies Forward rejects nil inputs instead of panicking.
+func TestForwardNilInputs(t *testing.T) {
+	if _, err := Forward(nil, bytes.NewReader([]byte("x"))); err == nil {
+		t.Fatalf("Forward(nil, src) = nil error, want an error")
+	}
+	if _, err := Forward(io.Discard, nil); err == nil {
+		t.Fatalf("Forward(dst, nil) = nil error, want an error")
+	}
+}
+
+// TestClosedTransportPendingBuffer verifies already-decrypted bytes are returned
+// before ErrTransportClosed.
+func TestClosedTransportPendingBuffer(t *testing.T) {
+	c1, c2 := newPair(t, "plain")
+	defer c1.Close()
+	defer c2.Close()
+	handshake(t, c1, c2)
+
+	payload := []byte("0123456789")
+	writeDone := make(chan error, 1)
+	go func() {
+		_, err := c1.Write(payload)
+		writeDone <- err
+	}()
+
+	first := make([]byte, 4)
+	n, err := c2.Read(first)
+	if err != nil || n != 4 {
+		t.Fatalf("first Read: n=%d err=%v, want n=4 err=nil", n, err)
+	}
+	if err := <-writeDone; err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	if err := c2.CloseTransport(); err != nil {
+		t.Fatalf("CloseTransport: %v", err)
+	}
+
+	rest := make([]byte, 6)
+	n, err = c2.Read(rest)
+	if err != nil {
+		t.Fatalf("pending Read: %v", err)
+	}
+	if n != 6 || string(rest[:n]) != "456789" {
+		t.Fatalf("pending Read = %q (%d bytes), want %q", rest[:n], n, "456789")
+	}
+}
+
+// TestNewConnNilRW verifies NewConn rejects a nil ReadWriter instead of panicking
+// on the first Write.
+func TestNewConnNilRW(t *testing.T) {
+	cipher, err := NewPolicy().Make("plain", nil)
+	if err != nil {
+		t.Fatalf("Make: %v", err)
+	}
+	if _, err := NewConn(nil, cipher, true); err == nil {
+		t.Fatalf("NewConn(nil) = nil error, want error")
+	}
+}
+
+// TestCloseTransportGenericRW verifies a generic io.ReadWriter is marked closed
+// but not physically closed, and subsequent writes return ErrTransportClosed.
+func TestCloseTransportGenericRW(t *testing.T) {
+	var buf bytes.Buffer
+	cipher, err := NewPolicy().Make("plain", nil)
+	if err != nil {
+		t.Fatalf("Make: %v", err)
+	}
+	c, err := NewConn(&buf, cipher, true)
+	if err != nil {
+		t.Fatalf("NewConn: %v", err)
+	}
+	if err := c.CloseTransport(); err != nil {
+		t.Fatalf("CloseTransport: %v", err)
+	}
+	if _, err := c.Write([]byte("x")); !errors.Is(err, ErrTransportClosed) {
+		t.Fatalf("Write after CloseTransport = %v, want ErrTransportClosed", err)
+	}
+}
+
+// TestSetReadTimeoutRace runs a setter concurrently with frame reads; -race
+// must report no data race.
+func TestSetReadTimeoutRace(t *testing.T) {
+	c1, c2 := newPair(t, "plain")
+	defer c1.Close()
+	defer c2.Close()
+	handshake(t, c1, c2)
+
+	writeDone := make(chan struct{})
+	go func() {
+		for i := 0; i < 50; i++ {
+			if _, err := c2.Write([]byte("x")); err != nil {
+				close(writeDone)
+				return
+			}
+		}
+		close(writeDone)
+	}()
+
+	setDone := make(chan struct{})
+	go func() {
+		for i := 0; i < 50; i++ {
+			c1.SetReadTimeout(time.Duration(i%2) * 100 * time.Millisecond)
+		}
+		close(setDone)
+	}()
+
+	for i := 0; i < 50; i++ {
+		if _, err := c1.Read(make([]byte, 1)); err != nil {
+			t.Fatalf("Read %d: %v", i, err)
+		}
+	}
+	<-writeDone
+	<-setDone
+}
+
+// TestSetWriteTimeoutRace runs a setter concurrently with writes; -race must
+// report no data race.
+func TestSetWriteTimeoutRace(t *testing.T) {
+	var buf bytes.Buffer
+	cipher, err := NewPolicy().Make("plain", nil)
+	if err != nil {
+		t.Fatalf("Make: %v", err)
+	}
+	c, err := NewConn(&buf, cipher, true)
+	if err != nil {
+		t.Fatalf("NewConn: %v", err)
+	}
+
+	setDone := make(chan struct{})
+	go func() {
+		for i := 0; i < 50; i++ {
+			c.SetWriteTimeout(time.Duration(i%2) * 100 * time.Millisecond)
+		}
+		close(setDone)
+	}()
+
+	for i := 0; i < 50; i++ {
+		if _, err := c.Write([]byte("x")); err != nil {
+			t.Fatalf("Write %d: %v", i, err)
+		}
+	}
+	<-setDone
+}
+
+// TestSetSeedRace runs SetSeed concurrently with Handshake; -race must report
+// no data race.
+func TestSetSeedRace(t *testing.T) {
+	c1, c2 := newPair(t, "otp")
+	defer c1.Close()
+	defer c2.Close()
+	seed := []byte("test-seed-42")
+
+	setDone := make(chan struct{})
+	go func() {
+		for i := 0; i < 50; i++ {
+			c1.SetSeed(seed)
+		}
+		close(setDone)
+	}()
+
+	done := make(chan error, 1)
+	go func() { done <- c1.Handshake() }()
+	if err := c2.Handshake(); err != nil {
+		t.Fatalf("server Handshake: %v", err)
+	}
+	if err := <-done; err != nil {
+		t.Fatalf("client Handshake: %v", err)
+	}
+	<-setDone
+}
+
+// failingRW returns an error on every Write.
+type failingRW struct{ err error }
+
+func (f failingRW) Read(p []byte) (int, error)  { return 0, io.EOF }
+func (f failingRW) Write(p []byte) (int, error) { return 0, f.err }
+
+// TestCloseWriteFlushFailure verifies a buffered flush failure marks the EOF
+// attempt as fatal and retries return the stored error without writing more.
+func TestCloseWriteFlushFailure(t *testing.T) {
+	wantErr := errors.New("flush failed")
+	cipher, err := NewPolicy().Make("plain", nil)
+	if err != nil {
+		t.Fatalf("Make: %v", err)
+	}
+	c, err := NewConn(failingRW{err: wantErr}, cipher, true)
+	if err != nil {
+		t.Fatalf("NewConn: %v", err)
+	}
+
+	// Buffer pending bytes; CloseWrite's Flush will call the failing raw writer.
+	if _, err := c.rw.Write([]byte("pending")); err != nil {
+		t.Fatalf("buffer pending: %v", err)
+	}
+	if err := c.CloseWrite(); !errors.Is(err, wantErr) {
+		t.Fatalf("first CloseWrite = %v, want %v", err, wantErr)
+	}
+	if !c.closeSent {
+		t.Fatalf("closeSent = false after flush failure, want true")
+	}
+	if err := c.CloseWrite(); !errors.Is(err, wantErr) {
+		t.Fatalf("retry CloseWrite = %v, want stored error %v", err, wantErr)
+	}
+}

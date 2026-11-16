@@ -1,0 +1,102 @@
+# burrow
+
+A small Go library that **deterministically expands a seed into
+an arbitrary-length byte stream**. The same seed and length always produce the
+same bytes, on any machine or Go version.
+
+The library packages (`expand`, `otp`, `tunnel`, `seedlayer`, `etsi`) are stdlib-only.
+The CLI (`cmd/burrow`) uses Cobra, a deliberate CLI-only dependency exception.
+
+This README covers the `expand` package. The repository also contains `otp`, `tunnel`,
+`seedlayer`, `etsi`, and `cmd/burrow`; see `USAGE.md` for the CLI end to end, and
+`PROJECT-OVERVIEW.md`, `tunnel/README.md`, `SPEC-K.md`, and `SPEC-L.md` for those packages.
+
+## Why
+
+You have a seed (a passphrase, a mnemonic, a key, an ID) and you need to derive
+a fixed or variable number of pseudo-random bytes from it — for keys, nonces,
+tokens, or addresses — and you need it to be **reproducible**: seed `X` + length
+`N` must always give back the same `N` bytes.
+
+## Install
+
+```
+go get burrow
+```
+
+```go
+import "burrow"
+```
+
+## API
+
+```go
+// Expand returns length bytes deterministically derived from seed.
+func Expand(seed []byte, length int) ([]byte, error)
+
+// ExpandWithInfo returns length bytes derived from seed, with info as
+// domain separation (same seed, different info -> different output).
+func ExpandWithInfo(seed, info []byte, length int) ([]byte, error)
+
+// ExpandString is a convenience wrapper returning string(Expand(...)).
+func ExpandString(seed []byte, length int) (string, error)
+
+// ExpandInto streams the same bytes to w in BlockSize chunks.
+func ExpandInto(w io.Writer, seed []byte, length int) error
+
+// Keystream is a continuous stateful stream: NewKeystream(seed) /
+// NewKeystreamWithInfo(seed, info) and Next(n) advance one pad.
+func NewKeystream(seed []byte) (*Keystream, error)
+func NewKeystreamWithInfo(seed, info []byte) (*Keystream, error)
+func (k *Keystream) Next(n int) ([]byte, error)
+```
+
+- `length < 0` → error. `length == 0` → non-nil empty slice. `seed` empty → error.
+- All four expand functions are pure functions of `(seed[, info], length)`.
+- `ExpandInto` streams in `BlockSize` chunks, so it does not allocate the whole
+  output. `Keystream.Next(n)` allocates an `n`-byte output buffer but keeps only
+  one pending block between calls, so its state is O(BlockSize).
+
+## Construction
+
+A **HKDF-style HMAC-SHA256 keystream** (RFC 5869, the "expand" step generalized
+to a counter mode). Each 32-byte block is:
+
+```
+block(i) = HMAC-SHA256(key = seed, msg = prev || info || big-endian(i))
+```
+
+where `prev` is the previous block (empty for the first). Blocks are concatenated
+and truncated to `length`. Stdlib only — no external modules.
+
+The output is a cryptographically secure pseudo-random byte stream when the seed
+carries enough entropy.
+
+## Usage
+
+```go
+key, _ := expand.Expand([]byte("my-passphrase"), 32) // 32-byte key
+
+// Domain-separate purposes from one seed:
+enc, _ := expand.ExpandWithInfo(seed, []byte("encryption-key"), 32)
+auth, _ := expand.ExpandWithInfo(seed, []byte("auth-key"),    32)
+
+// Text output:
+token, _ := expand.ExpandString([]byte("session-seed"), 16)
+```
+
+## Determinism
+
+```go
+a, _ := expand.Expand([]byte("seed"), 32)
+b, _ := expand.Expand([]byte("seed"), 32)
+// a == b  (always)
+```
+
+## Build & test
+
+```
+go vet ./...
+go test -race ./...
+make fuzz   # FuzzExpand + FuzzTunnelRoundTrip
+```

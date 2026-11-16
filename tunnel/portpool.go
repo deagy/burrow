@@ -1,0 +1,207 @@
+package tunnel
+
+import (
+	"context"
+	"crypto/rand"
+	"errors"
+	"fmt"
+	"math/big"
+	"net"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// maxPoolSize caps how many listeners a pool may bind. The cap bounds port and
+// file-descriptor use; a pool of one address is allowed.
+const maxPoolSize = 64
+
+// dialAttemptTimeout bounds each member dial so a pool fallback cannot hang on
+// one unreachable address. The caller's context, or the CLI --dial-timeout,
+// bounds the whole pool attempt.
+const dialAttemptTimeout = 2 * time.Second
+
+// ParsePortPool turns a comma-separated port list into full host:port pool
+// addresses. It validates the host, port range, uniqueness, and pool size.
+func ParsePortPool(host, raw string) ([]string, error) {
+	host = strings.TrimSpace(host)
+	raw = strings.TrimSpace(raw)
+	if host == "" {
+		return nil, errors.New("tunnel: pool host must not be empty")
+	}
+	if raw == "" {
+		return nil, errors.New("tunnel: pool ports must not be empty")
+	}
+
+	parts := strings.Split(raw, ",")
+	if len(parts) > maxPoolSize {
+		return nil, fmt.Errorf("tunnel: port pool exceeds %d members", maxPoolSize)
+	}
+
+	seen := make(map[int]bool, len(parts))
+	addresses := make([]string, 0, len(parts))
+	for _, part := range parts {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			return nil, errors.New("tunnel: pool contains an empty port")
+		}
+		port, err := strconv.Atoi(part)
+		if err != nil {
+			return nil, fmt.Errorf("tunnel: invalid pool port %q", part)
+		}
+		if port < 1 || port > 65535 {
+			return nil, fmt.Errorf("tunnel: pool port %d must be in 1..65535", port)
+		}
+		if seen[port] {
+			return nil, fmt.Errorf("tunnel: duplicate pool port %d", port)
+		}
+		seen[port] = true
+		addresses = append(addresses, net.JoinHostPort(host, strconv.Itoa(port)))
+	}
+	return addresses, nil
+}
+
+// randomIndex returns a uniform index in [0,n). crypto/rand.Int avoids the
+// modulo bias of a single random byte.
+func randomIndex(n int) (int, error) {
+	if n <= 0 {
+		return 0, errors.New("tunnel: pool must not be empty")
+	}
+	idx, err := rand.Int(rand.Reader, big.NewInt(int64(n)))
+	if err != nil {
+		return 0, fmt.Errorf("tunnel: pool selection: %w", err)
+	}
+	return int(idx.Int64()), nil
+}
+
+func validatePool(addresses []string, network string) error {
+	if network != "tcp" {
+		return fmt.Errorf("tunnel: port pool requires tcp, got %q", network)
+	}
+	if len(addresses) == 0 {
+		return errors.New("tunnel: port pool must not be empty")
+	}
+	if len(addresses) > maxPoolSize {
+		return fmt.Errorf("tunnel: port pool exceeds %d members", maxPoolSize)
+	}
+	return nil
+}
+
+func closeListeners(listeners []net.Listener) {
+	for _, ln := range listeners {
+		_ = ln.Close()
+	}
+}
+
+func bindPool(addresses []string) ([]net.Listener, error) {
+	listeners := make([]net.Listener, 0, len(addresses))
+	for _, addr := range addresses {
+		ln, err := net.Listen("tcp", addr)
+		if err != nil {
+			closeListeners(listeners)
+			return nil, fmt.Errorf("tunnel: pool listen %s: %w", addr, err)
+		}
+		listeners = append(listeners, ln)
+	}
+	return listeners, nil
+}
+
+type poolAccept struct {
+	nc  net.Conn
+	err error
+}
+
+// acceptAny waits for the first connection on any listener. It returns the
+// accepted conn or the last listener error; cancellation is reported by the
+// caller via ctx.Err().
+func acceptAny(ctx context.Context, listeners []net.Listener) (net.Conn, error) {
+	ch := make(chan poolAccept, len(listeners))
+	for _, ln := range listeners {
+		go func(l net.Listener) {
+			nc, err := l.Accept()
+			ch <- poolAccept{nc: nc, err: err}
+		}(ln)
+	}
+
+	var lastErr error
+	for i := 0; i < len(listeners); i++ {
+		result := <-ch
+		if result.err == nil {
+			return result.nc, nil
+		}
+		lastErr = result.err
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+	}
+	return nil, lastErr
+}
+
+// ListenPoolContext binds every address in the pool, accepts the first incoming
+// connection, and closes the unused listeners. A single invocation serves one
+// session; callers that need repeated sessions should add a ServePool loop.
+func ListenPoolContext(ctx context.Context, network string, addresses []string,
+	policyName string, seed []byte) (*Conn, error) {
+	if err := validatePool(addresses, network); err != nil {
+		return nil, err
+	}
+	listeners, err := bindPool(addresses)
+	if err != nil {
+		return nil, err
+	}
+	defer closeListeners(listeners)
+
+	stop := context.AfterFunc(ctx, func() { closeListeners(listeners) })
+	defer stop()
+
+	nc, err := acceptAny(ctx, listeners)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, fmt.Errorf("tunnel: pool listen cancelled: %w", ctx.Err())
+		}
+		return nil, err
+	}
+
+	// The accepted connection stays open; only the listener endpoints are closed.
+	closeListeners(listeners)
+	return newConnFromNet(nc, policyName, seed, false)
+}
+
+// ListenPool is the TCP background-context convenience form of ListenPoolContext.
+func ListenPool(addresses []string, policyName string, seed []byte) (*Conn, error) {
+	return ListenPoolContext(context.Background(), "tcp", addresses, policyName, seed)
+}
+
+// DialPoolContext selects one pool member uniformly at random, then tries the
+// other members in shuffled order if the selected dial fails. Each member is
+// tried at most once; the caller's context bounds the whole attempt.
+func DialPoolContext(ctx context.Context, network string, addresses []string,
+	policyName string, seed []byte) (*Conn, error) {
+	if err := validatePool(addresses, network); err != nil {
+		return nil, err
+	}
+	start, err := randomIndex(len(addresses))
+	if err != nil {
+		return nil, err
+	}
+
+	var lastErr error
+	for i := 0; i < len(addresses); i++ {
+		addr := addresses[(start+i)%len(addresses)]
+		d := net.Dialer{Timeout: dialAttemptTimeout}
+		nc, err := d.DialContext(ctx, network, addr)
+		if err == nil {
+			return newConnFromNet(nc, policyName, seed, true)
+		}
+		lastErr = err
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+	}
+	return nil, fmt.Errorf("tunnel: pool dial failed: %w", lastErr)
+}
+
+// DialPool is the TCP background-context convenience form of DialPoolContext.
+func DialPool(addresses []string, policyName string, seed []byte) (*Conn, error) {
+	return DialPoolContext(context.Background(), "tcp", addresses, policyName, seed)
+}

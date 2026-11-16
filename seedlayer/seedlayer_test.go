@@ -1,0 +1,202 @@
+package seedlayer
+
+import (
+	"bytes"
+	"context"
+	"encoding/hex"
+	"encoding/json"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+)
+
+// TestNormalizeSeed pins the seed-length rule: material shorter than 32 bytes
+// is rejected, longer material is normalized down to 32 bytes, and the
+// normalization is deterministic.
+func TestNormalizeSeed(t *testing.T) {
+	if _, err := NormalizeSeed(nil, HashSHA384); err == nil {
+		t.Error("expected an error for empty material")
+	}
+	if _, err := NormalizeSeed([]byte{}, HashSHA384); err == nil {
+		t.Error("expected an error for empty material")
+	}
+	if _, err := NormalizeSeed(make([]byte, 16), HashSHA384); err == nil {
+		t.Error("expected an error for 16-byte material")
+	}
+	if _, err := NormalizeSeed(make([]byte, 31), HashSHA512); err == nil {
+		t.Error("expected an error for 31-byte material")
+	}
+	if _, err := NormalizeSeed(make([]byte, SeedLen), HashSHA384); err != nil {
+		t.Errorf("32-byte material must be accepted: %v", err)
+	}
+
+	out, err := NormalizeSeed(bytes.Repeat([]byte{0x7F}, 64), HashSHA384)
+	if err != nil {
+		t.Fatalf("NormalizeSeed: %v", err)
+	}
+	if len(out) != SeedLen {
+		t.Errorf("normalized length = %d, want %d", len(out), SeedLen)
+	}
+
+	again, err := NormalizeSeed(bytes.Repeat([]byte{0x7F}, 64), HashSHA384)
+	if err != nil {
+		t.Fatalf("NormalizeSeed: %v", err)
+	}
+	if !bytes.Equal(out, again) {
+		t.Error("normalization must be deterministic")
+	}
+
+	other, err := NormalizeSeed(bytes.Repeat([]byte{0x7F}, 64), HashSHA512)
+	if err != nil {
+		t.Fatalf("NormalizeSeed: %v", err)
+	}
+	if bytes.Equal(out, other) {
+		t.Error("sha384 and sha512 must derive different seeds")
+	}
+}
+
+// TestZeroize pins that zeroizing a seed clears the material and marks the
+// seed consumed, and that it is safe to call twice or on a nil seed.
+func TestZeroize(t *testing.T) {
+	seed := &Seed{
+		Bytes:  bytes.Repeat([]byte{0xAB}, SeedLen),
+		KeyID:  "key-1",
+		Method: MethodQKD,
+	}
+	Zeroize(seed)
+	if !seed.Consumed {
+		t.Error("Zeroize must mark the seed consumed")
+	}
+	if len(seed.Bytes) != 0 {
+		t.Error("Zeroize must clear the seed bytes")
+	}
+	Zeroize(seed)
+	Zeroize(nil)
+}
+
+// TestRecordFields pins the evidence record: the exact JSON keys, and the
+// values that were put in.
+func TestRecordFields(t *testing.T) {
+	timestamp := time.Date(2026, 11, 16, 12, 0, 0, 0, time.UTC)
+	rec := Record{
+		Source:            "qkd",
+		Method:            string(MethodQKD),
+		KeyID:             "key-1",
+		KeySourceID:       "sae-1",
+		SessionID:         "session-1",
+		KeyFingerprint:    "fingerprint-1",
+		Consumed:          true,
+		FallbackUsed:      false,
+		ComplianceProfile: "cnsa-2.0",
+		Timestamp:         timestamp,
+	}
+
+	var buf bytes.Buffer
+	if err := WriteRecord(&buf, rec); err != nil {
+		t.Fatalf("WriteRecord: %v", err)
+	}
+
+	var got map[string]any
+	if err := json.Unmarshal(buf.Bytes(), &got); err != nil {
+		t.Fatalf("unmarshal record: %v", err)
+	}
+	want := []string{
+		"source",
+		"method",
+		"key_id",
+		"key_source_id",
+		"session_id",
+		"key_fingerprint",
+		"consumed",
+		"fallback_used",
+		"compliance_profile",
+		"timestamp",
+	}
+	if len(got) != len(want) {
+		t.Fatalf("record has %d fields (%v), want %d", len(got), got, len(want))
+	}
+	for _, key := range want {
+		if _, ok := got[key]; !ok {
+			t.Errorf("record is missing the %q field", key)
+		}
+	}
+	if got["source"] != "qkd" {
+		t.Errorf("source = %v, want %q", got["source"], "qkd")
+	}
+	if got["method"] != string(MethodQKD) {
+		t.Errorf("method = %v, want %q", got["method"], MethodQKD)
+	}
+	if got["key_id"] != "key-1" {
+		t.Errorf("key_id = %v, want %q", got["key_id"], "key-1")
+	}
+	if got["key_source_id"] != "sae-1" {
+		t.Errorf("key_source_id = %v, want %q", got["key_source_id"], "sae-1")
+	}
+	if got["session_id"] != "session-1" {
+		t.Errorf("session_id = %v, want %q", got["session_id"], "session-1")
+	}
+	if got["key_fingerprint"] != "fingerprint-1" {
+		t.Errorf("key_fingerprint = %v, want %q", got["key_fingerprint"], "fingerprint-1")
+	}
+	if got["consumed"] != true {
+		t.Errorf("consumed = %v, want true", got["consumed"])
+	}
+	if got["fallback_used"] != false {
+		t.Errorf("fallback_used = %v, want false", got["fallback_used"])
+	}
+	if got["compliance_profile"] != "cnsa-2.0" {
+		t.Errorf("compliance_profile = %v, want %q", got["compliance_profile"], "cnsa-2.0")
+	}
+	if got["timestamp"] != timestamp.Format(time.RFC3339Nano) {
+		t.Errorf("timestamp = %v, want %v", got["timestamp"], timestamp.Format(time.RFC3339Nano))
+	}
+}
+
+// TestRecordNoSeed pins that the evidence record carries no seed material:
+// neither the bytes nor their hex form reach the output.
+func TestRecordNoSeed(t *testing.T) {
+	material := bytes.Repeat([]byte{0xDE, 0xAD, 0xBE, 0xEF}, 8)
+	kme := &mockKME{material: material}
+	seed, err := QKDSeed(context.Background(), QKDConfig{
+		KeyID: "record-key-1",
+		SAEID: "sae-record-1",
+	}, kme)
+	if err != nil {
+		t.Fatalf("QKDSeed: %v", err)
+	}
+
+	rec := Record{
+		Source:            "qkd",
+		Method:            string(seed.Method),
+		KeyID:             seed.KeyID,
+		KeySourceID:       seed.KeySourceID,
+		SessionID:         "session-1",
+		KeyFingerprint:    seed.Fingerprint,
+		Consumed:          seed.Consumed,
+		FallbackUsed:      false,
+		ComplianceProfile: "cnsa-2.0",
+		Timestamp:         time.Now().UTC(),
+	}
+
+	var buf bytes.Buffer
+	if err := WriteRecord(&buf, rec); err != nil {
+		t.Fatalf("WriteRecord: %v", err)
+	}
+	out := buf.String()
+
+	if hexMaterial := hex.EncodeToString(material); strings.Contains(out, hexMaterial) {
+		t.Error("the record must not contain the seed hex")
+	}
+	if strings.Contains(out, "deadbeef") {
+		t.Error("the record must not contain the seed bytes")
+	}
+
+	recordType := reflect.TypeOf(rec)
+	for i := 0; i < recordType.NumField(); i++ {
+		switch recordType.Field(i).Type.Kind() {
+		case reflect.Slice, reflect.Array:
+			t.Errorf("record field %q is a %s and could carry seed material", recordType.Field(i).Name, recordType.Field(i).Type.Kind())
+		}
+	}
+}

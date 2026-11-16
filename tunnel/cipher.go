@@ -1,0 +1,165 @@
+// Package tunnel is a small point-to-point stream tunnel with a pluggable
+// encryption policy. A policy is any Cipher: a self-delimiting transform that
+// encrypts and decrypts payload frames. The ciphertext Encrypt returns already
+// carries everything Decrypt needs (for "aesgcm", its per-frame nonce and tag),
+// so framing sizes reads on len(ct), not len(pt). The standard policies are
+// "plain" (identity), "otp" (a continuous one-time-pad keystream derived from
+// expand.Keystream), and "aesgcm" (AES-256-GCM with a random per-frame nonce).
+//
+// The DATA/EOF opcode lives in the clear (one byte after the length prefix), so
+// an on-path attacker can flip it: a DATA→EOF flip ends the stream early, and a
+// full header rewrite with the body dropped converts a detected truncation into
+// a clean io.EOF that io.Copy reports as success. Under aesgcm the 9-byte header
+// is authenticated as GCM additional data, and the EOF frame carries an
+// authenticated empty plaintext, so a forged EOF is rejected.
+package tunnel
+
+import (
+	"fmt"
+	"sort"
+	"sync"
+)
+
+// Cipher is a pluggable encryption policy. Encrypt and Decrypt are the
+// operations framing needs; a cipher may be stateful (otp advances a keystream)
+// or stateless (plain, aesgcm), but it must return ciphertext of length
+// len(pt)+Overhead() so framing can size the header on the actual ciphertext.
+// The optional aad lets a policy authenticate header bytes that framing keeps
+// in the clear (aesgcm authenticates the 9-byte frame header; plain/otp ignore
+// it).
+type Cipher interface {
+	// Name reports the policy name (e.g. "plain", "otp", "aesgcm").
+	Name() string
+	// Encrypt turns plaintext into ciphertext. For expanding ciphers the
+	// returned slice already contains the nonce and tag that
+	// Decrypt needs to recover the plaintext.
+	Encrypt(pt, aad []byte) ([]byte, error)
+	// Decrypt turns ciphertext back into plaintext.
+	Decrypt(ct, aad []byte) ([]byte, error)
+	// Overhead reports how many bytes Encrypt adds beyond the plaintext: 0 for
+	// plain/otp, nonce+tag for aesgcm. Framing rejects a cipher whose actual
+	// ciphertext length disagrees with len(pt)+Overhead().
+	Overhead() int
+}
+
+// Overheader is kept as a deprecated alias for callers that used the old
+// optional interface; Cipher now requires Overhead.
+type Overheader interface{ Overhead() int }
+
+// ctor builds a session cipher from a shared seed.
+type ctor func(seed []byte) (Cipher, error)
+
+// roleCtor builds a session cipher from a seed with an explicit client/server
+// role, for policies whose pads or keys are direction-specific.
+type roleCtor func(seed []byte, isClient bool) (Cipher, error)
+
+// Policy registers ciphers by name and builds a session cipher from a seed.
+// The zero value is unusable; call NewPolicy.
+type Policy struct {
+	mu        sync.RWMutex
+	ctors     map[string]ctor
+	roleCtors map[string]roleCtor
+}
+
+// NewPolicy returns a policy with the built-in "plain", "otp", and "aesgcm"
+// ciphers registered.
+func NewPolicy() *Policy {
+	p := &Policy{ctors: map[string]ctor{}, roleCtors: map[string]roleCtor{}}
+	p.Register("plain", NewPlain)
+	p.Register("otp", NewOTP)
+	p.Register("aesgcm", NewAESGCM)
+	// "otp" also has a role-aware constructor so MakeFor can select the
+	// client/server pad direction; Make still uses the one-argument fallback.
+	p.RegisterRole("otp", NewOTPWithRole)
+	return p
+}
+
+// Register adds or replaces a cipher constructor under name. name must be
+// non-empty and fit the handshake's 8-byte length field.
+func (p *Policy) Register(name string, c ctor) error {
+	if name == "" {
+		return fmt.Errorf("tunnel: name must not be empty")
+	}
+	if len(name) > nameField {
+		return fmt.Errorf("tunnel: name %q exceeds %d bytes", name, nameField)
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.ctors == nil {
+		p.ctors = map[string]ctor{}
+	}
+	p.ctors[name] = c
+	return nil
+}
+
+// RegisterRole adds or replaces a role-aware cipher constructor under name.
+// MakeFor prefers roleCtors; Make still uses ctors. name must be non-empty and
+// fit the handshake's 8-byte length field.
+func (p *Policy) RegisterRole(name string, c roleCtor) error {
+	if name == "" {
+		return fmt.Errorf("tunnel: name must not be empty")
+	}
+	if len(name) > nameField {
+		return fmt.Errorf("tunnel: name %q exceeds %d bytes", name, nameField)
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.roleCtors == nil {
+		p.roleCtors = map[string]roleCtor{}
+	}
+	p.roleCtors[name] = c
+	return nil
+}
+
+// Make builds the session cipher for name from seed. An empty seed is an error
+// for ciphers that need one (e.g. "otp"); "plain" ignores it. It is the
+// client/default convenience path.
+func (p *Policy) Make(name string, seed []byte) (Cipher, error) {
+	p.mu.RLock()
+	ctor := p.ctors[name]
+	p.mu.RUnlock()
+	if ctor == nil {
+		return nil, fmt.Errorf("tunnel: unknown policy %q", name)
+	}
+	return ctor(seed)
+}
+
+// MakeFor builds the session cipher for name from seed with an explicit role.
+// For "otp" the pad directions depend on the role, so it calls
+// NewOTPWithRole(seed, isClient); every other policy delegates to Make.
+func (p *Policy) MakeFor(name string, seed []byte, isClient bool) (Cipher, error) {
+	p.mu.RLock()
+	role := p.roleCtors[name]
+	ctor := p.ctors[name]
+	p.mu.RUnlock()
+	if role != nil {
+		return role(seed, isClient)
+	}
+	if ctor == nil {
+		return nil, fmt.Errorf("tunnel: unknown policy %q", name)
+	}
+	return ctor(seed)
+}
+
+// Names reports the registered policy names, sorted.
+func (p *Policy) Names() []string {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	names := make([]string, 0, len(p.ctors)+len(p.roleCtors))
+	seen := make(map[string]bool)
+	for name := range p.ctors {
+		if !seen[name] {
+			seen[name] = true
+			names = append(names, name)
+		}
+	}
+	for name := range p.roleCtors {
+		if !seen[name] {
+			seen[name] = true
+			names = append(names, name)
+		}
+	}
+	// deterministic order for callers/tests
+	sort.Strings(names)
+	return names
+}

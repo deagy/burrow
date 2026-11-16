@@ -1,0 +1,99 @@
+// Package otp applies a one-time-pad (OTP) transform to a byte slice, deriving
+// the pad from the expand library. Encryption and decryption are the same
+// operation: each byte is XORed with Expand(seed, len(data)), so applying the
+// transform twice restores the original bytes.
+//
+// The pad is a deterministic keystream (HKDF-style HMAC-SHA256), so a fixed
+// seed acts as a reusable one-time pad. For perfect secrecy the seed itself
+// must be as long as the data and used only once; with a short reused seed the
+// transform is a deterministic stream cipher, which is exactly what expand is
+// for.
+package otp
+
+import (
+	"errors"
+	"fmt"
+
+	"burrow"
+)
+
+// Transform XORs data with the keystream Expand(seed, len(data)) and returns a
+// new slice; the inputs are left unchanged. It panics if seed is empty, since
+// expand requires a non-empty seed.
+func Transform(seed, data []byte) []byte {
+	out, err := SafeTransform(seed, data)
+	if err != nil {
+		panic("otp: " + err.Error())
+	}
+	return out
+}
+
+// SafeTransform is the error-returning variant of Transform. It returns an
+// error instead of panicking when seed is empty or expand fails, so callers who
+// want to handle the failure locally can.
+func SafeTransform(seed, data []byte) ([]byte, error) {
+	if len(seed) == 0 {
+		return nil, errors.New("otp: seed must not be empty")
+	}
+
+	pad, err := expand.Expand(seed, len(data))
+	if err != nil {
+		return nil, err
+	}
+	out := make([]byte, len(data))
+	for i := range data {
+		out[i] = data[i] ^ pad[i]
+	}
+	return out, nil
+}
+
+// Stream applies a continuous OTP pad: each Transform consumes the next bytes
+// of one expand.Keystream, so successive calls do not restart the pad at offset
+// 0. The tunnel's otp policy holds one Stream per direction; the package-level
+// Transform, Encrypt, and Decrypt remain stateless one-shot transforms.
+type Stream struct {
+	ks *expand.Keystream
+}
+
+// NewStream returns a continuous OTP stream from a non-empty seed.
+func NewStream(seed []byte) (*Stream, error) {
+	return NewStreamWithInfo(seed, nil)
+}
+
+// NewStreamWithInfo returns a continuous OTP stream from a non-empty seed with
+// info as domain separation. Different info values produce independent pads for
+// the same seed, so callers can keep directions apart without changing the seed.
+func NewStreamWithInfo(seed, info []byte) (*Stream, error) {
+	ks, err := expand.NewKeystreamWithInfo(seed, info)
+	if err != nil {
+		return nil, fmt.Errorf("otp: %w", err)
+	}
+	return &Stream{ks: ks}, nil
+}
+
+// Transform XORs data with the next len(data) keystream bytes and advances the
+// pad. It panics if the keystream fails; the seed is validated at construction,
+// so this is effectively unreachable.
+func (s *Stream) Transform(data []byte) []byte {
+	pad, err := s.ks.Next(len(data))
+	if err != nil {
+		panic("otp: " + err.Error())
+	}
+	out := make([]byte, len(data))
+	for i := range data {
+		out[i] = data[i] ^ pad[i]
+	}
+	return out
+}
+
+// Encrypt returns plaintext XOR Expand(seed, len(plaintext)): a ciphertext of
+// the same length. It is the OTP transform.
+func Encrypt(seed, plaintext []byte) []byte {
+	return Transform(seed, plaintext)
+}
+
+// Decrypt returns ciphertext XOR Expand(seed, len(ciphertext)): the original
+// bytes. OTP is self-inverse, so Decrypt is identical to Encrypt.
+func Decrypt(seed, ciphertext []byte) []byte {
+	return Transform(seed, ciphertext)
+}

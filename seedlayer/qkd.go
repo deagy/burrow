@@ -1,0 +1,228 @@
+package seedlayer
+
+import (
+	"context"
+	"fmt"
+	"reflect"
+	"sync"
+)
+
+// KME is the key management entity client the QKD source fetches from.
+//
+// Implementations wrap an ETSI GS QKD 014 KME. The transport (net/http,
+// crypto/tls) is supplied by the caller, so the seed layer stays testable
+// against a mock and the vendor-specific parts stay outside this package.
+//
+// FetchKey returns the key material for keyID. An empty keyID is rejected by
+// the caller before the KME is contacted.
+type KME interface {
+	FetchKey(ctx context.Context, keyID string) ([]byte, error)
+}
+
+// Requester is the request half of the key management entity contract.
+//
+// The KME assigns the key ID, so the caller learns the ID only once the
+// request has been answered: there is no key ID to name up front. The
+// transport (net/http, crypto/tls) is supplied by the caller, so the seed
+// layer stays testable against a mock and the vendor-specific parts stay
+// outside this package.
+//
+// RequestKey returns the key material for the peer SAE together with the key
+// ID the KME assigned to it.
+type Requester interface {
+	RequestKey(ctx context.Context) (material []byte, keyID string, err error)
+}
+
+// Session enforces the one-key-per-session rule for a single tunnel session.
+//
+// A session remembers the key IDs it has already handed out and rejects a
+// second fetch of the same key ID before the KME is contacted. One pool
+// invocation serves one session; a loop that serves several sessions creates
+// one Session per session.
+type Session struct {
+	mu       sync.Mutex
+	usedKeys map[string]struct{}
+}
+
+// NewSession returns a session with no keys used yet.
+func NewSession() *Session {
+	return &Session{usedKeys: make(map[string]struct{})}
+}
+
+// defaultSession backs the package-level QKDSeed. It is process-wide, so a
+// key ID is fetched at most once per process unless the caller drives its own
+// Session.
+var defaultSession = NewSession()
+
+// QKDSeed fetches QKD key material for cfg.KeyID from kme and returns the
+// seed it produces.
+//
+// The seed starts un-consumed; the caller zeroizes it once the tunnel seed has
+// been derived. The fetch fails closed: a KME error, an empty key ID, a nil
+// KME, or key material that is too short all return an error and no seed.
+// There is no silent fallback to another source.
+//
+// The key ID is claimed for the package-level session before the fetch, so a
+// failed fetch does not hand the same key ID out twice.
+func QKDSeed(ctx context.Context, cfg QKDConfig, kme KME) (*Seed, error) {
+	return defaultSession.QKDSeed(ctx, cfg, kme)
+}
+
+// QKDSeed fetches QKD key material for cfg.KeyID from kme and returns the
+// seed it produces.
+//
+// It is the session-scoped form of the package-level QKDSeed: the key ID is
+// claimed for this session, so fetching it twice is rejected.
+func (s *Session) QKDSeed(ctx context.Context, cfg QKDConfig, kme KME) (*Seed, error) {
+	// Validate before any network call.
+	if cfg.KeyID == "" {
+		return nil, fmt.Errorf("seedlayer: qkd key id must not be empty")
+	}
+	if isNilKME(kme) {
+		return nil, fmt.Errorf("seedlayer: qkd key management entity client must not be nil")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if s == nil {
+		s = defaultSession
+	}
+	if err := s.claim(cfg.KeyID); err != nil {
+		return nil, err
+	}
+	if cfg.Timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, cfg.Timeout)
+		defer cancel()
+	}
+	material, err := kme.FetchKey(ctx, cfg.KeyID)
+	if err != nil {
+		// Fail closed: no seed, and the error never carries key material.
+		return nil, fmt.Errorf("seedlayer: qkd fetch key %q: %w", cfg.KeyID, err)
+	}
+	seedBytes, err := deriveSeedBytes(material, HashSHA384)
+	if err != nil {
+		return nil, fmt.Errorf("seedlayer: qkd key %q: %w", cfg.KeyID, err)
+	}
+	return &Seed{
+		Bytes:       seedBytes,
+		KeyID:       cfg.KeyID,
+		KeySourceID: cfg.SAEID,
+		Method:      MethodQKD,
+	}, nil
+}
+
+// QKDRequest asks the key management entity to mint a key and returns the
+// seed it produces.
+//
+// The KME assigns the key ID, so nothing is claimed before the request: once
+// the KME answers, the returned key ID is claimed for the package-level
+// session and the material is normalized with deriveSeedBytes (SHA-384),
+// which uses exactly-32-byte material as it stands so the request path and
+// the fetch path derive the same seed from the same key.
+//
+// The request fails closed: a nil Requester, a transport error, an empty key
+// ID, and key material that is too short all return an error and no seed.
+// There is no silent fallback to another source.
+func QKDRequest(ctx context.Context, cfg QKDConfig, r Requester) (*Seed, error) {
+	return defaultSession.QKDRequest(ctx, cfg, r)
+}
+
+// QKDRequest asks the key management entity to mint a key and returns the
+// seed it produces.
+//
+// It is the session-scoped form of the package-level QKDRequest: the key ID
+// the KME assigned is claimed for this session, so a second request that
+// returns the same ID is rejected.
+func (s *Session) QKDRequest(ctx context.Context, cfg QKDConfig, r Requester) (*Seed, error) {
+	// Validate before any network call.
+	if isNilRequester(r) {
+		return nil, fmt.Errorf("seedlayer: qkd key management entity client must not be nil")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if s == nil {
+		s = defaultSession
+	}
+	if cfg.Timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, cfg.Timeout)
+		defer cancel()
+	}
+	material, keyID, err := r.RequestKey(ctx)
+	if err != nil {
+		// Fail closed: no seed, and the error never carries key material.
+		return nil, fmt.Errorf("seedlayer: qkd request key: %w", err)
+	}
+	if keyID == "" {
+		return nil, fmt.Errorf("seedlayer: qkd key management entity returned an empty key id")
+	}
+	// The KME assigned the key ID, so the claim happens after the request.
+	if err := s.claim(keyID); err != nil {
+		return nil, err
+	}
+	seedBytes, err := deriveSeedBytes(material, HashSHA384)
+	if err != nil {
+		return nil, fmt.Errorf("seedlayer: qkd key %q: %w", keyID, err)
+	}
+	return &Seed{
+		Bytes:       seedBytes,
+		KeyID:       keyID,
+		KeySourceID: cfg.SAEID,
+		Method:      MethodQKD,
+	}, nil
+}
+
+// claim reserves keyID for this session. A key ID is handed out once: a
+// second claim of the same ID is rejected.
+func (s *Session) claim(keyID string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.usedKeys == nil {
+		s.usedKeys = make(map[string]struct{})
+	}
+	if _, used := s.usedKeys[keyID]; used {
+		return fmt.Errorf("seedlayer: qkd key id %q already used in this session", keyID)
+	}
+	s.usedKeys[keyID] = struct{}{}
+	return nil
+}
+
+// KeyUsed reports whether keyID has already been claimed by the session.
+func (s *Session) KeyUsed(keyID string) bool {
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, used := s.usedKeys[keyID]
+	return used
+}
+
+// isNilKME reports whether kme is nil, including a typed nil pointer stored in
+// the interface.
+func isNilKME(kme KME) bool {
+	return isNilValue(kme)
+}
+
+// isNilRequester reports whether r is nil, including a typed nil pointer
+// stored in the interface.
+func isNilRequester(r Requester) bool {
+	return isNilValue(r)
+}
+
+// isNilValue reports whether v is nil, including a typed nil pointer stored
+// in an interface.
+func isNilValue(v any) bool {
+	if v == nil {
+		return true
+	}
+	rv := reflect.ValueOf(v)
+	switch rv.Kind() {
+	case reflect.Pointer, reflect.Interface, reflect.Map, reflect.Slice, reflect.Func, reflect.Chan:
+		return rv.IsNil()
+	default:
+		return false
+	}
+}

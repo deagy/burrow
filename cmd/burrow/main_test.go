@@ -1,0 +1,1573 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"burrow/seedlayer"
+	"burrow/tunnel"
+)
+
+func itoa(n int) string {
+	if n == 0 {
+		return "0"
+	}
+	var b []byte
+	for n > 0 {
+		b = append([]byte{byte('0' + n%10)}, b...)
+		n /= 10
+	}
+	return string(b)
+}
+
+// TestResolveSeed checks seed-file > SEED_ENV > --seed hex precedence.
+func TestResolveSeed(t *testing.T) {
+	// hex path (legacy).
+	seed, err := resolveSeed("6162", "") // hex "ab"
+	if err != nil {
+		t.Fatalf("hex: %v", err)
+	}
+	if string(seed) != "ab" {
+		t.Fatalf("hex seed = %q, want %q", seed, "ab")
+	}
+
+	// SEED_ENV overrides hex.
+	t.Setenv("SEED_ENV", "envseed")
+	seed, err = resolveSeed("hex", "")
+	if err != nil {
+		t.Fatalf("env: %v", err)
+	}
+	if string(seed) != "envseed" {
+		t.Fatalf("SEED_ENV precedence = %q, want %q", seed, "envseed")
+	}
+
+	// seed-file overrides env.
+	t.Setenv("SEED_ENV", "envseed")
+	f := filepath.Join(t.TempDir(), "seedfile")
+	if err := os.WriteFile(f, []byte("fileseed"), 0o600); err != nil {
+		t.Fatalf("write seed-file: %v", err)
+	}
+	seed, err = resolveSeed("", f)
+	if err != nil {
+		t.Fatalf("seed-file: %v", err)
+	}
+	if string(seed) != "fileseed" {
+		t.Fatalf("seed-file precedence = %q, want %q", seed, "fileseed")
+	}
+}
+
+// runRoundTrip runs serve+dial over a unix socket and returns what the dial
+// side printed to stdout.
+func runRoundTrip(t *testing.T, mtu int, payload string) string {
+	return runRoundTripWithSeed(t, mtu, payload, "73656564")
+}
+
+// runRoundTripWithSeed is runRoundTrip with an optional seed. An empty seed is
+// valid for the plain policy.
+func runRoundTripWithSeed(t *testing.T, mtu int, payload, seed string) string {
+	return runRoundTripPolicy(t, "plain", mtu, payload, seed)
+}
+
+func runRoundTripPolicy(t *testing.T, policy string, mtu int, payload, seed string) string {
+	t.Helper()
+	dir := t.TempDir()
+	sock := filepath.Join(dir, "t.sock")
+
+	var served bytes.Buffer
+
+	serveDone := make(chan error, 1)
+	go func() {
+		args := []string{"serve", "--addr", sock, "--policy", policy, "--net", "unix"}
+		if seed != "" {
+			args = append(args, "--seed", seed)
+		}
+		if mtu > 0 {
+			args = append(args, "--mtu", itoa(mtu))
+		}
+		serveDone <- run(args, strings.NewReader(payload), io.Discard, os.Stderr)
+	}()
+
+	// Give serve time to create the socket file before dial connects.
+	time.Sleep(50 * time.Millisecond)
+
+	dialDone := make(chan error, 1)
+	go func() {
+		args := []string{"dial", "--addr", sock, "--policy", policy, "--net", "unix"}
+		if seed != "" {
+			args = append(args, "--seed", seed)
+		}
+		if mtu > 0 {
+			args = append(args, "--mtu", itoa(mtu))
+		}
+		dialDone <- run(args, strings.NewReader(""), &served, os.Stderr)
+	}()
+
+	for name, ch := range map[string]chan error{"serve": serveDone, "dial": dialDone} {
+		select {
+		case err := <-ch:
+			if err != nil {
+				t.Fatalf("%s: %v", name, err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%s timeout", name)
+		}
+	}
+
+	return served.String()
+}
+
+func TestRunRoundTripDefault(t *testing.T) {
+	if got := runRoundTrip(t, 0, "payload-through-tunnel"); got != "payload-through-tunnel" {
+		t.Fatalf("stdout = %q, want %q", got, "payload-through-tunnel")
+	}
+}
+
+// TestRunPlainNoSeed verifies the plain policy needs no seed: serve/dial both
+// handshake with an empty seed and still forward the payload.
+func TestRunPlainNoSeed(t *testing.T) {
+	if got := runRoundTripWithSeed(t, 0, "plain-no-seed", ""); got != "plain-no-seed" {
+		t.Fatalf("stdout = %q, want %q", got, "plain-no-seed")
+	}
+}
+
+func TestRunRoundTripMtu(t *testing.T) {
+	payload := strings.Repeat("abcdefgh", 10) // 80 bytes, framed in <=8-byte chunks
+	if got := runRoundTrip(t, 8, payload); got != payload {
+		t.Fatalf("mtu round trip = %q, want %q", got, payload)
+	}
+}
+
+// failingReader returns its stored error on the first Read, simulating a stdin
+// failure the CLI must propagate instead of discarding.
+type failingReader struct{ err error }
+
+func (r failingReader) Read(p []byte) (int, error) { return 0, r.err }
+
+func TestRunRejectsOverMaxMTU(t *testing.T) {
+	cases := []struct {
+		name string
+		args []string
+	}{
+		{"plain", []string{"serve", "--addr", "x", "--policy", "plain", "--net", "unix", "--mtu", "16777217"}},
+		{"aesgcm", []string{"serve", "--addr", "x", "--policy", "aesgcm", "--seed", "73656564", "--net", "unix", "--mtu", "16777216"}},
+	}
+	for _, tc := range cases {
+		if err := run(tc.args, strings.NewReader(""), io.Discard, io.Discard); err == nil {
+			t.Fatalf("%s: over-max --mtu accepted", tc.name)
+		}
+	}
+}
+
+func TestRunNegativeMTU(t *testing.T) {
+	args := []string{"serve", "--addr", "x", "--policy", "plain", "--net", "unix", "--mtu", "-1"}
+	if err := run(args, strings.NewReader(""), io.Discard, io.Discard); err == nil {
+		t.Fatalf("negative --mtu accepted")
+	}
+}
+
+func TestRunPropagatesForwarderError(t *testing.T) {
+	dir := t.TempDir()
+	sock := filepath.Join(dir, "f.sock")
+	wantErr := errors.New("stdin read failed")
+
+	serveDone := make(chan error, 1)
+	go func() {
+		serveDone <- run(
+			[]string{"serve", "--addr", sock, "--policy", "plain", "--net", "unix"},
+			failingReader{err: wantErr}, io.Discard, os.Stderr,
+		)
+	}()
+	time.Sleep(50 * time.Millisecond)
+
+	dialDone := make(chan error, 1)
+	go func() {
+		dialDone <- run(
+			[]string{"dial", "--addr", sock, "--policy", "plain", "--net", "unix"},
+			strings.NewReader(""), io.Discard, os.Stderr,
+		)
+	}()
+
+	for name, ch := range map[string]chan error{"serve": serveDone, "dial": dialDone} {
+		select {
+		case err := <-ch:
+			if name == "serve" {
+				if !errors.Is(err, wantErr) {
+					t.Fatalf("serve error = %v, want %v", err, wantErr)
+				}
+			} else if err != nil {
+				t.Fatalf("dial: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%s timeout", name)
+		}
+	}
+}
+
+func TestRunBadFlag(t *testing.T) {
+	if err := run([]string{"serve", "--bogus"}, strings.NewReader(""), io.Discard, io.Discard); err == nil {
+		t.Fatalf("unknown flag accepted")
+	}
+}
+
+// TestRunHelpText pins the --mtu help: 0 means no explicit cap (io.Copy
+// chunking), not "one frame".
+func TestRunHelpText(t *testing.T) {
+	var stderr bytes.Buffer
+	err := run([]string{"serve", "--help"}, strings.NewReader(""), io.Discard, &stderr)
+	if !errors.Is(err, flag.ErrHelp) {
+		t.Fatalf("run --help = %v, want flag.ErrHelp", err)
+	}
+	if !strings.Contains(stderr.String(), "io.Copy chunking") {
+		t.Fatalf("help text missing io.Copy chunking: %q", stderr.String())
+	}
+	if strings.Contains(stderr.String(), "0 = one frame") {
+		t.Fatalf("help text still says one frame: %q", stderr.String())
+	}
+}
+
+func TestRunOTPRoundTrip(t *testing.T) {
+	payload := "otp-round-trip"
+	if got := runRoundTripPolicy(t, "otp", 0, payload, "73656564"); got != payload {
+		t.Fatalf("otp round trip = %q, want %q", got, payload)
+	}
+}
+
+func TestRunAESGCMRoundTrip(t *testing.T) {
+	payload := "aesgcm-round-trip"
+	if got := runRoundTripPolicy(t, "aesgcm", 0, payload, "73656564"); got != payload {
+		t.Fatalf("aesgcm round trip = %q, want %q", got, payload)
+	}
+}
+
+func TestExitCodeHelp(t *testing.T) {
+	if got := exitCode(nil); got != 0 {
+		t.Fatalf("exitCode(nil) = %d, want 0", got)
+	}
+	if got := exitCode(flag.ErrHelp); got != 0 {
+		t.Fatalf("exitCode(flag.ErrHelp) = %d, want 0", got)
+	}
+	if got := exitCode(errors.New("real error")); got != 1 {
+		t.Fatalf("exitCode(error) = %d, want 1", got)
+	}
+}
+
+// TestRunContextCancelSetup verifies cancellation during Listen setup returns
+// promptly instead of blocking in Accept.
+func TestRunContextCancelSetup(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	err := runContext(
+		ctx,
+		[]string{"serve", "--addr", "127.0.0.1:0", "--policy", "plain"},
+		strings.NewReader(""), io.Discard, io.Discard,
+	)
+	if err == nil {
+		t.Fatalf("runContext = nil, want cancellation")
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("runContext = %v, want context.Canceled", err)
+	}
+}
+
+// blockingReader never returns until its channel closes, simulating a local
+// stdin that is still open after the peer has half-closed.
+type blockingReader struct{ done chan struct{} }
+
+func (r blockingReader) Read(p []byte) (int, error) {
+	<-r.done
+	return 0, io.EOF
+}
+
+// TestRunContextCancelForwarder verifies cancellation while the stdin forwarder
+// is blocked returns promptly rather than waiting unconditionally.
+func TestRunContextCancelForwarder(t *testing.T) {
+	dir := t.TempDir()
+	sock := filepath.Join(dir, "cancel.sock")
+
+	serveDone := make(chan error, 1)
+	go func() {
+		serveDone <- run(
+			[]string{"serve", "--addr", sock, "--policy", "plain", "--net", "unix"},
+			strings.NewReader(""), io.Discard, os.Stderr,
+		)
+	}()
+	time.Sleep(50 * time.Millisecond)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+
+	err := runContext(
+		ctx,
+		[]string{"dial", "--addr", sock, "--policy", "plain", "--net", "unix"},
+		blockingReader{done: make(chan struct{})}, io.Discard, os.Stderr,
+	)
+	if err != nil {
+		t.Fatalf("runContext cancellation = %v, want nil", err)
+	}
+
+	select {
+	case err := <-serveDone:
+		if err != nil {
+			t.Fatalf("serve: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("serve did not finish after cancellation")
+	}
+}
+
+// TestRunContextCancelHandshake verifies cancellation during Handshake returns
+// nil instead of a raw closed-connection handshake error, and the CLI exits 0.
+func TestRunContextCancelHandshake(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer ln.Close()
+
+	accepted := make(chan net.Conn, 1)
+	go func() {
+		nc, err := ln.Accept()
+		if err != nil {
+			accepted <- nil
+			return
+		}
+		accepted <- nc
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+
+	err = runContext(
+		ctx,
+		[]string{"dial", "--addr", ln.Addr().String(), "--policy", "plain", "--net", "tcp"},
+		strings.NewReader(""), io.Discard, io.Discard,
+	)
+	if err != nil {
+		t.Fatalf("runContext cancellation during handshake = %v, want nil", err)
+	}
+	if got := exitCode(err); got != 0 {
+		t.Fatalf("exitCode = %d, want 0", got)
+	}
+
+	nc := <-accepted
+	if nc != nil {
+		nc.Close()
+	}
+}
+
+// TestCompletionCancellationPriority verifies cancellation wins even when the
+// forwarder has already completed with an error.
+func TestCompletionCancellationPriority(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	done := make(chan struct{})
+	close(done)
+
+	forwardErr := errors.New("forwarder error")
+	err := completion(ctx, done, &forwardErr, errors.New("copy error"))
+	if err != nil {
+		t.Fatalf("completion on cancellation = %v, want nil", err)
+	}
+}
+
+// freeTCPAddr returns a 127.0.0.1 address that was free at the time of the call.
+func freeTCPAddr(t *testing.T) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("find free TCP address: %v", err)
+	}
+	addr := ln.Addr().String()
+	ln.Close()
+	return addr
+}
+
+func runRoundTripTCP(t *testing.T, policy, payload, seed string) string {
+	t.Helper()
+	addr := freeTCPAddr(t)
+	var served bytes.Buffer
+
+	serveDone := make(chan error, 1)
+	go func() {
+		args := []string{"serve", "--addr", addr, "--policy", policy, "--net", "tcp"}
+		if seed != "" {
+			args = append(args, "--seed", seed)
+		}
+		serveDone <- run(args, strings.NewReader(payload), io.Discard, os.Stderr)
+	}()
+	time.Sleep(100 * time.Millisecond)
+
+	dialDone := make(chan error, 1)
+	go func() {
+		args := []string{"dial", "--addr", addr, "--policy", policy, "--net", "tcp"}
+		if seed != "" {
+			args = append(args, "--seed", seed)
+		}
+		dialDone <- run(args, strings.NewReader(""), &served, os.Stderr)
+	}()
+
+	for name, ch := range map[string]chan error{"serve": serveDone, "dial": dialDone} {
+		select {
+		case err := <-ch:
+			if err != nil {
+				t.Fatalf("%s: %v", name, err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%s timeout", name)
+		}
+	}
+	return served.String()
+}
+
+// TestRunTCPRoundTrip verifies the CLI works over TCP, not only unix sockets.
+func TestRunTCPRoundTrip(t *testing.T) {
+	payload := "tcp-round-trip"
+	if got := runRoundTripTCP(t, "plain", payload, ""); got != payload {
+		t.Fatalf("tcp round trip = %q, want %q", got, payload)
+	}
+}
+
+// TestRunSeedFileEndToEnd verifies --seed-file drives both sides of a live
+// round trip, not just resolveSeed precedence.
+func TestRunSeedFileEndToEnd(t *testing.T) {
+	dir := t.TempDir()
+	seedFile := filepath.Join(dir, "seed")
+	if err := os.WriteFile(seedFile, []byte("seedbytes"), 0600); err != nil {
+		t.Fatalf("write seed file: %v", err)
+	}
+	sock := filepath.Join(dir, "seed.sock")
+	payload := "seed-file-round-trip"
+
+	var served bytes.Buffer
+	serveDone := make(chan error, 1)
+	go func() {
+		serveDone <- run(
+			[]string{"serve", "--addr", sock, "--policy", "otp", "--net", "unix", "--seed-file", seedFile},
+			strings.NewReader(payload), io.Discard, os.Stderr,
+		)
+	}()
+	time.Sleep(50 * time.Millisecond)
+
+	dialDone := make(chan error, 1)
+	go func() {
+		dialDone <- run(
+			[]string{"dial", "--addr", sock, "--policy", "otp", "--net", "unix", "--seed-file", seedFile},
+			strings.NewReader(""), &served, os.Stderr,
+		)
+	}()
+
+	for name, ch := range map[string]chan error{"serve": serveDone, "dial": dialDone} {
+		select {
+		case err := <-ch:
+			if err != nil {
+				t.Fatalf("%s: %v", name, err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%s timeout", name)
+		}
+	}
+	if got := served.String(); got != payload {
+		t.Fatalf("seed-file round trip = %q, want %q", got, payload)
+	}
+}
+
+// TestRunSEEDENVEndToEnd verifies SEED_ENV drives both sides of a live round trip.
+func TestRunSEEDENVEndToEnd(t *testing.T) {
+	t.Setenv("SEED_ENV", "envseed")
+	payload := "env-seed-round-trip"
+	if got := runRoundTripPolicy(t, "otp", 0, payload, ""); got != payload {
+		t.Fatalf("SEED_ENV round trip = %q, want %q", got, payload)
+	}
+}
+
+// TestRunCloseWriteError verifies a forced-closed transport reports
+// ErrTransportClosed from CloseWrite, matching the CLI's error propagation path.
+func TestRunCloseWriteError(t *testing.T) {
+	l, r := net.Pipe()
+	defer l.Close()
+	defer r.Close()
+
+	cipher, err := tunnel.NewPolicy().Make("plain", nil)
+	if err != nil {
+		t.Fatalf("Make: %v", err)
+	}
+	c, err := tunnel.NewConn(l, cipher, true)
+	if err != nil {
+		t.Fatalf("NewConn: %v", err)
+	}
+	if err := c.CloseTransport(); err != nil {
+		t.Fatalf("CloseTransport: %v", err)
+	}
+	if err := c.CloseWrite(); !errors.Is(err, tunnel.ErrTransportClosed) {
+		t.Fatalf("CloseWrite = %v, want ErrTransportClosed", err)
+	}
+}
+
+// freeTCPPorts returns n free 127.0.0.1 ports as strings.
+func freeTCPPorts(t *testing.T, n int) []string {
+	t.Helper()
+	ports := make([]string, 0, n)
+	for i := 0; i < n; i++ {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("find free TCP port: %v", err)
+		}
+		_, port, err := net.SplitHostPort(ln.Addr().String())
+		if err != nil {
+			_ = ln.Close()
+			t.Fatalf("split free TCP address: %v", err)
+		}
+		_ = ln.Close()
+		ports = append(ports, port)
+	}
+	return ports
+}
+
+// TestRunPortPoolRoundTrip forwards a payload through serve and dial over a
+// two-member TCP port pool.
+func TestRunPortPoolRoundTrip(t *testing.T) {
+	ports := freeTCPPorts(t, 2)
+	pool := strings.Join(ports, ",")
+	payload := "port-pool-round-trip"
+
+	var served bytes.Buffer
+	serveDone := make(chan error, 1)
+	go func() {
+		serveDone <- run(
+			[]string{"serve", "--ports", pool, "--policy", "plain"},
+			strings.NewReader(payload), io.Discard, os.Stderr,
+		)
+	}()
+	time.Sleep(100 * time.Millisecond)
+
+	dialDone := make(chan error, 1)
+	go func() {
+		dialDone <- run(
+			[]string{"dial", "--ports", pool, "--policy", "plain"},
+			strings.NewReader(""), &served, os.Stderr,
+		)
+	}()
+
+	for name, ch := range map[string]chan error{"serve": serveDone, "dial": dialDone} {
+		select {
+		case err := <-ch:
+			if err != nil {
+				t.Fatalf("%s: %v", name, err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%s timeout", name)
+		}
+	}
+
+	if got := served.String(); got != payload {
+		t.Fatalf("pool round trip = %q, want %q", got, payload)
+	}
+}
+
+// TestRunPortPoolUnixError rejects --ports with --net unix.
+func TestRunPortPoolUnixError(t *testing.T) {
+	err := runContext(
+		context.Background(),
+		[]string{"serve", "--ports", "4000", "--net", "unix", "--policy", "plain"},
+		strings.NewReader(""), io.Discard, io.Discard,
+	)
+	if err == nil {
+		t.Fatalf("unix pool accepted")
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, "pool") && !strings.Contains(msg, "tcp") {
+		t.Fatalf("unix pool error = %q, want pool/tcp mention", msg)
+	}
+}
+
+// TestRunPortPoolAddrConflict rejects --addr together with --ports.
+func TestRunPortPoolAddrConflict(t *testing.T) {
+	err := runContext(
+		context.Background(),
+		[]string{"serve", "--addr", "127.0.0.1:4000", "--ports", "4000", "--policy", "plain"},
+		strings.NewReader(""), io.Discard, io.Discard,
+	)
+	if err == nil {
+		t.Fatalf("--addr and --ports accepted together")
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, "addr") || !strings.Contains(msg, "ports") {
+		t.Fatalf("addr/ports conflict error = %q, want both flag names", msg)
+	}
+}
+
+// TestRunPortPoolBadPort rejects a non-numeric port in --ports.
+func TestRunPortPoolBadPort(t *testing.T) {
+	err := runContext(
+		context.Background(),
+		[]string{"serve", "--ports", "abc", "--policy", "plain"},
+		strings.NewReader(""), io.Discard, io.Discard,
+	)
+	if err == nil {
+		t.Fatalf("bad pool port accepted")
+	}
+	if !strings.Contains(err.Error(), "abc") {
+		t.Fatalf("bad pool port error = %q, want invalid abc", err.Error())
+	}
+}
+
+// TestRunPortPoolMissingTarget rejects dial with neither --addr nor --ports.
+func TestRunPortPoolMissingTarget(t *testing.T) {
+	err := runContext(
+		context.Background(),
+		[]string{"dial", "--policy", "plain"},
+		strings.NewReader(""), io.Discard, io.Discard,
+	)
+	if err == nil {
+		t.Fatalf("dial with no target accepted")
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, "addr") && !strings.Contains(msg, "ports") {
+		t.Fatalf("missing target error = %q, want addr/ports mention", msg)
+	}
+}
+
+// TestRunDialTimeoutPool bounds a dial to a pool with no live members.
+func TestRunDialTimeoutPool(t *testing.T) {
+	port := freeTCPPorts(t, 1)[0] // probed then closed, so it is dead
+	start := time.Now()
+
+	err := runContext(
+		context.Background(),
+		[]string{"dial", "--ports", port, "--policy", "plain", "--dial-timeout", "1s"},
+		strings.NewReader(""), io.Discard, io.Discard,
+	)
+	if err == nil {
+		t.Fatalf("dial to a dead pool succeeded")
+	}
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Fatalf("dead-pool dial took %s, want bounded <5s", elapsed)
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, "pool") && !strings.Contains(msg, "dial") {
+		t.Fatalf("dead-pool dial error = %q, want pool/dial mention", msg)
+	}
+}
+
+// --- Cobra CLI: serve, dial, seed-source ---
+
+// TestCobraServe runs the serve subcommand over TCP with --addr and checks
+// that the payload reaches the peer.
+func TestCobraServe(t *testing.T) {
+	dir := t.TempDir()
+	seedFile := filepath.Join(dir, "seed")
+	if err := os.WriteFile(seedFile, bytes.Repeat([]byte{0x3c}, 32), 0o600); err != nil {
+		t.Fatalf("write seed file: %v", err)
+	}
+	addr := freeTCPAddr(t)
+	payload := "cobra-serve-round-trip"
+
+	var served bytes.Buffer
+	serveDone := make(chan error, 1)
+	go func() {
+		serveDone <- run(
+			[]string{"serve", "--addr", addr, "--net", "tcp", "--policy", "otp", "--seed-file", seedFile},
+			strings.NewReader(payload), io.Discard, os.Stderr,
+		)
+	}()
+	time.Sleep(100 * time.Millisecond)
+
+	dialDone := make(chan error, 1)
+	go func() {
+		dialDone <- run(
+			[]string{"dial", "--addr", addr, "--net", "tcp", "--policy", "otp", "--seed-file", seedFile},
+			strings.NewReader(""), &served, os.Stderr,
+		)
+	}()
+
+	for name, ch := range map[string]chan error{"serve": serveDone, "dial": dialDone} {
+		select {
+		case err := <-ch:
+			if err != nil {
+				t.Fatalf("%s: %v", name, err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%s timeout", name)
+		}
+	}
+	if got := served.String(); got != payload {
+		t.Fatalf("serve round trip = %q, want %q", got, payload)
+	}
+}
+
+// TestCobraDial runs the dial subcommand over TCP with --addr and checks the
+// bytes the dialing side writes to stdout.
+func TestCobraDial(t *testing.T) {
+	addr := freeTCPAddr(t)
+	payload := "cobra-dial-round-trip"
+
+	var served bytes.Buffer
+	serveDone := make(chan error, 1)
+	go func() {
+		serveDone <- run(
+			[]string{"serve", "--addr", addr, "--net", "tcp", "--policy", "plain"},
+			strings.NewReader(payload), io.Discard, os.Stderr,
+		)
+	}()
+	time.Sleep(100 * time.Millisecond)
+
+	dialDone := make(chan error, 1)
+	go func() {
+		dialDone <- run(
+			[]string{"dial", "--addr", addr, "--net", "tcp", "--policy", "plain"},
+			strings.NewReader(""), &served, os.Stderr,
+		)
+	}()
+
+	for name, ch := range map[string]chan error{"serve": serveDone, "dial": dialDone} {
+		select {
+		case err := <-ch:
+			if err != nil {
+				t.Fatalf("%s: %v", name, err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%s timeout", name)
+		}
+	}
+	if got := served.String(); got != payload {
+		t.Fatalf("dial round trip = %q, want %q", got, payload)
+	}
+}
+
+// mockETSIServer is a mock key management entity speaking the ETSI GS QKD
+// 014 key routes.
+//
+// It answers POST /api/v1/keys/{peer}/enc_keys and
+// GET /api/v1/keys/{peer}/dec_keys?key_ID=... with one key in the standard
+// shape, and it records the request paths it saw so a test can check which
+// SAE the peer was named as.
+type mockETSIServer struct {
+	*httptest.Server
+
+	mu    sync.Mutex
+	paths []string
+}
+
+// newMockETSIServer starts a mock key management entity that answers with
+// material under keyID.
+func newMockETSIServer(t *testing.T, material []byte, keyID string) *mockETSIServer {
+	t.Helper()
+	m := &mockETSIServer{}
+	m.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		m.mu.Lock()
+		m.paths = append(m.paths, r.URL.Path)
+		m.mu.Unlock()
+
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/enc_keys"):
+			// The request route mints a key: it must ask for exactly one
+			// 256-bit key.
+			if !mockKeyRequestOK(r) {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			writeMockKey(w, keyID, material)
+		case strings.HasSuffix(r.URL.Path, "/dec_keys"):
+			writeMockKey(w, r.URL.Query().Get("key_ID"), material)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(m.Close)
+	return m
+}
+
+// requestPaths returns the request paths the mock has seen.
+func (m *mockETSIServer) requestPaths() []string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return append([]string(nil), m.paths...)
+}
+
+// mockKeyRequestOK reports whether the request body asks for exactly one
+// 256-bit key, which is the shape the ETSI route expects.
+func mockKeyRequestOK(r *http.Request) bool {
+	var body struct {
+		Number int `json:"number"`
+		Size   int `json:"size"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		return false
+	}
+	return body.Number == 1 && body.Size == 256
+}
+
+// writeMockKey writes one key in the ETSI GS QKD 014 response shape.
+func writeMockKey(w http.ResponseWriter, keyID string, material []byte) {
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"keys": []map[string]string{{
+			"key_ID": keyID,
+			"key":    base64.StdEncoding.EncodeToString(material),
+		}},
+	})
+}
+
+// readSeedFile reads a seed file written by seed-source.
+func readSeedFile(t *testing.T, filePath string) []byte {
+	t.Helper()
+	b, err := os.ReadFile(filePath)
+	if err != nil {
+		t.Fatalf("read seed file: %v", err)
+	}
+	return b
+}
+
+// readEvidence reads and decodes an evidence record written by seed-source.
+func readEvidence(t *testing.T, filePath string) seedlayer.Record {
+	t.Helper()
+	b, err := os.ReadFile(filePath)
+	if err != nil {
+		t.Fatalf("read evidence file: %v", err)
+	}
+	var rec seedlayer.Record
+	if err := json.Unmarshal(b, &rec); err != nil {
+		t.Fatalf("decode evidence file %q: %v", filePath, err)
+	}
+	return rec
+}
+
+// assertMode checks the permission bits of a file.
+func assertMode(t *testing.T, filePath string, want os.FileMode) {
+	t.Helper()
+	st, err := os.Stat(filePath)
+	if err != nil {
+		t.Fatalf("stat %s: %v", filePath, err)
+	}
+	if got := st.Mode().Perm(); got != want {
+		t.Errorf("%s mode = %v, want %v", filePath, got, want)
+	}
+}
+
+// assertNoSeedLeak fails when the seed material shows up in b, either as raw
+// bytes or hex encoded.
+func assertNoSeedLeak(t *testing.T, name string, b, seed []byte) {
+	t.Helper()
+	if len(seed) == 0 {
+		t.Fatal("the seed must not be empty")
+	}
+	if bytes.Contains(b, seed) {
+		t.Errorf("%s contains the raw seed bytes", name)
+	}
+	if bytes.Contains(b, []byte(fmt.Sprintf("%x", seed))) {
+		t.Errorf("%s contains the hex encoded seed", name)
+	}
+}
+
+// TestCobraSeedSourceQKD fetches a key from a mock key management entity and
+// checks the seed file, the evidence record, and the log.
+func TestCobraSeedSourceQKD(t *testing.T) {
+	material := bytes.Repeat([]byte{0xA5}, 32)
+	keyID := "3f2504e0-4f89-41d3-9a0c-0305e82c3301"
+	mock := newMockETSIServer(t, material, keyID)
+
+	dir := t.TempDir()
+	out := filepath.Join(dir, "seed")
+	evidence := filepath.Join(dir, "evidence.json")
+
+	var stderr bytes.Buffer
+	err := run(
+		[]string{
+			"seed-source",
+			"--source", "qkd",
+			"--kme-url", mock.URL,
+			"--sae", "sae-1",
+			"--peer-sae", "sae-2",
+			"--key-id", keyID,
+			"--out", out,
+			"--evidence-file", evidence,
+		},
+		strings.NewReader(""), io.Discard, &stderr,
+	)
+	if err != nil {
+		t.Fatalf("seed-source qkd: %v", err)
+	}
+
+	seed := readSeedFile(t, out)
+	if len(seed) != 32 {
+		t.Fatalf("seed length = %d, want 32", len(seed))
+	}
+	if !bytes.Equal(seed, material) {
+		t.Error("the seed must be the key material the kme returned")
+	}
+	assertMode(t, out, 0o600)
+
+	rec := readEvidence(t, evidence)
+	if rec.Source != "qkd" {
+		t.Errorf("evidence source = %q, want %q", rec.Source, "qkd")
+	}
+	if rec.Method != string(seedlayer.MethodQKD) {
+		t.Errorf("evidence method = %q, want %q", rec.Method, seedlayer.MethodQKD)
+	}
+	if rec.KeyID != keyID {
+		t.Errorf("evidence key id = %q, want %q", rec.KeyID, keyID)
+	}
+	if rec.KeySourceID != "sae-1" {
+		t.Errorf("evidence key source id = %q, want %q", rec.KeySourceID, "sae-1")
+	}
+	if !rec.Consumed {
+		t.Error("the evidence must record the key as consumed")
+	}
+	if rec.FallbackUsed {
+		t.Error("the evidence must not record a fallback")
+	}
+	if rec.SessionID == "" {
+		t.Error("the evidence must carry a session id")
+	}
+	if rec.Timestamp.IsZero() {
+		t.Error("the evidence must carry a timestamp")
+	}
+
+	evidenceBytes, err := os.ReadFile(evidence)
+	if err != nil {
+		t.Fatalf("read evidence file: %v", err)
+	}
+	assertNoSeedLeak(t, "evidence file", evidenceBytes, seed)
+	assertNoSeedLeak(t, "log", stderr.Bytes(), seed)
+
+	log := stderr.String()
+	if !strings.Contains(log, "source=qkd") {
+		t.Errorf("log missing the source: %q", log)
+	}
+	if !strings.Contains(log, "key_id="+keyID) {
+		t.Errorf("log missing the key id: %q", log)
+	}
+}
+
+// TestCobraSeedSourcePQC runs both sides of an ML-KEM-1024 exchange and
+// checks that they derive the same seed.
+func TestCobraSeedSourcePQC(t *testing.T) {
+	dir := t.TempDir()
+	private := filepath.Join(dir, "server.private")
+	public := filepath.Join(dir, "server.public")
+	ciphertext := filepath.Join(dir, "client.ciphertext")
+
+	_, fingerprint, err := seedlayer.PQCKeygen(seedlayer.PQCConfig{
+		PrivateKeyFile: private,
+		PublicKeyFile:  public,
+	})
+	if err != nil {
+		t.Fatalf("PQCKeygen: %v", err)
+	}
+
+	clientOut := filepath.Join(dir, "client.seed")
+	clientEvidence := filepath.Join(dir, "client.evidence.json")
+	err = run(
+		[]string{
+			"seed-source",
+			"--source", "pqc",
+			"--role", "client",
+			"--public-key-file", public,
+			"--ciphertext-file", ciphertext,
+			"--fingerprint", fingerprint,
+			"--out", clientOut,
+			"--evidence-file", clientEvidence,
+		},
+		strings.NewReader(""), io.Discard, io.Discard,
+	)
+	if err != nil {
+		t.Fatalf("seed-source pqc client: %v", err)
+	}
+
+	serverOut := filepath.Join(dir, "server.seed")
+	serverEvidence := filepath.Join(dir, "server.evidence.json")
+	err = run(
+		[]string{
+			"seed-source",
+			"--source", "pqc",
+			"--role", "server",
+			"--private-key-file", private,
+			"--ciphertext-file", ciphertext,
+			"--out", serverOut,
+			"--evidence-file", serverEvidence,
+		},
+		strings.NewReader(""), io.Discard, io.Discard,
+	)
+	if err != nil {
+		t.Fatalf("seed-source pqc server: %v", err)
+	}
+
+	clientSeed := readSeedFile(t, clientOut)
+	serverSeed := readSeedFile(t, serverOut)
+	if len(clientSeed) != 32 || len(serverSeed) != 32 {
+		t.Fatalf("seed lengths = %d and %d, want 32 and 32", len(clientSeed), len(serverSeed))
+	}
+	if !bytes.Equal(clientSeed, serverSeed) {
+		t.Fatal("the client and the server must derive the same seed")
+	}
+	assertMode(t, clientOut, 0o600)
+	assertMode(t, serverOut, 0o600)
+
+	for _, filePath := range []string{clientEvidence, serverEvidence} {
+		rec := readEvidence(t, filePath)
+		if rec.Source != "pqc" {
+			t.Errorf("%s source = %q, want %q", filePath, rec.Source, "pqc")
+		}
+		if rec.Method != string(seedlayer.MethodPQC) {
+			t.Errorf("%s method = %q, want %q", filePath, rec.Method, seedlayer.MethodPQC)
+		}
+		if rec.KeyFingerprint != fingerprint {
+			t.Errorf("%s fingerprint = %q, want %q", filePath, rec.KeyFingerprint, fingerprint)
+		}
+		evidenceBytes, err := os.ReadFile(filePath)
+		if err != nil {
+			t.Fatalf("read evidence file: %v", err)
+		}
+		assertNoSeedLeak(t, filePath, evidenceBytes, clientSeed)
+	}
+}
+
+// TestCobraSeedSourceHybrid combines QKD key material with an ML-KEM-1024
+// shared secret and checks the seed file, the evidence record, and the log.
+func TestCobraSeedSourceHybrid(t *testing.T) {
+	material := bytes.Repeat([]byte{0x5A}, 32)
+	keyID := "9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d"
+	mock := newMockETSIServer(t, material, keyID)
+
+	dir := t.TempDir()
+	private := filepath.Join(dir, "server.private")
+	public := filepath.Join(dir, "server.public")
+	ciphertext := filepath.Join(dir, "client.ciphertext")
+
+	_, fingerprint, err := seedlayer.PQCKeygen(seedlayer.PQCConfig{
+		PrivateKeyFile: private,
+		PublicKeyFile:  public,
+	})
+	if err != nil {
+		t.Fatalf("PQCKeygen: %v", err)
+	}
+
+	out := filepath.Join(dir, "seed")
+	evidence := filepath.Join(dir, "evidence.json")
+
+	var stderr bytes.Buffer
+	err = run(
+		[]string{
+			"seed-source",
+			"--source", "hybrid",
+			"--kme-url", mock.URL,
+			"--sae", "sae-hybrid",
+			"--peer-sae", "sae-peer",
+			"--key-id", keyID,
+			"--role", "client",
+			"--public-key-file", public,
+			"--ciphertext-file", ciphertext,
+			"--fingerprint", fingerprint,
+			"--hash", "sha512",
+			"--out", out,
+			"--evidence-file", evidence,
+		},
+		strings.NewReader(""), io.Discard, &stderr,
+	)
+	if err != nil {
+		t.Fatalf("seed-source hybrid: %v", err)
+	}
+
+	seed := readSeedFile(t, out)
+	if len(seed) != 32 {
+		t.Fatalf("seed length = %d, want 32", len(seed))
+	}
+	if bytes.Equal(seed, material) {
+		t.Error("the hybrid seed must not be the qkd half alone")
+	}
+	assertMode(t, out, 0o600)
+
+	rec := readEvidence(t, evidence)
+	if rec.Source != "hybrid" {
+		t.Errorf("evidence source = %q, want %q", rec.Source, "hybrid")
+	}
+	if rec.Method != string(seedlayer.MethodHybrid) {
+		t.Errorf("evidence method = %q, want %q", rec.Method, seedlayer.MethodHybrid)
+	}
+	if rec.KeyID != keyID {
+		t.Errorf("evidence key id = %q, want %q", rec.KeyID, keyID)
+	}
+	if rec.KeySourceID != "sae-hybrid" {
+		t.Errorf("evidence key source id = %q, want %q", rec.KeySourceID, "sae-hybrid")
+	}
+	if rec.KeyFingerprint != fingerprint {
+		t.Errorf("evidence fingerprint = %q, want %q", rec.KeyFingerprint, fingerprint)
+	}
+
+	evidenceBytes, err := os.ReadFile(evidence)
+	if err != nil {
+		t.Fatalf("read evidence file: %v", err)
+	}
+	assertNoSeedLeak(t, "evidence file", evidenceBytes, seed)
+	assertNoSeedLeak(t, "log", stderr.Bytes(), seed)
+}
+
+// TestCobraHelp checks that the help text describes the new command tree and
+// the seed-source flags.
+func TestCobraHelp(t *testing.T) {
+	var rootHelp bytes.Buffer
+	err := run([]string{"--help"}, strings.NewReader(""), io.Discard, &rootHelp)
+	if !errors.Is(err, flag.ErrHelp) {
+		t.Fatalf("burrow --help = %v, want flag.ErrHelp", err)
+	}
+	for _, want := range []string{"serve", "dial", "seed-source", "keygen", "--policy", "--seed-file", "--mtu"} {
+		if !strings.Contains(rootHelp.String(), want) {
+			t.Errorf("root help missing %q:\n%s", want, rootHelp.String())
+		}
+	}
+
+	var seedHelp bytes.Buffer
+	err = run([]string{"seed-source", "--help"}, strings.NewReader(""), io.Discard, &seedHelp)
+	if !errors.Is(err, flag.ErrHelp) {
+		t.Fatalf("seed-source --help = %v, want flag.ErrHelp", err)
+	}
+	for _, want := range []string{
+		"--source", "--out", "--evidence-file",
+		"--kme-url", "--sae", "--peer-sae", "--key-id", "--kme-ca", "--kme-cert", "--kme-key",
+		"--role", "--public-key-file", "--private-key-file", "--ciphertext-file",
+		"--fingerprint", "--kem", "--hash", "--timeout",
+	} {
+		if !strings.Contains(seedHelp.String(), want) {
+			t.Errorf("seed-source help missing %q:\n%s", want, seedHelp.String())
+		}
+	}
+
+	var keygenHelp bytes.Buffer
+	err = run([]string{"keygen", "--help"}, strings.NewReader(""), io.Discard, &keygenHelp)
+	if !errors.Is(err, flag.ErrHelp) {
+		t.Fatalf("keygen --help = %v, want flag.ErrHelp", err)
+	}
+	for _, want := range []string{"--private-key-file", "--public-key-file", "--kem"} {
+		if !strings.Contains(keygenHelp.String(), want) {
+			t.Errorf("keygen help missing %q:\n%s", want, keygenHelp.String())
+		}
+	}
+}
+
+// TestCobraExistingFlags checks that the serve and dial flags still validate
+// the way they did before the Cobra restructure.
+func TestCobraExistingFlags(t *testing.T) {
+	cases := []struct {
+		name string
+		args []string
+	}{
+		{"addr and ports", []string{"serve", "--addr", "127.0.0.1:4000", "--ports", "4000", "--policy", "plain"}},
+		{"unix pool", []string{"serve", "--ports", "4000", "--net", "unix", "--policy", "plain"}},
+		{"missing target", []string{"dial", "--policy", "plain"}},
+		{"negative read timeout", []string{"serve", "--addr", "x", "--read-timeout", "-1s"}},
+		{"negative write timeout", []string{"serve", "--addr", "x", "--write-timeout", "-1s"}},
+		{"negative dial timeout", []string{"dial", "--addr", "x", "--dial-timeout", "-1s"}},
+		{"negative mtu", []string{"serve", "--addr", "x", "--mtu", "-1"}},
+		{"over max mtu", []string{"serve", "--addr", "x", "--policy", "plain", "--net", "unix", "--mtu", "16777217"}},
+		{"missing seed", []string{"serve", "--addr", "x", "--policy", "otp"}},
+		{"unknown flag", []string{"serve", "--bogus"}},
+	}
+	for _, tc := range cases {
+		if err := run(tc.args, strings.NewReader(""), io.Discard, io.Discard); err == nil {
+			t.Errorf("%s: accepted an invalid combination", tc.name)
+		}
+	}
+}
+
+// TestCobraSeedSourceRequiredFlags checks that seed-source refuses to run
+// without the flags it cannot work without.
+func TestCobraSeedSourceRequiredFlags(t *testing.T) {
+	dir := t.TempDir()
+	cases := []struct {
+		name string
+		args []string
+	}{
+		{"missing source", []string{"seed-source", "--out", filepath.Join(dir, "seed")}},
+		{"missing out", []string{"seed-source", "--source", "qkd"}},
+		{"unknown source", []string{"seed-source", "--source", "magic", "--out", filepath.Join(dir, "seed")}},
+		{"qkd without kme url", []string{"seed-source", "--source", "qkd", "--peer-sae", "sae-2", "--key-id", "k", "--out", filepath.Join(dir, "seed")}},
+		{"qkd without peer sae", []string{"seed-source", "--source", "qkd", "--kme-url", "https://kme.example", "--out", filepath.Join(dir, "seed")}},
+		{"hybrid without peer sae", []string{
+			"seed-source", "--source", "hybrid",
+			"--kme-url", "https://kme.example", "--key-id", "k",
+			"--role", "client", "--public-key-file", "pub", "--ciphertext-file", "ct",
+			"--fingerprint", "aa",
+			"--out", filepath.Join(dir, "seed"),
+		}},
+		{"pqc without role", []string{"seed-source", "--source", "pqc", "--out", filepath.Join(dir, "seed")}},
+		{"pqc client without fingerprint", []string{
+			"seed-source", "--source", "pqc", "--role", "client",
+			"--public-key-file", "pub", "--ciphertext-file", "ct",
+			"--out", filepath.Join(dir, "seed"),
+		}},
+		{"unknown role", []string{"seed-source", "--source", "pqc", "--role", "broker", "--out", filepath.Join(dir, "seed")}},
+		{"unknown hash", []string{
+			"seed-source", "--source", "hybrid", "--hash", "sha1",
+			"--kme-url", "https://kme.example", "--peer-sae", "sae-2", "--key-id", "k",
+			"--role", "client", "--public-key-file", "pub", "--ciphertext-file", "ct",
+			"--fingerprint", "aa",
+			"--out", filepath.Join(dir, "seed"),
+		}},
+	}
+	for _, tc := range cases {
+		err := run(tc.args, strings.NewReader(""), io.Discard, io.Discard)
+		if err == nil {
+			t.Errorf("%s: accepted an invalid combination", tc.name)
+			continue
+		}
+		if _, statErr := os.Stat(filepath.Join(dir, "seed")); statErr == nil {
+			t.Errorf("%s: wrote a seed file for an invalid invocation", tc.name)
+		}
+	}
+}
+
+// --- Phase L: keygen and the ETSI GS QKD 014 request/fetch paths ---
+
+// TestCobraKeygen runs the keygen subcommand and checks the file modes, the
+// fingerprint on stderr, and that no key material leaks.
+func TestCobraKeygen(t *testing.T) {
+	dir := t.TempDir()
+	private := filepath.Join(dir, "server.private")
+	public := filepath.Join(dir, "server.public")
+
+	var stderr bytes.Buffer
+	err := run(
+		[]string{
+			"keygen",
+			"--private-key-file", private,
+			"--public-key-file", public,
+		},
+		strings.NewReader(""), io.Discard, &stderr,
+	)
+	if err != nil {
+		t.Fatalf("keygen: %v", err)
+	}
+
+	if _, statErr := os.Stat(private); statErr != nil {
+		t.Fatalf("private key file: %v", statErr)
+	}
+	if _, statErr := os.Stat(public); statErr != nil {
+		t.Fatalf("public key file: %v", statErr)
+	}
+	assertMode(t, private, 0o600)
+	assertMode(t, public, 0o644)
+
+	privateBytes, err := os.ReadFile(private)
+	if err != nil {
+		t.Fatalf("read private key: %v", err)
+	}
+	publicBytes, err := os.ReadFile(public)
+	if err != nil {
+		t.Fatalf("read public key: %v", err)
+	}
+	if len(privateBytes) == 0 || len(publicBytes) == 0 {
+		t.Fatal("keygen wrote an empty key file")
+	}
+
+	// The fingerprint of the public key is what the peer pins, and it is the
+	// only thing the command prints.
+	fingerprint := seedlayer.Fingerprint(publicBytes)
+	log := stderr.String()
+	if !strings.Contains(log, "fingerprint="+fingerprint) {
+		t.Errorf("log missing the fingerprint %q: %q", fingerprint, log)
+	}
+
+	// Neither file carries the other key, and the log carries no key
+	// material at all.
+	if bytes.Contains(publicBytes, privateBytes) {
+		t.Error("the public key file contains the private key bytes")
+	}
+	if bytes.Contains(privateBytes, publicBytes) {
+		t.Error("the private key file contains the public key bytes")
+	}
+	assertNoSeedLeak(t, "log", stderr.Bytes(), privateBytes)
+	assertNoSeedLeak(t, "log", stderr.Bytes(), publicBytes)
+}
+
+// TestCobraSeedSourceQKDRequest asks the KME to mint a key (empty --key-id)
+// and checks that the seed and the evidence carry the key ID it assigned.
+func TestCobraSeedSourceQKDRequest(t *testing.T) {
+	material := bytes.Repeat([]byte{0xA5}, 32)
+	keyID := "1b4e28ba-2fa1-4d1d-883f-8b9f6b3a1f6c"
+	mock := newMockETSIServer(t, material, keyID)
+
+	dir := t.TempDir()
+	out := filepath.Join(dir, "seed")
+	evidence := filepath.Join(dir, "evidence.json")
+
+	var stderr bytes.Buffer
+	err := run(
+		[]string{
+			"seed-source",
+			"--source", "qkd",
+			"--kme-url", mock.URL,
+			"--sae", "sae-1",
+			"--peer-sae", "sae-2",
+			"--out", out,
+			"--evidence-file", evidence,
+		},
+		strings.NewReader(""), io.Discard, &stderr,
+	)
+	if err != nil {
+		t.Fatalf("seed-source qkd request: %v", err)
+	}
+
+	seed := readSeedFile(t, out)
+	if len(seed) != 32 {
+		t.Fatalf("seed length = %d, want 32", len(seed))
+	}
+	if !bytes.Equal(seed, material) {
+		t.Error("the seed must be the key material the kme returned")
+	}
+	assertMode(t, out, 0o600)
+
+	rec := readEvidence(t, evidence)
+	if rec.Source != "qkd" {
+		t.Errorf("evidence source = %q, want %q", rec.Source, "qkd")
+	}
+	if rec.Method != string(seedlayer.MethodQKD) {
+		t.Errorf("evidence method = %q, want %q", rec.Method, seedlayer.MethodQKD)
+	}
+	if rec.KeyID != keyID {
+		t.Errorf("evidence key id = %q, want %q", rec.KeyID, keyID)
+	}
+	if rec.KeySourceID != "sae-1" {
+		t.Errorf("evidence key source id = %q, want %q", rec.KeySourceID, "sae-1")
+	}
+	if !rec.Consumed {
+		t.Error("the evidence must record the key as consumed")
+	}
+	if rec.FallbackUsed {
+		t.Error("the evidence must not record a fallback")
+	}
+	if rec.SessionID == "" {
+		t.Error("the evidence must carry a session id")
+	}
+	if rec.Timestamp.IsZero() {
+		t.Error("the evidence must carry a timestamp")
+	}
+
+	// The request names the peer SAE in the path.
+	if !containsPath(mock.requestPaths(), "/api/v1/keys/sae-2/enc_keys") {
+		t.Errorf("the kme was not asked for the peer sae: %v", mock.requestPaths())
+	}
+
+	evidenceBytes, err := os.ReadFile(evidence)
+	if err != nil {
+		t.Fatalf("read evidence file: %v", err)
+	}
+	assertNoSeedLeak(t, "evidence file", evidenceBytes, seed)
+	assertNoSeedLeak(t, "log", stderr.Bytes(), seed)
+
+	log := stderr.String()
+	if !strings.Contains(log, "source=qkd") {
+		t.Errorf("log missing the source: %q", log)
+	}
+	if !strings.Contains(log, "key_id="+keyID) {
+		t.Errorf("log missing the key id the kme assigned: %q", log)
+	}
+}
+
+// TestCobraSeedSourceQKDFetch fetches a key by ID (--key-id set) and checks
+// that the seed and the evidence carry that ID.
+func TestCobraSeedSourceQKDFetch(t *testing.T) {
+	material := bytes.Repeat([]byte{0x5A}, 32)
+	keyID := "2c5f3d1e-8b7a-4f2c-9d0e-3a4b5c6d7e8f"
+	mock := newMockETSIServer(t, material, keyID)
+
+	dir := t.TempDir()
+	out := filepath.Join(dir, "seed")
+	evidence := filepath.Join(dir, "evidence.json")
+
+	var stderr bytes.Buffer
+	err := run(
+		[]string{
+			"seed-source",
+			"--source", "qkd",
+			"--kme-url", mock.URL,
+			"--sae", "sae-2",
+			"--peer-sae", "sae-1",
+			"--key-id", keyID,
+			"--out", out,
+			"--evidence-file", evidence,
+		},
+		strings.NewReader(""), io.Discard, &stderr,
+	)
+	if err != nil {
+		t.Fatalf("seed-source qkd fetch: %v", err)
+	}
+
+	seed := readSeedFile(t, out)
+	if len(seed) != 32 {
+		t.Fatalf("seed length = %d, want 32", len(seed))
+	}
+	if !bytes.Equal(seed, material) {
+		t.Error("the seed must be the key material the kme returned")
+	}
+	assertMode(t, out, 0o600)
+
+	rec := readEvidence(t, evidence)
+	if rec.Source != "qkd" {
+		t.Errorf("evidence source = %q, want %q", rec.Source, "qkd")
+	}
+	if rec.Method != string(seedlayer.MethodQKD) {
+		t.Errorf("evidence method = %q, want %q", rec.Method, seedlayer.MethodQKD)
+	}
+	if rec.KeyID != keyID {
+		t.Errorf("evidence key id = %q, want %q", rec.KeyID, keyID)
+	}
+	if rec.KeySourceID != "sae-2" {
+		t.Errorf("evidence key source id = %q, want %q", rec.KeySourceID, "sae-2")
+	}
+	if !rec.Consumed {
+		t.Error("the evidence must record the key as consumed")
+	}
+
+	// The fetch names the peer SAE in the path.
+	if !containsPath(mock.requestPaths(), "/api/v1/keys/sae-1/dec_keys") {
+		t.Errorf("the kme was not asked for the peer sae: %v", mock.requestPaths())
+	}
+
+	evidenceBytes, err := os.ReadFile(evidence)
+	if err != nil {
+		t.Fatalf("read evidence file: %v", err)
+	}
+	assertNoSeedLeak(t, "evidence file", evidenceBytes, seed)
+	assertNoSeedLeak(t, "log", stderr.Bytes(), seed)
+}
+
+// TestCobraSeedSourcePeerSAERequired checks that a qkd source without
+// --peer-sae fails before the key management entity is contacted.
+func TestCobraSeedSourcePeerSAERequired(t *testing.T) {
+	mock := newMockETSIServer(t, bytes.Repeat([]byte{0x11}, 32), "6f1a2b3c-4d5e-6f70-8192-a3b4c5d6e7f8")
+
+	dir := t.TempDir()
+	out := filepath.Join(dir, "seed")
+
+	err := run(
+		[]string{
+			"seed-source",
+			"--source", "qkd",
+			"--kme-url", mock.URL,
+			"--sae", "sae-1",
+			"--out", out,
+		},
+		strings.NewReader(""), io.Discard, io.Discard,
+	)
+	if err == nil {
+		t.Fatal("seed-source accepted a qkd source without --peer-sae")
+	}
+	if !strings.Contains(err.Error(), "peer-sae") {
+		t.Errorf("error = %q, want a peer-sae mention", err.Error())
+	}
+	if _, statErr := os.Stat(out); statErr == nil {
+		t.Error("a rejected invocation wrote a seed file")
+	}
+	if paths := mock.requestPaths(); len(paths) != 0 {
+		t.Errorf("a rejected invocation reached the kme: %v", paths)
+	}
+}
+
+// TestCobraSeedSourceHybridRequestFetch runs the hybrid source with a QKD
+// half that requests a key and a PQC half generated locally.
+func TestCobraSeedSourceHybridRequestFetch(t *testing.T) {
+	material := bytes.Repeat([]byte{0x7C}, 32)
+	keyID := "7d2e3f4a-5b6c-7d8e-9f0a-1b2c3d4e5f60"
+	mock := newMockETSIServer(t, material, keyID)
+
+	dir := t.TempDir()
+	private := filepath.Join(dir, "server.private")
+	public := filepath.Join(dir, "server.public")
+
+	_, fingerprint, err := seedlayer.PQCKeygen(seedlayer.PQCConfig{
+		PrivateKeyFile: private,
+		PublicKeyFile:  public,
+	})
+	if err != nil {
+		t.Fatalf("PQCKeygen: %v", err)
+	}
+
+	out := filepath.Join(dir, "seed")
+	evidence := filepath.Join(dir, "evidence.json")
+
+	var stderr bytes.Buffer
+	err = run(
+		[]string{
+			"seed-source",
+			"--source", "hybrid",
+			"--kme-url", mock.URL,
+			"--sae", "sae-1",
+			"--peer-sae", "sae-2",
+			"--role", "client",
+			"--public-key-file", public,
+			"--ciphertext-file", filepath.Join(dir, "client.ciphertext"),
+			"--fingerprint", fingerprint,
+			"--out", out,
+			"--evidence-file", evidence,
+		},
+		strings.NewReader(""), io.Discard, &stderr,
+	)
+	if err != nil {
+		t.Fatalf("seed-source hybrid request: %v", err)
+	}
+
+	seed := readSeedFile(t, out)
+	if len(seed) != 32 {
+		t.Fatalf("seed length = %d, want 32", len(seed))
+	}
+	if bytes.Equal(seed, material) {
+		t.Error("the hybrid seed must not be the qkd half alone")
+	}
+	assertMode(t, out, 0o600)
+
+	rec := readEvidence(t, evidence)
+	if rec.Source != "hybrid" {
+		t.Errorf("evidence source = %q, want %q", rec.Source, "hybrid")
+	}
+	if rec.Method != string(seedlayer.MethodHybrid) {
+		t.Errorf("evidence method = %q, want %q", rec.Method, seedlayer.MethodHybrid)
+	}
+	// The KME assigned the key ID, and the hybrid seed keeps it.
+	if rec.KeyID != keyID {
+		t.Errorf("evidence key id = %q, want %q", rec.KeyID, keyID)
+	}
+	if rec.KeySourceID != "sae-1" {
+		t.Errorf("evidence key source id = %q, want %q", rec.KeySourceID, "sae-1")
+	}
+	if rec.KeyFingerprint != fingerprint {
+		t.Errorf("evidence fingerprint = %q, want %q", rec.KeyFingerprint, fingerprint)
+	}
+
+	if !containsPath(mock.requestPaths(), "/api/v1/keys/sae-2/enc_keys") {
+		t.Errorf("the kme was not asked for the peer sae: %v", mock.requestPaths())
+	}
+
+	evidenceBytes, err := os.ReadFile(evidence)
+	if err != nil {
+		t.Fatalf("read evidence file: %v", err)
+	}
+	assertNoSeedLeak(t, "evidence file", evidenceBytes, seed)
+	assertNoSeedLeak(t, "log", stderr.Bytes(), seed)
+}
+
+// containsPath reports whether paths holds want.
+func containsPath(paths []string, want string) bool {
+	for _, p := range paths {
+		if p == want {
+			return true
+		}
+	}
+	return false
+}

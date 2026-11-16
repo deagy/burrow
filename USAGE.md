@@ -1,0 +1,349 @@
+---
+type: usage-guide
+project: burrow
+created: 2026-11-16
+updated: 2026-11-16
+status: current through Phase L (`fd053de`)
+tags: ["#burrow", "#usage", "#cli", "#qkd", "#pqc", "#tunnel"]
+---
+
+# burrow usage
+
+burrow is a Go module with two halves:
+
+- A **library**: deterministic seed expansion (`expand`), a one-time-pad transform (`otp`), a framed encrypted tunnel (`tunnel`), optional seed sources (`seedlayer`), and an ETSI GS QKD 014 client (`etsi`).
+- A **CLI**: `tunnel`, a Cobra command that forwards stdio through an encrypted point-to-point connection and derives its seed from a file, a QKD key, an ML-KEM-1024 shared secret, or a hybrid of both.
+
+This guide covers the CLI end to end. For package internals, see `README.md`, `tunnel/README.md`, `PROJECT-OVERVIEW.md`, `SPEC-K.md`, and `SPEC-L.md`.
+
+## Build
+
+From the repository root:
+
+```bash
+go build -o burrow ./cmd/burrow
+```
+
+The binary is `burrow`. `go run ./cmd/burrow` works too.
+
+The library packages (`expand`, `otp`, `tunnel`, `seedlayer`, `etsi`) are stdlib-only. The CLI uses Cobra, a deliberate CLI-only dependency exception.
+
+## Command tree
+
+```
+burrow
+  serve        Listen for a tunnel connection
+  dial         Connect to a tunnel and forward stdio
+  seed-source  Derive a seed from QKD, PQC, or hybrid material
+  keygen       Generate an ML-KEM-1024 keypair
+```
+
+Help goes to stderr. `burrow --help` and `<command> --help` print the flags.
+
+## Quickstart: a static seed over TCP
+
+1. Put 32 random bytes in a file:
+
+```bash
+head -c 32 /dev/urandom > seed.bin
+chmod 600 seed.bin
+```
+
+2. Start the server:
+
+```bash
+./burrow serve --addr 127.0.0.1:9000 --policy aesgcm --seed-file seed.bin
+```
+
+3. Start the client on another terminal or host:
+
+```bash
+./burrow dial --addr 127.0.0.1:9000 --policy aesgcm --seed-file seed.bin
+```
+
+Both sides need the same policy and the same seed. `serve` listens, `dial` connects, and each forwards its stdin through the tunnel to the peer's stdout.
+
+### Where the seed can come from
+
+| Source | Flag | Notes |
+|---|---|---|
+| Raw file | `--seed-file PATH` | preferred; mode 0600 recommended |
+| Hex string | `--seed HEX` | legacy; visible in the process table |
+| Environment | `SEED_ENV` | raw bytes; overrides `--seed` |
+| QKD key | `burrow seed-source --source qkd` | ETSI GS QKD 014 |
+| PQC shared secret | `burrow seed-source --source pqc` | ML-KEM-1024 |
+| Hybrid | `burrow seed-source --source hybrid` | QKD + PQC through HKDF |
+
+`serve` and `dial` never fetch QKD or PQC material themselves. They read a seed file produced by `seed-source`.
+
+## Choose a policy
+
+| Policy | Cipher | Overhead | Seed required |
+|---|---|---|---|
+| `plain` | identity | 0 | no |
+| `otp` | XOR with a continuous role-aware pad | 0 | yes |
+| `aesgcm` | AES-256-GCM, random 12-byte nonce per frame | 28 | yes |
+
+`--policy` selects the cipher; the default is `otp`. `aesgcm` is the only CNSA 2.0 profile. `otp` and `plain` are not. The opcode byte is authenticated under `aesgcm`; under `plain` and `otp` it is cleartext.
+
+`--mtu N` caps plaintext per frame. `0` means no explicit cap (`io.Copy` chunking). A positive value is validated against `MaxFrame` minus the cipher overhead.
+
+## Single address or port pool
+
+### Single address
+
+```bash
+./burrow serve --addr 127.0.0.1:9000 --policy aesgcm --seed-file seed.bin
+./burrow dial  --addr 127.0.0.1:9000 --policy aesgcm --seed-file seed.bin
+```
+
+### TCP port pool
+
+```bash
+./burrow serve --ports 4000,4001,4002 --host 127.0.0.1 --policy aesgcm --seed-file seed.bin
+./burrow dial  --ports 4000,4001,4002 --host 127.0.0.1 --policy aesgcm --seed-file seed.bin
+```
+
+Rules:
+
+- `--addr` and `--ports` are mutually exclusive.
+- `--ports` requires `--net tcp`; `--net unix` rejects a pool.
+- Ports must be unique, in `1..65535`, and the pool is capped at 64 members.
+- The server binds every member, accepts the first connection, then closes the unused listeners.
+- The client picks a member with `crypto/rand` and tries each member at most once, bounded by `--dial-timeout` (default 10 s).
+- A pool is obscurity against a one-port sniffer, not cryptographic secrecy. An attacker watching every member still sees the session.
+- One pool invocation serves one session. A repeated-session loop needs a new key per session.
+
+### Unix transport
+
+```bash
+./burrow serve --net unix --addr /tmp/tunnel.sock --policy aesgcm --seed-file seed.bin
+./burrow dial  --net unix --addr /tmp/tunnel.sock --policy aesgcm --seed-file seed.bin
+```
+
+`--ports` is rejected with `--net unix` because Unix transports use paths, not ports.
+
+## Seed sources
+
+`seed-source` writes a 32-byte seed file (mode 0600) and, optionally, a JSON evidence record. The seed material is never logged.
+
+```bash
+burrow seed-source --source qkd|pqc|hybrid --out PATH [--evidence-file PATH]
+```
+
+### QKD: ETSI GS QKD 014
+
+The QKD source speaks the standard's two routes over mutual TLS:
+
+| Route | Method | URL |
+|---|---|---|
+| Get key | POST | `https://{KME}/api/v1/keys/{peer_sae}/enc_keys` |
+| Get key with key ID | GET | `https://{KME}/api/v1/keys/{peer_sae}/dec_keys?key_ID={uuid}` |
+
+Request body:
+
+```json
+{"number": 1, "size": 256}
+```
+
+`size` is in bits; 256 bits is the 32-byte tunnel seed. The response is:
+
+```json
+{"keys": [{"key_ID": "<uuid>", "key": "<base64 of 32 bytes>"}]}
+```
+
+Exactly one key is requested and exactly one key must come back. A count other than one, a key ID that is not a UUID, material that is not exactly 32 bytes, and any status other than 200 all fail closed.
+
+#### Flags
+
+| Flag | Meaning |
+|---|---|
+| `--kme-url` | local KME base URL, e.g. `https://alicekme` |
+| `--sae` | local SAE ID, the CN of the client certificate |
+| `--peer-sae` | peer SAE ID, named in the URL path |
+| `--key-id` | key ID to fetch; empty asks the KME to mint a new key |
+| `--kme-ca` | PEM file with the CA that signs the KME certificate |
+| `--kme-cert` | PEM client certificate |
+| `--kme-key` | PEM private key for the client certificate |
+| `--timeout` | per-request timeout (default 10 s) |
+
+`--peer-sae` is required. `--kme-cert` and `--kme-key` must be given together; an `https://` URL requires them. A plain `http://` URL is lab-only and warned.
+
+#### Request a new key (master side)
+
+```bash
+burrow seed-source --source qkd \
+  --kme-url https://alicekme \
+  --kme-ca ca.pem --kme-cert enc-a.pem --kme-key enc-a.key \
+  --sae enc-a --peer-sae enc-b \
+  --out seed.bin --evidence-file evidence.json
+```
+
+The KME assigns the key ID. It appears in the log line and in the evidence record.
+
+#### Fetch the same key (slave side)
+
+```bash
+burrow seed-source --source qkd \
+  --kme-url https://bobkme \
+  --kme-ca ca.pem --kme-cert enc-b.pem --kme-key enc-b.key \
+  --sae enc-b --peer-sae enc-a \
+  --key-id 550e8400-e29b-41d4-a716-446655440000 \
+  --out seed.bin --evidence-file evidence.json
+```
+
+The key ID is out of band: copy it from the master's log or evidence file.
+
+One key serves one session. The layer rejects a second fetch of the same key ID and zeroizes the seed material once the tunnel seed is derived.
+
+### PQC: ML-KEM-1024
+
+Generate a keypair first:
+
+```bash
+burrow keygen --private-key-file server.private --public-key-file server.public
+```
+
+The private key is written mode 0600, the public key mode 0644, and the SHA-384 fingerprint of the public key is printed to stderr. The key material is never printed.
+
+The client side then encapsulates against the server's public key:
+
+```bash
+burrow seed-source --source pqc \
+  --role client \
+  --public-key-file server.public \
+  --fingerprint <sha384 hex from keygen> \
+  --ciphertext-file client.ct \
+  --out seed.bin --evidence-file evidence.json
+```
+
+The server side decapsulates the ciphertext:
+
+```bash
+burrow seed-source --source pqc \
+  --role server \
+  --private-key-file server.private \
+  --ciphertext-file client.ct \
+  --out seed.bin --evidence-file evidence.json
+```
+
+The public key, private key, and ciphertext are exchanged out of band. The fingerprint is the trust anchor: the client refuses to encapsulate against a public key whose SHA-384 hex does not match.
+
+### Hybrid: QKD + PQC
+
+```bash
+burrow seed-source --source hybrid \
+  --kme-url https://alicekme \
+  --kme-ca ca.pem --kme-cert enc-a.pem --kme-key enc-a.key \
+  --sae enc-a --peer-sae enc-b \
+  --role server \
+  --private-key-file server.private \
+  --ciphertext-file client.ct \
+  --hash sha384 \
+  --out seed.bin --evidence-file evidence.json
+```
+
+Both halves are required. A missing QKD or PQC half is an error; the source never silently downgrades. The halves are combined with HKDF (`--hash sha384` or `sha512`, default `sha384`) over the concatenated material.
+
+## Evidence records
+
+`--evidence-file PATH` writes a JSON record beside the seed:
+
+```json
+{
+  "source": "qkd",
+  "method": "qkd",
+  "key_id": "550e8400-e29b-41d4-a716-446655440000",
+  "key_source_id": "enc-a",
+  "session_id": "e5f1c2d3-4a5b-4c6d-8e9f-0a1b2c3d4e5f",
+  "key_fingerprint": "d0dc7aa8b6c94f1a2b3c4d5e6f708192a3b4c5d6e7f80912a3b4c5d6e7f80912",
+  "consumed": true,
+  "fallback_used": false,
+  "compliance_profile": "CNSA 2.0",
+  "timestamp": "2026-11-16T22:00:00Z"
+}
+```
+
+The record never carries seed material. `compliance_profile` is `CNSA 2.0` for `aesgcm`, `non-CNSA` for `otp`, and `none` for `plain`.
+
+## Timeouts
+
+| Flag | Bounds |
+|---|---|
+| `--read-timeout` | per-frame read deadline |
+| `--write-timeout` | per-frame write deadline |
+| `--dial-timeout` | overall pool dial budget (default 10 s) |
+| `--timeout` (seed-source) | one KME or key request |
+
+Zero disables a timeout. `--dial-timeout` bounds the pool attempt, not the session.
+
+## Security notes
+
+- `aesgcm` is the CNSA 2.0 profile. `otp` and `plain` are not.
+- A port pool defeats a one-port sniffer only. It is obscurity, not secrecy.
+- A live `Conn` never hops ports mid-session.
+- QKD keys are one per session and zeroized after the seed is derived.
+- The evidence record and logs name the source, method, key ID, and fingerprint. They never name the seed.
+- `plain` ignores the seed for the cipher and uses a zero MAC key; two `plain` peers with different seeds still handshake.
+
+## Library usage
+
+### expand
+
+```go
+key, _ := expand.Expand([]byte("my-passphrase"), 32)
+enc, _ := expand.ExpandWithInfo(seed, []byte("encryption-key"), 32)
+```
+
+### tunnel
+
+```go
+c, err := tunnel.NewConnWithPolicy(rw, tunnel.NewPolicy(), "aesgcm", seed, true)
+err = c.Handshake()
+```
+
+### seedlayer
+
+```go
+seed, err := seedlayer.QKDRequest(ctx, cfg, requester)
+seed, err := seedlayer.QKDSeed(ctx, cfg, kme)
+seed, err := seedlayer.PQCSeed(ctx, pqcCfg)
+seed, err := seedlayer.HybridSeed(ctx, hybridCfg, qkdSeed, pqcSeed)
+```
+
+### etsi
+
+```go
+kme, err := etsi.New(etsi.Config{
+    BaseURL:  "https://alicekme",
+    LocalSAE: "enc-a",
+    PeerSAE:  "enc-b",
+    CAFile:   "ca.pem",
+    CertFile: "enc-a.pem",
+    KeyFile:  "enc-a.key",
+})
+material, keyID, err := kme.RequestKey(ctx)
+material, err := kme.FetchKey(ctx, keyID)
+```
+
+## Troubleshooting
+
+| Symptom | Cause |
+|---|---|
+| `--addr and --ports are mutually exclusive` | supply one, not both |
+| `port pool requires --net tcp` | a pool is TCP only |
+| `seed required for "otp" policy` | `otp` and `aesgcm` need a non-empty seed |
+| `--peer-sae is required for the qkd source` | add `--peer-sae` |
+| `--kme-cert and --kme-key must be given together` | supply both or neither |
+| `an https base url requires a client certificate pair` | add `--kme-cert` and `--kme-key` |
+| `key id ... already used in this session` | one key per session; fetch a new key |
+| `key material must be at least 32 bytes` | the KME returned short material |
+| `the kme returned key id ...` | the response key ID did not match the request |
+
+## More documentation
+
+- `README.md`: the `expand` package.
+- `tunnel/README.md`: the tunnel wire format, handshake, close semantics, port pool.
+- `PROJECT-OVERVIEW.md`: package map and phase history.
+- `SPEC-K.md`: seed layer design and acceptance criteria.
+- `SPEC-L.md`: keygen and ETSI GS QKD 014 adapter design.

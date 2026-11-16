@@ -1,0 +1,374 @@
+# tunnel
+
+A small point-to-point stream tunnel: a `Conn` is a **framed, pluggably-encrypted
+`io.Reader`/`io.Writer` over any `io.ReadWriter`** (TCP, `net.Pipe`, a file, …).
+Encryption is a `Cipher` policy, so the framing, handshake, and close semantics are
+independent of the crypto.
+
+Built on the [`expand`](../README.md) keystream. Stdlib only; the module is
+`burrow` and the package path is `burrow/tunnel`.
+
+## Conn
+
+`Conn` wraps an `io.ReadWriter` in a `bufio.ReadWriter` and speaks a length-prefixed
+frame protocol. Its read side (`Read`) implements `io.Reader` and returns the plaintext
+of the next frame; its write side (`Write`) implements `io.Writer` and emits one encrypted
+frame per call.
+
+- **Concurrency.** `Handshake` takes `handshakeMu` and serializes itself against
+  `Read`, `Write`, and `CloseWrite`. `Read`/`readFrame` guard on `readMu`;
+  `Write`/`Close*` guard on `writeMu`. The two data directions can run concurrently,
+  but callers should complete `Handshake` before starting data traffic.
+- **Framing DoS guard.** `MaxFrame = 16 << 20` (16 MiB) bounds the ciphertext, checked
+  *before* the `make`/`io.ReadFull` in `readFrame`, so a peer can't force a huge allocation
+  with a malicious 64-bit length field. Oversized frames are drained and reported as
+  `ErrFrameTooLarge`. On a `net.Conn` the drain is bounded by `drainTimeout` (default 2 s);
+  a timeout leaves the stream desynchronized, so the caller must close and retry. Lengths
+  above `math.MaxInt64` are not fully drained. Generic `io.ReadWriter` values have no
+  deadline, so those drains remain caller-bounded.
+- **Sender-side cap.** `Write` computes `len(p) + frameOverhead` (the value cached at
+  `NewConn`) and returns `ErrFrameTooLarge` before encrypting or emitting bytes, so a sender
+  cannot silently emit a frame the receiver will reject. `Cipher.Overhead()` is assumed
+  stable for the lifetime of a `Conn`.
+- **Write after EOF.** After a successful `CloseWrite`, `Write` returns `ErrWriteAfterEOF`
+  and emits no bytes; the peer's sticky `EOF` would otherwise discard the frame silently.
+- **Closed transport.** `Read`/`Write`/`CloseWrite` on a `CloseTransport`-ed `Conn` return
+  `ErrTransportClosed` (except `Read` after a seen EOF, which stays `io.EOF`).
+
+## The `Cipher` interface and the three policies
+
+```go
+type Cipher interface {
+	Name() string
+	Encrypt(pt, aad []byte) ([]byte, error)
+	Decrypt(ct, aad []byte) ([]byte, error)
+	Overhead() int
+}
+```
+
+`Cipher` is a **self-delimiting transform**: `Encrypt` returns the full ciphertext, which
+already carries everything `Decrypt` needs — for `aesgcm`, the per-frame nonce and tag.
+Framing therefore sizes reads on `len(ct)`, not `len(pt)`. `Overhead()` is mandatory:
+it reports how many bytes `Encrypt` adds beyond the plaintext so framing can compute
+`len(pt) + Overhead()`. The optional `aad` lets a policy authenticate header bytes that
+framing keeps in the clear.
+
+Three policies, all registered by `NewPolicy()`:
+
+| Name | Constructor | Behaviour | Overhead |
+|---|---|---|---|
+| `plain` | `NewPlain(seed)` | identity — returns input unchanged; ignores seed and `aad` | 0 |
+| `otp` | `NewOTPWithRole(seed, isClient)` | XOR with a continuous, role-aware `otp.Stream`; `seed` must be non-empty | 0 |
+| `aesgcm` | `NewAESGCM(seed)` | AES-256-GCM, random 12-byte nonce + 16-byte tag; `seed` must be non-empty | 28 |
+
+`plain`/`otp` add no bytes and ignore `aad`; `aesgcm` expands by 28 bytes and
+authenticates the 9-byte frame header as AAD.
+
+`otp` is stateful and **role-aware**: the client's `Encrypt` advances the `tunnel:otp:c2s`
+pad and its `Decrypt` advances the `tunnel:otp:s2c` pad; the server uses the opposite
+directions. One `otpCipher` instance backs exactly one `Conn` side; do not share it across
+both ends of a pair. A single `otpCipher`'s `Encrypt` and `Decrypt` are therefore not
+inverses of each other — the opposite role decrypts its output.
+
+### `Policy`
+
+```go
+func NewPolicy() *Policy                       // registers plain, otp, aesgcm
+func (p *Policy) Register(name string, c ctor) error
+func (p *Policy) RegisterRole(name string, c roleCtor) error
+func (p *Policy) Make(name string, seed []byte) (Cipher, error)
+func (p *Policy) MakeFor(name string, seed []byte, isClient bool) (Cipher, error)
+func (p *Policy) Names() []string              // sorted
+type ctor func(seed []byte) (Cipher, error)
+type roleCtor func(seed []byte, isClient bool) (Cipher, error)
+```
+
+`Register` and `RegisterRole` reject an empty name and names longer than the 8-byte
+handshake field. `Make` returns an error for an unknown name or an empty seed (for
+`otp`/`aesgcm`); `plain`'s seed is unused, so `Make("plain", nil)` succeeds. `Make` is the
+client/default convenience path. `MakeFor` prefers a `RegisterRole` constructor for the
+name, then falls back to `Register`; built-in `otp` is registered in both maps, so a
+custom `Register("otp", ...)` is used by `Make` but a custom `RegisterRole("otp", ...)`
+is used by `MakeFor`.
+
+## Wire format
+
+```
+DATA frame:  [8-byte big-endian length][0x00 opData][len(ct) bytes of ct]
+EOF  frame:  [8-byte big-endian length = cipher.Overhead()][0x01 opEOF][ct of empty plaintext]
+```
+
+- `length` counts only the bytes after the opcode, so it means `len(ct)` — correct for the
+  expanding `aesgcm` policy too.
+- For `plain`/`otp` the overhead is 0, so the EOF frame is `[00×8][0x01]` (9 bytes total).
+  For `aesgcm` the overhead is 28, so the EOF frame is 37 bytes total.
+- The opcode lives in the clear (the 9th header byte). For `aesgcm` the whole 9-byte header
+  is the GCM AAD, so flipping the opcode (`opData`↔`opEOF`) changes the authenticated AAD and
+  `Decrypt` fails with `ErrAuthFailed` instead of returning garbled plaintext.
+- The EOF frame is an authenticated empty-plaintext frame, not an unauthenticated sentinel.
+  A forged `[0, opEOF]` under `aesgcm` is rejected as `ErrProtocol`/`ErrAuthFailed`.
+- The opcode is still cleartext for `plain`/`otp`; those policies have no key material to
+  authenticate it.
+
+### Opcode authentication (aesgcm)
+
+`Write` builds the 9-byte header (`length = len(pt) + cipher.Overhead()`, `opData`) and passes
+it as `aad` to `Encrypt`; `readFrame` passes the freshly-read header to `Decrypt`. Because the
+length and opcode are authenticated, an on-path attacker cannot silently rewrite the frame
+type without `aesgcm`'s tag failing to verify. `writeControlEOF` uses the same mechanism for
+the EOF frame.
+
+## Handshake
+
+`Handshake()` performs **mutual key confirmation** with a symmetric fixed-width name
+exchange and authenticated status/ack messages.
+
+1. Client writes the policy name (`writeName`, an 8-byte fixed-width field padded with
+   zero bytes), then a 32-byte random `nonce`, then `mac1 = HMAC(key, name || nonce)`, and
+   flushes.
+2. Server reads name/nonce/mac1, writes its own fixed-width policy name, then
+   `mac2 = HMAC(key, mac1 || serverName)`, and flushes.
+3. Client reads **both** server fields before checking: it verifies `mac2` and compares the
+   server name to its installed cipher, then writes `[status][statusMAC]` (`0x00` success,
+   `0x01` failure) and flushes. `statusMAC` binds the status, `mac1`, `mac2`, and both names.
+4. Server reads the client's status and `statusMAC`, verifies `mac1`, the advertised name,
+   and the status MAC, then writes `[final status][finalMAC]`. The final status is success
+   only when both sides verified; `finalMAC` binds the final status, client status,
+   `statusMAC`, `mac1`, `mac2`, and both names.
+5. Client reads the final status and `finalMAC`, verifies it, then writes
+   `[ack status][ackMAC]`. The ack is success only when the client's final verification
+   succeeds; `ackMAC` binds the ack, `finalMAC`, `statusMAC`, `mac1`, `mac2`, and names.
+6. Server reads and verifies the ack, and returns `nil` only when its final status and the
+   client ack are both success. The client returns `nil` only when its final verification
+   succeeds.
+
+Both ends return `ErrHandshake` when either side's verification fails. A corrupted client
+name/nonce, client status, final status, or final MAC makes both ends fail instead of letting
+one side accept while the other rejects. A corrupted client ack can make the server fail
+while the client returns `nil`; this is the remaining low residual. The fixed-width name
+removes the length-prefix decode path, so a corrupted name byte is a name mismatch rather
+than a malformed-length deadlock. On a malformed/truncated client field read, the server
+writes its fields and a failure final/status, reads the client status/ack, and returns
+`ErrHandshake`; the client also sends a failure status/ack on its own read failure.
+
+Writing the server's name and `mac2` before the server checks the client keeps the client
+from blocking, and reading both server fields before the client checks leaves the stream
+aligned. This Phase I handshake is a wire revision: fixed-width names plus status/final/ack
+MACs are incompatible with pre-I peers, and the project has no version negotiation.
+
+`Handshake` has a configurable timeout (`SetHandshakeTimeout`, default 10 s) applied as read
+and write deadlines when the underlying connection is a `net.Conn`; the deadlines are cleared
+on exit. `CloseTransport` can force-close the transport to unblock a stuck handshake.
+
+The handshake key is domain-separated:
+`expand.ExpandWithInfo(seed, []byte("tunnel:handshake:v1"), 32)` for `otp`/`aesgcm`, so it
+differs from both OTP direction pads and the AES key. `plain` ignores the seed entirely and
+always uses a fixed 32-byte zero MAC key, whether the seed is empty or non-empty; `otp` and
+`aesgcm` require a non-empty seed. Two `plain` peers with different seeds therefore still
+handshake successfully.
+
+The 32-byte handshake `nonce` provides freshness and key confirmation; it is **not** the
+per-frame nonce. `name` is bound into `mac1` (via `macInput`) so an attacker can't downgrade
+the policy by rewriting the advertised name.
+
+## Close / CloseWrite / EOF
+
+- **`CloseWrite()`** — writes an `EOF` frame (length `frameOverhead`, opcode `0x01`) as one
+  buffer directly to the raw connection, signaling end-of-stream to the peer **without**
+  closing the transport, so this side keeps reading. It flushes pending buffered data first
+  so `EOF` follows every data frame. Idempotent: a successful write sets `closeSent` and
+  returns nil; a repeat returns nil; a write after it returns `ErrWriteAfterEOF`.
+- **`Close()`** — best-effort `CloseWrite()`, then `CloseTransport()`. Idempotent: a second
+  `Close()` returns `nil` even over real TCP (where `net.Conn.Close()` yields a
+  non-`ErrClosedPipe` error on a double close).
+- **`CloseTransport()`** — marks the `Conn` closed and closes the underlying connection when
+  it implements `io.Closer`, **without** writing an EOF frame and **without** taking
+  `handshakeMu`, so it can unblock a stuck `Handshake`. A generic `io.ReadWriter` that is not
+  an `io.Closer` is only marked closed; subsequent `Read`/`Write`/`CloseWrite` return
+  `ErrTransportClosed`. The physical close is guarded by `closeMu`. Callers that want a clean
+  tunnel EOF should use `Close()`.
+- **Failed EOF write.** `writeControlEOF` writes the whole header+body frame directly to the
+  raw `io.ReadWriter`, not the shared `bufio.Writer`, so a timed-out EOF write does not leave
+  the buffered writer with a sticky error. A zero-byte failure (no bytes emitted) leaves
+  `closeSent` false and is retryable. A partial write sets `closeSent` and stores the
+  short-write error; retries return that error instead of duplicating the header, and the
+  stream is desynchronized, so the caller must `CloseTransport` and reconnect. If the
+  pre-EOF `rw.Flush()` fails, `closeSent`/`closeErr` are set and retries return the stored
+  error without emitting the EOF frame; the caller must also reconnect.
+- **Sticky EOF.** `Read` sets `eofSeen` when it sees an `EOF` frame; a subsequent `Read`
+  returns `io.EOF` again, honoring the `io.Reader` contract.
+- **Direct raw writes.** `writeControlEOF` flushes the shared `bufio.Writer` first, then
+  writes directly to `raw`. If `raw` is itself an independent buffered writer, that buffer
+  must be flushed separately; the `Conn` does not manage it.
+- **Half-close over `net.Pipe`.** `net.Pipe` has no `CloseWrite`, so the tunnel-layer `EOF`
+  frame is the only way to half-close. `CloseWrite` blocks until the peer reads the EOF frame;
+  on a synchronous pipe with a vanished reader this can hang, so when the underlying conn is a
+  `net.Conn` the write is bounded by `closeWriteTimeout` (200 ms) and the deadline is cleared
+  on every exit path.
+
+`EOF` is deliberately distinct from an empty `DATA` frame: `Write(nil)` emits a real
+length-0 `opData` frame (read back as `(0, nil)`), while `CloseWrite` emits the `opEOF` frame
+(read back as `io.EOF`).
+
+## Port pool (Phase J)
+
+An optional **TCP port-pool transport** hops the endpoint at session establishment, so an
+attacker sniffing one port sees only the sessions that happened to select that port. The
+pool is public configuration: it is **obscurity against a single-port sniffer, not
+cryptographic secrecy**. An attacker sniffing every pool member still sees the session; a
+scanner can discover the bound listeners. The Phase I frame/handshake wire protocol is
+unchanged — only which `net.Conn` backs the session changes.
+
+```go
+func ParsePortPool(host, raw string) ([]string, error)          // validates host, ports 1..65535, uniqueness, ≤64 members
+func ListenPoolContext(ctx context.Context, network string, addresses []string,
+    policyName string, seed []byte) (*Conn, error)              // binds all members, accepts first, closes unused
+func DialPoolContext(ctx context.Context, network string, addresses []string,
+    policyName string, seed []byte) (*Conn, error)              // random member, bounded fallback
+func ListenPool(addresses []string, policyName string, seed []byte) (*Conn, error)
+func DialPool(addresses []string, policyName string, seed []byte) (*Conn, error)
+func (c *Conn) LocalAddr() net.Addr                             // nil for generic ReadWriters
+func (c *Conn) RemoteAddr() net.Addr                            // nil for generic ReadWriters
+```
+
+- **Server.** `ListenPoolContext` binds every pool member, waits for the first connection on
+  any of them, then closes the unused listeners. A pool invocation serves one session; a
+  repeated-session loop is a future `ServePool`. If any bind fails, the already-bound
+  listeners are closed. Cancellation closes all listeners.
+- **Client.** `DialPoolContext` selects a member uniformly with `crypto/rand`, then tries
+  each member at most once in shuffled order (per-attempt 2 s). The caller's context bounds
+  the whole attempt; the CLI exposes that as `--dial-timeout` (default 10 s). Return the
+  first success; if all fail, return the last error. No infinite retry.
+- **Scope.** TCP only — `--net unix` rejects a pool because Unix transports use paths, not
+  ports. Ports must be unique, in `1..65535`, and a pool is capped at 64 members. A pool of
+  one member behaves like the single-port path.
+- **No mid-session hopping.** A live `Conn` stays on one transport; hopping between frames
+  would require reconnection, a fresh handshake, buffering, and resume semantics.
+- **CLI.** `--ports P1,P2,...` and `--host H` (default `127.0.0.1`) select the pool; `--addr`
+  is mutually exclusive with `--ports`. The CLI prints the pool and the selected member or
+  accepted listener to stderr, never the seed.
+
+```bash
+burrow serve --ports 4000,4001,4002 --policy aesgcm --seed-file /path/seed
+burrow dial  --ports 4000,4001,4002 --policy aesgcm --seed-file /path/seed
+```
+
+## MaxFrame, `Overhead`, and construction signatures
+
+- **`MaxFrame = 16 << 20`** bounds `ct`. Under `aesgcm` the max plaintext per frame is
+  `16 MiB − 28 = 16,777,188` bytes; `plain`/`otp` keep the full 16 MiB.
+- **`Overhead()`** is mandatory on `Cipher`; `plain`/`otp` return 0 and `aesgcm` returns 28.
+  `Conn` caches the value at `NewConn`, so a caller that bounds frames by `MaxFrame` can derive
+  the per-frame plaintext budget.
+
+### Public signatures
+
+```go
+// Construction
+func NewConn(rw io.ReadWriter, cipher Cipher, isClient bool) (*Conn, error)
+func NewConnWithPolicy(rw io.ReadWriter, policy *Policy, name string, seed []byte, isClient bool) (*Conn, error)
+func (c *Conn) SetSeed(seed []byte)
+func (c *Conn) SetHandshakeTimeout(d time.Duration) // 0 disables
+func (c *Conn) SetDrainTimeout(d time.Duration)     // 0 disables
+func (c *Conn) SetReadTimeout(d time.Duration)      // per-frame header/body; 0 disables
+func (c *Conn) SetWriteTimeout(d time.Duration)     // per-frame data write; 0 disables
+
+// io.Reader / io.Writer
+func (c *Conn) Read(p []byte) (int, error)
+func (c *Conn) Write(p []byte) (int, error)
+func (c *Conn) Close() error
+func (c *Conn) CloseWrite() error
+func (c *Conn) CloseTransport() error
+func (c *Conn) Handshake() error
+func (c *Conn) LocalAddr() net.Addr
+func (c *Conn) RemoteAddr() net.Addr
+
+// Factories
+func Listen(addr, policyName string, seed []byte) (*Conn, error)      // server side, isClient=false
+func ListenUnix(addr, policyName string, seed []byte) (*Conn, error)  // server side, isClient=false
+func Dial(addr, policyName string, seed []byte) (*Conn, error)        // client side, isClient=true
+func DialUnix(addr, policyName string, seed []byte) (*Conn, error)    // client side, isClient=true
+func ListenContext(ctx context.Context, network, addr, policyName string, seed []byte) (*Conn, error)
+func DialContext(ctx context.Context, network, addr, policyName string, seed []byte) (*Conn, error)
+func ListenPoolContext(ctx context.Context, network string, addresses []string, policyName string, seed []byte) (*Conn, error)
+func DialPoolContext(ctx context.Context, network string, addresses []string, policyName string, seed []byte) (*Conn, error)
+func ListenPool(addresses []string, policyName string, seed []byte) (*Conn, error)
+func DialPool(addresses []string, policyName string, seed []byte) (*Conn, error)
+func Forward(dst io.Writer, src io.Reader) (int64, error)             // io.Copy; run twice for full-duplex
+func ForwardChunked(dst io.Writer, src io.Reader, mtu int) (int64, error) // frames plaintext in <= mtu chunks; rejects mtu < 0 or > MaxFrame
+
+// Errors
+var ErrFrameTooLarge  = errors.New("tunnel: frame too large")
+var ErrHandshake      = errors.New("tunnel: handshake key confirmation failed")
+var ErrProtocol       = errors.New("tunnel: protocol violation")
+var ErrCipherFraming  = errors.New("tunnel: cipher framing mismatch")
+var ErrAuthFailed     = errors.New("tunnel: aesgcm authentication failed")
+var ErrFrameTooShort  = errors.New("tunnel: aesgcm ciphertext too short")
+var ErrWriteAfterEOF  = errors.New("tunnel: write after EOF")
+var ErrTransportClosed = errors.New("tunnel: transport closed")
+```
+
+`Listen`/`Dial` (and `ListenUnix`/`DialUnix`) accept one connection, build the policy cipher
+from the seed, wrap it in a `Conn`, set the handshake seed, and return — **without** running
+the handshake (call `c.Handshake()` yourself). `NewConnWithPolicy` is the safe constructor
+when you want the cipher and handshake seed to come from one seed; `NewConn` is the low-level
+constructor and requires the caller to build the cipher from the same seed.
+
+## Usage example
+
+```go
+package main
+
+import (
+	"bytes"
+	"io"
+	"net"
+	"testing"
+
+	"burrow/tunnel"
+)
+
+func TestExample(t *testing.T) {
+	seed := []byte("shared-secret")
+
+	// Two ends over an in-memory pipe.
+	l, r := net.Pipe()
+
+	policy := tunnel.NewPolicy()
+	c1, err := tunnel.NewConnWithPolicy(l, policy, "aesgcm", seed, true)  // client
+	if err != nil {
+		t.Fatalf("client conn: %v", err)
+	}
+	c2, err := tunnel.NewConnWithPolicy(r, policy, "aesgcm", seed, false) // server
+	if err != nil {
+		t.Fatalf("server conn: %v", err)
+	}
+
+	// Mutual key confirmation.
+	done := make(chan error, 1)
+	go func() { done <- c1.Handshake() }()
+	if err := c2.Handshake(); err != nil {
+		t.Fatalf("server handshake: %v", err)
+	}
+	if err := <-done; err != nil {
+		t.Fatalf("client handshake: %v", err)
+	}
+
+	// Send a frame and read it back.
+	pt := []byte("hello, tunnel")
+	go func() { _, _ = c1.Write(pt) }()
+	got := make([]byte, len(pt))
+	if _, err := io.ReadFull(c2, got); err != nil {
+		t.Fatalf("read: %v", err)
+	}
+	if !bytes.Equal(got, pt) {
+		t.Fatalf("round trip: got %q want %q", got, pt)
+	}
+}
+```
+
+The `cmd/burrow` CLI (`go run ./cmd/burrow`) wraps this: `serve`/`dial` with matching
+`--policy` and a seed (or `--seed-file` / `SEED_ENV`) handshake, forward stdin in
+`ForwardChunked` frames, and copy the peer's stream to stdout. `--mtu` is validated against
+`MaxFrame − cipher.Overhead()`, and forwarder/`CloseWrite` errors are returned rather than
+silently discarded.

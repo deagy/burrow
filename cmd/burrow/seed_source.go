@@ -1,0 +1,424 @@
+package main
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"fmt"
+	"io"
+	"os"
+	"strings"
+	"time"
+
+	"github.com/spf13/cobra"
+
+	"burrow/etsi"
+	"burrow/seedlayer"
+)
+
+// seedSourceOptions holds the seed-source flags.
+//
+// The QKD flags describe where the key comes from, the PQC flags describe the
+// ML-KEM-1024 exchange, and --hash selects the HKDF hash the hybrid source
+// combines the two halves with.
+type seedSourceOptions struct {
+	source string
+	out    string
+
+	kmeURL  string
+	sae     string
+	peerSAE string
+	keyID   string
+	kmeCA   string
+	kmeCert string
+	kmeKey  string
+
+	role           string
+	publicKeyFile  string
+	privateKeyFile string
+	ciphertextFile string
+	fingerprint    string
+	kem            string
+	hash           string
+	timeout        time.Duration
+}
+
+const seedSourceLong = `seed-source derives a tunnel seed and writes it to a file.
+
+The seed comes from one of three sources:
+
+  qkd     key material from a key management entity speaking ETSI GS QKD 014.
+          An empty --key-id asks the KME to mint a new key for the peer SAE
+          (the master side); a --key-id fetches the key the peer minted (the
+          slave side).
+  pqc     an ML-KEM-1024 shared secret. The public key, the private key, and
+          the ciphertext are exchanged out of band as files.
+  hybrid  both of the above, combined with HKDF. A missing half is an error:
+          the source never silently downgrades.
+
+The QKD half names both secure application entities: --sae is this side's
+SAE ID and --peer-sae is the other side's, which appears in the URL path the
+KME is asked for. The KME assigns the key ID on the request path, so the
+operator copies it from the master's log or evidence file and passes it to the
+slave with --key-id.
+
+The seed file is written with mode 0600 and is what "burrow serve" and
+"burrow dial" read with --seed-file. The optional evidence file records where
+the seed came from; it never carries seed material, and neither do the logs.
+
+Examples:
+  burrow seed-source --source qkd --kme-url https://alicekme --sae enc-a --peer-sae enc-b --out seed.bin
+  burrow seed-source --source qkd --kme-url https://bobkme --sae enc-b --peer-sae enc-a --key-id <uuid> --out seed.bin
+  burrow seed-source --source pqc --role client --public-key-file server.public --fingerprint <sha384> --ciphertext-file client.ct --out seed.bin
+  burrow seed-source --source hybrid --kme-url https://alicekme --sae enc-a --peer-sae enc-b --role server --private-key-file server.private --ciphertext-file client.ct --out seed.bin
+`
+
+// newSeedSourceCommand builds the seed-source subcommand.
+func newSeedSourceCommand(ctx context.Context, shared *tunnelFlags, stderr io.Writer) *cobra.Command {
+	opts := &seedSourceOptions{}
+
+	cmd := &cobra.Command{
+		Use:   "seed-source",
+		Short: "Derive a tunnel seed from QKD key material, an ML-KEM-1024 exchange, or a hybrid",
+		Long:  seedSourceLong,
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return runSeedSource(ctx, shared, opts, stderr)
+		},
+	}
+
+	fl := cmd.Flags()
+	fl.StringVar(&opts.source, "source", "", "seed source: qkd, pqc, or hybrid (required)")
+	fl.StringVar(&opts.out, "out", "", "path of the seed file to write (required; written with mode 0600)")
+	fl.StringVar(&opts.kmeURL, "kme-url", "", "base URL of the local key management entity (qkd and hybrid)")
+	fl.StringVar(&opts.sae, "sae", "", "local secure application entity ID, the CN of the client certificate (qkd and hybrid)")
+	fl.StringVar(&opts.peerSAE, "peer-sae", "", "peer secure application entity ID, named in the URL path (required for qkd and hybrid)")
+	fl.StringVar(&opts.keyID, "key-id", "", "key ID to fetch from the KME; empty asks the KME to mint a new key (qkd and hybrid)")
+	fl.StringVar(&opts.kmeCA, "kme-ca", "", "PEM file with the CA certificate that signs the KME certificate (qkd and hybrid)")
+	fl.StringVar(&opts.kmeCert, "kme-cert", "", "PEM client certificate presented to the KME (qkd and hybrid)")
+	fl.StringVar(&opts.kmeKey, "kme-key", "", "PEM private key for the client certificate (qkd and hybrid)")
+	fl.StringVar(&opts.role, "role", "", "pqc role: server or client (pqc and hybrid)")
+	fl.StringVar(&opts.publicKeyFile, "public-key-file", "", "ML-KEM-1024 public key file (pqc client and hybrid)")
+	fl.StringVar(&opts.privateKeyFile, "private-key-file", "", "ML-KEM-1024 private key file (pqc server and hybrid)")
+	fl.StringVar(&opts.ciphertextFile, "ciphertext-file", "", "ML-KEM-1024 ciphertext file, exchanged out of band (pqc and hybrid)")
+	fl.StringVar(&opts.fingerprint, "fingerprint", "", "pinned SHA-384 hex fingerprint of the public key (pqc client and hybrid)")
+	fl.StringVar(&opts.kem, "kem", seedlayer.KEMMLKEM1024, "key encapsulation mechanism: only ML-KEM-1024 is supported")
+	fl.StringVar(&opts.hash, "hash", seedlayer.HashSHA384, "HKDF hash for the hybrid source: sha384 or sha512")
+	fl.DurationVar(&opts.timeout, "timeout", 10*time.Second, "timeout for the key fetch (0 = no timeout)")
+
+	// The two flags the command cannot run without.
+	_ = cmd.MarkFlagRequired("source")
+	_ = cmd.MarkFlagRequired("out")
+
+	return cmd
+}
+
+// runSeedSource validates the flags, fetches the seed, writes the seed file,
+// and records the provenance.
+//
+// Every flag is validated before the first network call and before the first
+// file is touched, so a mistyped invocation never leaves a half-written seed
+// behind and never reaches the key management entity.
+func runSeedSource(ctx context.Context, shared *tunnelFlags, opts *seedSourceOptions, stderr io.Writer) error {
+	if err := opts.validate(); err != nil {
+		return err
+	}
+	if opts.usesQKD() && strings.HasPrefix(strings.ToLower(opts.kmeURL), "http://") {
+		fmt.Fprintf(stderr, "warning: kme url %q uses plain http; use https outside a lab\n", opts.kmeURL)
+	}
+
+	seed, err := opts.fetch(ctx)
+	if err != nil {
+		return err
+	}
+	// The seed lives in this process for exactly as long as it takes to
+	// write the file. The file is the only copy that leaves.
+	defer seedlayer.Zeroize(seed)
+
+	if err := writeSeedFile(opts.out, seed.Bytes); err != nil {
+		return err
+	}
+	// The key material has now been consumed for this session.
+	seedlayer.Zeroize(seed)
+
+	rec := seedlayer.Record{
+		Source:            opts.source,
+		Method:            string(seed.Method),
+		KeyID:             seed.KeyID,
+		KeySourceID:       seed.KeySourceID,
+		SessionID:         newSessionID(),
+		KeyFingerprint:    seed.Fingerprint,
+		Consumed:          seed.Consumed,
+		FallbackUsed:      false,
+		ComplianceProfile: complianceProfile(shared.policy),
+		Timestamp:         time.Now().UTC(),
+	}
+	if shared.evidenceFile != "" {
+		if err := writeEvidenceFile(shared.evidenceFile, rec); err != nil {
+			return err
+		}
+	}
+
+	// The log names the source, the method, the key ID, and the fingerprint.
+	// It never names the seed.
+	fmt.Fprintf(stderr, "source=%s method=%s key_id=%s fingerprint=%s\n",
+		rec.Source, rec.Method, rec.KeyID, rec.KeyFingerprint)
+	return nil
+}
+
+// usesQKD reports whether the source needs the key management entity.
+func (o *seedSourceOptions) usesQKD() bool {
+	return o.source == "qkd" || o.source == "hybrid"
+}
+
+// validate checks the flags before any network or file access.
+func (o *seedSourceOptions) validate() error {
+	switch o.source {
+	case "qkd", "pqc", "hybrid":
+	default:
+		return fmt.Errorf("burrow: --source %q: want qkd, pqc, or hybrid", o.source)
+	}
+	if o.out == "" {
+		return fmt.Errorf("burrow: --out is required")
+	}
+	if o.timeout < 0 {
+		return fmt.Errorf("burrow: --timeout must be non-negative, got %s", o.timeout)
+	}
+	if o.usesQKD() {
+		if err := o.validateQKD(); err != nil {
+			return err
+		}
+	}
+	if o.source == "pqc" || o.source == "hybrid" {
+		if err := o.validatePQC(); err != nil {
+			return err
+		}
+	}
+	if o.source == "hybrid" && o.hash != seedlayer.HashSHA384 && o.hash != seedlayer.HashSHA512 {
+		return fmt.Errorf("burrow: --hash %q: want sha384 or sha512", o.hash)
+	}
+	return nil
+}
+
+// validateQKD checks the key management entity flags.
+//
+// The peer SAE is required: it names the path the KME is asked for, so
+// without it there is nothing to ask for. The key ID is optional: an empty
+// one means the KME is asked to mint a key, and the ID it assigns comes back
+// with the material.
+func (o *seedSourceOptions) validateQKD() error {
+	if o.kmeURL == "" {
+		return fmt.Errorf("burrow: --kme-url is required for the %s source", o.source)
+	}
+	if o.peerSAE == "" {
+		return fmt.Errorf("burrow: --peer-sae is required for the %s source", o.source)
+	}
+	if (o.kmeCert == "") != (o.kmeKey == "") {
+		return fmt.Errorf("burrow: --kme-cert and --kme-key must be given together")
+	}
+	return nil
+}
+
+// validatePQC checks the ML-KEM-1024 flags.
+func (o *seedSourceOptions) validatePQC() error {
+	switch o.role {
+	case seedlayer.RoleServer:
+		if o.privateKeyFile == "" {
+			return fmt.Errorf("burrow: --private-key-file is required for the pqc server role")
+		}
+		if o.ciphertextFile == "" {
+			return fmt.Errorf("burrow: --ciphertext-file is required for the pqc server role")
+		}
+	case seedlayer.RoleClient:
+		if o.publicKeyFile == "" {
+			return fmt.Errorf("burrow: --public-key-file is required for the pqc client role")
+		}
+		if o.ciphertextFile == "" {
+			return fmt.Errorf("burrow: --ciphertext-file is required for the pqc client role")
+		}
+		if o.fingerprint == "" {
+			return fmt.Errorf("burrow: --fingerprint is required for the pqc client role")
+		}
+	case "":
+		return fmt.Errorf("burrow: --role is required for the %s source: want %s or %s",
+			o.source, seedlayer.RoleServer, seedlayer.RoleClient)
+	default:
+		return fmt.Errorf("burrow: --role %q: want %s or %s", o.role, seedlayer.RoleServer, seedlayer.RoleClient)
+	}
+	if o.kem != "" && !strings.EqualFold(o.kem, seedlayer.KEMMLKEM1024) {
+		return fmt.Errorf("burrow: --kem %q: only %s is supported", o.kem, seedlayer.KEMMLKEM1024)
+	}
+	if o.fingerprint != "" {
+		if _, err := hex.DecodeString(o.fingerprint); err != nil {
+			return fmt.Errorf("burrow: --fingerprint must be hex: %w", err)
+		}
+	}
+	return nil
+}
+
+// fetch produces the seed for the selected source.
+//
+// The fetch fails closed: a missing half, a KME error, or a fingerprint
+// mismatch stops the command and no seed file is written.
+func (o *seedSourceOptions) fetch(ctx context.Context) (*seedlayer.Seed, error) {
+	switch o.source {
+	case "qkd":
+		return o.qkdSeed(ctx, seedlayer.NewSession())
+	case "pqc":
+		return seedlayer.PQCSeed(ctx, o.pqcConfig())
+	case "hybrid":
+		return o.hybridSeed(ctx)
+	}
+	return nil, fmt.Errorf("burrow: --source %q: want qkd, pqc, or hybrid", o.source)
+}
+
+// qkdSeed produces the QKD seed for this session.
+//
+// The KME client is built first, so the TLS material is loaded before the
+// network is touched: a missing or broken certificate fails before the
+// request. An empty key ID asks the KME to mint a key (the master side); a
+// key ID fetches the key the peer minted (the slave side).
+//
+// One invocation is one session, so the session starts empty: the key ID is
+// handed out once and only once.
+func (o *seedSourceOptions) qkdSeed(ctx context.Context, session *seedlayer.Session) (*seedlayer.Seed, error) {
+	kme, err := etsi.New(etsi.Config{
+		BaseURL:  o.kmeURL,
+		LocalSAE: o.sae,
+		PeerSAE:  o.peerSAE,
+		CAFile:   o.kmeCA,
+		CertFile: o.kmeCert,
+		KeyFile:  o.kmeKey,
+		Timeout:  o.timeout,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if o.keyID == "" {
+		return session.QKDRequest(ctx, o.qkdConfig(), kme)
+	}
+	return session.QKDSeed(ctx, o.qkdConfig(), kme)
+}
+
+// hybridSeed combines a QKD key with an ML-KEM-1024 shared secret.
+//
+// Both halves are required. The halves are zeroized once the combined seed
+// exists, so only the combined seed outlives the call.
+func (o *seedSourceOptions) hybridSeed(ctx context.Context) (*seedlayer.Seed, error) {
+	qkd, err := o.qkdSeed(ctx, seedlayer.NewSession())
+	if err != nil {
+		return nil, err
+	}
+	defer seedlayer.Zeroize(qkd)
+
+	pqc, err := seedlayer.PQCSeed(ctx, o.pqcConfig())
+	if err != nil {
+		return nil, err
+	}
+	defer seedlayer.Zeroize(pqc)
+
+	seed, err := seedlayer.HybridSeed(ctx, seedlayer.HybridConfig{
+		QKD:  o.qkdConfig(),
+		PQC:  o.pqcConfig(),
+		Hash: o.hash,
+	}, qkd, pqc)
+	if err != nil {
+		return nil, err
+	}
+	return seed, nil
+}
+
+// qkdConfig maps the flags onto the seed layer configuration.
+func (o *seedSourceOptions) qkdConfig() seedlayer.QKDConfig {
+	return seedlayer.QKDConfig{
+		KMEURL:  o.kmeURL,
+		SAEID:   o.sae,
+		KeyID:   o.keyID,
+		CAFile:  o.kmeCA,
+		Timeout: o.timeout,
+	}
+}
+
+// pqcConfig maps the flags onto the seed layer configuration.
+func (o *seedSourceOptions) pqcConfig() seedlayer.PQCConfig {
+	return seedlayer.PQCConfig{
+		Role:           o.role,
+		PublicKeyFile:  o.publicKeyFile,
+		PrivateKeyFile: o.privateKeyFile,
+		CiphertextFile: o.ciphertextFile,
+		Fingerprint:    o.fingerprint,
+		KEM:            o.kem,
+		Timeout:        o.timeout,
+	}
+}
+
+// writeSeedFile writes the seed with mode 0600.
+//
+// The mode is enforced explicitly: os.OpenFile does not change the
+// permissions of a file that already exists.
+func writeSeedFile(path string, data []byte) error {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		return fmt.Errorf("burrow: write seed file: %w", err)
+	}
+	if _, err := f.Write(data); err != nil {
+		f.Close()
+		return fmt.Errorf("burrow: write seed file: %w", err)
+	}
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("burrow: write seed file: %w", err)
+	}
+	if err := os.Chmod(path, 0o600); err != nil {
+		return fmt.Errorf("burrow: chmod seed file: %w", err)
+	}
+	return nil
+}
+
+// writeEvidenceFile writes the provenance record.
+//
+// The record names the source, the method, the key ID, and the fingerprint. It
+// carries no seed material.
+func writeEvidenceFile(path string, rec seedlayer.Record) error {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		return fmt.Errorf("burrow: write evidence file: %w", err)
+	}
+	if err := seedlayer.WriteRecord(f, rec); err != nil {
+		f.Close()
+		return fmt.Errorf("burrow: write evidence file: %w", err)
+	}
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("burrow: write evidence file: %w", err)
+	}
+	return nil
+}
+
+// newSessionID returns an identifier for one seed-source invocation.
+//
+// The identifier is random and carries no key material: it ties an evidence
+// record to one run without saying anything about the seed.
+func newSessionID() string {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		// A session identifier that cannot be randomized is still better
+		// than none at all.
+		return fmt.Sprintf("s%d", time.Now().UnixNano())
+	}
+	return hex.EncodeToString(b[:])
+}
+
+// complianceProfile names the compliance profile implied by the cipher policy
+// the seed is meant for.
+//
+// Only the aesgcm policy is the CNSA profile; otp is explicitly non-CNSA, and
+// plain carries no protection at all.
+func complianceProfile(policy string) string {
+	switch policy {
+	case "aesgcm":
+		return "CNSA 2.0"
+	case "otp":
+		return "non-CNSA"
+	default:
+		return "none"
+	}
+}

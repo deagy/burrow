@@ -1,0 +1,340 @@
+# burrow — Project Overview
+
+Module `burrow` · Go 1.27 · library packages stdlib-only; `cmd/burrow` uses
+Cobra (a CLI-only dependency exception) · no external dependencies in the library packages.
+
+`burrow` is two things:
+
+1. A **deterministic seed→bytes library** (`expand`, plus the `otp` XOR transform
+   built on it).
+2. A **framed, pluggably-encrypted point-to-point stream tunnel** (`tunnel`, with a
+   `cmd/burrow` stdio forwarder).
+
+For how to run the CLI end to end, see [`USAGE.md`](./USAGE.md).
+
+The `expand` keystream is a pure function of its inputs: the same seed (and
+length/info) always produces the same bytes, on any machine or Go version. The
+tunnel is stateful per connection: the `otp` policy advances a continuous pad, and
+`aesgcm` uses random per-frame nonces.
+
+## Packages
+
+### `expand` — the seed→bytes core
+
+`expand.go` derives pseudo-random bytes from a seed. The output is a pure function of
+`(seed[, info], length)`; `Expand`/`ExpandWithInfo`/`ExpandString` all share one
+implementation.
+
+| Function | Returns | Notes |
+|---|---|---|
+| `Expand(seed []byte, length int) ([]byte, error)` | `length` bytes | pure in `(seed, length)` |
+| `ExpandWithInfo(seed, info []byte, length int) ([]byte, error)` | `length` bytes | `info` is domain separation — same seed, different `info` ⇒ different bytes |
+| `ExpandString(seed []byte, length int) (string, error)` | `string` | wrapper over `Expand` |
+| `ExpandInto(w io.Writer, seed []byte, length int) error` | writes to `w` | streaming counterpart to `Expand`; emits in `BlockSize` chunks so deriving ~1 GiB never needs one 1 GiB allocation (memory stays O(BlockSize)) |
+
+- **Construction:** `block(i) = HMAC-SHA256(key = seed, msg = prev || info || BE(i))`,
+  where `prev` is the previous block (empty for the first) and `BE(i)` is the big-endian
+  counter. Blocks are concatenated and truncated to `length`.
+- `BlockSize = sha256.Size` (32). `ExpandInto` writes the *identical* bytes `Expand`
+  would return — only the allocation pattern differs.
+- **Errors:** `length < 0` and empty `seed` are errors on all four. `Expand`/`ExpandString`
+  return an error; `ExpandInto` returns it from the first failed write.
+- **Auth:** the bytes are a keystream, not authenticated — wrap the writer or append a
+  checksum if you need integrity.
+- **`Keystream`:** `Keystream`/`NewKeystream(seed)`/`NewKeystreamWithInfo(seed, info)`/
+  `Next(n)` expose the same block construction as a continuous stateful stream, so
+  successive calls form one pad instead of restarting at offset 0.
+
+### `otp` — XOR one-time-pad transform
+
+`otp/otp.go`. The package offers both stateless one-shot transforms and a continuous
+stream:
+
+- `Transform(seed, data []byte) []byte` — XORs `data` with `Expand(seed, len(data))`;
+  panics if `seed` is empty.
+- `SafeTransform(seed, data []byte) ([]byte, error)` — the error-returning variant.
+- `Encrypt(seed, plaintext []byte) []byte` and `Decrypt(seed, ciphertext []byte) []byte`
+  are thin wrappers over `Transform`. OTP is self-inverse.
+- `NewStream(seed)` / `Stream.Transform(data)` — a continuous keystream: each call
+  advances the pad. The tunnel's `otp` policy uses one stream per direction so
+  `Encrypt` and `Decrypt` do not reuse the same pad prefix.
+
+### `tunnel` — framed, pluggably-encrypted stream connection
+
+`tunnel/*.go`. A `Conn` is a framed `io.Reader`/`io.Writer` over any `io.ReadWriter`
+(TCP, `net.Pipe`, a file, …) with a swappable `Cipher` policy. See
+[`tunnel/README.md`](./tunnel/README.md) for the focused package docs.
+
+### `seedlayer` — optional QKD/PQC/hybrid seed sources
+
+`seedlayer/*.go`. An optional layer above the tunnel that derives a 32-byte shared
+seed from a QKD key (ETSI 014 via an injectable `KME` interface), an ML-KEM-1024
+shared secret, or a hybrid of both, and records provenance without ever exposing
+the seed. See `SPEC-K.md` for the API, the one-key-per-session rule, and the
+SHA-384 fingerprint trust anchor.
+
+### `etsi` — ETSI GS QKD 014 key management entity client
+
+`etsi/*.go`. A stdlib-only client for the standard's two key routes
+(`enc_keys` and `dec_keys`) over mutual TLS. It requests exactly one 256-bit
+key per call, requires a UUID key ID, and fails closed on any deviation.
+`seedlayer` keeps its own interface and `etsi` satisfies it structurally, so
+the two packages stay decoupled.
+
+### `cmd/burrow` — stdio forwarder CLI on Cobra
+
+`cmd/burrow/main.go` (plus `seed_source.go`, `keygen.go`, and the `etsi` package). The CLI is a Cobra tree
+with four subcommands: `burrow serve`, `burrow dial`, `burrow seed-source`, and
+`burrow keygen`. `serve` and `dial` run one side of the tunnel with the same
+`--policy` and seed; `seed-source` derives a seed from QKD/PQC/hybrid material
+and writes a 0600 seed file plus an optional evidence record; `keygen` generates
+an ML-KEM-1024 keypair (private 0600, public 0644) and prints its SHA-384
+fingerprint.
+
+- Persistent flags: `--policy`, `--seed`, `--seed-file`, `--mtu`, `--net`,
+  `--read-timeout`, `--write-timeout`, `--dial-timeout`, `--evidence-file`.
+- `serve`/`dial` local flags: `--addr`, `--ports`, `--host`.
+- `seed-source` flags: `--source qkd|pqc|hybrid`, `--out`, plus the QKD
+  (`--kme-url`, `--sae`, `--key-id`, `--kme-ca`, `--kme-cert`, `--kme-key`) and
+  PQC (`--role`, `--public-key-file`, `--private-key-file`, `--ciphertext-file`,
+  `--fingerprint`, `--kem`) and hybrid (`--hash`) flags.
+- A port pool is TCP-only: `--net unix` with `--ports` is rejected, and `--addr` plus
+  `--ports` is mutually exclusive.
+- `otp`/`aesgcm` require a non-empty seed; `plain` does not.
+- `--mtu 0` means no explicit per-frame cap (`io.Copy` chunking); a positive `--mtu`
+  frames plaintext in at most that many bytes. `--mtu` is validated against
+  `MaxFrame − cipher.Overhead()`.
+- `serve`/`dial` start a cancellation goroutine before `Handshake`, so a signal can
+  `CloseTransport` and unblock a stuck handshake; then `ForwardChunked(conn, stdin, mtu)`
+  runs in a goroutine and `io.Copy(stdout, conn)` in the main path. Forwarder and
+  `CloseWrite` errors are returned rather than discarded.
+- Cobra is a deliberate **CLI-only dependency exception**; the library packages
+  (`expand`, `otp`, `tunnel`, `seedlayer`) remain stdlib-only.
+
+## The `Cipher` policy model
+
+A `Cipher` is the pluggable encryption unit:
+
+```go
+type Cipher interface {
+	Name() string
+	Encrypt(pt, aad []byte) ([]byte, error)
+	Decrypt(ct, aad []byte) ([]byte, error)
+	Overhead() int
+}
+```
+
+`Encrypt` returns the **full self-delimiting ciphertext** — for `aesgcm` that includes
+the per-frame nonce and tag — so framing sizes reads on `len(ct)`, not `len(pt)`.
+`Overhead()` is mandatory and reports how many bytes `Encrypt` adds beyond the
+plaintext. The optional `aad` lets a policy authenticate header bytes that framing
+keeps in the clear (`aesgcm` authenticates the 9-byte frame header; `plain`/`otp`
+ignore it).
+
+Three built-in policies, registered by `NewPolicy()`:
+
+| Name | Constructor | Behaviour | Overhead |
+|---|---|---|---|
+| `plain` | `NewPlain(seed)` | identity — returns input unchanged, ignores seed | 0 |
+| `otp` | `NewOTPWithRole(seed, isClient)` | XOR with a continuous, role-aware `otp.Stream` (`tunnel:otp:c2s` / `tunnel:otp:s2c`); non-empty seed required | 0 |
+| `aesgcm` | `NewAESGCM(seed)` | AES-256-GCM, random 12-byte per-frame nonce + 16-byte tag; non-empty seed required | 28 |
+
+`Policy` also exposes `Register(name, ctor)`, `Make(name, seed)` (client/default
+convenience), `MakeFor(name, seed, isClient)` (role-aware; `otp` uses the requested role,
+others delegate to `Make`), and `Names()` (sorted). `Register` rejects an empty name and
+names longer than the 8-byte handshake field.
+
+**`MaxFrame = 16 << 20` (16 MiB)** bounds `ct` (not plaintext). An oversized frame is
+detected *before* the allocation, so a peer can't force a huge `make`/`Read` with a
+malicious 64-bit length field (framing DoS); the receiver drains the oversized body and
+returns `ErrFrameTooLarge`. On a `net.Conn` the drain is bounded by `drainTimeout`
+(default 2 s); generic `io.ReadWriter` values remain caller-bounded. `Write` also enforces
+the cap before emitting bytes (`len(p) + Overhead() > MaxFrame` ⇒ `ErrFrameTooLarge`).
+Under `aesgcm` the plaintext budget is `16 MiB − 28`.
+
+`NewConnWithPolicy(rw, policy, name, seed, isClient)` builds the cipher and the
+handshake seed from one seed. `NewConn` is the low-level constructor and requires the
+caller to build the cipher from the same seed used for the handshake.
+
+## Wire format
+
+```
+DATA frame:  [8-byte big-endian length][0x00 opData][len(ct) bytes of ct]
+EOF  frame:  [8-byte big-endian length = cipher.Overhead()][0x01 opEOF][ct of empty plaintext]
+```
+
+- `length` counts only the bytes after the opcode, so it means `len(ct)`.
+- For `plain`/`otp` the overhead is 0, so the EOF frame is `[00×8][0x01]` (9 bytes).
+  For `aesgcm` the overhead is 28, so the EOF frame is 37 bytes.
+- The opcode lives in the clear (one byte after the length). For `aesgcm` the 9-byte
+  header is the GCM AAD, so flipping the opcode byte fails authentication rather than
+  returning garbled plaintext.
+- The EOF frame is authenticated as an empty-plaintext frame under `aesgcm`; a forged
+  `[0, opEOF]` is rejected. For `plain`/`otp` the opcode is cleartext because there is
+  no key material to authenticate it.
+- A `DATA` frame with `length == 0` (empty payload) is distinct from an `EOF` frame.
+
+## Handshake
+
+The handshake is a symmetric fixed-width name exchange with authenticated status and
+acknowledgment messages:
+
+```
+Client -> Server: [8B client name][32B nonce][32B mac1 = HMAC(key, name || nonce)]
+Server -> Client: [8B server name][32B mac2 = HMAC(key, mac1 || server name)]
+Client -> Server: [1B client status][32B status MAC]
+Server -> Client: [1B final status][32B final MAC]
+Client -> Server: [1B ack status][32B ack MAC]
+```
+
+Names are 8-byte fixed-width fields padded with zero bytes, so a corrupted name byte is a
+name mismatch rather than a malformed-length deadlock. The status MAC binds the status,
+`mac1`, `mac2`, and both names; the final MAC binds the final status, client status,
+status MAC, `mac1`, `mac2`, and names; the ack MAC binds the ack, final MAC, status MAC,
+`mac1`, `mac2`, and names. Both sides compare the advertised name to the cipher they
+installed and return `ErrHandshake` on a policy mismatch. A corrupted client status, final
+status, or final MAC makes both ends fail; the server waits for the client's authenticated
+ack before declaring success. A corrupted ack can make the server fail while the client
+returns `nil` (low residual). On a malformed/truncated client field read, the server writes
+its fields and a failure final/status, reads the client status/ack, and returns
+`ErrHandshake`. The handshake key is `expand.ExpandWithInfo(seed, "tunnel:handshake:v1", 32)`
+for `otp`/`aesgcm`, domain-separated from the OTP pads and AES key. `plain` ignores the seed
+and always uses a fixed zero MAC key, so two `plain` peers with different seeds still
+handshake; `otp`/`aesgcm` require a seed. `Handshake` is bounded by a configurable timeout
+(default 10 s) on a `net.Conn`, and `CloseTransport` force-closes the transport to unblock
+it. This Phase I handshake is incompatible with pre-I peers; there is no version
+negotiation.
+
+## Build / test / lint
+
+Use the `Makefile` or the Go toolchain directly:
+
+```
+go test -race ./...     # full suite under the race detector
+go vet ./...            # static analysis
+gofmt -l .              # list unformatted files (empty == clean)
+make fuzz               # split fuzz targets: FuzzExpand and FuzzTunnelRoundTrip
+```
+
+### Makefile targets
+
+| Target | Command(s) |
+|---|---|
+| `all` | `vet test fmt` (in order) |
+| `test` | `go test -race ./...` |
+| `vet` | `go vet ./...` |
+| `fmt` | `gofmt -l .` then `gofmt -w .` |
+| `fuzz` | `go test -fuzz=FuzzExpand -fuzztime=10s .` then `go test -fuzz=FuzzTunnelRoundTrip -fuzztime=10s ./tunnel` |
+
+## Status
+
+Work is tracked in `SPEC.md` (Phase A), `SPEC-B.md` (Phase B), `SPEC-D.md`
+(Phase D), `SPEC-E.md` (Phase E), `SPEC-F.md` (Phase F), `SPEC-G.md`
+(Phase G), `SPEC-H.md` (Phase H), `SPEC-I.md` (Phase I), and `SPEC-J.md`
+(Phase J). Current state:
+
+- **Phase A — P0 hardening (done).** Frame-DoS fix (`readFrame` checks `length` before
+  allocating), `gofmt` clean, `Conn` concurrency guard (split `readMu`/`writeMu`),
+  `otp.SafeTransform` non-panicking path. `go test -race ./...` green, `go vet` clean.
+- **Phase B — aesgcm + EOF frame (done).** `aesgcm` AEAD policy registered and
+  round-tripping under `-race`; random per-frame nonce inside `ct`; `CloseWrite`/`Close`
+  with sticky EOF; the 9-byte header authenticated as GCM AAD; `Overhead` cached on
+  `Conn`.
+- **Phase C — streaming expand + cmd flags + fuzz + determinism + docs (done).**
+  `expand.ExpandInto` streaming API and the `cmd/burrow` CLI are present; fuzz targets,
+  a cross-version determinism test, and this documentation are present.
+- **Phase D — hardening (done).** D0 fixes hostile `readName` lengths, oversized-frame
+  drains, plain-policy empty seeds, and symmetric policy-mismatch detection. D1 makes
+  `Overhead()` mandatory, verifies exact `len(ct)` framing, authenticates the EOF frame,
+  and makes `otp` continuous per direction. D2 adds `NewConnWithPolicy`, policy-name
+  length validation, handshake locking, exported `MaxFrame`, `--mtu` validation, error
+  propagation, and `flag.ContinueOnError`. D3 corrects docs/status and splits the fuzz
+  targets. Final gate: `gofmt`/`vet` clean, `go test -race ./...` green, `make fuzz`
+  exits 0.
+- **Phase E — residual review hardening (done).** Domain-separated OTP pads and handshake
+  MAC key, consistent `plain` zero-key semantics, handshake timeout/force close,
+  EOF-writer resilience (direct raw write, retryable `closeSent`, zero-length body
+  skipped), sender-side `MaxFrame` cap, bounded oversized drains, `chunkWriter` error
+  handling, corrected CLI help/cancellation, and the remaining test/documentation gaps.
+  Final gate: `gofmt` clean, `go vet` clean, `go test -race ./...` green, `make fuzz`
+  exits 0. See `SPEC-E.md`.
+- **Phase F — post-E residual hardening (done).** Reject `Write` after
+  `CloseWrite` (`ErrWriteAfterEOF`), make the EOF frame atomic and treat partial writes
+  as fatal, check the `closed` transport state in `Read`/`Write`/`CloseWrite`, add
+  `ListenContext`/`DialContext`, make CLI cancellation start before setup and select on
+  `ctx.Done()` instead of blocking on the stdin forwarder, add optional frame read/write
+  deadlines, preserve `ErrProtocol` on drain failures, close accepted/dialed connections
+  on constructor errors, support role-aware policy registration for custom `otp`,
+  validate `ForwardChunked` `mtu`, and clean up stale comments/docs/test names. Final
+  gate: `gofmt` clean, `go vet` clean, `go test -race ./...` green, `make fuzz` exits 0.
+  See `SPEC-F.md`.
+- **Phase G — post-F residual hardening (done).** Closed the post-F review
+  residuals: cancellation wins over a completed forwarder, `CloseTransport`
+  races return `ErrTransportClosed`, `chunkWriter` detects short writes,
+  negative timeout setters are disabled, `Names()` includes role-only
+  registrations, zero-byte EOF writes are retryable, the AC-F3/F7 and CLI test
+  gaps are covered, and stale doc claims are corrected. Final gate: `gofmt`
+  clean, `go vet` clean, `go test -race ./...` green, `make fuzz` exits 0.
+  See `SPEC-G.md`.
+- **Phase H — full-review residual hardening (done).** `ExpandInto` detects
+  short writes and nil writers; the handshake exchanges status bytes so both
+  ends agree on success/failure; `chunkWriter` reports delivered bytes and
+  surfaces short flushes; `Read` drains pending plaintext before
+  `ErrTransportClosed`; `NewConn` rejects nil `ReadWriter`; seed/timeout setters
+  are lock-protected; `CloseWrite` marks a flush failure as fatal; and the
+  stale doc/test claims are corrected. Final gate: `gofmt` clean, `go vet`
+  clean, `go test -race ./...` green, `make fuzz` exits 0. See `SPEC-H.md`.
+- **Phase I — post-H residual hardening (done).** The handshake uses fixed-width policy
+  names and HMAC-authenticated client status, final status, and client ack bytes; a
+  corrupted final status fails on both ends. Malformed/truncated client fields get a server
+  failure frame so a generic `io.ReadWriter` peer does not deadlock; `Forward` rejects nil
+  inputs; `expand`/`otp` constructors copy caller seed/info slices; cancellation during
+  `Handshake` returns `nil` from the CLI; docs and tests are corrected. Final gate:
+  `gofmt` clean, `go vet` clean, `go test -race ./...` green, `make fuzz` exits 0. See
+  `SPEC-I.md`.
+- **Phase J — port-pool hopping (done).** `tunnel/portpool.go` adds optional TCP
+  port-pool transport: validated pool parsing (unique ports `1..65535`, ≤64 members),
+  `ListenPoolContext` binds every member and accepts the first connection then closes
+  unused listeners, `DialPoolContext` selects a member with `crypto/rand` and tries each
+  member at most once with bounded fallback, and `ListenPool`/`DialPool` provide
+  background-context conveniences. The CLI adds `--ports`, `--host`, and `--dial-timeout`,
+  rejects `--addr`+`--ports` and Unix pools, and logs the pool plus the selected member or
+  accepted listener without the seed. `Conn.LocalAddr`/`RemoteAddr` expose the underlying
+  transport address. The Phase I handshake and frame protocol are unchanged. Final gate:
+  `gofmt` clean, `go vet` clean, `go test -race ./...` green, `make fuzz` exits 0. See
+  `SPEC-J.md`.
+- **Phase K — QKD/PQC seed layering and Cobra CLI (done).** `seedlayer`
+  adds ETSI 014 QKD via an injectable `KME` interface, ML-KEM-1024 PQC, and hybrid
+  HKDF-SHA-384/512 seed sources with normalization, zeroization, and provenance
+  records that never carry seed material. `cmd/burrow` is now a Cobra tree with
+  `serve`, `dial`, and `seed-source` subcommands; Cobra is a CLI-only dependency
+  exception while the library packages stay stdlib-only. The tunnel protocol is
+  unchanged; one key per session; provenance is recorded without the seed.
+  Final gate: `gofmt` clean, `go vet` clean, `go test -race ./...` green,
+  `make fuzz` exits 0. See `SPEC-K.md`.
+- **Phase L — keygen subcommand and ETSI GS QKD 014 adapter (done).**
+  `etsi` speaks the standard's `enc_keys` and `dec_keys` routes over mTLS with
+  exactly-one-key validation and UUID key IDs; `seedlayer` gains `Requester`
+  and `QKDRequest` so the master side can mint a key and the request path
+  derives the same seed as the fetch path. `cmd/burrow` adds a `keygen`
+  subcommand (private 0600, public 0644, SHA-384 fingerprint to stderr) and
+  request/fetch wiring for the QKD source with `--peer-sae`. Final gate:
+  `gofmt` clean, `go vet` clean, `go test -race ./...` green, `make fuzz`
+  exits 0. See `SPEC-L.md`.
+
+### Known limits (not bugs, by design)
+
+- **One key per seed.** `aesgcm` derives its AES key from the seed only, so a frame
+  captured in one session decrypts in another on the same seed (no forward secrecy);
+  per-frame random nonces bound reuse to ~2³² frames/key. A per-connection rekey is a
+  Phase D non-goal.
+- **Opcode in the clear for plain/otp.** An on-path attacker can flip `opData`↔`opEOF`
+  under `plain`/`otp`; the data itself is not authenticated. Under `aesgcm` the header
+  and the EOF frame are authenticated, so a forged EOF is rejected.
+- **Single framed connection per `Conn`.** `Read` and `Write` run concurrently under
+  separate mutexes, but `Handshake` serializes against data operations; callers should
+  handshake before starting data.
+- **Port hopping is obscurity, not secrecy.** A pool defeats a sniffer watching one port
+  only; an attacker watching every member still sees the session, and bound listeners are
+  discoverable. One pool invocation serves one session, and a live `Conn` never migrates
+  ports mid-stream.
