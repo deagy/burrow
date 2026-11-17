@@ -40,6 +40,12 @@ type Session struct {
 	ID         string
 	RemoteAddr string
 	Policy     string
+	// ClientID is the authenticated client identity. It is empty for legacy v1
+	// sessions, which authenticate only by knowing the seed.
+	ClientID string
+	// AuthMethod names how the session was authenticated. It is empty for v1 and
+	// "mlkem-1024" for v2 sessions.
+	AuthMethod string
 	StartedAt  time.Time
 	LastActive time.Time
 	State      State

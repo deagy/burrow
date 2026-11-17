@@ -85,6 +85,7 @@ type Record struct {
 	KeyID             string    `json:"key_id"`
 	KeySourceID       string    `json:"key_source_id"`
 	SessionID         string    `json:"session_id"`
+	ClientID          string    `json:"client_id,omitempty"`
 	KeyFingerprint    string    `json:"key_fingerprint"`
 	Consumed          bool      `json:"consumed"`
 	FallbackUsed      bool      `json:"fallback_used"`

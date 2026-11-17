@@ -4,16 +4,20 @@ A small Go library that **deterministically expands a seed into
 an arbitrary-length byte stream**. The same seed and length always produce the
 same bytes, on any machine or Go version.
 
-The library packages (`expand`, `otp`, `tunnel`, `daemon`, `seedlayer`, `etsi`) are stdlib-only.
+The library packages (`expand`, `otp`, `tunnel`, `daemon`, `seedlayer`, `etsi`, `auth`) are stdlib-only.
 The CLI (`cmd/burrow`) uses Cobra, a deliberate CLI-only dependency exception.
 
 This README covers the `expand` package. The repository also contains `otp`, `tunnel`,
-`daemon`, `seedlayer`, `etsi`, and `cmd/burrow`; see `USAGE.md` for the CLI end to end, and
+`daemon`, `seedlayer`, `etsi`, `auth`, and `cmd/burrow`; see `USAGE.md` for the CLI end to end, and
 `PROJECT-OVERVIEW.md`, `tunnel/README.md`, `SPEC-K.md`, `SPEC-L.md`, `SPEC-M.md`, and `SPEC-N.md` for those packages.
 
 `burrow serve --daemon` runs the tunnel as a long-running multi-session daemon: it keeps
 its listeners open, serves many clients at once under a client cap, and shuts down
 gracefully.
+
+`burrow serve --daemon --handshake v2` adds client-authenticated sessions (Phase N, done
+and gate-verified): the client proves an Ed25519 identity and both sides derive a fresh
+per-session seed from an ephemeral ML-KEM-1024 exchange.
 
 ## Why
 

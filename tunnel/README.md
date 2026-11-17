@@ -290,6 +290,37 @@ err := tunnel.ServeContext(ctx, "tcp", "127.0.0.1:9000", "aesgcm", seed,
 `ServePoolContext` takes the same handler; pass the pool members instead of a single
 address.
 
+## Raw serve and dial helpers (Phase N)
+
+Phase N adds raw-connection helpers beside the seeded factories, so a daemon can run the
+v2 auth exchange on a `net.Conn` before building a `Conn`. The helpers are in
+`tunnel/raw.go`, `Conn.Overhead()` is in `tunnel/conn.go`, and the v2 CLI wiring is complete.
+
+```go
+func ServeRawContext(ctx context.Context, network, addr string, handler func(net.Conn) error) error
+func ServeRawPoolContext(ctx context.Context, network string, addresses []string, handler func(net.Conn) error) error
+func DialRawContext(ctx context.Context, network, addr string, timeout time.Duration) (net.Conn, error)
+func DialRawPoolContext(ctx context.Context, network string, addresses []string, timeout time.Duration) (net.Conn, error)
+```
+
+- **`ServeRawContext`** binds the listener, accepts in a loop until `ctx` is cancelled,
+  runs `handler` in a goroutine per connection, logs handler errors, and keeps serving.
+  The handler owns the raw connection; the loop closes it when the handler returns.
+- **`ServeRawPoolContext`** keeps every pool listener open and accepts from any member;
+  the pool is capped at 16 members.
+- **`DialRawContext`** uses a `net.Dialer` bounded by `timeout` and returns the raw
+  connection.
+- **`DialRawPoolContext`** selects a member with `crypto/rand` and tries each member at
+  most once with bounded fallback, like `DialPoolContext`; the pool is capped at 64 members.
+- **Cancellation** closes listeners and returns `nil`, matching `ServeContext`.
+
+`Conn.Overhead()` exposes the cipher's overhead after construction, so the CLI can validate
+`--mtu` once the session cipher is built:
+
+```go
+func (c *Conn) Overhead() int
+```
+
 ## MaxFrame, `Overhead`, and construction signatures
 
 - **`MaxFrame = 16 << 20`** bounds `ct`. Under `aesgcm` the max plaintext per frame is
@@ -319,6 +350,7 @@ func (c *Conn) CloseTransport() error
 func (c *Conn) Handshake() error
 func (c *Conn) LocalAddr() net.Addr
 func (c *Conn) RemoteAddr() net.Addr
+func (c *Conn) Overhead() int // Phase N: cipher overhead cached at construction
 
 // Factories
 func Listen(addr, policyName string, seed []byte) (*Conn, error)      // server side, isClient=false
@@ -337,6 +369,12 @@ func ForwardChunked(dst io.Writer, src io.Reader, mtu int) (int64, error) // fra
 // Serve loops
 func ServeContext(ctx context.Context, network, addr, policyName string, seed []byte, handler func(*Conn) error) error
 func ServePoolContext(ctx context.Context, network string, addresses []string, policyName string, seed []byte, handler func(*Conn) error) error
+
+// Raw helpers (Phase N)
+func ServeRawContext(ctx context.Context, network, addr string, handler func(net.Conn) error) error
+func ServeRawPoolContext(ctx context.Context, network string, addresses []string, handler func(net.Conn) error) error
+func DialRawContext(ctx context.Context, network, addr string, timeout time.Duration) (net.Conn, error)
+func DialRawPoolContext(ctx context.Context, network string, addresses []string, timeout time.Duration) (net.Conn, error)
 
 // Errors
 var ErrFrameTooLarge  = errors.New("tunnel: frame too large")

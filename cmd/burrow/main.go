@@ -2,23 +2,26 @@
 // between stdio and an encrypted tunnel connection. Run one side as
 // `burrow serve` and the other as `burrow dial` with the same policy and seed.
 //
-// The command is a Cobra tree with four subcommands:
+// The command is a Cobra tree with five subcommands:
 //
-//	burrow serve        run the listening side of the tunnel
-//	burrow dial         run the connecting side of the tunnel
-//	burrow seed-source  derive a tunnel seed from a QKD key, an ML-KEM-1024
-//	                    exchange, or a hybrid of both
-//	burrow keygen       generate an ML-KEM-1024 keypair for the seed-source
-//	                    pqc source
+//	burrow serve          run the listening side of the tunnel
+//	burrow dial           run the connecting side of the tunnel
+//	burrow seed-source    derive a tunnel seed from a QKD key, an ML-KEM-1024
+//	                      exchange, or a hybrid of both
+//	burrow keygen         generate an ML-KEM-1024 keypair for the seed-source
+//	                      pqc source
+//	burrow identity-keygen generate an Ed25519 client identity for v2 auth
 package main
 
 import (
 	"context"
+	"crypto/ed25519"
 	"encoding/hex"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"os/signal"
 	"strings"
@@ -28,7 +31,9 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/deagy/burrow/auth"
 	"github.com/deagy/burrow/daemon"
+	"github.com/deagy/burrow/seedlayer"
 	"github.com/deagy/burrow/tunnel"
 )
 
@@ -108,6 +113,27 @@ type tunnelFlags struct {
 	writeTimeout time.Duration
 	dialTimeout  time.Duration
 	evidenceFile string
+
+	// handshake selects the session-establishment protocol. v1 is the legacy
+	// seed-knowledge protocol; v2 authenticates the client and derives a fresh
+	// per-session seed.
+	handshake string
+	// experimental allows the weaker otp/plain policies under v2.
+	experimental bool
+	// authTimeout bounds the v2 identity/KEM exchange.
+	authTimeout time.Duration
+	// policySet records whether --policy was explicitly given, which decides
+	// whether v2 defaults to aesgcm or honors an explicit downgrade.
+	policySet bool
+}
+
+// authFlags holds the v2 identity flags. It is passed to runTunnel only by the
+// subcommand that owns the flag: serve owns --client-key-file, dial owns
+// --client-id and --identity-file.
+type authFlags struct {
+	clientKeyFile string
+	clientID      string
+	identityFile  string
 }
 
 // endpointFlags holds the flags that say where a tunnel side listens or
@@ -140,13 +166,23 @@ file with mode 0600, and records the provenance in an evidence file. The seed
 itself is never logged. "keygen" generates the ML-KEM-1024 keypair that the
 PQC half of the seed source needs.
 
+With --handshake v2 the peer authenticates the client with an Ed25519 identity
+and derives a fresh per-session seed from an ML-KEM-1024 exchange. v2 serving is
+daemon-only and requires --client-key-file; v2 dialing requires --client-id and
+--identity-file. v2 defaults to the aesgcm policy, and otp/plain need
+--experimental. A legacy seed (--seed, --seed-file, or SEED_ENV) is rejected
+under v2 because the session seed comes from the exchange.
+
 Examples:
   burrow serve --addr 127.0.0.1:9000 --policy aesgcm --seed-file seed.bin
   burrow dial --addr 127.0.0.1:9000 --policy aesgcm --seed-file seed.bin
   burrow serve --ports 4000,4001,4002 --host 127.0.0.1 --policy otp --seed-file seed.bin
   burrow serve --daemon --addr 127.0.0.1:9000 --max-clients 32 --shutdown-timeout 30s --policy aesgcm --seed-file seed.bin
+  burrow serve --daemon --handshake v2 --addr 127.0.0.1:9000 --client-key-file clients.json
+  burrow dial --handshake v2 --addr 127.0.0.1:9000 --client-id alice --identity-file alice.key
   burrow seed-source --source hybrid --out seed.bin --evidence-file evidence.json
   burrow keygen --private-key-file server.private --public-key-file server.public
+  burrow identity-keygen --id alice --out alice.key --public-key-file alice.pub
 `
 
 // newRootCommand builds the Cobra command tree.
@@ -167,10 +203,11 @@ func newRootCommand(ctx context.Context, stdin io.Reader, stdout, stderr io.Writ
 		SilenceErrors: true,
 		SilenceUsage:  true,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return fmt.Errorf("usage: burrow <serve|dial|seed-source|keygen> " +
+			return fmt.Errorf("usage: burrow <serve|dial|seed-source|keygen|identity-keygen> " +
 				"(--addr ADDR | --ports P1,P2,... --host HOST) --policy " +
 				"[--seed HEX | --seed-file PATH | SEED_ENV] [--mtu N] [--net tcp|unix] " +
-				"[--read-timeout D] [--write-timeout D] [--dial-timeout D]")
+				"[--read-timeout D] [--write-timeout D] [--dial-timeout D] " +
+				"[--handshake v1|v2] [--experimental] [--auth-timeout D]")
 		},
 	}
 	root.SetOut(stderr)
@@ -188,13 +225,17 @@ func newRootCommand(ctx context.Context, stdin io.Reader, stdout, stderr io.Writ
 	fl.DurationVar(&shared.readTimeout, "read-timeout", 0, "per-frame read deadline (0 = disabled)")
 	fl.DurationVar(&shared.writeTimeout, "write-timeout", 0, "per-frame write deadline (0 = disabled)")
 	fl.DurationVar(&shared.dialTimeout, "dial-timeout", 10*time.Second, "overall timeout for pool dial attempts (0 = caller context only)")
-	fl.StringVar(&shared.evidenceFile, "evidence-file", "", "path of the JSON provenance record written by seed-source")
+	fl.StringVar(&shared.evidenceFile, "evidence-file", "", "path of the JSON provenance record written by seed-source or appended per v2 daemon session")
+	fl.StringVar(&shared.handshake, "handshake", "v1", "session establishment: v1 (legacy seed knowledge) or v2 (Ed25519 identity + ML-KEM-1024 session seed)")
+	fl.BoolVar(&shared.experimental, "experimental", false, "allow the otp/plain policies under --handshake v2")
+	fl.DurationVar(&shared.authTimeout, "auth-timeout", 10*time.Second, "timeout bounding the v2 identity/KEM exchange (0 = disabled)")
 
 	root.AddCommand(
 		newServeCommand(ctx, shared, stdin, stdout, stderr),
 		newDialCommand(ctx, shared, stdin, stdout, stderr),
 		newSeedSourceCommand(ctx, shared, stderr),
 		newKeygenCommand(stderr),
+		newIdentityKeygenCommand(stderr),
 	)
 	return root
 }
@@ -203,6 +244,7 @@ func newRootCommand(ctx context.Context, stdin io.Reader, stdout, stderr io.Writ
 func newServeCommand(ctx context.Context, shared *tunnelFlags, stdin io.Reader, stdout, stderr io.Writer) *cobra.Command {
 	ep := &endpointFlags{}
 	df := &daemonFlags{}
+	af := &authFlags{}
 	cmd := &cobra.Command{
 		Use:   "serve",
 		Short: "Listen for a tunnel connection",
@@ -217,10 +259,16 @@ once instead of handling a single connection and exiting. Every accepted
 connection becomes a session with its own id, and the session lifecycle is
 logged to stderr. --max-clients caps the number of concurrent sessions (0 means
 unlimited), and --shutdown-timeout bounds how long the daemon waits for the
-active sessions to drain before it force-closes them.`,
+active sessions to drain before it force-closes them.
+
+With --handshake v2 the daemon authenticates every client against the pinned key
+ring in --client-key-file and derives a fresh per-session seed from an ML-KEM-1024
+exchange. v2 serving is daemon-only, so --daemon and --client-key-file are both
+required. Legacy seed flags are rejected under v2.`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return runTunnel(ctx, "serve", shared, ep, df, stdin, stdout, stderr)
+			shared.policySet = cmd.Root().PersistentFlags().Changed("policy")
+			return runTunnel(ctx, "serve", shared, ep, df, af, stdin, stdout, stderr)
 		},
 	}
 	fl := cmd.Flags()
@@ -230,12 +278,14 @@ active sessions to drain before it force-closes them.`,
 	fl.BoolVar(&df.daemon, "daemon", false, "run as a long-running daemon that serves many concurrent sessions")
 	fl.IntVar(&df.maxClients, "max-clients", 64, "maximum concurrent sessions in daemon mode (0 = unlimited)")
 	fl.DurationVar(&df.shutdownTimeout, "shutdown-timeout", 10*time.Second, "how long the daemon waits for the active sessions to drain before it force-closes them")
+	fl.StringVar(&af.clientKeyFile, "client-key-file", "", "path to clients.json key ring (required for --handshake v2)")
 	return cmd
 }
 
 // newDialCommand builds the connecting side of the tunnel.
 func newDialCommand(ctx context.Context, shared *tunnelFlags, stdin io.Reader, stdout, stderr io.Writer) *cobra.Command {
 	ep := &endpointFlags{}
+	af := &authFlags{}
 	cmd := &cobra.Command{
 		Use:   "dial",
 		Short: "Connect to a tunnel and forward stdio",
@@ -244,16 +294,24 @@ func newDialCommand(ctx context.Context, shared *tunnelFlags, stdin io.Reader, s
 The connecting side takes either a single address (--addr) or a TCP port pool
 (--ports, with --host). The two are mutually exclusive, and a port pool
 requires --net tcp. The pool attempt is bounded by --dial-timeout; the session
-itself is not, so the timeout cannot tear down a live tunnel.`,
+itself is not, so the timeout cannot tear down a live tunnel.
+
+With --handshake v2 the dial side runs the authenticated session exchange before
+the tunnel handshake. --client-id names the identity and --identity-file holds a
+32-byte Ed25519 private seed; both are required. Legacy seed flags are rejected
+under v2.`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return runTunnel(ctx, "dial", shared, ep, nil, stdin, stdout, stderr)
+			shared.policySet = cmd.Root().PersistentFlags().Changed("policy")
+			return runTunnel(ctx, "dial", shared, ep, nil, af, stdin, stdout, stderr)
 		},
 	}
 	fl := cmd.Flags()
 	fl.StringVar(&ep.addr, "addr", "", "single address to dial; mutually exclusive with --ports")
 	fl.StringVar(&ep.ports, "ports", "", "comma-separated TCP port pool, e.g. 4000,4001,4002 (mutually exclusive with --addr)")
 	fl.StringVar(&ep.host, "host", "127.0.0.1", "host for the port pool")
+	fl.StringVar(&af.clientID, "client-id", "", "client identity for --handshake v2 (1..64 bytes; required)")
+	fl.StringVar(&af.identityFile, "identity-file", "", "path to a 32-byte Ed25519 private seed for --handshake v2 (required)")
 	return cmd
 }
 
@@ -299,13 +357,58 @@ func runContext(ctx context.Context, args []string, stdin io.Reader, stdout, std
 // df carries the daemon-only serve flags. It is nil for the dial side, and
 // the daemon path is taken only when df.Daemon is set: without --daemon the
 // serve command stays one-shot.
-func runTunnel(ctx context.Context, mode string, shared *tunnelFlags, ep *endpointFlags, df *daemonFlags, stdin io.Reader, stdout, stderr io.Writer) error {
-	seed, err := resolveSeed(shared.seedHex, shared.seedFile)
-	if err != nil {
-		return err
+func runTunnel(ctx context.Context, mode string, shared *tunnelFlags, ep *endpointFlags, df *daemonFlags, af *authFlags, stdin io.Reader, stdout, stderr io.Writer) error {
+	if shared.handshake != "v1" && shared.handshake != "v2" {
+		return fmt.Errorf("burrow: --handshake %q (want v1 or v2)", shared.handshake)
 	}
-	if (shared.policy == "otp" || shared.policy == "aesgcm") && len(seed) == 0 {
-		return fmt.Errorf("burrow: seed required for %q policy (use --seed, --seed-file, or SEED_ENV)", shared.policy)
+	if shared.authTimeout < 0 {
+		return fmt.Errorf("burrow: --auth-timeout must be non-negative, got %s", shared.authTimeout)
+	}
+	if af == nil {
+		af = &authFlags{}
+	}
+
+	// v1 is seed-knowledge only. An auth flag would be silently ignored by a
+	// legacy peer, so supplying one is an error rather than a no-op.
+	if shared.handshake == "v1" &&
+		(af.clientKeyFile != "" || af.clientID != "" || af.identityFile != "") {
+		return fmt.Errorf("burrow: auth flags (--client-key-file, --client-id, --identity-file) require --handshake v2")
+	}
+
+	var seed []byte
+	if shared.handshake == "v2" {
+		// The session seed comes from the ML-KEM exchange, so a legacy seed
+		// must not be mixed in.
+		if shared.seedHex != "" {
+			return fmt.Errorf("burrow: --seed is not allowed with --handshake v2")
+		}
+		if shared.seedFile != "" {
+			return fmt.Errorf("burrow: --seed-file is not allowed with --handshake v2")
+		}
+		if os.Getenv("SEED_ENV") != "" {
+			return fmt.Errorf("burrow: SEED_ENV is not allowed with --handshake v2")
+		}
+	} else {
+		var err error
+		seed, err = resolveSeed(shared.seedHex, shared.seedFile)
+		if err != nil {
+			return err
+		}
+		if (shared.policy == "otp" || shared.policy == "aesgcm") && len(seed) == 0 {
+			return fmt.Errorf("burrow: seed required for %q policy (use --seed, --seed-file, or SEED_ENV)", shared.policy)
+		}
+	}
+
+	// v2 defaults to aesgcm when --policy was not set. An explicit otp/plain
+	// downgrade needs the experimental opt-in.
+	policy := shared.policy
+	if shared.handshake == "v2" {
+		if !shared.policySet {
+			policy = "aesgcm"
+		}
+		if (policy == "otp" || policy == "plain") && !shared.experimental {
+			return fmt.Errorf("burrow: --handshake v2 policy %q requires --experimental", policy)
+		}
 	}
 
 	if shared.readTimeout < 0 || shared.writeTimeout < 0 || shared.dialTimeout < 0 {
@@ -340,31 +443,68 @@ func runTunnel(ctx context.Context, mode string, shared *tunnelFlags, ep *endpoi
 	} else if ep.addr == "" {
 		return fmt.Errorf("burrow: --addr or --ports is required")
 	}
-	// Build the cipher for the role this side will use, so --mtu validation
-	// accounts for the policy's actual framing overhead.
-	isClient := mode == "dial"
-	cipher, err := tunnel.NewPolicy().MakeFor(shared.policy, seed, isClient)
-	if err != nil {
-		return err
+
+	// v2 is daemon-only on the serve side and always needs the key ring; the
+	// dial side always needs an identity.
+	if shared.handshake == "v2" {
+		if mode == "serve" {
+			if df == nil || !df.daemon {
+				return fmt.Errorf("burrow: --handshake v2 serve requires --daemon")
+			}
+			if af.clientKeyFile == "" {
+				return fmt.Errorf("burrow: --handshake v2 serve requires --client-key-file")
+			}
+		}
+		if mode == "dial" {
+			if af.clientID == "" {
+				return fmt.Errorf("burrow: --handshake v2 dial requires --client-id")
+			}
+			if af.identityFile == "" {
+				return fmt.Errorf("burrow: --handshake v2 dial requires --identity-file")
+			}
+		}
 	}
+
 	if shared.mtu < 0 {
 		return fmt.Errorf("burrow: --mtu must be non-negative, got %d", shared.mtu)
 	}
-	maxMTU := tunnel.MaxFrame - cipher.Overhead()
-	if shared.mtu > maxMTU {
-		return fmt.Errorf("burrow: --mtu %d exceeds %d for policy %q (MaxFrame %d - overhead %d)",
-			shared.mtu, maxMTU, shared.policy, tunnel.MaxFrame, cipher.Overhead())
+
+	if shared.handshake == "v1" {
+		// Build the cipher for the role this side will use, so --mtu validation
+		// accounts for the policy's actual framing overhead.
+		isClient := mode == "dial"
+		cipher, err := tunnel.NewPolicy().MakeFor(shared.policy, seed, isClient)
+		if err != nil {
+			return err
+		}
+		maxMTU := tunnel.MaxFrame - cipher.Overhead()
+		if shared.mtu > maxMTU {
+			return fmt.Errorf("burrow: --mtu %d exceeds %d for policy %q (MaxFrame %d - overhead %d)",
+				shared.mtu, maxMTU, shared.policy, tunnel.MaxFrame, cipher.Overhead())
+		}
 	}
+	// v2 cannot build the cipher before the session seed exists; the per-session
+	// handler validates --mtu against Conn.Overhead() after the exchange.
 
 	switch mode {
 	case "serve":
 		if df != nil && df.daemon {
+			if shared.handshake == "v2" {
+				return serveDaemonAuth(ctx, ep.addr, pool, policy, shared.net, shared.mtu,
+					shared.readTimeout, shared.writeTimeout, af.clientKeyFile, shared.authTimeout,
+					shared.evidenceFile, df.maxClients, df.shutdownTimeout, stdin, stdout, stderr)
+			}
 			return serveDaemon(ctx, ep.addr, pool, shared.policy, shared.net, shared.mtu,
 				shared.readTimeout, shared.writeTimeout, seed, df.maxClients, df.shutdownTimeout,
 				stdin, stdout, stderr)
 		}
 		return serve(ctx, ep.addr, pool, shared.policy, shared.net, shared.mtu, shared.readTimeout, shared.writeTimeout, seed, stdin, stdout, stderr)
 	case "dial":
+		if shared.handshake == "v2" {
+			return dialAuth(ctx, ep.addr, pool, shared.dialTimeout, policy, shared.net, shared.mtu,
+				shared.readTimeout, shared.writeTimeout, af.clientID, af.identityFile,
+				shared.authTimeout, stdin, stdout, stderr)
+		}
 		return dial(ctx, ep.addr, pool, shared.dialTimeout, shared.policy, shared.net, shared.mtu, shared.readTimeout, shared.writeTimeout, seed, stdin, stdout, stderr)
 	default:
 		return fmt.Errorf("burrow: unknown mode %q (want serve or dial)", mode)
@@ -493,8 +633,12 @@ func (l *lockedWriter) Write(p []byte) (int, error) {
 type daemonRunner struct {
 	registry *daemon.Registry
 
-	mu       sync.Mutex
-	conns    map[string]*tunnel.Conn
+	mu sync.Mutex
+	// conns tracks the closable transport of every session. v1 sessions track a
+	// *tunnel.Conn; v2 sessions track the raw net.Conn during auth and replace it
+	// with the session Conn once auth succeeds. The interface lets the drain path
+	// force-close a connection blocked in the v2 auth exchange.
+	conns    map[string]io.Closer
 	inflight int
 	stopping bool
 
@@ -502,6 +646,14 @@ type daemonRunner struct {
 	mtu          int
 	readTimeout  time.Duration
 	writeTimeout time.Duration
+
+	// v2 daemon state: the pinned key ring, the auth-exchange timeout, and the
+	// optional per-session evidence file.
+	keyRing      *auth.KeyRing
+	authTimeout  time.Duration
+	evidenceFile string
+	// evidenceMu serializes concurrent session appends so records never interleave.
+	evidenceMu sync.Mutex
 
 	ctx    context.Context
 	stdin  *lockedReader
@@ -525,7 +677,7 @@ func serveDaemon(ctx context.Context, addr string, pool []string, policy, netNam
 
 	runner := &daemonRunner{
 		registry:     daemon.NewRegistry(maxClients),
-		conns:        make(map[string]*tunnel.Conn),
+		conns:        make(map[string]io.Closer),
 		policy:       policy,
 		mtu:          mtu,
 		readTimeout:  readTimeout,
@@ -590,6 +742,189 @@ func serveDaemon(ctx context.Context, addr string, pool []string, policy, netNam
 	return nil
 }
 
+// serveDaemonAuth runs the v2 authenticated daemon: it loads the pinned key
+// ring, accepts raw connections, authenticates each one, then wraps the
+// authenticated stream in the tunnel Conn and serves it like a daemon session.
+func serveDaemonAuth(ctx context.Context, addr string, pool []string, policy, netName string, mtu int,
+	readTimeout, writeTimeout time.Duration, clientKeyFile string, authTimeout time.Duration,
+	evidenceFile string, maxClients int, shutdownTimeout time.Duration, stdin io.Reader, stdout, stderr io.Writer) error {
+	keyRing, err := auth.LoadKeyRing(clientKeyFile)
+	if err != nil {
+		return err
+	}
+	if len(pool) == 0 {
+		switch netName {
+		case "tcp", "unix":
+		default:
+			return fmt.Errorf("burrow: --net %q (want tcp or unix)", netName)
+		}
+	}
+
+	runner := &daemonRunner{
+		registry:     daemon.NewRegistry(maxClients),
+		conns:        make(map[string]io.Closer),
+		policy:       policy,
+		mtu:          mtu,
+		readTimeout:  readTimeout,
+		writeTimeout: writeTimeout,
+		keyRing:      keyRing,
+		authTimeout:  authTimeout,
+		evidenceFile: evidenceFile,
+		ctx:          ctx,
+		stdin:        &lockedReader{r: stdin},
+		stdout:       &lockedWriter{w: stdout},
+		log:          &lockedWriter{w: stderr},
+	}
+
+	if len(pool) > 0 {
+		runner.logf("daemon serving pool %s [tcp] policy=%s max_clients=%d handshake=v2\n",
+			strings.Join(pool, ","), policy, maxClients)
+	} else {
+		runner.logf("daemon serving on %s [%s] policy=%s max_clients=%d handshake=v2\n",
+			addr, netName, policy, maxClients)
+	}
+
+	serveErrCh := make(chan error, 1)
+	go func() {
+		var err error
+		if len(pool) > 0 {
+			err = tunnel.ServeRawPoolContext(ctx, "tcp", pool, runner.handlerAuth)
+		} else {
+			err = tunnel.ServeRawContext(ctx, netName, addr, runner.handlerAuth)
+		}
+		serveErrCh <- err
+	}()
+
+	var serveErr error
+	served := false
+	select {
+	case serveErr = <-serveErrCh:
+		served = true
+	case <-ctx.Done():
+	}
+
+	runner.stopAccepting()
+	if ctx.Err() != nil {
+		runner.registry.SetDraining()
+		runner.logf("state=draining\n")
+		runner.drain(shutdownTimeout)
+	}
+
+	if !served {
+		select {
+		case serveErr = <-serveErrCh:
+		case <-time.After(serveReturnWait):
+		}
+	}
+	if serveErr != nil && ctx.Err() == nil {
+		return serveErr
+	}
+	return nil
+}
+
+// handlerAuth runs one v2 session on a raw connection. The raw connection is
+// tracked before auth so a drain can force-close a connection blocked in the
+// exchange; after auth the tracked closer is replaced by the session Conn.
+func (r *daemonRunner) handlerAuth(nc net.Conn) error {
+	if !r.begin() {
+		_ = nc.Close()
+		return errDaemonStopping
+	}
+	defer r.end()
+
+	id := newDaemonSessionID()
+	remote := ""
+	if ra := nc.RemoteAddr(); ra != nil {
+		remote = ra.String()
+	}
+	r.track(id, nc)
+
+	sess, err := auth.ServerEstablish(r.ctx, nc, auth.ServerConfig{
+		KeyRing: r.keyRing,
+		Timeout: r.authTimeout,
+	})
+	if err != nil {
+		r.untrack(id)
+		r.logf("session=%s remote=%s policy=%s state=rejected err=%v\n", id, remote, r.policy, err)
+		return err
+	}
+
+	c, err := tunnel.NewConnWithPolicy(nc, tunnel.NewPolicy(), r.policy, sess.Seed, false)
+	// Copy the seed into the cipher before zeroizing the auth session.
+	auth.Zeroize(sess)
+	if err != nil {
+		r.untrack(id)
+		r.logf("session=%s remote=%s policy=%s state=rejected err=%v\n", id, remote, r.policy, err)
+		return err
+	}
+
+	maxMTU := tunnel.MaxFrame - c.Overhead()
+	if r.mtu > maxMTU {
+		_ = c.Close()
+		r.untrack(id)
+		err := fmt.Errorf("burrow: --mtu %d exceeds %d for policy %q (MaxFrame %d - overhead %d)",
+			r.mtu, maxMTU, r.policy, tunnel.MaxFrame, c.Overhead())
+		r.logf("session=%s remote=%s policy=%s state=rejected err=%v\n", id, remote, r.policy, err)
+		return err
+	}
+
+	session := &daemon.Session{
+		ID:         id,
+		RemoteAddr: remote,
+		Policy:     r.policy,
+		ClientID:   sess.ClientID,
+		AuthMethod: "mlkem-1024",
+		StartedAt:  time.Now(),
+		LastActive: time.Now(),
+		State:      daemon.StateActive,
+	}
+	if err := r.registry.Add(session); err != nil {
+		_ = c.Close()
+		r.untrack(id)
+		r.logf("session=%s client=%s remote=%s policy=%s auth=mlkem-1024 fingerprint=%s state=rejected err=%v\n",
+			id, sess.ClientID, remote, r.policy, sess.ServerKeyFingerprint, err)
+		return err
+	}
+
+	// Record the admitted v2 session. The record carries provenance only and
+	// never the derived seed.
+	if err := r.appendSessionEvidence(seedlayer.Record{
+		Source:            "session",
+		Method:            "mlkem-1024",
+		SessionID:         id,
+		ClientID:          sess.ClientID,
+		KeyFingerprint:    sess.ServerKeyFingerprint,
+		Consumed:          true,
+		FallbackUsed:      false,
+		ComplianceProfile: complianceProfile(r.policy),
+		Timestamp:         time.Now().UTC(),
+	}); err != nil {
+		r.registry.Remove(id)
+		_ = c.Close()
+		r.untrack(id)
+		r.logf("session=%s client=%s policy=%s auth=mlkem-1024 fingerprint=%s state=stopped err=%v\n",
+			id, sess.ClientID, r.policy, sess.ServerKeyFingerprint, err)
+		return err
+	}
+
+	// The tracked raw connection is now owned by the session Conn.
+	r.track(id, c)
+	r.logf("session=%s client=%s remote=%s policy=%s auth=mlkem-1024 fingerprint=%s state=active\n",
+		id, sess.ClientID, remote, r.policy, sess.ServerKeyFingerprint)
+
+	err = r.runSession(c, true)
+	r.untrack(id)
+	r.registry.Remove(id)
+	if err != nil {
+		r.logf("session=%s client=%s policy=%s auth=mlkem-1024 fingerprint=%s state=stopped err=%v\n",
+			id, sess.ClientID, r.policy, sess.ServerKeyFingerprint, err)
+	} else {
+		r.logf("session=%s client=%s policy=%s auth=mlkem-1024 fingerprint=%s state=stopped\n",
+			id, sess.ClientID, r.policy, sess.ServerKeyFingerprint)
+	}
+	return err
+}
+
 // handler runs one daemon session: it registers the session, forwards stdio
 // for the connection, and unregisters the session when it ends.
 //
@@ -626,7 +961,7 @@ func (r *daemonRunner) handler(c *tunnel.Conn) error {
 	r.track(id, c)
 	r.logf("session=%s remote=%s policy=%s state=active\n", id, remote, r.policy)
 
-	err := r.runSession(c)
+	err := r.runSession(c, false)
 	r.untrack(id)
 	r.registry.Remove(id)
 	if err != nil {
@@ -639,12 +974,17 @@ func (r *daemonRunner) handler(c *tunnel.Conn) error {
 
 // runSession runs the per-connection logic of the one-shot serve path:
 // handshake, forward stdio in both directions, then close.
-func (r *daemonRunner) runSession(c *tunnel.Conn) error {
+func (r *daemonRunner) runSession(c *tunnel.Conn, clearSeed bool) error {
 	c.SetReadTimeout(r.readTimeout)
 	c.SetWriteTimeout(r.writeTimeout)
 
 	if err := c.Handshake(); err != nil {
 		return fmt.Errorf("handshake: %w", err)
+	}
+	// A v2 Conn holds a copy of the session seed only for the handshake. Clear
+	// it once the handshake has derived its MAC key; the cipher key remains.
+	if clearSeed {
+		c.SetSeed(nil)
 	}
 
 	// stdin -> burrow: framed in <= mtu-byte chunks when mtu > 0, half-closing
@@ -672,6 +1012,30 @@ func (r *daemonRunner) runSession(c *tunnel.Conn) error {
 // logf writes one structured log line to the daemon log.
 func (r *daemonRunner) logf(format string, args ...any) {
 	fmt.Fprintf(r.log, format, args...)
+}
+
+// appendSessionEvidence appends one provenance record to the evidence file.
+// The append mode keeps records from prior sessions, and the mutex serializes
+// concurrent writes so records never interleave. The record carries no seed.
+func (r *daemonRunner) appendSessionEvidence(rec seedlayer.Record) error {
+	if r.evidenceFile == "" {
+		return nil
+	}
+	r.evidenceMu.Lock()
+	defer r.evidenceMu.Unlock()
+
+	f, err := os.OpenFile(r.evidenceFile, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o600)
+	if err != nil {
+		return fmt.Errorf("burrow: open evidence file: %w", err)
+	}
+	if err := seedlayer.WriteRecord(f, rec); err != nil {
+		_ = f.Close()
+		return fmt.Errorf("burrow: write evidence file: %w", err)
+	}
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("burrow: write evidence file: %w", err)
+	}
+	return nil
 }
 
 // begin registers a session goroutine. It reports false once the daemon is
@@ -703,8 +1067,8 @@ func (r *daemonRunner) inflightCount() int {
 	return r.inflight
 }
 
-// track records the connection of a session so it can be force-closed.
-func (r *daemonRunner) track(id string, c *tunnel.Conn) {
+// track records the closable transport of a session so it can be force-closed.
+func (r *daemonRunner) track(id string, c io.Closer) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.conns[id] = c
@@ -756,16 +1120,22 @@ func (r *daemonRunner) drain(timeout time.Duration) {
 	}
 }
 
-// forceCloseAll closes the transport of every live session.
+// forceCloseAll closes the transport of every live session. A tunnel Conn is
+// closed with CloseTransport so it does not wait on handshakeMu; a raw net.Conn
+// (a v2 connection still blocked in auth) is closed directly.
 func (r *daemonRunner) forceCloseAll() {
 	r.mu.Lock()
-	conns := make([]*tunnel.Conn, 0, len(r.conns))
+	conns := make([]io.Closer, 0, len(r.conns))
 	for _, c := range r.conns {
 		conns = append(conns, c)
 	}
 	r.mu.Unlock()
 	for _, c := range conns {
-		_ = c.CloseTransport()
+		if tc, ok := c.(*tunnel.Conn); ok {
+			_ = tc.CloseTransport()
+		} else {
+			_ = c.Close()
+		}
 	}
 }
 
@@ -774,6 +1144,114 @@ func (r *daemonRunner) forceCloseAll() {
 // encoded, carrying no key material.
 func newDaemonSessionID() string {
 	return newSessionID()
+}
+
+// dialAuth runs the v2 connecting side: raw dial, Ed25519/ML-KEM auth exchange,
+// then the existing tunnel handshake and stdio forwarding over the derived seed.
+func dialAuth(ctx context.Context, addr string, pool []string, dialTimeout time.Duration, policy, netName string, mtu int,
+	readTimeout, writeTimeout time.Duration, clientID, identityFile string, authTimeout time.Duration,
+	stdin io.Reader, stdout, stderr io.Writer) error {
+	identitySeed, err := os.ReadFile(identityFile)
+	if err != nil {
+		return fmt.Errorf("read identity-file: %w", err)
+	}
+	if len(identitySeed) != ed25519.SeedSize {
+		return fmt.Errorf("burrow: --identity-file must hold exactly %d bytes, got %d", ed25519.SeedSize, len(identitySeed))
+	}
+
+	var nc net.Conn
+	if len(pool) > 0 {
+		// Bound the pool attempt only; the session itself keeps the caller's
+		// context, so --dial-timeout cannot tear down the tunnel mid-stream.
+		dctx := ctx
+		var cancel context.CancelFunc
+		if dialTimeout > 0 {
+			dctx, cancel = context.WithTimeout(ctx, dialTimeout)
+			defer cancel()
+		}
+		nc, err = tunnel.DialRawPoolContext(dctx, "tcp", pool, dialTimeout)
+	} else {
+		switch netName {
+		case "tcp", "unix":
+			nc, err = tunnel.DialRawContext(ctx, netName, addr, dialTimeout)
+		default:
+			return fmt.Errorf("burrow: --net %q (want tcp or unix)", netName)
+		}
+	}
+	if err != nil {
+		return err
+	}
+
+	sess, err := auth.ClientEstablish(ctx, nc, auth.ClientConfig{
+		ClientID:       clientID,
+		PrivateKeySeed: identitySeed,
+		Timeout:        authTimeout,
+	})
+	if err != nil {
+		_ = nc.Close()
+		return fmt.Errorf("auth: %w", err)
+	}
+
+	c, err := tunnel.NewConnWithPolicy(nc, tunnel.NewPolicy(), policy, sess.Seed, true)
+	auth.Zeroize(sess)
+	if err != nil {
+		_ = nc.Close()
+		return err
+	}
+	defer c.Close()
+	c.SetReadTimeout(readTimeout)
+	c.SetWriteTimeout(writeTimeout)
+
+	maxMTU := tunnel.MaxFrame - c.Overhead()
+	if mtu > maxMTU {
+		return fmt.Errorf("burrow: --mtu %d exceeds %d for policy %q (MaxFrame %d - overhead %d)",
+			mtu, maxMTU, policy, tunnel.MaxFrame, c.Overhead())
+	}
+
+	// Start the cancellation path before Handshake so a signal can force-close
+	// the transport and unblock a stuck handshake.
+	go func() {
+		<-ctx.Done()
+		_ = c.CloseTransport()
+	}()
+
+	if len(pool) > 0 {
+		selected := ""
+		if ra := c.RemoteAddr(); ra != nil {
+			selected = ra.String()
+		}
+		fmt.Fprintf(stderr, "dialing pool %s [tcp] selected %s policy=%s auth=mlkem-1024 client=%s\n",
+			strings.Join(pool, ","), selected, policy, clientID)
+	} else {
+		fmt.Fprintf(stderr, "dialing %s [%s] policy=%s auth=mlkem-1024 client=%s\n", addr, netName, policy, clientID)
+	}
+	if err := c.Handshake(); err != nil {
+		if ctx.Err() != nil {
+			return nil
+		}
+		return fmt.Errorf("handshake: %w", err)
+	}
+	c.SetSeed(nil)
+
+	// stdin -> burrow: framed in <= mtu-byte chunks when mtu > 0, half-closing
+	// once stdin is drained so the peer's reader sees EOF promptly.
+	var forwardErr error
+	forwardDone := make(chan struct{})
+	go func() {
+		defer close(forwardDone)
+		_, ferr := tunnel.ForwardChunked(c, stdin, mtu)
+		forwardErr = ferr
+		if cerr := c.CloseWrite(); cerr != nil {
+			if forwardErr == nil {
+				forwardErr = cerr
+			} else {
+				forwardErr = errors.Join(forwardErr, cerr)
+			}
+		}
+	}()
+
+	_, copyErr := io.Copy(stdout, c)
+	return completion(ctx, forwardDone, &forwardErr, copyErr)
 }
 
 func dial(ctx context.Context, addr string, pool []string, dialTimeout time.Duration, policy, net string, mtu int, readTimeout, writeTimeout time.Duration, seed []byte, stdin io.Reader, stdout, stderr io.Writer) error {

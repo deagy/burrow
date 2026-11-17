@@ -130,6 +130,13 @@ type Conn struct {
 	nc net.Conn
 }
 
+// Overhead reports the session cipher's per-frame byte overhead, cached when the
+// Conn was built. It lets a caller validate an MTU-derived plaintext budget
+// against MaxFrame after the cipher exists.
+func (c *Conn) Overhead() int {
+	return c.frameOverhead
+}
+
 // LocalAddr reports the local address of the underlying net.Conn. It returns
 // nil when the Conn wraps a generic io.ReadWriter (e.g. net.Pipe or a file).
 func (c *Conn) LocalAddr() net.Addr {

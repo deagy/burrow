@@ -1,7 +1,7 @@
 ---
 created: 2026-11-16
 updated: 2026-11-16
-status: proposed — spec drafted, implementation pending
+status: done — implementation complete and gate-verified
 project: burrow
 phase: N
 parent: SPEC.md
@@ -312,7 +312,7 @@ The operator adds the public key hex to the server's `clients.json`.
 | AC-N8 | An auth failure does not stop the daemon and does not consume a `--max-clients` slot | No auth in daemon | `TestServeDaemonAuthRejection`, `TestServeDaemonAuthMaxClients` |
 | AC-N9 | v2 requires `aesgcm`; `otp`/`plain` are rejected unless `--experimental` | Default `otp` | `TestHandshakeV2PolicyDowngrade` |
 | AC-N10 | Legacy seed flags and auth flags are rejected under the wrong mode | No mode separation | `TestHandshakeModeMismatch` |
-| AC-N11 | `identity-keygen` writes a 0600 private seed and a 0644 public key; `LoadKeyRing` parses and validates entries | No identity tooling | `TestIdentityKeygen`, `TestLoadKeyRing` |
+| AC-N11 | `identity-keygen` writes a 0600 private seed and a 0644 public key; `LoadKeyRing` parses and validates entries | No identity tooling | `TestIdentityKeygen`, `TestKeyRingLoad` |
 | AC-N12 | Session logs and provenance records name client ID, method, and fingerprint but never the seed | Phase M logs only | `TestServeDaemonAuthLogs`, `TestSessionRecordNoSeed` |
 | AC-N13 | One-shot `serve` and `dial` v1 behavior is unchanged | Green tests | existing CLI tests remain green |
 | AC-N14 | The final gate is green | N/A | `gofmt`/`vet`/`test -race`/`make fuzz` |
@@ -336,20 +336,20 @@ Status is `verified` when the implementation exists and a PASS row is recorded.
 
 | AC | Tasks | Evidence row | Status |
 |---|---|---|---|
-| AC-N1 | T-N01, T-N06 | `TestAuthRoundTrip` | pending |
-| AC-N2 | T-N01, T-N06 | `TestAuthUnknownClient`, `TestAuthBadSignature`, `TestAuthTamperedCiphertext`, `TestAuthProtocol` | pending |
-| AC-N3 | T-N01, T-N06 | `TestAuthFreshSessionSeed` | pending |
-| AC-N4 | T-N02, T-N06 | `TestServeRawContextMultiClient`, `TestServeRawContextHandlerError` | pending |
-| AC-N5 | T-N02, T-N06 | `TestServeRawPoolContextRepeated`, `TestServeRawPoolContextCap` | pending |
-| AC-N6 | T-N02, T-N06 | `TestDialRawContext`, `TestDialRawPoolContext` | pending |
-| AC-N7 | T-N03, T-N04, T-N06 | `TestServeDaemonAuthMultiClient` | pending |
-| AC-N8 | T-N03, T-N04, T-N06 | `TestServeDaemonAuthRejection`, `TestServeDaemonAuthMaxClients` | pending |
-| AC-N9 | T-N04, T-N06 | `TestHandshakeV2PolicyDowngrade` | pending |
-| AC-N10 | T-N04, T-N06 | `TestHandshakeModeMismatch` | pending |
-| AC-N11 | T-N05, T-N06 | `TestIdentityKeygen`, `TestLoadKeyRing` | pending |
-| AC-N12 | T-N07, T-N06 | `TestServeDaemonAuthLogs`, `TestSessionRecordNoSeed` | pending |
-| AC-N13 | T-N08 | existing CLI tests | pending |
-| AC-N14 | T-N08 | `gofmt`/`vet`/`test -race`/`make fuzz` | pending |
+| AC-N1 | T-N01, T-N06 | `TestAuthRoundTrip` | verified |
+| AC-N2 | T-N01, T-N06 | `TestAuthUnknownClient`, `TestAuthBadSignature`, `TestAuthTamperedCiphertext`, `TestAuthProtocol` | verified |
+| AC-N3 | T-N01, T-N06 | `TestAuthFreshSessionSeed` | verified |
+| AC-N4 | T-N02, T-N06 | `TestServeRawContextMultiClient`, `TestServeRawContextHandlerError` | verified |
+| AC-N5 | T-N02, T-N06 | `TestServeRawPoolContextRepeated`, `TestServeRawPoolContextCap` | verified |
+| AC-N6 | T-N02, T-N06 | `TestDialRawContext`, `TestDialRawPoolContext` | verified |
+| AC-N7 | T-N03, T-N04, T-N06 | `TestServeDaemonAuthMultiClient` | verified |
+| AC-N8 | T-N03, T-N04, T-N06 | `TestServeDaemonAuthRejection`, `TestServeDaemonAuthMaxClients` | verified |
+| AC-N9 | T-N04, T-N06 | `TestHandshakeV2PolicyDowngrade` | verified |
+| AC-N10 | T-N04, T-N06 | `TestHandshakeModeMismatch` | verified |
+| AC-N11 | T-N05, T-N06 | `TestIdentityKeygen`, `TestKeyRingLoad` | verified |
+| AC-N12 | T-N07, T-N06 | `TestServeDaemonAuthLogs`, `TestSessionRecordNoSeed` | verified |
+| AC-N13 | T-N08 | existing CLI tests | verified |
+| AC-N14 | T-N08 | `gofmt`/`vet`/`test -race`/`make fuzz` | verified |
 
 ## Phase plan
 

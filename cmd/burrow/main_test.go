@@ -3,7 +3,10 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -19,6 +22,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/deagy/burrow/auth"
 	"github.com/deagy/burrow/seedlayer"
 	"github.com/deagy/burrow/tunnel"
 )
@@ -1973,4 +1977,575 @@ func TestServeDaemonLogs(t *testing.T) {
 
 	// The seed must never reach the log.
 	assertNoSeedLeak(t, "daemon log", stderr.Bytes(), seed)
+}
+
+// --- Phase N: v2 authenticated CLI ---
+
+// testIdentity is an Ed25519 client identity materialized as a seed file.
+type testIdentity struct {
+	id       string
+	seed     []byte
+	seedPath string
+	pubHex   string
+}
+
+// makeTestIdentity generates an Ed25519 identity and writes its private seed to
+// a temp file. The public key hex is returned for the key ring.
+func makeTestIdentity(t *testing.T, dir, id string) testIdentity {
+	t.Helper()
+	seed := make([]byte, ed25519.SeedSize)
+	if _, err := rand.Read(seed); err != nil {
+		t.Fatalf("generate identity seed: %v", err)
+	}
+	privateKey := ed25519.NewKeyFromSeed(seed)
+	publicKey := privateKey.Public().(ed25519.PublicKey)
+	seedPath := filepath.Join(dir, id+".key")
+	if err := os.WriteFile(seedPath, seed, 0o600); err != nil {
+		t.Fatalf("write identity seed: %v", err)
+	}
+	return testIdentity{
+		id:       id,
+		seed:     seed,
+		seedPath: seedPath,
+		pubHex:   hex.EncodeToString(publicKey),
+	}
+}
+
+// writeClientsFile writes the server key ring in the clients.json format.
+func writeClientsFile(t *testing.T, path string, ids ...testIdentity) {
+	t.Helper()
+	type entry struct {
+		ID        string `json:"id"`
+		PublicKey string `json:"public_key"`
+	}
+	file := struct {
+		Clients []entry `json:"clients"`
+	}{Clients: make([]entry, 0, len(ids))}
+	for _, id := range ids {
+		file.Clients = append(file.Clients, entry{ID: id.id, PublicKey: id.pubHex})
+	}
+	data, err := json.Marshal(file)
+	if err != nil {
+		t.Fatalf("encode clients file: %v", err)
+	}
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatalf("write clients file: %v", err)
+	}
+}
+
+// startAuthDaemon runs `serve --daemon --handshake v2` in the background.
+func startAuthDaemon(t *testing.T, ctx context.Context, addr, clientsPath string, args []string, stdout, stderr io.Writer) <-chan error {
+	t.Helper()
+	full := append([]string{
+		"serve", "--daemon", "--handshake", "v2", "--addr", addr, "--net", "tcp",
+		"--client-key-file", clientsPath,
+	}, args...)
+	done := make(chan error, 1)
+	go func() {
+		done <- runContext(ctx, full, strings.NewReader(""), stdout, stderr)
+	}()
+	// Give the daemon a moment to bind before a plain raw dial that does not retry.
+	time.Sleep(100 * time.Millisecond)
+	return done
+}
+
+// dialAuthConn connects to a v2 daemon, runs the auth exchange and the tunnel
+// handshake, and returns the session Conn. Dial errors are retried while the
+// daemon is still binding; auth/handshake errors are returned.
+func dialAuthConn(t *testing.T, ctx context.Context, addr string, id testIdentity) (*tunnel.Conn, error) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		nc, err := (&net.Dialer{}).DialContext(ctx, "tcp", addr)
+		if err != nil {
+			if time.Now().After(deadline) {
+				return nil, err
+			}
+			time.Sleep(10 * time.Millisecond)
+			continue
+		}
+		sess, err := auth.ClientEstablish(ctx, nc, auth.ClientConfig{
+			ClientID:       id.id,
+			PrivateKeySeed: id.seed,
+			Timeout:        10 * time.Second,
+		})
+		if err != nil {
+			_ = nc.Close()
+			return nil, err
+		}
+		c, err := tunnel.NewConnWithPolicy(nc, tunnel.NewPolicy(), "aesgcm", sess.Seed, true)
+		auth.Zeroize(sess)
+		if err != nil {
+			_ = nc.Close()
+			return nil, err
+		}
+		if err := c.Handshake(); err != nil {
+			_ = c.Close()
+			return nil, err
+		}
+		c.SetSeed(nil)
+		return c, nil
+	}
+}
+
+// dialAuthOK is dialAuthConn with a fatal error on failure.
+func dialAuthOK(t *testing.T, ctx context.Context, addr string, id testIdentity) *tunnel.Conn {
+	t.Helper()
+	c, err := dialAuthConn(t, ctx, addr, id)
+	if err != nil {
+		t.Fatalf("dial authenticated daemon as %s: %v", id.id, err)
+	}
+	return c
+}
+
+// TestServeDaemonAuthMultiClient serves three authenticated clients in a row
+// and checks that the v2 daemon is still up afterwards.
+func TestServeDaemonAuthMultiClient(t *testing.T) {
+	dir := t.TempDir()
+	ids := []testIdentity{
+		makeTestIdentity(t, dir, "alice"),
+		makeTestIdentity(t, dir, "bob"),
+		makeTestIdentity(t, dir, "carol"),
+	}
+	clientsPath := filepath.Join(dir, "clients.json")
+	writeClientsFile(t, clientsPath, ids...)
+
+	addr := freeDaemonAddr(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	stdout := &safeBuffer{}
+	stderr := &safeBuffer{}
+	done := startAuthDaemon(t, ctx, addr, clientsPath, nil, stdout, stderr)
+
+	for i, id := range ids {
+		payload := "auth-client-" + id.id
+		c := dialAuthOK(t, ctx, addr, id)
+		if _, err := c.Write([]byte(payload)); err != nil {
+			t.Fatalf("client %d write: %v", i, err)
+		}
+		if err := c.CloseWrite(); err != nil {
+			t.Fatalf("client %d close write: %v", i, err)
+		}
+		waitFor(t, 5*time.Second, "the daemon to serve authenticated client "+id.id, func() bool {
+			return strings.Contains(stdout.String(), payload)
+		})
+		_ = c.Close()
+	}
+
+	// The daemon survived the three sessions and still accepts clients.
+	c := dialAuthOK(t, ctx, addr, ids[0])
+	_ = c.Close()
+
+	cancel()
+	if err := waitDaemonExit(t, done); err != nil {
+		t.Fatalf("daemon exit: %v", err)
+	}
+}
+
+// TestServeDaemonAuthRejection checks that an unknown client and a known ID with
+// the wrong seed are rejected, and that a second authorized client still works.
+func TestServeDaemonAuthRejection(t *testing.T) {
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	clientsPath := filepath.Join(dir, "clients.json")
+	writeClientsFile(t, clientsPath, alice)
+
+	// An unknown ID, and the known ID with a different private seed, are both bad
+	// identities. The wrong-seed copy lives in its own directory so it does not
+	// overwrite alice's seed file.
+	unknown := makeTestIdentity(t, dir, "mallory")
+	wrongDir := filepath.Join(dir, "wrong")
+	if err := os.MkdirAll(wrongDir, 0o700); err != nil {
+		t.Fatalf("create wrong-identity dir: %v", err)
+	}
+	wrongAlice := makeTestIdentity(t, wrongDir, "alice")
+
+	addr := freeDaemonAddr(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	stdout := &safeBuffer{}
+	stderr := &safeBuffer{}
+	done := startAuthDaemon(t, ctx, addr, clientsPath, nil, stdout, stderr)
+
+	for _, id := range []testIdentity{unknown, wrongAlice} {
+		c, err := dialAuthConn(t, ctx, addr, id)
+		if err == nil {
+			_ = c.Close()
+			t.Fatalf("the daemon accepted an unauthorized identity %q", id.id)
+		}
+		waitFor(t, 5*time.Second, "the daemon to log the rejection", func() bool {
+			return strings.Contains(stderr.String(), "state=rejected")
+		})
+	}
+
+	// The daemon is still up and an authorized client succeeds.
+	payload := "authorized-after-rejection"
+	c := dialAuthOK(t, ctx, addr, alice)
+	if _, err := c.Write([]byte(payload)); err != nil {
+		t.Fatalf("authorized write: %v", err)
+	}
+	if err := c.CloseWrite(); err != nil {
+		t.Fatalf("authorized close write: %v", err)
+	}
+	waitFor(t, 5*time.Second, "the daemon to serve the authorized client", func() bool {
+		return strings.Contains(stdout.String(), payload)
+	})
+	_ = c.Close()
+
+	cancel()
+	if err := waitDaemonExit(t, done); err != nil {
+		t.Fatalf("daemon exit: %v", err)
+	}
+}
+
+// TestServeDaemonAuthMaxClients checks that a second authenticated client is
+// rejected at --max-clients 1 without consuming the first session's slot.
+func TestServeDaemonAuthMaxClients(t *testing.T) {
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	bob := makeTestIdentity(t, dir, "bob")
+	clientsPath := filepath.Join(dir, "clients.json")
+	writeClientsFile(t, clientsPath, alice, bob)
+
+	addr := freeDaemonAddr(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	stdout := &safeBuffer{}
+	stderr := &safeBuffer{}
+	done := startAuthDaemon(t, ctx, addr, clientsPath,
+		[]string{"--max-clients", "1", "--shutdown-timeout", "2s"}, stdout, stderr)
+
+	first := dialAuthOK(t, ctx, addr, alice)
+
+	// bob authenticates but the registry is at its cap, so the daemon rejects it.
+	second, err := dialAuthConn(t, ctx, addr, bob)
+	if err == nil {
+		_ = second.Close()
+		t.Fatal("the daemon served a second authenticated client past --max-clients 1")
+	}
+	waitFor(t, 5*time.Second, "the daemon to log the cap rejection", func() bool {
+		return strings.Contains(stderr.String(), "state=rejected")
+	})
+
+	// The first session is untouched.
+	payload := "first-auth-session-still-alive"
+	if _, err := first.Write([]byte(payload)); err != nil {
+		t.Fatalf("first session write: %v", err)
+	}
+	waitFor(t, 5*time.Second, "the daemon to serve the first session", func() bool {
+		return strings.Contains(stdout.String(), payload)
+	})
+	_ = first.Close()
+
+	cancel()
+	if err := waitDaemonExit(t, done); err != nil {
+		t.Fatalf("daemon exit: %v", err)
+	}
+}
+
+// TestDialAuthRoundTrip runs the CLI dial side under --handshake v2 against a
+// v2 daemon and checks that its stdin payload reaches the daemon's stdout.
+func TestDialAuthRoundTrip(t *testing.T) {
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	clientsPath := filepath.Join(dir, "clients.json")
+	writeClientsFile(t, clientsPath, alice)
+
+	addr := freeDaemonAddr(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	stdout := &safeBuffer{}
+	stderr := &safeBuffer{}
+	done := startAuthDaemon(t, ctx, addr, clientsPath, nil, stdout, stderr)
+
+	payload := "v2-dial-round-trip"
+	dialDone := make(chan error, 1)
+	go func() {
+		dialDone <- runContext(ctx, []string{
+			"dial", "--handshake", "v2", "--addr", addr,
+			"--client-id", alice.id, "--identity-file", alice.seedPath,
+		}, strings.NewReader(payload), stdout, stderr)
+	}()
+
+	waitFor(t, 10*time.Second, "the daemon to serve the v2 dial payload", func() bool {
+		return strings.Contains(stdout.String(), payload)
+	})
+
+	select {
+	case err := <-dialDone:
+		if err != nil {
+			t.Fatalf("v2 dial exit: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the v2 dial did not exit after the payload was delivered")
+	}
+
+	cancel()
+	if err := waitDaemonExit(t, done); err != nil {
+		t.Fatalf("daemon exit: %v", err)
+	}
+}
+
+// TestServeDaemonAuthLogs checks the v2 session lifecycle log names the client,
+// auth method, and fingerprint, and never carries the identity seed.
+func TestServeDaemonAuthLogs(t *testing.T) {
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	clientsPath := filepath.Join(dir, "clients.json")
+	writeClientsFile(t, clientsPath, alice)
+
+	addr := freeDaemonAddr(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	stdout := &safeBuffer{}
+	stderr := &safeBuffer{}
+	done := startAuthDaemon(t, ctx, addr, clientsPath, nil, stdout, stderr)
+
+	c := dialAuthOK(t, ctx, addr, alice)
+	if _, err := c.Write([]byte("logged-auth-session")); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	if err := c.CloseWrite(); err != nil {
+		t.Fatalf("close write: %v", err)
+	}
+	waitFor(t, 5*time.Second, "the daemon to log the v2 session lifecycle", func() bool {
+		log := stderr.String()
+		return strings.Contains(log, "state=active") && strings.Contains(log, "state=stopped")
+	})
+	_ = c.Close()
+
+	cancel()
+	if err := waitDaemonExit(t, done); err != nil {
+		t.Fatalf("daemon exit: %v", err)
+	}
+
+	log := stderr.String()
+	id := sessionIDFromLog(log)
+	if id == "" {
+		t.Fatalf("the v2 session log names no session: %q", log)
+	}
+	if !strings.Contains(log, "session="+id+" client="+alice.id) {
+		t.Errorf("the v2 start line misses the session id or the client ID: %q", log)
+	}
+	if !strings.Contains(log, "auth=mlkem-1024") {
+		t.Errorf("the v2 log misses auth=mlkem-1024: %q", log)
+	}
+	if !strings.Contains(log, "fingerprint=") {
+		t.Errorf("the v2 log misses the server key fingerprint: %q", log)
+	}
+	if !strings.Contains(log, "state=active") || !strings.Contains(log, "state=stopped") {
+		t.Errorf("the v2 log misses the lifecycle states: %q", log)
+	}
+	if !strings.Contains(log, "session="+id+" client="+alice.id) ||
+		!strings.Contains(log, "state=stopped") {
+		t.Errorf("the v2 stop line misses the session id or the client ID: %q", log)
+	}
+
+	assertNoSeedLeak(t, "v2 daemon log", stderr.Bytes(), alice.seed)
+}
+
+// TestSessionRecordNoSeed checks that an authenticated v2 session appends a
+// provenance record with client ID, fingerprint, and session ID, and no seed.
+func TestSessionRecordNoSeed(t *testing.T) {
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	clientsPath := filepath.Join(dir, "clients.json")
+	writeClientsFile(t, clientsPath, alice)
+	evidencePath := filepath.Join(dir, "evidence.json")
+
+	addr := freeDaemonAddr(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	stdout := &safeBuffer{}
+	stderr := &safeBuffer{}
+	done := startAuthDaemon(t, ctx, addr, clientsPath,
+		[]string{"--evidence-file", evidencePath}, stdout, stderr)
+
+	c := dialAuthOK(t, ctx, addr, alice)
+	waitFor(t, 5*time.Second, "the daemon to write the session record", func() bool {
+		b, err := os.ReadFile(evidencePath)
+		return err == nil && len(b) > 0
+	})
+	_ = c.Close()
+
+	rec := readEvidence(t, evidencePath)
+	if rec.Source != "session" {
+		t.Errorf("record source = %q, want %q", rec.Source, "session")
+	}
+	if rec.Method != "mlkem-1024" {
+		t.Errorf("record method = %q, want %q", rec.Method, "mlkem-1024")
+	}
+	if rec.ClientID != alice.id {
+		t.Errorf("record client ID = %q, want %q", rec.ClientID, alice.id)
+	}
+	if rec.SessionID == "" {
+		t.Error("the record must carry a session ID")
+	}
+	if rec.KeyFingerprint == "" {
+		t.Error("the record must carry the server key fingerprint")
+	}
+	if !rec.Consumed {
+		t.Error("the record must mark the session seed consumed")
+	}
+	if rec.FallbackUsed {
+		t.Error("the record must not mark a fallback")
+	}
+	if rec.ComplianceProfile != "CNSA 2.0" {
+		t.Errorf("record compliance profile = %q, want %q", rec.ComplianceProfile, "CNSA 2.0")
+	}
+	if rec.Timestamp.IsZero() {
+		t.Error("the record must carry a timestamp")
+	}
+
+	raw, err := os.ReadFile(evidencePath)
+	if err != nil {
+		t.Fatalf("read evidence file: %v", err)
+	}
+	if bytes.Contains(raw, []byte("seed")) {
+		t.Errorf("the evidence record contains a seed field: %s", raw)
+	}
+	assertNoSeedLeak(t, "evidence file", raw, alice.seed)
+	assertMode(t, evidencePath, 0o600)
+
+	cancel()
+	if err := waitDaemonExit(t, done); err != nil {
+		t.Fatalf("daemon exit: %v", err)
+	}
+}
+
+// TestHandshakeV2PolicyDowngrade checks that v2 with an explicit otp/plain policy
+// needs --experimental.
+func TestHandshakeV2PolicyDowngrade(t *testing.T) {
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	clientsPath := filepath.Join(dir, "clients.json")
+	writeClientsFile(t, clientsPath, alice)
+
+	ctx := context.Background()
+	for _, policy := range []string{"otp", "plain"} {
+		err := runContext(ctx, []string{
+			"serve", "--daemon", "--handshake", "v2", "--addr", "127.0.0.1:20050",
+			"--client-key-file", clientsPath, "--policy", policy,
+		}, strings.NewReader(""), &safeBuffer{}, &safeBuffer{})
+		if err == nil {
+			t.Fatalf("v2 policy %q was accepted without --experimental", policy)
+		}
+		if !strings.Contains(err.Error(), "requires --experimental") {
+			t.Fatalf("v2 policy %q error = %v, want a --experimental requirement", policy, err)
+		}
+	}
+}
+
+// TestHandshakeModeMismatch checks the mode/flag boundaries: auth flags under
+// v1, v2 serve without --daemon or --client-key-file, and v2 dial without its
+// identity flags.
+func TestHandshakeModeMismatch(t *testing.T) {
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	clientsPath := filepath.Join(dir, "clients.json")
+	writeClientsFile(t, clientsPath, alice)
+
+	ctx := context.Background()
+	cases := []struct {
+		name string
+		args []string
+		want string
+	}{
+		{
+			name: "auth flag under v1",
+			args: []string{"dial", "--handshake", "v1", "--addr", "127.0.0.1:20050",
+				"--client-id", alice.id, "--identity-file", alice.seedPath},
+			want: "require --handshake v2",
+		},
+		{
+			name: "v2 serve without daemon",
+			args: []string{"serve", "--handshake", "v2", "--addr", "127.0.0.1:20050",
+				"--client-key-file", clientsPath},
+			want: "requires --daemon",
+		},
+		{
+			name: "v2 serve without key file",
+			args: []string{"serve", "--daemon", "--handshake", "v2", "--addr", "127.0.0.1:20050"},
+			want: "requires --client-key-file",
+		},
+		{
+			name: "v2 dial without client id",
+			args: []string{"dial", "--handshake", "v2", "--addr", "127.0.0.1:20050",
+				"--identity-file", alice.seedPath},
+			want: "requires --client-id",
+		},
+		{
+			name: "v2 dial without identity file",
+			args: []string{"dial", "--handshake", "v2", "--addr", "127.0.0.1:20050",
+				"--client-id", alice.id},
+			want: "requires --identity-file",
+		},
+		{
+			name: "v2 with legacy seed",
+			args: []string{"serve", "--daemon", "--handshake", "v2", "--addr", "127.0.0.1:20050",
+				"--client-key-file", clientsPath, "--seed", "6162"},
+			want: "--seed is not allowed",
+		},
+		{
+			name: "negative auth timeout",
+			args: []string{"serve", "--daemon", "--handshake", "v2", "--addr", "127.0.0.1:20050",
+				"--client-key-file", clientsPath, "--auth-timeout", "-1s"},
+			want: "--auth-timeout must be non-negative",
+		},
+	}
+	for _, tc := range cases {
+		err := runContext(ctx, tc.args, strings.NewReader(""), &safeBuffer{}, &safeBuffer{})
+		if err == nil {
+			t.Fatalf("%s: command was accepted", tc.name)
+		}
+		if !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: error = %v, want %q", tc.name, err, tc.want)
+		}
+	}
+}
+
+// TestIdentityKeygen checks the keygen files: a 32-byte 0600 seed, a 64-hex
+// 0644 public key, and a logged fingerprint with no seed.
+func TestIdentityKeygen(t *testing.T) {
+	dir := t.TempDir()
+	seedPath := filepath.Join(dir, "alice.key")
+	publicPath := filepath.Join(dir, "alice.pub")
+
+	stderr := &safeBuffer{}
+	err := runContext(context.Background(), []string{
+		"identity-keygen", "--id", "alice", "--out", seedPath, "--public-key-file", publicPath,
+	}, strings.NewReader(""), &safeBuffer{}, stderr)
+	if err != nil {
+		t.Fatalf("identity-keygen: %v", err)
+	}
+
+	seed := readSeedFile(t, seedPath)
+	if len(seed) != ed25519.SeedSize {
+		t.Fatalf("identity seed is %d bytes, want %d", len(seed), ed25519.SeedSize)
+	}
+	assertMode(t, seedPath, 0o600)
+
+	publicHex := readSeedFile(t, publicPath)
+	if len(publicHex) != 64 {
+		t.Fatalf("public key is %d hex chars, want 64", len(publicHex))
+	}
+	if _, err := hex.DecodeString(string(publicHex)); err != nil {
+		t.Fatalf("public key is not hex: %v", err)
+	}
+	assertMode(t, publicPath, 0o644)
+
+	log := stderr.String()
+	if !strings.Contains(log, "id=alice") {
+		t.Errorf("the log misses id=alice: %q", log)
+	}
+	if !strings.Contains(log, "fingerprint=") {
+		t.Errorf("the log misses fingerprint=: %q", log)
+	}
+	assertNoSeedLeak(t, "identity-keygen log", stderr.Bytes(), seed)
 }

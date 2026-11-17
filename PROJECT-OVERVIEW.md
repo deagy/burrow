@@ -65,13 +65,22 @@ stream:
 (TCP, `net.Pipe`, a file, …) with a swappable `Cipher` policy. See
 [`tunnel/README.md`](./tunnel/README.md) for the focused package docs.
 
+Phase N adds raw-connection helpers — `ServeRawContext`, `ServeRawPoolContext`,
+`DialRawContext`, `DialRawPoolContext` — that hand a `net.Conn` to an auth exchange before a
+`Conn` is built, plus `Conn.Overhead()` so the CLI can validate `--mtu` after the session
+cipher exists. The raw helpers and `Conn.Overhead()` are in `tunnel/raw.go` and
+`tunnel/conn.go`; the `auth` package is in `auth/auth.go` and `auth/keyring.go`, and the
+v2 CLI wiring is complete. Raw serve pools are
+capped at 16 members and raw dial pools at 64. See `SPEC-N.md`.
+
 ### `daemon` — session registry for the multi-session daemon
 
 `daemon/*.go`. A stdlib-only package behind `burrow serve --daemon`. It tracks the
 live sessions of a running daemon and enforces the client cap.
 
-- `Session` — one accepted connection: `ID`, `RemoteAddr`, `Policy`, `StartedAt`,
-  `LastActive`, `State`.
+- `Session` — one accepted connection: `ID`, `RemoteAddr`, `Policy`, `ClientID`,
+  `AuthMethod`, `StartedAt`, `LastActive`, `State`. `ClientID` and `AuthMethod` are empty
+  for v1 sessions; v2 sessions use `AuthMethod = "mlkem-1024"`.
 - `State` — `StateActive` or `StateDraining`.
 - `Registry` — a concurrent-safe set of sessions: `Add`, `Remove` (idempotent),
   `Get`, `Active`, `Count`.
@@ -79,8 +88,8 @@ live sessions of a running daemon and enforces the client cap.
 `NewRegistry(maxClients)` bounds the registry: `Add` fails closed once the registry is
 at the cap, so an over-cap daemon refuses the connection instead of growing without
 bound. `SetDraining` moves every active session to `StateDraining` when shutdown
-starts. The registry tracks the remote address only — per-client identity is a later
-milestone.
+starts. v2 sessions carry `ClientID` and `AuthMethod`, while v1 sessions carry only the
+remote address. Packet forwarding and rekey remain later milestones.
 
 ### `seedlayer` — optional QKD/PQC/hybrid seed sources
 
@@ -98,19 +107,49 @@ key per call, requires a UUID key ID, and fails closed on any deviation.
 `seedlayer` keeps its own interface and `etsi` satisfies it structurally, so
 the two packages stay decoupled.
 
+### `auth` — client identity and per-session seed (Phase N)
+
+`auth/*.go`. A stdlib-only package (`crypto/ed25519`, `crypto/hkdf`, `crypto/mlkem`) for
+v2 session establishment. The client proves its identity with an Ed25519 challenge-response
+signature over the transcript; the server sends an ephemeral ML-KEM-1024 encapsulation key
+and a 32-byte challenge, the client encapsulates and signs, and both derive a fresh 32-byte
+seed with HKDF-SHA-384 (info `burrow:session:v2`). The server discards its ephemeral keypair
+per session, so two sessions never share a seed.
+
+- `Session` — `ClientID`, `Seed` (32 bytes), `Method` (`"mlkem-1024"`), and
+  `ServerKeyFingerprint` (SHA-384 hex).
+- `ClientConfig` / `ServerConfig` — client ID, 32-byte private seed, and timeout;
+  key ring and timeout.
+- `KeyRing` — `NewKeyRing`, `LoadKeyRing` from
+  `{"clients":[{"id":"alice","public_key":"<hex>"}]}`, `Lookup`, `IDs`.
+- `ClientEstablish` / `ServerEstablish` — fixed-width reads and writes on the raw
+  `io.ReadWriter`; fail closed on protocol, identity, KEM, or I/O errors with no usable seed.
+- `Zeroize` — clears `Seed`; the caller zeroizes after copying the seed into the tunnel cipher.
+
+No static ML-KEM key file, no server identity authentication, and no revocation or dynamic
+reload — the key ring is read at startup. The package is in `auth/auth.go` and
+`auth/keyring.go`, and the v2 CLI wiring is complete. See `SPEC-N.md`.
+
 ### `cmd/burrow` — stdio forwarder CLI on Cobra
 
 `cmd/burrow/main.go` (plus `seed_source.go`, `keygen.go`, and the `etsi` package). The CLI is a Cobra tree
-with four subcommands: `burrow serve`, `burrow dial`, `burrow seed-source`, and
-`burrow keygen`. `serve` and `dial` run one side of the tunnel with the same
-`--policy` and seed; `seed-source` derives a seed from QKD/PQC/hybrid material
-and writes a 0600 seed file plus an optional evidence record; `keygen` generates
-an ML-KEM-1024 keypair (private 0600, public 0644) and prints its SHA-384
-fingerprint.
+with five subcommands: `burrow serve`, `burrow dial`, `burrow seed-source`,
+`burrow keygen`, and `burrow identity-keygen` (Phase N). `serve` and `dial`
+run one side of the tunnel with the same `--policy` and seed; `seed-source` derives a
+seed from QKD/PQC/hybrid material and writes a 0600 seed file plus an optional evidence
+record; `keygen` generates an ML-KEM-1024 keypair (private 0600, public 0644) and prints
+its SHA-384 fingerprint; `identity-keygen` writes a 32-byte Ed25519 private seed (0600)
+and its public key as hex (0644) and prints the public-key SHA-384 fingerprint.
 
 - Persistent flags: `--policy`, `--seed`, `--seed-file`, `--mtu`, `--net`,
-  `--read-timeout`, `--write-timeout`, `--dial-timeout`, `--evidence-file`.
+  `--read-timeout`, `--write-timeout`, `--dial-timeout`, `--evidence-file`, and the
+  Phase N `--handshake` (default `v1`), `--experimental`, and `--auth-timeout`
+  (default 10 s).
 - `serve`/`dial` local flags: `--addr`, `--ports`, `--host`.
+- Phase N auth flags: `serve` gains `--client-key-file`; `dial` gains
+  `--client-id` and `--identity-file`. `serve --handshake v2` requires `--daemon`;
+  `dial --handshake v2` works on a raw dial. v2 defaults to `aesgcm`; `otp`/`plain`
+  require `--experimental`, and `--seed`, `--seed-file`, and `SEED_ENV` are rejected.
 - `serve` daemon flags: `--daemon`, `--max-clients` (default 64; `0` means
   unlimited), `--shutdown-timeout` (default 10 s).
 - `serve --daemon` runs a long-running daemon: it keeps its listeners open, accepts
@@ -355,14 +394,17 @@ Work is tracked in `SPEC.md` (Phase A), `SPEC-B.md` (Phase B), `SPEC-D.md`
   path is unchanged. Final gate: `gofmt` clean, `go vet` clean,
   `go test -race ./...` green, `make fuzz` exits 0. Packet forwarding and
   rekey are later milestones. See `SPEC-M.md`.
-- **Phase N — authenticated session establishment (proposed).**
-  A new `auth` package authenticates each client with an Ed25519
-  challenge-response signature and derives a fresh 32-byte seed from an
-  ephemeral ML-KEM-1024 exchange per session; raw `tunnel` serve/dial helpers
-  let the daemon authenticate before building a `Conn`; `daemon.Session` gains
-  `ClientID` and `AuthMethod`; and `--handshake v2` requires `aesgcm` unless
-  `--experimental`. Legacy v1 `serve` and `dial` behavior is unchanged. See
-  `SPEC-N.md`.
+- **Phase N — authenticated session establishment (done).**
+  The `auth` package (`auth/auth.go` and `auth/keyring.go`) authenticates each
+  client with an Ed25519 challenge-response signature and derives a fresh
+  32-byte seed from an ephemeral ML-KEM-1024 exchange per session; the raw
+  `tunnel` serve/dial helpers (`tunnel/raw.go`) let the daemon authenticate
+  before building a `Conn`; `daemon.Session` gains `ClientID` and `AuthMethod`;
+  and `--handshake v2` requires `aesgcm` unless `--experimental`. Per-session
+  provenance records carry client ID, method, fingerprint, and session ID, never
+  the seed. Legacy v1 `serve` and `dial` behavior is unchanged. Final gate:
+  `gofmt` clean, `go vet` clean, `go test -race ./...` green, `make fuzz`
+  exits 0. See `SPEC-N.md`.
 
 ### Known limits (not bugs, by design)
 

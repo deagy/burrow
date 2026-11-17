@@ -1,6 +1,6 @@
 ---
 created: 2026-11-11
-status: done — Phase A–M implemented and gate-verified (SPEC-D.md through SPEC-M.md); Phase N proposed (SPEC-N.md)
+status: done — Phase A–N implemented and gate-verified (SPEC-D.md through SPEC-N.md)
 project: burrow
 module: burrow
 location: 04-projects/burrow
@@ -138,7 +138,7 @@ round-trips every policy.
 | K | QKD/PQC seed layering: `seedlayer` QKD/PQC/hybrid seed sources, normalization, provenance, Cobra CLI (`serve`/`dial`/`seed-source`), docs/tests | AC-K1–K10 | `SPEC-K.md` gate: gofmt/vet clean; `go test -race ./...` green; `make fuzz` exits 0 | done (`SPEC-K.md`) |
 | L | keygen subcommand and ETSI GS QKD 014 adapter: `etsi` package, `seedlayer.Requester`/`QKDRequest`, CLI `keygen` and request/fetch wiring | AC-L1–L8 | `SPEC-L.md` gate: gofmt/vet clean; `go test -race ./...` green; `make fuzz` exits 0 | done (`SPEC-L.md`) |
 | M | Multi-session daemon: `tunnel.ServeContext`/`ServePoolContext`, `daemon` package with session registry, CLI `serve --daemon` with `--max-clients` and `--shutdown-timeout`, graceful shutdown | AC-M1–M10 | `SPEC-M.md` gate: gofmt/vet clean; `go test -race ./...` green; `make fuzz` exits 0 | done (`SPEC-M.md`) |
-| N | Authenticated session establishment: `auth` package (Ed25519 challenge-response + ephemeral ML-KEM-1024 per-session seed), raw `tunnel` serve/dial helpers, `daemon.Session` client fields, CLI `--handshake v2` with `aesgcm` and `--experimental` downgrade gate | AC-N1–N14 | `SPEC-N.md` gate: gofmt/vet clean; `go test -race ./...` green; `make fuzz` exits 0 | proposed (`SPEC-N.md`) |
+| N | Authenticated session establishment: `auth` package (Ed25519 challenge-response + ephemeral ML-KEM-1024 per-session seed), raw `tunnel` serve/dial helpers, `daemon.Session` client fields, CLI `--handshake v2` with `aesgcm` and `--experimental` downgrade gate | AC-N1–N14 | `SPEC-N.md` gate: gofmt/vet clean; `go test -race ./...` green; `make fuzz` exits 0 | done (`SPEC-N.md`) |
 
 ## Non-goals
 

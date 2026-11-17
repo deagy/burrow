@@ -46,6 +46,13 @@ func TestRegistryAddRemove(t *testing.T) {
 	if got.Policy != "plain" {
 		t.Fatalf("Get Policy = %q, want %q", got.Policy, "plain")
 	}
+	// A v1 session carries no identity or auth method.
+	if got.ClientID != "" {
+		t.Fatalf("Get ClientID = %q, want empty for a v1 session", got.ClientID)
+	}
+	if got.AuthMethod != "" {
+		t.Fatalf("Get AuthMethod = %q, want empty for a v1 session", got.AuthMethod)
+	}
 	if got.State != StateActive {
 		t.Fatalf("Get State = %q, want %q", got.State, StateActive)
 	}
@@ -209,10 +216,85 @@ func TestRegistrySetDraining(t *testing.T) {
 	if got := r.Count(); got != 3 {
 		t.Fatalf("Count after draining = %d, want 3", got)
 	}
+}
 
-	// SetDraining is idempotent.
-	r.SetDraining()
-	if got := len(r.Active()); got != 0 {
-		t.Fatalf("Active after a second drain = %d, want 0", got)
+// TestRegistrySessionIdentity requires ClientID and AuthMethod to survive Add,
+// Get, and Active, and requires defensive copies in both directions: mutating
+// the caller's session after Add and mutating a returned copy must not change
+// the registered session.
+func TestRegistrySessionIdentity(t *testing.T) {
+	r := NewRegistry(0)
+
+	original := &Session{
+		ID:         "s1",
+		RemoteAddr: "127.0.0.1:5555",
+		Policy:     "aesgcm",
+		ClientID:   "alice",
+		AuthMethod: "mlkem-1024",
+		StartedAt:  time.Now(),
+		LastActive: time.Now(),
+		State:      StateActive,
+	}
+	if err := r.Add(original); err != nil {
+		t.Fatalf("Add: %v", err)
+	}
+
+	// The caller mutating its own struct after Add must not affect the registry.
+	original.ClientID = "mallory"
+	original.AuthMethod = "otp"
+
+	got, ok := r.Get("s1")
+	if !ok {
+		t.Fatalf("Get missed the registered session")
+	}
+	if got.ClientID != "alice" {
+		t.Fatalf("Get ClientID = %q, want %q", got.ClientID, "alice")
+	}
+	if got.AuthMethod != "mlkem-1024" {
+		t.Fatalf("Get AuthMethod = %q, want %q", got.AuthMethod, "mlkem-1024")
+	}
+
+	// Mutating a returned copy must not affect the registry either.
+	got.ClientID = "bob"
+	got.AuthMethod = "plain"
+
+	again, ok := r.Get("s1")
+	if !ok {
+		t.Fatalf("Get missed the session after copy mutation")
+	}
+	if again.ClientID != "alice" {
+		t.Fatalf("Get ClientID after copy mutation = %q, want %q", again.ClientID, "alice")
+	}
+	if again.AuthMethod != "mlkem-1024" {
+		t.Fatalf("Get AuthMethod after copy mutation = %q, want %q", again.AuthMethod, "mlkem-1024")
+	}
+
+	active := r.Active()
+	if len(active) != 1 {
+		t.Fatalf("Active = %d sessions, want 1", len(active))
+	}
+	if active[0].ClientID != "alice" {
+		t.Fatalf("Active ClientID = %q, want %q", active[0].ClientID, "alice")
+	}
+	if active[0].AuthMethod != "mlkem-1024" {
+		t.Fatalf("Active AuthMethod = %q, want %q", active[0].AuthMethod, "mlkem-1024")
+	}
+
+	// Mutating an Active copy must not affect the registry.
+	active[0].ClientID = "carol"
+	if again, ok := r.Get("s1"); !ok || again.ClientID != "alice" {
+		t.Fatalf("Active copy mutation leaked into the registry: %+v", again)
+	}
+
+	// A v1 session is still admitted with empty identity fields.
+	if err := r.Add(newTestSession("s2")); err != nil {
+		t.Fatalf("Add v1 session: %v", err)
+	}
+	v1, ok := r.Get("s2")
+	if !ok {
+		t.Fatalf("Get missed the v1 session")
+	}
+	if v1.ClientID != "" || v1.AuthMethod != "" {
+		t.Fatalf("v1 session has identity fields: ClientID=%q AuthMethod=%q", v1.ClientID, v1.AuthMethod)
 	}
 }

@@ -3,7 +3,7 @@ type: usage-guide
 project: burrow
 created: 2026-11-16
 updated: 2026-11-16
-status: current through Phase M (`SPEC-M.md`), gate-verified
+status: current through Phase N (`SPEC-N.md`), gate-verified
 tags: ["#burrow", "#usage", "#cli", "#qkd", "#pqc", "#tunnel"]
 ---
 
@@ -11,10 +11,10 @@ tags: ["#burrow", "#usage", "#cli", "#qkd", "#pqc", "#tunnel"]
 
 burrow is a Go module with two halves:
 
-- A **library**: deterministic seed expansion (`expand`), a one-time-pad transform (`otp`), a framed encrypted tunnel (`tunnel`), optional seed sources (`seedlayer`), and an ETSI GS QKD 014 client (`etsi`).
+- A **library**: deterministic seed expansion (`expand`), a one-time-pad transform (`otp`), a framed encrypted tunnel (`tunnel`), optional seed sources (`seedlayer`), an ETSI GS QKD 014 client (`etsi`), and client authentication (`auth`, Phase N).
 - A **CLI**: `tunnel`, a Cobra command that forwards stdio through an encrypted point-to-point connection and derives its seed from a file, a QKD key, an ML-KEM-1024 shared secret, or a hybrid of both.
 
-This guide covers the CLI end to end. For package internals, see `README.md`, `tunnel/README.md`, `PROJECT-OVERVIEW.md`, `SPEC-K.md`, and `SPEC-L.md`.
+This guide covers the CLI end to end. For package internals, see `README.md`, `tunnel/README.md`, `PROJECT-OVERVIEW.md`, `SPEC-K.md`, `SPEC-L.md`, and `SPEC-N.md`.
 
 ## Build
 
@@ -26,7 +26,7 @@ go build -o burrow ./cmd/burrow
 
 The binary is `burrow`. `go run ./cmd/burrow` works too.
 
-The library packages (`expand`, `otp`, `tunnel`, `daemon`, `seedlayer`, `etsi`) are stdlib-only. The CLI uses Cobra, a deliberate CLI-only dependency exception.
+The library packages (`expand`, `otp`, `tunnel`, `daemon`, `seedlayer`, `etsi`, `auth`) are stdlib-only. The CLI uses Cobra, a deliberate CLI-only dependency exception.
 
 ## Command tree
 
@@ -36,6 +36,7 @@ burrow
   dial         Connect to a tunnel and forward stdio
   seed-source  Derive a seed from QKD, PQC, or hybrid material
   keygen       Generate an ML-KEM-1024 keypair
+  identity-keygen  Generate an Ed25519 client identity seed and public key
 ```
 
 Help goes to stderr. `burrow --help` and `<command> --help` print the flags.
@@ -157,6 +158,67 @@ from any of them, instead of closing the unused listeners after the first sessio
 Such a pool is capped at 16 members to bound file descriptors.
 
 Without `--daemon`, `serve` is unchanged: one connection, one session, then exit.
+
+## Authenticated sessions (v2)
+
+`--handshake v2` adds client-authenticated session establishment (Phase N, done and gate-verified). It is additive: `--handshake v1` remains the default, and the legacy one-shot `serve`/`dial` behavior is unchanged.
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--handshake v1 or v2` | `v1` | protocol mode; the modes are explicit and incompatible |
+| `--experimental` | off | allow `otp`/`plain` under v2 |
+| `--auth-timeout D` | 10 s | bounds the v2 identity/KEM exchange |
+| `--client-key-file PATH` | — | server key ring; required for `serve --handshake v2` |
+| `--client-id ID` | — | client identity; required for `dial --handshake v2` |
+| `--identity-file PATH` | — | 32-byte Ed25519 private seed; required for `dial --handshake v2` |
+
+Rules:
+
+- `serve --handshake v2` requires `--daemon`; `dial --handshake v2` works on a raw dial.
+- v2 defaults to `aesgcm` when `--policy` is not set. Explicit `otp` or `plain` requires `--experimental`.
+- v2 rejects `--seed`, `--seed-file`, and `SEED_ENV`; the session seed comes from the exchange, not a static seed.
+- Auth flags supplied with `--handshake v1` are an error, so a legacy peer cannot silently ignore them.
+- `--auth-timeout` must be non-negative.
+
+### Client identity and the server key ring
+
+The client proves identity with an Ed25519 challenge-response signature over the exchange transcript. A client ID is 1–64 bytes. The server pins the client's public key in a JSON key ring:
+
+```json
+{"clients":[{"id":"alice","public_key":"<hex>"}]}
+```
+
+Create a client identity:
+
+```bash
+burrow identity-keygen --id alice --out alice.key --public-key-file alice.pub
+```
+
+`--out` holds the 32-byte Ed25519 private seed (mode 0600); `--public-key-file` holds the 32-byte public key as hex (mode 0644). Add the public key hex to `clients.json`. The key ring is read at startup; adding or revoking a client requires a restart.
+
+### Per-session key
+
+Each session runs an ephemeral ML-KEM-1024 exchange: the server sends a fresh encapsulation key and a 32-byte challenge, the client encapsulates and signs, and both derive a fresh 32-byte seed with HKDF-SHA-384 (info `burrow:session:v2`). There is no static ML-KEM key file; the server discards its ephemeral keypair per session. Two sessions never share a seed.
+
+### End-to-end example
+
+Server:
+
+```bash
+./burrow serve --daemon --handshake v2 \
+  --addr 127.0.0.1:9000 --policy aesgcm --client-key-file clients.json
+```
+
+Client:
+
+```bash
+./burrow dial --handshake v2 \
+  --addr 127.0.0.1:9000 --policy aesgcm --client-id alice --identity-file alice.key
+```
+
+An unknown client ID, a bad signature, a tampered ciphertext, or a malformed field fails closed. The daemon keeps serving, and a rejected client does not consume a `--max-clients` slot. Session logs carry the session ID, client ID, method `mlkem-1024`, and the SHA-384 fingerprint of the ephemeral server key; they never carry the seed. The per-session evidence record adds `client_id`.
+
+The server's identity is not authenticated: the client verifies only the ephemeral KEM public key bound into its signature, so a MITM that replaces that key breaks the exchange rather than silently succeeding. Server identity, rekey, and revocation are later milestones.
 
 ## Seed sources
 
@@ -391,4 +453,4 @@ material, err := kme.FetchKey(ctx, keyID)
 - `SPEC-K.md`: seed layer design and acceptance criteria.
 - `SPEC-L.md`: keygen and ETSI GS QKD 014 adapter design.
 - `SPEC-M.md`: multi-session daemon design and acceptance criteria.
-- `SPEC-N.md`: authenticated session establishment design and acceptance criteria (proposed).
+- `SPEC-N.md`: authenticated session establishment design and acceptance criteria (done, gate-verified).

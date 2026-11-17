@@ -200,3 +200,41 @@ func TestRecordNoSeed(t *testing.T) {
 		}
 	}
 }
+
+// TestRecordClientID pins that a session record encodes its client ID and still
+// carries no seed field.
+func TestRecordClientID(t *testing.T) {
+	rec := Record{
+		Source:            "session",
+		Method:            "mlkem-1024",
+		SessionID:         "session-1",
+		ClientID:          "alice",
+		KeyFingerprint:    "fingerprint-1",
+		Consumed:          true,
+		FallbackUsed:      false,
+		ComplianceProfile: "cnsa-2.0",
+		Timestamp:         time.Date(2026, 11, 16, 12, 0, 0, 0, time.UTC),
+	}
+
+	var buf bytes.Buffer
+	if err := WriteRecord(&buf, rec); err != nil {
+		t.Fatalf("WriteRecord: %v", err)
+	}
+
+	var got map[string]any
+	if err := json.Unmarshal(buf.Bytes(), &got); err != nil {
+		t.Fatalf("unmarshal record: %v", err)
+	}
+	if got["client_id"] != "alice" {
+		t.Errorf("client_id = %v, want %q", got["client_id"], "alice")
+	}
+	if _, ok := got["seed"]; ok {
+		t.Error("the record must not carry a seed field")
+	}
+	if _, ok := got["seed_bytes"]; ok {
+		t.Error("the record must not carry a seed_bytes field")
+	}
+	if strings.Contains(buf.String(), "seed") {
+		t.Error("the record must not mention seed material")
+	}
+}
