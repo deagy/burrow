@@ -1,6 +1,6 @@
 ---
 created: 2026-11-11
-status: done — Phase A–N implemented and gate-verified (SPEC-D.md through SPEC-N.md); Phase O proposed (SPEC-O.md)
+status: done — Phase A–O implemented and gate-verified (SPEC-D.md through SPEC-O.md)
 project: burrow
 module: burrow
 location: 04-projects/burrow
@@ -139,7 +139,7 @@ round-trips every policy.
 | L | keygen subcommand and ETSI GS QKD 014 adapter: `etsi` package, `seedlayer.Requester`/`QKDRequest`, CLI `keygen` and request/fetch wiring | AC-L1–L8 | `SPEC-L.md` gate: gofmt/vet clean; `go test -race ./...` green; `make fuzz` exits 0 | done (`SPEC-L.md`) |
 | M | Multi-session daemon: `tunnel.ServeContext`/`ServePoolContext`, `daemon` package with session registry, CLI `serve --daemon` with `--max-clients` and `--shutdown-timeout`, graceful shutdown | AC-M1–M10 | `SPEC-M.md` gate: gofmt/vet clean; `go test -race ./...` green; `make fuzz` exits 0 | done (`SPEC-M.md`) |
 | N | Authenticated session establishment: `auth` package (Ed25519 challenge-response + ephemeral ML-KEM-1024 per-session seed), raw `tunnel` serve/dial helpers, `daemon.Session` client fields, CLI `--handshake v2` with `aesgcm` and `--experimental` downgrade gate | AC-N1–N14 | `SPEC-N.md` gate: gofmt/vet clean; `go test -race ./...` green; `make fuzz` exits 0 | done (`SPEC-N.md`) |
-| O | Packet data plane: `tun` package (Linux `/dev/net/tun`, stdlib syscall), `packet` framing/forwarding engine (IPv4 demux, uplink, bounded queues, counted drops), v2 hello mode byte bound into the auth transcript, key-ring `tun_ip` assignment, CLI `--tun`/`--tun-queue` with packet-mode MTU discipline and `--up-cmd`/`--down-cmd` operator hooks; operator-managed addressing and NAT | AC-O1–O13 | `SPEC-O.md` gate: gofmt/vet clean; `go test -race ./...` green; `make fuzz` exits 0 | proposed (`SPEC-O.md`) |
+| O | Packet data plane: `tun` package (Linux `/dev/net/tun`, stdlib syscall), `packet` framing/forwarding engine (IPv4 demux, uplink, bounded queues, counted drops), v2 hello mode byte bound into the auth transcript, key-ring `tun_ip` assignment, CLI `--tun`/`--tun-queue` with packet-mode MTU discipline and `--up-cmd`/`--down-cmd` operator hooks; operator-managed addressing and NAT | AC-O1–O13 | `SPEC-O.md` gate: gofmt/vet clean; `go test -race ./...` green; `make fuzz` exits 0 | done (`SPEC-O.md`) |
 
 ## Non-goals
 

@@ -3,7 +3,7 @@ type: usage-guide
 project: burrow
 created: 2026-11-16
 updated: 2026-11-16
-status: current through Phase N (`SPEC-N.md`), gate-verified
+status: current through Phase O (`SPEC-O.md`)
 tags: ["#burrow", "#usage", "#cli", "#qkd", "#pqc", "#tunnel"]
 ---
 
@@ -11,8 +11,8 @@ tags: ["#burrow", "#usage", "#cli", "#qkd", "#pqc", "#tunnel"]
 
 burrow is a Go module with two halves:
 
-- A **library**: deterministic seed expansion (`expand`), a one-time-pad transform (`otp`), a framed encrypted tunnel (`tunnel`), optional seed sources (`seedlayer`), an ETSI GS QKD 014 client (`etsi`), and client authentication (`auth`, Phase N).
-- A **CLI**: `tunnel`, a Cobra command that forwards stdio through an encrypted point-to-point connection and derives its seed from a file, a QKD key, an ML-KEM-1024 shared secret, or a hybrid of both.
+- A **library**: deterministic seed expansion (`expand`), a one-time-pad transform (`otp`), a framed encrypted tunnel (`tunnel`), optional seed sources (`seedlayer`), an ETSI GS QKD 014 client (`etsi`), client authentication (`auth`, Phase N), a Linux TUN device (`tun`, Phase O), and an IPv4 packet framing and forwarding engine (`packet`, Phase O).
+- A **CLI**: `tunnel`, a Cobra command that forwards stdio through an encrypted point-to-point connection and derives its seed from a file, a QKD key, an ML-KEM-1024 shared secret, or a hybrid of both. With `--tun` it also carries IPv4 packets from a Linux TUN device (see [VPN / packet plane](#vpn--packet-plane)).
 
 This guide covers the CLI end to end. For package internals, see `README.md`, `tunnel/README.md`, `PROJECT-OVERVIEW.md`, `SPEC-K.md`, `SPEC-L.md`, and `SPEC-N.md`.
 
@@ -26,7 +26,7 @@ go build -o burrow ./cmd/burrow
 
 The binary is `burrow`. `go run ./cmd/burrow` works too.
 
-The library packages (`expand`, `otp`, `tunnel`, `daemon`, `seedlayer`, `etsi`, `auth`) are stdlib-only. The CLI uses Cobra, a deliberate CLI-only dependency exception.
+The library packages (`expand`, `otp`, `tunnel`, `daemon`, `seedlayer`, `etsi`, `auth`, `tun`, `packet`) are stdlib-only. The CLI uses Cobra, a deliberate CLI-only dependency exception.
 
 ## Command tree
 
@@ -219,6 +219,144 @@ Client:
 An unknown client ID, a bad signature, a tampered ciphertext, or a malformed field fails closed. The daemon keeps serving, and a rejected client does not consume a `--max-clients` slot. Session logs carry the session ID, client ID, method `mlkem-1024`, and the SHA-384 fingerprint of the ephemeral server key; they never carry the seed. The per-session evidence record adds `client_id`.
 
 The server's identity is not authenticated: the client verifies only the ephemeral KEM public key bound into its signature, so a MITM that replaces that key breaks the exchange rather than silently succeeding. Server identity, rekey, and revocation are later milestones.
+
+## VPN / packet plane
+
+`--tun` turns an authenticated v2 session into an IPv4 packet tunnel (Phase O, `SPEC-O.md`). burrow opens the TUN device and moves packets. It does not set addresses, routes, or NAT, and it runs no network binaries itself. You do that with `ip`, `sysctl`, and `iptables`, either by hand or through the `--up-cmd` and `--down-cmd` hooks.
+
+### Prerequisites
+
+- Linux with `/dev/net/tun`. Other operating systems fail at startup with an unsupported error.
+- `CAP_NET_ADMIN` (or root) for the burrow process, on both server and client. Without it the device open fails with a message naming `/dev/net/tun` and `CAP_NET_ADMIN`.
+- `--handshake v2`. `--tun` with v1 is an error.
+- A key ring in which every entry carries a `tun_ip`, an IPv4 address in canonical form. `serve --tun` refuses to start if any entry lacks one. A non-IPv4 value or two entries with the same `tun_ip` fail key ring load.
+
+```json
+{"clients":[
+  {"id":"alice","public_key":"<hex>","tun_ip":"10.77.0.2"},
+  {"id":"bob","public_key":"<hex>","tun_ip":"10.77.0.3"}
+]}
+```
+
+Create each client identity with `burrow identity-keygen` as in [Client identity and the server key ring](#client-identity-and-the-server-key-ring).
+
+### Flags
+
+| Flag | Applies to | Default | Meaning |
+|---|---|---|---|
+| `--tun NAME` | `serve`, `dial` | — | enable the packet plane on a TUN device named `NAME` (1..15 bytes of `[a-zA-Z0-9._-]`) |
+| `--tun-queue N` | `serve` | 256 | per-client send queue in packets, `16..4096` |
+| `--up-cmd CMD` | `serve`, `dial` | — | shell command run after the TUN opens and before traffic |
+| `--down-cmd CMD` | `serve`, `dial` | — | shell command run when the device goes quiet, before it closes |
+| `--mtu N` | `serve`, `dial` | 1420 with `--tun` | must be positive in packet mode; `--mtu 0` is an error |
+
+Rules:
+
+- `serve --tun` requires `--daemon` and `--client-key-file`.
+- `--up-cmd`, `--down-cmd`, and `--tun-queue` without `--tun` are errors. An empty hook string counts as unset.
+- A server started with `--tun` accepts only packet-mode clients. A server started without `--tun` accepts only stdio clients. A mismatch is rejected and the daemon keeps serving.
+- `--mtu` is validated against `MaxFrame` minus the cipher overhead minus 2 (the packet length prefix) once the session cipher exists.
+- stdin and stdout are not used in packet mode.
+
+### Serve
+
+```bash
+sudo ./burrow serve --daemon --handshake v2 \
+  --addr 0.0.0.0:9000 --policy aesgcm \
+  --client-key-file clients.json \
+  --tun burrow0 --tun-queue 256
+```
+
+The server opens `burrow0`, binds the listener, and accepts clients. Configure `burrow0` yourself, either before clients connect or with `--up-cmd` (see [Hook recipes](#hook-recipes)).
+
+### Dial
+
+```bash
+sudo ./burrow dial --handshake v2 \
+  --addr 203.0.113.10:9000 --policy aesgcm \
+  --client-id alice --identity-file alice.key \
+  --tun burrow0
+```
+
+The client opens its own `burrow0`, runs the session, and forwards packets until the session ends. The TUN device closes when the session ends.
+
+### Addressing model
+
+- Each client has one IPv4 address, the `tun_ip` from its key ring entry. The server has one TUN device shared by all sessions, and you give it an address in the same subnet (for example `10.77.0.1/24`).
+- Packets read from the server TUN go to the client whose `tun_ip` equals the packet's destination IPv4 address. A packet that matches no client is dropped and counted.
+- A packet from a client whose destination is another client's `tun_ip` goes directly to that client and never reaches the server TUN.
+- Any other client packet is written to the server TUN (the uplink). The kernel then routes it, and with forwarding and NAT enabled it leaves through the uplink interface.
+- IPv4 only. A packet whose first nibble is not 4 is dropped and counted.
+- A second session that presents a `tun_ip` already held by an active session is rejected after authentication. It logs `state=rejected reason=duplicate-ip`, uses no `--max-clients` slot, and the daemon keeps serving.
+
+Because client-to-client packets bypass the server TUN, firewall rules or captures on the server TUN do not see them.
+
+### MTU and drops
+
+Set the device MTU to the same number as `--mtu` (1420 in the recipes below). burrow checks packet length, not the device attribute, so a device MTU above `--mtu` turns oversized packets into counted drops. burrow never fragments.
+
+Drops are counted per session: a full client queue, an oversized packet, a non-IPv4 packet, and an unroutable packet. A drop does not end the session. Each session logs one line when it closes:
+
+```
+session=<id> client=<id> plane=packets sent=<n> recv=<n> dropped=<n> state=stopped
+```
+
+If drops from a full queue climb under bursty traffic, raise `--tun-queue`. There is no rekey or keepalive in this phase; a session keeps its session key until it ends.
+
+### Manual recipe
+
+Server:
+
+```bash
+sudo ip addr add 10.77.0.1/24 dev burrow0
+sudo ip link set burrow0 up mtu 1420
+sudo sysctl -w net.ipv4.ip_forward=1
+sudo iptables -t nat -A POSTROUTING -o eth0 -j MASQUERADE
+```
+
+Client:
+
+```bash
+sudo ip addr add 10.77.0.2/32 dev burrow0
+sudo ip link set burrow0 up mtu 1420
+sudo ip route add 10.77.0.1/32 dev burrow0
+```
+
+Replace `eth0` with the server's uplink interface. To reach other clients, also route `10.77.0.0/24` through `burrow0` on the client. To send all client traffic through the server, add a default route through `burrow0` and keep a host route to the server address on the original interface.
+
+### Hook recipes
+
+`--up-cmd` and `--down-cmd` run the same commands for you. Each value is passed whole to `/bin/sh -c`. The child inherits burrow's environment plus `BURROW_TUN_NAME`, set to the TUN interface name. No positional arguments are supplied.
+
+Server:
+
+```bash
+sudo ./burrow serve --daemon --handshake v2 \
+  --addr 0.0.0.0:9000 --policy aesgcm --client-key-file clients.json \
+  --tun burrow0 \
+  --up-cmd 'ip addr add 10.77.0.1/24 dev "$BURROW_TUN_NAME" && ip link set "$BURROW_TUN_NAME" up mtu 1420 && sysctl -w net.ipv4.ip_forward=1 && iptables -t nat -A POSTROUTING -o eth0 -j MASQUERADE' \
+  --down-cmd 'iptables -t nat -D POSTROUTING -o eth0 -j MASQUERADE'
+```
+
+Client:
+
+```bash
+sudo ./burrow dial --handshake v2 \
+  --addr 203.0.113.10:9000 --policy aesgcm \
+  --client-id alice --identity-file alice.key \
+  --tun burrow0 \
+  --up-cmd 'ip addr add 10.77.0.2/32 dev "$BURROW_TUN_NAME" && ip link set "$BURROW_TUN_NAME" up mtu 1420 && ip route add 10.77.0.1/32 dev "$BURROW_TUN_NAME"'
+```
+
+Hook semantics:
+
+- `--up-cmd` runs after the TUN opens and before traffic can reach the device: before the listener binds on `serve`, before packet forwarding starts on `dial`.
+- A non-zero exit or a timeout of an up hook aborts startup. burrow logs the failure, closes the TUN, and exits without serving.
+- `--down-cmd` runs after sessions have drained and stopped, before the server closes the TUN. On `dial` it runs after forwarding ends, before the client closes the TUN. A failing down hook is logged and shutdown continues.
+- Every hook has a fixed 30 s timeout. There is no flag to change it.
+- Hook stdout and stderr go to burrow's stderr. burrow logs one line per hook in the form `hook=<up|down> tun=<name> exit=<n> duration=<d>`.
+- Hooks run with burrow's own uid and capabilities. Use `sudo` inside the hook if the commands need more.
+- Undo your address, route, and firewall changes in `--down-cmd` if you want a clean state.
 
 ## Seed sources
 
@@ -454,3 +592,4 @@ material, err := kme.FetchKey(ctx, keyID)
 - `SPEC-L.md`: keygen and ETSI GS QKD 014 adapter design.
 - `SPEC-M.md`: multi-session daemon design and acceptance criteria.
 - `SPEC-N.md`: authenticated session establishment design and acceptance criteria (done, gate-verified).
+- `SPEC-O.md`: packet data plane (TUN, demux, hooks) design and acceptance criteria.

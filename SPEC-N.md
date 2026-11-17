@@ -49,7 +49,7 @@ This phase authenticates the **client**, not the server. Server identity, packet
 - No server identity authentication; the client verifies the server only by the ephemeral KEM public key bound into its signature.
 - No per-session QKD source; QKD remains an out-of-band seed source. QKD/PQC layering is a later quantum differentiator.
 - No ML-DSA-87; Ed25519 is a stdlib identity signature and is not a CNSA signature.
-- No IP or packet forwarding, TUN, NAT, or routing.
+- No IP or packet forwarding, TUN, NAT, or routing (packet forwarding and TUN arrived in Phase O, see [SPEC-O.md](./SPEC-O.md)).
 - No heartbeat, reconnect, rekey ratchet, or anti-replay frame counter.
 - No revocation, enrollment database, or dynamic key-ring reload; the key ring is read at startup.
 - No UDP transport, config file beyond the key ring, metrics, or packaging.
@@ -79,6 +79,8 @@ Signature message:
 ```
 "burrow:auth:v2" || challenge || clientID || kemPublicKey || kemCiphertext
 ```
+
+Phase O amended this hello: it added a 1-byte `mode` field after `clientID` (`0x00` stdio, `0x01` packet) and bound that byte into the signature transcript; see [SPEC-O.md](./SPEC-O.md). The layout above is the Phase N original.
 
 Server sequence:
 

@@ -9,6 +9,8 @@ Cobra (a CLI-only dependency exception) · no external dependencies in the libra
    built on it).
 2. A **framed, pluggably-encrypted point-to-point stream tunnel** (`tunnel`, with a
    `cmd/burrow` stdio forwarder).
+3. A **packet data plane** (Phase O: `tun` and `packet`) that carries IPv4 packets from a
+   Linux TUN interface through the authenticated v2 tunnel.
 
 For how to run the CLI end to end, see [`USAGE.md`](./USAGE.md).
 
@@ -89,7 +91,7 @@ live sessions of a running daemon and enforces the client cap.
 at the cap, so an over-cap daemon refuses the connection instead of growing without
 bound. `SetDraining` moves every active session to `StateDraining` when shutdown
 starts. v2 sessions carry `ClientID` and `AuthMethod`, while v1 sessions carry only the
-remote address. Packet forwarding and rekey remain later milestones.
+remote address. Packet forwarding arrived in Phase O (`packet`); rekey remains a later milestone.
 
 ### `seedlayer` — optional QKD/PQC/hybrid seed sources
 
@@ -117,7 +119,12 @@ seed with HKDF-SHA-384 (info `burrow:session:v2`). The server discards its ephem
 per session, so two sessions never share a seed.
 
 - `Session` — `ClientID`, `Seed` (32 bytes), `Method` (`"mlkem-1024"`), and
-  `ServerKeyFingerprint` (SHA-384 hex).
+  `ServerKeyFingerprint` (SHA-384 hex). Phase O adds `Mode` (`"stdio"` or `"packet"`).
+- Phase O extensions: the v2 hello carries a 1-byte mode (`0x00` stdio, `0x01` packet) bound
+  into the signature transcript; `ServerConfig.Plane` and `ClientConfig.Mode` select the
+  plane, and a mismatch fails closed with `ErrProtocol`. Key ring entries gain an optional
+  IPv4 `tun_ip` (`Entry.TunIP`); `LoadKeyRing` rejects non-IPv4, non-canonical, and
+  duplicate values. See `SPEC-O.md`.
 - `ClientConfig` / `ServerConfig` — client ID, 32-byte private seed, and timeout;
   key ring and timeout.
 - `KeyRing` — `NewKeyRing`, `LoadKeyRing` from
@@ -130,7 +137,32 @@ No static ML-KEM key file, no server identity authentication, and no revocation 
 reload — the key ring is read at startup. The package is in `auth/auth.go` and
 `auth/keyring.go`, and the v2 CLI wiring is complete. See `SPEC-N.md`.
 
-### `cmd/burrow` — stdio forwarder CLI on Cobra
+### `tun` — Linux TUN device (Phase O)
+
+`tun/*.go`. A stdlib-only package (`syscall`, `unsafe`) that opens a Linux TUN interface
+through `/dev/net/tun` (`TUNSETIFF`, `IFF_TUN | IFF_NO_PI`). `Open(name)` returns a `Device`
+with `Read` and `Write` (one packet per call), `Name`, and an idempotent `Close`. On other
+operating systems `Open` returns an error wrapping `ErrUnsupported`. Opening the device needs
+`CAP_NET_ADMIN`. The package does not set addresses or routes. See `SPEC-O.md`.
+
+### `packet` — packet framing and forwarding engine (Phase O)
+
+`packet/*.go`. A stdlib-only package that imports neither `tun` nor `tunnel`; both ends are
+plain `io.ReadWriter` values.
+
+- `Stream` — frames packets over the tunnel byte stream as a 2-byte big-endian length
+  (`1..65535`) plus the raw IPv4 packet, one `Write` per packet; `SetMTU` caps packet size.
+- `Server` — one server TUN shared by all sessions. `Register(clientID, ip, stream)` claims a
+  client IP (`ErrDuplicate` if active) and starts the per-client pumps; packets from the TUN
+  go to the client that owns the destination IPv4, client packets for another client's IP go
+  direct to that client, and any other client packet goes to the TUN as uplink. Each client
+  has a bounded send queue (`QueueSize`, default 256); a full queue, a non-IPv4 packet, an
+  oversized packet, or an unroutable packet is a counted drop (`Stats`: `Sent`, `Recv`,
+  `Dropped`).
+- `ForwardClient` — the client side: TUN to stream and stream to TUN until either ends.
+- `ParseIPv4Dest` — destination address of an IPv4 packet.
+
+### `cmd/burrow` — stdio and packet-plane CLI on Cobra
 
 `cmd/burrow/main.go` (plus `seed_source.go`, `keygen.go`, and the `etsi` package). The CLI is a Cobra tree
 with five subcommands: `burrow serve`, `burrow dial`, `burrow seed-source`,
@@ -150,6 +182,11 @@ and its public key as hex (0644) and prints the public-key SHA-384 fingerprint.
   `--client-id` and `--identity-file`. `serve --handshake v2` requires `--daemon`;
   `dial --handshake v2` works on a raw dial. v2 defaults to `aesgcm`; `otp`/`plain`
   require `--experimental`, and `--seed`, `--seed-file`, and `SEED_ENV` are rejected.
+- Phase O packet-plane flags: `--tun NAME` on `serve` and `dial` (requires `--handshake v2`;
+  `serve` also requires `--daemon` and `--client-key-file`), `--tun-queue` on `serve`
+  (`16..4096`, default 256), and `--up-cmd`/`--down-cmd` on both (operator hooks run through
+  `/bin/sh -c` with `BURROW_TUN_NAME` set, 30 s timeout). Packet mode defaults `--mtu` to
+  1420 and rejects `--mtu 0`.
 - `serve` daemon flags: `--daemon`, `--max-clients` (default 64; `0` means
   unlimited), `--shutdown-timeout` (default 10 s).
 - `serve --daemon` runs a long-running daemon: it keeps its listeners open, accepts
@@ -173,7 +210,7 @@ and its public key as hex (0644) and prints the public-key SHA-384 fingerprint.
   runs in a goroutine and `io.Copy(stdout, conn)` in the main path. Forwarder and
   `CloseWrite` errors are returned rather than discarded.
 - Cobra is a deliberate **CLI-only dependency exception**; the library packages
-  (`expand`, `otp`, `tunnel`, `seedlayer`) remain stdlib-only.
+  (`expand`, `otp`, `tunnel`, `seedlayer`, `tun`, `packet`) remain stdlib-only.
 
 ## The `Cipher` policy model
 
@@ -296,7 +333,7 @@ Work is tracked in `SPEC.md` (Phase A), `SPEC-B.md` (Phase B), `SPEC-D.md`
 (Phase D), `SPEC-E.md` (Phase E), `SPEC-F.md` (Phase F), `SPEC-G.md`
 (Phase G), `SPEC-H.md` (Phase H), `SPEC-I.md` (Phase I), `SPEC-J.md`
 (Phase J), `SPEC-K.md` (Phase K), `SPEC-L.md` (Phase L), `SPEC-M.md`
-(Phase M), and `SPEC-N.md` (Phase N). Current state:
+(Phase M), `SPEC-N.md` (Phase N), and `SPEC-O.md` (Phase O). Current state:
 
 - **Phase A — P0 hardening (done).** Frame-DoS fix (`readFrame` checks `length` before
   allocating), `gofmt` clean, `Conn` concurrency guard (split `readMu`/`writeMu`),
@@ -405,6 +442,14 @@ Work is tracked in `SPEC.md` (Phase A), `SPEC-B.md` (Phase B), `SPEC-D.md`
   the seed. Legacy v1 `serve` and `dial` behavior is unchanged. Final gate:
   `gofmt` clean, `go vet` clean, `go test -race ./...` green, `make fuzz`
   exits 0. See `SPEC-N.md`.
+- **Phase O — packet data plane (done, shipped).**
+  New `tun` and `packet` packages; the v2 hello gains a mode byte bound into the
+  transcript; key ring entries gain `tun_ip`; `serve --daemon --handshake v2 --tun` and
+  `dial --handshake v2 --tun` move IPv4 packets between a Linux TUN device and the
+  encrypted tunnel with destination-based demux, bounded per-client queues with counted
+  drops, and operator `--up-cmd`/`--down-cmd` hooks. Addressing, routes, and NAT stay
+  with the operator. Rekey, keepalive, server identity, and IPv6 remain later milestones.
+  See `SPEC-O.md` and the VPN section of `USAGE.md`.
 
 ### Known limits (not bugs, by design)
 

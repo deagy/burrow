@@ -1,7 +1,7 @@
 ---
 created: 2026-11-16
 updated: 2026-11-17
-status: proposed — spec drafted, implementation pending
+status: done — implemented and gate-verified 2026-11-17 (gofmt/vet/test -race/make fuzz all green)
 project: burrow
 phase: O
 parent: SPEC.md
@@ -119,12 +119,12 @@ a compatibility shim; SPEC-N transcript tests are updated in the same commit.
   positional arguments are supplied.
 - `--up-cmd` runs after `tun.Open` succeeds and before any traffic can reach the device:
   before the listener bind on `serve`, before `ForwardClient` starts on `dial`. A non-zero
-  exit or a 30 s timeout is a fatal startup error: log `hook=up exit=<n>`, close the TUN,
-  and exit without serving.
+  exit or a 30 s timeout is a fatal startup error: log `hook=up tun=<name> exit=<n> duration=<d>`,
+  close the TUN, and exit without serving.
 - `--down-cmd` runs when the device goes quiescent: after drain and session stop, before
   the server closes the TUN; after `ForwardClient` returns, before the client closes it.
-  A failure is logged (`hook=down exit=<n>`) and never blocks or reopens shutdown. An
-  absent `--down-cmd` is normal.
+  A failure is logged (`hook=down tun=<name> exit=<n> duration=<d>`) and never blocks or
+  reopens shutdown. An absent `--down-cmd` is normal.
 - Hooks run with burrow's own uid and capabilities; if the script needs more, `sudo` inside
   the script is the operator's choice, not burrow's.
 - Hook stdout/stderr pass through to burrow's stderr; burrow logs one line per hook with
@@ -262,7 +262,8 @@ Client rules:
 - `--tun` with `--handshake v1` is an error (stdio-only protocol).
 - `serve --tun` without `--daemon` or without `--client-key-file` is an error (the v2
   daemon rules already cover this; the message must name `--tun`).
-- `--tun-queue` outside `16..4096` is an error.
+- `--tun-queue` outside `16..4096` is an error, and on `dial` it is an error entirely
+  (the queue is a server-side setting; `--tun-queue` without `--tun` is also an error).
 - `--up-cmd` or `--down-cmd` without `--tun` is an error; empty strings are treated as
   unset.
 - Packet mode requires a positive `--mtu`: `--mtu 0` with `--tun` is an error; default
@@ -316,7 +317,7 @@ the same `tun_ip`. `auth.Entry` gains `TunIP netip.Addr` (zero value = unset).
 # server
 sudo ip addr add 10.77.0.1/24 dev burrow-srv
 sudo ip link set burrow-srv up mtu 1420
-sudo ip sysctl net.ipv4.ip_forward=1
+sudo sysctl -w net.ipv4.ip_forward=1
 sudo iptables -t nat -A POSTROUTING -o eth0 -j MASQUERADE
 
 # client
@@ -361,19 +362,19 @@ Status is `verified` when the implementation exists and a PASS row is recorded.
 
 | AC | Tasks | Evidence row | Status |
 |---|---|---|---|
-| AC-O1 | T-O01, T-O06 | `TestTunOpenRoundTrip` | pending |
-| AC-O2 | T-O02, T-O06 | `TestStreamCodec`, `TestStreamMTUDrop` | pending |
-| AC-O3 | T-O03, T-O06 | `TestServerDemux`, `TestServerClientToClient`, `TestServerDropNoRoute` | pending |
-| AC-O4 | T-O03, T-O04, T-O05, T-O06 | `TestTunDuplicateAssignment` | pending |
-| AC-O5 | T-O04, T-O05, T-O06 | `TestAuthModeBinding`, `TestTunModeMismatch` | pending |
-| AC-O6 | T-O02, T-O03, T-O06 | `TestServerQueueDrop`, `TestStreamMTUDrop` | pending |
-| AC-O7 | T-O05, T-O06 | `TestTunMTUValidation` | pending |
-| AC-O8 | T-O05, T-O06 | `TestTunEndToEnd` | pending |
-| AC-O9 | T-O03, T-O05, T-O06 | `TestTunSessionDetach` | pending |
-| AC-O10 | T-O07 | existing CLI suites | pending |
-| AC-O11 | T-O05, T-O06 | `TestTunLogs` | pending |
-| AC-O12 | T-O05, T-O06 | `TestTunHookLifecycle`, `TestTunHookValidation` | pending |
-| AC-O13 | T-O07 | `gofmt`/`vet`/`test -race`/`make fuzz` | pending |
+| AC-O1 | T-O01, T-O06 | `TestTunOpenRoundTrip` (5 subtests, incl. real TUNSETIFF as root) | verified |
+| AC-O2 | T-O02, T-O06 | `TestStreamCodec`, `TestStreamMTUCap` | verified |
+| AC-O3 | T-O03, T-O06 | `TestServerDemux`, `TestServerClientToClient`, `TestServerDropNoRoute` | verified |
+| AC-O4 | T-O03, T-O04, T-O05, T-O06 | `TestTunDuplicateAssignment`, `TestServerDuplicateRegister` | verified |
+| AC-O5 | T-O04, T-O05, T-O06 | `TestAuthModeBinding`, `TestAuthUnknownMode`, `TestAuthPlaneMismatch`, `TestTunModeMismatch` | verified |
+| AC-O6 | T-O02, T-O03, T-O06 | `TestServerQueueDrop`, `TestForwardClientMTUDrop`, `TestStreamMTUCap` | verified |
+| AC-O7 | T-O05, T-O06 | `TestTunMTUValidation` | verified |
+| AC-O8 | T-O05, T-O06 | `TestTunEndToEnd` | verified |
+| AC-O9 | T-O03, T-O05, T-O06 | `TestTunSessionDetach`, `TestServerDetachRacesReconnect` | verified |
+| AC-O10 | T-O07 | existing CLI suites green under `-race` after packet branches landed | verified |
+| AC-O11 | T-O05, T-O06 | `TestTunLogs` | verified |
+| AC-O12 | T-O05, T-O06 | `TestTunHookLifecycle`, `TestTunHookValidation` | verified |
+| AC-O13 | T-O07 | 2026-11-17: `gofmt -l .` empty; `go vet ./...` 0; `go test -race -count=1 ./...` all ok; `make fuzz` both targets PASS | verified |
 
 ## Phase plan
 

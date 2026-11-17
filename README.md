@@ -4,12 +4,12 @@ A small Go library that **deterministically expands a seed into
 an arbitrary-length byte stream**. The same seed and length always produce the
 same bytes, on any machine or Go version.
 
-The library packages (`expand`, `otp`, `tunnel`, `daemon`, `seedlayer`, `etsi`, `auth`) are stdlib-only.
+The library packages (`expand`, `otp`, `tunnel`, `daemon`, `seedlayer`, `etsi`, `auth`, `tun`, `packet`) are stdlib-only.
 The CLI (`cmd/burrow`) uses Cobra, a deliberate CLI-only dependency exception.
 
 This README covers the `expand` package. The repository also contains `otp`, `tunnel`,
-`daemon`, `seedlayer`, `etsi`, `auth`, and `cmd/burrow`; see `USAGE.md` for the CLI end to end, and
-`PROJECT-OVERVIEW.md`, `tunnel/README.md`, `SPEC-K.md`, `SPEC-L.md`, `SPEC-M.md`, and `SPEC-N.md` for those packages.
+`daemon`, `seedlayer`, `etsi`, `auth`, `tun`, `packet`, and `cmd/burrow`; see `USAGE.md` for the CLI end to end, and
+`PROJECT-OVERVIEW.md`, `tunnel/README.md`, `SPEC-K.md`, `SPEC-L.md`, `SPEC-M.md`, `SPEC-N.md`, and `SPEC-O.md` for those packages.
 
 `burrow serve --daemon` runs the tunnel as a long-running multi-session daemon: it keeps
 its listeners open, serves many clients at once under a client cap, and shuts down
@@ -18,6 +18,12 @@ gracefully.
 `burrow serve --daemon --handshake v2` adds client-authenticated sessions (Phase N, done
 and gate-verified): the client proves an Ed25519 identity and both sides derive a fresh
 per-session seed from an ephemeral ML-KEM-1024 exchange.
+
+`burrow serve --daemon --handshake v2 --tun NAME` and `burrow dial --handshake v2 --tun NAME`
+run the packet plane (Phase O): IPv4 packets move between a Linux TUN interface and the
+encrypted tunnel, and the server routes them to clients by destination address. TUN is
+Linux-only, and the `tun` and `packet` packages are stdlib-only. Addressing, routes, and NAT
+stay with the operator; see the VPN section of `USAGE.md` and `SPEC-O.md`.
 
 ## Why
 
