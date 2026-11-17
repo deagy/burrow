@@ -6,6 +6,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -15,14 +16,17 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/deagy/burrow/auth"
+	"github.com/deagy/burrow/packet"
 	"github.com/deagy/burrow/seedlayer"
 	"github.com/deagy/burrow/tunnel"
 )
@@ -2548,4 +2552,596 @@ func TestIdentityKeygen(t *testing.T) {
 		t.Errorf("the log misses fingerprint=: %q", log)
 	}
 	assertNoSeedLeak(t, "identity-keygen log", stderr.Bytes(), seed)
+}
+
+// --- Phase O: packet data plane CLI ---
+
+// fakeTun is an in-memory TUN device: in feeds Read, Write lands on out.
+type fakeTun struct {
+	name    string
+	in      chan []byte
+	out     chan []byte
+	closed  chan struct{}
+	once    sync.Once
+	closes  int32
+	onClose func()
+}
+
+func newFakeTun(name string) *fakeTun {
+	return &fakeTun{name: name, in: make(chan []byte, 64), out: make(chan []byte, 64), closed: make(chan struct{})}
+}
+
+func (f *fakeTun) Name() string { return f.name }
+
+func (f *fakeTun) Read(p []byte) (int, error) {
+	select {
+	case pkt := <-f.in:
+		return copy(p, pkt), nil
+	case <-f.closed:
+		return 0, io.EOF
+	}
+}
+
+func (f *fakeTun) Write(p []byte) (int, error) {
+	select {
+	case <-f.closed:
+		return 0, io.ErrClosedPipe
+	default:
+	}
+	f.out <- append([]byte(nil), p...)
+	return len(p), nil
+}
+
+func (f *fakeTun) Close() error {
+	atomic.AddInt32(&f.closes, 1)
+	f.once.Do(func() {
+		if f.onClose != nil {
+			f.onClose()
+		}
+		close(f.closed)
+	})
+	return nil
+}
+
+func (f *fakeTun) isClosed() bool {
+	select {
+	case <-f.closed:
+		return true
+	default:
+		return false
+	}
+}
+
+// installFakeTuns replaces openTun for the test.
+func installFakeTuns(t *testing.T, devs ...*fakeTun) {
+	t.Helper()
+	old := openTun
+	openTun = func(name string) (tunDevice, error) {
+		for _, d := range devs {
+			if d.name == name {
+				return d, nil
+			}
+		}
+		return nil, fmt.Errorf("no fake device %q", name)
+	}
+	t.Cleanup(func() { openTun = old })
+}
+
+var phaseOPort int32
+
+// phaseOAddr returns a free 127.0.0.1 address in the Phase O range 20100-20199.
+func phaseOAddr(t *testing.T) string {
+	t.Helper()
+	for i := 0; i < 100; i++ {
+		port := 20100 + int(atomic.AddInt32(&phaseOPort, 1)%100)
+		addr := fmt.Sprintf("127.0.0.1:%d", port)
+		ln, err := net.Listen("tcp", addr)
+		if err != nil {
+			continue
+		}
+		ln.Close()
+		time.Sleep(20 * time.Millisecond)
+		return addr
+	}
+	t.Fatal("no free port in 20100-20199")
+	return ""
+}
+
+func ipv4Packet(dst, payload string) []byte {
+	b := make([]byte, 20+len(payload))
+	b[0] = 0x45
+	binary.BigEndian.PutUint16(b[2:], uint16(len(b)))
+	b[8] = 64
+	copy(b[12:], []byte{10, 77, 0, 99})
+	a := netip.MustParseAddr(dst).As4()
+	copy(b[16:], a[:])
+	copy(b[20:], payload)
+	return b
+}
+
+// writeTunClients writes a key ring whose entries carry tun_ip values.
+func writeTunClients(t *testing.T, path string, ids []testIdentity, ips []string) {
+	t.Helper()
+	type entry struct {
+		ID        string `json:"id"`
+		PublicKey string `json:"public_key"`
+		TunIP     string `json:"tun_ip,omitempty"`
+	}
+	file := struct {
+		Clients []entry `json:"clients"`
+	}{}
+	for i, id := range ids {
+		e := entry{ID: id.id, PublicKey: id.pubHex}
+		if i < len(ips) {
+			e.TunIP = ips[i]
+		}
+		file.Clients = append(file.Clients, e)
+	}
+	data, err := json.Marshal(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// dialModeConn is dialAuthConn with an explicit auth mode.
+func dialModeConn(t *testing.T, ctx context.Context, addr string, id testIdentity, mode string) (*tunnel.Conn, error) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		nc, err := (&net.Dialer{}).DialContext(ctx, "tcp", addr)
+		if err != nil {
+			if time.Now().After(deadline) {
+				return nil, err
+			}
+			time.Sleep(10 * time.Millisecond)
+			continue
+		}
+		sess, err := auth.ClientEstablish(ctx, nc, auth.ClientConfig{
+			ClientID: id.id, PrivateKeySeed: id.seed, Timeout: 10 * time.Second, Mode: mode,
+		})
+		if err != nil {
+			_ = nc.Close()
+			return nil, err
+		}
+		c, err := tunnel.NewConnWithPolicy(nc, tunnel.NewPolicy(), "aesgcm", sess.Seed, true)
+		auth.Zeroize(sess)
+		if err != nil {
+			_ = nc.Close()
+			return nil, err
+		}
+		if err := c.Handshake(); err != nil {
+			_ = c.Close()
+			return nil, err
+		}
+		c.SetSeed(nil)
+		return c, nil
+	}
+}
+
+func startPacketDaemon(t *testing.T, ctx context.Context, addr, clientsPath string, extra []string, stderr io.Writer) <-chan error {
+	t.Helper()
+	args := append([]string{"--tun", "srv0"}, extra...)
+	return startAuthDaemon(t, ctx, addr, clientsPath, args, io.Discard, stderr)
+}
+
+func readPacketTimeout(t *testing.T, ch <-chan []byte, what string) []byte {
+	t.Helper()
+	select {
+	case p := <-ch:
+		return p
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for %s", what)
+		return nil
+	}
+}
+
+func TestTunHookValidation(t *testing.T) {
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	clients := filepath.Join(dir, "clients.json")
+	writeTunClients(t, clients, []testIdentity{alice}, []string{"10.77.0.2"})
+	noIP := filepath.Join(dir, "noip.json")
+	writeClientsFile(t, noIP, alice)
+	addr := "127.0.0.1:20150"
+	base := []string{"serve", "--daemon", "--handshake", "v2", "--addr", addr, "--client-key-file", clients}
+
+	cases := []struct {
+		name string
+		args []string
+		want string
+	}{
+		{"up without tun", append(append([]string{}, base...), "--up-cmd", "true"), "--up-cmd"},
+		{"down without tun", append(append([]string{}, base...), "--down-cmd", "true"), "--down-cmd"},
+		{"tun with v1", []string{"serve", "--addr", addr, "--seed", "6162", "--tun", "t0"}, "--tun"},
+		{"queue too small", append(append([]string{}, base...), "--tun", "t0", "--tun-queue", "8"), "--tun-queue"},
+		{"queue too large", append(append([]string{}, base...), "--tun", "t0", "--tun-queue", "5000"), "--tun-queue"},
+		{"tun without daemon", []string{"serve", "--handshake", "v2", "--addr", addr, "--client-key-file", clients, "--tun", "t0"}, "--tun"},
+		{"tun without key file", []string{"serve", "--daemon", "--handshake", "v2", "--addr", addr, "--tun", "t0"}, "--tun"},
+		{"bad tun name", append(append([]string{}, base...), "--tun", "bad name"), "--tun"},
+		{"mtu zero", append(append([]string{}, base...), "--tun", "t0", "--mtu", "0"), "--mtu"},
+		{"key ring without tun_ip", []string{"serve", "--daemon", "--handshake", "v2", "--addr", addr, "--client-key-file", noIP, "--tun", "t0"}, "--tun"},
+		{"dial up without tun", []string{"dial", "--handshake", "v2", "--addr", addr, "--client-id", "alice", "--identity-file", alice.seedPath, "--up-cmd", "true"}, "--up-cmd"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := runContext(context.Background(), tc.args, strings.NewReader(""), io.Discard, io.Discard)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("err = %v, want it to name %s", err, tc.want)
+			}
+		})
+	}
+
+	// Empty hook strings are unset.
+	if err := validateTun("serve", "v1", &tunFlags{queue: 256}, false, ""); err != nil {
+		t.Fatalf("empty hooks without --tun: %v", err)
+	}
+	if err := validateTun("dial", "v2", &tunFlags{queue: 256, upCmd: "", downCmd: ""}, false, ""); err != nil {
+		t.Fatalf("empty hooks on dial: %v", err)
+	}
+}
+
+func TestTunMTUValidation(t *testing.T) {
+	// An unset --mtu defaults to 1420 in packet mode.
+	shared := &tunnelFlags{handshake: "v2"}
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	noIP := filepath.Join(dir, "noip.json")
+	writeClientsFile(t, noIP, alice)
+	_ = runTunnel(context.Background(), "serve", shared, &endpointFlags{addr: "127.0.0.1:20151"},
+		&daemonFlags{daemon: true, maxClients: 1}, &authFlags{clientKeyFile: noIP}, &tunFlags{name: "t0", queue: 256},
+		strings.NewReader(""), io.Discard, io.Discard)
+	if shared.mtu != 1420 {
+		t.Fatalf("default packet mtu = %d, want 1420", shared.mtu)
+	}
+
+	// An over-bound --mtu is refused by the client after the cipher exists.
+	clients := filepath.Join(dir, "clients.json")
+	writeTunClients(t, clients, []testIdentity{alice}, []string{"10.77.0.2"})
+	srv, cli := newFakeTun("srv0"), newFakeTun("cli0")
+	installFakeTuns(t, srv, cli)
+	addr := phaseOAddr(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	stderr := &safeBuffer{}
+	done := startPacketDaemon(t, ctx, addr, clients, nil, stderr)
+	err := runContext(ctx, []string{"dial", "--handshake", "v2", "--addr", addr, "--net", "tcp",
+		"--client-id", "alice", "--identity-file", alice.seedPath, "--tun", "cli0", "--mtu", "16777200"},
+		strings.NewReader(""), io.Discard, io.Discard)
+	if err == nil || !strings.Contains(err.Error(), "--mtu 16777200 exceeds") {
+		t.Fatalf("over-bound mtu err = %v", err)
+	}
+	cancel()
+	if err := waitDaemonExit(t, done); err != nil {
+		t.Fatalf("daemon exit: %v", err)
+	}
+}
+
+func TestTunEndToEnd(t *testing.T) {
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	clients := filepath.Join(dir, "clients.json")
+	writeTunClients(t, clients, []testIdentity{alice}, []string{"10.77.0.2"})
+	srv, cli := newFakeTun("srv0"), newFakeTun("cli0")
+	installFakeTuns(t, srv, cli)
+
+	addr := phaseOAddr(t)
+	sctx, scancel := context.WithCancel(context.Background())
+	defer scancel()
+	stderr := &safeBuffer{}
+	sdone := startPacketDaemon(t, sctx, addr, clients, nil, stderr)
+
+	cctx, ccancel := context.WithCancel(context.Background())
+	defer ccancel()
+	cstdout := &safeBuffer{}
+	cdone := make(chan error, 1)
+	go func() {
+		cdone <- runContext(cctx, []string{"dial", "--handshake", "v2", "--addr", addr, "--net", "tcp",
+			"--client-id", "alice", "--identity-file", alice.seedPath, "--tun", "cli0"},
+			strings.NewReader("never-read"), cstdout, io.Discard)
+	}()
+	waitFor(t, 5*time.Second, "the packet session", func() bool {
+		return strings.Contains(stderr.String(), "state=active")
+	})
+
+	// client TUN -> server TUN uplink.
+	up := ipv4Packet("8.8.8.8", "to-internet")
+	cli.in <- up
+	if got := readPacketTimeout(t, srv.out, "the uplink packet"); !bytes.Equal(got, up) {
+		t.Fatalf("uplink packet mismatch")
+	}
+	// server TUN -> client TUN.
+	down := ipv4Packet("10.77.0.2", "to-alice")
+	srv.in <- down
+	if got := readPacketTimeout(t, cli.out, "the downlink packet"); !bytes.Equal(got, down) {
+		t.Fatalf("downlink packet mismatch")
+	}
+	if cstdout.String() != "" {
+		t.Fatalf("packet mode wrote to stdout: %q", cstdout.String())
+	}
+
+	ccancel()
+	select {
+	case err := <-cdone:
+		if err != nil {
+			t.Fatalf("dial exit: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("dial did not exit")
+	}
+	if !cli.isClosed() {
+		t.Fatal("client TUN not closed")
+	}
+	waitFor(t, 5*time.Second, "the close line", func() bool {
+		return strings.Contains(stderr.String(), "state=stopped")
+	})
+
+	// TestTunLogs part: close line carries counters, never seed material.
+	log := stderr.String()
+	if !strings.Contains(log, "plane=packets sent=1 recv=1 dropped=0 state=stopped") ||
+		!strings.Contains(log, "client=alice") {
+		t.Fatalf("close line missing counters: %q", log)
+	}
+	assertNoSeedLeak(t, "daemon log", stderr.Bytes(), alice.seed)
+
+	scancel()
+	if err := waitDaemonExit(t, sdone); err != nil {
+		t.Fatalf("daemon exit: %v", err)
+	}
+	if !srv.isClosed() {
+		t.Fatal("server TUN not closed at shutdown")
+	}
+}
+
+func TestTunLogs(t *testing.T) {
+	// The close-line format and the absence of seed bytes are asserted in
+	// TestTunEndToEnd; here the format is checked on a rejected session too.
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	clients := filepath.Join(dir, "clients.json")
+	writeTunClients(t, clients, []testIdentity{alice}, []string{"10.77.0.2"})
+	srv := newFakeTun("srv0")
+	installFakeTuns(t, srv)
+	addr := phaseOAddr(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	stderr := &safeBuffer{}
+	done := startPacketDaemon(t, ctx, addr, clients, nil, stderr)
+
+	c := func() *tunnel.Conn {
+		c, err := dialModeConn(t, ctx, addr, alice, "packet")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}()
+	waitFor(t, 5*time.Second, "active", func() bool { return strings.Contains(stderr.String(), "state=active") })
+	_ = c.Close()
+	waitFor(t, 5*time.Second, "stopped", func() bool { return strings.Contains(stderr.String(), "state=stopped") })
+	if !strings.Contains(stderr.String(), "plane=packets sent=0 recv=0 dropped=0 state=stopped") {
+		t.Fatalf("log: %q", stderr.String())
+	}
+	assertNoSeedLeak(t, "daemon log", stderr.Bytes(), alice.seed)
+	cancel()
+	if err := waitDaemonExit(t, done); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestTunModeMismatch(t *testing.T) {
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	clients := filepath.Join(dir, "clients.json")
+	writeTunClients(t, clients, []testIdentity{alice}, []string{"10.77.0.2"})
+	installFakeTuns(t, newFakeTun("srv0"))
+	addr := phaseOAddr(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	stderr := &safeBuffer{}
+	done := startPacketDaemon(t, ctx, addr, clients, nil, stderr)
+
+	// A stdio-mode client is refused by the packet daemon.
+	if c, err := dialModeConn(t, ctx, addr, alice, ""); err == nil {
+		_ = c.Close()
+	}
+	waitFor(t, 5*time.Second, "the rejection", func() bool {
+		return strings.Contains(stderr.String(), "state=rejected")
+	})
+	// The daemon is still up and serves a packet client.
+	c, err := dialModeConn(t, ctx, addr, alice, "packet")
+	if err != nil {
+		t.Fatalf("packet client after mismatch: %v", err)
+	}
+	_ = c.Close()
+	cancel()
+	if err := waitDaemonExit(t, done); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestTunDuplicateAssignment(t *testing.T) {
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	bob := makeTestIdentity(t, dir, "bob")
+	clients := filepath.Join(dir, "clients.json")
+	writeTunClients(t, clients, []testIdentity{alice, bob}, []string{"10.77.0.2", "10.77.0.3"})
+	installFakeTuns(t, newFakeTun("srv0"))
+	addr := phaseOAddr(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	stderr := &safeBuffer{}
+	done := startPacketDaemon(t, ctx, addr, clients, []string{"--max-clients", "2"}, stderr)
+
+	c1, err := dialModeConn(t, ctx, addr, alice, "packet")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c1.Close()
+	waitFor(t, 5*time.Second, "alice active", func() bool {
+		return strings.Contains(stderr.String(), "client=alice") && strings.Contains(stderr.String(), "state=active")
+	})
+
+	c2, err := dialModeConn(t, ctx, addr, alice, "packet")
+	if err == nil {
+		defer c2.Close()
+	}
+	waitFor(t, 5*time.Second, "the duplicate rejection", func() bool {
+		return strings.Contains(stderr.String(), "state=rejected reason=duplicate-ip")
+	})
+
+	// The rejected session left its slot free: with --max-clients 2, bob fits.
+	c3, err := dialModeConn(t, ctx, addr, bob, "packet")
+	if err != nil {
+		t.Fatalf("bob after duplicate: %v", err)
+	}
+	defer c3.Close()
+	waitFor(t, 5*time.Second, "bob active", func() bool {
+		return strings.Contains(stderr.String(), "client=bob") && strings.Contains(stderr.String(), "state=active")
+	})
+	if strings.Contains(stderr.String(), "client=bob") && strings.Contains(stderr.String(), "client=bob remote="+"") && strings.Contains(stderr.String(), "state=rejected err=") {
+		t.Fatalf("bob was rejected: %q", stderr.String())
+	}
+	cancel()
+	if err := waitDaemonExit(t, done); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestTunSessionDetach(t *testing.T) {
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	bob := makeTestIdentity(t, dir, "bob")
+	clients := filepath.Join(dir, "clients.json")
+	writeTunClients(t, clients, []testIdentity{alice, bob}, []string{"10.77.0.2", "10.77.0.3"})
+	srv := newFakeTun("srv0")
+	installFakeTuns(t, srv)
+	addr := phaseOAddr(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	stderr := &safeBuffer{}
+	done := startPacketDaemon(t, ctx, addr, clients, nil, stderr)
+
+	ca, err := dialModeConn(t, ctx, addr, alice, "packet")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cb, err := dialModeConn(t, ctx, addr, bob, "packet")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cb.Close()
+	waitFor(t, 5*time.Second, "both active", func() bool { return strings.Count(stderr.String(), "state=active") >= 2 })
+
+	_ = ca.Close()
+	waitFor(t, 5*time.Second, "alice stopped", func() bool {
+		return strings.Contains(stderr.String(), "client=alice plane=packets")
+	})
+	if srv.isClosed() {
+		t.Fatal("server TUN closed when one client left")
+	}
+
+	// Bob still receives traffic.
+	pkt := ipv4Packet("10.77.0.3", "still-here")
+	srv.in <- pkt
+	bs := packet.NewStream(cb)
+	buf := make([]byte, 2048)
+	got, err := bs.ReadPacket(buf)
+	if err != nil || !bytes.Equal(got, pkt) {
+		t.Fatalf("bob packet: %v", err)
+	}
+
+	cancel()
+	if err := waitDaemonExit(t, done); err != nil {
+		t.Fatal(err)
+	}
+	if !srv.isClosed() {
+		t.Fatal("server TUN not closed at shutdown")
+	}
+}
+
+func TestTunHookLifecycle(t *testing.T) {
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	clients := filepath.Join(dir, "clients.json")
+	writeTunClients(t, clients, []testIdentity{alice}, []string{"10.77.0.2"})
+	script := func(name, body string) string {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, []byte("#!/bin/sh\n"+body+"\n"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+
+	t.Run("hooks run around the device lifecycle", func(t *testing.T) {
+		upFile := filepath.Join(dir, "up.txt")
+		downFile := filepath.Join(dir, "down.txt")
+		srv := newFakeTun("srv0")
+		downBeforeClose := false
+		srv.onClose = func() {
+			_, err := os.Stat(downFile)
+			downBeforeClose = err == nil
+		}
+		installFakeTuns(t, srv)
+		up := script("up.sh", `echo "$BURROW_TUN_NAME" > `+upFile)
+		down := script("down.sh", `echo down > `+downFile)
+		addr := phaseOAddr(t)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		stderr := &safeBuffer{}
+		done := startPacketDaemon(t, ctx, addr, clients, []string{"--up-cmd", up, "--down-cmd", down}, stderr)
+		waitFor(t, 5*time.Second, "the daemon banner", func() bool { return strings.Contains(stderr.String(), "daemon serving") })
+		data, err := os.ReadFile(upFile)
+		if err != nil || strings.TrimSpace(string(data)) != "srv0" {
+			t.Fatalf("up hook record = %q, %v", data, err)
+		}
+		log := stderr.String()
+		if strings.Index(log, "hook=up") > strings.Index(log, "daemon serving") || !strings.Contains(log, "hook=up tun=srv0 exit=0") {
+			t.Fatalf("up hook did not run before traffic: %q", log)
+		}
+		cancel()
+		if err := waitDaemonExit(t, done); err != nil {
+			t.Fatal(err)
+		}
+		if !downBeforeClose || !srv.isClosed() {
+			t.Fatalf("down hook before close = %v, closed = %v", downBeforeClose, srv.isClosed())
+		}
+	})
+
+	t.Run("up failure aborts startup", func(t *testing.T) {
+		srv := newFakeTun("srv0")
+		installFakeTuns(t, srv)
+		up := script("upfail.sh", "exit 1")
+		addr := phaseOAddr(t)
+		stderr := &safeBuffer{}
+		err := runContext(context.Background(), []string{"serve", "--daemon", "--handshake", "v2", "--addr", addr,
+			"--net", "tcp", "--client-key-file", clients, "--tun", "srv0", "--up-cmd", up},
+			strings.NewReader(""), io.Discard, stderr)
+		if err == nil || !strings.Contains(err.Error(), "up hook") {
+			t.Fatalf("err = %v", err)
+		}
+		if !srv.isClosed() || strings.Contains(stderr.String(), "daemon serving") {
+			t.Fatalf("device closed = %v, log = %q", srv.isClosed(), stderr.String())
+		}
+	})
+
+	t.Run("down failure never wedges shutdown", func(t *testing.T) {
+		srv := newFakeTun("srv0")
+		installFakeTuns(t, srv)
+		down := script("downfail.sh", "exit 3")
+		addr := phaseOAddr(t)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		stderr := &safeBuffer{}
+		done := startPacketDaemon(t, ctx, addr, clients, []string{"--down-cmd", down}, stderr)
+		waitFor(t, 5*time.Second, "the daemon banner", func() bool { return strings.Contains(stderr.String(), "daemon serving") })
+		cancel()
+		if err := waitDaemonExit(t, done); err != nil {
+			t.Fatalf("daemon exit: %v", err)
+		}
+		if !strings.Contains(stderr.String(), "hook=down tun=srv0 exit=3") || !srv.isClosed() {
+			t.Fatalf("down failure log = %q closed=%v", stderr.String(), srv.isClosed())
+		}
+	})
 }

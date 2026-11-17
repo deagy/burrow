@@ -1,0 +1,154 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"regexp"
+	"sync"
+	"time"
+
+	"github.com/deagy/burrow/tun"
+)
+
+// defaultPacketMTU is the --mtu applied in packet mode when the flag is unset.
+const defaultPacketMTU = 1420
+
+// tunFlags holds the packet-plane flags of serve and dial.
+type tunFlags struct {
+	name     string
+	queue    int
+	upCmd    string
+	downCmd  string
+	queueSet bool
+}
+
+// tunDevice is the TUN surface the CLI needs; tests inject a fake.
+type tunDevice interface {
+	io.ReadWriteCloser
+	Name() string
+}
+
+// openTun opens the named TUN device. Tests replace it with a fake device.
+var openTun = func(name string) (tunDevice, error) {
+	d, err := tun.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	return d, nil
+}
+
+var tunNameRE = regexp.MustCompile(`^[a-zA-Z0-9._-]+$`)
+
+// validateTun checks the packet-plane flags that do not depend on other
+// flags. Empty hook strings are treated as unset.
+func validateTun(mode, handshake string, tf *tunFlags, daemon bool, clientKeyFile string) error {
+	if tf.name == "" {
+		if tf.upCmd != "" {
+			return fmt.Errorf("burrow: --up-cmd requires --tun")
+		}
+		if tf.downCmd != "" {
+			return fmt.Errorf("burrow: --down-cmd requires --tun")
+		}
+		if tf.queueSet {
+			return fmt.Errorf("burrow: --tun-queue requires --tun")
+		}
+		return nil
+	}
+	if handshake != "v2" {
+		return fmt.Errorf("burrow: --tun requires --handshake v2 (v1 is stdio-only)")
+	}
+	if len(tf.name) > 15 || !tunNameRE.MatchString(tf.name) {
+		return fmt.Errorf("burrow: --tun %q must be 1..15 bytes of [a-zA-Z0-9._-]", tf.name)
+	}
+	if mode == "serve" {
+		if !daemon {
+			return fmt.Errorf("burrow: --tun requires --daemon")
+		}
+		if clientKeyFile == "" {
+			return fmt.Errorf("burrow: --tun requires --client-key-file")
+		}
+		if tf.queue < 16 || tf.queue > 4096 {
+			return fmt.Errorf("burrow: --tun-queue must be 16..4096, got %d", tf.queue)
+		}
+	}
+	return nil
+}
+
+// openTunDevice opens the device with an operator-facing error message.
+func openTunDevice(name string) (tunDevice, error) {
+	dev, err := openTun(name)
+	if err != nil {
+		return nil, fmt.Errorf("burrow: open TUN device %q failed (needs /dev/net/tun and CAP_NET_ADMIN): %w", name, err)
+	}
+	return dev, nil
+}
+
+// endRW wraps a stream and closes done the first time a Read fails, which is
+// how a session learns that its packet stream ended.
+type endRW struct {
+	rw   io.ReadWriter
+	done chan struct{}
+	once sync.Once
+}
+
+func newEndRW(rw io.ReadWriter) *endRW {
+	return &endRW{rw: rw, done: make(chan struct{})}
+}
+
+func (e *endRW) Read(p []byte) (int, error) {
+	n, err := e.rw.Read(p)
+	if err != nil {
+		e.once.Do(func() { close(e.done) })
+	}
+	return n, err
+}
+
+func (e *endRW) Write(p []byte) (int, error) { return e.rw.Write(p) }
+
+func (e *endRW) Close() error {
+	if c, ok := e.rw.(io.Closer); ok {
+		return c.Close()
+	}
+	return nil
+}
+
+// hookTimeout bounds every operator hook command.
+const hookTimeout = 30 * time.Second
+
+// runHook runs cmd via /bin/sh -c with BURROW_TUN_NAME set. stdout and stderr
+// go to os.Stderr. One log line per hook is written to logw.
+func runHook(logw io.Writer, hook, cmd, tunName string) error {
+	return runHookTimeout(logw, hook, cmd, tunName, hookTimeout)
+}
+
+func runHookTimeout(logw io.Writer, hook, cmd, tunName string, timeout time.Duration) error {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	c := exec.CommandContext(ctx, "/bin/sh", "-c", cmd)
+	c.Env = append(os.Environ(), "BURROW_TUN_NAME="+tunName)
+	c.Stdout = os.Stderr
+	c.Stderr = os.Stderr
+	c.WaitDelay = time.Second
+	start := time.Now()
+	err := c.Run()
+	code := 0
+	if err != nil {
+		code = -1
+		var ee *exec.ExitError
+		if errors.As(err, &ee) {
+			code = ee.ExitCode()
+		}
+	}
+	fmt.Fprintf(logw, "hook=%s tun=%s exit=%d duration=%s\n", hook, tunName, code, time.Since(start).Round(time.Millisecond))
+	if err != nil {
+		if ctx.Err() != nil {
+			return fmt.Errorf("%s hook timed out after %s", hook, timeout)
+		}
+		return fmt.Errorf("%s hook failed: %w", hook, err)
+	}
+	return nil
+}

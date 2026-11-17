@@ -33,6 +33,7 @@ import (
 
 	"github.com/deagy/burrow/auth"
 	"github.com/deagy/burrow/daemon"
+	"github.com/deagy/burrow/packet"
 	"github.com/deagy/burrow/seedlayer"
 	"github.com/deagy/burrow/tunnel"
 )
@@ -125,6 +126,9 @@ type tunnelFlags struct {
 	// policySet records whether --policy was explicitly given, which decides
 	// whether v2 defaults to aesgcm or honors an explicit downgrade.
 	policySet bool
+	// mtuSet records whether --mtu was explicitly given (packet mode defaults
+	// an unset --mtu to 1420 but rejects an explicit 0).
+	mtuSet bool
 }
 
 // authFlags holds the v2 identity flags. It is passed to runTunnel only by the
@@ -245,6 +249,7 @@ func newServeCommand(ctx context.Context, shared *tunnelFlags, stdin io.Reader, 
 	ep := &endpointFlags{}
 	df := &daemonFlags{}
 	af := &authFlags{}
+	tf := &tunFlags{queue: 256}
 	cmd := &cobra.Command{
 		Use:   "serve",
 		Short: "Listen for a tunnel connection",
@@ -268,7 +273,9 @@ required. Legacy seed flags are rejected under v2.`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			shared.policySet = cmd.Root().PersistentFlags().Changed("policy")
-			return runTunnel(ctx, "serve", shared, ep, df, af, stdin, stdout, stderr)
+			shared.mtuSet = cmd.Root().PersistentFlags().Changed("mtu")
+			tf.queueSet = cmd.Flags().Changed("tun-queue")
+			return runTunnel(ctx, "serve", shared, ep, df, af, tf, stdin, stdout, stderr)
 		},
 	}
 	fl := cmd.Flags()
@@ -279,6 +286,10 @@ required. Legacy seed flags are rejected under v2.`,
 	fl.IntVar(&df.maxClients, "max-clients", 64, "maximum concurrent sessions in daemon mode (0 = unlimited)")
 	fl.DurationVar(&df.shutdownTimeout, "shutdown-timeout", 10*time.Second, "how long the daemon waits for the active sessions to drain before it force-closes them")
 	fl.StringVar(&af.clientKeyFile, "client-key-file", "", "path to clients.json key ring (required for --handshake v2)")
+	fl.StringVar(&tf.name, "tun", "", "enable the packet plane on a TUN device with this name (--handshake v2 daemon)")
+	fl.IntVar(&tf.queue, "tun-queue", 256, "per-client packet queue length for --tun (16..4096)")
+	fl.StringVar(&tf.upCmd, "up-cmd", "", "shell command run after the TUN opens and before traffic (needs --tun)")
+	fl.StringVar(&tf.downCmd, "down-cmd", "", "shell command run before the TUN closes (needs --tun)")
 	return cmd
 }
 
@@ -286,6 +297,7 @@ required. Legacy seed flags are rejected under v2.`,
 func newDialCommand(ctx context.Context, shared *tunnelFlags, stdin io.Reader, stdout, stderr io.Writer) *cobra.Command {
 	ep := &endpointFlags{}
 	af := &authFlags{}
+	tf := &tunFlags{queue: 256}
 	cmd := &cobra.Command{
 		Use:   "dial",
 		Short: "Connect to a tunnel and forward stdio",
@@ -303,7 +315,8 @@ under v2.`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			shared.policySet = cmd.Root().PersistentFlags().Changed("policy")
-			return runTunnel(ctx, "dial", shared, ep, nil, af, stdin, stdout, stderr)
+			shared.mtuSet = cmd.Root().PersistentFlags().Changed("mtu")
+			return runTunnel(ctx, "dial", shared, ep, nil, af, tf, stdin, stdout, stderr)
 		},
 	}
 	fl := cmd.Flags()
@@ -312,6 +325,9 @@ under v2.`,
 	fl.StringVar(&ep.host, "host", "127.0.0.1", "host for the port pool")
 	fl.StringVar(&af.clientID, "client-id", "", "client identity for --handshake v2 (1..64 bytes; required)")
 	fl.StringVar(&af.identityFile, "identity-file", "", "path to a 32-byte Ed25519 private seed for --handshake v2 (required)")
+	fl.StringVar(&tf.name, "tun", "", "client TUN device name; enables the packet plane (--handshake v2)")
+	fl.StringVar(&tf.upCmd, "up-cmd", "", "shell command run after the TUN opens and before traffic (needs --tun)")
+	fl.StringVar(&tf.downCmd, "down-cmd", "", "shell command run before the TUN closes (needs --tun)")
 	return cmd
 }
 
@@ -357,7 +373,10 @@ func runContext(ctx context.Context, args []string, stdin io.Reader, stdout, std
 // df carries the daemon-only serve flags. It is nil for the dial side, and
 // the daemon path is taken only when df.Daemon is set: without --daemon the
 // serve command stays one-shot.
-func runTunnel(ctx context.Context, mode string, shared *tunnelFlags, ep *endpointFlags, df *daemonFlags, af *authFlags, stdin io.Reader, stdout, stderr io.Writer) error {
+func runTunnel(ctx context.Context, mode string, shared *tunnelFlags, ep *endpointFlags, df *daemonFlags, af *authFlags, tf *tunFlags, stdin io.Reader, stdout, stderr io.Writer) error {
+	if tf == nil {
+		tf = &tunFlags{queue: 256}
+	}
 	if shared.handshake != "v1" && shared.handshake != "v2" {
 		return fmt.Errorf("burrow: --handshake %q (want v1 or v2)", shared.handshake)
 	}
@@ -366,6 +385,17 @@ func runTunnel(ctx context.Context, mode string, shared *tunnelFlags, ep *endpoi
 	}
 	if af == nil {
 		af = &authFlags{}
+	}
+	if err := validateTun(mode, shared.handshake, tf, df != nil && df.daemon, af.clientKeyFile); err != nil {
+		return err
+	}
+	if tf.name != "" {
+		if shared.mtuSet && shared.mtu == 0 {
+			return fmt.Errorf("burrow: --mtu must be positive with --tun, got 0")
+		}
+		if shared.mtu == 0 {
+			shared.mtu = defaultPacketMTU
+		}
 	}
 
 	// v1 is seed-knowledge only. An auth flag would be silently ignored by a
@@ -492,7 +522,7 @@ func runTunnel(ctx context.Context, mode string, shared *tunnelFlags, ep *endpoi
 			if shared.handshake == "v2" {
 				return serveDaemonAuth(ctx, ep.addr, pool, policy, shared.net, shared.mtu,
 					shared.readTimeout, shared.writeTimeout, af.clientKeyFile, shared.authTimeout,
-					shared.evidenceFile, df.maxClients, df.shutdownTimeout, stdin, stdout, stderr)
+					shared.evidenceFile, df.maxClients, df.shutdownTimeout, tf, stdin, stdout, stderr)
 			}
 			return serveDaemon(ctx, ep.addr, pool, shared.policy, shared.net, shared.mtu,
 				shared.readTimeout, shared.writeTimeout, seed, df.maxClients, df.shutdownTimeout,
@@ -503,7 +533,7 @@ func runTunnel(ctx context.Context, mode string, shared *tunnelFlags, ep *endpoi
 		if shared.handshake == "v2" {
 			return dialAuth(ctx, ep.addr, pool, shared.dialTimeout, policy, shared.net, shared.mtu,
 				shared.readTimeout, shared.writeTimeout, af.clientID, af.identityFile,
-				shared.authTimeout, stdin, stdout, stderr)
+				shared.authTimeout, tf, stdin, stdout, stderr)
 		}
 		return dial(ctx, ep.addr, pool, shared.dialTimeout, shared.policy, shared.net, shared.mtu, shared.readTimeout, shared.writeTimeout, seed, stdin, stdout, stderr)
 	default:
@@ -655,6 +685,10 @@ type daemonRunner struct {
 	// evidenceMu serializes concurrent session appends so records never interleave.
 	evidenceMu sync.Mutex
 
+	// packetSrv is non-nil in packet mode (--tun); sessions then use the packet
+	// data plane instead of stdio.
+	packetSrv *packet.Server
+
 	ctx    context.Context
 	stdin  *lockedReader
 	stdout *lockedWriter
@@ -747,10 +781,19 @@ func serveDaemon(ctx context.Context, addr string, pool []string, policy, netNam
 // authenticated stream in the tunnel Conn and serves it like a daemon session.
 func serveDaemonAuth(ctx context.Context, addr string, pool []string, policy, netName string, mtu int,
 	readTimeout, writeTimeout time.Duration, clientKeyFile string, authTimeout time.Duration,
-	evidenceFile string, maxClients int, shutdownTimeout time.Duration, stdin io.Reader, stdout, stderr io.Writer) error {
+	evidenceFile string, maxClients int, shutdownTimeout time.Duration, tf *tunFlags, stdin io.Reader, stdout, stderr io.Writer) error {
 	keyRing, err := auth.LoadKeyRing(clientKeyFile)
 	if err != nil {
 		return err
+	}
+	packetMode := tf != nil && tf.name != ""
+	if packetMode {
+		// Step 1: every client needs a tun_ip, checked before anything binds.
+		for _, id := range keyRing.IDs() {
+			if _, ok := keyRing.TunIP(id); !ok {
+				return fmt.Errorf("burrow: --tun requires a tun_ip for every key ring entry; %q has none", id)
+			}
+		}
 	}
 	if len(pool) == 0 {
 		switch netName {
@@ -774,6 +817,30 @@ func serveDaemonAuth(ctx context.Context, addr string, pool []string, policy, ne
 		stdin:        &lockedReader{r: stdin},
 		stdout:       &lockedWriter{w: stdout},
 		log:          &lockedWriter{w: stderr},
+	}
+
+	if packetMode {
+		// Steps 2-4: open the device, run --up-cmd, build the packet server.
+		dev, err := openTunDevice(tf.name)
+		if err != nil {
+			return err
+		}
+		if tf.upCmd != "" {
+			if err := runHook(runner.log, "up", tf.upCmd, dev.Name()); err != nil {
+				_ = dev.Close()
+				return err
+			}
+		}
+		runner.packetSrv = packet.NewServer(dev, packet.ServerOptions{QueueSize: tf.queue})
+		// Step 9 tail: after the sessions drain, run --down-cmd, then close
+		// the server, which closes the TUN. A down-hook failure is logged and
+		// never blocks shutdown.
+		defer func() {
+			if tf.downCmd != "" {
+				_ = runHook(runner.log, "down", tf.downCmd, dev.Name())
+			}
+			_ = runner.packetSrv.Close()
+		}()
 	}
 
 	if len(pool) > 0 {
@@ -839,9 +906,14 @@ func (r *daemonRunner) handlerAuth(nc net.Conn) error {
 	}
 	r.track(id, nc)
 
+	plane := ""
+	if r.packetSrv != nil {
+		plane = "packet"
+	}
 	sess, err := auth.ServerEstablish(r.ctx, nc, auth.ServerConfig{
 		KeyRing: r.keyRing,
 		Timeout: r.authTimeout,
+		Plane:   plane,
 	})
 	if err != nil {
 		r.untrack(id)
@@ -859,6 +931,9 @@ func (r *daemonRunner) handlerAuth(nc net.Conn) error {
 	}
 
 	maxMTU := tunnel.MaxFrame - c.Overhead()
+	if r.packetSrv != nil {
+		maxMTU -= 2 // the packet codec's 2-byte length prefix
+	}
 	if r.mtu > maxMTU {
 		_ = c.Close()
 		r.untrack(id)
@@ -866,6 +941,15 @@ func (r *daemonRunner) handlerAuth(nc net.Conn) error {
 			r.mtu, maxMTU, r.policy, tunnel.MaxFrame, c.Overhead())
 		r.logf("session=%s remote=%s policy=%s state=rejected err=%v\n", id, remote, r.policy, err)
 		return err
+	}
+
+	var ss *packet.ServerSession
+	var ew *endRW
+	if r.packetSrv != nil {
+		ss, ew, err = r.openPacketSession(c, id, remote, sess.ClientID)
+		if err != nil {
+			return err
+		}
 	}
 
 	session := &daemon.Session{
@@ -879,6 +963,9 @@ func (r *daemonRunner) handlerAuth(nc net.Conn) error {
 		State:      daemon.StateActive,
 	}
 	if err := r.registry.Add(session); err != nil {
+		if ss != nil {
+			ss.Detach()
+		}
 		_ = c.Close()
 		r.untrack(id)
 		r.logf("session=%s client=%s remote=%s policy=%s auth=mlkem-1024 fingerprint=%s state=rejected err=%v\n",
@@ -900,6 +987,9 @@ func (r *daemonRunner) handlerAuth(nc net.Conn) error {
 		Timestamp:         time.Now().UTC(),
 	}); err != nil {
 		r.registry.Remove(id)
+		if ss != nil {
+			ss.Detach()
+		}
 		_ = c.Close()
 		r.untrack(id)
 		r.logf("session=%s client=%s policy=%s auth=mlkem-1024 fingerprint=%s state=stopped err=%v\n",
@@ -912,6 +1002,23 @@ func (r *daemonRunner) handlerAuth(nc net.Conn) error {
 	r.logf("session=%s client=%s remote=%s policy=%s auth=mlkem-1024 fingerprint=%s state=active\n",
 		id, sess.ClientID, remote, r.policy, sess.ServerKeyFingerprint)
 
+	if ss != nil {
+		// Step 8: block until the stream ends, ctx is cancelled, or drain
+		// force-closes the Conn; then detach and log the counters.
+		select {
+		case <-ew.done:
+		case <-r.ctx.Done():
+		}
+		ss.Detach()
+		_ = c.Close()
+		st := ss.Stats()
+		r.untrack(id)
+		r.registry.Remove(id)
+		r.logf("session=%s client=%s plane=packets sent=%d recv=%d dropped=%d state=stopped\n",
+			id, sess.ClientID, st.Sent, st.Recv, st.Dropped)
+		return nil
+	}
+
 	err = r.runSession(c, true)
 	r.untrack(id)
 	r.registry.Remove(id)
@@ -923,6 +1030,42 @@ func (r *daemonRunner) handlerAuth(nc net.Conn) error {
 			id, sess.ClientID, r.policy, sess.ServerKeyFingerprint)
 	}
 	return err
+}
+
+// openPacketSession runs the tunnel handshake of a packet session and claims
+// the client's tun_ip. A duplicate IP is rejected before the --max-clients
+// slot is taken, so a rejected session never consumes a slot.
+func (r *daemonRunner) openPacketSession(c *tunnel.Conn, id, remote, clientID string) (*packet.ServerSession, *endRW, error) {
+	fail := func(err error, extra string) (*packet.ServerSession, *endRW, error) {
+		_ = c.Close()
+		r.untrack(id)
+		r.logf("session=%s client=%s remote=%s plane=packets state=rejected%s err=%v\n", id, clientID, remote, extra, err)
+		return nil, nil, err
+	}
+	tunIP, ok := r.keyRing.TunIP(clientID)
+	if !ok {
+		return fail(fmt.Errorf("burrow: client %q has no tun_ip", clientID), "")
+	}
+	// Track the Conn now so a drain can force-close it during the handshake.
+	r.track(id, c)
+	c.SetReadTimeout(r.readTimeout)
+	c.SetWriteTimeout(r.writeTimeout)
+	if err := c.Handshake(); err != nil {
+		return fail(fmt.Errorf("handshake: %w", err), "")
+	}
+	c.SetSeed(nil)
+
+	ew := newEndRW(c)
+	stream := packet.NewStream(ew)
+	stream.SetMTU(r.mtu)
+	ss, err := r.packetSrv.Register(clientID, tunIP, stream)
+	if err != nil {
+		if errors.Is(err, packet.ErrDuplicate) {
+			return fail(err, " reason=duplicate-ip")
+		}
+		return fail(err, "")
+	}
+	return ss, ew, nil
 }
 
 // handler runs one daemon session: it registers the session, forwards stdio
@@ -1149,8 +1292,9 @@ func newDaemonSessionID() string {
 // dialAuth runs the v2 connecting side: raw dial, Ed25519/ML-KEM auth exchange,
 // then the existing tunnel handshake and stdio forwarding over the derived seed.
 func dialAuth(ctx context.Context, addr string, pool []string, dialTimeout time.Duration, policy, netName string, mtu int,
-	readTimeout, writeTimeout time.Duration, clientID, identityFile string, authTimeout time.Duration,
+	readTimeout, writeTimeout time.Duration, clientID, identityFile string, authTimeout time.Duration, tf *tunFlags,
 	stdin io.Reader, stdout, stderr io.Writer) error {
+	packetMode := tf != nil && tf.name != ""
 	identitySeed, err := os.ReadFile(identityFile)
 	if err != nil {
 		return fmt.Errorf("read identity-file: %w", err)
@@ -1186,6 +1330,7 @@ func dialAuth(ctx context.Context, addr string, pool []string, dialTimeout time.
 		ClientID:       clientID,
 		PrivateKeySeed: identitySeed,
 		Timeout:        authTimeout,
+		Mode:           map[bool]string{true: "packet", false: ""}[packetMode],
 	})
 	if err != nil {
 		_ = nc.Close()
@@ -1203,6 +1348,9 @@ func dialAuth(ctx context.Context, addr string, pool []string, dialTimeout time.
 	c.SetWriteTimeout(writeTimeout)
 
 	maxMTU := tunnel.MaxFrame - c.Overhead()
+	if packetMode {
+		maxMTU -= 2 // the packet codec's 2-byte length prefix
+	}
 	if mtu > maxMTU {
 		return fmt.Errorf("burrow: --mtu %d exceeds %d for policy %q (MaxFrame %d - overhead %d)",
 			mtu, maxMTU, policy, tunnel.MaxFrame, c.Overhead())
@@ -1232,6 +1380,10 @@ func dialAuth(ctx context.Context, addr string, pool []string, dialTimeout time.
 		return fmt.Errorf("handshake: %w", err)
 	}
 	c.SetSeed(nil)
+
+	if packetMode {
+		return runPacketClient(ctx, c, mtu, tf, stderr)
+	}
 
 	// stdin -> burrow: framed in <= mtu-byte chunks when mtu > 0, half-closing
 	// once stdin is drained so the peer's reader sees EOF promptly.
@@ -1335,4 +1487,32 @@ func dial(ctx context.Context, addr string, pool []string, dialTimeout time.Dura
 	// truncate in-flight writes and drop frames. A blocked local stdin must not
 	// keep the process alive after cancellation.
 	return completion(ctx, forwardDone, &forwardErr, copyErr)
+}
+
+// runPacketClient is the client packet plane: open the TUN, run --up-cmd, move
+// packets until the session ends, run --down-cmd, then close both ends. It
+// never touches stdin or stdout.
+func runPacketClient(ctx context.Context, c *tunnel.Conn, mtu int, tf *tunFlags, stderr io.Writer) error {
+	dev, err := openTunDevice(tf.name)
+	if err != nil {
+		return err
+	}
+	if tf.upCmd != "" {
+		if err := runHook(stderr, "up", tf.upCmd, dev.Name()); err != nil {
+			_ = dev.Close()
+			return err
+		}
+	}
+	st := packet.NewStream(c)
+	st.SetMTU(mtu)
+	ferr := packet.ForwardClient(ctx, dev, st)
+	if tf.downCmd != "" {
+		_ = runHook(stderr, "down", tf.downCmd, dev.Name())
+	}
+	_ = dev.Close()
+	_ = c.Close()
+	if ctx.Err() != nil {
+		return nil
+	}
+	return ferr
 }
