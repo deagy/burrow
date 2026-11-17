@@ -1,6 +1,6 @@
 ---
 created: 2026-11-11
-status: done — Phase A–L implemented and gate-verified (SPEC-D.md, SPEC-E.md, SPEC-F.md, SPEC-G.md, SPEC-H.md, SPEC-I.md, SPEC-J.md, SPEC-K.md, SPEC-L.md)
+status: done — Phase A–L implemented and gate-verified (SPEC-D.md, SPEC-E.md, SPEC-F.md, SPEC-G.md, SPEC-H.md, SPEC-I.md, SPEC-J.md, SPEC-K.md, SPEC-L.md); Phase M proposed (SPEC-M.md)
 project: burrow
 module: burrow
 location: 04-projects/burrow
@@ -137,6 +137,7 @@ round-trips every policy.
 | J | Port-pool hopping: validated TCP pool, pool listen/accept with unused-listener cleanup, random client member selection with bounded fallback, CLI `--ports`/`--host`/`--dial-timeout`, docs/tests | AC-J1–J8 | `SPEC-J.md` gate: gofmt/vet clean; `go test -race ./...` green; `make fuzz` exits 0 | done (`SPEC-J.md`) |
 | K | QKD/PQC seed layering: `seedlayer` QKD/PQC/hybrid seed sources, normalization, provenance, Cobra CLI (`serve`/`dial`/`seed-source`), docs/tests | AC-K1–K10 | `SPEC-K.md` gate: gofmt/vet clean; `go test -race ./...` green; `make fuzz` exits 0 | done (`SPEC-K.md`) |
 | L | keygen subcommand and ETSI GS QKD 014 adapter: `etsi` package, `seedlayer.Requester`/`QKDRequest`, CLI `keygen` and request/fetch wiring | AC-L1–L8 | `SPEC-L.md` gate: gofmt/vet clean; `go test -race ./...` green; `make fuzz` exits 0 | done (`SPEC-L.md`) |
+| M | Multi-session daemon: `tunnel.ServeContext`/`ServePoolContext`, `daemon` package with session registry, CLI `serve --daemon` with `--max-clients` and `--shutdown-timeout`, graceful shutdown | AC-M1–M10 | `SPEC-M.md` gate: gofmt/vet clean; `go test -race ./...` green; `make fuzz` exits 0 | proposed (`SPEC-M.md`) |
 
 ## Non-goals
 

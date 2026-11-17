@@ -321,6 +321,12 @@ Work is tracked in `SPEC.md` (Phase A), `SPEC-B.md` (Phase B), `SPEC-D.md`
   request/fetch wiring for the QKD source with `--peer-sae`. Final gate:
   `gofmt` clean, `go vet` clean, `go test -race ./...` green, `make fuzz`
   exits 0. See `SPEC-L.md`.
+- **Phase M — multi-session daemon (proposed).**
+  `tunnel` gains `ServeContext` and `ServePoolContext` that keep listeners
+  open and accept in a loop; a new `daemon` package adds a concurrent-safe
+  session registry with max-clients and draining; and `burrow serve --daemon`
+  runs as a long-running daemon with graceful shutdown. Packet forwarding,
+  identity, and rekey are later milestones. See `SPEC-M.md`.
 
 ### Known limits (not bugs, by design)
 
