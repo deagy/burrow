@@ -1562,6 +1562,32 @@ func TestCobraSeedSourceHybridRequestFetch(t *testing.T) {
 	assertNoSeedLeak(t, "log", stderr.Bytes(), seed)
 }
 
+// TestServeDaemonHelpText pins the daemon flags in the serve help and in the
+// usage examples: without --daemon serve stays one-shot, so the flags have to
+// be documented where the daemon mode is described.
+func TestServeDaemonHelpText(t *testing.T) {
+	var stderr bytes.Buffer
+	err := run([]string{"serve", "--help"}, strings.NewReader(""), io.Discard, &stderr)
+	if !errors.Is(err, flag.ErrHelp) {
+		t.Fatalf("serve --help = %v, want flag.ErrHelp", err)
+	}
+	help := stderr.String()
+	for _, want := range []string{"--daemon", "--max-clients", "--shutdown-timeout"} {
+		if !strings.Contains(help, want) {
+			t.Errorf("serve help missing %q:\n%s", want, help)
+		}
+	}
+
+	var rootHelp bytes.Buffer
+	err = run([]string{"--help"}, strings.NewReader(""), io.Discard, &rootHelp)
+	if !errors.Is(err, flag.ErrHelp) {
+		t.Fatalf("burrow --help = %v, want flag.ErrHelp", err)
+	}
+	if !strings.Contains(rootHelp.String(), "burrow serve --daemon") {
+		t.Errorf("the usage examples miss the daemon mode:\n%s", rootHelp.String())
+	}
+}
+
 // containsPath reports whether paths holds want.
 func containsPath(paths []string, want string) bool {
 	for _, p := range paths {
@@ -1570,4 +1596,381 @@ func containsPath(paths []string, want string) bool {
 		}
 	}
 	return false
+}
+
+// --- Phase M: serve --daemon ---
+
+// safeBuffer is a bytes.Buffer that can be read while a daemon session writes
+// to it.
+type safeBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *safeBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *safeBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func (b *safeBuffer) Bytes() []byte {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return append([]byte(nil), b.buf.Bytes()...)
+}
+
+// waitFor polls cond until it holds or the timeout expires.
+func waitFor(t *testing.T, timeout time.Duration, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("timed out after %s waiting for %s", timeout, what)
+}
+
+// freeDaemonAddr returns a 127.0.0.1 address for the daemon tests.
+//
+// Unlike freeTCPAddr it waits until the port really refuses connections. A
+// closed Go listener keeps accepting connections for a short while after
+// Close, and a client that lands on that stale listener sees the connection
+// closed before the handshake ever starts. The daemon binds the same port
+// later, so the wait keeps the client and the daemon on the same socket.
+func freeDaemonAddr(t *testing.T) string {
+	t.Helper()
+	addr := freeTCPAddr(t)
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		c, err := net.DialTimeout("tcp", addr, 100*time.Millisecond)
+		if err != nil {
+			return addr
+		}
+		_ = c.Close()
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("the address %s never became free", addr)
+	return addr
+}
+
+// startDaemon runs `serve --daemon` in the background. The returned channel
+// carries the error the command exited with.
+func startDaemon(t *testing.T, ctx context.Context, addr string, args []string, stdout, stderr io.Writer) <-chan error {
+	t.Helper()
+	full := append([]string{"serve", "--daemon", "--addr", addr, "--net", "tcp"}, args...)
+	done := make(chan error, 1)
+	go func() {
+		done <- runContext(ctx, full, strings.NewReader(""), stdout, stderr)
+	}()
+	return done
+}
+
+// dialDaemon connects to a running daemon and handshakes. It retries while the
+// daemon is still binding its listener.
+func dialDaemon(t *testing.T, ctx context.Context, addr, policy string, seed []byte) *tunnel.Conn {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		c, err := tunnel.DialContext(ctx, "tcp", addr, policy, seed)
+		if err == nil {
+			if err := c.Handshake(); err != nil {
+				_ = c.Close()
+				t.Fatalf("daemon handshake: %v", err)
+			}
+			return c
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("dial the daemon at %s: %v", addr, err)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// dialRaw connects to the daemon without handshaking, retrying while the
+// daemon is still binding its listener.
+func dialRaw(t *testing.T, ctx context.Context, addr string) (net.Conn, error) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		c, err := (&net.Dialer{}).DialContext(ctx, "tcp", addr)
+		if err == nil {
+			return c, nil
+		}
+		if time.Now().After(deadline) {
+			return nil, err
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// waitDaemonExit waits for the daemon command to return.
+func waitDaemonExit(t *testing.T, done <-chan error) error {
+	t.Helper()
+	select {
+	case err := <-done:
+		return err
+	case <-time.After(15 * time.Second):
+		t.Fatal("the daemon did not exit")
+		return nil
+	}
+}
+
+// sessionIDFromLog returns the id of the first session the log mentions.
+func sessionIDFromLog(log string) string {
+	for _, line := range strings.Split(log, "\n") {
+		if !strings.HasPrefix(line, "session=") {
+			continue
+		}
+		id, _, ok := strings.Cut(strings.TrimPrefix(line, "session="), " ")
+		if ok && id != "" {
+			return id
+		}
+	}
+	return ""
+}
+
+// TestServeDaemonMultiClient serves three clients in a row and checks that the
+// daemon is still up afterwards.
+func TestServeDaemonMultiClient(t *testing.T) {
+	addr := freeDaemonAddr(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	stdout := &safeBuffer{}
+	stderr := &safeBuffer{}
+	done := startDaemon(t, ctx, addr, []string{"--policy", "plain"}, stdout, stderr)
+
+	for i := 0; i < 3; i++ {
+		payload := "daemon-client-" + itoa(i)
+		c := dialDaemon(t, ctx, addr, "plain", nil)
+		if _, err := c.Write([]byte(payload)); err != nil {
+			t.Fatalf("client %d write: %v", i, err)
+		}
+		if err := c.CloseWrite(); err != nil {
+			t.Fatalf("client %d close write: %v", i, err)
+		}
+		waitFor(t, 5*time.Second, "the daemon to serve client "+itoa(i), func() bool {
+			return strings.Contains(stdout.String(), payload)
+		})
+		_ = c.Close()
+	}
+
+	// The daemon survived the three sessions and still accepts clients.
+	c := dialDaemon(t, ctx, addr, "plain", nil)
+	_ = c.Close()
+
+	cancel()
+	if err := waitDaemonExit(t, done); err != nil {
+		t.Fatalf("daemon exit: %v", err)
+	}
+}
+
+// TestServeDaemonSessionIsolation checks that a client which breaks its
+// session does not stop the daemon: the next client is still served.
+func TestServeDaemonSessionIsolation(t *testing.T) {
+	addr := freeDaemonAddr(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	stdout := &safeBuffer{}
+	stderr := &safeBuffer{}
+	done := startDaemon(t, ctx, addr, []string{"--policy", "plain"}, stdout, stderr)
+
+	// A client that closes the transport before the handshake leaves a broken
+	// session behind. The daemon must survive it.
+	raw, err := dialRaw(t, ctx, addr)
+	if err != nil {
+		t.Fatalf("dial the daemon: %v", err)
+	}
+	_ = raw.Close()
+	waitFor(t, 5*time.Second, "the daemon to report the broken session", func() bool {
+		return strings.Contains(stderr.String(), "state=stopped err=")
+	})
+
+	// The daemon still serves the next client.
+	payload := "after-the-broken-session"
+	c := dialDaemon(t, ctx, addr, "plain", nil)
+	if _, err := c.Write([]byte(payload)); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	waitFor(t, 5*time.Second, "the daemon to serve the next client", func() bool {
+		return strings.Contains(stdout.String(), payload)
+	})
+	_ = c.Close()
+
+	cancel()
+	if err := waitDaemonExit(t, done); err != nil {
+		t.Fatalf("daemon exit: %v", err)
+	}
+}
+
+// TestServeDaemonShutdown checks that cancelling the context stops the daemon:
+// it stops accepting, drains the active sessions, and returns within the
+// shutdown timeout.
+func TestServeDaemonShutdown(t *testing.T) {
+	addr := freeDaemonAddr(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	stdout := &safeBuffer{}
+	stderr := &safeBuffer{}
+	done := startDaemon(t, ctx, addr,
+		[]string{"--policy", "plain", "--shutdown-timeout", "1s"}, stdout, stderr)
+
+	// A client that stays connected keeps its session alive across the
+	// shutdown, so the daemon has to force-close it when the timeout expires.
+	c := dialDaemon(t, ctx, addr, "plain", nil)
+	defer c.Close()
+
+	start := time.Now()
+	cancel()
+	if err := waitDaemonExit(t, done); err != nil {
+		t.Fatalf("daemon exit: %v", err)
+	}
+	elapsed := time.Since(start)
+	if elapsed < 900*time.Millisecond {
+		t.Fatalf("the daemon shut down after %s, want it to wait for the 1s drain window", elapsed)
+	}
+	if elapsed > 5*time.Second {
+		t.Fatalf("the daemon took %s to shut down, want at most the 1s shutdown timeout", elapsed)
+	}
+	if !strings.Contains(stderr.String(), "state=draining") {
+		t.Fatalf("the daemon did not log the draining state: %q", stderr.String())
+	}
+
+	// The daemon stopped accepting connections.
+	conn, err := net.DialTimeout("tcp", addr, 500*time.Millisecond)
+	if err == nil {
+		_ = conn.Close()
+		t.Fatal("the daemon still accepts connections after it shut down")
+	}
+}
+
+// TestServeDaemonMaxClients checks that the client cap fails closed: the
+// second concurrent client is refused while the first session keeps running.
+func TestServeDaemonMaxClients(t *testing.T) {
+	addr := freeDaemonAddr(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	stdout := &safeBuffer{}
+	stderr := &safeBuffer{}
+	done := startDaemon(t, ctx, addr,
+		[]string{"--policy", "plain", "--max-clients", "1", "--shutdown-timeout", "2s"}, stdout, stderr)
+
+	// The first client holds the single session slot.
+	first := dialDaemon(t, ctx, addr, "plain", nil)
+
+	// The second client is refused: the registry fails closed at the cap.
+	expectRefused(t, ctx, addr)
+	waitFor(t, 5*time.Second, "the daemon to log the refused session", func() bool {
+		return strings.Contains(stderr.String(), "state=rejected")
+	})
+
+	// The first session is untouched and the daemon is still serving.
+	payload := "first-session-still-alive"
+	if _, err := first.Write([]byte(payload)); err != nil {
+		t.Fatalf("write on the first session: %v", err)
+	}
+	waitFor(t, 5*time.Second, "the daemon to serve the first session", func() bool {
+		return strings.Contains(stdout.String(), payload)
+	})
+	_ = first.Close()
+
+	cancel()
+	if err := waitDaemonExit(t, done); err != nil {
+		t.Fatalf("daemon exit: %v", err)
+	}
+}
+
+// expectRefused checks that the daemon refuses a connection: the handshake
+// fails, or the session is closed before it can carry any data.
+func expectRefused(t *testing.T, ctx context.Context, addr string) {
+	t.Helper()
+	c, err := tunnel.DialContext(ctx, "tcp", addr, "plain", nil)
+	if err != nil {
+		return // refused at the TCP level
+	}
+	defer c.Close()
+	if err := c.Handshake(); err != nil {
+		return // the daemon closed the connection before the handshake
+	}
+	// The handshake went through, so the session must have been closed right
+	// after. A read that times out means the daemon kept the session.
+	c.SetReadTimeout(3 * time.Second)
+	_, err = c.Read(make([]byte, 1))
+	if err == nil {
+		t.Fatal("the daemon served a session past the client cap")
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		t.Fatalf("the daemon kept the session past the client cap: %v", err)
+	}
+}
+
+// TestServeDaemonLogs checks that the daemon logs the session lifecycle to
+// stderr and never logs the seed.
+func TestServeDaemonLogs(t *testing.T) {
+	dir := t.TempDir()
+	seedFile := filepath.Join(dir, "seed")
+	seed := bytes.Repeat([]byte{0x5E}, 32)
+	if err := os.WriteFile(seedFile, seed, 0o600); err != nil {
+		t.Fatalf("write seed file: %v", err)
+	}
+
+	addr := freeDaemonAddr(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	stdout := &safeBuffer{}
+	stderr := &safeBuffer{}
+	done := startDaemon(t, ctx, addr,
+		[]string{"--policy", "otp", "--seed-file", seedFile}, stdout, stderr)
+
+	c := dialDaemon(t, ctx, addr, "otp", seed)
+	if _, err := c.Write([]byte("logged-session")); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	if err := c.CloseWrite(); err != nil {
+		t.Fatalf("close write: %v", err)
+	}
+	waitFor(t, 5*time.Second, "the daemon to log the session lifecycle", func() bool {
+		log := stderr.String()
+		return strings.Contains(log, "state=active") && strings.Contains(log, "state=stopped")
+	})
+	_ = c.Close()
+
+	cancel()
+	if err := waitDaemonExit(t, done); err != nil {
+		t.Fatalf("daemon exit: %v", err)
+	}
+
+	log := stderr.String()
+	id := sessionIDFromLog(log)
+	if id == "" {
+		t.Fatalf("the session log names no session: %q", log)
+	}
+	if !strings.Contains(log, "session="+id+" remote=127.0.0.1:") {
+		t.Errorf("the session start line misses the session id or the remote address: %q", log)
+	}
+	if !strings.Contains(log, "policy=otp state=active") {
+		t.Errorf("the session start line misses the policy or the state: %q", log)
+	}
+	if !strings.Contains(log, "session="+id+" state=stopped") {
+		t.Errorf("the session stop line misses the session id: %q", log)
+	}
+	if !strings.Contains(log, "state=draining") {
+		t.Errorf("the daemon did not log the draining state: %q", log)
+	}
+
+	// The seed must never reach the log.
+	assertNoSeedLeak(t, "daemon log", stderr.Bytes(), seed)
 }

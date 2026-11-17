@@ -3,7 +3,7 @@ type: usage-guide
 project: burrow
 created: 2026-11-16
 updated: 2026-11-16
-status: current through Phase L (`fd053de`)
+status: current through Phase M (`SPEC-M.md`), gate-verified
 tags: ["#burrow", "#usage", "#cli", "#qkd", "#pqc", "#tunnel"]
 ---
 
@@ -26,7 +26,7 @@ go build -o burrow ./cmd/burrow
 
 The binary is `burrow`. `go run ./cmd/burrow` works too.
 
-The library packages (`expand`, `otp`, `tunnel`, `seedlayer`, `etsi`) are stdlib-only. The CLI uses Cobra, a deliberate CLI-only dependency exception.
+The library packages (`expand`, `otp`, `tunnel`, `daemon`, `seedlayer`, `etsi`) are stdlib-only. The CLI uses Cobra, a deliberate CLI-only dependency exception.
 
 ## Command tree
 
@@ -108,11 +108,12 @@ Rules:
 
 - `--addr` and `--ports` are mutually exclusive.
 - `--ports` requires `--net tcp`; `--net unix` rejects a pool.
-- Ports must be unique, in `1..65535`, and the pool is capped at 64 members.
+- Ports must be unique, in `1..65535`, and the pool is capped at 64 members (16 in daemon mode).
 - The server binds every member, accepts the first connection, then closes the unused listeners.
 - The client picks a member with `crypto/rand` and tries each member at most once, bounded by `--dial-timeout` (default 10 s).
 - A pool is obscurity against a one-port sniffer, not cryptographic secrecy. An attacker watching every member still sees the session.
 - One pool invocation serves one session. A repeated-session loop needs a new key per session.
+- In daemon mode the pool keeps every listener open and serves repeated sessions; see [Daemon mode](#daemon-mode).
 
 ### Unix transport
 
@@ -122,6 +123,40 @@ Rules:
 ```
 
 `--ports` is rejected with `--net unix` because Unix transports use paths, not ports.
+
+## Daemon mode
+
+`serve` is one-shot by default: it accepts one connection, forwards it, and exits.
+`--daemon` turns `serve` into a long-running service that accepts many clients at
+once, keeps its listeners open, and shuts down gracefully.
+
+```bash
+./burrow serve --daemon --addr 127.0.0.1:9000 --policy aesgcm --seed-file seed.bin
+```
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--daemon` | off | run as a long-running daemon instead of a one-shot serve |
+| `--max-clients N` | 64 | maximum concurrent sessions; `0` means unlimited |
+| `--shutdown-timeout D` | 10 s | how long to wait for active sessions to drain before force-closing them |
+
+In daemon mode the daemon binds the listener (or pool), accepts in a loop, and runs
+each accepted connection in its own goroutine. A session that ends or fails is closed
+and logged; the daemon keeps serving the other clients.
+
+On `SIGTERM` (or cancellation) the daemon stops accepting, marks its sessions as
+draining, waits up to `--shutdown-timeout` for them to finish, then closes the
+listeners and exits. Sessions still running when the timeout expires are closed.
+
+Session lifecycle is logged to stderr: a line on session start, a line on session
+stop, and a line when a session moves to draining. The logs carry the session ID; they
+never carry the seed.
+
+A port pool in daemon mode keeps every pool listener open across sessions and accepts
+from any of them, instead of closing the unused listeners after the first session.
+Such a pool is capped at 16 members to bound file descriptors.
+
+Without `--daemon`, `serve` is unchanged: one connection, one session, then exit.
 
 ## Seed sources
 
@@ -302,6 +337,14 @@ c, err := tunnel.NewConnWithPolicy(rw, tunnel.NewPolicy(), "aesgcm", seed, true)
 err = c.Handshake()
 ```
 
+### daemon
+
+```go
+reg := daemon.NewRegistry(64)           // concurrent-safe session registry
+err := reg.Add(&daemon.Session{ID: id}) // fails closed at the cap
+reg.SetDraining()                       // mark every active session draining
+```
+
 ### seedlayer
 
 ```go
@@ -343,7 +386,8 @@ material, err := kme.FetchKey(ctx, keyID)
 ## More documentation
 
 - `README.md`: the `expand` package.
-- `tunnel/README.md`: the tunnel wire format, handshake, close semantics, port pool.
+- `tunnel/README.md`: the tunnel wire format, handshake, close semantics, port pool, serve loops.
 - `PROJECT-OVERVIEW.md`: package map and phase history.
 - `SPEC-K.md`: seed layer design and acceptance criteria.
 - `SPEC-L.md`: keygen and ETSI GS QKD 014 adapter design.
+- `SPEC-M.md`: multi-session daemon design and acceptance criteria.

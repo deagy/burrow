@@ -22,11 +22,13 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
 	"github.com/spf13/cobra"
 
+	"github.com/deagy/burrow/daemon"
 	"github.com/deagy/burrow/tunnel"
 )
 
@@ -116,6 +118,14 @@ type endpointFlags struct {
 	host  string
 }
 
+// daemonFlags holds the serve flags that only apply to daemon mode. Without
+// --daemon the serve command stays one-shot, so these flags are inert.
+type daemonFlags struct {
+	daemon          bool
+	maxClients      int
+	shutdownTimeout time.Duration
+}
+
 const rootLong = `burrow forwards bytes between stdio and an encrypted point-to-point tunnel.
 
 Two sides run burrow: "serve" listens, "dial" connects. Both sides need the
@@ -134,6 +144,7 @@ Examples:
   burrow serve --addr 127.0.0.1:9000 --policy aesgcm --seed-file seed.bin
   burrow dial --addr 127.0.0.1:9000 --policy aesgcm --seed-file seed.bin
   burrow serve --ports 4000,4001,4002 --host 127.0.0.1 --policy otp --seed-file seed.bin
+  burrow serve --daemon --addr 127.0.0.1:9000 --max-clients 32 --shutdown-timeout 30s --policy aesgcm --seed-file seed.bin
   burrow seed-source --source hybrid --out seed.bin --evidence-file evidence.json
   burrow keygen --private-key-file server.private --public-key-file server.public
 `
@@ -191,6 +202,7 @@ func newRootCommand(ctx context.Context, stdin io.Reader, stdout, stderr io.Writ
 // newServeCommand builds the listening side of the tunnel.
 func newServeCommand(ctx context.Context, shared *tunnelFlags, stdin io.Reader, stdout, stderr io.Writer) *cobra.Command {
 	ep := &endpointFlags{}
+	df := &daemonFlags{}
 	cmd := &cobra.Command{
 		Use:   "serve",
 		Short: "Listen for a tunnel connection",
@@ -198,16 +210,26 @@ func newServeCommand(ctx context.Context, shared *tunnelFlags, stdin io.Reader, 
 
 The listening side takes either a single address (--addr) or a TCP port pool
 (--ports, with --host). The two are mutually exclusive, and a port pool
-requires --net tcp. The peer dials the same address with "burrow dial".`,
+requires --net tcp. The peer dials the same address with "burrow dial".
+
+With --daemon the command keeps its listeners open and serves many clients at
+once instead of handling a single connection and exiting. Every accepted
+connection becomes a session with its own id, and the session lifecycle is
+logged to stderr. --max-clients caps the number of concurrent sessions (0 means
+unlimited), and --shutdown-timeout bounds how long the daemon waits for the
+active sessions to drain before it force-closes them.`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return runTunnel(ctx, "serve", shared, ep, stdin, stdout, stderr)
+			return runTunnel(ctx, "serve", shared, ep, df, stdin, stdout, stderr)
 		},
 	}
 	fl := cmd.Flags()
 	fl.StringVar(&ep.addr, "addr", "", "single address to listen on; mutually exclusive with --ports")
 	fl.StringVar(&ep.ports, "ports", "", "comma-separated TCP port pool, e.g. 4000,4001,4002 (mutually exclusive with --addr)")
 	fl.StringVar(&ep.host, "host", "127.0.0.1", "host for the port pool")
+	fl.BoolVar(&df.daemon, "daemon", false, "run as a long-running daemon that serves many concurrent sessions")
+	fl.IntVar(&df.maxClients, "max-clients", 64, "maximum concurrent sessions in daemon mode (0 = unlimited)")
+	fl.DurationVar(&df.shutdownTimeout, "shutdown-timeout", 10*time.Second, "how long the daemon waits for the active sessions to drain before it force-closes them")
 	return cmd
 }
 
@@ -225,7 +247,7 @@ requires --net tcp. The pool attempt is bounded by --dial-timeout; the session
 itself is not, so the timeout cannot tear down a live tunnel.`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return runTunnel(ctx, "dial", shared, ep, stdin, stdout, stderr)
+			return runTunnel(ctx, "dial", shared, ep, nil, stdin, stdout, stderr)
 		},
 	}
 	fl := cmd.Flags()
@@ -273,7 +295,11 @@ func runContext(ctx context.Context, args []string, stdin io.Reader, stdout, std
 // The validation order is part of the contract: the seed and the policy are
 // checked before the address, so a missing seed is reported as a missing seed
 // rather than as a missing address.
-func runTunnel(ctx context.Context, mode string, shared *tunnelFlags, ep *endpointFlags, stdin io.Reader, stdout, stderr io.Writer) error {
+//
+// df carries the daemon-only serve flags. It is nil for the dial side, and
+// the daemon path is taken only when df.Daemon is set: without --daemon the
+// serve command stays one-shot.
+func runTunnel(ctx context.Context, mode string, shared *tunnelFlags, ep *endpointFlags, df *daemonFlags, stdin io.Reader, stdout, stderr io.Writer) error {
 	seed, err := resolveSeed(shared.seedHex, shared.seedFile)
 	if err != nil {
 		return err
@@ -285,6 +311,15 @@ func runTunnel(ctx context.Context, mode string, shared *tunnelFlags, ep *endpoi
 	if shared.readTimeout < 0 || shared.writeTimeout < 0 || shared.dialTimeout < 0 {
 		return fmt.Errorf("burrow: timeouts must be non-negative, got read=%s write=%s dial=%s",
 			shared.readTimeout, shared.writeTimeout, shared.dialTimeout)
+	}
+
+	if df != nil {
+		if df.maxClients < 0 {
+			return fmt.Errorf("burrow: --max-clients must be non-negative, got %d", df.maxClients)
+		}
+		if df.shutdownTimeout < 0 {
+			return fmt.Errorf("burrow: --shutdown-timeout must be non-negative, got %s", df.shutdownTimeout)
+		}
 	}
 
 	// A port pool is a TCP transport feature and is mutually exclusive with
@@ -323,6 +358,11 @@ func runTunnel(ctx context.Context, mode string, shared *tunnelFlags, ep *endpoi
 
 	switch mode {
 	case "serve":
+		if df != nil && df.daemon {
+			return serveDaemon(ctx, ep.addr, pool, shared.policy, shared.net, shared.mtu,
+				shared.readTimeout, shared.writeTimeout, seed, df.maxClients, df.shutdownTimeout,
+				stdin, stdout, stderr)
+		}
 		return serve(ctx, ep.addr, pool, shared.policy, shared.net, shared.mtu, shared.readTimeout, shared.writeTimeout, seed, stdin, stdout, stderr)
 	case "dial":
 		return dial(ctx, ep.addr, pool, shared.dialTimeout, shared.policy, shared.net, shared.mtu, shared.readTimeout, shared.writeTimeout, seed, stdin, stdout, stderr)
@@ -403,6 +443,337 @@ func serve(ctx context.Context, addr string, pool []string, policy, net string, 
 	// truncate in-flight writes and drop frames. A blocked local stdin must not
 	// keep the process alive after cancellation.
 	return completion(ctx, forwardDone, &forwardErr, copyErr)
+}
+
+// --- daemon mode: burrow serve --daemon ---
+
+const (
+	// forceCloseGrace bounds how long the daemon waits for the force-closed
+	// sessions to unwind before it returns anyway.
+	forceCloseGrace = 2 * time.Second
+	// serveReturnWait bounds how long the daemon waits for the serve loop to
+	// report that it stopped accepting.
+	serveReturnWait = 5 * time.Second
+	// drainPoll is the interval between two drain observations.
+	drainPoll = 5 * time.Millisecond
+)
+
+// errDaemonStopping is returned by a session handler that is refused because
+// the daemon is already draining.
+var errDaemonStopping = errors.New("burrow: daemon is shutting down")
+
+// lockedReader serializes the reads of a shared source. Every daemon session
+// forwards the same stdin, so the reads must not race.
+type lockedReader struct {
+	mu sync.Mutex
+	r  io.Reader
+}
+
+func (l *lockedReader) Read(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.r.Read(p)
+}
+
+// lockedWriter serializes the writes of a shared sink. Every daemon session
+// writes to the same stdout and stderr, so the writes must not race.
+type lockedWriter struct {
+	mu sync.Mutex
+	w  io.Writer
+}
+
+func (l *lockedWriter) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.w.Write(p)
+}
+
+// daemonRunner holds the state of one daemon process: the session registry,
+// the live connections, and the sinks the sessions share.
+type daemonRunner struct {
+	registry *daemon.Registry
+
+	mu       sync.Mutex
+	conns    map[string]*tunnel.Conn
+	inflight int
+	stopping bool
+
+	policy       string
+	mtu          int
+	readTimeout  time.Duration
+	writeTimeout time.Duration
+
+	ctx    context.Context
+	stdin  *lockedReader
+	stdout *lockedWriter
+	log    *lockedWriter
+}
+
+// serveDaemon runs the long-lived daemon mode of serve: it keeps the listeners
+// open, serves every accepted connection in its own session, and drains the
+// active sessions when the context is cancelled.
+func serveDaemon(ctx context.Context, addr string, pool []string, policy, netName string, mtu int,
+	readTimeout, writeTimeout time.Duration, seed []byte, maxClients int, shutdownTimeout time.Duration,
+	stdin io.Reader, stdout, stderr io.Writer) error {
+	if len(pool) == 0 {
+		switch netName {
+		case "tcp", "unix":
+		default:
+			return fmt.Errorf("burrow: --net %q (want tcp or unix)", netName)
+		}
+	}
+
+	runner := &daemonRunner{
+		registry:     daemon.NewRegistry(maxClients),
+		conns:        make(map[string]*tunnel.Conn),
+		policy:       policy,
+		mtu:          mtu,
+		readTimeout:  readTimeout,
+		writeTimeout: writeTimeout,
+		ctx:          ctx,
+		stdin:        &lockedReader{r: stdin},
+		stdout:       &lockedWriter{w: stdout},
+		log:          &lockedWriter{w: stderr},
+	}
+
+	if len(pool) > 0 {
+		runner.logf("daemon serving pool %s [tcp] policy=%s max_clients=%d\n",
+			strings.Join(pool, ","), policy, maxClients)
+	} else {
+		runner.logf("daemon serving on %s [%s] policy=%s max_clients=%d\n",
+			addr, netName, policy, maxClients)
+	}
+
+	// The serve loop owns the listeners and returns when the context is
+	// cancelled. The daemon watches it in the background so the shutdown
+	// sequence (stop accepting, drain, force-close) runs on this goroutine.
+	serveErrCh := make(chan error, 1)
+	go func() {
+		var err error
+		if len(pool) > 0 {
+			err = tunnel.ServePoolContext(ctx, "tcp", pool, policy, seed, runner.handler)
+		} else {
+			err = tunnel.ServeContext(ctx, netName, addr, policy, seed, runner.handler)
+		}
+		serveErrCh <- err
+	}()
+
+	var serveErr error
+	served := false
+	select {
+	case serveErr = <-serveErrCh:
+		served = true
+	case <-ctx.Done():
+	}
+
+	// Stop accepting new sessions: a connection that arrives after the
+	// shutdown started is refused instead of opening a session that would
+	// never be drained. The active sessions are not cut short here: a client
+	// that is still talking gets the whole shutdown window to finish.
+	runner.stopAccepting()
+	if ctx.Err() != nil {
+		// The shutdown path: mark the sessions draining and wait for them.
+		runner.registry.SetDraining()
+		runner.logf("state=draining\n")
+		runner.drain(shutdownTimeout)
+	}
+
+	if !served {
+		select {
+		case serveErr = <-serveErrCh:
+		case <-time.After(serveReturnWait):
+		}
+	}
+	if serveErr != nil && ctx.Err() == nil {
+		return serveErr
+	}
+	return nil
+}
+
+// handler runs one daemon session: it registers the session, forwards stdio
+// for the connection, and unregisters the session when it ends.
+//
+// A handler error is returned to the serve loop, which logs it and keeps
+// serving: one broken session must not stop the daemon.
+func (r *daemonRunner) handler(c *tunnel.Conn) error {
+	if !r.begin() {
+		// The daemon is already draining: refuse the connection instead of
+		// starting a session that would never be drained.
+		_ = c.Close()
+		return errDaemonStopping
+	}
+	defer r.end()
+
+	id := newDaemonSessionID()
+	remote := ""
+	if ra := c.RemoteAddr(); ra != nil {
+		remote = ra.String()
+	}
+	session := &daemon.Session{
+		ID:         id,
+		RemoteAddr: remote,
+		Policy:     r.policy,
+		StartedAt:  time.Now(),
+		LastActive: time.Now(),
+		State:      daemon.StateActive,
+	}
+	if err := r.registry.Add(session); err != nil {
+		// The client cap is reached: fail closed and drop the connection.
+		r.logf("session=%s remote=%s policy=%s state=rejected err=%v\n", id, remote, r.policy, err)
+		_ = c.Close()
+		return err
+	}
+	r.track(id, c)
+	r.logf("session=%s remote=%s policy=%s state=active\n", id, remote, r.policy)
+
+	err := r.runSession(c)
+	r.untrack(id)
+	r.registry.Remove(id)
+	if err != nil {
+		r.logf("session=%s state=stopped err=%v\n", id, err)
+	} else {
+		r.logf("session=%s state=stopped\n", id)
+	}
+	return err
+}
+
+// runSession runs the per-connection logic of the one-shot serve path:
+// handshake, forward stdio in both directions, then close.
+func (r *daemonRunner) runSession(c *tunnel.Conn) error {
+	c.SetReadTimeout(r.readTimeout)
+	c.SetWriteTimeout(r.writeTimeout)
+
+	if err := c.Handshake(); err != nil {
+		return fmt.Errorf("handshake: %w", err)
+	}
+
+	// stdin -> burrow: framed in <= mtu-byte chunks when mtu > 0, half-closing
+	// once stdin is drained so the peer's reader sees EOF promptly.
+	var forwardErr error
+	forwardDone := make(chan struct{})
+	go func() {
+		defer close(forwardDone)
+		_, ferr := tunnel.ForwardChunked(c, r.stdin, r.mtu)
+		forwardErr = ferr
+		if cerr := c.CloseWrite(); cerr != nil {
+			if forwardErr == nil {
+				forwardErr = cerr
+			} else {
+				forwardErr = errors.Join(forwardErr, cerr)
+			}
+		}
+	}()
+
+	// The peer -> stdout direction runs until the peer closes its side.
+	_, copyErr := io.Copy(r.stdout, c)
+	return completion(r.ctx, forwardDone, &forwardErr, copyErr)
+}
+
+// logf writes one structured log line to the daemon log.
+func (r *daemonRunner) logf(format string, args ...any) {
+	fmt.Fprintf(r.log, format, args...)
+}
+
+// begin registers a session goroutine. It reports false once the daemon is
+// draining, which is how a connection that arrives after the shutdown started
+// is refused.
+func (r *daemonRunner) begin() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.stopping {
+		return false
+	}
+	r.inflight++
+	return true
+}
+
+// end unregisters a session goroutine.
+func (r *daemonRunner) end() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.inflight > 0 {
+		r.inflight--
+	}
+}
+
+// inflightCount returns the number of running session goroutines.
+func (r *daemonRunner) inflightCount() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.inflight
+}
+
+// track records the connection of a session so it can be force-closed.
+func (r *daemonRunner) track(id string, c *tunnel.Conn) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.conns[id] = c
+}
+
+// untrack forgets the connection of a finished session.
+func (r *daemonRunner) untrack(id string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	delete(r.conns, id)
+}
+
+// stopAccepting marks the daemon as draining so a connection that arrives
+// after the shutdown started is refused instead of starting a new session.
+func (r *daemonRunner) stopAccepting() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.stopping = true
+}
+
+// drain waits for the active sessions to finish, up to timeout. When the
+// timeout expires the remaining sessions are force-closed.
+func (r *daemonRunner) drain(timeout time.Duration) {
+	deadline := time.Now().Add(timeout)
+	// Two consecutive empty observations are needed: a session goroutine that
+	// the serve loop spawned but that has not started yet would otherwise be
+	// missed by a single empty reading.
+	empty := 0
+	for {
+		if r.inflightCount() == 0 && r.registry.Count() == 0 {
+			empty++
+			if empty >= 2 {
+				return
+			}
+		} else {
+			empty = 0
+		}
+		if !time.Now().Before(deadline) {
+			break
+		}
+		time.Sleep(drainPoll)
+	}
+
+	// The timeout expired: cut the remaining sessions short.
+	r.forceCloseAll()
+	grace := time.Now().Add(forceCloseGrace)
+	for r.inflightCount() > 0 && time.Now().Before(grace) {
+		time.Sleep(drainPoll)
+	}
+}
+
+// forceCloseAll closes the transport of every live session.
+func (r *daemonRunner) forceCloseAll() {
+	r.mu.Lock()
+	conns := make([]*tunnel.Conn, 0, len(r.conns))
+	for _, c := range r.conns {
+		conns = append(conns, c)
+	}
+	r.mu.Unlock()
+	for _, c := range conns {
+		_ = c.CloseTransport()
+	}
+}
+
+// newDaemonSessionID returns a unique id for a daemon session. It reuses the
+// seed-source session id: 16 random bytes from the crypto/rand source, hex
+// encoded, carrying no key material.
+func newDaemonSessionID() string {
+	return newSessionID()
 }
 
 func dial(ctx context.Context, addr string, pool []string, dialTimeout time.Duration, policy, net string, mtu int, readTimeout, writeTimeout time.Duration, seed []byte, stdin io.Reader, stdout, stderr io.Writer) error {

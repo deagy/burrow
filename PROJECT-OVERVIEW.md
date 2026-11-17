@@ -65,6 +65,23 @@ stream:
 (TCP, `net.Pipe`, a file, …) with a swappable `Cipher` policy. See
 [`tunnel/README.md`](./tunnel/README.md) for the focused package docs.
 
+### `daemon` — session registry for the multi-session daemon
+
+`daemon/*.go`. A stdlib-only package behind `burrow serve --daemon`. It tracks the
+live sessions of a running daemon and enforces the client cap.
+
+- `Session` — one accepted connection: `ID`, `RemoteAddr`, `Policy`, `StartedAt`,
+  `LastActive`, `State`.
+- `State` — `StateActive` or `StateDraining`.
+- `Registry` — a concurrent-safe set of sessions: `Add`, `Remove` (idempotent),
+  `Get`, `Active`, `Count`.
+
+`NewRegistry(maxClients)` bounds the registry: `Add` fails closed once the registry is
+at the cap, so an over-cap daemon refuses the connection instead of growing without
+bound. `SetDraining` moves every active session to `StateDraining` when shutdown
+starts. The registry tracks the remote address only — per-client identity is a later
+milestone.
+
 ### `seedlayer` — optional QKD/PQC/hybrid seed sources
 
 `seedlayer/*.go`. An optional layer above the tunnel that derives a 32-byte shared
@@ -94,6 +111,14 @@ fingerprint.
 - Persistent flags: `--policy`, `--seed`, `--seed-file`, `--mtu`, `--net`,
   `--read-timeout`, `--write-timeout`, `--dial-timeout`, `--evidence-file`.
 - `serve`/`dial` local flags: `--addr`, `--ports`, `--host`.
+- `serve` daemon flags: `--daemon`, `--max-clients` (default 64; `0` means
+  unlimited), `--shutdown-timeout` (default 10 s).
+- `serve --daemon` runs a long-running daemon: it keeps its listeners open, accepts
+  many clients concurrently with one goroutine per session, tracks every session in
+  the `daemon` registry, and on `SIGTERM` stops accepting, drains the active sessions
+  within `--shutdown-timeout`, then closes the listeners. Without `--daemon`, `serve`
+  stays one-shot. A port pool in daemon mode keeps every listener open and is capped
+  at 16 members.
 - `seed-source` flags: `--source qkd|pqc|hybrid`, `--out`, plus the QKD
   (`--kme-url`, `--sae`, `--key-id`, `--kme-ca`, `--kme-cert`, `--kme-key`) and
   PQC (`--role`, `--public-key-file`, `--private-key-file`, `--ciphertext-file`,
@@ -230,8 +255,9 @@ make fuzz               # split fuzz targets: FuzzExpand and FuzzTunnelRoundTrip
 
 Work is tracked in `SPEC.md` (Phase A), `SPEC-B.md` (Phase B), `SPEC-D.md`
 (Phase D), `SPEC-E.md` (Phase E), `SPEC-F.md` (Phase F), `SPEC-G.md`
-(Phase G), `SPEC-H.md` (Phase H), `SPEC-I.md` (Phase I), and `SPEC-J.md`
-(Phase J). Current state:
+(Phase G), `SPEC-H.md` (Phase H), `SPEC-I.md` (Phase I), `SPEC-J.md`
+(Phase J), `SPEC-K.md` (Phase K), `SPEC-L.md` (Phase L), and `SPEC-M.md`
+(Phase M). Current state:
 
 - **Phase A — P0 hardening (done).** Frame-DoS fix (`readFrame` checks `length` before
   allocating), `gofmt` clean, `Conn` concurrency guard (split `readMu`/`writeMu`),
@@ -321,11 +347,13 @@ Work is tracked in `SPEC.md` (Phase A), `SPEC-B.md` (Phase B), `SPEC-D.md`
   request/fetch wiring for the QKD source with `--peer-sae`. Final gate:
   `gofmt` clean, `go vet` clean, `go test -race ./...` green, `make fuzz`
   exits 0. See `SPEC-L.md`.
-- **Phase M — multi-session daemon (proposed).**
+- **Phase M — multi-session daemon (done).**
   `tunnel` gains `ServeContext` and `ServePoolContext` that keep listeners
   open and accept in a loop; a new `daemon` package adds a concurrent-safe
   session registry with max-clients and draining; and `burrow serve --daemon`
-  runs as a long-running daemon with graceful shutdown. Packet forwarding,
+  runs as a long-running daemon with graceful shutdown. The one-shot `serve`
+  path is unchanged. Final gate: `gofmt` clean, `go vet` clean,
+  `go test -race ./...` green, `make fuzz` exits 0. Packet forwarding,
   identity, and rekey are later milestones. See `SPEC-M.md`.
 
 ### Known limits (not bugs, by design)
@@ -342,5 +370,6 @@ Work is tracked in `SPEC.md` (Phase A), `SPEC-B.md` (Phase B), `SPEC-D.md`
   handshake before starting data.
 - **Port hopping is obscurity, not secrecy.** A pool defeats a sniffer watching one port
   only; an attacker watching every member still sees the session, and bound listeners are
-  discoverable. One pool invocation serves one session, and a live `Conn` never migrates
-  ports mid-stream.
+  discoverable. One pool invocation serves one session in one-shot mode — daemon mode
+  keeps the listeners open across sessions — and a live `Conn` never migrates ports
+  mid-stream.

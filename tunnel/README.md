@@ -232,9 +232,9 @@ func (c *Conn) RemoteAddr() net.Addr                            // nil for gener
 ```
 
 - **Server.** `ListenPoolContext` binds every pool member, waits for the first connection on
-  any of them, then closes the unused listeners. A pool invocation serves one session; a
-  repeated-session loop is a future `ServePool`. If any bind fails, the already-bound
-  listeners are closed. Cancellation closes all listeners.
+  any of them, then closes the unused listeners. A pool invocation serves one session; for a
+  repeated-session loop see [Serve loops](#serve-loops-phase-m). If any bind fails, the
+  already-bound listeners are closed. Cancellation closes all listeners.
 - **Client.** `DialPoolContext` selects a member uniformly with `crypto/rand`, then tries
   each member at most once in shuffled order (per-attempt 2 s). The caller's context bounds
   the whole attempt; the CLI exposes that as `--dial-timeout` (default 10 s). Return the
@@ -252,6 +252,43 @@ func (c *Conn) RemoteAddr() net.Addr                            // nil for gener
 burrow serve --ports 4000,4001,4002 --policy aesgcm --seed-file /path/seed
 burrow dial  --ports 4000,4001,4002 --policy aesgcm --seed-file /path/seed
 ```
+
+## Serve loops (Phase M)
+
+The one-shot factories (`Listen`, `ListenContext`, `ListenPoolContext`) return a single
+`Conn` after one accepted connection. The serve loops stay bound and accept
+continuously:
+
+```go
+func ServeContext(ctx context.Context, network, addr, policyName string, seed []byte,
+    handler func(*Conn) error) error
+func ServePoolContext(ctx context.Context, network string, addresses []string, policyName string,
+    seed []byte, handler func(*Conn) error) error
+```
+
+- **One handler goroutine per connection.** Each accepted connection becomes a `*Conn`,
+  and `handler` runs in its own goroutine, so one slow or failing client does not hold
+  up the others.
+- **A handler error ends that session only.** The error is logged, the connection is
+  closed, and the loop keeps serving.
+- **`ServePoolContext` keeps every pool listener open.** All pool members stay bound
+  across sessions and the loop accepts from any of them; a pool in daemon mode is
+  capped at 16 members to bound file descriptors.
+- **Cancellation stops accepting.** Cancelling `ctx` closes the listeners and returns.
+
+```go
+err := tunnel.ServeContext(ctx, "tcp", "127.0.0.1:9000", "aesgcm", seed,
+    func(c *tunnel.Conn) error {
+        if err := c.Handshake(); err != nil {
+            return err
+        }
+        _, err := io.Copy(c, c) // echo until the peer closes the stream
+        return err
+    })
+```
+
+`ServePoolContext` takes the same handler; pass the pool members instead of a single
+address.
 
 ## MaxFrame, `Overhead`, and construction signatures
 
@@ -297,6 +334,10 @@ func DialPool(addresses []string, policyName string, seed []byte) (*Conn, error)
 func Forward(dst io.Writer, src io.Reader) (int64, error)             // io.Copy; run twice for full-duplex
 func ForwardChunked(dst io.Writer, src io.Reader, mtu int) (int64, error) // frames plaintext in <= mtu chunks; rejects mtu < 0 or > MaxFrame
 
+// Serve loops
+func ServeContext(ctx context.Context, network, addr, policyName string, seed []byte, handler func(*Conn) error) error
+func ServePoolContext(ctx context.Context, network string, addresses []string, policyName string, seed []byte, handler func(*Conn) error) error
+
 // Errors
 var ErrFrameTooLarge  = errors.New("tunnel: frame too large")
 var ErrHandshake      = errors.New("tunnel: handshake key confirmation failed")
@@ -312,7 +353,9 @@ var ErrTransportClosed = errors.New("tunnel: transport closed")
 from the seed, wrap it in a `Conn`, set the handshake seed, and return — **without** running
 the handshake (call `c.Handshake()` yourself). `NewConnWithPolicy` is the safe constructor
 when you want the cipher and handshake seed to come from one seed; `NewConn` is the low-level
-constructor and requires the caller to build the cipher from the same seed.
+constructor and requires the caller to build the cipher from the same seed. `ServeContext`
+and `ServePoolContext` are the multi-connection counterparts: they accept in a loop and run
+your handler per connection.
 
 ## Usage example
 

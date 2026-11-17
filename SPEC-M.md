@@ -1,7 +1,7 @@
 ---
 created: 2026-11-16
 updated: 2026-11-16
-status: proposed — spec drafted, implementation pending
+status: done — implemented and gate-verified
 project: burrow
 phase: M
 parent: SPEC.md
@@ -166,16 +166,16 @@ Status is `verified` when the implementation exists and a PASS row is recorded.
 
 | AC | Tasks | Evidence row | Status |
 |---|---|---|---|
-| AC-M1 | T-M01, T-M05 | `TestServeContextMultiClient` | pending |
-| AC-M2 | T-M01, T-M05 | `TestServePoolContextRepeatedSessions` | pending |
-| AC-M3 | T-M02, T-M05 | `TestRegistryAddRemove`, `TestRegistryConcurrent` | pending |
-| AC-M4 | T-M02, T-M05 | `TestRegistryMaxClients` | pending |
-| AC-M5 | T-M03, T-M05 | `TestServeDaemonMultiClient` | pending |
-| AC-M6 | T-M03, T-M05 | `TestServeDaemonShutdown` | pending |
-| AC-M7 | T-M03, T-M05 | `TestServeDaemonSessionIsolation` | pending |
-| AC-M8 | T-M06 | existing CLI tests | pending |
-| AC-M9 | T-M04, T-M05 | `TestServeDaemonLogs` | pending |
-| AC-M10 | T-M06 | `gofmt`/`vet`/`test -race`/`make fuzz` | pending |
+| AC-M1 | T-M01, T-M05 | `TestServeContextMultiClient` | verified |
+| AC-M2 | T-M01, T-M05 | `TestServePoolContextRepeatedSessions` | verified |
+| AC-M3 | T-M02, T-M05 | `TestRegistryAddRemove`, `TestRegistryConcurrent` | verified |
+| AC-M4 | T-M02, T-M05 | `TestRegistryMaxClients` | verified |
+| AC-M5 | T-M03, T-M05 | `TestServeDaemonMultiClient` | verified |
+| AC-M6 | T-M03, T-M05 | `TestServeDaemonShutdown` | verified |
+| AC-M7 | T-M03, T-M05 | `TestServeDaemonSessionIsolation` | verified |
+| AC-M8 | T-M06 | existing CLI tests | verified |
+| AC-M9 | T-M04, T-M05 | `TestServeDaemonLogs` | verified |
+| AC-M10 | T-M06 | `gofmt`/`vet`/`test -race`/`make fuzz` | verified |
 
 ## Phase plan
 
@@ -190,7 +190,7 @@ Status is `verified` when the implementation exists and a PASS row is recorded.
 ## Test plan
 
 - `tunnel/serve_test.go`: many clients against `ServeContext`; repeated sessions against `ServePoolContext`; pool listeners stay open.
-- `daemon/registry_test.go`: add/remove/list; concurrent add/remove; max clients; draining.
+- `daemon/daemon_test.go`: add/remove/list; concurrent add/remove; max clients; draining.
 - `cmd/burrow/main_test.go`: `serve --daemon` with multiple clients; one client error; shutdown; max clients; logs contain session IDs and no seed.
 
 ## Risks and open questions
