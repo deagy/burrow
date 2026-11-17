@@ -1,6 +1,6 @@
 ---
 created: 2026-11-16
-updated: 2026-11-16
+updated: 2026-11-17
 status: proposed — spec drafted, implementation pending
 project: burrow
 phase: O
@@ -32,8 +32,9 @@ stream. Phase O adds:
   mode.
 
 Interface addressing, routes, and NAT stay operator-controlled: burrow creates the TUN
-device and moves packets; it does not touch routing tables, so no netlink dependency and
-no silent network mutation.
+device and moves packets; it does not touch routing tables itself, so there is no netlink
+dependency and no silent network mutation. An optional `--up-cmd`/`--down-cmd` hook pair
+gives one-command UX using the operator's own scripts.
 
 This phase ships a routed IPv4 point-to-multipoint data plane. Rekey, keepalive,
 server identity, IPv6, and automatic interface configuration remain later milestones.
@@ -50,7 +51,8 @@ server identity, IPv6, and automatic interface configuration remain later milest
 | Address family | IPv4 only; any non-IPv4 packet (first nibble ≠ 4) is dropped with a counted drop |
 | Client IP assignment | Optional `tun_ip` string per key-ring entry; required for every entry when the server runs `--tun`; an invalid, duplicate-within-file, or non-IPv4 value fails key-ring load |
 | Server topology | One server TUN device shared by all sessions; client→server packets with a destination matching another client's `tun_ip` go direct to that client; any other client→server destination goes to the server TUN (uplink); server TUN→packets that match a client assignment go to that client, everything else is dropped |
-| Interface configuration | burrow creates the TUN interface and nothing else; the operator runs `ip link set`, `ip addr add`, `ip route`, and iptables/nftables (documented recipes in `USAGE.md`); no netlink, no exec |
+| Interface configuration | burrow creates the TUN interface and nothing else; the operator runs `ip link set`, `ip addr add`, `ip route`, and iptables/nftables (documented recipes in `USAGE.md`); no netlink, and burrow runs no network binaries of its own |
+| Hook commands | `--up-cmd`/`--down-cmd` are operator-supplied strings run through `/bin/sh -c` with the interface name in `BURROW_TUN_NAME`; an up-hook failure aborts startup, a down-hook failure is logged and shutdown continues; fixed 30 s timeout; accepted only with `--tun` |
 | NAT | Operator-managed masquerade on the uplink interface; burrow performs no NAT itself |
 | Backpressure | Bounded per-client send queue, default 256 packets (`--tun-queue 16..4096`); a full queue drops the packet and increments a counter; the tunnel stream itself blocks |
 | Duplicate assignment | A second session whose `tun_ip` already has an active session is rejected after auth (`state=rejected`), consumes no `--max-clients` slot, and the daemon keeps serving |
@@ -66,8 +68,9 @@ server identity, IPv6, and automatic interface configuration remain later milest
 
 - No rekey, ratchet, keepalive, or heartbeat; long-lived sessions keep the Phase N session
   key until the lifecycle milestone adds rekey.
-- No automatic interface addressing, routes, proxy ARP, or DNS — no netlink and no
-  subprocess execution.
+- No automatic interface addressing, routes, proxy ARP, or DNS: no netlink, and burrow
+  itself runs no network binaries; automation is delegated to operator `--up-cmd` and
+  `--down-cmd` scripts.
 - No NAT, firewall, or forwarding code in burrow; documented operator recipes only.
 - No IPv6, no non-IP ethertypes, no bridging (TAP), no multi-device setups.
 - No Windows or macOS TUN backends; the API returns an error there, not a stub panic.
@@ -106,6 +109,26 @@ Rules:
 
 v2 has no deployed peers yet (introduced one phase ago), so the hello change ships without
 a compatibility shim; SPEC-N transcript tests are updated in the same commit.
+
+### Hook commands
+
+- The command string runs through `/bin/sh -c`; burrow does not parse or quote it beyond
+  passing it whole. The string is operator-supplied config, not user data, so there is no
+  injection boundary to defend.
+- The child inherits burrow's environment plus `BURROW_TUN_NAME=<interface name>`. No
+  positional arguments are supplied.
+- `--up-cmd` runs after `tun.Open` succeeds and before any traffic can reach the device:
+  before the listener bind on `serve`, before `ForwardClient` starts on `dial`. A non-zero
+  exit or a 30 s timeout is a fatal startup error: log `hook=up exit=<n>`, close the TUN,
+  and exit without serving.
+- `--down-cmd` runs when the device goes quiescent: after drain and session stop, before
+  the server closes the TUN; after `ForwardClient` returns, before the client closes it.
+  A failure is logged (`hook=down exit=<n>`) and never blocks or reopens shutdown. An
+  absent `--down-cmd` is normal.
+- Hooks run with burrow's own uid and capabilities; if the script needs more, `sudo` inside
+  the script is the operator's choice, not burrow's.
+- Hook stdout/stderr pass through to burrow's stderr; burrow logs one line per hook with
+  name, exit code, and duration. The fixed 30 s timeout has no flag in this phase.
 
 ## Library API: `tun`
 
@@ -226,10 +249,13 @@ Client rules:
 
 - `--tun NAME` — enables the packet plane on a TUN named `NAME` (1..15 bytes, `^[a-zA-Z0-9._-]+$`).
 - `--tun-queue N` — per-client queue in packets, `16..4096`, default 256.
+- `--up-cmd CMD` / `--down-cmd CMD` — operator scripts run around the TUN device
+  lifecycle (Hook commands).
 
 `dial`:
 
 - `--tun NAME` — client TUN interface name; implies mode `packet`.
+- `--up-cmd CMD` / `--down-cmd CMD` — same hooks as `serve`.
 
 ### Validation
 
@@ -237,6 +263,8 @@ Client rules:
 - `serve --tun` without `--daemon` or without `--client-key-file` is an error (the v2
   daemon rules already cover this; the message must name `--tun`).
 - `--tun-queue` outside `16..4096` is an error.
+- `--up-cmd` or `--down-cmd` without `--tun` is an error; empty strings are treated as
+  unset.
 - Packet mode requires a positive `--mtu`: `--mtu 0` with `--tun` is an error; default
   `--mtu 1420` applies when unset with `--tun`. The `MaxFrame - Conn.Overhead() - 2` bound
   applies after the cipher exists, same as Phase N.
@@ -259,22 +287,26 @@ the same `tun_ip`. `auth.Entry` gains `TunIP netip.Addr` (zero value = unset).
 1. Load the key ring and validate every entry has `tun_ip` (before binding).
 2. `tun.Open(NAME)`; on failure (missing `/dev/net/tun`, no `CAP_NET_ADMIN`, non-Linux),
    exit with a message naming the device and the capability.
-3. `packet.NewServer(device, ...)`; `ServeRawContext`/`ServeRawPoolContext` as in Phase N.
-4. Handler: `auth.ServerEstablish` with `Plane: "packet"`; then the existing cipher,
+3. Run `--up-cmd` if set; a non-zero exit or timeout closes the TUN and exits (see Hook
+   commands).
+4. `packet.NewServer(device, ...)`; `ServeRawContext`/`ServeRawPoolContext` as in Phase N.
+5. Handler: `auth.ServerEstablish` with `Plane: "packet"`; then the existing cipher,
    handshake, registry, and evidence steps of Phase N, unchanged.
-5. Validate `--mtu` against `Conn.Overhead() - 2`, then `Stream.SetMTU(mtu)`.
-6. `Register(clientID, tunIP, stream)`; `ErrDuplicate` → log `state=rejected
+6. Validate `--mtu` against `Conn.Overhead() - 2`, then `Stream.SetMTU(mtu)`.
+7. `Register(clientID, tunIP, stream)`; `ErrDuplicate` → log `state=rejected
    reason=duplicate-ip` and close without consuming a slot.
-7. Block until the session's stream ends, `ctx` is cancelled, or drain force-closes the
+8. Block until the session's stream ends, `ctx` is cancelled, or drain force-closes the
    `Conn`; then `Detach`, remove the registry session, and log the close line with stats.
-8. On shutdown, drain closes sessions as in Phase M/N, then `Server.Close()` closes the TUN.
+9. On shutdown, drain closes sessions as in Phase M/N, run `--down-cmd` if set, then
+   `Server.Close()` closes the TUN.
 
 ### `dial --handshake v2 --tun`
 
 1. Dial raw (single or pool) and `auth.ClientEstablish` with `Mode: "packet"`.
 2. Build the cipher, run the handshake, validate `--mtu`, `SetMTU`, as in Phase N.
-3. `tun.Open(NAME)`; run `packet.ForwardClient` until the session ends; close both.
-4. No stdio involvement: stdin/stdout are not touched in packet mode.
+3. `tun.Open(NAME)`; run `--up-cmd` if set (same failure rules as serve).
+4. Run `packet.ForwardClient` until the session ends; run `--down-cmd` if set; close both.
+5. No stdio involvement: stdin/stdout are not touched in packet mode.
 
 ### Operator recipe (documentation, not code)
 
@@ -308,7 +340,8 @@ sudo ip route add 10.77.0.1/32 dev burrow-cli
 | AC-O9 | Session close detaches the client and drains the queue; other clients and the server TUN are unaffected; the TUN closes at shutdown | No detach path | `TestTunSessionDetach` |
 | AC-O10 | v1, v2 stdio, pool, and seed-source behavior is unchanged | Green tests | existing suites remain green |
 | AC-O11 | Close logs carry plane, client ID, and counters but never seed material | Phase N logs | `TestTunLogs` |
-| AC-O12 | The final gate is green | N/A | `gofmt`/`vet`/`test -race`/`make fuzz` |
+| AC-O12 | `--up-cmd` runs after device open and before traffic with `BURROW_TUN_NAME` set; its failure aborts startup; `--down-cmd` runs before device close and its failure never wedges shutdown; hook flags without `--tun` are rejected | No hooks | `TestTunHookLifecycle`, `TestTunHookValidation` |
+| AC-O13 | The final gate is green | N/A | `gofmt`/`vet`/`test -race`/`make fuzz` |
 
 ## Tasks
 
@@ -318,9 +351,9 @@ sudo ip route add 10.77.0.1/32 dev burrow-cli
 | T-O02 | Add `packet` framing: `Stream`, `SetMTU`, `WritePacket`/`ReadPacket`, errors. | AC-O2, AC-O6 |
 | T-O03 | Add `packet` engine: `Server`, `Register`/`Detach`, demux and uplink pumps, `ForwardClient`, `ParseIPv4Dest`, `Stats`. | AC-O3, AC-O4, AC-O6, AC-O9 |
 | T-O04 | Amend `auth`: mode byte in hello and transcript, `Session.Mode`, `ServerConfig.Plane`, `ClientConfig.Mode`; add `Entry.TunIP` and key-ring validation. | AC-O4, AC-O5 |
-| T-O05 | Wire the CLI: `--tun`, `--tun-queue`, validation rules, `serveDaemonAuth` packet branch, `dialAuth` packet branch, close logs. | AC-O4, AC-O7–AC-O9, AC-O11 |
-| T-O06 | Add tests: `tun`, `packet`, updated `auth` transcript tests, CLI integration with fake devices. | AC-O1–AC-O9, AC-O11 |
-| T-O07 | Update `USAGE.md` (VPN quickstart and operator recipes), `PROJECT-OVERVIEW.md`, `README.md`, `SPEC.md`; run the final gate. | AC-O10, AC-O12 |
+| T-O05 | Wire the CLI: `--tun`, `--tun-queue`, `--up-cmd`/`--down-cmd` hook exec, validation rules, `serveDaemonAuth` packet branch, `dialAuth` packet branch, close logs. | AC-O4, AC-O7–AC-O9, AC-O11, AC-O12 |
+| T-O06 | Add tests: `tun`, `packet`, updated `auth` transcript tests, CLI integration with fake devices, hook lifecycle with fake scripts. | AC-O1–AC-O9, AC-O11, AC-O12 |
+| T-O07 | Update `USAGE.md` (VPN quickstart, operator recipes, hook recipes), `PROJECT-OVERVIEW.md`, `README.md`, `SPEC.md`; run the final gate. | AC-O10, AC-O13 |
 
 ## Traceability
 
@@ -339,7 +372,8 @@ Status is `verified` when the implementation exists and a PASS row is recorded.
 | AC-O9 | T-O03, T-O05, T-O06 | `TestTunSessionDetach` | pending |
 | AC-O10 | T-O07 | existing CLI suites | pending |
 | AC-O11 | T-O05, T-O06 | `TestTunLogs` | pending |
-| AC-O12 | T-O07 | `gofmt`/`vet`/`test -race`/`make fuzz` | pending |
+| AC-O12 | T-O05, T-O06 | `TestTunHookLifecycle`, `TestTunHookValidation` | pending |
+| AC-O13 | T-O07 | `gofmt`/`vet`/`test -race`/`make fuzz` | pending |
 
 ## Phase plan
 
@@ -348,8 +382,8 @@ Status is `verified` when the implementation exists and a PASS row is recorded.
 | O0 | `tun` package (Linux syscall, non-Linux stub) | AC-O1 | `go test -race ./tun` (root-skip is a pass) |
 | O1 | `packet` framing and engine | AC-O2, AC-O3, AC-O4, AC-O6, AC-O9 | targeted `go test -race ./packet` |
 | O2 | `auth` mode byte, plane fields, key-ring `tun_ip` | AC-O5 | targeted `go test -race ./auth` |
-| O3 | CLI flags, validation, daemon/dial packet wiring, logs | AC-O4–AC-O9, AC-O11 | targeted `go test -race ./cmd/burrow` |
-| O4 | Docs, SPEC status, final gate | AC-O10, AC-O12 | `gofmt`, `vet`, `test -race`, `make fuzz` |
+| O3 | CLI flags, validation, hook exec, daemon/dial packet wiring, logs | AC-O4–AC-O9, AC-O11, AC-O12 | targeted `go test -race ./cmd/burrow` |
+| O4 | Docs, SPEC status, final gate | AC-O10, AC-O13 | `gofmt`, `vet`, `test -race`, `make fuzz` |
 
 ## Test plan
 
@@ -371,6 +405,10 @@ Status is `verified` when the implementation exists and a PASS row is recorded.
   rejection keeps its slot free; packet-mode MTU validation table; end-to-end packet
   movement over real auth+conn with fake device; close logs carry counters and no seed;
   `--tun` validation errors (v1, queue range, key ring without `tun_ip`).
+- Hook lifecycle (`cmd/burrow/main_test.go`): fake `--up-cmd`/`--down-cmd` scripts in a temp
+  directory; the up hook records `BURROW_TUN_NAME` and its ordering (before traffic); an
+  up-hook non-zero exit aborts startup and closes the device; a down-hook failure logs and
+  shutdown completes; hook flags without `--tun` fail validation.
 
 Tests use TCP addresses from the private `20100–20199` range (new range, no collision with
 Phase N's `20000–20099`), and `net.Pipe` plus fake devices for everything that is not a
@@ -382,7 +420,8 @@ real-socket CLI test.
    at startup with a named-capability message; real-device CI tests skip rather than fail.
 2. **Operator misconfiguration.** Because burrow does not configure addressing, routes, or
    NAT, a wrong recipe is a silent black hole. Mitigation is the documented quickstart, the
-   MTU contract, and per-session drop counters; automating config via netlink stays a later
+   `--up-cmd` hook so the recipe runs automatically at startup, the MTU contract, and
+   per-session drop counters; full automation (`burrow` running `ip` itself) stays a later
    decision.
 3. **Mode byte breaks v2 wire compatibility.** v2 is one phase old with no deployed peers;
    the hello and transcript change ship without a shim. SPEC-N tests update in the same
@@ -420,9 +459,10 @@ real-socket CLI test.
 | `auth/auth.go` | Mode byte in hello and transcript; `Session.Mode`; `ClientConfig.Mode`; `ServerConfig.Plane`. |
 | `auth/keyring.go` | `Entry.TunIP`; parse/validate/duplicate-check `tun_ip`. |
 | `auth/auth_test.go` | Update transcript constants; add mode/plane/duplicate-IP cases. |
-| `cmd/burrow/main.go` | `--tun`, `--tun-queue`; validation; packet branches in `serveDaemonAuth` and `dialAuth`; close logs with stats. |
-| `cmd/burrow/main_test.go` | CLI packet tests on fake devices; validation table; log assertions. |
-| `USAGE.md` | VPN quickstart, operator `ip`/iptables recipes, MTU contract, drop counters. |
+| `cmd/burrow/main.go` | `--tun`, `--tun-queue`, `--up-cmd`, `--down-cmd`; validation; packet branches in `serveDaemonAuth` and `dialAuth`; hook calls at the device lifecycle points; close logs with stats. |
+| `cmd/burrow/tun_hook.go` | New: hook exec helper — `/bin/sh -c`, `BURROW_TUN_NAME` env, 30 s timeout, exit-code and duration logging. |
+| `cmd/burrow/main_test.go` | CLI packet tests on fake devices; validation table; log assertions; hook lifecycle with fake scripts. |
+| `USAGE.md` | VPN quickstart, operator `ip`/iptables recipes, hook (`--up-cmd`/`--down-cmd`) recipes, MTU contract, drop counters. |
 | `PROJECT-OVERVIEW.md` | Add `tun` and `packet` packages and Phase O status. |
 | `README.md` | Add the two packages to the list and one data-plane sentence. |
 | `SPEC.md` | Add the Phase O row; status text. |
