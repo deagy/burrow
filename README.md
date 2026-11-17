@@ -9,7 +9,7 @@ The CLI (`cmd/burrow`) uses Cobra, a deliberate CLI-only dependency exception.
 
 This README covers the `expand` package. The repository also contains `otp`, `tunnel`,
 `daemon`, `seedlayer`, `etsi`, and `cmd/burrow`; see `USAGE.md` for the CLI end to end, and
-`PROJECT-OVERVIEW.md`, `tunnel/README.md`, `SPEC-K.md`, `SPEC-L.md`, and `SPEC-M.md` for those packages.
+`PROJECT-OVERVIEW.md`, `tunnel/README.md`, `SPEC-K.md`, `SPEC-L.md`, `SPEC-M.md`, and `SPEC-N.md` for those packages.
 
 `burrow serve --daemon` runs the tunnel as a long-running multi-session daemon: it keeps
 its listeners open, serves many clients at once under a client cap, and shuts down

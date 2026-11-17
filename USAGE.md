@@ -391,3 +391,4 @@ material, err := kme.FetchKey(ctx, keyID)
 - `SPEC-K.md`: seed layer design and acceptance criteria.
 - `SPEC-L.md`: keygen and ETSI GS QKD 014 adapter design.
 - `SPEC-M.md`: multi-session daemon design and acceptance criteria.
+- `SPEC-N.md`: authenticated session establishment design and acceptance criteria (proposed).

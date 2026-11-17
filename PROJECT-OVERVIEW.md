@@ -256,8 +256,8 @@ make fuzz               # split fuzz targets: FuzzExpand and FuzzTunnelRoundTrip
 Work is tracked in `SPEC.md` (Phase A), `SPEC-B.md` (Phase B), `SPEC-D.md`
 (Phase D), `SPEC-E.md` (Phase E), `SPEC-F.md` (Phase F), `SPEC-G.md`
 (Phase G), `SPEC-H.md` (Phase H), `SPEC-I.md` (Phase I), `SPEC-J.md`
-(Phase J), `SPEC-K.md` (Phase K), `SPEC-L.md` (Phase L), and `SPEC-M.md`
-(Phase M). Current state:
+(Phase J), `SPEC-K.md` (Phase K), `SPEC-L.md` (Phase L), `SPEC-M.md`
+(Phase M), and `SPEC-N.md` (Phase N). Current state:
 
 - **Phase A — P0 hardening (done).** Frame-DoS fix (`readFrame` checks `length` before
   allocating), `gofmt` clean, `Conn` concurrency guard (split `readMu`/`writeMu`),
@@ -353,8 +353,16 @@ Work is tracked in `SPEC.md` (Phase A), `SPEC-B.md` (Phase B), `SPEC-D.md`
   session registry with max-clients and draining; and `burrow serve --daemon`
   runs as a long-running daemon with graceful shutdown. The one-shot `serve`
   path is unchanged. Final gate: `gofmt` clean, `go vet` clean,
-  `go test -race ./...` green, `make fuzz` exits 0. Packet forwarding,
-  identity, and rekey are later milestones. See `SPEC-M.md`.
+  `go test -race ./...` green, `make fuzz` exits 0. Packet forwarding and
+  rekey are later milestones. See `SPEC-M.md`.
+- **Phase N — authenticated session establishment (proposed).**
+  A new `auth` package authenticates each client with an Ed25519
+  challenge-response signature and derives a fresh 32-byte seed from an
+  ephemeral ML-KEM-1024 exchange per session; raw `tunnel` serve/dial helpers
+  let the daemon authenticate before building a `Conn`; `daemon.Session` gains
+  `ClientID` and `AuthMethod`; and `--handshake v2` requires `aesgcm` unless
+  `--experimental`. Legacy v1 `serve` and `dial` behavior is unchanged. See
+  `SPEC-N.md`.
 
 ### Known limits (not bugs, by design)
 
