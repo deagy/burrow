@@ -30,6 +30,10 @@ const (
 	// Protocol version byte for v2 session establishment.
 	versionV2 = 0x02
 
+	// Mode bytes selecting the v2 data plane in the hello.
+	modeStdio  = 0x00
+	modePacket = 0x01
+
 	// Fixed protocol field sizes.
 	kemPublicKeySize  = 1568 // ML-KEM-1024 encapsulation key
 	kemCiphertextSize = 1568 // ML-KEM-1024 ciphertext
@@ -67,18 +71,21 @@ type Session struct {
 	Seed                 []byte // 32 bytes
 	Method               string // "mlkem-1024"
 	ServerKeyFingerprint string // SHA-384 hex of the ephemeral server public key
+	Mode                 string // "stdio" or "packet"
 }
 
 // ClientConfig configures the client side of the exchange.
 type ClientConfig struct {
 	ClientID       string
 	PrivateKeySeed []byte // 32 bytes, Ed25519 private seed
+	Mode           string // "stdio" or "packet" (empty = stdio)
 	Timeout        time.Duration
 }
 
 // ServerConfig configures the server side of the exchange.
 type ServerConfig struct {
 	KeyRing *KeyRing
+	Plane   string // "stdio" or "packet" (empty = stdio)
 	Timeout time.Duration
 }
 
@@ -106,12 +113,17 @@ func ClientEstablish(ctx context.Context, rw io.ReadWriter, cfg ClientConfig) (*
 	clearDeadline := applyDeadline(rw, cfg.Timeout)
 	defer clearDeadline()
 
-	// Step 1: version, idLen, clientID.
+	// Step 1: version, idLen, clientID, mode.
 	if err := writeAll(rw, []byte{versionV2, byte(len(cfg.ClientID))}); err != nil {
 		return nil, fmt.Errorf("auth: write header: %w", err)
 	}
 	if err := writeAll(rw, []byte(cfg.ClientID)); err != nil {
 		return nil, fmt.Errorf("auth: write client ID: %w", err)
+	}
+	modeByte := wireMode(cfg.Mode)
+	mode, _ := decodeMode(modeByte)
+	if err := writeAll(rw, []byte{modeByte}); err != nil {
+		return nil, fmt.Errorf("auth: write mode: %w", err)
 	}
 
 	// Step 2: read the ephemeral server public key and the challenge.
@@ -142,7 +154,7 @@ func ClientEstablish(ctx context.Context, rw io.ReadWriter, cfg ClientConfig) (*
 
 	// Step 4: sign the transcript with the client's Ed25519 private key.
 	privateKey := ed25519.NewKeyFromSeed(cfg.PrivateKeySeed)
-	signature := ed25519.Sign(privateKey, transcript(challenge, cfg.ClientID, kemPublicKey, kemCiphertext))
+	signature := ed25519.Sign(privateKey, transcript(modeByte, challenge, cfg.ClientID, kemPublicKey, kemCiphertext))
 	if len(signature) != signatureSize {
 		return nil, fmt.Errorf("%w: signature must be %d bytes", ErrKey, signatureSize)
 	}
@@ -166,6 +178,7 @@ func ClientEstablish(ctx context.Context, rw io.ReadWriter, cfg ClientConfig) (*
 		Seed:                 seed,
 		Method:               methodMLKEM1024,
 		ServerKeyFingerprint: fingerprint(kemPublicKey),
+		Mode:                 mode,
 	}, nil
 }
 
@@ -206,6 +219,16 @@ func ServerEstablish(ctx context.Context, rw io.ReadWriter, cfg ServerConfig) (*
 	clientID := make([]byte, idLen)
 	if _, err := io.ReadFull(rw, clientID); err != nil {
 		return nil, fmt.Errorf("auth: read client ID: %w", err)
+	}
+
+	// Step 1b: read the plane mode byte.
+	var modeByte [1]byte
+	if _, err := io.ReadFull(rw, modeByte[:]); err != nil {
+		return nil, fmt.Errorf("auth: read mode: %w", err)
+	}
+	mode, ok := decodeMode(modeByte[0])
+	if !ok {
+		return nil, fmt.Errorf("%w: unknown mode byte 0x%02x", ErrProtocol, modeByte[0])
 	}
 
 	// Step 2: generate an ephemeral ML-KEM keypair and send the public key plus
@@ -249,8 +272,18 @@ func ServerEstablish(ctx context.Context, rw io.ReadWriter, cfg ServerConfig) (*
 	}
 
 	// Step 5: verify the signature over the transcript.
-	if !ed25519.Verify(publicKey, transcript(challenge, string(clientID), kemPublicKey, kemCiphertext), signature) {
+	if !ed25519.Verify(publicKey, transcript(modeByte[0], challenge, string(clientID), kemPublicKey, kemCiphertext), signature) {
 		return nil, fmt.Errorf("%w: signature verification failed", ErrIdentity)
+	}
+
+	// Step 5b: enforce the server plane. Defaults to "stdio" when empty.
+	// Checked after signature verification so an unknown key cannot probe it.
+	plane := cfg.Plane
+	if plane == "" {
+		plane = "stdio"
+	}
+	if plane != mode {
+		return nil, fmt.Errorf("%w: server plane %q, client mode %q", ErrProtocol, plane, mode)
 	}
 
 	// Step 6: decapsulate and derive the seed.
@@ -271,6 +304,7 @@ func ServerEstablish(ctx context.Context, rw io.ReadWriter, cfg ServerConfig) (*
 		Seed:                 seed,
 		Method:               methodMLKEM1024,
 		ServerKeyFingerprint: fingerprint(kemPublicKey),
+		Mode:                 mode,
 	}, nil
 }
 
@@ -286,9 +320,10 @@ func Zeroize(s *Session) {
 	s.Seed = nil
 }
 
-func transcript(challenge []byte, clientID string, kemPublicKey, kemCiphertext []byte) []byte {
-	msg := make([]byte, 0, len(authInfo)+len(challenge)+len(clientID)+len(kemPublicKey)+len(kemCiphertext))
+func transcript(mode byte, challenge []byte, clientID string, kemPublicKey, kemCiphertext []byte) []byte {
+	msg := make([]byte, 0, len(authInfo)+1+len(challenge)+len(clientID)+len(kemPublicKey)+len(kemCiphertext))
 	msg = append(msg, authInfo...)
+	msg = append(msg, mode)
 	msg = append(msg, challenge...)
 	msg = append(msg, clientID...)
 	msg = append(msg, kemPublicKey...)
@@ -312,6 +347,28 @@ func fingerprint(publicKey []byte) string {
 func validClientID(id string) bool {
 	n := len(id)
 	return n >= minClientIDLen && n <= maxClientIDLen
+}
+
+// wireMode maps a plane string to its v2 hello mode byte: "packet" -> 0x01,
+// anything else (including the empty default) -> 0x00 (stdio).
+func wireMode(plane string) byte {
+	if plane == "packet" {
+		return modePacket
+	}
+	return modeStdio
+}
+
+// decodeMode maps a v2 hello mode byte to its plane string. The bool is false
+// for any byte outside {modeStdio, modePacket}.
+func decodeMode(b byte) (string, bool) {
+	switch b {
+	case modeStdio:
+		return "stdio", true
+	case modePacket:
+		return "packet", true
+	default:
+		return "", false
+	}
 }
 
 // applyDeadline bounds the exchange on a net.Conn. It returns a function that

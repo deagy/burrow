@@ -11,6 +11,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"testing"
@@ -184,6 +185,9 @@ func TestAuthTamperedCiphertext(t *testing.T) {
 	if err := writeAll(clientConn, []byte(clientID)); err != nil {
 		t.Fatalf("write client ID: %v", err)
 	}
+	if err := writeAll(clientConn, []byte{modeStdio}); err != nil {
+		t.Fatalf("write mode: %v", err)
+	}
 
 	kemPublicKey := make([]byte, kemPublicKeySize)
 	if _, err := io.ReadFull(clientConn, kemPublicKey); err != nil {
@@ -200,7 +204,7 @@ func TestAuthTamperedCiphertext(t *testing.T) {
 	}
 	_, ciphertext := ek.Encapsulate()
 	signature := ed25519.Sign(ed25519.NewKeyFromSeed(clientSeed),
-		transcript(challenge, clientID, kemPublicKey, ciphertext))
+		transcript(modeStdio, challenge, clientID, kemPublicKey, ciphertext))
 
 	tampered := append([]byte(nil), ciphertext...)
 	tampered[len(tampered)-1] ^= 0x01
@@ -387,4 +391,257 @@ func TestAuthSessionMetadata(t *testing.T) {
 		t.Error("both sides must agree on the seed")
 	}
 	_ = fingerprintOf
+}
+
+// manualExchange runs a manual v2 hello: the client writes wireMode to the stream
+// but signs the transcript with signMode, so a test can show the mode byte is bound
+// into the signature. serverPlane is passed as ServerConfig.Plane.
+func manualExchange(t *testing.T, ring *KeyRing, clientID string, clientSeed []byte, wireMode, signMode byte, serverPlane string) (*Session, *Session, error, error) {
+	t.Helper()
+
+	clientConn, serverConn := net.Pipe()
+	defer clientConn.Close()
+	defer serverConn.Close()
+
+	var (
+		clientSession, serverSession *Session
+		clientErr, serverErr         error
+	)
+	clientDone := make(chan struct{})
+	serverDone := make(chan struct{})
+	go func() {
+		clientSession, clientErr = clientManual(clientConn, clientID, clientSeed, wireMode, signMode)
+		close(clientDone)
+	}()
+	go func() {
+		serverSession, serverErr = ServerEstablish(context.Background(), serverConn, ServerConfig{KeyRing: ring, Plane: serverPlane})
+		close(serverDone)
+	}()
+	<-serverDone
+	// Close both ends so the client's pending reads/writes return.
+	clientConn.Close()
+	serverConn.Close()
+	<-clientDone
+
+	return clientSession, serverSession, clientErr, serverErr
+}
+
+func clientManual(rw io.ReadWriter, clientID string, clientSeed []byte, wireMode, signMode byte) (*Session, error) {
+	if err := writeAll(rw, []byte{versionV2, byte(len(clientID))}); err != nil {
+		return nil, err
+	}
+	if err := writeAll(rw, []byte(clientID)); err != nil {
+		return nil, err
+	}
+	if err := writeAll(rw, []byte{wireMode}); err != nil {
+		return nil, err
+	}
+
+	kemPublicKey := make([]byte, kemPublicKeySize)
+	if _, err := io.ReadFull(rw, kemPublicKey); err != nil {
+		return nil, err
+	}
+	challenge := make([]byte, challengeSize)
+	if _, err := io.ReadFull(rw, challenge); err != nil {
+		return nil, err
+	}
+
+	ek, err := mlkem.NewEncapsulationKey1024(kemPublicKey)
+	if err != nil {
+		return nil, err
+	}
+	sharedSecret, kemCiphertext := ek.Encapsulate()
+
+	privateKey := ed25519.NewKeyFromSeed(clientSeed)
+	signature := ed25519.Sign(privateKey, transcript(signMode, challenge, clientID, kemPublicKey, kemCiphertext))
+	if err := writeAll(rw, kemCiphertext); err != nil {
+		return nil, err
+	}
+	if err := writeAll(rw, signature); err != nil {
+		return nil, err
+	}
+
+	seed, err := deriveSeed(sharedSecret)
+	if err != nil {
+		return nil, err
+	}
+
+	mode, _ := decodeMode(wireMode)
+	return &Session{
+		ClientID:             clientID,
+		Seed:                 seed,
+		Method:               methodMLKEM1024,
+		ServerKeyFingerprint: fingerprint(kemPublicKey),
+		Mode:                 mode,
+	}, nil
+}
+
+// TestAuthModeBinding pins AC-O5: the mode byte is bound into the Ed25519
+// transcript, so a tampered mode byte fails ErrIdentity.
+func TestAuthModeBinding(t *testing.T) {
+	seed := bytes.Repeat([]byte{0x51}, ed25519.SeedSize)
+	ring, err := NewKeyRing([]Entry{{ID: "alice", PublicKey: publicFromSeed(seed)}})
+	if err != nil {
+		t.Fatalf("NewKeyRing: %v", err)
+	}
+
+	// Mode matches: signature verifies and both sides report the plane.
+	c, s, ce, se := manualExchange(t, ring, "alice", seed, modeStdio, modeStdio, "stdio")
+	if ce != nil || se != nil {
+		t.Fatalf("matching mode: client=%v server=%v", ce, se)
+	}
+	if c == nil || s == nil {
+		t.Fatal("both sides must return a session")
+	}
+	if c.Mode != "stdio" || s.Mode != "stdio" {
+		t.Errorf("modes = %q/%q, want stdio", c.Mode, s.Mode)
+	}
+
+	// Tampered mode byte: wire stdio, sign packet. The transcript differs, so
+	// the server rejects with ErrIdentity.
+	_, _, _, se2 := manualExchange(t, ring, "alice", seed, modeStdio, modePacket, "stdio")
+	if se2 == nil {
+		t.Fatal("server error = nil, want ErrIdentity for tampered mode")
+	}
+	if !errors.Is(se2, ErrIdentity) {
+		t.Errorf("server error = %v, want ErrIdentity", se2)
+	}
+}
+
+// TestAuthUnknownMode pins AC-O5: a mode byte outside {0x00, 0x01} fails
+// ErrProtocol with no seed.
+func TestAuthUnknownMode(t *testing.T) {
+	seed := bytes.Repeat([]byte{0x53}, ed25519.SeedSize)
+	ring, err := NewKeyRing([]Entry{{ID: "alice", PublicKey: publicFromSeed(seed)}})
+	if err != nil {
+		t.Fatalf("NewKeyRing: %v", err)
+	}
+
+	_, _, _, se := manualExchange(t, ring, "alice", seed, 0x02, 0x02, "stdio")
+	if se == nil {
+		t.Fatal("server error = nil, want ErrProtocol for unknown mode")
+	}
+	if !errors.Is(se, ErrProtocol) {
+		t.Errorf("server error = %v, want ErrProtocol", se)
+	}
+}
+
+// TestAuthPlaneMismatch pins AC-O5: a valid signature but a server plane that
+// does not match the client mode fails ErrProtocol after auth (fail-closed).
+func TestAuthPlaneMismatch(t *testing.T) {
+	seed := bytes.Repeat([]byte{0x55}, ed25519.SeedSize)
+	ring, err := NewKeyRing([]Entry{{ID: "alice", PublicKey: publicFromSeed(seed)}})
+	if err != nil {
+		t.Fatalf("NewKeyRing: %v", err)
+	}
+
+	// Valid signature, but server plane "packet" != client mode "stdio".
+	_, s, ce, se := manualExchange(t, ring, "alice", seed, modeStdio, modeStdio, "packet")
+	if ce != nil {
+		t.Fatalf("client error = %v, want nil", ce)
+	}
+	if se == nil {
+		t.Fatal("server error = nil, want ErrProtocol for plane mismatch")
+	}
+	if !errors.Is(se, ErrProtocol) {
+		t.Errorf("server error = %v, want ErrProtocol", se)
+	}
+	if s != nil {
+		t.Error("plane mismatch must not return a session")
+	}
+}
+
+// TestKeyRingTunIP pins the key-ring extension: valid IPv4 assignments load and
+// round-trip, absent tun_ip stays zero, and bad values are rejected.
+func TestKeyRingTunIP(t *testing.T) {
+	dir := t.TempDir()
+	pub := publicFromSeed(bytes.Repeat([]byte{0xAA}, ed25519.SeedSize))
+	pubHex := hex.EncodeToString(pub)
+
+	write := func(name, body string) string {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+			t.Fatalf("write %s: %v", name, err)
+		}
+		return p
+	}
+
+	validPath := write("valid.json", `{"clients":[
+		{"id":"alice","public_key":"`+pubHex+`","tun_ip":"10.77.0.2"},
+		{"id":"bob","public_key":"`+pubHex+`","tun_ip":"10.77.0.3"}
+	]}`)
+	ring, err := LoadKeyRing(validPath)
+	if err != nil {
+		t.Fatalf("LoadKeyRing(valid): %v", err)
+	}
+	if ip, ok := ring.TunIP("alice"); !ok || ip.Compare(netip.MustParseAddr("10.77.0.2")) != 0 {
+		t.Errorf("TunIP(alice) = %v/%v, want 10.77.0.2/true", ip, ok)
+	}
+	if ip, ok := ring.TunIP("bob"); !ok || ip.Compare(netip.MustParseAddr("10.77.0.3")) != 0 {
+		t.Errorf("TunIP(bob) = %v/%v, want 10.77.0.3/true", ip, ok)
+	}
+	if _, ok := ring.TunIP("carol"); ok {
+		t.Error("TunIP(carol) must report not found")
+	}
+
+	absentPath := write("absent.json", `{"clients":[
+		{"id":"alice","public_key":"`+pubHex+`"},
+		{"id":"bob","public_key":"`+pubHex+`","tun_ip":"10.77.0.9"}
+	]}`)
+	ring, err = LoadKeyRing(absentPath)
+	if err != nil {
+		t.Fatalf("LoadKeyRing(absent): %v", err)
+	}
+	if ip, ok := ring.TunIP("alice"); ok {
+		t.Errorf("TunIP(alice) = %v/%v, want zero/true", ip, ok)
+	}
+	if ip, ok := ring.TunIP("bob"); !ok || ip.Compare(netip.MustParseAddr("10.77.0.9")) != 0 {
+		t.Errorf("TunIP(bob) = %v/%v, want 10.77.0.9", ip, ok)
+	}
+
+	badCases := []struct {
+		name string
+		body string
+	}{
+		{"ipv6", `{"clients":[{"id":"a","public_key":"` + pubHex + `","tun_ip":"2001:db8::1"}]}`},
+		{"garbage", `{"clients":[{"id":"a","public_key":"` + pubHex + `","tun_ip":"not-an-ip"}]}`},
+		{"out_of_range", `{"clients":[{"id":"a","public_key":"` + pubHex + `","tun_ip":"10.77.0.256"}]}`},
+		{"non_canonical", `{"clients":[{"id":"a","public_key":"` + pubHex + `","tun_ip":"010.77.0.2"}]}`},
+		{"cidr_form", `{"clients":[{"id":"a","public_key":"` + pubHex + `","tun_ip":"10.77.0.2/24"}]}`},
+	}
+	for _, c := range badCases {
+		p := write(c.name+".json", c.body)
+		if _, err := LoadKeyRing(p); err == nil {
+			t.Errorf("%s: LoadKeyRing must reject %s", c.name, c.name)
+		}
+	}
+}
+
+// TestKeyRingDuplicateTunIP pins duplicate tun_ip rejection within a file, both
+// via NewKeyRing and via LoadKeyRing.
+func TestKeyRingDuplicateTunIP(t *testing.T) {
+	pub := publicFromSeed(bytes.Repeat([]byte{0xAB}, ed25519.SeedSize))
+	pubHex := hex.EncodeToString(pub)
+
+	ring, err := NewKeyRing([]Entry{
+		{ID: "alice", PublicKey: pub, TunIP: netip.MustParseAddr("10.77.0.2")},
+		{ID: "bob", PublicKey: pub, TunIP: netip.MustParseAddr("10.77.0.2")},
+	})
+	if err == nil {
+		t.Fatal("NewKeyRing must reject duplicate tun_ip")
+	}
+	_ = ring
+
+	dir := t.TempDir()
+	p := filepath.Join(dir, "dup.json")
+	body := `{"clients":[
+		{"id":"alice","public_key":"` + pubHex + `","tun_ip":"10.77.0.2"},
+		{"id":"bob","public_key":"` + pubHex + `","tun_ip":"10.77.0.2"}
+	]}`
+	if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	if _, err := LoadKeyRing(p); err == nil {
+		t.Error("LoadKeyRing must reject duplicate tun_ip")
+	}
 }

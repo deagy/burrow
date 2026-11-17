@@ -1,0 +1,142 @@
+package packet
+
+import (
+	"context"
+	"errors"
+	"io"
+	"net/netip"
+	"sync"
+	"sync/atomic"
+)
+
+// ParseIPv4Dest extracts the destination IPv4 address from an IPv4 packet's
+// destination field. ok is false for a non-IPv4 packet (version nibble != 4) or
+// a packet too short to hold an IPv4 header.
+func ParseIPv4Dest(pkt []byte) (netip.Addr, bool) {
+	if len(pkt) < 20 {
+		return netip.Addr{}, false
+	}
+	if pkt[0]>>4 != 4 {
+		return netip.Addr{}, false
+	}
+	return netip.AddrFrom4([4]byte{pkt[16], pkt[17], pkt[18], pkt[19]}), true
+}
+
+// ForwardClient runs the client side of the packet plane. It pumps in exactly
+// two directions: TUN -> stream and stream -> TUN. Whichever direction ends
+// first decides the result: the first error ends both and is returned; a clean
+// peer EOF in either direction returns nil. ctx bounds the pumps and cancellation
+// ends both cleanly.
+//
+// Oversized packets (over the stream MTU) are counted drops, never fragmented.
+func ForwardClient(ctx context.Context, tunRW io.ReadWriter, st *Stream) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	var (
+		mu       sync.Mutex
+		firstErr error
+		once     atomic.Bool
+	)
+	// recordFirst stores the outcome of whichever pump returns first; later
+	// pumps do not override it.
+	recordFirst := func(err error) {
+		if once.CompareAndSwap(false, true) {
+			mu.Lock()
+			firstErr = err
+			mu.Unlock()
+		}
+	}
+	// closeResources closes both ends once so the other pump, if blocked in a
+	// Read, unblocks and returns.
+	var closeOnce sync.Once
+	closeResources := func() {
+		closeOnce.Do(func() {
+			_ = st.Close()
+			if c, ok := tunRW.(io.Closer); ok {
+				_ = c.Close()
+			}
+		})
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		err := pumpTUNToStream(ctx, tunRW, st)
+		recordFirst(err)
+		cancel()
+		closeResources()
+	}()
+	go func() {
+		defer wg.Done()
+		err := pumpStreamToTUN(ctx, st, tunRW)
+		recordFirst(err)
+		cancel()
+		closeResources()
+	}()
+	wg.Wait()
+
+	mu.Lock()
+	err := firstErr
+	mu.Unlock()
+	return err
+}
+
+// pumpTUNToStream reads packets from the TUN and frames them to the stream until
+// the TUN ends or ctx is done. A clean EOF returns nil; an oversized packet is a
+// counted drop and skipped; any other I/O error is fatal.
+func pumpTUNToStream(ctx context.Context, tunRW io.ReadWriter, st *Stream) error {
+	buf := make([]byte, MaxPacket)
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		default:
+		}
+		n, err := tunRW.Read(buf)
+		if err != nil {
+			if err == io.EOF {
+				return nil
+			}
+			return err
+		}
+		if n == 0 {
+			continue
+		}
+		if err := st.WritePacket(buf[:n]); err != nil {
+			if errors.Is(err, ErrTooLarge) {
+				// Counted drop: the stream tracks its own oversized count.
+				continue
+			}
+			return err
+		}
+	}
+}
+
+// pumpStreamToTUN reads framed packets from the stream and writes them to the TUN
+// until the stream ends or ctx is done. A clean peer EOF returns nil; any other
+// error is fatal.
+func pumpStreamToTUN(ctx context.Context, st *Stream, tunRW io.ReadWriter) error {
+	buf := make([]byte, MaxPacket)
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		default:
+		}
+		pkt, err := st.ReadPacket(buf)
+		if err != nil {
+			if err == io.EOF {
+				return nil
+			}
+			return err
+		}
+		if _, err := tunRW.Write(pkt); err != nil {
+			return err
+		}
+	}
+}

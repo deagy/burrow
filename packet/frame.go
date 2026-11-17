@@ -1,0 +1,146 @@
+// Package packet is the Phase O packet data plane for burrow. It frames IPv4
+// packets over a byte stream (the tunnel.Conn does not preserve message
+// boundaries), demultiplexes server-side packets to clients by destination
+// IPv4, and runs the client-side forwarder. It is stdlib-only and never imports
+// the `tun`, `tunnel`, `auth`, or `daemon` packages: both transports are plain
+// io.ReadWriter values, so every test runs on net.Pipe and in-memory fakes.
+package packet
+
+import (
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
+	"sync"
+	"sync/atomic"
+)
+
+// MaxPacket is the maximum framed payload the codec accepts: 65535 bytes, the
+// IPv4 total-length ceiling and the ceiling of the 2-byte length prefix.
+const MaxPacket = 65535
+
+// framePrefixLen is the width, in bytes, of the length prefix on the wire.
+const framePrefixLen = 2
+
+// ErrProtocol is returned by ReadPacket when the peer declares a zero-length
+// frame or a short read desynchronizes the stream; after a zero-length frame
+// the stream is unusable and the session ends.
+var ErrProtocol = errors.New("packet: protocol violation")
+
+// ErrEmpty is returned by WritePacket for a zero-length packet.
+var ErrEmpty = errors.New("packet: empty packet")
+
+// ErrTooLarge is returned by WritePacket when the packet exceeds the configured
+// MTU or MaxPacket. An oversized packet is dropped, never fragmented.
+var ErrTooLarge = errors.New("packet: packet too large")
+
+// Stream is a packet-framing codec over a single io.ReadWriter. Each packet is
+// framed with a 2-byte big-endian length field (1..65535) followed by the raw
+// payload, written as a single Write so a tunnel.Conn frames it as one frame and
+// the read side consumes the prefix. The zero value is ready for use via NewStream.
+type Stream struct {
+	// mu serializes Writes so two packets are never interleaved on the wire.
+	mu sync.Mutex
+	rw io.ReadWriter
+	// mtu is the max WritePacket size; 0 means unlimited. Guarded by mu.
+	mtu int
+	// sent, recv and dropped count framed packets. They are updated with
+	// atomic ops so concurrent pumps can read them without the write lock.
+	sent    int64
+	recv    int64
+	dropped int64
+}
+
+// NewStream wraps rw as a packet stream.
+func NewStream(rw io.ReadWriter) *Stream {
+	return &Stream{rw: rw}
+}
+
+// SetMTU sets the maximum packet size WritePacket will frame. n in 1..MaxPacket
+// caps writes; n == 0 disables the cap. Values outside that range are clamped.
+func (s *Stream) SetMTU(n int) {
+	if n < 0 {
+		n = 0
+	}
+	if n > MaxPacket {
+		n = MaxPacket
+	}
+	s.mu.Lock()
+	s.mtu = n
+	s.mu.Unlock()
+}
+
+// MTU reports the currently configured packet cap (0 = unlimited).
+func (s *Stream) MTU() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.mtu
+}
+
+// Stats returns the number of packets written, read and dropped by the stream.
+func (s *Stream) Stats() (sent, recv, dropped int64) {
+	return atomic.LoadInt64(&s.sent), atomic.LoadInt64(&s.recv), atomic.LoadInt64(&s.dropped)
+}
+
+// Close closes the stream's underlying writer if it is an io.Closer, unblocking
+// any pending ReadPacket. It is a no-op when rw is not a Closer.
+func (s *Stream) Close() error {
+	if c, ok := s.rw.(io.Closer); ok {
+		return c.Close()
+	}
+	return nil
+}
+
+// WritePacket frames pkt and writes it in a single Write. It returns ErrEmpty
+// for a zero-length packet, ErrTooLarge if pkt exceeds the MTU or MaxPacket (with
+// no partial frame emitted), or an I/O error from the underlying writer.
+func (s *Stream) WritePacket(pkt []byte) error {
+	if len(pkt) == 0 {
+		return ErrEmpty
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if mtu := s.mtu; mtu > 0 && len(pkt) > mtu {
+		atomic.AddInt64(&s.dropped, 1)
+		return fmt.Errorf("%w: %d > mtu %d", ErrTooLarge, len(pkt), mtu)
+	}
+	if len(pkt) > MaxPacket {
+		atomic.AddInt64(&s.dropped, 1)
+		return fmt.Errorf("%w: %d > %d", ErrTooLarge, len(pkt), MaxPacket)
+	}
+	frame := make([]byte, framePrefixLen+len(pkt))
+	binary.BigEndian.PutUint16(frame[:2], uint16(len(pkt)))
+	copy(frame[framePrefixLen:], pkt)
+	if _, err := s.rw.Write(frame); err != nil {
+		return err
+	}
+	atomic.AddInt64(&s.sent, 1)
+	return nil
+}
+
+// ReadPacket reads one framed packet into buf, returning at most len(buf) bytes.
+// It returns io.EOF when the peer ends the stream cleanly, ErrProtocol on a
+// zero-length declared frame or a short read, and I/O errors otherwise.
+func (s *Stream) ReadPacket(buf []byte) ([]byte, error) {
+	var prefix [framePrefixLen]byte
+	if _, err := io.ReadFull(s.rw, prefix[:]); err != nil {
+		// A clean EOF (peer closed with no bytes to read) ends the stream; a
+		// partial prefix is a truncated frame and treated as protocol error.
+		if err == io.EOF {
+			return nil, io.EOF
+		}
+		return nil, fmt.Errorf("%w: length prefix: %v", ErrProtocol, err)
+	}
+	length := int(binary.BigEndian.Uint16(prefix[:]))
+	if length == 0 {
+		// Zero-length frame: the stream is then unusable.
+		return nil, ErrProtocol
+	}
+	payload := make([]byte, length)
+	if _, err := io.ReadFull(s.rw, payload); err != nil {
+		return nil, fmt.Errorf("%w: payload: %v", ErrProtocol, err)
+	}
+	n := copy(buf, payload)
+	atomic.AddInt64(&s.recv, 1)
+	return buf[:n], nil
+}
