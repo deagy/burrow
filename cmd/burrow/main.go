@@ -238,6 +238,8 @@ func newRootCommand(ctx context.Context, stdin io.Reader, stdout, stderr io.Writ
 	root.AddCommand(
 		newServeCommand(ctx, shared, stdin, stdout, stderr),
 		newDialCommand(ctx, shared, stdin, stdout, stderr),
+		newUpCommand(ctx, stdin, stdout, stderr),
+		newDownCommand(stderr),
 		newSeedSourceCommand(ctx, shared, stderr),
 		newKeygenCommand(stderr),
 		newIdentityKeygenCommand(stderr),
@@ -707,6 +709,11 @@ type daemonRunner struct {
 	// lf carries the v2 lifecycle policy (--rekey-max, --idle-timeout).
 	// Every v2 session monitor reads it; v1 sessions never see it.
 	lf *lifecycleFlags
+	// prefix is the interface prefix the session's network-info record
+	// carries: the conf path's [Interface].Address prefix on a `up`-started
+	// daemon, and 0 (no guidance) on the flag path, which does not own the
+	// device network.
+	prefix int
 	// evidenceMu serializes concurrent session appends so records never interleave.
 	evidenceMu sync.Mutex
 
@@ -1133,9 +1140,10 @@ func (r *daemonRunner) openPacketSession(c *tunnel.Conn, id, remote, clientID st
 	// client's assigned tun_ip, the interface prefix, and the effective MTU.
 	// It is one sealed data frame, written before Register starts the session
 	// pumps so no downlink packet can precede it. A flag-path server (no conf
-	// Address) sends prefix = 0 (no subnet guidance). A write failure ends the
-	// session, since it precedes any recoverable state.
-	if err := writeNetinfoRecord(c, tunIP, 0, r.mtu); err != nil {
+	// Address) sends prefix = 0 (no subnet guidance); a `up`-started daemon
+	// sends the prefix of its conf [Interface].Address. A write failure ends
+	// the session, since it precedes any recoverable state.
+	if err := writeNetinfoRecord(c, tunIP, r.prefix, r.mtu); err != nil {
 		return fail(fmt.Errorf("netinfo record: %w", err), "")
 	}
 

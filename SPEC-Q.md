@@ -1,7 +1,7 @@
 ---
 created: 2026-11-17
 updated: 2026-11-17
-status: in progress — Q0 lanes landed (T-Q01–T-Q03); up/down (T-Q04) and docs/gate (T-Q05) pending
+status: in progress — T-Q01–T-Q04 landed (record, conf, runner, up/down); docs + root-gated test + final gate (T-Q05) pending
 project: burrow
 phase: Q
 parent: SPEC.md
@@ -259,13 +259,13 @@ Status is `verified` when the implementation exists and a PASS row is recorded.
 | AC-Q1 | T-Q02 | `TestConfParse`/`TestConfValidation`/`TestConfErrorFormat`/`TestConfComments`/`TestConfCaseInsensitive` green under `-race`, orchestrator re-run | verified |
 | AC-Q2 | T-Q01 | `TestNetinfoCodec`/`TestNetinfoRejectPaths`/`TestNetinfoWireOrder` green under `-race`, orchestrator re-run | verified |
 | AC-Q3 | T-Q01 | `TestStdioNoNetinfoRecord` + `TestTunFlagPathLogsNetinfo` (both prefix forms) green, full suite re-run | verified |
-| AC-Q4 | T-Q04 | pending | pending |
-| AC-Q5 | T-Q04 | pending | pending |
-| AC-Q6 | T-Q03, T-Q04 | pending | pending |
-| AC-Q7 | T-Q03, T-Q04 | pending | pending |
-| AC-Q8 | T-Q04 | pending | pending |
-| AC-Q9 | T-Q04, T-Q05 | pending | pending |
-| AC-Q10 | T-Q04 | pending | pending |
+| AC-Q4 | T-Q04 | `TestUpClientAppliesCommands` (6-command apply + teardown sequence pinned) + `TestUpClientMismatch` (0 opens, 0 commands) green under `-race`, orchestrator re-run 3× | verified |
+| AC-Q5 | T-Q04 | `TestUpServerLoopback` (two v2 clients, exact apply sequence) + `TestUpServerSendsPrefix` (prefix=24 client-side) green, orchestrator re-run | verified |
+| AC-Q6 | T-Q03, T-Q04 | `TestUpDefaultRouteGuard` both subtests (order pinned; malformed route-get aborts before device open) green, orchestrator re-run | verified |
+| AC-Q7 | T-Q03, T-Q04 | `TestUpRollback` (step-2 failure → LIFO undo walk + link down + device closed) green; `TestTunHookLifecycle` still green in full suite | verified |
+| AC-Q8 | T-Q04 | `TestDownIdempotent` (3 subtests, exactly one command, exit 0) green, orchestrator re-run | verified |
+| AC-Q9 | T-Q04, T-Q05 | `TestUpDryRunClient` (real loopback daemon, applyCount()==0) + `TestUpDryRunServer` (unbound Listen, exit 0) green; root-gated real-`ip` case lands with T-Q05 | verified |
+| AC-Q10 | T-Q04 | `TestUpLifecycleKeys` (`state=rekey-timeout` eviction at 150 ms conf `RekeyMax`) green, orchestrator re-run | verified |
 | AC-Q11 | T-Q05 | pending | pending |
 | AC-Q12 | T-Q05 | pending | pending |
 

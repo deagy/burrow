@@ -1,0 +1,770 @@
+package main
+
+import (
+	"context"
+	"crypto/ed25519"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/netip"
+	"os"
+	"os/exec"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/deagy/burrow/auth"
+	"github.com/deagy/burrow/daemon"
+	"github.com/deagy/burrow/packet"
+	"github.com/deagy/burrow/tunnel"
+	"github.com/spf13/cobra"
+)
+
+// up.go is the Phase Q wg-quick-style CLI: `burrow up CONF` and `burrow down
+// CONF`. The mode comes from the conf section present ([Server] client,
+// [Daemon] server), never from argv. The client flow authenticates against
+// the daemon, reads the network-info record from the session, and applies the
+// resolved device configuration through a netconfRunner; the server flow
+// applies the conf's [Interface] state and then runs the same authenticated
+// daemon serve loop the flag path runs, carrying the conf Address prefix into
+// every session's record.
+//
+// The flows take seams instead of touching the world directly: the runner
+// (production execRunner, test recorder, dry-run printer), the device-open
+// function, and the egress resolver for the default-route guard. Every
+// applied command is logged by the runner and undone in LIFO order, either
+// through the deferred teardown at session end or on an apply failure;
+// teardown errors are logged and never fatal, an apply failure exits
+// non-zero.
+
+// confModeClient and confModeServer name the two conf shapes.
+const (
+	confModeClient = "client"
+	confModeServer = "server"
+)
+
+// defaultRouteCIDR is the AllowedIPs entry that triggers the default-route
+// guard (endpoint /32 via the pre-session egress, then default dev tun).
+const defaultRouteCIDR = "0.0.0.0/0"
+
+// dryRunEgressPlaceholder stands in for the egress interface in dry-run
+// output, where no command runs and the real egress is therefore unknown.
+const dryRunEgressPlaceholder = "<egress>"
+
+// The conf format has no key for the auth-exchange and pool-dial timeouts, so
+// the conf path applies the same defaults the flags carry: unset (zero) means
+// the flag default, not "disabled".
+const (
+	upAuthTimeout = 10 * time.Second // mirrors --auth-timeout (main.go)
+	upDialTimeout = 10 * time.Second // mirrors --dial-timeout (main.go)
+)
+
+// newUpCommand builds `burrow up [--dry-run] CONF`.
+func newUpCommand(ctx context.Context, stdin io.Reader, stdout, stderr io.Writer) *cobra.Command {
+	var dryRun bool
+	cmd := &cobra.Command{
+		Use:   "up CONF",
+		Short: "Bring up a burrow VPN from a conf file",
+		Long: `up reads a wg-quick-flavored conf file and brings up one burrow VPN in the
+foreground. The mode comes from the conf: an [Server] section makes this side a
+packet-plane client (dial, authenticate, read the assignment record, configure
+the device, forward packets); a [Daemon] section makes it the authenticated
+daemon (configure the device, then serve sessions exactly like serve --daemon).
+
+The conf path is the only path that runs ip commands; the serve/dial flag path
+never touches network state. Every applied command is logged and undone in
+reverse order when a later step fails or when the session ends, and
+SIGINT/SIGTERM trigger the same drain and teardown.
+
+--dry-run performs the client handshake against the daemon (consuming one
+session slot) and prints the exact command sequence with resolved values to
+stdout; for a server conf it prints the device commands from the conf values
+without binding. It opens no device, runs no command, runs no hook, and
+changes nothing.`,
+		Args: cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return runUp(ctx, stdin, args[0], dryRun, stdout, stderr)
+		},
+	}
+	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "print the resolved command sequence without opening a device or running any command")
+	return cmd
+}
+
+// newDownCommand builds `burrow down CONF`.
+func newDownCommand(stderr io.Writer) *cobra.Command {
+	return &cobra.Command{
+		Use:   "down CONF",
+		Short: "Tear down the interface of a burrow conf",
+		Long: `down reads the conf file and runs exactly one command: ip link set <tun> down,
+where <tun> is the conf's [Interface].Tun. It is idempotent by construction: a
+missing interface (burrow owns the TUN fd, and closing it destroyed the device
+with its addresses and routes when the process ended) logs a notice and still
+exits 0. down runs no other commands and never contacts the daemon.`,
+		Args: cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return runDown(args[0], stderr, newExecRunner(stderr))
+		},
+	}
+}
+
+// confModeOf decides which loader to run by scanning the section headers, so
+// a mode-specific loader error never masks the real section problem. A file
+// parse failure is returned as-is: it is fatal either way. Two or neither
+// mode section is fatal per the conf contract.
+func confModeOf(path string) (string, error) {
+	sections, err := parseINI(path)
+	if err != nil {
+		return "", err
+	}
+	hasServer, hasDaemon := false, false
+	for _, s := range sections {
+		switch strings.ToLower(s.name) {
+		case "server":
+			hasServer = true
+		case "daemon":
+			hasDaemon = true
+		}
+	}
+	switch {
+	case hasServer && hasDaemon:
+		return "", fmt.Errorf("conf: %s: exactly one of [Server] or [Daemon] is required", path)
+	case hasServer:
+		return confModeClient, nil
+	case hasDaemon:
+		return confModeServer, nil
+	default:
+		return "", fmt.Errorf("conf: %s: exactly one of [Server] or [Daemon] is required", path)
+	}
+}
+
+// runUp parses the conf, decides the mode, and runs the matching flow with
+// the production seams: execRunner on stderr (a dry-run prints to stdout
+// instead), the real TUN opener, and the real egress lookup.
+func runUp(ctx context.Context, stdin io.Reader, path string, dryRun bool, stdout, stderr io.Writer) error {
+	var run netconfRunner = newExecRunner(stderr)
+	if dryRun {
+		run = newDryRunRunner(stdout)
+	}
+	mode, err := confModeOf(path)
+	if err != nil {
+		return err
+	}
+	switch mode {
+	case confModeClient:
+		cc, err := LoadClientConf(path)
+		if err != nil {
+			return err
+		}
+		return upClient(ctx, cc, stdout, stderr, run, openTunDevice, nil, dryRun)
+	case confModeServer:
+		sc, err := LoadServerConf(path)
+		if err != nil {
+			return err
+		}
+		return upServer(ctx, stdin, sc, stdout, stderr, run, openTunDevice, dryRun)
+	default:
+		return fmt.Errorf("conf: %s: unknown conf mode %q", path, mode)
+	}
+}
+
+// runDown parses either conf shape, requires [Interface].Tun, and runs the
+// single idempotent teardown command through the runner. Any command failure
+// (the usual case: the interface does not exist) logs the not-present notice;
+// the exit status is 0 either way, per the down contract.
+func runDown(path string, stderr io.Writer, run netconfRunner) error {
+	mode, err := confModeOf(path)
+	if err != nil {
+		return err
+	}
+	tunName, err := downTunName(path, mode)
+	if err != nil {
+		return err
+	}
+	if err := run.apply([]string{"ip", "link", "set", tunName, "down"}); err != nil {
+		fmt.Fprintf(stderr, "down: interface %s not present\n", tunName)
+	}
+	return nil
+}
+
+// downTunName loads the conf in its detected mode and returns [Interface].Tun.
+func downTunName(path, mode string) (string, error) {
+	if mode == confModeClient {
+		cc, err := LoadClientConf(path)
+		if err != nil {
+			return "", err
+		}
+		return cc.tun.name, nil
+	}
+	sc, err := LoadServerConf(path)
+	if err != nil {
+		return "", err
+	}
+	return sc.tun.name, nil
+}
+
+// warnPolicyDowngrade prints the startup warning for an explicit otp/plain
+// conf policy. The conf format has no --experimental key: the warning is the
+// documented opt-in (SPEC-Q.md policy tables).
+func warnPolicyDowngrade(policy string, explicit bool, w io.Writer) {
+	if explicit && (policy == "otp" || policy == "plain") {
+		fmt.Fprintf(w, "warning: conf policy %q is a downgrade from the default aesgcm; it authenticates nothing on its own\n", policy)
+	}
+}
+
+// parseEgressDevice extracts the egress interface from `ip -o route get`
+// output: the token following the "dev" keyword on the first line that has
+// one. Minimal by design (SPEC-Q.md risk 2): an output without a usable dev
+// field is an error, and the up flow aborts before any mutation.
+func parseEgressDevice(out string) (string, error) {
+	for _, line := range strings.Split(out, "\n") {
+		fields := strings.Fields(line)
+		for i, f := range fields {
+			if f == "dev" && i+1 < len(fields) {
+				return fields[i+1], nil
+			}
+		}
+	}
+	return "", errors.New("no dev <iface> field in route get output")
+}
+
+// defaultEgress is the production egress resolver: it runs
+// `ip -o route get <host>` directly (the runner's apply does not expose
+// command output) and parses the egress interface out of it. The route-get
+// command itself is applied and logged through the runner by the flows, so
+// the operator sees one netconf line for the probe.
+func defaultEgress(ctx context.Context, host string) (string, error) {
+	path, err := exec.LookPath("ip")
+	if err != nil {
+		return "", errors.New(`up: egress lookup: "ip" not found on PATH`)
+	}
+	cctx, cancel := context.WithTimeout(ctx, commandTimeout)
+	defer cancel()
+	c := exec.CommandContext(cctx, path, "-o", "route", "get", host)
+	c.Env = os.Environ()
+	var out combinedBuffer
+	c.Stdout = &out
+	c.Stderr = &out
+	if err := c.Run(); err != nil {
+		return "", fmt.Errorf("up: egress lookup for %s failed: ip route get: %w", host, err)
+	}
+	dev, perr := parseEgressDevice(string(out.bytes()))
+	if perr != nil {
+		return "", fmt.Errorf("up: egress lookup for %s: %w", host, perr)
+	}
+	return dev, nil
+}
+
+// endpointHostFrom returns the host part of a host:port endpoint value.
+func endpointHostFrom(addr string) (string, error) {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil || host == "" || port == "" {
+		return "", fmt.Errorf("up: endpoint %q is not host:port", addr)
+	}
+	return host, nil
+}
+
+// netcmd is one planned apply command with its undo partner. The flows build
+// the full plan once; dry-run prints it and the live paths apply it, so the
+// preview can never drift from what would actually run.
+type netcmd struct {
+	apply []string
+	undo  []string
+}
+
+// applyPlan applies the plan through the runner in order, pushing each undo
+// after its command succeeds (a nil undo registers nothing). The first
+// failure returns an error naming the failed command; the caller's deferred
+// teardown unwinds what was applied.
+//
+// The link-up command deliberately carries a nil undo: the spec's teardown
+// order is the route dels (LIFO), then addr del, then ip link set down last
+// (SPEC-Q.md step 9, the wg-quick delete idiom), so the link-down command is
+// run by the teardown itself, after the undo walk, not inside it.
+func applyPlan(run netconfRunner, undo *undoStack, plan []netcmd) error {
+	for _, c := range plan {
+		if err := run.apply(c.apply); err != nil {
+			return fmt.Errorf("up: %s: %w", shlexJoin(c.apply), err)
+		}
+		if undo != nil && c.undo != nil {
+			undo.Push(c.undo)
+		}
+	}
+	return nil
+}
+
+// linkDown is the final teardown command, run after the undo walk in both
+// flows and logged through the runner; its failure is logged and ignored.
+func linkDown(run netconfRunner, name string) {
+	_ = run.apply([]string{"ip", "link", "set", name, "down"})
+}
+
+// printDryRunPlan prints the plan as up[dry-run] lines on stdout, one per
+// planned command, in the order the live path would apply them.
+func printDryRunPlan(w io.Writer, plan []netcmd) {
+	for _, c := range plan {
+		fmt.Fprintf(w, "up[dry-run]: %s\n", shlexJoin(c.apply))
+	}
+}
+
+// egressResolver looks up the pre-session egress interface for the
+// default-route guard. A resolver error is fatal before the device opens:
+// applying a default-route guard without knowing the egress would lock the
+// operator out.
+type egressResolver func(ctx context.Context, host string) (string, error)
+
+// upClient runs the conf-path client flow. The seams let the tests pin the
+// applied-command sequence without root: run is the netconf runner, openDev
+// the device opener, and resolveEgress the egress lookup (nil selects the
+// production lookup). dryRun opens no device, runs no command beyond the
+// handshake against the daemon, runs no hook, and mutates nothing.
+func upClient(ctx context.Context, cc *clientConf, stdout, stderr io.Writer,
+	run netconfRunner, openDev func(string) (tunDevice, error),
+	resolveEgress egressResolver, dryRun bool) error {
+
+	warnPolicyDowngrade(cc.shared.policy, cc.explicitPolicy, stderr)
+	ep := cc.endpoint
+	var pool []string
+	if ep.ports != "" {
+		p, err := tunnel.ParsePortPool(ep.host, ep.ports)
+		if err != nil {
+			return err
+		}
+		pool = p
+	} else if ep.addr == "" {
+		return fmt.Errorf("burrow: up requires an Endpoint or a Ports pool")
+	}
+
+	// The identity file is read before the socket opens: a missing or
+	// malformed identity is a parse-stage failure (step 1 of the contract).
+	identitySeed, err := os.ReadFile(cc.auth.identityFile)
+	if err != nil {
+		return fmt.Errorf("read identity-file: %w", err)
+	}
+	if len(identitySeed) != ed25519.SeedSize {
+		return fmt.Errorf("burrow: --identity-file must hold exactly %d bytes, got %d", ed25519.SeedSize, len(identitySeed))
+	}
+
+	if resolveEgress == nil {
+		resolveEgress = defaultEgress
+	}
+
+	// Step 2: dial and run the v2 handshake with plane=packet. The session
+	// keeps the caller's context; only a pool attempt is bounded by the dial
+	// timeout, exactly like the flag path.
+	nc, err := dialUpConn(ctx, cc.shared.net, ep.addr, cc.shared.dialTimeout, pool)
+	if err != nil {
+		return err
+	}
+	// The conf format carries no auth-timeout key, so an unset (zero) value
+	// takes the flag default rather than "disabled", matching the flags.
+	authTimeout := cc.shared.authTimeout
+	if authTimeout == 0 {
+		authTimeout = upAuthTimeout
+	}
+	sess, err := auth.ClientEstablish(ctx, nc, auth.ClientConfig{
+		ClientID:       cc.auth.clientID,
+		PrivateKeySeed: identitySeed,
+		Timeout:        authTimeout,
+		Mode:           "packet",
+	})
+	if err != nil {
+		_ = nc.Close()
+		return fmt.Errorf("auth: %w", err)
+	}
+	c, err := tunnel.NewConnWithPolicy(nc, tunnel.NewPolicy(), cc.shared.policy, sess.Seed, true)
+	auth.Zeroize(sess)
+	if err != nil {
+		_ = nc.Close()
+		return err
+	}
+	defer c.Close()
+	c.SetReadTimeout(cc.shared.readTimeout)
+	c.SetWriteTimeout(cc.shared.writeTimeout)
+
+	// Start the cancellation path before Handshake so a signal can
+	// force-close the transport and unblock a stuck handshake.
+	go func() {
+		<-ctx.Done()
+		_ = c.CloseTransport()
+	}()
+
+	if len(pool) > 0 {
+		selected := ""
+		if ra := c.RemoteAddr(); ra != nil {
+			selected = ra.String()
+		}
+		fmt.Fprintf(stderr, "dialing pool %s [tcp] selected %s policy=%s auth=mlkem-1024 client=%s\n",
+			strings.Join(pool, ","), selected, cc.shared.policy, cc.auth.clientID)
+	} else {
+		fmt.Fprintf(stderr, "dialing %s [%s] policy=%s auth=mlkem-1024 client=%s\n",
+			ep.addr, cc.shared.net, cc.shared.policy, cc.auth.clientID)
+	}
+	if err := c.Handshake(); err != nil {
+		if ctx.Err() != nil {
+			return nil
+		}
+		return fmt.Errorf("handshake: %w", err)
+	}
+	c.SetSeed(nil)
+	if err := c.SetRekeyBinder(composeRekeyBinder(sess.ServerKeyFingerprint, sess.ClientID, sess.Mode)); err != nil {
+		return fmt.Errorf("rekey binder: %w", err)
+	}
+
+	// Step 3: read and validate the network-info record, then resolve the
+	// device configuration from it.
+	rec, err := decodeNetinfo(c)
+	if err != nil {
+		return err
+	}
+	prefixStr := "none"
+	if rec.prefix > 0 {
+		prefixStr = strconv.Itoa(rec.prefix)
+	}
+	fmt.Fprintf(stderr, "netinfo client=%s ip=%s prefix=%s mtu=%d\n",
+		cc.auth.clientID, rec.tunIP.String(), prefixStr, rec.mtu)
+
+	assigned := rec.tunIP
+	if cc.addressSet && cc.address.Compare(assigned) != 0 {
+		return fmt.Errorf("address mismatch: conf %s, server assigned %s", cc.address, assigned)
+	}
+	mtu := rec.mtu
+	maxMTU := tunnel.MaxFrame - c.Overhead() - 2 // the packet codec's 2-byte length prefix
+	if mtu > maxMTU {
+		return fmt.Errorf("burrow: assigned mtu %d exceeds %d for policy %q (MaxFrame %d - overhead %d)",
+			mtu, maxMTU, cc.shared.policy, tunnel.MaxFrame, c.Overhead())
+	}
+	routes := cc.allowedIPs
+	if routes == nil {
+		bits := 32
+		if rec.prefix > 0 {
+			bits = rec.prefix
+		}
+		routes = []netip.Prefix{netip.PrefixFrom(assigned, bits)}
+	}
+	routeStrs := make([]string, 0, len(routes))
+	needsDefault := false
+	for _, p := range routes {
+		routeStrs = append(routeStrs, p.String())
+		if p.String() == defaultRouteCIDR {
+			needsDefault = true
+		}
+	}
+
+	// The endpoint address the default-route guard pins a /32 for.
+	endpoint := ep.addr
+	if endpoint == "" {
+		endpoint = pool[0]
+	}
+	endpointIP, _, herr := net.SplitHostPort(endpoint)
+	if needsDefault {
+		if herr != nil {
+			return fmt.Errorf("up: endpoint %q is not host:port", endpoint)
+		}
+	}
+
+	// Device name: the conf name in dry-run (no device opens), the opened
+	// device's name in the live path.
+	name := cc.tun.name
+
+	// Step 4: resolve the pre-session egress before the device opens. The
+	// probe goes through the runner so it is logged (and printed in
+	// dry-run); the value comes from the resolver, which is never called in
+	// dry-run: no command runs there, so the placeholder stands in.
+	var egress string
+	if needsDefault {
+		host, err := endpointHostFrom(endpoint)
+		if err != nil {
+			return err
+		}
+		if err := run.apply([]string{"ip", "-o", "route", "get", host}); err != nil {
+			return fmt.Errorf("up: egress lookup for %s failed: %w", host, err)
+		}
+		if dryRun {
+			egress = dryRunEgressPlaceholder
+		} else {
+			egress, err = resolveEgress(ctx, host)
+			if err != nil {
+				return err
+			}
+		}
+	}
+
+	// Build the apply plan (step 6): address, link, each AllowedIPs route in
+	// conf order, then for the default route the endpoint /32 via the
+	// pre-session egress and finally default dev tun.
+	plan := []netcmd{
+		{
+			apply: []string{"ip", "addr", "add", assigned.String() + "/32", "dev", name},
+			undo:  []string{"ip", "addr", "del", assigned.String() + "/32", "dev", name},
+		},
+		{apply: []string{"ip", "link", "set", name, "up", "mtu", strconv.Itoa(mtu)}},
+	}
+	for _, p := range routes {
+		if p.String() == defaultRouteCIDR {
+			continue
+		}
+		plan = append(plan, netcmd{
+			apply: []string{"ip", "route", "add", p.String(), "dev", name},
+			undo:  []string{"ip", "route", "del", p.String(), "dev", name},
+		})
+	}
+	if needsDefault {
+		plan = append(plan,
+			netcmd{
+				apply: []string{"ip", "route", "add", endpointIP + "/32", "dev", egress},
+				undo:  []string{"ip", "route", "del", endpointIP + "/32", "dev", egress},
+			},
+			netcmd{
+				apply: []string{"ip", "route", "add", "default", "dev", name},
+				undo:  []string{"ip", "route", "del", "default", "dev", name},
+			},
+		)
+	}
+
+	if dryRun {
+		fmt.Fprintf(stdout, "up[dry-run]: tun=%s address=%s/32 mtu=%d prefix=%s routes=%s\n",
+			name, assigned, mtu, prefixStr, strings.Join(routeStrs, ","))
+		printDryRunPlan(stdout, plan)
+		return nil
+	}
+
+	// Step 5: open the device, then register the deferred LIFO teardown
+	// (step 9) before anything can fail: DownCmd first, then the undo walk
+	// (route del per added route in reverse, addr del), then ip link set
+	// down last, then device close. Teardown errors are logged by the
+	// runner and the hook logger and never fatal. The DownCmd hook runs only
+	// when the UpCmd phase was reached and succeeded, matching the Phase O
+	// semantics.
+	dev, err := openDev(cc.tun.name)
+	if err != nil {
+		return err
+	}
+	name = dev.Name()
+	upDone := cc.tun.upCmd == ""
+	undoWalk := newUndoStack(run)
+	defer func() {
+		if cc.tun.downCmd != "" && upDone {
+			_ = runHook(stderr, "down", cc.tun.downCmd, name)
+		}
+		undoWalk.Undo()
+		linkDown(run, name)
+		_ = dev.Close()
+	}()
+
+	if err := applyPlan(run, undoWalk, plan); err != nil {
+		return err
+	}
+
+	// Step 7: the UpCmd hook after the device state is applied and before
+	// traffic; a failure unwinds through the deferred teardown.
+	if cc.tun.upCmd != "" {
+		if err := runHook(stderr, "up", cc.tun.upCmd, name); err != nil {
+			return err
+		}
+		upDone = true
+	}
+
+	// Step 8: the Phase P client lifecycle and the packet forwarder, to
+	// session end.
+	sctx, cancelSession := context.WithCancel(ctx)
+	defer cancelSession()
+	stopLifecycle := startClientLifecycle(sctx, cancelSession, c, cc.life, cc.auth.clientID, stderr)
+	defer stopLifecycle()
+
+	st := packet.NewStream(c)
+	st.SetMTU(mtu)
+	ferr := packet.ForwardClient(sctx, dev, st)
+	if sctx.Err() != nil {
+		return nil
+	}
+	return ferr
+}
+
+// dialUpConn dials the conf's endpoint or port pool with the same raw-dial
+// semantics as the flag path: the pool attempt is bounded by the dial
+// timeout, the session itself keeps the caller's context. A zero timeout
+// takes the flag default.
+func dialUpConn(ctx context.Context, netName, addr string, dialTimeout time.Duration, pool []string) (net.Conn, error) {
+	if dialTimeout == 0 {
+		dialTimeout = upDialTimeout
+	}
+	if len(pool) > 0 {
+		dctx := ctx
+		var cancel context.CancelFunc
+		if dialTimeout > 0 {
+			dctx, cancel = context.WithTimeout(ctx, dialTimeout)
+			defer cancel()
+		}
+		return tunnel.DialRawPoolContext(dctx, "tcp", pool, dialTimeout)
+	}
+	return tunnel.DialRawContext(ctx, netName, addr, dialTimeout)
+}
+
+// upServer runs the conf-path server flow: apply the conf's [Interface]
+// state to the device, then serve the authenticated daemon loop identical to
+// the flag path, with the conf Address prefix carried into every session's
+// network-info record. dryRun prints the device commands from the conf
+// values without binding a listener or opening a device.
+func upServer(ctx context.Context, stdin io.Reader, sc *serverConf, stdout, stderr io.Writer,
+	run netconfRunner, openDev func(string) (tunDevice, error), dryRun bool) error {
+
+	warnPolicyDowngrade(sc.shared.policy, sc.explicitPolicy, stderr)
+	ep := sc.endpoint
+	var pool []string
+	if ep.ports != "" {
+		p, err := tunnel.ParsePortPool(ep.host, ep.ports)
+		if err != nil {
+			return err
+		}
+		pool = p
+	} else if ep.addr == "" {
+		return fmt.Errorf("burrow: up requires a Listen address or a Ports pool")
+	}
+
+	// The key ring loads before any bind or mutation: a missing or
+	// unreadable file must not leave a configured device behind.
+	keyRing, err := auth.LoadKeyRing(sc.auth.clientKeyFile)
+	if err != nil {
+		return err
+	}
+	for _, id := range keyRing.IDs() {
+		if _, ok := keyRing.TunIP(id); !ok {
+			return fmt.Errorf("burrow: up requires a tun_ip for every key ring entry; %q has none", id)
+		}
+	}
+
+	addrStr := sc.address.String()
+	if dryRun {
+		fmt.Fprintf(stdout, "up[dry-run]: tun=%s address=%s mtu=%d\n", sc.tun.name, addrStr, sc.mtu)
+		printDryRunPlan(stdout, serverPlan(sc.tun.name, addrStr, sc.mtu))
+		return nil
+	}
+
+	dev, err := openDev(sc.tun.name)
+	if err != nil {
+		return err
+	}
+	name := dev.Name()
+	upDone := sc.tun.upCmd == ""
+	var packetSrv *packet.Server
+	undoWalk := newUndoStack(run)
+	// Deferred LIFO teardown: DownCmd first, then the undo walk (addr del,
+	// link down; the server applies no routes), then the packet server,
+	// which closes the device. Teardown errors are logged and never fatal.
+	defer func() {
+		if sc.tun.downCmd != "" && upDone {
+			_ = runHook(stderr, "down", sc.tun.downCmd, name)
+		}
+		undoWalk.Undo()
+		linkDown(run, name)
+		if packetSrv != nil {
+			_ = packetSrv.Close()
+		} else {
+			_ = dev.Close()
+		}
+	}()
+
+	if err := applyPlan(run, undoWalk, serverPlan(name, addrStr, sc.mtu)); err != nil {
+		return err
+	}
+	if sc.tun.upCmd != "" {
+		if err := runHook(stderr, "up", sc.tun.upCmd, name); err != nil {
+			return err
+		}
+		upDone = true
+	}
+
+	packetSrv = packet.NewServer(dev, packet.ServerOptions{QueueSize: sc.tun.queue})
+
+	authTimeout := sc.shared.authTimeout
+	if authTimeout == 0 {
+		authTimeout = upAuthTimeout
+	}
+	runner := &daemonRunner{
+		registry:     daemon.NewRegistry(sc.daemon.maxClients),
+		conns:        make(map[string]io.Closer),
+		policy:       sc.shared.policy,
+		mtu:          sc.mtu,
+		readTimeout:  sc.shared.readTimeout,
+		writeTimeout: sc.shared.writeTimeout,
+		keyRing:      keyRing,
+		authTimeout:  authTimeout,
+		evidenceFile: sc.shared.evidenceFile,
+		lf:           sc.life,
+		prefix:       sc.address.Bits(),
+		packetSrv:    packetSrv,
+		ctx:          ctx,
+		stdin:        &lockedReader{r: stdin},
+		stdout:       &lockedWriter{w: stdout},
+		log:          &lockedWriter{w: stderr},
+	}
+
+	// Same startup warning as the flag-path daemon: an idle-timeout below 3x
+	// the default client keepalive can evict a defaults-only client.
+	if sc.life.idleSet && sc.life.idleTimeout > 0 && sc.life.idleTimeout < 3*defaultClientKeepalive {
+		runner.logf("warning: --idle-timeout=%s is below 3x the default client --keepalive (30s); a default-rate keepalive client can be evicted as idle\n",
+			sc.life.idleTimeout)
+	}
+	if len(pool) > 0 {
+		runner.logf("daemon serving pool %s [tcp] policy=%s max_clients=%d handshake=v2\n",
+			strings.Join(pool, ","), sc.shared.policy, sc.daemon.maxClients)
+	} else {
+		runner.logf("daemon serving on %s [%s] policy=%s max_clients=%d handshake=v2\n",
+			ep.addr, sc.shared.net, sc.shared.policy, sc.daemon.maxClients)
+	}
+
+	// The serve loop, drain, and shutdown-timeout handling are identical to
+	// serveDaemonAuth, so SIGINT/SIGTERM (the caller's context) take the
+	// same drain -> teardown path as the flag-path daemon.
+	serveErrCh := make(chan error, 1)
+	go func() {
+		var err error
+		if len(pool) > 0 {
+			err = tunnel.ServeRawPoolContext(ctx, "tcp", pool, runner.handlerAuth)
+		} else {
+			err = tunnel.ServeRawContext(ctx, sc.shared.net, ep.addr, runner.handlerAuth)
+		}
+		serveErrCh <- err
+	}()
+
+	var serveErr error
+	served := false
+	select {
+	case serveErr = <-serveErrCh:
+		served = true
+	case <-ctx.Done():
+	}
+
+	runner.stopAccepting()
+	if ctx.Err() != nil {
+		runner.registry.SetDraining()
+		runner.logf("state=draining\n")
+		runner.drain(sc.daemon.shutdownTimeout)
+	}
+
+	if !served {
+		select {
+		case serveErr = <-serveErrCh:
+		case <-time.After(serveReturnWait):
+		}
+	}
+	if serveErr != nil && ctx.Err() == nil {
+		return serveErr
+	}
+	return nil
+}
+
+// serverPlan is the server's device apply plan: the conf Address CIDR on the
+// device (the conf carries the prefix), then the link up with the conf MTU.
+// The link-up undo is nil for the same reason as the client plan: teardown
+// runs ip link set down last, after the undo walk.
+func serverPlan(name, addrStr string, mtu int) []netcmd {
+	return []netcmd{
+		{
+			apply: []string{"ip", "addr", "add", addrStr, "dev", name},
+			undo:  []string{"ip", "addr", "del", addrStr, "dev", name},
+		},
+		{apply: []string{"ip", "link", "set", name, "up", "mtu", strconv.Itoa(mtu)}},
+	}
+}
