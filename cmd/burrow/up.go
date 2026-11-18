@@ -393,7 +393,7 @@ func upClient(ctx context.Context, cc *clientConf, stdout, stderr io.Writer,
 		_ = nc.Close()
 		return err
 	}
-	defer c.Close()
+	defer closeLogged(c, stderr)
 	c.SetReadTimeout(cc.shared.readTimeout)
 	c.SetWriteTimeout(cc.shared.writeTimeout)
 

@@ -214,9 +214,16 @@ func startClientLifecycle(ctx context.Context, cancel context.CancelFunc, c *tun
 			case softRekeyErr(err):
 				return ctx.Err() != nil
 			default:
+				// Log first: stop() releases the session and the CLI can
+				// return while this goroutine is still running, so the
+				// pinned line must be written before the close. A failed
+				// close is reported on a dedicated line after it (U2); a
+				// clean close adds nothing.
 				fmt.Fprintf(logw, "client=%s state=rekey-failed err=%v\n", clientID, err)
 				stop()
-				_ = c.Close()
+				if cerr := c.Close(); cerr != nil {
+					fmt.Fprintf(logw, "client=%s state=rekey-failed close-err=%v\n", clientID, cerr)
+				}
 				return true
 			}
 		}
@@ -225,9 +232,13 @@ func startClientLifecycle(ctx context.Context, cancel context.CancelFunc, c *tun
 		// releases the stdio forwarder and the packet plane's detach path.
 		checkDead := func() bool {
 			if dead > 0 && idleAge(c, sessionStart) > dead {
+				// Log before stop() for the same reason as doRekey: the
+				// pinned line must exist before the session is released.
 				fmt.Fprintf(logw, "client=%s state=liveness-timeout\n", clientID)
 				stop()
-				_ = c.Close()
+				if cerr := c.Close(); cerr != nil { // U2: report a failed close
+					fmt.Fprintf(logw, "client=%s state=liveness-timeout close-err=%v\n", clientID, cerr)
+				}
 				return true
 			}
 			return false
@@ -369,7 +380,12 @@ func startSessionMonitor(ctx context.Context, cancel context.CancelFunc, logf fu
 			if lf.rekeyMax > 0 && age > 2*lf.rekeyMax {
 				m.setReason("rekey-timeout")
 				cancel()
-				_ = c.Close()
+				// U2: an eviction close error is logged on its own line
+				// (the close itself stays best-effort); a clean close adds
+				// nothing, so every pinned session line stays byte-identical.
+				if cerr := c.Close(); cerr != nil {
+					logf("session=%s client=%s state=rekey-timeout close-err=%v\n", id, clientID, cerr)
+				}
 				return
 			}
 			if lf.rekeyMax > 0 && !askPending && (age > lf.rekeyMax || c.FramesSinceKey() > rekeyFrameLimit) {
@@ -382,7 +398,9 @@ func startSessionMonitor(ctx context.Context, cancel context.CancelFunc, logf fu
 			if lf.idleTimeout > 0 && idleAge(c, sessionStart) > lf.idleTimeout {
 				m.setReason("idle-timeout")
 				cancel()
-				_ = c.Close()
+				if cerr := c.Close(); cerr != nil { // U2: see rekey-timeout above
+					logf("session=%s client=%s state=idle-timeout close-err=%v\n", id, clientID, cerr)
+				}
 				return
 			}
 		}

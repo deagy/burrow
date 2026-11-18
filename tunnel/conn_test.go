@@ -3247,3 +3247,101 @@ func TestControlPumpAnswersPingAfterEOFFrame(t *testing.T) {
 		t.Fatalf("post-EOF answer opcode = 0x%02x, want opPong 0x%02x", frame[8], opPong)
 	}
 }
+
+// closeTrap is a transport whose frame writes and physical close can each be
+// made to fail independently, so Close()'s first-error classification is
+// observable without racing a real socket.
+type closeTrap struct {
+	writesLeft int // successful Write calls before writes start failing
+	writeErr   error
+	closeErr   error
+	writes     int
+	closes     int
+}
+
+func (ct *closeTrap) Read(p []byte) (int, error) { return 0, io.EOF }
+
+func (ct *closeTrap) Write(p []byte) (int, error) {
+	ct.writes++
+	if ct.writes > ct.writesLeft {
+		return 0, ct.writeErr
+	}
+	return len(p), nil
+}
+
+func (ct *closeTrap) Close() error {
+	ct.closes++
+	return ct.closeErr
+}
+
+func newTrapConn(t *testing.T, trap *closeTrap) *Conn {
+	t.Helper()
+	cipher, err := NewPolicy().Make("plain", nil)
+	if err != nil {
+		t.Fatalf("Make: %v", err)
+	}
+	c, err := NewConn(trap, cipher, true)
+	if err != nil {
+		t.Fatalf("NewConn: %v", err)
+	}
+	return c
+}
+
+// TestCloseReturnsFirstClosePathError pins U2: Close reports the first
+// close-path error, the classified CloseWrite error outranks a plain
+// transport-close error, and a second Close reports the same first end.
+func TestCloseReturnsFirstClosePathError(t *testing.T) {
+	writeErr := errors.New("eof frame write failed")
+	closeErr := errors.New("socket close failed")
+
+	t.Run("closewrite failure surfaces", func(t *testing.T) {
+		trap := &closeTrap{writesLeft: 0, writeErr: writeErr}
+		c := newTrapConn(t, trap)
+		if err := c.Close(); !errors.Is(err, writeErr) {
+			t.Fatalf("Close = %v, want %v", err, writeErr)
+		}
+		if err := c.Close(); !errors.Is(err, writeErr) {
+			t.Fatalf("second Close = %v, want remembered %v", err, writeErr)
+		}
+		if trap.closes != 1 {
+			t.Fatalf("transport closed %d times, want 1", trap.closes)
+		}
+	})
+
+	t.Run("transport close failure surfaces when closewrite succeeds", func(t *testing.T) {
+		trap := &closeTrap{writesLeft: 1 << 20, closeErr: closeErr}
+		c := newTrapConn(t, trap)
+		if err := c.Close(); !errors.Is(err, closeErr) {
+			t.Fatalf("Close = %v, want %v", err, closeErr)
+		}
+		if err := c.Close(); !errors.Is(err, closeErr) {
+			t.Fatalf("second Close = %v, want remembered %v", err, closeErr)
+		}
+	})
+
+	t.Run("closewrite classification wins over transport error", func(t *testing.T) {
+		trap := &closeTrap{writesLeft: 0, writeErr: writeErr, closeErr: closeErr}
+		c := newTrapConn(t, trap)
+		err := c.Close()
+		if !errors.Is(err, writeErr) {
+			t.Fatalf("Close = %v, want the CloseWrite error %v", err, writeErr)
+		}
+		if errors.Is(err, closeErr) {
+			t.Fatalf("Close leaked the transport error into a classified CloseWrite end: %v", err)
+		}
+	})
+
+	t.Run("clean double close stays nil", func(t *testing.T) {
+		trap := &closeTrap{writesLeft: 1 << 20}
+		c := newTrapConn(t, trap)
+		if err := c.Close(); err != nil {
+			t.Fatalf("first Close = %v, want nil", err)
+		}
+		if err := c.Close(); err != nil {
+			t.Fatalf("second Close = %v, want nil", err)
+		}
+		if trap.closes != 1 {
+			t.Fatalf("transport closed %d times, want 1", trap.closes)
+		}
+	})
+}

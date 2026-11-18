@@ -1,14 +1,15 @@
 package main
 
-// halfclose_test.go holds the Phase U AC-U1 proof: the close-semantics tests
-// for half-closed stdio sessions. Ports come from the Phase U range
-// 20700-20799 (phaseUAddr, following the phasePAddr/phaseTAddr allocation
-// pattern).
+// halfclose_test.go holds the Phase U close-semantics proofs: the AC-U1
+// half-closed stdio transfer, and the U1/U2 line-end append helpers. Ports
+// come from the Phase U range 20700-20799 (phaseUAddr, following the
+// phasePAddr/phaseTAddr allocation pattern).
 
 import (
 	"bytes"
 	"context"
 	"fmt"
+	"github.com/deagy/burrow/tunnel"
 	"io"
 	"net"
 	"path/filepath"
@@ -130,5 +131,29 @@ func TestHalfClosedStdioTransfer(t *testing.T) {
 	// peer that is still receiving its upload.
 	if s := cliLog.String(); strings.Contains(s, "state=liveness-timeout") || strings.Contains(s, "state=rekey-failed") {
 		t.Errorf("half-closed client invented a lifecycle failure:\n%s", s)
+	}
+}
+
+// TestCloseAndTruncatedFields pins the U1/U2 line-end append helpers: clean
+// ends append nothing (existing close lines stay byte-identical), truncation
+// appends state=truncated, and a non-nil Close error appends err=.
+func TestCloseAndTruncatedFields(t *testing.T) {
+	if got := truncatedField(nil); got != "" {
+		t.Errorf("truncatedField(nil) = %q, want empty", got)
+	}
+	if got := truncatedField(io.EOF); got != "" {
+		t.Errorf("truncatedField(io.EOF) = %q, want empty", got)
+	}
+	if got := truncatedField(tunnel.ErrTruncated); got != " state=truncated" {
+		t.Errorf("truncatedField(ErrTruncated) = %q", got)
+	}
+	if got := truncatedField(fmt.Errorf("wrapped: %w", tunnel.ErrTruncated)); got != " state=truncated" {
+		t.Errorf("truncatedField(wrapped ErrTruncated) = %q", got)
+	}
+	if got := closeErrField(nil); got != "" {
+		t.Errorf("closeErrField(nil) = %q, want empty", got)
+	}
+	if got := closeErrField(errDaemonStopping); got != " err=burrow: daemon is shutting down" {
+		t.Errorf("closeErrField(err) = %q", got)
 	}
 }

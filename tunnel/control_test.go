@@ -61,13 +61,14 @@ func TestPingCtxCancelled(t *testing.T) {
 	_ = c2
 }
 
-// TestPingAfterClose reports the dead transport.
+// TestPingAfterClose reports the dead transport. Close itself may legitimately
+// report a close-path error here — the peer never reads, so the EOF frame
+// write can time out — and under U2 Close surfaces exactly that first error,
+// which is the point; the assertion this test owns is that Ping fails after.
 func TestPingAfterClose(t *testing.T) {
 	c1, c2 := newPair(t, "aesgcm")
 	handshake(t, c1, c2)
-	if err := c1.Close(); err != nil {
-		t.Fatal(err)
-	}
+	_ = c1.Close()
 	if err := c1.Ping(context.Background()); err == nil {
 		t.Fatal("Ping after Close should fail")
 	}

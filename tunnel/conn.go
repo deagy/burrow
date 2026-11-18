@@ -144,6 +144,10 @@ type Conn struct {
 	// returns a non-ErrClosedPipe error on a double close). It is guarded by
 	// closeMu, not writeMu, so CloseTransport can unblock Handshake.
 	closed bool
+	// closeResult remembers the first error any Close() path produced
+	// (U2: close errors stop vanishing), guarded by closeMu, so repeated
+	// Close calls report the same first end instead of a later no-op's nil.
+	closeResult error
 	// frameOverhead is the cipher's byte overhead (0 for plain/otp, 28 for
 	// aesgcm), cached at NewConn from Cipher.Overhead() so a maxFrame-bounded
 	// caller can derive the per-frame plaintext budget. It is immutable for the
@@ -813,12 +817,26 @@ func (c *Conn) writeControlEOF() error {
 }
 
 // Close sends a best-effort EOF frame, then closes the underlying connection.
-// It is idempotent: the physical close is guarded by closeMu so a second Close
-// returns nil even over real TCP, where net.Conn.Close() yields a
-// non-ErrClosedPipe error on a double close.
+// It returns the FIRST close-path error it sees: a classified CloseWrite error
+// outranks a plain transport-close error, and the first Close's error is
+// remembered so a second Close reports the same end instead of nil. It stays
+// idempotent: the physical close is guarded by closeMu so a second Close does
+// not double-close the transport even over real TCP, where net.Conn.Close()
+// yields a non-ErrClosedPipe error on a double close.
 func (c *Conn) Close() error {
-	_ = c.CloseWrite() // best-effort EOF; takes writeMu
-	return c.CloseTransport()
+	err := c.CloseWrite() // best-effort EOF; takes writeMu
+	if terr := c.CloseTransport(); err == nil {
+		// The CloseWrite classification wins: the caller cares first whether
+		// the peer was told the stream ended, then whether the socket died.
+		err = terr
+	}
+	c.closeMu.Lock()
+	if c.closeResult == nil {
+		c.closeResult = err
+	}
+	first := c.closeResult
+	c.closeMu.Unlock()
+	return first
 }
 
 // CloseTransport closes the underlying connection without writing an EOF frame

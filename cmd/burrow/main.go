@@ -89,6 +89,26 @@ func truncatedField(err error) string {
 	return ""
 }
 
+// closeErrField returns the line-end ` err=%v` field (T7 append idiom) for a
+// non-nil Conn.Close error, so close-path failures stop vanishing; a clean
+// close keeps every close line byte-identical.
+func closeErrField(err error) string {
+	if err == nil {
+		return ""
+	}
+	return fmt.Sprintf(" err=%v", err)
+}
+
+// closeLogged closes the session Conn and reports a non-nil close error on
+// stderr: the client paths have no structured close lines, so a failing
+// Close() (half-closed or not) surfaces as one dedicated stderr line only
+// when it actually fails (U2).
+func closeLogged(c *tunnel.Conn, stderr io.Writer) {
+	if err := c.Close(); err != nil {
+		fmt.Fprintf(stderr, "burrow: session close: err=%v\n", err)
+	}
+}
+
 // resolveSeed derives the shared seed from the most specific source, in order:
 // --seed-file (raw bytes) > SEED_ENV (raw bytes) > --seed (hex). Reading from a
 // file or env avoids exposing the seed in the process table the way hex argv
@@ -631,7 +651,7 @@ func serve(ctx context.Context, addr string, pool []string, policy, net string, 
 	if err != nil {
 		return err
 	}
-	defer c.Close()
+	defer closeLogged(c, stderr)
 	c.SetReadTimeout(readTimeout)
 	c.SetWriteTimeout(writeTimeout)
 
@@ -1141,10 +1161,10 @@ func (r *daemonRunner) handlerAuth(nc net.Conn) error {
 		maxMTU -= 2 // the packet codec's 2-byte length prefix
 	}
 	if r.mtu > maxMTU {
-		_ = c.Close()
-		r.untrack(id)
 		err := fmt.Errorf("burrow: --mtu %d exceeds %d for policy %q (MaxFrame %d - overhead %d)",
 			r.mtu, maxMTU, r.policy, tunnel.MaxFrame, c.Overhead())
+		err = errors.Join(err, c.Close()) // U2: a failed close is logged, not dropped
+		r.untrack(id)
 		r.logf("session=%s remote=%s policy=%s state=rejected err=%v\n", id, remote, r.policy, err)
 		return err
 	}
@@ -1177,7 +1197,7 @@ func (r *daemonRunner) handlerAuth(nc net.Conn) error {
 		if ss != nil {
 			ss.Detach()
 		}
-		_ = c.Close()
+		err = errors.Join(err, c.Close()) // U2: a failed close is logged, not dropped
 		r.untrack(id)
 		r.logf("session=%s client=%s remote=%s policy=%s auth=mlkem-1024 fingerprint=%s state=rejected err=%v\n",
 			id, sess.ClientID, remote, r.policy, sess.ServerKeyFingerprint, err)
@@ -1201,7 +1221,9 @@ func (r *daemonRunner) handlerAuth(nc net.Conn) error {
 		if ss != nil {
 			ss.Detach()
 		}
-		_ = c.Close()
+		// Fold the Close outcome into the logged error (U2): a clean close
+		// changes nothing; a failed one stops vanishing.
+		err = errors.Join(err, c.Close())
 		r.untrack(id)
 		r.logf("session=%s client=%s policy=%s auth=mlkem-1024 fingerprint=%s state=stopped err=%v\n",
 			id, sess.ClientID, r.policy, sess.ServerKeyFingerprint, err)
@@ -1250,13 +1272,16 @@ func (r *daemonRunner) handlerAuth(nc net.Conn) error {
 			}
 		}
 		ss.Detach()
-		_ = c.Close()
+		// The session-end Close reports the FIRST close-path error (U2),
+		// including one remembered from an earlier eviction or drain Close,
+		// so a close failure can no longer vanish; it appends at line end.
+		cerr := c.Close()
 		st := ss.Stats()
 		r.untrackSession(id)
 		r.untrack(id)
 		r.registry.Remove(id)
-		r.logf("session=%s client=%s plane=packets sent=%d recv=%d dropped=%d state=%s rekeys=%d duration=%ds%s\n",
-			id, sess.ClientID, st.Sent, st.Recv, st.Dropped, state, c.KeyEpoch(), int64(time.Since(started).Seconds()), truncatedField(ew.ReadErr()))
+		r.logf("session=%s client=%s plane=packets sent=%d recv=%d dropped=%d state=%s rekeys=%d duration=%ds%s%s\n",
+			id, sess.ClientID, st.Sent, st.Recv, st.Dropped, state, c.KeyEpoch(), int64(time.Since(started).Seconds()), truncatedField(ew.ReadErr()), closeErrField(cerr))
 		return nil
 	}
 
@@ -1290,7 +1315,7 @@ func (r *daemonRunner) handlerAuth(nc net.Conn) error {
 // the session authenticated against, not whatever the holder holds now.
 func (r *daemonRunner) openPacketSession(c *tunnel.Conn, id, remote, clientID string, binder []byte, ring *auth.KeyRing) (*packet.ServerSession, *endRW, error) {
 	fail := func(err error, extra string) (*packet.ServerSession, *endRW, error) {
-		_ = c.Close()
+		err = errors.Join(err, c.Close()) // U2: a failed close is logged, not dropped
 		r.untrack(id)
 		r.logf("session=%s client=%s remote=%s plane=packets state=rejected%s err=%v\n", id, clientID, remote, extra, err)
 		return nil, nil, err
@@ -1357,9 +1382,10 @@ func (r *daemonRunner) openPacketSession(c *tunnel.Conn, id, remote, clientID st
 func (r *daemonRunner) handler(c *tunnel.Conn) error {
 	if !r.begin() {
 		// The daemon is already draining: refuse the connection instead of
-		// starting a session that would never be drained.
-		_ = c.Close()
-		return errDaemonStopping
+		// starting a session that would never be drained. U2: a failed
+		// refusal close rides the returned (logged) error; a clean close
+		// keeps the error text byte-identical.
+		return errors.Join(errDaemonStopping, c.Close())
 	}
 	defer r.end()
 
@@ -1381,8 +1407,9 @@ func (r *daemonRunner) handler(c *tunnel.Conn) error {
 	}
 	if err := r.registry.Add(session); err != nil {
 		// The client cap is reached: fail closed and drop the connection.
+		// The Close outcome rides the logged error (U2).
+		err = errors.Join(err, c.Close())
 		r.logf("session=%s remote=%s policy=%s state=rejected err=%v\n", id, remote, r.policy, err)
-		_ = c.Close()
 		return err
 	}
 	r.track(id, c)
@@ -1695,7 +1722,7 @@ func dialAuth(ctx context.Context, addr string, pool []string, dialTimeout time.
 		_ = nc.Close()
 		return err
 	}
-	defer c.Close()
+	defer closeLogged(c, stderr)
 	c.SetReadTimeout(readTimeout)
 	c.SetWriteTimeout(writeTimeout)
 
@@ -1810,7 +1837,7 @@ func dial(ctx context.Context, addr string, pool []string, dialTimeout time.Dura
 	if err != nil {
 		return err
 	}
-	defer c.Close()
+	defer closeLogged(c, stderr)
 	c.SetReadTimeout(readTimeout)
 	c.SetWriteTimeout(writeTimeout)
 
@@ -1888,7 +1915,7 @@ func runPacketClient(ctx context.Context, c *tunnel.Conn, mtu int, tf *tunFlags,
 		_ = runHook(stderr, "down", tf.downCmd, dev.Name())
 	}
 	_ = dev.Close()
-	_ = c.Close()
+	closeLogged(c, stderr)
 	if ctx.Err() != nil {
 		return nil
 	}
