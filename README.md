@@ -156,5 +156,12 @@ b, _ := expand.Expand([]byte("seed"), 32)
 ```
 go vet ./...
 go test -race ./...
-make fuzz   # FuzzExpand + FuzzTunnelRoundTrip
+make fuzz   # four fuzz targets: expand, tunnel round-trip, control frame, conf parser
 ```
+
+CI (`.github/workflows/ci.yml`) runs these three plus a `gofmt -l .` gate on every push and
+pull request.
+
+## License
+
+MIT — see [LICENSE](LICENSE).

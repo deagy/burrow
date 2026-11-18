@@ -200,8 +200,19 @@ See `SPEC-O.md` for the engine and `SPEC-S.md` for the dual-stack extension.
 
 ### `cmd/burrow` — stdio and packet-plane CLI on Cobra
 
-`cmd/burrow/main.go` (plus `seed_source.go`, `keygen.go`, the Phase T `status.go` and
-`keyring_holder.go`, and the `etsi` package). The CLI is a Cobra tree
+One package, split by ownership in the Phase U U11 pass (file moves only, same package, no
+new interfaces): `main.go` (the Cobra root command, the shared `tunnelFlags`, `runContext`),
+`daemon_run.go` (the daemon runtime and its session handlers), `serve.go` (the one-shot
+listening side), `dial.go` (the connecting side, v1 and v2, and the client packet plane),
+`up.go` (`burrow up` / `burrow down`), `conf.go` (the wg-quick-style INI conf parser),
+`netconf.go` (the network-configuration command runner with LIFO rollback), `netinfo.go`
+(the network-info record codec), `lifecycle.go` (the rekey/keepalive/idle CLI layer and its
+session goroutines), `tun_hook.go` (packet-plane flag validation, the TUN device seam, the
+`--up-cmd`/`--down-cmd` hooks), `keyring_holder.go` (the SIGHUP-reloadable client key ring),
+`seed_source.go` (`seed-source`), `keygen.go`, `identity_keygen.go`, `server_keygen.go` (the
+three generators), and `status.go` (the daemon status socket and `burrow status`) — each with
+its own `*_test.go`, including the root-gated `up_root_test.go`. The `etsi` package backs
+`seed-source`. The CLI is a Cobra tree
 with nine subcommands: `burrow serve`, `burrow dial`, `burrow seed-source`,
 `burrow keygen`, `burrow identity-keygen` (Phase N), `burrow server-keygen` (Phase R),
 `burrow up`/`burrow down` (Phase Q), and `burrow status` (Phase T). `serve` and `dial`
@@ -382,7 +393,8 @@ Use the `Makefile` or the Go toolchain directly:
 go test -race ./...     # full suite under the race detector
 go vet ./...            # static analysis
 gofmt -l .              # list unformatted files (empty == clean)
-make fuzz               # split fuzz targets: FuzzExpand and FuzzTunnelRoundTrip
+make fuzz               # four fuzz targets: FuzzExpand, plus FuzzTunnelRoundTrip and
+                        # FuzzControlFrame in ./tunnel, plus the conf-parser target
 ```
 
 ### Makefile targets
@@ -393,7 +405,7 @@ make fuzz               # split fuzz targets: FuzzExpand and FuzzTunnelRoundTrip
 | `test` | `go test -race ./...` |
 | `vet` | `go vet ./...` |
 | `fmt` | `gofmt -l .` then `gofmt -w .` |
-| `fuzz` | `go test -fuzz=FuzzExpand -fuzztime=10s .` then `go test -fuzz=FuzzTunnelRoundTrip -fuzztime=10s ./tunnel` |
+| `fuzz` | four fuzz targets, 10 s each: `FuzzExpand` (root package), `FuzzTunnelRoundTrip` and `FuzzControlFrame` (`./tunnel`), and the conf-parser target added in Phase U |
 
 ## Status
 

@@ -93,10 +93,22 @@ is used by `MakeFor`.
 
 ## Wire format
 
+Every frame is `[8-byte big-endian length][1-byte opcode][length bytes of ct]`. The opcode
+is the 9th header byte, in the clear and outside the ciphertext, so a `Cipher` policy never
+has to know that control frames exist.
+
 ```
-DATA frame:  [8-byte big-endian length][0x00 opData][len(ct) bytes of ct]
-EOF  frame:  [8-byte big-endian length = cipher.Overhead()][0x01 opEOF][ct of empty plaintext]
+DATA      frame:  [len = len(ct)]                      [0x00 opData]    [ct of the plaintext]
+EOF       frame:  [len = cipher.Overhead()]            [0x01 opEOF]     [ct of empty plaintext]
+REKEY     frame:  [len = len(ct)]                      [0x02 opRekey]   [ct of a sealed rekey message]
+REKEY-ASK frame:  [len = cipher.Overhead()]            [0x03 opRekeyAsk][ct of empty plaintext]
+PING      frame:  [len = cipher.Overhead()]            [0x04 opPing]    [ct of empty plaintext]
+PONG      frame:  [len = cipher.Overhead()]            [0x05 opPong]    [ct of empty plaintext]
 ```
+
+`0x00` is the original data opcode and `0x01` arrived with Phase B's authenticated EOF frame;
+`0x02`-`0x05` were added in Phase P and ride the same codec — see
+[Control plane: rekey and keepalive](#control-plane-rekey-and-keepalive-phase-p).
 
 - `length` counts only the bytes after the opcode, so it means `len(ct)` — correct for the
   expanding `aesgcm` policy too.
@@ -106,7 +118,10 @@ EOF  frame:  [8-byte big-endian length = cipher.Overhead()][0x01 opEOF][ct of em
   is the GCM AAD, so flipping the opcode (`opData`↔`opEOF`) changes the authenticated AAD and
   `Decrypt` fails with `ErrAuthFailed` instead of returning garbled plaintext.
 - The EOF frame is an authenticated empty-plaintext frame, not an unauthenticated sentinel.
-  A forged `[0, opEOF]` under `aesgcm` is rejected as `ErrProtocol`/`ErrAuthFailed`.
+  A forged `[0, opEOF]` under `aesgcm` is rejected as `ErrProtocol`/`ErrAuthFailed`. The
+  `0x02`-`0x05` control frames are sealed the same way (an empty plaintext for all but
+  `0x02`), which keeps the OTP keystream symmetric and makes them unforgeable under
+  `aesgcm`.
 - The opcode is still cleartext for `plain`/`otp`; those policies have no key material to
   authenticate it.
 
@@ -117,6 +132,117 @@ it as `aad` to `Encrypt`; `readFrame` passes the freshly-read header to `Decrypt
 length and opcode are authenticated, an on-path attacker cannot silently rewrite the frame
 type without `aesgcm`'s tag failing to verify. `writeControlEOF` uses the same mechanism for
 the EOF frame.
+
+## Control plane: rekey and keepalive (Phase P)
+
+Four control opcodes (`0x02`-`0x05`) ride the existing frame codec: no new framing, no new
+record layout, no handshake change. They are consumed inside `Read`/`readFrame` and never
+surface to the caller, so a `Read` returns user bytes, `io.EOF`, or an error — never a
+control frame.
+
+### Opcode table
+
+| Op | Name | Sealed plaintext | Sent by | Effect on receipt |
+|---|---|---|---|---|
+| `0x00` | `opData` | user bytes | either side | becomes the next `Read` result |
+| `0x01` | `opEOF` | empty; `length` MUST be `cipher.Overhead()` | either side, from `CloseWrite`/`Close` | sticky `io.EOF` for the reader |
+| `0x02` | `opRekey` | one rekey message: subtype byte + fields (below) | initiator, then responder | drives the rekey state machine |
+| `0x03` | `opRekeyAsk` | empty | server only | invokes the `SetOnRekeyAsk` callback |
+| `0x04` | `opPing` | empty | either side (the CLI pings from the client control loop) | answered with `0x05`, plus a liveness refresh |
+| `0x05` | `opPong` | empty | whichever side got a `0x04` | liveness refresh only |
+
+Length and plaintext rules, enforced in `readFrameOnce` (`tunnel/conn.go`):
+
+- `0x01`, `0x03`, `0x04`, `0x05` MUST declare `length == cipher.Overhead()` and open to a
+  **zero-byte** plaintext. A wrong length is drained first, so a retried read starts on a
+  frame boundary, and then reported as `ErrProtocol`. For `0x03`/`0x04`/`0x05` a wrong
+  length or a non-empty plaintext additionally kills the session (sticky fatal plus
+  transport close) — the fail-closed rule for the control plane. A wrong `0x01` length
+  returns `ErrProtocol` without killing; the caller decides what to do.
+- `0x02` has no fixed length (it carries a message), but its sealed payload must open under
+  the key currently in force; if it does not, the session dies — the peer cannot recover
+  either.
+- Any other opcode is drained and reported as `ErrProtocol: unknown opcode 0xNN`.
+- Receiving **any** opcode refreshes `LastActivity()`. The receipt is recorded before
+  decryption, so a frame that then fails authentication still proves the peer was
+  reachable.
+
+### The sealed `0x02` payload
+
+The first byte of the opened `0x02` plaintext is the rekey subtype; the rest is the
+message. Layouts and sizes are pinned by `TestRekeyMessageSizes` (`tunnel/rekey.go`):
+
+| Subtype | Name | Sealed plaintext (fields in order) | Size |
+|---|---|---|---|
+| `0` | `INIT` | `subtype` + `epoch uint32` + `kemPub[1568]` + `nonceI[32]` | 1605 |
+| `1` | `REPLY` | `subtype` + `epoch uint32` + `kemCT[1568]` + `nonceR[32]` + `proofR[32]` | 1637 |
+| `2` | `CONFIRM` | `subtype` + `newEpoch uint32` + `proofI[32]` | 37 |
+
+The framed `length` is the size above plus the cipher's overhead, so `1633`/`1665`/`65`
+under `aesgcm` and the bare sizes under `plain`/`otp`. `kemPub` is an ML-KEM-1024
+encapsulation key and `kemCT` its ciphertext (both 1568 bytes). Epoch fields are
+big-endian `uint32`. The proofs are 32-byte truncated HMAC-SHA384 values under a proof key
+derived from the **new** seed via `expand.ExpandWithInfo(newSeed, "tunnel:rekey:proof", 32)`,
+computed with the domain label `burrow:rekey:v1:proof` over `role || newEpoch || nonceI ||
+nonceR || kemPub || kemCT` (`0x00` initiator, `0x01` responder) so each side proves
+possession of the **new** key inside the payload that was sealed under the **old** one.
+
+### Key epochs and the frame-boundary switch
+
+The `Conn` keeps `sendCipher` and `recvCipher` apart, and **every key switch happens at a
+frame boundary**, performed only by the goroutine that owns that direction:
+
+- the initiator (`Rekey`) holds `writeMu` from `INIT` through `CONFIRM` and switches
+  `sendCipher` after `CONFIRM`;
+- the responder writes `REPLY` and switches its `sendCipher` inside its reader goroutine,
+  under `writeMu`;
+- each side switches `recvCipher` in its reader, when it dispatches the peer's switch frame
+  (initiator at `REPLY`, responder at `CONFIRM`).
+
+Wire order per direction is therefore `[old-key frames][rekey frames][new-key frames]`
+with no interleaving — a receiver never has to guess which key opened a frame.
+`KeyEpoch()` reports the epoch: `0` until the first completed rekey, then `+1` per rekey.
+`INIT` and `REPLY` carry the epoch in force; `CONFIRM` carries `epoch+1`. A stale or
+mismatched epoch, an out-of-order message, a failed proof, a timeout, or transport death
+records a sticky fatal error and closes the transport: there is no soft abort and no
+half-rotated session.
+
+Only the client initiates a rekey; a server that wants rotation sends `0x03` (`RekeyAsk`),
+and the `SetOnRekeyAsk` callback runs on the reader goroutine and must not block (the CLI
+turns it into a non-blocking "rekey now" signal). The new session seed is
+`HKDF-SHA384(ikm = ML-KEM-1024 shared secret, salt = nonceI || nonceR, info =
+"burrow:rekey:v1" || uint32BE(newEpoch) || binder, 32)`, where the 32-byte binder is set
+once, before user traffic, with `SetRekeyBinder` (unset means 32 zero bytes on **both**
+ends). `FramesSinceKey()` counts frames sealed and opened under the current keys; the CLI
+forces a rekey past `1 << 28`, conservative against the ~2^32 birthday bound of `aesgcm`'s
+random 96-bit nonce.
+
+### Ping, pong, and the post-EOF control pump
+
+`Ping(ctx)` writes a `0x04`; the peer's reader answers `0x05` **without parking the
+reader**. `answerPing` hands the write to a one-shot goroutine that takes `writeMu` only
+when it is immediately available (`TryLock`): a reader blocked on a transport write stops
+draining the peer, and on a synchronous or buffer-full transport that parks the exchange
+outright (Phase P hit exactly this deadlock between a crossing `REPLY` and pong). While the
+initiator's own rekey window briefly freezes the send path the pong is **dropped** instead;
+a dropped pong costs at most one keepalive round, and the CLI's dead-tunnel detection has
+that slack built in. A pong has no callback — its effect is the liveness refresh that feeds
+`LastActivity()`, the input to the CLI's `--dead-timeout` (client) and `--idle-timeout`
+(server, off by default) clocks. The default keepalive interval is 30 s, and an unset
+`--dead-timeout` derives three times it.
+
+**After the peer's `0x01` EOF frame ends the DATA stream, the transport stays alive**
+(Phase U, H1). The `Read` that returns `io.EOF` starts a once-only background *control
+pump* (`startControlPump` → `controlPump`, `tunnel/conn.go`) that holds `readMu` for its
+whole life and keeps reading and dispatching control frames through the same code path
+`Read` uses: pings are still answered, rekey frames still run the state machine, and every
+received frame still refreshes `LastActivity()`. Only *data* reads end at EOF. The pump
+exits when the transport closes (the peer's final close, or our own `Close`/
+`CloseTransport`), when a second `0x01` arrives, when the peer sends `0x00` data that we
+already declared finished (that frame is dropped: the sticky `io.EOF` is the contract), or
+on any frame error; after that a caller's `Read` resumes under `readMu` and keeps returning
+the sticky terminal status. Without the pump, a half-closed side stops answering pings and
+invents a liveness timeout against a healthy peer.
 
 ## Handshake
 
@@ -195,8 +321,19 @@ the policy by rewriting the advertised name.
   stream is desynchronized, so the caller must `CloseTransport` and reconnect. If the
   pre-EOF `rw.Flush()` fails, `closeSent`/`closeErr` are set and retries return the stored
   error without emitting the EOF frame; the caller must also reconnect.
+- **Strict end-of-stream classification (Phase U, decision D2).** `io.EOF` from `Read` means
+  exactly one thing: the peer sent an authenticated `0x01` EOF frame. If the transport ends
+  without one, `Read` returns `ErrTruncated` — a clean transport end at a frame boundary, or
+  a torn mid-frame read, both of which mean the DATA stream stopped early and the tail is
+  unverifiable. In the mid-frame case the error is `errors.Join(ErrTruncated,
+  io.ErrUnexpectedEOF)` so `io.ReadFull` callers keep their partial-read classification.
+  Both statuses are sticky: `eofSeen` keeps `io.EOF` coming, `streamEnd` keeps the
+  truncation error coming. `cmd/burrow` maps a truncation to a `state=truncated` close line
+  and a non-zero exit, so a cut-over transfer cannot exit 0.
 - **Sticky EOF.** `Read` sets `eofSeen` when it sees an `EOF` frame; a subsequent `Read`
-  returns `io.EOF` again, honoring the `io.Reader` contract.
+  returns `io.EOF` again, honoring the `io.Reader` contract. That same `Read` also hands
+  frame reading to the post-EOF [control pump](#ping-pong-and-the-post-eof-control-pump), so
+  keepalive and rekey keep working on the half-closed stream.
 - **Direct raw writes.** `writeControlEOF` flushes the shared `bufio.Writer` first, then
   writes directly to `raw`. If `raw` is itself an independent buffered writer, that buffer
   must be flushed separately; the `Conn` does not manage it.
@@ -385,6 +522,21 @@ var ErrAuthFailed     = errors.New("tunnel: aesgcm authentication failed")
 var ErrFrameTooShort  = errors.New("tunnel: aesgcm ciphertext too short")
 var ErrWriteAfterEOF  = errors.New("tunnel: write after EOF")
 var ErrTransportClosed = errors.New("tunnel: transport closed")
+var ErrTruncated = errors.New("tunnel: stream truncated: transport ended without EOF frame")
+```
+
+### Rekey and keepalive signatures (Phase P)
+
+```go
+func (c *Conn) Rekey(ctx context.Context) error  // full INIT -> REPLY -> CONFIRM; client only
+func (c *Conn) RekeyAsk() error                  // 0x03: server asks the client to rekey
+func (c *Conn) Ping(ctx context.Context) error   // 0x04: keepalive probe
+func (c *Conn) SetRekeyBinder(b []byte) error    // 32 bytes, valid once, before user traffic
+func (c *Conn) SetOnRekeyAsk(fn func())          // reader-goroutine callback; must not block
+func (c *Conn) KeyEpoch() uint32                 // 0 until the first completed rekey
+func (c *Conn) LastKeyChange() time.Time         // zero time before the first rekey
+func (c *Conn) FramesSinceKey() uint64           // frames sealed AND opened under current keys
+func (c *Conn) LastActivity() time.Time          // last frame received, any opcode
 ```
 
 `Listen`/`Dial` (and `ListenUnix`/`DialUnix`) accept one connection, build the policy cipher

@@ -1042,6 +1042,10 @@ material, err := kme.FetchKey(ctx, keyID)
 
 ## More documentation
 
+The `SPEC-*.md` files below are design documents from the source vault (`dw-sb`,
+`04-projects/burrow-specs/`); they are named here for provenance and are not shipped in
+this repo.
+
 - `README.md`: the `expand` package.
 - `tunnel/README.md`: the tunnel wire format, handshake, close semantics, port pool, serve loops.
 - `PROJECT-OVERVIEW.md`: package map and phase history.
