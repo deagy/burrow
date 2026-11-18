@@ -1,0 +1,62 @@
+# Burrow CI (Phase U, U13 — decision D7).
+#
+# This workflow lives in the Go module directory and runs on the GitHub mirror
+# (`deagy/burrow`); the parent vault (`dw-sb`) stays CI-free, so the module
+# directory is the repository root as far as Actions is concerned.
+#
+# Root-gated tests: the TUN/root suite (`cmd/burrow/up_root_test.go`, `tun`)
+# self-skips on a runner that cannot open `/dev/net/tun`, so the job below runs
+# the whole suite and the root-gated cases are skipped with a reason rather than
+# failing. That skip is the Phase U U12 root gate (ENOENT ⇒ skip-with-reason,
+# EPERM ⇒ fail); this workflow depends on it landing in the same phase. A future
+# root-capable runner — one that really has /dev/net/tun and CAP_NET_ADMIN —
+# would upgrade this job's coverage to the full rooted suite; it is deliberately
+# NOT referenced here by a runner label, because no such runner is configured.
+
+name: ci
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: fmt + vet + race tests + fuzz
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out the module
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        # go.mod declares `go 1.27`; setup-go resolves it from the file so the
+        # toolchain and the module declaration cannot drift apart.
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: gofmt (fail if anything is unformatted)
+        run: |
+          unformatted="$(gofmt -l .)"
+          if [ -n "$unformatted" ]; then
+            echo "gofmt -l reported unformatted files:"
+            echo "$unformatted"
+            exit 1
+          fi
+
+      - name: go vet
+        run: go vet ./...
+
+      - name: go test -race
+        run: go test -race -timeout 900s ./...
+
+      - name: make fuzz
+        # The Makefile `fuzz` target runs four fuzz targets (Phase U: the fourth
+        # line — the conf-parser target — lands with the U15 test work). `make
+        # fuzz` is invoked verbatim so CI tracks the Makefile, not a copy of its
+        # command list.
+        run: make fuzz
