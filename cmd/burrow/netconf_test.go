@@ -113,8 +113,8 @@ func TestUndoLIFOAllSuccess(t *testing.T) {
 	stack.Push([]string{"ip", "route", "del", "10.0.0.1/32", "dev", "t0"})
 	stack.Push([]string{"ip", "link", "set", "t0", "down"})
 
-	if got := stack.Undo(); got != 0 {
-		t.Fatalf("Undo() failed = %d, want 0", got)
+	if failed, benign := stack.Undo(); failed != 0 || benign != 0 {
+		t.Fatalf("Undo() failed,benign = %d,%d, want 0,0", failed, benign)
 	}
 
 	want := [][]string{
@@ -143,11 +143,12 @@ func TestUndoLIFOPartialFailure(t *testing.T) {
 		t.Fatalf("Len() = %d, want 3", stack.Len())
 	}
 
-	// Undo runs C, B, A (LIFO). Fail the middle one (B = 2nd apply, index 1).
+	// Undo runs C, B, A (LIFO). Fail the middle one (B = 2nd apply, index 1)
+	// with a real error: it counts, and nothing is benign here.
 	rec.queueErr(1, errors.New("link down failed"))
 
-	if got := stack.Undo(); got != 1 {
-		t.Fatalf("Undo() failed = %d, want 1", got)
+	if failed, benign := stack.Undo(); failed != 1 || benign != 0 {
+		t.Fatalf("Undo() failed,benign = %d,%d, want 1,0", failed, benign)
 	}
 
 	want := [][]string{

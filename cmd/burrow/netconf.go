@@ -251,7 +251,8 @@ func (r *dryRunRunner) apply(argv []string) error {
 // undoStack is the LIFO list of commands that roll back a partially-applied
 // configuration. Push records a command after its apply succeeds; Undo runs the
 // recorded commands last-applied-first, logging each like a normal apply, and
-// returns how many failed without stopping.
+// reports how many failed without stopping, separating the failures that count
+// against the teardown from the benign ones (see Undo).
 type undoStack struct {
 	runner netconfRunner
 	mu     sync.Mutex
@@ -274,19 +275,29 @@ func (s *undoStack) Push(argv []string) {
 }
 
 // Undo runs the recorded commands in reverse (LIFO) order. Each command is
-// applied through the runner and logged like a normal apply; a failure is
-// counted but does not stop the walk. Undo returns the number of commands that
-// failed and never re-pushes.
-func (s *undoStack) Undo() int {
+// applied through the runner and logged like a normal apply; a failure does not
+// stop the walk. It returns two counts: failures that count against the
+// teardown, and failures that are benign because the device the command names
+// is already gone (undoFailureBenign) — the kernel removed the addresses and
+// routes with the interface, so those commands were asking for the state the
+// teardown is trying to reach. Undo never re-pushes.
+//
+// Only the first count is a real failure: a missing interface is the goal
+// state, while EPERM, an unusable ip binary, or a rejected argument means work
+// the operator still has to do (AC-U7).
+func (s *undoStack) Undo() (failed, benign int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	failed := 0
 	for i := len(s.cmds) - 1; i >= 0; i-- {
 		if err := s.runner.apply(s.cmds[i]); err != nil {
+			if undoFailureBenign(err) {
+				benign++
+				continue
+			}
 			failed++
 		}
 	}
-	return failed
+	return failed, benign
 }
 
 // Len returns the number of recorded undo commands.

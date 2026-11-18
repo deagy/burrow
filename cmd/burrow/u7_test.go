@@ -170,3 +170,205 @@ func TestRekeyAskFailureLogged(t *testing.T) {
 		t.Errorf("rekey-ask line must name the session and client:\n%s", logged.String())
 	}
 }
+
+// goneDeviceErr and epermErr are the two undo failure classes as the production
+// execRunner words them: the kernel saying the interface is gone (which the
+// teardown wanted anyway) and a real failure the operator must act on.
+var (
+	goneDeviceErr = errors.New(`netconf: ip exit=2: Cannot find device "cli0"`)
+	epermErr      = errors.New("netconf: ip exit=2: RTNETLINK answers: Operation not permitted")
+)
+
+// TestUndoFailureBenignClassifiesGoneDevice is the U7 follow-up classifier: the
+// gone-device class is benign, everything else counts. "No such process" (a
+// route that is simply not there) and the missing-ip-binary error are pinned as
+// counted on purpose — the exemption is about the device being gone, not about
+// any undo command that happens not to work.
+func TestUndoFailureBenignClassifiesGoneDevice(t *testing.T) {
+	tests := []struct {
+		name   string
+		err    error
+		benign bool
+	}{
+		{"route del on a deleted link", goneDeviceErr, true},
+		{"v6 addr del on a deleted link", errors.New(`netconf: ip exit=2: Cannot find device "burrow0"`), true},
+		{"addr label already gone", errors.New("netconf: ip exit=2: inet6 label ::2/128 does not exist"), true},
+		{"link already gone (netlink)", errors.New("netconf: ip exit=2: No such device"), true},
+		{"operation not permitted", epermErr, false},
+		{"route not present", errors.New("netconf: ip exit=2: RTNETLINK answers: No such process"), false},
+		{"bad argument", errors.New("netconf: ip exit=2: RTNETLINK answers: Invalid argument"), false},
+		{"ip missing from PATH", errors.New(`netconf: "ip" not found on PATH`), false},
+		{"empty command", errors.New("netconf: empty command"), false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := undoFailureBenign(tc.err); got != tc.benign {
+				t.Errorf("undoFailureBenign(%v) = %v, want %v", tc.err, got, tc.benign)
+			}
+		})
+	}
+}
+
+// TestUndoStackCountsOnlyRealFailures pins the split at the stack itself: a walk
+// where two undos hit the gone-device class and one fails for real reports one
+// counted failure and two benign, and never stops early.
+func TestUndoStackCountsOnlyRealFailures(t *testing.T) {
+	var buf bytes.Buffer
+	rec := newRecorderRunner(&buf)
+	stack := newUndoStack(rec)
+	stack.Push([]string{"ip", "addr", "del", "10.0.0.1/32", "dev", "cli0"})
+	stack.Push([]string{"ip", "route", "del", "10.0.0.0/24", "dev", "cli0"})
+	stack.Push([]string{"ip", "-6", "route", "del", "fd00::/128", "dev", "cli0"})
+
+	// LIFO order: the v6 route del, the route del, the addr del.
+	rec.queueErr(0, goneDeviceErr)
+	rec.queueErr(1, epermErr)
+	rec.queueErr(2, goneDeviceErr)
+
+	failed, benign := stack.Undo()
+	if failed != 1 || benign != 2 {
+		t.Fatalf("Undo() failed,benign = %d,%d, want 1,2", failed, benign)
+	}
+	if n := rec.applyCount(); n != 3 {
+		t.Errorf("applyCount() = %d, want 3 (the walk does not stop on a benign failure)", n)
+	}
+}
+
+// TestUndoTeardownGoneDeviceIsComplete pins undoTeardown on both halves of the
+// U7 rule: a walk whose only failures are gone-device neither prints nor sets an
+// exit cause, while one real failure keeps the counted line and the cause, with
+// the benign ones named alongside it.
+func TestUndoTeardownGoneDeviceIsComplete(t *testing.T) {
+	t.Run("benign only exits clean", func(t *testing.T) {
+		var buf bytes.Buffer
+		rec := newRecorderRunner(&buf)
+		stack := newUndoStack(rec)
+		stack.Push([]string{"ip", "route", "del", "10.0.0.0/24", "dev", "cli0"})
+		stack.Push([]string{"ip", "addr", "del", "10.0.0.1/32", "dev", "cli0"})
+		rec.queueErr(0, goneDeviceErr)
+		rec.queueErr(1, goneDeviceErr)
+
+		stderr := &bytes.Buffer{}
+		var retErr error
+		undoTeardown(stderr, stack, &retErr)
+		if retErr != nil {
+			t.Errorf("exit cause = %v, want nil: the link died with its routes", retErr)
+		}
+		if strings.Contains(stderr.String(), "undo incomplete") {
+			t.Errorf("stderr = %q, want no undo-incomplete line", stderr.String())
+		}
+	})
+
+	t.Run("one real failure counts", func(t *testing.T) {
+		var buf bytes.Buffer
+		rec := newRecorderRunner(&buf)
+		stack := newUndoStack(rec)
+		stack.Push([]string{"ip", "route", "del", "10.0.0.0/24", "dev", "cli0"})
+		stack.Push([]string{"ip", "addr", "del", "10.0.0.1/32", "dev", "cli0"})
+		rec.queueErr(0, goneDeviceErr)
+		rec.queueErr(1, epermErr)
+
+		stderr := &bytes.Buffer{}
+		var retErr error
+		undoTeardown(stderr, stack, &retErr)
+		want := "up: undo incomplete: 1 of 2 commands failed (1 already gone)"
+		if retErr == nil || retErr.Error() != want {
+			t.Errorf("exit cause = %v, want %q", retErr, want)
+		}
+		if !strings.Contains(stderr.String(), want+"\n") {
+			t.Errorf("stderr = %q, want the counted line %q", stderr.String(), want)
+		}
+	})
+}
+
+// TestUpClientTeardownAfterDeviceGone is the rooted regression as a root-free
+// fake-runner test: the server closed the tunnel, ForwardClient closed the
+// device (which deletes the link with its addresses and routes), and every undo
+// command that then ran named a device that was already gone. That teardown is
+// complete — `up` must exit 0 and print no undo-incomplete line — while the same
+// flow with one real undo failure still counts it and exits non-zero.
+func TestUpClientTeardownAfterDeviceGone(t *testing.T) {
+	// apply order for a v4 client conf with one AllowedIPs entry:
+	// 0 addr add, 1 link up, 2 route add, 3 route del, 4 addr del, 5 link down.
+	const (
+		undoRouteDel = 3
+		undoAddrDel  = 4
+		linkDown     = 5
+	)
+
+	run := func(t *testing.T, undoErrs map[int]error) (error, string, []string) {
+		t.Helper()
+		dir := t.TempDir()
+		alice := makeTestIdentity(t, dir, "alice")
+		clients := filepath.Join(dir, "clients.json")
+		writeTunClients(t, clients, []testIdentity{alice}, []string{"10.77.0.2"})
+
+		installFakeTuns(t, newFakeTun("srv0"), newFakeTun("cli0"))
+		daemonCtx, daemonCancel := context.WithCancel(context.Background())
+		defer daemonCancel()
+		addr := phaseQAddr(t)
+		sk := makeTestServerKey(t, dir)
+		daemonDone := startPacketDaemon(t, daemonCtx, addr, clients, []string{"--server-key-file", sk.seedPath}, &safeBuffer{})
+
+		confPath := writeUpClientConf(t, dir, addr, alice.seedPath, sk.pubPath, "AllowedIPs = 10.77.0.0/24")
+		cc, err := LoadClientConf(confPath)
+		if err != nil {
+			t.Fatalf("load client conf: %v", err)
+		}
+
+		cmdLog := &bytes.Buffer{}
+		rec := newRecorderRunner(cmdLog)
+		for step, err := range undoErrs {
+			rec.queueErr(step, err)
+		}
+		op := &tunOpener{dev: openTunFake(t, "cli0")}
+		stderr := &safeBuffer{}
+		done, cancel := runUpClientAsync(daemonCtx, cc, stderr, rec, op)
+		waitFor(t, 5*time.Second, "the netinfo log line", func() bool {
+			return strings.Contains(stderr.String(), "netinfo client=alice")
+		})
+		cancel()
+		exit := awaitDone(t, "up client", done)
+		daemonCancel()
+		if err := waitDaemonExit(t, daemonDone); err != nil {
+			t.Fatalf("daemon exit: %v", err)
+		}
+		return exit, stderr.String(), cmdLines(rec.commands())
+	}
+
+	t.Run("gone-device undos exit 0", func(t *testing.T) {
+		exit, stderr, cmds := run(t, map[int]error{
+			undoRouteDel: goneDeviceErr,
+			undoAddrDel:  goneDeviceErr,
+			linkDown:     goneDeviceErr,
+		})
+		if exit != nil {
+			t.Errorf("up client exit = %v, want 0: the routes died with the link\nstderr:\n%s", exit, stderr)
+		}
+		if strings.Contains(stderr, "undo incomplete") {
+			t.Errorf("stderr must not blame a clean teardown:\n%s", stderr)
+		}
+		// The undo walk really ran (and really failed) — the fix is in the
+		// accounting, not in skipping the commands.
+		applied := strings.Join(cmds, "\n")
+		for _, want := range []string{"ip route del 10.77.0.0/24 dev cli0", "ip addr del 10.77.0.2/32 dev cli0"} {
+			if !strings.Contains(applied, want) {
+				t.Errorf("undo command %q never ran:\n%v", want, cmds)
+			}
+		}
+	})
+
+	t.Run("a real undo failure still counts", func(t *testing.T) {
+		exit, stderr, _ := run(t, map[int]error{
+			undoRouteDel: goneDeviceErr,
+			undoAddrDel:  epermErr,
+		})
+		want := "up: undo incomplete: 1 of 2 commands failed (1 already gone)"
+		if exit == nil || !strings.Contains(exit.Error(), want) {
+			t.Errorf("up client exit = %v, want it to carry %q", exit, want)
+		}
+		if !strings.Contains(stderr, want+"\n") {
+			t.Errorf("stderr must carry the counted undo line %q:\n%s", want, stderr)
+		}
+	})
+}

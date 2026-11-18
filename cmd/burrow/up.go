@@ -174,17 +174,27 @@ func runUp(ctx context.Context, stdin io.Reader, path string, dryRun bool, stdou
 }
 
 // undoTeardown unwinds the undo stack during deferred teardown and reports an
-// incomplete result (U7): failed undo commands print a named line to stderr,
-// and when the main flow itself succeeded, the failure becomes the exit
-// reason, so `up` exits non-zero instead of pretending a half-undone
-// interface is fine. When retErr already carries a cause, that cause wins the
-// exit status and the undo failure is reported as a line only.
+// incomplete result (U7): undo commands that fail for a real reason print a
+// named line to stderr, and when the main flow itself succeeded, the failure
+// becomes the exit reason, so `up` exits non-zero instead of pretending a
+// half-undone interface is fine. When retErr already carries a cause, that cause
+// wins the exit status and the undo failure is reported as a line only.
+//
+// Failures in the gone-device class (undoFailureBenign) are excluded from both
+// halves of that rule: they neither print nor change the exit status, because
+// the interface they name — and with it its routes and addresses — is already
+// gone. A teardown whose every failure is of that class is a complete teardown.
+// The benign count is only named on the line when real failures are also being
+// reported, so a run with none stays byte-identical to the U7 format.
 func undoTeardown(stderr io.Writer, walk *undoStack, retErr *error) {
-	failed := walk.Undo()
+	failed, benign := walk.Undo()
 	if failed == 0 {
 		return
 	}
 	line := fmt.Sprintf("up: undo incomplete: %d of %d commands failed", failed, walk.Len())
+	if benign > 0 {
+		line += fmt.Sprintf(" (%d already gone)", benign)
+	}
 	fmt.Fprintf(stderr, "%s\n", line)
 	if *retErr == nil {
 		*retErr = errors.New(line)
@@ -218,7 +228,8 @@ func runDown(path string, stderr io.Writer, run netconfRunner) error {
 // saying the device does not exist, as opposed to the command itself failing
 // (permissions, netlink error). iproute2 prints `Cannot find device "x"` for
 // `ip link set`, and "does not exist"/"No such device" shapes appear from
-// neighbouring invocations; anything else is a real failure.
+// neighbouring invocations; anything else is a real failure. The undo walk
+// reuses the same marker set for its gone-device class (undoFailureBenign).
 func linkNotPresent(err error) bool {
 	msg := err.Error()
 	for _, marker := range []string{`Cannot find device`, "does not exist", "No such device"} {
@@ -227,6 +238,28 @@ func linkNotPresent(err error) bool {
 		}
 	}
 	return false
+}
+
+// undoFailureBenign is the teardown-after-detach rule (U7 follow-up): an undo
+// command that fails because the interface it names is already gone does not
+// count against the teardown.
+//
+// The client TUN is deleted by tun.Device.Close, which sends RTM_DELLINK, and
+// ForwardClient closes the device as soon as either pump ends — including on a
+// normal remote close. So by the time the deferred undo walk runs, every
+// `ip route del` and `ip addr del` on that interface answers with the
+// device-not-present class: the routes and addresses were removed with the
+// link, which is exactly the state teardown was trying to reach. Reporting that
+// as an incomplete teardown blamed a clean session end, and `up` exited
+// non-zero on its own success.
+//
+// The rule keys on the kernel's own words, not on why the session ended: a
+// device the kernel says is gone is the goal state whether the teardown follows
+// a remote close, a signal, or an apply failure. Any other failure — EPERM, a
+// missing ip binary, a rejected argument, a route that is simply not there —
+// is a real failure and still counts.
+func undoFailureBenign(err error) bool {
+	return linkNotPresent(err)
 }
 
 // downTunName loads the conf in its detected mode and returns [Interface].Tun.
