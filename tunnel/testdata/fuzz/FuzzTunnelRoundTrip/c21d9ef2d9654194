@@ -1,0 +1,4 @@
+go test fuzz v1
+string("\ue041\ue041\u07bb\u0601\u0601\u07bb\u0601\u0601\ue041\u0381\u07bb\u0601\u0601\ue041\u0381\ue6c1")
+[]byte("0")
+[]byte("0")

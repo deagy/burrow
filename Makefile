@@ -8,6 +8,10 @@
 #   make fuzz     go test -fuzz=FuzzExpand -fuzztime=10s .
 #                 go test -fuzz=FuzzTunnelRoundTrip -fuzztime=10s ./tunnel
 #                 go test -fuzz=FuzzControlFrame -fuzztime=10s ./tunnel
+#                 go test -fuzz=FuzzConf -fuzztime=10s ./cmd/burrow
+#                 Every target seeds from its committed corpus under
+#                 testdata/fuzz/<Target>/ (Phase U15), so runs deepen the
+#                 same corpus instead of starting cold.
 #   make all      vet test fmt (in order)
 #
 # `go` / `gofmt` are assumed on PATH. Only the Cobra dependency is external.
@@ -30,3 +34,4 @@ fuzz:
 	go test -fuzz=FuzzExpand -fuzztime=10s .
 	go test -fuzz=FuzzTunnelRoundTrip -fuzztime=10s ./tunnel
 	go test -fuzz=FuzzControlFrame -fuzztime=10s ./tunnel
+	go test -fuzz=FuzzConf -fuzztime=10s ./cmd/burrow

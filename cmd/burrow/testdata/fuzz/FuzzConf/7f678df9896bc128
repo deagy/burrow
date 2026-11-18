@@ -1,0 +1,2 @@
+go test fuzz v1
+[]byte("[]\nAA\xbb\xbb\xb9\xbb\xbb=0\xbb")

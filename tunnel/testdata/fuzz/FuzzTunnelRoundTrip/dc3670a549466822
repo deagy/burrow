@@ -1,0 +1,4 @@
+go test fuzz v1
+string("\xf1\xbc\xbc\U0007cf3c")
+[]byte("0")
+[]byte("0")

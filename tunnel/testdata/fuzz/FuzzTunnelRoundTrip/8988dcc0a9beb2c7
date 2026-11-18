@@ -1,0 +1,4 @@
+go test fuzz v1
+string("otp")
+[]byte("h worlello worldawo")
+[]byte("h worlello w'rld")

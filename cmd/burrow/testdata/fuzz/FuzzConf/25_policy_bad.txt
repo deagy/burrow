@@ -1,0 +1,2 @@
+go test fuzz v1
+[]byte("[Server]\nPolicy = rot13\nEndpoint = 198.51.100.1:5000\nClientID = alice\nIdentityFile = /keys/alice.key\nServerKey = /keys/server.pub\n\n[Interface]\nTun = burrow0\n")

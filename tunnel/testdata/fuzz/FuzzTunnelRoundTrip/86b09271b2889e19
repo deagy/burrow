@@ -1,0 +1,4 @@
+go test fuzz v1
+string("\xe40\xcb\r\xe6\x95ӡ")
+[]byte("0")
+[]byte("0")

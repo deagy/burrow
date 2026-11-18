@@ -1,0 +1,4 @@
+go test fuzz v1
+string("aesgcm")
+[]byte("d\x00\x00\x000BA")
+[]byte("d\x00\x00\x000")

@@ -1,0 +1,4 @@
+go test fuzz v1
+string("otp")
+[]byte("/\xef\xe3\xcb\x00\x10")
+[]byte("00")

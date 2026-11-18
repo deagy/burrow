@@ -1,0 +1,2 @@
+go test fuzz v1
+[]byte("[Server]\nPorts = 5000,5001,5002\nHost = a\nClientID = alice\nIdentityFile = k\nServerKey = k\n[Interface]\nTun = t\n")

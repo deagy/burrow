@@ -1,0 +1,2 @@
+go test fuzz v1
+[]byte("[DAemon]\nListen=\nClientKeYFile=\n[InterfACe]\nTun=\x0000")

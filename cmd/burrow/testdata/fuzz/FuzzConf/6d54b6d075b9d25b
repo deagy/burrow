@@ -1,0 +1,2 @@
+go test fuzz v1
+[]byte("[DAemon]\nAaa\xff\x80a=\n[InterfACe]")

@@ -1,0 +1,2 @@
+go test fuzz v1
+[]byte("[Server]\r\nEndpoint = 198.51.100.1:5000\r\nPolicy = otp\r\nClientID = alice\r\nIdentityFile = /keys/alice.key\r\nServerKey = /keys/server.pub\r\nRekey = 1h\r\nKeepalive = 30s\r\nDeadTimeout = 90s\r\n\r\n[Interface]\r\nTun = burrow0\r\nAddress = 10.77.0.2\r\nAllowedIPs = 10.77.0.0/24, 11.0.0.0/8\r\nUpCmd = route add default gw 10.0.0.1 # primary\r\nDownCmd = route del default gw 10.0.0.1\r\n")

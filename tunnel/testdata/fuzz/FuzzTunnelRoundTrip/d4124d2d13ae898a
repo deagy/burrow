@@ -1,0 +1,4 @@
+go test fuzz v1
+string("0000\x12\x12\x12\x12")
+[]byte("0")
+[]byte("0")

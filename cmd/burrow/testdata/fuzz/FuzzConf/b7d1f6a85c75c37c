@@ -1,0 +1,2 @@
+go test fuzz v1
+[]byte("[Server]\n0\xe8aaaaAaa=\n[InterfACe]")

@@ -1,0 +1,2 @@
+go test fuzz v1
+[]byte("[Daemon]\nListen = 0.0.0.0:5000\nClientKeyFile = /keys/clients.json\nServerKeyFile = /keys/server.key\n\n[Interface]\nTun = burrow0\nAddress = 010.77.0.1/24\n")

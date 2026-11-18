@@ -1,0 +1,4 @@
+go test fuzz v1
+string("𩍍𩍍𩍍𩍍")
+[]byte("0")
+[]byte("0")

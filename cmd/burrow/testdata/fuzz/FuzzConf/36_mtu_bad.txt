@@ -1,0 +1,2 @@
+go test fuzz v1
+[]byte("[Daemon]\nListen = 0.0.0.0:5000\nPolicy = aesgcm\nClientKeyFile = /keys/clients.json\nServerKeyFile = /keys/server.key\nTunQueue = 512\nMaxClients = 32\nShutdownTimeout = 15s\nRekeyMax = 2h\nIdleTimeout = 45s\n\n[Interface]\nTun = burrow0\nAddress = 10.77.0.1/24\nMTU = 0\nUpCmd = up burrow0\nDownCmd = down burrow0\n")

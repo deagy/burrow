@@ -1,0 +1,4 @@
+go test fuzz v1
+string("ҧ坪ƺ߃ҧ坪")
+[]byte("0")
+[]byte("0")
