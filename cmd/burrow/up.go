@@ -807,10 +807,8 @@ func upServer(ctx context.Context, stdin io.Reader, sc *serverConf, stdout, stde
 	if err != nil {
 		return err
 	}
-	for _, id := range keyRing.IDs() {
-		if _, ok := keyRing.TunIP(id); !ok {
-			return fmt.Errorf("burrow: up requires a tun_ip for every key ring entry; %q has none", id)
-		}
+	if err := requireRingTunIPs(keyRing, "up"); err != nil {
+		return err
 	}
 
 	// The server identity seed loads before any bind or mutation, like the key
@@ -926,25 +924,18 @@ func upServer(ctx context.Context, stdin io.Reader, sc *serverConf, stdout, stde
 		log:           dlog,
 	}
 
-	// Daemon-mode-only SIGHUP watcher, the conf-path counterpart of the flag
-	// path's: reloads from [Daemon].ClientKeyFile and stops when the caller's
-	// ctx is cancelled.
-	runner.watchKeyRingReload(ctx)
-
-	// Same startup warning as the flag-path daemon: an idle-timeout below 3x
-	// the default client keepalive can evict a defaults-only client.
-	if sc.life.idleSet && sc.life.idleTimeout > 0 && sc.life.idleTimeout < 3*defaultClientKeepalive {
-		runner.logf("warning: --idle-timeout=%s is below 3x the default client --keepalive (30s); a default-rate keepalive client can be evicted as idle\n",
-			sc.life.idleTimeout)
-	}
-	// Bind the status socket before the listener serves, exactly as the flag
-	// path does: [Daemon].StatusSocket is the conf-path equivalent of
-	// --status-socket, and an unset key leaves the daemon with no socket.
+	// The shared daemon-startup constructor installs the daemon-mode-only
+	// SIGHUP watcher (the conf-path counterpart of the flag path's: reloads
+	// from [Daemon].ClientKeyFile and stops when the caller's ctx is
+	// cancelled), emits the same idle-timeout startup warning as the flag
+	// path, and binds the status socket before the listener serves, exactly
+	// as the flag path does: [Daemon].StatusSocket is the conf-path equivalent
+	// of --status-socket, and an unset key leaves the daemon with no socket.
 	listening := ep.addr
 	if len(pool) > 0 {
 		listening = strings.Join(pool, ",")
 	}
-	statusShutdown, err := runner.startStatusSocket(statusMeta{
+	statusShutdown, err := startDaemonServices(ctx, runner, sc.life, statusMeta{
 		listening:   listening,
 		handshake:   "v2",
 		fingerprint: serverKeyFingerprint,
@@ -963,50 +954,18 @@ func upServer(ctx context.Context, stdin io.Reader, sc *serverConf, stdout, stde
 			ep.addr, sc.shared.net, sc.shared.policy, sc.daemon.maxClients)
 	}
 
-	// The serve loop, drain, and shutdown-timeout handling are identical to
-	// serveDaemonAuth, so SIGINT/SIGTERM (the caller's context) take the
-	// same drain -> teardown path as the flag-path daemon.
-	serveErrCh := make(chan error, 1)
-	go func() {
-		var err error
+	// The serve loop, drain, and shutdown-timeout handling are the shared
+	// daemon lifecycle, so SIGINT/SIGTERM (the caller's context) take the
+	// same drain -> teardown path as the flag-path daemon. pw.err keeps
+	// ruling D4's precedence: a dead server plane ends the daemon non-zero
+	// with its cause.
+	serve := func() error {
 		if len(pool) > 0 {
-			err = tunnel.ServeRawPoolContext(ctx, "tcp", pool, runner.handlerAuth)
-		} else {
-			err = tunnel.ServeRawContext(ctx, sc.shared.net, ep.addr, runner.handlerAuth)
+			return tunnel.ServeRawPoolContext(ctx, "tcp", pool, runner.handlerAuth)
 		}
-		serveErrCh <- err
-	}()
-
-	var serveErr error
-	served := false
-	select {
-	case serveErr = <-serveErrCh:
-		served = true
-	case <-ctx.Done():
+		return tunnel.ServeRawContext(ctx, sc.shared.net, ep.addr, runner.handlerAuth)
 	}
-
-	runner.stopAccepting()
-	if ctx.Err() != nil {
-		runner.registry.SetDraining()
-		runner.logDraining()
-		runner.drain(sc.daemon.shutdownTimeout)
-	}
-
-	if !served {
-		select {
-		case serveErr = <-serveErrCh:
-		case <-time.After(serveReturnWait):
-		}
-	}
-	// Ruling D4: a dead server plane is a daemon failure. Report the recorded
-	// cause even though the cancellation made the shutdown look orderly.
-	if pe := pw.err(); pe != nil {
-		return fmt.Errorf("server TUN plane stopped: %w", pe)
-	}
-	if serveErr != nil && ctx.Err() == nil {
-		return serveErr
-	}
-	return nil
+	return runDaemonLifecycle(ctx, runner, sc.daemon.shutdownTimeout, serve, pw.err)
 }
 
 // serverPlan is the server's device apply plan: the conf Address CIDR on the

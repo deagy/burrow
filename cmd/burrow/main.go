@@ -2,15 +2,19 @@
 // between stdio and an encrypted tunnel connection. Run one side as
 // `burrow serve` and the other as `burrow dial` with the same policy and seed.
 //
-// The command is a Cobra tree with five subcommands:
+// The command is a Cobra tree with nine subcommands:
 //
 //	burrow serve          run the listening side of the tunnel
 //	burrow dial           run the connecting side of the tunnel
+//	burrow up             bring up a VPN from a conf file (interface + daemon/client)
+//	burrow down           tear down the interface a conf file brought up
+//	burrow status         read the status document from a daemon control socket
 //	burrow seed-source    derive a tunnel seed from a QKD key, an ML-KEM-1024
 //	                      exchange, or a hybrid of both
 //	burrow keygen         generate an ML-KEM-1024 keypair for the seed-source
 //	                      pqc source
 //	burrow identity-keygen generate an Ed25519 client identity for v2 auth
+//	burrow server-keygen  generate an Ed25519 server identity keypair for v2 auth
 package main
 
 import (
@@ -277,7 +281,7 @@ func newRootCommand(ctx context.Context, stdin io.Reader, stdout, stderr io.Writ
 		SilenceErrors: true,
 		SilenceUsage:  true,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return fmt.Errorf("usage: burrow <serve|dial|seed-source|keygen|identity-keygen> " +
+			return fmt.Errorf("usage: burrow <serve|dial|up|down|status|seed-source|keygen|identity-keygen|server-keygen> " +
 				"(--addr ADDR | --ports P1,P2,... --host HOST) --policy " +
 				"[--seed HEX | --seed-file PATH | SEED_ENV] [--mtu N] [--net tcp|unix] " +
 				"[--read-timeout D] [--write-timeout D] [--dial-timeout D] " +
@@ -286,8 +290,9 @@ func newRootCommand(ctx context.Context, stdin io.Reader, stdout, stderr io.Writ
 	}
 	root.SetOut(stderr)
 	root.SetErr(stderr)
-	// The default completion command would add a fifth subcommand to the
-	// tree; the documented structure is serve, dial, seed-source, and keygen.
+	// The default completion command would add a tenth subcommand to the
+	// tree; the documented structure is the nine commands named in the
+	// usage line above.
 	root.CompletionOptions.DisableDefaultCmd = true
 
 	fl := root.PersistentFlags()
@@ -912,6 +917,118 @@ type daemonRunner struct {
 	log    *lockedWriter
 }
 
+// requireRingTunIPs is the pre-bind tun_ip completeness check shared by the
+// two v2 daemon paths (U11): packet mode cannot route a client without an
+// assigned tun_ip, so every key-ring entry must carry one before anything
+// binds or mutates. what names the mode in the error ("--tun" on the flag
+// path, "up" on the conf path), keeping both messages byte-identical to
+// their pre-U11 text.
+func requireRingTunIPs(keyRing *auth.KeyRing, what string) error {
+	for _, id := range keyRing.IDs() {
+		if _, ok := keyRing.TunIP(id); !ok {
+			return fmt.Errorf("burrow: %s requires a tun_ip for every key ring entry; %q has none", what, id)
+		}
+	}
+	return nil
+}
+
+// startDaemonServices is the shared daemon-startup constructor every daemon
+// entry point calls between building the runner and announcing the serving
+// banner (U11; the review called the pre-U11 state a verbatim triplication).
+// It runs exactly the three steps that were identical at all three sites:
+//
+//   - the daemon-mode-only SIGHUP key-ring watcher (SPEC-T AC-T9): this is
+//     the one install site, and non-daemon commands never reach it and keep
+//     Go's default SIGHUP disposition. It stops when ctx is cancelled.
+//   - the one startup warning when --idle-timeout sits below the window a
+//     default client keeps alive with: pings at the default 30s interval
+//     refresh LastActivity every 30s, so any idle-timeout under 3x that
+//     margin can evict a client that is only following the defaults. A v1
+//     daemon has no lifecycle policy and passes a nil lf.
+//   - the status socket bind (SPEC-T CLI contract): the socket exists exactly
+//     when sessions can exist, and a bind failure is a startup failure. The
+//     shutdown closure is returned so each caller keeps its own defer
+//     ordering relative to its other teardown defers.
+//
+// meta is the mode-specific status metadata: a v1 daemon has no identity key
+// and no key ring, so its document reports an empty fingerprint and a null
+// keyring; the v2 paths carry the server key fingerprint.
+func startDaemonServices(ctx context.Context, runner *daemonRunner, lf *lifecycleFlags, meta statusMeta) (func(), error) {
+	runner.watchKeyRingReload(ctx)
+	if lf != nil && lf.idleSet && lf.idleTimeout > 0 && lf.idleTimeout < 3*defaultClientKeepalive {
+		runner.logf("warning: --idle-timeout=%s is below 3x the default client --keepalive (30s); a default-rate keepalive client can be evicted as idle\n",
+			lf.idleTimeout)
+	}
+	statusShutdown, err := runner.startStatusSocket(meta)
+	if err != nil {
+		return nil, err
+	}
+	return statusShutdown, nil
+}
+
+// runDaemonLifecycle owns the serve-loop and drain half of every daemon's
+// life, verbatim (U11): spawn the serve loop, wait for it or for ctx
+// cancellation, stop accepting, mark the registry draining and log the
+// pinned drain line, drain within shutdownTimeout, wait bounded for the serve
+// loop to return, then assemble the terminal error. Everything mode-specific
+// stays with the caller: which serve loop runs (v1 seed handlers, v2 raw
+// auth handlers), the packet plane and its watcher, the status socket, and
+// each path's own deferred teardown ordering.
+//
+// serve is the blocking serve loop, run on the goroutine this function
+// spawns; it must return when ctx is cancelled.
+//
+// planeCause is the optional terminal-cause hook (U5, ruling D4): a daemon
+// with a packet plane passes its planeWatch err so a dead server plane
+// outranks the swallowed serve error, because the plane death is what brought
+// the daemon down even though the cancellation made the shutdown look
+// orderly. The v1 path has no plane and passes nil.
+func runDaemonLifecycle(ctx context.Context, runner *daemonRunner, shutdownTimeout time.Duration, serve func() error, planeCause func() error) error {
+	// The serve loop owns the listeners and returns when the context is
+	// cancelled. The daemon watches it in the background so the shutdown
+	// sequence (stop accepting, drain, force-close) runs on this goroutine.
+	serveErrCh := make(chan error, 1)
+	go func() {
+		serveErrCh <- serve()
+	}()
+
+	var serveErr error
+	served := false
+	select {
+	case serveErr = <-serveErrCh:
+		served = true
+	case <-ctx.Done():
+	}
+
+	// Stop accepting new sessions: a connection that arrives after the
+	// shutdown started is refused instead of opening a session that would
+	// never be drained. The active sessions are not cut short here: a client
+	// that is still talking gets the whole shutdown window to finish.
+	runner.stopAccepting()
+	if ctx.Err() != nil {
+		// The shutdown path: mark the sessions draining and wait for them.
+		runner.registry.SetDraining()
+		runner.logDraining()
+		runner.drain(shutdownTimeout)
+	}
+
+	if !served {
+		select {
+		case serveErr = <-serveErrCh:
+		case <-time.After(serveReturnWait):
+		}
+	}
+	if planeCause != nil {
+		if pe := planeCause(); pe != nil {
+			return fmt.Errorf("server TUN plane stopped: %w", pe)
+		}
+	}
+	if serveErr != nil && ctx.Err() == nil {
+		return serveErr
+	}
+	return nil
+}
+
 // serveDaemon runs the long-lived daemon mode of serve: it keeps the listeners
 // open, serves every accepted connection in its own session, and drains the
 // active sessions when the context is cancelled.
@@ -945,21 +1062,16 @@ func serveDaemon(ctx context.Context, addr string, pool []string, policy, netNam
 		log:          &lockedWriter{w: stderr},
 	}
 
-	// Daemon-mode-only SIGHUP watcher (SPEC-T AC-T9): this is one of exactly
-	// three install sites; non-daemon commands never reach it and keep Go's
-	// default SIGHUP disposition. It stops when ctx is cancelled.
-	runner.watchKeyRingReload(ctx)
-
-	// The status socket binds before the listener serves, so the socket exists
-	// exactly when sessions can exist, and a bind failure fails startup rather
-	// than announcing a daemon the operator cannot query. A v1 daemon has no
-	// identity key and no key ring, so its document reports an empty
-	// fingerprint and a null keyring.
+	// The shared daemon-startup constructor installs the SIGHUP watcher,
+	// emits the idle-timeout warning (no policy on v1, so silent), and binds
+	// the status socket before the listener serves, so the socket exists
+	// exactly when sessions can exist and a bind failure fails startup rather
+	// than announcing a daemon the operator cannot query.
 	listening := addr
 	if len(pool) > 0 {
 		listening = strings.Join(pool, ",")
 	}
-	statusShutdown, err := runner.startStatusSocket(statusMeta{
+	statusShutdown, err := startDaemonServices(ctx, runner, nil, statusMeta{
 		listening:  listening,
 		handshake:  "v1",
 		maxClients: maxClients,
@@ -977,50 +1089,13 @@ func serveDaemon(ctx context.Context, addr string, pool []string, policy, netNam
 			addr, netName, policy, maxClients)
 	}
 
-	// The serve loop owns the listeners and returns when the context is
-	// cancelled. The daemon watches it in the background so the shutdown
-	// sequence (stop accepting, drain, force-close) runs on this goroutine.
-	serveErrCh := make(chan error, 1)
-	go func() {
-		var err error
+	serve := func() error {
 		if len(pool) > 0 {
-			err = tunnel.ServePoolContext(ctx, "tcp", pool, policy, seed, runner.handler)
-		} else {
-			err = tunnel.ServeContext(ctx, netName, addr, policy, seed, runner.handler)
+			return tunnel.ServePoolContext(ctx, "tcp", pool, policy, seed, runner.handler)
 		}
-		serveErrCh <- err
-	}()
-
-	var serveErr error
-	served := false
-	select {
-	case serveErr = <-serveErrCh:
-		served = true
-	case <-ctx.Done():
+		return tunnel.ServeContext(ctx, netName, addr, policy, seed, runner.handler)
 	}
-
-	// Stop accepting new sessions: a connection that arrives after the
-	// shutdown started is refused instead of opening a session that would
-	// never be drained. The active sessions are not cut short here: a client
-	// that is still talking gets the whole shutdown window to finish.
-	runner.stopAccepting()
-	if ctx.Err() != nil {
-		// The shutdown path: mark the sessions draining and wait for them.
-		runner.registry.SetDraining()
-		runner.logDraining()
-		runner.drain(shutdownTimeout)
-	}
-
-	if !served {
-		select {
-		case serveErr = <-serveErrCh:
-		case <-time.After(serveReturnWait):
-		}
-	}
-	if serveErr != nil && ctx.Err() == nil {
-		return serveErr
-	}
-	return nil
+	return runDaemonLifecycle(ctx, runner, shutdownTimeout, serve, nil)
 }
 
 // serveDaemonAuth runs the v2 authenticated daemon: it loads the pinned key
@@ -1050,10 +1125,8 @@ func serveDaemonAuth(ctx context.Context, addr string, pool []string, policy, ne
 	packetMode := tf != nil && tf.name != ""
 	if packetMode {
 		// Step 1: every client needs a tun_ip, checked before anything binds.
-		for _, id := range keyRing.IDs() {
-			if _, ok := keyRing.TunIP(id); !ok {
-				return fmt.Errorf("burrow: --tun requires a tun_ip for every key ring entry; %q has none", id)
-			}
+		if err := requireRingTunIPs(keyRing, "--tun"); err != nil {
+			return err
 		}
 	}
 	if len(pool) == 0 {
@@ -1083,11 +1156,6 @@ func serveDaemonAuth(ctx context.Context, addr string, pool []string, policy, ne
 		stdout:        &lockedWriter{w: stdout},
 		log:           &lockedWriter{w: stderr},
 	}
-
-	// Daemon-mode-only SIGHUP watcher: reloads the key ring from
-	// clientKeyFile, swaps the holder unit on success, and keeps the running
-	// ring on any failure. Stops when ctx is cancelled.
-	runner.watchKeyRingReload(ctx)
 
 	// pw records a server TUN plane death (U5, ruling D4). Non-packet modes
 	// have no plane and leave it nil.
@@ -1127,23 +1195,16 @@ func serveDaemonAuth(ctx context.Context, addr string, pool []string, policy, ne
 		}()
 	}
 
-	// One startup warning when --idle-timeout sits below the window a default
-	// client keeps alive with: pings at the default 30s interval refresh
-	// LastActivity every 30s, so any idle-timeout under 3x that margin can
-	// evict a client that is only following the defaults.
-	if lf != nil && lf.idleSet && lf.idleTimeout > 0 && lf.idleTimeout < 3*defaultClientKeepalive {
-		runner.logf("warning: --idle-timeout=%s is below 3x the default client --keepalive (30s); a default-rate keepalive client can be evicted as idle\n",
-			lf.idleTimeout)
-	}
-
-	// Bind the status socket before the listener serves (SPEC-T CLI contract):
-	// the socket exists exactly when sessions can exist, and a bind failure is
-	// a startup failure.
 	listening := addr
 	if len(pool) > 0 {
 		listening = strings.Join(pool, ",")
 	}
-	statusShutdown, err := runner.startStatusSocket(statusMeta{
+	// The shared daemon-startup constructor installs the SIGHUP key-ring
+	// watcher (reloads from clientKeyFile, swaps the holder unit on success,
+	// keeps the running ring on any failure, stops when ctx is cancelled),
+	// emits the idle-timeout startup warning, and binds the status socket
+	// before the listener serves (SPEC-T CLI contract).
+	statusShutdown, err := startDaemonServices(ctx, runner, lf, statusMeta{
 		listening:   listening,
 		handshake:   "v2",
 		fingerprint: serverKeyFingerprint,
@@ -1162,49 +1223,15 @@ func serveDaemonAuth(ctx context.Context, addr string, pool []string, policy, ne
 			addr, netName, policy, maxClients)
 	}
 
-	serveErrCh := make(chan error, 1)
-	go func() {
-		var err error
+	serve := func() error {
 		if len(pool) > 0 {
-			err = tunnel.ServeRawPoolContext(ctx, "tcp", pool, runner.handlerAuth)
-		} else {
-			err = tunnel.ServeRawContext(ctx, netName, addr, runner.handlerAuth)
+			return tunnel.ServeRawPoolContext(ctx, "tcp", pool, runner.handlerAuth)
 		}
-		serveErrCh <- err
-	}()
-
-	var serveErr error
-	served := false
-	select {
-	case serveErr = <-serveErrCh:
-		served = true
-	case <-ctx.Done():
+		return tunnel.ServeRawContext(ctx, netName, addr, runner.handlerAuth)
 	}
-
-	runner.stopAccepting()
-	if ctx.Err() != nil {
-		runner.registry.SetDraining()
-		runner.logDraining()
-		runner.drain(shutdownTimeout)
-	}
-
-	if !served {
-		select {
-		case serveErr = <-serveErrCh:
-		case <-time.After(serveReturnWait):
-		}
-	}
-	// Ruling D4: a dead server plane is a daemon failure. Report the recorded
-	// cause even though the cancellation made the shutdown look orderly; it
-	// outranks the swallowed serve error because the plane death is what
-	// brought the daemon down.
-	if pe := pw.err(); pe != nil {
-		return fmt.Errorf("server TUN plane stopped: %w", pe)
-	}
-	if serveErr != nil && ctx.Err() == nil {
-		return serveErr
-	}
-	return nil
+	// Ruling D4: pw.err is the terminal-cause hook, so a dead server plane
+	// still returns its cause after the orderly-looking drain.
+	return runDaemonLifecycle(ctx, runner, shutdownTimeout, serve, pw.err)
 }
 
 // handlerAuth runs one v2 session on a raw connection. The raw connection is

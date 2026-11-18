@@ -634,6 +634,7 @@ func TestSIGHUPRegistrationSites(t *testing.T) {
 	}
 	funcRe := regexp.MustCompile(`^func (?:\([^)]*\) )?([A-Za-z0-9_]+)`)
 	calls := map[string]int{}
+	startups := map[string]int{}
 	var sighupFiles []string
 	for _, e := range entries {
 		name := e.Name()
@@ -653,8 +654,16 @@ func TestSIGHUPRegistrationSites(t *testing.T) {
 			if strings.HasPrefix(strings.TrimSpace(line), "//") {
 				continue
 			}
+			if strings.HasPrefix(line, "func ") {
+				// The definition line of a plain function matches its own
+				// call token; only call sites count.
+				continue
+			}
 			if strings.Contains(line, ".watchKeyRingReload(") {
 				calls[name+":"+current]++
+			}
+			if strings.Contains(line, "startDaemonServices(") {
+				startups[name+":"+current]++
 			}
 			if strings.Contains(line, "syscall.SIGHUP") {
 				hasSIGHUP = true
@@ -666,17 +675,34 @@ func TestSIGHUPRegistrationSites(t *testing.T) {
 	}
 
 	want := map[string]int{
-		// The three daemon-mode serve paths and nothing else.
-		"main.go:serveDaemon":     1,
-		"main.go:serveDaemonAuth": 1,
-		"up.go:upServer":          1,
+		// U11: the watcher now installs in exactly ONE place — the shared
+		// daemon-startup constructor — replacing the three verbatim call
+		// sites the review flagged (H4). Deliberate change from the
+		// pre-U11 pin of one site per daemon path; the daemon paths are
+		// pinned to the constructor by the startDaemonServices map below.
+		"main.go:startDaemonServices": 1,
 	}
 	if fmt.Sprint(calls) != fmt.Sprint(want) {
 		gotLines := make([]string, 0, len(calls))
 		for k, v := range calls {
 			gotLines = append(gotLines, fmt.Sprintf("%s=%d", k, v))
 		}
-		t.Errorf("watchKeyRingReload install sites = [%s], want exactly the three daemon paths", strings.Join(gotLines, " "))
+		t.Errorf("watchKeyRingReload install sites = [%s], want exactly the one shared daemon-startup constructor", strings.Join(gotLines, " "))
+	}
+	wantStartups := map[string]int{
+		// The three daemon paths route through the shared constructor (and
+		// nothing else does): this is the AC-T9 guarantee that every daemon
+		// installs the watcher and no non-daemon command does.
+		"main.go:serveDaemon":     1,
+		"main.go:serveDaemonAuth": 1,
+		"up.go:upServer":          1,
+	}
+	if fmt.Sprint(startups) != fmt.Sprint(wantStartups) {
+		gotLines := make([]string, 0, len(startups))
+		for k, v := range startups {
+			gotLines = append(gotLines, fmt.Sprintf("%s=%d", k, v))
+		}
+		t.Errorf("startDaemonServices call sites = [%s], want exactly the three daemon paths", strings.Join(gotLines, " "))
 	}
 	if len(sighupFiles) != 1 || sighupFiles[0] != "keyring_holder.go" {
 		t.Errorf("syscall.SIGHUP appears in %v, want only keyring_holder.go", sighupFiles)
