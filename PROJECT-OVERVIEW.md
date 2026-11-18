@@ -450,8 +450,9 @@ Work is tracked in `SPEC.md` (Phase A), `SPEC-B.md` (Phase B), `SPEC-D.md`
   `dial --handshake v2 --tun` move IPv4 packets between a Linux TUN device and the
   encrypted tunnel with destination-based demux, bounded per-client queues with counted
   drops, and operator `--up-cmd`/`--down-cmd` hooks. Addressing, routes, and NAT stay
-  with the operator. Rekey and keepalive shipped in Phase P; server identity and IPv6
-  remain later milestones. See `SPEC-O.md` and the VPN section of `USAGE.md`.
+  with the operator. Rekey and keepalive shipped in Phase P; automated interface
+  configuration shipped in Phase Q (`burrow up`/`down` conf path); server identity and
+  IPv6 remain later milestones. See `SPEC-O.md` and the VPN section of `USAGE.md`.
 - **Phase P — session rekey and keepalive (done, shipped).**
   Four control opcodes ride the existing frame codec (`0x02` rekey, `0x03` rekey-ask,
   `0x04` ping, `0x05` pong), each authenticated under the keys in force. A rekey is a

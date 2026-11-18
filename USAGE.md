@@ -2,8 +2,8 @@
 type: usage-guide
 project: burrow
 created: 2026-11-16
-updated: 2026-11-16
-status: current through Phase O (`SPEC-O.md`)
+updated: 2026-11-17
+status: current through Phase Q (`SPEC-Q.md`)
 tags: ["#burrow", "#usage", "#cli", "#qkd", "#pqc", "#tunnel"]
 ---
 
@@ -37,6 +37,8 @@ burrow
   seed-source  Derive a seed from QKD, PQC, or hybrid material
   keygen       Generate an ML-KEM-1024 keypair
   identity-keygen  Generate an Ed25519 client identity seed and public key
+  up           Bring up a VPN from a conf file (client or daemon, foreground)
+  down         Take the conf's TUN interface down
 ```
 
 Help goes to stderr. `burrow --help` and `<command> --help` print the flags.
@@ -358,6 +360,136 @@ Hook semantics:
 - Hooks run with burrow's own uid and capabilities. Use `sudo` inside the hook if the commands need more.
 - Undo your address, route, and firewall changes in `--down-cmd` if you want a clean state.
 
+## Automated VPN: up and down
+
+`up` and `down` are a conf-file layer over the `serve --daemon` and `dial` VPN flows: one file holds everything the flag path spells out on two command lines plus your own `ip` setup, and burrow applies that setup itself. The `up`/`down` conf path is the only place burrow runs `ip` commands (`down` runs exactly one: `ip link set <name> down`); the `serve`/`dial` flag path never touches network state (see [Hook recipes](#hook-recipes) for doing it yourself on the flag path).
+
+`up` runs in the foreground and needs root (or `CAP_NET_ADMIN`): it opens the TUN and runs `ip` commands until the session ends. Every command it applies is logged to stderr (`netconf cmd="ip ..." exit=<n>`), and every applied step is undone when a later step fails, when `SIGINT`/`SIGTERM` arrives, or when the session ends. Exit codes mirror `serve`/`dial`.
+
+`down CONF` runs exactly one command, `ip link set <tun> down`, and exits. It never contacts the daemon. A missing interface is the normal case: `up` closes the TUN when it exits, which deletes the interface with its addresses and routes, so `down` logs `down: interface <name> not present` and still exits 0. Safe to run twice, and after `kill -9`.
+
+### The conf file
+
+Mode comes from the conf, not argv: an `[Server]` section makes this side a client, a `[Daemon]` section makes it the daemon. `[Interface]` is required on both; two mode sections or none is fatal. Keys are case-insensitive; values run verbatim to end of line; full-line `#`/`;` comments only (no inline comments, because `UpCmd` may contain `#`). Lists are comma-separated; durations are Go durations (`1h`, `10m30s`). Paths are taken verbatim, relative to the current directory. An unknown or duplicate key, an unknown section, or a bad value is fatal with `conf: <file>:<line>: <what>` before anything opens.
+
+Client conf — dials a daemon and configures the local device from the server's assignment:
+
+```ini
+# /etc/burrow/alice.conf
+[Interface]
+Tun = burrow0
+# Address is an optional override; it must equal the server-assigned IP.
+# Address = 10.77.0.2
+# Routes to add; with no AllowedIPs the default is the assigned ip/prefix.
+AllowedIPs = 0.0.0.0/0
+# Optional hooks, same semantics as --up-cmd/--down-cmd.
+# UpCmd = /etc/burrow/up.sh
+# DownCmd = /etc/burrow/down.sh
+
+[Server]
+# Or split it: Ports = 9000,9443 with Host = 203.0.113.10
+Endpoint = 203.0.113.10:9000
+ClientID = alice
+IdentityFile = /etc/burrow/alice.key
+# Policy defaults to aesgcm; otp/plain warn at startup.
+# Lifecycle defaults match the dial flags.
+# Rekey = 15m
+# Keepalive = 10s
+# DeadTimeout = 75s
+```
+
+Server (daemon) conf — the authenticated daemon, configured device included:
+
+```ini
+# /etc/burrow/server.conf
+[Interface]
+Tun = burrow0
+# The device address; its prefix goes to every client in the record.
+Address = 10.77.0.1/24
+# MTU defaults to 1420, same validation as --mtu.
+# UpCmd / DownCmd as for the client.
+
+[Daemon]
+# Or split it: Ports = 9000,9443 with Host
+Listen = 0.0.0.0:9000
+ClientKeyFile = /etc/burrow/clients.json
+# Policy = aesgcm
+# TunQueue = 256
+# MaxClients = 64
+# ShutdownTimeout = 10s
+# RekeyMax = 30m
+# IdleTimeout = 0
+```
+
+### What up applies, and in which order
+
+Client, in apply order (each command logged, each undone in reverse on later failure or at teardown):
+
+```
+ip addr add 10.77.0.2/32 dev burrow0
+ip link set burrow0 up mtu 1420
+ip route add 0.0.0.0/0 dev burrow0            # one per AllowedIPs entry, conf order
+ip route add 203.0.113.10/32 dev eth0         # only when AllowedIPs has 0.0.0.0/0:
+ip route add default dev burrow0              # the endpoint kept reachable via the old egress
+```
+
+The two `ip route add` lines for the endpoint and the default route are the default-route guard: when `AllowedIPs` contains `0.0.0.0/0`, burrow first pins the endpoint host's address to the interface that routes it *before* the VPN starts (resolved with `ip -o route get`; a failure aborts before the device opens), so taking over the default route cannot cut off the tunnel's own path. The guard resolves the endpoint to one address, so an `Endpoint` whose name resolves to several addresses gets the first one pinned; with `Ports`, the guard pins the address resolved from the first pool attempt.
+
+Server: `ip addr add 10.77.0.1/24 dev burrow0` then `ip link set burrow0 up mtu 1420`. The server applies no routes; NAT and forwarding are yours (see below).
+
+Teardown reverses everything — `DownCmd`, `ip route del` per added route, `ip addr del`, `ip link set <tun> down` — then closes the device, which deletes the interface outright. A teardown failure is logged and does not stop the rest.
+
+### Dry-run first
+
+`up --dry-run CONF` is the root-free check to run before anything touches the host. For a client conf it dials, handshakes, reads the assignment record, prints the resolved state and the exact command sequence, closes the session (it consumes one session slot), and exits 0 without opening a device or running any `ip` command. For a server conf it prints the device commands from the conf values without binding:
+
+```
+up[dry-run]: tun=burrow0 address=10.77.0.2/32 mtu=1420 prefix=24 routes=0.0.0.0/0
+up[dry-run]: ip addr add 10.77.0.2/32 dev burrow0
+up[dry-run]: ip link set burrow0 up mtu 1420
+up[dry-run]: ip route add 0.0.0.0/0 dev burrow0
+up[dry-run]: ip route add 203.0.113.10/32 dev <egress>
+up[dry-run]: ip route add default dev burrow0
+```
+
+The `<egress>` placeholder is the pre-session egress interface, which a dry run cannot know because no command runs.
+
+### Running under systemd
+
+`up` stays in the foreground, so a unit is a plain `Type=exec` service; `Restart=always` supplies the automatic reconnect [Key rotation and liveness](#key-rotation-and-liveness) deliberately does not (a rekey failure or dead-tunnel detection ends the client with a non-zero exit; a clean session end exits 0 and systemd leaves it down):
+
+```ini
+# /etc/systemd/system/burrow-vpn.service
+[Unit]
+Description=burrow VPN client
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/burrow up /etc/burrow/alice.conf
+ExecStopPost=/usr/local/bin/burrow down /etc/burrow/alice.conf
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+```
+
+`ExecStopPost` covers the `kill -9` case; on a normal stop the interface is already gone and `down` exits 0. The server unit is the same shape with `ExecStart=/usr/local/bin/burrow up /etc/burrow/server.conf`.
+
+### What up does NOT touch
+
+`up` configures only the TUN interface itself. Everything else stays operator-owned, exactly as in the [manual recipe](#manual-recipe):
+
+- `net.ipv4.ip_forward` — the daemon does not enable forwarding.
+- NAT / masquerade / firewall rules — nothing is added to `nat` or `filter`; use `UpCmd`/`DownCmd` hooks (see [Hook recipes](#hook-recipes)).
+- DNS — no resolver configuration; routing `0.0.0.0/0` sends DNS queries into the tunnel, but what resolves them is your setup.
+- The old default route — the default-route guard adds and removes its own routes but never deletes your existing gateway route; `down`/teardown removes only what `up` added.
+
+### Addressing
+
+The client's device address is always the `tun_ip` from its key-ring entry on the server, delivered in the session's network-info record — the same assignment the [addressing model](#addressing-model) describes. The client conf's optional `Address` is an override that must equal the assigned IP: if it disagrees, `up` exits before opening any device with `address mismatch: conf <a>, server assigned <b>`. The server's `Address` carries the prefix that clients use for their default route set, and its host bits are free (wg-quick semantics: only the prefix travels in the record).
+
 ## Key rotation and liveness
 
 v2 sessions rotate their session keys and detect dead tunnels while they run (Phase P). All five flags below require `--handshake v2`; giving any of them on a v1 path is an error. The client is the only initiator of a rekey: the daemon asks, the client answers. A rekey is a short exchange on the control plane (10 s reply deadline); during it, packets in flight keep flowing on both ends.
@@ -382,7 +514,7 @@ What each clock measures:
 - The client pings every `--keepalive`; the daemon answers each ping with a pong. Pings are what keep the daemon's `--idle-timeout` clock from evicting a quiet-but-alive client. Pongs are what keep the client's `--dead-timeout` clock from declaring a dead tunnel.
 - The `--rekey` timer rotates keys on schedule. Even at `--rekey 0`, a daemon ask still triggers a rotation, so `--rekey 0` alone does not freeze the key.
 - `--dead-timeout 0` means "derive `3x --keepalive`", not "off". Both clocks are off only with `--keepalive 0 --dead-timeout 0`: no pings, no liveness detection, a silent tunnel stays open until one side's transport fails.
-- A rekey that fails for any non-trivial reason kills the session: the client logs `client=<id> state=rekey-failed` and closes. There is no soft abort and no automatic reconnect — run `dial` under a supervisor (see the systemd note below).
+- A rekey that fails for any non-trivial reason kills the session: the client logs `client=<id> state=rekey-failed` and closes. There is no soft abort and no automatic reconnect — run `dial` under a supervisor (see the systemd recipe below, and the complete unit for `up` in [Running under systemd](#running-under-systemd)).
 - The daemon checks each session at most every 15 s, so asks and evictions fire within 15 s of crossing a threshold.
 
 A successful rekey logs one line on each side:

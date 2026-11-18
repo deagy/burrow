@@ -33,6 +33,12 @@ client the only rekey initiator and each rotation a fresh sealed ML-KEM-1024 exc
 a failed rekey closes the session, so run `dial` under a supervisor that restarts it
 (see "Key rotation and liveness" in `USAGE.md`).
 
+`burrow up CONF` and `burrow down CONF` automate the interface setup (Phase Q): one
+wg-quick-flavored conf file per role. `up` applies address, MTU, and routes through a
+logged `ip` command runner and undoes them in reverse order; `down` brings the interface
+down. The `serve`/`dial` flag path stays hands-off. See "Automated VPN: up and down" in
+`USAGE.md` and `SPEC-Q.md`.
+
 ## Why
 
 You have a seed (a passphrase, a mnemonic, a key, an ID) and you need to derive

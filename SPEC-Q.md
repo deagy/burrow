@@ -1,7 +1,7 @@
 ---
 created: 2026-11-17
 updated: 2026-11-17
-status: in progress — T-Q01–T-Q04 landed (record, conf, runner, up/down); docs + root-gated test + final gate (T-Q05) pending
+status: done — shipped 2026-11-18 (see Traceability and Landed deviations)
 project: burrow
 phase: Q
 parent: SPEC.md
@@ -264,10 +264,64 @@ Status is `verified` when the implementation exists and a PASS row is recorded.
 | AC-Q6 | T-Q03, T-Q04 | `TestUpDefaultRouteGuard` both subtests (order pinned; malformed route-get aborts before device open) green, orchestrator re-run | verified |
 | AC-Q7 | T-Q03, T-Q04 | `TestUpRollback` (step-2 failure → LIFO undo walk + link down + device closed) green; `TestTunHookLifecycle` still green in full suite | verified |
 | AC-Q8 | T-Q04 | `TestDownIdempotent` (3 subtests, exactly one command, exit 0) green, orchestrator re-run | verified |
-| AC-Q9 | T-Q04, T-Q05 | `TestUpDryRunClient` (real loopback daemon, applyCount()==0) + `TestUpDryRunServer` (unbound Listen, exit 0) green; root-gated real-`ip` case lands with T-Q05 | verified |
+| AC-Q9 | T-Q04, T-Q05 | `TestUpDryRunClient` (real loopback daemon, applyCount()==0) + `TestUpDryRunServer` (unbound Listen, exit 0) green; root case landed: `TestUpRealIPCommands` (`cmd/burrow/up_root_test.go`) runs server + client `up` flows over loopback with production seams (`newExecRunner`, `openTunDevice`, `defaultEgress`) and real `ip`/TUN devices, verifying applied state as an artifact via `ip -j addr show` (address/prefix/MTU/UP flags), teardown by interface disappearance, and idempotent `down` ×2 (exit 0); PASS under `sudo -n env PATH=... go test -race -count=1 -run TestUpRealIPCommands ./cmd/burrow/`; unrooted it skips via a `tun.Open` probe | verified |
 | AC-Q10 | T-Q04 | `TestUpLifecycleKeys` (`state=rekey-timeout` eviction at 150 ms conf `RekeyMax`) green, orchestrator re-run | verified |
-| AC-Q11 | T-Q05 | pending | pending |
-| AC-Q12 | T-Q05 | pending | pending |
+| AC-Q11 | T-Q05 | `USAGE.md` "Automated VPN: up and down" (conf examples both modes, apply/teardown order, dry-run, systemd unit, what-up-does-NOT-touch, addressing); supersession notes at `SPEC-O.md` (intro, decision table, non-goals); `README.md` + `PROJECT-OVERVIEW.md` mentions; `SPEC.md` Phase Q row → implemented | verified |
+| AC-Q12 | T-Q05 | lane evidence 2026-11-17: `gofmt -l .` empty; `go vet ./...` clean; `go test -race -timeout 300s -count=1 ./cmd/burrow/` green; rooted `TestUpRealIPCommands` green; `./tun/ ./packet/` suites green rooted and unrooted. Orchestrator final gate 2026-11-18: `gofmt -l .` empty, `go vet ./...` clean, `go test -race -count=1 ./...` all 10 packages ok, `make fuzz` all three targets PASS, rooted `TestUpRealIPCommands`/`TestTunOpenRoundTrip` ×2 PASS with zero `burrow*` link debris | verified (full gate: orchestrator) |
+
+## Landed deviations
+
+Recorded during implementation; all wire-neutral relative to this spec.
+
+1. **Teardown follows the spec's step-9 enumeration (route dels → addr del → link down
+   last), not a strict LIFO of the undo stack.** The `ip link set up` command registers a
+   nil undo; the teardown runs the link-down itself after unwinding the stack, matching
+   the wg-quick delete idiom the spec names.
+2. **The egress probe execs `ip -o route get` twice on the live path** — once through the
+   logging runner (so the probe appears in the apply/undo transcript), once through the
+   resolver (whose parsed output is the actual egress value). The runner never sees the
+   resolver's output. Cheap, deterministic, and keeps dry-run output a pure preview.
+3. **`DownCmd` runs only when the `UpCmd` phase was reached.** A failure before `UpCmd`
+   (conf validation, handshake, an early apply step) tears down commands only; running a
+   down hook for an up hook that never ran would surprise undo scripts.
+4. **Conf section headers are matched case-insensitively**, like keys, so `[INTERFACE]`
+   parses.
+5. **Server conf `Address` accepts non-zero host bits** (e.g. `10.77.0.5/24`): wg-quick
+   semantics — only the prefix travels in the record — and the device takes the full
+   address as given.
+6. **The conf path substitutes the 10 s flag defaults for the auth and dial timeouts**
+   (`upAuthTimeout`/`upDialTimeout`) when the conf sets none; the conf has no keys for
+   them, and the flows need a finite value to match the flag path's behavior.
+7. **`--dry-run` prints `<egress>` where the default-route guard's egress interface
+   would be.** A dry run applies no commands, so `ip -o route get` never runs and the
+   real egress is unknowable; the placeholder keeps the printed sequence otherwise exact.
+8. **Duplicate-IP session rejection still happens after the record write** (the record
+   is written pre-Register per AC-Q2; the duplicate check follows in Register). The
+   rejected client briefly reads one sealed record frame before the session closes —
+   harmless, and the wire order stays as specified.
+9. **`tun.Device.Close` now issues `RTM_DELLINK` before closing the fd on Linux**
+   (production bug found by the root-gated test, fixed in `tun/tun_linux.go`): a blocked
+   `read` on a tun fd pins the open file, so closing the fd does not destroy the
+   interface and the reader hangs forever — verified against the kernel: fd-close no,
+   `ip link set down` no, `RTM_DELLINK` yes (the blocked read returns `EBADF`). `Close`
+   best-effort deletes the name-matched link over a stdlib netlink socket (ENOENT counts
+   as success) before the fd close, which also removes the kernel-side device, its
+   addresses, and its routes — the behavior `down` and the docs already described.
+   Fake-`io` tests are unaffected: the change is Linux `Close` internals only.
+10. **`packet.ForwardClient` gained a ctx-cancel watchdog** (`packet/client.go`):
+    `closeResources` ran only after a pump returned, so with real TUN devices a stopped
+    ticker or idle forward left a blocked reader holding the session open — the same
+    deadlock as #9 seen from the other side. A watchdog goroutine now calls
+    `closeResources` on `ctx.Done()`.
+11. **`TestRunDialTimeoutPool` de-flaked** (`cmd/burrow/main_test.go`): the no-live-members
+    pool now points at TEST-NET-1 (RFC 5737, black-holed) instead of a probed-then-closed
+    loopback port, which ephemeral-port reuse could occasionally accept and turn into a
+    broken-pipe error the assertion missed.
+12. **`TestDialPoolFallback` de-flaked the same way** (`tunnel/portpool_test.go`, found by
+    the final gate): its "dead" member was a probed-then-closed loopback port; when an
+    unrelated process rebound it mid-dial, `DialPoolContext` (which falls back only on
+    *connect* failures) returned the squatter and the handshake broke with a pipe error.
+    The member is now `192.0.2.1:<port>`, where no local process can ever accept.
 
 ## Phase plan
 

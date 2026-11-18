@@ -35,6 +35,9 @@ Interface addressing, routes, and NAT stay operator-controlled: burrow creates t
 device and moves packets; it does not touch routing tables itself, so there is no netlink
 dependency and no silent network mutation. An optional `--up-cmd`/`--down-cmd` hook pair
 gives one-command UX using the operator's own scripts.
+*(Superseded in part 2026-11-17: `SPEC-Q.md` adds the `up`/`down` conf path, which runs
+`ip` commands itself with full logging and reverse-order undo; the `serve`/`dial` flag
+path keeps the no-mutation rule above unchanged.)*
 
 This phase ships a routed IPv4 point-to-multipoint data plane. Rekey, keepalive,
 server identity, IPv6, and automatic interface configuration remain later milestones.
@@ -51,7 +54,7 @@ server identity, IPv6, and automatic interface configuration remain later milest
 | Address family | IPv4 only; any non-IPv4 packet (first nibble ≠ 4) is dropped with a counted drop |
 | Client IP assignment | Optional `tun_ip` string per key-ring entry; required for every entry when the server runs `--tun`; an invalid, duplicate-within-file, or non-IPv4 value fails key-ring load |
 | Server topology | One server TUN device shared by all sessions; client→server packets with a destination matching another client's `tun_ip` go direct to that client; any other client→server destination goes to the server TUN (uplink); server TUN→packets that match a client assignment go to that client, everything else is dropped |
-| Interface configuration | burrow creates the TUN interface and nothing else; the operator runs `ip link set`, `ip addr add`, `ip route`, and iptables/nftables (documented recipes in `USAGE.md`); no netlink, and burrow runs no network binaries of its own |
+| Interface configuration | burrow creates the TUN interface and nothing else; the operator runs `ip link set`, `ip addr add`, `ip route`, and iptables/nftables (documented recipes in `USAGE.md`); no netlink, and burrow runs no network binaries of its own *(Superseded in part 2026-11-17 for the `up`/`down` conf path: `SPEC-Q.md`. The flag path is unchanged.)* |
 | Hook commands | `--up-cmd`/`--down-cmd` are operator-supplied strings run through `/bin/sh -c` with the interface name in `BURROW_TUN_NAME`; an up-hook failure aborts startup, a down-hook failure is logged and shutdown continues; fixed 30 s timeout; accepted only with `--tun` |
 | NAT | Operator-managed masquerade on the uplink interface; burrow performs no NAT itself |
 | Backpressure | Bounded per-client send queue, default 256 packets (`--tun-queue 16..4096`); a full queue drops the packet and increments a counter; the tunnel stream itself blocks |
@@ -72,6 +75,9 @@ server identity, IPv6, and automatic interface configuration remain later milest
 - No automatic interface addressing, routes, proxy ARP, or DNS: no netlink, and burrow
   itself runs no network binaries; automation is delegated to operator `--up-cmd` and
   `--down-cmd` scripts.
+  *(Superseded in part 2026-11-17: `SPEC-Q.md`'s `up`/`down` conf path applies addressing and
+  routes itself via `ip` binaries. Still true here: no netlink in the flag path, no proxy
+  ARP, no DNS handling, and NAT stays operator-owned.)*
 - No NAT, firewall, or forwarding code in burrow; documented operator recipes only.
 - No IPv6, no non-IP ethertypes, no bridging (TAP), no multi-device setups.
 - No Windows or macOS TUN backends; the API returns an error there, not a stub panic.
