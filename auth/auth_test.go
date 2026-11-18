@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/mlkem"
+	"crypto/rand"
 	"crypto/sha512"
 	"encoding/hex"
 	"encoding/json"
@@ -14,6 +15,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 )
 
@@ -26,8 +28,42 @@ func fingerprintOf(key []byte) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// roundTrip runs one client and server exchange over net.Pipe.
-func roundTrip(t *testing.T, ringID string, ringSeed []byte, clientID string, clientSeed []byte) (*Session, *Session, error, error) {
+// newServerKeySeed mints an ephemeral server identity seed for a test. The
+// mandatory ServerPrivateKeySeed makes every ServerConfig construction carry
+// a fresh crypto/rand key.
+func newServerKeySeed(t *testing.T) []byte {
+	t.Helper()
+	seed := make([]byte, ed25519.SeedSize)
+	if _, err := rand.Read(seed); err != nil {
+		t.Fatalf("rand server key seed: %v", err)
+	}
+	return seed
+}
+
+// recordingConn records every byte and every individual write that passes
+// through it while delegating to the wrapped stream. It is driven by exactly
+// one goroutine, so it needs no locking.
+type recordingConn struct {
+	rw     io.ReadWriter
+	out    bytes.Buffer
+	writes []int
+}
+
+func (c *recordingConn) Read(p []byte) (int, error) { return c.rw.Read(p) }
+
+func (c *recordingConn) Write(p []byte) (int, error) {
+	n, err := c.rw.Write(p)
+	if n > 0 {
+		c.out.Write(p[:n])
+		c.writes = append(c.writes, n)
+	}
+	return n, err
+}
+
+// roundTripIdentity runs one client and server exchange over net.Pipe with
+// recording streams on both ends. pin is the client's server identity pin
+// (nil = unpinned); serverSeed is the daemon's identity seed.
+func roundTripIdentity(t *testing.T, ringID string, ringSeed []byte, clientID string, clientSeed, serverSeed, pin []byte) (*Session, *Session, *recordingConn, *recordingConn, error, error) {
 	t.Helper()
 
 	ring, err := NewKeyRing([]Entry{{ID: ringID, PublicKey: publicFromSeed(ringSeed)}})
@@ -36,8 +72,11 @@ func roundTrip(t *testing.T, ringID string, ringSeed []byte, clientID string, cl
 	}
 
 	clientConn, serverConn := net.Pipe()
-	defer clientConn.Close()
-	defer serverConn.Close()
+	t.Cleanup(func() { clientConn.Close() })
+	t.Cleanup(func() { serverConn.Close() })
+
+	cRec := &recordingConn{rw: clientConn}
+	sRec := &recordingConn{rw: serverConn}
 
 	var (
 		clientSession *Session
@@ -46,24 +85,39 @@ func roundTrip(t *testing.T, ringID string, ringSeed []byte, clientID string, cl
 		serverErr     error
 	)
 
-	done := make(chan struct{}, 2)
+	done := make(chan error, 2)
 	go func() {
-		clientSession, clientErr = ClientEstablish(context.Background(), clientConn, ClientConfig{
-			ClientID:       clientID,
-			PrivateKeySeed: clientSeed,
+		clientSession, clientErr = ClientEstablish(context.Background(), cRec, ClientConfig{
+			ClientID:        clientID,
+			PrivateKeySeed:  clientSeed,
+			ServerPublicKey: pin,
 		})
-		done <- struct{}{}
+		done <- clientErr
 	}()
 	go func() {
-		serverSession, serverErr = ServerEstablish(context.Background(), serverConn, ServerConfig{
-			KeyRing: ring,
+		serverSession, serverErr = ServerEstablish(context.Background(), sRec, ServerConfig{
+			KeyRing:              ring,
+			ServerPrivateKeySeed: serverSeed,
 		})
-		done <- struct{}{}
+		done <- serverErr
 	}()
+	// The exchange is lockstep: the first side to return ends the session, and
+	// the loser of a rejection (typically the client blocked reading the
+	// identity proof the server never wrote) must not hang on the unbuffered
+	// pipe. Wait for one completion, close both ends, then wait for both.
 	<-done
+	clientConn.Close()
+	serverConn.Close()
 	<-done
 
-	return clientSession, serverSession, clientErr, serverErr
+	return clientSession, serverSession, cRec, sRec, clientErr, serverErr
+}
+
+// roundTrip runs one client and server exchange over net.Pipe with an
+// ephemeral server identity key and an unpinned client.
+func roundTrip(t *testing.T, ringID string, ringSeed []byte, clientID string, clientSeed []byte) (*Session, *Session, error, error) {
+	client, server, _, _, clientErr, serverErr := roundTripIdentity(t, ringID, ringSeed, clientID, clientSeed, newServerKeySeed(t), nil)
+	return client, server, clientErr, serverErr
 }
 
 // TestAuthRoundTrip pins AC-N1: a valid exchange derives the same 32-byte seed
@@ -175,7 +229,10 @@ func TestAuthTamperedCiphertext(t *testing.T) {
 	var serverErr error
 	done := make(chan struct{}, 1)
 	go func() {
-		_, serverErr = ServerEstablish(context.Background(), serverConn, ServerConfig{KeyRing: ring})
+		_, serverErr = ServerEstablish(context.Background(), serverConn, ServerConfig{
+			KeyRing:              ring,
+			ServerPrivateKeySeed: newServerKeySeed(t),
+		})
 		done <- struct{}{}
 	}()
 
@@ -229,7 +286,7 @@ func TestAuthProtocol(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewKeyRing: %v", err)
 	}
-	cfg := ServerConfig{KeyRing: ring}
+	cfg := ServerConfig{KeyRing: ring, ServerPrivateKeySeed: newServerKeySeed(t)}
 
 	cases := []struct {
 		name  string
@@ -248,7 +305,8 @@ func TestAuthProtocol(t *testing.T) {
 }
 
 // TestAuthNilInputs pins fail-closed validation for nil streams, nil key rings,
-// invalid client IDs, and invalid private seeds.
+// invalid client IDs, invalid private seeds, and missing or malformed server
+// identity configuration.
 func TestAuthNilInputs(t *testing.T) {
 	ctx := context.Background()
 	validSeed := bytes.Repeat([]byte{0x99}, ed25519.SeedSize)
@@ -278,11 +336,35 @@ func TestAuthNilInputs(t *testing.T) {
 		t.Error("nil context must error")
 	}
 
+	if _, err := ClientEstablish(ctx, &bytes.Buffer{}, ClientConfig{
+		ClientID:        "alice",
+		PrivateKeySeed:  validSeed,
+		ServerPublicKey: make([]byte, ed25519.PublicKeySize-1),
+	}); !errors.Is(err, ErrConfig) {
+		t.Errorf("31-byte server public key pin: error = %v, want ErrConfig", err)
+	}
+	if _, err := ClientEstablish(ctx, &bytes.Buffer{}, ClientConfig{
+		ClientID:        "alice",
+		PrivateKeySeed:  validSeed,
+		ServerPublicKey: make([]byte, ed25519.PublicKeySize+1),
+	}); !errors.Is(err, ErrConfig) {
+		t.Errorf("33-byte server public key pin: error = %v, want ErrConfig", err)
+	}
+
 	if _, err := ServerEstablish(ctx, &bytes.Buffer{}, ServerConfig{KeyRing: nil}); err == nil {
 		t.Error("nil key ring must error")
 	}
 	if _, err := ServerEstablish(ctx, nil, ServerConfig{KeyRing: &KeyRing{}}); err == nil {
 		t.Error("nil stream must error")
+	}
+	if _, err := ServerEstablish(ctx, &bytes.Buffer{}, ServerConfig{KeyRing: &KeyRing{}}); !errors.Is(err, ErrConfig) {
+		t.Errorf("missing server private key seed: error = %v, want ErrConfig", err)
+	}
+	if _, err := ServerEstablish(ctx, &bytes.Buffer{}, ServerConfig{
+		KeyRing:              &KeyRing{},
+		ServerPrivateKeySeed: make([]byte, ed25519.SeedSize-1),
+	}); !errors.Is(err, ErrConfig) {
+		t.Errorf("31-byte server private key seed: error = %v, want ErrConfig", err)
 	}
 }
 
@@ -414,7 +496,11 @@ func manualExchange(t *testing.T, ring *KeyRing, clientID string, clientSeed []b
 		close(clientDone)
 	}()
 	go func() {
-		serverSession, serverErr = ServerEstablish(context.Background(), serverConn, ServerConfig{KeyRing: ring, Plane: serverPlane})
+		serverSession, serverErr = ServerEstablish(context.Background(), serverConn, ServerConfig{
+			KeyRing:              ring,
+			Plane:                serverPlane,
+			ServerPrivateKeySeed: newServerKeySeed(t),
+		})
 		close(serverDone)
 	}()
 	<-serverDone
@@ -458,6 +544,14 @@ func clientManual(rw io.ReadWriter, clientID string, clientSeed []byte, wireMode
 		return nil, err
 	}
 	if err := writeAll(rw, signature); err != nil {
+		return nil, err
+	}
+
+	// The server proves its identity after verifying the client. These tests
+	// focus on the client-side transcript binding, so the proof is consumed
+	// and ignored here.
+	proof := make([]byte, identityProofSize)
+	if _, err := io.ReadFull(rw, proof); err != nil {
 		return nil, err
 	}
 
@@ -596,7 +690,7 @@ func TestKeyRingTunIP(t *testing.T) {
 		t.Errorf("TunIP(alice) = %v/%v, want zero/true", ip, ok)
 	}
 	if ip, ok := ring.TunIP("bob"); !ok || ip.Compare(netip.MustParseAddr("10.77.0.9")) != 0 {
-		t.Errorf("TunIP(bob) = %v/%v, want 10.77.0.9", ip, ok)
+		t.Errorf("TunIP(bob) = %v/%v, want 10.77.0.9/true", ip, ok)
 	}
 
 	badCases := []struct {
@@ -643,5 +737,551 @@ func TestKeyRingDuplicateTunIP(t *testing.T) {
 	}
 	if _, err := LoadKeyRing(p); err == nil {
 		t.Error("LoadKeyRing must reject duplicate tun_ip")
+	}
+}
+
+// --- Phase R: server identity ---
+
+// serverProofBytes builds the canonical 96-byte identity proof
+// (public key || signature over serverTranscript) signed by seed.
+func serverProofBytes(seed []byte, mode byte, challenge []byte, clientID string, kemPublicKey, kemCiphertext []byte) []byte {
+	sk := ed25519.NewKeyFromSeed(seed)
+	pk := sk.Public().(ed25519.PublicKey)
+	sig := ed25519.Sign(sk, serverTranscript(mode, challenge, clientID, kemPublicKey, kemCiphertext))
+	out := make([]byte, 0, identityProofSize)
+	out = append(out, pk...)
+	out = append(out, sig...)
+	return out
+}
+
+// dialProof runs ClientEstablish against a scripted server that completes the
+// v2 exchange with a valid client signature, then writes exactly the bytes
+// returned by build (nil or empty = no proof bytes at all) and closes the
+// connection. This lets tests present any proof shape to the client: valid,
+// tampered, truncated, or absent.
+func dialProof(t *testing.T, clientSeed, pin []byte, build func(kemPublicKey, challenge, kemCiphertext []byte) []byte) (*Session, error) {
+	t.Helper()
+	const clientID = "alice"
+
+	clientConn, serverConn := net.Pipe()
+	t.Cleanup(func() { clientConn.Close() })
+	t.Cleanup(func() { serverConn.Close() })
+
+	var (
+		sess *Session
+		cerr error
+	)
+	done := make(chan struct{})
+	go func() {
+		sess, cerr = ClientEstablish(context.Background(), clientConn, ClientConfig{
+			ClientID:        clientID,
+			PrivateKeySeed:  clientSeed,
+			ServerPublicKey: pin,
+		})
+		close(done)
+	}()
+
+	// Scripted server: read the hello, send a fresh ephemeral KEM key and
+	// challenge, receive and verify ciphertext plus client signature.
+	var header [2]byte
+	if _, err := io.ReadFull(serverConn, header[:]); err != nil {
+		t.Fatalf("scripted server read header: %v", err)
+	}
+	idBuf := make([]byte, header[1])
+	if _, err := io.ReadFull(serverConn, idBuf); err != nil {
+		t.Fatalf("scripted server read client ID: %v", err)
+	}
+	var mb [1]byte
+	if _, err := io.ReadFull(serverConn, mb[:]); err != nil {
+		t.Fatalf("scripted server read mode: %v", err)
+	}
+	if string(idBuf) != clientID || mb[0] != modeStdio {
+		t.Fatalf("unexpected hello: id %q mode 0x%02x", idBuf, mb[0])
+	}
+
+	dk, err := mlkem.GenerateKey1024()
+	if err != nil {
+		t.Fatalf("generate scripted KEM key: %v", err)
+	}
+	kemPublicKey := dk.EncapsulationKey().Bytes()
+	challenge := make([]byte, challengeSize)
+	if _, err := rand.Read(challenge); err != nil {
+		t.Fatalf("generate challenge: %v", err)
+	}
+	if err := writeAll(serverConn, kemPublicKey); err != nil {
+		t.Fatalf("write kem public key: %v", err)
+	}
+	if err := writeAll(serverConn, challenge); err != nil {
+		t.Fatalf("write challenge: %v", err)
+	}
+
+	kemCiphertext := make([]byte, kemCiphertextSize)
+	if _, err := io.ReadFull(serverConn, kemCiphertext); err != nil {
+		t.Fatalf("read ciphertext: %v", err)
+	}
+	clientSig := make([]byte, signatureSize)
+	if _, err := io.ReadFull(serverConn, clientSig); err != nil {
+		t.Fatalf("read client signature: %v", err)
+	}
+	if !ed25519.Verify(publicFromSeed(clientSeed), transcript(mb[0], challenge, clientID, kemPublicKey, kemCiphertext), clientSig) {
+		t.Fatal("scripted server: client signature must verify")
+	}
+
+	out := build(kemPublicKey, challenge, kemCiphertext)
+	if len(out) > 0 {
+		if err := writeAll(serverConn, out); err != nil {
+			t.Fatalf("write proof bytes: %v", err)
+		}
+	}
+	serverConn.Close()
+	<-done
+	return sess, cerr
+}
+
+// TestServerIdentityProof pins AC-R1: ServerEstablish writes exactly the
+// golden 96-byte proof (serverPK || serverSig over serverTranscript) after
+// client verification, on the wire and byte-for-byte.
+func TestServerIdentityProof(t *testing.T) {
+	const clientID = "alice"
+	clientSeed := bytes.Repeat([]byte{0xD1}, ed25519.SeedSize)
+	serverSeed := bytes.Repeat([]byte{0xD2}, ed25519.SeedSize)
+	serverPK := publicFromSeed(serverSeed)
+
+	ring, err := NewKeyRing([]Entry{{ID: clientID, PublicKey: publicFromSeed(clientSeed)}})
+	if err != nil {
+		t.Fatalf("NewKeyRing: %v", err)
+	}
+
+	clientConn, serverConn := net.Pipe()
+	t.Cleanup(func() { clientConn.Close() })
+	t.Cleanup(func() { serverConn.Close() })
+
+	rec := &recordingConn{rw: serverConn}
+	var serverErr error
+	done := make(chan struct{})
+	go func() {
+		_, serverErr = ServerEstablish(context.Background(), rec, ServerConfig{
+			KeyRing:              ring,
+			ServerPrivateKeySeed: serverSeed,
+		})
+		close(done)
+	}()
+
+	// Manual client side of the exchange.
+	if err := writeAll(clientConn, []byte{versionV2, byte(len(clientID))}); err != nil {
+		t.Fatalf("write header: %v", err)
+	}
+	if err := writeAll(clientConn, []byte(clientID)); err != nil {
+		t.Fatalf("write client ID: %v", err)
+	}
+	if err := writeAll(clientConn, []byte{modeStdio}); err != nil {
+		t.Fatalf("write mode: %v", err)
+	}
+	kemPublicKey := make([]byte, kemPublicKeySize)
+	if _, err := io.ReadFull(clientConn, kemPublicKey); err != nil {
+		t.Fatalf("read server public key: %v", err)
+	}
+	challenge := make([]byte, challengeSize)
+	if _, err := io.ReadFull(clientConn, challenge); err != nil {
+		t.Fatalf("read challenge: %v", err)
+	}
+	ek, err := mlkem.NewEncapsulationKey1024(kemPublicKey)
+	if err != nil {
+		t.Fatalf("parse server key: %v", err)
+	}
+	_, kemCiphertext := ek.Encapsulate()
+	if err := writeAll(clientConn, kemCiphertext); err != nil {
+		t.Fatalf("write ciphertext: %v", err)
+	}
+	clientSig := ed25519.Sign(ed25519.NewKeyFromSeed(clientSeed),
+		transcript(modeStdio, challenge, clientID, kemPublicKey, kemCiphertext))
+	if err := writeAll(clientConn, clientSig); err != nil {
+		t.Fatalf("write client signature: %v", err)
+	}
+
+	proof := make([]byte, identityProofSize)
+	if _, err := io.ReadFull(clientConn, proof); err != nil {
+		t.Fatalf("read proof: %v", err)
+	}
+	<-done
+	if serverErr != nil {
+		t.Fatalf("ServerEstablish: %v", serverErr)
+	}
+
+	// The server wrote exactly kemPK, challenge, and the 96-byte proof.
+	wantWrites := []int{kemPublicKeySize, challengeSize, identityProofSize}
+	if !slices.Equal(rec.writes, wantWrites) {
+		t.Fatalf("server write trace = %v, want %v", rec.writes, wantWrites)
+	}
+	recorded := rec.out.Bytes()
+
+	// Parse kemPK/challenge back out of the recorded transcript and confirm
+	// the trailing bytes are the proof the client saw.
+	recPK := recorded[:kemPublicKeySize]
+	recChallenge := recorded[kemPublicKeySize : kemPublicKeySize+challengeSize]
+	recProof := recorded[kemPublicKeySize+challengeSize:]
+	if !bytes.Equal(recPK, kemPublicKey) {
+		t.Error("recorded kem public key differs from the bytes the client read")
+	}
+	if !bytes.Equal(recChallenge, challenge) {
+		t.Error("recorded challenge differs from the bytes the client read")
+	}
+	if !bytes.Equal(recProof, proof) {
+		t.Error("recorded proof bytes differ from the bytes the client read")
+	}
+
+	// Recompute the expected signature from the recorded transcript inputs
+	// and pin the golden bytes, including the key prefix and the domain tag.
+	expectedSig := ed25519.Sign(ed25519.NewKeyFromSeed(serverSeed),
+		serverTranscript(modeStdio, recChallenge, clientID, recPK, kemCiphertext))
+	if got := proof[:serverPublicKeySize]; !bytes.Equal(got, serverPK) {
+		t.Errorf("proof key prefix = %x, want server identity key %x", got, serverPK)
+	}
+	want := append(append([]byte(nil), serverPK...), expectedSig...)
+	if !bytes.Equal(proof, want) {
+		t.Errorf("golden proof bytes mismatch:\n got %x\nwant %x", proof, want)
+	}
+	if len(proof) != 96 {
+		t.Errorf("proof length = %d, want 96", len(proof))
+	}
+}
+
+// TestServerIdentityNoProofOnReject pins AC-R1: unknown IDs and bad client
+// signatures close with zero proof bytes on the stream.
+func TestServerIdentityNoProofOnReject(t *testing.T) {
+	ringSeed := bytes.Repeat([]byte{0xDB}, ed25519.SeedSize)
+	clientSeed := bytes.Repeat([]byte{0xDC}, ed25519.SeedSize)
+	wrongSeed := bytes.Repeat([]byte{0xDD}, ed25519.SeedSize)
+	serverSeed := bytes.Repeat([]byte{0xDE}, ed25519.SeedSize)
+
+	cases := []struct {
+		name     string
+		clientID string
+		signSeed []byte
+	}{
+		{"unknown client ID", "bob", clientSeed},
+		{"bad client signature", "alice", wrongSeed},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			ring, err := NewKeyRing([]Entry{{ID: "alice", PublicKey: publicFromSeed(ringSeed)}})
+			if err != nil {
+				t.Fatalf("NewKeyRing: %v", err)
+			}
+
+			clientConn, serverConn := net.Pipe()
+			t.Cleanup(func() { clientConn.Close() })
+			t.Cleanup(func() { serverConn.Close() })
+
+			rec := &recordingConn{rw: serverConn}
+			var serverErr error
+			done := make(chan struct{})
+			go func() {
+				_, serverErr = ServerEstablish(context.Background(), rec, ServerConfig{
+					KeyRing:              ring,
+					ServerPrivateKeySeed: serverSeed,
+				})
+				close(done)
+			}()
+
+			if err := writeAll(clientConn, []byte{versionV2, byte(len(c.clientID))}); err != nil {
+				t.Fatalf("write header: %v", err)
+			}
+			if err := writeAll(clientConn, []byte(c.clientID)); err != nil {
+				t.Fatalf("write client ID: %v", err)
+			}
+			if err := writeAll(clientConn, []byte{modeStdio}); err != nil {
+				t.Fatalf("write mode: %v", err)
+			}
+			kemPublicKey := make([]byte, kemPublicKeySize)
+			if _, err := io.ReadFull(clientConn, kemPublicKey); err != nil {
+				t.Fatalf("read server public key: %v", err)
+			}
+			challenge := make([]byte, challengeSize)
+			if _, err := io.ReadFull(clientConn, challenge); err != nil {
+				t.Fatalf("read challenge: %v", err)
+			}
+			ek, err := mlkem.NewEncapsulationKey1024(kemPublicKey)
+			if err != nil {
+				t.Fatalf("parse server key: %v", err)
+			}
+			_, kemCiphertext := ek.Encapsulate()
+			if err := writeAll(clientConn, kemCiphertext); err != nil {
+				t.Fatalf("write ciphertext: %v", err)
+			}
+			sig := ed25519.Sign(ed25519.NewKeyFromSeed(c.signSeed),
+				transcript(modeStdio, challenge, c.clientID, kemPublicKey, kemCiphertext))
+			if err := writeAll(clientConn, sig); err != nil {
+				t.Fatalf("write client signature: %v", err)
+			}
+
+			<-done
+			if !errors.Is(serverErr, ErrIdentity) {
+				t.Fatalf("server error = %v, want ErrIdentity", serverErr)
+			}
+			if errors.Is(serverErr, ErrServerIdentity) {
+				t.Errorf("client-side rejection must not wrap ErrServerIdentity: %v", serverErr)
+			}
+
+			// Zero proof bytes: the server wrote the kem key and challenge
+			// and nothing else.
+			wantWrites := []int{kemPublicKeySize, challengeSize}
+			if !slices.Equal(rec.writes, wantWrites) {
+				t.Errorf("server write trace = %v, want %v (zero proof bytes)", rec.writes, wantWrites)
+			}
+			if n := rec.out.Len(); n != kemPublicKeySize+challengeSize {
+				t.Errorf("server wrote %d bytes, want %d (kem key + challenge only)", n, kemPublicKeySize+challengeSize)
+			}
+		})
+	}
+}
+
+// TestServerIdentityVerify pins AC-R2: ClientEstablish verifies the proof
+// before returning a Session. Bad signatures, truncations, and EOF-before-
+// proof fail closed with the exact protocol messages, all wrapping
+// ErrServerIdentity. Valid proofs (pinned and unpinned) return a Session with
+// the correct identity fields.
+func TestServerIdentityVerify(t *testing.T) {
+	clientSeed := bytes.Repeat([]byte{0xE2}, ed25519.SeedSize)
+	serverSeed := bytes.Repeat([]byte{0xE1}, ed25519.SeedSize)
+	serverPK := publicFromSeed(serverSeed)
+
+	const clientID = "alice"
+	fullProof := func(kemPublicKey, challenge, kemCiphertext []byte) []byte {
+		return serverProofBytes(serverSeed, modeStdio, challenge, clientID, kemPublicKey, kemCiphertext)
+	}
+	truncate := func(n int) func([]byte, []byte, []byte) []byte {
+		return func(kemPublicKey, challenge, kemCiphertext []byte) []byte {
+			return fullProof(kemPublicKey, challenge, kemCiphertext)[:n]
+		}
+	}
+	flip := func(idx int) func([]byte, []byte, []byte) []byte {
+		return func(kemPublicKey, challenge, kemCiphertext []byte) []byte {
+			p := fullProof(kemPublicKey, challenge, kemCiphertext)
+			p[idx] ^= 0x01
+			return p
+		}
+	}
+
+	cases := []struct {
+		name    string
+		pin     []byte
+		build   func(kemPublicKey, challenge, kemCiphertext []byte) []byte
+		wantErr string // "" means the proof must be accepted
+	}{
+		{"valid unpinned", nil, fullProof, ""},
+		{"valid pinned", serverPK, fullProof, ""},
+		{"clean EOF", nil, func([]byte, []byte, []byte) []byte { return nil }, "auth: server closed before identity proof"},
+		{"truncated 0 of 96", nil, truncate(0), "auth: server closed before identity proof"},
+		{"truncated 1 of 96", nil, truncate(1), "auth: server identity proof truncated (got 1 of 96 bytes)"},
+		{"truncated 31 of 96", nil, truncate(31), "auth: server identity proof truncated (got 31 of 96 bytes)"},
+		{"truncated 32 of 96", nil, truncate(32), "auth: server identity proof truncated (got 32 of 96 bytes)"},
+		{"truncated 95 of 96", nil, truncate(95), "auth: server identity proof truncated (got 95 of 96 bytes)"},
+		{"flipped signature byte", nil, flip(serverPublicKeySize), "auth: server identity signature invalid"},
+		{"swapped key byte unpinned", nil, flip(0), "auth: server identity signature invalid"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			sess, err := dialProof(t, clientSeed, c.pin, c.build)
+
+			if c.wantErr == "" {
+				if err != nil || sess == nil {
+					t.Fatalf("valid proof rejected: sess=%v err=%v", sess, err)
+				}
+				if sess.ServerIdentityFingerprint != fingerprintOf(serverPK) {
+					t.Errorf("fingerprint = %q, want %q", sess.ServerIdentityFingerprint, fingerprintOf(serverPK))
+				}
+				wantVerified := c.pin != nil
+				if sess.ServerIdentityVerified != wantVerified {
+					t.Errorf("ServerIdentityVerified = %v, want %v", sess.ServerIdentityVerified, wantVerified)
+				}
+				return
+			}
+
+			if sess != nil {
+				t.Error("a failed proof must not return a session")
+			}
+			if err == nil {
+				t.Fatalf("error = nil, want %q", c.wantErr)
+			}
+			if err.Error() != c.wantErr {
+				t.Errorf("error = %q, want %q", err.Error(), c.wantErr)
+			}
+			if !errors.Is(err, ErrServerIdentity) {
+				t.Errorf("error = %v, must wrap ErrServerIdentity", err)
+			}
+		})
+	}
+
+	// A zero-byte truncation and writing nothing are the same wire shape, so
+	// both present the clean-EOF spelling: io.ReadFull returns io.EOF, never
+	// (0, io.ErrUnexpectedEOF).
+}
+
+// TestServerIdentityMismatch pins AC-R3: pinned mode compares keys before
+// signatures, and the message names both fingerprints.
+func TestServerIdentityMismatch(t *testing.T) {
+	const clientID = "alice"
+	clientSeed := bytes.Repeat([]byte{0xE4}, ed25519.SeedSize)
+	serverSeed := bytes.Repeat([]byte{0xE5}, ed25519.SeedSize)
+	otherSeed := bytes.Repeat([]byte{0xE6}, ed25519.SeedSize)
+	serverPK := publicFromSeed(serverSeed)
+	otherPK := publicFromSeed(otherSeed)
+
+	tamperKey := func(p []byte) []byte {
+		p[0] ^= 0x01
+		return p
+	}
+	flippedPK := append([]byte(nil), serverPK...)
+	flippedPK[0] ^= 0x01
+
+	cases := []struct {
+		name            string
+		build           func(kemPublicKey, challenge, kemCiphertext []byte) []byte
+		wantPresentedFP string
+	}{
+		{
+			// A different key with a valid signature is still a mismatch.
+			name: "valid signature under foreign key",
+			build: func(kemPublicKey, challenge, kemCiphertext []byte) []byte {
+				return serverProofBytes(otherSeed, modeStdio, challenge, clientID, kemPublicKey, kemCiphertext)
+			},
+			wantPresentedFP: fingerprintOf(otherPK),
+		},
+		{
+			// A byte-flipped presented key: key comparison must fire before
+			// the signature check.
+			name: "swapped key byte pinned",
+			build: func(kemPublicKey, challenge, kemCiphertext []byte) []byte {
+				return tamperKey(serverProofBytes(serverSeed, modeStdio, challenge, clientID, kemPublicKey, kemCiphertext))
+			},
+			wantPresentedFP: fingerprintOf(flippedPK),
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			sess, err := dialProof(t, clientSeed, serverPK, c.build)
+			if sess != nil {
+				t.Error("a pinned mismatch must not return a session")
+			}
+			if err == nil {
+				t.Fatal("error = nil, want identity mismatch")
+			}
+			want := "auth: server identity mismatch: pinned " + fingerprintOf(serverPK) + ", presented " + c.wantPresentedFP
+			if err.Error() != want {
+				t.Errorf("error = %q, want %q", err.Error(), want)
+			}
+			if !errors.Is(err, ErrServerIdentity) {
+				t.Errorf("error = %v, must wrap ErrServerIdentity", err)
+			}
+		})
+	}
+}
+
+// TestServerIdentityUnpinned pins AC-R4: unpinned mode verifies
+// self-consistency, sets ServerIdentityVerified=false, and produces
+// byte-identical wire traffic to pinned mode (same per-field write framing
+// and totals; only the random kem key, challenge, and ciphertext differ).
+func TestServerIdentityUnpinned(t *testing.T) {
+	clientSeed := bytes.Repeat([]byte{0xED}, ed25519.SeedSize)
+	serverSeed := newServerKeySeed(t)
+	serverPK := publicFromSeed(serverSeed)
+
+	clientP, serverP, cRecP, sRecP, cerrP, serrP := roundTripIdentity(t, "alice", clientSeed, "alice", clientSeed, serverSeed, serverPK)
+	if cerrP != nil || serrP != nil {
+		t.Fatalf("pinned run: client=%v server=%v", cerrP, serrP)
+	}
+	clientU, serverU, cRecU, sRecU, cerrU, serrU := roundTripIdentity(t, "alice", clientSeed, "alice", clientSeed, serverSeed, nil)
+	if cerrU != nil || serrU != nil {
+		t.Fatalf("unpinned run: client=%v server=%v", cerrU, serrU)
+	}
+
+	if !clientP.ServerIdentityVerified {
+		t.Error("pinned client: ServerIdentityVerified = false, want true")
+	}
+	if clientU.ServerIdentityVerified {
+		t.Error("unpinned client: ServerIdentityVerified = true, want false")
+	}
+	for _, c := range []*Session{clientP, clientU} {
+		if c.ServerIdentityFingerprint != fingerprintOf(serverPK) {
+			t.Errorf("client fingerprint = %q, want %q", c.ServerIdentityFingerprint, fingerprintOf(serverPK))
+		}
+	}
+	// The server side has no pin to verify against; it reports its own
+	// identity fingerprint with Verified=false.
+	for _, s := range []*Session{serverP, serverU} {
+		if s.ServerIdentityFingerprint != fingerprintOf(serverPK) {
+			t.Errorf("server fingerprint = %q, want %q", s.ServerIdentityFingerprint, fingerprintOf(serverPK))
+		}
+		if s.ServerIdentityVerified {
+			t.Error("server session: ServerIdentityVerified = true, want false")
+		}
+	}
+
+	// Wire discipline: identical per-field framing in both modes.
+	wantClientWrites := []int{2, len("alice"), 1, kemPublicKeySize, signatureSize}
+	wantServerWrites := []int{kemPublicKeySize, challengeSize, identityProofSize}
+	if !slices.Equal(cRecP.writes, wantClientWrites) {
+		t.Errorf("pinned client write trace = %v, want %v", cRecP.writes, wantClientWrites)
+	}
+	if !slices.Equal(cRecU.writes, wantClientWrites) {
+		t.Errorf("unpinned client write trace = %v, want %v", cRecU.writes, wantClientWrites)
+	}
+	if !slices.Equal(sRecP.writes, wantServerWrites) {
+		t.Errorf("pinned server write trace = %v, want %v", sRecP.writes, wantServerWrites)
+	}
+	if !slices.Equal(sRecU.writes, wantServerWrites) {
+		t.Errorf("unpinned server write trace = %v, want %v", sRecU.writes, wantServerWrites)
+	}
+	if cRecP.out.Len() != cRecU.out.Len() || sRecP.out.Len() != sRecU.out.Len() {
+		t.Errorf("wire totals differ: client %d vs %d, server %d vs %d",
+			cRecP.out.Len(), cRecU.out.Len(), sRecP.out.Len(), sRecU.out.Len())
+	}
+}
+
+// TestServerIdentityDomainTags pins the domain separation: the server proof
+// signature must not verify under the client transcript tag, and vice versa.
+// The transcripts share field order and differ only in the tag. It also pins
+// IdentityFingerprint to the SHA-384 hex convention.
+func TestServerIdentityDomainTags(t *testing.T) {
+	mode := byte(modePacket)
+	challenge := bytes.Repeat([]byte{0x07}, challengeSize)
+	const clientID = "alice"
+	kemPublicKey := bytes.Repeat([]byte{0x08}, kemPublicKeySize)
+	kemCiphertext := bytes.Repeat([]byte{0x09}, kemCiphertextSize)
+
+	clientMsg := transcript(mode, challenge, clientID, kemPublicKey, kemCiphertext)
+	serverMsg := serverTranscript(mode, challenge, clientID, kemPublicKey, kemCiphertext)
+
+	if !bytes.HasPrefix(clientMsg, []byte(authInfo)) {
+		t.Error("client transcript must carry the client domain tag")
+	}
+	if !bytes.HasPrefix(serverMsg, []byte(serverAuthInfo)) {
+		t.Error("server transcript must carry the server domain tag")
+	}
+	if bytes.Equal(clientMsg, serverMsg) {
+		t.Fatal("transcripts must differ by their domain tags")
+	}
+	// Identical field order: everything after the tag matches.
+	if !bytes.Equal(clientMsg[len(authInfo):], serverMsg[len(serverAuthInfo):]) {
+		t.Error("serverTranscript must use the same field order as transcript")
+	}
+
+	sk := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{0xF1}, ed25519.SeedSize))
+	pk := sk.Public().(ed25519.PublicKey)
+	if ed25519.Verify(pk, clientMsg, ed25519.Sign(sk, serverMsg)) {
+		t.Error("server signature must NOT verify under the client transcript tag")
+	}
+	if ed25519.Verify(pk, serverMsg, ed25519.Sign(sk, clientMsg)) {
+		t.Error("client signature must NOT verify under the server transcript tag")
+	}
+
+	// IdentityFingerprint matches the identity-keygen SHA-384 hex convention.
+	fp := IdentityFingerprint(pk)
+	if fp != fingerprintOf(pk) {
+		t.Errorf("IdentityFingerprint = %q, want %q", fp, fingerprintOf(pk))
+	}
+	if len(fp) != 96 {
+		t.Errorf("fingerprint hex length = %d, want 96", len(fp))
 	}
 }

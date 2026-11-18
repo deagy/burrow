@@ -5,6 +5,12 @@
 // ML-KEM-1024 keypair. The server generates and discards its KEM keypair per
 // session, so two sessions never share a seed.
 //
+// The server proves its identity in turn: after verifying the client it sends
+// a 96-byte proof (long-lived Ed25519 public key plus a signature over the
+// full v2 transcript under a server-specific domain tag). A client configured
+// with a pinned server public key refuses any session whose proof does not
+// carry that exact key with a valid signature.
+//
 // Every field is fixed-width and read/written directly on the stream, which
 // keeps the stream aligned for the tunnel handshake that follows.
 //
@@ -12,6 +18,7 @@
 package auth
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/hkdf"
@@ -43,9 +50,15 @@ const (
 	minClientIDLen    = 1
 	maxClientIDLen    = 64
 
+	// Server identity proof fields: the presented Ed25519 public key followed
+	// by its signature, written as one 96-byte step after client verification.
+	serverPublicKeySize = ed25519.PublicKeySize               // 32
+	identityProofSize   = serverPublicKeySize + signatureSize // 96
+
 	// Domain-separation labels.
-	authInfo    = "burrow:auth:v2"
-	sessionInfo = "burrow:session:v2"
+	authInfo       = "burrow:auth:v2"
+	serverAuthInfo = "burrow:auth:v2:server"
+	sessionInfo    = "burrow:session:v2"
 
 	// Method names the auth and seed exchange used by a session.
 	methodMLKEM1024 = "mlkem-1024"
@@ -56,43 +69,69 @@ var (
 	ErrProtocol = errors.New("auth: protocol violation")
 	// ErrIdentity signals an unknown client ID or a failed Ed25519 signature.
 	ErrIdentity = errors.New("auth: identity verification failed")
+	// ErrServerIdentity signals a failed server identity proof: missing,
+	// truncated, mismatched with the pinned key, or carrying a bad signature.
+	// It stays distinct from ErrIdentity, which remains the client-side
+	// rejection sentinel.
+	ErrServerIdentity = errors.New("auth: server identity verification failed")
 	// ErrKey signals ML-KEM generation, parsing, decapsulation, or HKDF failure.
 	ErrKey = errors.New("auth: key material error")
 	// ErrConfig signals a nil or invalid caller-supplied configuration.
 	ErrConfig = errors.New("auth: invalid configuration")
 )
 
+// proofError reports a server identity proof failure with the exact message
+// the protocol specifies while wrapping ErrServerIdentity for errors.Is.
+type proofError struct {
+	msg string
+}
+
+func (e proofError) Error() string { return e.msg }
+
+// Unwrap ties every proof failure to the ErrServerIdentity sentinel.
+func (e proofError) Unwrap() error { return ErrServerIdentity }
+
+func proofErrorf(format string, args ...any) error {
+	return proofError{msg: fmt.Sprintf(format, args...)}
+}
+
 // Session is the result of a successful auth exchange.
 //
 // Seed is 32 bytes and is owned by the caller: copy it into the tunnel cipher,
-// then call Zeroize. The session never carries server key material.
+// then call Zeroize. The session never carries server key material beyond the
+// identity fingerprint.
 type Session struct {
-	ClientID             string
-	Seed                 []byte // 32 bytes
-	Method               string // "mlkem-1024"
-	ServerKeyFingerprint string // SHA-384 hex of the ephemeral server public key
-	Mode                 string // "stdio" or "packet"
+	ClientID                  string
+	Seed                      []byte // 32 bytes
+	Method                    string // "mlkem-1024"
+	ServerKeyFingerprint      string // SHA-384 hex of the ephemeral server public key
+	Mode                      string // "stdio" or "packet"
+	ServerIdentityFingerprint string // SHA-384 hex of the presented server identity public key
+	ServerIdentityVerified    bool   // client side: pinned key matched and signature verified
 }
 
 // ClientConfig configures the client side of the exchange.
 type ClientConfig struct {
-	ClientID       string
-	PrivateKeySeed []byte // 32 bytes, Ed25519 private seed
-	Mode           string // "stdio" or "packet" (empty = stdio)
-	Timeout        time.Duration
+	ClientID        string
+	PrivateKeySeed  []byte // 32 bytes, Ed25519 private seed
+	Mode            string // "stdio" or "packet" (empty = stdio)
+	ServerPublicKey []byte // 32-byte pinned server identity public key (nil = unpinned)
+	Timeout         time.Duration
 }
 
 // ServerConfig configures the server side of the exchange.
 type ServerConfig struct {
-	KeyRing *KeyRing
-	Plane   string // "stdio" or "packet" (empty = stdio)
-	Timeout time.Duration
+	KeyRing              *KeyRing
+	Plane                string // "stdio" or "packet" (empty = stdio)
+	ServerPrivateKeySeed []byte // 32 bytes, Ed25519 seed of the server identity key (required)
+	Timeout              time.Duration
 }
 
 // ClientEstablish performs the client side of the v2 exchange.
 //
-// It fails closed: a nil stream, invalid client ID, invalid private seed, or
-// any KEM/I/O failure returns an error and no usable session.
+// It fails closed: a nil stream, invalid client ID, invalid private seed,
+// invalid pin, any KEM/I/O failure, or a failed server identity proof returns
+// an error and no usable session.
 func ClientEstablish(ctx context.Context, rw io.ReadWriter, cfg ClientConfig) (*Session, error) {
 	if ctx == nil {
 		return nil, fmt.Errorf("%w: context must not be nil", ErrConfig)
@@ -108,6 +147,9 @@ func ClientEstablish(ctx context.Context, rw io.ReadWriter, cfg ClientConfig) (*
 	}
 	if len(cfg.PrivateKeySeed) != ed25519.SeedSize {
 		return nil, fmt.Errorf("%w: private key seed must be %d bytes", ErrConfig, ed25519.SeedSize)
+	}
+	if len(cfg.ServerPublicKey) != 0 && len(cfg.ServerPublicKey) != serverPublicKeySize {
+		return nil, fmt.Errorf("%w: server public key must be %d bytes", ErrConfig, serverPublicKeySize)
 	}
 
 	clearDeadline := applyDeadline(rw, cfg.Timeout)
@@ -167,18 +209,48 @@ func ClientEstablish(ctx context.Context, rw io.ReadWriter, cfg ClientConfig) (*
 		return nil, fmt.Errorf("auth: write signature: %w", err)
 	}
 
-	// Step 6: derive the same session seed as the server.
+	// Step 6: read and verify the server identity proof before any session
+	// state exists. A rejected proof means no Session and no tunnel handshake.
+	proof := make([]byte, identityProofSize)
+	n, err := io.ReadFull(rw, proof)
+	switch {
+	case errors.Is(err, io.EOF):
+		return nil, proofErrorf("auth: server closed before identity proof")
+	case err != nil:
+		return nil, proofErrorf("auth: server identity proof truncated (got %d of %d bytes)", n, identityProofSize)
+	}
+	serverPublicKey := proof[:serverPublicKeySize]
+	serverSignature := proof[serverPublicKeySize:]
+
+	// Pinned mode compares keys before signatures: a different key with a
+	// valid signature is still a mismatch. Unpinned mode falls through to
+	// self-consistency verification against the presented key.
+	serverIdentityVerified := false
+	if len(cfg.ServerPublicKey) > 0 {
+		if !bytes.Equal(serverPublicKey, cfg.ServerPublicKey) {
+			return nil, proofErrorf("auth: server identity mismatch: pinned %s, presented %s",
+				IdentityFingerprint(cfg.ServerPublicKey), IdentityFingerprint(serverPublicKey))
+		}
+		serverIdentityVerified = true
+	}
+	if !ed25519.Verify(ed25519.PublicKey(serverPublicKey), serverTranscript(modeByte, challenge, cfg.ClientID, kemPublicKey, kemCiphertext), serverSignature) {
+		return nil, proofErrorf("auth: server identity signature invalid")
+	}
+
+	// Step 7: derive the same session seed as the server.
 	seed, err := deriveSeed(sharedSecret)
 	if err != nil {
 		return nil, err
 	}
 
 	return &Session{
-		ClientID:             cfg.ClientID,
-		Seed:                 seed,
-		Method:               methodMLKEM1024,
-		ServerKeyFingerprint: fingerprint(kemPublicKey),
-		Mode:                 mode,
+		ClientID:                  cfg.ClientID,
+		Seed:                      seed,
+		Method:                    methodMLKEM1024,
+		ServerKeyFingerprint:      fingerprint(kemPublicKey),
+		Mode:                      mode,
+		ServerIdentityFingerprint: IdentityFingerprint(serverPublicKey),
+		ServerIdentityVerified:    serverIdentityVerified,
 	}, nil
 }
 
@@ -186,7 +258,9 @@ func ClientEstablish(ctx context.Context, rw io.ReadWriter, cfg ClientConfig) (*
 //
 // It consumes the client's ciphertext and signature fields before checking
 // identity, so a rejected client does not leave the stream misaligned for a
-// later tunnel handshake.
+// later tunnel handshake. The 96-byte server identity proof is written only
+// after the client's signature verifies; a rejected client sees the
+// connection close with zero proof bytes on the stream.
 func ServerEstablish(ctx context.Context, rw io.ReadWriter, cfg ServerConfig) (*Session, error) {
 	if ctx == nil {
 		return nil, fmt.Errorf("%w: context must not be nil", ErrConfig)
@@ -196,6 +270,9 @@ func ServerEstablish(ctx context.Context, rw io.ReadWriter, cfg ServerConfig) (*
 	}
 	if cfg.KeyRing == nil {
 		return nil, fmt.Errorf("%w: key ring must not be nil", ErrConfig)
+	}
+	if len(cfg.ServerPrivateKeySeed) != ed25519.SeedSize {
+		return nil, fmt.Errorf("%w: server private key seed must be %d bytes", ErrConfig, ed25519.SeedSize)
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, fmt.Errorf("auth: context: %w", err)
@@ -276,6 +353,19 @@ func ServerEstablish(ctx context.Context, rw io.ReadWriter, cfg ServerConfig) (*
 		return nil, fmt.Errorf("%w: signature verification failed", ErrIdentity)
 	}
 
+	// Step 5a: prove the server's identity to the client. Written only after
+	// client verification passes: 32-byte identity public key plus a 64-byte
+	// signature over the server-domain-tagged transcript.
+	serverPrivateKey := ed25519.NewKeyFromSeed(cfg.ServerPrivateKeySeed)
+	serverIdentityPublicKey := serverPrivateKey.Public().(ed25519.PublicKey)
+	serverSignature := ed25519.Sign(serverPrivateKey, serverTranscript(modeByte[0], challenge, string(clientID), kemPublicKey, kemCiphertext))
+	proof := make([]byte, 0, identityProofSize)
+	proof = append(proof, serverIdentityPublicKey...)
+	proof = append(proof, serverSignature...)
+	if err := writeAll(rw, proof); err != nil {
+		return nil, fmt.Errorf("auth: write server identity proof: %w", err)
+	}
+
 	// Step 5b: enforce the server plane. Defaults to "stdio" when empty.
 	// Checked after signature verification so an unknown key cannot probe it.
 	plane := cfg.Plane
@@ -305,6 +395,11 @@ func ServerEstablish(ctx context.Context, rw io.ReadWriter, cfg ServerConfig) (*
 		Method:               methodMLKEM1024,
 		ServerKeyFingerprint: fingerprint(kemPublicKey),
 		Mode:                 mode,
+		// The server has no pin to compare against; it reports its own
+		// identity fingerprint for logging. Verification is a client-side
+		// notion only.
+		ServerIdentityFingerprint: IdentityFingerprint(serverIdentityPublicKey),
+		ServerIdentityVerified:    false,
 	}, nil
 }
 
@@ -320,9 +415,30 @@ func Zeroize(s *Session) {
 	s.Seed = nil
 }
 
+// IdentityFingerprint returns the out-of-band fingerprint for an Ed25519
+// identity public key: the SHA-384 of the raw 32-byte key, hex encoded. It is
+// the same convention identity-keygen prints for client identity keys.
+func IdentityFingerprint(publicKey []byte) string {
+	return fingerprint(publicKey)
+}
+
 func transcript(mode byte, challenge []byte, clientID string, kemPublicKey, kemCiphertext []byte) []byte {
 	msg := make([]byte, 0, len(authInfo)+1+len(challenge)+len(clientID)+len(kemPublicKey)+len(kemCiphertext))
 	msg = append(msg, authInfo...)
+	msg = append(msg, mode)
+	msg = append(msg, challenge...)
+	msg = append(msg, clientID...)
+	msg = append(msg, kemPublicKey...)
+	msg = append(msg, kemCiphertext...)
+	return msg
+}
+
+// serverTranscript is the server identity proof's signature message: the same
+// field order as transcript with the server domain tag, so neither signature
+// can stand in for the other.
+func serverTranscript(mode byte, challenge []byte, clientID string, kemPublicKey, kemCiphertext []byte) []byte {
+	msg := make([]byte, 0, len(serverAuthInfo)+1+len(challenge)+len(clientID)+len(kemPublicKey)+len(kemCiphertext))
+	msg = append(msg, serverAuthInfo...)
 	msg = append(msg, mode)
 	msg = append(msg, challenge...)
 	msg = append(msg, clientID...)
