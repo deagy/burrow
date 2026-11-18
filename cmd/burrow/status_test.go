@@ -398,9 +398,7 @@ func TestStatusDocumentGolden(t *testing.T) {
 	if err != nil {
 		t.Fatalf("load key ring: %v", err)
 	}
-	runner.keyRing = ring
-	runner.ringPath = clients
-	runner.ringSHA = ringSHA
+	runner.keyRing = newKeyRingHolder(ring, clients, ringSHA)
 
 	raw, err := json.Marshal(runner.buildStatusSnapshot(meta))
 	if err != nil {

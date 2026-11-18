@@ -810,7 +810,7 @@ func upServer(ctx context.Context, stdin io.Reader, sc *serverConf, stdout, stde
 		mtu:           sc.mtu,
 		readTimeout:   sc.shared.readTimeout,
 		writeTimeout:  sc.shared.writeTimeout,
-		keyRing:       keyRing,
+		keyRing:       newKeyRingHolder(keyRing, sc.auth.clientKeyFile, ringSHA),
 		serverKeySeed: serverKeySeed,
 		authTimeout:   authTimeout,
 		evidenceFile:  sc.shared.evidenceFile,
@@ -821,13 +821,16 @@ func upServer(ctx context.Context, stdin io.Reader, sc *serverConf, stdout, stde
 		packetSrv:     packetSrv,
 		statusSocket:  sc.daemon.statusSocket,
 		startedAt:     time.Now(),
-		ringPath:      sc.auth.clientKeyFile,
-		ringSHA:       ringSHA,
 		ctx:           ctx,
 		stdin:         &lockedReader{r: stdin},
 		stdout:        &lockedWriter{w: stdout},
 		log:           &lockedWriter{w: stderr},
 	}
+
+	// Daemon-mode-only SIGHUP watcher, the conf-path counterpart of the flag
+	// path's: reloads from [Daemon].ClientKeyFile and stops when the caller's
+	// ctx is cancelled.
+	runner.watchKeyRingReload(ctx)
 
 	// Same startup warning as the flag-path daemon: an idle-timeout below 3x
 	// the default client keepalive can evict a defaults-only client.

@@ -163,11 +163,14 @@ func (r *daemonRunner) buildStatusSnapshot(meta statusMeta) statusSnapshot {
 		StartedAt:     r.startedAt.UTC().Format(time.RFC3339),
 		UptimeSeconds: int64(now.Sub(r.startedAt).Seconds()),
 	}
-	if r.keyRing != nil {
+	// The keyring block reads the holder's current unit: path, client count,
+	// and hash always come from the same accepted generation, and the block
+	// is null for a daemon with no ring.
+	if ring, ringPath, ringSHA := r.keyRing.Snapshot(); ring != nil {
 		snap.KeyRing = &statusKeyRing{
-			Path:    r.ringPath,
-			Clients: len(r.keyRing.IDs()),
-			SHA256:  r.ringSHA,
+			Path:    ringPath,
+			Clients: len(ring.IDs()),
+			SHA256:  ringSHA,
 		}
 	}
 

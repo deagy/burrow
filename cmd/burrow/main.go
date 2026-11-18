@@ -738,9 +738,12 @@ type daemonRunner struct {
 	readTimeout  time.Duration
 	writeTimeout time.Duration
 
-	// v2 daemon state: the pinned key ring, the auth-exchange timeout, and the
-	// optional per-session evidence file.
-	keyRing *auth.KeyRing
+	// v2 daemon state: the pinned key-ring holder (Phase T: ring, path, and
+	// accepted-bytes hash as one swap unit, see keyring_holder.go), the
+	// auth-exchange timeout, and the optional per-session evidence file.
+	// Every read of the ring goes through the holder's Snapshot, so a reload
+	// cannot split a session between two rings.
+	keyRing *keyRingHolder
 	// serverKeySeed is the 32-byte Ed25519 seed of the daemon's server identity
 	// key, loaded once at startup and used to sign every session's identity
 	// proof. It is secret and never logged (only its fingerprint is).
@@ -779,12 +782,13 @@ type daemonRunner struct {
 	// startedAt is the daemon start instant; the status document reports it and
 	// derives uptime from it.
 	startedAt time.Time
-	// ringPath and ringSHA record where the running key ring came from and the
-	// sha256 hex of the exact bytes that were accepted. They are empty when the
-	// daemon has no ring (the v1 flag path), which the status document reports
-	// as a null keyring. Lane T2's reload path updates them.
-	ringPath string
-	ringSHA  string
+	// The key ring's path and accepted-bytes hash that the status document
+	// reports live on the keyRing holder: the holder is the one unit that a
+	// SIGHUP reload swaps (ring, path, and hash together, keyring_holder.go).
+	//
+	// reloadMu serialises reloads so back-to-back SIGHUPs cannot interleave
+	// their read/swap of the holder.
+	reloadMu sync.Mutex
 	// liveMu guards the cmd-local live-session tracker: the per-session plane
 	// and counter accessors the frozen registry does not carry.
 	liveMu sync.Mutex
@@ -821,6 +825,10 @@ func serveDaemon(ctx context.Context, addr string, pool []string, policy, netNam
 		mtu:          mtu,
 		readTimeout:  readTimeout,
 		writeTimeout: writeTimeout,
+		// A v1 daemon has no key ring: the holder carries a nil ring, the
+		// status document reports a null keyring, and a SIGHUP reload logs
+		// the skipped line.
+		keyRing:      newKeyRingHolder(nil, "", ""),
 		statusSocket: statusSocket,
 		startedAt:    time.Now(),
 		ctx:          ctx,
@@ -828,6 +836,11 @@ func serveDaemon(ctx context.Context, addr string, pool []string, policy, netNam
 		stdout:       &lockedWriter{w: stdout},
 		log:          &lockedWriter{w: stderr},
 	}
+
+	// Daemon-mode-only SIGHUP watcher (SPEC-T AC-T9): this is one of exactly
+	// three install sites; non-daemon commands never reach it and keep Go's
+	// default SIGHUP disposition. It stops when ctx is cancelled.
+	runner.watchKeyRingReload(ctx)
 
 	// The status socket binds before the listener serves, so the socket exists
 	// exactly when sessions can exist, and a bind failure fails startup rather
@@ -945,20 +958,23 @@ func serveDaemonAuth(ctx context.Context, addr string, pool []string, policy, ne
 		mtu:           mtu,
 		readTimeout:   readTimeout,
 		writeTimeout:  writeTimeout,
-		keyRing:       keyRing,
+		keyRing:       newKeyRingHolder(keyRing, clientKeyFile, ringSHA),
 		serverKeySeed: serverKeySeed,
 		authTimeout:   authTimeout,
 		evidenceFile:  evidenceFile,
 		lf:            lf,
 		statusSocket:  statusSocket,
 		startedAt:     time.Now(),
-		ringPath:      clientKeyFile,
-		ringSHA:       ringSHA,
 		ctx:           ctx,
 		stdin:         &lockedReader{r: stdin},
 		stdout:        &lockedWriter{w: stdout},
 		log:           &lockedWriter{w: stderr},
 	}
+
+	// Daemon-mode-only SIGHUP watcher: reloads the key ring from
+	// clientKeyFile, swaps the holder unit on success, and keeps the running
+	// ring on any failure. Stops when ctx is cancelled.
+	runner.watchKeyRingReload(ctx)
 
 	if packetMode {
 		// Steps 2-4: open the device, run --up-cmd, build the packet server.
@@ -1082,8 +1098,14 @@ func (r *daemonRunner) handlerAuth(nc net.Conn) error {
 	if r.packetSrv != nil {
 		plane = "packet"
 	}
+	// One key-ring snapshot for this session's whole life: the auth exchange
+	// and the tun_ip/tun6_ip lookups in openPacketSession below read the same
+	// generation, so a reload landing mid-session cannot split the session
+	// between two rings, and the session keeps running against the ring it
+	// authenticated with (SPEC-T decision T5).
+	ring, _, _ := r.keyRing.Snapshot()
 	sess, err := auth.ServerEstablish(r.ctx, nc, auth.ServerConfig{
-		KeyRing:              r.keyRing,
+		KeyRing:              ring,
 		Timeout:              r.authTimeout,
 		Plane:                plane,
 		ServerPrivateKeySeed: r.serverKeySeed,
@@ -1124,7 +1146,7 @@ func (r *daemonRunner) handlerAuth(nc net.Conn) error {
 	// the handshake, inside openPacketSession and runSession.
 	binder := composeRekeyBinder(sess.ServerKeyFingerprint, sess.ClientID, sess.Mode)
 	if r.packetSrv != nil {
-		ss, ew, err = r.openPacketSession(c, id, remote, sess.ClientID, binder)
+		ss, ew, err = r.openPacketSession(c, id, remote, sess.ClientID, binder, ring)
 		if err != nil {
 			return err
 		}
@@ -1252,15 +1274,17 @@ func (r *daemonRunner) handlerAuth(nc net.Conn) error {
 // the client's tun_ip. A duplicate IP is rejected before the --max-clients
 // slot is taken, so a rejected session never consumes a slot. A non-nil
 // binder is the v2 rekey binder, set right after the handshake and before
-// any user traffic.
-func (r *daemonRunner) openPacketSession(c *tunnel.Conn, id, remote, clientID string, binder []byte) (*packet.ServerSession, *endRW, error) {
+// any user traffic. The ring is the session's key-ring snapshot, threaded in
+// from handlerAuth so the tun_ip/tun6_ip lookups read the same generation
+// the session authenticated against, not whatever the holder holds now.
+func (r *daemonRunner) openPacketSession(c *tunnel.Conn, id, remote, clientID string, binder []byte, ring *auth.KeyRing) (*packet.ServerSession, *endRW, error) {
 	fail := func(err error, extra string) (*packet.ServerSession, *endRW, error) {
 		_ = c.Close()
 		r.untrack(id)
 		r.logf("session=%s client=%s remote=%s plane=packets state=rejected%s err=%v\n", id, clientID, remote, extra, err)
 		return nil, nil, err
 	}
-	tunIP, ok := r.keyRing.TunIP(clientID)
+	tunIP, ok := ring.TunIP(clientID)
 	if !ok {
 		return fail(fmt.Errorf("burrow: client %q has no tun_ip", clientID), "")
 	}
@@ -1292,7 +1316,7 @@ func (r *daemonRunner) openPacketSession(c *tunnel.Conn, id, remote, clientID st
 	var tun6 netip.Addr
 	var prefix6 int
 	if r.tun6 {
-		if a, ok := r.keyRing.Tun6IP(clientID); ok {
+		if a, ok := ring.Tun6IP(clientID); ok {
 			tun6 = a
 			prefix6 = r.prefix6
 		}
