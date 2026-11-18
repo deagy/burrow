@@ -232,9 +232,15 @@ func (s *Server) readTUN() {
 }
 
 // push enqueues pkt for c without blocking; a full queue counts as a drop for c.
+// The queue outlives the caller's buffer — readTUN reuses a single read buffer —
+// so the enqueue takes an owned copy. (Phase P found the aliasing this prevents:
+// a queued packet was overwritten by the next TUN read while writePump still
+// referenced it.)
 func (s *Server) push(c *client, pkt []byte) {
+	b := make([]byte, len(pkt))
+	copy(b, pkt)
 	select {
-	case c.queue <- pkt:
+	case c.queue <- b:
 		atomic.AddInt64(&s.tunSent, 1)
 	default:
 		atomic.AddInt64(&c.stats.Dropped, 1)

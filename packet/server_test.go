@@ -147,6 +147,105 @@ func (b *blockingRW) Close() error {
 	return nil
 }
 
+// stepRW records every Write payload, parking the first (and every later)
+// Write inside Write until the test closes release. Close closes the Read
+// side so the client's readPump can end cleanly.
+type stepRW struct {
+	mu      sync.Mutex
+	buf     bytes.Buffer
+	entered chan struct{}
+	release chan struct{}
+	once    sync.Once
+	closed  chan struct{}
+}
+
+func newStepRW() *stepRW {
+	return &stepRW{
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+		closed:  make(chan struct{}),
+	}
+}
+
+func (w *stepRW) Read(_ []byte) (int, error) {
+	<-w.closed
+	return 0, io.EOF
+}
+
+func (w *stepRW) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	w.buf.Write(p)
+	w.mu.Unlock()
+	w.once.Do(func() { close(w.entered) })
+	<-w.release
+	return len(p), nil
+}
+
+func (w *stepRW) Close() error {
+	select {
+	case <-w.closed:
+	default:
+		close(w.closed)
+	}
+	return nil
+}
+
+func (w *stepRW) bytes() []byte {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return append([]byte(nil), w.buf.Bytes()...)
+}
+
+// TestServerTunQueueCopy pins that the TUN->client queue owns its packets:
+// readTUN reuses a single read buffer, so a packet still queued while the
+// next TUN read lands must not be overwritten. Phase O aliased the queue
+// entry into that buffer; the Phase P rekey test surfaced it under -race.
+func TestServerTunQueueCopy(t *testing.T) {
+	f := newFakeTUN()
+	srv := NewServer(f, ServerOptions{})
+	defer srv.Close()
+
+	cli := newStepRW()
+	if _, err := srv.Register("alice", mustIP("10.0.0.2"), NewStream(cli)); err != nil {
+		t.Fatalf("register: %v", err)
+	}
+
+	// Distinct byte patterns on the same route (registered tun_ip) so the
+	// delivered stream can be checked per packet; C is unroutable and only
+	// exists to force one more read into the server's shared buffer.
+	pktA := append(mkPkt(mustIP("10.0.0.2")), 0xAA, 0xAA, 0xAA, 0xAA)
+	pktB := append(mkPkt(mustIP("10.0.0.2")), 0xBB, 0xBB, 0xBB, 0xBB)
+	pktC := append(mkPkt(mustIP("10.0.0.99")), 0xCC, 0xCC, 0xCC, 0xCC)
+
+	// A is dequeued by writePump and parked inside a blocked client Write.
+	f.inject(pktA)
+	<-cli.entered
+	// B is enqueued while A is parked; under the aliasing bug B shares the
+	// server's read buffer.
+	f.inject(pktB)
+	// C overwrites that buffer before B is ever delivered; the counted drop
+	// proves the overwrite already happened.
+	f.inject(pktC)
+	poll(t, func() bool { return int(srv.Stats().Dropped) >= 1 })
+
+	close(cli.release) // A is written, then B is dequeued and written
+	poll(t, func() bool {
+		g := cli.bytes()
+		return bytes.Contains(g, pktA) && bytes.Contains(g, pktB)
+	})
+
+	got := cli.bytes()
+	if !bytes.Contains(got, pktA) {
+		t.Fatalf("delivered stream lacks packet A: %d bytes", len(got))
+	}
+	if !bytes.Contains(got, pktB) {
+		t.Fatalf("queued packet B was overwritten before delivery (aliasing bug)")
+	}
+	if bytes.Contains(got, pktC) {
+		t.Fatalf("unroutable packet C leaked into the client stream")
+	}
+}
+
 func TestServerDemux(t *testing.T) {
 	f := newFakeTUN()
 	srv := NewServer(f, ServerOptions{})
