@@ -63,7 +63,12 @@ func ForwardClient(ctx context.Context, tunRW io.ReadWriter, st *Stream) error {
 	}
 
 	var wg sync.WaitGroup
+	done := make(chan struct{})
 	wg.Add(2)
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
 	go func() {
 		defer wg.Done()
 		err := pumpTUNToStream(ctx, tunRW, st)
@@ -75,8 +80,19 @@ func ForwardClient(ctx context.Context, tunRW io.ReadWriter, st *Stream) error {
 		defer wg.Done()
 		err := pumpStreamToTUN(ctx, st, tunRW)
 		recordFirst(err)
-		cancel()
 		closeResources()
+		cancel()
+	}()
+	// Watchdog: with a real TUN device a pump blocked in Read only unblocks
+	// when the device is closed, and closeResources otherwise runs only after
+	// a pump returns. On cancellation, close both ends so the blocked pump
+	// wakes; the pumps see ctx.Done and exit cleanly.
+	go func() {
+		select {
+		case <-ctx.Done():
+			closeResources()
+		case <-done:
+		}
 	}()
 	wg.Wait()
 

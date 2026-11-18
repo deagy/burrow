@@ -305,7 +305,18 @@ func TestDialPoolFallback(t *testing.T) {
 	defer ln.Close()
 	liveAddr := ln.Addr().String()
 
-	deadAddr := poolFreeAddresses(t, 1)[0] // probed, then closed, now dead
+	// TEST-NET-1 (RFC 5737): no local process can accept a connect to this
+	// address, so the member fails its dial deterministically (refused or,
+	// when routed to a black hole, after dialAttemptTimeout). A
+	// probed-then-closed loopback port raced ephemeral-port reuse: an
+	// unrelated process could rebind it before the pool dialed, turning the
+	// "dead" member's connect into a success and its handshake into a
+	// broken pipe with no fallback.
+	_, deadPort, err := net.SplitHostPort(poolFreeAddresses(t, 1)[0])
+	if err != nil {
+		t.Fatalf("split dead port: %v", err)
+	}
+	deadAddr := net.JoinHostPort("192.0.2.1", deadPort)
 
 	done := make(chan struct{})
 	go func() {

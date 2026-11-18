@@ -3,8 +3,10 @@
 package tun
 
 import (
+	"encoding/binary"
 	"errors"
 	"syscall"
+	"time"
 	"unsafe"
 )
 
@@ -90,9 +92,17 @@ func (d *Device) Write(p []byte) (int, error) {
 	return n, nil
 }
 
-// Close releases the device file descriptor. It is idempotent and, because it runs
-// with the mutex held, unblocks a pending Read (the kernel returns an error on the
-// closed fd).
+// Close releases the device: it first deletes the interface (RTM_DELLINK), then
+// closes the file descriptor. It is idempotent.
+//
+// The delete comes first because closing the fd does not wake a Read blocked on
+// it: the blocked read holds a reference on the open file, which keeps the tun
+// device alive, so the fd-only close returns the reader to a blocking queue that
+// is now empty forever (verified on 6.x). RTM_DELLINK purges the queue and
+// wakes the blocked read with EBADF, which is also what wg-quick relies on
+// ("ip link del" as the teardown). With no pending reader the delete is still
+// correct: the interface, its addresses and its routes go away with it, the
+// behavior every burrow caller wants at session end.
 func (d *Device) Close() error {
 	d.mu.Lock()
 	if d.closed {
@@ -102,7 +112,82 @@ func (d *Device) Close() error {
 	d.closed = true
 	fd := d.fd
 	d.fd = -1
+	name := d.name
 	d.mu.Unlock()
 
+	// Best effort: a failed delete (permissions, device already gone) leaves
+	// the fd close below to at least release this process's reference.
+	_ = deleteLink(name)
 	return syscall.Close(fd)
+}
+
+// Netlink request building for RTM_DELLINK. The whole request fits one datagram,
+// so the socket stays synchronous with a short receive timeout for the ACK.
+const (
+	netlinkRoute   = 0  // NETLINK_ROUTE protocol number
+	afNet          = 16 // AF_NET; absent from Linux's syscall const set, value fixed by socket.h
+	rtmDelLink     = 17 // RTM_DELLINK
+	nlmfRequest    = 0x1
+	nlmfAck        = 0x4
+	nlmsgError     = 2 // NLMSG_ERROR
+	rtaIfname      = 3 // IFLA_IFNAME
+	nlmsgHeaderLen = 16
+	ifinfoMsgLen   = 16
+	rtaHeaderLen   = 4
+)
+
+// deleteLink sends RTM_DELLINK for the named interface over a NETLINK_ROUTE
+// socket, matching the kernel's name lookup (ifi_index 0 plus IFLA_IFNAME,
+// exactly what "ip link del <name>" sends). ENOENT counts as success: the
+// interface is already gone, which is the requested end state.
+func deleteLink(name string) error {
+	fd, err := syscall.Socket(afNet, syscall.SOCK_RAW, netlinkRoute)
+	if err != nil {
+		return err
+	}
+	defer syscall.Close(fd)
+	if err := syscall.Bind(fd, &syscall.SockaddrNetlink{Family: afNet}); err != nil {
+		return err
+	}
+	tv := syscall.NsecToTimeval(int64(2 * time.Second))
+	if err := syscall.SetsockoptTimeval(fd, syscall.SOL_SOCKET, syscall.SO_RCVTIMEO, &tv); err != nil {
+		return err
+	}
+
+	padded := (len(name) + 1 + 3) & ^3
+	buf := make([]byte, nlmsgHeaderLen+ifinfoMsgLen+rtaHeaderLen+padded)
+	copy(buf[nlmsgHeaderLen+ifinfoMsgLen+rtaHeaderLen:], name)
+	buf[nlmsgHeaderLen+ifinfoMsgLen+rtaHeaderLen+padded-1] = 0 // NUL-terminated name
+
+	// nlmsghdr is {u32 len; u16 type; u16 flags; u32 seq; u32 pid}: the length
+	// is the first field, not the fifth (a zero length is dropped silently).
+	binary.LittleEndian.PutUint32(buf[0:], uint32(len(buf)))
+	binary.LittleEndian.PutUint16(buf[4:], rtmDelLink)
+	binary.LittleEndian.PutUint16(buf[6:], nlmfRequest|nlmfAck)
+	// ifinfomsg is all zeros: ifi_index 0 selects the kernel's name lookup.
+	binary.LittleEndian.PutUint16(buf[nlmsgHeaderLen+ifinfoMsgLen:], uint16(rtaHeaderLen+padded)) // rta_len
+	binary.LittleEndian.PutUint16(buf[nlmsgHeaderLen+ifinfoMsgLen+2:], rtaIfname)                 // rta_type
+
+	if err := syscall.Sendto(fd, buf, 0, &syscall.SockaddrNetlink{Family: afNet, Pid: 0, Groups: 0}); err != nil {
+		return err
+	}
+
+	resp := make([]byte, 4096)
+	n, _, err := syscall.Recvfrom(fd, resp, 0)
+	if err != nil {
+		return err
+	}
+	if n < nlmsgHeaderLen+4 {
+		return syscall.EIO
+	}
+	if typ := binary.LittleEndian.Uint16(resp[4:6]); typ == nlmsgError {
+		code := int32(binary.LittleEndian.Uint32(resp[nlmsgHeaderLen:]))
+		if code == -int32(syscall.ENOENT) {
+			return nil
+		}
+		if code != 0 {
+			return syscall.Errno(-code)
+		}
+	}
+	return nil
 }
