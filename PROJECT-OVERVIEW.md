@@ -110,7 +110,7 @@ key per call, requires a UUID key ID, and fails closed on any deviation.
 `seedlayer` keeps its own interface and `etsi` satisfies it structurally, so
 the two packages stay decoupled.
 
-### `auth` — client identity and per-session seed (Phase N)
+### `auth` — client and server identity and per-session seed (Phases N and R)
 
 `auth/*.go`. A stdlib-only package (`crypto/ed25519`, `crypto/hkdf`, `crypto/mlkem`) for
 v2 session establishment. The client proves its identity with an Ed25519 challenge-response
@@ -121,22 +121,38 @@ per session, so two sessions never share a seed.
 
 - `Session` — `ClientID`, `Seed` (32 bytes), `Method` (`"mlkem-1024"`), and
   `ServerKeyFingerprint` (SHA-384 hex). Phase O adds `Mode` (`"stdio"` or `"packet"`).
+  Phase R adds `ServerIdentityFingerprint` (SHA-384 hex of the presented server identity
+  key) and `ServerIdentityVerified` (`true` only when a configured pin matched and the
+  signature verified; the server side always reports `false` with its own fingerprint).
 - Phase O extensions: the v2 hello carries a 1-byte mode (`0x00` stdio, `0x01` packet) bound
   into the signature transcript; `ServerConfig.Plane` and `ClientConfig.Mode` select the
   plane, and a mismatch fails closed with `ErrProtocol`. Key ring entries gain an optional
   IPv4 `tun_ip` (`Entry.TunIP`); `LoadKeyRing` rejects non-IPv4, non-canonical, and
   duplicate values. See `SPEC-O.md`.
-- `ClientConfig` / `ServerConfig` — client ID, 32-byte private seed, and timeout;
-  key ring and timeout.
+- Phase R extensions (server identity): `ServerConfig.ServerPrivateKeySeed` (required
+  32-byte Ed25519 seed) makes `ServerEstablish` write a 96-byte proof — identity public
+  key plus an Ed25519 signature over the domain-tagged `serverTranscript`
+  (`"burrow:auth:v2:server"`) — only after the client's signature verifies;
+  `ClientConfig.ServerPublicKey` (optional pin) makes `ClientEstablish` verify that proof
+  before returning a `Session`: key-equality-before-signature in pinned mode, and
+  `ErrServerIdentity` (`auth: server identity mismatch: ...`, `... signature invalid`,
+  `... proof truncated ...`, `auth: server closed before identity proof`) fail closed with
+  no session. `IdentityFingerprint(publicKey)` is the shared SHA-384-hex helper. The proof
+  does not feed `deriveSeed`. See `SPEC-R.md`.
+- `ClientConfig` / `ServerConfig` — client ID, 32-byte private seed, optional pinned
+  server identity public key, and timeout; key ring, server identity private seed, and
+  timeout.
 - `KeyRing` — `NewKeyRing`, `LoadKeyRing` from
   `{"clients":[{"id":"alice","public_key":"<hex>"}]}`, `Lookup`, `IDs`.
 - `ClientEstablish` / `ServerEstablish` — fixed-width reads and writes on the raw
   `io.ReadWriter`; fail closed on protocol, identity, KEM, or I/O errors with no usable seed.
 - `Zeroize` — clears `Seed`; the caller zeroizes after copying the seed into the tunnel cipher.
 
-No static ML-KEM key file, no server identity authentication, and no revocation or dynamic
-reload — the key ring is read at startup. The package is in `auth/auth.go` and
-`auth/keyring.go`, and the v2 CLI wiring is complete. See `SPEC-N.md`.
+No static ML-KEM key file, no revocation or dynamic reload — the key ring is read at
+startup. Server identity authentication shipped in Phase R: the pinned server proof is
+verified before any session state exists; unpinned clients get self-consistency plus the
+fingerprint log line only. The package is in `auth/auth.go` and `auth/keyring.go`, and
+the v2 CLI wiring is complete. See `SPEC-N.md` and `SPEC-R.md`.
 
 ### `tun` — Linux TUN device (Phase O)
 
@@ -166,13 +182,17 @@ plain `io.ReadWriter` values.
 ### `cmd/burrow` — stdio and packet-plane CLI on Cobra
 
 `cmd/burrow/main.go` (plus `seed_source.go`, `keygen.go`, and the `etsi` package). The CLI is a Cobra tree
-with five subcommands: `burrow serve`, `burrow dial`, `burrow seed-source`,
-`burrow keygen`, and `burrow identity-keygen` (Phase N). `serve` and `dial`
+with eight subcommands: `burrow serve`, `burrow dial`, `burrow seed-source`,
+`burrow keygen`, `burrow identity-keygen` (Phase N), `burrow server-keygen` (Phase R),
+and `burrow up`/`burrow down` (Phase Q). `serve` and `dial`
 run one side of the tunnel with the same `--policy` and seed; `seed-source` derives a
 seed from QKD/PQC/hybrid material and writes a 0600 seed file plus an optional evidence
 record; `keygen` generates an ML-KEM-1024 keypair (private 0600, public 0644) and prints
 its SHA-384 fingerprint; `identity-keygen` writes a 32-byte Ed25519 private seed (0600)
-and its public key as hex (0644) and prints the public-key SHA-384 fingerprint.
+and its public key as hex (0644) and prints the public-key SHA-384 fingerprint;
+`server-keygen` writes the server identity as a 32-byte Ed25519 private seed (0600) and
+its raw 32-byte public key (0644, default `<out>.pub`) and prints the public-key SHA-384
+fingerprint.
 
 - Persistent flags: `--policy`, `--seed`, `--seed-file`, `--mtu`, `--net`,
   `--read-timeout`, `--write-timeout`, `--dial-timeout`, `--evidence-file`, and the
@@ -183,6 +203,12 @@ and its public key as hex (0644) and prints the public-key SHA-384 fingerprint.
   `--client-id` and `--identity-file`. `serve --handshake v2` requires `--daemon`;
   `dial --handshake v2` works on a raw dial. v2 defaults to `aesgcm`; `otp`/`plain`
   require `--experimental`, and `--seed`, `--seed-file`, and `SEED_ENV` are rejected.
+- Phase R server-identity flags: `serve` gains `--server-key-file` (required with
+  `--handshake v2`, validated before bind, rejected on v1); `dial` gains `--server-key`
+  (optional pinned server public key, rejected on v1). The daemon logs
+  `daemon server-key fingerprint=<hex>` once after load; each v2 client session logs
+  `server identity=verified|unpinned fingerprint=<hex>`. The conf path requires
+  `[Server].ServerKey` and `[Daemon].ServerKeyFile`. No key material appears in any log.
 - Phase O packet-plane flags: `--tun NAME` on `serve` and `dial` (requires `--handshake v2`;
   `serve` also requires `--daemon` and `--client-key-file`), `--tun-queue` on `serve`
   (`16..4096`, default 256), and `--up-cmd`/`--down-cmd` on both (operator hooks run through
@@ -448,8 +474,9 @@ plus `SPEC-<phase>.md` for each phase (A, B, D–R). They live in the source vau
   encrypted tunnel with destination-based demux, bounded per-client queues with counted
   drops, and operator `--up-cmd`/`--down-cmd` hooks. Addressing, routes, and NAT stay
   with the operator. Rekey and keepalive shipped in Phase P; automated interface
-  configuration shipped in Phase Q (`burrow up`/`down` conf path); server identity and
-  IPv6 remain later milestones. See `SPEC-O.md` and the VPN section of `USAGE.md`.
+  configuration shipped in Phase Q (`burrow up`/`down` conf path); server identity
+  shipped in Phase R; IPv6 remains a later milestone. See `SPEC-O.md` and the VPN
+  section of `USAGE.md`.
 - **Phase P — session rekey and keepalive (done, shipped).**
   Four control opcodes ride the existing frame codec (`0x02` rekey, `0x03` rekey-ask,
   `0x04` ping, `0x05` pong), each authenticated under the keys in force. A rekey is a
@@ -467,6 +494,31 @@ plus `SPEC-<phase>.md` for each phase (A, B, D–R). They live in the source vau
   v1 sessions are untouched. Final gate: `gofmt` clean, `go vet` clean,
   `go test -race ./...` green, `make fuzz` exits 0. See `SPEC-P.md` and
   "Key rotation and liveness" in `USAGE.md`.
+- **Phase Q — automated interface configuration (done).** wg-quick-style `up`/`down`:
+  the server sends a network-info record (assigned `tun_ip`, prefix, MTU) as the first
+  sealed packet-mode downlink frame; `burrow up CONF` reads a wg-quick-flavored INI
+  conf, runs the v2 client, and applies address/MTU/routes itself through a logged
+  `ip` command runner with LIFO rollback on teardown; `burrow down CONF` deletes the
+  interface idempotently (exactly one `ip` command); `up --dry-run` preflights the
+  full handshake without touching the system. NAT/forwarding/DNS stay in hooks. The
+  flag path is unchanged apart from the record emit and log. Root-gated
+  `TestUpRealIPCommands` exercises the real `ip`/TUN path. Final gate: `gofmt` clean,
+  `go vet` clean, `go test -race ./...` green, `make fuzz` exits 0. See `SPEC-Q.md`
+  and "Automated VPN: up and down" in `USAGE.md`.
+- **Phase R — server identity (done).** `burrow server-keygen` mints the long-lived
+  Ed25519 server identity (32-byte seed
+  `0600`, raw public key `0644` default `<out>.pub`, SHA-384 fingerprint to stderr, never
+  the seed). The v2 auth exchange carries a 96-byte server proof (`serverPK || serverSig`
+  over the domain-tagged `"burrow:auth:v2:server"` transcript), written only after the
+  client's signature verifies; `ClientEstablish` verifies it before the tunnel handshake
+  and before any session state — pinned mode (`--server-key`, or the required
+  `[Server].ServerKey` conf key) fails closed with `auth: server identity mismatch:
+  pinned <fp>, presented <fp>`, unpinned mode logs `server identity=unpinned
+  fingerprint=<hex>` and is self-consistency only. `serve --handshake v2` now requires
+  `--server-key-file`, validated before bind; the daemon logs `daemon server-key
+  fingerprint=<hex>` once. Rotation is redeploy-and-restart; v1 is byte-identical. Final
+  gate: `gofmt` clean, `go vet` clean, `go test -race ./...` green, `make fuzz` exits 0
+  (orchestrator, 2026-11-18). See `SPEC-R.md` and "Server identity" in `USAGE.md`.
 
 ### Known limits (not bugs, by design)
 

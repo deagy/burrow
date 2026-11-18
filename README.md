@@ -17,9 +17,10 @@ source vault (`dw-sb`, `04-projects/burrow-specs/`) and are not shipped in this 
 its listeners open, serves many clients at once under a client cap, and shuts down
 gracefully.
 
-`burrow serve --daemon --handshake v2` adds client-authenticated sessions (Phase N, done
-and gate-verified): the client proves an Ed25519 identity and both sides derive a fresh
-per-session seed from an ephemeral ML-KEM-1024 exchange.
+`burrow serve --daemon --handshake v2` adds authenticated sessions (Phase N, done
+and gate-verified): the client proves an Ed25519 identity, the server proves its own
+long-lived Ed25519 identity under a client-side pin (Phase R, below), and both sides
+derive a fresh per-session seed from an ephemeral ML-KEM-1024 exchange.
 
 `burrow serve --daemon --handshake v2 --tun NAME` and `burrow dial --handshake v2 --tun NAME`
 run the packet plane (Phase O): IPv4 packets move between a Linux TUN interface and the
@@ -40,6 +41,14 @@ wg-quick-flavored conf file per role. `up` applies address, MTU, and routes thro
 logged `ip` command runner and undoes them in reverse order; `down` brings the interface
 down. The `serve`/`dial` flag path stays hands-off. See "Automated VPN: up and down" in
 `USAGE.md` and `SPEC-Q.md`.
+
+`burrow server-keygen --out /etc/burrow/server.key` mints the server identity and
+`burrow serve --daemon --handshake v2 --server-key-file /etc/burrow/server.key` uses it
+(Phase R): the daemon signs each v2 session's transcript with its long-lived Ed25519 key,
+and a client that pins the public key — `burrow dial --handshake v2 ... --server-key
+/etc/burrow/server.pub`, or `ServerKey` in the conf — verifies that proof before the
+tunnel handshake and fails closed with `auth: server identity mismatch` on the wrong
+server. See the "Server identity" section of `USAGE.md` and `SPEC-R.md`.
 
 ## Why
 
