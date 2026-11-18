@@ -330,12 +330,9 @@ make fuzz               # split fuzz targets: FuzzExpand and FuzzTunnelRoundTrip
 
 ## Status
 
-Work is tracked in `SPEC.md` (Phase A), `SPEC-B.md` (Phase B), `SPEC-D.md`
-(Phase D), `SPEC-E.md` (Phase E), `SPEC-F.md` (Phase F), `SPEC-G.md`
-(Phase G), `SPEC-H.md` (Phase H), `SPEC-I.md` (Phase I), `SPEC-J.md`
-(Phase J), `SPEC-K.md` (Phase K), `SPEC-L.md` (Phase L), `SPEC-M.md`
-(Phase M), `SPEC-N.md` (Phase N), `SPEC-O.md` (Phase O), and `SPEC-P.md`
-(Phase P). Current state:
+Work is tracked in the per-phase spec documents — `SPEC.md` (roadmap and phase table)
+plus `SPEC-<phase>.md` for each phase (A, B, D–R). They live in the source vault
+(`dw-sb`, `04-projects/burrow-specs/`) and are not shipped in this repo. Current state:
 
 - **Phase A — P0 hardening (done).** Frame-DoS fix (`readFrame` checks `length` before
   allocating), `gofmt` clean, `Conn` concurrency guard (split `readMu`/`writeMu`),
