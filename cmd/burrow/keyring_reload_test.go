@@ -680,7 +680,9 @@ func TestSIGHUPRegistrationSites(t *testing.T) {
 		// sites the review flagged (H4). Deliberate change from the
 		// pre-U11 pin of one site per daemon path; the daemon paths are
 		// pinned to the constructor by the startDaemonServices map below.
-		"main.go:startDaemonServices": 1,
+		// The U11 main.go split moved the constructor to daemon_run.go;
+		// this pin tracks the move.
+		"daemon_run.go:startDaemonServices": 1,
 	}
 	if fmt.Sprint(calls) != fmt.Sprint(want) {
 		gotLines := make([]string, 0, len(calls))
@@ -692,10 +694,11 @@ func TestSIGHUPRegistrationSites(t *testing.T) {
 	wantStartups := map[string]int{
 		// The three daemon paths route through the shared constructor (and
 		// nothing else does): this is the AC-T9 guarantee that every daemon
-		// installs the watcher and no non-daemon command does.
-		"main.go:serveDaemon":     1,
-		"main.go:serveDaemonAuth": 1,
-		"up.go:upServer":          1,
+		// installs the watcher and no non-daemon command does. The two
+		// serve-daemon paths live in daemon_run.go after the U11 split.
+		"daemon_run.go:serveDaemon":     1,
+		"daemon_run.go:serveDaemonAuth": 1,
+		"up.go:upServer":                1,
 	}
 	if fmt.Sprint(startups) != fmt.Sprint(wantStartups) {
 		gotLines := make([]string, 0, len(startups))
