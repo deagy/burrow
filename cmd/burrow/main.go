@@ -99,6 +99,20 @@ func closeErrField(err error) string {
 	return fmt.Sprintf(" err=%v", err)
 }
 
+// streamErrField returns the line-end ` stream_err=%v` field (T7 append idiom)
+// naming why a packet session's stream died, for the ends no other field
+// already carries. A clean EOF and the transport-level ends (closed transport,
+// truncation, reported by state=truncated) keep every close line
+// byte-identical; a protocol error or any other stream failure names itself so
+// a session that died of a bad stream retires with its real reason (U6).
+func streamErrField(err error) string {
+	if err == nil || errors.Is(err, io.EOF) ||
+		errors.Is(err, tunnel.ErrTransportClosed) || errors.Is(err, tunnel.ErrTruncated) {
+		return ""
+	}
+	return fmt.Sprintf(" stream_err=%v", err)
+}
+
 // closeLogged closes the session Conn and reports a non-nil close error on
 // stderr: the client paths have no structured close lines, so a failing
 // Close() (half-closed or not) surfaces as one dedicated stderr line only
@@ -982,7 +996,7 @@ func serveDaemon(ctx context.Context, addr string, pool []string, policy, netNam
 	if ctx.Err() != nil {
 		// The shutdown path: mark the sessions draining and wait for them.
 		runner.registry.SetDraining()
-		runner.logf("state=draining\n")
+		runner.logDraining()
 		runner.drain(shutdownTimeout)
 	}
 
@@ -1152,7 +1166,7 @@ func serveDaemonAuth(ctx context.Context, addr string, pool []string, policy, ne
 	runner.stopAccepting()
 	if ctx.Err() != nil {
 		runner.registry.SetDraining()
-		runner.logf("state=draining\n")
+		runner.logDraining()
 		runner.drain(shutdownTimeout)
 	}
 
@@ -1328,11 +1342,13 @@ func (r *daemonRunner) handlerAuth(nc net.Conn) error {
 	}
 
 	if ss != nil {
-		// Step 8: block until the stream ends, ctx is cancelled, drain
-		// force-closes the Conn, or the monitor evicts the session; then
+		// Step 8: block until the stream ends, the packet session dies with
+		// its own reason (a dead stream closes ss.Done, U6), ctx is cancelled,
+		// drain force-closes the Conn, or the monitor evicts the session; then
 		// detach and log the counters.
 		select {
 		case <-ew.done:
+		case <-ss.Done():
 		case <-sctx.Done():
 		}
 		state := "stopped"
@@ -1351,8 +1367,8 @@ func (r *daemonRunner) handlerAuth(nc net.Conn) error {
 		r.untrackSession(id)
 		r.untrack(id)
 		r.registry.Remove(id)
-		r.logf("session=%s client=%s plane=packets sent=%d recv=%d dropped=%d state=%s rekeys=%d duration=%ds%s%s\n",
-			id, sess.ClientID, st.Sent, st.Recv, st.Dropped, state, c.KeyEpoch(), int64(time.Since(started).Seconds()), truncatedField(ew.ReadErr()), closeErrField(cerr))
+		r.logf("session=%s client=%s plane=packets sent=%d recv=%d dropped=%d state=%s rekeys=%d duration=%ds%s%s%s\n",
+			id, sess.ClientID, st.Sent, st.Recv, st.Dropped, state, c.KeyEpoch(), int64(time.Since(started).Seconds()), truncatedField(ew.ReadErr()), closeErrField(cerr), streamErrField(ss.Err()))
 		return nil
 	}
 
@@ -1627,6 +1643,21 @@ func (r *daemonRunner) stopAccepting() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.stopping = true
+}
+
+// logDraining writes the pinned drain-started line. A daemon with a packet
+// plane appends the server-wide packet totals at line end (T7 idiom: pinned
+// fields never move, new fields only ever append), so shutdown reports what
+// the shared TUN demux did over the daemon's whole life; a daemon without a
+// packet plane keeps the line byte-identical (U6).
+func (r *daemonRunner) logDraining() {
+	if r.packetSrv != nil {
+		st := r.packetSrv.Stats()
+		r.logf("state=draining packets_recv=%d packets_sent=%d packets_dropped=%d\n",
+			st.Recv, st.Sent, st.Dropped)
+		return
+	}
+	r.logf("state=draining\n")
 }
 
 // drain waits for the active sessions to finish, up to timeout. When the

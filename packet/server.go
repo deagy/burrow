@@ -50,6 +50,34 @@ type client struct {
 	stats    Stats
 	stop     chan struct{} // closed to stop the pumps
 	detached atomic.Bool   // set once by Detach/Close
+
+	// done closes when the session is gone for good: the read pump ended (on
+	// any error, or a clean EOF) or the session was detached. This is how a
+	// dead stream reaches the session's lifecycle owner NOW instead of
+	// leaving an active-but-undeliverable session behind (U6). endErr
+	// carries the first real reason, nil for clean ends.
+	done     chan struct{}
+	doneOnce sync.Once
+	errMu    sync.Mutex
+	endErr   error
+
+	// pumps tracks the session's two pumps so the reaper can drop the client
+	// from the server's live set exactly when both are gone (U6: Register
+	// adds, session exit removes; the set no longer grows per reconnect).
+	pumps sync.WaitGroup
+}
+
+// end closes done exactly once and records the first non-clean reason the
+// session ended. io.EOF is a clean end and never recorded.
+func (c *client) end(err error) {
+	c.doneOnce.Do(func() {
+		if err != nil && !errors.Is(err, io.EOF) {
+			c.errMu.Lock()
+			c.endErr = err
+			c.errMu.Unlock()
+		}
+		close(c.done)
+	})
 }
 
 // ServerSession is one registered client on a Server.
@@ -68,15 +96,34 @@ func (ss *ServerSession) Stats() Stats {
 	}
 }
 
+// Done returns a channel closed when this session ends for good: its stream
+// died (any read error, including a clean EOF) or the session was detached.
+// A daemon selects on it so a dead stream retires the session immediately
+// with its real reason instead of letting it linger as active (U6).
+func (ss *ServerSession) Done() <-chan struct{} { return ss.cl.done }
+
+// Err reports why the session's stream died: nil while it runs, nil for a
+// clean end-of-file, and the first read error otherwise (a protocol error, a
+// closed transport, and so on).
+func (ss *ServerSession) Err() error {
+	c := ss.cl
+	c.errMu.Lock()
+	defer c.errMu.Unlock()
+	return c.endErr
+}
+
 // Detach stops the session's pumps, drains its queue, and removes the table
 // entries — the v4 one and, when the client holds one, the v6 one — if they
 // still point at this session (so a reconnect of the same IP is not detached by
-// the old session's cleanup). It is idempotent.
+// the old session's cleanup). The client's IP claims are released here, which
+// makes the address immediately reusable by the next registration. It is
+// idempotent.
 func (ss *ServerSession) Detach() {
 	c := ss.cl
 	if c.detached.CompareAndSwap(false, true) {
 		close(c.stop)
 	}
+	c.end(nil)
 	ss.srv.evict(c)
 }
 
@@ -86,10 +133,10 @@ func (ss *ServerSession) Detach() {
 // client, otherwise to the TUN uplink), and drains the client's queue back to the
 // client's stream.
 type Server struct {
-	mu        sync.Mutex             // guards table, table6 and all
-	table     map[netip.Addr]*client // IPv4 -> current client (Register/Detach live here)
-	table6    map[netip.Addr]*client // IPv6 -> current client (only clients registered with an IPv6 appear here)
-	all       map[*client]struct{}   // every registered client, for Close
+	mu           sync.Mutex             // guards table, table6 and all
+	table        map[netip.Addr]*client // IPv4 -> current client (Register/Detach live here)
+	table6       map[netip.Addr]*client // IPv6 -> current client (only clients registered with an IPv6 appear here)
+	all          map[*client]struct{}   // every registered client, for Close
 	tunRW        io.ReadWriter
 	queueSize    int
 	log          func(event string, kv ...any)
@@ -174,15 +221,18 @@ func (s *Server) Register(clientID string, ip, ip6 netip.Addr, st *Stream) (*Ser
 		st:    st,
 		queue: make(chan []byte, s.queueSize),
 		stop:  make(chan struct{}),
+		done:  make(chan struct{}),
 	}
 	s.table[ip] = c
 	if has6 {
 		s.table6[ip6] = c
 	}
 	s.all[c] = struct{}{}
-	s.wg.Add(2)
+	c.pumps.Add(2)
+	s.wg.Add(3)
 	go c.readPump(s)
 	go c.writePump(s)
+	go c.reap(s)
 	if s.log != nil {
 		kv := []any{"client", clientID, "ip", ip.String()}
 		if has6 {
@@ -206,12 +256,14 @@ func (s *Server) Close() error {
 	}
 	s.table = make(map[netip.Addr]*client)
 	s.table6 = make(map[netip.Addr]*client)
+	s.all = make(map[*client]struct{})
 	s.mu.Unlock()
 
 	for _, c := range sessions {
 		if c.detached.CompareAndSwap(false, true) {
 			close(c.stop)
 		}
+		c.end(nil)
 		// Close the client stream so a read-pump blocked in ReadPacket returns.
 		_ = c.st.Close()
 	}
@@ -233,6 +285,24 @@ func (s *Server) evict(c *client) {
 	if c.ip6.IsValid() && s.table6[c.ip6] == c {
 		delete(s.table6, c.ip6)
 	}
+}
+
+// reap waits for the session's pumps to finish and then drops the client from
+// the server's live set. This is the U6 removal-symmetry point: Register adds
+// every client to Server.all, and every path that ends a session — a dead
+// stream retiring on its own (readPump closing done), Detach, the lifecycle
+// monitor's eviction, and drain's force-close, all of which close the stream
+// so a pump unblocks — flows through the pumps ending and lands here, so the
+// set returns to its baseline after N reconnects instead of growing per
+// reconnect. It runs as its own goroutine so a stream whose owner never
+// closes it (a Detach where the caller keeps the read side open) can never
+// deadlock Server.Close, which snapshots and closes every live stream first.
+func (c *client) reap(s *Server) {
+	defer s.wg.Done()
+	c.pumps.Wait()
+	s.mu.Lock()
+	delete(s.all, c)
+	s.mu.Unlock()
 }
 
 // lookup returns the client assigned to ip in the v4 table, locking the table.
@@ -332,6 +402,16 @@ func (s *Server) readTUN() {
 // a queued packet was overwritten by the next TUN read while writePump still
 // referenced it.)
 func (s *Server) push(c *client, pkt []byte) {
+	// Once the session's writer is stopped (detached, evicted, or drained
+	// closed), the queue nobody drains anymore: a packet enqueued now is
+	// never delivered, so it counts as dropped, not as a server-side send
+	// into a queue with no reader (U6).
+	select {
+	case <-c.stop:
+		atomic.AddInt64(&c.stats.Dropped, 1)
+		return
+	default:
+	}
 	b := make([]byte, len(pkt))
 	copy(b, pkt)
 	select {
@@ -351,11 +431,18 @@ func (s *Server) push(c *client, pkt []byte) {
 // frames are counted drops.
 func (c *client) readPump(s *Server) {
 	defer s.wg.Done()
+	defer c.pumps.Done()
 	buf := make([]byte, MaxPacket)
 	for {
 		pkt, err := c.st.ReadPacket(buf)
 		if err != nil {
-			return // clean EOF or fatal error ends the session
+			// U6: the stream is finished — protocol error, closed transport,
+			// or a clean EOF. Closing the session's done channel here is what
+			// makes the daemon retire the session NOW, with this error as its
+			// recorded reason, instead of holding it active until an unrelated
+			// eviction (state=rekey-timeout) finally clears it.
+			c.end(err)
+			return
 		}
 		atomic.AddInt64(&c.stats.Recv, 1)
 		other, isIP := s.destClient(pkt)
@@ -382,6 +469,7 @@ func (c *client) readPump(s *Server) {
 // until stopped, then drains whatever remains.
 func (c *client) writePump(s *Server) {
 	defer s.wg.Done()
+	defer c.pumps.Done()
 	for {
 		select {
 		case <-c.stop:

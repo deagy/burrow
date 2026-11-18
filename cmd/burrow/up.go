@@ -906,7 +906,7 @@ func upServer(ctx context.Context, stdin io.Reader, sc *serverConf, stdout, stde
 	runner.stopAccepting()
 	if ctx.Err() != nil {
 		runner.registry.SetDraining()
-		runner.logf("state=draining\n")
+		runner.logDraining()
 		runner.drain(sc.daemon.shutdownTimeout)
 	}
 

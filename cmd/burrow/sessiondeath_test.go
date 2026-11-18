@@ -1,0 +1,97 @@
+package main
+
+import (
+	"context"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+// packetsCloseLine returns the session close line for the nth packet session
+// (1-based), or "" when fewer lines exist.
+func packetsCloseLine(log string, n int) string {
+	seen := 0
+	for _, line := range strings.Split(log, "\n") {
+		if strings.HasPrefix(line, "session=") && strings.Contains(line, "plane=packets") &&
+			strings.Contains(line, "sent=") {
+			seen++
+			if seen == n {
+				return line
+			}
+		}
+	}
+	return ""
+}
+
+// TestPacketSessionDiesWithRealReason is AC-U6 end to end: a client whose
+// packet stream breaks on a protocol error retires immediately with that
+// reason recorded, its tun_ip is immediately reusable by a reconnect, and the
+// drain line carries the server-wide packet totals at line end.
+func TestPacketSessionDiesWithRealReason(t *testing.T) {
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	clients := filepath.Join(dir, "clients.json")
+	writeTunClients(t, clients, []testIdentity{alice}, []string{"10.77.0.2"})
+	srv := newFakeTun("srv0")
+	installFakeTuns(t, srv)
+
+	addr := planeAddr(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	stderr := &safeBuffer{}
+	done := startPacketDaemon(t, ctx, addr, clients, nil, stderr)
+
+	c, err := dialModeConn(t, ctx, addr, alice, "packet")
+	if err != nil {
+		t.Fatalf("dial packet-mode client: %v", err)
+	}
+	defer c.Close()
+	waitFor(t, 5*time.Second, "the packet session to activate", func() bool {
+		return strings.Contains(stderr.String(), "state=active")
+	})
+
+	// A zero-length declared frame: the server's packet stream is unusable,
+	// and the session must die of THAT, not linger until an eviction.
+	if _, err := c.Write([]byte{0x00, 0x00}); err != nil {
+		t.Fatalf("write zero-length frame: %v", err)
+	}
+
+	waitFor(t, 5*time.Second, "the honest session close line", func() bool {
+		line := packetsCloseLine(stderr.String(), 1)
+		return line != "" && strings.Contains(line, "stream_err=")
+	})
+	line := packetsCloseLine(stderr.String(), 1)
+	if !strings.Contains(line, "state=stopped") {
+		t.Errorf("session close line does not end the session cleanly: %q", line)
+	}
+	if strings.Contains(line, "state=rekey-timeout") {
+		t.Errorf("dead stream was reported as %q, want its real reason", line)
+	}
+	if !strings.Contains(line, "stream_err=packet:") {
+		t.Errorf("close line %q must name the stream failure at line end", line)
+	}
+
+	// The tun_ip is released NOW: an immediate reconnect of the same client
+	// is admitted, not refused with reason=duplicate-ip.
+	c2, err := dialModeConn(t, ctx, addr, alice, "packet")
+	if err != nil {
+		t.Fatalf("reconnect after the honest death: %v", err)
+	}
+	defer c2.Close()
+	waitFor(t, 5*time.Second, "the reconnect to activate", func() bool {
+		return strings.Count(stderr.String(), "state=active") >= 2
+	})
+	if strings.Contains(stderr.String(), "reason=duplicate-ip") {
+		t.Errorf("reconnect was refused as a duplicate IP:\n%s", stderr.String())
+	}
+
+	// The drain line carries the packet totals as a line-END append.
+	cancel()
+	if err := waitDaemonExit(t, done); err != nil {
+		t.Fatalf("daemon exit: %v", err)
+	}
+	if !strings.Contains(stderr.String(), "state=draining packets_recv=0 packets_sent=0 packets_dropped=0") {
+		t.Errorf("drain line lacks the packet totals append:\n%s", stderr.String())
+	}
+}
