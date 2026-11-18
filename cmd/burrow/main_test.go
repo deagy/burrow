@@ -2698,14 +2698,36 @@ func phaseOAddr(t *testing.T) string {
 }
 
 func ipv4Packet(dst, payload string) []byte {
+	// The source is alice's assigned address (10.77.0.2): U8 source binding
+	// drops uplink frames that claim any other address, and every existing
+	// uplink in these tests is alice's session.
+	return ipv4PacketSrc("10.77.0.2", dst, payload)
+}
+
+// ipv4PacketSrc builds an IPv4 packet claiming src as its source address.
+func ipv4PacketSrc(src, dst, payload string) []byte {
 	b := make([]byte, 20+len(payload))
 	b[0] = 0x45
 	binary.BigEndian.PutUint16(b[2:], uint16(len(b)))
 	b[8] = 64
-	copy(b[12:], []byte{10, 77, 0, 99})
-	a := netip.MustParseAddr(dst).As4()
+	a := netip.MustParseAddr(src).As4()
+	copy(b[12:], a[:])
+	a = netip.MustParseAddr(dst).As4()
 	copy(b[16:], a[:])
 	copy(b[20:], payload)
+	return b
+}
+
+// ipv6PacketSrc builds a 40-byte IPv6 packet with the given source and
+// destination and a short payload tail.
+func ipv6PacketSrc(src, dst, payload string) []byte {
+	b := make([]byte, 40+len(payload))
+	b[0] = 0x60
+	s := netip.MustParseAddr(src).As16()
+	copy(b[8:24], s[:])
+	d := netip.MustParseAddr(dst).As16()
+	copy(b[24:40], d[:])
+	copy(b[40:], payload)
 	return b
 }
 

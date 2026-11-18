@@ -30,6 +30,17 @@ func mkPkt6(ip6 netip.Addr) []byte {
 	return v6PktDst(dst)
 }
 
+// v6PktSrc builds a 40-byte IPv6 packet with an explicit source and
+// destination. U8 source binding makes the source matter for every
+// client-sent frame, so uplink and forward tests set it to the sending
+// session's assigned address.
+func v6PktSrc(src, dst netip.Addr) []byte {
+	pkt := mkPkt6(dst)
+	s := src.As16()
+	copy(pkt[8:24], s[:])
+	return pkt
+}
+
 // mapped16 returns the IPv4-mapped IPv6 form of a (v4) address as raw
 // destination-field bytes: ::ffff:<v4>.
 func mapped16(v4 netip.Addr) [16]byte {
@@ -160,7 +171,7 @@ func TestServerIPv6Routes(t *testing.T) {
 	})
 
 	t.Run("v6 client to client direct", func(t *testing.T) {
-		pkt := mkPkt6(mustIP(bV6))
+		pkt := v6PktSrc(mustIP(aV6), mustIP(bV6))
 		writeClient(t, aCli, pkt)
 		got := readOne(t, bCli)
 		if !bytes.Equal(pkt, got) {
@@ -170,7 +181,7 @@ func TestServerIPv6Routes(t *testing.T) {
 	})
 
 	t.Run("v6 uplink when unmatched", func(t *testing.T) {
-		pkt := mkPkt6(mustIP("fd00::dead"))
+		pkt := v6PktSrc(mustIP(aV6), mustIP("fd00::dead"))
 		writeClient(t, aCli, pkt)
 		got := f.readPacket(t)
 		if !bytes.Equal(pkt, got) {
@@ -181,7 +192,7 @@ func TestServerIPv6Routes(t *testing.T) {
 	t.Run("v6 uplink to own address", func(t *testing.T) {
 		// Alice's own v6 is hers, not "another client", so it uplinks like any
 		// other non-peer destination (the v4 rule, unchanged).
-		pkt := mkPkt6(mustIP(aV6))
+		pkt := v6PktSrc(mustIP(aV6), mustIP(aV6))
 		writeClient(t, aCli, pkt)
 		got := f.readPacket(t)
 		if !bytes.Equal(pkt, got) {
@@ -196,7 +207,7 @@ func TestServerIPv6Routes(t *testing.T) {
 		if !bytes.Equal(pkt, got) {
 			t.Fatalf("alice did not receive her IPv4 TUN packet: %v", got)
 		}
-		pkt = mkPkt(mustIP(bV4))
+		pkt = mkPktSrc(mustIP(aV4), mustIP(bV4))
 		writeClient(t, aCli, pkt)
 		got = readOne(t, bCli)
 		if !bytes.Equal(pkt, got) {
@@ -225,7 +236,7 @@ func TestServerIPv6UnroutableToTun(t *testing.T) {
 	}
 
 	t.Run("uplink unroutable v6 reaches the TUN", func(t *testing.T) {
-		pkt := mkPkt6(mustIP("2001:db8::beef"))
+		pkt := v6PktSrc(mustIP("fd00::2"), mustIP("2001:db8::beef"))
 		writeClient(t, aCli, pkt)
 		got := f.readPacket(t)
 		if !bytes.Equal(pkt, got) {

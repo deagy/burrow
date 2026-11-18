@@ -113,6 +113,17 @@ func streamErrField(err error) string {
 	return fmt.Sprintf(" stream_err=%v", err)
 }
 
+// spoofedField returns the line-end ` spoofed=%d` field (T7 append idiom) for
+// a packet session that dropped at least one source-address-violating uplink
+// (U8); a session with no spoofed packets keeps every close line
+// byte-identical.
+func spoofedField(n int64) string {
+	if n == 0 {
+		return ""
+	}
+	return fmt.Sprintf(" spoofed=%d", n)
+}
+
 // closeLogged closes the session Conn and reports a non-nil close error on
 // stderr: the client paths have no structured close lines, so a failing
 // Close() (half-closed or not) surfaces as one dedicated stderr line only
@@ -1099,6 +1110,9 @@ func serveDaemonAuth(ctx context.Context, addr string, pool []string, policy, ne
 		runner.packetSrv = packet.NewServer(dev, packet.ServerOptions{
 			QueueSize:    tf.queue,
 			OnPlaneDeath: pw.onPlaneDeath,
+			OnSpoofed: func(clientID, src, assigned string) {
+				runner.logf("spoofed source dropped: client=%s src=%s assigned=%s\n", clientID, src, assigned)
+			},
 		})
 		// Step 9 tail: after the sessions drain, run --down-cmd, then close
 		// the server, which closes the TUN. A down-hook failure is logged and
@@ -1371,8 +1385,8 @@ func (r *daemonRunner) handlerAuth(nc net.Conn) error {
 		r.untrackSession(id)
 		r.untrack(id)
 		r.registry.Remove(id)
-		r.logf("session=%s client=%s plane=packets sent=%d recv=%d dropped=%d state=%s rekeys=%d duration=%ds%s%s%s\n",
-			id, sess.ClientID, st.Sent, st.Recv, st.Dropped, state, c.KeyEpoch(), int64(time.Since(started).Seconds()), truncatedField(ew.ReadErr()), closeErrField(cerr), streamErrField(ss.Err()))
+		r.logf("session=%s client=%s plane=packets sent=%d recv=%d dropped=%d state=%s rekeys=%d duration=%ds%s%s%s%s\n",
+			id, sess.ClientID, st.Sent, st.Recv, st.Dropped, state, c.KeyEpoch(), int64(time.Since(started).Seconds()), truncatedField(ew.ReadErr()), closeErrField(cerr), streamErrField(ss.Err()), spoofedField(st.Spoofed))
 		return nil
 	}
 

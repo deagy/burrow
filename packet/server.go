@@ -11,11 +11,15 @@ import (
 
 // Stats is a per-session packet count. Sent and Recv are framed packets written
 // to and read from the client's stream; Dropped counts packets the session
-// discarded (queue full, no route, non-IP, or oversized).
+// discarded (queue full, no route, non-IP, or oversized); Spoofed counts
+// uplink packets dropped because their source address was not one assigned to
+// the session (U8 source-address binding). Spoofed drops are not also counted
+// in Dropped.
 type Stats struct {
 	Sent    int64
 	Recv    int64
 	Dropped int64
+	Spoofed int64
 }
 
 // ServerOptions configures a Server.
@@ -32,6 +36,14 @@ type ServerOptions struct {
 	// non-zero exit; ruling D4). It is never called after Close, and never
 	// called twice.
 	OnPlaneDeath func(err error)
+	// OnSpoofed, when non-nil, is called at most once per session the first
+	// time that session sends an uplink packet whose source address is not
+	// one of its assigned addresses (U8). The arguments are the client ID,
+	// the packet's claimed source, and the session's assigned address for
+	// that packet's family ("none" when the session has no address in that
+	// family). It is a notification for the operator log; the drop itself
+	// happens regardless.
+	OnSpoofed func(clientID, src, assigned string)
 }
 
 const defaultQueueSize = 256
@@ -50,6 +62,11 @@ type client struct {
 	stats    Stats
 	stop     chan struct{} // closed to stop the pumps
 	detached atomic.Bool   // set once by Detach/Close
+
+	// spoofLogged latches the one operator-log line per session for U8
+	// source-address binding: the first spoofed uplink is reported, the rest
+	// are only counted (the session's close line carries the total).
+	spoofLogged atomic.Bool
 
 	// done closes when the session is gone for good: the read pump ended (on
 	// any error, or a clean EOF) or the session was detached. This is how a
@@ -93,6 +110,7 @@ func (ss *ServerSession) Stats() Stats {
 		Sent:    atomic.LoadInt64(&c.stats.Sent),
 		Recv:    atomic.LoadInt64(&c.stats.Recv),
 		Dropped: atomic.LoadInt64(&c.stats.Dropped),
+		Spoofed: atomic.LoadInt64(&c.stats.Spoofed),
 	}
 }
 
@@ -141,6 +159,7 @@ type Server struct {
 	queueSize    int
 	log          func(event string, kv ...any)
 	onPlaneDeath func(err error)
+	onSpoofed    func(clientID, src, assigned string)
 	wg           sync.WaitGroup
 	closed       atomic.Bool
 	// tunRecv, tunSent, tunDropped are server-wide counters for the shared TUN
@@ -167,6 +186,7 @@ func NewServer(tunRW io.ReadWriter, opts ServerOptions) *Server {
 		queueSize:    opts.QueueSize,
 		log:          opts.Log,
 		onPlaneDeath: opts.OnPlaneDeath,
+		onSpoofed:    opts.OnSpoofed,
 	}
 	if s.queueSize <= 0 {
 		s.queueSize = defaultQueueSize
@@ -432,10 +452,54 @@ func (s *Server) push(c *client, pkt []byte) {
 	}
 }
 
+// sourceBinding enforces U8 source-address binding on an uplink packet: the
+// packet's source must be one of the session's assigned addresses of the
+// packet's own family. It returns the claimed source and whether the packet is
+// bound to this session. A v6 packet on a session with no v6 assignment is a
+// mismatch (assigned is "none"). Binding is enforced for every routed packet,
+// not just uplinks: a frame claiming another client's address is as much a
+// theft when it would be forwarded peer-to-peer as when it would reach the
+// TUN. This stops a client from stealing (or double-using) an address it was
+// not assigned; blind packet injection is a separate, out-of-scope concern
+// (the stream's AEAD tag already rejects unforgable guesses).
+func (c *client) sourceBinding(pkt []byte) (src netip.Addr, ok bool) {
+	switch ipVersion(pkt) {
+	case 4:
+		src, ok = ParseIPv4Src(pkt)
+		if !ok {
+			return src, true // destClient already accepted this family; cannot happen
+		}
+		return src, src == c.ip
+	case 6:
+		src, ok = ParseIPv6Src(pkt)
+		if !ok {
+			return src, true
+		}
+		return src, c.ip6.IsValid() && src == c.ip6
+	default:
+		return src, true
+	}
+}
+
+// assignedFor returns the session's assigned address for the packet's family,
+// formatted for the spoof log line; "none" when the session holds no address
+// in that family.
+func (c *client) assignedFor(pkt []byte) string {
+	if ipVersion(pkt) == 6 {
+		if !c.ip6.IsValid() {
+			return "none"
+		}
+		return c.ip6.String()
+	}
+	return c.ip.String()
+}
+
 // readPump reads packets from the client's stream and routes them: another
 // active client -> direct forward (no uplink); otherwise -> server TUN uplink.
 // The destination is resolved in the table of the packet's own family. Non-IP
-// frames are counted drops.
+// frames are counted drops. A packet whose source is not one of this session's
+// assigned addresses is dropped as spoofed (U8): counted per session, logged
+// once.
 func (c *client) readPump(s *Server) {
 	defer s.wg.Done()
 	defer c.pumps.Done()
@@ -455,6 +519,16 @@ func (c *client) readPump(s *Server) {
 		other, isIP := s.destClient(pkt)
 		if !isIP {
 			atomic.AddInt64(&c.stats.Dropped, 1)
+			continue
+		}
+		// U8 source-address binding: drop a packet that claims an address the
+		// session was not assigned, count it, and warn the operator exactly
+		// once per session. The counter reaches the session's close line.
+		if src, bound := c.sourceBinding(pkt); !bound {
+			atomic.AddInt64(&c.stats.Spoofed, 1)
+			if !c.spoofLogged.Swap(true) && s.onSpoofed != nil {
+				s.onSpoofed(c.id, src.String(), c.assignedFor(pkt))
+			}
 			continue
 		}
 		if other != nil && other != c {

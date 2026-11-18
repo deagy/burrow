@@ -38,6 +38,34 @@ func ParseIPv6Dest(pkt []byte) (netip.Addr, bool) {
 	return netip.AddrFrom16(dst), true
 }
 
+// ParseIPv4Src extracts the source IPv4 address from an IPv4 packet's source
+// field. ok is false for a non-IPv4 packet (version nibble != 4) or a packet
+// too short to hold an IPv4 header.
+func ParseIPv4Src(pkt []byte) (netip.Addr, bool) {
+	if len(pkt) < 20 {
+		return netip.Addr{}, false
+	}
+	if pkt[0]>>4 != 4 {
+		return netip.Addr{}, false
+	}
+	return netip.AddrFrom4([4]byte{pkt[12], pkt[13], pkt[14], pkt[15]}), true
+}
+
+// ParseIPv6Src extracts the source IPv6 address from an IPv6 packet's source
+// field. ok is false for a non-IPv6 packet (version nibble != 6) or a packet
+// too short to hold an IPv6 header.
+func ParseIPv6Src(pkt []byte) (netip.Addr, bool) {
+	if len(pkt) < 40 {
+		return netip.Addr{}, false
+	}
+	if pkt[0]>>4 != 6 {
+		return netip.Addr{}, false
+	}
+	var src [16]byte
+	copy(src[:], pkt[8:24])
+	return netip.AddrFrom16(src), true
+}
+
 // ForwardClient runs the client side of the packet plane. It pumps in exactly
 // two directions: TUN -> stream and stream -> TUN. Whichever direction ends
 // first decides the result: the first error ends both and is returned; a clean

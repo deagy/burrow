@@ -67,6 +67,16 @@ func mkPkt(ip netip.Addr) []byte {
 	return pkt
 }
 
+// mkPktSrc builds a 20-byte IPv4 packet with an explicit source address.
+// U8 source binding makes the source matter for every client-sent frame, so
+// uplink and forward tests set it to the sending session's assigned address.
+func mkPktSrc(src, dst netip.Addr) []byte {
+	pkt := mkPkt(dst)
+	s := src.As4()
+	copy(pkt[12:16], s[:])
+	return pkt
+}
+
 // mkNonIPv4 builds a 20-byte packet with version nibble 3 (not IPv4).
 func mkNonIPv4() []byte {
 	pkt := make([]byte, 20)
@@ -274,17 +284,17 @@ func TestServerDemux(t *testing.T) {
 	})
 
 	t.Run("client to uplink when unmatched", func(t *testing.T) {
-		writeClient(t, aCli, mkPkt(mustIP("8.8.8.8")))
+		writeClient(t, aCli, mkPktSrc(mustIP("10.0.0.2"), mustIP("8.8.8.8")))
 		got := f.readPacket(t)
-		if !bytes.Equal(mkPkt(mustIP("8.8.8.8")), got) {
+		if !bytes.Equal(mkPktSrc(mustIP("10.0.0.2"), mustIP("8.8.8.8")), got) {
 			t.Fatalf("uplink did not receive alice's unmatched packet: %v", got)
 		}
 	})
 
 	t.Run("client to client direct", func(t *testing.T) {
-		writeClient(t, aCli, mkPkt(mustIP("10.0.0.3")))
+		writeClient(t, aCli, mkPktSrc(mustIP("10.0.0.2"), mustIP("10.0.0.3")))
 		got := readOne(t, bCli)
-		if !bytes.Equal(mkPkt(mustIP("10.0.0.3")), got) {
+		if !bytes.Equal(mkPktSrc(mustIP("10.0.0.2"), mustIP("10.0.0.3")), got) {
 			t.Fatalf("bob did not receive alice's direct packet: %v", got)
 		}
 	})
@@ -311,9 +321,9 @@ func TestServerClientToClient(t *testing.T) {
 	bs, _ := srv.Register("bob", mustIP("10.0.0.3"), netip.Addr{}, bSrv)
 
 	// alice -> bob direct forward.
-	writeClient(t, aCli, mkPkt(mustIP("10.0.0.3")))
+	writeClient(t, aCli, mkPktSrc(mustIP("10.0.0.2"), mustIP("10.0.0.3")))
 	got := readOne(t, bCli)
-	if !bytes.Equal(mkPkt(mustIP("10.0.0.3")), got) {
+	if !bytes.Equal(mkPktSrc(mustIP("10.0.0.2"), mustIP("10.0.0.3")), got) {
 		t.Fatalf("bob did not get alice's packet: %v", got)
 	}
 	poll(t, func() bool { return int(bs.Stats().Sent) == 1 })

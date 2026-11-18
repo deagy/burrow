@@ -888,6 +888,9 @@ func upServer(ctx context.Context, stdin io.Reader, sc *serverConf, stdout, stde
 	packetSrv = packet.NewServer(dev, packet.ServerOptions{
 		QueueSize:    sc.tun.queue,
 		OnPlaneDeath: pw.onPlaneDeath,
+		OnSpoofed: func(clientID, src, assigned string) {
+			fmt.Fprintf(dlog, "spoofed source dropped: client=%s src=%s assigned=%s\n", clientID, src, assigned)
+		},
 	})
 
 	authTimeout := sc.shared.authTimeout

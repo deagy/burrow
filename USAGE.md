@@ -347,6 +347,14 @@ Drops are counted per session: a full client queue, an oversized packet, a non-I
 session=<id> client=<id> plane=packets sent=<n> recv=<n> dropped=<n> state=stopped rekeys=<n> duration=<n>s
 ```
 
+Uplink packets are bound to the session's assigned addresses (U8): an IPv4 frame must carry the session's `tun_ip` as its source, and an IPv6 frame its `tun6_ip` (an IPv6 frame from a session without `tun6_ip` is a violation too). A violating frame is dropped, counted in the session's `spoofed` total — never in `dropped` — and the daemon warns once per session:
+
+```
+spoofed source dropped: client=<id> src=<claimed> assigned=<assigned or none>
+```
+
+A session with no spoofed packets keeps the close line unchanged; one with any appends ` spoofed=<n>` at line end.
+
 If drops from a full queue climb under bursty traffic, raise `--tun-queue`. The session key rotates during the session (see [Key rotation and liveness](#key-rotation-and-liveness)); the close line also carries `rekeys=<n>`, the number of completed key rotations, and `duration=<n>s`, the session's whole lifetime in seconds including the handshake (Phase T; every session close line on every plane ends with it).
 
 ### Manual recipe
