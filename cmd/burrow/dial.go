@@ -225,7 +225,10 @@ func dialAuth(ctx context.Context, addr string, pool []string, dialTimeout time.
 	}()
 
 	_, copyErr := io.Copy(stdout, c)
-	return completion(sctx, forwardDone, &forwardErr, copyErr)
+	// Phase V (D-V3): the lifecycle's own end reason and the client identity ride
+	// into the end classification, so a stdio session that died of truncation or
+	// a liveness/rekey failure exits non-zero even when a signal cancels it too.
+	return completion(sctx, forwardDone, &forwardErr, copyErr, sess.ClientID, lc.Reason(), stderr)
 }
 
 func dial(ctx context.Context, addr string, pool []string, dialTimeout time.Duration, policy, net string, mtu int, readTimeout, writeTimeout time.Duration, seed []byte, stdin io.Reader, stdout, stderr io.Writer) error {
@@ -308,7 +311,9 @@ func dial(ctx context.Context, addr string, pool []string, dialTimeout time.Dura
 	// an empty peer happens almost immediately, so a plain defer c.Close() can
 	// truncate in-flight writes and drop frames. A blocked local stdin must not
 	// keep the process alive after cancellation.
-	return completion(ctx, forwardDone, &forwardErr, copyErr)
+	// A legacy stdio session has no client identity and no lifecycle, so it
+	// classifies on the transport end alone (Phase V, D-V3).
+	return completion(ctx, forwardDone, &forwardErr, copyErr, "", "", stderr)
 }
 
 // runPacketClient is the client packet plane: open the TUN, run --up-cmd, move

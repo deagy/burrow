@@ -186,12 +186,20 @@ func (l *clientLifecycle) Reason() string {
 // read error would otherwise classify as a local transport close; the
 // truncation check precedes the ctx check so a peer that dies first is
 // still truthful when a cancel races in behind it.
+//
+// An empty clientID means the caller is a session that has no client identity
+// to name — a legacy one-shot stdio session, or a daemon session that reports
+// its own close line (Phase V, D-V3: the stdio paths reuse this classifier).
+// Such a caller still gets the non-zero exit; only the standalone `client=`
+// state line is skipped, so no line ever reads `client= state=truncated`.
 func clientSessionEnd(clientID string, reason string, ctxErr, ferr error, stderr io.Writer) error {
 	if reason != "" {
 		return fmt.Errorf("burrow: session ended by client lifecycle: %s", reason)
 	}
 	if errors.Is(ferr, tunnel.ErrTruncated) {
-		fmt.Fprintf(stderr, "client=%s state=truncated\n", clientID)
+		if clientID != "" {
+			fmt.Fprintf(stderr, "client=%s state=truncated\n", clientID)
+		}
 		return fmt.Errorf("burrow: session ended state=truncated: %w", ferr)
 	}
 	if ctxErr != nil {

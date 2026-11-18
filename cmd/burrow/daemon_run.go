@@ -775,7 +775,12 @@ func (r *daemonRunner) runSession(c *tunnel.Conn, binder []byte, sctx context.Co
 
 	// The peer -> stdout direction runs until the peer closes its side.
 	_, copyErr := io.Copy(r.stdout, c)
-	return completion(sctx, forwardDone, &forwardErr, copyErr)
+	// The daemon names the end in its own close line (state, err=, and the
+	// truncated field), so the session reports no client identity or lifecycle
+	// reason here: it only needs the classifier's verdict, which keeps a plain
+	// drain-time force close a clean (nil) end and makes a truncation truthful
+	// even when it races the shutdown cancel (Phase V, D-V3).
+	return completion(sctx, forwardDone, &forwardErr, copyErr, "", "", r.log)
 }
 
 // logf writes one structured log line to the daemon log.

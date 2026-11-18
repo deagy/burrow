@@ -51,24 +51,35 @@ func exitCode(err error) int {
 	return 1
 }
 
-// completion waits for the stdin forwarder but gives cancellation precedence:
-// if the context is cancelled, the CLI returns nil even when forwardDone is
-// already closed and the forwarder has an error.
-func completion(ctx context.Context, forwardDone <-chan struct{}, forwardErr *error, copyErr error) error {
-	if ctx.Err() != nil {
-		return nil
+// completion waits for the stdin -> burrow forwarder to flush, then classifies
+// how the session ended (Phase V, ruling D-V3). A cancellation no longer erases
+// an end that already happened: the shared U3 classifier (clientSessionEnd)
+// decides all three classes, so truncation and lifecycle reasons surface on
+// every plane, while a plain signal-stop with healthy planes still returns nil
+// and keeps its pinned exit-0 behavior.
+//
+// The forwarder publishes its error just before closing forwardDone, so
+// *forwardErr is only readable once that channel is closed. A finished
+// forwarder is therefore preferred over the cancel signal — both when it is
+// already done at entry (the pre-check keeps the choice deterministic instead
+// of letting select pick at random) and when it finishes while we wait. When
+// cancellation wins the race, the goroutine still owns its error and the copy
+// side is all that can be observed truthfully: a truncation there (the peer's
+// transport died with no authenticated EOF frame) or a recorded lifecycle
+// reason still exits non-zero, and the local transport close a signal itself
+// causes stays class 3 (nil).
+func completion(ctx context.Context, forwardDone <-chan struct{}, forwardErr *error, copyErr error,
+	clientID, reason string, stderr io.Writer) error {
+	select {
+	case <-forwardDone:
+		return clientSessionEnd(clientID, reason, ctx.Err(), errors.Join(*forwardErr, copyErr), stderr)
+	default:
 	}
 	select {
-	case <-ctx.Done():
-		return nil
 	case <-forwardDone:
-		if ctx.Err() != nil {
-			return nil
-		}
-		if *forwardErr != nil {
-			return *forwardErr
-		}
-		return copyErr
+		return clientSessionEnd(clientID, reason, ctx.Err(), errors.Join(*forwardErr, copyErr), stderr)
+	case <-ctx.Done():
+		return clientSessionEnd(clientID, reason, ctx.Err(), copyErr, stderr)
 	}
 }
 

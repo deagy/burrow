@@ -91,5 +91,7 @@ func serve(ctx context.Context, addr string, pool []string, policy, net string, 
 	// an empty peer happens almost immediately, so a plain defer c.Close() can
 	// truncate in-flight writes and drop frames. A blocked local stdin must not
 	// keep the process alive after cancellation.
-	return completion(ctx, forwardDone, &forwardErr, copyErr)
+	// A legacy stdio session has no client identity and no lifecycle, so it
+	// classifies on the transport end alone (Phase V, D-V3).
+	return completion(ctx, forwardDone, &forwardErr, copyErr, "", "", stderr)
 }

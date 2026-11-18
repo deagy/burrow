@@ -28,6 +28,7 @@ const (
 	phaseSBase = 20500 // Phase S: dual-stack up suites
 	phaseTBase = 20600 // Phase T: status/daemon control suites
 	phaseUBase = 20700 // Phase U: daemon lifecycle, half-close, U8 suites
+	phaseVBase = 20900 // Phase V: one handshake, honest stdio exits (SPEC-V.md range)
 )
 
 // reserveCounter drives reserveAddr. One counter serves every range: the ranges

@@ -383,8 +383,9 @@ func TestRunContextCancelHandshake(t *testing.T) {
 	}
 }
 
-// TestCompletionCancellationPriority verifies cancellation wins even when the
-// forwarder has already completed with an error.
+// TestCompletionCancellationPriority verifies that a cancellation with a plain
+// (non-truncation, non-lifecycle) end still exits clean: the cancel class wins
+// over an ordinary forwarder or copy error (Phase V, D-V3).
 func TestCompletionCancellationPriority(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
@@ -393,10 +394,81 @@ func TestCompletionCancellationPriority(t *testing.T) {
 	close(done)
 
 	forwardErr := errors.New("forwarder error")
-	err := completion(ctx, done, &forwardErr, errors.New("copy error"))
+	err := completion(ctx, done, &forwardErr, errors.New("copy error"), "alice", "", &safeBuffer{})
 	if err != nil {
 		t.Fatalf("completion on cancellation = %v, want nil", err)
 	}
+}
+
+// TestCompletionTruncationSurvivesCancellation is the D-V3 unit pin: a session
+// whose transport was truncated exits non-zero with the state=truncated line
+// even when a cancellation arrives with or after it, on both the finished
+// forwarder and the still-blocked forwarder path.
+func TestCompletionTruncationSurvivesCancellation(t *testing.T) {
+	truncated := errors.Join(tunnel.ErrTruncated, io.ErrUnexpectedEOF)
+
+	t.Run("forwarder already finished", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		done := make(chan struct{})
+		close(done)
+		var forwardErr error
+		stderr := &safeBuffer{}
+		err := completion(ctx, done, &forwardErr, truncated, "alice", "", stderr)
+		if !errors.Is(err, tunnel.ErrTruncated) {
+			t.Fatalf("completion = %v, want the truncation to survive the cancel", err)
+		}
+		if !strings.Contains(stderr.String(), "client=alice state=truncated\n") {
+			t.Errorf("truncation state line missing: %q", stderr.String())
+		}
+	})
+
+	t.Run("forwarder still blocked on stdin", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		var forwardErr error
+		stderr := &safeBuffer{}
+		go func() {
+			time.Sleep(20 * time.Millisecond)
+			cancel()
+		}()
+		err := completion(ctx, done, &forwardErr, truncated, "alice", "", stderr)
+		if !errors.Is(err, tunnel.ErrTruncated) {
+			t.Fatalf("completion = %v, want the truncation to survive the cancel", err)
+		}
+		if !strings.Contains(stderr.String(), "client=alice state=truncated\n") {
+			t.Errorf("truncation state line missing: %q", stderr.String())
+		}
+		close(done)
+	})
+
+	t.Run("lifecycle reason outranks the cancel", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		done := make(chan struct{})
+		var forwardErr error
+		err := completion(ctx, done, &forwardErr, errors.New("tunnel: transport closed"), "alice", "liveness-timeout", &safeBuffer{})
+		if !strings.Contains(errString(err), "session ended by client lifecycle: liveness-timeout") {
+			t.Fatalf("completion = %v, want the lifecycle reason", err)
+		}
+		close(done)
+	})
+
+	t.Run("clean signal stop stays nil", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		done := make(chan struct{})
+		var forwardErr error
+		stderr := &safeBuffer{}
+		err := completion(ctx, done, &forwardErr, errors.New("tunnel: transport closed"), "alice", "", stderr)
+		if err != nil {
+			t.Fatalf("completion on a clean signal stop = %v, want nil", err)
+		}
+		if s := stderr.String(); s != "" {
+			t.Errorf("a clean signal stop logged %q, want nothing", s)
+		}
+		close(done)
+	})
 }
 
 // freeTCPAddr returns a 127.0.0.1 address that was free at the time of the call.

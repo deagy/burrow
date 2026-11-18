@@ -604,6 +604,8 @@ What stays operator-owned for v6, same as v4: `net.ipv6.conf.all.forwarding=1` o
 
 Authenticated sessions rotate their session keys and detect dead tunnels while they run (Phase P). All five flags below require an authenticated session; giving any of them on a legacy one-shot stdio path is an error. The client is the only initiator of a rekey: the daemon asks, the client answers. A rekey is a short exchange on the control plane (10 s reply deadline); during it, packets in flight keep flowing on both ends.
 
+How those ends reach the exit code is the same on every plane (Phase V, ruling D-V3): a session that died of a failed rekey (`state=rekey-failed`), a dead tunnel (`state=liveness-timeout`), or a truncated transport (`state=truncated`, a peer that vanished without an authenticated EOF frame) exits `dial` non-zero naming that reason — even when a signal lands in the same instant, which used to swallow the end and exit 0. A genuinely clean end still exits 0: the peer's EOF frame, or a signal that stopped a healthy session. A supervisor therefore restarts a client that actually lost its tunnel and leaves down one you stopped on purpose.
+
 Client (`dial`):
 
 | Flag | Default | Meaning |
