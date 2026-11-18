@@ -5,6 +5,7 @@ package tun
 import (
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"syscall"
 	"time"
 	"unsafe"
@@ -116,9 +117,14 @@ func (d *Device) Close() error {
 	d.mu.Unlock()
 
 	// Best effort: a failed delete (permissions, device already gone) leaves
-	// the fd close below to at least release this process's reference.
-	_ = deleteLink(name)
-	return syscall.Close(fd)
+	// the fd close below to at least release this process's reference. The
+	// failure is not swallowed (U7): it is joined with the fd-close result so
+	// every caller that closes the device learns the interface survived.
+	dlErr := deleteLink(name)
+	if dlErr != nil {
+		dlErr = fmt.Errorf("tun: interface %s not deleted: %w", name, dlErr)
+	}
+	return errors.Join(dlErr, syscall.Close(fd))
 }
 
 // Netlink request building for RTM_DELLINK. The whole request fits one datagram,

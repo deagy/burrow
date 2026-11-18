@@ -1866,6 +1866,11 @@ func TestServeDaemonShutdown(t *testing.T) {
 	if !strings.Contains(stderr.String(), "state=draining") {
 		t.Fatalf("the daemon did not log the draining state: %q", stderr.String())
 	}
+	// U7: the timeout names what it interrupted instead of cutting sessions
+	// silently, and the grace period gives them time to write close lines.
+	if !strings.Contains(stderr.String(), "drain: timeout with 1 active session(s); force-closing") {
+		t.Errorf("the drain timeout did not report the leftover sessions: %q", stderr.String())
+	}
 
 	// The daemon stopped accepting connections.
 	conn, err := net.DialTimeout("tcp", addr, 500*time.Millisecond)
@@ -2606,6 +2611,10 @@ type fakeTun struct {
 	once    sync.Once
 	closes  int32
 	onClose func()
+	// closeErr, when set, makes Close return it (U7: tests exercise the
+	// logged-close-error paths; the zero value keeps every existing fake
+	// byte-identical).
+	closeErr error
 }
 
 func newFakeTun(name string) *fakeTun {
@@ -2641,7 +2650,7 @@ func (f *fakeTun) Close() error {
 		}
 		close(f.closed)
 	})
-	return nil
+	return f.closeErr
 }
 
 func (f *fakeTun) isClosed() bool {

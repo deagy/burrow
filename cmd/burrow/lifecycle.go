@@ -458,6 +458,10 @@ func startSessionMonitor(ctx context.Context, cancel context.CancelFunc, logf fu
 					askPending = true
 					askAt = time.Now()
 					askEpoch = c.KeyEpoch()
+				} else {
+					// U7: a failed rekey-ask used to vanish; name it with the
+					// session so a stalled key rotation is attributable.
+					logf("session=%s client=%s rekey-ask: err=%v\n", id, clientID, err)
 				}
 			}
 			if lf.idleTimeout > 0 && idleAge(c, sessionStart) > lf.idleTimeout {

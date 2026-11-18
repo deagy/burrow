@@ -244,7 +244,9 @@ func (s *Server) Register(clientID string, ip, ip6 netip.Addr, st *Stream) (*Ser
 }
 
 // Close stops every pump, drains queues, closes the shared TUN (if it is an
-// io.Closer), and waits for goroutines. It is idempotent.
+// io.Closer), and waits for goroutines. It is idempotent. Close failures from
+// the client streams and the shared TUN are joined into the returned error
+// instead of vanishing (U7); a clean close still returns nil.
 func (s *Server) Close() error {
 	if !s.closed.CompareAndSwap(false, true) {
 		return nil
@@ -259,20 +261,25 @@ func (s *Server) Close() error {
 	s.all = make(map[*client]struct{})
 	s.mu.Unlock()
 
+	var closeErrs []error
 	for _, c := range sessions {
 		if c.detached.CompareAndSwap(false, true) {
 			close(c.stop)
 		}
 		c.end(nil)
 		// Close the client stream so a read-pump blocked in ReadPacket returns.
-		_ = c.st.Close()
+		if err := c.st.Close(); err != nil {
+			closeErrs = append(closeErrs, fmt.Errorf("packet: close client %s stream: %w", c.id, err))
+		}
 	}
 	// Unblock the shared TUN read goroutine, then wait for everything.
 	if c, ok := s.tunRW.(io.Closer); ok {
-		_ = c.Close()
+		if err := c.Close(); err != nil {
+			closeErrs = append(closeErrs, fmt.Errorf("packet: close TUN device: %w", err))
+		}
 	}
 	s.wg.Wait()
-	return nil
+	return errors.Join(closeErrs...)
 }
 
 // evict removes c from both family tables, each only if it still points at c.

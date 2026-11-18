@@ -3,6 +3,7 @@ package packet
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/netip"
 	"sync"
@@ -66,13 +67,26 @@ func ForwardClient(ctx context.Context, tunRW io.ReadWriter, st *Stream) error {
 		}
 	}
 	// closeResources closes both ends once so the other pump, if blocked in a
-	// Read, unblocks and returns.
+	// Read, unblocks and returns. Close failures are collected and joined into
+	// the returned error instead of vanishing (U7).
 	var closeOnce sync.Once
+	var closeMu sync.Mutex
+	var closeErrs error
 	closeResources := func() {
 		closeOnce.Do(func() {
-			_ = st.Close()
+			var errs []error
+			if err := st.Close(); err != nil {
+				errs = append(errs, fmt.Errorf("packet: close stream: %w", err))
+			}
 			if c, ok := tunRW.(io.Closer); ok {
-				_ = c.Close()
+				if err := c.Close(); err != nil {
+					errs = append(errs, fmt.Errorf("packet: close TUN device: %w", err))
+				}
+			}
+			if len(errs) > 0 {
+				closeMu.Lock()
+				closeErrs = errors.Join(errs...)
+				closeMu.Unlock()
 			}
 		})
 	}
@@ -114,7 +128,12 @@ func ForwardClient(ctx context.Context, tunRW io.ReadWriter, st *Stream) error {
 	mu.Lock()
 	err := firstErr
 	mu.Unlock()
-	return err
+	closeMu.Lock()
+	cerr := closeErrs
+	closeMu.Unlock()
+	// The pump outcome stays the primary cause (errors.Is still finds it);
+	// teardown close failures ride along instead of vanishing (U7).
+	return errors.Join(err, cerr)
 }
 
 // pumpTUNToStream reads packets from the TUN and frames them to the stream until

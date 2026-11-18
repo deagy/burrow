@@ -1089,7 +1089,9 @@ func serveDaemonAuth(ctx context.Context, addr string, pool []string, policy, ne
 		}
 		if tf.upCmd != "" {
 			if err := runHook(runner.log, "up", tf.upCmd, dev.Name()); err != nil {
-				_ = dev.Close()
+				if cerr := dev.Close(); cerr != nil { // U7: log, never drop
+					runner.logf("tun close: err=%v\n", cerr)
+				}
 				return err
 			}
 		}
@@ -1105,7 +1107,9 @@ func serveDaemonAuth(ctx context.Context, addr string, pool []string, policy, ne
 			if tf.downCmd != "" {
 				_ = runHook(runner.log, "down", tf.downCmd, dev.Name())
 			}
-			_ = runner.packetSrv.Close()
+			if cerr := runner.packetSrv.Close(); cerr != nil { // U7: the plane's close errors surface here
+				runner.logf("packet server close: err=%v\n", cerr)
+			}
 		}()
 	}
 
@@ -1683,11 +1687,19 @@ func (r *daemonRunner) drain(timeout time.Duration) {
 		time.Sleep(drainPoll)
 	}
 
-	// The timeout expired: cut the remaining sessions short.
+	// The timeout expired: cut the remaining sessions short, loudly (U7). The
+	// leftover count names what is being interrupted, and a short bounded
+	// grace after the force-close gives the session goroutines time to write
+	// their close lines before the daemon exits, so they are not silently
+	// dropped.
+	r.logf("drain: timeout with %d active session(s); force-closing\n", r.registry.Count())
 	r.forceCloseAll()
 	grace := time.Now().Add(forceCloseGrace)
 	for r.inflightCount() > 0 && time.Now().Before(grace) {
 		time.Sleep(drainPoll)
+	}
+	if still := r.inflightCount(); still > 0 {
+		r.logf("drain: %d session(s) still closing after grace; their close lines may not appear\n", still)
 	}
 }
 
@@ -2008,7 +2020,9 @@ func runPacketClient(ctx context.Context, c *tunnel.Conn, mtu int, tf *tunFlags,
 	}
 	if tf.upCmd != "" {
 		if err := runHook(stderr, "up", tf.upCmd, dev.Name()); err != nil {
-			_ = dev.Close()
+			if cerr := dev.Close(); cerr != nil { // U7: log, never drop
+				fmt.Fprintf(stderr, "burrow: tun close: err=%v\n", cerr)
+			}
 			return err
 		}
 	}
@@ -2018,7 +2032,9 @@ func runPacketClient(ctx context.Context, c *tunnel.Conn, mtu int, tf *tunFlags,
 	if tf.downCmd != "" {
 		_ = runHook(stderr, "down", tf.downCmd, dev.Name())
 	}
-	_ = dev.Close()
+	if cerr := dev.Close(); cerr != nil { // U7: log, never drop (idempotent re-close after ForwardClient)
+		fmt.Fprintf(stderr, "burrow: tun close: err=%v\n", cerr)
+	}
 	closeLogged(c, stderr)
 	return clientSessionEnd(clientID, lc.Reason(), ctx.Err(), ferr, stderr)
 }

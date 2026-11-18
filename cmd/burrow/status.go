@@ -407,9 +407,21 @@ func readStatusDocument(ctx context.Context, path string) ([]byte, error) {
 	}
 	defer conn.Close()
 
-	body, err := io.ReadAll(io.LimitReader(conn, statusResponseMax+1))
+	body, err := readDocumentFrom(conn, path)
 	if err != nil {
-		return nil, fmt.Errorf("status: cannot reach daemon at %q: %w", path, err)
+		return nil, err
+	}
+	return body, nil
+}
+
+// readDocumentFrom reads the response document off the connection. A read
+// that breaks mid-document is a short read against the daemon's socket, not a
+// reachability failure (U7): the connect already succeeded, and saying so is
+// what keeps a wedged or truncated daemon from being misdiagnosed.
+func readDocumentFrom(r io.Reader, path string) ([]byte, error) {
+	body, err := io.ReadAll(io.LimitReader(r, statusResponseMax+1))
+	if err != nil {
+		return nil, fmt.Errorf("status: short read from %s: %w", path, err)
 	}
 	if len(body) > statusResponseMax {
 		return nil, errors.New("status: daemon response too large")

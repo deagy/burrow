@@ -40,6 +40,7 @@ import (
 	"os"
 	"strings"
 	"time"
+	"unicode"
 )
 
 // KeySize is the key length in bits the adapter requests from the KME.
@@ -209,7 +210,7 @@ func (k *KME) RequestKey(ctx context.Context) ([]byte, string, error) {
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		return nil, "", fmt.Errorf("etsi: request key: unexpected status %s", resp.Status)
+		return nil, "", kmeStatusError("request key", resp)
 	}
 
 	key, err := decodeKeyResponse(resp.Body)
@@ -217,6 +218,42 @@ func (k *KME) RequestKey(ctx context.Context) ([]byte, string, error) {
 		return nil, "", err
 	}
 	return key.Material, key.ID, nil
+}
+
+// kmeErrorBodyMax bounds how much of a non-200 KME error body is read into
+// the returned error (U7): enough to carry a typical JSON problem document,
+// small enough that a hostile body cannot inflate an error line.
+const kmeErrorBodyMax = 512
+
+// kmeStatusError builds the error for a non-200 KME response. The KME's own
+// explanation is worth more than the status line alone, so a capped slice of
+// the body is appended, sanitised to a single printable-spaced line (every
+// whitespace run and control byte becomes one space) so it can never forge a
+// fake log line:
+//
+//	qkd: KME <status>: <body>
+//
+// With no body at all the error stops after the status.
+func kmeStatusError(op string, resp *http.Response) error {
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, kmeErrorBodyMax))
+	detail := sanitizeKMEBody(body)
+	if detail == "" {
+		return fmt.Errorf("etsi: %s: qkd: KME %s", op, resp.Status)
+	}
+	return fmt.Errorf("etsi: %s: qkd: KME %s: %s", op, resp.Status, detail)
+}
+
+// sanitizeKMEBody collapses every whitespace run and non-printable byte of a
+// KME error body into single spaces and trims the result to one line.
+func sanitizeKMEBody(b []byte) string {
+	mapped := make([]rune, 0, len(b))
+	for _, r := range string(b) {
+		if r == ' ' || unicode.IsSpace(r) || !unicode.IsPrint(r) {
+			r = ' '
+		}
+		mapped = append(mapped, r)
+	}
+	return strings.Join(strings.Fields(string(mapped)), " ")
 }
 
 // FetchKey returns the key material the KME holds for keyID.
@@ -258,7 +295,7 @@ func (k *KME) FetchKey(ctx context.Context, keyID string) ([]byte, error) {
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("etsi: fetch key: unexpected status %s", resp.Status)
+		return nil, kmeStatusError("fetch key", resp)
 	}
 
 	key, err := decodeKeyResponse(resp.Body)

@@ -173,10 +173,28 @@ func runUp(ctx context.Context, stdin io.Reader, path string, dryRun bool, stdou
 	}
 }
 
+// undoTeardown unwinds the undo stack during deferred teardown and reports an
+// incomplete result (U7): failed undo commands print a named line to stderr,
+// and when the main flow itself succeeded, the failure becomes the exit
+// reason, so `up` exits non-zero instead of pretending a half-undone
+// interface is fine. When retErr already carries a cause, that cause wins the
+// exit status and the undo failure is reported as a line only.
+func undoTeardown(stderr io.Writer, walk *undoStack, retErr *error) {
+	failed := walk.Undo()
+	if failed == 0 {
+		return
+	}
+	line := fmt.Sprintf("up: undo incomplete: %d of %d commands failed", failed, walk.Len())
+	fmt.Fprintf(stderr, "%s\n", line)
+	if *retErr == nil {
+		*retErr = errors.New(line)
+	}
+}
+
 // runDown parses either conf shape, requires [Interface].Tun, and runs the
-// single idempotent teardown command through the runner. Any command failure
-// (the usual case: the interface does not exist) logs the not-present notice;
-// the exit status is 0 either way, per the down contract.
+// single idempotent teardown command through the runner. A failure naming a
+// missing device logs the not-present notice; any other ip failure says so
+// explicitly (U7). The exit status is 0 in every case, per the down contract.
 func runDown(path string, stderr io.Writer, run netconfRunner) error {
 	mode, err := confModeOf(path)
 	if err != nil {
@@ -187,9 +205,28 @@ func runDown(path string, stderr io.Writer, run netconfRunner) error {
 		return err
 	}
 	if err := run.apply([]string{"ip", "link", "set", tunName, "down"}); err != nil {
-		fmt.Fprintf(stderr, "down: interface %s not present\n", tunName)
+		if linkNotPresent(err) {
+			fmt.Fprintf(stderr, "down: interface %s not present\n", tunName)
+		} else {
+			fmt.Fprintf(stderr, "down: ip link set %s down failed: %v\n", tunName, err)
+		}
 	}
 	return nil
+}
+
+// linkNotPresent reports whether an `ip link set` failure is the kernel
+// saying the device does not exist, as opposed to the command itself failing
+// (permissions, netlink error). iproute2 prints `Cannot find device "x"` for
+// `ip link set`, and "does not exist"/"No such device" shapes appear from
+// neighbouring invocations; anything else is a real failure.
+func linkNotPresent(err error) bool {
+	msg := err.Error()
+	for _, marker := range []string{`Cannot find device`, "does not exist", "No such device"} {
+		if strings.Contains(msg, marker) {
+			return true
+		}
+	}
+	return false
 }
 
 // downTunName loads the conf in its detected mode and returns [Interface].Tun.
@@ -325,7 +362,7 @@ type egressResolver func(ctx context.Context, host string) (string, error)
 // handshake against the daemon, runs no hook, and mutates nothing.
 func upClient(ctx context.Context, cc *clientConf, stdout, stderr io.Writer,
 	run netconfRunner, openDev func(string) (tunDevice, error),
-	resolveEgress egressResolver, dryRun bool) error {
+	resolveEgress egressResolver, dryRun bool) (retErr error) {
 
 	warnPolicyDowngrade(cc.shared.policy, cc.explicitPolicy, stderr)
 	ep := cc.endpoint
@@ -647,9 +684,11 @@ func upClient(ctx context.Context, cc *clientConf, stdout, stderr io.Writer,
 		if cc.tun.downCmd != "" && upDone {
 			_ = runHook(stderr, "down", cc.tun.downCmd, name)
 		}
-		undoWalk.Undo()
+		undoTeardown(stderr, undoWalk, &retErr)
 		linkDown(run, name)
-		_ = dev.Close()
+		if cerr := dev.Close(); cerr != nil { // U7: a dropped close error surfaces
+			fmt.Fprintf(stderr, "up: tun close: err=%v\n", cerr)
+		}
 	}()
 
 	if err := applyPlan(run, undoWalk, plan); err != nil {
@@ -707,7 +746,7 @@ func dialUpConn(ctx context.Context, netName, addr string, dialTimeout time.Dura
 // network-info record. dryRun prints the device commands from the conf
 // values without binding a listener or opening a device.
 func upServer(ctx context.Context, stdin io.Reader, sc *serverConf, stdout, stderr io.Writer,
-	run netconfRunner, openDev func(string) (tunDevice, error), dryRun bool) error {
+	run netconfRunner, openDev func(string) (tunDevice, error), dryRun bool) (retErr error) {
 
 	warnPolicyDowngrade(sc.shared.policy, sc.explicitPolicy, stderr)
 	ep := sc.endpoint
@@ -784,12 +823,14 @@ func upServer(ctx context.Context, stdin io.Reader, sc *serverConf, stdout, stde
 		if sc.tun.downCmd != "" && upDone {
 			_ = runHook(stderr, "down", sc.tun.downCmd, name)
 		}
-		undoWalk.Undo()
+		undoTeardown(stderr, undoWalk, &retErr)
 		linkDown(run, name)
 		if packetSrv != nil {
-			_ = packetSrv.Close()
-		} else {
-			_ = dev.Close()
+			if cerr := packetSrv.Close(); cerr != nil { // U7: no silent teardown errors
+				fmt.Fprintf(stderr, "up: packet server close: err=%v\n", cerr)
+			}
+		} else if cerr := dev.Close(); cerr != nil {
+			fmt.Fprintf(stderr, "up: tun close: err=%v\n", cerr)
 		}
 	}()
 
