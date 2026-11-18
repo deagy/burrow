@@ -2683,26 +2683,6 @@ func installFakeTuns(t *testing.T, devs ...*fakeTun) {
 	t.Cleanup(func() { openTun = old })
 }
 
-var phaseOPort int32
-
-// phaseOAddr returns a free 127.0.0.1 address in the Phase O range 20100-20199.
-func phaseOAddr(t *testing.T) string {
-	t.Helper()
-	for i := 0; i < 100; i++ {
-		port := 20100 + int(atomic.AddInt32(&phaseOPort, 1)%100)
-		addr := fmt.Sprintf("127.0.0.1:%d", port)
-		ln, err := net.Listen("tcp", addr)
-		if err != nil {
-			continue
-		}
-		ln.Close()
-		time.Sleep(20 * time.Millisecond)
-		return addr
-	}
-	t.Fatal("no free port in 20100-20199")
-	return ""
-}
-
 func ipv4Packet(dst, payload string) []byte {
 	// The source is alice's assigned address (10.77.0.2): U8 source binding
 	// drops uplink frames that claim any other address, and every existing
@@ -2881,7 +2861,7 @@ func TestTunMTUValidation(t *testing.T) {
 	writeTunClients(t, clients, []testIdentity{alice}, []string{"10.77.0.2"})
 	srv, cli := newFakeTun("srv0"), newFakeTun("cli0")
 	installFakeTuns(t, srv, cli)
-	addr := phaseOAddr(t)
+	addr := reserveAddr(t, phaseOBase)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	stderr := &safeBuffer{}
@@ -2906,7 +2886,7 @@ func TestTunEndToEnd(t *testing.T) {
 	srv, cli := newFakeTun("srv0"), newFakeTun("cli0")
 	installFakeTuns(t, srv, cli)
 
-	addr := phaseOAddr(t)
+	addr := reserveAddr(t, phaseOBase)
 	sctx, scancel := context.WithCancel(context.Background())
 	defer scancel()
 	stderr := &safeBuffer{}
@@ -2983,7 +2963,7 @@ func TestTunLogs(t *testing.T) {
 	writeTunClients(t, clients, []testIdentity{alice}, []string{"10.77.0.2"})
 	srv := newFakeTun("srv0")
 	installFakeTuns(t, srv)
-	addr := phaseOAddr(t)
+	addr := reserveAddr(t, phaseOBase)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	stderr := &safeBuffer{}
@@ -3015,7 +2995,7 @@ func TestTunModeMismatch(t *testing.T) {
 	clients := filepath.Join(dir, "clients.json")
 	writeTunClients(t, clients, []testIdentity{alice}, []string{"10.77.0.2"})
 	installFakeTuns(t, newFakeTun("srv0"))
-	addr := phaseOAddr(t)
+	addr := reserveAddr(t, phaseOBase)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	stderr := &safeBuffer{}
@@ -3047,7 +3027,7 @@ func TestTunDuplicateAssignment(t *testing.T) {
 	clients := filepath.Join(dir, "clients.json")
 	writeTunClients(t, clients, []testIdentity{alice, bob}, []string{"10.77.0.2", "10.77.0.3"})
 	installFakeTuns(t, newFakeTun("srv0"))
-	addr := phaseOAddr(t)
+	addr := reserveAddr(t, phaseOBase)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	stderr := &safeBuffer{}
@@ -3096,7 +3076,7 @@ func TestTunSessionDetach(t *testing.T) {
 	writeTunClients(t, clients, []testIdentity{alice, bob}, []string{"10.77.0.2", "10.77.0.3"})
 	srv := newFakeTun("srv0")
 	installFakeTuns(t, srv)
-	addr := phaseOAddr(t)
+	addr := reserveAddr(t, phaseOBase)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	stderr := &safeBuffer{}
@@ -3172,7 +3152,7 @@ func TestTunHookLifecycle(t *testing.T) {
 		installFakeTuns(t, srv)
 		up := script("up.sh", `echo "$BURROW_TUN_NAME" > `+upFile)
 		down := script("down.sh", `echo down > `+downFile)
-		addr := phaseOAddr(t)
+		addr := reserveAddr(t, phaseOBase)
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 		stderr := &safeBuffer{}
@@ -3199,7 +3179,7 @@ func TestTunHookLifecycle(t *testing.T) {
 		srv := newFakeTun("srv0")
 		installFakeTuns(t, srv)
 		up := script("upfail.sh", "exit 1")
-		addr := phaseOAddr(t)
+		addr := reserveAddr(t, phaseOBase)
 		stderr := &safeBuffer{}
 		err := runContext(context.Background(), []string{"serve", "--daemon", "--handshake", "v2", "--addr", addr,
 			"--net", "tcp", "--client-key-file", clients, "--server-key-file", sk.seedPath, "--tun", "srv0", "--up-cmd", up},
@@ -3216,7 +3196,7 @@ func TestTunHookLifecycle(t *testing.T) {
 		srv := newFakeTun("srv0")
 		installFakeTuns(t, srv)
 		down := script("downfail.sh", "exit 3")
-		addr := phaseOAddr(t)
+		addr := reserveAddr(t, phaseOBase)
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 		stderr := &safeBuffer{}
@@ -3235,26 +3215,6 @@ func TestTunHookLifecycle(t *testing.T) {
 // ---------------------------------------------------------------------------
 // Phase P: session rekey and keepalive (CLI lifecycle layer)
 // ---------------------------------------------------------------------------
-
-// phasePAddr reserves a port from the Phase P lifecycle range 20200-20299.
-var phasePPort int32
-
-func phasePAddr(t *testing.T) string {
-	t.Helper()
-	for i := 0; i < 100; i++ {
-		port := 20200 + int(atomic.AddInt32(&phasePPort, 1)%100)
-		addr := fmt.Sprintf("127.0.0.1:%d", port)
-		ln, err := net.Listen("tcp", addr)
-		if err != nil {
-			continue
-		}
-		ln.Close()
-		time.Sleep(20 * time.Millisecond)
-		return addr
-	}
-	t.Fatal("no free port in 20200-20299")
-	return ""
-}
 
 // startHalfOpenV2Server accepts one v2 client, completes auth and the tunnel
 // handshake, then holds the connection open without reading or writing any
@@ -3450,7 +3410,7 @@ func TestDaemonRekeyAskAndEviction(t *testing.T) {
 	// Phase A: a raw v2 client (no binder, no lifecycle loop) never rekeys.
 	ctxA, cancelA := context.WithCancel(context.Background())
 	defer cancelA()
-	addrA := phasePAddr(t)
+	addrA := reserveAddr(t, phasePBase)
 	stderrA := &safeBuffer{}
 	doneA := startAuthDaemonStdin(t, ctxA, addrA, clientsPath, []string{"--rekey-max", "150ms"}, daemonStdin(ctxA), &safeBuffer{}, stderrA)
 	c := dialAuthOK(t, ctxA, addrA, alice)
@@ -3471,7 +3431,7 @@ func TestDaemonRekeyAskAndEviction(t *testing.T) {
 	// Phase B: a Phase P CLI client answers the ask and rekeys.
 	ctxB, cancelB := context.WithCancel(context.Background())
 	defer cancelB()
-	addrB := phasePAddr(t)
+	addrB := reserveAddr(t, phasePBase)
 	stderrB := &safeBuffer{}
 	doneB := startAuthDaemonStdin(t, ctxB, addrB, clientsPath, []string{"--rekey-max", "150ms"}, daemonStdin(ctxB), &safeBuffer{}, stderrB)
 	cliLog := &safeBuffer{}
@@ -3516,7 +3476,7 @@ func TestIdleTimeoutEviction(t *testing.T) {
 	// Phase A: a raw client that sends nothing after auth is evicted.
 	ctxA, cancelA := context.WithCancel(context.Background())
 	defer cancelA()
-	addrA := phasePAddr(t)
+	addrA := reserveAddr(t, phasePBase)
 	stderrA := &safeBuffer{}
 	doneA := startAuthDaemonStdin(t, ctxA, addrA, clientsPath, []string{"--idle-timeout", "300ms"}, daemonStdin(ctxA), &safeBuffer{}, stderrA)
 	waitFor(t, 5*time.Second, "the daemon banner", func() bool { return strings.Contains(stderrA.String(), "daemon serving") })
@@ -3537,7 +3497,7 @@ func TestIdleTimeoutEviction(t *testing.T) {
 	// Phase B: a keepalive client survives the same idle window.
 	ctxB, cancelB := context.WithCancel(context.Background())
 	defer cancelB()
-	addrB := phasePAddr(t)
+	addrB := reserveAddr(t, phasePBase)
 	stderrB := &safeBuffer{}
 	doneB := startAuthDaemonStdin(t, ctxB, addrB, clientsPath, []string{"--idle-timeout", "300ms"}, daemonStdin(ctxB), &safeBuffer{}, stderrB)
 	cliLog := &safeBuffer{}
@@ -3571,7 +3531,7 @@ func TestDeadTunnelDetection(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	addr := phasePAddr(t)
+	addr := reserveAddr(t, phasePBase)
 	startHalfOpenV2Server(t, ctx, addr, clientsPath)
 
 	cliLog := &safeBuffer{}
@@ -3598,7 +3558,7 @@ func TestRekeyLogs(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	addr := phasePAddr(t)
+	addr := reserveAddr(t, phasePBase)
 	stderr := &safeBuffer{}
 	done := startAuthDaemonStdin(t, ctx, addr, clientsPath, nil, daemonStdin(ctx), &safeBuffer{}, stderr)
 	cliLog := &safeBuffer{}
@@ -3651,7 +3611,7 @@ func TestTunRekeyUnderTraffic(t *testing.T) {
 	srv, cli := newFakeTun("srv0"), newFakeTun("cli0")
 	installFakeTuns(t, srv, cli)
 
-	addr := phasePAddr(t)
+	addr := reserveAddr(t, phasePBase)
 	sctx, scancel := context.WithCancel(context.Background())
 	defer scancel()
 	sstderr := &safeBuffer{}

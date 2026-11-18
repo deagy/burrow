@@ -25,41 +25,6 @@ import (
 // up_test.go precedent).
 
 // ---------------------------------------------------------------------------
-// Phase S test port allocation (range 20500-20599)
-// ---------------------------------------------------------------------------
-
-var phaseSPort int32
-
-func phaseSAddr(t *testing.T) string {
-	t.Helper()
-	return phaseSAddrFam(t, "127.0.0.1")
-}
-
-// phaseSAddr6 reserves a v6 loopback port from the same range, used by the
-// v6-literal-endpoint guard test (the endpoint must parse as an IPv6 literal).
-func phaseSAddr6(t *testing.T) string {
-	t.Helper()
-	return phaseSAddrFam(t, "::1")
-}
-
-func phaseSAddrFam(t *testing.T, host string) string {
-	t.Helper()
-	for i := 0; i < 100; i++ {
-		port := 20500 + int(atomic.AddInt32(&phaseSPort, 1)%100)
-		addr := net.JoinHostPort(host, fmt.Sprint(port))
-		ln, err := net.Listen("tcp", addr)
-		if err != nil {
-			continue
-		}
-		ln.Close()
-		time.Sleep(20 * time.Millisecond)
-		return addr
-	}
-	t.Fatal("no free port in 20500-20599")
-	return ""
-}
-
-// ---------------------------------------------------------------------------
 // fixtures
 // ---------------------------------------------------------------------------
 
@@ -163,7 +128,7 @@ func TestUpIPv6DualStack(t *testing.T) {
 	installFakeTuns(t, newFakeTun("srv0"), newFakeTun("cli0"))
 	daemonCtx, daemonCancel := context.WithCancel(context.Background())
 	defer daemonCancel()
-	addr := phaseSAddr(t)
+	addr := reserveAddr(t, phaseSBase)
 	sk := makeTestServerKey(t, dir)
 
 	sc, err := LoadServerConf(sWriteServerConf(t, dir, addr, clients, sk.seedPath, "Address6 = fd00::1/64"))
@@ -235,7 +200,7 @@ func TestUpIPv6OffOnV6Daemon(t *testing.T) {
 	installFakeTuns(t, newFakeTun("srv0"), newFakeTun("cli0"))
 	daemonCtx, daemonCancel := context.WithCancel(context.Background())
 	defer daemonCancel()
-	addr := phaseSAddr(t)
+	addr := reserveAddr(t, phaseSBase)
 	sk := makeTestServerKey(t, dir)
 
 	sc, err := LoadServerConf(sWriteServerConf(t, dir, addr, clients, sk.seedPath, "Address6 = fd00::1/64"))
@@ -307,7 +272,7 @@ func TestUpIPv6MismatchRules(t *testing.T) {
 
 		daemonCtx, daemonCancel := context.WithCancel(context.Background())
 		defer daemonCancel()
-		addr := phaseSAddr(t)
+		addr := reserveAddr(t, phaseSBase)
 		sk := makeTestServerKey(t, dir)
 		sc, err := LoadServerConf(sWriteServerConf(t, dir, addr, clients, sk.seedPath, "Address6 = fd00::1/64"))
 		if err != nil {
@@ -352,7 +317,7 @@ func TestUpIPv6MismatchRules(t *testing.T) {
 
 		daemonCtx, daemonCancel := context.WithCancel(context.Background())
 		defer daemonCancel()
-		addr := phaseSAddr(t)
+		addr := reserveAddr(t, phaseSBase)
 		sk := makeTestServerKey(t, dir)
 		sc, err := LoadServerConf(sWriteServerConf(t, dir, addr, clients, sk.seedPath, "Address6 = fd00::1/64"))
 		if err != nil {
@@ -411,7 +376,7 @@ func TestUpIPv6FallbackRoutes(t *testing.T) {
 
 			daemonCtx, daemonCancel := context.WithCancel(context.Background())
 			defer daemonCancel()
-			addr := phaseSAddr(t)
+			addr := reserveAddr(t, phaseSBase)
 			sk := makeTestServerKey(t, dir)
 			sc, err := LoadServerConf(sWriteServerConf(t, dir, addr, clients, sk.seedPath, "Address6 = "+tc.server6))
 			if err != nil {
@@ -478,7 +443,7 @@ func TestUpIPv6Guard(t *testing.T) {
 
 	daemonCtx, daemonCancel := context.WithCancel(context.Background())
 	defer daemonCancel()
-	addr := phaseSAddr6(t) // [::1]:port — an IPv6 literal endpoint
+	addr := reserveAddrOn(t, "::1", phaseSBase) // [::1]:port — an IPv6 literal endpoint
 	sk := makeTestServerKey(t, dir)
 	sc, err := LoadServerConf(sWriteServerConf(t, dir, addr, clients, sk.seedPath, "Address6 = fd00::1/64"))
 	if err != nil {
@@ -543,7 +508,7 @@ func TestUpIPv6V4EndpointUnguarded(t *testing.T) {
 
 	daemonCtx, daemonCancel := context.WithCancel(context.Background())
 	defer daemonCancel()
-	addr := phaseSAddr(t) // 127.0.0.1 — a v4 endpoint
+	addr := reserveAddr(t, phaseSBase) // 127.0.0.1 — a v4 endpoint
 	sk := makeTestServerKey(t, dir)
 	sc, err := LoadServerConf(sWriteServerConf(t, dir, addr, clients, sk.seedPath, "Address6 = fd00::1/64"))
 	if err != nil {
@@ -608,7 +573,7 @@ func TestUpIPv6DryRunClient(t *testing.T) {
 
 	daemonCtx, daemonCancel := context.WithCancel(context.Background())
 	defer daemonCancel()
-	addr := phaseSAddr(t)
+	addr := reserveAddr(t, phaseSBase)
 	sk := makeTestServerKey(t, dir)
 	sc, err := LoadServerConf(sWriteServerConf(t, dir, addr, clients, sk.seedPath, "Address6 = fd00::1/64"))
 	if err != nil {
@@ -670,7 +635,7 @@ func TestUpIPv6DryRunGuard(t *testing.T) {
 
 	daemonCtx, daemonCancel := context.WithCancel(context.Background())
 	defer daemonCancel()
-	addr := phaseSAddr6(t)
+	addr := reserveAddrOn(t, "::1", phaseSBase)
 	sk := makeTestServerKey(t, dir)
 	sc, err := LoadServerConf(sWriteServerConf(t, dir, addr, clients, sk.seedPath, "Address6 = fd00::1/64"))
 	if err != nil {
@@ -719,7 +684,7 @@ func TestUpIPv6DryRunServer(t *testing.T) {
 	clients := filepath.Join(dir, "clients.json")
 	writeTunClientsDual(t, clients, []testIdentity{alice}, []string{"10.77.0.2"}, []string{"fd00::2"})
 
-	addr := phaseSAddr(t)
+	addr := reserveAddr(t, phaseSBase)
 	sk := makeTestServerKey(t, dir)
 	sc, err := LoadServerConf(sWriteServerConf(t, dir, addr, clients, sk.seedPath, "Address6 = fd00::1/64"))
 	if err != nil {

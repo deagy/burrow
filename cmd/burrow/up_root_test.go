@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -11,7 +10,6 @@ import (
 	"path/filepath"
 	"strings"
 	"sync/atomic"
-	"syscall"
 	"testing"
 	"time"
 
@@ -40,10 +38,13 @@ import (
 // 10.77.0.1/32 dev burrow0`), and the one v6 prefix that does not collide with
 // the server device's auto route for the same /64.
 //
-// Gated on root (CAP_NET_ADMIN): the tun.Open probe below skips on
-// EPERM/EACCES (the tun/tun_test.go precedent), so plain `go test ./...`
-// stays green unrooted. The ping6 leg skips when the host has no ping6
-// binary. Rooted invocation (sudo breaks goenv shims, so pin the PATH):
+// Gated on root (CAP_NET_ADMIN): the tun.Open probe below runs through
+// tunGateAction in helpers_test.go — it skips on EPERM/EACCES (unprivileged) and
+// on ENOENT (no /dev/net/tun), and fails when the process is root and the device
+// was still refused, so plain `go test ./...` stays green unrooted while a root
+// run that silently cannot create a device says so. The ping6 leg skips when the
+// host has no ping6 binary. Rooted invocation (sudo breaks goenv shims, so pin
+// the PATH):
 //
 //	sudo -n env PATH=/home/deagy/.goenv/versions/1.27.1/bin:$PATH \
 //	  go test -race -count=1 -run TestUpRealIPCommands ./cmd/burrow/
@@ -229,16 +230,15 @@ func rootPing6(t *testing.T, bin, src6, dev, dst6 string, stateDevs ...string) {
 }
 
 func TestUpRealIPCommands(t *testing.T) {
-	// Root gate first, before any mutation: without CAP_NET_ADMIN the probe
-	// fails with EPERM/EACCES and the test skips, which is a pass (the
-	// tun/tun_test.go:TestTunOpenRoundTrip precedent). The probe device is
-	// closed immediately; closing the fd destroys it with its kernel state.
+	// Root gate first, before any mutation: the decision table lives in
+	// tunGateAction (helpers_test.go), shared with the probe in tun/tun_test.go.
+	// Unprivileged (EPERM/EACCES) or a host with no /dev/net/tun (ENOENT) skip;
+	// running as root and still being refused a device fails, so a root suite
+	// that silently never ran cannot report green. The probe device is closed
+	// immediately; closing the fd destroys it with its kernel state.
 	probe, err := tun.Open("burrow-q-probe")
 	if err != nil {
-		if errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.EACCES) {
-			t.Skipf("no CAP_NET_ADMIN: %v", err)
-		}
-		t.Fatalf("root probe tun.Open: %v", err)
+		skipOrFatalOnOpenFailure(t, "root probe tun.Open burrow-q-probe", err)
 	}
 	_ = probe.Close()
 
@@ -279,7 +279,7 @@ func TestUpRealIPCommands(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	addr := phaseQAddr(t)
+	addr := reserveAddr(t, phaseQBase)
 
 	// Server: [Interface] Tun/Address/Address6/MTU + [Daemon] Listen/
 	// ClientKeyFile. The up_test.go writers hardcode srv0/cli0, so the root

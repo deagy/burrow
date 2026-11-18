@@ -1,0 +1,145 @@
+package main
+
+import (
+	"errors"
+	"fmt"
+	"io/fs"
+	"net"
+	"os"
+	"sync/atomic"
+	"syscall"
+	"testing"
+	"time"
+)
+
+// helpers_test.go holds the test helpers shared by every suite in this package:
+// the port allocator every phase range uses, and the root gate the TUN-backed
+// suites share.
+
+// Per-phase port bases. Each phase owns a disjoint 100-port range so its suites
+// stay separable in `ss`/`netstat` output and cannot collide with each other
+// (tunnel uses 20000-20099). Every call site passes the base its phase has
+// always used; the ranges match the phase headers in the test files.
+const (
+	phaseOBase = 20100 // Phase O: packet-mode daemons (main_test.go)
+	phasePBase = 20200 // Phase P: rekey/keepalive, netinfo suites
+	phaseQBase = 20300 // Phase Q: interface configuration (SPEC-Q.md range)
+	phaseRBase = 20400 // Phase R: server identity suites
+	phaseSBase = 20500 // Phase S: dual-stack up suites
+	phaseTBase = 20600 // Phase T: status/daemon control suites
+	phaseUBase = 20700 // Phase U: daemon lifecycle, half-close, U8 suites
+)
+
+// reserveCounter drives reserveAddr. One counter serves every range: the ranges
+// are disjoint (see the bases above), so port values cannot collide between
+// phases even though the counter advances for all of them. The per-phase
+// counters this replaced cycled the same 100 ports from the same base; only the
+// order in which a range is walked differs.
+var reserveCounter int32
+
+// reserveAddr reserves a free 127.0.0.1 address in the 100-port range that starts
+// at base. Every phase keeps its own base so the suites stay separable in
+// `ss`/`netstat` output and cannot collide with each other (tunnel uses
+// 20000-20099; Phases O-U use 20100-20799), and each call site passes the base
+// its phase has always used.
+//
+// The probe listener is closed before the address is handed back, then the call
+// sleeps briefly so a departing socket is out of TIME_WAIT before the caller
+// binds it. This is the allocation pattern every phaseXAddr copy used; those
+// copies are gone and this is the only implementation.
+func reserveAddr(t *testing.T, base int) string {
+	t.Helper()
+	return reserveAddrOn(t, "127.0.0.1", base)
+}
+
+// reserveAddrOn is reserveAddr for a caller that needs a specific local host,
+// currently only the IPv6-literal endpoint guard (up_ipv6_test.go), whose
+// endpoint has to parse as an IPv6 literal.
+func reserveAddrOn(t *testing.T, host string, base int) string {
+	t.Helper()
+	for i := 0; i < 100; i++ {
+		port := base + int(atomic.AddInt32(&reserveCounter, 1)%100)
+		addr := net.JoinHostPort(host, fmt.Sprint(port))
+		ln, err := net.Listen("tcp", addr)
+		if err != nil {
+			continue
+		}
+		ln.Close()
+		time.Sleep(20 * time.Millisecond)
+		return addr
+	}
+	t.Fatalf("no free port in %d-%d", base, base+99)
+	return ""
+}
+
+// tunGateAction is the root gate's decision for a failed tun.Open: "skip" when
+// the environment cannot host a TUN device at all, "fail" when a device was
+// expected to work and did not. It is the cmd/burrow twin of gateAction in
+// tun/tun_test.go, and the two tables must keep moving together.
+//
+//   - ENOENT (no /dev/net/tun node — the usual shape of a container that runs its
+//     tests as root but was not given the device) is an honest skip: there is no
+//     device for anyone to exercise.
+//   - EPERM/EACCES means the node exists and TUNSETIFF refused CAP_NET_ADMIN.
+//     Unprivileged that is the documented skip condition; as root it means the
+//     environment promised root without the capability, and a root-gated suite
+//     must say so instead of reporting a green run it never performed.
+//
+// root is a parameter rather than an os.Geteuid call inside so
+// TestTunGateActions can pin every branch without changing the privileges of the
+// test process.
+func tunGateAction(err error, root bool) string {
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		return "skip"
+	case errors.Is(err, syscall.EPERM), errors.Is(err, syscall.EACCES):
+		if root {
+			return "fail"
+		}
+		return "skip"
+	default:
+		return "fail"
+	}
+}
+
+// TestTunGateActions pins the root gate's branch logic against synthesized
+// errors, which is the only way to prove the ENOENT branch and the as-root
+// EPERM branch independently of the machine running the suite.
+func TestTunGateActions(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+		root bool
+		want string
+	}{
+		{"device node absent, unprivileged", &fs.PathError{Op: "open", Path: "/dev/net/tun", Err: syscall.ENOENT}, false, "skip"},
+		{"device node absent, root", syscall.ENOENT, true, "skip"},
+		{"device node absent, wrapped, root", fmt.Errorf("open tun: %w", os.ErrNotExist), true, "skip"},
+		{"capability denied, unprivileged", syscall.EPERM, false, "skip"},
+		{"capability denied, root", syscall.EPERM, true, "fail"},
+		{"node not readable, unprivileged", syscall.EACCES, false, "skip"},
+		{"node not readable, root", syscall.EACCES, true, "fail"},
+		{"capability denied, wrapped, root", fmt.Errorf("TUNSETIFF: %w", syscall.EPERM), true, "fail"},
+		{"anything else, root", syscall.EINVAL, true, "fail"},
+		{"anything else, unprivileged", syscall.EINVAL, false, "fail"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tunGateAction(tc.err, tc.root); got != tc.want {
+				t.Errorf("tunGateAction(%v, root=%v) = %q, want %q", tc.err, tc.root, got, tc.want)
+			}
+		})
+	}
+}
+
+// skipOrFatalOnOpenFailure applies tunGateAction to a failed tun.Open: skip with
+// a reason when the environment cannot host the device, fail with a reason when
+// it should have been able to.
+func skipOrFatalOnOpenFailure(t *testing.T, what string, err error) {
+	t.Helper()
+	reason := fmt.Sprintf("%s: %v", what, err)
+	if tunGateAction(err, os.Geteuid() == 0) == "skip" {
+		t.Skipf("TUN device unavailable here: %s", reason)
+	}
+	t.Fatalf("TUN device expected but unavailable: %s", reason)
+}

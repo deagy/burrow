@@ -12,7 +12,6 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -27,29 +26,9 @@ import (
 // stdio plane's zero record bytes.
 
 // ---------------------------------------------------------------------------
-// Phase Q: test port allocation (SPEC-Q.md: range 20300-20399)
+// Phase Q: test port allocation (SPEC-Q.md: range 20300-20399,
+// reserveAddr(t, phaseQBase) from helpers_test.go)
 // ---------------------------------------------------------------------------
-
-// phaseQAddr reserves a port from the Phase Q range 20300-20399, following the
-// Phase P allocation pattern.
-var phaseQPort int32
-
-func phaseQAddr(t *testing.T) string {
-	t.Helper()
-	for i := 0; i < 100; i++ {
-		port := 20300 + int(atomic.AddInt32(&phaseQPort, 1)%100)
-		addr := fmt.Sprintf("127.0.0.1:%d", port)
-		ln, err := net.Listen("tcp", addr)
-		if err != nil {
-			continue
-		}
-		ln.Close()
-		time.Sleep(20 * time.Millisecond)
-		return addr
-	}
-	t.Fatal("no free port in 20300-20399")
-	return ""
-}
 
 // ---------------------------------------------------------------------------
 // Codec: golden bytes and field rejections (AC-Q2)
@@ -349,7 +328,7 @@ func TestNetinfoRejectPaths(t *testing.T) {
 		writeTunClients(t, clients, []testIdentity{alice}, []string{"10.77.0.2"})
 		installFakeTuns(t, newFakeTun("cli0"))
 
-		addr := phaseQAddr(t)
+		addr := reserveAddr(t, phaseQBase)
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 		startNetinfoV2Server(t, ctx, addr, clients, 0, 1420, false)
@@ -378,7 +357,7 @@ func TestNetinfoRejectPaths(t *testing.T) {
 		srv, cli := newFakeTun("srv0"), newFakeTun("cli0")
 		installFakeTuns(t, srv, cli)
 
-		addr := phaseQAddr(t)
+		addr := reserveAddr(t, phaseQBase)
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 		stderr := &safeBuffer{}
@@ -429,7 +408,7 @@ func TestNetinfoWireOrder(t *testing.T) {
 		srv := newFakeTun("srv0")
 		installFakeTuns(t, srv)
 
-		addr := phaseQAddr(t)
+		addr := reserveAddr(t, phaseQBase)
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 		stderr := &safeBuffer{}
@@ -499,7 +478,7 @@ func TestNetinfoWireOrder(t *testing.T) {
 		// pinned: the first downlink frame seals exactly the 28-byte record,
 		// the second seals the packet.
 		seed := bytes.Repeat([]byte{0x51}, 32)
-		addr := phaseQAddr(t)
+		addr := reserveAddr(t, phaseQBase)
 		ln, err := net.Listen("tcp", addr)
 		if err != nil {
 			t.Fatalf("listen: %v", err)
@@ -654,7 +633,7 @@ func TestTunFlagPathLogsNetinfo(t *testing.T) {
 		srv, cli := newFakeTun("srv0"), newFakeTun("cli0")
 		installFakeTuns(t, srv, cli)
 
-		addr := phaseQAddr(t)
+		addr := reserveAddr(t, phaseQBase)
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 		dstderr := &safeBuffer{}
@@ -693,7 +672,7 @@ func TestTunFlagPathLogsNetinfo(t *testing.T) {
 		cli := newFakeTun("cli0")
 		installFakeTuns(t, cli)
 
-		addr := phaseQAddr(t)
+		addr := reserveAddr(t, phaseQBase)
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 		// A v2 server that writes the record with prefix 24 (the conf-path
@@ -792,7 +771,7 @@ func TestStdioNoNetinfoRecord(t *testing.T) {
 	clients := filepath.Join(dir, "clients.json")
 	writeClientsFile(t, clients, alice)
 
-	addr := phaseQAddr(t)
+	addr := reserveAddr(t, phaseQBase)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	stdout := &safeBuffer{}

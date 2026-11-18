@@ -204,7 +204,12 @@ func TestClientEstablishRejectsForgedIdentity(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("ServerEstablish behind the relay: %v", err)
 	}
-	err = <-clientErr
+	err = awaitJoin(t, "ClientEstablish behind the forging relay", clientErr, func() {
+		clientConn.Close()
+		relayCli.Close()
+		relaySrv.Close()
+		serverConn.Close()
+	})
 	if err == nil {
 		t.Fatal("the client accepted the identity-element server key and its forged signature")
 	}

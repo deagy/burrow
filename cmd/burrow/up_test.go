@@ -138,7 +138,7 @@ func TestUpClientAppliesCommands(t *testing.T) {
 	installFakeTuns(t, newFakeTun("srv0"), newFakeTun("cli0"))
 	daemonCtx, daemonCancel := context.WithCancel(context.Background())
 	defer daemonCancel()
-	addr := phaseQAddr(t)
+	addr := reserveAddr(t, phaseQBase)
 	sk := makeTestServerKey(t, dir)
 	dstderr := &safeBuffer{}
 	daemonDone := startPacketDaemon(t, daemonCtx, addr, clients, []string{"--server-key-file", sk.seedPath}, dstderr)
@@ -202,7 +202,7 @@ func TestUpClientMismatch(t *testing.T) {
 	installFakeTuns(t, newFakeTun("srv0"), newFakeTun("cli0"))
 	daemonCtx, daemonCancel := context.WithCancel(context.Background())
 	defer daemonCancel()
-	addr := phaseQAddr(t)
+	addr := reserveAddr(t, phaseQBase)
 	sk := makeTestServerKey(t, dir)
 	daemonDone := startPacketDaemon(t, daemonCtx, addr, clients, []string{"--server-key-file", sk.seedPath}, &safeBuffer{})
 
@@ -246,7 +246,7 @@ func TestUpServerLoopback(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	addr := phaseQAddr(t)
+	addr := reserveAddr(t, phaseQBase)
 	sk := makeTestServerKey(t, dir)
 	confPath := writeUpServerConf(t, dir, addr, clients, sk.seedPath)
 	sc, err := LoadServerConf(confPath)
@@ -314,7 +314,7 @@ func TestUpServerSendsPrefix(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	addr := phaseQAddr(t)
+	addr := reserveAddr(t, phaseQBase)
 	sk := makeTestServerKey(t, dir)
 	confPath := writeUpServerConf(t, dir, addr, clients, sk.seedPath)
 	sc, err := LoadServerConf(confPath)
@@ -374,7 +374,7 @@ func TestUpDefaultRouteGuard(t *testing.T) {
 		installFakeTuns(t, newFakeTun("srv0"), newFakeTun("cli0"))
 		daemonCtx, daemonCancel := context.WithCancel(context.Background())
 		defer daemonCancel()
-		addr := phaseQAddr(t)
+		addr := reserveAddr(t, phaseQBase)
 		sk := makeTestServerKey(t, t.TempDir())
 		daemonDone := startPacketDaemon(t, daemonCtx, addr, clients, []string{"--server-key-file", sk.seedPath}, &safeBuffer{})
 
@@ -433,7 +433,7 @@ func TestUpDefaultRouteGuard(t *testing.T) {
 		installFakeTuns(t, newFakeTun("srv0"), newFakeTun("cli0"))
 		daemonCtx, daemonCancel := context.WithCancel(context.Background())
 		defer daemonCancel()
-		addr := phaseQAddr(t)
+		addr := reserveAddr(t, phaseQBase)
 		sk := makeTestServerKey(t, t.TempDir())
 		daemonDone := startPacketDaemon(t, daemonCtx, addr, clients, []string{"--server-key-file", sk.seedPath}, &safeBuffer{})
 
@@ -480,7 +480,7 @@ func TestUpRollback(t *testing.T) {
 	installFakeTuns(t, newFakeTun("srv0"), newFakeTun("cli0"))
 	daemonCtx, daemonCancel := context.WithCancel(context.Background())
 	defer daemonCancel()
-	addr := phaseQAddr(t)
+	addr := reserveAddr(t, phaseQBase)
 	sk := makeTestServerKey(t, t.TempDir())
 	daemonDone := startPacketDaemon(t, daemonCtx, addr, clients, []string{"--server-key-file", sk.seedPath}, &safeBuffer{})
 
@@ -586,7 +586,7 @@ func TestUpDryRunClient(t *testing.T) {
 	installFakeTuns(t, newFakeTun("srv0"), newFakeTun("cli0"))
 	daemonCtx, daemonCancel := context.WithCancel(context.Background())
 	defer daemonCancel()
-	addr := phaseQAddr(t)
+	addr := reserveAddr(t, phaseQBase)
 	sk := makeTestServerKey(t, dir)
 	daemonDone := startPacketDaemon(t, daemonCtx, addr, clients, []string{"--server-key-file", sk.seedPath}, &safeBuffer{})
 
@@ -636,7 +636,7 @@ func TestUpDryRunServer(t *testing.T) {
 	clients := filepath.Join(dir, "clients.json")
 	writeTunClients(t, clients, []testIdentity{alice}, []string{"10.77.0.2"})
 
-	addr := phaseQAddr(t)
+	addr := reserveAddr(t, phaseQBase)
 	sk := makeTestServerKey(t, dir)
 	confPath := writeUpServerConf(t, dir, addr, clients, sk.seedPath)
 	sc, err := LoadServerConf(confPath)
@@ -686,7 +686,7 @@ func TestUpLifecycleKeys(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	addr := phaseQAddr(t)
+	addr := reserveAddr(t, phaseQBase)
 	// A conf RekeyMax at ms scale drives the Phase P monitor unchanged: a raw
 	// v2 client that never rekeys is evicted at 2x rekey-max with
 	// state=rekey-timeout, exactly as on the flag path.

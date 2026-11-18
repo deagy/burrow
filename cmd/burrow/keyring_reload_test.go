@@ -4,7 +4,7 @@ package main
 // key-ring reload (AC-T6 success, AC-T7 failure matrix and no-ring skip),
 // reload concurrency (AC-T8), and the handler's daemon-only scope (AC-T9).
 //
-// Ports come from the Phase T range 20600-20699 (phaseTAddr); every socket
+// Ports come from the Phase T range 20600-20699 (reserveAddr(t, phaseTBase)); every socket
 // and ring file lives under t.TempDir(). Daemons here run in-process through
 // runContext, so the daemon-mode watcher installs on this process: the tests
 // swap daemonSignalWatcher for a fake to drive the wiring deterministically,
@@ -125,7 +125,7 @@ func TestKeyRingReloadSuccess(t *testing.T) {
 	installFakeTuns(t, srv)
 	sk := makeTestServerKey(t, dir)
 
-	addr := phaseTAddr(t)
+	addr := reserveAddr(t, phaseTBase)
 	sock := statusSocketPath(t, "reload.sock")
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -212,7 +212,7 @@ func TestKeyRingReloadDroppedClientKeepsSession(t *testing.T) {
 	writeClientsFile(t, clients, alice)
 	sk := makeTestServerKey(t, dir)
 
-	addr := phaseTAddr(t)
+	addr := reserveAddr(t, phaseTBase)
 	sock := statusSocketPath(t, "drop.sock")
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -288,7 +288,7 @@ func TestKeyRingReloadFailureMatrix(t *testing.T) {
 	sk := makeTestServerKey(t, dir)
 	oldSHA := sha256HexFile(t, clients)
 
-	addr := phaseTAddr(t)
+	addr := reserveAddr(t, phaseTBase)
 	sock := statusSocketPath(t, "fail.sock")
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -403,7 +403,7 @@ func TestKeyRingReloadFailureMatrix(t *testing.T) {
 // document keeps reporting a null keyring.
 func TestKeyRingReloadNoRingSkips(t *testing.T) {
 	fw := useFakeSignalWatcher(t)
-	addr := phaseTAddr(t)
+	addr := reserveAddr(t, phaseTBase)
 	sock := statusSocketPath(t, "v1.sock")
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -470,7 +470,7 @@ func TestKeyRingReloadConcurrency(t *testing.T) {
 	if err != nil {
 		t.Fatalf("load initial ring: %v", err)
 	}
-	addr := phaseTAddr(t)
+	addr := reserveAddr(t, phaseTBase)
 	sock := statusSocketPath(t, "conc.sock")
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

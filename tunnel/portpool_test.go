@@ -14,21 +14,21 @@ import (
 
 // poolFreeAddresses returns n free 127.0.0.1:port addresses. Each probe listener
 // is closed immediately so the address is free for the pool to bind.
+//
+// The addresses come from the private port range the serve suite established
+// (servePortBase) rather than from `:0`, and that choice is the point of this
+// helper: the kernel reissues a just-closed ephemeral port to whoever asks next,
+// so a pool member probed from the ephemeral range could be rebound by another
+// process between the probe and the pool's bind. Two failures came out of that,
+// both seen under -race: the dial failing with "connect: connection refused"
+// (the port had been taken), and a dial that "succeeded" against somebody
+// else's socket on the recycled port — the pool's own listeners then stayed
+// parked in Accept forever, and the client's connection came back reset. The
+// same lesson is recorded in TestDialPoolFallsBackOnDeadMember, and
+// serveFreeAddresses exists for the same reason.
 func poolFreeAddresses(t *testing.T, n int) []string {
 	t.Helper()
-	addrs := make([]string, 0, n)
-	for i := 0; i < n; i++ {
-		ln, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			t.Fatalf("find free TCP address: %v", err)
-		}
-		addr := ln.Addr().String()
-		if err := ln.Close(); err != nil {
-			t.Fatalf("close free-address probe: %v", err)
-		}
-		addrs = append(addrs, addr)
-	}
-	return addrs
+	return serveFreeAddresses(t, n)
 }
 
 // TestPortPoolParse verifies that a comma-separated pool becomes full host:port
@@ -111,6 +111,98 @@ func TestPortPoolRejectsUnix(t *testing.T) {
 	}
 }
 
+// dialPoolReady dials a pool whose listener goroutine the test started itself,
+// and returns only a connection that is still live and idle.
+//
+// The three suites below start ListenPoolContext on a goroutine and then dial.
+// The old code slept 50ms in between, which is a bet on the scheduler rather
+// than a synchronisation point, and the bet loses two ways:
+//
+//   - DialPoolContext tries each member exactly once, so dialing while the
+//     listener goroutine is still binding means a member that is not bound yet
+//     answers ECONNREFUSED. When the dial happened to try that member last the
+//     whole call failed — "connect: connection refused" at portpool_test.go:191
+//     in the U11 run. Retrying the dial is how the serve suite solves the same
+//     problem (dialServeAddr), and a bind probe instead would race the pool's own
+//     bind, or be accepted by it and steal the session slot the test still wants.
+//   - A connection can also come back established and then die before the
+//     handshake — that is what a recycled port handed to another process looks
+//     like from here, and it is worse than a refused dial: the dial "succeeds",
+//     every pool listener stays parked in Accept, and the test's `<-serverCh`
+//     blocks until the package timeout dumps a thousand goroutines. So each
+//     candidate connection is checked with poolConnLive, and a dead one is
+//     dropped and dialed again rather than handed back.
+//
+// The window is bounded, so a pool that is genuinely broken still fails — at the
+// end of the window, with the last error.
+func dialPoolReady(t *testing.T, ctx context.Context, addrs []string) *Conn {
+	t.Helper()
+	const (
+		window = 10 * time.Second
+		// idleProbe is how long a fresh connection is watched for the death that
+		// says it is not the pool's session. Nothing is sent before the handshake,
+		// so this is only waiting for an RST that arrives as soon as the wrong
+		// socket is reached: a scheduling bound, not a protocol timeout.
+		idleProbe = 250 * time.Millisecond
+		interval  = 20 * time.Millisecond
+	)
+	deadline := time.Now().Add(window)
+	for {
+		client, err := DialPoolContext(ctx, "tcp", addrs, "plain", nil)
+		switch {
+		case err != nil:
+			// Nothing bound yet, or every member refused: try again.
+		case poolConnLive(t, client, idleProbe):
+			return client
+		default:
+			// The socket is not a session the pool will serve; no handshake can
+			// start on it, so drop it and dial again.
+			_ = client.Close()
+			err = errPoolConnDiscarded
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("no usable pool connection within %s (last attempt: %v)", window, err)
+		}
+		time.Sleep(interval)
+	}
+}
+
+// errPoolConnDiscarded labels a dial that connected to a socket which was not a
+// usable pool session, so the retry loop can say why it is still trying.
+var errPoolConnDiscarded = errors.New("connection died before the handshake")
+
+// poolConnLive reports whether a freshly dialled pool connection is a live, idle
+// session — the state it has to be in before the test drives the handshake.
+//
+// The check is a read with a deadline. The handshake has not started, so a
+// healthy connection has nothing to read and the read times out, while a
+// connection the pool discarded answers with a reset or an EOF. A byte arriving
+// here would be a protocol surprise, so it fails the test instead of being
+// swallowed ahead of the caller's framing.
+func poolConnLive(t *testing.T, c *Conn, wait time.Duration) bool {
+	t.Helper()
+	raw := c.nc
+	if raw == nil {
+		return true // not a TCP transport: nothing to observe
+	}
+	if err := raw.SetReadDeadline(time.Now().Add(wait)); err != nil {
+		t.Fatalf("set read deadline on pool connection: %v", err)
+	}
+	defer raw.SetReadDeadline(time.Time{})
+	n, err := raw.Read(make([]byte, 1))
+	if n > 0 {
+		t.Fatalf("pool connection carried %d byte(s) before the handshake", n)
+	}
+	if err == nil {
+		return false // EOF: the peer closed it
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return true
+	}
+	return false // reset, refused, or any other death
+}
+
 // TestListenPoolBinding binds a three-member pool, accepts the first dial, and
 // proves a live handshake and data round trip on the returned session.
 func TestListenPoolBinding(t *testing.T) {
@@ -127,13 +219,7 @@ func TestListenPoolBinding(t *testing.T) {
 		serverCh <- result{c: c, err: err}
 	}()
 
-	// Let the goroutine bind every member before the client dials.
-	time.Sleep(50 * time.Millisecond)
-
-	client, err := DialPoolContext(ctx, "tcp", addrs, "plain", nil)
-	if err != nil {
-		t.Fatalf("DialPoolContext: %v", err)
-	}
+	client := dialPoolReady(t, ctx, addrs)
 	defer client.Close()
 
 	res := <-serverCh
@@ -184,12 +270,7 @@ func TestListenPoolClosesUnused(t *testing.T) {
 		serverCh <- result{c: c, err: err}
 	}()
 
-	time.Sleep(50 * time.Millisecond)
-
-	client, err := DialPoolContext(ctx, "tcp", addrs, "plain", nil)
-	if err != nil {
-		t.Fatalf("DialPoolContext: %v", err)
-	}
+	client := dialPoolReady(t, ctx, addrs)
 	defer client.Close()
 
 	res := <-serverCh
@@ -368,12 +449,7 @@ func TestPortPoolTCPRoundTrip(t *testing.T) {
 		serverCh <- result{c: c, err: err}
 	}()
 
-	time.Sleep(50 * time.Millisecond)
-
-	client, err := DialPoolContext(ctx, "tcp", addrs, "plain", nil)
-	if err != nil {
-		t.Fatalf("DialPoolContext: %v", err)
-	}
+	client := dialPoolReady(t, ctx, addrs)
 	defer client.Close()
 
 	res := <-serverCh

@@ -181,7 +181,7 @@ func TestUpClientExitClasses(t *testing.T) {
 
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
-			addr := phaseUAddr(t)
+			addr := reserveAddr(t, phaseUBase)
 			endCmd := make(chan string, 1)
 			exitClassServer(t, ctx, addr, clients, sk, endCmd)
 

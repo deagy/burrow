@@ -5,14 +5,12 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/hex"
-	"fmt"
 	"io"
 	"net"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -22,7 +20,7 @@ import (
 // server_identity_test.go is the Phase R (T-R03) test surface: the server
 // identity key plumbing, the CLI/conf flags that carry it, and the exact
 // startup and per-session log lines it produces. The shared helper
-// makeTestServerKey mints a fresh server identity for a suite; phaseRAddr
+// makeTestServerKey mints a fresh server identity for a suite; reserveAddr(t, phaseRBase)
 // reserves loopback ports from the Phase R range.
 //
 // testServerKey holds one minted server identity: the raw seed file the daemon
@@ -70,27 +68,6 @@ func makeTestServerKey(t *testing.T, dir string) testServerKey {
 	}
 }
 
-// phaseRAddr reserves a port from the Phase R identity range 20400-20499,
-// following the phasePAddr / phaseQAddr allocation pattern.
-var phaseRPort int32
-
-func phaseRAddr(t *testing.T) string {
-	t.Helper()
-	for i := 0; i < 100; i++ {
-		port := 20400 + int(atomic.AddInt32(&phaseRPort, 1)%100)
-		addr := fmt.Sprintf("127.0.0.1:%d", port)
-		ln, err := net.Listen("tcp", addr)
-		if err != nil {
-			continue
-		}
-		ln.Close()
-		time.Sleep(20 * time.Millisecond)
-		return addr
-	}
-	t.Fatal("no free port in 20400-20499")
-	return ""
-}
-
 // identityLineRe matches the exact single per-session server-identity line
 // the client emits, with the state captured for the assertion.
 var identityLineRe = regexp.MustCompile(`(?m)^server identity=(verified|unpinned) fingerprint=([0-9a-f]{96})$`)
@@ -115,7 +92,7 @@ func TestServeV2RequiresServerKey(t *testing.T) {
 	alice := makeTestIdentity(t, dir, "alice")
 	clients := filepath.Join(dir, "clients.json")
 	writeClientsFile(t, clients, alice)
-	addr := phaseRAddr(t)
+	addr := reserveAddr(t, phaseRBase)
 
 	stderr := &safeBuffer{}
 	err := runContext(context.Background(), []string{
@@ -177,7 +154,7 @@ func TestServerIdentityStdioMode(t *testing.T) {
 	writeClientsFile(t, clients, alice)
 	sk := makeTestServerKey(t, dir)
 
-	addr := phaseRAddr(t)
+	addr := reserveAddr(t, phaseRBase)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -225,7 +202,7 @@ func TestServerIdentityUnpinned(t *testing.T) {
 	writeClientsFile(t, clients, alice)
 	sk := makeTestServerKey(t, dir)
 
-	addr := phaseRAddr(t)
+	addr := reserveAddr(t, phaseRBase)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -306,7 +283,7 @@ func TestServerIdentityPinnedRejectsAttacker(t *testing.T) {
 	attacker := makeTestServerKey(t, filepath.Join(dir, "attacker"))
 	victim := makeTestServerKey(t, filepath.Join(dir, "victim"))
 
-	addr := phaseRAddr(t)
+	addr := reserveAddr(t, phaseRBase)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	attackerV2Server(t, ctx, addr, clients, attacker.seed)
@@ -336,7 +313,7 @@ func TestServerIdentityUnpinnedAcceptsAttacker(t *testing.T) {
 	writeClientsFile(t, clients, alice)
 	attacker := makeTestServerKey(t, filepath.Join(dir, "attacker"))
 
-	addr := phaseRAddr(t)
+	addr := reserveAddr(t, phaseRBase)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	attackerV2Server(t, ctx, addr, clients, attacker.seed)
@@ -369,7 +346,7 @@ func TestServerIdentityNoKeyMaterial(t *testing.T) {
 	writeClientsFile(t, clients, alice)
 	sk := makeTestServerKey(t, dir)
 
-	addr := phaseRAddr(t)
+	addr := reserveAddr(t, phaseRBase)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	dstderr := &safeBuffer{}

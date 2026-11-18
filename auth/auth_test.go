@@ -7,6 +7,7 @@ import (
 	"crypto/mlkem"
 	"crypto/rand"
 	"crypto/sha512"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -16,7 +17,9 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
+	"time"
 )
 
 func publicFromSeed(seed []byte) ed25519.PublicKey {
@@ -58,6 +61,56 @@ func (c *recordingConn) Write(p []byte) (int, error) {
 		c.writes = append(c.writes, n)
 	}
 	return n, err
+}
+
+// exchangeDeadline bounds every wait for an auth goroutine to report that it
+// finished. The exchanges under test are pure crypto over in-memory pipes and
+// complete in milliseconds, so anything slower than this is a parked goroutine,
+// not a slow machine.
+const exchangeDeadline = 10 * time.Second
+
+// unclogGrace is the extra window given to a goroutine after the test has
+// already given up and closed the connection: a goroutine that returns then was
+// genuinely parked on the pipe, which is worth naming in the failure.
+const unclogGrace = 2 * time.Second
+
+// awaitJoin waits for one value from done — the signal that an auth goroutine
+// returned — and fails the test instead of blocking forever when it does not
+// arrive. It returns the value it received, which is how a caller whose goroutine
+// reports its result through the channel (rather than through a captured
+// variable) reads that result without a second, unguarded receive.
+//
+// Every caller here drives a net.Pipe, whose reads block until the peer writes
+// and never time out. A protocol-ordering bug (one side waits for a message the
+// other side never sends) therefore parks a goroutine indefinitely, and the bare
+// `<-done` this replaces turned that bug into a package-wide 10-minute test
+// timeout whose only output was a goroutine dump — the mutation R-M1 was killed
+// by an assertion that fired in milliseconds, and the run still took ten minutes
+// to report it because the *next* helper in the suite had no deadline.
+//
+// On timeout awaitJoin calls unclog (close the connection ends), which releases
+// a goroutine parked on a read so it cannot outlive the test, and gives it a
+// final grace window; a goroutine that only returns after that is reported as
+// parked rather than silently rescued.
+func awaitJoin[T any](t *testing.T, what string, done <-chan T, unclog func()) T {
+	t.Helper()
+	var zero T
+	select {
+	case got := <-done:
+		return got
+	case <-time.After(exchangeDeadline):
+	}
+	if unclog != nil {
+		unclog()
+		select {
+		case got := <-done:
+			t.Errorf("%s: returned only after the connection was closed — a goroutine was parked on a read the peer never answered", what)
+			return got
+		case <-time.After(unclogGrace):
+		}
+	}
+	t.Fatalf("%s: no completion within %s — the exchange deadlocked (a goroutine is parked on a net.Pipe read the peer never answers)", what, exchangeDeadline)
+	return zero
 }
 
 // roundTripIdentity runs one client and server exchange over net.Pipe with
@@ -105,10 +158,13 @@ func roundTripIdentity(t *testing.T, ringID string, ringSeed []byte, clientID st
 	// the loser of a rejection (typically the client blocked reading the
 	// identity proof the server never wrote) must not hang on the unbuffered
 	// pipe. Wait for one completion, close both ends, then wait for both.
-	<-done
-	clientConn.Close()
-	serverConn.Close()
-	<-done
+	unclog := func() {
+		clientConn.Close()
+		serverConn.Close()
+	}
+	awaitJoin(t, "auth exchange (client or server establish)", done, unclog)
+	unclog()
+	awaitJoin(t, "auth exchange (second side)", done, unclog)
 
 	return clientSession, serverSession, cRec, sRec, clientErr, serverErr
 }
@@ -273,7 +329,10 @@ func TestAuthTamperedCiphertext(t *testing.T) {
 		t.Fatalf("write signature: %v", err)
 	}
 
-	<-done
+	awaitJoin(t, "ServerEstablish after a tampered KEM ciphertext", done, func() {
+		clientConn.Close()
+		serverConn.Close()
+	})
 	if !errors.Is(serverErr, ErrIdentity) {
 		t.Fatalf("server error = %v, want ErrIdentity", serverErr)
 	}
@@ -451,28 +510,158 @@ func TestZeroize(t *testing.T) {
 	Zeroize(client)
 }
 
-// TestAuthSessionMetadata confirms the session JSON carries no seed bytes.
+// TestAuthSessionMetadata pins what a Session is allowed to carry once it is
+// serialized. Two halves, both of which a mutation can slip past a weaker test:
+//
+//   - No seed material except the derived tunnel seed. `json.Marshal` encodes a
+//     []byte as base64, so a test that only looks for the identity seed in hex —
+//     which is how the earlier version of this test checked — passes even when a
+//     field holding the client's long-term ed25519 seed has been added and
+//     serialized as base64. Both encodings are checked here, against the raw
+//     JSON and against each decoded string value, and the field set is pinned so
+//     a new seed-shaped field fails outright.
+//   - The metadata callers depend on is present and correct: client ID, method,
+//     mode, the ephemeral key fingerprint, and the server identity fingerprint
+//     and verification flag. Those fields are what the daemon logs and what
+//     `burrow status` reports; a dropped one is invisible to a test that only
+//     looks for things that must NOT be there.
 func TestAuthSessionMetadata(t *testing.T) {
-	seed := bytes.Repeat([]byte{0xCC}, ed25519.SeedSize)
-	client, server, clientErr, serverErr := roundTrip(t, "alice", seed, "alice", seed)
+	// Distinct bytes, so the seed's hex (64 chars) and base64 (44 chars) forms
+	// are long enough that an accidental substring hit inside any Session field
+	// would require the field to be the seed itself.
+	identitySeed := make([]byte, ed25519.SeedSize)
+	for i := range identitySeed {
+		identitySeed[i] = byte(i) ^ 0xA5
+	}
+	serverSeed := bytes.Repeat([]byte{0x99}, ed25519.SeedSize)
+	identityPub := publicFromSeed(serverSeed)
+
+	client, server, _, _, clientErr, serverErr := roundTripIdentity(t,
+		"alice", identitySeed, "alice", identitySeed, serverSeed, nil)
 	if clientErr != nil || serverErr != nil {
 		t.Fatalf("exchange: client=%v server=%v", clientErr, serverErr)
 	}
+	if client == nil || server == nil {
+		t.Fatalf("exchange returned nil sessions: client=%v server=%v", client, server)
+	}
 
-	encoded, err := json.Marshal(client)
-	if err != nil {
-		t.Fatalf("marshal session: %v", err)
-	}
-	if bytes.Contains(encoded, []byte(hex.EncodeToString(seed))) {
-		t.Error("session JSON must not contain the identity seed")
-	}
-	if bytes.Contains(encoded, []byte("seed")) {
-		t.Error("session JSON must not contain a seed field")
+	// The derived tunnel seed is 32 shared bytes, and it is not the identity
+	// seed: the whole point of the KEM exchange is that the tunnel key is fresh.
+	if len(client.Seed) != 32 {
+		t.Fatalf("client session seed is %d bytes, want 32", len(client.Seed))
 	}
 	if !bytes.Equal(client.Seed, server.Seed) {
-		t.Error("both sides must agree on the seed")
+		t.Error("both sides must agree on the derived session seed")
 	}
-	_ = fingerprintOf
+	if bytes.Equal(client.Seed, identitySeed) {
+		t.Error("the derived session seed must not be the identity seed")
+	}
+
+	seedB64 := base64.StdEncoding.EncodeToString(identitySeed)
+	seedHex := hex.EncodeToString(identitySeed)
+
+	// The field set a Session marshals to. Session has no json tags, so the
+	// keys are the Go field names; anything new in the struct has to be
+	// accounted for here on purpose.
+	wantFields := []string{
+		"ClientID",
+		"Method",
+		"Mode",
+		"Seed",
+		"ServerIdentityFingerprint",
+		"ServerIdentityVerified",
+		"ServerKeyFingerprint",
+	}
+
+	for _, side := range []struct {
+		name    string
+		session *Session
+	}{{"client", client}, {"server", server}} {
+		raw, err := json.Marshal(side.session)
+		if err != nil {
+			t.Fatalf("%s: marshal session: %v", side.name, err)
+		}
+
+		if bytes.Contains(raw, []byte(seedB64)) {
+			t.Errorf("%s session JSON leaks the identity seed as base64: %s", side.name, raw)
+		}
+		if bytes.Contains(raw, []byte(seedHex)) {
+			t.Errorf("%s session JSON leaks the identity seed as hex: %s", side.name, raw)
+		}
+
+		var fields map[string]any
+		if err := json.Unmarshal(raw, &fields); err != nil {
+			t.Fatalf("%s: unmarshal session: %v", side.name, err)
+		}
+		keys := make([]string, 0, len(fields))
+		for k := range fields {
+			keys = append(keys, k)
+		}
+		slices.Sort(keys)
+		if !slices.Equal(keys, wantFields) {
+			t.Errorf("%s session JSON fields = %v, want %v", side.name, keys, wantFields)
+		}
+
+		for key, value := range fields {
+			s, ok := value.(string)
+			if !ok {
+				continue
+			}
+			if strings.Contains(s, seedB64) || strings.Contains(s, seedHex) {
+				t.Errorf("%s session field %q carries the identity seed: %q", side.name, key, s)
+				continue
+			}
+			// A []byte field arrives as base64; decode every string field and
+			// look at the bytes, so a seed hidden inside a longer value cannot
+			// slip through the textual check above.
+			if decoded, err := base64.StdEncoding.DecodeString(s); err == nil && bytes.Contains(decoded, identitySeed) {
+				t.Errorf("%s session field %q decodes to bytes containing the identity seed", side.name, key)
+			}
+		}
+
+		// Metadata the rest of the program reads.
+		if got := fields["ClientID"]; got != "alice" {
+			t.Errorf("%s session ClientID = %v, want alice", side.name, got)
+		}
+		if got := fields["Method"]; got != "mlkem-1024" {
+			t.Errorf("%s session Method = %v, want mlkem-1024", side.name, got)
+		}
+		if got := fields["Mode"]; got != "stdio" {
+			t.Errorf("%s session Mode = %v, want stdio", side.name, got)
+		}
+		if got := fields["ServerIdentityFingerprint"]; got != fingerprintOf(identityPub) {
+			t.Errorf("%s session ServerIdentityFingerprint = %v, want %s (SHA-384 of the server identity key)",
+				side.name, got, fingerprintOf(identityPub))
+		}
+		// The ephemeral KEM key is fresh per exchange, so the test cannot name
+		// its fingerprint; it must still be a distinct SHA-384 hex digest, not
+		// the identity fingerprint and not empty.
+		keyFP, _ := fields["ServerKeyFingerprint"].(string)
+		if _, err := hex.DecodeString(keyFP); err != nil || len(keyFP) != sha512.Size384*2 || strings.ToLower(keyFP) != keyFP {
+			t.Errorf("%s session ServerKeyFingerprint = %q, want a lowercase SHA-384 hex digest", side.name, keyFP)
+		}
+		if keyFP == fingerprintOf(identityPub) {
+			t.Errorf("%s session ServerKeyFingerprint = ServerIdentityFingerprint = %q; the ephemeral KEM key and the long-term identity key are different keys", side.name, keyFP)
+		}
+	}
+
+	// Only a pinned client can report the identity as verified: this client
+	// presented no pin, and the server never claims verification of its own key.
+	if client.ServerIdentityVerified {
+		t.Error("unpinned client must not report ServerIdentityVerified")
+	}
+	if server.ServerIdentityVerified {
+		t.Error("server session must not report ServerIdentityVerified")
+	}
+
+	// Zeroize drops the derived seed and keeps the metadata a log line needs.
+	Zeroize(client)
+	if client.Seed != nil {
+		t.Error("Zeroize must set Seed to nil")
+	}
+	if client.ClientID != "alice" || client.ServerIdentityFingerprint == "" {
+		t.Errorf("Zeroize must keep metadata: ClientID=%q fingerprint=%q", client.ClientID, client.ServerIdentityFingerprint)
+	}
 }
 
 // manualExchange runs a manual v2 hello: the client writes wireMode to the stream
@@ -503,11 +692,14 @@ func manualExchange(t *testing.T, ring *KeyRing, clientID string, clientSeed []b
 		})
 		close(serverDone)
 	}()
-	<-serverDone
+	awaitJoin(t, "manualExchange server side", serverDone, func() {
+		clientConn.Close()
+		serverConn.Close()
+	})
 	// Close both ends so the client's pending reads/writes return.
 	clientConn.Close()
 	serverConn.Close()
-	<-clientDone
+	awaitJoin(t, "manualExchange client side", clientDone, nil)
 
 	return clientSession, serverSession, clientErr, serverErr
 }
@@ -834,7 +1026,7 @@ func dialProof(t *testing.T, clientSeed, pin []byte, build func(kemPublicKey, ch
 		}
 	}
 	serverConn.Close()
-	<-done
+	awaitJoin(t, "ClientEstablish against a scripted server", done, func() { clientConn.Close() })
 	return sess, cerr
 }
 
@@ -903,7 +1095,10 @@ func TestServerIdentityProof(t *testing.T) {
 	if _, err := io.ReadFull(clientConn, proof); err != nil {
 		t.Fatalf("read proof: %v", err)
 	}
-	<-done
+	awaitJoin(t, "ServerEstablish that must write the identity proof", done, func() {
+		clientConn.Close()
+		serverConn.Close()
+	})
 	if serverErr != nil {
 		t.Fatalf("ServerEstablish: %v", serverErr)
 	}
@@ -1015,7 +1210,10 @@ func TestServerIdentityNoProofOnReject(t *testing.T) {
 				t.Fatalf("write client signature: %v", err)
 			}
 
-			<-done
+			awaitJoin(t, "ServerEstablish that must reject the client", done, func() {
+				clientConn.Close()
+				serverConn.Close()
+			})
 			if !errors.Is(serverErr, ErrIdentity) {
 				t.Fatalf("server error = %v, want ErrIdentity", serverErr)
 			}

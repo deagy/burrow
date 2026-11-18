@@ -51,7 +51,7 @@ func TestUpServerUndoIncompleteExitsNonZero(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	addr := phaseQAddr(t)
+	addr := reserveAddr(t, phaseQBase)
 	sk := makeTestServerKey(t, dir)
 	confPath := writeUpServerConf(t, dir, addr, clients, sk.seedPath)
 	sc, err := LoadServerConf(confPath)
@@ -306,7 +306,7 @@ func TestUpClientTeardownAfterDeviceGone(t *testing.T) {
 		installFakeTuns(t, newFakeTun("srv0"), newFakeTun("cli0"))
 		daemonCtx, daemonCancel := context.WithCancel(context.Background())
 		defer daemonCancel()
-		addr := phaseQAddr(t)
+		addr := reserveAddr(t, phaseQBase)
 		sk := makeTestServerKey(t, dir)
 		daemonDone := startPacketDaemon(t, daemonCtx, addr, clients, []string{"--server-key-file", sk.seedPath}, &safeBuffer{})
 

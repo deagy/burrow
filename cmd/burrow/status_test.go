@@ -5,8 +5,8 @@ package main
 // error paths, the daemon wiring (flag, conf key, live-session tracker, close-
 // line duration), and the end-to-end loopback flows.
 //
-// Ports come from the Phase T range 20600-20699 (phaseTAddr, following
-// phaseQAddr/phaseRAddr); every socket lives under t.TempDir().
+// Ports come from the Phase T range 20600-20699 (reserveAddr(t, phaseTBase));
+// every socket lives under t.TempDir().
 
 import (
 	"bytes"
@@ -22,34 +22,12 @@ import (
 	"regexp"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/deagy/burrow/daemon"
 	"github.com/deagy/burrow/packet"
 )
-
-// phaseTAddr reserves a port from the Phase T range 20600-20699, following the
-// phaseRAddr allocation pattern.
-var phaseTPort int32
-
-func phaseTAddr(t *testing.T) string {
-	t.Helper()
-	for i := 0; i < 100; i++ {
-		port := 20600 + int(atomic.AddInt32(&phaseTPort, 1)%100)
-		addr := fmt.Sprintf("127.0.0.1:%d", port)
-		ln, err := net.Listen("tcp", addr)
-		if err != nil {
-			continue
-		}
-		ln.Close()
-		time.Sleep(20 * time.Millisecond)
-		return addr
-	}
-	t.Fatal("no free port in 20600-20699")
-	return ""
-}
 
 // statusSocketPath returns a socket path under the test's temp dir, short
 // enough for sun_path so a long-path failure cannot be mistaken for the case
@@ -637,7 +615,7 @@ func bodyStatus(t *testing.T, path, body string) {
 // --- flag and conf surface (AC-T5) ------------------------------------------
 
 func TestStatusSocketFlagRequiresDaemon(t *testing.T) {
-	addr := phaseTAddr(t)
+	addr := reserveAddr(t, phaseTBase)
 	err := runContext(context.Background(), []string{
 		"serve", "--addr", addr, "--policy", "plain", "--status-socket", "/tmp/burrow-status.sock",
 	}, strings.NewReader(""), io.Discard, io.Discard)
@@ -719,7 +697,7 @@ func TestStatusDaemonFlagLifecycle(t *testing.T) {
 		writeClientsFile(t, clients, alice)
 		sk := makeTestServerKey(t, dir)
 
-		addr := phaseTAddr(t)
+		addr := reserveAddr(t, phaseTBase)
 		sock := filepath.Join(dir, "missing-dir", "status.sock")
 		stderr := &safeBuffer{}
 		err := runContext(context.Background(), []string{
@@ -745,7 +723,7 @@ func TestStatusDaemonFlagLifecycle(t *testing.T) {
 		writeClientsFile(t, clients, alice)
 		sk := makeTestServerKey(t, dir)
 
-		addr := phaseTAddr(t)
+		addr := reserveAddr(t, phaseTBase)
 		sock := statusSocketPath(t, "daemon.sock")
 		ctx, cancel := context.WithCancel(context.Background())
 		stderr := &safeBuffer{}
@@ -781,7 +759,7 @@ func TestStatusDaemonFlagLifecycle(t *testing.T) {
 		writeClientsFile(t, clients, alice)
 		sk := makeTestServerKey(t, dir)
 
-		addr := phaseTAddr(t)
+		addr := reserveAddr(t, phaseTBase)
 		sock := statusSocketPath(t, "drain.sock")
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
@@ -846,7 +824,7 @@ func TestStatusEndToEndStdio(t *testing.T) {
 	writeClientsFile(t, clients, alice)
 	sk := makeTestServerKey(t, dir)
 
-	addr := phaseTAddr(t)
+	addr := reserveAddr(t, phaseTBase)
 	sock := statusSocketPath(t, "status.sock")
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -962,7 +940,7 @@ func TestStatusEndToEndPacketCounters(t *testing.T) {
 	installFakeTuns(t, srv)
 	sk := makeTestServerKey(t, dir)
 
-	addr := phaseTAddr(t)
+	addr := reserveAddr(t, phaseTBase)
 	sock := statusSocketPath(t, "packet.sock")
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -1021,7 +999,7 @@ func TestStatusEndToEndPacketCounters(t *testing.T) {
 // duration=<n>s.
 func TestCloseLinesCarryDuration(t *testing.T) {
 	t.Run("v1 daemon stdio", func(t *testing.T) {
-		addr := phaseTAddr(t)
+		addr := reserveAddr(t, phaseTBase)
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 		stderr := &safeBuffer{}
@@ -1050,7 +1028,7 @@ func TestCloseLinesCarryDuration(t *testing.T) {
 		writeClientsFile(t, clients, alice)
 		sk := makeTestServerKey(t, dir)
 
-		addr := phaseTAddr(t)
+		addr := reserveAddr(t, phaseTBase)
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 		dstderr := &safeBuffer{}
@@ -1085,7 +1063,7 @@ func TestCloseLinesCarryDuration(t *testing.T) {
 		installFakeTuns(t, srv)
 		sk := makeTestServerKey(t, dir)
 
-		addr := phaseTAddr(t)
+		addr := reserveAddr(t, phaseTBase)
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 		dstderr := &safeBuffer{}
@@ -1129,7 +1107,7 @@ func TestStatusConfPathSocket(t *testing.T) {
 	sk := makeTestServerKey(t, dir)
 
 	t.Run("conf path binds and answers", func(t *testing.T) {
-		addr := phaseTAddr(t)
+		addr := reserveAddr(t, phaseTBase)
 		sock := statusSocketPath(t, "up.sock")
 		confPath := writeUpServerConf(t, dir, addr, clients, sk.seedPath, "StatusSocket = "+sock)
 		sc, err := LoadServerConf(confPath)
@@ -1178,7 +1156,7 @@ func TestStatusConfPathSocket(t *testing.T) {
 	})
 
 	t.Run("absent key leaves no socket", func(t *testing.T) {
-		addr := phaseTAddr(t)
+		addr := reserveAddr(t, phaseTBase)
 		sock := statusSocketPath(t, "absent.sock")
 		confPath := writeUpServerConf(t, dir, addr, clients, sk.seedPath)
 		sc, err := LoadServerConf(confPath)
@@ -1208,7 +1186,7 @@ func TestStatusConfPathSocket(t *testing.T) {
 	})
 
 	t.Run("dry-run unchanged", func(t *testing.T) {
-		addr := phaseTAddr(t)
+		addr := reserveAddr(t, phaseTBase)
 		sock := statusSocketPath(t, "dry.sock")
 		plain := writeUpServerConf(t, dir, addr, clients, sk.seedPath)
 		withSock := writeUpServerConf(t, dir, addr, clients, sk.seedPath, "StatusSocket = "+sock)

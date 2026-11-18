@@ -2,8 +2,7 @@ package main
 
 // halfclose_test.go holds the Phase U close-semantics proofs: the AC-U1
 // half-closed stdio transfer, and the U1/U2 line-end append helpers. Ports
-// come from the Phase U range 20700-20799 (phaseUAddr, following the
-// phasePAddr/phaseTAddr allocation pattern).
+// come from the Phase U range 20700-20799 (reserveAddr(t, phaseUBase)).
 
 import (
 	"bytes"
@@ -11,33 +10,11 @@ import (
 	"fmt"
 	"github.com/deagy/burrow/tunnel"
 	"io"
-	"net"
 	"path/filepath"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"time"
 )
-
-// phaseUAddr reserves a port from the Phase U range 20700-20799.
-var phaseUPort int32
-
-func phaseUAddr(t *testing.T) string {
-	t.Helper()
-	for i := 0; i < 100; i++ {
-		port := 20700 + int(atomic.AddInt32(&phaseUPort, 1)%100)
-		addr := fmt.Sprintf("127.0.0.1:%d", port)
-		ln, err := net.Listen("tcp", addr)
-		if err != nil {
-			continue
-		}
-		ln.Close()
-		time.Sleep(20 * time.Millisecond)
-		return addr
-	}
-	t.Fatal("no free port in 20700-20799")
-	return ""
-}
 
 // pacedReader releases its payload one chunk per delay tick and then EOF, so
 // a transfer's wall-clock duration is paced by the reader and stays well
@@ -78,7 +55,7 @@ func TestHalfClosedStdioTransfer(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	addr := phaseUAddr(t)
+	addr := reserveAddr(t, phaseUBase)
 	dlog := &safeBuffer{}
 	dstout := &safeBuffer{}
 	// Immediate-EOF daemon stdin: the first Read returns io.EOF, so the
