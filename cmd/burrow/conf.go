@@ -327,12 +327,12 @@ var (
 	}
 	serverKeys = map[string]bool{
 		"endpoint": true, "ports": true, "host": true, "policy": true,
-		"clientid": true, "identityfile": true,
+		"clientid": true, "identityfile": true, "serverkey": true,
 		"rekey": true, "keepalive": true, "deadtimeout": true,
 	}
 	daemonKeys = map[string]bool{
 		"listen": true, "ports": true, "host": true, "policy": true,
-		"clientkeyfile": true, "tunqueue": true, "maxclients": true,
+		"clientkeyfile": true, "serverkeyfile": true, "tunqueue": true, "maxclients": true,
 		"shutdowntimeout": true, "rekeymax": true, "idletimeout": true,
 	}
 )
@@ -412,6 +412,14 @@ func LoadClientConf(path string) (*clientConf, error) {
 	} else {
 		return nil, fmt.Errorf("conf: %s: [Server].IdentityFile is required", path)
 	}
+	// Server.ServerKey: the pinned server identity public key the client
+	// verifies every v2 session against. The value is a path; its readability
+	// is checked when the flow loads it, like IdentityFile. It is required, but
+	// the required-check runs last so a conf that omits several keys reports
+	// the first structural problem first, matching the other key checks.
+	if k, ok := server.get("ServerKey"); ok {
+		cc.auth.serverKey = k.value
+	}
 
 	// Server.Rekey / Keepalive / DeadTimeout (dial side lifecycle).
 	if d, line, ok, derr := getDuration(server, "Rekey"); ok {
@@ -490,6 +498,12 @@ func LoadClientConf(path string) (*clientConf, error) {
 		return nil, err
 	}
 
+	// Server.ServerKey is required (checked last so structural and earlier key
+	// errors win, matching the other key checks' precedence).
+	if cc.auth.serverKey == "" {
+		return nil, fmt.Errorf("conf: %s: [Server].ServerKey is required", path)
+	}
+
 	return cc, nil
 }
 
@@ -563,6 +577,14 @@ func LoadServerConf(path string) (*serverConf, error) {
 		sc.auth.clientKeyFile = k.value
 	} else {
 		return nil, fmt.Errorf("conf: %s: [Daemon].ClientKeyFile is required", path)
+	}
+
+	// Daemon.ServerKeyFile: the server identity seed the daemon signs every v2
+	// session's proof with. A path; readability checked when the flow loads it,
+	// like ClientKeyFile. Required, but the required-check runs last so the
+	// other key checks keep their precedence.
+	if k, ok := daemon.get("ServerKeyFile"); ok {
+		sc.auth.serverKeyFile = k.value
 	}
 
 	// Daemon.TunQueue (default 256; range 16..4096, same as --tun-queue at
@@ -682,6 +704,12 @@ func LoadServerConf(path string) (*serverConf, error) {
 	// Reuse validateLifecycle for the serve-side durations.
 	if err := validateLifecycle("serve", "v2", sc.life); err != nil {
 		return nil, err
+	}
+
+	// Daemon.ServerKeyFile is required (checked last so the other key checks
+	// keep their precedence).
+	if sc.auth.serverKeyFile == "" {
+		return nil, fmt.Errorf("conf: %s: [Daemon].ServerKeyFile is required", path)
 	}
 
 	return sc, nil

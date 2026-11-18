@@ -344,6 +344,12 @@ func upClient(ctx context.Context, cc *clientConf, stdout, stderr io.Writer,
 	if len(identitySeed) != ed25519.SeedSize {
 		return fmt.Errorf("burrow: --identity-file must hold exactly %d bytes, got %d", ed25519.SeedSize, len(identitySeed))
 	}
+	// The conf path always pins the server identity: [Server].ServerKey is a
+	// required key, so this pin is always present and every session is verified.
+	serverPublicKey, err := loadServerPublicKey(cc.auth.serverKey)
+	if err != nil {
+		return err
+	}
 
 	if resolveEgress == nil {
 		resolveEgress = defaultEgress
@@ -363,15 +369,19 @@ func upClient(ctx context.Context, cc *clientConf, stdout, stderr io.Writer,
 		authTimeout = upAuthTimeout
 	}
 	sess, err := auth.ClientEstablish(ctx, nc, auth.ClientConfig{
-		ClientID:       cc.auth.clientID,
-		PrivateKeySeed: identitySeed,
-		Timeout:        authTimeout,
-		Mode:           "packet",
+		ClientID:        cc.auth.clientID,
+		PrivateKeySeed:  identitySeed,
+		Timeout:         authTimeout,
+		Mode:            "packet",
+		ServerPublicKey: serverPublicKey,
 	})
 	if err != nil {
 		_ = nc.Close()
 		return fmt.Errorf("auth: %w", err)
 	}
+	// The conf path always pins, so this reports verified; the same exact line
+	// form is shared with the flag path (one line per session, fingerprint only).
+	clientIdentityLog(stderr, sess)
 	c, err := tunnel.NewConnWithPolicy(nc, tunnel.NewPolicy(), cc.shared.policy, sess.Seed, true)
 	auth.Zeroize(sess)
 	if err != nil {
@@ -634,6 +644,16 @@ func upServer(ctx context.Context, stdin io.Reader, sc *serverConf, stdout, stde
 		}
 	}
 
+	// The server identity seed loads before any bind or mutation, like the key
+	// ring: a missing or malformed [Daemon].ServerKeyFile must not leave a
+	// configured device behind. The fingerprint is identity, not secret, so it
+	// is logged once here; the seed itself never appears.
+	serverKeySeed, serverPub, err := loadServerKeySeed(sc.auth.serverKeyFile)
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(stderr, "daemon server-key fingerprint=%s\n", auth.IdentityFingerprint(serverPub))
+
 	addrStr := sc.address.String()
 	if dryRun {
 		fmt.Fprintf(stdout, "up[dry-run]: tun=%s address=%s mtu=%d\n", sc.tun.name, addrStr, sc.mtu)
@@ -682,22 +702,23 @@ func upServer(ctx context.Context, stdin io.Reader, sc *serverConf, stdout, stde
 		authTimeout = upAuthTimeout
 	}
 	runner := &daemonRunner{
-		registry:     daemon.NewRegistry(sc.daemon.maxClients),
-		conns:        make(map[string]io.Closer),
-		policy:       sc.shared.policy,
-		mtu:          sc.mtu,
-		readTimeout:  sc.shared.readTimeout,
-		writeTimeout: sc.shared.writeTimeout,
-		keyRing:      keyRing,
-		authTimeout:  authTimeout,
-		evidenceFile: sc.shared.evidenceFile,
-		lf:           sc.life,
-		prefix:       sc.address.Bits(),
-		packetSrv:    packetSrv,
-		ctx:          ctx,
-		stdin:        &lockedReader{r: stdin},
-		stdout:       &lockedWriter{w: stdout},
-		log:          &lockedWriter{w: stderr},
+		registry:      daemon.NewRegistry(sc.daemon.maxClients),
+		conns:         make(map[string]io.Closer),
+		policy:        sc.shared.policy,
+		mtu:           sc.mtu,
+		readTimeout:   sc.shared.readTimeout,
+		writeTimeout:  sc.shared.writeTimeout,
+		keyRing:       keyRing,
+		serverKeySeed: serverKeySeed,
+		authTimeout:   authTimeout,
+		evidenceFile:  sc.shared.evidenceFile,
+		lf:            sc.life,
+		prefix:        sc.address.Bits(),
+		packetSrv:     packetSrv,
+		ctx:           ctx,
+		stdin:         &lockedReader{r: stdin},
+		stdout:        &lockedWriter{w: stdout},
+		log:           &lockedWriter{w: stderr},
 	}
 
 	// Same startup warning as the flag-path daemon: an idle-timeout below 3x

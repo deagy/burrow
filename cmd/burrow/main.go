@@ -139,6 +139,12 @@ type authFlags struct {
 	clientKeyFile string
 	clientID      string
 	identityFile  string
+	// serverKeyFile is the daemon's server identity seed path (--server-key-file,
+	// required with --handshake v2 serve).
+	serverKeyFile string
+	// serverKey is the dial side's pinned server identity public key path
+	// (--server-key, optional on the flag path).
+	serverKey string
 }
 
 // endpointFlags holds the flags that say where a tunnel side listens or
@@ -243,6 +249,7 @@ func newRootCommand(ctx context.Context, stdin io.Reader, stdout, stderr io.Writ
 		newSeedSourceCommand(ctx, shared, stderr),
 		newKeygenCommand(stderr),
 		newIdentityKeygenCommand(stderr),
+		newServerKeygenCommand(stderr),
 	)
 	return root
 }
@@ -294,6 +301,7 @@ required. Legacy seed flags are rejected under v2.`,
 	fl.IntVar(&df.maxClients, "max-clients", 64, "maximum concurrent sessions in daemon mode (0 = unlimited)")
 	fl.DurationVar(&df.shutdownTimeout, "shutdown-timeout", 10*time.Second, "how long the daemon waits for the active sessions to drain before it force-closes them")
 	fl.StringVar(&af.clientKeyFile, "client-key-file", "", "path to clients.json key ring (required for --handshake v2)")
+	fl.StringVar(&af.serverKeyFile, "server-key-file", "", "path to the 32-byte Ed25519 server identity seed for --handshake v2 (required)")
 	fl.StringVar(&tf.name, "tun", "", "enable the packet plane on a TUN device with this name (--handshake v2 daemon)")
 	fl.IntVar(&tf.queue, "tun-queue", 256, "per-client packet queue length for --tun (16..4096)")
 	fl.StringVar(&tf.upCmd, "up-cmd", "", "shell command run after the TUN opens and before traffic (needs --tun)")
@@ -340,6 +348,7 @@ under v2.`,
 	fl.StringVar(&ep.host, "host", "127.0.0.1", "host for the port pool")
 	fl.StringVar(&af.clientID, "client-id", "", "client identity for --handshake v2 (1..64 bytes; required)")
 	fl.StringVar(&af.identityFile, "identity-file", "", "path to a 32-byte Ed25519 private seed for --handshake v2 (required)")
+	fl.StringVar(&af.serverKey, "server-key", "", "path to the pinned server identity public key for --handshake v2 (optional; without it the session logs the fingerprint unpinned)")
 	fl.StringVar(&tf.name, "tun", "", "client TUN device name; enables the packet plane (--handshake v2)")
 	fl.StringVar(&tf.upCmd, "up-cmd", "", "shell command run after the TUN opens and before traffic (needs --tun)")
 	fl.StringVar(&tf.downCmd, "down-cmd", "", "shell command run before the TUN closes (needs --tun)")
@@ -421,6 +430,14 @@ func runTunnel(ctx context.Context, mode string, shared *tunnelFlags, ep *endpoi
 	if shared.handshake == "v1" &&
 		(af.clientKeyFile != "" || af.clientID != "" || af.identityFile != "") {
 		return fmt.Errorf("burrow: auth flags (--client-key-file, --client-id, --identity-file) require --handshake v2")
+	}
+	// The Phase R server-identity flags are v2-only too, but they get their own
+	// message naming the flag, as the spec's CLI contract requires.
+	if shared.handshake == "v1" && af.serverKeyFile != "" {
+		return fmt.Errorf("burrow: --server-key-file requires --handshake v2")
+	}
+	if shared.handshake == "v1" && af.serverKey != "" {
+		return fmt.Errorf("burrow: --server-key requires --handshake v2")
 	}
 
 	// Phase P lifecycle flags follow the same rule and the same position:
@@ -508,6 +525,9 @@ func runTunnel(ctx context.Context, mode string, shared *tunnelFlags, ep *endpoi
 			if af.clientKeyFile == "" {
 				return fmt.Errorf("burrow: --handshake v2 serve requires --client-key-file")
 			}
+			if af.serverKeyFile == "" {
+				return fmt.Errorf("burrow: --handshake v2 serve requires --server-key-file")
+			}
 		}
 		if mode == "dial" {
 			if af.clientID == "" {
@@ -545,7 +565,7 @@ func runTunnel(ctx context.Context, mode string, shared *tunnelFlags, ep *endpoi
 		if df != nil && df.daemon {
 			if shared.handshake == "v2" {
 				return serveDaemonAuth(ctx, ep.addr, pool, policy, shared.net, shared.mtu,
-					shared.readTimeout, shared.writeTimeout, af.clientKeyFile, shared.authTimeout,
+					shared.readTimeout, shared.writeTimeout, af.clientKeyFile, af.serverKeyFile, shared.authTimeout,
 					shared.evidenceFile, df.maxClients, df.shutdownTimeout, tf, lf, stdin, stdout, stderr)
 			}
 			return serveDaemon(ctx, ep.addr, pool, shared.policy, shared.net, shared.mtu,
@@ -556,7 +576,7 @@ func runTunnel(ctx context.Context, mode string, shared *tunnelFlags, ep *endpoi
 	case "dial":
 		if shared.handshake == "v2" {
 			return dialAuth(ctx, ep.addr, pool, shared.dialTimeout, policy, shared.net, shared.mtu,
-				shared.readTimeout, shared.writeTimeout, af.clientID, af.identityFile,
+				shared.readTimeout, shared.writeTimeout, af.clientID, af.identityFile, af.serverKey,
 				shared.authTimeout, tf, lf, stdin, stdout, stderr)
 		}
 		return dial(ctx, ep.addr, pool, shared.dialTimeout, shared.policy, shared.net, shared.mtu, shared.readTimeout, shared.writeTimeout, seed, stdin, stdout, stderr)
@@ -703,9 +723,13 @@ type daemonRunner struct {
 
 	// v2 daemon state: the pinned key ring, the auth-exchange timeout, and the
 	// optional per-session evidence file.
-	keyRing      *auth.KeyRing
-	authTimeout  time.Duration
-	evidenceFile string
+	keyRing *auth.KeyRing
+	// serverKeySeed is the 32-byte Ed25519 seed of the daemon's server identity
+	// key, loaded once at startup and used to sign every session's identity
+	// proof. It is secret and never logged (only its fingerprint is).
+	serverKeySeed []byte
+	authTimeout   time.Duration
+	evidenceFile  string
 	// lf carries the v2 lifecycle policy (--rekey-max, --idle-timeout).
 	// Every v2 session monitor reads it; v1 sessions never see it.
 	lf *lifecycleFlags
@@ -812,12 +836,20 @@ func serveDaemon(ctx context.Context, addr string, pool []string, policy, netNam
 // ring, accepts raw connections, authenticates each one, then wraps the
 // authenticated stream in the tunnel Conn and serves it like a daemon session.
 func serveDaemonAuth(ctx context.Context, addr string, pool []string, policy, netName string, mtu int,
-	readTimeout, writeTimeout time.Duration, clientKeyFile string, authTimeout time.Duration,
+	readTimeout, writeTimeout time.Duration, clientKeyFile, serverKeyFile string, authTimeout time.Duration,
 	evidenceFile string, maxClients int, shutdownTimeout time.Duration, tf *tunFlags, lf *lifecycleFlags, stdin io.Reader, stdout, stderr io.Writer) error {
 	keyRing, err := auth.LoadKeyRing(clientKeyFile)
 	if err != nil {
 		return err
 	}
+	// Load the server identity seed before anything binds: a missing or
+	// malformed key is a startup failure, never a half-bound listener. The
+	// fingerprint is identity, not secret, so it is logged once here.
+	serverKeySeed, serverPub, err := loadServerKeySeed(serverKeyFile)
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(stderr, "daemon server-key fingerprint=%s\n", auth.IdentityFingerprint(serverPub))
 	packetMode := tf != nil && tf.name != ""
 	if packetMode {
 		// Step 1: every client needs a tun_ip, checked before anything binds.
@@ -836,20 +868,21 @@ func serveDaemonAuth(ctx context.Context, addr string, pool []string, policy, ne
 	}
 
 	runner := &daemonRunner{
-		registry:     daemon.NewRegistry(maxClients),
-		conns:        make(map[string]io.Closer),
-		policy:       policy,
-		mtu:          mtu,
-		readTimeout:  readTimeout,
-		writeTimeout: writeTimeout,
-		keyRing:      keyRing,
-		authTimeout:  authTimeout,
-		evidenceFile: evidenceFile,
-		lf:           lf,
-		ctx:          ctx,
-		stdin:        &lockedReader{r: stdin},
-		stdout:       &lockedWriter{w: stdout},
-		log:          &lockedWriter{w: stderr},
+		registry:      daemon.NewRegistry(maxClients),
+		conns:         make(map[string]io.Closer),
+		policy:        policy,
+		mtu:           mtu,
+		readTimeout:   readTimeout,
+		writeTimeout:  writeTimeout,
+		keyRing:       keyRing,
+		serverKeySeed: serverKeySeed,
+		authTimeout:   authTimeout,
+		evidenceFile:  evidenceFile,
+		lf:            lf,
+		ctx:           ctx,
+		stdin:         &lockedReader{r: stdin},
+		stdout:        &lockedWriter{w: stdout},
+		log:           &lockedWriter{w: stderr},
 	}
 
 	if packetMode {
@@ -953,9 +986,10 @@ func (r *daemonRunner) handlerAuth(nc net.Conn) error {
 		plane = "packet"
 	}
 	sess, err := auth.ServerEstablish(r.ctx, nc, auth.ServerConfig{
-		KeyRing: r.keyRing,
-		Timeout: r.authTimeout,
-		Plane:   plane,
+		KeyRing:              r.keyRing,
+		Timeout:              r.authTimeout,
+		Plane:                plane,
+		ServerPrivateKeySeed: r.serverKeySeed,
 	})
 	if err != nil {
 		r.untrack(id)
@@ -1391,10 +1425,23 @@ func newDaemonSessionID() string {
 	return newSessionID()
 }
 
+// clientIdentityLog writes the single per-session server-identity line that
+// both v2 client paths emit after the server proof verifies (before the tunnel
+// handshake). The form is pinned exactly: verified when a configured pin
+// matched, unpinned when no pin was configured. Only the fingerprint appears;
+// no raw key or seed material is ever logged.
+func clientIdentityLog(w io.Writer, sess *auth.Session) {
+	state := "unpinned"
+	if sess.ServerIdentityVerified {
+		state = "verified"
+	}
+	fmt.Fprintf(w, "server identity=%s fingerprint=%s\n", state, sess.ServerIdentityFingerprint)
+}
+
 // dialAuth runs the v2 connecting side: raw dial, Ed25519/ML-KEM auth exchange,
 // then the existing tunnel handshake and stdio forwarding over the derived seed.
 func dialAuth(ctx context.Context, addr string, pool []string, dialTimeout time.Duration, policy, netName string, mtu int,
-	readTimeout, writeTimeout time.Duration, clientID, identityFile string, authTimeout time.Duration, tf *tunFlags,
+	readTimeout, writeTimeout time.Duration, clientID, identityFile, serverKeyFile string, authTimeout time.Duration, tf *tunFlags,
 	lf *lifecycleFlags, stdin io.Reader, stdout, stderr io.Writer) error {
 	packetMode := tf != nil && tf.name != ""
 	identitySeed, err := os.ReadFile(identityFile)
@@ -1403,6 +1450,15 @@ func dialAuth(ctx context.Context, addr string, pool []string, dialTimeout time.
 	}
 	if len(identitySeed) != ed25519.SeedSize {
 		return fmt.Errorf("burrow: --identity-file must hold exactly %d bytes, got %d", ed25519.SeedSize, len(identitySeed))
+	}
+	// The pinned server public key is optional on the flag path. It is loaded
+	// before the socket opens so a malformed pin fails like a malformed identity.
+	var serverPublicKey []byte
+	if serverKeyFile != "" {
+		serverPublicKey, err = loadServerPublicKey(serverKeyFile)
+		if err != nil {
+			return err
+		}
 	}
 
 	var nc net.Conn
@@ -1429,15 +1485,20 @@ func dialAuth(ctx context.Context, addr string, pool []string, dialTimeout time.
 	}
 
 	sess, err := auth.ClientEstablish(ctx, nc, auth.ClientConfig{
-		ClientID:       clientID,
-		PrivateKeySeed: identitySeed,
-		Timeout:        authTimeout,
-		Mode:           map[bool]string{true: "packet", false: ""}[packetMode],
+		ClientID:        clientID,
+		PrivateKeySeed:  identitySeed,
+		Timeout:         authTimeout,
+		Mode:            map[bool]string{true: "packet", false: ""}[packetMode],
+		ServerPublicKey: serverPublicKey,
 	})
 	if err != nil {
 		_ = nc.Close()
 		return fmt.Errorf("auth: %w", err)
 	}
+	// One session line, exactly, on every v2 client path: the proof was
+	// verified before the tunnel handshake. The fingerprint is identity; no raw
+	// key or seed is ever logged.
+	clientIdentityLog(stderr, sess)
 
 	c, err := tunnel.NewConnWithPolicy(nc, tunnel.NewPolicy(), policy, sess.Seed, true)
 	auth.Zeroize(sess)

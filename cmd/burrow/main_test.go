@@ -2054,10 +2054,18 @@ func writeClientsFile(t *testing.T, path string, ids ...testIdentity) {
 // that answer asks and pings) stay alive for the whole run.
 func startAuthDaemonStdin(t *testing.T, ctx context.Context, addr, clientsPath string, args []string, stdin io.Reader, stdout, stderr io.Writer) <-chan error {
 	t.Helper()
-	full := append([]string{
+	full := []string{
 		"serve", "--daemon", "--handshake", "v2", "--addr", addr, "--net", "tcp",
 		"--client-key-file", clientsPath,
-	}, args...)
+	}
+	// v2 serve requires a server key. Callers that pin a specific identity (the
+	// up flows) pass --server-key-file in args; otherwise mint a throwaway so
+	// the unpinned path stays exercised.
+	if !containsFlag(args, "--server-key-file") {
+		sk := makeTestServerKey(t, t.TempDir())
+		full = append(full, "--server-key-file", sk.seedPath)
+	}
+	full = append(full, args...)
 	done := make(chan error, 1)
 	go func() {
 		done <- runContext(ctx, full, stdin, stdout, stderr)
@@ -2070,6 +2078,17 @@ func startAuthDaemonStdin(t *testing.T, ctx context.Context, addr, clientsPath s
 func startAuthDaemon(t *testing.T, ctx context.Context, addr, clientsPath string, args []string, stdout, stderr io.Writer) <-chan error {
 	t.Helper()
 	return startAuthDaemonStdin(t, ctx, addr, clientsPath, args, strings.NewReader(""), stdout, stderr)
+}
+
+// containsFlag reports whether args already names the given flag, so the
+// daemon helper does not append a duplicate --server-key-file.
+func containsFlag(args []string, flag string) bool {
+	for _, a := range args {
+		if a == flag || strings.HasPrefix(a, flag+"=") {
+			return true
+		}
+	}
+	return false
 }
 
 // dialAuthConn connects to a v2 daemon, runs the auth exchange and the tunnel
@@ -2764,6 +2783,7 @@ func TestTunHookValidation(t *testing.T) {
 	writeTunClients(t, clients, []testIdentity{alice}, []string{"10.77.0.2"})
 	noIP := filepath.Join(dir, "noip.json")
 	writeClientsFile(t, noIP, alice)
+	sk := makeTestServerKey(t, dir)
 	addr := "127.0.0.1:20150"
 	base := []string{"serve", "--daemon", "--handshake", "v2", "--addr", addr, "--client-key-file", clients}
 
@@ -2781,7 +2801,7 @@ func TestTunHookValidation(t *testing.T) {
 		{"tun without key file", []string{"serve", "--daemon", "--handshake", "v2", "--addr", addr, "--tun", "t0"}, "--tun"},
 		{"bad tun name", append(append([]string{}, base...), "--tun", "bad name"), "--tun"},
 		{"mtu zero", append(append([]string{}, base...), "--tun", "t0", "--mtu", "0"), "--mtu"},
-		{"key ring without tun_ip", []string{"serve", "--daemon", "--handshake", "v2", "--addr", addr, "--client-key-file", noIP, "--tun", "t0"}, "--tun"},
+		{"key ring without tun_ip", []string{"serve", "--daemon", "--handshake", "v2", "--addr", addr, "--client-key-file", noIP, "--server-key-file", sk.seedPath, "--tun", "t0"}, "--tun"},
 		{"dial up without tun", []string{"dial", "--handshake", "v2", "--addr", addr, "--client-id", "alice", "--identity-file", alice.seedPath, "--up-cmd", "true"}, "--up-cmd"},
 	}
 	for _, tc := range cases {
@@ -3091,6 +3111,7 @@ func TestTunHookLifecycle(t *testing.T) {
 	alice := makeTestIdentity(t, dir, "alice")
 	clients := filepath.Join(dir, "clients.json")
 	writeTunClients(t, clients, []testIdentity{alice}, []string{"10.77.0.2"})
+	sk := makeTestServerKey(t, dir)
 	script := func(name, body string) string {
 		p := filepath.Join(dir, name)
 		if err := os.WriteFile(p, []byte("#!/bin/sh\n"+body+"\n"), 0o700); err != nil {
@@ -3141,7 +3162,7 @@ func TestTunHookLifecycle(t *testing.T) {
 		addr := phaseOAddr(t)
 		stderr := &safeBuffer{}
 		err := runContext(context.Background(), []string{"serve", "--daemon", "--handshake", "v2", "--addr", addr,
-			"--net", "tcp", "--client-key-file", clients, "--tun", "srv0", "--up-cmd", up},
+			"--net", "tcp", "--client-key-file", clients, "--server-key-file", sk.seedPath, "--tun", "srv0", "--up-cmd", up},
 			strings.NewReader(""), io.Discard, stderr)
 		if err == nil || !strings.Contains(err.Error(), "up hook") {
 			t.Fatalf("err = %v", err)
@@ -3206,6 +3227,7 @@ func startHalfOpenV2Server(t *testing.T, ctx context.Context, addr, clientsPath 
 	if err != nil {
 		t.Fatalf("load key ring: %v", err)
 	}
+	sk := makeTestServerKey(t, t.TempDir())
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		t.Fatalf("listen: %v", err)
@@ -3221,7 +3243,7 @@ func startHalfOpenV2Server(t *testing.T, ctx context.Context, addr, clientsPath 
 		}
 		go func() {
 			defer nc.Close()
-			sess, err := auth.ServerEstablish(ctx, nc, auth.ServerConfig{KeyRing: keyRing, Timeout: 5 * time.Second})
+			sess, err := auth.ServerEstablish(ctx, nc, auth.ServerConfig{KeyRing: keyRing, Timeout: 5 * time.Second, ServerPrivateKeySeed: sk.seed})
 			if err != nil {
 				return
 			}

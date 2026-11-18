@@ -583,6 +583,7 @@ func startNetinfoV2Server(t *testing.T, ctx context.Context, addr, clientsPath s
 	if err != nil {
 		t.Fatalf("load key ring: %v", err)
 	}
+	sk := makeTestServerKey(t, t.TempDir())
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		t.Fatalf("listen: %v", err)
@@ -599,7 +600,7 @@ func startNetinfoV2Server(t *testing.T, ctx context.Context, addr, clientsPath s
 			}
 			go func() {
 				defer nc.Close()
-				sess, err := auth.ServerEstablish(ctx, nc, auth.ServerConfig{KeyRing: keyRing, Timeout: 5 * time.Second, Plane: "packet"})
+				sess, err := auth.ServerEstablish(ctx, nc, auth.ServerConfig{KeyRing: keyRing, Timeout: 5 * time.Second, Plane: "packet", ServerPrivateKeySeed: sk.seed})
 				if err != nil {
 					return
 				}

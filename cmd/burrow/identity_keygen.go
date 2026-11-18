@@ -3,12 +3,12 @@ package main
 import (
 	"crypto/ed25519"
 	"crypto/rand"
-	"crypto/sha512"
 	"encoding/hex"
 	"fmt"
 	"io"
 	"os"
 
+	"github.com/deagy/burrow/auth"
 	"github.com/spf13/cobra"
 )
 
@@ -73,7 +73,7 @@ func runIdentityKeygen(opts *identityKeygenOptions, stderr io.Writer) error {
 	}
 	privateKey := ed25519.NewKeyFromSeed(seed)
 	publicKey := privateKey.Public().(ed25519.PublicKey)
-	fingerprint := sha512.Sum384(publicKey)
+	fingerprint := auth.IdentityFingerprint(publicKey)
 
 	if err := os.WriteFile(opts.out, seed, 0o600); err != nil {
 		return fmt.Errorf("burrow: write private seed: %w", err)
@@ -91,7 +91,7 @@ func runIdentityKeygen(opts *identityKeygenOptions, stderr io.Writer) error {
 	}
 
 	// The log names the id and the fingerprint. It never names the seed.
-	fmt.Fprintf(stderr, "id=%s fingerprint=%s\n", opts.id, hex.EncodeToString(fingerprint[:]))
+	fmt.Fprintf(stderr, "id=%s fingerprint=%s\n", opts.id, fingerprint)
 	return nil
 }
 

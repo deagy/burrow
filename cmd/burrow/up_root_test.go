@@ -137,6 +137,9 @@ func TestUpRealIPCommands(t *testing.T) {
 	alice := makeTestIdentity(t, dir, "alice")
 	clients := filepath.Join(dir, "clients.json")
 	writeTunClients(t, clients, []testIdentity{alice}, []string{cliIP})
+	// One server identity shared by both confs: the daemon signs with the seed,
+	// the client pins the public key, so the session verifies.
+	sk := makeTestServerKey(t, dir)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -145,7 +148,7 @@ func TestUpRealIPCommands(t *testing.T) {
 	// Server: [Interface] Tun/Address/MTU + [Daemon] Listen/ClientKeyFile.
 	// The up_test.go writers hardcode srv0/cli0, so the root test writes its
 	// own confs with its own device names.
-	srvConf := writeRootServerConf(t, dir, srvName, addr, srvCIDR, clients)
+	srvConf := writeRootServerConf(t, dir, srvName, addr, srvCIDR, clients, sk.seedPath)
 	srvOut := &safeBuffer{}
 	srvDone := make(chan error, 1)
 	go func() {
@@ -176,7 +179,7 @@ func TestUpRealIPCommands(t *testing.T) {
 	// IdentityFile. AllowedIPs pins the route set explicitly so no default
 	// route touches the host stack: a real main-table `default dev <tun>`
 	// would race the machine's own default route.
-	cliConf := writeRootClientConf(t, dir, cliName, addr, alice.seedPath, "AllowedIPs = "+cliCIDR)
+	cliConf := writeRootClientConf(t, dir, cliName, addr, alice.seedPath, sk.pubPath, "AllowedIPs = "+cliCIDR)
 	cliOut := &safeBuffer{}
 	cctx, cliCancel := context.WithCancel(ctx)
 	cliDone := make(chan error, 1)
@@ -280,17 +283,17 @@ func mustLoadClient(t *testing.T, path string) *clientConf {
 
 // writeRootServerConf / writeRootClientConf write confs under the test's own
 // device names, which the shared up_test.go writers cannot request.
-func writeRootServerConf(t *testing.T, dir, tunName, addr, cidr, clientsPath string) string {
+func writeRootServerConf(t *testing.T, dir, tunName, addr, cidr, clientsPath, serverKeyFilePath string) string {
 	t.Helper()
 	p := filepath.Join(dir, fmt.Sprintf("root-server-%d.conf", atomic.AddInt32(&upConfSeq, 1)))
-	body := fmt.Sprintf("[Interface]\nTun = %s\nAddress = %s\nMTU = 1420\n[Daemon]\nListen = %s\nClientKeyFile = %s\n", tunName, cidr, addr, clientsPath)
+	body := fmt.Sprintf("[Interface]\nTun = %s\nAddress = %s\nMTU = 1420\n[Daemon]\nListen = %s\nClientKeyFile = %s\nServerKeyFile = %s\n", tunName, cidr, addr, clientsPath, serverKeyFilePath)
 	if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	return p
 }
 
-func writeRootClientConf(t *testing.T, dir, tunName, addr, identityFile string, ifaceLines ...string) string {
+func writeRootClientConf(t *testing.T, dir, tunName, addr, identityFile, serverKeyPath string, ifaceLines ...string) string {
 	t.Helper()
 	p := filepath.Join(dir, fmt.Sprintf("root-client-%d.conf", atomic.AddInt32(&upConfSeq, 1)))
 	var b strings.Builder
@@ -302,6 +305,7 @@ func writeRootClientConf(t *testing.T, dir, tunName, addr, identityFile string, 
 	fmt.Fprintf(&b, "Endpoint = %s\n", addr)
 	b.WriteString("ClientID = alice\n")
 	fmt.Fprintf(&b, "IdentityFile = %s\n", identityFile)
+	fmt.Fprintf(&b, "ServerKey = %s\n", serverKeyPath)
 	if err := os.WriteFile(p, []byte(b.String()), 0o600); err != nil {
 		t.Fatal(err)
 	}

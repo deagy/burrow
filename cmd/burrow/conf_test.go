@@ -32,6 +32,7 @@ Endpoint = 198.51.100.1:5000
 Policy = otp
 ClientID = alice
 IdentityFile = /keys/alice.key
+ServerKey = /keys/server.pub
 Rekey = 1h
 Keepalive = 30s
 DeadTimeout = 90s
@@ -48,6 +49,7 @@ DownCmd = route del default gw 10.0.0.1
 Listen = 0.0.0.0:5000
 Policy = aesgcm
 ClientKeyFile = /keys/clients.json
+ServerKeyFile = /keys/server.key
 TunQueue = 512
 MaxClients = 32
 ShutdownTimeout = 15s
@@ -66,6 +68,7 @@ DownCmd = down burrow0
 Endpoint = 198.51.100.1:5000
 ClientID = alice
 IdentityFile = /keys/alice.key
+ServerKey = /keys/server.pub
 
 [Interface]
 Tun = burrow0
@@ -74,6 +77,7 @@ Tun = burrow0
 	const serverDefaults = `[Daemon]
 Listen = 0.0.0.0:5000
 ClientKeyFile = /keys/clients.json
+ServerKeyFile = /keys/server.key
 
 [Interface]
 Tun = burrow0
@@ -107,6 +111,9 @@ Address = 10.77.0.1/24
 				}
 				if cc.auth.identityFile != "/keys/alice.key" {
 					t.Errorf("identityFile = %q", cc.auth.identityFile)
+				}
+				if cc.auth.serverKey != "/keys/server.pub" {
+					t.Errorf("serverKey = %q", cc.auth.serverKey)
 				}
 				if cc.life.rekey != time.Hour {
 					t.Errorf("rekey = %s, want 1h", cc.life.rekey)
@@ -155,6 +162,9 @@ Address = 10.77.0.1/24
 				}
 				if sc.auth.clientKeyFile != "/keys/clients.json" {
 					t.Errorf("clientKeyFile = %q", sc.auth.clientKeyFile)
+				}
+				if sc.auth.serverKeyFile != "/keys/server.key" {
+					t.Errorf("serverKeyFile = %q", sc.auth.serverKeyFile)
 				}
 				if sc.tun.queue != 512 {
 					t.Errorf("tun.queue = %d, want 512", sc.tun.queue)
@@ -316,6 +326,11 @@ func TestConfValidation(t *testing.T) {
 			load: clientLoad, wantErr: true, errSubstr: "IdentityFile is required",
 		},
 		{
+			name: "client missing serverkey",
+			conf: "[Server]\nEndpoint = a:5000\nClientID = alice\nIdentityFile = k\n[Interface]\nTun = t\n",
+			load: clientLoad, wantErr: true, errSubstr: "ServerKey is required",
+		},
+		{
 			name: "client missing tun",
 			conf: "[Server]\nEndpoint = a:5000\nClientID = alice\nIdentityFile = k\n[Interface]\nAddress = 10.77.0.2\n",
 			load: clientLoad, wantErr: true, errSubstr: "Tun is required",
@@ -371,6 +386,11 @@ func TestConfValidation(t *testing.T) {
 			load: serverLoad, wantErr: true, errSubstr: "ClientKeyFile is required",
 		},
 		{
+			name: "server missing serverkeyfile",
+			conf: "[Daemon]\nListen = b:5000\nClientKeyFile = c\n[Interface]\nTun = t\nAddress = 10.77.0.1/24\n",
+			load: serverLoad, wantErr: true, errSubstr: "ServerKeyFile is required",
+		},
+		{
 			name: "server missing tun",
 			conf: "[Daemon]\nListen = b:5000\nClientKeyFile = c\n[Interface]\nAddress = 10.77.0.1/24\n",
 			load: serverLoad, wantErr: true, errSubstr: "Tun is required",
@@ -399,7 +419,7 @@ func TestConfValidation(t *testing.T) {
 			// wg-quick semantics: a device address may carry a non-zero host part
 			// (the server's own address on its network), so 10.77.0.99/24 is valid.
 			name: "server host-bits address accepted",
-			conf: "[Daemon]\nListen = b:5000\nClientKeyFile = c\n[Interface]\nTun = t\nAddress = 10.77.0.99/24\n",
+			conf: "[Daemon]\nListen = b:5000\nClientKeyFile = c\nServerKeyFile = c\n[Interface]\nTun = t\nAddress = 10.77.0.99/24\n",
 			load: serverLoad, wantErr: false,
 		},
 		{
@@ -516,6 +536,7 @@ func TestConfComments(t *testing.T) {
 Endpoint = 198.51.100.1:5000
 ClientID = alice
 IdentityFile = /keys/alice.key
+ServerKey = /keys/server.pub
 [Interface]
 Tun = burrow0
 UpCmd = route add default gw 10.0.0.1 # keep the hash
@@ -532,7 +553,7 @@ UpCmd = route add default gw 10.0.0.1 # keep the hash
 
 // TestConfCRLF verifies CRLF line endings are tolerated.
 func TestConfCRLF(t *testing.T) {
-	conf := "[Server]\r\nEndpoint = 198.51.100.1:5000\r\nClientID = alice\r\nIdentityFile = /keys/alice.key\r\n[Interface]\r\nTun = burrow0\r\n"
+	conf := "[Server]\r\nEndpoint = 198.51.100.1:5000\r\nClientID = alice\r\nIdentityFile = /keys/alice.key\r\nServerKey = /keys/server.pub\r\n[Interface]\r\nTun = burrow0\r\n"
 	path := writeConf(t, "test.conf", conf)
 	cc, err := LoadClientConf(path)
 	if err != nil {
@@ -557,7 +578,7 @@ func TestConfOversized(t *testing.T) {
 
 // TestConfCaseInsensitive verifies keys are matched case-insensitively.
 func TestConfCaseInsensitive(t *testing.T) {
-	conf := "[server]\nENDPOINT = 198.51.100.1:5000\nclientid = alice\nIDENTITYFILE = /keys/alice.key\n[interface]\nTUN = burrow0\n"
+	conf := "[server]\nENDPOINT = 198.51.100.1:5000\nclientid = alice\nIDENTITYFILE = /keys/alice.key\nSERVERKEY = /keys/server.pub\n[interface]\nTUN = burrow0\n"
 	path := writeConf(t, "test.conf", conf)
 	cc, err := LoadClientConf(path)
 	if err != nil {

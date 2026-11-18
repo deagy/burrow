@@ -37,8 +37,10 @@ func (o *tunOpener) open(name string) (tunDevice, error) {
 	return o.dev, nil
 }
 
-// writeUpClientConf writes a client conf and returns its path.
-func writeUpClientConf(t *testing.T, dir, addr, identityFile string, ifaceLines ...string) string {
+// writeUpClientConf writes a client conf (with a pinned [Server].ServerKey)
+// and returns its path. serverKeyPath is the raw public key file the client
+// pins; it must match the daemon the test pairs this conf with.
+func writeUpClientConf(t *testing.T, dir, addr, identityFile, serverKeyPath string, ifaceLines ...string) string {
 	t.Helper()
 	p := filepath.Join(dir, fmt.Sprintf("client-%d.conf", atomic.AddInt32(&upConfSeq, 1)))
 	var b strings.Builder
@@ -51,6 +53,7 @@ func writeUpClientConf(t *testing.T, dir, addr, identityFile string, ifaceLines 
 	fmt.Fprintf(&b, "Endpoint = %s\n", addr)
 	b.WriteString("ClientID = alice\n")
 	fmt.Fprintf(&b, "IdentityFile = %s\n", identityFile)
+	fmt.Fprintf(&b, "ServerKey = %s\n", serverKeyPath)
 	if err := os.WriteFile(p, []byte(b.String()), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -59,8 +62,10 @@ func writeUpClientConf(t *testing.T, dir, addr, identityFile string, ifaceLines 
 
 var upConfSeq int32
 
-// writeUpServerConf writes a server conf and returns its path.
-func writeUpServerConf(t *testing.T, dir, addr, clientsPath string, daemonLines ...string) string {
+// writeUpServerConf writes a server conf (with a required [Daemon].ServerKeyFile)
+// and returns its path. serverKeyFilePath is the raw seed file the daemon signs
+// proofs with; it must match the ServerKey the paired client pins.
+func writeUpServerConf(t *testing.T, dir, addr, clientsPath, serverKeyFilePath string, daemonLines ...string) string {
 	t.Helper()
 	p := filepath.Join(dir, fmt.Sprintf("server-%d.conf", atomic.AddInt32(&upConfSeq, 1)))
 	var b strings.Builder
@@ -70,6 +75,7 @@ func writeUpServerConf(t *testing.T, dir, addr, clientsPath string, daemonLines 
 	b.WriteString("[Daemon]\n")
 	fmt.Fprintf(&b, "Listen = %s\n", addr)
 	fmt.Fprintf(&b, "ClientKeyFile = %s\n", clientsPath)
+	fmt.Fprintf(&b, "ServerKeyFile = %s\n", serverKeyFilePath)
 	for _, l := range daemonLines {
 		b.WriteString(l + "\n")
 	}
@@ -133,10 +139,11 @@ func TestUpClientAppliesCommands(t *testing.T) {
 	daemonCtx, daemonCancel := context.WithCancel(context.Background())
 	defer daemonCancel()
 	addr := phaseQAddr(t)
+	sk := makeTestServerKey(t, dir)
 	dstderr := &safeBuffer{}
-	daemonDone := startPacketDaemon(t, daemonCtx, addr, clients, nil, dstderr)
+	daemonDone := startPacketDaemon(t, daemonCtx, addr, clients, []string{"--server-key-file", sk.seedPath}, dstderr)
 
-	confPath := writeUpClientConf(t, dir, addr, alice.seedPath, "AllowedIPs = 10.77.0.0/24")
+	confPath := writeUpClientConf(t, dir, addr, alice.seedPath, sk.pubPath, "AllowedIPs = 10.77.0.0/24")
 	cc, err := LoadClientConf(confPath)
 	if err != nil {
 		t.Fatalf("load client conf: %v", err)
@@ -196,9 +203,10 @@ func TestUpClientMismatch(t *testing.T) {
 	daemonCtx, daemonCancel := context.WithCancel(context.Background())
 	defer daemonCancel()
 	addr := phaseQAddr(t)
-	daemonDone := startPacketDaemon(t, daemonCtx, addr, clients, nil, &safeBuffer{})
+	sk := makeTestServerKey(t, dir)
+	daemonDone := startPacketDaemon(t, daemonCtx, addr, clients, []string{"--server-key-file", sk.seedPath}, &safeBuffer{})
 
-	confPath := writeUpClientConf(t, dir, addr, alice.seedPath, "Address = 10.77.0.9")
+	confPath := writeUpClientConf(t, dir, addr, alice.seedPath, sk.pubPath, "Address = 10.77.0.9")
 	cc, err := LoadClientConf(confPath)
 	if err != nil {
 		t.Fatalf("load client conf: %v", err)
@@ -239,7 +247,8 @@ func TestUpServerLoopback(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	addr := phaseQAddr(t)
-	confPath := writeUpServerConf(t, dir, addr, clients)
+	sk := makeTestServerKey(t, dir)
+	confPath := writeUpServerConf(t, dir, addr, clients, sk.seedPath)
 	sc, err := LoadServerConf(confPath)
 	if err != nil {
 		t.Fatalf("load server conf: %v", err)
@@ -306,7 +315,8 @@ func TestUpServerSendsPrefix(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	addr := phaseQAddr(t)
-	confPath := writeUpServerConf(t, dir, addr, clients)
+	sk := makeTestServerKey(t, dir)
+	confPath := writeUpServerConf(t, dir, addr, clients, sk.seedPath)
 	sc, err := LoadServerConf(confPath)
 	if err != nil {
 		t.Fatalf("load server conf: %v", err)
@@ -365,11 +375,12 @@ func TestUpDefaultRouteGuard(t *testing.T) {
 		daemonCtx, daemonCancel := context.WithCancel(context.Background())
 		defer daemonCancel()
 		addr := phaseQAddr(t)
-		daemonDone := startPacketDaemon(t, daemonCtx, addr, clients, nil, &safeBuffer{})
+		sk := makeTestServerKey(t, t.TempDir())
+		daemonDone := startPacketDaemon(t, daemonCtx, addr, clients, []string{"--server-key-file", sk.seedPath}, &safeBuffer{})
 
 		ipShim(`echo "127.0.0.1 dev eth-test scope link src 127.0.0.1"`)
 
-		confPath := writeUpClientConf(t, dir, addr, alice.seedPath, "AllowedIPs = 0.0.0.0/0,10.99.0.0/24")
+		confPath := writeUpClientConf(t, dir, addr, alice.seedPath, sk.pubPath, "AllowedIPs = 0.0.0.0/0,10.99.0.0/24")
 		cc, err := LoadClientConf(confPath)
 		if err != nil {
 			t.Fatalf("load client conf: %v", err)
@@ -423,11 +434,12 @@ func TestUpDefaultRouteGuard(t *testing.T) {
 		daemonCtx, daemonCancel := context.WithCancel(context.Background())
 		defer daemonCancel()
 		addr := phaseQAddr(t)
-		daemonDone := startPacketDaemon(t, daemonCtx, addr, clients, nil, &safeBuffer{})
+		sk := makeTestServerKey(t, t.TempDir())
+		daemonDone := startPacketDaemon(t, daemonCtx, addr, clients, []string{"--server-key-file", sk.seedPath}, &safeBuffer{})
 
 		ipShim(`echo "RTNETLINK answers: Network is unreachable"`)
 
-		confPath := writeUpClientConf(t, dir, addr, alice.seedPath, "AllowedIPs = 0.0.0.0/0")
+		confPath := writeUpClientConf(t, dir, addr, alice.seedPath, sk.pubPath, "AllowedIPs = 0.0.0.0/0")
 		cc, err := LoadClientConf(confPath)
 		if err != nil {
 			t.Fatalf("load client conf: %v", err)
@@ -469,9 +481,10 @@ func TestUpRollback(t *testing.T) {
 	daemonCtx, daemonCancel := context.WithCancel(context.Background())
 	defer daemonCancel()
 	addr := phaseQAddr(t)
-	daemonDone := startPacketDaemon(t, daemonCtx, addr, clients, nil, &safeBuffer{})
+	sk := makeTestServerKey(t, t.TempDir())
+	daemonDone := startPacketDaemon(t, daemonCtx, addr, clients, []string{"--server-key-file", sk.seedPath}, &safeBuffer{})
 
-	confPath := writeUpClientConf(t, dir, addr, alice.seedPath, "AllowedIPs = 10.77.0.0/24,10.99.0.0/24")
+	confPath := writeUpClientConf(t, dir, addr, alice.seedPath, sk.pubPath, "AllowedIPs = 10.77.0.0/24,10.99.0.0/24")
 	cc, err := LoadClientConf(confPath)
 	if err != nil {
 		t.Fatalf("load client conf: %v", err)
@@ -519,7 +532,8 @@ func TestUpRollback(t *testing.T) {
 func TestDownIdempotent(t *testing.T) {
 	dir := t.TempDir()
 	alice := makeTestIdentity(t, dir, "alice")
-	confPath := writeUpClientConf(t, dir, "127.0.0.1:20399", alice.seedPath)
+	sk := makeTestServerKey(t, dir)
+	confPath := writeUpClientConf(t, dir, "127.0.0.1:20399", alice.seedPath, sk.pubPath)
 
 	t.Run("success runs exactly one command", func(t *testing.T) {
 		rec := newRecorderRunner(io.Discard)
@@ -573,9 +587,10 @@ func TestUpDryRunClient(t *testing.T) {
 	daemonCtx, daemonCancel := context.WithCancel(context.Background())
 	defer daemonCancel()
 	addr := phaseQAddr(t)
-	daemonDone := startPacketDaemon(t, daemonCtx, addr, clients, nil, &safeBuffer{})
+	sk := makeTestServerKey(t, dir)
+	daemonDone := startPacketDaemon(t, daemonCtx, addr, clients, []string{"--server-key-file", sk.seedPath}, &safeBuffer{})
 
-	confPath := writeUpClientConf(t, dir, addr, alice.seedPath, "AllowedIPs = 10.77.0.0/24")
+	confPath := writeUpClientConf(t, dir, addr, alice.seedPath, sk.pubPath, "AllowedIPs = 10.77.0.0/24")
 	cc, err := LoadClientConf(confPath)
 	if err != nil {
 		t.Fatalf("load client conf: %v", err)
@@ -622,7 +637,8 @@ func TestUpDryRunServer(t *testing.T) {
 	writeTunClients(t, clients, []testIdentity{alice}, []string{"10.77.0.2"})
 
 	addr := phaseQAddr(t)
-	confPath := writeUpServerConf(t, dir, addr, clients)
+	sk := makeTestServerKey(t, dir)
+	confPath := writeUpServerConf(t, dir, addr, clients, sk.seedPath)
 	sc, err := LoadServerConf(confPath)
 	if err != nil {
 		t.Fatalf("load server conf: %v", err)
@@ -674,7 +690,8 @@ func TestUpLifecycleKeys(t *testing.T) {
 	// A conf RekeyMax at ms scale drives the Phase P monitor unchanged: a raw
 	// v2 client that never rekeys is evicted at 2x rekey-max with
 	// state=rekey-timeout, exactly as on the flag path.
-	confPath := writeUpServerConf(t, dir, addr, clients, "RekeyMax = 150ms")
+	sk := makeTestServerKey(t, dir)
+	confPath := writeUpServerConf(t, dir, addr, clients, sk.seedPath, "RekeyMax = 150ms")
 	sc, err := LoadServerConf(confPath)
 	if err != nil {
 		t.Fatalf("load server conf: %v", err)
