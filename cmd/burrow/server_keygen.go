@@ -95,6 +95,11 @@ func runServerKeygen(opts *serverKeygenOptions, stderr io.Writer) error {
 	}
 	privateKey := ed25519.NewKeyFromSeed(seed)
 	publicKey := privateKey.Public().(ed25519.PublicKey)
+	// U9: a degenerate generated key (astronomically unlikely, but intake
+	// policy is intake policy) never leaves the generator.
+	if err := auth.ValidatePublicKey(publicKey); err != nil {
+		return fmt.Errorf("burrow: generated server key: %w", err)
+	}
 	fingerprint := auth.IdentityFingerprint(publicKey)
 
 	if err := os.WriteFile(opts.out, seed, 0o600); err != nil {
@@ -132,6 +137,11 @@ func loadServerKeySeed(path string) (seed []byte, pub []byte, err error) {
 	privateKey := ed25519.NewKeyFromSeed(seed)
 	pub = make([]byte, ed25519.PublicKeySize)
 	copy(pub, privateKey.Public().(ed25519.PublicKey))
+	// U9: the derived identity is what the world pins and verifies; a seed
+	// that derives a degenerate key is refused here, before any session.
+	if err := auth.ValidatePublicKey(ed25519.PublicKey(pub)); err != nil {
+		return nil, nil, fmt.Errorf("server key file %s: %w", path, err)
+	}
 	return seed, pub, nil
 }
 
@@ -145,6 +155,12 @@ func loadServerPublicKey(path string) ([]byte, error) {
 	}
 	if len(pub) != ed25519.PublicKeySize {
 		return nil, fmt.Errorf("server public key file %s: expected %d bytes, got %d", path, ed25519.PublicKeySize, len(pub))
+	}
+	// U9: the pinned server key is the client's trust anchor; the identity
+	// element under it accepts any signature, so a pinned degenerate key is
+	// refused at load.
+	if err := auth.ValidatePublicKey(ed25519.PublicKey(pub)); err != nil {
+		return nil, fmt.Errorf("server public key file %s: %w", path, err)
 	}
 	return pub, nil
 }

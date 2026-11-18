@@ -1795,6 +1795,13 @@ func dialAuth(ctx context.Context, addr string, pool []string, dialTimeout time.
 	if len(identitySeed) != ed25519.SeedSize {
 		return fmt.Errorf("burrow: --identity-file must hold exactly %d bytes, got %d", ed25519.SeedSize, len(identitySeed))
 	}
+	// U9: the client's own identity, derived from this seed, is the key the
+	// server verifies against the ring. A degenerate identity (identity
+	// element / all-zero) accepts forged signatures, so it is refused here at
+	// load, before any session, rather than trusted at verify time.
+	if err := auth.ValidatePublicKey(ed25519.NewKeyFromSeed(identitySeed).Public().(ed25519.PublicKey)); err != nil {
+		return fmt.Errorf("burrow: --identity-file %s: %w", identityFile, err)
+	}
 	// The pinned server public key is optional on the flag path. It is loaded
 	// before the socket opens so a malformed pin fails like a malformed identity.
 	var serverPublicKey []byte

@@ -222,6 +222,14 @@ func ClientEstablish(ctx context.Context, rw io.ReadWriter, cfg ClientConfig) (*
 	serverPublicKey := proof[:serverPublicKeySize]
 	serverSignature := proof[serverPublicKeySize:]
 
+	// U9: the presented key is the one intake an on-path attacker controls
+	// outright, and unpinned mode verifies against exactly this key. The
+	// identity element accepts R=identity, S=0 for ANY message, so it is
+	// refused before anything is verified against it.
+	if err := ValidatePublicKey(ed25519.PublicKey(serverPublicKey)); err != nil {
+		return nil, proofErrorf("auth: presented server identity key rejected: %v", err)
+	}
+
 	// Pinned mode compares keys before signatures: a different key with a
 	// valid signature is still a mismatch. Unpinned mode falls through to
 	// self-consistency verification against the presented key.

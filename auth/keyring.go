@@ -45,6 +45,11 @@ func NewKeyRing(entries []Entry) (*KeyRing, error) {
 		if len(e.PublicKey) != ed25519.PublicKeySize {
 			return nil, fmt.Errorf("auth: key ring public key for %q must be %d bytes", e.ID, ed25519.PublicKeySize)
 		}
+		// U9: a degenerate key (identity element, all-zero) verifies forged
+		// signatures, so the ring refuses it at intake.
+		if err := ValidatePublicKey(e.PublicKey); err != nil {
+			return nil, fmt.Errorf("auth: key ring public key for %q: %w", e.ID, err)
+		}
 		if _, exists := byID[e.ID]; exists {
 			return nil, fmt.Errorf("auth: duplicate key ring ID %q", e.ID)
 		}

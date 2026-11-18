@@ -419,6 +419,11 @@ func upClient(ctx context.Context, cc *clientConf, stdout, stderr io.Writer,
 	if len(identitySeed) != ed25519.SeedSize {
 		return fmt.Errorf("burrow: --identity-file must hold exactly %d bytes, got %d", ed25519.SeedSize, len(identitySeed))
 	}
+	// U9: refuse a degenerate client identity (identity element / all-zero)
+	// at load: its key would accept forged signatures.
+	if err := auth.ValidatePublicKey(ed25519.NewKeyFromSeed(identitySeed).Public().(ed25519.PublicKey)); err != nil {
+		return fmt.Errorf("burrow: identity-file %s: %w", cc.auth.identityFile, err)
+	}
 	// The conf path always pins the server identity: [Server].ServerKey is a
 	// required key, so this pin is always present and every session is verified.
 	serverPublicKey, err := loadServerPublicKey(cc.auth.serverKey)

@@ -73,6 +73,10 @@ func runIdentityKeygen(opts *identityKeygenOptions, stderr io.Writer) error {
 	}
 	privateKey := ed25519.NewKeyFromSeed(seed)
 	publicKey := privateKey.Public().(ed25519.PublicKey)
+	// U9: never mint a degenerate identity (identity element / all-zero).
+	if err := auth.ValidatePublicKey(publicKey); err != nil {
+		return fmt.Errorf("burrow: generated identity key: %w", err)
+	}
 	fingerprint := auth.IdentityFingerprint(publicKey)
 
 	if err := os.WriteFile(opts.out, seed, 0o600); err != nil {
