@@ -85,7 +85,7 @@ func TestPacketUplinkSourceBinding(t *testing.T) {
 	defer ccancel()
 	cdone := make(chan error, 1)
 	go func() {
-		cdone <- runContext(cctx, []string{"dial", "--handshake", "v2", "--addr", addr, "--net", "tcp",
+		cdone <- runContext(cctx, []string{"dial", "--addr", addr, "--net", "tcp",
 			"--client-id", "alice", "--identity-file", alice.seedPath, "--tun", "cli0"},
 			strings.NewReader(""), io.Discard, io.Discard)
 	}()

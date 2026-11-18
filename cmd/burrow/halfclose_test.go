@@ -74,7 +74,7 @@ func TestHalfClosedStdioTransfer(t *testing.T) {
 	cliLog := &safeBuffer{}
 	cstdout := &safeBuffer{}
 	args := []string{
-		"dial", "--handshake", "v2", "--addr", addr,
+		"dial", "--addr", addr,
 		"--client-id", alice.id, "--identity-file", alice.seedPath,
 		"--mtu", "4096", "--rekey", "0", "--keepalive", "30ms", "--dead-timeout", "90ms",
 	}

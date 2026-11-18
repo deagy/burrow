@@ -33,10 +33,11 @@ const (
 	minMonitorTick                = 10 * time.Millisecond
 )
 
-// lifecycleFlags carries the five v2-only lifecycle flags of one side plus
-// the Changed state of each. The rekey and rekey-max defaults are non-zero,
-// so the "lifecycle flags require --handshake v2" rule cannot test the
-// values: it needs the explicit-set state captured in the RunE closures.
+// lifecycleFlags carries the five authenticated-session-only lifecycle flags of
+// one side plus the Changed state of each. The rekey and rekey-max defaults are
+// non-zero, so the "lifecycle flags require authenticated sessions" rule cannot
+// test the values: it needs the explicit-set state captured in the RunE
+// closures.
 type lifecycleFlags struct {
 	// dial side.
 	rekey        time.Duration
@@ -59,11 +60,12 @@ func (lf *lifecycleFlags) anySet() bool {
 }
 
 // validateLifecycle checks the lifecycle flags before any network I/O. The
-// v1 rejection mirrors the auth-flag rule in runTunnel: a lifecycle flag on
-// a v1 path would be silently ignored by a legacy peer, so it is an error.
-func validateLifecycle(mode string, handshake string, lf *lifecycleFlags) error {
-	if handshake == "v1" && lf.anySet() {
-		return fmt.Errorf("burrow: lifecycle flags require --handshake v2 (--rekey --keepalive --dead-timeout --rekey-max --idle-timeout)")
+// unauthenticated rejection mirrors the auth-flag rule in runTunnel: a
+// lifecycle flag on a legacy stdio path would be silently ignored by the peer,
+// so it is an error. (Phase V: this replaced the old --handshake v1 check.)
+func validateLifecycle(mode string, auth bool, lf *lifecycleFlags) error {
+	if !auth && lf.anySet() {
+		return fmt.Errorf("burrow: lifecycle flags require authenticated sessions (--rekey --keepalive --dead-timeout --rekey-max --idle-timeout)")
 	}
 	if lf.rekey < 0 || lf.keepalive < 0 || lf.deadTimeout < 0 || lf.rekeyMax < 0 || lf.idleTimeout < 0 {
 		return fmt.Errorf("burrow: lifecycle durations must be non-negative, got rekey=%s keepalive=%s dead-timeout=%s rekey-max=%s idle-timeout=%s",

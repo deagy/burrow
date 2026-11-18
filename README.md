@@ -17,20 +17,20 @@ source vault (`dw-sb`, `04-projects/burrow-specs/`) and are not shipped in this 
 its listeners open, serves many clients at once under a client cap, and shuts down
 gracefully.
 
-`burrow serve --daemon --handshake v2` adds authenticated sessions (Phase N, done
-and gate-verified): the client proves an Ed25519 identity, the server proves its own
+`burrow serve --daemon` is always authenticated (Phase V removed the `--handshake`
+flag): the client proves an Ed25519 identity, the server proves its own
 long-lived Ed25519 identity under a client-side pin (Phase R, below), and both sides
 derive a fresh per-session seed from an ephemeral ML-KEM-1024 exchange.
 
-`burrow serve --daemon --handshake v2 --tun NAME` and `burrow dial --handshake v2 --tun NAME`
+`burrow serve --daemon --tun NAME` and `burrow dial --tun NAME`
 run the packet plane (Phase O): IPv4 and IPv6 packets move between a Linux TUN interface and
 the encrypted tunnel, and the server routes them to clients by destination address in the
 packet's own family. TUN is Linux-only, and the `tun` and `packet` packages are stdlib-only.
 Addressing, routes, and NAT stay with the operator on the flag path; see the VPN section of
 `USAGE.md` and `SPEC-O.md`.
 
-v2 sessions rotate their session keys and detect dead tunnels while they run (Phase P):
-five v2-only flags — `--rekey` (default `1h`) and `--keepalive` (default `30s`) and
+Authenticated sessions rotate their session keys and detect dead tunnels while they run (Phase P):
+five authenticated-session-only flags — `--rekey` (default `1h`) and `--keepalive` (default `30s`) and
 `--dead-timeout` (default `0`, derives `3x --keepalive`) on `dial`, `--rekey-max`
 (default `1h`) and `--idle-timeout` (default `0`, off) on `serve --daemon` — with the
 client the only rekey initiator and each rotation a fresh sealed ML-KEM-1024 exchange;
@@ -44,9 +44,9 @@ down. The `serve`/`dial` flag path stays hands-off. See "Automated VPN: up and d
 `USAGE.md` and `SPEC-Q.md`.
 
 `burrow server-keygen --out /etc/burrow/server.key` mints the server identity and
-`burrow serve --daemon --handshake v2 --server-key-file /etc/burrow/server.key` uses it
+`burrow serve --daemon --server-key-file /etc/burrow/server.key` uses it
 (Phase R): the daemon signs each v2 session's transcript with its long-lived Ed25519 key,
-and a client that pins the public key — `burrow dial --handshake v2 ... --server-key
+and a client that pins the public key — `burrow dial ... --server-key
 /etc/burrow/server.pub`, or `ServerKey` in the conf — verifies that proof before the
 tunnel handshake and fails closed with `auth: server identity mismatch` on the wrong
 server. See the "Server identity" section of `USAGE.md` and `SPEC-R.md`.

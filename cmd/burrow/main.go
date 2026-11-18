@@ -167,13 +167,10 @@ type tunnelFlags struct {
 	dialTimeout  time.Duration
 	evidenceFile string
 
-	// handshake selects the session-establishment protocol. v1 is the legacy
-	// seed-knowledge protocol; v2 authenticates the client and derives a fresh
-	// per-session seed.
-	handshake string
-	// experimental allows the weaker otp/plain policies under v2.
+	// experimental allows the weaker otp/plain policies with authenticated
+	// sessions (a daemon, or a dial carrying an identity).
 	experimental bool
-	// authTimeout bounds the v2 identity/KEM exchange.
+	// authTimeout bounds the authenticated session's identity/KEM exchange.
 	authTimeout time.Duration
 	// policySet records whether --policy was explicitly given, which decides
 	// whether v2 defaults to aesgcm or honors an explicit downgrade.
@@ -183,15 +180,15 @@ type tunnelFlags struct {
 	mtuSet bool
 }
 
-// authFlags holds the v2 identity flags. It is passed to runTunnel only by the
-// subcommand that owns the flag: serve owns --client-key-file, dial owns
-// --client-id and --identity-file.
+// authFlags holds the authenticated-session identity flags. It is passed to
+// runTunnel only by the subcommand that owns the flag: serve owns
+// --client-key-file, dial owns --client-id and --identity-file.
 type authFlags struct {
 	clientKeyFile string
 	clientID      string
 	identityFile  string
 	// serverKeyFile is the daemon's server identity seed path (--server-key-file,
-	// required with --handshake v2 serve).
+	// required with --daemon).
 	serverKeyFile string
 	// serverKey is the dial side's pinned server identity public key path
 	// (--server-key, optional on the flag path).
@@ -232,22 +229,23 @@ file with mode 0600, and records the provenance in an evidence file. The seed
 itself is never logged. "keygen" generates the ML-KEM-1024 keypair that the
 PQC half of the seed source needs.
 
-With --handshake v2 the peer authenticates the client with an Ed25519 identity
-and derives a fresh per-session seed from an ML-KEM-1024 exchange. v2 serving is
-daemon-only and requires --client-key-file; v2 dialing requires --client-id and
---identity-file. v2 defaults to the aesgcm policy, and otp/plain need
---experimental. A legacy seed (--seed, --seed-file, or SEED_ENV) is rejected
-under v2 because the session seed comes from the exchange.
+With --daemon, serve authenticates every client with an Ed25519 identity and
+derives a fresh per-session seed from an ML-KEM-1024 exchange. A daemon requires
+--client-key-file and --server-key-file; a dial that authenticates passes
+--client-id and --identity-file. Authenticated sessions default to the aesgcm
+policy, and otp/plain need --experimental. A legacy seed (--seed, --seed-file,
+or SEED_ENV) is rejected with authenticated sessions because the session seed
+comes from the exchange. Without --daemon, serve and dial stay one-shot stdio
+tunnels built from the shared legacy seed.
 
 Examples:
   burrow serve --addr 127.0.0.1:9000 --policy aesgcm --seed-file seed.bin
   burrow dial --addr 127.0.0.1:9000 --policy aesgcm --seed-file seed.bin
   burrow serve --ports 4000,4001,4002 --host 127.0.0.1 --policy otp --seed-file seed.bin
-  burrow serve --daemon --addr 127.0.0.1:9000 --max-clients 32 --shutdown-timeout 30s --policy aesgcm --seed-file seed.bin
-  burrow serve --daemon --handshake v2 --addr 127.0.0.1:9000 --client-key-file clients.json
-  burrow serve --daemon --handshake v2 --addr 127.0.0.1:9000 --client-key-file clients.json --status-socket /run/burrow.sock
+  burrow serve --daemon --addr 127.0.0.1:9000 --max-clients 32 --shutdown-timeout 30s --client-key-file clients.json --server-key-file server.key
+  burrow serve --daemon --addr 127.0.0.1:9000 --client-key-file clients.json --server-key-file server.key --status-socket /run/burrow.sock
   burrow status /run/burrow.sock
-  burrow dial --handshake v2 --addr 127.0.0.1:9000 --client-id alice --identity-file alice.key
+  burrow dial --addr 127.0.0.1:9000 --client-id alice --identity-file alice.key
   burrow seed-source --source hybrid --out seed.bin --evidence-file evidence.json
   burrow keygen --private-key-file server.private --public-key-file server.public
   burrow identity-keygen --id alice --out alice.key --public-key-file alice.pub
@@ -275,7 +273,7 @@ func newRootCommand(ctx context.Context, stdin io.Reader, stdout, stderr io.Writ
 				"(--addr ADDR | --ports P1,P2,... --host HOST) --policy " +
 				"[--seed HEX | --seed-file PATH | SEED_ENV] [--mtu N] [--net tcp|unix] " +
 				"[--read-timeout D] [--write-timeout D] [--dial-timeout D] " +
-				"[--handshake v1|v2] [--experimental] [--auth-timeout D]")
+				"[--experimental] [--auth-timeout D]")
 		},
 	}
 	root.SetOut(stderr)
@@ -294,10 +292,9 @@ func newRootCommand(ctx context.Context, stdin io.Reader, stdout, stderr io.Writ
 	fl.DurationVar(&shared.readTimeout, "read-timeout", 0, "per-frame read deadline (0 = disabled)")
 	fl.DurationVar(&shared.writeTimeout, "write-timeout", 0, "per-frame write deadline (0 = disabled)")
 	fl.DurationVar(&shared.dialTimeout, "dial-timeout", 10*time.Second, "overall timeout for pool dial attempts (0 = caller context only)")
-	fl.StringVar(&shared.evidenceFile, "evidence-file", "", "path of the JSON provenance record written by seed-source or appended per v2 daemon session")
-	fl.StringVar(&shared.handshake, "handshake", "v1", "session establishment: v1 (legacy seed knowledge) or v2 (Ed25519 identity + ML-KEM-1024 session seed)")
-	fl.BoolVar(&shared.experimental, "experimental", false, "allow the otp/plain policies under --handshake v2")
-	fl.DurationVar(&shared.authTimeout, "auth-timeout", 10*time.Second, "timeout bounding the v2 identity/KEM exchange (0 = disabled)")
+	fl.StringVar(&shared.evidenceFile, "evidence-file", "", "path of the JSON provenance record written by seed-source or appended per daemon session")
+	fl.BoolVar(&shared.experimental, "experimental", false, "allow the otp/plain policies with authenticated sessions")
+	fl.DurationVar(&shared.authTimeout, "auth-timeout", 10*time.Second, "timeout bounding the identity/KEM exchange (0 = disabled)")
 
 	root.AddCommand(
 		newServeCommand(ctx, shared, stdin, stdout, stderr),
@@ -330,16 +327,14 @@ The listening side takes either a single address (--addr) or a TCP port pool
 requires --net tcp. The peer dials the same address with "burrow dial".
 
 With --daemon the command keeps its listeners open and serves many clients at
-once instead of handling a single connection and exiting. Every accepted
-connection becomes a session with its own id, and the session lifecycle is
-logged to stderr. --max-clients caps the number of concurrent sessions (0 means
-unlimited), and --shutdown-timeout bounds how long the daemon waits for the
-active sessions to drain before it force-closes them.
-
-With --handshake v2 the daemon authenticates every client against the pinned key
-ring in --client-key-file and derives a fresh per-session seed from an ML-KEM-1024
-exchange. v2 serving is daemon-only, so --daemon and --client-key-file are both
-required. Legacy seed flags are rejected under v2.
+once instead of handling a single connection and exiting. A daemon authenticates
+every client against the pinned key ring in --client-key-file and derives a
+fresh per-session seed from an ML-KEM-1024 exchange, so --client-key-file and
+--server-key-file are both required. Legacy seed flags are rejected with
+--daemon. Every accepted connection becomes a session with its own id, and the
+session lifecycle is logged to stderr. --max-clients caps the number of
+concurrent sessions (0 means unlimited), and --shutdown-timeout bounds how long
+the daemon waits for the active sessions to drain before it force-closes them.
 
 --status-socket binds a Unix control socket that answers "burrow status": every
 connection to it receives one JSON status document and EOF. It requires --daemon.`,
@@ -354,8 +349,8 @@ connection to it receives one JSON status document and EOF. It requires --daemon
 		},
 	}
 	fl := cmd.Flags()
-	fl.DurationVar(&lf.rekeyMax, "rekey-max", defaultRekeyMax, "ask the client to rekey once the session key is older than this; evict at twice the age (0 = no policy; --daemon --handshake v2)")
-	fl.DurationVar(&lf.idleTimeout, "idle-timeout", 0, "evict a v2 daemon session with no received frame for longer than this (0 = off)")
+	fl.DurationVar(&lf.rekeyMax, "rekey-max", defaultRekeyMax, "ask the client to rekey once the session key is older than this; evict at twice the age (0 = no policy; --daemon)")
+	fl.DurationVar(&lf.idleTimeout, "idle-timeout", 0, "evict a daemon session with no received frame for longer than this (0 = off)")
 	fl.StringVar(&ep.addr, "addr", "", "single address to listen on; mutually exclusive with --ports")
 	fl.StringVar(&ep.ports, "ports", "", "comma-separated TCP port pool, e.g. 4000,4001,4002 (mutually exclusive with --addr)")
 	fl.StringVar(&ep.host, "host", "127.0.0.1", "host for the port pool")
@@ -363,9 +358,9 @@ connection to it receives one JSON status document and EOF. It requires --daemon
 	fl.IntVar(&df.maxClients, "max-clients", 64, "maximum concurrent sessions in daemon mode (0 = unlimited)")
 	fl.DurationVar(&df.shutdownTimeout, "shutdown-timeout", 10*time.Second, "how long the daemon waits for the active sessions to drain before it force-closes them")
 	fl.StringVar(&df.statusSocket, "status-socket", "", "path of the Unix control socket that answers burrow status (requires --daemon)")
-	fl.StringVar(&af.clientKeyFile, "client-key-file", "", "path to clients.json key ring (required for --handshake v2)")
-	fl.StringVar(&af.serverKeyFile, "server-key-file", "", "path to the 32-byte Ed25519 server identity seed for --handshake v2 (required)")
-	fl.StringVar(&tf.name, "tun", "", "enable the packet plane on a TUN device with this name (--handshake v2 daemon)")
+	fl.StringVar(&af.clientKeyFile, "client-key-file", "", "path to clients.json key ring (required with --daemon)")
+	fl.StringVar(&af.serverKeyFile, "server-key-file", "", "path to the 32-byte Ed25519 server identity seed for --daemon (required)")
+	fl.StringVar(&tf.name, "tun", "", "enable the packet plane on a TUN device with this name (--daemon)")
 	fl.IntVar(&tf.queue, "tun-queue", 256, "per-client packet queue length for --tun (16..4096)")
 	fl.StringVar(&tf.upCmd, "up-cmd", "", "shell command run after the TUN opens and before traffic (needs --tun)")
 	fl.StringVar(&tf.downCmd, "down-cmd", "", "shell command run before the TUN closes (needs --tun)")
@@ -388,10 +383,10 @@ The connecting side takes either a single address (--addr) or a TCP port pool
 requires --net tcp. The pool attempt is bounded by --dial-timeout; the session
 itself is not, so the timeout cannot tear down a live tunnel.
 
-With --handshake v2 the dial side runs the authenticated session exchange before
-the tunnel handshake. --client-id names the identity and --identity-file holds a
-32-byte Ed25519 private seed; both are required. Legacy seed flags are rejected
-under v2.`,
+An authenticated dial runs the identity exchange before the tunnel handshake.
+--client-id names the identity and --identity-file holds a 32-byte Ed25519
+private seed; giving either makes the dial authenticated and requires both.
+Legacy seed flags are rejected with an authenticated dial.`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			shared.policySet = cmd.Root().PersistentFlags().Changed("policy")
@@ -403,16 +398,16 @@ under v2.`,
 		},
 	}
 	fl := cmd.Flags()
-	fl.DurationVar(&lf.rekey, "rekey", defaultRekey, "client rekey interval; 0 rotates only on a server ask (--handshake v2)")
-	fl.DurationVar(&lf.keepalive, "keepalive", defaultKeepalive, "keepalive ping interval; 0 disables pings and the derived dead-timeout (--handshake v2)")
-	fl.DurationVar(&lf.deadTimeout, "dead-timeout", 0, "close the session when no frame arrives within this; 0 derives 3x --keepalive, must exceed it when set (--handshake v2)")
+	fl.DurationVar(&lf.rekey, "rekey", defaultRekey, "client rekey interval; 0 rotates only on a server ask (authenticated dial)")
+	fl.DurationVar(&lf.keepalive, "keepalive", defaultKeepalive, "keepalive ping interval; 0 disables pings and the derived dead-timeout (authenticated dial)")
+	fl.DurationVar(&lf.deadTimeout, "dead-timeout", 0, "close the session when no frame arrives within this; 0 derives 3x --keepalive, must exceed it when set (authenticated dial)")
 	fl.StringVar(&ep.addr, "addr", "", "single address to dial; mutually exclusive with --ports")
 	fl.StringVar(&ep.ports, "ports", "", "comma-separated TCP port pool, e.g. 4000,4001,4002 (mutually exclusive with --addr)")
 	fl.StringVar(&ep.host, "host", "127.0.0.1", "host for the port pool")
-	fl.StringVar(&af.clientID, "client-id", "", "client identity for --handshake v2 (1..64 bytes; required)")
-	fl.StringVar(&af.identityFile, "identity-file", "", "path to a 32-byte Ed25519 private seed for --handshake v2 (required)")
-	fl.StringVar(&af.serverKey, "server-key", "", "path to the pinned server identity public key for --handshake v2 (optional; without it the session logs the fingerprint unpinned)")
-	fl.StringVar(&tf.name, "tun", "", "client TUN device name; enables the packet plane (--handshake v2)")
+	fl.StringVar(&af.clientID, "client-id", "", "client identity for an authenticated dial (1..64 bytes; requires --identity-file)")
+	fl.StringVar(&af.identityFile, "identity-file", "", "path to a 32-byte Ed25519 private seed for an authenticated dial (requires --client-id)")
+	fl.StringVar(&af.serverKey, "server-key", "", "path to the pinned server identity public key (optional; without it the session logs the fingerprint unpinned)")
+	fl.StringVar(&tf.name, "tun", "", "client TUN device name; enables the packet plane (authenticated dial)")
 	fl.StringVar(&tf.upCmd, "up-cmd", "", "shell command run after the TUN opens and before traffic (needs --tun)")
 	fl.StringVar(&tf.downCmd, "down-cmd", "", "shell command run before the TUN closes (needs --tun)")
 	return cmd
@@ -467,16 +462,18 @@ func runTunnel(ctx context.Context, mode string, shared *tunnelFlags, ep *endpoi
 	if lf == nil {
 		lf = &lifecycleFlags{}
 	}
-	if shared.handshake != "v1" && shared.handshake != "v2" {
-		return fmt.Errorf("burrow: --handshake %q (want v1 or v2)", shared.handshake)
-	}
 	if shared.authTimeout < 0 {
 		return fmt.Errorf("burrow: --auth-timeout must be non-negative, got %s", shared.authTimeout)
 	}
 	if af == nil {
 		af = &authFlags{}
 	}
-	if err := validateTun(mode, shared.handshake, tf, df != nil && df.daemon, af.clientKeyFile); err != nil {
+	// Phase V (ruling D-V1) removed the --handshake flag: the authenticated
+	// session is the only daemon handshake, and a dial is authenticated when
+	// it carries identity flags. A stdio tunnel built from the legacy shared
+	// seed stays available on the one-shot serve and dial paths.
+	auth := (df != nil && df.daemon) || af.clientKeyFile != "" || af.clientID != "" || af.identityFile != ""
+	if err := validateTun(mode, tf, df != nil && df.daemon, af.clientKeyFile, auth); err != nil {
 		return err
 	}
 	if tf.name != "" {
@@ -488,39 +485,52 @@ func runTunnel(ctx context.Context, mode string, shared *tunnelFlags, ep *endpoi
 		}
 	}
 
-	// v1 is seed-knowledge only. An auth flag would be silently ignored by a
-	// legacy peer, so supplying one is an error rather than a no-op.
-	if shared.handshake == "v1" &&
+	// The auth flags belong to a daemon on the serve side and to an
+	// authenticated dial on the client side; a one-shot serve refuses them
+	// instead of accepting an inert flag.
+	if mode == "serve" && (df == nil || !df.daemon) &&
 		(af.clientKeyFile != "" || af.clientID != "" || af.identityFile != "") {
-		return fmt.Errorf("burrow: auth flags (--client-key-file, --client-id, --identity-file) require --handshake v2")
+		return fmt.Errorf("burrow: auth flags (--client-key-file, --client-id, --identity-file) require --daemon")
 	}
-	// The Phase R server-identity flags are v2-only too, but they get their own
-	// message naming the flag, as the spec's CLI contract requires.
-	if shared.handshake == "v1" && af.serverKeyFile != "" {
-		return fmt.Errorf("burrow: --server-key-file requires --handshake v2")
-	}
-	if shared.handshake == "v1" && af.serverKey != "" {
-		return fmt.Errorf("burrow: --server-key requires --handshake v2")
+	// The Phase R server-identity flags keep their own message naming the
+	// flag, as the spec's CLI contract requires.
+	for _, f := range []struct {
+		name string
+		set  bool
+	}{
+		{"--server-key-file", af.serverKeyFile != ""},
+		{"--server-key", af.serverKey != ""},
+	} {
+		if !f.set {
+			continue
+		}
+		if mode == "serve" {
+			if df == nil || !df.daemon {
+				return fmt.Errorf("burrow: %s requires --daemon", f.name)
+			}
+		} else if !auth {
+			return fmt.Errorf("burrow: %s requires --client-id and --identity-file", f.name)
+		}
 	}
 
 	// Phase P lifecycle flags follow the same rule and the same position:
 	// every check here runs before any network I/O.
-	if err := validateLifecycle(mode, shared.handshake, lf); err != nil {
+	if err := validateLifecycle(mode, auth, lf); err != nil {
 		return err
 	}
 
 	var seed []byte
-	if shared.handshake == "v2" {
+	if auth {
 		// The session seed comes from the ML-KEM exchange, so a legacy seed
 		// must not be mixed in.
 		if shared.seedHex != "" {
-			return fmt.Errorf("burrow: --seed is not allowed with --handshake v2")
+			return fmt.Errorf("burrow: --seed is not allowed with authenticated sessions")
 		}
 		if shared.seedFile != "" {
-			return fmt.Errorf("burrow: --seed-file is not allowed with --handshake v2")
+			return fmt.Errorf("burrow: --seed-file is not allowed with authenticated sessions")
 		}
 		if os.Getenv("SEED_ENV") != "" {
-			return fmt.Errorf("burrow: SEED_ENV is not allowed with --handshake v2")
+			return fmt.Errorf("burrow: SEED_ENV is not allowed with authenticated sessions")
 		}
 	} else {
 		var err error
@@ -533,15 +543,15 @@ func runTunnel(ctx context.Context, mode string, shared *tunnelFlags, ep *endpoi
 		}
 	}
 
-	// v2 defaults to aesgcm when --policy was not set. An explicit otp/plain
-	// downgrade needs the experimental opt-in.
+	// Authenticated sessions default to aesgcm when --policy was not set. An
+	// explicit otp/plain downgrade needs the experimental opt-in.
 	policy := shared.policy
-	if shared.handshake == "v2" {
+	if auth {
 		if !shared.policySet {
 			policy = "aesgcm"
 		}
 		if (policy == "otp" || policy == "plain") && !shared.experimental {
-			return fmt.Errorf("burrow: --handshake v2 policy %q requires --experimental", policy)
+			return fmt.Errorf("burrow: policy %q requires --experimental with authenticated sessions", policy)
 		}
 	}
 
@@ -583,27 +593,22 @@ func runTunnel(ctx context.Context, mode string, shared *tunnelFlags, ep *endpoi
 		return fmt.Errorf("burrow: --addr or --ports is required")
 	}
 
-	// v2 is daemon-only on the serve side and always needs the key ring; the
-	// dial side always needs an identity.
-	if shared.handshake == "v2" {
-		if mode == "serve" {
-			if df == nil || !df.daemon {
-				return fmt.Errorf("burrow: --handshake v2 serve requires --daemon")
-			}
-			if af.clientKeyFile == "" {
-				return fmt.Errorf("burrow: --handshake v2 serve requires --client-key-file")
-			}
-			if af.serverKeyFile == "" {
-				return fmt.Errorf("burrow: --handshake v2 serve requires --server-key-file")
-			}
+	// Authenticated serving is daemon-only and always needs the key ring and
+	// the server identity; an authenticated dial always needs its identity.
+	if mode == "serve" && df != nil && df.daemon {
+		if af.clientKeyFile == "" {
+			return fmt.Errorf("burrow: serve --daemon requires --client-key-file")
 		}
-		if mode == "dial" {
-			if af.clientID == "" {
-				return fmt.Errorf("burrow: --handshake v2 dial requires --client-id")
-			}
-			if af.identityFile == "" {
-				return fmt.Errorf("burrow: --handshake v2 dial requires --identity-file")
-			}
+		if af.serverKeyFile == "" {
+			return fmt.Errorf("burrow: serve --daemon requires --server-key-file")
+		}
+	}
+	if mode == "dial" && auth {
+		if af.clientID == "" {
+			return fmt.Errorf("burrow: authenticated dial requires --client-id")
+		}
+		if af.identityFile == "" {
+			return fmt.Errorf("burrow: authenticated dial requires --identity-file")
 		}
 	}
 
@@ -611,7 +616,7 @@ func runTunnel(ctx context.Context, mode string, shared *tunnelFlags, ep *endpoi
 		return fmt.Errorf("burrow: --mtu must be non-negative, got %d", shared.mtu)
 	}
 
-	if shared.handshake == "v1" {
+	if !auth {
 		// Build the cipher for the role this side will use, so --mtu validation
 		// accounts for the policy's actual framing overhead.
 		isClient := mode == "dial"
@@ -625,24 +630,20 @@ func runTunnel(ctx context.Context, mode string, shared *tunnelFlags, ep *endpoi
 				shared.mtu, maxMTU, shared.policy, tunnel.MaxFrame, cipher.Overhead())
 		}
 	}
-	// v2 cannot build the cipher before the session seed exists; the per-session
-	// handler validates --mtu against Conn.Overhead() after the exchange.
+	// An authenticated session cannot build the cipher before the session seed
+	// exists; the per-session handler validates --mtu against Conn.Overhead()
+	// after the exchange.
 
 	switch mode {
 	case "serve":
 		if df != nil && df.daemon {
-			if shared.handshake == "v2" {
-				return serveDaemonAuth(ctx, ep.addr, pool, policy, shared.net, shared.mtu,
-					shared.readTimeout, shared.writeTimeout, af.clientKeyFile, af.serverKeyFile, shared.authTimeout,
-					shared.evidenceFile, df.maxClients, df.shutdownTimeout, df.statusSocket, tf, lf, stdin, stdout, stderr)
-			}
-			return serveDaemon(ctx, ep.addr, pool, shared.policy, shared.net, shared.mtu,
-				shared.readTimeout, shared.writeTimeout, seed, df.maxClients, df.shutdownTimeout, df.statusSocket,
-				stdin, stdout, stderr)
+			return serveDaemonAuth(ctx, ep.addr, pool, policy, shared.net, shared.mtu,
+				shared.readTimeout, shared.writeTimeout, af.clientKeyFile, af.serverKeyFile, shared.authTimeout,
+				shared.evidenceFile, df.maxClients, df.shutdownTimeout, df.statusSocket, tf, lf, stdin, stdout, stderr)
 		}
 		return serve(ctx, ep.addr, pool, shared.policy, shared.net, shared.mtu, shared.readTimeout, shared.writeTimeout, seed, stdin, stdout, stderr)
 	case "dial":
-		if shared.handshake == "v2" {
+		if auth {
 			return dialAuth(ctx, ep.addr, pool, shared.dialTimeout, policy, shared.net, shared.mtu,
 				shared.readTimeout, shared.writeTimeout, af.clientID, af.identityFile, af.serverKey,
 				shared.authTimeout, tf, lf, stdin, stdout, stderr)

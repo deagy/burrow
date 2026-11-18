@@ -106,7 +106,6 @@ type statusMeta struct {
 	// the single --addr, or the port pool joined the same way the serving log
 	// line joins it.
 	listening string
-	handshake string
 	// fingerprint is the server identity fingerprint, "" when the daemon has
 	// no identity key.
 	fingerprint string
@@ -153,10 +152,13 @@ func (r *daemonRunner) untrackSession(id string) {
 func (r *daemonRunner) buildStatusSnapshot(meta statusMeta) statusSnapshot {
 	now := time.Now()
 	snap := statusSnapshot{
-		Version:       statusVersion,
-		Fingerprint:   meta.fingerprint,
-		Listening:     meta.listening,
-		Handshake:     meta.handshake,
+		Version:     statusVersion,
+		Fingerprint: meta.fingerprint,
+		Listening:   meta.listening,
+		// Phase V made every daemon an authenticated one; the field stays in
+		// the document (schema version 1, same field set) as a constant so
+		// consumers keep parsing it.
+		Handshake:     "v2",
 		Policy:        r.policy,
 		MaxClients:    meta.maxClients,
 		Clients:       r.registry.Count(),

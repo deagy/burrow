@@ -44,8 +44,10 @@ var openTun = func(name string) (tunDevice, error) {
 var tunNameRE = regexp.MustCompile(`^[a-zA-Z0-9._-]+$`)
 
 // validateTun checks the packet-plane flags that do not depend on other
-// flags. Empty hook strings are treated as unset.
-func validateTun(mode, handshake string, tf *tunFlags, daemon bool, clientKeyFile string) error {
+// flags. Empty hook strings are treated as unset. auth reports whether the
+// side runs an authenticated session (Phase V: the packet plane always needs
+// one; the old --handshake gate is gone).
+func validateTun(mode string, tf *tunFlags, daemon bool, clientKeyFile string, auth bool) error {
 	if tf.name == "" {
 		if tf.upCmd != "" {
 			return fmt.Errorf("burrow: --up-cmd requires --tun")
@@ -58,8 +60,8 @@ func validateTun(mode, handshake string, tf *tunFlags, daemon bool, clientKeyFil
 		}
 		return nil
 	}
-	if handshake != "v2" {
-		return fmt.Errorf("burrow: --tun requires --handshake v2 (v1 is stdio-only)")
+	if mode == "dial" && !auth {
+		return fmt.Errorf("burrow: --tun requires --client-id and --identity-file")
 	}
 	if len(tf.name) > 15 || !tunNameRE.MatchString(tf.name) {
 		return fmt.Errorf("burrow: --tun %q must be 1..15 bytes of [a-zA-Z0-9._-]", tf.name)

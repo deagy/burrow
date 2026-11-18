@@ -937,7 +937,6 @@ func upServer(ctx context.Context, stdin io.Reader, sc *serverConf, stdout, stde
 	}
 	statusShutdown, err := startDaemonServices(ctx, runner, sc.life, statusMeta{
 		listening:   listening,
-		handshake:   "v2",
 		fingerprint: serverKeyFingerprint,
 		maxClients:  sc.daemon.maxClients,
 	})

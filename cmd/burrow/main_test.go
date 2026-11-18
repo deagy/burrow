@@ -1688,39 +1688,6 @@ func freeDaemonAddr(t *testing.T) string {
 	return addr
 }
 
-// startDaemon runs `serve --daemon` in the background. The returned channel
-// carries the error the command exited with.
-func startDaemon(t *testing.T, ctx context.Context, addr string, args []string, stdout, stderr io.Writer) <-chan error {
-	t.Helper()
-	full := append([]string{"serve", "--daemon", "--addr", addr, "--net", "tcp"}, args...)
-	done := make(chan error, 1)
-	go func() {
-		done <- runContext(ctx, full, strings.NewReader(""), stdout, stderr)
-	}()
-	return done
-}
-
-// dialDaemon connects to a running daemon and handshakes. It retries while the
-// daemon is still binding its listener.
-func dialDaemon(t *testing.T, ctx context.Context, addr, policy string, seed []byte) *tunnel.Conn {
-	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		c, err := tunnel.DialContext(ctx, "tcp", addr, policy, seed)
-		if err == nil {
-			if err := c.Handshake(); err != nil {
-				_ = c.Close()
-				t.Fatalf("daemon handshake: %v", err)
-			}
-			return c
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("dial the daemon at %s: %v", addr, err)
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-}
-
 // dialRaw connects to the daemon without handshaking, retrying while the
 // daemon is still binding its listener.
 func dialRaw(t *testing.T, ctx context.Context, addr string) (net.Conn, error) {
@@ -1764,67 +1731,39 @@ func sessionIDFromLog(log string) string {
 	return ""
 }
 
-// TestServeDaemonMultiClient serves three clients in a row and checks that the
-// daemon is still up afterwards.
-func TestServeDaemonMultiClient(t *testing.T) {
-	addr := freeDaemonAddr(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	stdout := &safeBuffer{}
-	stderr := &safeBuffer{}
-	done := startDaemon(t, ctx, addr, []string{"--policy", "plain"}, stdout, stderr)
-
-	for i := 0; i < 3; i++ {
-		payload := "daemon-client-" + itoa(i)
-		c := dialDaemon(t, ctx, addr, "plain", nil)
-		if _, err := c.Write([]byte(payload)); err != nil {
-			t.Fatalf("client %d write: %v", i, err)
-		}
-		if err := c.CloseWrite(); err != nil {
-			t.Fatalf("client %d close write: %v", i, err)
-		}
-		waitFor(t, 5*time.Second, "the daemon to serve client "+itoa(i), func() bool {
-			return strings.Contains(stdout.String(), payload)
-		})
-		_ = c.Close()
-	}
-
-	// The daemon survived the three sessions and still accepts clients.
-	c := dialDaemon(t, ctx, addr, "plain", nil)
-	_ = c.Close()
-
-	cancel()
-	if err := waitDaemonExit(t, done); err != nil {
-		t.Fatalf("daemon exit: %v", err)
-	}
-}
-
 // TestServeDaemonSessionIsolation checks that a client which breaks its
-// session does not stop the daemon: the next client is still served.
+// session does not stop the daemon: the next client is still served. (Phase V:
+// the v1 daemon path is gone, so this runs against the authenticated daemon;
+// three-clients-in-a-row and the max-clients cap have their own authenticated
+// twins, TestServeDaemonAuthMultiClient and TestServeDaemonAuthMaxClients.)
 func TestServeDaemonSessionIsolation(t *testing.T) {
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	clientsPath := filepath.Join(dir, "clients.json")
+	writeClientsFile(t, clientsPath, alice)
+
 	addr := freeDaemonAddr(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
 	stdout := &safeBuffer{}
 	stderr := &safeBuffer{}
-	done := startDaemon(t, ctx, addr, []string{"--policy", "plain"}, stdout, stderr)
+	done := startAuthDaemon(t, ctx, addr, clientsPath, nil, stdout, stderr)
 
-	// A client that closes the transport before the handshake leaves a broken
-	// session behind. The daemon must survive it.
+	// A client that closes the transport before it authenticates leaves a
+	// broken session behind. The daemon must survive it.
 	raw, err := dialRaw(t, ctx, addr)
 	if err != nil {
 		t.Fatalf("dial the daemon: %v", err)
 	}
 	_ = raw.Close()
 	waitFor(t, 5*time.Second, "the daemon to report the broken session", func() bool {
-		return strings.Contains(stderr.String(), "state=stopped err=")
+		return strings.Contains(stderr.String(), "state=rejected")
 	})
 
 	// The daemon still serves the next client.
 	payload := "after-the-broken-session"
-	c := dialDaemon(t, ctx, addr, "plain", nil)
+	c := dialAuthOK(t, ctx, addr, alice)
 	if _, err := c.Write([]byte(payload)); err != nil {
 		t.Fatalf("write: %v", err)
 	}
@@ -1843,18 +1782,26 @@ func TestServeDaemonSessionIsolation(t *testing.T) {
 // it stops accepting, drains the active sessions, and returns within the
 // shutdown timeout.
 func TestServeDaemonShutdown(t *testing.T) {
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	clientsPath := filepath.Join(dir, "clients.json")
+	writeClientsFile(t, clientsPath, alice)
+
 	addr := freeDaemonAddr(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
 	stdout := &safeBuffer{}
 	stderr := &safeBuffer{}
-	done := startDaemon(t, ctx, addr,
-		[]string{"--policy", "plain", "--shutdown-timeout", "1s"}, stdout, stderr)
+	// The daemon's stdin blocks until the context ends, so the session's
+	// forwarder is still open when the shutdown starts and the session stays
+	// active across the drain window.
+	done := startAuthDaemonStdin(t, ctx, addr, clientsPath,
+		[]string{"--shutdown-timeout", "1s"}, daemonStdin(ctx), stdout, stderr)
 
 	// A client that stays connected keeps its session alive across the
 	// shutdown, so the daemon has to force-close it when the timeout expires.
-	c := dialDaemon(t, ctx, addr, "plain", nil)
+	c := dialAuthOK(t, ctx, addr, alice)
 	defer c.Close()
 
 	start := time.Now()
@@ -1886,77 +1833,13 @@ func TestServeDaemonShutdown(t *testing.T) {
 	}
 }
 
-// TestServeDaemonMaxClients checks that the client cap fails closed: the
-// second concurrent client is refused while the first session keeps running.
-func TestServeDaemonMaxClients(t *testing.T) {
-	addr := freeDaemonAddr(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	stdout := &safeBuffer{}
-	stderr := &safeBuffer{}
-	done := startDaemon(t, ctx, addr,
-		[]string{"--policy", "plain", "--max-clients", "1", "--shutdown-timeout", "2s"}, stdout, stderr)
-
-	// The first client holds the single session slot.
-	first := dialDaemon(t, ctx, addr, "plain", nil)
-
-	// The second client is refused: the registry fails closed at the cap.
-	expectRefused(t, ctx, addr)
-	waitFor(t, 5*time.Second, "the daemon to log the refused session", func() bool {
-		return strings.Contains(stderr.String(), "state=rejected")
-	})
-
-	// The first session is untouched and the daemon is still serving.
-	payload := "first-session-still-alive"
-	if _, err := first.Write([]byte(payload)); err != nil {
-		t.Fatalf("write on the first session: %v", err)
-	}
-	waitFor(t, 5*time.Second, "the daemon to serve the first session", func() bool {
-		return strings.Contains(stdout.String(), payload)
-	})
-	_ = first.Close()
-
-	cancel()
-	if err := waitDaemonExit(t, done); err != nil {
-		t.Fatalf("daemon exit: %v", err)
-	}
-}
-
-// expectRefused checks that the daemon refuses a connection: the handshake
-// fails, or the session is closed before it can carry any data.
-func expectRefused(t *testing.T, ctx context.Context, addr string) {
-	t.Helper()
-	c, err := tunnel.DialContext(ctx, "tcp", addr, "plain", nil)
-	if err != nil {
-		return // refused at the TCP level
-	}
-	defer c.Close()
-	if err := c.Handshake(); err != nil {
-		return // the daemon closed the connection before the handshake
-	}
-	// The handshake went through, so the session must have been closed right
-	// after. A read that times out means the daemon kept the session.
-	c.SetReadTimeout(3 * time.Second)
-	_, err = c.Read(make([]byte, 1))
-	if err == nil {
-		t.Fatal("the daemon served a session past the client cap")
-	}
-	var netErr net.Error
-	if errors.As(err, &netErr) && netErr.Timeout() {
-		t.Fatalf("the daemon kept the session past the client cap: %v", err)
-	}
-}
-
 // TestServeDaemonLogs checks that the daemon logs the session lifecycle to
-// stderr and never logs the seed.
+// stderr and never logs the client's private identity seed.
 func TestServeDaemonLogs(t *testing.T) {
 	dir := t.TempDir()
-	seedFile := filepath.Join(dir, "seed")
-	seed := bytes.Repeat([]byte{0x5E}, 32)
-	if err := os.WriteFile(seedFile, seed, 0o600); err != nil {
-		t.Fatalf("write seed file: %v", err)
-	}
+	alice := makeTestIdentity(t, dir, "alice")
+	clientsPath := filepath.Join(dir, "clients.json")
+	writeClientsFile(t, clientsPath, alice)
 
 	addr := freeDaemonAddr(t)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -1964,10 +1847,9 @@ func TestServeDaemonLogs(t *testing.T) {
 
 	stdout := &safeBuffer{}
 	stderr := &safeBuffer{}
-	done := startDaemon(t, ctx, addr,
-		[]string{"--policy", "otp", "--seed-file", seedFile}, stdout, stderr)
+	done := startAuthDaemon(t, ctx, addr, clientsPath, nil, stdout, stderr)
 
-	c := dialDaemon(t, ctx, addr, "otp", seed)
+	c := dialAuthOK(t, ctx, addr, alice)
 	if _, err := c.Write([]byte("logged-session")); err != nil {
 		t.Fatalf("write: %v", err)
 	}
@@ -1990,21 +1872,21 @@ func TestServeDaemonLogs(t *testing.T) {
 	if id == "" {
 		t.Fatalf("the session log names no session: %q", log)
 	}
-	if !strings.Contains(log, "session="+id+" remote=127.0.0.1:") {
-		t.Errorf("the session start line misses the session id or the remote address: %q", log)
+	if !strings.Contains(log, "session="+id+" client=alice remote=127.0.0.1:") {
+		t.Errorf("the session start line misses the session id, client, or remote address: %q", log)
 	}
-	if !strings.Contains(log, "policy=otp state=active") {
-		t.Errorf("the session start line misses the policy or the state: %q", log)
+	if !strings.Contains(log, "policy=aesgcm auth=mlkem-1024 fingerprint=") {
+		t.Errorf("the session start line misses the policy or the auth method: %q", log)
 	}
-	if !strings.Contains(log, "session="+id+" state=stopped") {
+	if !strings.Contains(log, "session="+id+" client=alice") || !strings.Contains(log, "state=stopped") {
 		t.Errorf("the session stop line misses the session id: %q", log)
 	}
 	if !strings.Contains(log, "state=draining") {
 		t.Errorf("the daemon did not log the draining state: %q", log)
 	}
 
-	// The seed must never reach the log.
-	assertNoSeedLeak(t, "daemon log", stderr.Bytes(), seed)
+	// The client's private identity seed must never reach the log.
+	assertNoSeedLeak(t, "daemon log", stderr.Bytes(), alice.seed)
 }
 
 // --- Phase N: v2 authenticated CLI ---
@@ -2061,7 +1943,7 @@ func writeClientsFile(t *testing.T, path string, ids ...testIdentity) {
 	}
 }
 
-// startAuthDaemon runs `serve --daemon --handshake v2` in the background with
+// startAuthDaemon runs `serve --daemon` in the background with
 // a stdin that reaches EOF at once: each session's stdin -> burrow forwarder
 // then half-closes the daemon's write path immediately. Lifecycle tests pass
 // a blocking stdin instead, so sessions (and the client-side frame readers
@@ -2069,7 +1951,7 @@ func writeClientsFile(t *testing.T, path string, ids ...testIdentity) {
 func startAuthDaemonStdin(t *testing.T, ctx context.Context, addr, clientsPath string, args []string, stdin io.Reader, stdout, stderr io.Writer) <-chan error {
 	t.Helper()
 	full := []string{
-		"serve", "--daemon", "--handshake", "v2", "--addr", addr, "--net", "tcp",
+		"serve", "--daemon", "--addr", addr, "--net", "tcp",
 		"--client-key-file", clientsPath,
 	}
 	// v2 serve requires a server key. Callers that pin a specific identity (the
@@ -2302,7 +2184,7 @@ func TestServeDaemonAuthMaxClients(t *testing.T) {
 	}
 }
 
-// TestDialAuthRoundTrip runs the CLI dial side under --handshake v2 against a
+// TestDialAuthRoundTrip runs the CLI authenticated dial side against a
 // v2 daemon and checks that its stdin payload reaches the daemon's stdout.
 func TestDialAuthRoundTrip(t *testing.T) {
 	dir := t.TempDir()
@@ -2322,7 +2204,7 @@ func TestDialAuthRoundTrip(t *testing.T) {
 	dialDone := make(chan error, 1)
 	go func() {
 		dialDone <- runContext(ctx, []string{
-			"dial", "--handshake", "v2", "--addr", addr,
+			"dial", "--addr", addr,
 			"--client-id", alice.id, "--identity-file", alice.seedPath,
 		}, strings.NewReader(payload), stdout, stderr)
 	}()
@@ -2477,7 +2359,10 @@ func TestSessionRecordNoSeed(t *testing.T) {
 
 // TestHandshakeV2PolicyDowngrade checks that v2 with an explicit otp/plain policy
 // needs --experimental.
-func TestHandshakeV2PolicyDowngrade(t *testing.T) {
+// TestPolicyDowngradeRequiresExperimental pins the policy gate of an
+// authenticated daemon: an explicit otp/plain downgrade needs the experimental
+// opt-in.
+func TestPolicyDowngradeRequiresExperimental(t *testing.T) {
 	dir := t.TempDir()
 	alice := makeTestIdentity(t, dir, "alice")
 	clientsPath := filepath.Join(dir, "clients.json")
@@ -2486,22 +2371,22 @@ func TestHandshakeV2PolicyDowngrade(t *testing.T) {
 	ctx := context.Background()
 	for _, policy := range []string{"otp", "plain"} {
 		err := runContext(ctx, []string{
-			"serve", "--daemon", "--handshake", "v2", "--addr", "127.0.0.1:20050",
+			"serve", "--daemon", "--addr", "127.0.0.1:20050",
 			"--client-key-file", clientsPath, "--policy", policy,
 		}, strings.NewReader(""), &safeBuffer{}, &safeBuffer{})
 		if err == nil {
-			t.Fatalf("v2 policy %q was accepted without --experimental", policy)
+			t.Fatalf("policy %q was accepted without --experimental", policy)
 		}
 		if !strings.Contains(err.Error(), "requires --experimental") {
-			t.Fatalf("v2 policy %q error = %v, want a --experimental requirement", policy, err)
+			t.Fatalf("policy %q error = %v, want a --experimental requirement", policy, err)
 		}
 	}
 }
 
-// TestHandshakeModeMismatch checks the mode/flag boundaries: auth flags under
-// v1, v2 serve without --daemon or --client-key-file, and v2 dial without its
-// identity flags.
-func TestHandshakeModeMismatch(t *testing.T) {
+// TestAuthFlagValidation checks the authenticated-session flag boundaries:
+// auth flags on a one-shot serve, a daemon without its key files, and a dial
+// that only half-supplies its identity.
+func TestAuthFlagValidation(t *testing.T) {
 	dir := t.TempDir()
 	alice := makeTestIdentity(t, dir, "alice")
 	clientsPath := filepath.Join(dir, "clients.json")
@@ -2514,43 +2399,43 @@ func TestHandshakeModeMismatch(t *testing.T) {
 		want string
 	}{
 		{
-			name: "auth flag under v1",
-			args: []string{"dial", "--handshake", "v1", "--addr", "127.0.0.1:20050",
-				"--client-id", alice.id, "--identity-file", alice.seedPath},
-			want: "require --handshake v2",
-		},
-		{
-			name: "v2 serve without daemon",
-			args: []string{"serve", "--handshake", "v2", "--addr", "127.0.0.1:20050",
+			name: "auth flag without daemon",
+			args: []string{"serve", "--addr", "127.0.0.1:20050",
 				"--client-key-file", clientsPath},
-			want: "requires --daemon",
+			want: "auth flags (--client-key-file, --client-id, --identity-file) require --daemon",
 		},
 		{
-			name: "v2 serve without key file",
-			args: []string{"serve", "--daemon", "--handshake", "v2", "--addr", "127.0.0.1:20050"},
-			want: "requires --client-key-file",
+			name: "daemon without key file",
+			args: []string{"serve", "--daemon", "--addr", "127.0.0.1:20050"},
+			want: "serve --daemon requires --client-key-file",
 		},
 		{
-			name: "v2 dial without client id",
-			args: []string{"dial", "--handshake", "v2", "--addr", "127.0.0.1:20050",
+			name: "daemon without server key",
+			args: []string{"serve", "--daemon", "--addr", "127.0.0.1:20050",
+				"--client-key-file", clientsPath},
+			want: "serve --daemon requires --server-key-file",
+		},
+		{
+			name: "dial identity without client id",
+			args: []string{"dial", "--addr", "127.0.0.1:20050",
 				"--identity-file", alice.seedPath},
-			want: "requires --client-id",
+			want: "authenticated dial requires --client-id",
 		},
 		{
-			name: "v2 dial without identity file",
-			args: []string{"dial", "--handshake", "v2", "--addr", "127.0.0.1:20050",
+			name: "dial identity without identity file",
+			args: []string{"dial", "--addr", "127.0.0.1:20050",
 				"--client-id", alice.id},
-			want: "requires --identity-file",
+			want: "authenticated dial requires --identity-file",
 		},
 		{
-			name: "v2 with legacy seed",
-			args: []string{"serve", "--daemon", "--handshake", "v2", "--addr", "127.0.0.1:20050",
+			name: "authenticated with legacy seed",
+			args: []string{"serve", "--daemon", "--addr", "127.0.0.1:20050",
 				"--client-key-file", clientsPath, "--seed", "6162"},
 			want: "--seed is not allowed",
 		},
 		{
 			name: "negative auth timeout",
-			args: []string{"serve", "--daemon", "--handshake", "v2", "--addr", "127.0.0.1:20050",
+			args: []string{"serve", "--daemon", "--addr", "127.0.0.1:20050",
 				"--client-key-file", clientsPath, "--auth-timeout", "-1s"},
 			want: "--auth-timeout must be non-negative",
 		},
@@ -2805,7 +2690,7 @@ func TestTunHookValidation(t *testing.T) {
 	writeClientsFile(t, noIP, alice)
 	sk := makeTestServerKey(t, dir)
 	addr := "127.0.0.1:20150"
-	base := []string{"serve", "--daemon", "--handshake", "v2", "--addr", addr, "--client-key-file", clients}
+	base := []string{"serve", "--daemon", "--addr", addr, "--client-key-file", clients}
 
 	cases := []struct {
 		name string
@@ -2814,15 +2699,15 @@ func TestTunHookValidation(t *testing.T) {
 	}{
 		{"up without tun", append(append([]string{}, base...), "--up-cmd", "true"), "--up-cmd"},
 		{"down without tun", append(append([]string{}, base...), "--down-cmd", "true"), "--down-cmd"},
-		{"tun with v1", []string{"serve", "--addr", addr, "--seed", "6162", "--tun", "t0"}, "--tun"},
+		{"tun on one-shot stdio serve", []string{"serve", "--addr", addr, "--seed", "6162", "--tun", "t0"}, "--tun"},
 		{"queue too small", append(append([]string{}, base...), "--tun", "t0", "--tun-queue", "8"), "--tun-queue"},
 		{"queue too large", append(append([]string{}, base...), "--tun", "t0", "--tun-queue", "5000"), "--tun-queue"},
-		{"tun without daemon", []string{"serve", "--handshake", "v2", "--addr", addr, "--client-key-file", clients, "--tun", "t0"}, "--tun"},
-		{"tun without key file", []string{"serve", "--daemon", "--handshake", "v2", "--addr", addr, "--tun", "t0"}, "--tun"},
+		{"tun without daemon", []string{"serve", "--addr", addr, "--client-key-file", clients, "--tun", "t0"}, "--tun"},
+		{"tun without key file", []string{"serve", "--daemon", "--addr", addr, "--tun", "t0"}, "--tun"},
 		{"bad tun name", append(append([]string{}, base...), "--tun", "bad name"), "--tun"},
 		{"mtu zero", append(append([]string{}, base...), "--tun", "t0", "--mtu", "0"), "--mtu"},
-		{"key ring without tun_ip", []string{"serve", "--daemon", "--handshake", "v2", "--addr", addr, "--client-key-file", noIP, "--server-key-file", sk.seedPath, "--tun", "t0"}, "--tun"},
-		{"dial up without tun", []string{"dial", "--handshake", "v2", "--addr", addr, "--client-id", "alice", "--identity-file", alice.seedPath, "--up-cmd", "true"}, "--up-cmd"},
+		{"key ring without tun_ip", []string{"serve", "--daemon", "--addr", addr, "--client-key-file", noIP, "--server-key-file", sk.seedPath, "--tun", "t0"}, "--tun"},
+		{"dial up without tun", []string{"dial", "--addr", addr, "--client-id", "alice", "--identity-file", alice.seedPath, "--up-cmd", "true"}, "--up-cmd"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -2834,17 +2719,17 @@ func TestTunHookValidation(t *testing.T) {
 	}
 
 	// Empty hook strings are unset.
-	if err := validateTun("serve", "v1", &tunFlags{queue: 256}, false, ""); err != nil {
+	if err := validateTun("serve", &tunFlags{queue: 256}, false, "", false); err != nil {
 		t.Fatalf("empty hooks without --tun: %v", err)
 	}
-	if err := validateTun("dial", "v2", &tunFlags{queue: 256, upCmd: "", downCmd: ""}, false, ""); err != nil {
+	if err := validateTun("dial", &tunFlags{queue: 256, upCmd: "", downCmd: ""}, false, "", true); err != nil {
 		t.Fatalf("empty hooks on dial: %v", err)
 	}
 }
 
 func TestTunMTUValidation(t *testing.T) {
 	// An unset --mtu defaults to 1420 in packet mode.
-	shared := &tunnelFlags{handshake: "v2"}
+	shared := &tunnelFlags{}
 	dir := t.TempDir()
 	alice := makeTestIdentity(t, dir, "alice")
 	noIP := filepath.Join(dir, "noip.json")
@@ -2866,7 +2751,7 @@ func TestTunMTUValidation(t *testing.T) {
 	defer cancel()
 	stderr := &safeBuffer{}
 	done := startPacketDaemon(t, ctx, addr, clients, nil, stderr)
-	err := runContext(ctx, []string{"dial", "--handshake", "v2", "--addr", addr, "--net", "tcp",
+	err := runContext(ctx, []string{"dial", "--addr", addr, "--net", "tcp",
 		"--client-id", "alice", "--identity-file", alice.seedPath, "--tun", "cli0", "--mtu", "16777200"},
 		strings.NewReader(""), io.Discard, io.Discard)
 	if err == nil || !strings.Contains(err.Error(), "--mtu 16777200 exceeds") {
@@ -2897,7 +2782,7 @@ func TestTunEndToEnd(t *testing.T) {
 	cstdout := &safeBuffer{}
 	cdone := make(chan error, 1)
 	go func() {
-		cdone <- runContext(cctx, []string{"dial", "--handshake", "v2", "--addr", addr, "--net", "tcp",
+		cdone <- runContext(cctx, []string{"dial", "--addr", addr, "--net", "tcp",
 			"--client-id", "alice", "--identity-file", alice.seedPath, "--tun", "cli0"},
 			strings.NewReader("never-read"), cstdout, io.Discard)
 	}()
@@ -3181,7 +3066,7 @@ func TestTunHookLifecycle(t *testing.T) {
 		up := script("upfail.sh", "exit 1")
 		addr := reserveAddr(t, phaseOBase)
 		stderr := &safeBuffer{}
-		err := runContext(context.Background(), []string{"serve", "--daemon", "--handshake", "v2", "--addr", addr,
+		err := runContext(context.Background(), []string{"serve", "--daemon", "--addr", addr,
 			"--net", "tcp", "--client-key-file", clients, "--server-key-file", sk.seedPath, "--tun", "srv0", "--up-cmd", up},
 			strings.NewReader(""), io.Discard, stderr)
 		if err == nil || !strings.Contains(err.Error(), "up hook") {
@@ -3267,7 +3152,7 @@ func startHalfOpenV2Server(t *testing.T, ctx context.Context, addr, clientsPath 
 func runDialV2(ctx context.Context, addr string, id testIdentity, extra []string, stderr io.Writer) <-chan error {
 	done := make(chan error, 1)
 	args := append([]string{
-		"dial", "--handshake", "v2", "--addr", addr,
+		"dial", "--addr", addr,
 		"--client-id", id.id, "--identity-file", id.seedPath,
 	}, extra...)
 	go func() {
@@ -3306,74 +3191,69 @@ func TestLifecycleFlagValidation(t *testing.T) {
 		want string
 	}{
 		{
-			name: "rekey under v1 dial",
-			args: []string{"dial", "--handshake", "v1", "--addr", "127.0.0.1:20200", "--seed", "abcd", "--rekey", "30m"},
-			want: "lifecycle flags require --handshake v2",
+			name: "rekey on stdio dial",
+			args: []string{"dial", "--addr", "127.0.0.1:20200", "--seed", "abcd", "--rekey", "30m"},
+			want: "lifecycle flags require authenticated sessions",
 		},
 		{
-			name: "keepalive under v1 dial",
-			args: []string{"dial", "--handshake", "v1", "--addr", "127.0.0.1:20200", "--seed", "abcd", "--keepalive", "5s"},
-			want: "lifecycle flags require --handshake v2",
+			name: "keepalive on stdio dial",
+			args: []string{"dial", "--addr", "127.0.0.1:20200", "--seed", "abcd", "--keepalive", "5s"},
+			want: "lifecycle flags require authenticated sessions",
 		},
 		{
-			name: "dead-timeout under v1 dial",
-			args: []string{"dial", "--handshake", "v1", "--addr", "127.0.0.1:20200", "--seed", "abcd", "--dead-timeout", "30s"},
-			want: "lifecycle flags require --handshake v2",
+			name: "dead-timeout on stdio dial",
+			args: []string{"dial", "--addr", "127.0.0.1:20200", "--seed", "abcd", "--dead-timeout", "30s"},
+			want: "lifecycle flags require authenticated sessions",
 		},
 		{
-			name: "idle-timeout under one-shot v1 serve",
-			args: []string{"serve", "--handshake", "v1", "--addr", "127.0.0.1:20200", "--seed", "abcd", "--idle-timeout", "5m"},
-			want: "lifecycle flags require --handshake v2",
+			name: "idle-timeout on one-shot serve",
+			args: []string{"serve", "--addr", "127.0.0.1:20200", "--seed", "abcd", "--idle-timeout", "5m"},
+			want: "lifecycle flags require authenticated sessions",
 		},
 		{
-			name: "rekey-max under one-shot v1 serve",
-			args: []string{"serve", "--handshake", "v1", "--addr", "127.0.0.1:20200", "--seed", "abcd", "--rekey-max", "1h"},
-			want: "lifecycle flags require --handshake v2",
-		},
-		{
-			name: "rekey-max under v1 daemon",
-			args: []string{"serve", "--daemon", "--handshake", "v1", "--addr", "127.0.0.1:20200", "--seed", "abcd", "--rekey-max", "1h"},
-			want: "lifecycle flags require --handshake v2",
+			name: "rekey-max on one-shot serve",
+			args: []string{"serve", "--addr", "127.0.0.1:20200", "--seed", "abcd", "--rekey-max", "1h"},
+			want: "lifecycle flags require authenticated sessions",
 		},
 		{
 			name: "negative rekey",
-			args: []string{"dial", "--handshake", "v2", "--addr", "127.0.0.1:20200",
+			args: []string{"dial", "--addr", "127.0.0.1:20200",
 				"--client-id", alice.id, "--identity-file", alice.seedPath, "--rekey", "-1s"},
 			want: "lifecycle durations must be non-negative",
 		},
 		{
 			name: "negative keepalive",
-			args: []string{"dial", "--handshake", "v2", "--addr", "127.0.0.1:20200",
+			args: []string{"dial", "--addr", "127.0.0.1:20200",
 				"--client-id", alice.id, "--identity-file", alice.seedPath, "--keepalive", "-1s"},
 			want: "lifecycle durations must be non-negative",
 		},
 		{
 			name: "negative dead-timeout",
-			args: []string{"dial", "--handshake", "v2", "--addr", "127.0.0.1:20200",
+			args: []string{"dial", "--addr", "127.0.0.1:20200",
 				"--client-id", alice.id, "--identity-file", alice.seedPath, "--dead-timeout", "-1s"},
 			want: "lifecycle durations must be non-negative",
 		},
 		{
 			name: "dead-timeout equal to keepalive",
-			args: []string{"dial", "--handshake", "v2", "--addr", "127.0.0.1:20200",
+			args: []string{"dial", "--addr", "127.0.0.1:20200",
 				"--client-id", alice.id, "--identity-file", alice.seedPath, "--keepalive", "30s", "--dead-timeout", "30s"},
 			want: "must be greater than --keepalive",
 		},
 		{
 			name: "dead-timeout below keepalive",
-			args: []string{"dial", "--handshake", "v2", "--addr", "127.0.0.1:20200",
+			args: []string{"dial", "--addr", "127.0.0.1:20200",
 				"--client-id", alice.id, "--identity-file", alice.seedPath, "--keepalive", "1m", "--dead-timeout", "10s"},
 			want: "must be greater than --keepalive",
 		},
 		{
 			name: "negative rekey-max",
-			args: []string{"serve", "--daemon", "--handshake", "v2", "--addr", "127.0.0.1:20200",
+			args: []string{"serve", "--daemon", "--addr", "127.0.0.1:20200",
 				"--client-key-file", clientsPath, "--rekey-max", "-1s"},
 			want: "lifecycle durations must be non-negative",
 		},
 		{
 			name: "negative idle-timeout",
-			args: []string{"serve", "--daemon", "--handshake", "v2", "--addr", "127.0.0.1:20200",
+			args: []string{"serve", "--daemon", "--addr", "127.0.0.1:20200",
 				"--client-key-file", clientsPath, "--idle-timeout", "-1ms"},
 			want: "lifecycle durations must be non-negative",
 		},
@@ -3625,7 +3505,7 @@ func TestTunRekeyUnderTraffic(t *testing.T) {
 	// dead timeout are off (manual mode) so no liveness clock disturbs the
 	// stream and the only mid-session key changes are timer-driven.
 	go func() {
-		cdone <- runContext(cctx, []string{"dial", "--handshake", "v2", "--addr", addr, "--net", "tcp",
+		cdone <- runContext(cctx, []string{"dial", "--addr", addr, "--net", "tcp",
 			"--client-id", "alice", "--identity-file", alice.seedPath, "--tun", "cli0",
 			"--rekey", "200ms", "--keepalive", "0", "--dead-timeout", "0"},
 			strings.NewReader("never-read"), io.Discard, cstderr)

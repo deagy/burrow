@@ -366,6 +366,15 @@ func TestConfValidation(t *testing.T) {
 			load: serverLoad, wantErr: true, errSubstr: "unknown key Foo in [Interface]",
 		},
 		{
+			// Phase V removed the handshake concept from conf: daemons are
+			// authenticated, so the retired [Daemon].Handshake key is rejected
+			// through the standard unknown-key path (key removed in Phase V,
+			// daemons are authenticated-only).
+			name: "server retired handshake key",
+			conf: "[Daemon]\nListen = b:5000\nClientKeyFile = c\nServerKeyFile = s\nHandshake = v1\n[Interface]\nTun = t\nAddress = 10.77.0.1/24\n",
+			load: serverLoad, wantErr: true, errSubstr: "unknown key Handshake in [Daemon]",
+		},
+		{
 			name: "server unknown section",
 			conf: "[Daemon]\nListen = b:5000\nClientKeyFile = c\n[Interface]\nTun = t\nAddress = 10.77.0.1/24\n[Foo]\nBar = baz\n",
 			load: serverLoad, wantErr: true, errSubstr: "unknown section [Foo]",

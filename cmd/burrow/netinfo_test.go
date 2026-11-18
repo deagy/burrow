@@ -333,7 +333,7 @@ func TestNetinfoRejectPaths(t *testing.T) {
 		defer cancel()
 		startNetinfoV2Server(t, ctx, addr, clients, 0, 1420, false)
 
-		err := runContext(ctx, []string{"dial", "--handshake", "v2", "--addr", addr, "--net", "tcp",
+		err := runContext(ctx, []string{"dial", "--addr", addr, "--net", "tcp",
 			"--client-id", "alice", "--identity-file", alice.seedPath, "--tun", "cli0"},
 			strings.NewReader("never-read"), io.Discard, io.Discard)
 		if err == nil {
@@ -373,7 +373,7 @@ func TestNetinfoRejectPaths(t *testing.T) {
 		})
 
 		cstderr := &safeBuffer{}
-		err = runContext(ctx, []string{"dial", "--handshake", "v2", "--addr", addr, "--net", "tcp",
+		err = runContext(ctx, []string{"dial", "--addr", addr, "--net", "tcp",
 			"--client-id", "alice", "--identity-file", alice.seedPath, "--tun", "cli0"},
 			strings.NewReader("never-read"), io.Discard, cstderr)
 		if err != nil {
@@ -642,7 +642,7 @@ func TestTunFlagPathLogsNetinfo(t *testing.T) {
 		cstderr := &safeBuffer{}
 		cdone := make(chan error, 1)
 		go func() {
-			cdone <- runContext(ctx, []string{"dial", "--handshake", "v2", "--addr", addr, "--net", "tcp",
+			cdone <- runContext(ctx, []string{"dial", "--addr", addr, "--net", "tcp",
 				"--client-id", "alice", "--identity-file", alice.seedPath, "--tun", "cli0"},
 				strings.NewReader("never-read"), io.Discard, cstderr)
 		}()
@@ -682,7 +682,7 @@ func TestTunFlagPathLogsNetinfo(t *testing.T) {
 		cstderr := &safeBuffer{}
 		cdone := make(chan error, 1)
 		go func() {
-			cdone <- runContext(ctx, []string{"dial", "--handshake", "v2", "--addr", addr, "--net", "tcp",
+			cdone <- runContext(ctx, []string{"dial", "--addr", addr, "--net", "tcp",
 				"--client-id", "alice", "--identity-file", alice.seedPath, "--tun", "cli0"},
 				strings.NewReader("never-read"), io.Discard, cstderr)
 		}()

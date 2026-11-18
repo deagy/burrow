@@ -84,10 +84,10 @@ func countIdentityLines(t *testing.T, log string) (state, fingerprint string) {
 	return m[0][1], m[0][2]
 }
 
-// TestServeV2RequiresServerKey checks that --handshake v2 serve refuses to
+// TestServeDaemonRequiresServerKey checks that serve --daemon refuses to
 // start without --server-key-file, and that the refusal happens before the
 // listener binds: a connection to the address is refused, not accepted.
-func TestServeV2RequiresServerKey(t *testing.T) {
+func TestServeDaemonRequiresServerKey(t *testing.T) {
 	dir := t.TempDir()
 	alice := makeTestIdentity(t, dir, "alice")
 	clients := filepath.Join(dir, "clients.json")
@@ -96,7 +96,7 @@ func TestServeV2RequiresServerKey(t *testing.T) {
 
 	stderr := &safeBuffer{}
 	err := runContext(context.Background(), []string{
-		"serve", "--daemon", "--handshake", "v2", "--addr", addr,
+		"serve", "--daemon", "--addr", addr,
 		"--client-key-file", clients,
 	}, strings.NewReader(""), &safeBuffer{}, stderr)
 	if err == nil || !strings.Contains(err.Error(), "--server-key-file") {
@@ -119,21 +119,22 @@ func TestServeV2RequiresServerKey(t *testing.T) {
 	}
 }
 
-// TestServerKeyFlagRejectedUnderV1 checks the v1 rejection messages name the
-// specific flag, for both the serve and dial side.
-func TestServerKeyFlagRejectedUnderV1(t *testing.T) {
+// TestServerKeyFlagRequiresAuthenticatedSession checks that the server-identity
+// flags refuse to sit on an unauthenticated stdio side, naming the specific
+// flag and what it actually needs (Phase V: the --handshake flag is gone).
+func TestServerKeyFlagRequiresAuthenticatedSession(t *testing.T) {
 	ctx := context.Background()
 	cases := []struct {
 		name string
 		args []string
 		want string
 	}{
-		{"serve server-key-file under v1",
-			[]string{"serve", "--daemon", "--handshake", "v1", "--addr", "127.0.0.1:20450", "--seed", "abcd", "--server-key-file", "/nope.key"},
-			"--server-key-file requires --handshake v2"},
-		{"dial server-key under v1",
-			[]string{"dial", "--handshake", "v1", "--addr", "127.0.0.1:20450", "--seed", "abcd", "--server-key", "/nope.pub"},
-			"--server-key requires --handshake v2"},
+		{"serve server-key-file without daemon",
+			[]string{"serve", "--addr", "127.0.0.1:20450", "--seed", "abcd", "--server-key-file", "/nope.key"},
+			"--server-key-file requires --daemon"},
+		{"dial server-key without identity",
+			[]string{"dial", "--addr", "127.0.0.1:20450", "--seed", "abcd", "--server-key", "/nope.pub"},
+			"--server-key requires --client-id and --identity-file"},
 	}
 	for _, tc := range cases {
 		err := runContext(ctx, tc.args, strings.NewReader(""), &safeBuffer{}, &safeBuffer{})
@@ -168,7 +169,7 @@ func TestServerIdentityStdioMode(t *testing.T) {
 	cstderr := &safeBuffer{}
 	cdone := make(chan error, 1)
 	go func() {
-		cdone <- runContext(ctx, []string{"dial", "--handshake", "v2", "--addr", addr, "--net", "tcp",
+		cdone <- runContext(ctx, []string{"dial", "--addr", addr, "--net", "tcp",
 			"--client-id", "alice", "--identity-file", alice.seedPath, "--server-key", sk.pubPath},
 			strings.NewReader("up-stream"), io.Discard, cstderr)
 	}()
@@ -215,7 +216,7 @@ func TestServerIdentityUnpinned(t *testing.T) {
 	cstderr := &safeBuffer{}
 	cdone := make(chan error, 1)
 	go func() {
-		cdone <- runContext(ctx, []string{"dial", "--handshake", "v2", "--addr", addr, "--net", "tcp",
+		cdone <- runContext(ctx, []string{"dial", "--addr", addr, "--net", "tcp",
 			"--client-id", "alice", "--identity-file", alice.seedPath},
 			strings.NewReader("never-read"), io.Discard, cstderr)
 	}()
@@ -291,7 +292,7 @@ func TestServerIdentityPinnedRejectsAttacker(t *testing.T) {
 	// The pinned client expects victim.pub, but the attacker signs with its own
 	// key: ClientEstablish must fail with an identity mismatch.
 	cstderr := &safeBuffer{}
-	err := runContext(ctx, []string{"dial", "--handshake", "v2", "--addr", addr, "--net", "tcp",
+	err := runContext(ctx, []string{"dial", "--addr", addr, "--net", "tcp",
 		"--client-id", "alice", "--identity-file", alice.seedPath, "--server-key", victim.pubPath},
 		strings.NewReader(""), io.Discard, cstderr)
 	if err == nil {
@@ -321,7 +322,7 @@ func TestServerIdentityUnpinnedAcceptsAttacker(t *testing.T) {
 	cstderr := &safeBuffer{}
 	cdone := make(chan error, 1)
 	go func() {
-		cdone <- runContext(ctx, []string{"dial", "--handshake", "v2", "--addr", addr, "--net", "tcp",
+		cdone <- runContext(ctx, []string{"dial", "--addr", addr, "--net", "tcp",
 			"--client-id", "alice", "--identity-file", alice.seedPath},
 			strings.NewReader("never-read"), io.Discard, cstderr)
 	}()
@@ -357,7 +358,7 @@ func TestServerIdentityNoKeyMaterial(t *testing.T) {
 	cstderr := &safeBuffer{}
 	cdone := make(chan error, 1)
 	go func() {
-		cdone <- runContext(ctx, []string{"dial", "--handshake", "v2", "--addr", addr, "--net", "tcp",
+		cdone <- runContext(ctx, []string{"dial", "--addr", addr, "--net", "tcp",
 			"--client-id", "alice", "--identity-file", alice.seedPath, "--server-key", sk.pubPath},
 			strings.NewReader(""), io.Discard, cstderr)
 	}()

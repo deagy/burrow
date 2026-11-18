@@ -453,7 +453,7 @@ func LoadClientConf(path string) (*clientConf, error) {
 	}
 
 	cc := &clientConf{
-		shared:   &tunnelFlags{handshake: "v2", net: "tcp"},
+		shared:   &tunnelFlags{net: "tcp"},
 		auth:     &authFlags{},
 		endpoint: &endpointFlags{},
 		life:     &lifecycleFlags{},
@@ -606,7 +606,7 @@ func LoadClientConf(path string) (*clientConf, error) {
 	}
 
 	// Reuse validateLifecycle (lifecycle.go) for the dial-side durations.
-	if err := validateLifecycle("dial", "v2", cc.life); err != nil {
+	if err := validateLifecycle("dial", true, cc.life); err != nil {
 		return nil, err
 	}
 
@@ -643,7 +643,7 @@ func LoadServerConf(path string) (*serverConf, error) {
 	}
 
 	sc := &serverConf{
-		shared:   &tunnelFlags{handshake: "v2", net: "tcp"},
+		shared:   &tunnelFlags{net: "tcp"},
 		auth:     &authFlags{},
 		endpoint: &endpointFlags{},
 		life:     &lifecycleFlags{},
@@ -838,7 +838,7 @@ func LoadServerConf(path string) (*serverConf, error) {
 	}
 
 	// Reuse validateLifecycle for the serve-side durations.
-	if err := validateLifecycle("serve", "v2", sc.life); err != nil {
+	if err := validateLifecycle("serve", true, sc.life); err != nil {
 		return nil, err
 	}
 

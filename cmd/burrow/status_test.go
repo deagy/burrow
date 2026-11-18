@@ -360,7 +360,6 @@ func TestStatusDocumentGolden(t *testing.T) {
 
 	meta := statusMeta{
 		listening:   "127.0.0.1:20601",
-		handshake:   "v2",
 		fingerprint: strings.Repeat("ef", 48),
 		maxClients:  64,
 	}
@@ -425,12 +424,12 @@ func TestStatusDocumentGolden(t *testing.T) {
 			policy:    "plain",
 			startedAt: now,
 		}
-		bareMeta := statusMeta{listening: "127.0.0.1:20602", handshake: "v1", maxClients: 0}
+		bareMeta := statusMeta{listening: "127.0.0.1:20602", maxClients: 0}
 		braw, err := json.Marshal(bare.buildStatusSnapshot(bareMeta))
 		if err != nil {
 			t.Fatalf("encode snapshot: %v", err)
 		}
-		bwant := `{"version":1,"fingerprint":"","listening":"127.0.0.1:20602","handshake":"v1","policy":"plain",` +
+		bwant := `{"version":1,"fingerprint":"","listening":"127.0.0.1:20602","handshake":"v2","policy":"plain",` +
 			`"maxClients":0,"clients":0,"startedAt":"<TIME>","uptimeSeconds":<UP>,` +
 			`"keyring":null,"sessions":[]}`
 		if got := normalizeStatusDocument(braw); got != bwant {
@@ -469,7 +468,6 @@ func TestStatusCommandGolden(t *testing.T) {
 			snap := cannedStatusSnapshot()
 			snap.KeyRing = nil
 			snap.Fingerprint = ""
-			snap.Handshake = "v1"
 			snap.Policy = "plain"
 			snap.MaxClients = 0
 			snap.Sessions = nil
@@ -481,7 +479,7 @@ func TestStatusCommandGolden(t *testing.T) {
 			t.Fatalf("status: %v (stderr %s)", err, stderr.String())
 		}
 		want := "" +
-			"burrow daemon 127.0.0.1:20600 handshake=v1 policy=plain clients=2/0 uptime=1h16m7s fingerprint=\n" +
+			"burrow daemon 127.0.0.1:20600 handshake=v2 policy=plain clients=2/0 uptime=1h16m7s fingerprint=\n" +
 			"keyring: none\n" +
 			"CLIENT  ID  PLANE  STATE  REMOTE  AGE  REKEYS  SENT  RECV  DROPPED\n"
 		if stdout.String() != want {
@@ -701,7 +699,7 @@ func TestStatusDaemonFlagLifecycle(t *testing.T) {
 		sock := filepath.Join(dir, "missing-dir", "status.sock")
 		stderr := &safeBuffer{}
 		err := runContext(context.Background(), []string{
-			"serve", "--daemon", "--handshake", "v2", "--addr", addr, "--net", "tcp",
+			"serve", "--daemon", "--addr", addr, "--net", "tcp",
 			"--client-key-file", clients, "--server-key-file", sk.seedPath,
 			"--status-socket", sock,
 		}, strings.NewReader(""), io.Discard, stderr)
@@ -846,7 +844,7 @@ func TestStatusEndToEndStdio(t *testing.T) {
 	cstderr := &safeBuffer{}
 	cdone := make(chan error, 1)
 	go func() {
-		cdone <- runContext(cctx, []string{"dial", "--handshake", "v2", "--addr", addr, "--net", "tcp",
+		cdone <- runContext(cctx, []string{"dial", "--addr", addr, "--net", "tcp",
 			"--client-id", "alice", "--identity-file", alice.seedPath, "--server-key", sk.pubPath},
 			strings.NewReader("never-read"), io.Discard, cstderr)
 	}()
@@ -994,33 +992,10 @@ func TestStatusEndToEndPacketCounters(t *testing.T) {
 	}
 }
 
-// TestCloseLinesCarryDuration pins AC-T10 on every close site: the v1 daemon
-// close line, the v2 auth close line, and the packet close line all end with
-// duration=<n>s.
+// TestCloseLinesCarryDuration pins AC-T10 on every close site: the daemon auth
+// close line and the packet close line both end with duration=<n>s. (Phase V
+// removed the v1 daemon close line with the v1 daemon.)
 func TestCloseLinesCarryDuration(t *testing.T) {
-	t.Run("v1 daemon stdio", func(t *testing.T) {
-		addr := reserveAddr(t, phaseTBase)
-		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
-		stderr := &safeBuffer{}
-		done := startDaemon(t, ctx, addr, []string{"--policy", "plain"}, io.Discard, stderr)
-
-		c := dialDaemon(t, ctx, addr, "plain", nil)
-		waitFor(t, 5*time.Second, "the active line", func() bool {
-			return strings.Contains(stderr.String(), "state=active")
-		})
-		if err := c.Close(); err != nil {
-			t.Fatalf("close session: %v", err)
-		}
-		waitFor(t, 5*time.Second, "the v1 close line", func() bool {
-			return v1CloseLineRe.MatchString(stderr.String())
-		})
-		cancel()
-		if err := waitDaemonExit(t, done); err != nil {
-			t.Fatalf("daemon exit: %v", err)
-		}
-	})
-
 	t.Run("v2 daemon stdio", func(t *testing.T) {
 		dir := t.TempDir()
 		alice := makeTestIdentity(t, dir, "alice")
@@ -1039,7 +1014,7 @@ func TestCloseLinesCarryDuration(t *testing.T) {
 		})
 
 		cstderr := &safeBuffer{}
-		err := runContext(ctx, []string{"dial", "--handshake", "v2", "--addr", addr, "--net", "tcp",
+		err := runContext(ctx, []string{"dial", "--addr", addr, "--net", "tcp",
 			"--client-id", "alice", "--identity-file", alice.seedPath},
 			strings.NewReader("up-stream"), io.Discard, cstderr)
 		if err != nil {
@@ -1091,7 +1066,6 @@ func TestCloseLinesCarryDuration(t *testing.T) {
 
 var (
 	// Every close line ends with duration=<n>s (SPEC-T decision T7).
-	v1CloseLineRe     = regexp.MustCompile(`(?m)^session=[0-9a-f]+ state=stopped( err=.*)? duration=[0-9]+s$`)
 	authCloseLineRe   = regexp.MustCompile(`(?m)^session=[0-9a-f]+ client=alice policy=aesgcm auth=mlkem-1024 fingerprint=[0-9a-f]+ state=stopped rekeys=[0-9]+( err=.*)? duration=[0-9]+s$`)
 	packetCloseLineRe = regexp.MustCompile(`(?m)^session=[0-9a-f]+ client=alice plane=packets sent=[0-9]+ recv=[0-9]+ dropped=[0-9]+ state=stopped rekeys=[0-9]+ duration=[0-9]+s$`)
 )

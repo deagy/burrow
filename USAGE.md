@@ -169,26 +169,25 @@ Without `--daemon`, `serve` is unchanged: one connection, one session, then exit
 
 ## Authenticated sessions (v2)
 
-`--handshake v2` adds authenticated session establishment: the client proves an Ed25519 identity (Phase N, done and gate-verified) and the server proves a pinned Ed25519 identity key (Phase R, `SPEC-R.md`). It is additive: `--handshake v1` remains the default, and the legacy one-shot `serve`/`dial` behavior is unchanged.
+`serve --daemon` is the authenticated daemon: the client proves an Ed25519 identity (Phase N, done and gate-verified) and the server proves a pinned Ed25519 identity key (Phase R, `SPEC-R.md`). Phase V removed the legacy `--handshake` flag: a daemon is always authenticated. The one-shot (non-`--daemon`) `serve`/`dial` stdio path keeps its legacy seed-protocol behavior.
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--handshake v1 or v2` | `v1` | protocol mode; the modes are explicit and incompatible |
-| `--experimental` | off | allow `otp`/`plain` under v2 |
-| `--auth-timeout D` | 10 s | bounds the v2 identity/KEM exchange |
-| `--client-key-file PATH` | — | server key ring; required for `serve --handshake v2` |
-| `--server-key-file PATH` | — | 32-byte Ed25519 server identity seed; required for `serve --handshake v2` |
-| `--client-id ID` | — | client identity; required for `dial --handshake v2` |
-| `--identity-file PATH` | — | 32-byte Ed25519 private seed; required for `dial --handshake v2` |
-| `--server-key PATH` | — | pinned server identity public key; optional for `dial --handshake v2` |
+| `--experimental` | off | allow `otp`/`plain` on authenticated sessions |
+| `--auth-timeout D` | 10 s | bounds the identity/KEM exchange |
+| `--client-key-file PATH` | — | server key ring; required for `serve --daemon` |
+| `--server-key-file PATH` | — | 32-byte Ed25519 server identity seed; required for `serve --daemon` |
+| `--client-id ID` | — | client identity; required for an authenticated `dial` |
+| `--identity-file PATH` | — | 32-byte Ed25519 private seed; required for an authenticated `dial` |
+| `--server-key PATH` | — | pinned server identity public key; optional for an authenticated `dial` |
 
 Rules:
 
-- `serve --handshake v2` requires `--daemon`; `dial --handshake v2` works on a raw dial.
-- `serve --handshake v2` requires `--server-key-file`; the requirement is checked at startup, before the listener binds, so a missing key never leaves a half-started daemon (see [Server identity](#server-identity)).
-- v2 defaults to `aesgcm` when `--policy` is not set. Explicit `otp` or `plain` requires `--experimental`.
-- v2 rejects `--seed`, `--seed-file`, and `SEED_ENV`; the session seed comes from the exchange, not a static seed.
-- Auth flags supplied with `--handshake v1` are an error, so a legacy peer cannot silently ignore them.
+- An authenticated `dial` is inferred from `--client-id` and `--identity-file`; a `dial` without them stays a legacy stdio dial.
+- `serve --daemon` requires `--server-key-file`; the requirement is checked at startup, before the listener binds, so a missing key never leaves a half-started daemon (see [Server identity](#server-identity)).
+- Auth flags supplied to a one-shot `serve` are an error, so a legacy peer cannot silently ignore them.
+- Authenticated sessions default to `aesgcm` when `--policy` is not set. Explicit `otp` or `plain` requires `--experimental`.
+- Authenticated sessions reject `--seed`, `--seed-file`, and `SEED_ENV`; the session seed comes from the exchange, not a static seed.
 - `--auth-timeout` must be non-negative.
 
 ### Client identity and the server key ring
@@ -223,12 +222,12 @@ burrow server-keygen --out /etc/burrow/server.key
 
 `--out` holds the 32-byte Ed25519 private seed (mode 0600, never printed). The public key is written next to it as `/etc/burrow/server.pub` (raw 32 bytes, mode 0644; override the path with `--public-key-file`). The SHA-384 fingerprint is printed to stderr as `server-key fingerprint=<hex>`; existing files are refused without `--force`.
 
-The daemon supplies the seed on every v2 path: `serve --handshake v2` requires `--server-key-file /etc/burrow/server.key`, and `[Daemon].ServerKeyFile` is a required conf key. At startup the daemon logs `daemon server-key fingerprint=<hex>` once.
+The daemon supplies the seed on every authenticated path: `serve --daemon` requires `--server-key-file /etc/burrow/server.key`, and `[Daemon].ServerKeyFile` is a required conf key. At startup the daemon logs `daemon server-key fingerprint=<hex>` once.
 
 Pin semantics on the client:
 
 - **Pinned** (`dial --server-key /etc/burrow/server.pub`, or `ServerKey` in the conf — required there, so the conf path is always pinned): the presented key must equal the pinned key and the signature must verify against it. A different key with a valid signature is still a mismatch: the client exits with `auth: server identity mismatch: pinned <fp>, presented <fp>` before the tunnel handshake. Every session logs `server identity=verified fingerprint=<hex>`. There is no TOFU and no known-hosts file.
-- **Unpinned** (`dial --handshake v2` without `--server-key`): the client only checks that the signature is valid for the key *presented* — self-consistency. A MITM with its own identity key terminates the session and the client cannot tell. Each session logs `server identity=unpinned fingerprint=<hex>` so an operator can notice; that log line is the whole detection affordance, not an authentication guarantee.
+- **Unpinned** (`dial` without `--server-key`): the client only checks that the signature is valid for the key *presented* — self-consistency. A MITM with its own identity key terminates the session and the client cannot tell. Each session logs `server identity=unpinned fingerprint=<hex>` so an operator can notice; that log line is the whole detection affordance, not an authentication guarantee.
 
 To check a fingerprint out of band, compare the daemon's startup line `daemon server-key fingerprint=<hex>` with the pin file on the client — `sha384sum /etc/burrow/server.pub` prints the same hex, because the fingerprint is the SHA-384 of the raw 32-byte public key. A mismatch means the client pins a different key than the daemon serves.
 
@@ -247,7 +246,7 @@ burrow server-keygen --out /etc/burrow/server.key
 Server:
 
 ```bash
-./burrow serve --daemon --handshake v2 \
+./burrow serve --daemon \
   --addr 127.0.0.1:9000 --policy aesgcm --client-key-file clients.json \
   --server-key-file /etc/burrow/server.key
 ```
@@ -255,14 +254,14 @@ Server:
 Client:
 
 ```bash
-./burrow dial --handshake v2 \
+./burrow dial \
   --addr 127.0.0.1:9000 --policy aesgcm --client-id alice --identity-file alice.key \
   --server-key /etc/burrow/server.pub
 ```
 
 An unknown client ID, a bad signature, a tampered ciphertext, or a malformed field fails closed. The daemon keeps serving, and a rejected client does not consume a `--max-clients` slot. Session logs carry the session ID, client ID, method `mlkem-1024`, and the SHA-384 fingerprint of the ephemeral server key, plus one `server identity=...` line per session; they never carry the seed. The per-session evidence record adds `client_id`.
 
-The server's identity is authenticated under Phase R: a pinned client (and every conf-path client) refuses a session whose server proof does not match its pin, before the tunnel handshake (see [Server identity](#server-identity)). A flag-path `dial --handshake v2` without `--server-key` still has no server authentication beyond self-consistency and the unpinned log line. Revocation remains a later milestone.
+The server's identity is authenticated under Phase R: a pinned client (and every conf-path client) refuses a session whose server proof does not match its pin, before the tunnel handshake (see [Server identity](#server-identity)). A flag-path `dial` without `--server-key` still has no server authentication beyond self-consistency and the unpinned log line. Revocation remains a later milestone.
 
 ## VPN / packet plane
 
@@ -272,7 +271,7 @@ The server's identity is authenticated under Phase R: a pinned client (and every
 
 - Linux with `/dev/net/tun`. Other operating systems fail at startup with an unsupported error.
 - `CAP_NET_ADMIN` (or root) for the burrow process, on both server and client. Without it the device open fails with a message naming `/dev/net/tun` and `CAP_NET_ADMIN`.
-- `--handshake v2`. `--tun` with v1 is an error.
+- An authenticated session: `serve --daemon` on the server, `--client-id` and `--identity-file` on the `dial`. `--tun` on a legacy one-shot stdio session is an error.
 - A key ring in which every entry carries a `tun_ip`, an IPv4 address in canonical form. `serve --tun` refuses to start if any entry lacks one. A non-IPv4 value or two entries with the same `tun_ip` fail key ring load. Entries may also carry an optional `tun6_ip`, the client's IPv6 assignment (see [IPv6 dual-stack](#ipv6-dual-stack)).
 
 ```json
@@ -305,7 +304,7 @@ Rules:
 ### Serve
 
 ```bash
-sudo ./burrow serve --daemon --handshake v2 \
+sudo ./burrow serve --daemon \
   --addr 0.0.0.0:9000 --policy aesgcm \
   --client-key-file clients.json \
   --server-key-file /etc/burrow/server.key \
@@ -317,7 +316,7 @@ The server opens `burrow0`, binds the listener, and accepts clients. Configure `
 ### Dial
 
 ```bash
-sudo ./burrow dial --handshake v2 \
+sudo ./burrow dial \
   --addr 203.0.113.10:9000 --policy aesgcm \
   --client-id alice --identity-file alice.key \
   --server-key /etc/burrow/server.pub \
@@ -385,7 +384,7 @@ Replace `eth0` with the server's uplink interface. To reach other clients, also 
 Server:
 
 ```bash
-sudo ./burrow serve --daemon --handshake v2 \
+sudo ./burrow serve --daemon \
   --addr 0.0.0.0:9000 --policy aesgcm --client-key-file clients.json \
   --server-key-file /etc/burrow/server.key \
   --tun burrow0 \
@@ -396,7 +395,7 @@ sudo ./burrow serve --daemon --handshake v2 \
 Client:
 
 ```bash
-sudo ./burrow dial --handshake v2 \
+sudo ./burrow dial \
   --addr 203.0.113.10:9000 --policy aesgcm \
   --client-id alice --identity-file alice.key \
   --server-key /etc/burrow/server.pub \
@@ -603,7 +602,7 @@ What stays operator-owned for v6, same as v4: `net.ipv6.conf.all.forwarding=1` o
 
 ## Key rotation and liveness
 
-v2 sessions rotate their session keys and detect dead tunnels while they run (Phase P). All five flags below require `--handshake v2`; giving any of them on a v1 path is an error. The client is the only initiator of a rekey: the daemon asks, the client answers. A rekey is a short exchange on the control plane (10 s reply deadline); during it, packets in flight keep flowing on both ends.
+Authenticated sessions rotate their session keys and detect dead tunnels while they run (Phase P). All five flags below require an authenticated session; giving any of them on a legacy one-shot stdio path is an error. The client is the only initiator of a rekey: the daemon asks, the client answers. A rekey is a short exchange on the control plane (10 s reply deadline); during it, packets in flight keep flowing on both ends.
 
 Client (`dial`):
 
@@ -643,21 +642,21 @@ Recipes:
 
 ```bash
 # long-lived keys: the client never rotates on its own; the daemon asks at 24h
-sudo ./burrow serve --daemon --handshake v2 ... --rekey-max 24h
-sudo ./burrow dial --handshake v2 ... --rekey 0
+sudo ./burrow serve --daemon ... --rekey-max 24h
+sudo ./burrow dial ... --rekey 0
 
 # fast loss detection on an unreliable link
-sudo ./burrow dial --handshake v2 ... --keepalive 10s --dead-timeout 60s
+sudo ./burrow dial ... --keepalive 10s --dead-timeout 60s
 
 # fully manual: no rotations, no pings, no liveness clock
-sudo ./burrow dial --handshake v2 ... --rekey 0 --keepalive 0
+sudo ./burrow dial ... --rekey 0 --keepalive 0
 ```
 
 Because a failed rekey or a liveness timeout ends `dial` instead of retrying, run the client under a supervisor:
 
 ```ini
 [Service]
-ExecStart=/usr/local/bin/burrow dial --handshake v2 ...
+ExecStart=/usr/local/bin/burrow dial ...
 Restart=always
 RestartSec=5
 ```
@@ -673,7 +672,7 @@ The socket is off unless you ask for it, and it exists only in daemon mode: the 
 Flag path:
 
 ```bash
-burrow serve --daemon --handshake v2 --addr 0.0.0.0:9000 \
+burrow serve --daemon --addr 0.0.0.0:9000 \
   --client-key-file /etc/burrow/clients.json \
   --server-key-file /etc/burrow/server.key \
   --status-socket /run/burrow.sock
@@ -721,7 +720,7 @@ alice   s3  packets  active  203.0.113.7:52112  2m3s  1       120   98    2
 Reading it:
 
 - The summary line is the daemon itself: what it listens on (the single address, or the pool joined exactly as the `daemon serving pool …` startup line joins it), the handshake, the policy, `clients=<current>/<max>`, uptime, and the server identity fingerprint — empty on a v1 daemon, which has no identity key.
-- The `keyring` line names the file the daemon loaded, how many clients it holds, and `sha256 <hex>`: the SHA-256 of the **exact ring bytes the daemon accepted**. It prints `keyring: none` (JSON `null`) for a daemon with no ring — a v1 flag-path daemon.
+- The `keyring` line names the file the daemon loaded, how many clients it holds, and `sha256 <hex>`: the SHA-256 of the **exact ring bytes the daemon accepted**. It prints `keyring: none` (JSON `null`) for a daemon that holds no ring; since Phase V every daemon path loads one, so this is the defensive case only.
 - `AGE` is the session's age in `time.Duration` form, derived from its start time. There is no per-packet activity clock, so age is all the daemon reports.
 - `SENT`/`RECV`/`DROPPED` are packet-plane counters. A `plane=stdio` row prints `-` in all three, and its JSON omits `sent`/`recv`/`dropped` entirely rather than zero-filling them.
 - `CLIENT` prints `-` when the client id is empty — a legacy v1 session, which carries no identity (JSON `auth` is `""` for the same reason).
@@ -769,8 +768,8 @@ Edit `/etc/burrow/clients.json` and send `SIGHUP` to the daemon. It re-reads the
 - **New sessions only.** A new connection authenticates against the new ring and takes its `tun_ip`/`tun6_ip` from it. Sessions already running keep the ring generation they authenticated with: they are never re-authenticated, never dropped, and a rekey on an old session still succeeds after its entry changed.
 - **A removed client is not evicted** — a documented limitation. Its live session runs until it ends on its own terms and keeps its `tun_ip`/`tun6_ip` claim until it closes, so revocation takes effect on that client's next connection. Forced revoke (lifecycle-policy eviction) is a later idea, not this phase.
 - **A broken edit cannot kill the daemon.** Malformed JSON, a duplicate `tun_ip`/`tun6_ip`, an unreadable or missing file: the running ring stays in place, the daemon keeps serving and authenticating with it, and the failure is one log line. Fix the file and send `SIGHUP` again.
-- **No ring configured** (a v1 flag-path daemon): `SIGHUP` is a no-op that logs the skipped line and the daemon stays up.
-- **Daemon mode only.** `SIGHUP` is registered by the three daemon paths (`serve --daemon`, `serve --daemon --handshake v2`, and the `up` server conf); every other command — a one-shot `serve`, `dial`, a client `up` — keeps Go's default disposition, where `SIGHUP` terminates. `SIGINT`/`SIGTERM` handling is unchanged everywhere.
+- **No ring configured**: `SIGHUP` is a no-op that logs the skipped line and the daemon stays up. Since Phase V every daemon path requires its key ring, this is the defensive case only.
+- **Daemon mode only.** `SIGHUP` is registered by the two daemon paths (`serve --daemon` and the `up` server conf); every other command — a one-shot `serve`, `dial`, a client `up` — keeps Go's default disposition, where `SIGHUP` terminates. `SIGINT`/`SIGTERM` handling is unchanged everywhere.
 - **The server identity key is not reloaded.** `ServerKeyFile`/`--server-key-file` rotation stays redeploy-and-restart on the daemon and on every client's pin (Phase R). Only the client ring is hot.
 - A `SIGHUP` that lands during the drain window may still reload; it is harmless (there are no new sessions left to serve) and it is logged.
 
@@ -1020,7 +1019,7 @@ material, err := kme.FetchKey(ctx, keyID)
 | `key id ... already used in this session` | one key per session; fetch a new key |
 | `key material must be at least 32 bytes` | the KME returned short material |
 | `the kme returned key id ...` | the response key ID did not match the request |
-| `--handshake v2 serve requires --server-key-file` | add `--server-key-file`; create the key first with `burrow server-keygen` |
+| `serve --daemon requires --server-key-file` | add `--server-key-file`; create the key first with `burrow server-keygen` |
 | `server key file ...: expected 32 bytes` | the file is not the raw 32-byte output of `server-keygen` |
 | `auth: server identity mismatch: pinned <fp>, presented <fp>` | the daemon serves a different server key than the client pins; redeploy the pin or the daemon key and restart |
 | `auth: server closed before identity proof` | the daemon predates Phase R and sends no proof, or this client was rejected by it |

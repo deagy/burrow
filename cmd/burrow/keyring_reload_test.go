@@ -398,43 +398,24 @@ func TestKeyRingReloadFailureMatrix(t *testing.T) {
 	}
 }
 
-// TestKeyRingReloadNoRingSkips pins the AC-T7 no-ring case on the v1 flag
-// path: a SIGHUP logs the exact skipped line, the daemon stays up, and the
-// document keeps reporting a null keyring.
+// TestKeyRingReloadNoRingSkips pins the AC-T7 no-ring case (Phase V: the v1
+// flag-path daemon that held no ring is gone, so the reload entry point is
+// exercised on the holder directly): a reload of an empty holder logs the
+// exact skipped line and leaves the unit untouched.
 func TestKeyRingReloadNoRingSkips(t *testing.T) {
-	fw := useFakeSignalWatcher(t)
-	addr := reserveAddr(t, phaseTBase)
-	sock := statusSocketPath(t, "v1.sock")
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	dstderr := &safeBuffer{}
-	done := startDaemon(t, ctx, addr, []string{"--policy", "plain", "--status-socket", sock}, io.Discard, dstderr)
-	waitFor(t, 5*time.Second, "the serving line", func() bool {
-		return strings.Contains(dstderr.String(), "daemon serving on "+addr)
-	})
-
-	fw.fire(t)
-	waitFor(t, 5*time.Second, "the skipped reload line", func() bool {
-		return logHasLine(dstderr.String(), "daemon keyring reload skipped: no key ring configured")
-	})
-
-	// The daemon is alive and answers: a v1 client still connects and the
-	// document still says there is no keyring.
-	c := dialDaemon(t, ctx, addr, "plain", nil)
-	if err := c.Close(); err != nil {
-		t.Fatalf("close v1 session: %v", err)
+	logged := &safeBuffer{}
+	r := &daemonRunner{
+		keyRing: newKeyRingHolder(nil, "", ""),
+		log:     &lockedWriter{w: logged},
 	}
-	snap := parseStatusDocument(t, dialStatusDocument(t, sock))
-	if snap.KeyRing != nil {
-		t.Errorf("keyring = %+v, want null for the no-ring daemon", snap.KeyRing)
-	}
-	if snap.Handshake != "v1" {
-		t.Errorf("handshake = %q, want v1", snap.Handshake)
-	}
+	r.reloadKeyRing()
 
-	cancel()
-	if err := waitDaemonExit(t, done); err != nil {
-		t.Fatalf("daemon exit: %v", err)
+	want := "daemon keyring reload skipped: no key ring configured\n"
+	if got := logged.String(); got != want {
+		t.Errorf("reload log = %q, want %q", got, want)
+	}
+	if ring, path, sha := r.keyRing.Snapshot(); ring != nil || path != "" || sha != "" {
+		t.Errorf("holder after the skipped reload = ring %v path %q sha %q, want the empty unit", ring, path, sha)
 	}
 }
 
@@ -490,7 +471,7 @@ func TestKeyRingReloadConcurrency(t *testing.T) {
 		log:           &lockedWriter{w: logbuf},
 	}
 	statusShutdown, err := runner.startStatusSocket(statusMeta{
-		listening: addr, handshake: "v2", fingerprint: sk.fingerprint, maxClients: 0,
+		listening: addr, fingerprint: sk.fingerprint, maxClients: 0,
 	})
 	if err != nil {
 		t.Fatalf("start status socket: %v", err)
@@ -624,7 +605,7 @@ func TestKeyRingReloadConcurrency(t *testing.T) {
 }
 
 // TestSIGHUPRegistrationSites pins AC-T9 by build-path inspection: the
-// daemon-mode watcher is installed from exactly the three daemon paths, and
+// daemon-mode watcher is installed from exactly the two daemon paths, and
 // the SIGHUP wiring token lives only in the holder file, so no non-daemon
 // command can take SIGHUP off its default (terminate) disposition.
 func TestSIGHUPRegistrationSites(t *testing.T) {
@@ -692,11 +673,12 @@ func TestSIGHUPRegistrationSites(t *testing.T) {
 		t.Errorf("watchKeyRingReload install sites = [%s], want exactly the one shared daemon-startup constructor", strings.Join(gotLines, " "))
 	}
 	wantStartups := map[string]int{
-		// The three daemon paths route through the shared constructor (and
-		// nothing else does): this is the AC-T9 guarantee that every daemon
-		// installs the watcher and no non-daemon command does. The two
-		// serve-daemon paths live in daemon_run.go after the U11 split.
-		"daemon_run.go:serveDaemon":     1,
+		// The daemon paths route through the shared constructor (and nothing
+		// else does): this is the AC-T9 guarantee that every daemon installs
+		// the watcher and no non-daemon command does. The two serve-daemon
+		// paths live in daemon_run.go after the U11 split; Phase V removed
+		// the v1 serveDaemon, leaving the authenticated flag-path daemon and
+		// the conf-path upServer.
 		"daemon_run.go:serveDaemonAuth": 1,
 		"up.go:upServer":                1,
 	}
@@ -705,7 +687,7 @@ func TestSIGHUPRegistrationSites(t *testing.T) {
 		for k, v := range startups {
 			gotLines = append(gotLines, fmt.Sprintf("%s=%d", k, v))
 		}
-		t.Errorf("startDaemonServices call sites = [%s], want exactly the three daemon paths", strings.Join(gotLines, " "))
+		t.Errorf("startDaemonServices call sites = [%s], want exactly the two daemon paths", strings.Join(gotLines, " "))
 	}
 	if len(sighupFiles) != 1 || sighupFiles[0] != "keyring_holder.go" {
 		t.Errorf("syscall.SIGHUP appears in %v, want only keyring_holder.go", sighupFiles)

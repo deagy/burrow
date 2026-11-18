@@ -2,13 +2,14 @@ package main
 
 // daemon_run.go is the daemon runtime, split out of main.go by U11 (file
 // move only, same package). It holds everything only the long-lived daemon
-// paths use: the daemonRunner state and its session handlers (v1 handler,
-// v2 handlerAuth), the drain machinery, planeWatch, the locked stdio
-// wrappers, and the two shared lifecycle pieces every daemon entry point
-// calls — startDaemonServices (the single AC-T9 SIGHUP-watcher install
-// site) and runDaemonLifecycle (the single serve-loop/drain
-// implementation). The serve-daemon entry points live here; the conf-path
-// daemon entry point upServer stays in up.go and calls into these.
+// paths use: the daemonRunner state and its session handler (handlerAuth;
+// Phase V removed the v1 handler with the v1 daemon), the drain machinery,
+// planeWatch, the locked stdio wrappers, and the two shared lifecycle pieces
+// every daemon entry point calls — startDaemonServices (the single AC-T9
+// SIGHUP-watcher install site) and runDaemonLifecycle (the single
+// serve-loop/drain implementation). The serve-daemon entry point lives here;
+// the conf-path daemon entry point upServer stays in up.go and calls into
+// these.
 //
 // The "--- daemon mode ---" section marker below is the moved region's
 // original heading from main.go.
@@ -324,76 +325,7 @@ func runDaemonLifecycle(ctx context.Context, runner *daemonRunner, shutdownTimeo
 	return nil
 }
 
-// serveDaemon runs the long-lived daemon mode of serve: it keeps the listeners
-// open, serves every accepted connection in its own session, and drains the
-// active sessions when the context is cancelled.
-func serveDaemon(ctx context.Context, addr string, pool []string, policy, netName string, mtu int,
-	readTimeout, writeTimeout time.Duration, seed []byte, maxClients int, shutdownTimeout time.Duration,
-	statusSocket string, stdin io.Reader, stdout, stderr io.Writer) error {
-	if len(pool) == 0 {
-		switch netName {
-		case "tcp", "unix":
-		default:
-			return fmt.Errorf("burrow: --net %q (want tcp or unix)", netName)
-		}
-	}
-
-	runner := &daemonRunner{
-		registry:     daemon.NewRegistry(maxClients),
-		conns:        make(map[string]io.Closer),
-		policy:       policy,
-		mtu:          mtu,
-		readTimeout:  readTimeout,
-		writeTimeout: writeTimeout,
-		// A v1 daemon has no key ring: the holder carries a nil ring, the
-		// status document reports a null keyring, and a SIGHUP reload logs
-		// the skipped line.
-		keyRing:      newKeyRingHolder(nil, "", ""),
-		statusSocket: statusSocket,
-		startedAt:    time.Now(),
-		ctx:          ctx,
-		stdin:        &lockedReader{r: stdin},
-		stdout:       &lockedWriter{w: stdout},
-		log:          &lockedWriter{w: stderr},
-	}
-
-	// The shared daemon-startup constructor installs the SIGHUP watcher,
-	// emits the idle-timeout warning (no policy on v1, so silent), and binds
-	// the status socket before the listener serves, so the socket exists
-	// exactly when sessions can exist and a bind failure fails startup rather
-	// than announcing a daemon the operator cannot query.
-	listening := addr
-	if len(pool) > 0 {
-		listening = strings.Join(pool, ",")
-	}
-	statusShutdown, err := startDaemonServices(ctx, runner, nil, statusMeta{
-		listening:  listening,
-		handshake:  "v1",
-		maxClients: maxClients,
-	})
-	if err != nil {
-		return err
-	}
-	defer statusShutdown()
-
-	if len(pool) > 0 {
-		runner.logf("daemon serving pool %s [tcp] policy=%s max_clients=%d\n",
-			strings.Join(pool, ","), policy, maxClients)
-	} else {
-		runner.logf("daemon serving on %s [%s] policy=%s max_clients=%d\n",
-			addr, netName, policy, maxClients)
-	}
-
-	serve := func() error {
-		if len(pool) > 0 {
-			return tunnel.ServePoolContext(ctx, "tcp", pool, policy, seed, runner.handler)
-		}
-		return tunnel.ServeContext(ctx, netName, addr, policy, seed, runner.handler)
-	}
-	return runDaemonLifecycle(ctx, runner, shutdownTimeout, serve, nil)
-}
-
-// serveDaemonAuth runs the v2 authenticated daemon: it loads the pinned key
+// serveDaemonAuth runs the authenticated daemon: it loads the pinned key
 // ring, accepts raw connections, authenticates each one, then wraps the
 // authenticated stream in the tunnel Conn and serves it like a daemon session.
 func serveDaemonAuth(ctx context.Context, addr string, pool []string, policy, netName string, mtu int,
@@ -501,7 +433,6 @@ func serveDaemonAuth(ctx context.Context, addr string, pool []string, policy, ne
 	// before the listener serves (SPEC-T CLI contract).
 	statusShutdown, err := startDaemonServices(ctx, runner, lf, statusMeta{
 		listening:   listening,
-		handshake:   "v2",
 		fingerprint: serverKeyFingerprint,
 		maxClients:  maxClients,
 	})
@@ -712,7 +643,7 @@ func (r *daemonRunner) handlerAuth(nc net.Conn) error {
 		return nil
 	}
 
-	err = r.runSession(c, true, binder, sctx)
+	err = r.runSession(c, binder, sctx)
 	state := "stopped"
 	if mon != nil {
 		mon.stop()
@@ -801,82 +732,24 @@ func (r *daemonRunner) openPacketSession(c *tunnel.Conn, id, remote, clientID st
 	return ss, ew, nil
 }
 
-// handler runs one daemon session: it registers the session, forwards stdio
-// for the connection, and unregisters the session when it ends.
-//
-// A handler error is returned to the serve loop, which logs it and keeps
-// serving: one broken session must not stop the daemon.
-func (r *daemonRunner) handler(c *tunnel.Conn) error {
-	if !r.begin() {
-		// The daemon is already draining: refuse the connection instead of
-		// starting a session that would never be drained. U2: a failed
-		// refusal close rides the returned (logged) error; a clean close
-		// keeps the error text byte-identical.
-		return errors.Join(errDaemonStopping, c.Close())
-	}
-	defer r.end()
-
-	// started anchors the close line's duration (SPEC-T decision T7).
-	started := time.Now()
-
-	id := newDaemonSessionID()
-	remote := ""
-	if ra := c.RemoteAddr(); ra != nil {
-		remote = ra.String()
-	}
-	session := &daemon.Session{
-		ID:         id,
-		RemoteAddr: remote,
-		Policy:     r.policy,
-		StartedAt:  time.Now(),
-		LastActive: time.Now(),
-		State:      daemon.StateActive,
-	}
-	if err := r.registry.Add(session); err != nil {
-		// The client cap is reached: fail closed and drop the connection.
-		// The Close outcome rides the logged error (U2).
-		err = errors.Join(err, c.Close())
-		r.logf("session=%s remote=%s policy=%s state=rejected err=%v\n", id, remote, r.policy, err)
-		return err
-	}
-	r.track(id, c)
-	// A v1 daemon session is an stdio session with no packet counters; its
-	// client id and auth method stay empty in the registry, which is what the
-	// status document reports for legacy sessions.
-	r.trackSession(id, "stdio", nil, nil)
-	r.logf("session=%s remote=%s policy=%s state=active\n", id, remote, r.policy)
-
-	err := r.runSession(c, false, nil, r.ctx)
-	r.untrackSession(id)
-	r.untrack(id)
-	r.registry.Remove(id)
-	if err != nil {
-		r.logf("session=%s state=stopped err=%v duration=%ds%s\n", id, err, int64(time.Since(started).Seconds()), truncatedField(err))
-	} else {
-		r.logf("session=%s state=stopped duration=%ds\n", id, int64(time.Since(started).Seconds()))
-	}
-	return err
-}
-
-// runSession runs the per-connection logic of the serve path: handshake,
-// forward stdio in both directions, then close. A non-nil binder is the v2
-// rekey binder, set right after the handshake and before any user traffic;
-// the v1 path passes nil and keeps its pre-Phase-P behavior exactly. sctx is
-// the context that bounds the session: v1 and plain v2 sessions run on the
-// daemon context, while a policy-monitored v2 session gets a session-scoped
-// cancel so an eviction can end the session promptly.
-func (r *daemonRunner) runSession(c *tunnel.Conn, clearSeed bool, binder []byte, sctx context.Context) error {
+// runSession runs the per-connection stdio logic of a daemon session:
+// handshake, forward stdio in both directions, then close. The binder is the
+// rekey binder composed from the authenticated session identity, set right
+// after the handshake and before any user traffic. sctx is the context that
+// bounds the session: a plain session runs on the daemon context, while a
+// policy-monitored session gets a session-scoped cancel so an eviction can end
+// the session promptly.
+func (r *daemonRunner) runSession(c *tunnel.Conn, binder []byte, sctx context.Context) error {
 	c.SetReadTimeout(r.readTimeout)
 	c.SetWriteTimeout(r.writeTimeout)
 
 	if err := c.Handshake(); err != nil {
 		return fmt.Errorf("handshake: %w", err)
 	}
-	// A v2 Conn holds a copy of the session seed only for the handshake. Clear
-	// it once the handshake has derived its MAC key; the cipher key remains.
-	if clearSeed {
-		c.SetSeed(nil)
-	}
+	// An authenticated Conn holds a copy of the session seed only for the
+	// handshake. Clear it once the handshake has derived its MAC key; the
+	// cipher key remains.
+	c.SetSeed(nil)
 	if binder != nil {
 		if err := c.SetRekeyBinder(binder); err != nil {
 			return fmt.Errorf("rekey binder: %w", err)
