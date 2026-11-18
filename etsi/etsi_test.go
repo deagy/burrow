@@ -99,15 +99,17 @@ func writeKeys(w http.ResponseWriter, entries []testKeyEntry) {
 	_ = json.NewEncoder(w).Encode(testKeyResponse{Keys: entries})
 }
 
-// newMockKME starts a mock KME and returns a client wired to it.
+// newMockKME starts a mock KME and returns a client wired to it. The mock is
+// plain http, so the client is built with the cleartext opt-in (U10).
 func newMockKME(t *testing.T, handler http.HandlerFunc) *KME {
 	t.Helper()
 	srv := httptest.NewServer(handler)
 	t.Cleanup(srv.Close)
 	kme, err := New(Config{
-		BaseURL:  srv.URL,
-		LocalSAE: "local-sae-a",
-		PeerSAE:  testPeerSAE,
+		BaseURL:      srv.URL,
+		LocalSAE:     "local-sae-a",
+		PeerSAE:      testPeerSAE,
+		InsecureHTTP: true,
 	})
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -414,15 +416,24 @@ func TestETSITLSConfig(t *testing.T) {
 	})
 
 	t.Run("http without tls material", func(t *testing.T) {
+		// Cleartext needs the explicit InsecureHTTP opt-in (U10); with it,
+		// the client builds with no TLS material at all.
 		kme, err := New(Config{
-			BaseURL: "http://kme.invalid",
-			PeerSAE: testPeerSAE,
+			BaseURL:      "http://kme.invalid",
+			PeerSAE:      testPeerSAE,
+			InsecureHTTP: true,
 		})
 		if err != nil {
 			t.Fatalf("New: %v", err)
 		}
 		if kme == nil {
 			t.Fatal("New returned no client")
+		}
+	})
+
+	t.Run("http without the insecure flag", func(t *testing.T) {
+		if _, err := New(Config{BaseURL: "http://kme.invalid", PeerSAE: testPeerSAE}); err == nil {
+			t.Fatal("expected an error for a cleartext url without InsecureHTTP")
 		}
 	})
 

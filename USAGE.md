@@ -835,9 +835,10 @@ Exactly one key is requested and exactly one key must come back. A count other t
 | `--kme-ca` | PEM file with the CA that signs the KME certificate |
 | `--kme-cert` | PEM client certificate |
 | `--kme-key` | PEM private key for the client certificate |
+| `--insecure-http` | allow a cleartext `http://` KME endpoint (lab only; off by default) |
 | `--timeout` | per-request timeout (default 10 s) |
 
-`--peer-sae` is required. `--kme-cert` and `--kme-key` must be given together; an `https://` URL requires them. A plain `http://` URL is lab-only and warned.
+`--peer-sae` is required. `--kme-cert` and `--kme-key` must be given together; an `https://` URL requires them. A plain `http://` URL is lab-only: it is refused unless `--insecure-http` is passed, and then warned about. The refusal is `burrow: --kme-url "..." is cleartext (http); pass --insecure-http to allow a cleartext key transport`, and the seed layer repeats the gate as `seedlayer: QKD endpoint "..." is cleartext; set InsecureHTTP to allow`. A redirect from `https://` that would land on `http://` is a downgrade and is refused the same way (`etsi: redirect to "..." is cleartext; set InsecureHTTP to allow`); redirects that stay on `https://` are followed.
 
 #### Request a new key (master side)
 
@@ -897,7 +898,7 @@ burrow seed-source --source pqc \
   --out seed.bin --evidence-file evidence.json
 ```
 
-The public key, private key, and ciphertext are exchanged out of band. The fingerprint is the trust anchor: the client refuses to encapsulate against a public key whose SHA-384 hex does not match.
+The public key, private key, and ciphertext are exchanged out of band. `--fingerprint` is a key pin, not an authenticator: the client refuses to encapsulate against a public key whose SHA-384 hex does not match. The property that buys is confidentiality of the shared secret against a peer that follows the protocol, and nothing more — the ciphertext channel itself is unauthenticated. Anyone who can write `--ciphertext-file` can substitute a ciphertext, decapsulating a foreign ciphertext yields a different secret with no error (ML-KEM implicit rejection), and neither the fingerprint nor the encapsulation puts an integrity or authenticity tag on the seed payload. The integrity that does exist lives in the tunnel: under `aesgcm` the AEAD tag covers every stream byte, so a mismatched seed shows up as a session that will not come up rather than as silent corruption. Under `otp` and `plain` there is no tag, so carry the ciphertext over a channel you already trust.
 
 ### Hybrid: QKD + PQC
 

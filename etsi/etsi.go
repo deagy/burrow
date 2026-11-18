@@ -18,7 +18,9 @@
 // local secure application entity (its CN is the SAE ID), the CA file pins
 // the KME's certificate, and TLS 1.2 is the floor. The TLS material is loaded
 // when the client is built, so a missing or broken certificate fails before
-// the network is touched. A plain http:// URL is lab-only.
+// the network is touched. A plain http:// URL is lab-only and needs the
+// explicit InsecureHTTP flag; a redirect that would land on http:// is
+// refused the same way, so the transport can never be downgraded in flight.
 //
 // The package is stdlib-only: net/http, crypto/tls, crypto/x509,
 // encoding/json, encoding/base64. It does not import the seed layer; the
@@ -69,6 +71,11 @@ type Config struct {
 	CertFile string
 	KeyFile  string
 	Timeout  time.Duration
+	// InsecureHTTP allows cleartext http: it permits an http:// base URL in
+	// the first place, and it permits a redirect to land on http:// (an
+	// https-to-http downgrade otherwise fails closed). Off by default: the
+	// standard's transport is mutual TLS, and cleartext is lab-only.
+	InsecureHTTP bool
 }
 
 // Key is one key the KME holds.
@@ -113,6 +120,9 @@ func New(cfg Config) (*KME, error) {
 	default:
 		return nil, fmt.Errorf("etsi: base url scheme %q: want http or https", u.Scheme)
 	}
+	if u.Scheme == "http" && !cfg.InsecureHTTP {
+		return nil, fmt.Errorf("etsi: base url %q is cleartext; set InsecureHTTP to allow", cfg.BaseURL)
+	}
 	if u.Host == "" {
 		return nil, fmt.Errorf("etsi: base url %q has no host", cfg.BaseURL)
 	}
@@ -141,6 +151,17 @@ func New(cfg Config) (*KME, error) {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.TLSClientConfig = tlsConfig
 	client := &http.Client{Transport: transport}
+	// A redirect may not drop the connection to cleartext behind the
+	// caller's back: landing on http: is a downgrade from the mutual-TLS
+	// transport the standard specifies, and it is refused unless
+	// InsecureHTTP was set deliberately (U10). Redirects that stay on https
+	// are followed normally.
+	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if req.URL.Scheme == "http" && !cfg.InsecureHTTP {
+			return fmt.Errorf("etsi: redirect to %q is cleartext; set InsecureHTTP to allow", req.URL)
+		}
+		return nil
+	}
 	if cfg.Timeout > 0 {
 		client.Timeout = cfg.Timeout
 	}

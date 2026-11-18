@@ -99,10 +99,14 @@ type Record struct {
 // the secure application entity the key came from and is recorded as the key
 // source ID.
 type QKDConfig struct {
-	KMEURL       string
-	SAEID        string
-	KeyID        string
-	CAFile       string
+	KMEURL string
+	SAEID  string
+	KeyID  string
+	CAFile string
+	// InsecureHTTP allows a cleartext http:// KME endpoint named in KMEURL.
+	// Without it, an http:// endpoint is refused (U10): the QKD key
+	// transport is meant to be mutual TLS, and the flag has to say so on
+	// purpose.
 	InsecureHTTP bool
 	Timeout      time.Duration
 }

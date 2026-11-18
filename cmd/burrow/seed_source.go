@@ -33,6 +33,11 @@ type seedSourceOptions struct {
 	kmeCert string
 	kmeKey  string
 
+	// insecureHTTP lets the QKD KME endpoint be cleartext http (U10). Off by
+	// default: a cleartext key transport is refused by both the seed layer
+	// and the ETSI client unless this flag is set.
+	insecureHTTP bool
+
 	role           string
 	publicKeyFile  string
 	privateKeyFile string
@@ -97,6 +102,7 @@ func newSeedSourceCommand(ctx context.Context, shared *tunnelFlags, stderr io.Wr
 	fl.StringVar(&opts.kmeCA, "kme-ca", "", "PEM file with the CA certificate that signs the KME certificate (qkd and hybrid)")
 	fl.StringVar(&opts.kmeCert, "kme-cert", "", "PEM client certificate presented to the KME (qkd and hybrid)")
 	fl.StringVar(&opts.kmeKey, "kme-key", "", "PEM private key for the client certificate (qkd and hybrid)")
+	fl.BoolVar(&opts.insecureHTTP, "insecure-http", false, "allow a cleartext http:// KME endpoint (lab only; off by default)")
 	fl.StringVar(&opts.role, "role", "", "pqc role: server or client (pqc and hybrid)")
 	fl.StringVar(&opts.publicKeyFile, "public-key-file", "", "ML-KEM-1024 public key file (pqc client and hybrid)")
 	fl.StringVar(&opts.privateKeyFile, "private-key-file", "", "ML-KEM-1024 private key file (pqc server and hybrid)")
@@ -124,6 +130,9 @@ func runSeedSource(ctx context.Context, shared *tunnelFlags, opts *seedSourceOpt
 		return err
 	}
 	if opts.usesQKD() && strings.HasPrefix(strings.ToLower(opts.kmeURL), "http://") {
+		if !opts.insecureHTTP {
+			return fmt.Errorf("burrow: --kme-url %q is cleartext (http); pass --insecure-http to allow a cleartext key transport", opts.kmeURL)
+		}
 		fmt.Fprintf(stderr, "warning: kme url %q uses plain http; use https outside a lab\n", opts.kmeURL)
 	}
 
@@ -283,13 +292,14 @@ func (o *seedSourceOptions) fetch(ctx context.Context) (*seedlayer.Seed, error) 
 // handed out once and only once.
 func (o *seedSourceOptions) qkdSeed(ctx context.Context, session *seedlayer.Session) (*seedlayer.Seed, error) {
 	kme, err := etsi.New(etsi.Config{
-		BaseURL:  o.kmeURL,
-		LocalSAE: o.sae,
-		PeerSAE:  o.peerSAE,
-		CAFile:   o.kmeCA,
-		CertFile: o.kmeCert,
-		KeyFile:  o.kmeKey,
-		Timeout:  o.timeout,
+		BaseURL:      o.kmeURL,
+		LocalSAE:     o.sae,
+		PeerSAE:      o.peerSAE,
+		CAFile:       o.kmeCA,
+		CertFile:     o.kmeCert,
+		KeyFile:      o.kmeKey,
+		Timeout:      o.timeout,
+		InsecureHTTP: o.insecureHTTP,
 	})
 	if err != nil {
 		return nil, err
@@ -331,11 +341,12 @@ func (o *seedSourceOptions) hybridSeed(ctx context.Context) (*seedlayer.Seed, er
 // qkdConfig maps the flags onto the seed layer configuration.
 func (o *seedSourceOptions) qkdConfig() seedlayer.QKDConfig {
 	return seedlayer.QKDConfig{
-		KMEURL:  o.kmeURL,
-		SAEID:   o.sae,
-		KeyID:   o.keyID,
-		CAFile:  o.kmeCA,
-		Timeout: o.timeout,
+		KMEURL:       o.kmeURL,
+		SAEID:        o.sae,
+		KeyID:        o.keyID,
+		CAFile:       o.kmeCA,
+		InsecureHTTP: o.insecureHTTP,
+		Timeout:      o.timeout,
 	}
 }
 

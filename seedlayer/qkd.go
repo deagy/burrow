@@ -3,7 +3,9 @@ package seedlayer
 import (
 	"context"
 	"fmt"
+	"net/url"
 	"reflect"
+	"strings"
 	"sync"
 )
 
@@ -75,6 +77,9 @@ func QKDSeed(ctx context.Context, cfg QKDConfig, kme KME) (*Seed, error) {
 // claimed for this session, so fetching it twice is rejected.
 func (s *Session) QKDSeed(ctx context.Context, cfg QKDConfig, kme KME) (*Seed, error) {
 	// Validate before any network call.
+	if err := checkEndpoint(cfg); err != nil {
+		return nil, err
+	}
 	if cfg.KeyID == "" {
 		return nil, fmt.Errorf("seedlayer: qkd key id must not be empty")
 	}
@@ -136,6 +141,9 @@ func QKDRequest(ctx context.Context, cfg QKDConfig, r Requester) (*Seed, error) 
 // returns the same ID is rejected.
 func (s *Session) QKDRequest(ctx context.Context, cfg QKDConfig, r Requester) (*Seed, error) {
 	// Validate before any network call.
+	if err := checkEndpoint(cfg); err != nil {
+		return nil, err
+	}
 	if isNilRequester(r) {
 		return nil, fmt.Errorf("seedlayer: qkd key management entity client must not be nil")
 	}
@@ -172,6 +180,26 @@ func (s *Session) QKDRequest(ctx context.Context, cfg QKDConfig, r Requester) (*
 		KeySourceID: cfg.SAEID,
 		Method:      MethodQKD,
 	}, nil
+}
+
+// checkEndpoint honors QKDConfig.InsecureHTTP (U10). The seed layer speaks no
+// HTTP itself — the transport is supplied by the caller — so when the config
+// names the KME endpoint, this is the layer's own gate: an http:// endpoint is
+// refused unless InsecureHTTP says the deployment accepts a cleartext key
+// transport. An unparseable URL is left to the transport, which parses it
+// strictly anyway.
+func checkEndpoint(cfg QKDConfig) error {
+	if cfg.KMEURL == "" || cfg.InsecureHTTP {
+		return nil
+	}
+	u, err := url.Parse(cfg.KMEURL)
+	if err != nil {
+		return nil
+	}
+	if strings.EqualFold(u.Scheme, "http") {
+		return fmt.Errorf("seedlayer: QKD endpoint %q is cleartext; set InsecureHTTP to allow", cfg.KMEURL)
+	}
+	return nil
 }
 
 // claim reserves keyID for this session. A key ID is handed out once: a
