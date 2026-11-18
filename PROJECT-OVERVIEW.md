@@ -139,6 +139,10 @@ per session, so two sessions never share a seed.
   `... proof truncated ...`, `auth: server closed before identity proof`) fail closed with
   no session. `IdentityFingerprint(publicKey)` is the shared SHA-384-hex helper. The proof
   does not feed `deriveSeed`. See `SPEC-R.md`.
+- Phase S extensions (IPv6): key ring entries gain an optional `tun6_ip`
+  (`Entry.Tun6IP`) with the same strictness as `tun_ip` for IPv6 — canonical, true
+  IPv6 (not IPv4, IPv4-mapped, unspecified, loopback, link-local, or multicast) and
+  unique across the ring (v4 and v6 assignments never collide). See `SPEC-S.md`.
 - `ClientConfig` / `ServerConfig` — client ID, 32-byte private seed, optional pinned
   server identity public key, and timeout; key ring, server identity private seed, and
   timeout.
@@ -168,16 +172,23 @@ operating systems `Open` returns an error wrapping `ErrUnsupported`. Opening the
 plain `io.ReadWriter` values.
 
 - `Stream` — frames packets over the tunnel byte stream as a 2-byte big-endian length
-  (`1..65535`) plus the raw IPv4 packet, one `Write` per packet; `SetMTU` caps packet size.
-- `Server` — one server TUN shared by all sessions. `Register(clientID, ip, stream)` claims a
-  client IP (`ErrDuplicate` if active) and starts the per-client pumps; packets from the TUN
-  go to the client that owns the destination IPv4, client packets for another client's IP go
-  direct to that client, and any other client packet goes to the TUN as uplink. Each client
-  has a bounded send queue (`QueueSize`, default 256); a full queue, a non-IPv4 packet, an
+  (`1..65535`) plus the raw IP packet (IPv4 or IPv6), one `Write` per packet; `SetMTU`
+  caps packet size.
+- `Server` — one server TUN shared by all sessions.
+  `Register(clientID, ip, ip6, stream)` claims the client's IPv4 address and, when
+  `ip6` is valid, its IPv6 address (`ErrDuplicate` if either is active) and starts the
+  per-client pumps. The routing switch is the packet's version nibble: frames from the
+  TUN go to the client owning the destination in that family's table (v4 table or v6
+  table), client packets for another client's address (either family) go direct to that
+  client, and any other client packet goes to the TUN as uplink. Each client has a
+  bounded send queue (`QueueSize`, default 256); a full queue, a non-IP packet, an
   oversized packet, or an unroutable packet is a counted drop (`Stats`: `Sent`, `Recv`,
   `Dropped`).
 - `ForwardClient` — the client side: TUN to stream and stream to TUN until either ends.
 - `ParseIPv4Dest` — destination address of an IPv4 packet.
+  `ParseIPv6Dest` — destination address of an IPv6 packet.
+
+See `SPEC-O.md` for the engine and `SPEC-S.md` for the dual-stack extension.
 
 ### `cmd/burrow` — stdio and packet-plane CLI on Cobra
 
@@ -475,8 +486,8 @@ plus `SPEC-<phase>.md` for each phase (A, B, D–R). They live in the source vau
   drops, and operator `--up-cmd`/`--down-cmd` hooks. Addressing, routes, and NAT stay
   with the operator. Rekey and keepalive shipped in Phase P; automated interface
   configuration shipped in Phase Q (`burrow up`/`down` conf path); server identity
-  shipped in Phase R; IPv6 remains a later milestone. See `SPEC-O.md` and the VPN
-  section of `USAGE.md`.
+  shipped in Phase R; IPv6 dual-stack shipped in Phase S (`SPEC-S.md`). See `SPEC-O.md`
+  and the VPN section of `USAGE.md`.
 - **Phase P — session rekey and keepalive (done, shipped).**
   Four control opcodes ride the existing frame codec (`0x02` rekey, `0x03` rekey-ask,
   `0x04` ping, `0x05` pong), each authenticated under the keys in force. A rekey is a
@@ -519,6 +530,23 @@ plus `SPEC-<phase>.md` for each phase (A, B, D–R). They live in the source vau
   fingerprint=<hex>` once. Rotation is redeploy-and-restart; v1 is byte-identical. Final
   gate: `gofmt` clean, `go vet` clean, `go test -race ./...` green, `make fuzz` exits 0
   (orchestrator, 2026-11-18). See `SPEC-R.md` and "Server identity" in `USAGE.md`.
+- **Phase S — IPv6 dual-stack (done).** The key ring gains an
+  optional `tun6_ip` per entry (canonical true-IPv6, unique across the ring, same
+  strictness as `tun_ip`); the network-info record is amended in place to a 28-byte
+  v2 message (`tun6_ip` 16 bytes all-zero = v6 off, `prefix6`, 3 reserved bytes; v1
+  is rejected outright — no compat shim); the server demux becomes a family switch
+  (`ParseIPv6Dest`, a v6 table in `Register(clientID, ip, ip6, stream)`); conf keys
+  `Address6`/`AllowedIPs6` drive both roles, with `up` applying the client's v6
+  `/128` and routes plus a v6 default-route guard for v6-literal endpoints and the
+  server's `Address6` step before bind; the session log line always shows both
+  families (`ip6=none prefix6=none` when off). The flag path, stdio mode, and v1
+  are unchanged apart from the widened record and log fields. AC-S10 is verified on
+  real hardware: the root-gated `TestUpRealIPCommands` now runs the dual-stack flow
+  and pins one real `ping6` through both TUN devices (client-device TX and
+  server-device RX counters confirm the request rode the tunnel, not a host-local
+  route). Final gate: `gofmt` clean, `go vet` clean, `go test -race ./...` green,
+  `make fuzz` exits 0, rooted dual-stack test green. See `SPEC-S.md` and
+  "IPv6 dual-stack" in `USAGE.md`.
 
 ### Known limits (not bugs, by design)
 

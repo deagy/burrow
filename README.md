@@ -23,10 +23,11 @@ long-lived Ed25519 identity under a client-side pin (Phase R, below), and both s
 derive a fresh per-session seed from an ephemeral ML-KEM-1024 exchange.
 
 `burrow serve --daemon --handshake v2 --tun NAME` and `burrow dial --handshake v2 --tun NAME`
-run the packet plane (Phase O): IPv4 packets move between a Linux TUN interface and the
-encrypted tunnel, and the server routes them to clients by destination address. TUN is
-Linux-only, and the `tun` and `packet` packages are stdlib-only. Addressing, routes, and NAT
-stay with the operator; see the VPN section of `USAGE.md` and `SPEC-O.md`.
+run the packet plane (Phase O): IPv4 and IPv6 packets move between a Linux TUN interface and
+the encrypted tunnel, and the server routes them to clients by destination address in the
+packet's own family. TUN is Linux-only, and the `tun` and `packet` packages are stdlib-only.
+Addressing, routes, and NAT stay with the operator on the flag path; see the VPN section of
+`USAGE.md` and `SPEC-O.md`.
 
 v2 sessions rotate their session keys and detect dead tunnels while they run (Phase P):
 five v2-only flags — `--rekey` (default `1h`) and `--keepalive` (default `30s`) and
@@ -49,6 +50,14 @@ and a client that pins the public key — `burrow dial --handshake v2 ... --serv
 /etc/burrow/server.pub`, or `ServerKey` in the conf — verifies that proof before the
 tunnel handshake and fails closed with `auth: server identity mismatch` on the wrong
 server. See the "Server identity" section of `USAGE.md` and `SPEC-R.md`.
+
+IPv6 is live on the packet plane (Phase S): the key ring gains an optional `tun6_ip` per
+client, the network-info record is a 28-byte v2 message carrying the v6 assignment and the
+daemon's `Address6` prefix, the server demux routes both families, and `up` applies v6
+addresses and routes with a v6 default-route guard (`Address6`/`AllowedIPs6` conf keys).
+Assignment is conf-path and per-client: the flag path stays v4-only in assignment, and a v1
+record is rejected outright (`netinfo: unsupported version 1`). See the "IPv6 dual-stack"
+section of `USAGE.md` and `SPEC-S.md`.
 
 ## Why
 

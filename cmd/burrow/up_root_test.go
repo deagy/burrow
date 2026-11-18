@@ -18,20 +18,35 @@ import (
 	"github.com/deagy/burrow/tun"
 )
 
-// up_root_test.go is the single root-gated Phase Q test (SPEC-Q.md Test plan):
-// real TUN devices and the real `ip` binary, driven by the production seams of
-// the up.go flows (newExecRunner, openTunDevice, defaultEgress) instead of the
-// recorder and fake devices the up_test.go suites pin the command sequence
-// with. Server and client both run upServer/upClient against a loopback
-// endpoint; the applied state is verified by observing the artifact:
-// `ip -j addr show`. Teardown is verified the same way, and `down` is then
-// exercised twice against the destroyed interface (exit 0 either time).
+// up_root_test.go is the single root-gated Phase Q test (SPEC-Q.md Test plan),
+// extended by Phase S to a dual-stack run (SPEC-S.md AC-S10): real TUN devices
+// and the real `ip` binary, driven by the production seams of the up.go flows
+// (newExecRunner, openTunDevice, defaultEgress) instead of the recorder and
+// fake devices the up_test.go suites pin the command sequence with. Server and
+// client both run upServer/upClient against a loopback endpoint; the applied
+// state is verified by observing the artifact: `ip -j addr show` for both
+// families (`inet` and `inet6`), `ip -6 route` for the v6 route set, and one
+// real `ping6` from the client device to the server's v6 device address.
+// Teardown is verified the same way, and `down` is then exercised twice against
+// the destroyed interface (exit 0 either time).
+//
+// The v6 topology mirrors the v4 one: the client's assigned `tun6_ip` lives
+// INSIDE the daemon's `Address6` prefix (so the daemon's device prefix route is
+// what hands return traffic to the TUN, where the v6 demux table finishes the
+// job — SPEC-S.md risk 3), while the two devices keep disjoint v4 subnets so
+// their auto-generated link routes cannot collide in the host's one main table.
+// The client's `AllowedIPs6` is a single /128 host route to the server's v6
+// address: the v6 mirror of the documented v4 recipe (`ip route add
+// 10.77.0.1/32 dev burrow0`), and the one v6 prefix that does not collide with
+// the server device's auto route for the same /64.
 //
 // Gated on root (CAP_NET_ADMIN): the tun.Open probe below skips on
 // EPERM/EACCES (the tun/tun_test.go precedent), so plain `go test ./...`
-// stays green unrooted. Rooted invocation:
+// stays green unrooted. The ping6 leg skips when the host has no ping6
+// binary. Rooted invocation (sudo breaks goenv shims, so pin the PATH):
 //
-//	sudo -n env PATH=$PATH go test -race -run TestUpRealIPCommands ./cmd/burrow/
+//	sudo -n env PATH=/home/deagy/.goenv/versions/1.27.1/bin:$PATH \
+//	  go test -race -count=1 -run TestUpRealIPCommands ./cmd/burrow/
 
 // ipLinkDump is the subset of one `ip -j addr show` object the test reads.
 // The field names are iproute2's JSON keys: ifname, mtu, operstate, flags,
@@ -96,6 +111,17 @@ func (l ipLinkDump) hasAddr(addr string, bits int) bool {
 	return false
 }
 
+// hasAddr6 reports whether the dump carries a usable IPv6 <addr>/<bits>
+// address (deprecated and tentative addresses are excluded).
+func (l ipLinkDump) hasAddr6(addr string, bits int) bool {
+	for _, a := range l.AddrInfo {
+		if a.Family == "inet6" && a.Local == addr && a.Prefixlen == bits && !a.Deprecated && !a.Tentative {
+			return true
+		}
+	}
+	return false
+}
+
 func (l ipLinkDump) hasFlag(f string) bool {
 	for _, x := range l.Flags {
 		if x == f {
@@ -103,6 +129,103 @@ func (l ipLinkDump) hasFlag(f string) bool {
 		}
 	}
 	return false
+}
+
+// rootV6State returns the host's IPv6 address and route state for the two test
+// devices plus the main-table v6 routes that mention them. It is the diagnostic
+// captured when the ping6 leg fails, so a failure reports observed state rather
+// than a redesign guess.
+func rootV6State(t *testing.T, names ...string) string {
+	t.Helper()
+	var b strings.Builder
+	for _, n := range names {
+		out, err := rootIP(t, "-6", "addr", "show", "dev", n)
+		fmt.Fprintf(&b, "ip -6 addr show dev %s (err=%v):\n%s", n, err, out)
+	}
+	for _, n := range names {
+		out, err := rootIP(t, "-6", "route", "show", "dev", n)
+		fmt.Fprintf(&b, "ip -6 route show dev %s (err=%v):\n%s", n, err, out)
+	}
+	out, err := rootIP(t, "-6", "route", "show")
+	fmt.Fprintf(&b, "ip -6 route show (err=%v):\n%s", err, out)
+	return b.String()
+}
+
+// rootPing6 runs exactly one real ping6 from the client side, bound to the
+// client device and its v6 address (`-I <src6>%<dev>`: SO_BINDTODEVICE plus a
+// source bind). The binding is what makes the leg mean anything: in this test's
+// single network namespace the server's v6 device address is also a host-local
+// address, so an unbound ping6 would be answered by the kernel's local route
+// without ever reaching the tunnel. Bound to the client device, the request must
+// leave through the client TUN, ride the tunnel, be uplinked by the daemon, and
+// be answered on a return path that goes out the daemon's v6 device-prefix route
+// into the daemon TUN, where the v6 demux table hands it back to the session
+// (SPEC-S.md risk 3). bin is the resolved ping6 path the caller looked up so a
+// host without the binary can skip this leg before the flows start.
+// rootLinkCounters returns the RX and TX packet counters iproute2 reports for
+// one device. On a TUN device RX counts packets the daemon wrote into the host
+// (an uplinked packet arriving from the peer) and TX counts packets the kernel
+// sent out the device (an applied plan step's traffic entering the tunnel), so
+// the counters around a ping are the artifact that the ICMP actually crossed the
+// tunnel rather than the host's own local routes.
+func rootLinkCounters(t *testing.T, name string) (rx, tx int64) {
+	t.Helper()
+	out, err := rootIP(t, "-s", "-j", "link", "show", "dev", name)
+	if err != nil {
+		t.Logf("ip -s -j link show dev %s: %v", name, err)
+		return 0, 0
+	}
+	var links []struct {
+		Stats64 struct {
+			RX struct {
+				Packets int64 `json:"packets"`
+			} `json:"rx"`
+			TX struct {
+				Packets int64 `json:"packets"`
+			} `json:"tx"`
+		} `json:"stats64"`
+	}
+	if err := json.Unmarshal([]byte(out), &links); err != nil || len(links) == 0 {
+		t.Logf("parse ip -s -j link show dev %s: err=%v out=%s", name, err, out)
+		return 0, 0
+	}
+	return links[0].Stats64.RX.Packets, links[0].Stats64.TX.Packets
+}
+
+func rootPing6(t *testing.T, bin, src6, dev, dst6 string, stateDevs ...string) {
+	t.Helper()
+	devs := append([]string{dev}, stateDevs...)
+	before := make([][2]int64, len(devs))
+	for i, d := range devs {
+		rx0, tx0 := rootLinkCounters(t, d)
+		before[i] = [2]int64{rx0, tx0}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, bin, "-c1", "-W2", "-I", src6+"%"+dev, dst6)
+	var out, errb strings.Builder
+	cmd.Stdout = &out
+	cmd.Stderr = &errb
+	runErr := cmd.Run()
+	t.Logf("ping6 -c1 -W2 -I %s%%%s %s:\n%s%s", src6, dev, dst6, out.String(), errb.String())
+	clientTXDelta := int64(0)
+	for i, d := range devs {
+		rx, tx := rootLinkCounters(t, d)
+		if i == 0 {
+			clientTXDelta = tx - before[i][1]
+		}
+		t.Logf("device %s counters around the ping: rx %d->%d (delta %d), tx %d->%d (delta %d)",
+			d, before[i][0], rx, rx-before[i][0], before[i][1], tx, tx-before[i][1])
+	}
+	if runErr != nil {
+		t.Errorf("ping6 %s -> %s via %s failed: %v: %s\n%s",
+			src6, dst6, dev, runErr, errb.String(), rootV6State(t, devs...))
+	} else if clientTXDelta < 1 {
+		// The reply proves the round trip; the client-device TX delta pins the
+		// request's egress through the tunnel, so a hypothetical future answer
+		// from a host-local route could not pass this check unnoticed.
+		t.Errorf("ping6 succeeded but client device %s TX counter did not move (%d), so the request did not egress the tunnel", dev, clientTXDelta)
+	}
 }
 
 func TestUpRealIPCommands(t *testing.T) {
@@ -119,24 +242,37 @@ func TestUpRealIPCommands(t *testing.T) {
 	}
 	_ = probe.Close()
 
+	// The ping6 leg needs the ping6 binary. A host without it skips that one
+	// leg (logged, never silent) and still runs every artifact assertion.
+	ping6Bin, ping6Err := exec.LookPath("ping6")
+
 	// Distinct names and a distinct port so nothing collides with the
 	// fake-device suites or with a host's usual burrow0. The server and the
 	// client sit in disjoint subnets: both flows mutate the host's one main
 	// route table, and the server's auto-generated link route for its own
 	// /24 would otherwise collide with the client's explicit route add
-	// ("RTNETLINK answers: File exists").
+	// ("RTNETLINK answers: File exists"). The v6 pair mirrors PRODUCTION
+	// addressing instead: the client's assigned tun6_ip sits inside the
+	// daemon's Address6 prefix (fd50:78::/64), because that prefix route is
+	// what hands return traffic to the daemon TUN for the v6 demux to finish
+	// (SPEC-S.md risk 3); the client therefore only routes a /128 host route to
+	// the server's v6 address, which cannot collide with that /64.
 	const (
-		srvName = "burrow-q-root-s"
-		cliName = "burrow-q-root-c"
-		srvCIDR = "10.78.0.1/24"
-		cliIP   = "10.77.0.2"
-		cliCIDR = "10.77.0.0/24"
+		srvName  = "burrow-q-root-s"
+		cliName  = "burrow-q-root-c"
+		srvCIDR  = "10.78.0.1/24"
+		cliIP    = "10.77.0.2"
+		cliCIDR  = "10.77.0.0/24"
+		srvIP6   = "fd50:78::1"
+		srvCIDR6 = srvIP6 + "/64"
+		cliIP6   = "fd50:78::2"
+		route6   = srvIP6 + "/128"
 	)
 
 	dir := t.TempDir()
 	alice := makeTestIdentity(t, dir, "alice")
 	clients := filepath.Join(dir, "clients.json")
-	writeTunClients(t, clients, []testIdentity{alice}, []string{cliIP})
+	writeTunClientsDual(t, clients, []testIdentity{alice}, []string{cliIP}, []string{cliIP6})
 	// One server identity shared by both confs: the daemon signs with the seed,
 	// the client pins the public key, so the session verifies.
 	sk := makeTestServerKey(t, dir)
@@ -145,10 +281,10 @@ func TestUpRealIPCommands(t *testing.T) {
 	defer cancel()
 	addr := phaseQAddr(t)
 
-	// Server: [Interface] Tun/Address/MTU + [Daemon] Listen/ClientKeyFile.
-	// The up_test.go writers hardcode srv0/cli0, so the root test writes its
-	// own confs with its own device names.
-	srvConf := writeRootServerConf(t, dir, srvName, addr, srvCIDR, clients, sk.seedPath)
+	// Server: [Interface] Tun/Address/Address6/MTU + [Daemon] Listen/
+	// ClientKeyFile. The up_test.go writers hardcode srv0/cli0, so the root
+	// test writes its own confs with its own device names.
+	srvConf := writeRootServerConf(t, dir, srvName, addr, srvCIDR, clients, sk.seedPath, "Address6 = "+srvCIDR6)
 	srvOut := &safeBuffer{}
 	srvDone := make(chan error, 1)
 	go func() {
@@ -168,6 +304,12 @@ func TestUpRealIPCommands(t *testing.T) {
 	if !srv.hasAddr("10.78.0.1", 24) {
 		t.Errorf("server %s lacks %s: %+v", srvName, srvCIDR, srv.AddrInfo)
 	}
+	// The conf's Address6 is applied on the same device, right after the v4
+	// address step (SPEC-S.md CLI contract), so the prefix travels to clients
+	// as prefix6 and the device owns the tunnel's v6 network.
+	if !srv.hasAddr6(srvIP6, 64) {
+		t.Errorf("server %s lacks %s: %+v", srvName, srvCIDR6, srv.AddrInfo)
+	}
 	if srv.MTU != defaultPacketMTU {
 		t.Errorf("server %s mtu = %d, want %d", srvName, srv.MTU, defaultPacketMTU)
 	}
@@ -175,11 +317,14 @@ func TestUpRealIPCommands(t *testing.T) {
 		t.Errorf("server %s not up: operstate=%s flags=%v", srvName, srv.Operstate, srv.Flags)
 	}
 
-	// Client: [Interface] Tun/AllowedIPs + [Server] Endpoint/ClientID/
-	// IdentityFile. AllowedIPs pins the route set explicitly so no default
-	// route touches the host stack: a real main-table `default dev <tun>`
-	// would race the machine's own default route.
-	cliConf := writeRootClientConf(t, dir, cliName, addr, alice.seedPath, sk.pubPath, "AllowedIPs = "+cliCIDR)
+	// Client: [Interface] Tun/AllowedIPs/Address6/AllowedIPs6 + [Server]
+	// Endpoint/ClientID/IdentityFile. AllowedIPs pins the route set explicitly
+	// so no default route touches the host stack: a real main-table
+	// `default dev <tun>` would race the machine's own default route.
+	cliConf := writeRootClientConf(t, dir, cliName, addr, alice.seedPath, sk.pubPath,
+		"AllowedIPs = "+cliCIDR,
+		"Address6 = "+cliIP6,
+		"AllowedIPs6 = "+route6)
 	cliOut := &safeBuffer{}
 	cctx, cliCancel := context.WithCancel(ctx)
 	cliDone := make(chan error, 1)
@@ -188,10 +333,11 @@ func TestUpRealIPCommands(t *testing.T) {
 	}()
 
 	// The netinfo line proves the client read the server-assigned record
-	// (prefix 24 is the server conf's Address prefix). It is logged before
-	// the apply plan runs, so the device state below is polled, not assumed.
+	// (prefix 24 is the server conf's Address prefix; ip6/prefix6 are the ring
+	// tun6_ip and the server conf's Address6 prefix). It is logged before the
+	// apply plan runs, so the device state below is polled, not assumed.
 	waitFor(t, 10*time.Second, "the netinfo record line", func() bool {
-		return strings.Contains(cliOut.String(), "netinfo client=alice ip="+cliIP+" prefix=24 mtu=1420 ip6=none prefix6=none\n")
+		return strings.Contains(cliOut.String(), "netinfo client=alice ip="+cliIP+" prefix=24 mtu=1420 ip6="+cliIP6+" prefix6=64\n")
 	})
 
 	var cli ipLinkDump
@@ -202,10 +348,16 @@ func TestUpRealIPCommands(t *testing.T) {
 			return false
 		}
 		cli = d
-		return d.hasAddr(cliIP, 32) && d.MTU == defaultPacketMTU && d.hasFlag("UP") && d.hasFlag("LOWER_UP")
+		return d.hasAddr(cliIP, 32) && d.hasAddr6(cliIP6, 128) &&
+			d.MTU == defaultPacketMTU && d.hasFlag("UP") && d.hasFlag("LOWER_UP")
 	})
 	if !cli.hasAddr(cliIP, 32) {
 		t.Errorf("client %s lacks %s/32: %+v", cliName, cliIP, cli.AddrInfo)
+	}
+	// The record's v6 assignment lands as a point-to-point /128, mirroring the
+	// v4 /32 (SPEC-S.md client address form).
+	if !cli.hasAddr6(cliIP6, 128) {
+		t.Errorf("client %s lacks %s/128: %+v", cliName, cliIP6, cli.AddrInfo)
 	}
 	if cli.MTU != defaultPacketMTU {
 		t.Errorf("client %s mtu = %d, want %d", cliName, cli.MTU, defaultPacketMTU)
@@ -229,8 +381,33 @@ func TestUpRealIPCommands(t *testing.T) {
 		time.Sleep(50 * time.Millisecond)
 	}
 
-	// End the client session; the deferred teardown (route del, addr del,
-	// link down, device close) runs inside upClient before it returns.
+	// The AllowedIPs6 entry landed as a v6 route on the same device.
+	deadline = time.Now().Add(5 * time.Second)
+	for {
+		routeOut, routeErr = rootIP(t, "-6", "route", "show", route6)
+		if routeErr == nil && strings.Contains(routeOut, "dev "+cliName) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("no %s v6 route on %s: ip show: %v, out=%q\nclient device: %+v\nclient log:\n%s\n%s",
+				route6, cliName, routeErr, routeOut, cli, cliOut.String(), rootV6State(t, cliName, srvName))
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+
+	// One real ping6 from the client side to the server's v6 device address
+	// (SPEC-S.md AC-S10). Hosts without the ping6 binary skip this one leg.
+	if ping6Err != nil {
+		t.Logf("ping6 leg skipped: host has no ping6 binary (%v)", ping6Err)
+	} else {
+		rootPing6(t, ping6Bin, cliIP6, cliName, srvIP6, srvName)
+	}
+
+	// End the client session; the deferred teardown (v6 route del, v6 addr del,
+	// v4 route del, v4 addr del, link down, device close — the undo walk
+	// derives each family from the address text) runs inside upClient before it
+	// returns. Closing the device removes both families outright, which is what
+	// the disappearance check below observes.
 	cliCancel()
 	if err := awaitDone(t, "up client", cliDone); err != nil {
 		t.Fatalf("up client exit: %v\nclient log:\n%s", err, cliOut.String())
@@ -259,6 +436,26 @@ func TestUpRealIPCommands(t *testing.T) {
 	if err := runDown(srvConf, io.Discard, newExecRunner(io.Discard)); err != nil {
 		t.Errorf("down after server teardown: %v, want exit 0", err)
 	}
+
+	// Zero debris: no burrow-q-* interface the test family may have created
+	// survives, and no route still points at the test subnets in either
+	// family. (Scoped to the test's burrow-q- prefix and its own subnets so a
+	// host's production burrow0 cannot fail the check spuriously.)
+	if out, err := rootIP(t, "-o", "link", "show"); err == nil {
+		for _, line := range strings.Split(out, "\n") {
+			if strings.Contains(line, "burrow-q-") {
+				t.Errorf("device debris after teardown: %s", line)
+			}
+		}
+	}
+	for _, probe := range []struct{ family, needle string }{
+		{"-4", "10.77.0."}, {"-4", "10.78.0."}, {"-6", "fd50:78::"},
+	} {
+		out, err := rootIP(t, probe.family, "route", "show")
+		if err == nil && strings.Contains(out, probe.needle) {
+			t.Errorf("route debris after teardown (%s route matching %s):\n%s", probe.family, probe.needle, out)
+		}
+	}
 }
 
 // mustLoadConf* are the root test's conf loaders; a parse failure is fatal
@@ -283,11 +480,19 @@ func mustLoadClient(t *testing.T, path string) *clientConf {
 
 // writeRootServerConf / writeRootClientConf write confs under the test's own
 // device names, which the shared up_test.go writers cannot request.
-func writeRootServerConf(t *testing.T, dir, tunName, addr, cidr, clientsPath, serverKeyFilePath string) string {
+func writeRootServerConf(t *testing.T, dir, tunName, addr, cidr, clientsPath, serverKeyFilePath string, ifaceLines ...string) string {
 	t.Helper()
 	p := filepath.Join(dir, fmt.Sprintf("root-server-%d.conf", atomic.AddInt32(&upConfSeq, 1)))
-	body := fmt.Sprintf("[Interface]\nTun = %s\nAddress = %s\nMTU = 1420\n[Daemon]\nListen = %s\nClientKeyFile = %s\nServerKeyFile = %s\n", tunName, cidr, addr, clientsPath, serverKeyFilePath)
-	if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+	var b strings.Builder
+	b.WriteString("[Interface]\nTun = " + tunName + "\nAddress = " + cidr + "\n")
+	for _, l := range ifaceLines {
+		b.WriteString(l + "\n")
+	}
+	b.WriteString("MTU = 1420\n[Daemon]\n")
+	fmt.Fprintf(&b, "Listen = %s\n", addr)
+	fmt.Fprintf(&b, "ClientKeyFile = %s\n", clientsPath)
+	fmt.Fprintf(&b, "ServerKeyFile = %s\n", serverKeyFilePath)
+	if err := os.WriteFile(p, []byte(b.String()), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	return p

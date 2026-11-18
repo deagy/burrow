@@ -261,18 +261,18 @@ The server's identity is authenticated under Phase R: a pinned client (and every
 
 ## VPN / packet plane
 
-`--tun` turns an authenticated v2 session into an IPv4 packet tunnel (Phase O, `SPEC-O.md`). burrow opens the TUN device and moves packets. It does not set addresses, routes, or NAT, and it runs no network binaries itself. You do that with `ip`, `sysctl`, and `iptables`, either by hand or through the `--up-cmd` and `--down-cmd` hooks.
+`--tun` turns an authenticated v2 session into an IPv4 packet tunnel (Phase O, `SPEC-O.md`). burrow opens the TUN device and moves packets. It does not set addresses, routes, or NAT, and it runs no network binaries itself. You do that with `ip`, `sysctl`, and `iptables`, either by hand or through the `--up-cmd` and `--down-cmd` hooks. The server's demux routes IPv4 and IPv6 by the packet's own version nibble; IPv6 addresses are assigned only on the `up`/`down` conf path (Phase S, `SPEC-S.md`, see [IPv6 dual-stack](#ipv6-dual-stack)), and the flag path below stays IPv4-only in assignment while still counting IPv6 frames it cannot route as drops.
 
 ### Prerequisites
 
 - Linux with `/dev/net/tun`. Other operating systems fail at startup with an unsupported error.
 - `CAP_NET_ADMIN` (or root) for the burrow process, on both server and client. Without it the device open fails with a message naming `/dev/net/tun` and `CAP_NET_ADMIN`.
 - `--handshake v2`. `--tun` with v1 is an error.
-- A key ring in which every entry carries a `tun_ip`, an IPv4 address in canonical form. `serve --tun` refuses to start if any entry lacks one. A non-IPv4 value or two entries with the same `tun_ip` fail key ring load.
+- A key ring in which every entry carries a `tun_ip`, an IPv4 address in canonical form. `serve --tun` refuses to start if any entry lacks one. A non-IPv4 value or two entries with the same `tun_ip` fail key ring load. Entries may also carry an optional `tun6_ip`, the client's IPv6 assignment (see [IPv6 dual-stack](#ipv6-dual-stack)).
 
 ```json
 {"clients":[
-  {"id":"alice","public_key":"<hex>","tun_ip":"10.77.0.2"},
+  {"id":"alice","public_key":"<hex>","tun_ip":"10.77.0.2","tun6_ip":"fd00:b0::2"},
   {"id":"bob","public_key":"<hex>","tun_ip":"10.77.0.3"}
 ]}
 ```
@@ -324,10 +324,10 @@ The client opens its own `burrow0`, runs the session, and forwards packets until
 ### Addressing model
 
 - Each client has one IPv4 address, the `tun_ip` from its key ring entry. The server has one TUN device shared by all sessions, and you give it an address in the same subnet (for example `10.77.0.1/24`).
-- Packets read from the server TUN go to the client whose `tun_ip` equals the packet's destination IPv4 address. A packet that matches no client is dropped and counted.
-- A packet from a client whose destination is another client's `tun_ip` goes directly to that client and never reaches the server TUN.
+- Packets read from the server TUN go to the client whose assigned address equals the packet's destination in the packet's own family: version nibble 4 resolves against the IPv4 table (`tun_ip`), nibble 6 against the IPv6 table (`tun6_ip`, assigned only on the conf path, see [IPv6 dual-stack](#ipv6-dual-stack)). A packet whose nibble is neither 4 nor 6, or too short for that family's header, is dropped and counted; one that parses but matches no client is also dropped and counted.
+- A packet from a client whose destination is another client's assigned address (either family) goes directly to that client and never reaches the server TUN.
 - Any other client packet is written to the server TUN (the uplink). The kernel then routes it, and with forwarding and NAT enabled it leaves through the uplink interface.
-- IPv4 only. A packet whose first nibble is not 4 is dropped and counted.
+- On the flag path no client receives a `tun6_ip` (assignment is conf-path only), so the IPv6 table is empty there: an IPv6 frame read from the server TUN parses, matches no client, and is a counted drop.
 - A second session that presents a `tun_ip` already held by an active session is rejected after authentication. It logs `state=rejected reason=duplicate-ip`, uses no `--max-clients` slot, and the daemon keeps serving.
 
 Because client-to-client packets bypass the server TUN, firewall rules or captures on the server TUN do not see them.
@@ -336,7 +336,7 @@ Because client-to-client packets bypass the server TUN, firewall rules or captur
 
 Set the device MTU to the same number as `--mtu` (1420 in the recipes below). burrow checks packet length, not the device attribute, so a device MTU above `--mtu` turns oversized packets into counted drops. burrow never fragments.
 
-Drops are counted per session: a full client queue, an oversized packet, a non-IPv4 packet, and an unroutable packet. A drop does not end the session. Each session logs one line when it closes:
+Drops are counted per session: a full client queue, an oversized packet, a non-IP packet, and an unroutable packet. A drop does not end the session. Each session logs one line when it closes:
 
 ```
 session=<id> client=<id> plane=packets sent=<n> recv=<n> dropped=<n> state=stopped rekeys=<n>
@@ -423,6 +423,12 @@ Tun = burrow0
 # Address = 10.77.0.2
 # Routes to add; with no AllowedIPs the default is the assigned ip/prefix.
 AllowedIPs = 0.0.0.0/0
+# IPv6 dual-stack (optional): must equal the tun6_ip in your key-ring entry;
+# the server sends the assignment in the session record (SPEC-S.md).
+# Address6 = fd00:b0::2
+# v6 routes to add; with no AllowedIPs6 the default is the assigned
+# ip6/prefix6, or ip6/128 when the server sends no prefix6.
+# AllowedIPs6 = ::/0
 # Optional hooks, same semantics as --up-cmd/--down-cmd.
 # UpCmd = /etc/burrow/up.sh
 # DownCmd = /etc/burrow/down.sh
@@ -450,6 +456,9 @@ Server (daemon) conf — the authenticated daemon, configured device included:
 Tun = burrow0
 # The device address; its prefix goes to every client in the record.
 Address = 10.77.0.1/24
+# IPv6 dual-stack (optional): the device's v6 address; its prefix goes to
+# every client whose key-ring entry carries a tun6_ip (SPEC-S.md).
+# Address6 = fd00:b0::1/64
 # MTU defaults to 1420, same validation as --mtu.
 # UpCmd / DownCmd as for the client.
 
@@ -470,7 +479,7 @@ ServerKeyFile = /etc/burrow/server.key
 
 ### What up applies, and in which order
 
-Client, in apply order (each command logged, each undone in reverse on later failure or at teardown):
+Client, in apply order (each command logged, each undone in reverse on later failure or at teardown). The IPv6 block runs only when the session's record carries an IPv6 assignment (see [IPv6 dual-stack](#ipv6-dual-stack)); without one, the plan is exactly the Phase Q sequence:
 
 ```
 ip addr add 10.77.0.2/32 dev burrow0
@@ -478,13 +487,17 @@ ip link set burrow0 up mtu 1420
 ip route add 0.0.0.0/0 dev burrow0            # one per AllowedIPs entry, conf order
 ip route add 203.0.113.10/32 dev eth0         # only when AllowedIPs has 0.0.0.0/0:
 ip route add default dev burrow0              # the endpoint kept reachable via the old egress
+ip -6 addr add fd00:b0::2/128 dev burrow0     # the assigned IPv6, point-to-point /128
+ip -6 route add fd00:b0::2/64 dev burrow0     # one per AllowedIPs6 entry, conf order; with
+                                              # AllowedIPs6 unset, the assigned ip6/prefix6
+ip -6 route add default dev burrow0           # only when AllowedIPs6 has ::/0
 ```
 
-The two `ip route add` lines for the endpoint and the default route are the default-route guard: when `AllowedIPs` contains `0.0.0.0/0`, burrow first pins the endpoint host's address to the interface that routes it *before* the VPN starts (resolved with `ip -o route get`; a failure aborts before the device opens), so taking over the default route cannot cut off the tunnel's own path. The guard resolves the endpoint to one address, so an `Endpoint` whose name resolves to several addresses gets the first one pinned; with `Ports`, the guard pins the address resolved from the first pool attempt.
+The two `ip route add` lines for the endpoint and the default route are the default-route guard: when `AllowedIPs` contains `0.0.0.0/0`, burrow first pins the endpoint host's address to the interface that routes it *before* the VPN starts (resolved with `ip -o route get`; a failure aborts before the device opens), so taking over the default route cannot cut off the tunnel's own path. The guard resolves the endpoint to one address, so an `Endpoint` whose name resolves to several addresses gets the first one pinned; with `Ports`, the guard pins the address resolved from the first pool attempt. The IPv6 default route gets the same guard — probe `ip -6 -o route get <endpoint>`, then `ip -6 route add <endpoint>/128 dev <egress>` before the default — only when the endpoint is an IPv6 literal; with an IPv4 or name endpoint the v6 default is applied unguarded, because the v4 guard already keeps the tunnel's own path out of the tunnel (a documented limitation).
 
-Server: `ip addr add 10.77.0.1/24 dev burrow0` then `ip link set burrow0 up mtu 1420`. The server applies no routes; NAT and forwarding are yours (see below).
+Server: `ip addr add 10.77.0.1/24 dev burrow0`, then `ip addr add fd00:b0::1/64 dev burrow0` when the conf sets `Address6`, then `ip link set burrow0 up mtu 1420`. The server applies no routes; NAT and forwarding are yours (see below).
 
-Teardown reverses everything — `DownCmd`, `ip route del` per added route, `ip addr del`, `ip link set <tun> down` — then closes the device, which deletes the interface outright. A teardown failure is logged and does not stop the rest.
+Teardown reverses everything — `DownCmd`, `ip route del` / `ip -6 route del` per added route, `ip addr del` / `ip -6 addr del`, `ip link set <tun> down` — then closes the device, which deletes the interface outright. The undo walk is family-agnostic; a v6-only teardown never appears because the v6 steps only exist when the v6 block ran. A teardown failure is logged and does not stop the rest.
 
 ### Dry-run first
 
@@ -499,7 +512,20 @@ up[dry-run]: ip route add 203.0.113.10/32 dev <egress>
 up[dry-run]: ip route add default dev burrow0
 ```
 
-The `<egress>` placeholder is the pre-session egress interface, which a dry run cannot know because no command runs.
+The `<egress>` placeholder is the pre-session egress interface, which a dry run cannot know because no command runs. When the record carries IPv6, the summary line appends ` ip6=<assigned> prefix6=<n>` (`prefix6=none` when the server sent no prefix), and the plan continues with the v6 steps — including the `ip -6 -o route get` probe and the endpoint `/128` pin when the v6 guard applies (a v6-literal endpoint):
+
+```
+up[dry-run]: tun=burrow0 address=10.77.0.2/32 mtu=1420 prefix=24 routes=0.0.0.0/0 ip6=fd00:b0::2 prefix6=64
+up[dry-run]: ip addr add 10.77.0.2/32 dev burrow0
+up[dry-run]: ip link set burrow0 up mtu 1420
+up[dry-run]: ip route add 0.0.0.0/0 dev burrow0
+up[dry-run]: ip route add 203.0.113.10/32 dev <egress>
+up[dry-run]: ip route add default dev burrow0
+up[dry-run]: ip -6 addr add fd00:b0::2/128 dev burrow0
+up[dry-run]: ip -6 route add fd00:b0::2/64 dev burrow0
+```
+
+For a server conf the summary shows the v4 address only, and `Address6` appears as the `ip addr add <addr6>/<bits>` plan step after the v4 address step.
 
 ### Running under systemd
 
@@ -528,7 +554,7 @@ WantedBy=multi-user.target
 
 `up` configures only the TUN interface itself. Everything else stays operator-owned, exactly as in the [manual recipe](#manual-recipe):
 
-- `net.ipv4.ip_forward` — the daemon does not enable forwarding.
+- `net.ipv4.ip_forward` / `net.ipv6.conf.all.forwarding` — the daemon enables neither.
 - NAT / masquerade / firewall rules — nothing is added to `nat` or `filter`; use `UpCmd`/`DownCmd` hooks (see [Hook recipes](#hook-recipes)).
 - DNS — no resolver configuration; routing `0.0.0.0/0` sends DNS queries into the tunnel, but what resolves them is your setup.
 - The old default route — the default-route guard adds and removes its own routes but never deletes your existing gateway route; `down`/teardown removes only what `up` added.
@@ -536,6 +562,27 @@ WantedBy=multi-user.target
 ### Addressing
 
 The client's device address is always the `tun_ip` from its key-ring entry on the server, delivered in the session's network-info record — the same assignment the [addressing model](#addressing-model) describes. The client conf's optional `Address` is an override that must equal the assigned IP: if it disagrees, `up` exits before opening any device with `address mismatch: conf <a>, server assigned <b>`. The server's `Address` carries the prefix that clients use for their default route set, and its host bits are free (wg-quick semantics: only the prefix travels in the record).
+
+The IPv6 assignment follows the same shape from the other side: it is the `tun6_ip` from the key-ring entry, delivered in the same record together with the server `Address6`'s prefix length. The client conf's optional `Address6` must equal the assigned address — same `address mismatch: conf <a6>, server assigned <b6>` message — and a conf that sets `Address6` against a record with no IPv6 assignment exits before any command with `up: conf sets Address6 but server assigned no IPv6` (fail-closed, no silent v6-off). A record that carries IPv6 while the conf stays silent gets IPv6 applied anyway: the server knows best, same as v4. See [IPv6 dual-stack](#ipv6-dual-stack).
+
+### IPv6 dual-stack
+
+IPv6 on the packet plane is opt-in per client and configured entirely on the `up`/`down` conf path (Phase S, `SPEC-S.md`). Two switches, one on each side of the assignment:
+
+- The daemon conf's `[Interface].Address6` (a strict IPv6 CIDR, host bits must be zero) gives the server device its v6 address and puts its prefix length into every session record as `prefix6`.
+- A key-ring entry's optional `tun6_ip` gives that one client its v6 assignment. A client whose entry lacks `tun6_ip` is served a v6-off record even on a v6-enabled daemon — dual-stack per client, not per daemon.
+
+`tun6_ip` is validated with the same strictness as `tun_ip`: a true, canonical IPv6 — not IPv4 or IPv4-mapped, not unspecified, loopback, link-local, or multicast — and unique across the ring (v4 and v6 assignments never collide with each other). A bad or duplicate value fails key-ring load, before the daemon binds.
+
+The record is the single point where the assignment crosses the wire. Phase S amended it in place from 10 to 28 bytes and bumped its version to `0x02`: the v4 fields are unchanged, then `tun6_ip` (16 bytes, all-zero means v6 off, which forces `prefix6` to 0), `prefix6`, and three reserved zero bytes. The decoder accepts `0x02` only — a v1 record ends the session with `netinfo: unsupported version 1` — so a Phase Q client cannot talk to a Phase S daemon. The flag path (`serve`/`dial`) and stdio mode send no v6 and are unaffected apart from the log line, which now always shows both families: `netinfo client=alice ip=10.77.0.2 prefix=24 mtu=1420 ip6=fd00:b0::2 prefix6=64`, or `ip6=none prefix6=none` when the session is v4-only.
+
+On the wire the demux is a family switch: a packet's version nibble picks the table — 4 against `tun_ip`, 6 against `tun6_ip`. Client-to-client delivery works in both families and bypasses the server TUN, exactly as v4 does.
+
+Return traffic needs no extra route on the daemon. The client's assigned address sits inside the daemon's `Address6` prefix, so the daemon's own device-prefix route (`fd00:b0::/64 dev burrow0`) is what hands a reply to the TUN, where the v6 table finishes the delivery — the v4 mirror of how `Address`'s prefix serves v4. The root-gated test (`TestUpRealIPCommands`) proves the full path with a real `ping6` through two live TUN devices.
+
+On the client side the assignment is applied as a point-to-point `/128` (the tunnel network is routed, not on-link), mirroring the v4 `/32`, and routes come from `AllowedIPs6` — or, when unset, from the assigned address at the record's `prefix6` (`/128` when the server sent no prefix). A `::/0` in `AllowedIPs6` takes the v6 default route; it is guarded against cutting off the tunnel only when the endpoint is an IPv6 literal, because with an IPv4 or name endpoint the v4 guard already pins the pre-session path (an IPv6-literal endpoint with no v6 route to it fails at the guard probe before the device opens, like the v4 guard).
+
+What stays operator-owned for v6, same as v4: `net.ipv6.conf.all.forwarding=1` on the daemon, NAT66 or a public prefix for outbound client v6 (`ip6tables -t nat -A POSTROUTING -o eth0 -j MASQUERADE`), and firewall rules. A minimal dual-stack session from the conf examples above: daemon with `Address6 = fd00:b0::1/64`, alice's ring entry with `"tun6_ip":"fd00:b0::2"`, client conf with `AllowedIPs6 = ::/0` — then `ping6 fd00:b0::1` from the client reaches the tunnel, and outbound v6 reaches the internet once the daemon forwards and masquerades.
 
 ## Key rotation and liveness
 
@@ -828,6 +875,12 @@ material, err := kme.FetchKey(ctx, keyID)
 | `auth: server identity mismatch: pinned <fp>, presented <fp>` | the daemon serves a different server key than the client pins; redeploy the pin or the daemon key and restart |
 | `auth: server closed before identity proof` | the daemon predates Phase R and sends no proof, or this client was rejected by it |
 | `conf: ...: [Server].ServerKey is required` / `...: [Daemon].ServerKeyFile is required` | add the key to the conf (see [Server identity](#server-identity)) |
+| `netinfo: unsupported version 1` | the peer predates Phase S (v1 record); the v2 record has no compat shim — upgrade both sides |
+| `auth: duplicate key ring tun6_ip ...` / `key ring "...": tun6_ip ...` | two entries share one `tun6_ip`, or the value is not a canonical true-IPv6 (not IPv4-mapped, unspecified, loopback, link-local, or multicast); fix the ring |
+| `up: conf sets Address6 but server assigned no IPv6` | the daemon's conf lacks `Address6` or this client's ring entry lacks `tun6_ip`; add the missing side (see [IPv6 dual-stack](#ipv6-dual-stack)) |
+| `address mismatch: conf <a6>, server assigned <b6>` | the client conf's `Address6` disagrees with the ring's `tun6_ip`; make them equal or drop the override |
+| IPv6 never applied although the daemon has `Address6` | per-client opt-in: this client's ring entry has no `tun6_ip`, so the record shows `ip6=none prefix6=none` |
+| v6 default route taken without pinning the endpoint | by design when the endpoint is IPv4 or a name; the v4 guard keeps the tunnel path out of the tunnel (see [IPv6 dual-stack](#ipv6-dual-stack)) |
 
 ## More documentation
 
@@ -842,3 +895,4 @@ material, err := kme.FetchKey(ctx, keyID)
 - `SPEC-P.md`: per-session key rotation and liveness design and acceptance criteria.
 - `SPEC-Q.md`: automated interface configuration (`up`/`down`, conf files, network-info record) design and acceptance criteria.
 - `SPEC-R.md`: server identity (pinned Ed25519 proof in the v2 exchange) design and acceptance criteria.
+- `SPEC-S.md`: IPv6 dual-stack (key-ring `tun6_ip`, 28-byte v2 record, family-switch demux, `Address6`/`AllowedIPs6`) design and acceptance criteria.
