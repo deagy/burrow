@@ -724,6 +724,58 @@ const (
 // the daemon is already draining.
 var errDaemonStopping = errors.New("burrow: daemon is shutting down")
 
+// planeWatch turns a server TUN plane death into an orderly-looking shutdown
+// with a dishonest exit code fixed (U5, ruling D4). It is the wiring between
+// packet.Server's OnPlaneDeath hook and the daemon loop: the first non-teardown
+// TUN read error logs the plane-stopped line once, records the cause, and
+// cancels the daemon's own context so the pinned drain sequence still runs;
+// the daemon then returns the cause and exits non-zero with it. A death that
+// arrives after the first is ignored — the first cause is the truth.
+//
+// A nil *planeWatch is usable (every method is a no-op) so a daemon without a
+// packet plane needs no special case.
+type planeWatch struct {
+	mu     sync.Mutex
+	cause  error
+	cancel context.CancelFunc
+	logf   func(format string, args ...any)
+}
+
+func newPlaneWatch(cancel context.CancelFunc, logf func(format string, args ...any)) *planeWatch {
+	return &planeWatch{cancel: cancel, logf: logf}
+}
+
+// onPlaneDeath matches packet.ServerOptions.OnPlaneDeath. packet.Server only
+// reports an error that is not its own Close, so anything reaching here is a
+// real plane failure.
+func (p *planeWatch) onPlaneDeath(err error) {
+	if p == nil || err == nil {
+		return
+	}
+	p.mu.Lock()
+	first := p.cause == nil
+	if first {
+		p.cause = err
+	}
+	p.mu.Unlock()
+	if !first {
+		return
+	}
+	p.logf("state=server-plane-stopped err=%v\n", err)
+	p.cancel()
+}
+
+// err returns the recorded plane-death cause, or nil when the plane died
+// healthy (or was never watched).
+func (p *planeWatch) err() error {
+	if p == nil {
+		return nil
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.cause
+}
+
 // lockedReader serializes the reads of a shared source. Every daemon session
 // forwards the same stdin, so the reads must not race.
 type lockedReader struct {
@@ -952,6 +1004,11 @@ func serveDaemon(ctx context.Context, addr string, pool []string, policy, netNam
 func serveDaemonAuth(ctx context.Context, addr string, pool []string, policy, netName string, mtu int,
 	readTimeout, writeTimeout time.Duration, clientKeyFile, serverKeyFile string, authTimeout time.Duration,
 	evidenceFile string, maxClients int, shutdownTimeout time.Duration, statusSocket string, tf *tunFlags, lf *lifecycleFlags, stdin io.Reader, stdout, stderr io.Writer) error {
+	// The daemon owns a cancellation of its own (U5): a server plane death
+	// cancels this context so the normal drain sequence runs, while signals
+	// cancel the parent and take the same path.
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	keyRing, ringSHA, err := loadKeyRingHashed(clientKeyFile)
 	if err != nil {
 		return err
@@ -1007,6 +1064,9 @@ func serveDaemonAuth(ctx context.Context, addr string, pool []string, policy, ne
 	// ring on any failure. Stops when ctx is cancelled.
 	runner.watchKeyRingReload(ctx)
 
+	// pw records a server TUN plane death (U5, ruling D4). Non-packet modes
+	// have no plane and leave it nil.
+	var pw *planeWatch
 	if packetMode {
 		// Steps 2-4: open the device, run --up-cmd, build the packet server.
 		dev, err := openTunDevice(tf.name)
@@ -1019,7 +1079,11 @@ func serveDaemonAuth(ctx context.Context, addr string, pool []string, policy, ne
 				return err
 			}
 		}
-		runner.packetSrv = packet.NewServer(dev, packet.ServerOptions{QueueSize: tf.queue})
+		pw = newPlaneWatch(cancel, runner.logf)
+		runner.packetSrv = packet.NewServer(dev, packet.ServerOptions{
+			QueueSize:    tf.queue,
+			OnPlaneDeath: pw.onPlaneDeath,
+		})
 		// Step 9 tail: after the sessions drain, run --down-cmd, then close
 		// the server, which closes the TUN. A down-hook failure is logged and
 		// never blocks shutdown.
@@ -1097,6 +1161,13 @@ func serveDaemonAuth(ctx context.Context, addr string, pool []string, policy, ne
 		case serveErr = <-serveErrCh:
 		case <-time.After(serveReturnWait):
 		}
+	}
+	// Ruling D4: a dead server plane is a daemon failure. Report the recorded
+	// cause even though the cancellation made the shutdown look orderly; it
+	// outranks the swallowed serve error because the plane death is what
+	// brought the daemon down.
+	if pe := pw.err(); pe != nil {
+		return fmt.Errorf("server TUN plane stopped: %w", pe)
 	}
 	if serveErr != nil && ctx.Err() == nil {
 		return serveErr

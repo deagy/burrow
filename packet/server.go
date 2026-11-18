@@ -25,6 +25,13 @@ type ServerOptions struct {
 	QueueSize int
 	// Log, when non-nil, is called for notable events (drops, register, detach).
 	Log func(event string, kv ...any)
+	// OnPlaneDeath, when non-nil, is called when the shared server TUN read
+	// loop ends on an error that is NOT the server's own teardown: the data
+	// plane is dead while the process still believes it is up, and only the
+	// caller can decide what that means (the daemon takes itself down with a
+	// non-zero exit; ruling D4). It is never called after Close, and never
+	// called twice.
+	OnPlaneDeath func(err error)
 }
 
 const defaultQueueSize = 256
@@ -83,11 +90,12 @@ type Server struct {
 	table     map[netip.Addr]*client // IPv4 -> current client (Register/Detach live here)
 	table6    map[netip.Addr]*client // IPv6 -> current client (only clients registered with an IPv6 appear here)
 	all       map[*client]struct{}   // every registered client, for Close
-	tunRW     io.ReadWriter
-	queueSize int
-	log       func(event string, kv ...any)
-	wg        sync.WaitGroup
-	closed    atomic.Bool
+	tunRW        io.ReadWriter
+	queueSize    int
+	log          func(event string, kv ...any)
+	onPlaneDeath func(err error)
+	wg           sync.WaitGroup
+	closed       atomic.Bool
 	// tunRecv, tunSent, tunDropped are server-wide counters for the shared TUN
 	// read goroutine (drops with no owning client).
 	tunRecv    int64
@@ -105,12 +113,13 @@ func NewServer(tunRW io.ReadWriter, opts ServerOptions) *Server {
 		}
 	}
 	s := &Server{
-		table:     make(map[netip.Addr]*client),
-		table6:    make(map[netip.Addr]*client),
-		all:       make(map[*client]struct{}),
-		tunRW:     tunRW,
-		queueSize: opts.QueueSize,
-		log:       opts.Log,
+		table:        make(map[netip.Addr]*client),
+		table6:       make(map[netip.Addr]*client),
+		all:          make(map[*client]struct{}),
+		tunRW:        tunRW,
+		queueSize:    opts.QueueSize,
+		log:          opts.Log,
+		onPlaneDeath: opts.OnPlaneDeath,
 	}
 	if s.queueSize <= 0 {
 		s.queueSize = defaultQueueSize
@@ -283,13 +292,27 @@ func (s *Server) destClient(pkt []byte) (owner *client, isIP bool) {
 // routes: a matching client gets a non-blocking queue push (full queue -> that
 // client's Dropped++); anything else (a non-IP frame, or a destination of either
 // family that no client owns) is a counted server-wide drop.
+//
+// The loop ends on any read error or empty read. When the server was not being
+// closed, that end is a PLANE DEATH: the shared TUN went away underneath a
+// running daemon (U5, ruling D4), so the failure is reported once through
+// ServerOptions.OnPlaneDeath before the goroutine returns. An error that
+// follows Close is expected teardown and stays silent.
 func (s *Server) readTUN() {
 	defer s.wg.Done()
 	buf := make([]byte, MaxPacket)
 	for {
 		n, err := s.tunRW.Read(buf)
-		if err != nil || n == 0 {
-			return // TUN closed or clean end
+		if err == nil && n == 0 {
+			// A clean end-of-file from a device nobody closed is still a dead
+			// plane; io.EOF names the cause for the caller.
+			err = io.EOF
+		}
+		if err != nil {
+			if !s.closed.Load() && s.onPlaneDeath != nil {
+				s.onPlaneDeath(err)
+			}
+			return
 		}
 		atomic.AddInt64(&s.tunRecv, 1)
 		pkt := buf[:n]

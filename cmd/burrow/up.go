@@ -763,6 +763,12 @@ func upServer(ctx context.Context, stdin io.Reader, sc *serverConf, stdout, stde
 		return nil
 	}
 
+	// The server owns a cancellation of its own (U5): a server plane death
+	// cancels this context so the pinned drain sequence still runs, while
+	// signals cancel the parent and take the same path.
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
 	dev, err := openDev(sc.tun.name)
 	if err != nil {
 		return err
@@ -797,7 +803,18 @@ func upServer(ctx context.Context, stdin io.Reader, sc *serverConf, stdout, stde
 		upDone = true
 	}
 
-	packetSrv = packet.NewServer(dev, packet.ServerOptions{QueueSize: sc.tun.queue})
+	// dlog is the single serialized stderr writer for the whole daemon, plane
+	// watcher included: one lock for every daemon line.
+	dlog := &lockedWriter{w: stderr}
+	// pw records a server TUN plane death (U5, ruling D4): the daemon exits
+	// non-zero with the cause after the normal drain.
+	pw := newPlaneWatch(cancel, func(format string, args ...any) {
+		fmt.Fprintf(dlog, format, args...)
+	})
+	packetSrv = packet.NewServer(dev, packet.ServerOptions{
+		QueueSize:    sc.tun.queue,
+		OnPlaneDeath: pw.onPlaneDeath,
+	})
 
 	authTimeout := sc.shared.authTimeout
 	if authTimeout == 0 {
@@ -824,7 +841,7 @@ func upServer(ctx context.Context, stdin io.Reader, sc *serverConf, stdout, stde
 		ctx:           ctx,
 		stdin:         &lockedReader{r: stdin},
 		stdout:        &lockedWriter{w: stdout},
-		log:           &lockedWriter{w: stderr},
+		log:           dlog,
 	}
 
 	// Daemon-mode-only SIGHUP watcher, the conf-path counterpart of the flag
@@ -898,6 +915,11 @@ func upServer(ctx context.Context, stdin io.Reader, sc *serverConf, stdout, stde
 		case serveErr = <-serveErrCh:
 		case <-time.After(serveReturnWait):
 		}
+	}
+	// Ruling D4: a dead server plane is a daemon failure. Report the recorded
+	// cause even though the cancellation made the shutdown look orderly.
+	if pe := pw.err(); pe != nil {
+		return fmt.Errorf("server TUN plane stopped: %w", pe)
 	}
 	if serveErr != nil && ctx.Err() == nil {
 		return serveErr
