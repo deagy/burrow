@@ -74,11 +74,25 @@ func serveRawListeners(ctx context.Context, listeners []net.Listener, handler fu
 
 	conns := make(chan net.Conn, len(listeners))
 	acceptErrs := make(chan error, len(listeners))
-	for _, ln := range listeners {
-		go acceptLoop(ctx, ln, conns, acceptErrs)
+	for i, ln := range listeners {
+		go acceptLoop(ctx, ln, memberTag(i, listeners, ln), conns, acceptErrs)
 	}
 
-	var firstErr error
+	// A connection accepted just before the loop returns has nowhere to go
+	// once the loop is gone; the deferred drain closes it instead of leaking
+	// the descriptor.
+	defer func() {
+		for {
+			select {
+			case nc := <-conns:
+				_ = nc.Close()
+			default:
+				return
+			}
+		}
+	}()
+
+	var lastErr error
 	remaining := len(listeners)
 	for remaining > 0 {
 		select {
@@ -95,14 +109,14 @@ func serveRawListeners(ctx context.Context, listeners []net.Listener, handler fu
 			if ctx.Err() != nil {
 				return nil
 			}
-			// One listener failed; the remaining ones keep serving.
-			if firstErr == nil {
-				firstErr = err
-			}
+			// One listener failed; the remaining ones keep serving. The
+			// terminal error is the MOST RECENT failure: an earlier member
+			// error no longer describes why the pool stopped.
+			lastErr = err
 		}
 	}
-	if firstErr != nil {
-		return fmt.Errorf("tunnel: raw serve accept: %w", firstErr)
+	if lastErr != nil {
+		return fmt.Errorf("tunnel: raw serve accept: %w", lastErr)
 	}
 	return nil
 }

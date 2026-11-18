@@ -114,6 +114,11 @@ type poolAccept struct {
 // acceptAny waits for the first connection on any listener. It returns the
 // accepted conn or the last listener error; cancellation is reported by the
 // caller via ctx.Err().
+//
+// A member that accepts after the winner has been chosen — a connection racing
+// in while the caller closes the unused listeners — has no owner, so the
+// leftover results are drained in the background and their conns closed
+// instead of dropped on the floor with the descriptor still open.
 func acceptAny(ctx context.Context, listeners []net.Listener) (net.Conn, error) {
 	ch := make(chan poolAccept, len(listeners))
 	for _, ln := range listeners {
@@ -127,14 +132,27 @@ func acceptAny(ctx context.Context, listeners []net.Listener) (net.Conn, error) 
 	for i := 0; i < len(listeners); i++ {
 		result := <-ch
 		if result.err == nil {
+			go drainAccepts(ch, len(listeners)-i-1)
 			return result.nc, nil
 		}
 		lastErr = result.err
 		if ctx.Err() != nil {
+			go drainAccepts(ch, len(listeners)-i-1)
 			return nil, ctx.Err()
 		}
 	}
 	return nil, lastErr
+}
+
+// drainAccepts closes the conns the remaining member goroutines report once
+// their listeners are closed. It exits after n results, one per outstanding
+// goroutine, so it never outlives the accept goroutines it drains.
+func drainAccepts(ch chan poolAccept, n int) {
+	for i := 0; i < n; i++ {
+		if r := <-ch; r.nc != nil {
+			_ = r.nc.Close()
+		}
+	}
 }
 
 // ListenPoolContext binds every address in the pool, accepts the first incoming

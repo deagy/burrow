@@ -8,7 +8,44 @@ import (
 	"net"
 	"os"
 	"sync/atomic"
+	"syscall"
+	"time"
 )
+
+// Accept-retry backoff bounds (U4). A transient accept failure (descriptor
+// exhaustion, a connection aborted between accept and handoff) is retried with
+// capped exponential backoff instead of ending the serve loop: one EMFILE
+// burst must not take the whole daemon down.
+const (
+	acceptRetryStart = 5 * time.Millisecond
+	acceptRetryCap   = 1 * time.Second
+)
+
+// acceptTemporary reports whether an Accept error is transient: the listener
+// is still healthy and a retry can succeed. net.ErrClosed is always terminal
+// (the listener is gone). Beyond that, two signals qualify: the error
+// implements net.Error and reports Temporary, or it wraps a syscall errno in
+// the known transient accept class (EMFILE/ENFILE descriptor exhaustion,
+// ECONNABORTED a connection died mid-accept, ENOBUFS/ENOMEM kernel memory
+// pressure, EINTR interrupted before completion).
+func acceptTemporary(err error) bool {
+	if err == nil || errors.Is(err, net.ErrClosed) {
+		return false
+	}
+	var ne net.Error
+	if errors.As(err, &ne) && ne.Temporary() {
+		return true
+	}
+	var errno syscall.Errno
+	if errors.As(err, &errno) {
+		switch errno {
+		case syscall.EMFILE, syscall.ENFILE, syscall.ECONNABORTED,
+			syscall.ENOBUFS, syscall.ENOMEM, syscall.EINTR:
+			return true
+		}
+	}
+	return false
+}
 
 // maxServePoolSize caps how many listeners a serve pool may bind. The cap is
 // deliberately smaller than maxPoolSize: a serve pool keeps every member open
@@ -101,11 +138,25 @@ func serveListeners(ctx context.Context, listeners []net.Listener, policyName st
 
 	conns := make(chan net.Conn, len(listeners))
 	acceptErrs := make(chan error, len(listeners))
-	for _, ln := range listeners {
-		go acceptLoop(ctx, ln, conns, acceptErrs)
+	for i, ln := range listeners {
+		go acceptLoop(ctx, ln, memberTag(i, listeners, ln), conns, acceptErrs)
 	}
 
-	var firstErr error
+	// A connection accepted just before the loop returns has nowhere to go
+	// once the loop is gone; the deferred drain closes it instead of leaking
+	// the descriptor.
+	defer func() {
+		for {
+			select {
+			case nc := <-conns:
+				_ = nc.Close()
+			default:
+				return
+			}
+		}
+	}()
+
+	var lastErr error
 	remaining := len(listeners)
 	for remaining > 0 {
 		select {
@@ -122,31 +173,81 @@ func serveListeners(ctx context.Context, listeners []net.Listener, policyName st
 			if ctx.Err() != nil {
 				return nil
 			}
-			// One listener failed; the remaining ones keep serving.
-			if firstErr == nil {
-				firstErr = err
-			}
+			// One listener failed; the remaining ones keep serving. The
+			// terminal error is the MOST RECENT failure: an earlier member
+			// error no longer describes why the pool stopped.
+			lastErr = err
 		}
 	}
-	if firstErr != nil {
-		return fmt.Errorf("tunnel: serve accept: %w", firstErr)
+	if lastErr != nil {
+		return fmt.Errorf("tunnel: serve accept: %w", lastErr)
 	}
 	return nil
 }
 
-// acceptLoop accepts connections on ln until the listener fails or the
-// context is cancelled. Every send is guarded by the context so the goroutine
-// cannot outlive the serve loop with a blocked send.
-func acceptLoop(ctx context.Context, ln net.Listener, conns chan<- net.Conn, acceptErrs chan<- error) {
+// memberTag labels a pool member in accept-retry logs. A single listener is
+// anonymous (no tag); every member of a pool is identified by index and bound
+// address, so a line names the member whose accept loop died.
+func memberTag(i int, listeners []net.Listener, ln net.Listener) string {
+	if len(listeners) <= 1 {
+		return ""
+	}
+	return fmt.Sprintf("member=%d addr=%s ", i, ln.Addr())
+}
+
+// acceptLoop accepts connections on ln until the listener fails permanently or
+// the context is cancelled. Every send is guarded by the context so the
+// goroutine cannot outlive the serve loop with a blocked send.
+//
+// A TEMPORARY accept failure (descriptor exhaustion, a connection aborted
+// mid-accept) does not end the loop: the accept is retried with capped
+// exponential backoff, and the first retry of a run logs one line naming the
+// member; later retries are silent and a successful accept only resets the
+// backoff. A permanent failure ends the loop, reports err on acceptErrs, and —
+// while the context is still alive — logs the member's death so the operator
+// learns which pool member stopped accepting.
+func acceptLoop(ctx context.Context, ln net.Listener, member string, conns chan<- net.Conn, acceptErrs chan<- error) {
+	backoff := acceptRetryStart
+	retryLogged := false
 	for {
 		nc, err := ln.Accept()
 		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			if acceptTemporary(err) {
+				if !retryLogged {
+					serveLogger.Load().Printf("accept retrying after temporary error: %s%v (further retry lines suppressed)", member, err)
+					retryLogged = true
+				}
+				t := time.NewTimer(backoff)
+				select {
+				case <-ctx.Done():
+					t.Stop()
+					return
+				case <-t.C:
+				}
+				if backoff *= 2; backoff > acceptRetryCap {
+					backoff = acceptRetryCap
+				}
+				continue
+			}
+			// The error is reported before the line is written: a test (or an
+			// operator reading the log) that sees the death line can rely on
+			// the error already having reached the serve loop.
 			select {
 			case acceptErrs <- err:
 			case <-ctx.Done():
+				return
+			}
+			// net.ErrClosed while the context is alive is an orderly listener
+			// stop (pool.Stop), not a death worth a line.
+			if !errors.Is(err, net.ErrClosed) {
+				serveLogger.Load().Printf("accept loop ended: %s%v", member, err)
 			}
 			return
 		}
+		backoff = acceptRetryStart
 		select {
 		case conns <- nc:
 		case <-ctx.Done():
