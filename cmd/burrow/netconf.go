@@ -1,0 +1,346 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"strings"
+	"sync"
+	"time"
+)
+
+// netconf.go holds the flow-agnostic command runner for Phase Q's wg-quick
+// style "up"/"down": it applies one network-configuration command (an argv
+// such as ip addr add 10.77.0.2/32 dev burrow0), logs exactly one line per
+// command, and rolls the applied commands back in LIFO order on failure.
+//
+// The client and server up flows compose the exact sequences of these runners;
+// this file owns only the runner, the logging, and the undo list, not the
+// client/server command order (that is up.go's job). The runner interface is
+// deliberately small so the production ip exec, the test recorder, and the
+// dry-run printer can all stand in for it.
+
+// commandTimeout bounds a single apply. It is fixed, not operator-configurable:
+// one ip command should never hang the up flow. It is a field on execRunner so
+// a test can shrink it without waiting ten seconds.
+const commandTimeout = 10 * time.Second
+
+// netconfRunner applies one network-configuration command and reports it. An
+// argv is the program name followed by its arguments, so argv[0] is looked up
+// on PATH and argv[1:] are the arguments passed to it, exactly as `argv` would
+// be run from a shell:
+//
+//	["ip", "addr", "add", "10.77.0.2/32", "dev", "burrow0"]
+//
+// apply runs one command and logs one line; log writes one line in the
+// canonical format so callers and the undo list share a single formatter.
+type netconfRunner interface {
+	apply(argv []string) error
+	log(argv []string, exitCode int, firstOutputLine string)
+}
+
+// firstLine returns the first line of b, split on the first '\n'. An empty or
+// newline-leading input yields an empty string.
+func firstLine(b []byte) string {
+	if i := bytes.IndexByte(b, '\n'); i >= 0 {
+		return string(b[:i])
+	}
+	return string(b)
+}
+
+// cmdLogLine renders one command line in the exact format the up flow logs:
+//
+//	netconf cmd="<shell-quoted argv>" exit=<n> [output: <first line>]
+//
+// The trailing "output: <first line>" segment is present only when the command
+// produced combined output; it is omitted otherwise.
+func cmdLogLine(argv []string, exitCode int, firstOutputLine string) string {
+	quoted := shlexJoin(argv)
+	if firstOutputLine == "" {
+		return fmt.Sprintf(`netconf cmd=%q exit=%d`, quoted, exitCode)
+	}
+	return fmt.Sprintf(`netconf cmd=%q exit=%d output: %s`, quoted, exitCode, firstOutputLine)
+}
+
+// execRunner is the production netconfRunner. It resolves argv[0] on PATH, runs
+// the command with a fixed timeout, captures the combined stdout+stderr, logs
+// one line, and returns an error naming the first output line on failure.
+//
+// It is safe for concurrent use: the combined buffer is guarded so the stdout
+// and stderr copy goroutines exec spawns do not race the same buffer.
+type execRunner struct {
+	logw    io.Writer
+	timeout time.Duration
+}
+
+// newExecRunner returns an execRunner that logs to w and bounds each command by
+// commandTimeout.
+func newExecRunner(w io.Writer) *execRunner {
+	return &execRunner{logw: w, timeout: commandTimeout}
+}
+
+func (r *execRunner) log(argv []string, exitCode int, firstOutputLine string) {
+	fmt.Fprintf(r.logw, "%s\n", cmdLogLine(argv, exitCode, firstOutputLine))
+}
+
+func (r *execRunner) apply(argv []string) error {
+	if len(argv) == 0 {
+		return errors.New("netconf: empty command")
+	}
+	prog := argv[0]
+
+	// Resolve argv[0] once on PATH. exec.CommandContext would fall back to the
+	// shell's lookup too, but resolving up front lets us name the program the
+	// operator asked for rather than the resolved path in the error.
+	path, err := exec.LookPath(prog)
+	if err != nil {
+		r.log(argv, -1, "")
+		return fmt.Errorf("netconf: %q not found on PATH", prog)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), r.deadline())
+	defer cancel()
+
+	c := exec.CommandContext(ctx, path, argv[1:]...)
+	c.Env = os.Environ()
+	var out combinedBuffer
+	c.Stdout = &out
+	c.Stderr = &out
+
+	_ = time.Now()
+	runErr := c.Run()
+	code, _ := netconfExitCode(runErr)
+
+	r.log(argv, code, firstLine(out.bytes()))
+	if runErr != nil {
+		if line := firstLine(out.bytes()); line != "" {
+			return fmt.Errorf("netconf: %s exit=%d: %s", prog, code, line)
+		}
+		return fmt.Errorf("netconf: %s exit=%d", prog, code)
+	}
+	return nil
+}
+
+// deadline returns the per-command timeout, defaulting to commandTimeout.
+func (r *execRunner) deadline() time.Duration {
+	if r.timeout <= 0 {
+		return commandTimeout
+	}
+	return r.timeout
+}
+
+// combinedBuffer is a race-free writer backed by a bytes.Buffer, so exec's
+// separate stdout and stderr copy goroutines can both write to it.
+type combinedBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (c *combinedBuffer) Write(p []byte) (int, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.b.Write(p)
+}
+
+func (c *combinedBuffer) bytes() []byte {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.b.Bytes()
+}
+
+// netconfExitCode maps an exec error to a numeric exit code: the process exit
+// code for a normal non-zero exit, and -1 for a signal kill, a context timeout,
+// or any other exec error. A nil error is an exit code of 0.
+func netconfExitCode(err error) (int, error) {
+	if err == nil {
+		return 0, nil
+	}
+	var ee *exec.ExitError
+	if errors.As(err, &ee) {
+		return ee.ExitCode(), err
+	}
+	return -1, err
+}
+
+// recorderRunner is a test netconfRunner. It records every argv it is applied
+// with, returns a queued error for each step index, and re-logs in the
+// canonical format to w. It never runs a real command.
+type recorderRunner struct {
+	logw io.Writer
+
+	mu        sync.Mutex
+	order     [][]string
+	errByStep []error
+}
+
+func newRecorderRunner(w io.Writer) *recorderRunner {
+	return &recorderRunner{logw: w}
+}
+
+// queueErr makes step i return err on apply. A nil err clears any previous one.
+func (r *recorderRunner) queueErr(step int, err error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for len(r.errByStep) <= step {
+		r.errByStep = append(r.errByStep, nil)
+	}
+	r.errByStep[step] = err
+}
+
+func (r *recorderRunner) log(argv []string, exitCode int, firstOutputLine string) {
+	fmt.Fprintf(r.logw, "%s\n", cmdLogLine(argv, exitCode, firstOutputLine))
+}
+
+func (r *recorderRunner) apply(argv []string) error {
+	r.mu.Lock()
+	r.order = append(r.order, append([]string(nil), argv...))
+	idx := len(r.order) - 1
+	var stepErr error
+	if idx < len(r.errByStep) {
+		stepErr = r.errByStep[idx]
+	}
+	r.mu.Unlock()
+
+	code := 0
+	if stepErr != nil {
+		code = 1
+	}
+	r.log(argv, code, "")
+	return stepErr
+}
+
+// commands returns a copy of the argvs applied so far, in order.
+func (r *recorderRunner) commands() [][]string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make([][]string, len(r.order))
+	copy(out, r.order)
+	return out
+}
+
+// applyCount returns how many times apply has been called.
+func (r *recorderRunner) applyCount() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return len(r.order)
+}
+
+// dryRunRunner is a netconfRunner that logs each argv as an up[dry-run] line
+// and never executes. It is the root-free preview of the up sequence.
+type dryRunRunner struct {
+	logw io.Writer
+}
+
+func newDryRunRunner(w io.Writer) *dryRunRunner {
+	return &dryRunRunner{logw: w}
+}
+
+func (r *dryRunRunner) log(argv []string, exitCode int, firstOutputLine string) {
+	fmt.Fprintf(r.logw, "up[dry-run]: %s\n", shlexJoin(argv))
+}
+
+func (r *dryRunRunner) apply(argv []string) error {
+	r.log(argv, 0, "")
+	return nil
+}
+
+// undoStack is the LIFO list of commands that roll back a partially-applied
+// configuration. Push records a command after its apply succeeds; Undo runs the
+// recorded commands last-applied-first, logging each like a normal apply, and
+// returns how many failed without stopping.
+type undoStack struct {
+	runner netconfRunner
+	mu     sync.Mutex
+	cmds   [][]string
+}
+
+// newUndoStack returns an undo stack that runs each undo command through runner.
+// The runner must not push back onto the stack, so Undo never re-pushes.
+func newUndoStack(runner netconfRunner) *undoStack {
+	return &undoStack{runner: runner}
+}
+
+// Push records argv as an undo command. Call it after an apply succeeds so the
+// command can be undone if a later command fails.
+func (s *undoStack) Push(argv []string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	c := append([]string(nil), argv...)
+	s.cmds = append(s.cmds, c)
+}
+
+// Undo runs the recorded commands in reverse (LIFO) order. Each command is
+// applied through the runner and logged like a normal apply; a failure is
+// counted but does not stop the walk. Undo returns the number of commands that
+// failed and never re-pushes.
+func (s *undoStack) Undo() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	failed := 0
+	for i := len(s.cmds) - 1; i >= 0; i-- {
+		if err := s.runner.apply(s.cmds[i]); err != nil {
+			failed++
+		}
+	}
+	return failed
+}
+
+// Len returns the number of recorded undo commands.
+func (s *undoStack) Len() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.cmds)
+}
+
+// shlexJoin shells-quotes argv the way a POSIX shell would join it on one line:
+// a token that needs no quoting is written verbatim, otherwise it is wrapped in
+// single quotes with embedded single quotes escaped as '\” (the shell idiom).
+func shlexJoin(argv []string) string {
+	parts := make([]string, len(argv))
+	for i, a := range argv {
+		parts[i] = shlexQuote(a)
+	}
+	return strings.Join(parts, " ")
+}
+
+// shlexQuote shells-quotes a single token.
+func shlexQuote(s string) string {
+	if simpleShellToken(s) {
+		return s
+	}
+	var b strings.Builder
+	b.WriteByte('\'')
+	for _, r := range s {
+		if r == '\'' {
+			b.WriteString(`'\''`)
+		} else {
+			b.WriteRune(r)
+		}
+	}
+	b.WriteByte('\'')
+	return b.String()
+}
+
+// simpleShellToken reports whether s can be written verbatim in a shell: every
+// rune is a letter, digit, or one of the punctuation marks ip/config commands
+// commonly use and that need no quoting.
+func simpleShellToken(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, r := range s {
+		switch {
+		case (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9'):
+		case r == '_' || r == '-' || r == '.' || r == '/' || r == ':' || r == ',' ||
+			r == '=' || r == ';' || r == '@' || r == '+' || r == '*' || r == '?' ||
+			r == '#' || r == '$':
+		default:
+			return false
+		}
+	}
+	return true
+}

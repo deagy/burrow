@@ -1,0 +1,702 @@
+package main
+
+// conf.go holds the Phase Q wg-quick-flavored INI conf parser for `burrow up`
+// and `burrow down`: a hand-rolled lexer, the two typed conf structs
+// (clientConf for a [Server] client, serverConf for a [Daemon] server), and
+// the validation that reuses the flag structs and validateLifecycle from
+// main.go/lifecycle.go while duplicating the small inline cobra-body rules
+// (tun name charset, queue range, mtu) that the flag path also applies.
+//
+// Every parse/validation error is fatal and carries "<file>:<line>: <what>".
+// The structs expose pointers to freshly built flag structs so the later up.go
+// lane can drive the same serve/dial paths, plus the resolved address and
+// allowed-IP set for the apply path.
+
+import (
+	"fmt"
+	"net/netip"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// maxConfBytes caps a conf file's size. The lexer reads the whole file, so
+// bound it so a pathological file cannot exhaust memory. 64 KiB covers every
+// key in the Phase Q tables many times over.
+const maxConfBytes = 64 * 1024
+
+// --- INI lexer-lite ---------------------------------------------------------
+
+// iniKey is one parsed "Key = value" line. value is verbatim to end of line
+// with surrounding whitespace trimmed; the key is matched case-insensitively.
+type iniKey struct {
+	key   string
+	value string
+	line  int
+}
+
+// iniSection is one [Section] header with its ordered keys.
+type iniSection struct {
+	name  string
+	line  int
+	keys  []iniKey
+	byKey map[string]int // lowercased key -> index into keys
+}
+
+// confSections indexes parsed sections by name while preserving input order so
+// unknown-section errors can report the header line.
+type confSections struct {
+	order  []*iniSection
+	byName map[string]*iniSection
+}
+
+func newConfSections(sections []*iniSection) *confSections {
+	m := make(map[string]*iniSection, len(sections))
+	order := make([]*iniSection, 0, len(sections))
+	for _, s := range sections {
+		lname := strings.ToLower(s.name)
+		if _, seen := m[lname]; !seen {
+			order = append(order, s)
+		}
+		m[lname] = s
+	}
+	return &confSections{order: order, byName: m}
+}
+
+// get returns the section by name, matched case-insensitively. The spec pins
+// keys as case-insensitive and leaves sections unspecified; we extend the same
+// case-insensitivity to section names (operator-friendly, and wg-quick itself is
+// case-insensitive for section headers).
+func (c *confSections) get(name string) (*iniSection, bool) {
+	s, ok := c.byName[strings.ToLower(name)]
+	return s, ok
+}
+
+// get returns the key (case-insensitive) from a section, or ok=false.
+func (s *iniSection) get(key string) (iniKey, bool) {
+	idx, ok := s.byKey[strings.ToLower(key)]
+	if !ok {
+		return iniKey{}, false
+	}
+	return s.keys[idx], true
+}
+
+// parseINI reads and lexes a conf file into ordered sections. It performs the
+// structural checks: size cap, [Section] headers, "Key = value" lines, duplicate
+// sections, and duplicate keys within a section. Unknown keys, missing required
+// keys, and bad value types are checked by the callers.
+func parseINI(path string) ([]*iniSection, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, fmt.Errorf("conf: %s: read: %w", path, err)
+	}
+	if info.Size() > int64(maxConfBytes) {
+		return nil, fmt.Errorf("conf: %s: conf file too large (%d bytes, max %d)",
+			path, info.Size(), maxConfBytes)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("conf: %s: read: %w", path, err)
+	}
+
+	var sections []*iniSection
+	cur := (func() *iniSection { return nil })()
+	byName := map[string]*iniSection{}
+
+	// lineNum is the honest 1-based line counter. It must NOT be derived from the
+	// byte offset i: a multi-line file's later lines start at byte offsets well
+	// past their line numbers, so "i+1" would report byte 44 as "line 45".
+	lineNum := 0
+	for i := 0; i < len(data); i++ {
+		// Find the end of the next line (split on '\n', tolerate CRLF).
+		j := i
+		for j < len(data) && data[j] != '\n' {
+			j++
+		}
+		lineNum++
+		line := lineNum
+		raw := string(data[i:j])
+		// CRLF tolerance: drop a trailing '\r'.
+		if strings.HasSuffix(raw, "\r") {
+			raw = raw[:len(raw)-1]
+		}
+		i = j
+		// The for loop's i++ then advances past the consumed '\n' (at index j)
+		// to the first byte of the next line; the last line (no trailing '\n')
+		// has j == len(data), so i becomes len(data)+1 and the loop ends.
+
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			continue // blank line
+		}
+		if trimmed[0] == '#' || trimmed[0] == ';' {
+			continue // full-line comment; values keep their own '#'
+		}
+		if strings.HasPrefix(trimmed, "[") {
+			if !strings.HasSuffix(trimmed, "]") {
+				return nil, fmt.Errorf("conf: %s:%d: section header must end with ']': %q",
+					path, line, trimmed)
+			}
+			name := strings.TrimSpace(trimmed[1 : len(trimmed)-1])
+			sec := &iniSection{name: name, line: line, byKey: map[string]int{}}
+			sections = append(sections, sec)
+			cur = sec
+			lname := strings.ToLower(name)
+			if _, ok := byName[lname]; ok {
+				return nil, fmt.Errorf("conf: %s:%d: duplicate section [%s]", path, line, name)
+			}
+			byName[lname] = sec
+			continue
+		}
+		// "Key = value": split on the first '='.
+		eq := strings.IndexByte(trimmed, '=')
+		if eq < 0 {
+			return nil, fmt.Errorf("conf: %s:%d: expected \"Key = value\": %q", path, line, trimmed)
+		}
+		key := strings.TrimSpace(trimmed[:eq])
+		value := strings.TrimSpace(trimmed[eq+1:])
+		if key == "" {
+			return nil, fmt.Errorf("conf: %s:%d: empty key", path, line)
+		}
+		if cur == nil {
+			return nil, fmt.Errorf("conf: %s:%d: key before any [Section]", path, line)
+		}
+		if _, ok := cur.byKey[strings.ToLower(key)]; ok {
+			return nil, fmt.Errorf("conf: %s:%d: duplicate key %s in [%s]", path, line, key, cur.name)
+		}
+		idx := len(cur.keys)
+		cur.byKey[strings.ToLower(key)] = idx
+		cur.keys = append(cur.keys, iniKey{key: key, value: value, line: line})
+	}
+
+	return sections, nil
+}
+
+// checkKeys reports the first key in section that is not in the known set. Keys
+// are matched case-insensitively, exactly like iniSection.get, so a conf may
+// write "endpoint" or "ENDPOINT" and still match the "Endpoint" key.
+func checkKeys(path string, section *iniSection, known map[string]bool, sectionName string) error {
+	for _, k := range section.keys {
+		if _, ok := known[strings.ToLower(k.key)]; !ok {
+			return fmt.Errorf("conf: %s:%d: unknown key %s in [%s]", path, k.line, k.key, sectionName)
+		}
+	}
+	return nil
+}
+
+// --- value parsers ----------------------------------------------------------
+
+// parseBareIPv4 mirrors auth.parseTunIP: a canonical, non-IPv6-mapped IPv4.
+// The client Address is a bare IPv4 that must equal the server-assigned IP.
+func parseBareIPv4(s string) (netip.Addr, error) {
+	a, err := netip.ParseAddr(s)
+	if err != nil {
+		return netip.Addr{}, fmt.Errorf("%q is not a valid IPv4 address", s)
+	}
+	a4 := a.Unmap()
+	if !a4.Is4() {
+		return netip.Addr{}, fmt.Errorf("%q is not an IPv4 address", s)
+	}
+	if a4.String() != s {
+		return netip.Addr{}, fmt.Errorf("%q is not in canonical dotted-quad form", s)
+	}
+	return a4, nil
+}
+
+// parseCIDR parses a strict IPv4 CIDR prefix: canonical form with the host
+// bits (below the prefix length) zero. netip.ParsePrefix allows host bits to
+// be set, so the masked comparison enforces strictness. The 0..32 range is the
+// IPv4 prefix-length range ParsePrefix enforces for IPv4 addresses.
+func parseCIDR(s string) (netip.Prefix, error) {
+	p, err := netip.ParsePrefix(s)
+	if err != nil {
+		return netip.Prefix{}, fmt.Errorf("%q is not a valid CIDR prefix", s)
+	}
+	if !p.Addr().Is4() {
+		return netip.Prefix{}, fmt.Errorf("%q is not an IPv4 CIDR prefix", s)
+	}
+	if p.Addr() != p.Masked().Addr() {
+		return netip.Prefix{}, fmt.Errorf("%q has non-zero host bits for its prefix length", s)
+	}
+	return p, nil
+}
+
+// parseDeviceAddress parses the server Interface.Address CIDR. Unlike parseCIDR
+// (used for AllowedIPs route entries), a device address legitimately carries a
+// non-zero host part: 10.77.0.1/24 is the server's own device address on the
+// 10.77.0.0/24 network, and wg-quick accepts it. The full address feeds `ip addr
+// add` while the prefix feeds the netinfo record, so both are kept verbatim. Only
+// a malformed prefix, a non-IPv4 address, or a prefix length outside 0..32 (which
+// netip.ParsePrefix rejects for IPv4) is fatal.
+func parseDeviceAddress(s string) (netip.Prefix, error) {
+	p, err := netip.ParsePrefix(s)
+	if err != nil {
+		return netip.Prefix{}, fmt.Errorf("%q is not a valid CIDR prefix", s)
+	}
+	if !p.Addr().Is4() {
+		return netip.Prefix{}, fmt.Errorf("%q is not an IPv4 CIDR prefix", s)
+	}
+	return p, nil
+}
+
+// parseAllowedIPs parses a comma-separated list of strict IPv4 CIDRs, preserving
+// order. An empty list is valid (means "no explicit routes").
+func parseAllowedIPs(value string) ([]netip.Prefix, error) {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return nil, nil
+	}
+	parts := strings.Split(value, ",")
+	out := make([]netip.Prefix, 0, len(parts))
+	for _, part := range parts {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			return nil, fmt.Errorf("empty entry in AllowedIPs list")
+		}
+		cidr, err := parseCIDR(part)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, cidr)
+	}
+	return out, nil
+}
+
+// getDuration parses one optional duration key. It returns the value, its
+// source line, whether the key was present, and a parse error (without the
+// file:line prefix, which the caller adds).
+func getDuration(section *iniSection, key string) (time.Duration, int, bool, error) {
+	k, ok := section.get(key)
+	if !ok {
+		return 0, 0, false, nil
+	}
+	d, err := time.ParseDuration(k.value)
+	if err != nil {
+		return 0, k.line, true, fmt.Errorf("%q: %w", k.value, err)
+	}
+	return d, k.line, true, nil
+}
+
+// --- typed conf structs -----------------------------------------------------
+
+// clientConf is a parsed+validated client (dial) conf. It holds pointers to
+// freshly built flag structs so up.go can reuse the serve/dial paths, plus the
+// resolved address and allowed-IP set for the apply path.
+type clientConf struct {
+	shared   *tunnelFlags
+	auth     *authFlags
+	endpoint *endpointFlags
+	life     *lifecycleFlags
+	tun      *tunFlags
+
+	// explicitPolicy reports whether [Server].Policy was set, so the caller can
+	// warn on an explicit otp/plain downgrade.
+	explicitPolicy bool
+	address        netip.Addr // [Interface].Address (zero if absent)
+	addressSet     bool
+	allowedIPs     []netip.Prefix // [Interface].AllowedIPs (nil if absent)
+}
+
+// serverConf is a parsed+validated server (serve) conf.
+type serverConf struct {
+	shared   *tunnelFlags
+	auth     *authFlags
+	endpoint *endpointFlags
+	life     *lifecycleFlags
+	tun      *tunFlags
+	daemon   *daemonFlags
+
+	explicitPolicy bool
+	address        netip.Prefix // [Interface].Address (CIDR)
+	mtu            int          // [Interface].MTU (default 1420)
+}
+
+// Known key sets for each section, keyed by lowercased key name so checkKeys can
+// match case-insensitively. A client (dial) and a server (serve) have different
+// [Interface] key sets: a client has AllowedIPs (its route set) but no MTU (the
+// device MTU is the server-assigned MTU), while a server owns its device MTU but
+// has no AllowedIPs. The [Daemon] set holds only true Daemon keys; Tun/Address/
+// MTU live in [Interface] on a server.
+var (
+	ifaceKeys = map[string]bool{
+		"tun": true, "address": true, "allowedips": true, "upcmd": true, "downcmd": true,
+	}
+	serverIfaceKeys = map[string]bool{
+		"tun": true, "address": true, "mtu": true, "upcmd": true, "downcmd": true,
+	}
+	serverKeys = map[string]bool{
+		"endpoint": true, "ports": true, "host": true, "policy": true,
+		"clientid": true, "identityfile": true,
+		"rekey": true, "keepalive": true, "deadtimeout": true,
+	}
+	daemonKeys = map[string]bool{
+		"listen": true, "ports": true, "host": true, "policy": true,
+		"clientkeyfile": true, "tunqueue": true, "maxclients": true,
+		"shutdowntimeout": true, "rekeymax": true, "idletimeout": true,
+	}
+)
+
+// LoadClientConf parses and validates a client (dial) conf.
+func LoadClientConf(path string) (*clientConf, error) {
+	sections, err := parseINI(path)
+	if err != nil {
+		return nil, err
+	}
+	cs := newConfSections(sections)
+	if err := checkKnownSections(path, cs, "client"); err != nil {
+		return nil, err
+	}
+
+	iface, ok := cs.get("Interface")
+	if !ok {
+		return nil, fmt.Errorf("conf: %s: missing [Interface]", path)
+	}
+	if _, ok := cs.get("Daemon"); ok {
+		return nil, fmt.Errorf("conf: %s: client conf must not have a [Daemon] section", path)
+	}
+	server, ok := cs.get("Server")
+	if !ok {
+		return nil, fmt.Errorf("conf: %s: missing [Server]", path)
+	}
+
+	cc := &clientConf{
+		shared:   &tunnelFlags{handshake: "v2", net: "tcp"},
+		auth:     &authFlags{},
+		endpoint: &endpointFlags{},
+		life:     &lifecycleFlags{},
+		tun:      &tunFlags{queue: 256},
+	}
+
+	if err := checkKeys(path, server, serverKeys, "Server"); err != nil {
+		return nil, err
+	}
+
+	// Server.Endpoint / Server.Pports mutual exclusion (same rule as the flags).
+	endpointKey, hasEndpoint := server.get("Endpoint")
+	portsKey, hasPorts := server.get("Ports")
+	if hasEndpoint && hasPorts {
+		return nil, fmt.Errorf("conf: %s: Endpoint and Ports are mutually exclusive", path)
+	}
+	if !hasEndpoint && !hasPorts {
+		return nil, fmt.Errorf("conf: %s: [Server] requires Endpoint or Ports", path)
+	}
+	if hasEndpoint {
+		cc.endpoint.addr = endpointKey.value
+	} else {
+		cc.endpoint.ports = portsKey.value
+		if hk, hasHost := server.get("Host"); hasHost {
+			cc.endpoint.host = hk.value
+		} else {
+			cc.endpoint.host = "127.0.0.1"
+		}
+	}
+
+	// Server.Policy (default aesgcm).
+	if pk, ok := server.get("Policy"); ok {
+		cc.shared.policy = pk.value
+		cc.shared.policySet = true
+		cc.explicitPolicy = true
+	} else {
+		cc.shared.policy = "aesgcm"
+	}
+
+	// Server.ClientID / Server.IdentityFile (both required).
+	if k, ok := server.get("ClientID"); ok {
+		cc.auth.clientID = k.value
+	} else {
+		return nil, fmt.Errorf("conf: %s: [Server].ClientID is required", path)
+	}
+	if k, ok := server.get("IdentityFile"); ok {
+		cc.auth.identityFile = k.value
+	} else {
+		return nil, fmt.Errorf("conf: %s: [Server].IdentityFile is required", path)
+	}
+
+	// Server.Rekey / Keepalive / DeadTimeout (dial side lifecycle).
+	if d, line, ok, derr := getDuration(server, "Rekey"); ok {
+		if derr != nil {
+			return nil, fmt.Errorf("conf: %s:%d: Rekey %s", path, line, derr)
+		}
+		cc.life.rekey = d
+		cc.life.rekeySet = true
+	} else {
+		cc.life.rekey = defaultRekey
+	}
+	if d, line, ok, derr := getDuration(server, "Keepalive"); ok {
+		if derr != nil {
+			return nil, fmt.Errorf("conf: %s:%d: Keepalive %s", path, line, derr)
+		}
+		cc.life.keepalive = d
+		cc.life.keepaliveSet = true
+	} else {
+		cc.life.keepalive = defaultKeepalive
+	}
+	if d, line, ok, derr := getDuration(server, "DeadTimeout"); ok {
+		if derr != nil {
+			return nil, fmt.Errorf("conf: %s:%d: DeadTimeout %s", path, line, derr)
+		}
+		cc.life.deadTimeout = d
+		cc.life.deadSet = true
+	} else {
+		cc.life.deadTimeout = 0
+	}
+
+	if err := checkKeys(path, iface, ifaceKeys, "Interface"); err != nil {
+		return nil, err
+	}
+
+	// Interface.Tun (required).
+	if k, ok := iface.get("Tun"); ok {
+		name := k.value
+		if len(name) > 15 || !tunNameRE.MatchString(name) {
+			// tun name charset: mirrors validateTun in tun_hook.go:64.
+			return nil, fmt.Errorf("conf: %s:%d: --tun %q must be 1..15 bytes of [a-zA-Z0-9._-]", path, k.line, name)
+		}
+		cc.tun.name = name
+	} else {
+		return nil, fmt.Errorf("conf: %s: [Interface].Tun is required", path)
+	}
+
+	// Interface.Address (optional bare IPv4).
+	if k, ok := iface.get("Address"); ok {
+		addr, aerr := parseBareIPv4(k.value)
+		if aerr != nil {
+			return nil, fmt.Errorf("conf: %s:%d: Address %q: %w", path, k.line, k.value, aerr)
+		}
+		cc.address = addr
+		cc.addressSet = true
+	}
+
+	// Interface.AllowedIPs (optional CSV of strict CIDRs).
+	if k, ok := iface.get("AllowedIPs"); ok {
+		ipss, ierr := parseAllowedIPs(k.value)
+		if ierr != nil {
+			return nil, fmt.Errorf("conf: %s:%d: AllowedIPs %q: %w", path, k.line, k.value, ierr)
+		}
+		cc.allowedIPs = ipss
+	}
+
+	// Interface.UpCmd / DownCmd (optional hooks).
+	if k, ok := iface.get("UpCmd"); ok {
+		cc.tun.upCmd = k.value
+	}
+	if k, ok := iface.get("DownCmd"); ok {
+		cc.tun.downCmd = k.value
+	}
+
+	// Reuse validateLifecycle (lifecycle.go) for the dial-side durations.
+	if err := validateLifecycle("dial", "v2", cc.life); err != nil {
+		return nil, err
+	}
+
+	return cc, nil
+}
+
+// LoadServerConf parses and validates a server (serve) conf.
+func LoadServerConf(path string) (*serverConf, error) {
+	sections, err := parseINI(path)
+	if err != nil {
+		return nil, err
+	}
+	cs := newConfSections(sections)
+	if err := checkKnownSections(path, cs, "server"); err != nil {
+		return nil, err
+	}
+
+	iface, ok := cs.get("Interface")
+	if !ok {
+		return nil, fmt.Errorf("conf: %s: missing [Interface]", path)
+	}
+	if _, ok := cs.get("Server"); ok {
+		return nil, fmt.Errorf("conf: %s: server conf must not have a [Server] section", path)
+	}
+	daemon, ok := cs.get("Daemon")
+	if !ok {
+		return nil, fmt.Errorf("conf: %s: missing [Daemon]", path)
+	}
+
+	sc := &serverConf{
+		shared:   &tunnelFlags{handshake: "v2", net: "tcp"},
+		auth:     &authFlags{},
+		endpoint: &endpointFlags{},
+		life:     &lifecycleFlags{},
+		tun:      &tunFlags{queue: 256},
+		daemon:   &daemonFlags{},
+	}
+
+	if err := checkKeys(path, daemon, daemonKeys, "Daemon"); err != nil {
+		return nil, err
+	}
+
+	// Daemon.Listen / Daemon.Ports mutual exclusion.
+	listenKey, hasListen := daemon.get("Listen")
+	portsKey, hasPorts := daemon.get("Ports")
+	if hasListen && hasPorts {
+		return nil, fmt.Errorf("conf: %s: Listen and Ports are mutually exclusive", path)
+	}
+	if !hasListen && !hasPorts {
+		return nil, fmt.Errorf("conf: %s: [Daemon] requires Listen or Ports", path)
+	}
+	if hasListen {
+		sc.endpoint.addr = listenKey.value
+	} else {
+		sc.endpoint.ports = portsKey.value
+		if hk, hasHost := daemon.get("Host"); hasHost {
+			sc.endpoint.host = hk.value
+		} else {
+			sc.endpoint.host = "127.0.0.1"
+		}
+	}
+
+	// Daemon.Policy (default aesgcm).
+	if pk, ok := daemon.get("Policy"); ok {
+		sc.shared.policy = pk.value
+		sc.shared.policySet = true
+		sc.explicitPolicy = true
+	} else {
+		sc.shared.policy = "aesgcm"
+	}
+
+	// Daemon.ClientKeyFile (required).
+	if k, ok := daemon.get("ClientKeyFile"); ok {
+		sc.auth.clientKeyFile = k.value
+	} else {
+		return nil, fmt.Errorf("conf: %s: [Daemon].ClientKeyFile is required", path)
+	}
+
+	// Daemon.TunQueue (default 256; range 16..4096, same as --tun-queue at
+	// main.go:295 and validateTun in tun_hook.go:74).
+	if k, ok := daemon.get("TunQueue"); ok {
+		n, ierr := strconv.Atoi(k.value)
+		if ierr != nil {
+			return nil, fmt.Errorf("conf: %s:%d: TunQueue %q: %w", path, k.line, k.value, ierr)
+		}
+		if n < 16 || n > 4096 {
+			return nil, fmt.Errorf("conf: %s:%d: TunQueue must be 16..4096, got %d", path, k.line, n)
+		}
+		sc.tun.queue = n
+		sc.tun.queueSet = true
+	} else {
+		sc.tun.queue = 256
+	}
+
+	// Daemon.MaxClients (default 64) and ShutdownTimeout (default 10s).
+	if k, ok := daemon.get("MaxClients"); ok {
+		n, ierr := strconv.Atoi(k.value)
+		if ierr != nil {
+			return nil, fmt.Errorf("conf: %s:%d: MaxClients %q: %w", path, k.line, k.value, ierr)
+		}
+		if n < 0 {
+			return nil, fmt.Errorf("conf: %s:%d: MaxClients must be non-negative, got %d", path, k.line, n)
+		}
+		sc.daemon.maxClients = n
+	} else {
+		sc.daemon.maxClients = 64
+	}
+	if d, line, ok, derr := getDuration(daemon, "ShutdownTimeout"); ok {
+		if derr != nil {
+			return nil, fmt.Errorf("conf: %s:%d: ShutdownTimeout %s", path, line, derr)
+		}
+		sc.daemon.shutdownTimeout = d
+	} else {
+		sc.daemon.shutdownTimeout = 10 * time.Second
+	}
+
+	// Daemon.RekeyMax (default defaultRekeyMax) and IdleTimeout (default 0).
+	if d, line, ok, derr := getDuration(daemon, "RekeyMax"); ok {
+		if derr != nil {
+			return nil, fmt.Errorf("conf: %s:%d: RekeyMax %s", path, line, derr)
+		}
+		sc.life.rekeyMax = d
+		sc.life.rekeyMaxSet = true
+	} else {
+		sc.life.rekeyMax = defaultRekeyMax
+	}
+	if d, line, ok, derr := getDuration(daemon, "IdleTimeout"); ok {
+		if derr != nil {
+			return nil, fmt.Errorf("conf: %s:%d: IdleTimeout %s", path, line, derr)
+		}
+		sc.life.idleTimeout = d
+		sc.life.idleSet = true
+	} else {
+		sc.life.idleTimeout = 0
+	}
+
+	if err := checkKeys(path, iface, serverIfaceKeys, "Interface"); err != nil {
+		return nil, err
+	}
+
+	// Interface.Tun (required).
+	if k, ok := iface.get("Tun"); ok {
+		name := k.value
+		if len(name) > 15 || !tunNameRE.MatchString(name) {
+			return nil, fmt.Errorf("conf: %s:%d: --tun %q must be 1..15 bytes of [a-zA-Z0-9._-]", path, k.line, name)
+		}
+		sc.tun.name = name
+	} else {
+		return nil, fmt.Errorf("conf: %s: [Interface].Tun is required", path)
+	}
+
+	// Interface.Address (required CIDR). A device address may carry a non-zero
+	// host part (wg-quick semantics), so it uses parseDeviceAddress, not the
+	// strict route-CIDR parser.
+	if k, ok := iface.get("Address"); ok {
+		prefix, cerr := parseDeviceAddress(k.value)
+		if cerr != nil {
+			return nil, fmt.Errorf("conf: %s:%d: Address %q: %w", path, k.line, k.value, cerr)
+		}
+		sc.address = prefix
+	} else {
+		return nil, fmt.Errorf("conf: %s: [Interface].Address is required", path)
+	}
+
+	// Interface.MTU (default 1420; same validation as --mtu in main.go:408-414,
+	// 519-521).
+	if k, ok := iface.get("MTU"); ok {
+		n, ierr := strconv.Atoi(k.value)
+		if ierr != nil {
+			return nil, fmt.Errorf("conf: %s:%d: MTU %q: %w", path, k.line, k.value, ierr)
+		}
+		if n < 0 {
+			return nil, fmt.Errorf("conf: %s:%d: MTU must be non-negative, got %d", path, k.line, n)
+		}
+		if n == 0 {
+			return nil, fmt.Errorf("conf: %s:%d: MTU must be positive with --tun, got 0", path, k.line)
+		}
+		sc.shared.mtu = n
+		sc.shared.mtuSet = true
+		sc.mtu = n
+	} else {
+		sc.mtu = defaultPacketMTU
+	}
+
+	// Interface.UpCmd / DownCmd (optional hooks).
+	if k, ok := iface.get("UpCmd"); ok {
+		sc.tun.upCmd = k.value
+	}
+	if k, ok := iface.get("DownCmd"); ok {
+		sc.tun.downCmd = k.value
+	}
+
+	// Reuse validateLifecycle for the serve-side durations.
+	if err := validateLifecycle("serve", "v2", sc.life); err != nil {
+		return nil, err
+	}
+
+	return sc, nil
+}
+
+// checkKnownSections reports the first section whose name is not one of
+// Interface/Server/Daemon, so an unknown section is fatal before per-section
+// key validation runs.
+func checkKnownSections(path string, cs *confSections, mode string) error {
+	allowed := map[string]bool{"interface": true, "server": true, "daemon": true}
+	for _, s := range cs.order {
+		if _, ok := allowed[strings.ToLower(s.name)]; ok {
+			continue
+		}
+		return fmt.Errorf("conf: %s:%d: unknown section [%s]", path, s.line, s.name)
+	}
+	return nil
+}

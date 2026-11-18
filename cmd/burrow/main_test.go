@@ -653,14 +653,19 @@ func TestRunPortPoolMissingTarget(t *testing.T) {
 	}
 }
 
-// TestRunDialTimeoutPool bounds a dial to a pool with no live members.
+// TestRunDialTimeoutPool bounds a dial to a pool with no live members. The
+// member address is TEST-NET-1 (RFC 5737): routed to a black hole, so the
+// connect deterministically blocks until the dial timeout instead of racing
+// ephemeral-port reuse on a probed-then-closed loopback port (which could
+// occasionally accept the connection and surface a broken-pipe handshake error
+// carrying no pool/dial mention).
 func TestRunDialTimeoutPool(t *testing.T) {
-	port := freeTCPPorts(t, 1)[0] // probed then closed, so it is dead
+	port := freeTCPPorts(t, 1)[0]
 	start := time.Now()
 
 	err := runContext(
 		context.Background(),
-		[]string{"dial", "--ports", port, "--policy", "plain", "--dial-timeout", "1s"},
+		[]string{"dial", "--ports", port, "--host", "192.0.2.1", "--policy", "plain", "--dial-timeout", "1s"},
 		strings.NewReader(""), io.Discard, io.Discard,
 	)
 	if err == nil {
@@ -670,8 +675,12 @@ func TestRunDialTimeoutPool(t *testing.T) {
 		t.Fatalf("dead-pool dial took %s, want bounded <5s", elapsed)
 	}
 	msg := err.Error()
-	if !strings.Contains(msg, "pool") && !strings.Contains(msg, "dial") {
-		t.Fatalf("dead-pool dial error = %q, want pool/dial mention", msg)
+	// A blackholed member fails either as a wrapped net dial error or, when
+	// the shared context fires first, as a bare deadline. Both are the
+	// bounded failure this test is about; anything else is a regression.
+	if !strings.Contains(msg, "pool") && !strings.Contains(msg, "dial") &&
+		!errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("dead-pool dial error = %q, want pool/dial mention or deadline", msg)
 	}
 }
 
@@ -3055,6 +3064,12 @@ func TestTunSessionDetach(t *testing.T) {
 	// Bob still receives traffic.
 	pkt := ipv4Packet("10.77.0.3", "still-here")
 	srv.in <- pkt
+	// The server writes the network-info record as its first downlink frame;
+	// consume it before the packet stream reads the framed packet.
+	recBuf := make([]byte, netinfoLen)
+	if _, err := io.ReadFull(cb, recBuf); err != nil {
+		t.Fatalf("read record: %v", err)
+	}
 	bs := packet.NewStream(cb)
 	buf := make([]byte, 2048)
 	got, err := bs.ReadPacket(buf)

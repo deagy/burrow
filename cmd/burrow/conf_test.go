@@ -1,0 +1,638 @@
+package main
+
+import (
+	"net/netip"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+// writeConf writes content to a uniquely named file in a temp dir and returns
+// its path. The file name carries no directory depth, so error strings report a
+// stable "<name>:<line>" prefix.
+func writeConf(t *testing.T, name, content string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), name)
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatalf("write conf %s: %v", name, err)
+	}
+	return path
+}
+
+// TestConfParse covers the full key-table round-trip for both shapes and the
+// defaults applied when optional keys are absent.
+func TestConfParse(t *testing.T) {
+	clientLoad := func(path string) (any, error) { return LoadClientConf(path) }
+	serverLoad := func(path string) (any, error) { return LoadServerConf(path) }
+
+	const clientAll = `[Server]
+Endpoint = 198.51.100.1:5000
+Policy = otp
+ClientID = alice
+IdentityFile = /keys/alice.key
+Rekey = 1h
+Keepalive = 30s
+DeadTimeout = 90s
+
+[Interface]
+Tun = burrow0
+Address = 10.77.0.2
+AllowedIPs = 10.77.0.0/24, 11.0.0.0/8
+UpCmd = route add default gw 10.0.0.1 # primary
+DownCmd = route del default gw 10.0.0.1
+`
+
+	const serverAll = `[Daemon]
+Listen = 0.0.0.0:5000
+Policy = aesgcm
+ClientKeyFile = /keys/clients.json
+TunQueue = 512
+MaxClients = 32
+ShutdownTimeout = 15s
+RekeyMax = 2h
+IdleTimeout = 45s
+
+[Interface]
+Tun = burrow0
+Address = 10.77.0.1/24
+MTU = 1420
+UpCmd = up burrow0
+DownCmd = down burrow0
+`
+
+	const clientDefaults = `[Server]
+Endpoint = 198.51.100.1:5000
+ClientID = alice
+IdentityFile = /keys/alice.key
+
+[Interface]
+Tun = burrow0
+`
+
+	const serverDefaults = `[Daemon]
+Listen = 0.0.0.0:5000
+ClientKeyFile = /keys/clients.json
+
+[Interface]
+Tun = burrow0
+Address = 10.77.0.1/24
+`
+
+	cases := []struct {
+		name  string
+		conf  string
+		load  func(string) (any, error)
+		check func(t *testing.T, v any)
+	}{
+		{
+			name: "client all keys",
+			conf: clientAll,
+			load: clientLoad,
+			check: func(t *testing.T, v any) {
+				t.Helper()
+				cc := v.(*clientConf)
+				if cc.endpoint.addr != "198.51.100.1:5000" {
+					t.Errorf("endpoint.addr = %q", cc.endpoint.addr)
+				}
+				if cc.shared.policy != "otp" {
+					t.Errorf("policy = %q, want otp", cc.shared.policy)
+				}
+				if !cc.explicitPolicy {
+					t.Error("explicitPolicy = false, want true (Policy set)")
+				}
+				if cc.auth.clientID != "alice" {
+					t.Errorf("clientID = %q", cc.auth.clientID)
+				}
+				if cc.auth.identityFile != "/keys/alice.key" {
+					t.Errorf("identityFile = %q", cc.auth.identityFile)
+				}
+				if cc.life.rekey != time.Hour {
+					t.Errorf("rekey = %s, want 1h", cc.life.rekey)
+				}
+				if cc.life.keepalive != 30*time.Second {
+					t.Errorf("keepalive = %s, want 30s", cc.life.keepalive)
+				}
+				if cc.life.deadTimeout != 90*time.Second {
+					t.Errorf("deadTimeout = %s, want 90s", cc.life.deadTimeout)
+				}
+				if cc.tun.name != "burrow0" {
+					t.Errorf("tun = %q", cc.tun.name)
+				}
+				if cc.address != netip.MustParseAddr("10.77.0.2") {
+					t.Errorf("address = %v, want 10.77.0.2", cc.address)
+				}
+				if !cc.addressSet {
+					t.Error("addressSet = false, want true")
+				}
+				if len(cc.allowedIPs) != 2 {
+					t.Fatalf("allowedIPs len = %d, want 2", len(cc.allowedIPs))
+				}
+				if cc.allowedIPs[0] != netip.MustParsePrefix("10.77.0.0/24") {
+					t.Errorf("allowedIPs[0] = %v, want 10.77.0.0/24", cc.allowedIPs[0])
+				}
+				if cc.allowedIPs[1] != netip.MustParsePrefix("11.0.0.0/8") {
+					t.Errorf("allowedIPs[1] = %v, want 11.0.0.0/8", cc.allowedIPs[1])
+				}
+				if cc.tun.upCmd != "route add default gw 10.0.0.1 # primary" {
+					t.Errorf("upCmd = %q, want inline # preserved", cc.tun.upCmd)
+				}
+			},
+		},
+		{
+			name: "server all keys",
+			conf: serverAll,
+			load: serverLoad,
+			check: func(t *testing.T, v any) {
+				t.Helper()
+				sc := v.(*serverConf)
+				if sc.endpoint.addr != "0.0.0.0:5000" {
+					t.Errorf("endpoint.addr = %q", sc.endpoint.addr)
+				}
+				if sc.shared.policy != "aesgcm" {
+					t.Errorf("policy = %q, want aesgcm", sc.shared.policy)
+				}
+				if sc.auth.clientKeyFile != "/keys/clients.json" {
+					t.Errorf("clientKeyFile = %q", sc.auth.clientKeyFile)
+				}
+				if sc.tun.queue != 512 {
+					t.Errorf("tun.queue = %d, want 512", sc.tun.queue)
+				}
+				if !sc.tun.queueSet {
+					t.Error("queueSet = false, want true")
+				}
+				if sc.daemon.maxClients != 32 {
+					t.Errorf("maxClients = %d, want 32", sc.daemon.maxClients)
+				}
+				if sc.daemon.shutdownTimeout != 15*time.Second {
+					t.Errorf("shutdownTimeout = %s, want 15s", sc.daemon.shutdownTimeout)
+				}
+				if sc.life.rekeyMax != 2*time.Hour {
+					t.Errorf("rekeyMax = %s, want 2h", sc.life.rekeyMax)
+				}
+				if sc.life.idleTimeout != 45*time.Second {
+					t.Errorf("idleTimeout = %s, want 45s", sc.life.idleTimeout)
+				}
+				if sc.tun.name != "burrow0" {
+					t.Errorf("tun = %q", sc.tun.name)
+				}
+				if sc.address != netip.MustParsePrefix("10.77.0.1/24") {
+					t.Errorf("address = %v, want 10.77.0.1/24", sc.address)
+				}
+				if sc.mtu != 1420 {
+					t.Errorf("mtu = %d, want 1420", sc.mtu)
+				}
+				if sc.tun.upCmd != "up burrow0" || sc.tun.downCmd != "down burrow0" {
+					t.Errorf("hooks = %q/%q", sc.tun.upCmd, sc.tun.downCmd)
+				}
+			},
+		},
+		{
+			name: "client defaults",
+			conf: clientDefaults,
+			load: clientLoad,
+			check: func(t *testing.T, v any) {
+				t.Helper()
+				cc := v.(*clientConf)
+				if cc.shared.policy != "aesgcm" {
+					t.Errorf("policy = %q, want default aesgcm", cc.shared.policy)
+				}
+				if cc.explicitPolicy {
+					t.Error("explicitPolicy = true, want false (Policy absent)")
+				}
+				if cc.life.rekey != defaultRekey {
+					t.Errorf("rekey = %s, want default %s", cc.life.rekey, defaultRekey)
+				}
+				if cc.life.keepalive != defaultKeepalive {
+					t.Errorf("keepalive = %s, want default %s", cc.life.keepalive, defaultKeepalive)
+				}
+				if cc.life.deadTimeout != 0 {
+					t.Errorf("deadTimeout = %s, want 0", cc.life.deadTimeout)
+				}
+				if cc.addressSet {
+					t.Error("addressSet = true, want false")
+				}
+				if cc.allowedIPs != nil {
+					t.Errorf("allowedIPs = %v, want nil", cc.allowedIPs)
+				}
+				if cc.tun.queue != 256 {
+					t.Errorf("tun.queue = %d, want default 256", cc.tun.queue)
+				}
+			},
+		},
+		{
+			name: "server defaults",
+			conf: serverDefaults,
+			load: serverLoad,
+			check: func(t *testing.T, v any) {
+				t.Helper()
+				sc := v.(*serverConf)
+				if sc.shared.policy != "aesgcm" {
+					t.Errorf("policy = %q, want default aesgcm", sc.shared.policy)
+				}
+				if sc.tun.queue != 256 {
+					t.Errorf("tun.queue = %d, want default 256", sc.tun.queue)
+				}
+				if sc.daemon.maxClients != 64 {
+					t.Errorf("maxClients = %d, want default 64", sc.daemon.maxClients)
+				}
+				if sc.daemon.shutdownTimeout != 10*time.Second {
+					t.Errorf("shutdownTimeout = %s, want default 10s", sc.daemon.shutdownTimeout)
+				}
+				if sc.life.rekeyMax != defaultRekeyMax {
+					t.Errorf("rekeyMax = %s, want default %s", sc.life.rekeyMax, defaultRekeyMax)
+				}
+				if sc.life.idleTimeout != 0 {
+					t.Errorf("idleTimeout = %s, want 0", sc.life.idleTimeout)
+				}
+				if sc.mtu != defaultPacketMTU {
+					t.Errorf("mtu = %d, want default %d", sc.mtu, defaultPacketMTU)
+				}
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			path := writeConf(t, "test.conf", tc.conf)
+			v, err := tc.load(path)
+			if err != nil {
+				t.Fatalf("load: %v", err)
+			}
+			if tc.check != nil {
+				tc.check(t, v)
+			}
+		})
+	}
+}
+
+// TestConfValidation covers unknown/duplicate/missing keys, bad types, the
+// mode-section rule, and the client/server [Interface] key asymmetry.
+func TestConfValidation(t *testing.T) {
+	clientLoad := func(path string) (any, error) { return LoadClientConf(path) }
+	serverLoad := func(path string) (any, error) { return LoadServerConf(path) }
+
+	cases := []struct {
+		name      string
+		conf      string
+		load      func(string) (any, error)
+		wantErr   bool
+		errSubstr string
+	}{
+		{
+			name: "client unknown key",
+			conf: "[Server]\nEndpoint = a:5000\nClientID = alice\nIdentityFile = k\n[Interface]\nTun = t\nFoo = bar\n",
+			load: clientLoad, wantErr: true, errSubstr: "unknown key Foo in [Interface]",
+		},
+		{
+			name: "client unknown section",
+			conf: "[Server]\nEndpoint = a:5000\nClientID = alice\nIdentityFile = k\n[Interface]\nTun = t\n[Foo]\nBar = baz\n",
+			load: clientLoad, wantErr: true, errSubstr: "unknown section [Foo]",
+		},
+		{
+			name: "client duplicate key",
+			conf: "[Server]\nEndpoint = a:5000\nClientID = alice\nClientID = bob\nIdentityFile = k\n[Interface]\nTun = t\n",
+			load: clientLoad, wantErr: true, errSubstr: "duplicate key ClientID in [Server]",
+		},
+		{
+			name: "client duplicate section",
+			conf: "[Server]\nEndpoint = a:5000\n[Server]\nClientID = alice\nIdentityFile = k\n[Interface]\nTun = t\n",
+			load: clientLoad, wantErr: true, errSubstr: "duplicate section [Server]",
+		},
+		{
+			name: "client missing endpoint",
+			conf: "[Server]\nClientID = alice\nIdentityFile = k\n[Interface]\nTun = t\n",
+			load: clientLoad, wantErr: true, errSubstr: "requires Endpoint or Ports",
+		},
+		{
+			name: "client missing clientid",
+			conf: "[Server]\nEndpoint = a:5000\nIdentityFile = k\n[Interface]\nTun = t\n",
+			load: clientLoad, wantErr: true, errSubstr: "ClientID is required",
+		},
+		{
+			name: "client missing identityfile",
+			conf: "[Server]\nEndpoint = a:5000\nClientID = alice\n[Interface]\nTun = t\n",
+			load: clientLoad, wantErr: true, errSubstr: "IdentityFile is required",
+		},
+		{
+			name: "client missing tun",
+			conf: "[Server]\nEndpoint = a:5000\nClientID = alice\nIdentityFile = k\n[Interface]\nAddress = 10.77.0.2\n",
+			load: clientLoad, wantErr: true, errSubstr: "Tun is required",
+		},
+		{
+			name: "client missing interface",
+			conf: "[Server]\nEndpoint = a:5000\nClientID = alice\nIdentityFile = k\n",
+			load: clientLoad, wantErr: true, errSubstr: "missing [Interface]",
+		},
+		{
+			name: "client missing server",
+			conf: "[Interface]\nTun = t\n",
+			load: clientLoad, wantErr: true, errSubstr: "missing [Server]",
+		},
+		{
+			name: "client both sections",
+			conf: "[Server]\nEndpoint = a:5000\nClientID = alice\nIdentityFile = k\n[Daemon]\nListen = b:5000\nClientKeyFile = c\n[Interface]\nTun = t\n",
+			load: clientLoad, wantErr: true, errSubstr: "must not have a [Daemon] section",
+		},
+		{
+			name: "client endpoint and ports exclusive",
+			conf: "[Server]\nEndpoint = a:5000\nPorts = 1,2\nClientID = alice\nIdentityFile = k\n[Interface]\nTun = t\n",
+			load: clientLoad, wantErr: true, errSubstr: "mutually exclusive",
+		},
+		{
+			name: "client MTU unknown key",
+			conf: "[Server]\nEndpoint = a:5000\nClientID = alice\nIdentityFile = k\n[Interface]\nTun = t\nAddress = 10.77.0.2\nMTU = 1420\n",
+			load: clientLoad, wantErr: true, errSubstr: "unknown key MTU in [Interface]",
+		},
+		{
+			name: "server unknown key",
+			conf: "[Daemon]\nListen = b:5000\nClientKeyFile = c\n[Interface]\nTun = t\nAddress = 10.77.0.1/24\nFoo = bar\n",
+			load: serverLoad, wantErr: true, errSubstr: "unknown key Foo in [Interface]",
+		},
+		{
+			name: "server unknown section",
+			conf: "[Daemon]\nListen = b:5000\nClientKeyFile = c\n[Interface]\nTun = t\nAddress = 10.77.0.1/24\n[Foo]\nBar = baz\n",
+			load: serverLoad, wantErr: true, errSubstr: "unknown section [Foo]",
+		},
+		{
+			name: "server both sections",
+			conf: "[Server]\nEndpoint = a:5000\nClientID = alice\nIdentityFile = k\n[Daemon]\nListen = b:5000\nClientKeyFile = c\n[Interface]\nTun = t\nAddress = 10.77.0.1/24\n",
+			load: serverLoad, wantErr: true, errSubstr: "must not have a [Server] section",
+		},
+		{
+			name: "server missing listen",
+			conf: "[Daemon]\nClientKeyFile = c\n[Interface]\nTun = t\nAddress = 10.77.0.1/24\n",
+			load: serverLoad, wantErr: true, errSubstr: "requires Listen or Ports",
+		},
+		{
+			name: "server missing clientkeyfile",
+			conf: "[Daemon]\nListen = b:5000\n[Interface]\nTun = t\nAddress = 10.77.0.1/24\n",
+			load: serverLoad, wantErr: true, errSubstr: "ClientKeyFile is required",
+		},
+		{
+			name: "server missing tun",
+			conf: "[Daemon]\nListen = b:5000\nClientKeyFile = c\n[Interface]\nAddress = 10.77.0.1/24\n",
+			load: serverLoad, wantErr: true, errSubstr: "Tun is required",
+		},
+		{
+			name: "server missing address",
+			conf: "[Daemon]\nListen = b:5000\nClientKeyFile = c\n[Interface]\nTun = t\n",
+			load: serverLoad, wantErr: true, errSubstr: "Address is required",
+		},
+		{
+			name: "server unknown allowedips",
+			conf: "[Daemon]\nListen = b:5000\nClientKeyFile = c\n[Interface]\nTun = t\nAddress = 10.77.0.1/24\nAllowedIPs = 10.0.0.0/24\n",
+			load: serverLoad, wantErr: true, errSubstr: "unknown key AllowedIPs in [Interface]",
+		},
+		{
+			name: "server bad cidr",
+			conf: "[Daemon]\nListen = b:5000\nClientKeyFile = c\n[Interface]\nTun = t\nAddress = 10.0.0.0/33\n",
+			load: serverLoad, wantErr: true, errSubstr: "is not a valid CIDR prefix",
+		},
+		{
+			name: "server address ipv6 cidr",
+			conf: "[Daemon]\nListen = b:5000\nClientKeyFile = c\n[Interface]\nTun = t\nAddress = 2001:db8::/64\n",
+			load: serverLoad, wantErr: true, errSubstr: "not an IPv4 CIDR prefix",
+		},
+		{
+			// wg-quick semantics: a device address may carry a non-zero host part
+			// (the server's own address on its network), so 10.77.0.99/24 is valid.
+			name: "server host-bits address accepted",
+			conf: "[Daemon]\nListen = b:5000\nClientKeyFile = c\n[Interface]\nTun = t\nAddress = 10.77.0.99/24\n",
+			load: serverLoad, wantErr: false,
+		},
+		{
+			name: "client bad ipv4",
+			conf: "[Server]\nEndpoint = a:5000\nClientID = alice\nIdentityFile = k\n[Interface]\nTun = t\nAddress = 10.0.0.0/24\n",
+			load: clientLoad, wantErr: true, errSubstr: "not a valid IPv4 address",
+		},
+		{
+			name: "client bare ipv6 rejected",
+			conf: "[Server]\nEndpoint = a:5000\nClientID = alice\nIdentityFile = k\n[Interface]\nTun = t\nAddress = 2001:db8::1\n",
+			load: clientLoad, wantErr: true, errSubstr: "not an IPv4 address",
+		},
+		{
+			name: "client bad duration",
+			conf: "[Server]\nEndpoint = a:5000\nClientID = alice\nIdentityFile = k\nRekey = 5x\n[Interface]\nTun = t\n",
+			load: clientLoad, wantErr: true, errSubstr: "Rekey",
+		},
+		{
+			name: "client bad tunqueue int",
+			conf: "[Daemon]\nListen = b:5000\nClientKeyFile = c\nTunQueue = abc\n[Interface]\nTun = t\nAddress = 10.77.0.1/24\n",
+			load: serverLoad, wantErr: true, errSubstr: "TunQueue",
+		},
+		{
+			name: "client tunqueue range",
+			conf: "[Daemon]\nListen = b:5000\nClientKeyFile = c\nTunQueue = 5\n[Interface]\nTun = t\nAddress = 10.77.0.1/24\n",
+			load: serverLoad, wantErr: true, errSubstr: "16..4096",
+		},
+		{
+			name: "client bad mtu int",
+			conf: "[Daemon]\nListen = b:5000\nClientKeyFile = c\n[Interface]\nTun = t\nAddress = 10.77.0.1/24\nMTU = abc\n",
+			load: serverLoad, wantErr: true, errSubstr: "MTU",
+		},
+		{
+			name: "client mtu zero",
+			conf: "[Daemon]\nListen = b:5000\nClientKeyFile = c\n[Interface]\nTun = t\nAddress = 10.77.0.1/24\nMTU = 0\n",
+			load: serverLoad, wantErr: true, errSubstr: "must be positive with --tun, got 0",
+		},
+		{
+			name: "client bad tun charset",
+			conf: "[Server]\nEndpoint = a:5000\nClientID = alice\nIdentityFile = k\n[Interface]\nTun = bad tun!\n",
+			load: clientLoad, wantErr: true, errSubstr: "must be 1..15 bytes",
+		},
+		{
+			name: "client bad allowedips cidr",
+			conf: "[Server]\nEndpoint = a:5000\nClientID = alice\nIdentityFile = k\n[Interface]\nTun = t\nAllowedIPs = 10.0.0.0/33\n",
+			load: clientLoad, wantErr: true, errSubstr: "AllowedIPs",
+		},
+		{
+			name: "client allowedips empty entry",
+			conf: "[Server]\nEndpoint = a:5000\nClientID = alice\nIdentityFile = k\n[Interface]\nTun = t\nAllowedIPs = 10.0.0.0/24,\n",
+			load: clientLoad, wantErr: true, errSubstr: "empty entry",
+		},
+		{
+			name: "server maxclients negative",
+			conf: "[Daemon]\nListen = b:5000\nClientKeyFile = c\nMaxClients = -1\n[Interface]\nTun = t\nAddress = 10.77.0.1/24\n",
+			load: serverLoad, wantErr: true, errSubstr: "MaxClients must be non-negative",
+		},
+		{
+			name: "server maxclients bad int",
+			conf: "[Daemon]\nListen = b:5000\nClientKeyFile = c\nMaxClients = x\n[Interface]\nTun = t\nAddress = 10.77.0.1/24\n",
+			load: serverLoad, wantErr: true, errSubstr: "MaxClients",
+		},
+		{
+			name: "server bad shutdown timeout",
+			conf: "[Daemon]\nListen = b:5000\nClientKeyFile = c\nShutdownTimeout = 5x\n[Interface]\nTun = t\nAddress = 10.77.0.1/24\n",
+			load: serverLoad, wantErr: true, errSubstr: "ShutdownTimeout",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			path := writeConf(t, "test.conf", tc.conf)
+			_, err := tc.load(path)
+			if !tc.wantErr {
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatalf("expected error, got nil")
+			}
+			if !strings.Contains(err.Error(), tc.errSubstr) {
+				t.Errorf("error = %q, want substring %q", err.Error(), tc.errSubstr)
+			}
+		})
+	}
+}
+
+// TestConfErrorFormat verifies the error carries the "<file>:<line>" prefix.
+func TestConfErrorFormat(t *testing.T) {
+	// The duplicate ClientID is on line 4 of the file. The loader is handed the
+	// full temp path, which ends in "/myconf", so the verbatim-path error string
+	// "<path>:4: ..." contains "myconf:4:".
+	conf := "[Server]\nEndpoint = a:5000\nClientID = alice\nClientID = bob\nIdentityFile = k\n[Interface]\nTun = t\n"
+	path := writeConf(t, "myconf", conf)
+	_, err := LoadClientConf(path)
+	if err == nil {
+		t.Fatal("expected error")
+	}
+	want := "myconf:4:"
+	if !strings.Contains(err.Error(), want) {
+		t.Errorf("error = %q, want prefix %q", err.Error(), want)
+	}
+}
+
+// TestConfComments verifies full-line # and ; comments are skipped and a value
+// may contain a literal # (no inline comments).
+func TestConfComments(t *testing.T) {
+	conf := `# a leading comment
+; another leading comment
+[Server]
+# comment inside a section
+Endpoint = 198.51.100.1:5000
+ClientID = alice
+IdentityFile = /keys/alice.key
+[Interface]
+Tun = burrow0
+UpCmd = route add default gw 10.0.0.1 # keep the hash
+`
+	path := writeConf(t, "test.conf", conf)
+	cc, err := LoadClientConf(path)
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if cc.tun.upCmd != "route add default gw 10.0.0.1 # keep the hash" {
+		t.Errorf("upCmd = %q, want the # preserved", cc.tun.upCmd)
+	}
+}
+
+// TestConfCRLF verifies CRLF line endings are tolerated.
+func TestConfCRLF(t *testing.T) {
+	conf := "[Server]\r\nEndpoint = 198.51.100.1:5000\r\nClientID = alice\r\nIdentityFile = /keys/alice.key\r\n[Interface]\r\nTun = burrow0\r\n"
+	path := writeConf(t, "test.conf", conf)
+	cc, err := LoadClientConf(path)
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if cc.auth.clientID != "alice" {
+		t.Errorf("clientID = %q, want alice", cc.auth.clientID)
+	}
+	if cc.tun.name != "burrow0" {
+		t.Errorf("tun = %q, want burrow0", cc.tun.name)
+	}
+}
+
+// TestConfOversized verifies the size cap rejects a file larger than 64 KiB.
+func TestConfOversized(t *testing.T) {
+	conf := "[Server]\nEndpoint = a:5000\nClientID = alice\nIdentityFile = k\nBody = " + strings.Repeat("x", 70000) + "\n[Interface]\nTun = t\n"
+	path := writeConf(t, "test.conf", conf)
+	if _, err := LoadClientConf(path); err == nil {
+		t.Fatal("expected oversized-file error, got nil")
+	}
+}
+
+// TestConfCaseInsensitive verifies keys are matched case-insensitively.
+func TestConfCaseInsensitive(t *testing.T) {
+	conf := "[server]\nENDPOINT = 198.51.100.1:5000\nclientid = alice\nIDENTITYFILE = /keys/alice.key\n[interface]\nTUN = burrow0\n"
+	path := writeConf(t, "test.conf", conf)
+	cc, err := LoadClientConf(path)
+	if err != nil {
+		t.Fatalf("load (case-insensitive): %v", err)
+	}
+	if cc.auth.clientID != "alice" {
+		t.Errorf("clientID = %q, want alice", cc.auth.clientID)
+	}
+	if cc.tun.name != "burrow0" {
+		t.Errorf("tun = %q, want burrow0", cc.tun.name)
+	}
+}
+
+// TestConfModeSection verifies the both/neither mode-section rules both ways.
+func TestConfModeSection(t *testing.T) {
+	clientLoad := func(path string) (any, error) { return LoadClientConf(path) }
+	serverLoad := func(path string) (any, error) { return LoadServerConf(path) }
+	const bothClient = `[Server]
+Endpoint = a:5000
+ClientID = alice
+IdentityFile = k
+[Daemon]
+Listen = b:5000
+ClientKeyFile = c
+[Interface]
+Tun = t
+`
+	const bothServer = `[Server]
+Endpoint = a:5000
+ClientID = alice
+IdentityFile = k
+[Daemon]
+Listen = b:5000
+ClientKeyFile = c
+[Interface]
+Tun = t
+Address = 10.77.0.1/24
+`
+	cases := []struct {
+		name      string
+		conf      string
+		load      func(string) (any, error)
+		errSubstr string
+	}{
+		{
+			name: "client has both Server and Daemon",
+			conf: bothClient,
+			load: clientLoad, errSubstr: "must not have a [Daemon] section",
+		},
+		{
+			name: "server has both Server and Daemon",
+			conf: bothServer,
+			load: serverLoad, errSubstr: "must not have a [Server] section",
+		},
+		{
+			name: "client neither Server nor Daemon",
+			conf: "[Interface]\nTun = t\n",
+			load: clientLoad, errSubstr: "missing [Server]",
+		},
+		{
+			name: "server neither Server nor Daemon",
+			conf: "[Interface]\nTun = t\nAddress = 10.77.0.1/24\n",
+			load: serverLoad, errSubstr: "missing [Daemon]",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			path := writeConf(t, "test.conf", tc.conf)
+			_, err := tc.load(path)
+			if err == nil {
+				t.Fatalf("expected error, got nil")
+			}
+			if !strings.Contains(err.Error(), tc.errSubstr) {
+				t.Errorf("error = %q, want substring %q", err.Error(), tc.errSubstr)
+			}
+		})
+	}
+}

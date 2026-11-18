@@ -24,6 +24,7 @@ import (
 	"net"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -1128,6 +1129,16 @@ func (r *daemonRunner) openPacketSession(c *tunnel.Conn, id, remote, clientID st
 		}
 	}
 
+	// The network-info record is the server's first downlink write: the
+	// client's assigned tun_ip, the interface prefix, and the effective MTU.
+	// It is one sealed data frame, written before Register starts the session
+	// pumps so no downlink packet can precede it. A flag-path server (no conf
+	// Address) sends prefix = 0 (no subnet guidance). A write failure ends the
+	// session, since it precedes any recoverable state.
+	if err := writeNetinfoRecord(c, tunIP, 0, r.mtu); err != nil {
+		return fail(fmt.Errorf("netinfo record: %w", err), "")
+	}
+
 	ew := newEndRW(c)
 	stream := packet.NewStream(ew)
 	stream.SetMTU(r.mtu)
@@ -1472,6 +1483,21 @@ func dialAuth(ctx context.Context, addr string, pool []string, dialTimeout time.
 	// that is blocked on a still-open local stdin.
 	if err := c.SetRekeyBinder(composeRekeyBinder(sess.ServerKeyFingerprint, sess.ClientID, sess.Mode)); err != nil {
 		return fmt.Errorf("rekey binder: %w", err)
+	}
+	// The server writes the network-info record as its first downlink frame.
+	// Read it before the lifecycle monitor and the packet forwarder start so
+	// the packet stream sees only framed packets. A decode error ends the dial.
+	if packetMode {
+		rec, err := decodeNetinfo(c)
+		if err != nil {
+			return err
+		}
+		prefix := "none"
+		if rec.prefix > 0 {
+			prefix = strconv.Itoa(rec.prefix)
+		}
+		fmt.Fprintf(stderr, "netinfo client=%s ip=%s prefix=%s mtu=%d\n",
+			clientID, rec.tunIP.String(), prefix, rec.mtu)
 	}
 	sctx, cancelSession := context.WithCancel(ctx)
 	defer cancelSession()

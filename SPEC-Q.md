@@ -1,7 +1,7 @@
 ---
 created: 2026-11-17
 updated: 2026-11-17
-status: drafted — implementation pending approval
+status: in progress — Q0 lanes landed (T-Q01–T-Q03); up/down (T-Q04) and docs/gate (T-Q05) pending
 project: burrow
 phase: Q
 parent: SPEC.md
@@ -105,9 +105,12 @@ start, and read by the client with `io.ReadFull` before `packet.ForwardClient` s
   no downlink packet can precede it; the daemon's monitor/ask machinery likewise starts
   after it, so no rekey-ask can race it (control frames are consumed inside `tunnel` and
   could interleave harmlessly, but ordering is simpler than reasoning requires).
-- A clean EOF before a full record = "server closed before assignment" (duplicate-IP
-  rejection happens post-auth and pre-record); the client maps it to that error string and
-  the session ends. A partial record then EOF is a truncated-frame error.
+- A clean EOF before a full record = "server closed before assignment"; the client
+  maps it to that error string and the session ends. A partial record then EOF is a
+  truncated-frame error. Duplicate-IP rejection happens at `Register`, i.e. **after**
+  the record write: the rejected client receives the record, then a clean close, so it
+  exits the same way any session ends rather than with an assignment error (pinned by
+  `TestNetinfoRejectPaths/duplicate-ip_rejection_closes_after_the_record`).
 - Both the flag path and the conf path **always** send it on packet-mode v2 sessions; both
   client paths **always** consume it. Flag-path clients log
   `netinfo client=<id> ip=<a> prefix=<n|none> mtu=<n>` and touch no device state.
@@ -253,9 +256,9 @@ Status is `verified` when the implementation exists and a PASS row is recorded.
 
 | AC | Tasks | Evidence row | Status |
 |---|---|---|---|
-| AC-Q1 | T-Q02 | pending | pending |
-| AC-Q2 | T-Q01 | pending | pending |
-| AC-Q3 | T-Q01 | pending | pending |
+| AC-Q1 | T-Q02 | `TestConfParse`/`TestConfValidation`/`TestConfErrorFormat`/`TestConfComments`/`TestConfCaseInsensitive` green under `-race`, orchestrator re-run | verified |
+| AC-Q2 | T-Q01 | `TestNetinfoCodec`/`TestNetinfoRejectPaths`/`TestNetinfoWireOrder` green under `-race`, orchestrator re-run | verified |
+| AC-Q3 | T-Q01 | `TestStdioNoNetinfoRecord` + `TestTunFlagPathLogsNetinfo` (both prefix forms) green, full suite re-run | verified |
 | AC-Q4 | T-Q04 | pending | pending |
 | AC-Q5 | T-Q04 | pending | pending |
 | AC-Q6 | T-Q03, T-Q04 | pending | pending |
@@ -282,7 +285,8 @@ Status is `verified` when the implementation exists and a PASS row is recorded.
   containing `#`), CRLF tolerance, oversized file guard.
 - `cmd/burrow/netinfo_test.go`: codec golden bytes; each field-rejection; EOF-before-record
   message; wire order via a spy ReadWriter (record frame precedes every packet frame);
-  duplicate-IP rejection surfaces the EOF-mapped error; stdio sessions assert zero record
+  duplicate-IP rejection (post-record at Register) exits cleanly after consuming the
+  record; stdio sessions assert zero record
   bytes.
 - `cmd/burrow/netconf_test.go`: recorder runner; LIFO undo on step-N failure including
   partial-undo exit-code logging; `ip` missing from PATH fails with a named error; dry-run
