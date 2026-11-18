@@ -425,7 +425,7 @@ var (
 	daemonKeys = map[string]bool{
 		"listen": true, "ports": true, "host": true, "policy": true,
 		"clientkeyfile": true, "serverkeyfile": true, "tunqueue": true, "maxclients": true,
-		"shutdowntimeout": true, "rekeymax": true, "idletimeout": true,
+		"shutdowntimeout": true, "rekeymax": true, "idletimeout": true, "statussocket": true,
 	}
 )
 
@@ -735,6 +735,17 @@ func LoadServerConf(path string) (*serverConf, error) {
 		sc.daemon.shutdownTimeout = d
 	} else {
 		sc.daemon.shutdownTimeout = 10 * time.Second
+	}
+
+	// Daemon.StatusSocket (optional; absent = no status control socket). The
+	// lexer already trimmed the value, so a present-but-empty or whitespace-only
+	// value arrives empty and is rejected: a socket path with nothing in it is a
+	// typo, not a disabled socket (that is what omitting the key is for).
+	if k, ok := daemon.get("StatusSocket"); ok {
+		if k.value == "" {
+			return nil, fmt.Errorf("conf: %s:%d: StatusSocket must not be empty", path, k.line)
+		}
+		sc.daemon.statusSocket = k.value
 	}
 
 	// Daemon.RekeyMax (default defaultRekeyMax) and IdleTimeout (default 0).

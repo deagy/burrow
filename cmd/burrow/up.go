@@ -723,8 +723,10 @@ func upServer(ctx context.Context, stdin io.Reader, sc *serverConf, stdout, stde
 	}
 
 	// The key ring loads before any bind or mutation: a missing or
-	// unreadable file must not leave a configured device behind.
-	keyRing, err := auth.LoadKeyRing(sc.auth.clientKeyFile)
+	// unreadable file must not leave a configured device behind. The hash is of
+	// the raw bytes that were accepted, which is what the status document
+	// reports (SPEC-T decision T6).
+	keyRing, ringSHA, err := loadKeyRingHashed(sc.auth.clientKeyFile)
 	if err != nil {
 		return err
 	}
@@ -742,7 +744,8 @@ func upServer(ctx context.Context, stdin io.Reader, sc *serverConf, stdout, stde
 	if err != nil {
 		return err
 	}
-	fmt.Fprintf(stderr, "daemon server-key fingerprint=%s\n", auth.IdentityFingerprint(serverPub))
+	serverKeyFingerprint := auth.IdentityFingerprint(serverPub)
+	fmt.Fprintf(stderr, "daemon server-key fingerprint=%s\n", serverKeyFingerprint)
 
 	addrStr := sc.address.String()
 	// addr6Str is the v6 device CIDR the server applies ("" when Address6 is
@@ -816,6 +819,10 @@ func upServer(ctx context.Context, stdin io.Reader, sc *serverConf, stdout, stde
 		tun6:          sc.address6Set,
 		prefix6:       prefix6,
 		packetSrv:     packetSrv,
+		statusSocket:  sc.daemon.statusSocket,
+		startedAt:     time.Now(),
+		ringPath:      sc.auth.clientKeyFile,
+		ringSHA:       ringSHA,
 		ctx:           ctx,
 		stdin:         &lockedReader{r: stdin},
 		stdout:        &lockedWriter{w: stdout},
@@ -828,6 +835,24 @@ func upServer(ctx context.Context, stdin io.Reader, sc *serverConf, stdout, stde
 		runner.logf("warning: --idle-timeout=%s is below 3x the default client --keepalive (30s); a default-rate keepalive client can be evicted as idle\n",
 			sc.life.idleTimeout)
 	}
+	// Bind the status socket before the listener serves, exactly as the flag
+	// path does: [Daemon].StatusSocket is the conf-path equivalent of
+	// --status-socket, and an unset key leaves the daemon with no socket.
+	listening := ep.addr
+	if len(pool) > 0 {
+		listening = strings.Join(pool, ",")
+	}
+	statusShutdown, err := runner.startStatusSocket(statusMeta{
+		listening:   listening,
+		handshake:   "v2",
+		fingerprint: serverKeyFingerprint,
+		maxClients:  sc.daemon.maxClients,
+	})
+	if err != nil {
+		return err
+	}
+	defer statusShutdown()
+
 	if len(pool) > 0 {
 		runner.logf("daemon serving pool %s [tcp] policy=%s max_clients=%d handshake=v2\n",
 			strings.Join(pool, ","), sc.shared.policy, sc.daemon.maxClients)

@@ -162,6 +162,10 @@ type daemonFlags struct {
 	daemon          bool
 	maxClients      int
 	shutdownTimeout time.Duration
+	// statusSocket is the path of the Unix status control socket ("" = no
+	// socket). It is a daemon-mode flag: without --daemon the serve command
+	// refuses it rather than accepting an inert flag.
+	statusSocket string
 }
 
 const rootLong = `burrow forwards bytes between stdio and an encrypted point-to-point tunnel.
@@ -191,6 +195,8 @@ Examples:
   burrow serve --ports 4000,4001,4002 --host 127.0.0.1 --policy otp --seed-file seed.bin
   burrow serve --daemon --addr 127.0.0.1:9000 --max-clients 32 --shutdown-timeout 30s --policy aesgcm --seed-file seed.bin
   burrow serve --daemon --handshake v2 --addr 127.0.0.1:9000 --client-key-file clients.json
+  burrow serve --daemon --handshake v2 --addr 127.0.0.1:9000 --client-key-file clients.json --status-socket /run/burrow.sock
+  burrow status /run/burrow.sock
   burrow dial --handshake v2 --addr 127.0.0.1:9000 --client-id alice --identity-file alice.key
   burrow seed-source --source hybrid --out seed.bin --evidence-file evidence.json
   burrow keygen --private-key-file server.private --public-key-file server.public
@@ -247,6 +253,7 @@ func newRootCommand(ctx context.Context, stdin io.Reader, stdout, stderr io.Writ
 		newDialCommand(ctx, shared, stdin, stdout, stderr),
 		newUpCommand(ctx, stdin, stdout, stderr),
 		newDownCommand(stderr),
+		newStatusCommand(ctx, stdout, stderr),
 		newSeedSourceCommand(ctx, shared, stderr),
 		newKeygenCommand(stderr),
 		newIdentityKeygenCommand(stderr),
@@ -281,7 +288,10 @@ active sessions to drain before it force-closes them.
 With --handshake v2 the daemon authenticates every client against the pinned key
 ring in --client-key-file and derives a fresh per-session seed from an ML-KEM-1024
 exchange. v2 serving is daemon-only, so --daemon and --client-key-file are both
-required. Legacy seed flags are rejected under v2.`,
+required. Legacy seed flags are rejected under v2.
+
+--status-socket binds a Unix control socket that answers "burrow status": every
+connection to it receives one JSON status document and EOF. It requires --daemon.`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			shared.policySet = cmd.Root().PersistentFlags().Changed("policy")
@@ -301,6 +311,7 @@ required. Legacy seed flags are rejected under v2.`,
 	fl.BoolVar(&df.daemon, "daemon", false, "run as a long-running daemon that serves many concurrent sessions")
 	fl.IntVar(&df.maxClients, "max-clients", 64, "maximum concurrent sessions in daemon mode (0 = unlimited)")
 	fl.DurationVar(&df.shutdownTimeout, "shutdown-timeout", 10*time.Second, "how long the daemon waits for the active sessions to drain before it force-closes them")
+	fl.StringVar(&df.statusSocket, "status-socket", "", "path of the Unix control socket that answers burrow status (requires --daemon)")
 	fl.StringVar(&af.clientKeyFile, "client-key-file", "", "path to clients.json key ring (required for --handshake v2)")
 	fl.StringVar(&af.serverKeyFile, "server-key-file", "", "path to the 32-byte Ed25519 server identity seed for --handshake v2 (required)")
 	fl.StringVar(&tf.name, "tun", "", "enable the packet plane on a TUN device with this name (--handshake v2 daemon)")
@@ -495,6 +506,11 @@ func runTunnel(ctx context.Context, mode string, shared *tunnelFlags, ep *endpoi
 		if df.shutdownTimeout < 0 {
 			return fmt.Errorf("burrow: --shutdown-timeout must be non-negative, got %s", df.shutdownTimeout)
 		}
+		// The status socket answers a long-lived process; a one-shot serve has
+		// nothing to report, so the flag is refused rather than accepted inert.
+		if df.statusSocket != "" && !df.daemon {
+			return fmt.Errorf("burrow: --status-socket requires --daemon")
+		}
 	}
 
 	// A port pool is a TCP transport feature and is mutually exclusive with
@@ -567,10 +583,10 @@ func runTunnel(ctx context.Context, mode string, shared *tunnelFlags, ep *endpoi
 			if shared.handshake == "v2" {
 				return serveDaemonAuth(ctx, ep.addr, pool, policy, shared.net, shared.mtu,
 					shared.readTimeout, shared.writeTimeout, af.clientKeyFile, af.serverKeyFile, shared.authTimeout,
-					shared.evidenceFile, df.maxClients, df.shutdownTimeout, tf, lf, stdin, stdout, stderr)
+					shared.evidenceFile, df.maxClients, df.shutdownTimeout, df.statusSocket, tf, lf, stdin, stdout, stderr)
 			}
 			return serveDaemon(ctx, ep.addr, pool, shared.policy, shared.net, shared.mtu,
-				shared.readTimeout, shared.writeTimeout, seed, df.maxClients, df.shutdownTimeout,
+				shared.readTimeout, shared.writeTimeout, seed, df.maxClients, df.shutdownTimeout, df.statusSocket,
 				stdin, stdout, stderr)
 		}
 		return serve(ctx, ep.addr, pool, shared.policy, shared.net, shared.mtu, shared.readTimeout, shared.writeTimeout, seed, stdin, stdout, stderr)
@@ -755,6 +771,25 @@ type daemonRunner struct {
 	// evidenceMu serializes concurrent session appends so records never interleave.
 	evidenceMu sync.Mutex
 
+	// --- Phase T operability state ---
+
+	// statusSocket is the path of the status control socket ("" = disabled).
+	// The socket is bound before the listener serves and removed on shutdown.
+	statusSocket string
+	// startedAt is the daemon start instant; the status document reports it and
+	// derives uptime from it.
+	startedAt time.Time
+	// ringPath and ringSHA record where the running key ring came from and the
+	// sha256 hex of the exact bytes that were accepted. They are empty when the
+	// daemon has no ring (the v1 flag path), which the status document reports
+	// as a null keyring. Lane T2's reload path updates them.
+	ringPath string
+	ringSHA  string
+	// liveMu guards the cmd-local live-session tracker: the per-session plane
+	// and counter accessors the frozen registry does not carry.
+	liveMu sync.Mutex
+	live   map[string]liveSession
+
 	// packetSrv is non-nil in packet mode (--tun); sessions then use the packet
 	// data plane instead of stdio.
 	packetSrv *packet.Server
@@ -770,7 +805,7 @@ type daemonRunner struct {
 // active sessions when the context is cancelled.
 func serveDaemon(ctx context.Context, addr string, pool []string, policy, netName string, mtu int,
 	readTimeout, writeTimeout time.Duration, seed []byte, maxClients int, shutdownTimeout time.Duration,
-	stdin io.Reader, stdout, stderr io.Writer) error {
+	statusSocket string, stdin io.Reader, stdout, stderr io.Writer) error {
 	if len(pool) == 0 {
 		switch netName {
 		case "tcp", "unix":
@@ -786,11 +821,32 @@ func serveDaemon(ctx context.Context, addr string, pool []string, policy, netNam
 		mtu:          mtu,
 		readTimeout:  readTimeout,
 		writeTimeout: writeTimeout,
+		statusSocket: statusSocket,
+		startedAt:    time.Now(),
 		ctx:          ctx,
 		stdin:        &lockedReader{r: stdin},
 		stdout:       &lockedWriter{w: stdout},
 		log:          &lockedWriter{w: stderr},
 	}
+
+	// The status socket binds before the listener serves, so the socket exists
+	// exactly when sessions can exist, and a bind failure fails startup rather
+	// than announcing a daemon the operator cannot query. A v1 daemon has no
+	// identity key and no key ring, so its document reports an empty
+	// fingerprint and a null keyring.
+	listening := addr
+	if len(pool) > 0 {
+		listening = strings.Join(pool, ",")
+	}
+	statusShutdown, err := runner.startStatusSocket(statusMeta{
+		listening:  listening,
+		handshake:  "v1",
+		maxClients: maxClients,
+	})
+	if err != nil {
+		return err
+	}
+	defer statusShutdown()
 
 	if len(pool) > 0 {
 		runner.logf("daemon serving pool %s [tcp] policy=%s max_clients=%d\n",
@@ -851,8 +907,8 @@ func serveDaemon(ctx context.Context, addr string, pool []string, policy, netNam
 // authenticated stream in the tunnel Conn and serves it like a daemon session.
 func serveDaemonAuth(ctx context.Context, addr string, pool []string, policy, netName string, mtu int,
 	readTimeout, writeTimeout time.Duration, clientKeyFile, serverKeyFile string, authTimeout time.Duration,
-	evidenceFile string, maxClients int, shutdownTimeout time.Duration, tf *tunFlags, lf *lifecycleFlags, stdin io.Reader, stdout, stderr io.Writer) error {
-	keyRing, err := auth.LoadKeyRing(clientKeyFile)
+	evidenceFile string, maxClients int, shutdownTimeout time.Duration, statusSocket string, tf *tunFlags, lf *lifecycleFlags, stdin io.Reader, stdout, stderr io.Writer) error {
+	keyRing, ringSHA, err := loadKeyRingHashed(clientKeyFile)
 	if err != nil {
 		return err
 	}
@@ -863,7 +919,8 @@ func serveDaemonAuth(ctx context.Context, addr string, pool []string, policy, ne
 	if err != nil {
 		return err
 	}
-	fmt.Fprintf(stderr, "daemon server-key fingerprint=%s\n", auth.IdentityFingerprint(serverPub))
+	serverKeyFingerprint := auth.IdentityFingerprint(serverPub)
+	fmt.Fprintf(stderr, "daemon server-key fingerprint=%s\n", serverKeyFingerprint)
 	packetMode := tf != nil && tf.name != ""
 	if packetMode {
 		// Step 1: every client needs a tun_ip, checked before anything binds.
@@ -893,6 +950,10 @@ func serveDaemonAuth(ctx context.Context, addr string, pool []string, policy, ne
 		authTimeout:   authTimeout,
 		evidenceFile:  evidenceFile,
 		lf:            lf,
+		statusSocket:  statusSocket,
+		startedAt:     time.Now(),
+		ringPath:      clientKeyFile,
+		ringSHA:       ringSHA,
 		ctx:           ctx,
 		stdin:         &lockedReader{r: stdin},
 		stdout:        &lockedWriter{w: stdout},
@@ -931,6 +992,24 @@ func serveDaemonAuth(ctx context.Context, addr string, pool []string, policy, ne
 		runner.logf("warning: --idle-timeout=%s is below 3x the default client --keepalive (30s); a default-rate keepalive client can be evicted as idle\n",
 			lf.idleTimeout)
 	}
+
+	// Bind the status socket before the listener serves (SPEC-T CLI contract):
+	// the socket exists exactly when sessions can exist, and a bind failure is
+	// a startup failure.
+	listening := addr
+	if len(pool) > 0 {
+		listening = strings.Join(pool, ",")
+	}
+	statusShutdown, err := runner.startStatusSocket(statusMeta{
+		listening:   listening,
+		handshake:   "v2",
+		fingerprint: serverKeyFingerprint,
+		maxClients:  maxClients,
+	})
+	if err != nil {
+		return err
+	}
+	defer statusShutdown()
 
 	if len(pool) > 0 {
 		runner.logf("daemon serving pool %s [tcp] policy=%s max_clients=%d handshake=v2\n",
@@ -987,6 +1066,10 @@ func (r *daemonRunner) handlerAuth(nc net.Conn) error {
 		return errDaemonStopping
 	}
 	defer r.end()
+
+	// started anchors the close line's duration: the handler lifetime, hand-
+	// shake and auth exchange included, as SPEC-T decision T7 defines it.
+	started := time.Now()
 
 	id := newDaemonSessionID()
 	remote := ""
@@ -1094,6 +1177,15 @@ func (r *daemonRunner) handlerAuth(nc net.Conn) error {
 
 	// The tracked raw connection is now owned by the session Conn.
 	r.track(id, c)
+	// The status tracker pairs this id with its plane and live counters: a
+	// packet session reports sent/recv/dropped and the rekey epoch, a stdio
+	// session reports neither (its rows omit the counters). The accessor
+	// closures capture these locals, not the loop state.
+	if ss != nil {
+		r.trackSession(id, "packets", ss.Stats, func() int { return int(c.KeyEpoch()) })
+	} else {
+		r.trackSession(id, "stdio", nil, nil)
+	}
 	r.logf("session=%s client=%s remote=%s policy=%s auth=mlkem-1024 fingerprint=%s state=active\n",
 		id, sess.ClientID, remote, r.policy, sess.ServerKeyFingerprint)
 
@@ -1127,10 +1219,11 @@ func (r *daemonRunner) handlerAuth(nc net.Conn) error {
 		ss.Detach()
 		_ = c.Close()
 		st := ss.Stats()
+		r.untrackSession(id)
 		r.untrack(id)
 		r.registry.Remove(id)
-		r.logf("session=%s client=%s plane=packets sent=%d recv=%d dropped=%d state=%s rekeys=%d\n",
-			id, sess.ClientID, st.Sent, st.Recv, st.Dropped, state, c.KeyEpoch())
+		r.logf("session=%s client=%s plane=packets sent=%d recv=%d dropped=%d state=%s rekeys=%d duration=%ds\n",
+			id, sess.ClientID, st.Sent, st.Recv, st.Dropped, state, c.KeyEpoch(), int64(time.Since(started).Seconds()))
 		return nil
 	}
 
@@ -1142,14 +1235,15 @@ func (r *daemonRunner) handlerAuth(nc net.Conn) error {
 			state = s
 		}
 	}
+	r.untrackSession(id)
 	r.untrack(id)
 	r.registry.Remove(id)
 	if err != nil {
-		r.logf("session=%s client=%s policy=%s auth=mlkem-1024 fingerprint=%s state=%s rekeys=%d err=%v\n",
-			id, sess.ClientID, r.policy, sess.ServerKeyFingerprint, state, c.KeyEpoch(), err)
+		r.logf("session=%s client=%s policy=%s auth=mlkem-1024 fingerprint=%s state=%s rekeys=%d err=%v duration=%ds\n",
+			id, sess.ClientID, r.policy, sess.ServerKeyFingerprint, state, c.KeyEpoch(), err, int64(time.Since(started).Seconds()))
 	} else {
-		r.logf("session=%s client=%s policy=%s auth=mlkem-1024 fingerprint=%s state=%s rekeys=%d\n",
-			id, sess.ClientID, r.policy, sess.ServerKeyFingerprint, state, c.KeyEpoch())
+		r.logf("session=%s client=%s policy=%s auth=mlkem-1024 fingerprint=%s state=%s rekeys=%d duration=%ds\n",
+			id, sess.ClientID, r.policy, sess.ServerKeyFingerprint, state, c.KeyEpoch(), int64(time.Since(started).Seconds()))
 	}
 	return err
 }
@@ -1234,6 +1328,9 @@ func (r *daemonRunner) handler(c *tunnel.Conn) error {
 	}
 	defer r.end()
 
+	// started anchors the close line's duration (SPEC-T decision T7).
+	started := time.Now()
+
 	id := newDaemonSessionID()
 	remote := ""
 	if ra := c.RemoteAddr(); ra != nil {
@@ -1254,15 +1351,20 @@ func (r *daemonRunner) handler(c *tunnel.Conn) error {
 		return err
 	}
 	r.track(id, c)
+	// A v1 daemon session is an stdio session with no packet counters; its
+	// client id and auth method stay empty in the registry, which is what the
+	// status document reports for legacy sessions.
+	r.trackSession(id, "stdio", nil, nil)
 	r.logf("session=%s remote=%s policy=%s state=active\n", id, remote, r.policy)
 
 	err := r.runSession(c, false, nil, r.ctx)
+	r.untrackSession(id)
 	r.untrack(id)
 	r.registry.Remove(id)
 	if err != nil {
-		r.logf("session=%s state=stopped err=%v\n", id, err)
+		r.logf("session=%s state=stopped err=%v duration=%ds\n", id, err, int64(time.Since(started).Seconds()))
 	} else {
-		r.logf("session=%s state=stopped\n", id)
+		r.logf("session=%s state=stopped duration=%ds\n", id, int64(time.Since(started).Seconds()))
 	}
 	return err
 }
