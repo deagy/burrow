@@ -1781,13 +1781,14 @@ func dialAuth(ctx context.Context, addr string, pool []string, dialTimeout time.
 	}
 	sctx, cancelSession := context.WithCancel(ctx)
 	defer cancelSession()
+	lc := &clientLifecycle{}
 	if lf != nil {
-		stopLifecycle := startClientLifecycle(sctx, cancelSession, c, lf, sess.ClientID, stderr)
-		defer stopLifecycle()
+		lc = startClientLifecycle(sctx, cancelSession, c, lf, sess.ClientID, stderr)
 	}
+	defer lc.Stop()
 
 	if packetMode {
-		return runPacketClient(sctx, c, mtu, tf, stderr)
+		return runPacketClient(sctx, c, mtu, tf, stderr, sess.ClientID, lc)
 	}
 
 	// stdin -> burrow: framed in <= mtu-byte chunks when mtu > 0, half-closing
@@ -1896,8 +1897,9 @@ func dial(ctx context.Context, addr string, pool []string, dialTimeout time.Dura
 
 // runPacketClient is the client packet plane: open the TUN, run --up-cmd, move
 // packets until the session ends, run --down-cmd, then close both ends. It
-// never touches stdin or stdout.
-func runPacketClient(ctx context.Context, c *tunnel.Conn, mtu int, tf *tunFlags, stderr io.Writer) error {
+// never touches stdin or stdout. The lifecycle carries the U3 end
+// classification (lifecycle reason vs truncation vs clean).
+func runPacketClient(ctx context.Context, c *tunnel.Conn, mtu int, tf *tunFlags, stderr io.Writer, clientID string, lc *clientLifecycle) error {
 	dev, err := openTunDevice(tf.name)
 	if err != nil {
 		return err
@@ -1916,8 +1918,5 @@ func runPacketClient(ctx context.Context, c *tunnel.Conn, mtu int, tf *tunFlags,
 	}
 	_ = dev.Close()
 	closeLogged(c, stderr)
-	if ctx.Err() != nil {
-		return nil
-	}
-	return ferr
+	return clientSessionEnd(clientID, lc.Reason(), ctx.Err(), ferr, stderr)
 }

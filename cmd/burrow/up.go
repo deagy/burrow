@@ -666,19 +666,19 @@ func upClient(ctx context.Context, cc *clientConf, stdout, stderr io.Writer,
 	}
 
 	// Step 8: the Phase P client lifecycle and the packet forwarder, to
-	// session end.
+	// session end. The lifecycle's recorded reason classifies the exit (U3):
+	// a rekey failure or liveness timeout ends non-zero naming the reason,
+	// truncation ends non-zero with state=truncated, and a clean end — or a
+	// user cancel whose transport teardown races the forwarder — ends 0.
 	sctx, cancelSession := context.WithCancel(ctx)
 	defer cancelSession()
-	stopLifecycle := startClientLifecycle(sctx, cancelSession, c, cc.life, cc.auth.clientID, stderr)
-	defer stopLifecycle()
+	lc := startClientLifecycle(sctx, cancelSession, c, cc.life, cc.auth.clientID, stderr)
+	defer lc.Stop()
 
 	st := packet.NewStream(c)
 	st.SetMTU(mtu)
 	ferr := packet.ForwardClient(sctx, dev, st)
-	if sctx.Err() != nil {
-		return nil
-	}
-	return ferr
+	return clientSessionEnd(cc.auth.clientID, lc.Reason(), sctx.Err(), ferr, stderr)
 }
 
 // dialUpConn dials the conf's endpoint or port pool with the same raw-dial

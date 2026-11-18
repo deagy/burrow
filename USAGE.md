@@ -538,7 +538,7 @@ For a server conf the summary shows the v4 address only, and `Address6` appears 
 
 ### Running under systemd
 
-`up` stays in the foreground, so a unit is a plain `Type=exec` service; `Restart=always` supplies the automatic reconnect [Key rotation and liveness](#key-rotation-and-liveness) deliberately does not (a rekey failure or dead-tunnel detection ends the client with a non-zero exit; a clean session end exits 0 and systemd leaves it down):
+`up` stays in the foreground, so a unit is a plain `Type=exec` service; `Restart=always` supplies the automatic reconnect [Key rotation and liveness](#key-rotation-and-liveness) deliberately does not (a rekey failure, dead-tunnel detection, or a truncated transport — a peer that died without a clean close, logged as `state=truncated` — ends the client with a non-zero exit; a clean session end exits 0 and systemd leaves it down):
 
 ```ini
 # /etc/systemd/system/burrow-vpn.service

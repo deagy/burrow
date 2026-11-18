@@ -127,10 +127,13 @@ func (s *Stream) ReadPacket(buf []byte) ([]byte, error) {
 	if _, err := io.ReadFull(s.rw, prefix[:]); err != nil {
 		// A clean EOF (peer closed with no bytes to read) ends the stream; a
 		// partial prefix is a truncated frame and treated as protocol error.
+		// The cause rides the error chain with %w (U3) — text unchanged — so
+		// callers can classify with errors.Is (tunnel.ErrTruncated,
+		// tunnel.ErrTransportClosed) instead of matching strings.
 		if err == io.EOF {
 			return nil, io.EOF
 		}
-		return nil, fmt.Errorf("%w: length prefix: %v", ErrProtocol, err)
+		return nil, fmt.Errorf("%w: length prefix: %w", ErrProtocol, err)
 	}
 	length := int(binary.BigEndian.Uint16(prefix[:]))
 	if length == 0 {
@@ -139,7 +142,7 @@ func (s *Stream) ReadPacket(buf []byte) ([]byte, error) {
 	}
 	payload := make([]byte, length)
 	if _, err := io.ReadFull(s.rw, payload); err != nil {
-		return nil, fmt.Errorf("%w: payload: %v", ErrProtocol, err)
+		return nil, fmt.Errorf("%w: payload: %w", ErrProtocol, err)
 	}
 	n := copy(buf, payload)
 	atomic.AddInt64(&s.recv, 1)

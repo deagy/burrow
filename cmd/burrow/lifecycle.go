@@ -136,8 +136,69 @@ func softRekeyErr(err error) bool {
 // cancel is the session's own cancel function: a policy-driven death (dead
 // timeout or rekey failure) cancels the session context and closes the Conn,
 // so a forwarder blocked on a local stdin cannot outlive the connection.
-// The returned stop function does the same and is safe to call twice.
-func startClientLifecycle(ctx context.Context, cancel context.CancelFunc, c *tunnel.Conn, lf *lifecycleFlags, clientID string, logw io.Writer) func() {
+// The returned lifecycle's Stop does the same and is safe to call twice.
+//
+// Reason reports why the lifecycle itself ended the session — the same
+// vocabulary the daemon monitor uses for its close lines ("liveness-timeout",
+// "rekey-failed") — and empty when the session ended for any other cause.
+// U3: the client exit code is keyed on this recorded reason, never on
+// error-string matching.
+type clientLifecycle struct {
+	stopFn func()
+
+	mu     sync.Mutex
+	reason string
+}
+
+func (l *clientLifecycle) Stop() {
+	if l.stopFn != nil { // the zero lifecycle (no policy configured) is inert
+		l.stopFn()
+	}
+}
+
+func (l *clientLifecycle) setReason(reason string) {
+	l.mu.Lock()
+	l.reason = reason
+	l.mu.Unlock()
+}
+
+// Reason returns the lifecycle's own end reason, empty when the lifecycle
+// did not end the session.
+func (l *clientLifecycle) Reason() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.reason
+}
+
+// clientSessionEnd classifies a client packet-plane session end into the
+// three documented classes (U3, USAGE "Key rotation and liveness"):
+//
+//	lifecycle-cancelled (rekey failure, liveness timeout) ⇒ error naming the
+//	    recorded reason, so Restart=on-failure-style units react;
+//	transport truncation (peer died without an authenticated EOF frame) ⇒
+//	    error with state=truncated, logging its own client line;
+//	clean (EOF frame, or a user-initiated cancel whose transport teardown
+//	    races the forwarder) ⇒ nil.
+//
+// The reason wins because a lifecycle death closes the Conn itself and its
+// read error would otherwise classify as a local transport close; the
+// truncation check precedes the ctx check so a peer that dies first is
+// still truthful when a cancel races in behind it.
+func clientSessionEnd(clientID string, reason string, ctxErr, ferr error, stderr io.Writer) error {
+	if reason != "" {
+		return fmt.Errorf("burrow: session ended by client lifecycle: %s", reason)
+	}
+	if errors.Is(ferr, tunnel.ErrTruncated) {
+		fmt.Fprintf(stderr, "client=%s state=truncated\n", clientID)
+		return fmt.Errorf("burrow: session ended state=truncated: %w", ferr)
+	}
+	if ctxErr != nil {
+		return nil
+	}
+	return ferr
+}
+
+func startClientLifecycle(ctx context.Context, cancel context.CancelFunc, c *tunnel.Conn, lf *lifecycleFlags, clientID string, logw io.Writer) *clientLifecycle {
 	// A zero dead-timeout (unset or explicitly zero) derives 3x the effective
 	// keepalive; with keepalive off it stays off.
 	dead := lf.deadTimeout
@@ -185,7 +246,8 @@ func startClientLifecycle(ctx context.Context, cancel context.CancelFunc, c *tun
 		checkTick = checkTicker.C
 	}
 
-	stop := func() {
+	lc := &clientLifecycle{}
+	lc.stopFn = func() {
 		cancel()
 		if keepTicker != nil {
 			keepTicker.Stop()
@@ -197,6 +259,7 @@ func startClientLifecycle(ctx context.Context, cancel context.CancelFunc, c *tun
 			checkTicker.Stop()
 		}
 	}
+	stop := lc.stopFn
 
 	go func() {
 		// doRekey runs one exchange and logs the spec rekey line on success.
@@ -220,6 +283,7 @@ func startClientLifecycle(ctx context.Context, cancel context.CancelFunc, c *tun
 				// close is reported on a dedicated line after it (U2); a
 				// clean close adds nothing.
 				fmt.Fprintf(logw, "client=%s state=rekey-failed err=%v\n", clientID, err)
+				lc.setReason("rekey-failed")
 				stop()
 				if cerr := c.Close(); cerr != nil {
 					fmt.Fprintf(logw, "client=%s state=rekey-failed close-err=%v\n", clientID, cerr)
@@ -235,6 +299,7 @@ func startClientLifecycle(ctx context.Context, cancel context.CancelFunc, c *tun
 				// Log before stop() for the same reason as doRekey: the
 				// pinned line must exist before the session is released.
 				fmt.Fprintf(logw, "client=%s state=liveness-timeout\n", clientID)
+				lc.setReason("liveness-timeout")
 				stop()
 				if cerr := c.Close(); cerr != nil { // U2: report a failed close
 					fmt.Fprintf(logw, "client=%s state=liveness-timeout close-err=%v\n", clientID, cerr)
@@ -280,7 +345,7 @@ func startClientLifecycle(ctx context.Context, cancel context.CancelFunc, c *tun
 			}
 		}
 	}()
-	return stop
+	return lc
 }
 
 // monitorTick derives the daemon monitor interval: the spec ceiling is 15s,
