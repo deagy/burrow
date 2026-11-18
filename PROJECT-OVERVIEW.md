@@ -92,7 +92,10 @@ at the cap, so an over-cap daemon refuses the connection instead of growing with
 bound. `SetDraining` moves every active session to `StateDraining` when shutdown
 starts. v2 sessions carry `ClientID` and `AuthMethod`, while v1 sessions carry only the
 remote address. Packet forwarding arrived in Phase O (`packet`); rekey and keepalive
-arrived in Phase P.
+arrived in Phase P. Phase T read the package without changing it: the status document is
+built from `Count` (the live total, draining sessions included) plus one `Get` per
+tracked session, which is what keeps a `draining` session visible in `burrow status` —
+`Active` returns only `StateActive` sessions, so it cannot answer during a drain.
 
 ### `seedlayer` — optional QKD/PQC/hybrid seed sources
 
@@ -152,8 +155,13 @@ per session, so two sessions never share a seed.
   `io.ReadWriter`; fail closed on protocol, identity, KEM, or I/O errors with no usable seed.
 - `Zeroize` — clears `Seed`; the caller zeroizes after copying the seed into the tunnel cipher.
 
-No static ML-KEM key file, no revocation or dynamic reload — the key ring is read at
-startup. Server identity authentication shipped in Phase R: the pinned server proof is
+No static ML-KEM key file, and no reload of its own — `auth` loads a ring with
+`LoadKeyRing` and never re-reads it, and there is no revocation protocol. The
+daemon's hot reload is a CLI-side concern (Phase T): `cmd/burrow` re-runs
+`LoadKeyRing` validation over the file's bytes on `SIGHUP` and swaps the generation
+in a holder, so a ring edit takes effect for new sessions without a restart while
+sessions already running keep the ring they authenticated against. Server identity
+authentication shipped in Phase R: the pinned server proof is
 verified before any session state exists; unpinned clients get self-consistency plus the
 fingerprint log line only. The package is in `auth/auth.go` and `auth/keyring.go`, and
 the v2 CLI wiring is complete. See `SPEC-N.md` and `SPEC-R.md`.
@@ -192,10 +200,11 @@ See `SPEC-O.md` for the engine and `SPEC-S.md` for the dual-stack extension.
 
 ### `cmd/burrow` — stdio and packet-plane CLI on Cobra
 
-`cmd/burrow/main.go` (plus `seed_source.go`, `keygen.go`, and the `etsi` package). The CLI is a Cobra tree
-with eight subcommands: `burrow serve`, `burrow dial`, `burrow seed-source`,
+`cmd/burrow/main.go` (plus `seed_source.go`, `keygen.go`, the Phase T `status.go` and
+`keyring_holder.go`, and the `etsi` package). The CLI is a Cobra tree
+with nine subcommands: `burrow serve`, `burrow dial`, `burrow seed-source`,
 `burrow keygen`, `burrow identity-keygen` (Phase N), `burrow server-keygen` (Phase R),
-and `burrow up`/`burrow down` (Phase Q). `serve` and `dial`
+`burrow up`/`burrow down` (Phase Q), and `burrow status` (Phase T). `serve` and `dial`
 run one side of the tunnel with the same `--policy` and seed; `seed-source` derives a
 seed from QKD/PQC/hybrid material and writes a 0600 seed file plus an optional evidence
 record; `keygen` generates an ML-KEM-1024 keypair (private 0600, public 0644) and prints
@@ -203,7 +212,9 @@ its SHA-384 fingerprint; `identity-keygen` writes a 32-byte Ed25519 private seed
 and its public key as hex (0644) and prints the public-key SHA-384 fingerprint;
 `server-keygen` writes the server identity as a 32-byte Ed25519 private seed (0600) and
 its raw 32-byte public key (0644, default `<out>.pub`) and prints the public-key SHA-384
-fingerprint.
+fingerprint; `status` dials a daemon's status socket, reads the one JSON document it
+answers with, and prints it as a session table (`--json` writes the daemon's bytes
+verbatim).
 
 - Persistent flags: `--policy`, `--seed`, `--seed-file`, `--mtu`, `--net`,
   `--read-timeout`, `--write-timeout`, `--dial-timeout`, `--evidence-file`, and the
@@ -226,13 +237,32 @@ fingerprint.
   `/bin/sh -c` with `BURROW_TUN_NAME` set, 30 s timeout). Packet mode defaults `--mtu` to
   1420 and rejects `--mtu 0`.
 - `serve` daemon flags: `--daemon`, `--max-clients` (default 64; `0` means
-  unlimited), `--shutdown-timeout` (default 10 s).
+  unlimited), `--shutdown-timeout` (default 10 s), and the Phase T
+  `--status-socket` (Unix control socket path; requires `--daemon`, and
+  `[Daemon].StatusSocket` is its conf-path equivalent).
 - `serve --daemon` runs a long-running daemon: it keeps its listeners open, accepts
   many clients concurrently with one goroutine per session, tracks every session in
   the `daemon` registry, and on `SIGTERM` stops accepting, drains the active sessions
   within `--shutdown-timeout`, then closes the listeners. Without `--daemon`, `serve`
   stays one-shot. A port pool in daemon mode keeps every listener open and is capped
   at 16 members.
+- Phase T operability (`cmd/burrow/status.go`, `cmd/burrow/keyring_holder.go`): the
+  daemon binds its status socket before the listener serves (mode `0600`; a path that
+  answers a dial is a live daemon and startup fails `status socket %q already in use`,
+  anything else at that path is a stale file it removes and re-binds; paths over 108
+  bytes are rejected with a clear message), and every connection gets exactly one
+  newline-terminated `version: 1` JSON document and EOF — a read, never a mutation.
+  The socket runs on its own context so it keeps answering with `state=draining` rows
+  through the drain window, and is closed and unlinked when the daemon exits. The
+  document joins `daemon.Registry` (`Count`, `Get` — identity, state, timing) with a
+  cmd-local live-session tracker (plane, packet counters, rekey epoch), which is why
+  the join lives in `cmd/burrow` and the frozen packages stay untouched. `SIGHUP` is
+  installed by the three daemon paths only (a grep-driven test pins the sites and
+  confines the `syscall.SIGHUP` symbol to `keyring_holder.go`) and re-reads the client
+  key ring into a mutex-guarded holder that hands each session a generation snapshot:
+  new sessions authenticate and resolve `tun_ip`/`tun6_ip` against the new ring,
+  existing sessions keep theirs, and a failed read/parse/validation keeps the running
+  ring and logs. Session close lines end with `duration=%ds`.
 - `seed-source` flags: `--source qkd|pqc|hybrid`, `--out`, plus the QKD
   (`--kme-url`, `--sae`, `--key-id`, `--kme-ca`, `--kme-cert`, `--kme-key`) and
   PQC (`--role`, `--public-key-file`, `--private-key-file`, `--ciphertext-file`,
@@ -368,7 +398,7 @@ make fuzz               # split fuzz targets: FuzzExpand and FuzzTunnelRoundTrip
 ## Status
 
 Work is tracked in the per-phase spec documents — `SPEC.md` (roadmap and phase table)
-plus `SPEC-<phase>.md` for each phase (A, B, D–R). They live in the source vault
+plus `SPEC-<phase>.md` for each phase (A, B, D–T). They live in the source vault
 (`dw-sb`, `04-projects/burrow-specs/`) and are not shipped in this repo. Current state:
 
 - **Phase A — P0 hardening (done).** Frame-DoS fix (`readFrame` checks `length` before
@@ -547,6 +577,33 @@ plus `SPEC-<phase>.md` for each phase (A, B, D–R). They live in the source vau
   route). Final gate: `gofmt` clean, `go vet` clean, `go test -race ./...` green,
   `make fuzz` exits 0, rooted dual-stack test green. See `SPEC-S.md` and
   "IPv6 dual-stack" in `USAGE.md`.
+- **Phase T — operability (done).** Two operator
+  surfaces for a running daemon, and no wire change. `serve --daemon --status-socket` /
+  `[Daemon].StatusSocket` binds a Unix control socket — mode `0600`, bound before the
+  listener serves, a stale file dial-probed and replaced, `status socket %q already in
+  use` when a live daemon owns the path, the 108-byte `sun_path` limit reported as a
+  clear error, still answering with `state=draining` rows through the drain window, and
+  unlinked when the daemon exits — that replies to every connection with exactly one
+  newline-terminated `version: 1` JSON document: server fingerprint, listening address,
+  handshake, policy, client cap and count, uptime, the key ring's path, client count and
+  `sha256` of the accepted bytes, and one row per session (plane, state, age, rekeys,
+  plus `sent`/`recv`/`dropped` on packet rows only). `burrow status <socket>` renders it
+  as a `text/tabwriter` table, `--json` passes the daemon's bytes through, and the
+  unreachable-socket, undecodable-body, and over-4-MiB-body cases each print a pinned
+  message and exit 1. `SIGHUP`, installed by the three daemon paths only, re-reads the
+  client key ring into a mutex-guarded holder: new sessions authenticate against the new
+  ring and take `tun_ip`/`tun6_ip` from it, sessions already running keep the generation
+  they authenticated against (a removed client is not evicted — a documented
+  limitation), and a broken edit keeps the running ring and logs instead of killing the
+  daemon; the `sha256` marker ties every reload line to what `burrow status` reports.
+  Session close lines gained `duration=<n>s`. The server identity key stays start-time
+  (Phase R's redeploy-and-restart rule stands), as do listen/policy/MTU/lifecycle
+  knobs. Final gate (T3, 2026-11-18): `gofmt -l .` empty, `go vet ./...` clean,
+  `go test -race -timeout 900s -count=1 ./...` green in every package, `make fuzz` exits
+  0, `-count=3` stress over the Phase T suites
+  (`TestStatus|TestKeyRingReload|TestSIGHUP|TestServe|TestUp|TestConf|TestDial|TestStdio`) green,
+  and the root-gated `TestUpRealIPCommands` re-run green against the widened close lines.
+  See `SPEC-T.md` and "Status and reload" in `USAGE.md`.
 
 ### Known limits (not bugs, by design)
 
@@ -569,3 +626,15 @@ plus `SPEC-<phase>.md` for each phase (A, B, D–R). They live in the source vau
   discoverable. One pool invocation serves one session in one-shot mode — daemon mode
   keeps the listeners open across sessions — and a live `Conn` never migrates ports
   mid-stream.
+- **The status socket is a `0600` boundary, nothing more.** Anyone who can open it
+  (same uid, or root) reads client ids, peer addresses, and traffic counters, and the
+  socket answers during the drain window like it answers at any other time. There is no
+  per-connection authentication, no request verb, and no TLS: it is a local file-mode
+  trust boundary, not an API surface (Phase T).
+- **`SIGHUP` reload is new-sessions-only, and there is no forced revoke.** A client
+  removed from the ring keeps its live session and its `tun_ip`/`tun6_ip` claim until
+  that session ends on its own terms, and the server identity key, the listen address,
+  the policy, the MTU, and the lifecycle knobs (`RekeyMax`, `IdleTimeout`) are still
+  start-time values. Re-authenticating a live session, or evicting a client the ring no
+  longer lists, is a lifecycle-policy conversation, not this phase (see "Status and
+  reload" in `USAGE.md`).

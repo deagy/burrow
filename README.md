@@ -59,6 +59,16 @@ Assignment is conf-path and per-client: the flag path stays v4-only in assignmen
 record is rejected outright (`netinfo: unsupported version 1`). See the "IPv6 dual-stack"
 section of `USAGE.md` and `SPEC-S.md`.
 
+A running daemon can be inspected and reconfigured without restarting it (Phase T):
+`burrow serve --daemon --status-socket /run/burrow.sock` — or `[Daemon].StatusSocket`
+in the server conf — binds a Unix control socket that answers every connection with
+exactly one JSON status document, and `burrow status /run/burrow.sock` renders it as a
+table (`--json` passes the daemon's bytes through for `jq`), while `SIGHUP` re-reads the
+client key ring so adding or revoking a client needs no restart and drops no session.
+A row reads `alice s3 packets active 203.0.113.7:52112 2m3s 1 120 98 2`, and session
+close lines now end with `duration=<n>s`; the wire is untouched. See "Status and reload"
+in `USAGE.md` and `SPEC-T.md`.
+
 ## Why
 
 You have a seed (a passphrase, a mnemonic, a key, an ID) and you need to derive

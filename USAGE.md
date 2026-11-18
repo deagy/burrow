@@ -3,7 +3,7 @@ type: usage-guide
 project: burrow
 created: 2026-11-16
 updated: 2026-11-18
-status: current through Phase R (`SPEC-R.md`)
+status: current through Phase T (`SPEC-T.md`)
 tags: ["#burrow", "#usage", "#cli", "#qkd", "#pqc", "#tunnel"]
 ---
 
@@ -40,6 +40,7 @@ burrow
   server-keygen    Generate the Ed25519 server identity seed and raw public key
   up           Bring up a VPN from a conf file (client or daemon, foreground)
   down         Take the conf's TUN interface down
+  status       Ask a running daemon who is connected (reads its status socket)
 ```
 
 Help goes to stderr. `burrow --help` and `<command> --help` print the flags.
@@ -143,6 +144,7 @@ once, keeps its listeners open, and shuts down gracefully.
 | `--daemon` | off | run as a long-running daemon instead of a one-shot serve |
 | `--max-clients N` | 64 | maximum concurrent sessions; `0` means unlimited |
 | `--shutdown-timeout D` | 10 s | how long to wait for active sessions to drain before force-closing them |
+| `--status-socket PATH` | unset (off) | Unix control socket that answers `burrow status`; requires `--daemon` (see [Status and reload](#status-and-reload)) |
 
 In daemon mode the daemon binds the listener (or pool), accepts in a loop, and runs
 each accepted connection in its own goroutine. A session that ends or fails is closed
@@ -154,7 +156,10 @@ listeners and exits. Sessions still running when the timeout expires are closed.
 
 Session lifecycle is logged to stderr: a line on session start, a line on session
 stop, and a line when a session moves to draining. The logs carry the session ID; they
-never carry the seed.
+never carry the seed. Every stop line ends with `duration=<n>s`, the handler lifetime
+in whole seconds including the handshake, so connection churn is readable from the log
+alone. A daemon started with `--status-socket` also answers `burrow status` while it
+runs, and stays answerable throughout the drain window (see [Status and reload](#status-and-reload)).
 
 A port pool in daemon mode keeps every pool listener open across sessions and accepts
 from any of them, instead of closing the unused listeners after the first session.
@@ -200,7 +205,7 @@ Create a client identity:
 burrow identity-keygen --id alice --out alice.key --public-key-file alice.pub
 ```
 
-`--out` holds the 32-byte Ed25519 private seed (mode 0600); `--public-key-file` holds the 32-byte public key as hex (mode 0644). Add the public key hex to `clients.json`. The key ring is read at startup; adding or revoking a client requires a restart.
+`--out` holds the 32-byte Ed25519 private seed (mode 0600); `--public-key-file` holds the 32-byte public key as hex (mode 0644). Add the public key hex to `clients.json`. The daemon loads the ring at startup and re-reads it on `SIGHUP`, so adding or revoking a client is an edit plus `kill -HUP` — no restart (see [Reloading the key ring with SIGHUP](#reloading-the-key-ring-with-sighup)). The assignments an entry carries (`tun_ip`, `tun6_ip`) follow the same rule: a new session reads them from the ring generation it authenticated against, and a session already running keeps the address it was given.
 
 ### Per-session key
 
@@ -229,7 +234,7 @@ To check a fingerprint out of band, compare the daemon's startup line `daemon se
 
 Failed proofs fail closed with no session and no tunnel handshake: `auth: server closed before identity proof` (a pre-Phase-R daemon, or the client itself was rejected), `auth: server identity proof truncated (got <n> of 96 bytes)`, `auth: server identity signature invalid`.
 
-Rotation is manual: generate a new pair with `server-keygen`, redeploy the daemon's seed file and every client's pin file, and restart both. There is no rotation protocol and no overlapping keys.
+Rotation is manual: generate a new pair with `server-keygen`, redeploy the daemon's seed file and every client's pin file, and restart both. There is no rotation protocol and no overlapping keys. `SIGHUP` does not reload this key (Phase T reloads the client key ring only), so the redeploy-and-restart rule stands for server identity.
 
 ### End-to-end example
 
@@ -339,10 +344,10 @@ Set the device MTU to the same number as `--mtu` (1420 in the recipes below). bu
 Drops are counted per session: a full client queue, an oversized packet, a non-IP packet, and an unroutable packet. A drop does not end the session. Each session logs one line when it closes:
 
 ```
-session=<id> client=<id> plane=packets sent=<n> recv=<n> dropped=<n> state=stopped rekeys=<n>
+session=<id> client=<id> plane=packets sent=<n> recv=<n> dropped=<n> state=stopped rekeys=<n> duration=<n>s
 ```
 
-If drops from a full queue climb under bursty traffic, raise `--tun-queue`. The session key rotates during the session (see [Key rotation and liveness](#key-rotation-and-liveness)); the close line also carries `rekeys=<n>`, the number of completed key rotations.
+If drops from a full queue climb under bursty traffic, raise `--tun-queue`. The session key rotates during the session (see [Key rotation and liveness](#key-rotation-and-liveness)); the close line also carries `rekeys=<n>`, the number of completed key rotations, and `duration=<n>s`, the session's whole lifetime in seconds including the handshake (Phase T; every session close line on every plane ends with it).
 
 ### Manual recipe
 
@@ -469,6 +474,10 @@ ClientKeyFile = /etc/burrow/clients.json
 # Server identity seed (burrow server-keygen); required. Its fingerprint is
 # logged at startup as daemon server-key fingerprint=<hex>.
 ServerKeyFile = /etc/burrow/server.key
+# Control socket that answers `burrow status /run/burrow.sock`. Optional;
+# absent = no socket. It is a path, not an ip command, so it never appears in
+# up --dry-run output. Edits to ClientKeyFile take effect via SIGHUP.
+StatusSocket = /run/burrow.sock
 # Policy = aesgcm
 # TunQueue = 256
 # MaxClients = 64
@@ -645,6 +654,137 @@ Restart=always
 RestartSec=5
 ```
 
+## Status and reload
+
+Phase T gives a running daemon two operator surfaces: a Unix **status control socket** that `burrow status` reads, and **`SIGHUP`**, which re-reads the client key ring. Neither one touches the wire — no frame, record, or handshake changes — and `status` is a pure read: nothing on the socket mutates the daemon, so asking about a session cannot disturb it.
+
+### Enabling the status socket
+
+The socket is off unless you ask for it, and it exists only in daemon mode: the `serve --daemon` flag path, or an `up` server conf. It binds **before** the listener starts serving, so it is present exactly when sessions can be, and a bind failure fails daemon startup rather than announcing a daemon nobody can query.
+
+Flag path:
+
+```bash
+burrow serve --daemon --handshake v2 --addr 0.0.0.0:9000 \
+  --client-key-file /etc/burrow/clients.json \
+  --server-key-file /etc/burrow/server.key \
+  --status-socket /run/burrow.sock
+```
+
+Conf path — one optional key in the server conf's `[Daemon]` section (the same block shown in [The conf file](#the-conf-file)):
+
+```ini
+[Daemon]
+Listen = 0.0.0.0:9000
+ClientKeyFile = /etc/burrow/clients.json
+ServerKeyFile = /etc/burrow/server.key
+StatusSocket = /run/burrow.sock
+```
+
+What the socket does:
+
+| Situation | Behavior |
+|---|---|
+| `--status-socket` without `--daemon` | `--status-socket requires --daemon`, checked before anything binds, so a refused flag leaves no socket file behind |
+| File mode | `0600`, applied immediately after bind; the short window between bind and chmod carries the umask default |
+| Path exists and something is listening | startup fails with `status socket "/run/burrow.sock" already in use` — another daemon owns that socket, and taking it over would silently split status traffic |
+| Path exists and nothing is listening | the file is stale (a `kill -9`ed daemon, a stray `touch`): the next start dials it, the dial fails, the file is removed, and the bind proceeds. No manual cleanup after a hard kill |
+| Path longer than 108 bytes | `status socket path "<p>" too long (<n> bytes, max 108)` — Linux's `sun_path` limit, reported as a clear message instead of a raw syscall error |
+| The protocol | no request parsing: accept → exactly one newline-terminated JSON document → EOF. Concurrent readers are fine; each gets a whole document |
+| During and after shutdown | the socket keeps answering through the entire drain window, with `state=draining` session rows; when the daemon exits (clean, or after a drain-then-force) the listener closes and the socket file is removed |
+
+### `burrow status`
+
+```bash
+burrow status /run/burrow.sock
+burrow status --json /run/burrow.sock | jq '.sessions[] | {client, plane, state, sent}'
+```
+
+The default output is a `text/tabwriter` table, one row per live session. This is the transcript the CLI golden test pins, verbatim:
+
+```
+burrow daemon 127.0.0.1:20600 handshake=v2 policy=aesgcm clients=2/64 uptime=1h16m7s fingerprint=abababababababababababababababababababababababababababababababababababababababababababababababab
+keyring: /etc/burrow/clients.json (5 clients, sha256 cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd)
+CLIENT  ID  PLANE    STATE   REMOTE             AGE   REKEYS  SENT  RECV  DROPPED
+alice   s3  packets  active  203.0.113.7:52112  2m3s  1       120   98    2
+-       s5  stdio    active  203.0.113.9:40123  40s   0       -     -     -
+```
+
+Reading it:
+
+- The summary line is the daemon itself: what it listens on (the single address, or the pool joined exactly as the `daemon serving pool …` startup line joins it), the handshake, the policy, `clients=<current>/<max>`, uptime, and the server identity fingerprint — empty on a v1 daemon, which has no identity key.
+- The `keyring` line names the file the daemon loaded, how many clients it holds, and `sha256 <hex>`: the SHA-256 of the **exact ring bytes the daemon accepted**. It prints `keyring: none` (JSON `null`) for a daemon with no ring — a v1 flag-path daemon.
+- `AGE` is the session's age in `time.Duration` form, derived from its start time. There is no per-packet activity clock, so age is all the daemon reports.
+- `SENT`/`RECV`/`DROPPED` are packet-plane counters. A `plane=stdio` row prints `-` in all three, and its JSON omits `sent`/`recv`/`dropped` entirely rather than zero-filling them.
+- `CLIENT` prints `-` when the client id is empty — a legacy v1 session, which carries no identity (JSON `auth` is `""` for the same reason).
+- Rows are ordered oldest-first (`startedAt` ascending). `STATE` is `active`, or `draining` while the daemon is shutting down and the socket still answers.
+
+A v1 daemon with no key ring has no fingerprint and no ring to name, and an empty registry prints the header with no rows (the form the CLI golden test pins for that case):
+
+```
+burrow daemon 127.0.0.1:20600 handshake=v1 policy=plain clients=2/0 uptime=1h16m7s fingerprint=
+keyring: none
+CLIENT  ID  PLANE  STATE  REMOTE  AGE  REKEYS  SENT  RECV  DROPPED
+```
+
+The `draining` state is what the socket answers with after `SIGTERM`, live from a daemon asked to shut down while a stdio session was still up:
+
+```
+CLIENT  ID                                PLANE  STATE     REMOTE  AGE  REKEYS  SENT  RECV  DROPPED
+alice   47b09e3625fdb39c7361c274161fd2d3  stdio  draining  @       1s   0       -     -     -
+```
+
+`--json` writes the daemon's bytes verbatim — the form for scripts and `jq`. The document is `version: 1`:
+
+| Field | Notes |
+|---|---|
+| `version` | always `1` |
+| `fingerprint` | server identity fingerprint; `""` when the daemon has no identity key |
+| `listening`, `handshake`, `policy` | the same values as the summary line |
+| `maxClients`, `clients` | the cap (`0` = unlimited) and the current registry count; a draining session still holds its slot until it leaves |
+| `startedAt`, `uptimeSeconds` | daemon start (RFC3339 UTC) and uptime |
+| `keyring` | `{"path": "...", "clients": <n>, "sha256": "<hex of the accepted bytes>"}`, or `null` with no ring |
+| `sessions[]` | `id`, `client`, `remote`, `plane` (`packets` or `stdio`), `policy`, `state`, `auth`, `startedAt`, `ageSeconds`, `rekeys` — plus `sent`, `recv`, `dropped` on `plane=packets` rows only |
+
+Security: the socket is unauthenticated apart from its `0600` mode. Anything that can open it — same uid, or root — sees client ids, peer addresses, and traffic counters. There is no access control beyond the file mode.
+
+A failing `status` exits 1, and its message arrives after burrow's usual `burrow:` error prefix:
+
+- `burrow: status: cannot reach daemon at "/run/burrow.sock": <err>` — wrong path, or the daemon is not running (this also covers a socket file left behind by a `kill -9`ed daemon: it dials, nothing answers)
+- `burrow: status: daemon sent an unreadable document: <err>` — the socket answered with something that is not the version 1 document
+- `burrow: status: daemon response too large` — the answer exceeded the 4 MiB read cap; the cap applies to `--json` too, because it is a read limit, not a rendering one
+
+### Reloading the key ring with `SIGHUP`
+
+Edit `/etc/burrow/clients.json` and send `SIGHUP` to the daemon. It re-reads the ring from the path it loaded at start (`--client-key-file`, or `[Daemon].ClientKeyFile` on the conf path). No restart, no dropped session.
+
+- **New sessions only.** A new connection authenticates against the new ring and takes its `tun_ip`/`tun6_ip` from it. Sessions already running keep the ring generation they authenticated with: they are never re-authenticated, never dropped, and a rekey on an old session still succeeds after its entry changed.
+- **A removed client is not evicted** — a documented limitation. Its live session runs until it ends on its own terms and keeps its `tun_ip`/`tun6_ip` claim until it closes, so revocation takes effect on that client's next connection. Forced revoke (lifecycle-policy eviction) is a later idea, not this phase.
+- **A broken edit cannot kill the daemon.** Malformed JSON, a duplicate `tun_ip`/`tun6_ip`, an unreadable or missing file: the running ring stays in place, the daemon keeps serving and authenticating with it, and the failure is one log line. Fix the file and send `SIGHUP` again.
+- **No ring configured** (a v1 flag-path daemon): `SIGHUP` is a no-op that logs the skipped line and the daemon stays up.
+- **Daemon mode only.** `SIGHUP` is registered by the three daemon paths (`serve --daemon`, `serve --daemon --handshake v2`, and the `up` server conf); every other command — a one-shot `serve`, `dial`, a client `up` — keeps Go's default disposition, where `SIGHUP` terminates. `SIGINT`/`SIGTERM` handling is unchanged everywhere.
+- **The server identity key is not reloaded.** `ServerKeyFile`/`--server-key-file` rotation stays redeploy-and-restart on the daemon and on every client's pin (Phase R). Only the client ring is hot.
+- A `SIGHUP` that lands during the drain window may still reload; it is harmless (there are no new sessions left to serve) and it is logged.
+
+The three lines a reload logs, as pinned by the tests:
+
+```
+daemon keyring reloaded path=/etc/burrow/clients.json clients=2 sha256=<64 hex>
+daemon keyring reload failed path=/etc/burrow/clients.json: auth: parse key ring: unexpected end of JSON input
+daemon keyring reload skipped: no key ring configured
+```
+
+Everything after `: ` on a failure line is the same error text `serve` would have printed at startup for the same bytes, so a line you already know how to read is the only thing that changes. `sha256=` on the success line — 64 lowercase hex characters — is the tie between the log and reality: it is the same value `burrow status` prints on its `keyring` line, so the daemon's journal (`journalctl -u <daemon-unit> | grep keyring`) plus `burrow status` tell you exactly which bytes are live and when they changed — after a restart, too, since the startup load computes the same hash and reports it in the document.
+
+Recipe:
+
+```bash
+burrow identity-keygen --id carol --out /etc/burrow/carol.key --public-key-file /etc/burrow/carol.pub
+# add carol's public key hex to /etc/burrow/clients.json, then:
+kill -HUP "$(pidof burrow)"                    # or: systemctl kill -s SIGHUP <daemon-unit>
+burrow status /run/burrow.sock | sed -n 2p     # keyring line: new sha256, clients=6
+```
+
 ## Seed sources
 
 `seed-source` writes a 32-byte seed file (mode 0600) and, optionally, a JSON evidence record. The seed material is never logged.
@@ -807,6 +947,7 @@ Zero disables a timeout. `--dial-timeout` bounds the pool attempt, not the sessi
 - QKD keys are one per session and zeroized after the seed is derived.
 - v2 server identity (Phase R): a pinned client verifies the server's Ed25519 proof over the session transcript before the tunnel handshake and fails closed on mismatch; an unpinned `dial` only checks self-consistency and logs `server identity=unpinned fingerprint=...` — treat it as unauthenticated.
 - The evidence record and logs name the source, method, key ID, and fingerprint. They never name the seed.
+- The daemon's status socket (Phase T) is unauthenticated apart from its `0600` mode: anyone who can open it — same uid, or root — reads client ids, peer addresses, and traffic counters. It never exposes seed or key material; the key-ring `sha256` is a change marker, not a secret.
 - `plain` ignores the seed for the cipher and uses a zero MAC key; two `plain` peers with different seeds still handshake.
 
 ## Library usage
@@ -881,6 +1022,14 @@ material, err := kme.FetchKey(ctx, keyID)
 | `address mismatch: conf <a6>, server assigned <b6>` | the client conf's `Address6` disagrees with the ring's `tun6_ip`; make them equal or drop the override |
 | IPv6 never applied although the daemon has `Address6` | per-client opt-in: this client's ring entry has no `tun6_ip`, so the record shows `ip6=none prefix6=none` |
 | v6 default route taken without pinning the endpoint | by design when the endpoint is IPv4 or a name; the v4 guard keeps the tunnel path out of the tunnel (see [IPv6 dual-stack](#ipv6-dual-stack)) |
+| `status socket "/run/burrow.sock" already in use` at daemon startup | another daemon is live on that path (the startup dial answered). Point `--status-socket`/`[Daemon].StatusSocket` at a different path, or stop the other daemon. A file left by a `kill -9`ed daemon is *not* this error — a path that refuses the dial is removed and re-bound at the next start |
+| `--status-socket requires --daemon` | the status socket only exists on the daemon paths; add `--daemon`, or drop the flag. Nothing binds before this check, so no socket file is left behind |
+| `status: cannot reach daemon at "<path>": ...` | wrong socket path, or the daemon is not running, or a stale socket file from a `kill -9` that nothing has replaced yet. Check the path against the daemon's `--status-socket`/`[Daemon].StatusSocket`, and that the process is up |
+| `status: daemon sent an unreadable document` / `status: daemon response too large` | something other than a burrow daemon answered that path (a stray `socat`/`nc` listener, a recycled socket), or the answer passed the 4 MiB read cap |
+| `daemon keyring reload failed path=<p>: <err>` after `SIGHUP` | the edit is bad (unreadable file, malformed JSON, duplicate or invalid `tun_ip`/`tun6_ip`) or the daemon cannot read it. **The daemon stayed up and is still running the previous ring** — `burrow status` shows which: its `keyring` line still prints the old `sha256`, and `status socket` clients keep authenticating. reproduce it offline with `up --dry-run <server.conf>`, which loads and validates the ring before it prints anything, or read it off the daemon's journal line; check the file's permissions and ownership for the daemon's user, fix it, and send `SIGHUP` again |
+| `burrow status` prints a `sha256` you do not recognize | the daemon is running bytes that are not your current file — you edited without `SIGHUP`, or the file changed after the reload. Compare `sha256sum /etc/burrow/clients.json` with the `keyring` line; `reload skipped: no key ring configured` in the journal means this daemon has no ring to reload |
+| `daemon keyring reload skipped: no key ring configured` | expected on a v1 daemon (no `--client-key-file`); `SIGHUP` is a no-op there and the daemon is fine |
+| A client you removed from the ring is still connected | by design: reload is new-sessions-only, so an existing session runs to its own end and keeps its `tun_ip`/`tun6_ip` (see [Reloading the key ring with SIGHUP](#reloading-the-key-ring-with-sighup)) |
 
 ## More documentation
 
@@ -896,3 +1045,4 @@ material, err := kme.FetchKey(ctx, keyID)
 - `SPEC-Q.md`: automated interface configuration (`up`/`down`, conf files, network-info record) design and acceptance criteria.
 - `SPEC-R.md`: server identity (pinned Ed25519 proof in the v2 exchange) design and acceptance criteria.
 - `SPEC-S.md`: IPv6 dual-stack (key-ring `tun6_ip`, 28-byte v2 record, family-switch demux, `Address6`/`AllowedIPs6`) design and acceptance criteria.
+- `SPEC-T.md`: operability (status control socket, `burrow status`, `SIGHUP` key-ring reload, close-line `duration=`) design and acceptance criteria.
