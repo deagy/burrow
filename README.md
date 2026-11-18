@@ -64,7 +64,9 @@ A running daemon can be inspected and reconfigured without restarting it (Phase 
 in the server conf — binds a Unix control socket that answers every connection with
 exactly one JSON status document, and `burrow status /run/burrow.sock` renders it as a
 table (`--json` passes the daemon's bytes through for `jq`), while `SIGHUP` re-reads the
-client key ring so adding or revoking a client needs no restart and drops no session.
+client key ring so adding a client needs no restart and drops no session — and removing one
+revokes it: the reload force-closes that client's live sessions with
+`state=evicted reason=key removed from ring` (Phase V).
 A row reads `alice s3 packets active 203.0.113.7:52112 2m3s 1 120 98 2`, and session
 close lines now end with `duration=<n>s`; the wire is untouched. See "Status and reload"
 in `USAGE.md` and `SPEC-T.md`.

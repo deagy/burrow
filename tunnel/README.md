@@ -425,7 +425,10 @@ err := tunnel.ServeContext(ctx, "tcp", "127.0.0.1:9000", "aesgcm", seed,
 ```
 
 `ServePoolContext` takes the same handler; pass the pool members instead of a single
-address.
+address. History: `burrow serve --daemon` ran on these seeded loops behind a
+`--handshake v1` flag until Phase V removed that unauthenticated daemon mode, so the CLI
+daemon now runs on the raw helpers below; the loops stay part of the package API for
+callers that bring their own shared seed.
 
 ## Raw serve and dial helpers (Phase N)
 

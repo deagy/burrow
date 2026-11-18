@@ -3,7 +3,7 @@ type: usage-guide
 project: burrow
 created: 2026-11-16
 updated: 2026-11-18
-status: current through Phase T (`SPEC-T.md`)
+status: current through Phase V (`SPEC-V.md`)
 tags: ["#burrow", "#usage", "#cli", "#qkd", "#pqc", "#tunnel"]
 ---
 
@@ -79,7 +79,7 @@ Both sides need the same policy and the same seed. `serve` listens, `dial` conne
 | PQC shared secret | `burrow seed-source --source pqc` | ML-KEM-1024 |
 | Hybrid | `burrow seed-source --source hybrid` | QKD + PQC through HKDF |
 
-`serve` and `dial` never fetch QKD or PQC material themselves. They read a seed file produced by `seed-source`.
+`serve` and `dial` never fetch QKD or PQC material themselves. They read a seed file produced by `seed-source`. That is the one-shot stdio path: an authenticated session (`serve --daemon`, or a `dial` with an identity) takes its seed from the per-session exchange and rejects `--seed`, `--seed-file`, and `SEED_ENV` outright.
 
 ## Choose a policy
 
@@ -136,8 +136,13 @@ Rules:
 once, keeps its listeners open, and shuts down gracefully.
 
 ```bash
-./burrow serve --daemon --addr 127.0.0.1:9000 --policy aesgcm --seed-file seed.bin
+./burrow serve --daemon --addr 127.0.0.1:9000 \
+  --client-key-file clients.json --server-key-file /etc/burrow/server.key
 ```
+
+A daemon is always authenticated: `serve --daemon` requires `--client-key-file` and
+`--server-key-file`, and rejects `--seed`, `--seed-file`, and `SEED_ENV` (see
+[Authenticated sessions](#authenticated-sessions-v2)).
 
 | Flag | Default | Meaning |
 |---|---|---|
@@ -171,6 +176,8 @@ Without `--daemon`, `serve` is unchanged: one connection, one session, then exit
 
 `serve --daemon` is the authenticated daemon: the client proves an Ed25519 identity (Phase N, done and gate-verified) and the server proves a pinned Ed25519 identity key (Phase R, `SPEC-R.md`). Phase V removed the legacy `--handshake` flag: a daemon is always authenticated. The one-shot (non-`--daemon`) `serve`/`dial` stdio path keeps its legacy seed-protocol behavior.
 
+The two planes differ in what they authenticate, and there is no middle ground. The one-shot stdio `serve`/`dial` pair runs on a seed both sides hold in advance: there is no identity exchange, no server proof, and no key negotiation — a peer that has the seed *is* the peer, and nothing on the wire says more than that. `otp` and `plain` add no integrity on top of that: `otp` is XOR with a derived pad and `plain` is the identity transform, so under both the frame opcode is cleartext and an on-path attacker can flip or replay frames without either side noticing (`aesgcm` is the only policy that authenticates every byte it carries).
+
 | Flag | Default | Meaning |
 |---|---|---|
 | `--experimental` | off | allow `otp`/`plain` on authenticated sessions |
@@ -181,13 +188,16 @@ Without `--daemon`, `serve` is unchanged: one connection, one session, then exit
 | `--identity-file PATH` | — | 32-byte Ed25519 private seed; required for an authenticated `dial` |
 | `--server-key PATH` | — | pinned server identity public key; optional for an authenticated `dial` |
 
-Rules:
+Rules (each is a validator in `runTunnel`, run before any network I/O). The quoted text below is the validator's message; these errors carry the `burrow: ` prefix inside themselves, so the terminal line reads `burrow: burrow: <message>`:
 
-- An authenticated `dial` is inferred from `--client-id` and `--identity-file`; a `dial` without them stays a legacy stdio dial.
-- `serve --daemon` requires `--server-key-file`; the requirement is checked at startup, before the listener binds, so a missing key never leaves a half-started daemon (see [Server identity](#server-identity)).
-- Auth flags supplied to a one-shot `serve` are an error, so a legacy peer cannot silently ignore them.
-- Authenticated sessions default to `aesgcm` when `--policy` is not set. Explicit `otp` or `plain` requires `--experimental`.
-- Authenticated sessions reject `--seed`, `--seed-file`, and `SEED_ENV`; the session seed comes from the exchange, not a static seed.
+- A session is authenticated when `--daemon` is set, or the side supplies `--client-key-file`, `--client-id`, or `--identity-file`; a `dial` with none of them stays a legacy stdio dial.
+- An authenticated `dial` needs both halves of the client identity: without `--client-id` it fails with `authenticated dial requires --client-id`, without `--identity-file` with `authenticated dial requires --identity-file`.
+- `serve --daemon` requires `--client-key-file` and `--server-key-file` (`serve --daemon requires --client-key-file`, `serve --daemon requires --server-key-file`); the requirement is checked before the listener binds, so a missing key never leaves a half-started daemon (see [Server identity](#server-identity)).
+- Auth flags on a one-shot `serve` are an error, so a legacy peer cannot silently ignore them: `auth flags (--client-key-file, --client-id, --identity-file) require --daemon`.
+- The server-identity flags name themselves: `--server-key-file requires --daemon` on a one-shot `serve`, and `--server-key requires --client-id and --identity-file` on an unauthenticated `dial`.
+- Authenticated sessions default to `aesgcm` when `--policy` is not set. An explicit `otp` or `plain` fails with `policy "otp" requires --experimental with authenticated sessions` until `--experimental` is given.
+- Authenticated sessions reject a static seed: `--seed is not allowed with authenticated sessions`, likewise `--seed-file` and `SEED_ENV`; the session seed comes from the exchange.
+- The five lifecycle flags (`--rekey`, `--keepalive`, `--dead-timeout`, `--rekey-max`, `--idle-timeout`) also require an authenticated session: `lifecycle flags require authenticated sessions (--rekey --keepalive --dead-timeout --rekey-max --idle-timeout)`.
 - `--auth-timeout` must be non-negative.
 
 ### Client identity and the server key ring
@@ -261,7 +271,7 @@ Client:
 
 An unknown client ID, a bad signature, a tampered ciphertext, or a malformed field fails closed. The daemon keeps serving, and a rejected client does not consume a `--max-clients` slot. Session logs carry the session ID, client ID, method `mlkem-1024`, and the SHA-384 fingerprint of the ephemeral server key, plus one `server identity=...` line per session; they never carry the seed. The per-session evidence record adds `client_id`.
 
-The server's identity is authenticated under Phase R: a pinned client (and every conf-path client) refuses a session whose server proof does not match its pin, before the tunnel handshake (see [Server identity](#server-identity)). A flag-path `dial` without `--server-key` still has no server authentication beyond self-consistency and the unpinned log line. Revocation remains a later milestone.
+The server's identity is authenticated under Phase R: a pinned client (and every conf-path client) refuses a session whose server proof does not match its pin, before the tunnel handshake (see [Server identity](#server-identity)). A flag-path `dial` without `--server-key` still has no server authentication beyond self-consistency and the unpinned log line. Revoking a client is a key-ring edit plus `SIGHUP`: the reload authenticates new sessions against the new ring and evicts the removed client's live sessions (Phase V; see [Reloading the key ring with SIGHUP](#reloading-the-key-ring-with-sighup)). There is still no revocation protocol and no per-client expiry.
 
 ## VPN / packet plane
 
@@ -721,17 +731,17 @@ alice   s3  packets  active  203.0.113.7:52112  2m3s  1       120   98    2
 
 Reading it:
 
-- The summary line is the daemon itself: what it listens on (the single address, or the pool joined exactly as the `daemon serving pool …` startup line joins it), the handshake, the policy, `clients=<current>/<max>`, uptime, and the server identity fingerprint — empty on a v1 daemon, which has no identity key.
+- The summary line is the daemon itself: what it listens on (the single address, or the pool joined exactly as the `daemon serving pool …` startup line joins it), the handshake (always `v2` — Phase V removed the flag that used to make this field vary), the policy, `clients=<current>/<max>`, uptime, and the server identity fingerprint, which is empty only in the defensive no-identity case (every daemon path requires `--server-key-file`).
 - The `keyring` line names the file the daemon loaded, how many clients it holds, and `sha256 <hex>`: the SHA-256 of the **exact ring bytes the daemon accepted**. It prints `keyring: none` (JSON `null`) for a daemon that holds no ring; since Phase V every daemon path loads one, so this is the defensive case only.
 - `AGE` is the session's age in `time.Duration` form, derived from its start time. There is no per-packet activity clock, so age is all the daemon reports.
 - `SENT`/`RECV`/`DROPPED` are packet-plane counters. A `plane=stdio` row prints `-` in all three, and its JSON omits `sent`/`recv`/`dropped` entirely rather than zero-filling them.
-- `CLIENT` prints `-` when the client id is empty — a legacy v1 session, which carries no identity (JSON `auth` is `""` for the same reason).
+- `CLIENT` prints `-` when the session carries no client id (JSON `auth` is `""` for the same reason). Every session the authenticated daemon admits has one, so `-` appears only in the pinned no-identity fixture rows below.
 - Rows are ordered oldest-first (`startedAt` ascending). `STATE` is `active`, or `draining` while the daemon is shutting down and the socket still answers.
 
-A v1 daemon with no key ring has no fingerprint and no ring to name, and an empty registry prints the header with no rows (the form the CLI golden test pins for that case):
+The no-ring/no-identity form the same CLI golden test pins — a synthetic snapshot with an empty registry, since a live Phase V daemon always has a ring and an identity key — prints the header with no rows:
 
 ```
-burrow daemon 127.0.0.1:20600 handshake=v1 policy=plain clients=2/0 uptime=1h16m7s fingerprint=
+burrow daemon 127.0.0.1:20600 handshake=v2 policy=plain clients=2/0 uptime=1h16m7s fingerprint=
 keyring: none
 CLIENT  ID  PLANE  STATE  REMOTE  AGE  REKEYS  SENT  RECV  DROPPED
 ```
@@ -748,8 +758,8 @@ alice   47b09e3625fdb39c7361c274161fd2d3  stdio  draining  @       1s   0       
 | Field | Notes |
 |---|---|
 | `version` | always `1` |
-| `fingerprint` | server identity fingerprint; `""` when the daemon has no identity key |
-| `listening`, `handshake`, `policy` | the same values as the summary line |
+| `fingerprint` | server identity fingerprint; `""` only in the defensive no-identity case (every daemon path requires `--server-key-file`) |
+| `listening`, `handshake`, `policy` | the same values as the summary line; `handshake` is the constant `"v2"` since Phase V removed the mode the flag used to select (the schema version stays `1` and the field set is unchanged) |
 | `maxClients`, `clients` | the cap (`0` = unlimited) and the current registry count; a draining session still holds its slot until it leaves |
 | `startedAt`, `uptimeSeconds` | daemon start (RFC3339 UTC) and uptime |
 | `keyring` | `{"path": "...", "clients": <n>, "sha256": "<hex of the accepted bytes>"}`, or `null` with no ring |
@@ -783,6 +793,28 @@ daemon keyring reload failed path=/etc/burrow/clients.json: auth: parse key ring
 ```
 
 Everything after `: ` on a failure line is the same error text `serve` would have printed at startup for the same bytes, so a line you already know how to read is the only thing that changes. `sha256=` on the success line — 64 lowercase hex characters — is the tie between the log and reality: it is the same value `burrow status` prints on its `keyring` line, so the daemon's journal (`journalctl -u <daemon-unit> | grep keyring`) plus `burrow status` tell you exactly which bytes are live and when they changed — after a restart, too, since the startup load computes the same hash and reports it in the document.
+
+Worked example — revoking a client (the shape `TestKeyRingReloadEvictsClientProcess` pins). The daemon serves `alice` and `bob`. Remove alice's entry from `/etc/burrow/clients.json` and send `SIGHUP`:
+
+```bash
+# clients.json now holds bob only
+kill -HUP "$(pidof burrow)"
+```
+
+The daemon logs the reload line, then alice's close line — the state field reads `evicted` and the reason is appended at line end:
+
+```
+daemon keyring reloaded path=/etc/burrow/clients.json clients=1 sha256=<64 hex>
+session=<session id> client=alice policy=aesgcm auth=mlkem-1024 fingerprint=<64 hex> state=evicted rekeys=<n> duration=<n>s reason=key removed from ring
+```
+
+What each side does next:
+
+- **The evicted client exits clean, not truncated.** The daemon releases the session with the authenticated EOF frame (a raw transport death would read as truncation), so alice's `burrow dial` sees the same end class as any peer-side close: stdout hits EOF and the process exits **0** with no `state=` line of its own. Under the exit-code contract a non-zero exit means the transport died, and it didn't — the operator closed it.
+- **The daemon stays up.** Its status row for alice disappears (`burrow status` prints one row less), alice's `tun_ip`/`tun6_ip` claim is released for reassignment, and a fresh dial from alice is refused from this moment: her id is no longer in the ring.
+- **`bob` notices nothing.** His session keeps the ring generation he authenticated against, his close line is byte-identical to any other session's, and a reload that removes nobody logs nothing beyond the single reload line.
+
+On the packet plane the eviction is identical (the same seam serves both): the evicted session's `plane=packets` close line carries `state=evicted` in the state field and the same ` reason=key removed from ring` appended at line end, after its counters.
 
 Recipe:
 
@@ -898,7 +930,7 @@ burrow seed-source --source pqc \
   --out seed.bin --evidence-file evidence.json
 ```
 
-The public key, private key, and ciphertext are exchanged out of band. `--fingerprint` is a key pin, not an authenticator: the client refuses to encapsulate against a public key whose SHA-384 hex does not match. The property that buys is confidentiality of the shared secret against a peer that follows the protocol, and nothing more — the ciphertext channel itself is unauthenticated. Anyone who can write `--ciphertext-file` can substitute a ciphertext, decapsulating a foreign ciphertext yields a different secret with no error (ML-KEM implicit rejection), and neither the fingerprint nor the encapsulation puts an integrity or authenticity tag on the seed payload. The integrity that does exist lives in the tunnel: under `aesgcm` the AEAD tag covers every stream byte, so a mismatched seed shows up as a session that will not come up rather than as silent corruption. Under `otp` and `plain` there is no tag, so carry the ciphertext over a channel you already trust.
+The public key, private key, and ciphertext are exchanged out of band, and the seed file they produce feeds the one-shot stdio paths (`serve`/`dial` with `--seed-file`). `--fingerprint` is a key pin, not an authenticator: the client refuses to encapsulate against a public key whose SHA-384 hex does not match. The property that buys is confidentiality of the shared secret against a peer that follows the protocol, and nothing more — the ciphertext channel itself is unauthenticated. Anyone who can write `--ciphertext-file` can substitute a ciphertext, decapsulating a foreign ciphertext yields a different secret with no error (ML-KEM implicit rejection), and neither the fingerprint nor the encapsulation puts an integrity or authenticity tag on the seed payload. The integrity that does exist lives in the tunnel: under `aesgcm` the AEAD tag covers every stream byte, so a mismatched seed shows up as a session that will not come up rather than as silent corruption. Under `otp` and `plain` there is no tag, so carry the ciphertext over a channel you already trust. That documented channel requirement *is* the control here: the full-codebase review `REVIEW-2026-11-18` recorded the unauthenticated ciphertext boundary as an accepted low, and Phase V (ruling D-V5) re-affirmed it rather than adding a tag key an attacker with write access to the same directory could rewrite alongside the ciphertext.
 
 ### Hybrid: QKD + PQC
 
@@ -1036,9 +1068,8 @@ material, err := kme.FetchKey(ctx, keyID)
 | `status: cannot reach daemon at "<path>": ...` | wrong socket path, or the daemon is not running, or a stale socket file from a `kill -9` that nothing has replaced yet. Check the path against the daemon's `--status-socket`/`[Daemon].StatusSocket`, and that the process is up |
 | `status: daemon sent an unreadable document` / `status: daemon response too large` | something other than a burrow daemon answered that path (a stray `socat`/`nc` listener, a recycled socket), or the answer passed the 4 MiB read cap |
 | `daemon keyring reload failed path=<p>: <err>` after `SIGHUP` | the edit is bad (unreadable file, malformed JSON, duplicate or invalid `tun_ip`/`tun6_ip`) or the daemon cannot read it. **The daemon stayed up and is still running the previous ring** — `burrow status` shows which: its `keyring` line still prints the old `sha256`, and `status socket` clients keep authenticating. reproduce it offline with `up --dry-run <server.conf>`, which loads and validates the ring before it prints anything, or read it off the daemon's journal line; check the file's permissions and ownership for the daemon's user, fix it, and send `SIGHUP` again |
-| `burrow status` prints a `sha256` you do not recognize | the daemon is running bytes that are not your current file — you edited without `SIGHUP`, or the file changed after the reload. Compare `sha256sum /etc/burrow/clients.json` with the `keyring` line; `reload skipped: no key ring configured` in the journal means this daemon has no ring to reload |
-| `daemon keyring reload skipped: no key ring configured` | expected on a v1 daemon (no `--client-key-file`); `SIGHUP` is a no-op there and the daemon is fine |
-| A client you removed from the ring is still connected | by design: reload is new-sessions-only, so an existing session runs to its own end and keeps its `tun_ip`/`tun6_ip` (see [Reloading the key ring with SIGHUP](#reloading-the-key-ring-with-sighup)) |
+| `burrow status` prints a `sha256` you do not recognize | the daemon is running bytes that are not your current file — you edited without `SIGHUP`, or the file changed after the reload. Compare `sha256sum /etc/burrow/clients.json` with the `keyring` line; the journal's `daemon keyring reloaded` lines tell you when it last changed |
+| A client you removed from the ring was disconnected on the next `SIGHUP` | by design (Phase V): removal is the revoke gesture, so the reload force-closes that client's live sessions with `state=evicted reason=key removed from ring`, and its `tun_ip`/`tun6_ip` is released. The client process ends clean (exit 0). Sessions of clients still in the ring run on untouched (see [Reloading the key ring with SIGHUP](#reloading-the-key-ring-with-sighup)) |
 
 ## More documentation
 
@@ -1059,3 +1090,6 @@ this repo.
 - `SPEC-R.md`: server identity (pinned Ed25519 proof in the v2 exchange) design and acceptance criteria.
 - `SPEC-S.md`: IPv6 dual-stack (key-ring `tun6_ip`, 28-byte v2 record, family-switch demux, `Address6`/`AllowedIPs6`) design and acceptance criteria.
 - `SPEC-T.md`: operability (status control socket, `burrow status`, `SIGHUP` key-ring reload, close-line `duration=`) design and acceptance criteria.
+- `SPEC-U.md`: post-review hardening (half-close survival, honest exit codes, accept-loop resilience, source-address binding, degenerate-key refusal, seedlayer truth, package split, CI) design and acceptance criteria.
+- `SPEC-V.md`: one authenticated handshake (v1 daemon mode removed), honest stdio exits, key-ring eviction on reload, and the accepted PQC ciphertext boundary.
+- `REVIEW-2026-11-18.md`: the full-codebase security and quality review that Phases U and V answer, including the accepted-low findings whose boundaries are documented above.
