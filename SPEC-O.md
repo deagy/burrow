@@ -68,6 +68,7 @@ server identity, IPv6, and automatic interface configuration remain later milest
 
 - No rekey, ratchet, keepalive, or heartbeat; long-lived sessions keep the Phase N session
   key until the lifecycle milestone adds rekey.
+  *(Superseded 2026-11-17: `SPEC-P.md` ships rekey + keepalive for v2 sessions.)*
 - No automatic interface addressing, routes, proxy ARP, or DNS: no netlink, and burrow
   itself runs no network binaries; automation is delegated to operator `--up-cmd` and
   `--down-cmd` scripts.

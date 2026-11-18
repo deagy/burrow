@@ -1,7 +1,7 @@
 ---
 created: 2026-11-17
 updated: 2026-11-17
-status: drafted — implementation pending approval
+status: done — shipped 2026-11-17 (see Traceability and Landed deviations)
 project: burrow
 phase: P
 parent: SPEC.md
@@ -231,19 +231,51 @@ Status is `verified` when the implementation exists and a PASS row is recorded.
 
 | AC | Tasks | Evidence row | Status |
 |---|---|---|---|
-| AC-P1 | T-P01, T-P03 | pending: `TestRekeyRoundTrip`, `TestRekeyUnderTraffic` | pending |
-| AC-P2 | T-P01, T-P03 | pending: `TestRekeySequence`, `TestRekeyRepeatedOTP` | pending |
-| AC-P3 | T-P01, T-P03 | pending: `TestRekeyStaleEpoch`, `TestRekeyDuplicateInit` | pending |
-| AC-P4 | T-P01, T-P03 | pending: `TestRekeyBadProof`, `TestRekeyBinderMismatch` | pending |
-| AC-P5 | T-P01, T-P03 | pending: `TestRekeyAskPath`, `TestPingPongInline` | pending |
-| AC-P6 | T-P02, T-P03 | pending: `TestRekeyStdioTransparency`, `TestTunRekeyUnderTraffic` | pending |
-| AC-P7 | T-P02, T-P03 | pending: `TestRekeyTimer`, `TestRekeyAskEnforcement` | pending |
-| AC-P8 | T-P02, T-P03 | pending: `TestIdleTimeoutKeepsAlive`, `TestIdleTimeoutEvicts` | pending |
-| AC-P9 | T-P02, T-P03 | pending: `TestDeadTunnelDetection` | pending |
-| AC-P10 | T-P02, T-P03 | pending: `TestLifecycleFlagValidation` | pending |
-| AC-P11 | T-P02, T-P03 | pending: `TestRekeyLogs` | pending |
-| AC-P12 | T-P04 | pending: existing suites green under `-race` | pending |
-| AC-P13 | T-P04 | pending: final gate | pending |
+| AC-P1 | T-P01, T-P03 | PASS 2026-11-17: `TestRekeyRoundTrip`, `TestRekeyUnderTraffic` green `-race` (tunnel suite 5× full + targeted runs) | verified |
+| AC-P2 | T-P01, T-P03 | PASS 2026-11-17: `TestRekeySequence`, `TestRekeyRepeatedOTP` green `-race` | verified |
+| AC-P3 | T-P01, T-P03 | PASS 2026-11-17: `TestRekeyStaleEpoch`, `TestRekeyDuplicateInit` green `-race` | verified |
+| AC-P4 | T-P01, T-P03 | PASS 2026-11-17: `TestRekeyBadProof`, `TestRekeyBinderMismatch` green `-race` | verified |
+| AC-P5 | T-P01, T-P03 | PASS 2026-11-17: `TestRekeyAskPath`, `TestPingPongInline` green `-race`; pong is best-effort off-reader (see Landed deviations #4) | verified |
+| AC-P6 | T-P02, T-P03 | PASS 2026-11-17: `TestRekeyStdioTransparency`, `TestTunRekeyUnderTraffic` green `-race` (cmd/burrow ok 10.2s, downlink serialized; Phase O aliasing fixed separately) | verified |
+| AC-P7 | T-P02, T-P03 | PASS 2026-11-17: `TestRekeyTimer`, `TestRekeyAskEnforcement` green `-race` | verified |
+| AC-P8 | T-P02, T-P03 | PASS 2026-11-17: `TestIdleTimeoutKeepsAlive`, `TestIdleTimeoutEvicts` green `-race` | verified |
+| AC-P9 | T-P02, T-P03 | PASS 2026-11-17: `TestDeadTunnelDetection` green `-race` | verified |
+| AC-P10 | T-P02, T-P03 | PASS 2026-11-17: `TestLifecycleFlagValidation` green `-race` | verified |
+| AC-P11 | T-P02, T-P03 | PASS 2026-11-17: `TestRekeyLogs` green `-race` | verified |
+| AC-P12 | T-P04 | PASS 2026-11-17: full `go test -race -count=1 ./...` all packages ok | verified |
+| AC-P13 | T-P04 | PASS 2026-11-17: final gate — `gofmt -l .` empty, `go vet ./...` clean, race suite green, `make fuzz` (FuzzExpand, FuzzTunnelRoundTrip, FuzzControlFrame) all pass | verified |
+
+## Landed deviations
+
+Recorded during implementation; all wire-neutral relative to this spec.
+
+1. **`writeMu` released during the REPLY wait** (initiator holds it INIT→CONFIRM per
+   spec would deadlock the peer's reader on synchronous transports and single-reader
+   CLI processes; the cipher bridge already tolerates interleaved frames).
+2. **Two fresh per-direction ciphers per epoch** (`makeSessionCipher(seed)` for each
+   direction) instead of one shared cipher, fixing OTP keystream reuse across directions.
+3. **Lock order in `conn.go` data paths is `readMu`/`writeMu` first, `handshakeMu`
+   only for handoff checks** — the reverse of the handshake-time order, required so a
+   rotating writer cannot deadlock a blocked reader.
+4. **The reader goroutine never blocks on a transport write** (fixed 2026-11-17 under
+   fuzz-suite stress: `TestPingDuringRekeyNoDeadlock` hung intermittently, ~1 in 1200
+   runs, in a genuine two-parked-readers cycle — c1's reader writing pong inline while
+   c2's reader writing REPLY inline, each write waiting for the reader that stopped
+   reading; reachable on synchronous transports and on TCP when send buffers fill).
+   `answerPing` and `handleRekeyInit` now hand their writes to one-shot writer
+   goroutines serialized under `writeMu` (cipher-bridge order preserved: the one-shot
+   writer holds `writeMu` across write+switch; CONFIRM dispatch stays race-free by
+   wire causality plus the same-reader invariant). `Rekey` additionally arms the
+   transport write deadline from ctx for INIT and CONFIRM (`writeControlAt`), so a
+   stalled peer cannot park the CLI monitor goroutine past its 10 s ctx.
+5. **Phase O latent bug found by this phase's TUN test** (fixed, out of Phase P scope
+   but in the data path): `packet/server.go` `readTUN` reuses one read buffer and
+   `push` enqueued the aliased slice into the per-client queue, so a concurrent
+   downlink burst could overwrite a still-queued packet. `push` now enqueues an owned
+   copy; pinned by `TestServerTunQueueCopy` (mutation-checked: reverting the copy fails
+   the test).
+6. **`make fuzz` now runs `FuzzControlFrame`** (the Phase P fuzz target existed but
+   was never wired into the Makefile).
 
 ## Phase plan
 

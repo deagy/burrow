@@ -298,10 +298,10 @@ Set the device MTU to the same number as `--mtu` (1420 in the recipes below). bu
 Drops are counted per session: a full client queue, an oversized packet, a non-IPv4 packet, and an unroutable packet. A drop does not end the session. Each session logs one line when it closes:
 
 ```
-session=<id> client=<id> plane=packets sent=<n> recv=<n> dropped=<n> state=stopped
+session=<id> client=<id> plane=packets sent=<n> recv=<n> dropped=<n> state=stopped rekeys=<n>
 ```
 
-If drops from a full queue climb under bursty traffic, raise `--tun-queue`. There is no rekey or keepalive in this phase; a session keeps its session key until it ends.
+If drops from a full queue climb under bursty traffic, raise `--tun-queue`. The session key rotates during the session (see [Key rotation and liveness](#key-rotation-and-liveness)); the close line also carries `rekeys=<n>`, the number of completed key rotations.
 
 ### Manual recipe
 
@@ -357,6 +357,67 @@ Hook semantics:
 - Hook stdout and stderr go to burrow's stderr. burrow logs one line per hook in the form `hook=<up|down> tun=<name> exit=<n> duration=<d>`.
 - Hooks run with burrow's own uid and capabilities. Use `sudo` inside the hook if the commands need more.
 - Undo your address, route, and firewall changes in `--down-cmd` if you want a clean state.
+
+## Key rotation and liveness
+
+v2 sessions rotate their session keys and detect dead tunnels while they run (Phase P). All five flags below require `--handshake v2`; giving any of them on a v1 path is an error. The client is the only initiator of a rekey: the daemon asks, the client answers. A rekey is a short exchange on the control plane (10 s reply deadline); during it, packets in flight keep flowing on both ends.
+
+Client (`dial`):
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--rekey D` | `1h` | client rekey interval; `0` disables the timer, so keys rotate only on a server ask |
+| `--keepalive D` | `30s` | ping interval; `0` disables pings (and with them the derived dead timeout) |
+| `--dead-timeout D` | `0` | close the session when no frame arrives within this; `0` derives `3x --keepalive`, an explicit value must exceed it |
+
+Server (`serve --daemon`):
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--rekey-max D` | `1h` | ask a client to rekey when its key ages past this or passes 2^28 frames; evict at twice this age (`state=rekey-timeout`) |
+| `--idle-timeout D` | `0` | evict a session whose traffic and pings idle past this (`state=idle-timeout`); `0` disables eviction |
+
+What each clock measures:
+
+- The client pings every `--keepalive`; the daemon answers each ping with a pong. Pings are what keep the daemon's `--idle-timeout` clock from evicting a quiet-but-alive client. Pongs are what keep the client's `--dead-timeout` clock from declaring a dead tunnel.
+- The `--rekey` timer rotates keys on schedule. Even at `--rekey 0`, a daemon ask still triggers a rotation, so `--rekey 0` alone does not freeze the key.
+- `--dead-timeout 0` means "derive `3x --keepalive`", not "off". Both clocks are off only with `--keepalive 0 --dead-timeout 0`: no pings, no liveness detection, a silent tunnel stays open until one side's transport fails.
+- A rekey that fails for any non-trivial reason kills the session: the client logs `client=<id> state=rekey-failed` and closes. There is no soft abort and no automatic reconnect — run `dial` under a supervisor (see the systemd note below).
+- The daemon checks each session at most every 15 s, so asks and evictions fire within 15 s of crossing a threshold.
+
+A successful rekey logs one line on each side:
+
+```
+client=<id> rekey epoch=<n> reason=<timer|ask|frames> duration=<d>
+session=<id> client=<id> rekey epoch=<n> reason=ask duration=<d>
+```
+
+The daemon line appears only for rekeys it asked for; client-timer rekeys are logged by the client alone. The session close line carries the total as `rekeys=<n>`.
+
+`--idle-timeout` below `90s` (3x the default client keepalive) is usually a misconfiguration: a client pinging at the default 30 s can still be evicted as idle. The daemon warns once at startup when you set it that low.
+
+Recipes:
+
+```bash
+# long-lived keys: the client never rotates on its own; the daemon asks at 24h
+sudo ./burrow serve --daemon --handshake v2 ... --rekey-max 24h
+sudo ./burrow dial --handshake v2 ... --rekey 0
+
+# fast loss detection on an unreliable link
+sudo ./burrow dial --handshake v2 ... --keepalive 10s --dead-timeout 60s
+
+# fully manual: no rotations, no pings, no liveness clock
+sudo ./burrow dial --handshake v2 ... --rekey 0 --keepalive 0
+```
+
+Because a failed rekey or a liveness timeout ends `dial` instead of retrying, run the client under a supervisor:
+
+```ini
+[Service]
+ExecStart=/usr/local/bin/burrow dial --handshake v2 ...
+Restart=always
+RestartSec=5
+```
 
 ## Seed sources
 

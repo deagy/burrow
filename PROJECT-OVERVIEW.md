@@ -91,7 +91,8 @@ live sessions of a running daemon and enforces the client cap.
 at the cap, so an over-cap daemon refuses the connection instead of growing without
 bound. `SetDraining` moves every active session to `StateDraining` when shutdown
 starts. v2 sessions carry `ClientID` and `AuthMethod`, while v1 sessions carry only the
-remote address. Packet forwarding arrived in Phase O (`packet`); rekey remains a later milestone.
+remote address. Packet forwarding arrived in Phase O (`packet`); rekey and keepalive
+arrived in Phase P.
 
 ### `seedlayer` — optional QKD/PQC/hybrid seed sources
 
@@ -333,7 +334,8 @@ Work is tracked in `SPEC.md` (Phase A), `SPEC-B.md` (Phase B), `SPEC-D.md`
 (Phase D), `SPEC-E.md` (Phase E), `SPEC-F.md` (Phase F), `SPEC-G.md`
 (Phase G), `SPEC-H.md` (Phase H), `SPEC-I.md` (Phase I), `SPEC-J.md`
 (Phase J), `SPEC-K.md` (Phase K), `SPEC-L.md` (Phase L), `SPEC-M.md`
-(Phase M), `SPEC-N.md` (Phase N), and `SPEC-O.md` (Phase O). Current state:
+(Phase M), `SPEC-N.md` (Phase N), `SPEC-O.md` (Phase O), and `SPEC-P.md`
+(Phase P). Current state:
 
 - **Phase A — P0 hardening (done).** Frame-DoS fix (`readFrame` checks `length` before
   allocating), `gofmt` clean, `Conn` concurrency guard (split `readMu`/`writeMu`),
@@ -448,15 +450,36 @@ Work is tracked in `SPEC.md` (Phase A), `SPEC-B.md` (Phase B), `SPEC-D.md`
   `dial --handshake v2 --tun` move IPv4 packets between a Linux TUN device and the
   encrypted tunnel with destination-based demux, bounded per-client queues with counted
   drops, and operator `--up-cmd`/`--down-cmd` hooks. Addressing, routes, and NAT stay
-  with the operator. Rekey, keepalive, server identity, and IPv6 remain later milestones.
-  See `SPEC-O.md` and the VPN section of `USAGE.md`.
+  with the operator. Rekey and keepalive shipped in Phase P; server identity and IPv6
+  remain later milestones. See `SPEC-O.md` and the VPN section of `USAGE.md`.
+- **Phase P — session rekey and keepalive (done, shipped).**
+  Four control opcodes ride the existing frame codec (`0x02` rekey, `0x03` rekey-ask,
+  `0x04` ping, `0x05` pong), each authenticated under the keys in force. A rekey is a
+  fresh ephemeral ML-KEM-1024 round trip sealed under the old keys with HMAC-SHA-384
+  possession proofs of the new keys, so a derivation mismatch fails closed instead of
+  desynchronizing the stream; cipher switches happen only at frame boundaries. Five
+  v2-only flags drive it: `--rekey` (default `1h`) and `--keepalive` (default `30s`) on
+  `dial`, `--dead-timeout` (default `0`, derives `3x --keepalive`) on `dial`, and
+  `--rekey-max` (default `1h`) and `--idle-timeout` (default `0`, off) on
+  `serve --daemon`. The client is the only rekey initiator; the daemon asks at key age
+  past `--rekey-max` or a 2^28-frame budget and evicts at twice that age
+  (`state=rekey-timeout`) or on idle past `--idle-timeout`. Any rekey failure ends the
+  session (`state=rekey-failed`); there is no soft abort and no auto-reconnect. Completed
+  rotations log an epoch line on each side and total on the close line as `rekeys=<n>`.
+  v1 sessions are untouched. Final gate: `gofmt` clean, `go vet` clean,
+  `go test -race ./...` green, `make fuzz` exits 0. See `SPEC-P.md` and
+  "Key rotation and liveness" in `USAGE.md`.
 
 ### Known limits (not bugs, by design)
 
-- **One key per seed.** `aesgcm` derives its AES key from the seed only, so a frame
-  captured in one session decrypts in another on the same seed (no forward secrecy);
-  per-frame random nonces bound reuse to ~2³² frames/key. A per-connection rekey is a
-  Phase D non-goal.
+- **One key per seed — per session, and now per epoch.** `aesgcm` derives its AES key
+  from the seed only, so a frame captured in one session decrypts in another on the same
+  seed (no forward secrecy). v2 sessions carry a fresh ephemeral ML-KEM-1024 seed, and
+  Phase P rotates it: one key per epoch, rekeyed hourly or at 2^28 frames by default, so
+  the per-frame random 96-bit nonces stay far inside their birthday bound within any one
+  key window. A captured frame still decrypts in another session that shares a seed, and
+  rekey failure ends the session rather than retrying (see "Key rotation and liveness" in
+  `USAGE.md`).
 - **Opcode in the clear for plain/otp.** An on-path attacker can flip `opData`↔`opEOF`
   under `plain`/`otp`; the data itself is not authenticated. Under `aesgcm` the header
   and the EOF frame are authenticated, so a forged EOF is rejected.

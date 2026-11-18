@@ -51,6 +51,7 @@ This phase authenticates the **client**, not the server. Server identity, packet
 - No ML-DSA-87; Ed25519 is a stdlib identity signature and is not a CNSA signature.
 - No IP or packet forwarding, TUN, NAT, or routing (packet forwarding and TUN arrived in Phase O, see [SPEC-O.md](./SPEC-O.md)).
 - No heartbeat, reconnect, rekey ratchet, or anti-replay frame counter.
+  *(Superseded 2026-11-17: `SPEC-P.md` ships rekey and keepalive for v2 sessions; reconnect stays out of scope.)*
 - No revocation, enrollment database, or dynamic key-ring reload; the key ring is read at startup.
 - No UDP transport, config file beyond the key ring, metrics, or packaging.
 - No one-shot `serve --handshake v2`; v2 serving is daemon-only.

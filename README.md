@@ -9,7 +9,7 @@ The CLI (`cmd/burrow`) uses Cobra, a deliberate CLI-only dependency exception.
 
 This README covers the `expand` package. The repository also contains `otp`, `tunnel`,
 `daemon`, `seedlayer`, `etsi`, `auth`, `tun`, `packet`, and `cmd/burrow`; see `USAGE.md` for the CLI end to end, and
-`PROJECT-OVERVIEW.md`, `tunnel/README.md`, `SPEC-K.md`, `SPEC-L.md`, `SPEC-M.md`, `SPEC-N.md`, and `SPEC-O.md` for those packages.
+`PROJECT-OVERVIEW.md`, `tunnel/README.md`, `SPEC-K.md`, `SPEC-L.md`, `SPEC-M.md`, `SPEC-N.md`, `SPEC-O.md`, and `SPEC-P.md` for those packages.
 
 `burrow serve --daemon` runs the tunnel as a long-running multi-session daemon: it keeps
 its listeners open, serves many clients at once under a client cap, and shuts down
@@ -24,6 +24,14 @@ run the packet plane (Phase O): IPv4 packets move between a Linux TUN interface 
 encrypted tunnel, and the server routes them to clients by destination address. TUN is
 Linux-only, and the `tun` and `packet` packages are stdlib-only. Addressing, routes, and NAT
 stay with the operator; see the VPN section of `USAGE.md` and `SPEC-O.md`.
+
+v2 sessions rotate their session keys and detect dead tunnels while they run (Phase P):
+five v2-only flags — `--rekey` (default `1h`) and `--keepalive` (default `30s`) and
+`--dead-timeout` (default `0`, derives `3x --keepalive`) on `dial`, `--rekey-max`
+(default `1h`) and `--idle-timeout` (default `0`, off) on `serve --daemon` — with the
+client the only rekey initiator and each rotation a fresh sealed ML-KEM-1024 exchange;
+a failed rekey closes the session, so run `dial` under a supervisor that restarts it
+(see "Key rotation and liveness" in `USAGE.md`).
 
 ## Why
 
