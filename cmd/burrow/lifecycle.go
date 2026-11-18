@@ -1,0 +1,391 @@
+package main
+
+// lifecycle.go holds the Phase P CLI layer for session rekey and keepalive:
+// the five v2-only lifecycle flags and their validation, the rekey binder
+// composition shared by both ends, and the two session goroutines (the client
+// control loop and the daemon session monitor) that drive the tunnel/rekey
+// primitives. v1 sessions never start either goroutine: without v2 the
+// behavior is exactly what it was before Phase P.
+
+import (
+	"context"
+	"crypto/sha512"
+	"errors"
+	"fmt"
+	"io"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/deagy/burrow/tunnel"
+)
+
+// Flag defaults. The dead timeout derives 3x the effective keepalive interval
+// when it is unset, so only the keepalive default is a literal here.
+const (
+	defaultRekey                  = time.Hour
+	defaultKeepalive              = 30 * time.Second
+	defaultRekeyMax               = time.Hour
+	defaultClientKeepalive        = 30 * time.Second // reference for the --idle-timeout warning
+	rekeyRequestTimeout           = 10 * time.Second // spec constant, never a flag
+	rekeyFrameLimit        uint64 = 1 << 28          // frames in one key window that force a rekey
+	monitorTickCeiling            = 15 * time.Second // daemon monitor tick ceiling
+	minMonitorTick                = 10 * time.Millisecond
+)
+
+// lifecycleFlags carries the five v2-only lifecycle flags of one side plus
+// the Changed state of each. The rekey and rekey-max defaults are non-zero,
+// so the "lifecycle flags require --handshake v2" rule cannot test the
+// values: it needs the explicit-set state captured in the RunE closures.
+type lifecycleFlags struct {
+	// dial side.
+	rekey        time.Duration
+	rekeySet     bool
+	keepalive    time.Duration
+	keepaliveSet bool
+	deadTimeout  time.Duration
+	deadSet      bool
+
+	// serve --daemon side.
+	rekeyMax    time.Duration
+	rekeyMaxSet bool
+	idleTimeout time.Duration
+	idleSet     bool
+}
+
+// anySet reports whether any lifecycle flag was given explicitly.
+func (lf *lifecycleFlags) anySet() bool {
+	return lf.rekeySet || lf.keepaliveSet || lf.deadSet || lf.rekeyMaxSet || lf.idleSet
+}
+
+// validateLifecycle checks the lifecycle flags before any network I/O. The
+// v1 rejection mirrors the auth-flag rule in runTunnel: a lifecycle flag on
+// a v1 path would be silently ignored by a legacy peer, so it is an error.
+func validateLifecycle(mode string, handshake string, lf *lifecycleFlags) error {
+	if handshake == "v1" && lf.anySet() {
+		return fmt.Errorf("burrow: lifecycle flags require --handshake v2 (--rekey --keepalive --dead-timeout --rekey-max --idle-timeout)")
+	}
+	if lf.rekey < 0 || lf.keepalive < 0 || lf.deadTimeout < 0 || lf.rekeyMax < 0 || lf.idleTimeout < 0 {
+		return fmt.Errorf("burrow: lifecycle durations must be non-negative, got rekey=%s keepalive=%s dead-timeout=%s rekey-max=%s idle-timeout=%s",
+			lf.rekey, lf.keepalive, lf.deadTimeout, lf.rekeyMax, lf.idleTimeout)
+	}
+	// --dead-timeout must exceed the effective keepalive so a live peer that
+	// only answers pongs is never declared dead. A zero (unset or explicit)
+	// dead-timeout derives 3x the keepalive instead and cannot violate this.
+	if mode == "dial" && lf.deadTimeout > 0 && lf.keepalive > 0 && lf.deadTimeout <= lf.keepalive {
+		return fmt.Errorf("burrow: --dead-timeout %s must be greater than --keepalive %s", lf.deadTimeout, lf.keepalive)
+	}
+	return nil
+}
+
+// composeRekeyBinder builds the 32-byte rekey binder both ends must agree on:
+// SHA-384("burrow:rekey:v1:binder" || ServerKeyFingerprint || ClientID || Mode)
+// truncated to the 32 bytes the tunnel binder field holds. The three identity
+// fields come from the auth Session and survive auth.Zeroize.
+func composeRekeyBinder(serverKeyFingerprint, clientID, mode string) []byte {
+	h := sha512.New384()
+	h.Write([]byte("burrow:rekey:v1:binder"))
+	h.Write([]byte(serverKeyFingerprint))
+	h.Write([]byte(clientID))
+	h.Write([]byte(mode))
+	return h.Sum(nil)[:rekeyBinderLen]
+}
+
+// rekeyBinderLen is tunnel.Conn.SetRekeyBinder's exact input size.
+const rekeyBinderLen = 32
+
+// keyAge and idleAge floor the P0 zero-value timestamps. tunnel.Conn reports
+// a zero LastKeyChange until the first rekey and a zero LastActivity until
+// the first received frame, so both ages count from the session start the
+// caller captured right after the handshake.
+func keyAge(c *tunnel.Conn, sessionStart time.Time) time.Duration {
+	if t := c.LastKeyChange(); !t.IsZero() {
+		return time.Since(t)
+	}
+	return time.Since(sessionStart)
+}
+
+func idleAge(c *tunnel.Conn, sessionStart time.Time) time.Duration {
+	if t := c.LastActivity(); !t.IsZero() {
+		return time.Since(t)
+	}
+	return time.Since(sessionStart)
+}
+
+// softRekeyErr classifies the Rekey errors that do not kill the session:
+// the two pre-send state rejects, and a context cancel that ends the loop
+// anyway. A 10s REPLY-wait deadline or any transport failure is terminal.
+func softRekeyErr(err error) bool {
+	if err == nil {
+		return true
+	}
+	msg := err.Error()
+	if strings.Contains(msg, "requires a completed handshake") || strings.Contains(msg, "already in progress") {
+		return true
+	}
+	return errors.Is(err, context.Canceled)
+}
+
+// startClientLifecycle starts the single v2 client control goroutine: it
+// sends keepalive pings, runs timer-, ask-, and frame-limit-driven rekeys,
+// and closes the Conn when the dead-timeout elapses without any received
+// frame. All tunnel control calls happen on this one goroutine; the reader
+// loop driven by the session's user traffic runs concurrently and answers
+// the ask callback, which only signals this loop.
+//
+// cancel is the session's own cancel function: a policy-driven death (dead
+// timeout or rekey failure) cancels the session context and closes the Conn,
+// so a forwarder blocked on a local stdin cannot outlive the connection.
+// The returned stop function does the same and is safe to call twice.
+func startClientLifecycle(ctx context.Context, cancel context.CancelFunc, c *tunnel.Conn, lf *lifecycleFlags, clientID string, logw io.Writer) func() {
+	// A zero dead-timeout (unset or explicitly zero) derives 3x the effective
+	// keepalive; with keepalive off it stays off.
+	dead := lf.deadTimeout
+	if dead == 0 && lf.keepalive > 0 {
+		dead = 3 * lf.keepalive
+	}
+
+	// The ask callback fires on the reader goroutine and must not block: the
+	// buffered channel of size one coalesces asks that arrive while a rekey
+	// is in flight into a single follow-up rekey.
+	ask := make(chan struct{}, 1)
+	c.SetOnRekeyAsk(func() {
+		select {
+		case ask <- struct{}{}:
+		default:
+		}
+	})
+
+	// Liveness is checked at least as often as it is refreshed: on every
+	// keepalive tick when pings run, otherwise on a dead/3 tick.
+	sessionStart := time.Now()
+
+	var keepTicker, rekeyTicker, checkTicker *time.Ticker
+	if lf.keepalive > 0 {
+		keepTicker = time.NewTicker(lf.keepalive)
+	}
+	if lf.rekey > 0 {
+		rekeyTicker = time.NewTicker(lf.rekey)
+	}
+	if dead > 0 && lf.keepalive == 0 {
+		interval := dead / 3
+		if interval < minMonitorTick {
+			interval = minMonitorTick
+		}
+		checkTicker = time.NewTicker(interval)
+	}
+	var keepTick, rekeyTick, checkTick <-chan time.Time
+	if keepTicker != nil {
+		keepTick = keepTicker.C
+	}
+	if rekeyTicker != nil {
+		rekeyTick = rekeyTicker.C
+	}
+	if checkTicker != nil {
+		checkTick = checkTicker.C
+	}
+
+	stop := func() {
+		cancel()
+		if keepTicker != nil {
+			keepTicker.Stop()
+		}
+		if rekeyTicker != nil {
+			rekeyTicker.Stop()
+		}
+		if checkTicker != nil {
+			checkTicker.Stop()
+		}
+	}
+
+	go func() {
+		// doRekey runs one exchange and logs the spec rekey line on success.
+		// A terminal error closes the Conn: fail closed, never retry.
+		doRekey := func(reason string) (fatal bool) {
+			start := time.Now()
+			rctx, rcancel := context.WithTimeout(ctx, rekeyRequestTimeout)
+			err := c.Rekey(rctx)
+			rcancel()
+			switch {
+			case err == nil:
+				fmt.Fprintf(logw, "client=%s rekey epoch=%d reason=%s duration=%s\n",
+					clientID, c.KeyEpoch(), reason, time.Since(start).Round(time.Millisecond))
+				return false
+			case softRekeyErr(err):
+				return ctx.Err() != nil
+			default:
+				fmt.Fprintf(logw, "client=%s state=rekey-failed err=%v\n", clientID, err)
+				stop()
+				_ = c.Close()
+				return true
+			}
+		}
+		// checkDead closes the Conn when no frame (user data or pong) has
+		// been received within the dead timeout. Closing the Conn is what
+		// releases the stdio forwarder and the packet plane's detach path.
+		checkDead := func() bool {
+			if dead > 0 && idleAge(c, sessionStart) > dead {
+				fmt.Fprintf(logw, "client=%s state=liveness-timeout\n", clientID)
+				stop()
+				_ = c.Close()
+				return true
+			}
+			return false
+		}
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ask:
+				if doRekey("ask") {
+					return
+				}
+				if checkDead() {
+					return
+				}
+			case <-rekeyTick:
+				if doRekey("timer") {
+					return
+				}
+				if checkDead() {
+					return
+				}
+			case <-keepTick:
+				// A dropped ping (write contention or a dying transport) is
+				// not an error here: the liveness check below decides death.
+				_ = c.Ping(ctx)
+				if c.FramesSinceKey() > rekeyFrameLimit {
+					if doRekey("frames") {
+						return
+					}
+				}
+				if checkDead() {
+					return
+				}
+			case <-checkTick:
+				if checkDead() {
+					return
+				}
+			}
+		}
+	}()
+	return stop
+}
+
+// monitorTick derives the daemon monitor interval: the spec ceiling is 15s,
+// but a session configured with a shorter threshold must be checked often
+// enough for the ask, the 2x eviction, and the idle eviction to be timely.
+// Production hour-scale policies therefore tick at 15s exactly; short test
+// scales tick at their threshold, floored to keep the loop from spinning.
+func monitorTick(lf *lifecycleFlags) time.Duration {
+	tick := monitorTickCeiling
+	if lf.rekeyMax > 0 && lf.rekeyMax < tick {
+		tick = lf.rekeyMax
+	}
+	if lf.idleTimeout > 0 && lf.idleTimeout < tick {
+		tick = lf.idleTimeout
+	}
+	if tick < minMonitorTick {
+		tick = minMonitorTick
+	}
+	return tick
+}
+
+// sessionMonitor watches one v2 daemon session: it asks the client to rekey
+// when the key ages past --rekey-max or the frame budget runs out, evicts the
+// session when the key ages past 2x --rekey-max (state=rekey-timeout) or the
+// session idles past --idle-timeout (state=idle-timeout), and records the
+// rekey the exchange completes after one of its asks.
+//
+// The daemon never calls Rekey itself: the client is the only initiator.
+type sessionMonitor struct {
+	cancel context.CancelFunc
+	done   chan struct{}
+
+	mu     sync.Mutex
+	reason string // eviction state set when the monitor itself closes the Conn
+}
+
+// stopReason returns the eviction reason, empty when the session ended for
+// another cause. Call after stop.
+func (m *sessionMonitor) stopReason() string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.reason
+}
+
+func (m *sessionMonitor) setReason(reason string) {
+	m.mu.Lock()
+	m.reason = reason
+	m.mu.Unlock()
+}
+
+// stop cancels the goroutine and joins it, like the other per-session
+// goroutines at shutdown.
+func (m *sessionMonitor) stop() {
+	m.cancel()
+	<-m.done
+}
+
+// startSessionMonitor watches one v2 daemon session on a session-scoped
+// context: a policy eviction cancels that context and closes the Conn, so
+// the session's completion path returns promptly and the close line carries
+// the eviction state. The daemon never calls Rekey itself: the client is the
+// only initiator.
+func startSessionMonitor(ctx context.Context, cancel context.CancelFunc, logf func(format string, args ...any), c *tunnel.Conn, id, clientID string, lf *lifecycleFlags) *sessionMonitor {
+	m := &sessionMonitor{cancel: cancel, done: make(chan struct{})}
+	sessionStart := time.Now()
+
+	go func() {
+		defer close(m.done)
+		ticker := time.NewTicker(monitorTick(lf))
+		defer ticker.Stop()
+
+		// One ask is outstanding at a time: it is answered when the epoch
+		// moves, and a never-rekeying client is evicted at 2x rekey-max
+		// instead of being asked forever.
+		askPending := false
+		askAt := time.Time{}
+		askEpoch := uint32(0)
+
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+			}
+
+			// Observe the completion of an ask-driven rekey and log it with
+			// the ask-to-completion duration. Client-timer rekeys are not
+			// logged here: the daemon would have no truthful reason or
+			// duration for them, and the client logs its own.
+			if askPending && c.KeyEpoch() != askEpoch {
+				logf("session=%s client=%s rekey epoch=%d reason=ask duration=%s\n",
+					id, clientID, c.KeyEpoch(), time.Since(askAt).Round(time.Millisecond))
+				askPending = false
+			}
+
+			age := keyAge(c, sessionStart)
+			if lf.rekeyMax > 0 && age > 2*lf.rekeyMax {
+				m.setReason("rekey-timeout")
+				cancel()
+				_ = c.Close()
+				return
+			}
+			if lf.rekeyMax > 0 && !askPending && (age > lf.rekeyMax || c.FramesSinceKey() > rekeyFrameLimit) {
+				if err := c.RekeyAsk(); err == nil {
+					askPending = true
+					askAt = time.Now()
+					askEpoch = c.KeyEpoch()
+				}
+			}
+			if lf.idleTimeout > 0 && idleAge(c, sessionStart) > lf.idleTimeout {
+				m.setReason("idle-timeout")
+				cancel()
+				_ = c.Close()
+				return
+			}
+		}
+	}()
+	return m
+}

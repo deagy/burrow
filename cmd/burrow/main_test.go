@@ -19,6 +19,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -2037,8 +2038,12 @@ func writeClientsFile(t *testing.T, path string, ids ...testIdentity) {
 	}
 }
 
-// startAuthDaemon runs `serve --daemon --handshake v2` in the background.
-func startAuthDaemon(t *testing.T, ctx context.Context, addr, clientsPath string, args []string, stdout, stderr io.Writer) <-chan error {
+// startAuthDaemon runs `serve --daemon --handshake v2` in the background with
+// a stdin that reaches EOF at once: each session's stdin -> burrow forwarder
+// then half-closes the daemon's write path immediately. Lifecycle tests pass
+// a blocking stdin instead, so sessions (and the client-side frame readers
+// that answer asks and pings) stay alive for the whole run.
+func startAuthDaemonStdin(t *testing.T, ctx context.Context, addr, clientsPath string, args []string, stdin io.Reader, stdout, stderr io.Writer) <-chan error {
 	t.Helper()
 	full := append([]string{
 		"serve", "--daemon", "--handshake", "v2", "--addr", addr, "--net", "tcp",
@@ -2046,11 +2051,16 @@ func startAuthDaemon(t *testing.T, ctx context.Context, addr, clientsPath string
 	}, args...)
 	done := make(chan error, 1)
 	go func() {
-		done <- runContext(ctx, full, strings.NewReader(""), stdout, stderr)
+		done <- runContext(ctx, full, stdin, stdout, stderr)
 	}()
 	// Give the daemon a moment to bind before a plain raw dial that does not retry.
 	time.Sleep(100 * time.Millisecond)
 	return done
+}
+
+func startAuthDaemon(t *testing.T, ctx context.Context, addr, clientsPath string, args []string, stdout, stderr io.Writer) <-chan error {
+	t.Helper()
+	return startAuthDaemonStdin(t, ctx, addr, clientsPath, args, strings.NewReader(""), stdout, stderr)
 }
 
 // dialAuthConn connects to a v2 daemon, runs the auth exchange and the tunnel
@@ -2791,7 +2801,7 @@ func TestTunMTUValidation(t *testing.T) {
 	noIP := filepath.Join(dir, "noip.json")
 	writeClientsFile(t, noIP, alice)
 	_ = runTunnel(context.Background(), "serve", shared, &endpointFlags{addr: "127.0.0.1:20151"},
-		&daemonFlags{daemon: true, maxClients: 1}, &authFlags{clientKeyFile: noIP}, &tunFlags{name: "t0", queue: 256},
+		&daemonFlags{daemon: true, maxClients: 1}, &authFlags{clientKeyFile: noIP}, &tunFlags{name: "t0", queue: 256}, nil,
 		strings.NewReader(""), io.Discard, io.Discard)
 	if shared.mtu != 1420 {
 		t.Fatalf("default packet mtu = %d, want 1420", shared.mtu)
@@ -3144,4 +3154,633 @@ func TestTunHookLifecycle(t *testing.T) {
 			t.Fatalf("down failure log = %q closed=%v", stderr.String(), srv.isClosed())
 		}
 	})
+}
+
+// ---------------------------------------------------------------------------
+// Phase P: session rekey and keepalive (CLI lifecycle layer)
+// ---------------------------------------------------------------------------
+
+// phasePAddr reserves a port from the Phase P lifecycle range 20200-20299.
+var phasePPort int32
+
+func phasePAddr(t *testing.T) string {
+	t.Helper()
+	for i := 0; i < 100; i++ {
+		port := 20200 + int(atomic.AddInt32(&phasePPort, 1)%100)
+		addr := fmt.Sprintf("127.0.0.1:%d", port)
+		ln, err := net.Listen("tcp", addr)
+		if err != nil {
+			continue
+		}
+		ln.Close()
+		time.Sleep(20 * time.Millisecond)
+		return addr
+	}
+	t.Fatal("no free port in 20200-20299")
+	return ""
+}
+
+// startHalfOpenV2Server accepts one v2 client, completes auth and the tunnel
+// handshake, then holds the connection open without reading or writing any
+// more: pings from the client land in the socket buffer unanswered, so the
+// session looks alive at the TCP layer and dead at the burrow layer. The
+// returned function blocks until ctx is cancelled and the session ends.
+func startHalfOpenV2Server(t *testing.T, ctx context.Context, addr, clientsPath string) {
+	t.Helper()
+	keyRing, err := auth.LoadKeyRing(clientsPath)
+	if err != nil {
+		t.Fatalf("load key ring: %v", err)
+	}
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	go func() {
+		<-ctx.Done()
+		_ = ln.Close()
+	}()
+	go func() {
+		nc, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		go func() {
+			defer nc.Close()
+			sess, err := auth.ServerEstablish(ctx, nc, auth.ServerConfig{KeyRing: keyRing, Timeout: 5 * time.Second})
+			if err != nil {
+				return
+			}
+			c, err := tunnel.NewConnWithPolicy(nc, tunnel.NewPolicy(), "aesgcm", sess.Seed, false)
+			auth.Zeroize(sess)
+			if err != nil {
+				return
+			}
+			if err := c.Handshake(); err != nil {
+				return
+			}
+			c.SetSeed(nil)
+			<-ctx.Done()
+			_ = c.Close()
+		}()
+	}()
+}
+
+// runDialV2 runs a v2 dial session in the background with a stdin that never
+// ends, so the client lives until its ctx is cancelled or the session dies.
+func runDialV2(ctx context.Context, addr string, id testIdentity, extra []string, stderr io.Writer) <-chan error {
+	done := make(chan error, 1)
+	args := append([]string{
+		"dial", "--handshake", "v2", "--addr", addr,
+		"--client-id", id.id, "--identity-file", id.seedPath,
+	}, extra...)
+	go func() {
+		done <- runContext(ctx, args, blockingReader{done: make(chan struct{})}, io.Discard, stderr)
+	}()
+	return done
+}
+
+// daemonStdin returns a stdin for a lifecycle daemon that never reaches EOF
+// until ctx ends: a session's stdin -> burrow forwarder then stays blocked
+// instead of half-closing the session at startup, which keeps the peer's
+// frame reader (and with it ask, ping, and rekey dispatch) alive.
+// ctxStdin blocks until ctx ends, then returns EOF: the daemon-side twin of
+// blockingReader for a context.Context instead of a raw channel.
+type ctxStdin struct{ ctx context.Context }
+
+func (r ctxStdin) Read(p []byte) (int, error) {
+	<-r.ctx.Done()
+	return 0, io.EOF
+}
+
+func daemonStdin(ctx context.Context) io.Reader {
+	return ctxStdin{ctx: ctx}
+}
+
+func TestLifecycleFlagValidation(t *testing.T) {
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	clientsPath := filepath.Join(dir, "clients.json")
+	writeClientsFile(t, clientsPath, alice)
+
+	ctx := context.Background()
+	cases := []struct {
+		name string
+		args []string
+		want string
+	}{
+		{
+			name: "rekey under v1 dial",
+			args: []string{"dial", "--handshake", "v1", "--addr", "127.0.0.1:20200", "--seed", "abcd", "--rekey", "30m"},
+			want: "lifecycle flags require --handshake v2",
+		},
+		{
+			name: "keepalive under v1 dial",
+			args: []string{"dial", "--handshake", "v1", "--addr", "127.0.0.1:20200", "--seed", "abcd", "--keepalive", "5s"},
+			want: "lifecycle flags require --handshake v2",
+		},
+		{
+			name: "dead-timeout under v1 dial",
+			args: []string{"dial", "--handshake", "v1", "--addr", "127.0.0.1:20200", "--seed", "abcd", "--dead-timeout", "30s"},
+			want: "lifecycle flags require --handshake v2",
+		},
+		{
+			name: "idle-timeout under one-shot v1 serve",
+			args: []string{"serve", "--handshake", "v1", "--addr", "127.0.0.1:20200", "--seed", "abcd", "--idle-timeout", "5m"},
+			want: "lifecycle flags require --handshake v2",
+		},
+		{
+			name: "rekey-max under one-shot v1 serve",
+			args: []string{"serve", "--handshake", "v1", "--addr", "127.0.0.1:20200", "--seed", "abcd", "--rekey-max", "1h"},
+			want: "lifecycle flags require --handshake v2",
+		},
+		{
+			name: "rekey-max under v1 daemon",
+			args: []string{"serve", "--daemon", "--handshake", "v1", "--addr", "127.0.0.1:20200", "--seed", "abcd", "--rekey-max", "1h"},
+			want: "lifecycle flags require --handshake v2",
+		},
+		{
+			name: "negative rekey",
+			args: []string{"dial", "--handshake", "v2", "--addr", "127.0.0.1:20200",
+				"--client-id", alice.id, "--identity-file", alice.seedPath, "--rekey", "-1s"},
+			want: "lifecycle durations must be non-negative",
+		},
+		{
+			name: "negative keepalive",
+			args: []string{"dial", "--handshake", "v2", "--addr", "127.0.0.1:20200",
+				"--client-id", alice.id, "--identity-file", alice.seedPath, "--keepalive", "-1s"},
+			want: "lifecycle durations must be non-negative",
+		},
+		{
+			name: "negative dead-timeout",
+			args: []string{"dial", "--handshake", "v2", "--addr", "127.0.0.1:20200",
+				"--client-id", alice.id, "--identity-file", alice.seedPath, "--dead-timeout", "-1s"},
+			want: "lifecycle durations must be non-negative",
+		},
+		{
+			name: "dead-timeout equal to keepalive",
+			args: []string{"dial", "--handshake", "v2", "--addr", "127.0.0.1:20200",
+				"--client-id", alice.id, "--identity-file", alice.seedPath, "--keepalive", "30s", "--dead-timeout", "30s"},
+			want: "must be greater than --keepalive",
+		},
+		{
+			name: "dead-timeout below keepalive",
+			args: []string{"dial", "--handshake", "v2", "--addr", "127.0.0.1:20200",
+				"--client-id", alice.id, "--identity-file", alice.seedPath, "--keepalive", "1m", "--dead-timeout", "10s"},
+			want: "must be greater than --keepalive",
+		},
+		{
+			name: "negative rekey-max",
+			args: []string{"serve", "--daemon", "--handshake", "v2", "--addr", "127.0.0.1:20200",
+				"--client-key-file", clientsPath, "--rekey-max", "-1s"},
+			want: "lifecycle durations must be non-negative",
+		},
+		{
+			name: "negative idle-timeout",
+			args: []string{"serve", "--daemon", "--handshake", "v2", "--addr", "127.0.0.1:20200",
+				"--client-key-file", clientsPath, "--idle-timeout", "-1ms"},
+			want: "lifecycle durations must be non-negative",
+		},
+	}
+	for _, tc := range cases {
+		err := runContext(ctx, tc.args, strings.NewReader(""), &safeBuffer{}, &safeBuffer{})
+		if err == nil {
+			t.Fatalf("%s: command was accepted", tc.name)
+		}
+		if !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: error = %v, want %q", tc.name, err, tc.want)
+		}
+	}
+
+	// Every case above rejected before any network I/O: nothing ever bound
+	// the Phase P validation port.
+	probe, err := net.DialTimeout("tcp", "127.0.0.1:20200", 300*time.Millisecond)
+	if err == nil {
+		_ = probe.Close()
+		t.Errorf("port 20200 was bound: validation ran after network I/O")
+	}
+}
+
+// TestDaemonRekeyAskAndEviction drives the full ask cycle at millisecond
+// scale: a client that cannot rekey is evicted at 2x --rekey-max with
+// state=rekey-timeout, and a Phase P client that answers the ask logs the
+// rekey on both sides and is not silently dropped.
+func TestDaemonRekeyAskAndEviction(t *testing.T) {
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	clientsPath := filepath.Join(dir, "clients.json")
+	writeClientsFile(t, clientsPath, alice)
+
+	// Phase A: a raw v2 client (no binder, no lifecycle loop) never rekeys.
+	ctxA, cancelA := context.WithCancel(context.Background())
+	defer cancelA()
+	addrA := phasePAddr(t)
+	stderrA := &safeBuffer{}
+	doneA := startAuthDaemonStdin(t, ctxA, addrA, clientsPath, []string{"--rekey-max", "150ms"}, daemonStdin(ctxA), &safeBuffer{}, stderrA)
+	c := dialAuthOK(t, ctxA, addrA, alice)
+	defer c.Close()
+	waitFor(t, 5*time.Second, "the 2x rekey-max eviction", func() bool {
+		return strings.Contains(stderrA.String(), "state=rekey-timeout")
+	})
+	logA := stderrA.String()
+	if !strings.Contains(logA, "rekeys=0") {
+		t.Errorf("evicted session must report rekeys=0:\n%s", logA)
+	}
+	if strings.Contains(logA, " rekey epoch=") {
+		t.Errorf("daemon logged a rekey the client never completed:\n%s", logA)
+	}
+	cancelA()
+	waitDaemonExit(t, doneA)
+
+	// Phase B: a Phase P CLI client answers the ask and rekeys.
+	ctxB, cancelB := context.WithCancel(context.Background())
+	defer cancelB()
+	addrB := phasePAddr(t)
+	stderrB := &safeBuffer{}
+	doneB := startAuthDaemonStdin(t, ctxB, addrB, clientsPath, []string{"--rekey-max", "150ms"}, daemonStdin(ctxB), &safeBuffer{}, stderrB)
+	cliLog := &safeBuffer{}
+	clientDone := runDialV2(ctxB, addrB, alice, []string{"--rekey", "0", "--keepalive", "300ms", "--dead-timeout", "0"}, cliLog)
+
+	waitFor(t, 5*time.Second, "the ask-driven client rekey", func() bool {
+		return strings.Contains(cliLog.String(), "client=alice rekey epoch=1 reason=ask duration=")
+	})
+	waitFor(t, 5*time.Second, "the ask-driven daemon rekey record", func() bool {
+		return strings.Contains(stderrB.String(), " rekey epoch=1 reason=ask duration=")
+	})
+	dlog := stderrB.String()
+	rekeyLine := ""
+	for _, line := range strings.Split(dlog, "\n") {
+		if strings.Contains(line, " rekey epoch=1 reason=ask duration=") {
+			rekeyLine = line
+			break
+		}
+	}
+	if !strings.HasPrefix(rekeyLine, "session=") || !strings.Contains(rekeyLine, "client=alice") {
+		t.Errorf("daemon rekey line missing session/client fields: %q", rekeyLine)
+	}
+
+	cancelB()
+	waitDaemonExit(t, doneB)
+	<-clientDone
+	// Whichever close state won (a clean drain, or an eviction during a
+	// scheduling hiccup), the completed rekeys are counted on the close line.
+	if !regexp.MustCompile(`rekeys=[1-9]\d*`).MatchString(stderrB.String()) {
+		t.Errorf("daemon close line must carry rekeys=<n> with n>=1:\n%s", stderrB.String())
+	}
+}
+
+// TestIdleTimeoutEviction checks that --idle-timeout evicts a silent session
+// while a keepalive client at a sub-second rate survives the same window.
+func TestIdleTimeoutEviction(t *testing.T) {
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	clientsPath := filepath.Join(dir, "clients.json")
+	writeClientsFile(t, clientsPath, alice)
+
+	// Phase A: a raw client that sends nothing after auth is evicted.
+	ctxA, cancelA := context.WithCancel(context.Background())
+	defer cancelA()
+	addrA := phasePAddr(t)
+	stderrA := &safeBuffer{}
+	doneA := startAuthDaemonStdin(t, ctxA, addrA, clientsPath, []string{"--idle-timeout", "300ms"}, daemonStdin(ctxA), &safeBuffer{}, stderrA)
+	waitFor(t, 5*time.Second, "the daemon banner", func() bool { return strings.Contains(stderrA.String(), "daemon serving") })
+	if !strings.Contains(stderrA.String(), "warning:") {
+		t.Errorf("--idle-timeout below 3x the default keepalive must warn at startup:\n%s", stderrA.String())
+	}
+	c := dialAuthOK(t, ctxA, addrA, alice)
+	defer c.Close()
+	waitFor(t, 5*time.Second, "the idle eviction", func() bool {
+		return strings.Contains(stderrA.String(), "state=idle-timeout")
+	})
+	if !strings.Contains(stderrA.String(), "rekeys=0") {
+		t.Errorf("idle-evicted session must report rekeys=0:\n%s", stderrA.String())
+	}
+	cancelA()
+	waitDaemonExit(t, doneA)
+
+	// Phase B: a keepalive client survives the same idle window.
+	ctxB, cancelB := context.WithCancel(context.Background())
+	defer cancelB()
+	addrB := phasePAddr(t)
+	stderrB := &safeBuffer{}
+	doneB := startAuthDaemonStdin(t, ctxB, addrB, clientsPath, []string{"--idle-timeout", "300ms"}, daemonStdin(ctxB), &safeBuffer{}, stderrB)
+	cliLog := &safeBuffer{}
+	clientDone := runDialV2(ctxB, addrB, alice, []string{"--rekey", "0", "--keepalive", "80ms", "--dead-timeout", "0"}, cliLog)
+	waitFor(t, 5*time.Second, "the active session", func() bool {
+		return strings.Contains(stderrB.String(), "state=active")
+	})
+	time.Sleep(700 * time.Millisecond)
+	if s := stderrB.String(); strings.Contains(s, "state=idle-timeout") {
+		t.Errorf("keepalive client was evicted as idle:\n%s", s)
+	}
+	if s := cliLog.String(); strings.Contains(s, "state=liveness-timeout") {
+		t.Errorf("keepalive client declared the live daemon dead:\n%s", s)
+	}
+	cancelB()
+	waitDaemonExit(t, doneB)
+	<-clientDone
+	if s := stderrB.String(); !strings.Contains(s, "state=stopped rekeys=0") {
+		t.Errorf("survivor close line = want state=stopped rekeys=0:\n%s", s)
+	}
+}
+
+// TestDeadTunnelDetection checks the client-side dead timeout: when the peer
+// stops answering at the burrow layer while the TCP socket stays open, the
+// client closes the session and exits within the dead window.
+func TestDeadTunnelDetection(t *testing.T) {
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	clientsPath := filepath.Join(dir, "clients.json")
+	writeClientsFile(t, clientsPath, alice)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	addr := phasePAddr(t)
+	startHalfOpenV2Server(t, ctx, addr, clientsPath)
+
+	cliLog := &safeBuffer{}
+	clientDone := runDialV2(ctx, addr, alice, []string{"--rekey", "0", "--keepalive", "60ms", "--dead-timeout", "250ms"}, cliLog)
+	var derr error
+	select {
+	case derr = <-clientDone:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("client never exited a dead tunnel; log:\n%s", cliLog.String())
+	}
+	if !strings.Contains(cliLog.String(), "client=alice state=liveness-timeout") {
+		t.Errorf("client must log state=liveness-timeout (exit err=%v):\n%s", derr, cliLog.String())
+	}
+}
+
+// TestRekeyLogs checks the rekey observability contract: the epoch-and-reason
+// line, the rekeys counter on the close line, and the rule that no seed or
+// key material ever reaches the log.
+func TestRekeyLogs(t *testing.T) {
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	clientsPath := filepath.Join(dir, "clients.json")
+	writeClientsFile(t, clientsPath, alice)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	addr := phasePAddr(t)
+	stderr := &safeBuffer{}
+	done := startAuthDaemonStdin(t, ctx, addr, clientsPath, nil, daemonStdin(ctx), &safeBuffer{}, stderr)
+	cliLog := &safeBuffer{}
+	clientDone := runDialV2(ctx, addr, alice, []string{"--rekey", "200ms", "--keepalive", "0", "--dead-timeout", "0"}, cliLog)
+
+	waitFor(t, 5*time.Second, "the first timer rekey on the client", func() bool {
+		return strings.Contains(cliLog.String(), "rekey epoch=1 reason=timer duration=")
+	})
+	waitFor(t, 5*time.Second, "a second timer rekey on the client", func() bool {
+		return strings.Contains(cliLog.String(), "rekey epoch=2 reason=timer duration=")
+	})
+
+	// Stop the client, then the daemon, and inspect the close line.
+	// The client exits first, so the session ends as a clean stop.
+	cancel()
+	waitDaemonExit(t, done)
+	<-clientDone
+
+	dlog := stderr.String()
+	re := regexp.MustCompile(`state=stopped rekeys=([1-9]\d*)`)
+	if loc := re.FindStringSubmatch(dlog); loc == nil {
+		t.Fatalf("daemon close line must carry rekeys=<n> with n>=1:\n%s", dlog)
+	}
+
+	// Rekey lines carry epoch, reason, and duration only: never a long hex
+	// blob (seed, key, or binder material).
+	hexBlob := regexp.MustCompile(`[0-9a-f]{64,}`)
+	for _, log := range []string{dlog, cliLog.String()} {
+		for _, line := range strings.Split(log, "\n") {
+			if strings.Contains(line, " rekey ") && hexBlob.MatchString(line) {
+				t.Errorf("rekey line leaks key material: %q", line)
+			}
+		}
+	}
+	assertNoSeedLeak(t, "daemon log", []byte(dlog), alice.seed)
+	assertNoSeedLeak(t, "client log", []byte(cliLog.String()), alice.seed)
+}
+
+// TestTunRekeyUnderTraffic drives a mid-session rekey across the Phase O packet
+// plane: a v2 client keeps its TUN busy while a 200ms --rekey timer rotates the
+// session keys underneath the running stream. It asserts AC-P6 for the packet
+// plane: packets crossing the rekey window are forwarded byte-for-byte or
+// counted as queue drops (never corrupted, reordered, or silently lost), the
+// rekey epoch advances, and traffic keeps flowing after the cipher switches.
+func TestTunRekeyUnderTraffic(t *testing.T) {
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	clients := filepath.Join(dir, "clients.json")
+	writeTunClients(t, clients, []testIdentity{alice}, []string{"10.77.0.2"})
+	srv, cli := newFakeTun("srv0"), newFakeTun("cli0")
+	installFakeTuns(t, srv, cli)
+
+	addr := phasePAddr(t)
+	sctx, scancel := context.WithCancel(context.Background())
+	defer scancel()
+	sstderr := &safeBuffer{}
+	sdone := startPacketDaemon(t, sctx, addr, clients, nil, sstderr)
+
+	cctx, ccancel := context.WithCancel(context.Background())
+	defer ccancel()
+	cstderr := &safeBuffer{}
+	cdone := make(chan error, 1)
+	// A 200ms rekey timer fires repeatedly across the run; keepalive and the
+	// dead timeout are off (manual mode) so no liveness clock disturbs the
+	// stream and the only mid-session key changes are timer-driven.
+	go func() {
+		cdone <- runContext(cctx, []string{"dial", "--handshake", "v2", "--addr", addr, "--net", "tcp",
+			"--client-id", "alice", "--identity-file", alice.seedPath, "--tun", "cli0",
+			"--rekey", "200ms", "--keepalive", "0", "--dead-timeout", "0"},
+			strings.NewReader("never-read"), io.Discard, cstderr)
+	}()
+	waitFor(t, 5*time.Second, "the packet session", func() bool {
+		return strings.Contains(sstderr.String(), "state=active")
+	})
+
+	// Drain both fake-device out channels into ordered collectors so a full
+	// channel never blocks a TUN pump and starves the rekey RTT.
+	var mu sync.Mutex
+	var srvGot, cliGot [][]byte
+	stopDrain := make(chan struct{})
+	var drainDone sync.WaitGroup
+	startDrain := func(ch <-chan []byte, dst *[][]byte) {
+		drainDone.Add(1)
+		go func() {
+			defer drainDone.Done()
+			for {
+				select {
+				case p := <-ch:
+					mu.Lock()
+					*dst = append(*dst, p)
+					mu.Unlock()
+				case <-stopDrain:
+					return
+				}
+			}
+		}()
+	}
+	startDrain(srv.out, &srvGot)
+	startDrain(cli.out, &cliGot)
+
+	// Build uniquely-tagged uplink (client -> internet) and downlink
+	// (internet -> alice) streams. At a 200ms rekey interval a ~0.5s run spans
+	// several key rotations, so rekey windows land inside live traffic.
+	const upTotal, downTotal = 45, 45
+	upWant := make([][]byte, upTotal)
+	for i := range upWant {
+		upWant[i] = ipv4Packet("8.8.8.8", fmt.Sprintf("up-%04d", i))
+	}
+	downWant := make([][]byte, downTotal)
+	for i := range downWant {
+		downWant[i] = ipv4Packet("10.77.0.2", fmt.Sprintf("dn-%04d", i))
+	}
+
+	// Uplink is pushed as a fast concurrent burst: the client TUN pump absorbs
+	// a rekey send-pause as write backpressure, so the stream is delayed but
+	// never dropped or corrupted, and the daemon close line's recv count ties
+	// the burst to the wire. (Uplink is race-free: each pump owns its buffer.)
+	upDone := make(chan struct{})
+	go func() {
+		defer close(upDone)
+		for i := 0; i < upTotal; i++ {
+			cli.in <- upWant[i]
+			time.Sleep(12 * time.Millisecond)
+		}
+	}()
+
+	// Downlink is pushed one packet at a time, each confirmed on the client
+	// before the next is offered. This still drives the full server-TUN route
+	// -> per-client queue -> stream path across live rekeys (every packet
+	// crosses a rotating session key) and keeps the assertion deterministic.
+	// (Concurrency here used to hit a Phase O latent bug — readTUN reuses one
+	// read buffer and push() enqueued the aliased slice — which surfaced under
+	// -race when this test was first written; push now copies, pinned by
+	// TestServerTunQueueCopy in packet/server_test.go.)
+	for i := 0; i < downTotal; i++ {
+		srv.in <- downWant[i]
+		want := downWant[i]
+		waitFor(t, 2*time.Second, "downlink packet", func() bool {
+			mu.Lock()
+			defer mu.Unlock()
+			return containsPacket(cliGot, want)
+		})
+	}
+
+	// The rekey must have fired while traffic was flowing in both directions.
+	waitFor(t, 5*time.Second, "the first timer rekey", func() bool {
+		return strings.Contains(cstderr.String(), "rekey epoch=1 reason=timer duration=")
+	})
+
+	// Post-rekey probes ride the new cipher: pushed only after a rotation has
+	// completed, so their arrival proves traffic survives the switched keys.
+	<-upDone
+	upProbe := ipv4Packet("8.8.8.8", "up-final")
+	downProbe := ipv4Packet("10.77.0.2", "dn-final")
+	cli.in <- upProbe
+	upWant = append(upWant, upProbe)
+	srv.in <- downProbe
+	downWant = append(downWant, downProbe)
+	waitFor(t, 5*time.Second, "the post-rekey uplink probe", func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return containsPacket(srvGot, upProbe)
+	})
+	waitFor(t, 5*time.Second, "the post-rekey downlink probe", func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return containsPacket(cliGot, downProbe)
+	})
+	time.Sleep(150 * time.Millisecond)
+
+	close(stopDrain)
+	drainDone.Wait()
+	mu.Lock()
+	gotUp, gotDown := srvGot, cliGot
+	mu.Unlock()
+
+	// Uplink is never dropped (the client pump blocks on a stalled write,
+	// applying backpressure), so every uplink packet must arrive byte-exact and
+	// in order: no corruption, reorder, loss, or duplication across the rekeys.
+	if len(gotUp) != len(upWant) {
+		t.Fatalf("uplink delivered %d packets, want %d (none may drop or duplicate)", len(gotUp), len(upWant))
+	}
+	for i := range upWant {
+		if !bytes.Equal(gotUp[i], upWant[i]) {
+			t.Fatalf("uplink packet %d was corrupted or reordered", i)
+		}
+	}
+	// Downlink may drop from the bounded per-client send queue during a rekey
+	// send-pause, but every survivor is byte-exact and in order.
+	if !orderedSubsequence(gotDown, downWant) {
+		t.Fatalf("downlink corrupted, reordered, or duplicated: got %d of %d packets", len(gotDown), len(downWant))
+	}
+
+	// Tear down, then tie the wire collectors to the daemon close-line
+	// counters: delivered-or-counted-dropped, and the rekey epoch counted.
+	ccancel()
+	select {
+	case err := <-cdone:
+		if err != nil {
+			t.Fatalf("dial exit: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("dial did not exit")
+	}
+	waitFor(t, 5*time.Second, "the close line", func() bool {
+		return strings.Contains(sstderr.String(), "state=stopped")
+	})
+	log := sstderr.String()
+	m := regexp.MustCompile(`plane=packets sent=(\d+) recv=(\d+) dropped=(\d+) state=\w+ rekeys=(\d+)`).FindStringSubmatch(log)
+	if m == nil {
+		t.Fatalf("daemon close line missing packet counters and rekeys:\n%s", log)
+	}
+	var sSent, sRecv, sDrop, rekeys int
+	fmt.Sscanf(strings.Join(m[1:5], " "), "%d %d %d %d", &sSent, &sRecv, &sDrop, &rekeys)
+	if rekeys < 1 {
+		t.Errorf("close line must report rekeys>=1, got %d:\n%s", rekeys, log)
+	}
+	if sRecv != len(upWant) {
+		t.Errorf("daemon recv=%d, want %d: every uplink packet must reach the server", sRecv, len(upWant))
+	}
+	if sSent+sDrop != len(downWant) {
+		t.Errorf("downlink sent(%d)+dropped(%d)=%d, want %d: rekey-window packets must be delivered or counted-dropped",
+			sSent, sDrop, sSent+sDrop, len(downWant))
+	}
+	if len(gotDown) != sSent {
+		t.Errorf("downlink collectors=%d but daemon sent=%d (collector and wire disagree)", len(gotDown), sSent)
+	}
+	assertNoSeedLeak(t, "daemon log", []byte(log), alice.seed)
+	assertNoSeedLeak(t, "client log", []byte(cstderr.String()), alice.seed)
+
+	scancel()
+	if err := waitDaemonExit(t, sdone); err != nil {
+		t.Fatalf("daemon exit: %v", err)
+	}
+}
+
+// containsPacket reports whether want appears byte-exact anywhere in got.
+func containsPacket(got [][]byte, want []byte) bool {
+	for _, p := range got {
+		if bytes.Equal(p, want) {
+			return true
+		}
+	}
+	return false
+}
+
+// orderedSubsequence reports whether got is want with zero or more entries
+// removed and every surviving entry byte-exact in order: a drop is permitted,
+// but a corruption, reorder, or duplicate is not.
+func orderedSubsequence(got, want [][]byte) bool {
+	w := 0
+	for _, g := range got {
+		for w < len(want) && !bytes.Equal(g, want[w]) {
+			w++ // this want entry was dropped in flight
+		}
+		if w >= len(want) || !bytes.Equal(g, want[w]) {
+			return false
+		}
+		w++
+	}
+	return true
 }

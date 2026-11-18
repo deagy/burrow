@@ -250,6 +250,7 @@ func newServeCommand(ctx context.Context, shared *tunnelFlags, stdin io.Reader, 
 	df := &daemonFlags{}
 	af := &authFlags{}
 	tf := &tunFlags{queue: 256}
+	lf := &lifecycleFlags{}
 	cmd := &cobra.Command{
 		Use:   "serve",
 		Short: "Listen for a tunnel connection",
@@ -275,10 +276,14 @@ required. Legacy seed flags are rejected under v2.`,
 			shared.policySet = cmd.Root().PersistentFlags().Changed("policy")
 			shared.mtuSet = cmd.Root().PersistentFlags().Changed("mtu")
 			tf.queueSet = cmd.Flags().Changed("tun-queue")
-			return runTunnel(ctx, "serve", shared, ep, df, af, tf, stdin, stdout, stderr)
+			lf.rekeyMaxSet = cmd.Flags().Changed("rekey-max")
+			lf.idleSet = cmd.Flags().Changed("idle-timeout")
+			return runTunnel(ctx, "serve", shared, ep, df, af, tf, lf, stdin, stdout, stderr)
 		},
 	}
 	fl := cmd.Flags()
+	fl.DurationVar(&lf.rekeyMax, "rekey-max", defaultRekeyMax, "ask the client to rekey once the session key is older than this; evict at twice the age (0 = no policy; --daemon --handshake v2)")
+	fl.DurationVar(&lf.idleTimeout, "idle-timeout", 0, "evict a v2 daemon session with no received frame for longer than this (0 = off)")
 	fl.StringVar(&ep.addr, "addr", "", "single address to listen on; mutually exclusive with --ports")
 	fl.StringVar(&ep.ports, "ports", "", "comma-separated TCP port pool, e.g. 4000,4001,4002 (mutually exclusive with --addr)")
 	fl.StringVar(&ep.host, "host", "127.0.0.1", "host for the port pool")
@@ -298,6 +303,7 @@ func newDialCommand(ctx context.Context, shared *tunnelFlags, stdin io.Reader, s
 	ep := &endpointFlags{}
 	af := &authFlags{}
 	tf := &tunFlags{queue: 256}
+	lf := &lifecycleFlags{}
 	cmd := &cobra.Command{
 		Use:   "dial",
 		Short: "Connect to a tunnel and forward stdio",
@@ -316,10 +322,16 @@ under v2.`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			shared.policySet = cmd.Root().PersistentFlags().Changed("policy")
 			shared.mtuSet = cmd.Root().PersistentFlags().Changed("mtu")
-			return runTunnel(ctx, "dial", shared, ep, nil, af, tf, stdin, stdout, stderr)
+			lf.rekeySet = cmd.Flags().Changed("rekey")
+			lf.keepaliveSet = cmd.Flags().Changed("keepalive")
+			lf.deadSet = cmd.Flags().Changed("dead-timeout")
+			return runTunnel(ctx, "dial", shared, ep, nil, af, tf, lf, stdin, stdout, stderr)
 		},
 	}
 	fl := cmd.Flags()
+	fl.DurationVar(&lf.rekey, "rekey", defaultRekey, "client rekey interval; 0 rotates only on a server ask (--handshake v2)")
+	fl.DurationVar(&lf.keepalive, "keepalive", defaultKeepalive, "keepalive ping interval; 0 disables pings and the derived dead-timeout (--handshake v2)")
+	fl.DurationVar(&lf.deadTimeout, "dead-timeout", 0, "close the session when no frame arrives within this; 0 derives 3x --keepalive, must exceed it when set (--handshake v2)")
 	fl.StringVar(&ep.addr, "addr", "", "single address to dial; mutually exclusive with --ports")
 	fl.StringVar(&ep.ports, "ports", "", "comma-separated TCP port pool, e.g. 4000,4001,4002 (mutually exclusive with --addr)")
 	fl.StringVar(&ep.host, "host", "127.0.0.1", "host for the port pool")
@@ -373,9 +385,12 @@ func runContext(ctx context.Context, args []string, stdin io.Reader, stdout, std
 // df carries the daemon-only serve flags. It is nil for the dial side, and
 // the daemon path is taken only when df.Daemon is set: without --daemon the
 // serve command stays one-shot.
-func runTunnel(ctx context.Context, mode string, shared *tunnelFlags, ep *endpointFlags, df *daemonFlags, af *authFlags, tf *tunFlags, stdin io.Reader, stdout, stderr io.Writer) error {
+func runTunnel(ctx context.Context, mode string, shared *tunnelFlags, ep *endpointFlags, df *daemonFlags, af *authFlags, tf *tunFlags, lf *lifecycleFlags, stdin io.Reader, stdout, stderr io.Writer) error {
 	if tf == nil {
 		tf = &tunFlags{queue: 256}
+	}
+	if lf == nil {
+		lf = &lifecycleFlags{}
 	}
 	if shared.handshake != "v1" && shared.handshake != "v2" {
 		return fmt.Errorf("burrow: --handshake %q (want v1 or v2)", shared.handshake)
@@ -403,6 +418,12 @@ func runTunnel(ctx context.Context, mode string, shared *tunnelFlags, ep *endpoi
 	if shared.handshake == "v1" &&
 		(af.clientKeyFile != "" || af.clientID != "" || af.identityFile != "") {
 		return fmt.Errorf("burrow: auth flags (--client-key-file, --client-id, --identity-file) require --handshake v2")
+	}
+
+	// Phase P lifecycle flags follow the same rule and the same position:
+	// every check here runs before any network I/O.
+	if err := validateLifecycle(mode, shared.handshake, lf); err != nil {
+		return err
 	}
 
 	var seed []byte
@@ -522,7 +543,7 @@ func runTunnel(ctx context.Context, mode string, shared *tunnelFlags, ep *endpoi
 			if shared.handshake == "v2" {
 				return serveDaemonAuth(ctx, ep.addr, pool, policy, shared.net, shared.mtu,
 					shared.readTimeout, shared.writeTimeout, af.clientKeyFile, shared.authTimeout,
-					shared.evidenceFile, df.maxClients, df.shutdownTimeout, tf, stdin, stdout, stderr)
+					shared.evidenceFile, df.maxClients, df.shutdownTimeout, tf, lf, stdin, stdout, stderr)
 			}
 			return serveDaemon(ctx, ep.addr, pool, shared.policy, shared.net, shared.mtu,
 				shared.readTimeout, shared.writeTimeout, seed, df.maxClients, df.shutdownTimeout,
@@ -533,7 +554,7 @@ func runTunnel(ctx context.Context, mode string, shared *tunnelFlags, ep *endpoi
 		if shared.handshake == "v2" {
 			return dialAuth(ctx, ep.addr, pool, shared.dialTimeout, policy, shared.net, shared.mtu,
 				shared.readTimeout, shared.writeTimeout, af.clientID, af.identityFile,
-				shared.authTimeout, tf, stdin, stdout, stderr)
+				shared.authTimeout, tf, lf, stdin, stdout, stderr)
 		}
 		return dial(ctx, ep.addr, pool, shared.dialTimeout, shared.policy, shared.net, shared.mtu, shared.readTimeout, shared.writeTimeout, seed, stdin, stdout, stderr)
 	default:
@@ -682,6 +703,9 @@ type daemonRunner struct {
 	keyRing      *auth.KeyRing
 	authTimeout  time.Duration
 	evidenceFile string
+	// lf carries the v2 lifecycle policy (--rekey-max, --idle-timeout).
+	// Every v2 session monitor reads it; v1 sessions never see it.
+	lf *lifecycleFlags
 	// evidenceMu serializes concurrent session appends so records never interleave.
 	evidenceMu sync.Mutex
 
@@ -781,7 +805,7 @@ func serveDaemon(ctx context.Context, addr string, pool []string, policy, netNam
 // authenticated stream in the tunnel Conn and serves it like a daemon session.
 func serveDaemonAuth(ctx context.Context, addr string, pool []string, policy, netName string, mtu int,
 	readTimeout, writeTimeout time.Duration, clientKeyFile string, authTimeout time.Duration,
-	evidenceFile string, maxClients int, shutdownTimeout time.Duration, tf *tunFlags, stdin io.Reader, stdout, stderr io.Writer) error {
+	evidenceFile string, maxClients int, shutdownTimeout time.Duration, tf *tunFlags, lf *lifecycleFlags, stdin io.Reader, stdout, stderr io.Writer) error {
 	keyRing, err := auth.LoadKeyRing(clientKeyFile)
 	if err != nil {
 		return err
@@ -813,6 +837,7 @@ func serveDaemonAuth(ctx context.Context, addr string, pool []string, policy, ne
 		keyRing:      keyRing,
 		authTimeout:  authTimeout,
 		evidenceFile: evidenceFile,
+		lf:           lf,
 		ctx:          ctx,
 		stdin:        &lockedReader{r: stdin},
 		stdout:       &lockedWriter{w: stdout},
@@ -841,6 +866,15 @@ func serveDaemonAuth(ctx context.Context, addr string, pool []string, policy, ne
 			}
 			_ = runner.packetSrv.Close()
 		}()
+	}
+
+	// One startup warning when --idle-timeout sits below the window a default
+	// client keeps alive with: pings at the default 30s interval refresh
+	// LastActivity every 30s, so any idle-timeout under 3x that margin can
+	// evict a client that is only following the defaults.
+	if lf != nil && lf.idleSet && lf.idleTimeout > 0 && lf.idleTimeout < 3*defaultClientKeepalive {
+		runner.logf("warning: --idle-timeout=%s is below 3x the default client --keepalive (30s); a default-rate keepalive client can be evicted as idle\n",
+			lf.idleTimeout)
 	}
 
 	if len(pool) > 0 {
@@ -945,8 +979,13 @@ func (r *daemonRunner) handlerAuth(nc net.Conn) error {
 
 	var ss *packet.ServerSession
 	var ew *endRW
+	// Both ends compose the same rekey binder from the authenticated session
+	// identity: pinned server key fingerprint, client id, and plane mode. The
+	// binder is key material and is never logged. It is set on the Conn after
+	// the handshake, inside openPacketSession and runSession.
+	binder := composeRekeyBinder(sess.ServerKeyFingerprint, sess.ClientID, sess.Mode)
 	if r.packetSrv != nil {
-		ss, ew, err = r.openPacketSession(c, id, remote, sess.ClientID)
+		ss, ew, err = r.openPacketSession(c, id, remote, sess.ClientID, binder)
 		if err != nil {
 			return err
 		}
@@ -1002,40 +1041,69 @@ func (r *daemonRunner) handlerAuth(nc net.Conn) error {
 	r.logf("session=%s client=%s remote=%s policy=%s auth=mlkem-1024 fingerprint=%s state=active\n",
 		id, sess.ClientID, remote, r.policy, sess.ServerKeyFingerprint)
 
+	// The lifecycle monitor runs for v2 daemon sessions only, and only when a
+	// policy is configured. It owns a session-scoped context: an eviction
+	// cancels it and closes the Conn, and the close line carries the eviction
+	// state. It joins at session end like the other per-session goroutines;
+	// a plain v1 session never starts one.
+	sctx, cancelSession := context.WithCancel(r.ctx)
+	defer cancelSession()
+	var mon *sessionMonitor
+	if r.lf != nil && (r.lf.rekeyMax > 0 || r.lf.idleTimeout > 0) {
+		mon = startSessionMonitor(sctx, cancelSession, r.logf, c, id, sess.ClientID, r.lf)
+	}
+
 	if ss != nil {
-		// Step 8: block until the stream ends, ctx is cancelled, or drain
-		// force-closes the Conn; then detach and log the counters.
+		// Step 8: block until the stream ends, ctx is cancelled, drain
+		// force-closes the Conn, or the monitor evicts the session; then
+		// detach and log the counters.
 		select {
 		case <-ew.done:
-		case <-r.ctx.Done():
+		case <-sctx.Done():
+		}
+		state := "stopped"
+		if mon != nil {
+			mon.stop()
+			if s := mon.stopReason(); s != "" {
+				state = s
+			}
 		}
 		ss.Detach()
 		_ = c.Close()
 		st := ss.Stats()
 		r.untrack(id)
 		r.registry.Remove(id)
-		r.logf("session=%s client=%s plane=packets sent=%d recv=%d dropped=%d state=stopped\n",
-			id, sess.ClientID, st.Sent, st.Recv, st.Dropped)
+		r.logf("session=%s client=%s plane=packets sent=%d recv=%d dropped=%d state=%s rekeys=%d\n",
+			id, sess.ClientID, st.Sent, st.Recv, st.Dropped, state, c.KeyEpoch())
 		return nil
 	}
 
-	err = r.runSession(c, true)
+	err = r.runSession(c, true, binder, sctx)
+	state := "stopped"
+	if mon != nil {
+		mon.stop()
+		if s := mon.stopReason(); s != "" {
+			state = s
+		}
+	}
 	r.untrack(id)
 	r.registry.Remove(id)
 	if err != nil {
-		r.logf("session=%s client=%s policy=%s auth=mlkem-1024 fingerprint=%s state=stopped err=%v\n",
-			id, sess.ClientID, r.policy, sess.ServerKeyFingerprint, err)
+		r.logf("session=%s client=%s policy=%s auth=mlkem-1024 fingerprint=%s state=%s rekeys=%d err=%v\n",
+			id, sess.ClientID, r.policy, sess.ServerKeyFingerprint, state, c.KeyEpoch(), err)
 	} else {
-		r.logf("session=%s client=%s policy=%s auth=mlkem-1024 fingerprint=%s state=stopped\n",
-			id, sess.ClientID, r.policy, sess.ServerKeyFingerprint)
+		r.logf("session=%s client=%s policy=%s auth=mlkem-1024 fingerprint=%s state=%s rekeys=%d\n",
+			id, sess.ClientID, r.policy, sess.ServerKeyFingerprint, state, c.KeyEpoch())
 	}
 	return err
 }
 
 // openPacketSession runs the tunnel handshake of a packet session and claims
 // the client's tun_ip. A duplicate IP is rejected before the --max-clients
-// slot is taken, so a rejected session never consumes a slot.
-func (r *daemonRunner) openPacketSession(c *tunnel.Conn, id, remote, clientID string) (*packet.ServerSession, *endRW, error) {
+// slot is taken, so a rejected session never consumes a slot. A non-nil
+// binder is the v2 rekey binder, set right after the handshake and before
+// any user traffic.
+func (r *daemonRunner) openPacketSession(c *tunnel.Conn, id, remote, clientID string, binder []byte) (*packet.ServerSession, *endRW, error) {
 	fail := func(err error, extra string) (*packet.ServerSession, *endRW, error) {
 		_ = c.Close()
 		r.untrack(id)
@@ -1054,6 +1122,11 @@ func (r *daemonRunner) openPacketSession(c *tunnel.Conn, id, remote, clientID st
 		return fail(fmt.Errorf("handshake: %w", err), "")
 	}
 	c.SetSeed(nil)
+	if binder != nil {
+		if err := c.SetRekeyBinder(binder); err != nil {
+			return fail(fmt.Errorf("rekey binder: %w", err), "")
+		}
+	}
 
 	ew := newEndRW(c)
 	stream := packet.NewStream(ew)
@@ -1104,7 +1177,7 @@ func (r *daemonRunner) handler(c *tunnel.Conn) error {
 	r.track(id, c)
 	r.logf("session=%s remote=%s policy=%s state=active\n", id, remote, r.policy)
 
-	err := r.runSession(c, false)
+	err := r.runSession(c, false, nil, r.ctx)
 	r.untrack(id)
 	r.registry.Remove(id)
 	if err != nil {
@@ -1115,9 +1188,14 @@ func (r *daemonRunner) handler(c *tunnel.Conn) error {
 	return err
 }
 
-// runSession runs the per-connection logic of the one-shot serve path:
-// handshake, forward stdio in both directions, then close.
-func (r *daemonRunner) runSession(c *tunnel.Conn, clearSeed bool) error {
+// runSession runs the per-connection logic of the serve path: handshake,
+// forward stdio in both directions, then close. A non-nil binder is the v2
+// rekey binder, set right after the handshake and before any user traffic;
+// the v1 path passes nil and keeps its pre-Phase-P behavior exactly. sctx is
+// the context that bounds the session: v1 and plain v2 sessions run on the
+// daemon context, while a policy-monitored v2 session gets a session-scoped
+// cancel so an eviction can end the session promptly.
+func (r *daemonRunner) runSession(c *tunnel.Conn, clearSeed bool, binder []byte, sctx context.Context) error {
 	c.SetReadTimeout(r.readTimeout)
 	c.SetWriteTimeout(r.writeTimeout)
 
@@ -1128,6 +1206,11 @@ func (r *daemonRunner) runSession(c *tunnel.Conn, clearSeed bool) error {
 	// it once the handshake has derived its MAC key; the cipher key remains.
 	if clearSeed {
 		c.SetSeed(nil)
+	}
+	if binder != nil {
+		if err := c.SetRekeyBinder(binder); err != nil {
+			return fmt.Errorf("rekey binder: %w", err)
+		}
 	}
 
 	// stdin -> burrow: framed in <= mtu-byte chunks when mtu > 0, half-closing
@@ -1149,7 +1232,7 @@ func (r *daemonRunner) runSession(c *tunnel.Conn, clearSeed bool) error {
 
 	// The peer -> stdout direction runs until the peer closes its side.
 	_, copyErr := io.Copy(r.stdout, c)
-	return completion(r.ctx, forwardDone, &forwardErr, copyErr)
+	return completion(sctx, forwardDone, &forwardErr, copyErr)
 }
 
 // logf writes one structured log line to the daemon log.
@@ -1293,7 +1376,7 @@ func newDaemonSessionID() string {
 // then the existing tunnel handshake and stdio forwarding over the derived seed.
 func dialAuth(ctx context.Context, addr string, pool []string, dialTimeout time.Duration, policy, netName string, mtu int,
 	readTimeout, writeTimeout time.Duration, clientID, identityFile string, authTimeout time.Duration, tf *tunFlags,
-	stdin io.Reader, stdout, stderr io.Writer) error {
+	lf *lifecycleFlags, stdin io.Reader, stdout, stderr io.Writer) error {
 	packetMode := tf != nil && tf.name != ""
 	identitySeed, err := os.ReadFile(identityFile)
 	if err != nil {
@@ -1381,8 +1464,24 @@ func dialAuth(ctx context.Context, addr string, pool []string, dialTimeout time.
 	}
 	c.SetSeed(nil)
 
+	// The client composes the same rekey binder as the daemon from the auth
+	// session fields, and sets it before any user traffic. The client
+	// lifecycle goroutine (pings, timer/ask/frame rekeys, dead timeout) then
+	// owns every tunnel control call for this session. A policy-driven death
+	// cancels the session context and closes the Conn, releasing a forwarder
+	// that is blocked on a still-open local stdin.
+	if err := c.SetRekeyBinder(composeRekeyBinder(sess.ServerKeyFingerprint, sess.ClientID, sess.Mode)); err != nil {
+		return fmt.Errorf("rekey binder: %w", err)
+	}
+	sctx, cancelSession := context.WithCancel(ctx)
+	defer cancelSession()
+	if lf != nil {
+		stopLifecycle := startClientLifecycle(sctx, cancelSession, c, lf, sess.ClientID, stderr)
+		defer stopLifecycle()
+	}
+
 	if packetMode {
-		return runPacketClient(ctx, c, mtu, tf, stderr)
+		return runPacketClient(sctx, c, mtu, tf, stderr)
 	}
 
 	// stdin -> burrow: framed in <= mtu-byte chunks when mtu > 0, half-closing
@@ -1403,7 +1502,7 @@ func dialAuth(ctx context.Context, addr string, pool []string, dialTimeout time.
 	}()
 
 	_, copyErr := io.Copy(stdout, c)
-	return completion(ctx, forwardDone, &forwardErr, copyErr)
+	return completion(sctx, forwardDone, &forwardErr, copyErr)
 }
 
 func dial(ctx context.Context, addr string, pool []string, dialTimeout time.Duration, policy, net string, mtu int, readTimeout, writeTimeout time.Duration, seed []byte, stdin io.Reader, stdout, stderr io.Writer) error {
