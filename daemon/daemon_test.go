@@ -16,7 +16,6 @@ func newTestSession(id string) *Session {
 		RemoteAddr: "127.0.0.1:4444",
 		Policy:     "plain",
 		StartedAt:  now,
-		LastActive: now,
 		State:      StateActive,
 	}
 }
@@ -56,8 +55,8 @@ func TestRegistryAddRemove(t *testing.T) {
 	if got.State != StateActive {
 		t.Fatalf("Get State = %q, want %q", got.State, StateActive)
 	}
-	if got.StartedAt.IsZero() || got.LastActive.IsZero() {
-		t.Fatalf("Get returned zero timestamps: %+v", got)
+	if got.StartedAt.IsZero() {
+		t.Fatalf("Get returned a zero StartedAt: %+v", got)
 	}
 
 	if _, ok := r.Get("missing"); ok {
@@ -98,7 +97,7 @@ func TestRegistryAddRemove(t *testing.T) {
 	}
 }
 
-// TestRegistryConcurrent drives add, get, list, count, and remove from many
+// TestRegistryConcurrent drives add, get, count, and remove from many
 // goroutines at once. Under -race it proves the registry has no unsynchronized
 // access to its session map.
 func TestRegistryConcurrent(t *testing.T) {
@@ -121,7 +120,6 @@ func TestRegistryConcurrent(t *testing.T) {
 				errCh <- fmt.Errorf("goroutine %d Get missed its session", i)
 				return
 			}
-			_ = r.Active()
 			_ = r.Count()
 			r.Remove(id)
 		}(i)
@@ -134,9 +132,6 @@ func TestRegistryConcurrent(t *testing.T) {
 	}
 	if got := r.Count(); got != 0 {
 		t.Fatalf("Count after the concurrent run = %d, want 0", got)
-	}
-	if got := len(r.Active()); got != 0 {
-		t.Fatalf("Active after the concurrent run = %d, want 0", got)
 	}
 }
 
@@ -194,8 +189,8 @@ func TestRegistrySetDraining(t *testing.T) {
 			t.Fatalf("Add %s: %v", id, err)
 		}
 	}
-	if got := len(r.Active()); got != 3 {
-		t.Fatalf("Active before draining = %d, want 3", got)
+	if got := r.Count(); got != 3 {
+		t.Fatalf("Count before draining = %d, want 3", got)
 	}
 
 	r.SetDraining()
@@ -209,17 +204,14 @@ func TestRegistrySetDraining(t *testing.T) {
 			t.Fatalf("Get %s State = %q, want %q", id, got.State, StateDraining)
 		}
 	}
-	if got := len(r.Active()); got != 0 {
-		t.Fatalf("Active after draining = %d, want 0", got)
-	}
 	// Draining sessions are still registered until they are removed.
 	if got := r.Count(); got != 3 {
 		t.Fatalf("Count after draining = %d, want 3", got)
 	}
 }
 
-// TestRegistrySessionIdentity requires ClientID and AuthMethod to survive Add,
-// Get, and Active, and requires defensive copies in both directions: mutating
+// TestRegistrySessionIdentity requires ClientID and AuthMethod to survive Add
+// and Get, and requires defensive copies in both directions: mutating
 // the caller's session after Add and mutating a returned copy must not change
 // the registered session.
 func TestRegistrySessionIdentity(t *testing.T) {
@@ -232,7 +224,6 @@ func TestRegistrySessionIdentity(t *testing.T) {
 		ClientID:   "alice",
 		AuthMethod: "mlkem-1024",
 		StartedAt:  time.Now(),
-		LastActive: time.Now(),
 		State:      StateActive,
 	}
 	if err := r.Add(original); err != nil {
@@ -267,23 +258,6 @@ func TestRegistrySessionIdentity(t *testing.T) {
 	}
 	if again.AuthMethod != "mlkem-1024" {
 		t.Fatalf("Get AuthMethod after copy mutation = %q, want %q", again.AuthMethod, "mlkem-1024")
-	}
-
-	active := r.Active()
-	if len(active) != 1 {
-		t.Fatalf("Active = %d sessions, want 1", len(active))
-	}
-	if active[0].ClientID != "alice" {
-		t.Fatalf("Active ClientID = %q, want %q", active[0].ClientID, "alice")
-	}
-	if active[0].AuthMethod != "mlkem-1024" {
-		t.Fatalf("Active AuthMethod = %q, want %q", active[0].AuthMethod, "mlkem-1024")
-	}
-
-	// Mutating an Active copy must not affect the registry.
-	active[0].ClientID = "carol"
-	if again, ok := r.Get("s1"); !ok || again.ClientID != "alice" {
-		t.Fatalf("Active copy mutation leaked into the registry: %+v", again)
 	}
 
 	// A v1 session is still admitted with empty identity fields.

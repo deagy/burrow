@@ -345,7 +345,7 @@ func TestStatusDocumentGolden(t *testing.T) {
 	for _, a := range added {
 		if err := runner.registry.Add(&daemon.Session{
 			ID: a.id, RemoteAddr: a.remote, Policy: "aesgcm", ClientID: a.client,
-			AuthMethod: a.auth, StartedAt: a.start, LastActive: a.start, State: a.state,
+			AuthMethod: a.auth, StartedAt: a.start, State: a.state,
 		}); err != nil {
 			t.Fatalf("register %s: %v", a.id, err)
 		}

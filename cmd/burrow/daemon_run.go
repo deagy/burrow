@@ -554,7 +554,6 @@ func (r *daemonRunner) handlerAuth(nc net.Conn) error {
 		ClientID:   sess.ClientID,
 		AuthMethod: "mlkem-1024",
 		StartedAt:  time.Now(),
-		LastActive: time.Now(),
 		State:      daemon.StateActive,
 	}
 	if err := r.registry.Add(session); err != nil {

@@ -47,17 +47,6 @@ type Session struct {
 	// "mlkem-1024" for v2 sessions.
 	AuthMethod string
 	StartedAt  time.Time
-	// LastActive is vestigial (Phase U review; SPEC-U D8 comment-only touch):
-	// the field is write-only. The daemon stamps it when it registers a
-	// session and never updates it, so it is a registration timestamp under a
-	// liveness name, and no production reader consults it — only this
-	// package's tests read it. The liveness clock that actually drives the
-	// idle timeout, the dead-tunnel check, and the status document is
-	// tunnel.Conn.LastActivity(), which refreshes on every received frame of
-	// every opcode. Deleting the field is a change to a frozen package, so it
-	// waits for this package's next scheduled touch rather than happening
-	// here.
-	LastActive time.Time
 	State      State
 }
 
@@ -134,29 +123,6 @@ func (r *Registry) Get(id string) (*Session, bool) {
 	}
 	copied := *s
 	return &copied, true
-}
-
-// Active returns a copy of every session in StateActive.
-//
-// Active is vestigial (Phase U review; SPEC-U D8 comment-only touch): its only
-// callers are this package's tests. The daemon never uses it — the status
-// document joins rows through Get so that draining sessions stay visible
-// (SPEC-T deviation), and admission, drain, and shutdown use Add, Count,
-// SetDraining, and Remove. Draining sessions are invisible here by
-// construction, which is the wrong shape for every caller a daemon has.
-// Removing it is a change to a frozen package, so it waits for this package's
-// next scheduled touch rather than happening here.
-func (r *Registry) Active() []*Session {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	out := make([]*Session, 0, len(r.sessions))
-	for _, s := range r.sessions {
-		if s.State == StateActive {
-			copied := *s
-			out = append(out, &copied)
-		}
-	}
-	return out
 }
 
 // Count returns the number of registered sessions, in any state. Draining
