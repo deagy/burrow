@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"os"
 	"os/signal"
 	"strconv"
@@ -1177,14 +1178,14 @@ func (r *daemonRunner) openPacketSession(c *tunnel.Conn, id, remote, clientID st
 	// Address) sends prefix = 0 (no subnet guidance); a `up`-started daemon
 	// sends the prefix of its conf [Interface].Address. A write failure ends
 	// the session, since it precedes any recoverable state.
-	if err := writeNetinfoRecord(c, tunIP, r.prefix, r.mtu); err != nil {
+	if err := writeNetinfoRecord(c, tunIP, netip.Addr{}, r.prefix, 0, r.mtu); err != nil {
 		return fail(fmt.Errorf("netinfo record: %w", err), "")
 	}
 
 	ew := newEndRW(c)
 	stream := packet.NewStream(ew)
 	stream.SetMTU(r.mtu)
-	ss, err := r.packetSrv.Register(clientID, tunIP, stream)
+	ss, err := r.packetSrv.Register(clientID, tunIP, netip.Addr{}, stream)
 	if err != nil {
 		if errors.Is(err, packet.ErrDuplicate) {
 			return fail(err, " reason=duplicate-ip")

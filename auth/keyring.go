@@ -16,6 +16,7 @@ type Entry struct {
 	ID        string
 	PublicKey ed25519.PublicKey // 32 bytes
 	TunIP     netip.Addr        // zero = unset
+	Tun6IP    netip.Addr        // zero = unset
 }
 
 // KeyRing holds validated client identities. Its fields are unexported.
@@ -23,6 +24,7 @@ type KeyRing struct {
 	byID      map[string]ed25519.PublicKey
 	ids       []string
 	tunIPByID map[string]netip.Addr
+	tun6ByID  map[string]netip.Addr
 }
 
 // NewKeyRing validates entries and builds a key ring.
@@ -33,7 +35,9 @@ func NewKeyRing(entries []Entry) (*KeyRing, error) {
 	byID := make(map[string]ed25519.PublicKey, len(entries))
 	ids := make([]string, 0, len(entries))
 	tunIPByID := make(map[string]netip.Addr, len(entries))
+	tun6ByID := make(map[string]netip.Addr, len(entries))
 	seenIP := make(map[string]string, len(entries))
+	seen6 := make(map[string]string, len(entries))
 	for _, e := range entries {
 		if !validClientID(e.ID) {
 			return nil, fmt.Errorf("auth: key ring ID %q must be 1..64 bytes", e.ID)
@@ -52,21 +56,32 @@ func NewKeyRing(entries []Entry) (*KeyRing, error) {
 			seenIP[key] = e.ID
 			tunIPByID[e.ID] = e.TunIP
 		}
+		if e.Tun6IP.IsValid() {
+			key := e.Tun6IP.String()
+			if other, ok := seen6[key]; ok {
+				return nil, fmt.Errorf("auth: duplicate key ring tun6_ip %s (%q and %q)", e.Tun6IP, other, e.ID)
+			}
+			seen6[key] = e.ID
+			tun6ByID[e.ID] = e.Tun6IP
+		}
 		byID[e.ID] = append(ed25519.PublicKey(nil), e.PublicKey...)
 		ids = append(ids, e.ID)
 	}
 	sort.Strings(ids)
-	return &KeyRing{byID: byID, ids: ids, tunIPByID: tunIPByID}, nil
+	return &KeyRing{byID: byID, ids: ids, tunIPByID: tunIPByID, tun6ByID: tun6ByID}, nil
 }
 
 // LoadKeyRing reads and validates the clients.json key ring.
 //
 // Expected format:
 //
-//	{"clients":[{"id":"alice","public_key":"<64 hex chars>","tun_ip":"10.77.0.2"}]}
+//	{"clients":[{"id":"alice","public_key":"<64 hex chars>","tun_ip":"10.77.0.2","tun6_ip":"fd00::2"}]}
 //
 // tun_ip is optional; when present it must be a canonical IPv4 address, and two
-// entries may not share one.
+// entries may not share one. tun6_ip is optional too, with the same strictness
+// for IPv6 (canonical, true IPv6, not unspecified, loopback, link-local, or
+// multicast), and its own uniqueness check: an IPv4 and an IPv6 address never
+// collide with each other.
 func LoadKeyRing(path string) (*KeyRing, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -78,6 +93,7 @@ func LoadKeyRing(path string) (*KeyRing, error) {
 			ID        string `json:"id"`
 			PublicKey string `json:"public_key"`
 			TunIP     string `json:"tun_ip,omitempty"`
+			Tun6IP    string `json:"tun6_ip,omitempty"`
 		} `json:"clients"`
 	}
 	if err := json.Unmarshal(data, &file); err != nil {
@@ -100,7 +116,14 @@ func LoadKeyRing(path string) (*KeyRing, error) {
 				return nil, fmt.Errorf("auth: key ring %q: %w", c.ID, err)
 			}
 		}
-		entries = append(entries, Entry{ID: c.ID, PublicKey: ed25519.PublicKey(raw), TunIP: tunIP})
+		var tun6IP netip.Addr
+		if c.Tun6IP != "" {
+			tun6IP, err = parseTun6IP(c.Tun6IP)
+			if err != nil {
+				return nil, fmt.Errorf("auth: key ring %q: %w", c.ID, err)
+			}
+		}
+		entries = append(entries, Entry{ID: c.ID, PublicKey: ed25519.PublicKey(raw), TunIP: tunIP, Tun6IP: tun6IP})
 	}
 	return NewKeyRing(entries)
 }
@@ -121,6 +144,38 @@ func parseTunIP(s string) (netip.Addr, error) {
 	return a4, nil
 }
 
+// parseTun6IP parses a tun6_ip string as a canonical IPv6 address. The address
+// must be a true IPv6 (IPv4 and IPv4-mapped forms are rejected) and must not be
+// the unspecified, loopback, link-local, or multicast address. Global unicast
+// and unique-local addresses are both accepted.
+func parseTun6IP(s string) (netip.Addr, error) {
+	a, err := netip.ParseAddr(s)
+	if err != nil {
+		return netip.Addr{}, fmt.Errorf("tun6_ip %q is not a valid address: %w", s, err)
+	}
+	// Is4In6 catches the IPv4-mapped form (::ffff:10.0.0.1), which netip keeps
+	// address-family-agnostic and reports as Is6; Unmap catches plain IPv4.
+	if !a.Is6() || a.Is4In6() || a.Unmap().Is4() {
+		return netip.Addr{}, fmt.Errorf("tun6_ip %q is not an IPv6 address", s)
+	}
+	if a.IsUnspecified() {
+		return netip.Addr{}, fmt.Errorf("tun6_ip %q is the unspecified address", s)
+	}
+	if a.IsLoopback() {
+		return netip.Addr{}, fmt.Errorf("tun6_ip %q is a loopback address", s)
+	}
+	if a.IsLinkLocalUnicast() {
+		return netip.Addr{}, fmt.Errorf("tun6_ip %q is a link-local address", s)
+	}
+	if a.IsMulticast() {
+		return netip.Addr{}, fmt.Errorf("tun6_ip %q is a multicast address", s)
+	}
+	if a.String() != s {
+		return netip.Addr{}, fmt.Errorf("tun6_ip %q is not in canonical form", s)
+	}
+	return a, nil
+}
+
 // TunIP returns the assigned TUN IPv4 for id. The bool reports whether the
 // entry carried a tun_ip.
 func (k *KeyRing) TunIP(id string) (netip.Addr, bool) {
@@ -128,6 +183,16 @@ func (k *KeyRing) TunIP(id string) (netip.Addr, bool) {
 		return netip.Addr{}, false
 	}
 	ip, ok := k.tunIPByID[id]
+	return ip, ok
+}
+
+// Tun6IP returns the assigned TUN IPv6 for id. The bool reports whether the
+// entry carried a tun6_ip.
+func (k *KeyRing) Tun6IP(id string) (netip.Addr, bool) {
+	if k == nil {
+		return netip.Addr{}, false
+	}
+	ip, ok := k.tun6ByID[id]
 	return ip, ok
 }
 

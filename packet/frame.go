@@ -1,7 +1,8 @@
-// Package packet is the Phase O packet data plane for burrow. It frames IPv4
+// Package packet is the Phase O packet data plane for burrow. It frames IP
 // packets over a byte stream (the tunnel.Conn does not preserve message
 // boundaries), demultiplexes server-side packets to clients by destination
-// IPv4, and runs the client-side forwarder. It is stdlib-only and never imports
+// address (IPv4 and, from Phase S, IPv6), and runs the client-side forwarder.
+// It is stdlib-only and never imports
 // the `tun`, `tunnel`, `auth`, or `daemon` packages: both transports are plain
 // io.ReadWriter values, so every test runs on net.Pipe and in-memory fakes.
 package packet

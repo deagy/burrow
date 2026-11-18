@@ -206,7 +206,7 @@ func TestServerTunQueueCopy(t *testing.T) {
 	defer srv.Close()
 
 	cli := newStepRW()
-	if _, err := srv.Register("alice", mustIP("10.0.0.2"), NewStream(cli)); err != nil {
+	if _, err := srv.Register("alice", mustIP("10.0.0.2"), netip.Addr{}, NewStream(cli)); err != nil {
 		t.Fatalf("register: %v", err)
 	}
 
@@ -254,11 +254,11 @@ func TestServerDemux(t *testing.T) {
 	aSrv, aCli := connPair()
 	bSrv, bCli := connPair()
 
-	as, err := srv.Register("alice", mustIP("10.0.0.2"), aSrv)
+	as, err := srv.Register("alice", mustIP("10.0.0.2"), netip.Addr{}, aSrv)
 	if err != nil {
 		t.Fatalf("register alice: %v", err)
 	}
-	bs, err := srv.Register("bob", mustIP("10.0.0.3"), bSrv)
+	bs, err := srv.Register("bob", mustIP("10.0.0.3"), netip.Addr{}, bSrv)
 	if err != nil {
 		t.Fatalf("register bob: %v", err)
 	}
@@ -307,8 +307,8 @@ func TestServerClientToClient(t *testing.T) {
 
 	aSrv, aCli := connPair()
 	bSrv, bCli := connPair()
-	as, _ := srv.Register("alice", mustIP("10.0.0.2"), aSrv)
-	bs, _ := srv.Register("bob", mustIP("10.0.0.3"), bSrv)
+	as, _ := srv.Register("alice", mustIP("10.0.0.2"), netip.Addr{}, aSrv)
+	bs, _ := srv.Register("bob", mustIP("10.0.0.3"), netip.Addr{}, bSrv)
 
 	// alice -> bob direct forward.
 	writeClient(t, aCli, mkPkt(mustIP("10.0.0.3")))
@@ -326,7 +326,7 @@ func TestServerDropNoRoute(t *testing.T) {
 	defer srv.Close()
 
 	aSrv, _ := connPair()
-	if _, err := srv.Register("alice", mustIP("10.0.0.2"), aSrv); err != nil {
+	if _, err := srv.Register("alice", mustIP("10.0.0.2"), netip.Addr{}, aSrv); err != nil {
 		t.Fatal(err)
 	}
 
@@ -345,7 +345,7 @@ func TestServerQueueDrop(t *testing.T) {
 
 	br := newBlockingRW()
 	bSt := NewStream(br)
-	bs, err := srv.Register("bob", mustIP("10.0.0.3"), bSt)
+	bs, err := srv.Register("bob", mustIP("10.0.0.3"), netip.Addr{}, bSt)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -370,17 +370,17 @@ func TestServerDuplicateRegister(t *testing.T) {
 	defer srv.Close()
 
 	a1, _ := connPair()
-	if _, err := srv.Register("alice", mustIP("10.0.0.2"), a1); err != nil {
+	if _, err := srv.Register("alice", mustIP("10.0.0.2"), netip.Addr{}, a1); err != nil {
 		t.Fatal("first register should succeed:", err)
 	}
 	// second registration of the SAME ip -> ErrDuplicate
 	a2, _ := connPair()
-	if _, err := srv.Register("alice2", mustIP("10.0.0.2"), a2); !isDuplicate(err) {
+	if _, err := srv.Register("alice2", mustIP("10.0.0.2"), netip.Addr{}, a2); !isDuplicate(err) {
 		t.Fatalf("expected ErrDuplicate, got %v", err)
 	}
 	// a different ip registers fine
 	a3, _ := connPair()
-	if _, err := srv.Register("carol", mustIP("10.0.0.4"), a3); err != nil {
+	if _, err := srv.Register("carol", mustIP("10.0.0.4"), netip.Addr{}, a3); err != nil {
 		t.Fatal("different IP should register:", err)
 	}
 }
@@ -389,7 +389,7 @@ func TestServerDetach(t *testing.T) {
 	f := newFakeTUN()
 	srv := NewServer(f, ServerOptions{})
 	aSrv, _ := connPair()
-	bs, err := srv.Register("alice", mustIP("10.0.0.2"), aSrv)
+	bs, err := srv.Register("alice", mustIP("10.0.0.2"), netip.Addr{}, aSrv)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -407,14 +407,14 @@ func TestServerDetachRacesReconnect(t *testing.T) {
 
 	ip := mustIP("10.0.0.2")
 	s1r, _ := connPair()
-	ss1, err := srv.Register("a", ip, s1r)
+	ss1, err := srv.Register("a", ip, netip.Addr{}, s1r)
 	if err != nil {
 		t.Fatal(err)
 	}
 	ss1.Detach() // evicts session 1 from the table
 
 	s2r, s2c := connPair()
-	ss2, err := srv.Register("b", ip, s2r)
+	ss2, err := srv.Register("b", ip, netip.Addr{}, s2r)
 	if err != nil {
 		t.Fatalf("reconnect at same IP should succeed: %v", err)
 	}
@@ -435,7 +435,7 @@ func TestServerCloseIdempotent(t *testing.T) {
 	f := newFakeTUN()
 	srv := NewServer(f, ServerOptions{})
 	aSrv, _ := connPair()
-	if _, err := srv.Register("alice", mustIP("10.0.0.2"), aSrv); err != nil {
+	if _, err := srv.Register("alice", mustIP("10.0.0.2"), netip.Addr{}, aSrv); err != nil {
 		t.Fatal(err)
 	}
 	if err := srv.Close(); err != nil {

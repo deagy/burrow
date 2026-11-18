@@ -11,7 +11,7 @@ import (
 
 // Stats is a per-session packet count. Sent and Recv are framed packets written
 // to and read from the client's stream; Dropped counts packets the session
-// discarded (queue full, no route, non-IPv4, or oversized).
+// discarded (queue full, no route, non-IP, or oversized).
 type Stats struct {
 	Sent    int64
 	Recv    int64
@@ -29,13 +29,15 @@ type ServerOptions struct {
 
 const defaultQueueSize = 256
 
-// ErrDuplicate is returned by Register when the IP is already active.
+// ErrDuplicate is returned by Register when an address of either family is
+// already active. The wrapped error names the colliding address.
 var ErrDuplicate = errors.New("packet: ip already registered")
 
 // client is one registered client's internal state on the server.
 type client struct {
 	id       string
-	ip       netip.Addr
+	ip       netip.Addr // assigned IPv4; always set, and the v4 table key
+	ip6      netip.Addr // assigned IPv6; zero when unset, and the v6 table key when set
 	st       *Stream
 	queue    chan []byte // bounded per-client send queue (server -> client)
 	stats    Stats
@@ -60,8 +62,9 @@ func (ss *ServerSession) Stats() Stats {
 }
 
 // Detach stops the session's pumps, drains its queue, and removes the table
-// entry if it still points at this session (so a reconnect of the same IP is not
-// detached by the old session's cleanup). It is idempotent.
+// entries — the v4 one and, when the client holds one, the v6 one — if they
+// still point at this session (so a reconnect of the same IP is not detached by
+// the old session's cleanup). It is idempotent.
 func (ss *ServerSession) Detach() {
 	c := ss.cl
 	if c.detached.CompareAndSwap(false, true) {
@@ -76,8 +79,9 @@ func (ss *ServerSession) Detach() {
 // client, otherwise to the TUN uplink), and drains the client's queue back to the
 // client's stream.
 type Server struct {
-	mu        sync.Mutex             // guards table and all
-	table     map[netip.Addr]*client // ip -> current client (Register/Detach live here)
+	mu        sync.Mutex             // guards table, table6 and all
+	table     map[netip.Addr]*client // IPv4 -> current client (Register/Detach live here)
+	table6    map[netip.Addr]*client // IPv6 -> current client (only clients registered with an IPv6 appear here)
 	all       map[*client]struct{}   // every registered client, for Close
 	tunRW     io.ReadWriter
 	queueSize int
@@ -95,10 +99,14 @@ type Server struct {
 // defaultQueueSize when <= 0. It starts the single TUN read goroutine.
 func NewServer(tunRW io.ReadWriter, opts ServerOptions) *Server {
 	if tunRW == nil {
-		return &Server{table: make(map[netip.Addr]*client)}
+		return &Server{
+			table:  make(map[netip.Addr]*client),
+			table6: make(map[netip.Addr]*client),
+		}
 	}
 	s := &Server{
 		table:     make(map[netip.Addr]*client),
+		table6:    make(map[netip.Addr]*client),
 		all:       make(map[*client]struct{}),
 		tunRW:     tunRW,
 		queueSize: opts.QueueSize,
@@ -113,7 +121,7 @@ func NewServer(tunRW io.ReadWriter, opts ServerOptions) *Server {
 }
 
 // Stats reports server-wide TUN demux counters (packets read from the TUN,
-// pushed to client queues, and dropped as unroutable or non-IPv4).
+// pushed to client queues, and dropped as unroutable or non-IP).
 func (s *Server) Stats() Stats {
 	return Stats{
 		Sent:    atomic.LoadInt64(&s.tunSent),
@@ -122,15 +130,21 @@ func (s *Server) Stats() Stats {
 	}
 }
 
-// Register starts the pumps for one authenticated client and claims ip. It
-// returns ErrDuplicate if ip is already active.
-func (s *Server) Register(clientID string, ip netip.Addr, st *Stream) (*ServerSession, error) {
+// Register starts the pumps for one authenticated client and claims ip in the v4
+// table and, when it is not the zero Addr, ip6 in the v6 table. ip is required
+// and must be valid; ip6 is optional (zero means the client has no IPv6
+// assignment). It returns ErrDuplicate naming the colliding address when either
+// address is already active in its own family table.
+func (s *Server) Register(clientID string, ip, ip6 netip.Addr, st *Stream) (*ServerSession, error) {
 	if st == nil {
 		return nil, errors.New("packet: stream must not be nil")
 	}
 	if !ip.IsValid() {
 		return nil, fmt.Errorf("packet: invalid ip %v", ip)
 	}
+	// The zero Addr is the only invalid Addr, so has6 is false exactly when the
+	// caller passed no IPv6 assignment for this client.
+	has6 := ip6.IsValid()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed.Load() {
@@ -139,20 +153,33 @@ func (s *Server) Register(clientID string, ip netip.Addr, st *Stream) (*ServerSe
 	if _, exists := s.table[ip]; exists {
 		return nil, fmt.Errorf("%w: %v", ErrDuplicate, ip)
 	}
+	if has6 {
+		if _, exists := s.table6[ip6]; exists {
+			return nil, fmt.Errorf("%w: %v", ErrDuplicate, ip6)
+		}
+	}
 	c := &client{
 		id:    clientID,
 		ip:    ip,
+		ip6:   ip6,
 		st:    st,
 		queue: make(chan []byte, s.queueSize),
 		stop:  make(chan struct{}),
 	}
 	s.table[ip] = c
+	if has6 {
+		s.table6[ip6] = c
+	}
 	s.all[c] = struct{}{}
 	s.wg.Add(2)
 	go c.readPump(s)
 	go c.writePump(s)
 	if s.log != nil {
-		s.log("register", "client", clientID, "ip", ip.String())
+		kv := []any{"client", clientID, "ip", ip.String()}
+		if has6 {
+			kv = append(kv, "ip6", ip6.String())
+		}
+		s.log("register", kv...)
 	}
 	return &ServerSession{cl: c, srv: s}, nil
 }
@@ -169,6 +196,7 @@ func (s *Server) Close() error {
 		sessions = append(sessions, c)
 	}
 	s.table = make(map[netip.Addr]*client)
+	s.table6 = make(map[netip.Addr]*client)
 	s.mu.Unlock()
 
 	for _, c := range sessions {
@@ -186,16 +214,19 @@ func (s *Server) Close() error {
 	return nil
 }
 
-// evict removes c from the table only if it still points at c.
+// evict removes c from both family tables, each only if it still points at c.
 func (s *Server) evict(c *client) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.table[c.ip] == c {
 		delete(s.table, c.ip)
 	}
+	if c.ip6.IsValid() && s.table6[c.ip6] == c {
+		delete(s.table6, c.ip6)
+	}
 }
 
-// lookup returns the client assigned to ip, locking the table.
+// lookup returns the client assigned to ip in the v4 table, locking the table.
 func (s *Server) lookup(ip netip.Addr) (*client, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -203,10 +234,55 @@ func (s *Server) lookup(ip netip.Addr) (*client, bool) {
 	return c, ok
 }
 
+// lookup6 returns the client assigned to ip6 in the v6 table, locking the table.
+func (s *Server) lookup6(ip6 netip.Addr) (*client, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	c, ok := s.table6[ip6]
+	return c, ok
+}
+
+// ipVersion reports the IP version nibble of pkt, or 0 for an empty frame.
+func ipVersion(pkt []byte) byte {
+	if len(pkt) == 0 {
+		return 0
+	}
+	return pkt[0] >> 4
+}
+
+// destClient is the server's family switch: it resolves pkt's destination in the
+// routing table of its own family — version nibble 4 against the v4 table, 6
+// against the v6 table. isIP is false for a frame that is not a parseable IP
+// packet of either family (no or unknown nibble, too short for that family's
+// header); a frame that parses but matches no registered client returns a nil
+// client with isIP true, which is the unroutable case each pump handles its own
+// way.
+func (s *Server) destClient(pkt []byte) (owner *client, isIP bool) {
+	switch ipVersion(pkt) {
+	case 4:
+		dest, ok := ParseIPv4Dest(pkt)
+		if !ok {
+			return nil, false
+		}
+		c, _ := s.lookup(dest)
+		return c, true
+	case 6:
+		dest, ok := ParseIPv6Dest(pkt)
+		if !ok {
+			return nil, false
+		}
+		c, _ := s.lookup6(dest)
+		return c, true
+	default:
+		return nil, false
+	}
+}
+
 // readTUN is the single server-TUN goroutine. It reads one packet per Read,
-// parses the destination, and routes: a matching client gets a non-blocking
-// queue push (full queue -> that client's Dropped++); anything else (non-IPv4 or
-// unroutable) is a counted server-wide drop.
+// resolves the destination in the routing table of the packet's own family, and
+// routes: a matching client gets a non-blocking queue push (full queue -> that
+// client's Dropped++); anything else (a non-IP frame, or a destination of either
+// family that no client owns) is a counted server-wide drop.
 func (s *Server) readTUN() {
 	defer s.wg.Done()
 	buf := make([]byte, MaxPacket)
@@ -217,17 +293,13 @@ func (s *Server) readTUN() {
 		}
 		atomic.AddInt64(&s.tunRecv, 1)
 		pkt := buf[:n]
-		dest, ok := ParseIPv4Dest(pkt)
-		if !ok {
+		owner, isIP := s.destClient(pkt)
+		if !isIP || owner == nil {
+			// Non-IP frame, or an unroutable v4/v6 destination.
 			atomic.AddInt64(&s.tunDropped, 1)
 			continue
 		}
-		c, ok := s.lookup(dest)
-		if !ok {
-			atomic.AddInt64(&s.tunDropped, 1)
-			continue
-		}
-		s.push(c, pkt)
+		s.push(owner, pkt)
 	}
 }
 
@@ -252,7 +324,8 @@ func (s *Server) push(c *client, pkt []byte) {
 
 // readPump reads packets from the client's stream and routes them: another
 // active client -> direct forward (no uplink); otherwise -> server TUN uplink.
-// Non-IPv4 destinations are counted drops.
+// The destination is resolved in the table of the packet's own family. Non-IP
+// frames are counted drops.
 func (c *client) readPump(s *Server) {
 	defer s.wg.Done()
 	buf := make([]byte, MaxPacket)
@@ -262,12 +335,12 @@ func (c *client) readPump(s *Server) {
 			return // clean EOF or fatal error ends the session
 		}
 		atomic.AddInt64(&c.stats.Recv, 1)
-		dest, ok := ParseIPv4Dest(pkt)
-		if !ok {
+		other, isIP := s.destClient(pkt)
+		if !isIP {
 			atomic.AddInt64(&c.stats.Dropped, 1)
 			continue
 		}
-		if other, ok := s.lookup(dest); ok && other != c {
+		if other != nil && other != c {
 			if err := other.st.WritePacket(pkt); err != nil {
 				atomic.AddInt64(&other.stats.Dropped, 1)
 			} else {
@@ -275,6 +348,7 @@ func (c *client) readPump(s *Server) {
 			}
 			continue
 		}
+		// Own address or unroutable (either family): uplink to the TUN.
 		if _, err := s.tunRW.Write(pkt); err != nil {
 			atomic.AddInt64(&c.stats.Dropped, 1)
 		}

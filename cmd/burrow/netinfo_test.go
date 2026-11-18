@@ -55,12 +55,22 @@ func phaseQAddr(t *testing.T) string {
 // Codec: golden bytes and field rejections (AC-Q2)
 // ---------------------------------------------------------------------------
 
-// TestNetinfoCodec pins the exact 10-byte wire form of a known record and the
-// decode round-trip, so the layout table in netinfo.go cannot drift from the
-// bytes on the wire.
+// TestNetinfoCodec pins the exact 28-byte v2 wire form of known records (a
+// v4-only record and a full dual-stack record) and the decode round-trip, so
+// the layout table in netinfo.go cannot drift from the bytes on the wire.
 func TestNetinfoCodec(t *testing.T) {
-	// ip 10.77.0.2, prefix 24, mtu 1420 (0x058c), reserved 0.
-	golden := []byte{0x01, 10, 77, 0, 2, 24, 0x05, 0x8c, 0x00, 0x00}
+	// v4-only record: ip 10.77.0.2, prefix 24, mtu 1420 (0x058c), tun6
+	// all-zero (v6 off), prefix6 0, reserved 0.
+	golden := []byte{
+		0x02,
+		10, 77, 0, 2,
+		24,
+		0x05, 0x8c,
+		0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+		0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+		0x00,
+		0x00, 0x00, 0x00,
+	}
 
 	rec := netinfoRecord{
 		version:  netinfoVersion,
@@ -86,11 +96,61 @@ func TestNetinfoCodec(t *testing.T) {
 		back.prefix != 24 || back.mtu != 1420 || back.reserved != 0 {
 		t.Fatalf("decode round-trip = %+v", back)
 	}
+	if back.tun6.IsValid() || back.prefix6 != 0 {
+		t.Fatalf("v6-off decode = %+v, want zero tun6 and prefix6 0", back)
+	}
+	if re := encodeNetinfo(back); !bytes.Equal(re, golden) {
+		t.Fatalf("re-encode = % x, want % x (byte-identical round-trip, v6 off)", re, golden)
+	}
+
+	// Full dual-stack record: the same v4 fields plus tun6 fd00:dead:beef::2
+	// (offset 8) and prefix6 64 (offset 24).
+	goldenDual := []byte{
+		0x02,
+		10, 77, 0, 2,
+		24,
+		0x05, 0x8c,
+		0xfd, 0x00, 0xde, 0xad, 0xbe, 0xef, 0x00, 0x00,
+		0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02,
+		64,
+		0x00, 0x00, 0x00,
+	}
+	recDual := netinfoRecord{
+		version: netinfoVersion,
+		tunIP:   netip.MustParseAddr("10.77.0.2"),
+		prefix:  24,
+		mtu:     1420,
+		tun6:    netip.MustParseAddr("fd00:dead:beef::2"),
+		prefix6: 64,
+	}
+	if got := encodeNetinfo(recDual); !bytes.Equal(got, goldenDual) {
+		t.Fatalf("dual-stack encode = % x, want % x", got, goldenDual)
+	}
+	back6, err := decodeNetinfo(bytes.NewReader(goldenDual))
+	if err != nil {
+		t.Fatalf("decode dual-stack golden: %v", err)
+	}
+	if back6.tun6.String() != "fd00:dead:beef::2" || back6.prefix6 != 64 ||
+		back6.tunIP.String() != "10.77.0.2" || back6.prefix != 24 || back6.mtu != 1420 {
+		t.Fatalf("dual-stack round-trip = %+v", back6)
+	}
+	if re := encodeNetinfo(back6); !bytes.Equal(re, goldenDual) {
+		t.Fatalf("dual-stack re-encode = % x, want % x (byte-identical round-trip, v6 on)", re, goldenDual)
+	}
 
 	// The flag-path form: prefix 0 ("no guidance") is legal and encodes a
-	// zero byte at offset 5.
+	// zero byte at offset 5; the flag path also sends v6 off.
 	flag := netinfoRecord{version: netinfoVersion, tunIP: netip.MustParseAddr("10.77.0.2"), prefix: 0, mtu: 1420}
-	wantFlag := []byte{0x01, 10, 77, 0, 2, 0, 0x05, 0x8c, 0x00, 0x00}
+	wantFlag := []byte{
+		0x02,
+		10, 77, 0, 2,
+		0,
+		0x05, 0x8c,
+		0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+		0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+		0x00,
+		0x00, 0x00, 0x00,
+	}
 	if got := encodeNetinfo(flag); !bytes.Equal(got, wantFlag) {
 		t.Fatalf("flag-path encode = % x, want % x", got, wantFlag)
 	}
@@ -98,12 +158,20 @@ func TestNetinfoCodec(t *testing.T) {
 		t.Fatalf("prefix 0 decode = %+v, %v", back, err)
 	}
 
-	// Boundary values the spec allows: prefix 32 and mtu 1 and 65535.
-	for _, prefix := range []int{0, 32} {
+	// Boundary values the spec allows: prefix 0/32, prefix6 0/128 (only
+	// with a v6 assignment), and mtu 1 and 65535.
+	for _, pfx := range []struct{ prefix, prefix6 int }{
+		{0, 0}, {32, 0}, {0, 64}, {32, 128},
+	} {
 		for _, mtu := range []int{1, 1420, 65535} {
-			r := netinfoRecord{version: netinfoVersion, tunIP: netip.MustParseAddr("192.0.2.1"), prefix: prefix, mtu: mtu}
-			if back, err := decodeNetinfo(bytes.NewReader(encodeNetinfo(r))); err != nil || back.prefix != prefix || back.mtu != mtu {
-				t.Fatalf("boundary prefix=%d mtu=%d: %+v, %v", prefix, mtu, back, err)
+			r := netinfoRecord{version: netinfoVersion, tunIP: netip.MustParseAddr("192.0.2.1"),
+				prefix: pfx.prefix, prefix6: pfx.prefix6, mtu: mtu}
+			if pfx.prefix6 > 0 {
+				r.tun6 = netip.MustParseAddr("2001:db8::1")
+			}
+			if back, err := decodeNetinfo(bytes.NewReader(encodeNetinfo(r))); err != nil ||
+				back.prefix != pfx.prefix || back.prefix6 != pfx.prefix6 || back.mtu != mtu {
+				t.Fatalf("boundary prefix=%d prefix6=%d mtu=%d: %+v, %v", pfx.prefix, pfx.prefix6, mtu, back, err)
 			}
 		}
 	}
@@ -113,9 +181,19 @@ func TestNetinfoCodec(t *testing.T) {
 // protocol table, including the EOF-before-record and truncated-record
 // messages.
 func TestNetinfoRejectPaths(t *testing.T) {
-	// A valid base record to mutate: ip 10.77.0.2, prefix 24, mtu 1420.
+	// A valid v2 base record to mutate: ip 10.77.0.2, prefix 24, mtu 1420,
+	// v6 off, prefix6 0, reserved 0.
 	base := func(mutate func(b []byte)) []byte {
-		b := []byte{0x01, 10, 77, 0, 2, 24, 0x05, 0x8c, 0x00, 0x00}
+		b := []byte{
+			0x02,
+			10, 77, 0, 2,
+			24,
+			0x05, 0x8c,
+			0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+			0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+			0x00,
+			0x00, 0x00, 0x00,
+		}
 		mutate(b)
 		return b
 	}
@@ -128,9 +206,16 @@ func TestNetinfoRejectPaths(t *testing.T) {
 			wantIn string
 		}{
 			{
-				name:   "unsupported version carries the value",
-				rec:    base(func(b []byte) { b[0] = 0x02 }),
-				wantIn: "unsupported version 2",
+				// The old 10-byte-era v1 record fails at the version
+				// check — no compat shim (SPEC-S.md settled decision).
+				name:   "old version 1 record rejected",
+				rec:    base(func(b []byte) { b[0] = 0x01 }),
+				wantIn: "unsupported version 1",
+			},
+			{
+				name:   "version 3 rejected",
+				rec:    base(func(b []byte) { b[0] = 0x03 }),
+				wantIn: "unsupported version 3",
 			},
 			{
 				name:   "version 0 rejected",
@@ -138,14 +223,35 @@ func TestNetinfoRejectPaths(t *testing.T) {
 				wantIn: "unsupported version 0",
 			},
 			{
-				name:   "reserved non-zero",
-				rec:    base(func(b []byte) { b[8] = 0x01 }),
+				name:   "reserved byte 25 non-zero",
+				rec:    base(func(b []byte) { b[25] = 0x01 }),
+				wantIs: errNetinfoReserved,
+			},
+			{
+				name:   "reserved byte 26 non-zero",
+				rec:    base(func(b []byte) { b[26] = 0x01 }),
+				wantIs: errNetinfoReserved,
+			},
+			{
+				name:   "reserved byte 27 non-zero",
+				rec:    base(func(b []byte) { b[27] = 0x01 }),
 				wantIs: errNetinfoReserved,
 			},
 			{
 				name:   "prefix above 32",
 				rec:    base(func(b []byte) { b[5] = 33 }),
 				wantIs: errNetinfoPrefix,
+			},
+			{
+				name:   "prefix6 above 128",
+				rec:    base(func(b []byte) { b[24] = 129 }),
+				wantIs: errNetinfoPrefix6,
+			},
+			{
+				name:   "prefix6 set with zero tun6",
+				rec:    base(func(b []byte) { b[24] = 64 }),
+				wantIs: errNetinfoPrefix6NoIP,
+				wantIn: "netinfo: prefix6 set without ipv6 assignment",
 			},
 			{
 				name:   "mtu zero",
@@ -165,6 +271,9 @@ func TestNetinfoRejectPaths(t *testing.T) {
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
+				if len(tc.rec) != netinfoLen {
+					t.Fatalf("fixture width = %d, want %d", len(tc.rec), netinfoLen)
+				}
 				_, err := decodeNetinfo(bytes.NewReader(tc.rec))
 				if err == nil {
 					t.Fatalf("err = nil, want rejection of % x", tc.rec)
@@ -174,6 +283,34 @@ func TestNetinfoRejectPaths(t *testing.T) {
 				}
 				if tc.wantIn != "" && !strings.Contains(err.Error(), tc.wantIn) {
 					t.Fatalf("err = %v, want it to contain %q", err, tc.wantIn)
+				}
+			})
+		}
+	})
+
+	t.Run("dual-stack forms accepted", func(t *testing.T) {
+		withV6 := func(b []byte) {
+			copy(b[8:24], []byte{0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1})
+		}
+		cases := []struct {
+			name   string
+			mutate func(b []byte)
+			wantP6 int
+			wantV6 string
+		}{
+			{name: "tun6 with prefix6", mutate: func(b []byte) { withV6(b); b[24] = 64 }, wantP6: 64, wantV6: "2001:db8::1"},
+			{name: "tun6 with prefix6 0 (no guidance)", mutate: withV6, wantP6: 0, wantV6: "2001:db8::1"},
+			{name: "prefix6 128 boundary", mutate: func(b []byte) { withV6(b); b[24] = 128 }, wantP6: 128, wantV6: "2001:db8::1"},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				rec := base(tc.mutate)
+				back, err := decodeNetinfo(bytes.NewReader(rec))
+				if err != nil {
+					t.Fatalf("decode % x: %v", rec, err)
+				}
+				if !back.tun6.IsValid() || back.tun6.String() != tc.wantV6 || back.prefix6 != tc.wantP6 {
+					t.Fatalf("decode = %+v, want tun6 %s prefix6 %d", back, tc.wantV6, tc.wantP6)
 				}
 			})
 		}
@@ -190,12 +327,15 @@ func TestNetinfoRejectPaths(t *testing.T) {
 	})
 
 	t.Run("partial record then EOF", func(t *testing.T) {
-		_, err := decodeNetinfo(bytes.NewReader([]byte{0x01, 10, 77, 0}))
-		if err == nil {
-			t.Fatal("err = nil, want truncated-record error")
-		}
-		if want := "netinfo: truncated record (got 4 of 10 bytes)"; err.Error() != want {
-			t.Fatalf("err = %q, want %q", err.Error(), want)
+		full := base(func([]byte) {})
+		for n := 1; n < netinfoLen; n++ {
+			_, err := decodeNetinfo(bytes.NewReader(full[:n]))
+			if err == nil {
+				t.Fatalf("err = nil at %d bytes, want truncated-record error", n)
+			}
+			if want := fmt.Sprintf("netinfo: truncated record (got %d of 28 bytes)", n); err.Error() != want {
+				t.Fatalf("err = %q at %d bytes, want %q", err.Error(), n, want)
+			}
 		}
 	})
 
@@ -302,14 +442,24 @@ func TestNetinfoWireOrder(t *testing.T) {
 		defer c.Close()
 
 		// The first thing the client reads is the record: the exact golden
-		// bytes for the assigned ip, prefix 0 (flag-path server), and the
-		// default MTU. If a packet frame had been written first, these 10
-		// bytes would be the packet's header and this comparison would fail.
+		// bytes for the assigned ip, prefix 0 (flag-path server), the
+		// default MTU, and v6 off. If a packet frame had been written
+		// first, these 28 bytes would be the packet's header and this
+		// comparison would fail.
 		recBuf := make([]byte, netinfoLen)
 		if _, err := io.ReadFull(c, recBuf); err != nil {
 			t.Fatalf("read record: %v", err)
 		}
-		want := []byte{0x01, 10, 77, 0, 2, 0x00, 0x05, 0x8c, 0x00, 0x00}
+		want := []byte{
+			0x02,
+			10, 77, 0, 2,
+			0x00,
+			0x05, 0x8c,
+			0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+			0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+			0x00,
+			0x00, 0x00, 0x00,
+		}
 		if !bytes.Equal(recBuf, want) {
 			t.Fatalf("first frame = % x, want record % x", recBuf, want)
 		}
@@ -317,7 +467,8 @@ func TestNetinfoWireOrder(t *testing.T) {
 		if err != nil {
 			t.Fatalf("decode first frame: %v", err)
 		}
-		if rec.tunIP.String() != "10.77.0.2" || rec.prefix != 0 || rec.mtu != 1420 {
+		if rec.tunIP.String() != "10.77.0.2" || rec.prefix != 0 || rec.mtu != 1420 ||
+			rec.tun6.IsValid() || rec.prefix6 != 0 {
 			t.Fatalf("record = %+v", rec)
 		}
 
@@ -345,7 +496,7 @@ func TestNetinfoWireOrder(t *testing.T) {
 		// A tunnel session over a spy-wrapped transport: the server writes the
 		// record then one packet payload. The spy records raw writes (one per
 		// Conn.Write, which flushes per frame), so the frame sequence is
-		// pinned: the first downlink frame seals exactly the 10-byte record,
+		// pinned: the first downlink frame seals exactly the 28-byte record,
 		// the second seals the packet.
 		seed := bytes.Repeat([]byte{0x51}, 32)
 		addr := phaseQAddr(t)
@@ -403,7 +554,7 @@ func TestNetinfoWireOrder(t *testing.T) {
 		spy.reset()
 		pkt := ipv4Packet("10.77.0.2", "spy-packet")
 		go func() {
-			if err := writeNetinfoRecord(srv, netip.MustParseAddr("10.77.0.2"), 24, 1420); err != nil {
+			if err := writeNetinfoRecord(srv, netip.MustParseAddr("10.77.0.2"), netip.Addr{}, 24, 0, 1420); err != nil {
 				t.Errorf("write record: %v", err)
 				return
 			}
@@ -433,7 +584,7 @@ func TestNetinfoWireOrder(t *testing.T) {
 		}
 		oh := cli.Overhead()
 		if got := len(frames[0]); got != 9+netinfoLen+oh {
-			t.Fatalf("first frame length = %d, want %d (9 header + 10 record + %d overhead)", got, 9+netinfoLen+oh, oh)
+			t.Fatalf("first frame length = %d, want %d (9 header + 28 record + %d overhead)", got, 9+netinfoLen+oh, oh)
 		}
 		if got := binary.BigEndian.Uint64(frames[0][:8]); got != uint64(netinfoLen+oh) {
 			t.Fatalf("first frame sealed length = %d, want %d", got, netinfoLen+oh)
@@ -618,7 +769,7 @@ func startNetinfoV2Server(t *testing.T, ctx context.Context, addr, clientsPath s
 					_ = c.Close()
 					return
 				}
-				if err := writeNetinfoRecord(c, ip, prefix, mtu); err != nil {
+				if err := writeNetinfoRecord(c, ip, netip.Addr{}, prefix, 0, mtu); err != nil {
 					return
 				}
 				<-ctx.Done()
@@ -633,7 +784,7 @@ func startNetinfoV2Server(t *testing.T, ctx context.Context, addr, clientsPath s
 // ---------------------------------------------------------------------------
 
 // TestStdioNoNetinfoRecord asserts stdio-plane v2 sessions carry no record:
-// the downlink is exactly the daemon's stdin bytes (no 10-byte record prefix)
+// the downlink is exactly the daemon's stdin bytes (no 28-byte record prefix)
 // and the uplink is exactly what the client wrote.
 func TestStdioNoNetinfoRecord(t *testing.T) {
 	dir := t.TempDir()
