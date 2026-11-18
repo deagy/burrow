@@ -10,6 +10,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/netip"
@@ -31,6 +32,14 @@ func TestClientSessionEndClasses(t *testing.T) {
 	// the cause: ErrProtocol wrapping tunnel.ErrTruncated.
 	truncated := errors.Join(packet.ErrProtocol, tunnel.ErrTruncated)
 	transportClosed := errors.Join(packet.ErrProtocol, tunnel.ErrTransportClosed)
+	// packetTeardown is the exact two-component shape ForwardClient returns
+	// when a cancel's teardown closes the transport underneath the pumps: the
+	// stream read hits the local close, and the stream close reports it too
+	// (the captured pre-fix flake error on the packet plane).
+	packetTeardown := errors.Join(
+		fmt.Errorf("%w: length prefix: %w", packet.ErrProtocol, tunnel.ErrTransportClosed),
+		fmt.Errorf("packet: close stream: %w", tunnel.ErrTransportClosed),
+	)
 
 	for _, tc := range []struct {
 		name     string
@@ -48,6 +57,12 @@ func TestClientSessionEndClasses(t *testing.T) {
 		{name: "truncation racing a cancel", ferr: truncated, ctxErr: canceledCtx, contains: "state=truncated"},
 		{name: "lifecycle reason outranks a racing truncation", reason: "rekey-failed", ferr: truncated, contains: "rekey-failed"},
 		{name: "unclassified forwarder error", ferr: packet.ErrProtocol, contains: "protocol violation"},
+		// V7: the teardown races the classification, so the ctx.Err() sample
+		// taken there can still read nil even though the cancel caused the
+		// close. The self-caused end must classify clean either way — this is
+		// the exact captured state of the pre-fix flake.
+		{name: "self-caused close with the cancel not yet observable", ferr: transportClosed, wantNil: true},
+		{name: "packet teardown close with the cancel not yet observable", ferr: packetTeardown, wantNil: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			stderr := &safeBuffer{}

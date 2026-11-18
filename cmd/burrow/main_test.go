@@ -400,6 +400,30 @@ func TestCompletionCancellationPriority(t *testing.T) {
 	}
 }
 
+// TestCompletionSelfCausedCloseNotYetCancelled is the V7 unit pin: it replays
+// the exact captured state of the pre-fix flake — the teardown (a local
+// transport close waking both pumps) beat the cancellation into the
+// classification, so ctx.Err() still reads nil there. The end is self-caused
+// and must classify clean regardless of whether the signal is observable yet;
+// before V7 this state exited 1 and made the stdio exit class a coin flip.
+func TestCompletionSelfCausedCloseNotYetCancelled(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	done := make(chan struct{})
+	close(done)
+
+	forwardErr := tunnel.ErrTransportClosed
+	stderr := &safeBuffer{}
+	err := completion(ctx, done, &forwardErr, tunnel.ErrTransportClosed, "alice", "", stderr)
+	if err != nil {
+		t.Fatalf("completion on a self-caused close = %v, want nil (clean class)", err)
+	}
+	if s := stderr.String(); s != "" {
+		t.Errorf("a self-caused close logged %q, want nothing", s)
+	}
+}
+
 // TestCompletionTruncationSurvivesCancellation is the D-V3 unit pin: a session
 // whose transport was truncated exits non-zero with the state=truncated line
 // even when a cancellation arrives with or after it, on both the finished

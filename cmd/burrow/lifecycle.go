@@ -179,13 +179,16 @@ func (l *clientLifecycle) Reason() string {
 //	    recorded reason, so Restart=on-failure-style units react;
 //	transport truncation (peer died without an authenticated EOF frame) ⇒
 //	    error with state=truncated, logging its own client line;
-//	clean (EOF frame, or a user-initiated cancel whose transport teardown
-//	    races the forwarder) ⇒ nil.
+//	clean (EOF frame, or our own transport teardown) ⇒ nil.
 //
 // The reason wins because a lifecycle death closes the Conn itself and its
 // read error would otherwise classify as a local transport close; the
-// truncation check precedes the ctx check so a peer that dies first is
-// still truthful when a cancel races in behind it.
+// truncation check precedes the local-close rule so a peer that dies first is
+// still truthful when a cancel races in behind it. A local transport close
+// (V7) classifies clean without consulting ctx.Err(): ErrTransportClosed can
+// only come from our own teardown, and the teardown and this classification
+// race the cancellation itself, so sampling the signal here could flip the
+// exit class for the same end.
 //
 // An empty clientID means the caller is a session that has no client identity
 // to name — a legacy one-shot stdio session, or a daemon session that reports
@@ -201,6 +204,19 @@ func clientSessionEnd(clientID string, reason string, ctxErr, ferr error, stderr
 			fmt.Fprintf(stderr, "client=%s state=truncated\n", clientID)
 		}
 		return fmt.Errorf("burrow: session ended state=truncated: %w", ferr)
+	}
+	// V7: a transport close in the end chain is always OUR OWN teardown —
+	// ErrTransportClosed is only ever produced by a local Close/CloseTransport
+	// (a peer's raw death reads back as ErrTruncated, and a policy death
+	// records a lifecycle reason, both checked above). Teardown races this
+	// classification: the pumps are woken by the same cancel that is still
+	// landing, so a ctx.Err() sample taken here can read nil even though the
+	// cancel caused the close. Classifying the self-caused end without
+	// consulting the signal removes the race deterministically: the error
+	// names its own cause. Truncation still outranks it (checked first), so
+	// a peer that died before the cancel stays truthful.
+	if errors.Is(ferr, tunnel.ErrTransportClosed) {
+		return nil
 	}
 	if ctxErr != nil {
 		return nil
