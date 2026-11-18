@@ -1486,7 +1486,7 @@ func TestUnknownOpcodeDrain(t *testing.T) {
 		t.Fatalf("NewConn: %v", err)
 	}
 
-	appendFrame(buf, 4, 0x02, []byte("wxyz"))
+	appendFrame(buf, 4, 0x06, []byte("wxyz"))
 	appendFrame(buf, 5, opData, []byte("hello"))
 
 	if _, err := c.readFrame(); !errors.Is(err, ErrProtocol) {
@@ -2317,7 +2317,7 @@ func TestUnknownOpcodeDrainError(t *testing.T) {
 	go func() {
 		var hdr [9]byte
 		binary.BigEndian.PutUint64(hdr[:8], 3)
-		hdr[8] = 0x02
+		hdr[8] = 0x06
 		_ = writeAll(l, hdr[:])
 	}()
 

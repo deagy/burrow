@@ -53,8 +53,12 @@ const (
 // Frame opcodes live in the 9th header byte, outside the ciphertext, so the
 // Cipher interface stays pure (a policy never decrypts a control payload).
 const (
-	opData byte = 0x00 // length counts the ct bytes that follow
-	opEOF  byte = 0x01 // control: stream end; length MUST be cipher.Overhead()
+	opData     byte = 0x00 // length counts the ct bytes that follow
+	opEOF      byte = 0x01 // control: stream end; length MUST be cipher.Overhead()
+	opRekey    byte = 0x02 // control: rekey message; sealed payload carries a subtype byte
+	opRekeyAsk byte = 0x03 // control: server asks the client to rekey; empty sealed payload
+	opPing     byte = 0x04 // control: keepalive probe; empty sealed payload
+	opPong     byte = 0x05 // control: keepalive response; empty sealed payload
 
 	// Handshake status bytes: the client sends an authenticated status, the server
 	// sends an authenticated final status, and the client sends an authenticated
@@ -80,10 +84,12 @@ const (
 
 // Conn is an encrypted, framed connection over any io.ReadWriter.
 type Conn struct {
-	// handshakeMu serializes Handshake against data reads/writes. Read, Write,
-	// and CloseWrite take it briefly, then their own direction mutex, so a
-	// handshake cannot interleave with a frame while Read and Write can still
-	// proceed concurrently.
+	// handshakeMu serializes Handshake against data reads/writes. Handshake
+	// takes it first, then both direction mutexes; Read, Write, and CloseWrite
+	// take their own direction mutex first and handshakeMu only briefly for
+	// the handoff. A data operation therefore never holds handshakeMu while
+	// blocked on a direction mutex, which keeps every handshakeMu wait bounded
+	// even when a send parks on a synchronous transport.
 	handshakeMu sync.Mutex
 	// readMu guards Read/readFrame; writeMu guards Write/Close. Splitting them
 	// lets Read and Write on the same Conn proceed concurrently: bufio.ReadWriter
@@ -95,7 +101,9 @@ type Conn struct {
 	configMu         sync.RWMutex // guards seed and timeout configuration
 	raw              io.ReadWriter
 	rw               *bufio.ReadWriter
-	cipher           Cipher
+	cipher           Cipher // original session cipher; its Name() is the handshake identity and never changes across rekeys
+	sendCipher       Cipher // seals frames; read/mutated only by the goroutine holding writeMu
+	recvCipher       Cipher // opens frames; read/mutated only by the reader goroutine under readMu
 	maxFrame         int
 	isClient         bool
 	seed             []byte
@@ -123,11 +131,48 @@ type Conn struct {
 	closed bool
 	// frameOverhead is the cipher's byte overhead (0 for plain/otp, 28 for
 	// aesgcm), cached at NewConn from Cipher.Overhead() so a maxFrame-bounded
-	// caller can derive the per-frame plaintext budget.
+	// caller can derive the per-frame plaintext budget. It is immutable for the
+	// session's life: a rekey that would change the overhead fails closed.
 	frameOverhead int
 	// nc, when set, is the underlying net.Conn, used to bound the EOF-write
 	// deadline so Close can't hang on a full synchronous pipe.
 	nc net.Conn
+
+	// --- Phase P lifecycle state (rekey + keepalive) ---
+
+	// policy and policyName let rekey rebuild a session cipher via
+	// Policy.MakeFor with the same name and role. policy may be nil for a Conn
+	// built with the low-level NewConn; rekey then falls back to NewPolicy()
+	// (built-in policies only).
+	policy     *Policy
+	policyName string
+
+	// statsMu guards the frame/key counters below. They are touched by both
+	// the reader goroutine (opens, lastRecv) and writers (seals).
+	statsMu        sync.Mutex
+	framesSinceKey uint64
+	lastRecv       time.Time
+	lastKeyChange  time.Time
+
+	// rekeyMu guards the rekey state machine and the exported lifecycle
+	// accessors. It never serializes frame I/O; the cipher switch points
+	// happen under writeMu (send) or in the reader goroutine (recv).
+	rekeyMu        sync.Mutex
+	rekeyState     int
+	rekeyEpoch     uint32
+	rekeyBinder    [rekeyProofKeySize]byte
+	rekeyCtx       *rekeySt
+	rekeyErr       error // sticky session-death error (rekey failure / protocol)
+	rekeyBinderSet bool
+	onRekeyAsk     func()
+
+	// handshakeDone and userTraffic gate SetRekeyBinder and Rekey.
+	handshakeDone bool
+	userTraffic   bool
+
+	// transportDone is closed by CloseTransport so a Rekey waiting on its
+	// REPLY wakes when the transport dies instead of running out its ctx.
+	transportDone chan struct{}
 }
 
 // Overhead reports the session cipher's per-frame byte overhead, cached when the
@@ -171,11 +216,15 @@ func NewConn(rw io.ReadWriter, cipher Cipher, isClient bool) (*Conn, error) {
 		raw:              rw,
 		rw:               bufio.NewReadWriter(bufio.NewReader(rw), bufio.NewWriter(rw)),
 		cipher:           cipher,
+		sendCipher:       cipher,
+		recvCipher:       cipher,
+		policyName:       cipher.Name(),
 		maxFrame:         maxFrame,
 		isClient:         isClient,
 		closer:           closer,
 		handshakeTimeout: defaultHandshakeTimeout,
 		drainTimeout:     defaultDrainTimeout,
+		transportDone:    make(chan struct{}),
 	}
 	// Capture the underlying conn (if any) so CloseWrite can bound the EOF-write
 	// deadline, and cache the cipher's overhead for the maxFrame→plaintext budget.
@@ -309,21 +358,33 @@ func NewConnWithPolicy(rw io.ReadWriter, policy *Policy, name string, seed []byt
 	if err != nil {
 		return nil, err
 	}
+	c.policy = policy
 	c.SetSeed(seed)
 	return c, nil
 }
 
-// Read implements io.Reader: it returns the plaintext of the next frame.
+// Read implements io.Reader: it returns the plaintext of the next data frame.
+// Control frames (rekey, rekey-ask, ping, pong) are dispatched internally and
+// never surface to the caller, so a Read either returns user bytes, io.EOF, or
+// an error.
 func (c *Conn) Read(p []byte) (int, error) {
-	// Block a handshake while a frame is being read, but release handshakeMu
-	// after taking readMu so concurrent Reads/Writes still use their own locks.
-	c.handshakeMu.Lock()
+	// The direction mutex is acquired BEFORE handshakeMu: Handshake takes
+	// handshakeMu and then the direction mutexes, so a handshake queues
+	// behind an in-flight frame, and a data op holds handshakeMu only for
+	// this handoff — never while waiting for readMu. That bound matters on a
+	// synchronous transport: a data writer parked on writeMu must not be
+	// able to hold handshakeMu and starve the reader that would drain it.
 	c.readMu.Lock()
+	c.handshakeMu.Lock()
 	c.handshakeMu.Unlock()
 	defer c.readMu.Unlock()
+	c.markUserTraffic()
 	if len(c.buf) == 0 {
 		if c.eofSeen {
 			return 0, io.EOF // sticky: repeated Reads keep returning EOF
+		}
+		if err := c.fatal(); err != nil {
+			return 0, err
 		}
 		if c.isClosed() {
 			return 0, ErrTransportClosed
@@ -331,6 +392,9 @@ func (c *Conn) Read(p []byte) (int, error) {
 		if _, err := c.readFrame(); err != nil {
 			if errors.Is(err, io.EOF) {
 				return 0, io.EOF
+			}
+			if ferr := c.fatal(); ferr != nil {
+				return 0, ferr
 			}
 			return 0, c.transportState(err)
 		}
@@ -340,13 +404,32 @@ func (c *Conn) Read(p []byte) (int, error) {
 	return n, nil
 }
 
-// readFrame reads one 9-byte header (8-byte big-endian length + 1 opcode),
-// then the frame body. A DATA frame (opData) carries len(ct) ciphertext bytes;
-// an EOF frame (opEOF) has length cipher.Overhead() and carries an authenticated
-// empty-plaintext ciphertext. The length counts only the bytes after the opcode,
-// so it still means len(ct) and the ErrFrameTooLarge drain at the bottom stays
-// correct.
+// readFrame reads and dispatches frames until one yields user-visible state:
+// decrypted user bytes in c.buf, a stream EOF, or an error. Control frames
+// (opRekey, opRekeyAsk, opPing, opPong) are consumed and dispatched internally,
+// so they never surface to the caller's Read.
 func (c *Conn) readFrame() (int, error) {
+	for {
+		n, err := c.readFrameOnce()
+		if errors.Is(err, errControlConsumed) {
+			continue
+		}
+		return n, err
+	}
+}
+
+// errControlConsumed is an internal sentinel returned by readFrameOnce when a
+// control frame was fully consumed and dispatched without error.
+var errControlConsumed = errors.New("tunnel: control frame consumed")
+
+// readFrameOnce reads one 9-byte header (8-byte big-endian length + 1 opcode),
+// then the frame body. A DATA frame (opData) carries len(ct) ciphertext bytes;
+// the control frames opEOF/opRekeyAsk/opPing/opPong have an authenticated
+// empty-plaintext payload (length = frameOverhead) except opRekey, whose sealed
+// payload carries a subtype byte and message fields. The length counts only
+// the bytes after the opcode, so it still means len(ct) and the
+// ErrFrameTooLarge drain at the bottom stays correct.
+func (c *Conn) readFrameOnce() (int, error) {
 	readTimeout := c.readTimeoutValue()
 	if c.nc != nil && readTimeout > 0 {
 		_ = c.nc.SetReadDeadline(time.Now().Add(readTimeout))
@@ -370,6 +453,20 @@ func (c *Conn) readFrame() (int, error) {
 		}
 		return 0, ErrFrameTooLarge
 	}
+	// readBody reads the declared body and records receipt for liveness
+	// (lastRecv) before decryption, so a frame that fails authentication still
+	// proves the peer was reachable.
+	readBody := func() ([]byte, error) {
+		if c.nc != nil && readTimeout > 0 {
+			_ = c.nc.SetReadDeadline(time.Now().Add(readTimeout))
+		}
+		ct := make([]byte, length)
+		if _, err := io.ReadFull(c.rw, ct); err != nil {
+			return nil, err
+		}
+		c.markRecv()
+		return ct, nil
+	}
 	switch op {
 	case opEOF:
 		if length != uint64(c.frameOverhead) {
@@ -380,36 +477,79 @@ func (c *Conn) readFrame() (int, error) {
 			}
 			return 0, fmt.Errorf("%w: EOF frame length %d, want %d", ErrProtocol, length, c.frameOverhead)
 		}
-		if c.nc != nil && readTimeout > 0 {
-			_ = c.nc.SetReadDeadline(time.Now().Add(readTimeout))
-		}
-		ct := make([]byte, length)
-		if _, err := io.ReadFull(c.rw, ct); err != nil {
-			return 0, err
-		}
-		pt, err := c.cipher.Decrypt(ct, hdr[:])
+		ct, err := readBody()
 		if err != nil {
 			return 0, err
 		}
+		pt, err := c.recvCipher.Decrypt(ct, hdr[:])
+		if err != nil {
+			return 0, err
+		}
+		c.countFrameOpened()
 		if len(pt) != 0 {
 			return 0, fmt.Errorf("%w: EOF frame carried %d plaintext bytes", ErrProtocol, len(pt))
 		}
 		c.eofSeen = true
 		return 0, io.EOF
 	case opData:
-		if c.nc != nil && readTimeout > 0 {
-			_ = c.nc.SetReadDeadline(time.Now().Add(readTimeout))
-		}
-		ct := make([]byte, length)
-		if _, err := io.ReadFull(c.rw, ct); err != nil {
-			return 0, err
-		}
-		pt, err := c.cipher.Decrypt(ct, hdr[:])
+		ct, err := readBody()
 		if err != nil {
 			return 0, err
 		}
+		pt, err := c.recvCipher.Decrypt(ct, hdr[:])
+		if err != nil {
+			return 0, err
+		}
+		c.countFrameOpened()
 		c.buf = pt
 		return len(pt), nil
+	case opRekey:
+		ct, err := readBody()
+		if err != nil {
+			return 0, err
+		}
+		pt, err := c.recvCipher.Decrypt(ct, hdr[:])
+		if err != nil {
+			// A rekey frame that does not open under the current key is a
+			// protocol failure the peer cannot recover from either: die.
+			return 0, c.kill(err)
+		}
+		c.countFrameOpened()
+		if err := c.handleRekeyPayload(pt); err != nil {
+			return 0, err
+		}
+		return 0, errControlConsumed
+	case opRekeyAsk, opPing, opPong:
+		if length != uint64(c.frameOverhead) {
+			if err := c.drainBody(length); err != nil {
+				return 0, errors.Join(ErrProtocol, err)
+			}
+			return 0, c.kill(fmt.Errorf("%w: control frame 0x%02x length %d, want %d", ErrProtocol, op, length, c.frameOverhead))
+		}
+		ct, err := readBody()
+		if err != nil {
+			return 0, err
+		}
+		pt, err := c.recvCipher.Decrypt(ct, hdr[:])
+		if err != nil {
+			return 0, c.kill(err)
+		}
+		c.countFrameOpened()
+		if len(pt) != 0 {
+			return 0, c.kill(fmt.Errorf("%w: control frame 0x%02x carried %d plaintext bytes", ErrProtocol, op, len(pt)))
+		}
+		switch op {
+		case opPing:
+			c.answerPing()
+		case opRekeyAsk:
+			c.rekeyMu.Lock()
+			fn := c.onRekeyAsk
+			c.rekeyMu.Unlock()
+			if fn != nil {
+				fn()
+			}
+		}
+		return 0, errControlConsumed
 	default:
 		// Drain the declared body so an ErrProtocol retry remains aligned.
 		if err := c.drainBody(length); err != nil {
@@ -419,14 +559,39 @@ func (c *Conn) readFrame() (int, error) {
 	}
 }
 
+// answerPing schedules a pong for a received ping WITHOUT parking the reader:
+// the write runs on a one-shot goroutine that takes writeMu only when it is
+// immediately available (TryLock). A reader that blocks on a transport write
+// stops draining the peer, and on a synchronous (or buffer-full) transport
+// that parks the exchange outright: the peer's own inline control writer —
+// its REPLY mid-rekey, or its pong under a crossing ping storm — is waiting
+// for THIS reader to read (Phase P found exactly this cross-write deadlock).
+// During the initiator's own rekey exchange the send path is briefly frozen
+// and the pong is dropped instead; a dropped pong costs at most one keepalive
+// round, and the CLI dead-tunnel detection has slack for it.
+func (c *Conn) answerPing() {
+	go func() {
+		if !c.writeMu.TryLock() {
+			return
+		}
+		defer c.writeMu.Unlock()
+		_ = c.writeControl(opPong, nil)
+	}()
+}
+
 // Write implements io.Writer: it encrypts p and writes one frame.
 func (c *Conn) Write(p []byte) (int, error) {
-	// Same handshake gate as Read: take writeMu while holding handshakeMu, then
-	// release handshakeMu so a concurrent Read can still proceed.
-	c.handshakeMu.Lock()
+	// Same lock order as Read: writeMu first, handshakeMu only for the
+	// handoff, so a writer queued behind a long send (e.g. Rekey's frame
+	// window) never holds handshakeMu and starves the reader.
 	c.writeMu.Lock()
+	c.handshakeMu.Lock()
 	c.handshakeMu.Unlock()
 	defer c.writeMu.Unlock()
+	c.markUserTraffic()
+	if err := c.fatal(); err != nil {
+		return 0, err
+	}
 	if c.isClosed() {
 		return 0, ErrTransportClosed
 	}
@@ -445,7 +610,7 @@ func (c *Conn) Write(p []byte) (int, error) {
 	var hdr [9]byte
 	binary.BigEndian.PutUint64(hdr[:8], uint64(hdrLen))
 	hdr[8] = opData
-	ct, err := c.cipher.Encrypt(p, hdr[:])
+	ct, err := c.sendCipher.Encrypt(p, hdr[:])
 	if err != nil {
 		return 0, err
 	}
@@ -466,14 +631,15 @@ func (c *Conn) Write(p []byte) (int, error) {
 	if err := c.rw.Flush(); err != nil {
 		return 0, c.transportState(err)
 	}
+	c.countFrameSealed()
 	return len(p), nil
 }
 
 // CloseWrite signals end-of-stream to the peer (tunnel-layer EOF) without
 // closing the transport, so this side can keep reading. It is idempotent.
 func (c *Conn) CloseWrite() error {
-	c.handshakeMu.Lock()
 	c.writeMu.Lock()
+	c.handshakeMu.Lock()
 	c.handshakeMu.Unlock()
 	defer c.writeMu.Unlock()
 	if c.isClosed() {
@@ -506,7 +672,7 @@ func (c *Conn) writeControlEOF() error {
 	binary.BigEndian.PutUint64(hdr[:8], uint64(length))
 	hdr[8] = opEOF
 
-	ct, err := c.cipher.Encrypt(nil, hdr[:])
+	ct, err := c.sendCipher.Encrypt(nil, hdr[:])
 	if err != nil {
 		return err
 	}
@@ -593,6 +759,7 @@ func (c *Conn) CloseTransport() error {
 	c.closed = true
 	closer := c.closer
 	c.closeMu.Unlock()
+	close(c.transportDone)
 	if closer == nil {
 		return nil
 	}
@@ -712,6 +879,7 @@ func (c *Conn) Handshake() error {
 		if !finalOK {
 			return ErrHandshake
 		}
+		c.markHandshakeDone()
 		return nil
 	}
 
@@ -784,6 +952,7 @@ func (c *Conn) Handshake() error {
 	if !finalOK || !ackOK {
 		return ErrHandshake
 	}
+	c.markHandshakeDone()
 	return nil
 }
 

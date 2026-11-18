@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"testing"
+	"time"
 )
 
 // FuzzTunnelRoundTrip drives a full handshake plus a data round-trip through the
@@ -86,6 +87,63 @@ func FuzzTunnelRoundTrip(f *testing.F) {
 		}
 		if !bytes.Equal(got, plaintext) {
 			t.Fatalf("round trip mismatch: got %d bytes, want %d", len(got), len(plaintext))
+		}
+	})
+}
+
+// FuzzControlFrame delivers one arbitrary control frame (every defined opcode
+// 0x00-0x05 plus any fuzzed payload) to a live, handshaken server session and
+// asserts the session survives or dies cleanly. The invariants: control frames
+// never surface to user Reads; a DATA frame surfaces exactly its payload; a
+// malformed control frame fails closed (sticky ErrProtocol) or ends the stream;
+// and no input may panic or hang dispatch. The raw peer side is drained
+// continuously because a well-formed REKEY INIT makes the server answer REPLY
+// on that connection, and an unread REPLY would wedge the reader mid-dispatch.
+func FuzzControlFrame(f *testing.F) {
+	for _, op := range []byte{opData, opEOF, opRekey, opRekeyAsk, opPing, opPong} {
+		f.Add(op, []byte("fuzz control payload"))
+	}
+	// A well-formed INIT body stays reachable: sub || epoch(4) || kemPub(800)
+	// || nonce(16) with arbitrary bytes elsewhere.
+	f.Add(opRekey, bytes.Repeat([]byte{0x00}, 1+4+800+16))
+
+	f.Fuzz(func(t *testing.T, op byte, payload []byte) {
+		seed := []byte("fuzz-control-frame-seed")
+		_, frames, w, cleanup := serverFacingFakeInitiator(t, seed)
+		defer cleanup()
+
+		raw, err := craftControlFrame(op, payload, seed)
+		if err != nil {
+			return // cipher build failed: no session to test
+		}
+
+		go func() { _, _ = io.Copy(io.Discard, w) }()
+		if _, werr := w.Write(raw); werr != nil &&
+			!errors.Is(werr, io.ErrClosedPipe) && !errors.Is(werr, net.ErrClosed) {
+			t.Fatalf("write control frame op=0x%02x: %v", op, werr)
+		}
+		// Close the raw side: the EOF frame or transport end releases the
+		// server pump, whose final observation is the session's fate.
+		if err := w.Close(); err != nil {
+			t.Fatalf("close raw side: %v", err)
+		}
+
+		var res pumpResult
+		select {
+		case res = <-frames:
+		case <-time.After(10 * time.Second):
+			t.Fatal("server pump hung on control frame dispatch")
+		}
+
+		if res.err != nil && !fatalEnded(res.err) &&
+			!errors.Is(res.err, io.EOF) && !errors.Is(res.err, ErrFrameTooLarge) {
+			t.Fatalf("op=0x%02x: unexpected session end: %v", op, res.err)
+		}
+		if op != opData && len(res.buf) != 0 {
+			t.Fatalf("op=0x%02x leaked %d bytes to user Read", op, len(res.buf))
+		}
+		if op == opData && res.err == nil && !bytes.Equal(res.buf, payload) {
+			t.Fatalf("op=0x00 data mismatch: got %d bytes, want %d", len(res.buf), len(payload))
 		}
 	})
 }

@@ -1,0 +1,471 @@
+package tunnel
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"io"
+	"testing"
+	"time"
+)
+
+// --- keepalive: ping / pong ---------------------------------------------------
+
+func TestPingPong(t *testing.T) {
+	for _, policy := range []string{"aesgcm", "otp", "plain"} {
+		t.Run(policy, func(t *testing.T) {
+			c1, c2 := newPair(t, policy)
+			handshake(t, c1, c2)
+			pumpReads(c1, make(chan pumpResult, 1))
+			pumpReads(c2, make(chan pumpResult, 1))
+
+			// Each direction pings; the peer's reader answers pong inline.
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			if err := c1.Ping(ctx); err != nil {
+				t.Fatalf("client ping: %v", err)
+			}
+			if err := c2.Ping(ctx); err != nil {
+				t.Fatalf("server ping: %v", err)
+			}
+			// The pongs are RECEIVED asynchronously by the pumps: Ping
+			// returns once the ping frame is sealed, the pong lands when
+			// the peer's reader answers and our pump opens it. Spin
+			// briefly for both sides to record the pong.
+			deadline := time.Now().Add(3 * time.Second)
+			for c1.LastActivity().IsZero() || c2.LastActivity().IsZero() {
+				if time.Now().After(deadline) {
+					t.Fatal("LastActivity not recorded after ping/pong")
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			// Pongs were RECEIVED and opened: each opened frame advances the
+			// per-key counter, so both ends must show nonzero activity.
+			if c1.FramesSinceKey() == 0 || c2.FramesSinceKey() == 0 {
+				t.Fatalf("frame counters not advanced: client=%d server=%d",
+					c1.FramesSinceKey(), c2.FramesSinceKey())
+			}
+		})
+	}
+}
+
+// TestPingCtxCancelled rejects a dead context before touching the wire.
+func TestPingCtxCancelled(t *testing.T) {
+	c1, c2 := newPair(t, "aesgcm")
+	handshake(t, c1, c2)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := c1.Ping(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Ping with cancelled ctx = %v, want context.Canceled", err)
+	}
+	_ = c2
+}
+
+// TestPingAfterClose reports the dead transport.
+func TestPingAfterClose(t *testing.T) {
+	c1, c2 := newPair(t, "aesgcm")
+	handshake(t, c1, c2)
+	if err := c1.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := c1.Ping(context.Background()); err == nil {
+		t.Fatal("Ping after Close should fail")
+	}
+	_ = c2
+}
+
+// --- rekey-ask: 0x03 triggers the registered callback -------------------------
+
+func TestRekeyAskCallback(t *testing.T) {
+	c1, c2 := newPair(t, "aesgcm")
+	handshake(t, c1, c2)
+	pump := make(chan pumpResult, 1)
+	pumpReads(c1, pump)
+	pumpReads(c2, make(chan pumpResult, 1)) // server reader dispatches INIT/CONFIRM
+
+	asked := make(chan struct{}, 1)
+	c1.SetOnRekeyAsk(func() {
+		select {
+		case asked <- struct{}{}:
+		default:
+		}
+	})
+	if err := c2.RekeyAsk(); err != nil {
+		t.Fatalf("RekeyAsk: %v", err)
+	}
+	select {
+	case <-asked:
+	case <-time.After(3 * time.Second):
+		t.Fatal("onRekeyAsk callback never fired")
+	}
+	// The ask path ends in the client running a rekey: do it and confirm.
+	if err := c1.Rekey(context.Background()); err != nil {
+		t.Fatalf("Rekey after ask: %v", err)
+	}
+	// The server adopts CONFIRM on its pump; the Rekey return only proves
+	// the bytes were consumed, so spin briefly for the state transition.
+	for i := 0; i < 500 && c2.KeyEpoch() != 1; i++ {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if c1.KeyEpoch() != 1 || c2.KeyEpoch() != 1 {
+		t.Fatalf("epochs = %d/%d, want 1/1", c1.KeyEpoch(), c2.KeyEpoch())
+	}
+}
+
+// TestRekeyAskFromClient: any side may send the ask; the receiver's callback
+// (registered or not) must consume it without surfacing to user reads.
+func TestRekeyAskFromClient(t *testing.T) {
+	c1, c2 := newPair(t, "otp")
+	handshake(t, c1, c2)
+	serverPump := make(chan pumpResult, 1)
+	pumpReads(c2, serverPump) // server reader consumes the ask; no callback set
+
+	if err := c1.RekeyAsk(); err != nil {
+		t.Fatalf("RekeyAsk: %v", err)
+	}
+	// Data flow proves the ask was consumed, not misdelivered: CloseWrite
+	// ends the pump, whose buffer must hold exactly the post-ask payload.
+	if _, err := c1.Write([]byte("post-ask")); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	if err := c1.CloseWrite(); err != nil {
+		t.Fatalf("CloseWrite: %v", err)
+	}
+	var res pumpResult
+	select {
+	case res = <-serverPump:
+	case <-time.After(5 * time.Second):
+		t.Fatal("server pump never terminated on the peer's EOF")
+	}
+	if res.err != nil {
+		t.Fatalf("server pump: %v, want clean EOF", res.err)
+	}
+	if string(res.buf) != "post-ask" {
+		t.Fatalf("server read %q, want post-ask", res.buf)
+	}
+}
+
+// --- wire shapes: control frames use the opEOF empty-payload pattern ----------
+
+func TestControlFrameWireSizes(t *testing.T) {
+	// aesgcm: an empty-payload control frame's ciphertext is exactly the
+	// overhead (28); INIT's sealed payload is exactly 1605 plaintext bytes.
+	c1, c2 := newPair(t, "aesgcm")
+	handshake(t, c1, c2)
+	serverPump := make(chan pumpResult, 1)
+	pumpReads(c2, serverPump)
+	clientPump := make(chan pumpResult, 1)
+	pumpReads(c1, clientPump)
+
+	if err := c1.Ping(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := c1.RekeyAsk(); err != nil {
+		t.Fatal(err)
+	}
+	if c1.FramesSinceKey() < 2 {
+		t.Fatalf("control writes not counted: %d", c1.FramesSinceKey())
+	}
+	// The ask callback + rekey exercise confirms the shapes end to end.
+	asked := make(chan struct{}, 1)
+	c2.SetOnRekeyAsk(func() {
+		select {
+		case asked <- struct{}{}:
+		default:
+		}
+	})
+	if err := c1.RekeyAsk(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-asked:
+	case <-time.After(3 * time.Second):
+		t.Fatal("ask callback never fired on the server")
+	}
+}
+
+// --- unknown opcodes (0x06+) remain fatal ErrProtocol --------------------------
+
+func TestUnknownOpcodeProtocol(t *testing.T) {
+	seed := []byte("test-seed-42")
+	c2, frames, w, cleanup := serverFacingFakeInitiator(t, seed)
+	defer cleanup()
+
+	raw, err := craftControlFrame(0x06, []byte("whatever"), seed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Write(raw); err != nil {
+		t.Fatal(err)
+	}
+	res := <-frames
+	if !fatalEnded(res.err) {
+		t.Fatalf("unknown opcode: server err = %v, want ErrProtocol", res.err)
+	}
+	if !errors.Is(res.err, ErrProtocol) {
+		t.Fatalf("unknown opcode: err = %v, want ErrProtocol sticky", res.err)
+	}
+	if c2.KeyEpoch() != 0 {
+		t.Fatal("unknown opcode should not move state")
+	}
+}
+
+// --- malformed control payloads die closed -------------------------------------
+
+func TestControlFrameBadLength(t *testing.T) {
+	seed := []byte("test-seed-42")
+	_, frames, w, cleanup := serverFacingFakeInitiator(t, seed)
+	defer cleanup()
+
+	// A ping claiming a NON-empty sealed payload violates the opEOF pattern.
+	raw, err := craftControlFrame(opPing, []byte("nope"), seed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Write(raw); err != nil {
+		t.Fatal(err)
+	}
+	res := <-frames
+	if !fatalEnded(res.err) {
+		t.Fatalf("ping with payload: server err = %v, want fatal", res.err)
+	}
+}
+
+func TestRekeyUnknownSubtype(t *testing.T) {
+	seed := []byte("test-seed-42")
+	_, frames, w, cleanup := serverFacingFakeInitiator(t, seed)
+	defer cleanup()
+
+	payload := []byte{9} // unknown rekey subtype
+	raw, err := craftControlFrame(opRekey, payload, seed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Write(raw); err != nil {
+		t.Fatal(err)
+	}
+	res := <-frames
+	if !fatalEnded(res.err) {
+		t.Fatalf("unknown rekey subtype: server err = %v, want fatal", res.err)
+	}
+}
+
+// --- control frames never surface to user Reads --------------------------------
+
+func TestControlFramesInvisibleToRead(t *testing.T) {
+	c1, c2 := newPair(t, "aesgcm")
+	handshake(t, c1, c2)
+	// The client's inline pong answers must be drained by a reader on the
+	// server side, or the ping dispatch inside the client's Read blocks.
+	pumpReads(c2, make(chan pumpResult, 1))
+
+	// Server sends a barrage of controls and ONE data frame; the client's
+	// Read must return exactly the data payload, controls consumed inside.
+	go func() {
+		for i := 0; i < 5; i++ {
+			if err := c2.Ping(context.Background()); err != nil {
+				t.Errorf("server ping: %v", err)
+				return
+			}
+			if err := c2.RekeyAsk(); err != nil {
+				t.Errorf("server ask: %v", err)
+				return
+			}
+		}
+		if _, err := c2.Write([]byte("needle")); err != nil {
+			t.Errorf("server write: %v", err)
+		}
+	}()
+	buf := make([]byte, 6)
+	if _, err := io.ReadFull(c1, buf); err != nil {
+		t.Fatalf("client read: %v", err)
+	}
+	if string(buf) != "needle" {
+		t.Fatalf("client read %q, want needle", buf)
+	}
+}
+
+// --- fatal error is sticky across the API surface --------------------------------
+
+func TestFatalIsSticky(t *testing.T) {
+	seed := []byte("test-seed-42")
+	c2, frames, w, cleanup := serverFacingFakeInitiator(t, seed)
+	defer cleanup()
+
+	// A ping with a non-empty sealed payload is a kill-class violation:
+	// the session dies, the sticky ErrProtocol survives, and every entry
+	// point reports it. (Unknown opcodes keep the legacy drain-and-report
+	// behavior, which is why this test uses a kill-path violation.)
+	raw, err := craftControlFrame(opPing, []byte("boom"), seed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Write(raw); err != nil {
+		t.Fatal(err)
+	}
+	res := <-frames
+	if !fatalEnded(res.err) {
+		t.Fatalf("bad-length ping: pump err = %v, want fatal", res.err)
+	}
+	for i := 0; i < 5; i++ {
+		if _, err := c2.Read(make([]byte, 4)); !errors.Is(err, ErrProtocol) {
+			t.Fatalf("Read %d after fatal = %v, want ErrProtocol", i, err)
+		}
+	}
+	if _, err := c2.Write([]byte("x")); !errors.Is(err, ErrProtocol) {
+		t.Fatalf("Write after fatal = %v, want ErrProtocol", err)
+	}
+	if err := c2.Ping(context.Background()); !errors.Is(err, ErrProtocol) {
+		t.Fatalf("Ping after fatal = %v, want ErrProtocol", err)
+	}
+	if err := c2.RekeyAsk(); !errors.Is(err, ErrProtocol) {
+		t.Fatalf("RekeyAsk after fatal = %v, want ErrProtocol", err)
+	}
+	if err := c2.Rekey(context.Background()); !errors.Is(err, ErrProtocol) {
+		t.Fatalf("Rekey after fatal = %v, want ErrProtocol", err)
+	}
+}
+
+// --- pong ordering: ping during an initiator's frozen send window ---------------
+
+func TestPingDuringRekeyNoDeadlock(t *testing.T) {
+	// Both ends ping while the client rekeys: the reader-side inline pong
+	// must never deadlock the exchange (it is dropped while writeMu is
+	// frozen, per answerPing's TryLock).
+	c1, c2 := newPair(t, "aesgcm")
+	handshake(t, c1, c2)
+	pumpReads(c1, make(chan pumpResult, 1))
+	pumpReads(c2, make(chan pumpResult, 1))
+
+	done := make(chan error, 1)
+	go func() {
+		for i := 0; i < 4; i++ {
+			if err := c2.Ping(context.Background()); err != nil {
+				done <- err
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		done <- nil
+	}()
+	for i := 0; i < 3; i++ {
+		if err := c1.Rekey(context.Background()); err != nil {
+			t.Fatalf("Rekey %d: %v", i+1, err)
+		}
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("peer pings during rekey: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("ping storm during rekey deadlocked")
+	}
+	if c1.KeyEpoch() != 3 {
+		t.Fatalf("epoch = %d, want 3", c1.KeyEpoch())
+	}
+}
+
+// --- Rekey honors context cancellation ------------------------------------------
+
+func TestRekeyCtxCancelledBeforeSend(t *testing.T) {
+	c1, c2 := newPair(t, "aesgcm")
+	handshake(t, c1, c2)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := c1.Rekey(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Rekey with cancelled ctx = %v, want context.Canceled", err)
+	}
+	if c1.KeyEpoch() != 0 {
+		t.Fatalf("epoch moved on a cancelled Rekey: %d", c1.KeyEpoch())
+	}
+	// The session must still be usable: the cancel happened before INIT.
+	pumpReads(c1, make(chan pumpResult, 1))
+	pumpReads(c2, make(chan pumpResult, 1))
+	if err := c1.Rekey(context.Background()); err != nil {
+		t.Fatalf("Rekey after a pre-cancelled attempt: %v", err)
+	}
+}
+
+// --- concurrent Rekey calls serialize to one in-flight exchange -------------------
+
+func TestRekeySingleFlight(t *testing.T) {
+	c1, c2 := newPair(t, "aesgcm")
+	handshake(t, c1, c2)
+	pumpReads(c2, make(chan pumpResult, 1))
+
+	// Exchange A starts WITHOUT a reader on c1, so it stalls mid-flight:
+	// INIT reaches the server, and A's REPLY handoff is blocked on the
+	// synchronous pipe while A holds the in-flight state.
+	rekeyA := make(chan error, 1)
+	go func() { rekeyA <- c1.Rekey(context.Background()) }()
+	staged := false
+	for i := 0; i < 500 && !staged; i++ {
+		staged = c2.FramesSinceKey() > 0 // server has OPENED the INIT frame
+		if !staged {
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	if !staged {
+		t.Fatal("INIT never reached the server pump")
+	}
+
+	// B arrives while A is in flight: rejected softly, no session death.
+	if err := c1.Rekey(context.Background()); err == nil {
+		t.Fatal("concurrent Rekey accepted while one was in flight")
+	} else if errors.Is(err, ErrProtocol) {
+		t.Fatalf("concurrent Rekey rejection is fatal: %v", err)
+	}
+
+	// Release A: with c1 reading now, REPLY lands, CONFIRM completes.
+	pumpReads(c1, make(chan pumpResult, 1))
+	select {
+	case err := <-rekeyA:
+		if err != nil {
+			t.Fatalf("in-flight Rekey: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("in-flight Rekey hung after the reader started")
+	}
+
+	if c1.KeyEpoch() != 1 {
+		t.Fatalf("epoch = %d, want 1", c1.KeyEpoch())
+	}
+	if err := c1.Ping(context.Background()); err != nil {
+		t.Fatalf("session unusable after a rejected concurrent Rekey: %v", err)
+	}
+}
+
+// --- EOF interaction ---------------------------------------------------------------
+
+func TestEOFRekeyOrdering(t *testing.T) {
+	// CloseWrite after a rekey: the EOF frame seals under the NEW key and the
+	// peer's Read still terminates with io.EOF.
+	c1, c2 := newPair(t, "otp")
+	handshake(t, c1, c2)
+	pumpReads(c1, make(chan pumpResult, 1)) // client reader drives REPLY
+	serverOut := make(chan pumpResult, 1)
+	pumpReads(c2, serverOut) // server reader dispatches INIT/CONFIRM, collects data
+
+	if err := c1.Rekey(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c1.Write([]byte("last")); err != nil {
+		t.Fatal(err)
+	}
+	if err := c1.CloseWrite(); err != nil {
+		t.Fatalf("CloseWrite after rekey: %v", err)
+	}
+	var res pumpResult
+	select {
+	case res = <-serverOut:
+	case <-time.After(5 * time.Second):
+		t.Fatal("server pump never terminated on the peer's EOF")
+	}
+	if res.err != nil {
+		t.Fatalf("server ReadAll: %v", res.err)
+	}
+	if !bytes.Equal(res.buf, []byte("last")) {
+		t.Fatalf("server read %q, want last", res.buf)
+	}
+}

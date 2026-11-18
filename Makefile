@@ -7,6 +7,7 @@
 #   make fmt      gofmt -l . (list unformatted) + gofmt -w . (write in place)
 #   make fuzz     go test -fuzz=FuzzExpand -fuzztime=10s .
 #                 go test -fuzz=FuzzTunnelRoundTrip -fuzztime=10s ./tunnel
+#                 go test -fuzz=FuzzControlFrame -fuzztime=10s ./tunnel
 #   make all      vet test fmt (in order)
 #
 # `go` / `gofmt` are assumed on PATH. Only the Cobra dependency is external.
@@ -28,3 +29,4 @@ fmt:
 fuzz:
 	go test -fuzz=FuzzExpand -fuzztime=10s .
 	go test -fuzz=FuzzTunnelRoundTrip -fuzztime=10s ./tunnel
+	go test -fuzz=FuzzControlFrame -fuzztime=10s ./tunnel

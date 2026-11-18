@@ -1,0 +1,1194 @@
+package tunnel
+
+import (
+	"bytes"
+	"context"
+	"crypto/hmac"
+	"crypto/mlkem"
+	"crypto/rand"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/deagy/burrow"
+)
+
+// --- Phase P test plumbing --------------------------------------------------
+//
+// rawwire_test.go's helpers speak the wire directly (raw handshake initiator,
+// hand-crafted control frames), and the tap/frameSink pair below observes a
+// Conn's sending and receiving streams at frame granularity WITHOUT a second
+// reader racing the Conn's own reader: the tap wraps the net.Conn on one
+// Conn's side and copies every byte its Conn writes (outgoing stream) or
+// reads (incoming stream) into a sink once the handshake is done.
+
+// pumpResult carries everything a drain loop read as user data, plus the
+// terminal error (nil when the peer closed cleanly).
+type pumpResult struct {
+	buf []byte
+	err error
+}
+
+// pumpReads drains c.Read into a buffer until EOF or error, mirroring what a
+// real reader goroutine must do to keep the peer's writes flowing on the
+// synchronous net.Pipe. Control frames are consumed inside Read and never
+// surface here.
+func pumpReads(c *Conn, ch chan<- pumpResult) {
+	go func() {
+		var buf bytes.Buffer
+		_, err := io.Copy(&buf, c)
+		ch <- pumpResult{buf: buf.Bytes(), err: err}
+	}()
+}
+
+// echoServe runs a server side that reads frames (pumping control dispatch)
+// and echoes every user payload back until the peer's EOF frame. The result
+// carries everything the server READ as user data.
+func echoServe(t *testing.T, c *Conn) chan pumpResult {
+	t.Helper()
+	done := make(chan pumpResult, 1)
+	go func() {
+		var got bytes.Buffer
+		buf := make([]byte, 4096)
+		for {
+			n, err := c.Read(buf)
+			got.Write(buf[:n])
+			if err != nil {
+				if !errors.Is(err, io.EOF) {
+					t.Errorf("echo server read: %v", err)
+				}
+				done <- pumpResult{buf: got.Bytes()}
+				return
+			}
+			if n > 0 {
+				if _, werr := c.Write(buf[:n]); werr != nil {
+					t.Errorf("echo server write: %v", werr)
+					done <- pumpResult{buf: got.Bytes(), err: werr}
+					return
+				}
+			}
+		}
+	}()
+	return done
+}
+
+// tapReadWriter wraps a net.Conn, optionally copying bytes its owner Conn
+// reads (incoming stream) and writes (outgoing stream) into frame sinks.
+// Parsing is off until beginFrames is called (after the raw handshake), so
+// unframed handshake bytes never reach the sinks. The mutex orders beginFrames
+// against the Conn goroutines' first post-handshake Read/Write.
+type tapReadWriter struct {
+	nc      net.Conn
+	mu      sync.Mutex
+	parsing bool
+	in      *frameSink // bytes the Conn reads (peer -> Conn)
+	out     *frameSink // bytes the Conn writes (Conn -> peer)
+}
+
+func (t *tapReadWriter) Read(p []byte) (int, error) {
+	n, err := t.nc.Read(p)
+	t.mu.Lock()
+	if t.parsing && t.in != nil && n > 0 {
+		t.in.Feed(p[:n])
+	}
+	t.mu.Unlock()
+	return n, err
+}
+
+func (t *tapReadWriter) Write(p []byte) (int, error) {
+	n, err := t.nc.Write(p)
+	t.mu.Lock()
+	if t.parsing && t.out != nil && n > 0 {
+		t.out.Feed(p[:n])
+	}
+	t.mu.Unlock()
+	return n, err
+}
+
+func (t *tapReadWriter) beginFrames() {
+	t.mu.Lock()
+	t.parsing = true
+	t.mu.Unlock()
+}
+
+func (t *tapReadWriter) Close() error { return t.nc.Close() }
+
+// rawFrame is one parsed frame: the 9-byte header plus the declared body.
+type rawFrame struct {
+	hdr  [9]byte
+	body []byte
+}
+
+func (f rawFrame) op() byte { return f.hdr[8] }
+
+// open decrypts the frame body under cipher with the header as AAD.
+func (f rawFrame) open(c Cipher) ([]byte, error) { return c.Decrypt(f.body, f.hdr[:]) }
+
+// frameSink reassembles raw bytes into frames and hands them to test
+// goroutines in wire order.
+type frameSink struct {
+	mu     sync.Mutex
+	cond   *sync.Cond
+	buf    []byte
+	closed bool
+}
+
+func newFrameSink() *frameSink {
+	s := &frameSink{}
+	s.cond = sync.NewCond(&s.mu)
+	return s
+}
+
+func (s *frameSink) Feed(p []byte) {
+	s.mu.Lock()
+	s.buf = append(s.buf, p...)
+	s.cond.Broadcast()
+	s.mu.Unlock()
+}
+
+// Next returns the next complete frame, waiting up to d. Post-handshake every
+// byte the tap copies is framed, so parsing is strict.
+func (s *frameSink) Next(d time.Duration) (rawFrame, error) {
+	type result struct {
+		f rawFrame
+		e error
+	}
+	done := make(chan result, 1)
+	go func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		for {
+			if s.closed {
+				done <- result{e: io.EOF}
+				return
+			}
+			if len(s.buf) >= 9 {
+				var f rawFrame
+				copy(f.hdr[:], s.buf[:9])
+				n := binary.BigEndian.Uint64(f.hdr[:8])
+				if want := 9 + int(n); len(s.buf) >= want {
+					f.body = s.buf[9:want:want]
+					s.buf = s.buf[want:]
+					done <- result{f: f}
+					return
+				}
+			}
+			s.cond.Wait()
+		}
+	}()
+	select {
+	case r := <-done:
+		return r.f, r.e
+	case <-time.After(d):
+		return rawFrame{}, errors.New("frame sink: timed out waiting for a frame")
+	}
+}
+
+// rawHandshakeInitiator performs the client side of the tunnel handshake
+// against a real server Conn, using the aesgcm policy name and the seed's
+// handshake key. It exists so tests can place a raw pipe end where the
+// initiator would be.
+func rawHandshakeInitiator(w io.ReadWriter, seed []byte) error {
+	key, err := expand.ExpandWithInfo(seed, []byte(handshakeInfo), macSize)
+	if err != nil {
+		return err
+	}
+	name := "aesgcm"
+	if _, err := w.Write(nameFieldBytes(name)); err != nil {
+		return err
+	}
+	nonce := make([]byte, nonceSize)
+	if _, err := rand.Read(nonce); err != nil {
+		return err
+	}
+	if _, err := w.Write(nonce); err != nil {
+		return err
+	}
+	mac1 := hmacSHA256(key, macInput(name, nonce))
+	if _, err := w.Write(mac1); err != nil {
+		return err
+	}
+	if hf, ok := w.(interface{ Flush() error }); ok {
+		if err := hf.Flush(); err != nil {
+			return err
+		}
+	}
+	var serverName [nameField]byte
+	if _, err := io.ReadFull(w, serverName[:]); err != nil {
+		return err
+	}
+	var mac2 [macSize]byte
+	if _, err := io.ReadFull(w, mac2[:]); err != nil {
+		return err
+	}
+	serverNameS := string(bytes.TrimRight(serverName[:], "\x00"))
+	if serverNameS != name || !hmac.Equal(mac2[:], hmacSHA256(key, mac2Input(mac1, serverNameS))) {
+		return errors.New("raw initiator: server fields invalid")
+	}
+	status := handshakeOK
+	statusMAC := handshakeStatusMAC(key, status, name, serverNameS, mac1, mac2[:])
+	if _, err := w.Write([]byte{status}); err != nil {
+		return err
+	}
+	if _, err := w.Write(statusMAC); err != nil {
+		return err
+	}
+	if hf, ok := w.(interface{ Flush() error }); ok {
+		if err := hf.Flush(); err != nil {
+			return err
+		}
+	}
+	var final [1]byte
+	if _, err := io.ReadFull(w, final[:]); err != nil {
+		return err
+	}
+	var finalMAC [macSize]byte
+	if _, err := io.ReadFull(w, finalMAC[:]); err != nil {
+		return err
+	}
+	if final[0] != handshakeOK {
+		return errors.New("raw initiator: server reported failure")
+	}
+	want := handshakeFinalMAC(key, final[0], status, statusMAC, mac1, mac2[:], name, serverNameS)
+	if !hmac.Equal(finalMAC[:], want) {
+		return errors.New("raw initiator: final MAC mismatch")
+	}
+	ack := handshakeOK
+	ackMAC := handshakeAckMAC(key, ack, finalMAC[:], statusMAC, mac1, mac2[:], name, serverNameS)
+	if _, err := w.Write([]byte{ack}); err != nil {
+		return err
+	}
+	if _, err := w.Write(ackMAC); err != nil {
+		return err
+	}
+	if hf, ok := w.(interface{ Flush() error }); ok {
+		if err := hf.Flush(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// craftRekeyInit seals a raw INIT (opRekey, subtype 0) at the given epoch
+// under the initiator-role aesgcm cipher built from seed. It returns the
+// framed bytes and the ephemeral decapsulation key the fake peer would hold.
+func craftRekeyInit(epoch uint32, seed []byte) ([]byte, *mlkem.DecapsulationKey1024, error) {
+	p := NewPolicy()
+	cipher, err := p.MakeFor("aesgcm", seed, true)
+	if err != nil {
+		return nil, nil, err
+	}
+	dk, err := mlkem.GenerateKey1024()
+	if err != nil {
+		return nil, nil, err
+	}
+	nonceI := make([]byte, rekeyNonceSize)
+	if _, err := rand.Read(nonceI); err != nil {
+		return nil, nil, err
+	}
+	pt := make([]byte, 0, rekeyMsgInitSize)
+	pt = append(pt, rekeySubInit)
+	var eb [4]byte
+	binary.BigEndian.PutUint32(eb[:], epoch)
+	pt = append(pt, eb[:]...)
+	pt = append(pt, dk.EncapsulationKey().Bytes()...)
+	pt = append(pt, nonceI...)
+
+	hdrLen := len(pt) + cipher.Overhead()
+	var hdr [9]byte
+	binary.BigEndian.PutUint64(hdr[:8], uint64(hdrLen))
+	hdr[8] = opRekey
+	ct, err := cipher.Encrypt(pt, hdr[:])
+	if err != nil {
+		return nil, nil, err
+	}
+	return append(hdr[:], ct...), dk, nil
+}
+
+// craftControlFrame seals an arbitrary payload under the initiator-role
+// aesgcm cipher with the given opcode.
+func craftControlFrame(op byte, payload, seed []byte) ([]byte, error) {
+	p := NewPolicy()
+	cipher, err := p.MakeFor("aesgcm", seed, true)
+	if err != nil {
+		return nil, err
+	}
+	hdrLen := len(payload) + cipher.Overhead()
+	var hdr [9]byte
+	binary.BigEndian.PutUint64(hdr[:8], uint64(hdrLen))
+	hdr[8] = op
+	ct, err := cipher.Encrypt(payload, hdr[:])
+	if err != nil {
+		return nil, err
+	}
+	return append(hdr[:], ct...), nil
+}
+
+// --- AC-P1: rekey rotates keys mid-session --------------------------------
+
+func TestRekeyRoundTrip(t *testing.T) {
+	for _, policy := range []string{"aesgcm", "otp", "plain"} {
+		t.Run(policy, func(t *testing.T) {
+			c1, c2 := newPair(t, policy)
+			handshake(t, c1, c2)
+
+			// Traffic on the original key. net.Pipe is synchronous: the
+			// Write must run beside the server's read.
+			werr := make(chan error, 1)
+			go func() {
+				_, err := c1.Write([]byte("before"))
+				werr <- err
+			}()
+			buf := make([]byte, 6)
+			if _, err := io.ReadFull(c2, buf); err != nil {
+				t.Fatalf("server read pre-rekey: %v", err)
+			}
+			if string(buf) != "before" {
+				t.Fatalf("server read %q, want before", buf)
+			}
+			if err := <-werr; err != nil {
+				t.Fatalf("write before rekey: %v", err)
+			}
+
+			// Rekey delivers REPLY through the reader goroutine's dispatch,
+			// so the initiator's side must be reading during the exchange.
+			pumpReads(c1, make(chan pumpResult, 1))
+			// The server must also read during the exchange: it dispatches
+			// INIT inline, and the "after" frame below queues behind
+			// Rekey's writeMu window, so its delivery needs a live reader
+			// on c2 while the test goroutine waits for Rekey to return.
+			afterRead := make(chan pumpResult, 1)
+			pumpReads(c2, afterRead)
+			rekeyDone := make(chan error, 1)
+			go func() { rekeyDone <- c1.Rekey(context.Background()) }()
+			// "after" queues behind Rekey's writeMu window, so it seals
+			// strictly after CONFIRM: the first new-key frame.
+			go func() {
+				if _, err := c1.Write([]byte("after")); err != nil {
+					t.Errorf("write after rekey: %v", err)
+				}
+			}()
+			select {
+			case err := <-rekeyDone:
+				if err != nil {
+					t.Fatalf("Rekey: %v", err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("Rekey hung")
+			}
+			if c1.KeyEpoch() != 1 {
+				t.Fatalf("client epoch = %d, want 1", c1.KeyEpoch())
+			}
+
+			// The server's reader consumed INIT and CONFIRM inline (control
+			// dispatch); its pump buffer must hold exactly the post-rekey
+			// user frame. The pump delivers only at stream end, so close
+			// the client's write side to flush it.
+			if err := c1.CloseWrite(); err != nil {
+				t.Fatalf("client CloseWrite: %v", err)
+			}
+			var res pumpResult
+			select {
+			case res = <-afterRead:
+			case <-time.After(5 * time.Second):
+				t.Fatal("server pump never delivered the post-rekey frame")
+			}
+			if res.err != nil {
+				t.Fatalf("server read post-rekey: %v", res.err)
+			}
+			if string(res.buf) != "after" {
+				t.Fatalf("server read %q, want after", res.buf)
+			}
+			for i := 0; i < 500 && c2.KeyEpoch() != 1; i++ {
+				time.Sleep(10 * time.Millisecond)
+			}
+			if c2.KeyEpoch() != 1 {
+				t.Fatalf("server epoch = %d, want 1 (CONFIRM not adopted)", c2.KeyEpoch())
+			}
+		})
+	}
+}
+
+func TestRekeyUnderTraffic(t *testing.T) {
+	for _, policy := range []string{"aesgcm", "otp"} {
+		t.Run(policy, func(t *testing.T) {
+			c1, c2 := newPair(t, policy)
+			handshake(t, c1, c2)
+			echo := echoServe(t, c2)
+
+			var want []byte
+			var wantMu sync.Mutex
+			writeDone := make(chan struct{})
+			go func() {
+				defer close(writeDone)
+				for i := 0; i < 100; i++ {
+					b := []byte{byte('A' + i%26), byte(i), byte(i >> 8), 'x'}
+					wantMu.Lock()
+					want = append(want, b...)
+					wantMu.Unlock()
+					if _, err := c1.Write(b); err != nil {
+						t.Errorf("client write %d: %v", i, err)
+						return
+					}
+				}
+			}()
+
+			// Client reader runs the whole time: control dispatch must never
+			// surface to user reads, and echoes must keep flowing so the
+			// server (blocked writing an echo) never wedges the exchange.
+			clientOut := make(chan pumpResult, 1)
+			pumpReads(c1, clientOut)
+
+			for i := 0; i < 3; i++ {
+				if err := c1.Rekey(context.Background()); err != nil {
+					t.Fatalf("Rekey %d under traffic: %v", i+1, err)
+				}
+			}
+			<-writeDone
+			// CloseWrite queues an EOF frame behind every data frame; it
+			// returns once the echo server has READ it, which means every
+			// echo has already been written (the server echoes
+			// synchronously in its read loop) and consumed by our pump.
+			if err := c1.CloseWrite(); err != nil {
+				t.Fatalf("client CloseWrite: %v", err)
+			}
+			res := <-echo
+			if err := c2.Close(); err != nil {
+				t.Errorf("server close: %v", err)
+			}
+			// With the transport gone the client pump ends; whatever it
+			// collected must be byte-exact.
+			cres := <-clientOut
+			if cres.err != nil &&
+				!errors.Is(cres.err, io.ErrClosedPipe) &&
+				!errors.Is(cres.err, ErrTransportClosed) {
+				t.Fatalf("client read: %v", cres.err)
+			}
+
+			if c1.KeyEpoch() != 3 {
+				t.Fatalf("client epoch = %d, want 3", c1.KeyEpoch())
+			}
+			if c2.KeyEpoch() != 3 {
+				t.Fatalf("server epoch = %d, want 3", c2.KeyEpoch())
+			}
+			if !bytes.Equal(res.buf, want) {
+				t.Fatalf("server received stream corrupted: got %d bytes, want %d", len(res.buf), len(want))
+			}
+			if !bytes.Equal(cres.buf, want) {
+				t.Fatalf("client echo stream corrupted: got %d bytes, want %d", len(cres.buf), len(want))
+			}
+		})
+	}
+}
+
+// --- AC-P2: switch discipline and byte-exactness ----------------------------
+
+func TestRekeySequence(t *testing.T) {
+	seed := []byte("test-seed-42")
+	l, r := net.Pipe()
+	defer l.Close()
+	defer r.Close()
+
+	p := NewPolicy()
+	cipherL, err := p.MakeFor("aesgcm", seed, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c1, err := NewConn(l, cipherL, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c1.SetSeed(seed)
+
+	// Server side wrapped in a tap: csSink sees c1's sending stream,
+	// scSink sees c2's sending stream.
+	tapA := &tapReadWriter{nc: r}
+	cipherR, err := p.MakeFor("aesgcm", seed, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c2, err := NewConn(tapA, cipherR, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c2.SetSeed(seed)
+
+	handshake(t, c1, c2)
+	csSink, scSink := newFrameSink(), newFrameSink()
+	tapA.in, tapA.out = csSink, scSink
+	tapA.beginFrames()
+
+	// Both ends need live readers: c1's pump dispatches REPLY for its own
+	// Rekey, c2's pump dispatches INIT (writing REPLY) and CONFIRM.
+	pumpReads(c1, make(chan pumpResult, 1))
+	pumpReads(c2, make(chan pumpResult, 1))
+
+	// Old-key data frame first.
+	if _, err := c1.Write([]byte("D1")); err != nil {
+		t.Fatal(err)
+	}
+	f, err := csSink.Next(5 * time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f.op() != opData {
+		t.Fatalf("first frame op = 0x%02x, want opData", f.op())
+	}
+	if pt, err := f.open(cipherR); err != nil || string(pt) != "D1" {
+		t.Fatalf("D1 frame: pt=%q err=%v", pt, err)
+	}
+
+	rekeyErr := make(chan error, 1)
+	go func() { rekeyErr <- c1.Rekey(context.Background()) }()
+
+	// INIT must arrive on c2's INCOMING stream sealed under the OLD key.
+	f, err = csSink.Next(5 * time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f.op() != opRekey {
+		t.Fatalf("second frame op = 0x%02x, want opRekey (INIT)", f.op())
+	}
+	initPT, err := f.open(cipherR)
+	if err != nil {
+		t.Fatalf("INIT did not open under the old key: %v", err)
+	}
+	if len(initPT) != rekeyMsgInitSize || initPT[0] != rekeySubInit {
+		t.Fatalf("INIT payload malformed: len=%d sub=%d", len(initPT), initPT[0])
+	}
+
+	// REPLY is c2's FIRST outgoing frame, sealed BEFORE the send switch
+	// (handleRekeyInit writes REPLY, then adopts sendNew): it bridges the key
+	// change and must open under the OLD server cipher, carrying subtype
+	// REPLY with the pre-switch epoch.
+	f, err = scSink.Next(5 * time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f.op() != opRekey {
+		t.Fatalf("server first frame op = 0x%02x, want opRekey (REPLY)", f.op())
+	}
+	replyPT, err := f.open(cipherR)
+	if err != nil {
+		t.Fatalf("REPLY did not open under the old server key (bridging): %v", err)
+	}
+	if len(replyPT) != rekeyMsgReplySize || replyPT[0] != rekeySubReply {
+		t.Fatalf("REPLY payload malformed: len=%d sub=%d", len(replyPT), replyPT[0])
+	}
+	if binary.BigEndian.Uint32(replyPT[1:5]) != 0 {
+		t.Fatalf("REPLY epoch = %d, want 0", binary.BigEndian.Uint32(replyPT[1:5]))
+	}
+
+	// CONFIRM arrives on the incoming stream as c1's LAST old-key frame
+	// (k+1 position: bridging frame), right after INIT, before D2.
+	f, err = csSink.Next(5 * time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f.op() != opRekey {
+		t.Fatalf("third frame op = 0x%02x, want opRekey (CONFIRM)", f.op())
+	}
+	confPT, err := f.open(cipherR)
+	if err != nil {
+		t.Fatalf("CONFIRM did not open under the old key: %v", err)
+	}
+	if len(confPT) != rekeyMsgConfirmSize || confPT[0] != rekeySubConfirm {
+		t.Fatalf("CONFIRM payload malformed: len=%d sub=%d", len(confPT), confPT[0])
+	}
+	if err := <-rekeyErr; err != nil {
+		t.Fatalf("Rekey: %v", err)
+	}
+
+	// D2 is the first frame on the NEW c2s key: old key must fail, new key
+	// must succeed once the server reader adopted CONFIRM.
+	if _, err := c1.Write([]byte("D2")); err != nil {
+		t.Fatal(err)
+	}
+	f, err = csSink.Next(5 * time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f.op() != opData {
+		t.Fatalf("fourth frame op = 0x%02x, want opData", f.op())
+	}
+	if _, err := f.open(cipherR); err == nil {
+		t.Fatal("D2 opened under the old recv key: c2s switch point wrong")
+	}
+	for i := 0; i < 50 && c2.KeyEpoch() != 1; i++ {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if c2.KeyEpoch() != 1 {
+		t.Fatal("server never adopted CONFIRM")
+	}
+	// Re-derive the new key by decrypting D2 with c2's live recvCipher: the
+	// reader goroutine installed it at CONFIRM dispatch, and the KeyEpoch
+	// spin above synchronized with that install (happens-before via epoch).
+	pt2, err := f.open(c2.recvCipher)
+	if err != nil {
+		t.Fatalf("D2 did not open under c2's new recv key: %v", err)
+	}
+	if string(pt2) != "D2" {
+		t.Fatalf("D2 plaintext %q, want D2", pt2)
+	}
+}
+
+// TestRekeyRepeated pins the switch discipline: a byte-exact session survives
+// three back-to-back rekeys with traffic between them, under both stateful
+// (otp: both keystreams switch atomically) and AEAD policies.
+func TestRekeyRepeatedOTP(t *testing.T)    { repeatedRekeyByteExact(t, "otp") }
+func TestRekeyRepeatedAESGCM(t *testing.T) { repeatedRekeyByteExact(t, "aesgcm") }
+
+func repeatedRekeyByteExact(t *testing.T, policy string) {
+	t.Helper()
+	c1, c2 := newPair(t, policy)
+	handshake(t, c1, c2)
+	echo := echoServe(t, c2)
+	clientOut := make(chan pumpResult, 1)
+	pumpReads(c1, clientOut)
+
+	payload := make([]byte, 5000)
+	if _, err := rand.Read(payload); err != nil {
+		t.Fatal(err)
+	}
+	want := append([]byte(nil), payload...)
+
+	// Interleave: data, rekey, data, rekey, data, rekey, data. Writes
+	// serialize with Rekey on the client's writeMu, so the wire order is
+	// exactly this order; echoes flow through the pumps in stream order.
+	for i := 0; i < 4; i++ {
+		chunk := payload[i*1250 : (i+1)*1250]
+		if _, err := c1.Write(chunk); err != nil {
+			t.Fatalf("write chunk %d: %v", i, err)
+		}
+		if i < 3 {
+			if err := c1.Rekey(context.Background()); err != nil {
+				t.Fatalf("Rekey %d: %v", i+1, err)
+			}
+		}
+	}
+	// CloseWrite queues EOF behind the last chunk; it returns once the echo
+	// server has READ it, so every echo is already written.
+	if err := c1.CloseWrite(); err != nil {
+		t.Fatalf("client CloseWrite: %v", err)
+	}
+	res := <-echo
+	if err := c2.Close(); err != nil {
+		t.Errorf("server close: %v", err)
+	}
+	cres := <-clientOut
+	if cres.err != nil &&
+		!errors.Is(cres.err, io.ErrClosedPipe) &&
+		!errors.Is(cres.err, ErrTransportClosed) {
+		t.Fatalf("client read: %v", cres.err)
+	}
+
+	if !bytes.Equal(res.buf, want) {
+		t.Fatalf("%s byte-exact across 3 rekeys failed: server got %d want %d bytes",
+			policy, len(res.buf), len(want))
+	}
+	if !bytes.Equal(cres.buf, want) {
+		t.Fatalf("%s byte-exact across 3 rekeys failed: client got %d want %d bytes",
+			policy, len(cres.buf), len(want))
+	}
+	if c1.KeyEpoch() != 3 || c2.KeyEpoch() != 3 {
+		t.Fatalf("epochs = %d/%d, want 3/3", c1.KeyEpoch(), c2.KeyEpoch())
+	}
+}
+
+// --- AC-P3: epoch and ordering enforcement -----------------------------------
+
+func TestRekeyStaleEpoch(t *testing.T) {
+	seed := []byte("test-seed-42")
+	for _, ep := range []uint32{1, 99} {
+		c2, frames, w, cleanup := serverFacingFakeInitiator(t, seed)
+		raw, _, err := craftRekeyInit(ep, seed)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.Write(raw); err != nil {
+			t.Fatal(err)
+		}
+		res := <-frames
+		if !fatalEnded(res.err) {
+			t.Fatalf("INIT epoch %d: server err = %v, want fatal ErrProtocol", ep, res.err)
+		}
+		if c2.KeyEpoch() != 0 {
+			t.Fatalf("epoch moved on rejected INIT: %d", c2.KeyEpoch())
+		}
+		cleanup()
+	}
+}
+
+func TestRekeyDuplicateInit(t *testing.T) {
+	seed := []byte("test-seed-42")
+	c2, frames, w, cleanup := serverFacingFakeInitiator(t, seed)
+	defer cleanup()
+
+	raw1, _, err := craftRekeyInit(0, seed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw2, _, err := craftRekeyInit(0, seed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Write(raw1); err != nil {
+		t.Fatal(err)
+	}
+	// Drain the server's REPLY (written on INIT dispatch) so its writer is
+	// free, then send the duplicate. The sealed REPLY is
+	// 9 + (rekeyMsgReplySize + aesgcm overhead) = 9 + 1637 + 28 bytes.
+	go func() { _, _ = io.ReadFull(w, make([]byte, 9+rekeyMsgReplySize+28)) }()
+	if _, err := w.Write(raw2); err != nil {
+		t.Fatal(err)
+	}
+	res := <-frames
+	if !fatalEnded(res.err) {
+		t.Fatalf("duplicate INIT: server err = %v, want fatal ErrProtocol", res.err)
+	}
+	if c2.KeyEpoch() != 0 {
+		t.Fatalf("epoch moved on duplicate INIT: %d", c2.KeyEpoch())
+	}
+}
+
+// --- AC-P4: proofs and binder fail closed ------------------------------------
+
+func TestRekeyBadProof(t *testing.T) {
+	// Tampered kemCT: flip one byte of the REPLY's ciphertext field after the
+	// fake peer encapsulated; the initiator's proofR check (which covers
+	// kemCT) must fail closed. The real Conn plays the exchange's initiator
+	// (it calls Rekey); the raw pipe end is the tunnel-handshake initiator
+	// and answers the exchange, so the real Conn is the handshake server.
+	seed := []byte("test-seed-42")
+	l, r := net.Pipe()
+	defer l.Close()
+	defer r.Close()
+
+	p := NewPolicy()
+	c1, err := NewConnWithPolicy(l, p, "aesgcm", seed, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		if err := rawHandshakeInitiator(r, seed); err != nil {
+			return
+		}
+		_ = serveFakeInitiator(r, seed, fakeOpts{corruptReplyCT: true})
+	}()
+	if err := c1.Handshake(); err != nil {
+		t.Fatalf("server handshake: %v", err)
+	}
+	clientPump := make(chan pumpResult, 1)
+	pumpReads(c1, clientPump)
+
+	errc := make(chan error, 1)
+	go func() { errc <- c1.Rekey(context.Background()) }()
+	select {
+	case err := <-errc:
+		if err == nil {
+			t.Fatal("Rekey succeeded despite tampered kemCT")
+		}
+		if !errors.Is(err, ErrProtocol) {
+			t.Fatalf("Rekey err = %v, want wrapped ErrProtocol", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Rekey did not fail closed")
+	}
+	// Session death is sticky: later Reads report the fatal error.
+	if _, err := c1.Read(make([]byte, 1)); !errors.Is(err, ErrProtocol) {
+		t.Fatalf("Read after failed rekey = %v, want ErrProtocol", err)
+	}
+}
+
+func TestRekeyWrongProofI(t *testing.T) {
+	// Corrupt proofI in the CONFIRM: the fake peer's CONFIRM verification
+	// must fail closed while the initiator's own Rekey (correct proofs)
+	// succeeded.
+	seed := []byte("test-seed-42")
+	l, r := net.Pipe()
+	defer l.Close()
+	defer r.Close()
+
+	p := NewPolicy()
+	c1, err := NewConnWithPolicy(l, p, "aesgcm", seed, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fakeErrCh := make(chan error, 1)
+	go func() {
+		if err := rawHandshakeInitiator(r, seed); err != nil {
+			fakeErrCh <- err
+			return
+		}
+		fakeErrCh <- serveFakeInitiator(r, seed, fakeOpts{corruptConfirmProof: true})
+	}()
+	if err := c1.Handshake(); err != nil {
+		t.Fatalf("server handshake: %v", err)
+	}
+	pumpReads(c1, make(chan pumpResult, 1))
+
+	rekeyErr := make(chan error, 1)
+	go func() { rekeyErr <- c1.Rekey(context.Background()) }()
+
+	fakeErr := <-fakeErrCh
+	if fakeErr == nil {
+		t.Fatal("fake peer accepted a CONFIRM with a wrong proof")
+	}
+	if !errors.Is(fakeErr, ErrProtocol) {
+		t.Fatalf("fake peer err = %v, want ErrProtocol", fakeErr)
+	}
+	if err := <-rekeyErr; err != nil {
+		t.Fatalf("Rekey with valid proofs should succeed, got %v", err)
+	}
+}
+
+func TestRekeyBinderMismatch(t *testing.T) {
+	c1, c2 := newPair(t, "aesgcm")
+	handshake(t, c1, c2)
+	if err := c1.SetRekeyBinder(bytes.Repeat([]byte{0x11}, rekeyBinderSize)); err != nil {
+		t.Fatal(err)
+	}
+	if err := c2.SetRekeyBinder(bytes.Repeat([]byte{0x22}, rekeyBinderSize)); err != nil {
+		t.Fatal(err)
+	}
+	clientPump := make(chan pumpResult, 1)
+	pumpReads(c1, clientPump)
+	serverPump := make(chan pumpResult, 1)
+	pumpReads(c2, serverPump)
+
+	err := c1.Rekey(context.Background())
+	if err == nil {
+		t.Fatal("Rekey succeeded with mismatched binders")
+	}
+	if !errors.Is(err, ErrProtocol) {
+		t.Fatalf("Rekey err = %v, want ErrProtocol (proof check failed closed)", err)
+	}
+	// The initiator's fail-closed death takes the transport with it; the
+	// server observes the dead session, never a corrupted stream. net.Pipe
+	// presents a peer Close as a clean stream end, so the pump ends with a
+	// nil error (io.EOF absorbed by io.Copy) or a closed-pipe error
+	// depending on scheduling; what must not happen is corruption or a hang.
+	res := <-serverPump
+	if res.err != nil && !fatalEnded(res.err) {
+		t.Fatalf("server err = %v, want clean EOF or fatal session death", res.err)
+	}
+	if c1.KeyEpoch() != 0 || c2.KeyEpoch() != 0 {
+		t.Fatalf("epochs advanced on a failed rekey: %d/%d", c1.KeyEpoch(), c2.KeyEpoch())
+	}
+}
+
+// --- message sizes pinned -----------------------------------------------------
+
+func TestRekeyMessageSizes(t *testing.T) {
+	if rekeyMsgInitSize != 1605 {
+		t.Fatalf("INIT size = %d, want 1605", rekeyMsgInitSize)
+	}
+	if rekeyMsgReplySize != 1637 {
+		t.Fatalf("REPLY size = %d, want 1637", rekeyMsgReplySize)
+	}
+	if rekeyMsgConfirmSize != 37 {
+		t.Fatalf("CONFIRM size = %d, want 37", rekeyMsgConfirmSize)
+	}
+}
+
+// --- lifecycle accessors --------------------------------------------------------
+
+func TestRekeyAccessors(t *testing.T) {
+	c1, c2 := newPair(t, "aesgcm")
+	if !c1.LastKeyChange().IsZero() {
+		t.Fatal("LastKeyChange should be zero before any rekey")
+	}
+	if !c1.LastActivity().IsZero() {
+		t.Fatal("LastActivity should be zero before any frame")
+	}
+	if c1.KeyEpoch() != 0 || c1.FramesSinceKey() != 0 {
+		t.Fatal("counters should start at zero")
+	}
+
+	handshake(t, c1, c2)
+	pumpReads(c1, make(chan pumpResult, 1))
+	pumpReads(c2, make(chan pumpResult, 1))
+
+	if err := c1.Rekey(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if c1.KeyEpoch() != 1 {
+		t.Fatalf("epoch = %d, want 1", c1.KeyEpoch())
+	}
+	if c1.LastKeyChange().IsZero() {
+		t.Fatal("LastKeyChange should be set after rekey")
+	}
+	if c1.LastActivity().IsZero() {
+		t.Fatal("LastActivity should be set after receiving the REPLY")
+	}
+	// FramesSinceKey counts frames sealed and opened within the current key
+	// window. The window resets at each completed key switch, and the three
+	// rekey exchange frames are all sealed or opened BEFORE the switch (they
+	// ride the old keys), so the counter reads zero immediately after Rekey
+	// returns and then counts subsequent user traffic until the next switch.
+	if n := c1.FramesSinceKey(); n != 0 {
+		t.Fatalf("FramesSinceKey right after rekey = %d, want 0 (exchange frames belong to the old window)", n)
+	}
+	if _, err := c1.Write([]byte("m1")); err != nil {
+		t.Fatal(err)
+	}
+	if n1 := c1.FramesSinceKey(); n1 != 1 {
+		t.Fatalf("FramesSinceKey after one user frame = %d, want 1", n1)
+	}
+	if err := c1.Rekey(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if n2 := c1.FramesSinceKey(); n2 != 0 {
+		t.Fatalf("FramesSinceKey after second rekey = %d, want 0 (window reset)", n2)
+	}
+	if c1.KeyEpoch() != 2 {
+		t.Fatalf("epoch = %d, want 2", c1.KeyEpoch())
+	}
+}
+
+// --- gating ---------------------------------------------------------------------
+
+func TestRekeyBeforeHandshakeFails(t *testing.T) {
+	c1, _ := newPair(t, "aesgcm")
+	if err := c1.Rekey(context.Background()); err == nil {
+		t.Fatal("Rekey before handshake should fail")
+	}
+}
+
+func TestRekeyBinderGating(t *testing.T) {
+	c1, _ := newPair(t, "aesgcm")
+	if err := c1.SetRekeyBinder(make([]byte, 31)); err == nil {
+		t.Fatal("31-byte binder accepted")
+	}
+	if err := c1.SetRekeyBinder(make([]byte, rekeyBinderSize)); err != nil {
+		t.Fatalf("32-byte binder rejected: %v", err)
+	}
+	if err := c1.SetRekeyBinder(make([]byte, rekeyBinderSize)); err == nil {
+		t.Fatal("second binder set accepted")
+	}
+
+	// After user traffic starts, the binder is locked out.
+	c3, c4 := newPair(t, "aesgcm")
+	handshake(t, c3, c4)
+	pumpReads(c4, make(chan pumpResult, 1)) // drain the server side
+	if _, err := c3.Write([]byte("x")); err != nil {
+		t.Fatal(err)
+	}
+	if err := c3.SetRekeyBinder(make([]byte, rekeyBinderSize)); err == nil {
+		t.Fatal("binder set after user traffic accepted")
+	}
+}
+
+// --- responder-initiated rekey (the ask path drives exactly this) ---------------
+
+func TestServerInitiatedRekey(t *testing.T) {
+	c1, c2 := newPair(t, "aesgcm")
+	handshake(t, c1, c2)
+	pumpReads(c2, make(chan pumpResult, 1)) // server reader dispatches REPLY
+	clientPump := make(chan pumpResult, 1)
+	pumpReads(c1, clientPump) // client reader dispatches INIT+CONFIRM roles
+
+	rekeyErr := make(chan error, 1)
+	go func() { rekeyErr <- c2.Rekey(context.Background()) }()
+	select {
+	case err := <-rekeyErr:
+		if err != nil {
+			t.Fatalf("server-initiated Rekey: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("server Rekey hung")
+	}
+	// CONFIRM rides the client's send path; the pumped reader adopts it.
+	for i := 0; i < 50 && c1.KeyEpoch() != 1; i++ {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if c1.KeyEpoch() != 1 || c2.KeyEpoch() != 1 {
+		t.Fatalf("epochs = %d/%d, want 1/1", c1.KeyEpoch(), c2.KeyEpoch())
+	}
+}
+
+// --- fake-initiator plumbing ------------------------------------------------------
+
+// serverFacingFakeInitiator handshakes a real aesgcm SERVER Conn against a raw
+// pipe end acting as the initiator. It returns the server, a channel that
+// delivers the pump result when the server dies, a writer for raw frames in
+// the initiator->server direction, and a cleanup func.
+func serverFacingFakeInitiator(t *testing.T, seed []byte) (*Conn, chan pumpResult, net.Conn, func()) {
+	t.Helper()
+	l, r := net.Pipe()
+	p := NewPolicy()
+	c2, err := NewConnWithPolicy(r, p, "aesgcm", seed, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hs := make(chan error, 1)
+	go func() { hs <- rawHandshakeInitiator(l, seed) }()
+	go func() { _ = c2.Handshake() }()
+	select {
+	case err := <-hs:
+		if err != nil {
+			t.Fatalf("raw handshake initiator: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("raw handshake timed out")
+	}
+	frames := make(chan pumpResult, 1)
+	go func() {
+		buf := make([]byte, 4096)
+		var got bytes.Buffer
+		for {
+			n, err := c2.Read(buf)
+			got.Write(buf[:n])
+			if err != nil {
+				// A transport death can surface as the pipe error first; the
+				// sticky fatal is the durable observation, so re-Read once
+				// the transport is known dead.
+				if !errors.Is(err, ErrProtocol) {
+					if _, rerr := c2.Read(buf); rerr != nil {
+						err = rerr
+					}
+				}
+				frames <- pumpResult{buf: got.Bytes(), err: err}
+				return
+			}
+		}
+	}()
+	return c2, frames, l, func() { l.Close() }
+}
+
+// fatalEnded reports whether a pump ended in a protocol-fatal session death:
+// the sticky ErrProtocol, or the raw pipe teardown that races with it (the
+// pump goroutine re-reads to surface the sticky error, so ErrProtocol is the
+// expected case; the pipe errors are accepted for the scheduling race).
+func fatalEnded(err error) bool {
+	return errors.Is(err, ErrProtocol) ||
+		errors.Is(err, io.ErrClosedPipe) ||
+		errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, ErrTransportClosed)
+}
+
+// fakeOpts tunes serveFakeInitiator's corruptions.
+type fakeOpts struct {
+	corruptReplyCT      bool // flip one kemCT byte before writing REPLY
+	corruptConfirmProof bool // flip one proofI byte in the received CONFIRM
+}
+
+// serveFakeInitiator runs the initiator side of a rekey exchange against a
+// real server Conn on rw (already handshaken): it reads INIT, encapsulates,
+// writes REPLY, then reads and verifies CONFIRM. Corruption options inject
+// the AC-P4 failures. It returns the terminal error (nil on success).
+func serveFakeInitiator(rw net.Conn, seed []byte, opts fakeOpts) error {
+	p := NewPolicy()
+	// aesgcm is role-neutral (MakeFor delegates to Make), and the fake plays
+	// the responder half of the exchange against a real initiator Conn: one
+	// cipher object opens INIT and seals REPLY on the server->client stream.
+	cliCipher, err := p.MakeFor("aesgcm", seed, true)
+	if err != nil {
+		return err
+	}
+	// Read INIT (header + body).
+	hdr := make([]byte, 9)
+	if _, err := io.ReadFull(rw, hdr); err != nil {
+		return err
+	}
+	n := binary.BigEndian.Uint64(hdr[:8])
+	body := make([]byte, int(n))
+	if _, err := io.ReadFull(rw, body); err != nil {
+		return err
+	}
+	initPT, err := cliCipher.Decrypt(body, hdr)
+	if err != nil {
+		return err
+	}
+	if len(initPT) != rekeyMsgInitSize || initPT[0] != rekeySubInit {
+		return errors.New("fake initiator: INIT malformed")
+	}
+	epoch := binary.BigEndian.Uint32(initPT[1:5])
+	kemPub := initPT[5 : 5+kem1024KeySize]
+	nonceI := append([]byte(nil), initPT[5+kem1024KeySize:rekeyMsgInitSize]...)
+
+	ek, err := mlkem.NewEncapsulationKey1024(kemPub)
+	if err != nil {
+		return err
+	}
+	shared, kemCT := ek.Encapsulate()
+	if opts.corruptReplyCT {
+		kemCT = append([]byte(nil), kemCT...)
+		kemCT[0] ^= 0x01
+	}
+	nonceR := make([]byte, rekeyNonceSize)
+	if _, err := rand.Read(nonceR); err != nil {
+		return err
+	}
+	var binder [rekeyBinderSize]byte // both ends default: unset binder
+	newSeed, err := deriveRekeySeed(shared, nonceI, nonceR, epoch+1, binder)
+	if err != nil {
+		return err
+	}
+	proofKey, err := rekeyProofKey(newSeed)
+	if err != nil {
+		return err
+	}
+	proofR := rekeyProof(proofKey, rekeyRoleResponder, epoch+1, nonceI, nonceR, kemPub, kemCT)
+	reply := make([]byte, 0, rekeyMsgReplySize)
+	reply = append(reply, rekeySubReply)
+	var eb [4]byte
+	binary.BigEndian.PutUint32(eb[:], epoch)
+	reply = append(reply, eb[:]...)
+	reply = append(reply, kemCT...)
+	reply = append(reply, nonceR...)
+	reply = append(reply, proofR...)
+
+	hdrLen := len(reply) + cliCipher.Overhead()
+	var rhdr [9]byte
+	binary.BigEndian.PutUint64(rhdr[:8], uint64(hdrLen))
+	rhdr[8] = opRekey
+	rct, err := cliCipher.Encrypt(reply, rhdr[:])
+	if err != nil {
+		return err
+	}
+	if _, err := rw.Write(append(rhdr[:], rct...)); err != nil {
+		return err
+	}
+
+	// Read and verify CONFIRM (sealed under the OLD initiator key, bridging).
+	var chdr [9]byte
+	if _, err := io.ReadFull(rw, chdr[:]); err != nil {
+		return err
+	}
+	cbody := make([]byte, int(binary.BigEndian.Uint64(chdr[:8])))
+	if _, err := io.ReadFull(rw, cbody); err != nil {
+		return err
+	}
+	confPT, err := cliCipher.Decrypt(cbody, chdr[:])
+	if err != nil {
+		return err
+	}
+	if len(confPT) != rekeyMsgConfirmSize || confPT[0] != rekeySubConfirm {
+		return errors.New("fake initiator: CONFIRM malformed")
+	}
+	if opts.corruptConfirmProof {
+		confPT = append([]byte(nil), confPT...)
+		confPT[rekeyMsgConfirmSize-1] ^= 0x01
+	}
+	confEpoch := binary.BigEndian.Uint32(confPT[1:5])
+	if confEpoch != epoch+1 {
+		return errors.New("fake initiator: CONFIRM epoch mismatch")
+	}
+	want := rekeyProof(proofKey, rekeyRoleInitiator, confEpoch, nonceI, nonceR, kemPub, kemCT)
+	if !hmac.Equal(want, confPT[5:rekeyMsgConfirmSize]) {
+		return errFakeProof
+	}
+	return nil
+}
+
+// errFakeProof marks the fake initiator's CONFIRM proof rejection. It wraps
+// ErrProtocol because a proof mismatch is a protocol-fatal event; the test
+// asserts the fake failed closed on the same classification the real
+// implementation applies.
+var errFakeProof = fmt.Errorf("%w: fake initiator: CONFIRM proof mismatch", ErrProtocol)
