@@ -129,6 +129,18 @@ func spoofedField(n int64) string {
 	return fmt.Sprintf(" spoofed=%d", n)
 }
 
+// evictField returns the line-end ` reason=%s` field (T7 append idiom) naming
+// why the daemon evicted a session — a client-id removed from the key ring at
+// SIGHUP reload (Phase V, ruling D-V4). An evicted session's close line also
+// carries state=evicted in the existing state field; every close line of a
+// session that was not evicted stays byte-identical.
+func evictField(reason string) string {
+	if reason == "" {
+		return ""
+	}
+	return " reason=" + reason
+}
+
 // closeLogged closes the session Conn and reports a non-nil close error on
 // stderr: the client paths have no structured close lines, so a failing
 // Close() (half-closed or not) surfaces as one dedicated stderr line only

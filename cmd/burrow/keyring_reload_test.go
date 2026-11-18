@@ -97,17 +97,6 @@ func logHasLine(log, want string) bool {
 	return false
 }
 
-// sessionStopped reports whether the daemon log carries a stopped close line
-// for the session id.
-func sessionStopped(log, id string) bool {
-	for _, line := range strings.Split(log, "\n") {
-		if strings.Contains(line, "session="+id+" ") && strings.Contains(line, "state=stopped") {
-			return true
-		}
-	}
-	return false
-}
-
 // TestKeyRingReloadSuccess pins AC-T6 on a real loopback v2 packet daemon:
 // the ring is edited on disk to add bob (alice's entry identical), a SIGHUP
 // through the daemon-mode wiring reloads it, the exact success line is
@@ -198,12 +187,14 @@ func TestKeyRingReloadSuccess(t *testing.T) {
 	}
 }
 
-// TestKeyRingReloadDroppedClientKeepsSession pins the SPEC-T risk-4 edge of
-// AC-T6: removing a still-connected client from the ring does not evict its
-// session or release its claim; it runs until it ends on its own terms. A
-// new dial from the dropped client is refused, and a client in the new ring
-// still connects.
-func TestKeyRingReloadDroppedClientKeepsSession(t *testing.T) {
+// TestKeyRingReloadDroppedClientEvicted pins the Phase V (ruling D-V4)
+// behavior of removing a still-connected client from the ring: the SIGHUP
+// reload evicts its session with the evicted close line and releases its
+// claim. This replaces the SPEC-T risk-4 pin (dropped client kept its session
+// until it ended on its own terms), which D-V4 dispositioned: ring removal is
+// the operator's "cut this client off" gesture. A new dial from the dropped
+// client is refused, and a client in the new ring still connects.
+func TestKeyRingReloadDroppedClientEvicted(t *testing.T) {
 	fw := useFakeSignalWatcher(t)
 	dir := t.TempDir()
 	alice := makeTestIdentity(t, dir, "alice")
@@ -245,15 +236,17 @@ func TestKeyRingReloadDroppedClientKeepsSession(t *testing.T) {
 		return logHasLine(dstderr.String(), want)
 	})
 
-	// The dropped client's session KEEPS running: same row, same id, active,
-	// and no close line for it.
-	snap := parseStatusDocument(t, dialStatusDocument(t, sock))
-	if len(snap.Sessions) != 1 || snap.Sessions[0].ID != aliceID || snap.Sessions[0].State != "active" {
-		t.Errorf("sessions after dropping alice = %+v, want her active row %s", snap.Sessions, aliceID)
-	}
-	if sessionStopped(dstderr.String(), aliceID) {
-		t.Errorf("alice's session was closed by the reload:\n%s", dstderr.String())
-	}
+	// The dropped client's session is EVICTED (D-V4): the daemon logs the
+	// evicted close line for it and her status row is gone.
+	aliceEvicted := regexp.MustCompile(`(?m)^session=` + regexp.QuoteMeta(aliceID) +
+		` client=alice policy=aesgcm auth=mlkem-1024 fingerprint=[0-9a-f]+ state=evicted rekeys=[0-9]+ duration=[0-9]+s reason=key removed from ring$`)
+	waitFor(t, 5*time.Second, "alice's evicted close line", func() bool {
+		return aliceEvicted.MatchString(dstderr.String())
+	})
+	waitFor(t, 5*time.Second, "alice's row to leave the status document", func() bool {
+		s := parseStatusDocument(t, dialStatusDocument(t, sock))
+		return len(s.Sessions) == 0
+	})
 
 	// New sessions do see the swap: alice is refused, bob connects.
 	if _, err := dialModeConn(t, ctx, addr, alice, ""); err == nil {
@@ -395,27 +388,6 @@ func TestKeyRingReloadFailureMatrix(t *testing.T) {
 	cancel()
 	if err := waitDaemonExit(t, done); err != nil {
 		t.Fatalf("daemon exit: %v", err)
-	}
-}
-
-// TestKeyRingReloadNoRingSkips pins the AC-T7 no-ring case (Phase V: the v1
-// flag-path daemon that held no ring is gone, so the reload entry point is
-// exercised on the holder directly): a reload of an empty holder logs the
-// exact skipped line and leaves the unit untouched.
-func TestKeyRingReloadNoRingSkips(t *testing.T) {
-	logged := &safeBuffer{}
-	r := &daemonRunner{
-		keyRing: newKeyRingHolder(nil, "", ""),
-		log:     &lockedWriter{w: logged},
-	}
-	r.reloadKeyRing()
-
-	want := "daemon keyring reload skipped: no key ring configured\n"
-	if got := logged.String(); got != want {
-		t.Errorf("reload log = %q, want %q", got, want)
-	}
-	if ring, path, sha := r.keyRing.Snapshot(); ring != nil || path != "" || sha != "" {
-		t.Errorf("holder after the skipped reload = ring %v path %q sha %q, want the empty unit", ring, path, sha)
 	}
 }
 

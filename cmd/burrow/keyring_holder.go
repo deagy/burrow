@@ -39,10 +39,11 @@ type keyRingHolder struct {
 	sha  string
 }
 
-// newKeyRingHolder builds a holder for an already-loaded generation. A daemon
-// with no key ring (the v1 flag path) holds a nil ring with empty path and
-// hash; the status document reports that as a null keyring and a reload of it
-// logs the skipped line.
+// newKeyRingHolder builds a holder for an already-loaded generation. Every
+// daemon path loads a ring before it serves (Phase V made the key ring a hard
+// requirement on both), so a daemon holder always carries a ring, a path, and
+// a hash; the status document reports a null keyring only for hand-built
+// runners that never installed one.
 func newKeyRingHolder(ring *auth.KeyRing, path, sha string) *keyRingHolder {
 	return &keyRingHolder{ring: ring, path: path, sha: sha}
 }
@@ -74,15 +75,19 @@ func (h *keyRingHolder) replace(ring *auth.KeyRing, path, sha string) {
 // failure keeps the running ring untouched and is a log line, never fatal
 // (SPEC-T decisions T5 and T6). reloadMu serialises reloads so back-to-back
 // SIGHUPs cannot interleave their read/swap.
+//
+// A successful swap then runs the D-V4 eviction pass: clients whose ids
+// vanished from the ring lose their live sessions (daemonRunner.
+// evictRemovedClients). A successful reload that removes nobody logs and does
+// nothing beyond the pinned reload line. The skipped-for-no-ring branch is
+// gone with Phase V: both daemon paths require their key ring (the flag path
+// demands --client-key-file, the conf path [Daemon].ClientKeyFile), so a live
+// daemon always has a ring and a path to reload from.
 func (r *daemonRunner) reloadKeyRing() {
 	r.reloadMu.Lock()
 	defer r.reloadMu.Unlock()
 
-	ring, path, _ := r.keyRing.Snapshot()
-	if ring == nil || path == "" {
-		r.logf("daemon keyring reload skipped: no key ring configured\n")
-		return
-	}
+	oldRing, path, _ := r.keyRing.Snapshot()
 	newRing, newSHA, err := loadKeyRingBytes(path)
 	if err != nil {
 		r.logf("daemon keyring reload failed path=%s: %v\n", path, err)
@@ -92,6 +97,10 @@ func (r *daemonRunner) reloadKeyRing() {
 	// The spec pins this line as sha256=%x over the raw accepted bytes; the
 	// holder's hex string is the same 64 lowercase hex characters.
 	r.logf("daemon keyring reloaded path=%s clients=%d sha256=%s\n", path, len(newRing.IDs()), newSHA)
+	// D-V4 (Phase V): key-ring removal is the operator's "cut this client
+	// off" gesture. Retained clients' sessions are untouched (T5: a session
+	// keeps the ring it authenticated with).
+	r.evictRemovedClients(oldRing, newRing)
 }
 
 // loadKeyRingBytes reads path exactly once and hashes the bytes it read, so a

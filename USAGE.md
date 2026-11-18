@@ -765,22 +765,21 @@ A failing `status` exits 1, and its message arrives after burrow's usual `burrow
 
 ### Reloading the key ring with `SIGHUP`
 
-Edit `/etc/burrow/clients.json` and send `SIGHUP` to the daemon. It re-reads the ring from the path it loaded at start (`--client-key-file`, or `[Daemon].ClientKeyFile` on the conf path). No restart, no dropped session.
+Edit `/etc/burrow/clients.json` and send `SIGHUP` to the daemon. It re-reads the ring from the path it loaded at start (`--client-key-file`, or `[Daemon].ClientKeyFile` on the conf path). No restart.
 
-- **New sessions only.** A new connection authenticates against the new ring and takes its `tun_ip`/`tun6_ip` from it. Sessions already running keep the ring generation they authenticated with: they are never re-authenticated, never dropped, and a rekey on an old session still succeeds after its entry changed.
-- **A removed client is not evicted** — a documented limitation. Its live session runs until it ends on its own terms and keeps its `tun_ip`/`tun6_ip` claim until it closes, so revocation takes effect on that client's next connection. Forced revoke (lifecycle-policy eviction) is a later idea, not this phase.
+- **Retained sessions are untouched.** A new connection authenticates against the new ring and takes its `tun_ip`/`tun6_ip` from it. Sessions of clients that remain in the ring keep the ring generation they authenticated with: they are never re-authenticated, never dropped, and a rekey on an old session still succeeds after its entry changed.
+- **A removed client is evicted.** The reload diffs the two ring generations and force-closes the live sessions of every client-id that vanished, so revocation takes effect immediately, not on the client's next connection (Phase V). The daemon logs that session's close line with `state=evicted` and a line-end ` reason=key removed from ring`, and the evicted client sees a clean authenticated tunnel end — the same exit class as any other peer-side close (a client process exits 0, not as a truncated transport). The evicted session releases its `tun_ip`/`tun6_ip` claim when it closes, so the freed address can be reassigned on the next reload.
 - **A broken edit cannot kill the daemon.** Malformed JSON, a duplicate `tun_ip`/`tun6_ip`, an unreadable or missing file: the running ring stays in place, the daemon keeps serving and authenticating with it, and the failure is one log line. Fix the file and send `SIGHUP` again.
-- **No ring configured**: `SIGHUP` is a no-op that logs the skipped line and the daemon stays up. Since Phase V every daemon path requires its key ring, this is the defensive case only.
+- **Every daemon has a ring to reload.** Both daemon paths require their key ring at start (`--client-key-file`, `[Daemon].ClientKeyFile`), so `SIGHUP` always reloads; the old v1 no-ring skipped line is gone with Phase V.
 - **Daemon mode only.** `SIGHUP` is registered by the two daemon paths (`serve --daemon` and the `up` server conf); every other command — a one-shot `serve`, `dial`, a client `up` — keeps Go's default disposition, where `SIGHUP` terminates. `SIGINT`/`SIGTERM` handling is unchanged everywhere.
 - **The server identity key is not reloaded.** `ServerKeyFile`/`--server-key-file` rotation stays redeploy-and-restart on the daemon and on every client's pin (Phase R). Only the client ring is hot.
 - A `SIGHUP` that lands during the drain window may still reload; it is harmless (there are no new sessions left to serve) and it is logged.
 
-The three lines a reload logs, as pinned by the tests:
+The two lines a reload logs, as pinned by the tests:
 
 ```
 daemon keyring reloaded path=/etc/burrow/clients.json clients=2 sha256=<64 hex>
 daemon keyring reload failed path=/etc/burrow/clients.json: auth: parse key ring: unexpected end of JSON input
-daemon keyring reload skipped: no key ring configured
 ```
 
 Everything after `: ` on a failure line is the same error text `serve` would have printed at startup for the same bytes, so a line you already know how to read is the only thing that changes. `sha256=` on the success line — 64 lowercase hex characters — is the tie between the log and reality: it is the same value `burrow status` prints on its `keyring` line, so the daemon's journal (`journalctl -u <daemon-unit> | grep keyring`) plus `burrow status` tell you exactly which bytes are live and when they changed — after a restart, too, since the startup load computes the same hash and reports it in the document.
