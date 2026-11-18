@@ -739,6 +739,19 @@ type daemonRunner struct {
 	// daemon, and 0 (no guidance) on the flag path, which does not own the
 	// device network.
 	prefix int
+	// tun6 reports whether the daemon's IPv6 device is enabled: true only when
+	// the conf path's server [Interface].Address6 was set. When true, each
+	// session's record carries the client's ring-assigned tun6_ip (and the
+	// record's prefix6), and the packet server routes both families; a ring
+	// entry without tun6_ip still produces a v6-off record (dual-stack is
+	// opt-in per client). The flag path never sets it, so its records say
+	// "v6 off" exactly as before Phase S.
+	tun6 bool
+	// prefix6 is the v6 interface prefix carried in a v6-bearing record: the
+	// conf [Interface].Address6 prefix on a `up`-started daemon, 0 on the flag
+	// path. It is written only for a session whose ring entry has tun6_ip (a
+	// record with a zero tun6_ip must carry prefix6 0 to stay valid).
+	prefix6 int
 	// evidenceMu serializes concurrent session appends so records never interleave.
 	evidenceMu sync.Mutex
 
@@ -1176,16 +1189,28 @@ func (r *daemonRunner) openPacketSession(c *tunnel.Conn, id, remote, clientID st
 	// It is one sealed data frame, written before Register starts the session
 	// pumps so no downlink packet can precede it. A flag-path server (no conf
 	// Address) sends prefix = 0 (no subnet guidance); a `up`-started daemon
-	// sends the prefix of its conf [Interface].Address. A write failure ends
-	// the session, since it precedes any recoverable state.
-	if err := writeNetinfoRecord(c, tunIP, netip.Addr{}, r.prefix, 0, r.mtu); err != nil {
+	// sends the prefix of its conf [Interface].Address. IPv6 is opt-in per
+	// client: the record carries the client's ring tun6_ip (and the daemon's
+	// conf prefix6) only when the daemon's v6 device is enabled AND this
+	// client's ring entry pinned a tun6_ip — otherwise the record stays v6-off
+	// (zero tun6_ip forces prefix6 to 0 so the record is valid). A write
+	// failure ends the session, since it precedes any recoverable state.
+	var tun6 netip.Addr
+	var prefix6 int
+	if r.tun6 {
+		if a, ok := r.keyRing.Tun6IP(clientID); ok {
+			tun6 = a
+			prefix6 = r.prefix6
+		}
+	}
+	if err := writeNetinfoRecord(c, tunIP, tun6, r.prefix, prefix6, r.mtu); err != nil {
 		return fail(fmt.Errorf("netinfo record: %w", err), "")
 	}
 
 	ew := newEndRW(c)
 	stream := packet.NewStream(ew)
 	stream.SetMTU(r.mtu)
-	ss, err := r.packetSrv.Register(clientID, tunIP, netip.Addr{}, stream)
+	ss, err := r.packetSrv.Register(clientID, tunIP, tun6, stream)
 	if err != nil {
 		if errors.Is(err, packet.ErrDuplicate) {
 			return fail(err, " reason=duplicate-ip")
@@ -1439,6 +1464,32 @@ func clientIdentityLog(w io.Writer, sess *auth.Session) {
 	fmt.Fprintf(w, "server identity=%s fingerprint=%s\n", state, sess.ServerIdentityFingerprint)
 }
 
+// formatNetinfoLine renders the shared client-side network-info log line for a
+// decoded record, used identically by the flag-path dial and the conf-path up
+// client:
+//
+//	netinfo client=<id> ip=<a> prefix=<n|none> mtu=<n> ip6=<a|none> prefix6=<n|none>
+//
+// The two v4 fields are unchanged from Phase Q; the v6 fields were added by
+// Phase S and render "none" for a zero assignment / zero prefix, exactly like
+// the prefix field already does for absent subnet guidance.
+func formatNetinfoLine(clientID string, rec netinfoRecord) string {
+	prefix := "none"
+	if rec.prefix > 0 {
+		prefix = strconv.Itoa(rec.prefix)
+	}
+	ip6 := "none"
+	if rec.tun6.IsValid() {
+		ip6 = rec.tun6.String()
+	}
+	prefix6 := "none"
+	if rec.prefix6 > 0 {
+		prefix6 = strconv.Itoa(rec.prefix6)
+	}
+	return fmt.Sprintf("netinfo client=%s ip=%s prefix=%s mtu=%d ip6=%s prefix6=%s\n",
+		clientID, rec.tunIP.String(), prefix, rec.mtu, ip6, prefix6)
+}
+
 // dialAuth runs the v2 connecting side: raw dial, Ed25519/ML-KEM auth exchange,
 // then the existing tunnel handshake and stdio forwarding over the derived seed.
 func dialAuth(ctx context.Context, addr string, pool []string, dialTimeout time.Duration, policy, netName string, mtu int,
@@ -1562,12 +1613,7 @@ func dialAuth(ctx context.Context, addr string, pool []string, dialTimeout time.
 		if err != nil {
 			return err
 		}
-		prefix := "none"
-		if rec.prefix > 0 {
-			prefix = strconv.Itoa(rec.prefix)
-		}
-		fmt.Fprintf(stderr, "netinfo client=%s ip=%s prefix=%s mtu=%d\n",
-			clientID, rec.tunIP.String(), prefix, rec.mtu)
+		fmt.Fprint(stderr, formatNetinfoLine(clientID, rec))
 	}
 	sctx, cancelSession := context.WithCancel(ctx)
 	defer cancelSession()

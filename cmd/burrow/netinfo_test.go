@@ -400,7 +400,7 @@ func TestNetinfoRejectPaths(t *testing.T) {
 		if err != nil {
 			t.Fatalf("duplicate dial err = %v, want a clean EOF exit after the record", err)
 		}
-		if !strings.Contains(cstderr.String(), "netinfo client=alice ip=10.77.0.2 prefix=none mtu=1420") {
+		if !strings.Contains(cstderr.String(), "netinfo client=alice ip=10.77.0.2 prefix=none mtu=1420 ip6=none prefix6=none") {
 			t.Fatalf("duplicate client stderr = %q, want the netinfo line", cstderr.String())
 		}
 		waitFor(t, 5*time.Second, "the duplicate rejection", func() bool {
@@ -668,7 +668,7 @@ func TestTunFlagPathLogsNetinfo(t *testing.T) {
 				strings.NewReader("never-read"), io.Discard, cstderr)
 		}()
 		waitFor(t, 5*time.Second, "the netinfo log line", func() bool {
-			return strings.Contains(cstderr.String(), "netinfo client=alice ip=10.77.0.2 prefix=none mtu=1420\n")
+			return strings.Contains(cstderr.String(), "netinfo client=alice ip=10.77.0.2 prefix=none mtu=1420 ip6=none prefix6=none\n")
 		})
 
 		cancel()
@@ -708,7 +708,7 @@ func TestTunFlagPathLogsNetinfo(t *testing.T) {
 				strings.NewReader("never-read"), io.Discard, cstderr)
 		}()
 		waitFor(t, 5*time.Second, "the prefixed netinfo log line", func() bool {
-			return strings.Contains(cstderr.String(), "netinfo client=alice ip=10.77.0.2 prefix=24 mtu=1420\n")
+			return strings.Contains(cstderr.String(), "netinfo client=alice ip=10.77.0.2 prefix=24 mtu=1420 ip6=none prefix6=none\n")
 		})
 
 		cancel()

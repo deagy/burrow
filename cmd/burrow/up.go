@@ -48,6 +48,11 @@ const (
 // guard (endpoint /32 via the pre-session egress, then default dev tun).
 const defaultRouteCIDR = "0.0.0.0/0"
 
+// defaultRoute6CIDR is the AllowedIPs6 entry that triggers the v6 default-route
+// guard: when the endpoint is an IPv6 literal, pin the endpoint /128 via the
+// pre-session v6 egress before `ip -6 route add default dev <tun>`.
+const defaultRoute6CIDR = "::/0"
+
 // dryRunEgressPlaceholder stands in for the egress interface in dry-run
 // output, where no command runs and the real egress is therefore unknown.
 const dryRunEgressPlaceholder = "<egress>"
@@ -431,12 +436,24 @@ func upClient(ctx context.Context, cc *clientConf, stdout, stderr io.Writer,
 	if rec.prefix > 0 {
 		prefixStr = strconv.Itoa(rec.prefix)
 	}
-	fmt.Fprintf(stderr, "netinfo client=%s ip=%s prefix=%s mtu=%d\n",
-		cc.auth.clientID, rec.tunIP.String(), prefixStr, rec.mtu)
+	fmt.Fprint(stderr, formatNetinfoLine(cc.auth.clientID, rec))
 
 	assigned := rec.tunIP
 	if cc.addressSet && cc.address.Compare(assigned) != 0 {
 		return fmt.Errorf("address mismatch: conf %s, server assigned %s", cc.address, assigned)
+	}
+	// The v6 mismatch rules, evaluated before any command runs (this is above
+	// the egress probe and the apply plan). conf Address6 set but the record
+	// carries no v6 assignment fails closed (no silent v6-off); a set-but-
+	// different assignment uses the same message shape as v4. A record that
+	// carries v6 while the conf is silent applies v6 anyway (server knows best).
+	if cc.address6Set {
+		if !rec.tun6.IsValid() {
+			return fmt.Errorf("up: conf sets Address6 but server assigned no IPv6")
+		}
+		if cc.address6.Compare(rec.tun6) != 0 {
+			return fmt.Errorf("address mismatch: conf %s, server assigned %s", cc.address6, rec.tun6)
+		}
 	}
 	mtu := rec.mtu
 	maxMTU := tunnel.MaxFrame - c.Overhead() - 2 // the packet codec's 2-byte length prefix
@@ -532,9 +549,82 @@ func upClient(ctx context.Context, cc *clientConf, stdout, stderr io.Writer,
 		)
 	}
 
+	// Phase S steps 4-5: the IPv6 block, appended after the v4 plan and run
+	// only when the record carries a v6 assignment. The client address is a
+	// point-to-point /128 (the network is routed, not on-link), mirroring the
+	// v4 /32. routes6 is AllowedIPs6, or — when unset — the assigned address at
+	// the server's prefix6 (or /128 when prefix6 == 0), mirroring the v4
+	// fallback. A v6 default route (::/0 in routes6) is guarded like v4 only
+	// when the endpoint is an IPv6 literal (pin the endpoint /128 via the
+	// pre-session v6 egress before the default); a v4 or name endpoint applies
+	// the v6 default unguarded (the v4 guard already keeps that path out of the
+	// tunnel — a documented limitation, not silent breakage).
+	if rec.tun6.IsValid() {
+		routes6 := cc.allowedIPs6
+		if routes6 == nil {
+			bits6 := 128
+			if rec.prefix6 > 0 {
+				bits6 = rec.prefix6
+			}
+			routes6 = []netip.Prefix{netip.PrefixFrom(rec.tun6, bits6)}
+		}
+		tun6CIDR := rec.tun6.String() + "/128"
+		plan = append(plan, netcmd{
+			apply: []string{"ip", "-6", "addr", "add", tun6CIDR, "dev", name},
+			undo:  []string{"ip", "-6", "addr", "del", tun6CIDR, "dev", name},
+		})
+		needsDefault6 := false
+		for _, p := range routes6 {
+			if p.String() == defaultRoute6CIDR {
+				needsDefault6 = true
+				continue
+			}
+			plan = append(plan, netcmd{
+				apply: []string{"ip", "-6", "route", "add", p.String(), "dev", name},
+				undo:  []string{"ip", "-6", "route", "del", p.String(), "dev", name},
+			})
+		}
+		if needsDefault6 {
+			if ep6, ep6err := netip.ParseAddr(endpointIP); ep6err == nil && ep6.Is6() && !ep6.Is4In6() {
+				// The probe is logged through the runner (and printed in
+				// dry-run); keeping it a plan step holds it just ahead of the
+				// pinned /128. The egress value itself comes from the resolver,
+				// never called in dry-run, where the placeholder stands in.
+				plan = append(plan, netcmd{
+					apply: []string{"ip", "-6", "-o", "route", "get", endpointIP},
+				})
+				var egress6 string
+				if dryRun {
+					egress6 = dryRunEgressPlaceholder
+				} else {
+					egress6, err = resolveEgress(ctx, endpointIP)
+					if err != nil {
+						return err
+					}
+				}
+				plan = append(plan, netcmd{
+					apply: []string{"ip", "-6", "route", "add", endpointIP + "/128", "dev", egress6},
+					undo:  []string{"ip", "-6", "route", "del", endpointIP + "/128", "dev", egress6},
+				})
+			}
+			plan = append(plan, netcmd{
+				apply: []string{"ip", "-6", "route", "add", "default", "dev", name},
+				undo:  []string{"ip", "-6", "route", "del", "default", "dev", name},
+			})
+		}
+	}
+
 	if dryRun {
-		fmt.Fprintf(stdout, "up[dry-run]: tun=%s address=%s/32 mtu=%d prefix=%s routes=%s\n",
+		summary := fmt.Sprintf("up[dry-run]: tun=%s address=%s/32 mtu=%d prefix=%s routes=%s",
 			name, assigned, mtu, prefixStr, strings.Join(routeStrs, ","))
+		if rec.tun6.IsValid() {
+			prefix6 := "none"
+			if rec.prefix6 > 0 {
+				prefix6 = strconv.Itoa(rec.prefix6)
+			}
+			summary += fmt.Sprintf(" ip6=%s prefix6=%s", rec.tun6.String(), prefix6)
+		}
+		fmt.Fprintln(stdout, summary)
 		printDryRunPlan(stdout, plan)
 		return nil
 	}
@@ -655,9 +745,18 @@ func upServer(ctx context.Context, stdin io.Reader, sc *serverConf, stdout, stde
 	fmt.Fprintf(stderr, "daemon server-key fingerprint=%s\n", auth.IdentityFingerprint(serverPub))
 
 	addrStr := sc.address.String()
+	// addr6Str is the v6 device CIDR the server applies ("" when Address6 is
+	// absent, leaving the v4-only plan byte-identical to pre-Phase-S). prefix6
+	// is its prefix length, carried into every v6-bearing session record.
+	addr6Str := ""
+	prefix6 := 0
+	if sc.address6Set {
+		addr6Str = sc.address6.String()
+		prefix6 = sc.address6.Bits()
+	}
 	if dryRun {
 		fmt.Fprintf(stdout, "up[dry-run]: tun=%s address=%s mtu=%d\n", sc.tun.name, addrStr, sc.mtu)
-		printDryRunPlan(stdout, serverPlan(sc.tun.name, addrStr, sc.mtu))
+		printDryRunPlan(stdout, serverPlan(sc.tun.name, addrStr, addr6Str, sc.mtu))
 		return nil
 	}
 
@@ -685,7 +784,7 @@ func upServer(ctx context.Context, stdin io.Reader, sc *serverConf, stdout, stde
 		}
 	}()
 
-	if err := applyPlan(run, undoWalk, serverPlan(name, addrStr, sc.mtu)); err != nil {
+	if err := applyPlan(run, undoWalk, serverPlan(name, addrStr, addr6Str, sc.mtu)); err != nil {
 		return err
 	}
 	if sc.tun.upCmd != "" {
@@ -714,6 +813,8 @@ func upServer(ctx context.Context, stdin io.Reader, sc *serverConf, stdout, stde
 		evidenceFile:  sc.shared.evidenceFile,
 		lf:            sc.life,
 		prefix:        sc.address.Bits(),
+		tun6:          sc.address6Set,
+		prefix6:       prefix6,
 		packetSrv:     packetSrv,
 		ctx:           ctx,
 		stdin:         &lockedReader{r: stdin},
@@ -777,15 +878,26 @@ func upServer(ctx context.Context, stdin io.Reader, sc *serverConf, stdout, stde
 }
 
 // serverPlan is the server's device apply plan: the conf Address CIDR on the
-// device (the conf carries the prefix), then the link up with the conf MTU.
-// The link-up undo is nil for the same reason as the client plan: teardown
-// runs ip link set down last, after the undo walk.
-func serverPlan(name, addrStr string, mtu int) []netcmd {
-	return []netcmd{
+// device (the conf carries the prefix), then the optional v6 Address6 CIDR right
+// after it (same step-position rule as v4: before link-up and bind), then the
+// link up with the conf MTU. The link-up undo is nil for the same reason as the
+// client plan: teardown runs ip link set down last, after the undo walk. addr6
+// is empty when the conf set no Address6, leaving the v4-only plan unchanged.
+func serverPlan(name, addrStr, addr6 string, mtu int) []netcmd {
+	plan := []netcmd{
 		{
 			apply: []string{"ip", "addr", "add", addrStr, "dev", name},
 			undo:  []string{"ip", "addr", "del", addrStr, "dev", name},
 		},
-		{apply: []string{"ip", "link", "set", name, "up", "mtu", strconv.Itoa(mtu)}},
 	}
+	if addr6 != "" {
+		plan = append(plan, netcmd{
+			apply: []string{"ip", "addr", "add", addr6, "dev", name},
+			undo:  []string{"ip", "addr", "del", addr6, "dev", name},
+		})
+	}
+	plan = append(plan,
+		netcmd{apply: []string{"ip", "link", "set", name, "up", "mtu", strconv.Itoa(mtu)}},
+	)
+	return plan
 }

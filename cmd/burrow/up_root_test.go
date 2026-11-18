@@ -191,7 +191,7 @@ func TestUpRealIPCommands(t *testing.T) {
 	// (prefix 24 is the server conf's Address prefix). It is logged before
 	// the apply plan runs, so the device state below is polled, not assumed.
 	waitFor(t, 10*time.Second, "the netinfo record line", func() bool {
-		return strings.Contains(cliOut.String(), "netinfo client=alice ip="+cliIP+" prefix=24 mtu=1420\n")
+		return strings.Contains(cliOut.String(), "netinfo client=alice ip="+cliIP+" prefix=24 mtu=1420 ip6=none prefix6=none\n")
 	})
 
 	var cli ipLinkDump

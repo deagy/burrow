@@ -263,6 +263,84 @@ func parseAllowedIPs(value string) ([]netip.Prefix, error) {
 	return out, nil
 }
 
+// parseBareIPv6 mirrors parseBareIPv4 for the client Interface.Address6: a
+// canonical, true IPv6. A plain IPv4 and the IPv4-mapped form (::ffff:x.x.x.x,
+// which netip reports as Is6) are both rejected, and the text must be in netip's
+// canonical form. The client Address6, when set, must equal the server-assigned
+// tun6_ip — same equality rule as the v4 Address.
+func parseBareIPv6(s string) (netip.Addr, error) {
+	a, err := netip.ParseAddr(s)
+	if err != nil {
+		return netip.Addr{}, fmt.Errorf("%q is not a valid IPv6 address", s)
+	}
+	if !a.Is6() || a.Is4In6() {
+		return netip.Addr{}, fmt.Errorf("%q is not an IPv6 address", s)
+	}
+	if a.String() != s {
+		return netip.Addr{}, fmt.Errorf("%q is not in canonical form", s)
+	}
+	return a, nil
+}
+
+// parseCIDR6 mirrors parseCIDR for an AllowedIPs6 route entry: a strict IPv6
+// CIDR in canonical form with the host bits (below the prefix length) zero.
+// ::/0 is a valid entry (the v6 default route). A plain IPv4 prefix or the
+// IPv4-mapped form is rejected.
+func parseCIDR6(s string) (netip.Prefix, error) {
+	p, err := netip.ParsePrefix(s)
+	if err != nil {
+		return netip.Prefix{}, fmt.Errorf("%q is not a valid CIDR prefix", s)
+	}
+	if !p.Addr().Is6() || p.Addr().Is4In6() {
+		return netip.Prefix{}, fmt.Errorf("%q is not an IPv6 CIDR prefix", s)
+	}
+	if p.Addr() != p.Masked().Addr() {
+		return netip.Prefix{}, fmt.Errorf("%q has non-zero host bits for its prefix length", s)
+	}
+	return p, nil
+}
+
+// parseAllowedIPv6s mirrors parseAllowedIPs for AllowedIPs6: a comma-separated
+// list of strict IPv6 CIDRs, order preserved, an empty list meaning "no explicit
+// v6 routes".
+func parseAllowedIPv6s(value string) ([]netip.Prefix, error) {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return nil, nil
+	}
+	parts := strings.Split(value, ",")
+	out := make([]netip.Prefix, 0, len(parts))
+	for _, part := range parts {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			return nil, fmt.Errorf("empty entry in AllowedIPs6 list")
+		}
+		cidr, err := parseCIDR6(part)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, cidr)
+	}
+	return out, nil
+}
+
+// parseDeviceAddress6 mirrors parseDeviceAddress for the server Interface.Address6:
+// a strict-prefix parse that still ACCEPTS a non-zero host part (wg-quick device
+// semantics: fd00::1/64 is the server's own address on fd00::/64). The full
+// prefix feeds `ip addr add` while the prefix length feeds the netinfo record's
+// prefix6, so both are kept verbatim. Only a malformed prefix, a non-IPv6
+// address, or a non-IPv6 (plain IPv4 or IPv4-mapped) prefix is fatal.
+func parseDeviceAddress6(s string) (netip.Prefix, error) {
+	p, err := netip.ParsePrefix(s)
+	if err != nil {
+		return netip.Prefix{}, fmt.Errorf("%q is not a valid CIDR prefix", s)
+	}
+	if !p.Addr().Is6() || p.Addr().Is4In6() {
+		return netip.Prefix{}, fmt.Errorf("%q is not an IPv6 CIDR prefix", s)
+	}
+	return p, nil
+}
+
 // getDuration parses one optional duration key. It returns the value, its
 // source line, whether the key was present, and a parse error (without the
 // file:line prefix, which the caller adds).
@@ -296,6 +374,13 @@ type clientConf struct {
 	address        netip.Addr // [Interface].Address (zero if absent)
 	addressSet     bool
 	allowedIPs     []netip.Prefix // [Interface].AllowedIPs (nil if absent)
+	// The Phase S v6 surface. address6 (optional bare canonical IPv6) must
+	// equal the server-assigned tun6_ip when set; allowedIPs6 (optional CSV of
+	// strict IPv6 CIDRs, order preserved) is the v6 route set. Absent v6 keys
+	// reproduce the pre-Phase-S v4-only behavior exactly.
+	address6    netip.Addr // [Interface].Address6 (zero if absent)
+	address6Set bool
+	allowedIPs6 []netip.Prefix // [Interface].AllowedIPs6 (nil if absent)
 }
 
 // serverConf is a parsed+validated server (serve) conf.
@@ -310,6 +395,11 @@ type serverConf struct {
 	explicitPolicy bool
 	address        netip.Prefix // [Interface].Address (CIDR)
 	mtu            int          // [Interface].MTU (default 1420)
+	// address6 is the optional v6 device address the daemon applies to its TUN
+	// and whose prefix every session's record carries as prefix6. Zero prefix
+	// and address6Set=false when the key is absent (v4-only daemon).
+	address6    netip.Prefix
+	address6Set bool
 }
 
 // Known key sets for each section, keyed by lowercased key name so checkKeys can
@@ -321,9 +411,11 @@ type serverConf struct {
 var (
 	ifaceKeys = map[string]bool{
 		"tun": true, "address": true, "allowedips": true, "upcmd": true, "downcmd": true,
+		"address6": true, "allowedips6": true,
 	}
 	serverIfaceKeys = map[string]bool{
 		"tun": true, "address": true, "mtu": true, "upcmd": true, "downcmd": true,
+		"address6": true,
 	}
 	serverKeys = map[string]bool{
 		"endpoint": true, "ports": true, "host": true, "policy": true,
@@ -483,6 +575,26 @@ func LoadClientConf(path string) (*clientConf, error) {
 			return nil, fmt.Errorf("conf: %s:%d: AllowedIPs %q: %w", path, k.line, k.value, ierr)
 		}
 		cc.allowedIPs = ipss
+	}
+
+	// Interface.Address6 (optional bare canonical IPv6). When set it must equal
+	// the server-assigned tun6_ip; the equality check lives in the up client.
+	if k, ok := iface.get("Address6"); ok {
+		addr, aerr := parseBareIPv6(k.value)
+		if aerr != nil {
+			return nil, fmt.Errorf("conf: %s:%d: Address6 %q: %w", path, k.line, k.value, aerr)
+		}
+		cc.address6 = addr
+		cc.address6Set = true
+	}
+
+	// Interface.AllowedIPs6 (optional CSV of strict IPv6 CIDRs).
+	if k, ok := iface.get("AllowedIPs6"); ok {
+		ipss, ierr := parseAllowedIPv6s(k.value)
+		if ierr != nil {
+			return nil, fmt.Errorf("conf: %s:%d: AllowedIPs6 %q: %w", path, k.line, k.value, ierr)
+		}
+		cc.allowedIPs6 = ipss
 	}
 
 	// Interface.UpCmd / DownCmd (optional hooks).
@@ -671,6 +783,19 @@ func LoadServerConf(path string) (*serverConf, error) {
 		sc.address = prefix
 	} else {
 		return nil, fmt.Errorf("conf: %s: [Interface].Address is required", path)
+	}
+
+	// Interface.Address6 (optional v6 device CIDR). When set, upServer applies
+	// it to the device and every session's record carries its prefix as prefix6
+	// (for clients whose ring entry pins a tun6_ip). A device address may carry
+	// a non-zero host part (wg-quick semantics), so it uses parseDeviceAddress6.
+	if k, ok := iface.get("Address6"); ok {
+		prefix, cerr := parseDeviceAddress6(k.value)
+		if cerr != nil {
+			return nil, fmt.Errorf("conf: %s:%d: Address6 %q: %w", path, k.line, k.value, cerr)
+		}
+		sc.address6 = prefix
+		sc.address6Set = true
 	}
 
 	// Interface.MTU (default 1420; same validation as --mtu in main.go:408-414,

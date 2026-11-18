@@ -155,7 +155,7 @@ func TestUpClientAppliesCommands(t *testing.T) {
 	done, cancel := runUpClientAsync(daemonCtx, cc, stderr, rec, op)
 
 	waitFor(t, 5*time.Second, "the netinfo log line", func() bool {
-		return strings.Contains(stderr.String(), "netinfo client=alice ip=10.77.0.2 prefix=none mtu=1420\n")
+		return strings.Contains(stderr.String(), "netinfo client=alice ip=10.77.0.2 prefix=none mtu=1420 ip6=none prefix6=none\n")
 	})
 	cancel()
 	if err := awaitDone(t, "up client", done); err != nil {

@@ -657,3 +657,146 @@ Address = 10.77.0.1/24
 		})
 	}
 }
+
+// TestConfIPv6 covers the Phase S v6 conf surface (AC-S5/AC-S6): the client
+// [Interface].Address6 / AllowedIPs6 and server [Interface].Address6 keys parse
+// into the right typed fields, their absence leaves the v4-only zero values, and
+// malformed v6 values fail with a precise, line-located message.
+func TestConfIPv6(t *testing.T) {
+	const clientBase = "[Server]\nEndpoint = a:5000\nClientID = alice\nIdentityFile = k\nServerKey = pub\n[Interface]\nTun = t\n"
+
+	t.Run("client address6 and allowedips6 parse", func(t *testing.T) {
+		path := writeConf(t, "c.conf", clientBase+"Address6 = fd00::2\nAllowedIPs6 = fd00::/64,fd01::/64\n")
+		cc, err := LoadClientConf(path)
+		if err != nil {
+			t.Fatalf("load: %v", err)
+		}
+		if !cc.address6Set {
+			t.Fatal("address6Set = false, want true")
+		}
+		if cc.address6 != netip.MustParseAddr("fd00::2") {
+			t.Errorf("address6 = %v, want fd00::2", cc.address6)
+		}
+		if len(cc.allowedIPs6) != 2 {
+			t.Fatalf("allowedIPs6 len = %d, want 2", len(cc.allowedIPs6))
+		}
+		if cc.allowedIPs6[0] != netip.MustParsePrefix("fd00::/64") {
+			t.Errorf("allowedIPs6[0] = %v, want fd00::/64", cc.allowedIPs6[0])
+		}
+		if cc.allowedIPs6[1] != netip.MustParsePrefix("fd01::/64") {
+			t.Errorf("allowedIPs6[1] = %v, want fd01::/64", cc.allowedIPs6[1])
+		}
+	})
+
+	t.Run("server address6 parses with host part", func(t *testing.T) {
+		const conf = "[Daemon]\nListen = 0.0.0.0:5000\nClientKeyFile = c\nServerKeyFile = s\n[Interface]\nTun = t\nAddress = 10.77.0.1/24\nAddress6 = fd00::1/64\n"
+		path := writeConf(t, "s.conf", conf)
+		sc, err := LoadServerConf(path)
+		if err != nil {
+			t.Fatalf("load: %v", err)
+		}
+		if !sc.address6Set {
+			t.Fatal("address6Set = false, want true")
+		}
+		if sc.address6 != netip.MustParsePrefix("fd00::1/64") {
+			t.Errorf("address6 = %v, want fd00::1/64", sc.address6)
+		}
+		if sc.address6.Bits() != 64 {
+			t.Errorf("address6.Bits() = %d, want 64", sc.address6.Bits())
+		}
+	})
+
+	t.Run("v6 keys absent leave v4-only zero values", func(t *testing.T) {
+		path := writeConf(t, "c.conf", clientBase)
+		cc, err := LoadClientConf(path)
+		if err != nil {
+			t.Fatalf("load: %v", err)
+		}
+		if cc.address6Set {
+			t.Error("address6Set = true, want false")
+		}
+		if cc.address6.IsValid() {
+			t.Errorf("address6 = %v, want zero", cc.address6)
+		}
+		if cc.allowedIPs6 != nil {
+			t.Errorf("allowedIPs6 = %v, want nil", cc.allowedIPs6)
+		}
+	})
+
+	clientLoad := func(path string) (any, error) { return LoadClientConf(path) }
+	serverLoad := func(path string) (any, error) { return LoadServerConf(path) }
+
+	cases := []struct {
+		name      string
+		conf      string
+		load      func(string) (any, error)
+		errSubstr string
+	}{
+		{
+			name:      "client address6 is ipv4",
+			conf:      clientBase + "Address6 = 10.0.0.2\n",
+			load:      clientLoad,
+			errSubstr: "Address6 \"10.0.0.2\": \"10.0.0.2\" is not an IPv6 address",
+		},
+		{
+			name:      "client address6 is ipv4-mapped",
+			conf:      clientBase + "Address6 = ::ffff:10.0.0.2\n",
+			load:      clientLoad,
+			errSubstr: "is not an IPv6 address",
+		},
+		{
+			name:      "client address6 not canonical",
+			conf:      clientBase + "Address6 = fd00:0:0:0:0:0:0:2\n",
+			load:      clientLoad,
+			errSubstr: "is not in canonical form",
+		},
+		{
+			name:      "client address6 has prefix",
+			conf:      clientBase + "Address6 = fd00::2/64\n",
+			load:      clientLoad,
+			errSubstr: "is not a valid IPv6 address",
+		},
+		{
+			name:      "client allowedips6 empty entry",
+			conf:      clientBase + "AllowedIPs6 = fd00::/64,,fd01::/64\n",
+			load:      clientLoad,
+			errSubstr: "empty entry in AllowedIPs6 list",
+		},
+		{
+			name:      "client allowedips6 host bits",
+			conf:      clientBase + "AllowedIPs6 = fd00::1/64\n",
+			load:      clientLoad,
+			errSubstr: "has non-zero host bits for its prefix length",
+		},
+		{
+			name:      "client allowedips6 is ipv4 cidr",
+			conf:      clientBase + "AllowedIPs6 = 10.0.0.0/8\n",
+			load:      clientLoad,
+			errSubstr: "is not an IPv6 CIDR prefix",
+		},
+		{
+			name:      "server address6 not a prefix",
+			conf:      "[Daemon]\nListen = 0.0.0.0:5000\nClientKeyFile = c\nServerKeyFile = s\n[Interface]\nTun = t\nAddress = 10.77.0.1/24\nAddress6 = fd00::1\n",
+			load:      serverLoad,
+			errSubstr: "is not a valid CIDR prefix",
+		},
+		{
+			name:      "server address6 is ipv4",
+			conf:      "[Daemon]\nListen = 0.0.0.0:5000\nClientKeyFile = c\nServerKeyFile = s\n[Interface]\nTun = t\nAddress = 10.77.0.1/24\nAddress6 = 10.0.0.1/24\n",
+			load:      serverLoad,
+			errSubstr: "is not an IPv6 CIDR prefix",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			path := writeConf(t, "test.conf", tc.conf)
+			_, err := tc.load(path)
+			if err == nil {
+				t.Fatalf("expected error, got nil")
+			}
+			if !strings.Contains(err.Error(), tc.errSubstr) {
+				t.Errorf("error = %q, want substring %q", err.Error(), tc.errSubstr)
+			}
+		})
+	}
+}
