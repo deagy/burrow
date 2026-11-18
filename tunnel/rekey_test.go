@@ -1069,6 +1069,7 @@ func fatalEnded(err error) bool {
 	return errors.Is(err, ErrProtocol) ||
 		errors.Is(err, io.ErrClosedPipe) ||
 		errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, ErrTruncated) ||
 		errors.Is(err, ErrTransportClosed)
 }
 

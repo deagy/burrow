@@ -332,7 +332,10 @@ func TestRunContextCancelForwarder(t *testing.T) {
 
 	select {
 	case err := <-serveDone:
-		if err != nil {
+		// The dial side is force-closed on cancellation, so it never emits an
+		// EOF frame: under D2 strict close semantics the peer's session ends
+		// truncated, and that is this scenario's truthful outcome.
+		if err != nil && !errors.Is(err, tunnel.ErrTruncated) {
 			t.Fatalf("serve: %v", err)
 		}
 	case <-time.After(2 * time.Second):

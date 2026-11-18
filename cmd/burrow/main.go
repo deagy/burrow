@@ -78,6 +78,17 @@ func completion(ctx context.Context, forwardDone <-chan struct{}, forwardErr *er
 	}
 }
 
+// truncatedField returns the line-end `state=truncated` field (T7 append idiom:
+// fields append at end of line) for a session whose end error is a tunnel
+// truncation (transport ended without an authenticated EOF frame), and "" for
+// every other end so existing close lines stay byte-identical.
+func truncatedField(err error) string {
+	if errors.Is(err, tunnel.ErrTruncated) {
+		return " state=truncated"
+	}
+	return ""
+}
+
 // resolveSeed derives the shared seed from the most specific source, in order:
 // --seed-file (raw bytes) > SEED_ENV (raw bytes) > --seed (hex). Reading from a
 // file or env avoids exposing the seed in the process table the way hex argv
@@ -1244,8 +1255,8 @@ func (r *daemonRunner) handlerAuth(nc net.Conn) error {
 		r.untrackSession(id)
 		r.untrack(id)
 		r.registry.Remove(id)
-		r.logf("session=%s client=%s plane=packets sent=%d recv=%d dropped=%d state=%s rekeys=%d duration=%ds\n",
-			id, sess.ClientID, st.Sent, st.Recv, st.Dropped, state, c.KeyEpoch(), int64(time.Since(started).Seconds()))
+		r.logf("session=%s client=%s plane=packets sent=%d recv=%d dropped=%d state=%s rekeys=%d duration=%ds%s\n",
+			id, sess.ClientID, st.Sent, st.Recv, st.Dropped, state, c.KeyEpoch(), int64(time.Since(started).Seconds()), truncatedField(ew.ReadErr()))
 		return nil
 	}
 
@@ -1261,8 +1272,8 @@ func (r *daemonRunner) handlerAuth(nc net.Conn) error {
 	r.untrack(id)
 	r.registry.Remove(id)
 	if err != nil {
-		r.logf("session=%s client=%s policy=%s auth=mlkem-1024 fingerprint=%s state=%s rekeys=%d err=%v duration=%ds\n",
-			id, sess.ClientID, r.policy, sess.ServerKeyFingerprint, state, c.KeyEpoch(), err, int64(time.Since(started).Seconds()))
+		r.logf("session=%s client=%s policy=%s auth=mlkem-1024 fingerprint=%s state=%s rekeys=%d err=%v duration=%ds%s\n",
+			id, sess.ClientID, r.policy, sess.ServerKeyFingerprint, state, c.KeyEpoch(), err, int64(time.Since(started).Seconds()), truncatedField(err))
 	} else {
 		r.logf("session=%s client=%s policy=%s auth=mlkem-1024 fingerprint=%s state=%s rekeys=%d duration=%ds\n",
 			id, sess.ClientID, r.policy, sess.ServerKeyFingerprint, state, c.KeyEpoch(), int64(time.Since(started).Seconds()))
@@ -1386,7 +1397,7 @@ func (r *daemonRunner) handler(c *tunnel.Conn) error {
 	r.untrack(id)
 	r.registry.Remove(id)
 	if err != nil {
-		r.logf("session=%s state=stopped err=%v duration=%ds\n", id, err, int64(time.Since(started).Seconds()))
+		r.logf("session=%s state=stopped err=%v duration=%ds%s\n", id, err, int64(time.Since(started).Seconds()), truncatedField(err))
 	} else {
 		r.logf("session=%s state=stopped duration=%ds\n", id, int64(time.Since(started).Seconds()))
 	}

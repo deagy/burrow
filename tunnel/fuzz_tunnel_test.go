@@ -136,7 +136,8 @@ func FuzzControlFrame(f *testing.F) {
 		}
 
 		if res.err != nil && !fatalEnded(res.err) &&
-			!errors.Is(res.err, io.EOF) && !errors.Is(res.err, ErrFrameTooLarge) {
+			!errors.Is(res.err, io.EOF) && !errors.Is(res.err, ErrFrameTooLarge) &&
+			!errors.Is(res.err, ErrTruncated) {
 			t.Fatalf("op=0x%02x: unexpected session end: %v", op, res.err)
 		}
 		if op != opData && len(res.buf) != 0 {

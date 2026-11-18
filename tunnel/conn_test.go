@@ -3128,3 +3128,122 @@ func TestCloseWriteFlushFailure(t *testing.T) {
 		t.Fatalf("retry CloseWrite = %v, want stored error %v", err, wantErr)
 	}
 }
+
+// TestReadTransportCloseWithoutEOFFrameIsTruncated pins the D2 strict close
+// semantics: a transport that ends without the peer's authenticated EOF frame
+// ends the stream with ErrTruncated — never io.EOF — and every later Read
+// keeps returning it (sticky).
+func TestReadTransportCloseWithoutEOFFrameIsTruncated(t *testing.T) {
+	c1, c2 := newPair(t, "aesgcm")
+	handshake(t, c1, c2)
+	// net.Pipe writes block until the peer consumes, so the writer runs
+	// concurrently with the reader like every other pair test here.
+	wdone := make(chan error, 1)
+	go func() {
+		_, werr := c1.Write([]byte("hi"))
+		wdone <- werr
+	}()
+	if _, err := c2.Read(make([]byte, 8)); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-wdone; err != nil {
+		t.Fatal(err)
+	}
+	if err := c1.CloseTransport(); err != nil {
+		t.Fatal(err)
+	}
+	// net.Pipe surfaces the peer close to c2 as a stream end; with no EOF
+	// frame seen that observation is truncation.
+	_, err := c2.Read(make([]byte, 8))
+	if !errors.Is(err, ErrTruncated) {
+		t.Fatalf("Read after raw transport close = %v, want ErrTruncated", err)
+	}
+	if errors.Is(err, io.EOF) {
+		t.Fatalf("truncated Read also matches io.EOF: %v", err)
+	}
+	if _, err := c2.Read(make([]byte, 8)); !errors.Is(err, ErrTruncated) {
+		t.Fatalf("sticky Read = %v, want ErrTruncated", err)
+	}
+}
+
+// TestReadPartialFrameAtTransportCloseIsTruncated verifies a torn mid-frame
+// transport end is also truncation, joined with io.ErrUnexpectedEOF so
+// io.ReadFull-style callers keep their partial-record classification.
+func TestReadPartialFrameAtTransportCloseIsTruncated(t *testing.T) {
+	c1, c2 := newPair(t, "aesgcm")
+	handshake(t, c1, c2)
+	// A partial 9-byte frame header on the raw transport, then close: no EOF
+	// frame was ever emitted. net.Pipe writes block until consumed, so the
+	// torn write and the close run alongside the read they end.
+	wdone := make(chan error, 1)
+	go func() {
+		_, werr := c1.raw.Write([]byte{0, 0, 0, 0, 0, 0, 0, 1})
+		cerr := c1.CloseTransport()
+		wdone <- errors.Join(werr, cerr)
+	}()
+	_, err := c2.Read(make([]byte, 8))
+	if !errors.Is(err, ErrTruncated) {
+		t.Fatalf("Read on torn frame = %v, want ErrTruncated", err)
+	}
+	if !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("torn-frame truncation lost io.ErrUnexpectedEOF: %v", err)
+	}
+	if err := <-wdone; err != nil {
+		t.Fatalf("torn write: %v", err)
+	}
+}
+
+// TestControlPumpAnswersPingAfterEOFFrame proves the half-closed stream keeps
+// dispatching control frames (H1): after the authenticated EOF frame ended the
+// DATA stream and the user Read stopped, a ping is still received (refreshing
+// liveness) and answered with a pong on the wire.
+func TestControlPumpAnswersPingAfterEOFFrame(t *testing.T) {
+	c1, c2 := newPair(t, "aesgcm")
+	handshake(t, c1, c2)
+	// net.Pipe is synchronous: the EOF-frame write needs c2's Read to drain
+	// it, so the half-close runs concurrently.
+	cwdone := make(chan error, 1)
+	go func() { cwdone <- c1.CloseWrite() }()
+	if _, err := c2.Read(make([]byte, 8)); err != io.EOF {
+		t.Fatalf("Read after EOF frame = %v, want io.EOF", err)
+	}
+	if err := <-cwdone; err != nil {
+		t.Fatalf("CloseWrite: %v", err)
+	}
+	before := c2.LastActivity()
+
+	// The pump owns the frame reader now: a ping must land (marking receipt)
+	// and be answered without any user Read on c2.
+	pingCtx, pingCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer pingCancel()
+	if err := c1.Ping(pingCtx); err != nil {
+		t.Fatalf("ping on half-closed stream: %v", err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for !c2.LastActivity().After(before) {
+		if time.Now().After(deadline) {
+			t.Fatal("half-closed Conn never received the ping (control pump dead?)")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	// The answer is a sealed pong frame on the wire: header length equals the
+	// cipher overhead and the opcode byte is opPong.
+	nc, ok := c1.raw.(net.Conn)
+	if !ok {
+		t.Fatalf("raw is %T, want net.Conn", c1.raw)
+	}
+	if err := nc.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	frame := make([]byte, 9+c2.frameOverhead)
+	if _, err := io.ReadFull(nc, frame); err != nil {
+		t.Fatalf("read pong frame: %v", err)
+	}
+	if got := int(binary.BigEndian.Uint64(frame[:8])); got != c2.frameOverhead {
+		t.Fatalf("pong frame length = %d, want %d", got, c2.frameOverhead)
+	}
+	if frame[8] != opPong {
+		t.Fatalf("post-EOF answer opcode = 0x%02x, want opPong 0x%02x", frame[8], opPong)
+	}
+}

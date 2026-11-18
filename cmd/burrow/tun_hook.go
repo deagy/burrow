@@ -88,11 +88,16 @@ func openTunDevice(name string) (tunDevice, error) {
 }
 
 // endRW wraps a stream and closes done the first time a Read fails, which is
-// how a session learns that its packet stream ended.
+// how a session learns that its packet stream ended. It also remembers that
+// first error so the session close line can classify the end (truncation vs
+// clean end vs a force-close during eviction).
 type endRW struct {
 	rw   io.ReadWriter
 	done chan struct{}
 	once sync.Once
+
+	errMu   sync.Mutex
+	readErr error
 }
 
 func newEndRW(rw io.ReadWriter) *endRW {
@@ -102,9 +107,21 @@ func newEndRW(rw io.ReadWriter) *endRW {
 func (e *endRW) Read(p []byte) (int, error) {
 	n, err := e.rw.Read(p)
 	if err != nil {
-		e.once.Do(func() { close(e.done) })
+		e.once.Do(func() {
+			e.errMu.Lock()
+			e.readErr = err
+			e.errMu.Unlock()
+			close(e.done)
+		})
 	}
 	return n, err
+}
+
+// ReadErr reports the first failed Read, nil while the stream is healthy.
+func (e *endRW) ReadErr() error {
+	e.errMu.Lock()
+	defer e.errMu.Unlock()
+	return e.readErr
 }
 
 func (e *endRW) Write(p []byte) (int, error) { return e.rw.Write(p) }

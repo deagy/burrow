@@ -36,6 +36,11 @@ var (
 	// ErrTransportClosed is returned by Read/Write/CloseWrite after
 	// CloseTransport has closed the underlying connection.
 	ErrTransportClosed = errors.New("tunnel: transport closed")
+	// ErrTruncated is returned by Read when the underlying transport ended
+	// (cleanly or torn) without the peer first sending an authenticated EOF
+	// frame: the DATA stream stopped early and the tail is unverifiable.
+	// io.EOF from Read therefore means "authenticated end of stream" only.
+	ErrTruncated = errors.New("tunnel: stream truncated: transport ended without EOF frame")
 )
 
 const (
@@ -115,8 +120,18 @@ type Conn struct {
 	writeTimeout     time.Duration
 
 	// eofSeen is set by Read when the peer sent an EOF frame; it is sticky so a
-	// repeated Read keeps returning io.EOF (per the io.Reader contract).
+	// repeated Read keeps returning io.EOF (per the io.Reader contract). Once
+	// it is set, the control pump (see startControlPump) takes over frame
+	// reads so keepalive and rekey keep working on a half-closed stream.
 	eofSeen bool
+	// streamEnd is the sticky end error set when the transport ended without
+	// an authenticated EOF frame (ErrTruncated, possibly joined with
+	// io.ErrUnexpectedEOF so io.ReadFull callers keep their partial-read
+	// classification). Read keeps returning it after the first sighting.
+	streamEnd error
+	// pumpStarted guards the once-only control pump (guarded by readMu, the
+	// only lock held when it is checked and set).
+	pumpStarted bool
 	// closeSent makes CloseWrite idempotent (a double Close must not emit two
 	// EOF frames or return io.ErrClosedPipe).
 	closeSent bool
@@ -366,7 +381,10 @@ func NewConnWithPolicy(rw io.ReadWriter, policy *Policy, name string, seed []byt
 // Read implements io.Reader: it returns the plaintext of the next data frame.
 // Control frames (rekey, rekey-ask, ping, pong) are dispatched internally and
 // never surface to the caller, so a Read either returns user bytes, io.EOF, or
-// an error.
+// an error. io.EOF means the peer sent an authenticated EOF frame: a transport
+// close without one is ErrTruncated (D2 strict close semantics). Once the EOF
+// frame was seen, a background pump keeps reading and dispatching control
+// frames until the transport closes, so a half-closed session stays alive.
 func (c *Conn) Read(p []byte) (int, error) {
 	// The direction mutex is acquired BEFORE handshakeMu: Handshake takes
 	// handshakeMu and then the direction mutexes, so a handshake queues
@@ -383,6 +401,9 @@ func (c *Conn) Read(p []byte) (int, error) {
 		if c.eofSeen {
 			return 0, io.EOF // sticky: repeated Reads keep returning EOF
 		}
+		if c.streamEnd != nil {
+			return 0, c.streamEnd // sticky: transport ended with no EOF frame
+		}
 		if err := c.fatal(); err != nil {
 			return 0, err
 		}
@@ -390,8 +411,28 @@ func (c *Conn) Read(p []byte) (int, error) {
 			return 0, ErrTransportClosed
 		}
 		if _, err := c.readFrame(); err != nil {
-			if errors.Is(err, io.EOF) {
+			if c.eofSeen {
+				// The DATA stream ends here, but the transport does not:
+				// hand the frame reader to the control pump so pongs and
+				// rekey frames keep being dispatched while the peer (or our
+				// own writer) finishes the session (H1: without this, a
+				// half-closed side stops answering pings and invents a
+				// liveness timeout against a healthy peer).
+				c.startControlPump()
 				return 0, io.EOF
+			}
+			// D2 strict close: a transport end at a frame boundary is
+			// io.EOF from the underlying reader with no EOF frame seen, and
+			// a torn mid-frame read is io.ErrUnexpectedEOF. Both are
+			// truncation. The joined io.ErrUnexpectedEOF keeps io.ReadFull
+			// callers' partial-record classification intact.
+			if errors.Is(err, io.EOF) {
+				c.streamEnd = ErrTruncated
+			} else if errors.Is(err, io.ErrUnexpectedEOF) {
+				c.streamEnd = errors.Join(ErrTruncated, io.ErrUnexpectedEOF)
+			}
+			if c.streamEnd != nil {
+				return 0, c.streamEnd
 			}
 			if ferr := c.fatal(); ferr != nil {
 				return 0, ferr
@@ -402,6 +443,40 @@ func (c *Conn) Read(p []byte) (int, error) {
 	n := copy(p, c.buf)
 	c.buf = c.buf[n:]
 	return n, nil
+}
+
+// startControlPump launches, at most once, the goroutine that keeps reading
+// and dispatching control frames after the peer's authenticated EOF frame
+// ended the DATA stream. It runs only from Read after eofSeen was set, so the
+// once-only guard needs no lock beyond readMu, which the caller holds.
+func (c *Conn) startControlPump() {
+	if c.pumpStarted {
+		return
+	}
+	c.pumpStarted = true
+	go c.controlPump()
+}
+
+// controlPump drains the transport for control frames after the DATA stream
+// ended (only data reads end at EOF): it holds readMu for its whole life and
+// reuses the exact dispatch Read uses — ping is answered through answerPing's
+// TryLock hand-off, rekey frames run the state machine — so the pump itself
+// never issues an unbounded blocking write from the read path. It exits when
+// the transport closes (the peer's final close, or our own Close/
+// CloseTransport), when a second EOF frame arrives, when the peer sends data
+// we already declared finished (it is dropped: the sticky io.EOF is the
+// contract), or on any frame error; after that a caller's Read resumes under
+// readMu and keeps returning the sticky terminal status.
+func (c *Conn) controlPump() {
+	c.readMu.Lock()
+	defer c.readMu.Unlock()
+	for {
+		_, err := c.readFrameOnce()
+		if errors.Is(err, errControlConsumed) {
+			continue
+		}
+		return
+	}
 }
 
 // readFrame reads and dispatches frames until one yields user-visible state:
