@@ -366,3 +366,91 @@ func TestQKDRequestTimeout(t *testing.T) {
 		t.Error("the requester must see a deadline on its context")
 	}
 }
+
+// TestQKDSessionSingleUseIgnoresUUIDCase is the W5c pin for the reuse guard: a
+// key is one key whatever case the KME spells its UUID in, because RFC 9562
+// makes the hex fields case-insensitive. The second spelling is refused, and it
+// is refused by the guard rather than by the KME, so the key is never fetched
+// a second time.
+func TestQKDSessionSingleUseIgnoresUUIDCase(t *testing.T) {
+	const (
+		canonical = "6f1c2f3e-4a5b-4c6d-8e9f-0a1b2c3d4e5f"
+		variant   = "6F1C2F3E-4A5B-4C6D-8E9F-0A1B2C3D4E5F"
+	)
+	kme := &mockKME{material: bytes.Repeat([]byte{0x11}, SeedLen)}
+	session := NewSession()
+
+	seed, err := session.QKDSeed(context.Background(), QKDConfig{KeyID: variant}, kme)
+	if err != nil {
+		t.Fatalf("fetch with the upper-case id: %v", err)
+	}
+	if seed.KeyID != canonical {
+		t.Errorf("seed key id = %q, want the canonical %q", seed.KeyID, canonical)
+	}
+	if !session.KeyUsed(canonical) {
+		t.Error("a claim made through the variant spelling does not show in the canonical form")
+	}
+
+	if _, err := session.QKDSeed(context.Background(), QKDConfig{KeyID: canonical}, kme); err == nil {
+		t.Fatal("the second spelling of one uuid key id was handed out as a new key")
+	} else if !strings.Contains(err.Error(), "already used") {
+		t.Errorf("err = %v, want the single-use error", err)
+	}
+	if got := kme.callCount(); got != 1 {
+		t.Errorf("kme calls = %d, want 1: the guard must refuse before the fetch", got)
+	}
+}
+
+// TestQKDSessionKeepsOpaqueKeyIDsCaseSensitive pins the other half of the rule:
+// an id that is not UUID-shaped carries no case-insensitivity agreement, so two
+// spellings of it stay two ids and each may be handed out.
+func TestQKDSessionKeepsOpaqueKeyIDsCaseSensitive(t *testing.T) {
+	kme := &mockKME{material: bytes.Repeat([]byte{0x22}, SeedLen)}
+	session := NewSession()
+
+	for _, id := range []string{"Vendor-Key-A", "vendor-key-a"} {
+		seed, err := session.QKDSeed(context.Background(), QKDConfig{KeyID: id}, kme)
+		if err != nil {
+			t.Fatalf("fetch %q: %v", id, err)
+		}
+		if seed.KeyID != id {
+			t.Errorf("seed key id = %q, want the opaque id as given %q", seed.KeyID, id)
+		}
+	}
+	if got := kme.callCount(); got != 2 {
+		t.Errorf("kme calls = %d, want 2: both spellings are separate keys", got)
+	}
+	if session.KeyUsed("VENDOR-KEY-A") {
+		t.Error("an opaque id never claimed is reported as used")
+	}
+}
+
+// TestQKDRequestRecordsTheCanonicalKeyID pins the mint path: the id the KME
+// assigns is recorded, and looked up, in canonical form, so a session that
+// mints twice and is answered with the same uuid in the other case still sees
+// one key.
+func TestQKDRequestRecordsTheCanonicalKeyID(t *testing.T) {
+	const (
+		canonical = "1b4e28ba-2fa1-4d1d-883f-8b9f6b3a1f6c"
+		variant   = "1B4E28BA-2FA1-4D1D-883F-8B9F6B3A1F6C"
+	)
+	minted := bytes.Repeat([]byte{0x33}, SeedLen)
+	session := NewSession()
+
+	seed, err := session.QKDRequest(context.Background(), QKDConfig{}, &mockRequester{material: minted, keyID: variant})
+	if err != nil {
+		t.Fatalf("first mint: %v", err)
+	}
+	if seed.KeyID != canonical {
+		t.Errorf("seed key id = %q, want the canonical %q", seed.KeyID, canonical)
+	}
+	if !session.KeyUsed(canonical) || !session.KeyUsed(variant) {
+		t.Error("the minted id must be findable in either spelling")
+	}
+
+	if _, err := session.QKDRequest(context.Background(), QKDConfig{}, &mockRequester{material: minted, keyID: canonical}); err == nil {
+		t.Fatal("a mint that returned the other spelling of a used id was accepted")
+	} else if !strings.Contains(err.Error(), "already used") {
+		t.Errorf("err = %v, want the single-use error", err)
+	}
+}

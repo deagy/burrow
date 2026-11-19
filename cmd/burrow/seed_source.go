@@ -304,10 +304,18 @@ func (o *seedSourceOptions) qkdSeed(ctx context.Context, session *seedlayer.Sess
 	if err != nil {
 		return nil, err
 	}
-	if o.keyID == "" {
-		return session.QKDRequest(ctx, o.qkdConfig(), kme)
+	// The evidence record names the identity this side actually presented to
+	// the KME, which the client resolves from its client certificate: taking it
+	// from the client rather than from the flag keeps the record and the
+	// handshake honest about the same SAE (W5c).
+	cfg := o.qkdConfig()
+	if id := kme.LocalSAE(); id != "" {
+		cfg.SAEID = id
 	}
-	return session.QKDSeed(ctx, o.qkdConfig(), kme)
+	if o.keyID == "" {
+		return session.QKDRequest(ctx, cfg, kme)
+	}
+	return session.QKDSeed(ctx, cfg, kme)
 }
 
 // hybridSeed combines a QKD key with an ML-KEM-1024 shared secret.

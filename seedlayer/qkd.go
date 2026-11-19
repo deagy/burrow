@@ -110,8 +110,10 @@ func (s *Session) QKDSeed(ctx context.Context, cfg QKDConfig, kme KME) (*Seed, e
 		return nil, fmt.Errorf("seedlayer: qkd key %q: %w", cfg.KeyID, err)
 	}
 	return &Seed{
-		Bytes:       seedBytes,
-		KeyID:       cfg.KeyID,
+		Bytes: seedBytes,
+		// The canonical spelling, so the evidence record and the single-use
+		// guard name the key the same way (W5c).
+		KeyID:       canonicalKeyID(cfg.KeyID),
 		KeySourceID: cfg.SAEID,
 		Method:      MethodQKD,
 	}, nil
@@ -175,8 +177,9 @@ func (s *Session) QKDRequest(ctx context.Context, cfg QKDConfig, r Requester) (*
 		return nil, fmt.Errorf("seedlayer: qkd key %q: %w", keyID, err)
 	}
 	return &Seed{
-		Bytes:       seedBytes,
-		KeyID:       keyID,
+		Bytes: seedBytes,
+		// The canonical spelling of the ID the KME assigned (W5c).
+		KeyID:       canonicalKeyID(keyID),
 		KeySourceID: cfg.SAEID,
 		Method:      MethodQKD,
 	}, nil
@@ -204,28 +207,77 @@ func checkEndpoint(cfg QKDConfig) error {
 
 // claim reserves keyID for this session. A key ID is handed out once: a
 // second claim of the same ID is rejected.
+//
+// The map is keyed by the canonical spelling of the ID (canonicalKeyID), so a
+// KME that spells one UUID in two cases cannot slip the same key through the
+// single-use guard twice (W5c).
 func (s *Session) claim(keyID string) error {
+	canonical := canonicalKeyID(keyID)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.usedKeys == nil {
 		s.usedKeys = make(map[string]struct{})
 	}
-	if _, used := s.usedKeys[keyID]; used {
-		return fmt.Errorf("seedlayer: qkd key id %q already used in this session", keyID)
+	if _, used := s.usedKeys[canonical]; used {
+		return fmt.Errorf("seedlayer: qkd key id %q already used in this session", canonical)
 	}
-	s.usedKeys[keyID] = struct{}{}
+	s.usedKeys[canonical] = struct{}{}
 	return nil
 }
 
-// KeyUsed reports whether keyID has already been claimed by the session.
+// KeyUsed reports whether keyID has already been claimed by the session. The
+// comparison is on the canonical spelling, so it answers for every spelling of
+// the same key (W5c).
 func (s *Session) KeyUsed(keyID string) bool {
 	if s == nil {
 		return false
 	}
+	canonical := canonicalKeyID(keyID)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	_, used := s.usedKeys[keyID]
+	_, used := s.usedKeys[canonical]
 	return used
+}
+
+// canonicalKeyID is the spelling a key ID is remembered and compared in. A
+// UUID-shaped ID is lowercased because RFC 9562 makes the hex fields
+// case-insensitive; an ID that is not UUID-shaped is opaque and keeps its case
+// exactly as written (W5c).
+//
+// The rules are the etsi package's rules, restated here rather than imported:
+// the seed layer keeps its own narrow interface to the key management entity
+// and does not depend on a particular client implementation.
+func canonicalKeyID(id string) string {
+	if isUUID(id) {
+		return strings.ToLower(id)
+	}
+	return id
+}
+
+// isUUID reports whether s is a UUID in the canonical 8-4-4-4-12 hex form, with
+// either case of hex digit.
+func isUUID(s string) bool {
+	if len(s) != 36 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch i {
+		case 8, 13, 18, 23:
+			if c != '-' {
+				return false
+			}
+		default:
+			switch {
+			case c >= '0' && c <= '9':
+			case c >= 'a' && c <= 'f':
+			case c >= 'A' && c <= 'F':
+			default:
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // isNilKME reports whether kme is nil, including a typed nil pointer stored in

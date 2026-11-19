@@ -70,6 +70,12 @@ var ErrKeyID = errors.New("etsi: key response holds a key id that is not a uuid"
 // side's SAE ID and names the peer in the URL path. CAFile pins the CA that
 // signed the KME certificate, CertFile and KeyFile are the client key pair
 // for mutual TLS, and Timeout bounds a single request.
+//
+// LocalSAE is the identity this side operates as. When a client certificate is
+// configured it must equal that certificate's CN — the certificate is the
+// identity the KME sees, so an ID that disagrees with it is a configuration
+// mistake and New refuses it; without a certificate, as on the cleartext lab
+// route, LocalSAE is used as given (W5c).
 type Config struct {
 	BaseURL  string
 	LocalSAE string
@@ -87,8 +93,9 @@ type Config struct {
 
 // Key is one key the KME holds.
 //
-// Material is exactly KeyLen bytes. The ID is the KME's key UUID; it is an
-// identifier, not secret, and is the only part of a key that may be logged.
+// Material is exactly KeyLen bytes. The ID is the KME's key UUID in canonical
+// form — lowercase, the spelling every comparison and record uses (W5c); it is
+// an identifier, not secret, and is the only part of a key that may be logged.
 type Key struct {
 	ID       string
 	Material []byte
@@ -155,6 +162,11 @@ func New(cfg Config) (*KME, error) {
 		return nil, fmt.Errorf("etsi: an https base url requires a client certificate pair")
 	}
 
+	localSAE, err := localSAEID(cfg.LocalSAE, pair)
+	if err != nil {
+		return nil, err
+	}
+
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.TLSClientConfig = tlsConfig
 	client := &http.Client{Transport: transport}
@@ -175,13 +187,50 @@ func New(cfg Config) (*KME, error) {
 
 	return &KME{
 		baseURL:  strings.TrimRight(cfg.BaseURL, "/"),
-		localSAE: cfg.LocalSAE,
+		localSAE: localSAE,
 		peerSAE:  cfg.PeerSAE,
 		client:   client,
 	}, nil
 }
 
-// LocalSAE returns the local SAE ID the client was configured with.
+// localSAEID settles the name this side uses for itself — in evidence records,
+// and anywhere the local SAE has to be named.
+//
+// There is one authority for it: the CN of the client certificate, because that
+// certificate is the identity the KME actually authenticates and ETSI GS QKD
+// 004 binds an SAE's name to it. So an explicit Config.LocalSAE has to agree
+// with the CN exactly — a configuration that labels evidence with an identity
+// the peer never saw is a mistake, not a preference, and it fails at
+// construction naming both values (W5c).
+//
+// Without a client certificate there is nothing to derive from: that is the
+// cleartext lab route and any point-to-point setup, where the configured ID
+// stays authoritative as given.
+func localSAEID(explicit string, pair *tls.Certificate) (string, error) {
+	if pair == nil || len(pair.Certificate) == 0 {
+		return explicit, nil
+	}
+	leaf, err := x509.ParseCertificate(pair.Certificate[0])
+	if err != nil {
+		return "", fmt.Errorf("etsi: parse client certificate: %w", err)
+	}
+	cn := strings.TrimSpace(leaf.Subject.CommonName)
+	if cn == "" {
+		// A certificate with no CN carries no name to derive: the configured ID
+		// stands, and with none configured the caller has no identity at all.
+		if explicit == "" {
+			return "", fmt.Errorf("etsi: client certificate carries no common name to identify the local sae, and none is configured")
+		}
+		return explicit, nil
+	}
+	if explicit != "" && explicit != cn {
+		return "", fmt.Errorf("etsi: local sae id %q does not match the client certificate common name %q", explicit, cn)
+	}
+	return cn, nil
+}
+
+// LocalSAE returns the local SAE ID this client operates as: the CN of the
+// client certificate when one is configured, and the configured ID otherwise.
 func (k *KME) LocalSAE() string {
 	if k == nil {
 		return ""
@@ -352,7 +401,10 @@ func (k *KME) FetchKey(ctx context.Context, keyID string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if !strings.EqualFold(key.ID, keyID) {
+	// Compared in canonical form: the KME may spell the UUID it was given in
+	// either case, and an ID that is not UUID-shaped is opaque, so it has to
+	// match byte for byte (W5c).
+	if key.ID != canonicalKeyID(keyID) {
 		return nil, fmt.Errorf("etsi: fetch key: the kme returned key id %q, want %q", key.ID, keyID)
 	}
 	return key.Material, nil
@@ -461,7 +513,22 @@ func decodeKeyResponse(r io.Reader) (*Key, error) {
 	if len(material) != KeyLen {
 		return nil, fmt.Errorf("etsi: key material is %d bytes, want %d", len(material), KeyLen)
 	}
-	return &Key{ID: entry.KeyID, Material: material}, nil
+	// The ID is handed back in canonical form, so every consumer — the seed, the
+	// reuse guard, the evidence record — sees one spelling of one key (W5c).
+	return &Key{ID: canonicalKeyID(entry.KeyID), Material: material}, nil
+}
+
+// canonicalKeyID is the spelling a key ID is compared and remembered in. A
+// UUID-shaped ID is lowercased, because RFC 9562 makes the hex fields
+// case-insensitive: two spellings of one key must not look like two different
+// keys to the single-use guard, or to the comparison against the ID a fetch
+// asked for (W5c). Anything that is not UUID-shaped is opaque and keeps its
+// case exactly as the caller wrote it.
+func canonicalKeyID(id string) string {
+	if isUUID(id) {
+		return strings.ToLower(id)
+	}
+	return id
 }
 
 // isUUID reports whether s is a UUID in the canonical 8-4-4-4-12 hex form.
