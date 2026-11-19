@@ -76,6 +76,18 @@ func writeUpServerConf(t *testing.T, dir, addr, clientsPath, serverKeyFilePath s
 	fmt.Fprintf(&b, "Listen = %s\n", addr)
 	fmt.Fprintf(&b, "ClientKeyFile = %s\n", clientsPath)
 	fmt.Fprintf(&b, "ServerKeyFile = %s\n", serverKeyFilePath)
+	// AC-X2/1 (X2/L3-7) made the drain window real: a live session now rides
+	// the full [Daemon].ShutdownTimeout before the force-close, where the
+	// pre-X2 daemon exited the instant cancel landed. These suites are not
+	// under test for long-window behaviour, so the shared conf pins a short
+	// window (which also exercises the ShutdownTimeout knob); every awaitDone
+	// budget stays clearly above it, so the assertion is "done arrives within
+	// shutdown-timeout + margin", not "within the default". A caller that
+	// needs a different window passes its own ShutdownTimeout line, which
+	// suppresses this default.
+	if !hasDaemonKey(daemonLines, "ShutdownTimeout") {
+		b.WriteString("ShutdownTimeout = 1s\n")
+	}
 	for _, l := range daemonLines {
 		b.WriteString(l + "\n")
 	}
@@ -83,6 +95,19 @@ func writeUpServerConf(t *testing.T, dir, addr, clientsPath, serverKeyFilePath s
 		t.Fatal(err)
 	}
 	return p
+}
+
+// hasDaemonKey reports whether a caller-supplied [Daemon] line already sets
+// the named key (case-insensitive, "Key = value" form), so writeUpServerConf's
+// defaults never duplicate a key a caller configured.
+func hasDaemonKey(lines []string, key string) bool {
+	for _, l := range lines {
+		name, _, ok := strings.Cut(l, "=")
+		if ok && strings.EqualFold(strings.TrimSpace(name), key) {
+			return true
+		}
+	}
+	return false
 }
 
 // cmdLines flattens a recorder's argvs to space-joined strings for pinning.
@@ -117,13 +142,18 @@ func runUpClientAsync(ctx context.Context, cc *clientConf, stderr io.Writer, run
 	return done, cancel
 }
 
-// awaitDone fails the test unless done returns within 10s and reports err.
+// awaitDone fails the test unless done returns within 5s and reports err. The
+// budget must clearly exceed the drain window the shared confs configure
+// (writeUpServerConf pins ShutdownTimeout = 1s; live sessions legitimately
+// ride that window per AC-X2/1), so it reads as "shutdown-timeout + margin".
+// Every awaited exit is either a client (returns on cancel) or a server whose
+// sessions have already ended or ride the 1s window.
 func awaitDone(t *testing.T, label string, done <-chan error) error {
 	t.Helper()
 	select {
 	case err := <-done:
 		return err
-	case <-time.After(10 * time.Second):
+	case <-time.After(5 * time.Second):
 		t.Fatalf("%s did not finish", label)
 		return nil
 	}
