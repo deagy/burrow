@@ -913,11 +913,19 @@ func (c *Conn) handleRekeyConfirm(pt []byte) error {
 	// publish rides the same critical section as the claim, so a stale
 	// exchange can never publish (W4b/M7). The receive window restarts with
 	// this adoption: CONFIRM opened under the old key and is not billed to
-	// the new one, while frames after it are (M6).
+	// the new one, while frames after it are (M6). The reset must precede
+	// the publish INSIDE the rekeyMu section: an observer that acquires
+	// rekeyMu and sees the new epoch (KeyEpoch, the CLI's rekey-urgency
+	// polls, tests) then necessarily also sees the fresh window. Publishing
+	// first and resetting after the unlock let exactly one frame window be
+	// read while still billed to the old key (W4h: the gate caught the
+	// CONFIRM-era old-key opens surviving the publish-vs-reset gap).
+	// statsMu is a leaf — nothing takes rekeyMu under it — so nesting here
+	// cannot invert any order.
 	c.recvCipher = st.newCipher
+	c.resetRecvKeyStats()
 	c.rekeyEpoch = newEpoch
 	c.rekeyMu.Unlock()
-	c.resetRecvKeyStats()
 	zeroizeRekeySt(st)
 	return nil
 }
