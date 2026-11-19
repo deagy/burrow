@@ -424,10 +424,11 @@ func (s *Server) readTUN() {
 }
 
 // push enqueues pkt for c without blocking; a full queue counts as a drop for c.
-// The queue outlives the caller's buffer — readTUN reuses a single read buffer —
-// so the enqueue takes an owned copy. (Phase P found the aliasing this prevents:
-// a queued packet was overwritten by the next TUN read while writePump still
-// referenced it.)
+// It serves both routes into a client's queue: the shared TUN read goroutine and
+// another client's readPump (W6a). The queue outlives the caller's buffer — both
+// loops reuse a single read buffer — so the enqueue takes an owned copy. (Phase P
+// found the aliasing this prevents: a queued packet was overwritten by the next
+// TUN read while writePump still referenced it.)
 func (s *Server) push(c *client, pkt []byte) {
 	// Once the session's writer is stopped (detached, evicted, or drained
 	// closed), the queue nobody drains anymore: a packet enqueued now is
@@ -495,7 +496,9 @@ func (c *client) assignedFor(pkt []byte) string {
 }
 
 // readPump reads packets from the client's stream and routes them: another
-// active client -> direct forward (no uplink); otherwise -> server TUN uplink.
+// active client -> a non-blocking push onto that client's own send queue (no
+// uplink, and never a write on the sender's pump); otherwise -> server TUN
+// uplink.
 // The destination is resolved in the table of the packet's own family. Non-IP
 // frames are counted drops. A packet whose source is not one of this session's
 // assigned addresses is dropped as spoofed (U8): counted per session, logged
@@ -532,11 +535,17 @@ func (c *client) readPump(s *Server) {
 			continue
 		}
 		if other != nil && other != c {
-			if err := other.st.WritePacket(pkt); err != nil {
-				atomic.AddInt64(&other.stats.Dropped, 1)
-			} else {
-				atomic.AddInt64(&other.stats.Sent, 1)
-			}
+			// W6a (review M1): forward through the destination's bounded queue,
+			// exactly like the TUN path, instead of writing into its stream from
+			// inside this pump. A direct WritePacket takes the peer's stream
+			// lock and, with the default write timeout of 0, never returns while
+			// that peer's socket window is full — so one client that stops
+			// reading parked every peer that sends to it (and the parked victim
+			// could then itself be evicted as idle). The queue is bounded: a peer
+			// that cannot keep up loses packets (its own Dropped++) instead of
+			// stalling the sender, and its writePump stays the single writer on
+			// its stream, so the delivery still counts in its Sent.
+			s.push(other, pkt)
 			continue
 		}
 		// Own address or unroutable (either family): uplink to the TUN.
