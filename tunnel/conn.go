@@ -824,6 +824,26 @@ func (c *Conn) writeControlEOF() error {
 // not double-close the transport even over real TCP, where net.Conn.Close()
 // yields a non-ErrClosedPipe error on a double close.
 func (c *Conn) Close() error {
+	// W1a (SPEC-W, B1/D-W1): bound the ENTIRE close attempt, including the wait
+	// to acquire writeMu. CloseWrite takes writeMu before any deadline exists,
+	// and the default --write-timeout 0 leaves a data Write parked on a
+	// deadline-less socket write, so CloseWrite — and therefore Close, and
+	// therefore a daemon's key eviction — could block forever on one stalled
+	// peer. Installing the write deadline on the socket BEFORE we wait on
+	// writeMu bounds the queue-wait too: the deadline lives on the socket, not
+	// the lock, so an in-flight writer parked on the transport is released the
+	// moment it expires and CloseWrite can then run. Once it returns — EOF
+	// written, or failed on the deadline — Close falls through to CloseTransport,
+	// so the socket always dies and the peer sees EOF/reset. The existing
+	// closeWriteTimeout only reached the EOF-frame write; this lifts the same
+	// bound up to the queue-wait. First-error classification is unchanged (a
+	// deadline-induced EOF-write failure still classifies through transportState
+	// exactly like today's writeControlEOF failures). It is a no-op when there is
+	// no net.Conn (net.Pipe has no deadline) — the same limitation the EOF-frame
+	// bound already has; a net.Pipe Close still relies on CloseTransport.
+	if c.nc != nil {
+		_ = c.nc.SetWriteDeadline(time.Now().Add(closeWriteTimeout))
+	}
 	err := c.CloseWrite() // best-effort EOF; takes writeMu
 	if terr := c.CloseTransport(); err == nil {
 		// The CloseWrite classification wins: the caller cares first whether
