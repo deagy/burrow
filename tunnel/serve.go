@@ -136,25 +136,27 @@ func serveListeners(ctx context.Context, listeners []net.Listener, policyName st
 	stop := context.AfterFunc(ctx, func() { closeListeners(listeners) })
 	defer stop()
 
-	conns := make(chan net.Conn, len(listeners))
+	// The handoff channel is UNBUFFERED so socket ownership is provable at
+	// every instant (W4d/H11): an accepted conn is either still owned by its
+	// accept loop — whose send is guarded by ctx.Done and closes the conn on
+	// that branch — or it has been received here, where it goes to a session
+	// goroutine or is closed when the context is already done. A buffered
+	// channel broke that proof: a send could commit after the closing drain
+	// below had finished, leaving a socket inside the buffer with no owner —
+	// descriptor open forever, accept goroutine parked on the next send,
+	// peer waiting for an EOF that never came. Without a buffer there is
+	// nothing left to drain when the loop exits, and the exit paths stay
+	// identical.
+	//
+	// A sender can never park across a return: the loop only leaves on
+	// cancellation (every sender's ctx guard fires) or after every accept
+	// loop reported its terminal error — and a loop parked on a send has
+	// not reported one, so the count keeps the loop reading.
+	conns := make(chan net.Conn)
 	acceptErrs := make(chan error, len(listeners))
 	for i, ln := range listeners {
 		go acceptLoop(ctx, ln, memberTag(i, listeners, ln), conns, acceptErrs)
 	}
-
-	// A connection accepted just before the loop returns has nowhere to go
-	// once the loop is gone; the deferred drain closes it instead of leaking
-	// the descriptor.
-	defer func() {
-		for {
-			select {
-			case nc := <-conns:
-				_ = nc.Close()
-			default:
-				return
-			}
-		}
-	}()
 
 	var lastErr error
 	remaining := len(listeners)

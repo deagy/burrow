@@ -72,25 +72,15 @@ func serveRawListeners(ctx context.Context, listeners []net.Listener, handler fu
 	stop := context.AfterFunc(ctx, func() { closeListeners(listeners) })
 	defer stop()
 
-	conns := make(chan net.Conn, len(listeners))
+	// Unbuffered ownership handoff, exactly as in serveListeners (W4d/H11):
+	// a conn is owned by its accept loop until this loop receives it, and
+	// every path that stops receiving also closes what the loops hold, so no
+	// accepted socket can end up buffered without an owner.
+	conns := make(chan net.Conn)
 	acceptErrs := make(chan error, len(listeners))
 	for i, ln := range listeners {
 		go acceptLoop(ctx, ln, memberTag(i, listeners, ln), conns, acceptErrs)
 	}
-
-	// A connection accepted just before the loop returns has nowhere to go
-	// once the loop is gone; the deferred drain closes it instead of leaking
-	// the descriptor.
-	defer func() {
-		for {
-			select {
-			case nc := <-conns:
-				_ = nc.Close()
-			default:
-				return
-			}
-		}
-	}()
 
 	var lastErr error
 	remaining := len(listeners)
