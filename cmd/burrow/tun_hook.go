@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"regexp"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/deagy/burrow/tun"
@@ -149,8 +150,19 @@ func runHookTimeout(logw io.Writer, hook, cmd, tunName string, timeout time.Dura
 	defer cancel()
 	c := exec.CommandContext(ctx, "/bin/sh", "-c", cmd)
 	c.Env = append(os.Environ(), "BURROW_TUN_NAME="+tunName)
-	c.Stdout = os.Stderr
-	c.Stderr = os.Stderr
+	// Hook output goes to the daemon's writer (the locked writer in the daemon
+	// path), never raw os.Stderr, so it cannot interleave with other log lines
+	// out from under the lock (W6e).
+	c.Stdout = logw
+	c.Stderr = logw
+	// Run the hook in its own process group so a timeout can kill the whole
+	// tree, not just the direct /bin/sh child. Without this, a hook that forks
+	// leaves its children orphaned and alive after the timeout (M/W6e).
+	c.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	// On timeout, SIGKILL the entire group (negative pid). The default Cancel
+	// only signals the direct child, which a trapped-TERM shell ignores and
+	// whose forked children would survive.
+	c.Cancel = func() error { return syscall.Kill(-c.Process.Pid, syscall.SIGKILL) }
 	c.WaitDelay = time.Second
 	start := time.Now()
 	err := c.Run()

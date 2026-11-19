@@ -164,11 +164,38 @@ func runUp(ctx context.Context, stdin io.Reader, path string, dryRun bool, stdou
 		if err != nil {
 			return err
 		}
+		// W6e (D-W4): a root-run conf with hooks that is writable outside root
+		// is refused; a loose conf or a group/other-readable identity is
+		// warned about. Skipped on dry-run, where no hook runs as root.
+		if !dryRun {
+			refusal, warns := auditConfGovernance(path, os.Geteuid() == 0,
+				cc.tun.upCmd != "" || cc.tun.downCmd != "",
+				[]string{cc.auth.identityFile})
+			if refusal != nil {
+				return refusal
+			}
+			lw := &lockedWriter{w: stderr}
+			for _, w := range warns {
+				fmt.Fprintln(lw, w)
+			}
+		}
 		return upClient(ctx, cc, stdout, stderr, run, openTunDevice, nil, dryRun)
 	case confModeServer:
 		sc, err := LoadServerConf(path)
 		if err != nil {
 			return err
+		}
+		if !dryRun {
+			refusal, warns := auditConfGovernance(path, os.Geteuid() == 0,
+				sc.tun.upCmd != "" || sc.tun.downCmd != "",
+				[]string{sc.auth.serverKeyFile})
+			if refusal != nil {
+				return refusal
+			}
+			lw := &lockedWriter{w: stderr}
+			for _, w := range warns {
+				fmt.Fprintln(lw, w)
+			}
 		}
 		return upServer(ctx, stdin, sc, stdout, stderr, run, openTunDevice, dryRun)
 	default:

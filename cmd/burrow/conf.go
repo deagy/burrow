@@ -13,11 +13,13 @@ package main
 // allowed-IP set for the apply path.
 
 import (
+	"errors"
 	"fmt"
 	"net/netip"
 	"os"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -890,6 +892,80 @@ func LoadServerConf(path string) (*serverConf, error) {
 	}
 
 	return sc, nil
+}
+
+// ErrConfGovernance is the terminal refusal returned by auditConfGovernance
+// when a conf that configures root-run hooks is writable outside root (W6e,
+// ruling D-W4). It is a sentinel so the up path and its tests can name the
+// governance refusal apart from a parse error.
+var ErrConfGovernance = errors.New("conf writable outside root with hooks configured")
+
+// governanceFile is the governance view of one on-disk file (W6e, ruling D-W4).
+type governanceFile struct {
+	path  string
+	mode  os.FileMode
+	owner int
+	// loose: writable by someone who is neither root nor the effective user.
+	loose bool
+	// leaky: readable by group or other.
+	leaky bool
+}
+
+// inspectGovernanceFile stats path and derives its governance bits. The check
+// is written for the privileged case: burrow `up` runs UpCmd/DownCmd through
+// /bin/sh -c as root, so a conf writable by anyone but root is an execution
+// grant a non-root user could silently use to run code as root, and a
+// group/other-readable secret leaks the key. A missing or stat-failing file is
+// reported as an error the caller skips: the flow that reads it reports the
+// absence, and governance must not invent a second error for the same cause.
+func inspectGovernanceFile(path string) (governanceFile, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return governanceFile{}, err
+	}
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		return governanceFile{}, fmt.Errorf("governance: %s: unsupported file metadata", path)
+	}
+	mode := info.Mode().Perm()
+	owner := int(st.Uid)
+	// Writable outside root means a group/other write bit, or an owner who is
+	// neither root nor the effective user running the privileged flow.
+	loose := mode&0o022 != 0 || (owner != 0 && owner != os.Geteuid())
+	leaky := mode&0o044 != 0
+	return governanceFile{path: path, mode: mode, owner: owner, loose: loose, leaky: leaky}, nil
+}
+
+// auditConfGovernance applies ruling D-W4 at the up/serve entry (NOT inside
+// LoadClientConf/LoadServerConf, which `down` also calls and which must not
+// refuse a teardown). It is pure of any writer: it returns a terminal refusal
+// (the caller aborts startup) and the warning lines (the caller routes them to
+// its own locked writer). root is the caller's os.Geteuid()==0; off-root the
+// whole audit is a no-op because a non-privileged process grants nothing it
+// does not already hold. hasHooks is true when UpCmd or DownCmd is set, and
+// secretPaths are the private key/identity files the conf names; files that
+// cannot be stat'ed are skipped. The conf-with-hooks loose case REFUSES (a real
+// trust decision would be made silently); every other finding is a WARN.
+func auditConfGovernance(confPath string, root, hasHooks bool, secretPaths []string) (refusal error, warnings []string) {
+	if !root {
+		return nil, nil
+	}
+	if conf, err := inspectGovernanceFile(confPath); err == nil && conf.loose {
+		line := fmt.Sprintf("burrow: conf %s: mode %04o owned by uid %d, writable outside root", conf.path, conf.mode, conf.owner)
+		if hasHooks {
+			return fmt.Errorf("%s; refusing to run root hooks (%w)", line, ErrConfGovernance), nil
+		}
+		warnings = append(warnings, line)
+	}
+	for _, sp := range secretPaths {
+		if sp == "" {
+			continue
+		}
+		if f, err := inspectGovernanceFile(sp); err == nil && f.leaky {
+			warnings = append(warnings, fmt.Sprintf("burrow: secret %s: mode %04o readable by group or other", f.path, f.mode))
+		}
+	}
+	return nil, warnings
 }
 
 // checkKnownSections reports the first section whose name is not one of
