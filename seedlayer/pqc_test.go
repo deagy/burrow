@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // TestPQCKeygen pins keygen: both files are written with the expected modes
@@ -341,5 +342,94 @@ func TestPQCKeygenRollbackOnPrivateFailure(t *testing.T) {
 	}
 	if _, statErr := os.Stat(public); !os.IsNotExist(statErr) {
 		t.Errorf("the public file created by the failed run was not rolled back: %v", statErr)
+	}
+}
+
+// TestPQCOversizedArtifactsFailFast pins W3d (review M4): an oversized PQC
+// artifact is rejected with a named "oversized" error without loading the whole
+// file, so a 10 MiB impostor for a 1568-byte artifact fails well inside a short
+// deadline. The same bounded reader rejects too-small artifacts with an exact
+// size message.
+func TestPQCOversizedArtifactsFailFast(t *testing.T) {
+	dir := t.TempDir()
+	private := filepath.Join(dir, "server.private")
+	public := filepath.Join(dir, "server.public")
+	_, fingerprint, err := PQCKeygen(PQCConfig{PrivateKeyFile: private, PublicKeyFile: public})
+	if err != nil {
+		t.Fatalf("PQCKeygen: %v", err)
+	}
+	huge := make([]byte, 10<<20) // 10 MiB
+
+	// Oversized ciphertext on the server path.
+	ctHuge := filepath.Join(dir, "ct.huge")
+	if err := os.WriteFile(ctHuge, huge, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	start := time.Now()
+	_, err = PQCSeed(ctx, PQCConfig{Role: RoleServer, PrivateKeyFile: private, CiphertextFile: ctHuge})
+	if elapsed := time.Since(start); err == nil || !strings.Contains(err.Error(), "oversized") {
+		t.Fatalf("oversized ciphertext: err = %v, want an oversized error", err)
+	} else if elapsed >= time.Second {
+		t.Fatalf("oversized ciphertext did not fail fast (took %s)", elapsed)
+	}
+	if ctx.Err() != nil {
+		t.Fatalf("the bounded read should finish inside the deadline: %v", ctx.Err())
+	}
+
+	// Oversized private key on the server path.
+	privHuge := filepath.Join(dir, "priv.huge")
+	if err := os.WriteFile(privHuge, huge, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := PQCSeed(ctx, PQCConfig{Role: RoleServer, PrivateKeyFile: privHuge, CiphertextFile: ctHuge}); err == nil || !strings.Contains(err.Error(), "oversized") {
+		t.Fatalf("oversized private key: err = %v, want an oversized error", err)
+	}
+
+	// Oversized public key on the client path (rejected before the fingerprint
+	// check and before any encapsulation).
+	pubHuge := filepath.Join(dir, "pub.huge")
+	if err := os.WriteFile(pubHuge, huge, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := PQCSeed(ctx, PQCConfig{Role: RoleClient, PublicKeyFile: pubHuge, CiphertextFile: ctHuge, Fingerprint: fingerprint}); err == nil || !strings.Contains(err.Error(), "oversized") {
+		t.Fatalf("oversized public key: err = %v, want an oversized error", err)
+	}
+
+	// A too-small ciphertext is rejected with the exact-size message, not the
+	// oversized one.
+	ctTiny := filepath.Join(dir, "ct.tiny")
+	if err := os.WriteFile(ctTiny, make([]byte, 10), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err = PQCSeed(ctx, PQCConfig{Role: RoleServer, PrivateKeyFile: private, CiphertextFile: ctTiny})
+	if err == nil || strings.Contains(err.Error(), "oversized") || !strings.Contains(err.Error(), "expected 1568 bytes") {
+		t.Fatalf("too-small ciphertext: err = %v, want an exact-size error", err)
+	}
+}
+
+// TestPQCExactSizeRoundTripStillGreen is the regression guard for W3d: the
+// exact-size artifacts keygen and the client produce still load and
+// round-trip through the bounded readers.
+func TestPQCExactSizeRoundTripStillGreen(t *testing.T) {
+	dir := t.TempDir()
+	private := filepath.Join(dir, "server.private")
+	public := filepath.Join(dir, "server.public")
+	ct := filepath.Join(dir, "client.ct")
+	_, fingerprint, err := PQCKeygen(PQCConfig{PrivateKeyFile: private, PublicKeyFile: public})
+	if err != nil {
+		t.Fatal(err)
+	}
+	client, err := PQCSeed(context.Background(), PQCConfig{Role: RoleClient, PublicKeyFile: public, CiphertextFile: ct, Fingerprint: fingerprint})
+	if err != nil {
+		t.Fatalf("client: %v", err)
+	}
+	server, err := PQCSeed(context.Background(), PQCConfig{Role: RoleServer, PrivateKeyFile: private, CiphertextFile: ct})
+	if err != nil {
+		t.Fatalf("server: %v", err)
+	}
+	if !bytes.Equal(client.Bytes, server.Bytes) {
+		t.Fatal("client and server derived different seeds")
 	}
 }

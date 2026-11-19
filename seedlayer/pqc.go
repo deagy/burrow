@@ -5,6 +5,7 @@ import (
 	"crypto/mlkem"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"strings"
@@ -157,7 +158,7 @@ func pqcClientSeed(ctx context.Context, cfg PQCConfig) (*Seed, error) {
 	if cfg.Fingerprint == "" {
 		return nil, fmt.Errorf("seedlayer: pqc client requires a pinned public key fingerprint")
 	}
-	public, err := os.ReadFile(cfg.PublicKeyFile)
+	public, err := readPQCFile(cfg.PublicKeyFile, mlkem.EncapsulationKeySize1024)
 	if err != nil {
 		return nil, fmt.Errorf("seedlayer: pqc read public key: %w", err)
 	}
@@ -196,7 +197,7 @@ func pqcServerSeed(ctx context.Context, cfg PQCConfig) (*Seed, error) {
 	if cfg.CiphertextFile == "" {
 		return nil, fmt.Errorf("seedlayer: pqc server requires a ciphertext file")
 	}
-	private, err := os.ReadFile(cfg.PrivateKeyFile)
+	private, err := readPQCFile(cfg.PrivateKeyFile, mlkem.SeedSize)
 	if err != nil {
 		return nil, fmt.Errorf("seedlayer: pqc read private key: %w", err)
 	}
@@ -208,7 +209,7 @@ func pqcServerSeed(ctx context.Context, cfg PQCConfig) (*Seed, error) {
 	if cfg.Fingerprint != "" && !strings.EqualFold(cfg.Fingerprint, fingerprint) {
 		return nil, fmt.Errorf("seedlayer: pqc public key fingerprint mismatch: have %s, want %s", fingerprint, cfg.Fingerprint)
 	}
-	ciphertext, err := os.ReadFile(cfg.CiphertextFile)
+	ciphertext, err := readPQCFile(cfg.CiphertextFile, mlkem.CiphertextSize1024)
 	if err != nil {
 		return nil, fmt.Errorf("seedlayer: pqc read ciphertext: %w", err)
 	}
@@ -228,4 +229,34 @@ func pqcServerSeed(ctx context.Context, cfg PQCConfig) (*Seed, error) {
 		Method:      MethodPQC,
 		Fingerprint: fingerprint,
 	}, nil
+}
+
+// readPQCFile reads a fixed-size PQC artifact (a 64-byte private seed, a
+// 1568-byte encapsulation key, or a 1568-byte ciphertext) with the read bounded
+// to size+1 bytes, so a wrong or oversized file is rejected without being loaded
+// into memory. An oversized artifact (e.g. a 10 MiB file where a 1568-byte
+// ciphertext is expected) fails fast with an "oversized" error rather than
+// exhausting memory, and the call completes inside a short context deadline
+// because at most size+1 bytes are ever read.
+//
+// The artifact is expected to be a regular file: a directory makes os.Open fail,
+// and a non-regular file (a device or FIFO) yields the wrong size and is
+// rejected. Errors are returned unprefixed; the caller names the operation.
+func readPQCFile(path string, size int64) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, size+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > size {
+		return nil, fmt.Errorf("%s is oversized: want exactly %d bytes", path, size)
+	}
+	if int64(len(data)) != size {
+		return nil, fmt.Errorf("%s: expected %d bytes, got %d", path, size, len(data))
+	}
+	return data, nil
 }
