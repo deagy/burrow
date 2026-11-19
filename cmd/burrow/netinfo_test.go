@@ -334,7 +334,7 @@ func TestNetinfoRejectPaths(t *testing.T) {
 		startNetinfoV2Server(t, ctx, addr, clients, 0, 1420, false)
 
 		err := runContext(ctx, []string{"dial", "--addr", addr, "--net", "tcp",
-			"--client-id", "alice", "--identity-file", alice.seedPath, "--tun", "cli0"},
+			"--client-id", "alice", "--identity-file", alice.seedPath, "--tun", "cli0", "--insecure-unpinned"},
 			strings.NewReader("never-read"), io.Discard, io.Discard)
 		if err == nil {
 			t.Fatal("err = nil, want the closed-before-assignment error")
@@ -374,7 +374,7 @@ func TestNetinfoRejectPaths(t *testing.T) {
 
 		cstderr := &safeBuffer{}
 		err = runContext(ctx, []string{"dial", "--addr", addr, "--net", "tcp",
-			"--client-id", "alice", "--identity-file", alice.seedPath, "--tun", "cli0"},
+			"--client-id", "alice", "--identity-file", alice.seedPath, "--tun", "cli0", "--insecure-unpinned"},
 			strings.NewReader("never-read"), io.Discard, cstderr)
 		if err != nil {
 			t.Fatalf("duplicate dial err = %v, want a clean EOF exit after the record", err)
@@ -643,7 +643,7 @@ func TestTunFlagPathLogsNetinfo(t *testing.T) {
 		cdone := make(chan error, 1)
 		go func() {
 			cdone <- runContext(ctx, []string{"dial", "--addr", addr, "--net", "tcp",
-				"--client-id", "alice", "--identity-file", alice.seedPath, "--tun", "cli0"},
+				"--client-id", "alice", "--identity-file", alice.seedPath, "--tun", "cli0", "--insecure-unpinned"},
 				strings.NewReader("never-read"), io.Discard, cstderr)
 		}()
 		waitFor(t, 5*time.Second, "the netinfo log line", func() bool {
@@ -683,7 +683,7 @@ func TestTunFlagPathLogsNetinfo(t *testing.T) {
 		cdone := make(chan error, 1)
 		go func() {
 			cdone <- runContext(ctx, []string{"dial", "--addr", addr, "--net", "tcp",
-				"--client-id", "alice", "--identity-file", alice.seedPath, "--tun", "cli0"},
+				"--client-id", "alice", "--identity-file", alice.seedPath, "--tun", "cli0", "--insecure-unpinned"},
 				strings.NewReader("never-read"), io.Discard, cstderr)
 		}()
 		waitFor(t, 5*time.Second, "the prefixed netinfo log line", func() bool {

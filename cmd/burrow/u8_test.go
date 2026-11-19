@@ -86,7 +86,7 @@ func TestPacketUplinkSourceBinding(t *testing.T) {
 	cdone := make(chan error, 1)
 	go func() {
 		cdone <- runContext(cctx, []string{"dial", "--addr", addr, "--net", "tcp",
-			"--client-id", "alice", "--identity-file", alice.seedPath, "--tun", "cli0"},
+			"--client-id", "alice", "--identity-file", alice.seedPath, "--tun", "cli0", "--insecure-unpinned"},
 			strings.NewReader(""), io.Discard, io.Discard)
 	}()
 	waitFor(t, 10*time.Second, "alice's packet session to activate", func() bool {

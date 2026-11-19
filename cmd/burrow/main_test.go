@@ -2848,7 +2848,7 @@ func TestTunMTUValidation(t *testing.T) {
 	stderr := &safeBuffer{}
 	done := startPacketDaemon(t, ctx, addr, clients, nil, stderr)
 	err := runContext(ctx, []string{"dial", "--addr", addr, "--net", "tcp",
-		"--client-id", "alice", "--identity-file", alice.seedPath, "--tun", "cli0", "--mtu", "16777200"},
+		"--client-id", "alice", "--identity-file", alice.seedPath, "--tun", "cli0", "--mtu", "16777200", "--insecure-unpinned"},
 		strings.NewReader(""), io.Discard, io.Discard)
 	if err == nil || !strings.Contains(err.Error(), "--mtu 16777200 exceeds") {
 		t.Fatalf("over-bound mtu err = %v", err)
@@ -2879,7 +2879,7 @@ func TestTunEndToEnd(t *testing.T) {
 	cdone := make(chan error, 1)
 	go func() {
 		cdone <- runContext(cctx, []string{"dial", "--addr", addr, "--net", "tcp",
-			"--client-id", "alice", "--identity-file", alice.seedPath, "--tun", "cli0"},
+			"--client-id", "alice", "--identity-file", alice.seedPath, "--tun", "cli0", "--insecure-unpinned"},
 			strings.NewReader("never-read"), cstdout, io.Discard)
 	}()
 	waitFor(t, 5*time.Second, "the packet session", func() bool {
@@ -3602,7 +3602,7 @@ func TestTunRekeyUnderTraffic(t *testing.T) {
 	// stream and the only mid-session key changes are timer-driven.
 	go func() {
 		cdone <- runContext(cctx, []string{"dial", "--addr", addr, "--net", "tcp",
-			"--client-id", "alice", "--identity-file", alice.seedPath, "--tun", "cli0",
+			"--client-id", "alice", "--identity-file", alice.seedPath, "--tun", "cli0", "--insecure-unpinned",
 			"--rekey", "200ms", "--keepalive", "0", "--dead-timeout", "0"},
 			strings.NewReader("never-read"), io.Discard, cstderr)
 	}()

@@ -201,7 +201,7 @@ func TestPacketPlaneEvictionCloseLine(t *testing.T) {
 		cdone := make(chan error, 1)
 		go func() {
 			cdone <- runContext(dialCtx, []string{"dial", "--addr", addr, "--net", "tcp",
-				"--client-id", id.id, "--identity-file", id.seedPath, "--tun", tunName},
+				"--client-id", id.id, "--identity-file", id.seedPath, "--tun", tunName, "--insecure-unpinned"},
 				strings.NewReader("never-read"), io.Discard, cstderr)
 		}()
 		return dialCancel, cdone, cstderr
