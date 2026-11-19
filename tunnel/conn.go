@@ -9,6 +9,7 @@ import (
 	"io"
 	"math"
 	"net"
+	"os"
 	"sync"
 	"syscall"
 	"time"
@@ -71,6 +72,18 @@ const (
 // synchronous pipe (net.Pipe has no half-close). It only applies when the
 // underlying conn is a net.Conn.
 const closeWriteTimeout = 200 * time.Millisecond
+
+// closeGraceTimeout bounds the WHOLE graceful half of Close — the EOF-frame
+// write and the wait for admission and writeMu — with an independent timer
+// (L1-2, REVIEW-X-2026-11-19). closeWriteTimeout only reaches the EOF-frame
+// syscall once writeMu is held and the transport has deadline support: a
+// writer already holding writeMu can overwrite the socket write deadline with
+// its own (possibly far longer) write timeout, and a Handshake parked on a
+// read ignores write deadlines entirely, so Close could otherwise wait on
+// state it does not control. When this timer fires, Close runs the physical
+// close anyway: the socket close releases every parked writer, reader, and
+// handshake, which is the guarantee Close exists to provide.
+const closeGraceTimeout = 2 * time.Second
 
 const (
 	// defaultHandshakeTimeout bounds Handshake on a net.Conn so a stuck peer
@@ -202,6 +215,30 @@ type Conn struct {
 	// transportDone is closed by CloseTransport so a Rekey waiting on its
 	// REPLY wakes when the transport dies instead of running out its ctx.
 	transportDone chan struct{}
+
+	// closeCompleted is closed by CloseTransport once the underlying closer
+	// ran: it publishes close COMPLETION, separate from the closed flag,
+	// which marks close START (L1-15, REVIEW-X-2026-11-19). A second Close
+	// that returns before the first caller's closer finished still lets an
+	// observer wait for the real end.
+	closeCompleted    chan struct{}
+	closeCompletedRun sync.Once
+
+	// The Conn-side volume-rekey policy (L1-8, REVIEW-X-2026-11-19), guarded
+	// by statsMu like the frame counters it reads. volumeRekeyLimit is the
+	// FramesSinceKey number past which a rekey is due (0 disables the check);
+	// the crossing edge is detected inside the frame counters themselves, so
+	// the check is scheduled by the session's own traffic, independent of any
+	// caller-side keepalive cadence, and volumeAskDelivered keeps it to one
+	// delivery per key window (both counters reset at the next key switch).
+	volumeRekeyLimit   uint64
+	volumeAskDelivered bool
+
+	// roleCtor is the session's resolved, role-bound cipher constructor
+	// captured at construction (L1-12, REVIEW-X-2026-11-19). Rekey rebuilds
+	// every new epoch through it, so replacing a constructor in the Policy
+	// afterwards cannot change what a live session rotates to.
+	roleCtor roleCtor
 }
 
 // Overhead reports the session cipher's per-frame byte overhead, cached when the
@@ -254,6 +291,7 @@ func NewConn(rw io.ReadWriter, cipher Cipher, isClient bool) (*Conn, error) {
 		handshakeTimeout: defaultHandshakeTimeout,
 		drainTimeout:     defaultDrainTimeout,
 		transportDone:    make(chan struct{}),
+		closeCompleted:   make(chan struct{}),
 	}
 	// Capture the underlying conn (if any) so CloseWrite can bound the EOF-write
 	// deadline, and cache the cipher's overhead for the maxFrame→plaintext budget.
@@ -266,11 +304,25 @@ func NewConn(rw io.ReadWriter, cipher Cipher, isClient bool) (*Conn, error) {
 
 // SetSeed sets the shared seed used to derive the handshake key. The seed is
 // copied so a caller that later mutates the input slice does not race the
-// handshake key derivation.
+// handshake key derivation. Replacing a seed erases the previous owned copy
+// (L1-11, REVIEW-X-2026-11-19): the Conn owns every copy it has ever made, so
+// the teardown rule "no dropped secret keeps its bytes" applies to replacements
+// too, not only to the session's end. SetSeed is configuration: it runs before
+// Handshake, like every caller in the CLI and the test suite.
 func (c *Conn) SetSeed(seed []byte) {
 	c.configMu.Lock()
-	c.seed = append([]byte(nil), seed...)
+	old := c.seed
+	if seed == nil {
+		c.seed = nil
+	} else {
+		owned := make([]byte, len(seed))
+		copy(owned, seed)
+		c.seed = owned
+	}
 	c.configMu.Unlock()
+	// The clear runs after the unlock: seedValue hands out a copy, so no
+	// caller can hold a reference into this array while it is erased.
+	zeroize(old)
 }
 
 // SetHandshakeTimeout sets the Handshake deadline for a net.Conn. A zero value
@@ -317,11 +369,13 @@ func (c *Conn) SetWriteTimeout(d time.Duration) {
 	c.configMu.Unlock()
 }
 
+// seedValue returns a copy of the session seed: every caller keeps the bytes
+// for as long as it needs them, while SetSeed replacement may erase the owned
+// array at any time afterwards (L1-11, REVIEW-X-2026-11-19).
 func (c *Conn) seedValue() []byte {
 	c.configMu.RLock()
-	seed := c.seed
-	c.configMu.RUnlock()
-	return seed
+	defer c.configMu.RUnlock()
+	return append([]byte(nil), c.seed...)
 }
 
 func (c *Conn) handshakeTimeoutValue() time.Duration {
@@ -414,10 +468,14 @@ func terminalTransportDeath(err error) bool {
 //     failure is recorded in streamEnd (sticky, naming the stage), so a
 //     later read repeats the decision instead of re-reading the leftover
 //     bytes as a phantom header.
-//   - A deadline that consumed NOTHING left the stream at a frame boundary:
-//     the error passes through untouched and the next read keeps waiting.
-//     This is the liveness timeout every idle session rides; it must never
-//     become terminal.
+//   - A deadline that consumed NOTHING AT THE HEADER left the stream at a
+//     frame boundary: the error passes through untouched and the next read
+//     keeps waiting. This is the liveness timeout every idle session rides;
+//     it must never become terminal. A deadline that consumed nothing of the
+//     BODY is NOT that case (L1-3, REVIEW-X-2026-11-19): the 9-byte header is
+//     already gone, so the stream sits mid-frame and the next read would
+//     decode body bytes as the next header. Only header-stage zero progress
+//     may be retried; there is no saved decoder state to resume from.
 //
 // A death that is terminal is also published: kill records it as the fatal
 // error and closes the transport (transportDone), so a Rekey parked on
@@ -437,7 +495,7 @@ func (c *Conn) noteReadFailure(err error, stage string, n, want int) error {
 	if c.eofSeen {
 		return err
 	}
-	if !terminalTransportDeath(err) && n == 0 {
+	if !terminalTransportDeath(err) && n == 0 && stage == frameStageHeader {
 		return err
 	}
 	if c.isClosed() {
@@ -450,7 +508,7 @@ func (c *Conn) noteReadFailure(err error, stage string, n, want int) error {
 	case errors.Is(err, io.ErrUnexpectedEOF):
 		joined = errors.Join(ErrTruncated, io.ErrUnexpectedEOF)
 	default:
-		if n == 0 {
+		if n == 0 && stage == frameStageHeader {
 			joined = errors.Join(ErrTruncated, err, errors.New("died at a frame boundary"))
 		} else {
 			joined = errors.Join(ErrTruncated, err,
@@ -488,6 +546,15 @@ func NewConnWithPolicy(rw io.ReadWriter, policy *Policy, name string, seed []byt
 	// through this exact key so the session keeps the constructor it started
 	// with (M8). The handshake identity stays the cipher's own Name().
 	c.policyName = name
+	// Capture the RESOLVED constructor too, not just the name (L1-12,
+	// REVIEW-X-2026-11-19): W4's name pinning still re-consulted the mutable
+	// registry at every rekey, and Register may replace a constructor under an
+	// existing name — a shared-registry update would otherwise change what a
+	// live session rotates to, including swapping the direction pads between
+	// the two rebuilds of one exchange. The resolution mirrors MakeFor exactly
+	// (role constructor when one is registered, plain constructor otherwise),
+	// and MakeFor above already proved it exists and builds.
+	c.roleCtor, _ = policy.lookupFor(name, isClient)
 	c.SetSeed(seed)
 	return c, nil
 }
@@ -497,10 +564,12 @@ func NewConnWithPolicy(rw io.ReadWriter, policy *Policy, name string, seed []byt
 // handoff — it waits out any in-flight handshake state change so admission is
 // decided before the caller takes its direction lock (single order:
 // handshakeMu → readMu → writeMu). Every acquirer of a direction lock in the
-// package calls this before taking it: Read, Write, CloseWrite, and the rekey
-// write sites (which hold writeMu across the exchange and therefore run the
-// handoff inside it — safe because Rekey refuses to start before the handshake
-// completed, so the only handshakeMu holder never contends for writeMu here).
+// package calls this BEFORE taking it: Read, Write, CloseWrite, the control
+// writer sendEmptyControl, the rekey write sites, and the responder's REPLY
+// writer. (L1-5, REVIEW-X-2026-11-19 closed the last control-path exceptions:
+// Ping/RekeyAsk and the rekey writes took writeMu first and ran the handoff
+// inside it, which inverts the order against a Handshake holding handshakeMu
+// and waiting for writeMu — a mutex cycle a socket close cannot break.)
 func (c *Conn) handshakeAdmit() {
 	c.handshakeMu.Lock()
 	defer c.handshakeMu.Unlock()
@@ -587,21 +656,40 @@ func (c *Conn) startControlPump() {
 // ended (only data reads end at EOF): it holds readMu for its whole life and
 // reuses the exact dispatch Read uses — ping is answered through answerPing's
 // TryLock hand-off, rekey frames run the state machine — so the pump itself
-// never issues an unbounded blocking write from the read path. It exits when
-// the transport closes (the peer's final close, or our own Close/
-// CloseTransport), when a second EOF frame arrives, when the peer sends data
-// we already declared finished (it is dropped: the sticky io.EOF is the
-// contract), or on any frame error; after that a caller's Read resumes under
-// readMu and keeps returning the sticky terminal status.
+// never issues an unbounded blocking write from the read path. It stays alive
+// through the states that do not mean the control channel is gone: a header
+// read that timed out having consumed nothing (the idle liveness cadence every
+// half-closed session rides — L1-6, REVIEW-X-2026-11-19, retires the pump and
+// stops answering keepalives otherwise) and a DATA frame the peer sends after
+// we declared the stream finished (dropped: the sticky io.EOF is the
+// contract). It exits when the transport actually closes, and a transport
+// death publishes that close (CloseTransport) so a Rekey parked on REPLY
+// wakes on transportDone instead of burning its deadline; after that a
+// caller's Read resumes under readMu and keeps returning the sticky terminal
+// status.
 func (c *Conn) controlPump() {
 	c.readMu.Lock()
 	defer c.readMu.Unlock()
 	for {
 		_, err := c.readFrameOnce()
-		if errors.Is(err, errControlConsumed) {
+		switch {
+		case errors.Is(err, errControlConsumed):
 			continue
+		case err == nil:
+			// DATA after the DATA stream ended: drop it and keep the control
+			// channel alive for the frames that follow it.
+			c.buf = nil
+			continue
+		case c.streamEnd == nil && !c.isClosed() && errors.Is(err, os.ErrDeadlineExceeded):
+			// A header deadline, consumed nothing, nothing terminal recorded:
+			// a timer, not an error. Retry the read.
+			continue
+		default:
+			if terminalTransportDeath(err) {
+				_ = c.CloseTransport()
+			}
+			return
 		}
-		return
 	}
 }
 
@@ -650,7 +738,7 @@ func (c *Conn) readFrameOnce() (int, error) {
 		// counted with int64, so lengths above math.MaxInt64 are not fully
 		// drained: the caller must close and retry on a fresh stream.
 		if err := c.drainOversized(length); err != nil {
-			return 0, errors.Join(ErrFrameTooLarge, err)
+			return 0, c.drainFailure(ErrFrameTooLarge, err)
 		}
 		return 0, ErrFrameTooLarge
 	}
@@ -673,8 +761,12 @@ func (c *Conn) readFrameOnce() (int, error) {
 		if length != uint64(c.frameOverhead) {
 			// Drain the declared body before returning ErrProtocol so a retried
 			// read starts at the next frame boundary. length <= maxFrame here.
+			// A FAILED drain means that boundary never arrived: drainFailure
+			// keeps the protocol error at the front of the chain and records
+			// the stream terminal so no later read can retire the session as a
+			// clean end (L1-4, REVIEW-X-2026-11-19).
 			if err := c.drainBody(length); err != nil {
-				return 0, errors.Join(ErrProtocol, err)
+				return 0, c.drainFailure(ErrProtocol, err)
 			}
 			return 0, fmt.Errorf("%w: EOF frame length %d, want %d", ErrProtocol, length, c.frameOverhead)
 		}
@@ -723,7 +815,7 @@ func (c *Conn) readFrameOnce() (int, error) {
 	case opRekeyAsk, opPing, opPong:
 		if length != uint64(c.frameOverhead) {
 			if err := c.drainBody(length); err != nil {
-				return 0, errors.Join(ErrProtocol, err)
+				return 0, c.drainFailure(ErrProtocol, err)
 			}
 			return 0, c.kill(fmt.Errorf("%w: control frame 0x%02x length %d, want %d", ErrProtocol, op, length, c.frameOverhead))
 		}
@@ -754,7 +846,7 @@ func (c *Conn) readFrameOnce() (int, error) {
 	default:
 		// Drain the declared body so an ErrProtocol retry remains aligned.
 		if err := c.drainBody(length); err != nil {
-			return 0, errors.Join(ErrProtocol, err)
+			return 0, c.drainFailure(ErrProtocol, err)
 		}
 		return 0, fmt.Errorf("%w: unknown opcode 0x%02x", ErrProtocol, op)
 	}
@@ -947,6 +1039,12 @@ func (c *Conn) writeControlEOF() error {
 	return c.closeErr
 }
 
+// errCloseGraceTimeout reports that the graceful half of Close (the EOF frame
+// and the wait for admission/writeMu) outlived closeGraceTimeout, so Close ran
+// the physical close anyway. It is returned ONLY when the graceful half is
+// abandoned; a Close that completes normally never sees it.
+var errCloseGraceTimeout = errors.New("tunnel: graceful close timed out; transport physically closed")
+
 // Close sends a best-effort EOF frame, then closes the underlying connection.
 // It returns the FIRST close-path error it sees: a classified CloseWrite error
 // outranks a plain transport-close error, and the first Close's error is
@@ -954,6 +1052,18 @@ func (c *Conn) writeControlEOF() error {
 // idempotent: the physical close is guarded by closeMu so a second Close does
 // not double-close the transport even over real TCP, where net.Conn.Close()
 // yields a non-ErrClosedPipe error on a double close.
+//
+// The graceful half is bounded by an independent watchdog (L1-2,
+// REVIEW-X-2026-11-19). W1a's socket write deadline, armed here before the
+// writeMu wait, still does the fast work — but the deadline is a per-socket
+// slot every writer races for: a writer already holding writeMu can install
+// its own (much longer) write timeout after this line, and a Handshake parked
+// on a read ignores write deadlines entirely, so CloseWrite — and with it
+// Close, and with it a daemon's key eviction — could still outlive the bound
+// it armed, or wait forever on a transport with no deadline support at all
+// (net.Pipe). gracefulClose therefore waits at most closeGraceTimeout and then
+// proceeds to CloseTransport regardless: the physical close is the fallback
+// that provably releases every parked writer, reader, and handshake.
 func (c *Conn) Close() error {
 	// W1a (SPEC-W, B1/D-W1): bound the ENTIRE close attempt, including the wait
 	// to acquire writeMu. CloseWrite takes writeMu before any deadline exists,
@@ -975,7 +1085,7 @@ func (c *Conn) Close() error {
 	if c.nc != nil {
 		_ = c.nc.SetWriteDeadline(time.Now().Add(closeWriteTimeout))
 	}
-	err := c.CloseWrite() // best-effort EOF; takes writeMu
+	err := c.gracefulClose()
 	if terr := c.CloseTransport(); err == nil {
 		// The CloseWrite classification wins: the caller cares first whether
 		// the peer was told the stream ended, then whether the socket died.
@@ -990,10 +1100,63 @@ func (c *Conn) Close() error {
 	return first
 }
 
+// gracefulClose runs the EOF-frame half of Close on a detached goroutine and
+// waits closeGraceTimeout for it. The goroutine is never abandoned silently:
+// it records its result as the first close error even if Close stopped
+// listening (so a repeated Close still reports the same end, U2), and the
+// physical close Close proceeds to releases the parked write the goroutine is
+// waiting on. CloseWrite's closeSent/closeErr discipline keeps the EOF frame
+// exactly-once across the abandoned and the completed path alike.
+func (c *Conn) gracefulClose() error {
+	done := make(chan error, 1)
+	go func() {
+		err := c.CloseWrite()
+		c.closeMu.Lock()
+		if c.closeResult == nil {
+			c.closeResult = err
+		}
+		c.closeMu.Unlock()
+		select {
+		case done <- err:
+		default:
+		}
+	}()
+	select {
+	case err := <-done:
+		return err
+	case <-time.After(closeGraceTimeout):
+		// The attempt is abandoned: publish its outcome NOW, before Close
+		// proceeds to CloseTransport. That physical close is exactly what
+		// releases the parked CloseWrite, so recording here (rather than
+		// letting Close's own write race it) makes the abandoned outcome
+		// deterministic: the goroutine's late classification can never win
+		// the first-wins slot, and every later Close repeats the same end
+		// (U2).
+		c.closeMu.Lock()
+		if c.closeResult == nil {
+			c.closeResult = errCloseGraceTimeout
+		}
+		c.closeMu.Unlock()
+		return errCloseGraceTimeout
+	}
+}
+
+// CloseCompleted returns a channel that is closed once the transport's
+// physical close COMPLETED — the underlying closer returned (L1-15,
+// REVIEW-X-2026-11-19). The closed flag and CloseTransport's return report
+// close START: a concurrent second Close returns nil while the first caller's
+// closer is still running, so an observer that needs the socket provably dead
+// waits on this channel instead of inferring completion from the flag.
+func (c *Conn) CloseCompleted() <-chan struct{} { return c.closeCompleted }
+
 // CloseTransport closes the underlying connection without writing an EOF frame
 // and without taking handshakeMu, so it can unblock a Handshake stuck reading or
 // writing. It is idempotent; callers that want a clean tunnel EOF should use
-// Close() instead.
+// Close() instead. Completion is published separately from the start it
+// reports (CloseCompleted), and the close doubles as the session's single
+// synchronized teardown point for staged rekey secrets (L1-11): every kill
+// path routes through here, and an exchange whose turn it was to erase its
+// staged seed and proof key may never come back once the transport is dead.
 func (c *Conn) CloseTransport() error {
 	c.closeMu.Lock()
 	if c.closed {
@@ -1003,11 +1166,15 @@ func (c *Conn) CloseTransport() error {
 	c.closed = true
 	closer := c.closer
 	c.closeMu.Unlock()
+	c.clearStagedSecrets()
 	close(c.transportDone)
 	if closer == nil {
+		c.closeCompletedRun.Do(func() { close(c.closeCompleted) })
 		return nil
 	}
-	if err := closer.Close(); err != nil && !errors.Is(err, io.ErrClosedPipe) {
+	err := closer.Close()
+	c.closeCompletedRun.Do(func() { close(c.closeCompleted) })
+	if err != nil && !errors.Is(err, io.ErrClosedPipe) {
 		return err
 	}
 	return nil
@@ -1027,13 +1194,16 @@ func Forward(dst io.Writer, src io.Reader) (int64, error) {
 
 // drainOversized consumes an oversized frame body so the sender's Write can
 // complete on a synchronous pipe. int64 cannot count lengths above MaxInt64,
-// so those are left undrained and the caller must close and retry. On a
-// net.Conn the drain is bounded by drainTimeout so a hostile header cannot
-// block forever; a timeout leaves the stream desynchronized and the caller
-// must close and retry.
+// so those are not drained at all: that is an INCOMPLETE drain, reported as an
+// error so the caller records the stream terminal instead of decoding the
+// untouched body as the next header (L1-4, REVIEW-X-2026-11-19). On a net.Conn
+// the drain is bounded by drainTimeout so a hostile header cannot block forever;
+// a timeout leaves the stream desynchronized and the caller must close and
+// retry — the same terminal truth the error now carries.
 func (c *Conn) drainOversized(length uint64) error {
 	if length > math.MaxInt64 {
-		return nil
+		return fmt.Errorf("tunnel: oversized length %d exceeds the drainable maximum %d (frame body left on the stream)",
+			length, int64(math.MaxInt64))
 	}
 	return c.boundedDrain(int64(length))
 }
@@ -1061,4 +1231,25 @@ func (c *Conn) boundedDrain(n int64) error {
 		return fmt.Errorf("tunnel: drain %d bytes: %w", n, err)
 	}
 	return nil
+}
+
+// drainFailure turns a failed body drain into the stream's terminal truth
+// (L1-4 + L4-10 pair, REVIEW-X-2026-11-19). The framing error the caller
+// already has (ErrProtocol / ErrFrameTooLarge) stays at the FRONT of the chain
+// so errors.Is keeps working, the drain cause follows, and ErrTruncated rides
+// along: undrained or partially drained bytes mean the next read would decode
+// payload as a frame header, so the stream can never resume and no downstream
+// consumer may retire the session as a clean end — an io.EOF inside a torn
+// frame is a mid-packet EOF, not an authenticated end of stream. The terminal
+// is recorded sticky in streamEnd and published through kill, exactly like a
+// terminal transport death; callers hold readMu.
+func (c *Conn) drainFailure(classErr, drainErr error) error {
+	terminal := errors.Join(classErr, drainErr, ErrTruncated)
+	if c.streamEnd == nil {
+		c.streamEnd = terminal
+	}
+	// kill publishes the fatal and closes the transport (which wakes parked
+	// control ops); it returns the same classification this call reports.
+	_ = c.kill(terminal)
+	return terminal
 }

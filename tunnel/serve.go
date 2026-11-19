@@ -7,6 +7,7 @@ import (
 	"log"
 	"net"
 	"os"
+	"strings"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -55,6 +56,41 @@ func acceptTemporary(err error) bool {
 // descriptors at once.
 const maxServePoolSize = 16
 
+// ErrServePolicyRefused marks a serve configuration the library refuses at
+// configuration time, before any listener binds and before a handshake byte
+// is written.
+var ErrServePolicyRefused = errors.New("tunnel: serve policy refused")
+
+// refuseFixedSeedOTP rejects the one serve configuration L1-1
+// (REVIEW-X-2026-11-19) rules out: "otp" driven by a FIXED seed on a shared
+// listener. otp is a stream cipher whose pads come from expanding the seed
+// alone — the handshake nonce never feeds the streams — so every session the
+// listener accepts starts the same directional pads at offset zero and two
+// sessions' plaintexts are recoverable from each other's ciphertexts. A
+// serve-loop listener accepts many sessions, so this is not a caller mistake
+// the library can pass through: the config itself is refused. The single
+// session helpers (Listen/Dial and their Context variants) serve exactly one
+// session per seed and stay allowed. The refusal resolves the REGISTRY (an
+// alias registered onto the otp constructor is refused too); an unknown policy
+// name is left to fail later with its own error.
+func refuseFixedSeedOTP(endpoint, policyName string, seed []byte) error {
+	if len(seed) == 0 {
+		return nil // fresh seed per session: unique pads
+	}
+	// Resolve through the same lookup MakeFor uses, so a role-only registration
+	// (or an alias onto the otp constructor) is refused as well.
+	ctor, err := NewPolicy().lookupFor(policyName, true)
+	if err != nil {
+		return nil
+	}
+	cipher, err := ctor(seed, true)
+	if err != nil || cipher.Name() != "otp" {
+		return nil
+	}
+	return fmt.Errorf("%w: refusing policy %q with a fixed seed on shared listener %s: every session expands the same otp pads from offset zero (keystream reuse across sessions); pass no seed (fresh per session) or another policy",
+		ErrServePolicyRefused, policyName, endpoint)
+}
+
 // serveLogger reports session-level failures. A failing session must not stop
 // the serve loop, so the error is logged instead of being returned. The
 // pointer is atomic so a test can silence the logger while sessions run
@@ -80,6 +116,9 @@ func ServeContext(ctx context.Context, network, addr, policyName string, seed []
 	handler func(*Conn) error) error {
 	if handler == nil {
 		return errors.New("tunnel: serve handler must not be nil")
+	}
+	if err := refuseFixedSeedOTP(network+"/"+addr, policyName, seed); err != nil {
+		return err
 	}
 	ln, err := net.Listen(network, addr)
 	if err != nil {
@@ -115,6 +154,9 @@ func ServePoolContext(ctx context.Context, network string, addresses []string, p
 	}
 	if network != "tcp" {
 		return fmt.Errorf("tunnel: serve pool requires tcp, got %q", network)
+	}
+	if err := refuseFixedSeedOTP(fmt.Sprintf("pool{%s}", strings.Join(addresses, " ")), policyName, seed); err != nil {
+		return err
 	}
 	listeners, err := bindPool(addresses)
 	if err != nil {

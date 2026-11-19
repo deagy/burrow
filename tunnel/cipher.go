@@ -143,6 +143,25 @@ func (p *Policy) MakeFor(name string, seed []byte, isClient bool) (Cipher, error
 	return ctor(seed)
 }
 
+// lookupFor resolves the constructor MakeFor would use for name and role,
+// WITHOUT building a cipher. A Conn captures the result at construction and
+// rebuilds every later key epoch through that snapshot, so replacing the
+// constructor under the name afterwards (Register allows it) cannot change
+// what a live session rotates to (L1-12, REVIEW-X-2026-11-19).
+func (p *Policy) lookupFor(name string, isClient bool) (roleCtor, error) {
+	p.mu.RLock()
+	role := p.roleCtors[name]
+	ctor := p.ctors[name]
+	p.mu.RUnlock()
+	if role != nil {
+		return role, nil
+	}
+	if ctor == nil {
+		return nil, fmt.Errorf("tunnel: unknown policy %q", name)
+	}
+	return func(seed []byte, _ bool) (Cipher, error) { return ctor(seed) }, nil
+}
+
 // Names reports the registered policy names, sorted.
 func (p *Policy) Names() []string {
 	p.mu.RLock()

@@ -36,6 +36,20 @@ func (c *Conn) Handshake() error {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
 
+	// A repeat Handshake on a session whose handshake already completed is a
+	// DEFINED no-op (L1-5, REVIEW-X-2026-11-19). The keys exist; running the
+	// exchange a second time would put another name/nonce/MAC sequence on a
+	// stream the peer is already framing (and on a synchronous transport it
+	// parks the caller on writes nobody reads), while the locks it takes make
+	// "handshake again" a way to wedge a Conn against queued control ops. The
+	// admission rules now keep every control path off the inversion, and this
+	// closes the other half: once markHandshakeDone published success, the
+	// exchange is over. Re-calling BEFORE a completed handshake (a retry after
+	// a failure) still runs the full exchange.
+	if c.handshakeComplete() {
+		return nil
+	}
+
 	// Bound the exchange on a net.Conn so a stuck peer cannot block forever.
 	// Clear both deadlines on exit so later data traffic is not stuck under
 	// them; CloseTransport closes the raw conn and unblocks a stuck Handshake.
