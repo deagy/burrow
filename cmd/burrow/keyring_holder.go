@@ -77,18 +77,25 @@ func (h *keyRingHolder) replace(ring *auth.KeyRing, path, sha string) {
 // (SPEC-T decisions T5 and T6). reloadMu serialises reloads so back-to-back
 // SIGHUPs cannot interleave their read/swap.
 //
-// A successful swap then runs the D-V4 eviction pass: clients whose ids
-// vanished from the ring lose their live sessions (daemonRunner.
-// evictRemovedClients). A successful reload that removes nobody logs and does
-// nothing beyond the pinned reload line. The skipped-for-no-ring branch is
-// gone with Phase V: both daemon paths require their key ring (the flag path
-// demands --client-key-file, the conf path [Daemon].ClientKeyFile), so a live
-// daemon always has a ring and a path to reload from.
+// A successful swap then runs the reload eviction pass (evict.go): every
+// registered session whose authenticated (id, key) pair no longer matches the
+// new ring loses its live session — the id removed evicts with the pinned
+// D-V4 line, and a retained id whose public_key was replaced evicts with
+// `reason=key rotated` (Phase W, ruling D-W2; sessions keep the ring they
+// authenticated with otherwise, T5). The pass DISPATCHES its force-closes
+// (W2c): reloadKeyRing returns without waiting on any victim's transport, and
+// the dispatched closes never run under reloadMu, so a stalled peer can
+// neither park the SIGHUP watcher nor delay another eviction. A successful
+// reload that evicts nobody logs nothing beyond the pinned reload line. The
+// skipped-for-no-ring branch is gone with Phase V: both daemon paths require
+// their key ring (the flag path demands --client-key-file, the conf path
+// [Daemon].ClientKeyFile), so a live daemon always has a ring and a path to
+// reload from.
 func (r *daemonRunner) reloadKeyRing() {
 	r.reloadMu.Lock()
 	defer r.reloadMu.Unlock()
 
-	oldRing, path, _ := r.keyRing.Snapshot()
+	_, path, _ := r.keyRing.Snapshot()
 	newRing, newSHA, err := loadKeyRingBytes(path)
 	if err != nil {
 		r.logf("daemon keyring reload failed path=%s: %v\n", path, err)
@@ -98,10 +105,11 @@ func (r *daemonRunner) reloadKeyRing() {
 	// The spec pins this line as sha256=%x over the raw accepted bytes; the
 	// holder's hex string is the same 64 lowercase hex characters.
 	r.logf("daemon keyring reloaded path=%s clients=%d sha256=%s\n", path, len(newRing.IDs()), newSHA)
-	// D-V4 (Phase V): key-ring removal is the operator's "cut this client
-	// off" gesture. Retained clients' sessions are untouched (T5: a session
-	// keeps the ring it authenticated with).
-	r.evictRemovedClients(oldRing, newRing)
+	// D-V4 + D-W2: the eviction pass judges every registered session against
+	// the NEW ring (id removed or key rotated ⇒ evict, two distinct reasons);
+	// retained-and-unchanged sessions are untouched (T5). Force-closes are
+	// dispatched, so neither reloadMu nor the watcher outlives them.
+	r.evictRemovedClients(newRing)
 }
 
 // loadKeyRingBytes reads path exactly once and hashes the bytes it read, so a

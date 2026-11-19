@@ -22,7 +22,6 @@ import (
 	"net"
 	"net/netip"
 	"os"
-	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -511,6 +510,37 @@ func (r *daemonRunner) handlerAuth(nc net.Conn) error {
 		return err
 	}
 
+	// W2a (SPEC-W, REVIEW-W H1): the eviction hook registers NOW, at auth
+	// success, not at admission. A session that authenticated against this
+	// ring snapshot and is admitted only after a reload lands was previously
+	// invisible to the eviction pass forever (T5 keeps it running on the ring
+	// it authenticated with). The conns seam already tracks the raw conn from
+	// accept, so forceCloseSession reaches a transport that is still
+	// handshaking. The session-scoped context is created here too — the hook
+	// needs its cancel — and bounds the session body below exactly as before.
+	//
+	// The authenticated key is the ring's key for the id the exchange
+	// verified the signature against: auth.ServerEstablish checks against
+	// exactly KeyRing.Lookup(sess.ClientID) of this snapshot (auth.go), so
+	// these bytes are the identity the session proved, and the W2b diff
+	// compares them against the live ring.
+	sctx, cancelSession := context.WithCancel(r.ctx)
+	defer cancelSession()
+	var authKey []byte
+	if ring != nil {
+		authKey, _ = ring.Lookup(sess.ClientID)
+	}
+	r.trackEvictable(id, sess.ClientID, authKey, cancelSession)
+	defer r.untrackEvictable(id)
+	// Register first, then snapshot the live ring: a reload that swapped
+	// BEFORE this snapshot is caught here, and one that lands AFTER the
+	// registration is caught by evictRemovedClients, which already sees this
+	// hook — no reload slips between the two observations. On a hit the hook
+	// records the reason and releases the transport now; the handshake or
+	// admission path below then fails against the closed transport and its
+	// ordinary close path writes the state=evicted line naming the reason.
+	r.recheckRingAfterRegister(id, sess.ClientID, authKey)
+
 	c, err := tunnel.NewConnWithPolicy(nc, tunnel.NewPolicy(), r.policy, sess.Seed, false)
 	// Copy the seed into the cipher before zeroizing the auth session.
 	auth.Zeroize(sess)
@@ -608,18 +638,12 @@ func (r *daemonRunner) handlerAuth(nc net.Conn) error {
 		id, sess.ClientID, remote, r.policy, sess.ServerKeyFingerprint)
 
 	// The lifecycle monitor runs for v2 daemon sessions only, and only when a
-	// policy is configured. It owns a session-scoped context: an eviction
+	// policy is configured. It owns the session-scoped context: an eviction
 	// cancels it and closes the Conn, and the close line carries the eviction
 	// state. It joins at session end like the other per-session goroutines;
-	// a plain v1 session never starts one.
-	sctx, cancelSession := context.WithCancel(r.ctx)
-	defer cancelSession()
-	// Phase V (D-V4): register the admitted session's eviction hook so a
-	// key-ring reload that drops this client can cancel and release it. The
-	// untrack defer runs after the close lines below, so the handler can
-	// still read the recorded eviction reason when it writes its close line.
-	r.trackEvictable(id, sess.ClientID, cancelSession)
-	defer r.untrackEvictable(id)
+	// a plain v1 session never starts one. The eviction hook (Phase V D-V4,
+	// W2a) already registered at auth success and its untrack defer was
+	// registered there, still after every close line below.
 	var mon *sessionMonitor
 	if r.lf != nil && (r.lf.rekeyMax > 0 || r.lf.idleTimeout > 0) {
 		mon = startSessionMonitor(sctx, cancelSession, r.logf, c, id, sess.ClientID, r.lf)
@@ -702,7 +726,18 @@ func (r *daemonRunner) openPacketSession(c *tunnel.Conn, id, remote, clientID st
 	fail := func(err error, extra string) (*packet.ServerSession, *endRW, error) {
 		err = errors.Join(err, c.Close()) // U2: a failed close is logged, not dropped
 		r.untrack(id)
-		r.logf("session=%s client=%s remote=%s plane=packets state=rejected%s err=%v\n", id, clientID, remote, extra, err)
+		// W2a (SPEC-W): a session rejected before admission because an
+		// eviction released its transport (key-ring removal or rotation under
+		// D-V4/D-W2, including one caught at auth by the re-check) reports the
+		// evicted close line, not a plain rejection: the operator's
+		// revocation is the truthful cause, and the reason appends at line end
+		// exactly like the admitted sessions' evicted lines. Rejections that
+		// were not evicted keep this line byte-identical (T7 append idiom).
+		if evict := r.evictReason(id); evict != "" {
+			r.logf("session=%s client=%s remote=%s plane=packets state=evicted%s err=%s reason=%s\n", id, clientID, remote, extra, flatErr(err), evict)
+		} else {
+			r.logf("session=%s client=%s remote=%s plane=packets state=rejected%s err=%v\n", id, clientID, remote, extra, err)
+		}
 		return nil, nil, err
 	}
 	tunIP, ok := ring.TunIP(clientID)
@@ -711,11 +746,24 @@ func (r *daemonRunner) openPacketSession(c *tunnel.Conn, id, remote, clientID st
 	}
 	// Track the Conn now so a drain can force-close it during the handshake.
 	r.track(id, c)
+	// W2a (SPEC-W, REVIEW-W H1): the post-auth tunnel handshake runs under
+	// the auth-exchange window. Handshake bounds its socket with the Conn's
+	// handshake-timeout knob (tunnel-internal default 10 s; the per-frame
+	// readTimeout does NOT gate it, and auth.ServerEstablish clears its
+	// deadline on return), so the daemon arms the configured authTimeout as
+	// that bound and restores the default the moment the handshake
+	// completes — a client that authenticated and then stopped talking
+	// dies inside the operator's auth window instead of holding a handler
+	// and a socket for the tunnel default. An authTimeout of 0 keeps the
+	// tunnel default, exactly as before this item.
+	r.armAuthWindowHandshake(c)
 	c.SetReadTimeout(r.readTimeout)
 	c.SetWriteTimeout(r.writeTimeout)
 	if err := c.Handshake(); err != nil {
+		r.restoreHandshakeTimeout(c)
 		return fail(fmt.Errorf("handshake: %w", err), "")
 	}
+	r.restoreHandshakeTimeout(c)
 	c.SetSeed(nil)
 	if binder != nil {
 		if err := c.SetRekeyBinder(binder); err != nil {
@@ -767,12 +815,17 @@ func (r *daemonRunner) openPacketSession(c *tunnel.Conn, id, remote, clientID st
 // policy-monitored session gets a session-scoped cancel so an eviction can end
 // the session promptly.
 func (r *daemonRunner) runSession(c *tunnel.Conn, binder []byte, sctx context.Context) error {
+	// W2a (SPEC-W, REVIEW-W H1): same auth-window bound on the post-auth
+	// handshake as openPacketSession applies on the packet plane.
+	r.armAuthWindowHandshake(c)
 	c.SetReadTimeout(r.readTimeout)
 	c.SetWriteTimeout(r.writeTimeout)
 
 	if err := c.Handshake(); err != nil {
+		r.restoreHandshakeTimeout(c)
 		return fmt.Errorf("handshake: %w", err)
 	}
+	r.restoreHandshakeTimeout(c)
 	// An authenticated Conn holds a copy of the session seed only for the
 	// handshake. Clear it once the handshake has derived its MAC key; the
 	// cipher key remains.
@@ -813,6 +866,29 @@ func (r *daemonRunner) runSession(c *tunnel.Conn, binder []byte, sctx context.Co
 // logf writes one structured log line to the daemon log.
 func (r *daemonRunner) logf(format string, args ...any) {
 	fmt.Fprintf(r.log, format, args...)
+}
+
+// tunnelDefaultHandshakeTimeout mirrors tunnel's unexported
+// defaultHandshakeTimeout — the socket bound Handshake installs when nothing
+// else has been armed. The daemon restores it after the post-auth handshake so
+// the Conn keeps the library default.
+const tunnelDefaultHandshakeTimeout = 10 * time.Second
+
+// armAuthWindowHandshake bounds the next tunnel handshake with the daemon's
+// authTimeout window (W2a, SPEC-W). Handshake gates its socket on this knob —
+// the per-frame readTimeout does not reach it — so this is the seam that turns
+// "post-auth handshake bounded by the auth window" into a socket deadline.
+// An authTimeout of 0 leaves the tunnel default in place.
+func (r *daemonRunner) armAuthWindowHandshake(c *tunnel.Conn) {
+	if r.authTimeout > 0 {
+		c.SetHandshakeTimeout(r.authTimeout)
+	}
+}
+
+// restoreHandshakeTimeout puts the tunnel default back after the post-auth
+// handshake, on success and on failure alike.
+func (r *daemonRunner) restoreHandshakeTimeout(c *tunnel.Conn) {
+	c.SetHandshakeTimeout(tunnelDefaultHandshakeTimeout)
 }
 
 // appendSessionEvidence appends one provenance record to the evidence file.
@@ -963,158 +1039,9 @@ func (r *daemonRunner) forceCloseAll() {
 	}
 }
 
-// evictCloseState is the state= value an evicted session's close line carries,
-// and evictCloseReason the reason= value appended at line end (Phase V, D-V4):
-// key-ring removal is the operator's "cut this client off" gesture, so the
-// close line names it. Both appear only on evicted close lines; every other
-// close line stays byte-identical (the T7 line-end append idiom).
-const (
-	evictCloseState  = "evicted"
-	evictCloseReason = "key removed from ring"
-)
-
-// evictableSession is one admitted session's eviction hook: the client it
-// authenticated as, the session-context cancel the reloader fires, and the
-// eviction reason the reloader records before releasing the transport so the
-// handler's close line can name it. reason is written once by the reload
-// goroutine and read once by the session goroutine after its session ends.
-type evictableSession struct {
-	client string
-	cancel func()
-
-	mu     sync.Mutex
-	reason string
-}
-
-func (e *evictableSession) setReason(reason string) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if e.reason == "" {
-		e.reason = reason
-	}
-}
-
-func (e *evictableSession) closeReason() string {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	return e.reason
-}
-
-// trackEvictable registers an admitted session's eviction hook, and
-// untrackEvictable removes it when the session's handler returns. They run in
-// the same window as track/untrackSession, so the map only ever holds fully
-// admitted (state=active) sessions: a connection still authenticating or
-// handshaking is not evictable — its client-id is by construction one the
-// session authenticated against, and a client dropped from the ring cannot
-// start a NEW session on the reloaded ring anyway.
-func (r *daemonRunner) trackEvictable(id, clientID string, cancel func()) {
-	r.evictMu.Lock()
-	defer r.evictMu.Unlock()
-	if r.evictables == nil {
-		r.evictables = make(map[string]*evictableSession)
-	}
-	r.evictables[id] = &evictableSession{client: clientID, cancel: cancel}
-}
-
-func (r *daemonRunner) untrackEvictable(id string) {
-	r.evictMu.Lock()
-	defer r.evictMu.Unlock()
-	delete(r.evictables, id)
-}
-
-// evictReason returns the eviction reason recorded for a session (empty when
-// the session was not evicted). The handler calls it while its own evictable
-// entry is still registered — the untrack runs in a defer after the close
-// line is written — so an evicted session's reason can never be missed.
-func (r *daemonRunner) evictReason(id string) string {
-	r.evictMu.Lock()
-	e := r.evictables[id]
-	r.evictMu.Unlock()
-	if e == nil {
-		return ""
-	}
-	return e.closeReason()
-}
-
-// evictRemovedClients is the D-V4 eviction pass a successful reload runs after
-// swapping the holder: for every client-id that VANISHED between the old and
-// the new ring generation, each of that client's live sessions records the
-// eviction reason, has its session context cancelled, and has its tracked
-// transport force-closed through the conns seam. Sessions of retained clients
-// are untouched — they keep the ring they authenticated with (SPEC-T T5
-// stands). A reload that removes nobody logs and does nothing here: failure-
-// only semantics, byte-identical logs.
-func (r *daemonRunner) evictRemovedClients(oldRing, newRing *auth.KeyRing) {
-	if oldRing == nil || newRing == nil {
-		return
-	}
-	kept := make(map[string]bool, len(newRing.IDs()))
-	for _, id := range newRing.IDs() {
-		kept[id] = true
-	}
-	var vanished []string
-	for _, id := range oldRing.IDs() {
-		if !kept[id] {
-			vanished = append(vanished, id)
-		}
-	}
-	if len(vanished) == 0 {
-		return
-	}
-	vanishedSet := make(map[string]bool, len(vanished))
-	for _, id := range vanished {
-		vanishedSet[id] = true
-	}
-
-	// Record the reasons under one lock pass and collect the victims, then
-	// act outside the lock: cancel and close must not run holding evictMu
-	// (the waking handlers take it in untrackEvictable). Session ids sort
-	// the force-close order so a multi-victim reload is deterministic.
-	type victim struct {
-		id   string
-		hook *evictableSession
-	}
-	r.evictMu.Lock()
-	var victims []victim
-	for id, e := range r.evictables {
-		if vanishedSet[e.client] {
-			victims = append(victims, victim{id: id, hook: e})
-		}
-	}
-	r.evictMu.Unlock()
-	if len(victims) == 0 {
-		return
-	}
-	sort.Slice(victims, func(i, j int) bool { return victims[i].id < victims[j].id })
-	for _, v := range victims {
-		// The reason rides first: the handler reads it when its close line is
-		// written, which happens after the transport close below wakes it.
-		v.hook.setReason(evictCloseReason)
-		v.hook.cancel()
-		r.forceCloseSession(v.id)
-	}
-}
-
-// forceCloseSession releases one session's tracked transport through the conns
-// seam. Unlike forceCloseAll's CloseTransport, an eviction closes a tunnel
-// Conn with Close, which sends the authenticated EOF frame first: eviction is
-// an operator action, not a deadline, so the evicted client observes a clean
-// tunnel end (exit class: clean, like every other peer EOF) instead of a
-// truncation. A raw net.Conn (still authenticating) is closed directly; an
-// already-untracked id is a no-op.
-func (r *daemonRunner) forceCloseSession(id string) {
-	r.mu.Lock()
-	c := r.conns[id]
-	r.mu.Unlock()
-	if c == nil {
-		return
-	}
-	if tc, ok := c.(*tunnel.Conn); ok {
-		_ = tc.Close()
-		return
-	}
-	_ = c.Close()
-}
+// The eviction surface (evictable-session registry, the D-V4/D-W2 reload
+// diff, and forceCloseSession) lives in evict.go — the Phase W sanctioned
+// layout move (SPEC-W W2c/W7a).
 
 // newDaemonSessionID returns a unique id for a daemon session. It reuses the
 // seed-source session id: 16 random bytes from the crypto/rand source, hex
