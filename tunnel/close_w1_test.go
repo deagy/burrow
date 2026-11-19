@@ -1,6 +1,7 @@
 package tunnel
 
 import (
+	"context"
 	"errors"
 	"io"
 	"net"
@@ -26,7 +27,25 @@ import (
 // released when the deadline expires and Close always proceeds to close the
 // transport.
 func TestCloseBoundedWithParkedWriter(t *testing.T) {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	lc := net.ListenConfig{}
+	var lctrlErr error
+	lc.Control = func(_, _ string, c syscall.RawConn) error {
+		// W9b: cap BOTH sockets' buffers BEFORE any data flows so the
+		// backlog left behind when the client closes with a full window is
+		// tens of KB, not megabytes. Placement is everything: the accepted
+		// socket inherits the LISTENER's SO_RCVBUF at connection setup
+		// (net.ListenConfig Control runs on the listener fd before bind;
+		// a SetReadBuffer AFTER accept — the pre-W9b placement — does not
+		// shrink the already-allocated buffer, which is what let the CI
+		// runner queue megabytes at run 44474583786), and the client's send
+		// buffer must be capped before the writer starts. Best-effort; the
+		// effective kernel sizes are logged below for triage.
+		c.Control(func(fd uintptr) {
+			lctrlErr = syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_RCVBUF, 8192)
+		})
+		return nil // best-effort: a failure shows up in the logged sizes
+	}
+	ln, err := lc.Listen(context.Background(), "tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Skip("no tcp listen")
 	}
@@ -53,12 +72,38 @@ func TestCloseBoundedWithParkedWriter(t *testing.T) {
 	}
 	peer := a.conn
 	defer func() { _ = peer.Close() }()
-	// Shrink the peer's receive buffer so the window fills after a few frames
-	// rather than megabytes. Best-effort: a smaller buffer is not guaranteed,
-	// but the writer loop fills the window either way.
-	if tc, ok := peer.(*net.TCPConn); ok {
-		_ = tc.SetReadBuffer(4096)
+	// Cap the client's socket buffers too (send side is where the backlog
+	// lives once the window closes), before the writer goroutine starts.
+	if tc, ok := client.(*net.TCPConn); ok {
+		_ = tc.SetWriteBuffer(8192)
+		_ = tc.SetReadBuffer(8192)
 	}
+	// Log the EFFECTIVE kernel buffer sizes for CI triage: the setters are
+	// best-effort (sysctls clamp them) and the kernel doubles the requested
+	// value. net.Conn has no buffer getter, so read the socket options
+	// directly. Triage data, not an assertion.
+	sockBufs := func(c net.Conn) (rcv, snd int) {
+		rcv, snd = -1, -1
+		tc, ok := c.(*net.TCPConn)
+		if !ok {
+			return
+		}
+		if raw, err := tc.SyscallConn(); err == nil {
+			raw.Control(func(fd uintptr) {
+				if v, err := syscall.GetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_RCVBUF); err == nil {
+					rcv = v
+				}
+				if v, err := syscall.GetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_SNDBUF); err == nil {
+					snd = v
+				}
+			})
+		}
+		return
+	}
+	peerRcv, _ := sockBufs(peer)
+	clientRcv, clientSnd := sockBufs(client)
+	t.Logf("socket buffers (effective, kernel-doubled, best-effort): peer rcvbuf=%d | client rcvbuf=%d sndbuf=%d | listener setsockopt err=%v",
+		peerRcv, clientRcv, clientSnd, lctrlErr)
 
 	plain, err := NewPolicy().Make("plain", nil)
 	if err != nil {
@@ -72,8 +117,14 @@ func TestCloseBoundedWithParkedWriter(t *testing.T) {
 	}
 
 	// Park a writer: keep writing large frames from a goroutine until the peer
-	// window fills and a Write blocks inside the socket write. The peer never
-	// reads, so the parked Write stays parked until W1a's deadline releases it.
+	// window fills and a Write blocks inside the deadline-less socket write.
+	// With both buffers capped (W9b) the ~tens-of-KB window fills INSIDE the
+	// first frame's socket write rather than mid-loop — the parked state is
+	// the same B1 scenario W1a bounds (writeMu held by a deadline-less parked
+	// Write; Close arms the socket deadline before waiting on writeMu), so
+	// the park/elapsed/writeDone assertions exercise exactly the same path.
+	// The peer never reads, so the parked Write stays parked until W1a's
+	// deadline releases it.
 	frame := make([]byte, 256<<10) // 256 KiB, well under maxFrame
 	writeDone := make(chan error, 1)
 	go func() {
@@ -118,42 +169,43 @@ func TestCloseBoundedWithParkedWriter(t *testing.T) {
 		t.Fatalf("Close took %s, want <= %s (closeWriteTimeout + slack)", elapsed, limit)
 	}
 
-	// The transport is provably dead: the peer's read drains whatever made it
-	// through the window, then sees EOF or a reset (closing a socket with
-	// unsent/unacked data sends FIN only after the kernel has pushed the
-	// queued send backlog, or RST once it gives up on it). A QUIET read means
-	// the socket stayed open, which is exactly the B1 failure.
+	// The transport is provably dead: the peer drains whatever the kernel
+	// still delivers after close (a socket closed with a full window keeps
+	// pushing its send backlog, then sends FIN — or RST once it gives up),
+	// then sees EOF or a reset. A QUIET read means the socket stayed open,
+	// which is exactly the B1 failure.
 	//
-	// The assertion is idle-based (W9): every Read gets a fresh deadline, so
-	// "transport not closed" means 2 s with NO bytes and NO termination after
-	// the last successful read — data still arriving is drain progress, not a
-	// live transport. A generous overall cap still fails a genuinely-live
-	// transport, and 64 KiB reads keep syscall count low over a multi-MB
-	// backlog.
+	// Two mirror-CI findings shaped this assertion:
 	//
-	// Why (mirror-CI run 44470838255, deterministic on the runner, never in
-	// ~25 default-config local runs): Close() closes the client socket
-	// synchronously, but Linux keeps pushing the queued send backlog after
-	// close and only then sends FIN/RST — with autotuned loopback buffers
-	// that backlog is megabytes. Locally reproduced on 2 pinned cores
-	// (taskset) with 1 MiB frames + a 4 MiB client-side SetWriteBuffer
-	// (the wmem_max ceiling, same default the runner has): ~8 MB is queued
-	// when the writer parks, and the pre-W9 form — ONE fixed 2 s deadline set
-	// before draining — failed 9/40 runs with the exact CI signature
-	// (2.50-2.53 s total = 0.3 s park + ~0.2 s Close + a drain that outlived
-	// the absolute deadline; "slow to drain" mistaken for "still open"). The
-	// idle-based form passed 40/40 under the same pressure with the drain
-	// measured at 1.79-2.05 s (~8.2 MB).
+	// W9 (run 44470838255): the pre-W9 form used ONE fixed 2 s deadline set
+	// before draining, so a multi-MB autotuned backlog that outlived the
+	// absolute deadline read as "still open" (deterministic 2.50 s; locally
+	// reproduced with ~8 MB queued: 9/40 failures with the same signature;
+	// the idle-based form passed 40/40 under identical pressure with the
+	// drain at 1.79-2.05 s). Fix: the assertion is idle-based — every Read
+	// gets a fresh deadline, so "transport not closed" means 2 s with NO
+	// bytes and NO termination after the last successful read; bytes still
+	// arriving are drain progress, not liveness. 64 KiB reads keep the
+	// syscall count low.
 	//
-	// The failure path still dumps full evidence (Close's own error, per-phase
+	// W9b (run 44474583786): the W9 dump proved production Close RIGHT (fd
+	// closed — post-Close probes returned "use of closed network connection";
+	// Close 200 ms; writer released 200 ms) but the closed client socket
+	// dribbled its multi-MB backlog into the peer at ~40 KB/s (145 reads,
+	// 1,213,413 bytes spread over the whole 30.1 s cap, last read err=nil)
+	// via zero-window updates and closed-socket retransmit scheduling —
+	// bytes never idled for 2 s, so the idle detector could not fire and
+	// only the overall cap ended the drain. Conclusion: cap the BACKLOG
+	// (the buffer placement above), do not tune deadlines. With both buffers
+	// capped pre-connect the in-flight total is tens of KB, which drains in
+	// ms even at the runner's trickle rate; the 30 s overall cap stays as
+	// insurance against a genuinely-live transport, not as the primary
+	// defence.
+	//
+	// The failure path dumps full evidence (Close's own error, per-phase
 	// timings, drain stats, and post-Close CLIENT-side probes: a genuinely
-	// closed fd must reject Write with "use of closed network connection"), so
-	// a runner failure with a DIFFERENT signature — e.g. zero bytes and no
-	// FIN/RST for 2 s, meaning the close never reached the kernel or the
-	// packet path went silent — is self-diagnosing. (The SetReadBuffer above
-	// runs after accept and is best-effort load shaping, not asserted on; do
-	// not relocate it unless verified to shrink the queue on both local and
-	// CI runners.)
+	// closed fd must reject Write with "use of closed network connection")
+	// so any further runner signature is self-diagnosing.
 	const (
 		terminalIdleTimeout = 2 * time.Second
 		terminalOverallCap  = 30 * time.Second
