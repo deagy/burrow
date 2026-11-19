@@ -356,31 +356,55 @@ func warnPolicyDowngrade(policy string, explicit bool, w io.Writer) {
 	}
 }
 
-// parseEgressDevice extracts the egress interface from `ip -o route get`
-// output: the token following the "dev" keyword on the first line that has
-// one. Minimal by design (SPEC-Q.md risk 2): an output without a usable dev
-// field is an error, and the up flow aborts before any mutation.
-func parseEgressDevice(out string) (string, error) {
+// egressRoute is the pre-session path to the endpoint: the interface the
+// kernel selects and, for an off-link target, the next hop that route names
+// (empty when the target is on-link). The guard's pin must reproduce both
+// (X3, L3-11): `ip route add <ep>/32 dev <dev>` alone is wrong for an
+// off-link endpoint — the kernel installs the /32 as on-link, ARPs for the
+// endpoint on the egress device, and the transport loses its gateway.
+type egressRoute struct {
+	dev string
+	via string
+}
+
+// parseEgressRoute extracts the egress device and next hop from `ip -o route
+// get` output: the tokens following "dev" and (when present) "via" on the
+// first line that has a dev field. Minimal by design (SPEC-Q.md risk 2): an
+// output without a usable dev field is an error, and the up flow aborts
+// before any mutation.
+func parseEgressRoute(out string) (egressRoute, error) {
 	for _, line := range strings.Split(out, "\n") {
 		fields := strings.Fields(line)
+		r := egressRoute{}
 		for i, f := range fields {
-			if f == "dev" && i+1 < len(fields) {
-				return fields[i+1], nil
+			switch f {
+			case "dev":
+				if i+1 < len(fields) {
+					r.dev = fields[i+1]
+				}
+			case "via":
+				if i+1 < len(fields) {
+					r.via = fields[i+1]
+				}
 			}
 		}
+		if r.dev != "" {
+			return r, nil
+		}
 	}
-	return "", errors.New("no dev <iface> field in route get output")
+	return egressRoute{}, errors.New("no dev <iface> field in route get output")
 }
 
 // defaultEgress is the production egress resolver: it runs
 // `ip -o route get <host>` directly (the runner's apply does not expose
-// command output) and parses the egress interface out of it. The route-get
-// command itself is applied and logged through the runner by the flows, so
-// the operator sees one netconf line for the probe.
-func defaultEgress(ctx context.Context, host string) (string, error) {
+// command output) and parses the egress device and next hop out of it. The
+// route-get command itself is applied and logged through the runner by the
+// flows, so the operator sees one netconf line for the probe.
+func defaultEgress(ctx context.Context, host string) (egressRoute, error) {
+	var r egressRoute
 	path, err := exec.LookPath("ip")
 	if err != nil {
-		return "", errors.New(`up: egress lookup: "ip" not found on PATH`)
+		return r, errors.New(`up: egress lookup: "ip" not found on PATH`)
 	}
 	cctx, cancel := context.WithTimeout(ctx, commandTimeout)
 	defer cancel()
@@ -390,22 +414,13 @@ func defaultEgress(ctx context.Context, host string) (string, error) {
 	c.Stdout = &out
 	c.Stderr = &out
 	if err := c.Run(); err != nil {
-		return "", fmt.Errorf("up: egress lookup for %s failed: ip route get: %w", host, err)
+		return r, fmt.Errorf("up: egress lookup for %s failed: ip route get: %w", host, err)
 	}
-	dev, perr := parseEgressDevice(string(out.bytes()))
+	r, perr := parseEgressRoute(string(out.bytes()))
 	if perr != nil {
-		return "", fmt.Errorf("up: egress lookup for %s: %w", host, perr)
+		return egressRoute{}, fmt.Errorf("up: egress lookup for %s: %w", host, perr)
 	}
-	return dev, nil
-}
-
-// endpointHostFrom returns the host part of a host:port endpoint value.
-func endpointHostFrom(addr string) (string, error) {
-	host, port, err := net.SplitHostPort(addr)
-	if err != nil || host == "" || port == "" {
-		return "", fmt.Errorf("up: endpoint %q is not host:port", addr)
-	}
-	return host, nil
+	return r, nil
 }
 
 // endpointFamilies classifies the host part of an endpoint for the route guard:
@@ -487,11 +502,11 @@ func printDryRunPlan(w io.Writer, plan []netcmd) {
 	}
 }
 
-// egressResolver looks up the pre-session egress interface for the
-// default-route guard. A resolver error is fatal before the device opens:
-// applying a default-route guard without knowing the egress would lock the
-// operator out.
-type egressResolver func(ctx context.Context, host string) (string, error)
+// egressResolver looks up the pre-session egress route (device plus, for an
+// off-link target, next hop) for the default-route guard. A resolver error is
+// fatal before the device opens: applying a default-route guard without
+// knowing the egress would lock the operator out.
+type egressResolver func(ctx context.Context, host string) (egressRoute, error)
 
 // upClient runs the conf-path client flow. The seams let the tests pin the
 // applied-command sequence without root: run is the netconf runner, openDev
@@ -724,12 +739,27 @@ func upClientSession(loop *reconnectLoop, ctx context.Context, cc *clientConf, e
 		}
 	}
 
-	// The endpoint address the default-route guard pins a /32 for.
+	// The endpoint address the default-route guard pins a /32 for. X3
+	// (L3-11): the address the session socket ACTUALLY carries —
+	// c.RemoteAddr() — not the conf string: a port pool dials a selected
+	// port and a DNS endpoint resolves, and the /32 must name the address
+	// the kernel routes the transport to, in the family the socket really
+	// uses. Without a host:port remote address (a unix-domain transport) the
+	// historic conf-string rule applies unchanged.
 	endpoint := ep.addr
 	if endpoint == "" {
 		endpoint = pool[0]
 	}
-	endpointIP, _, herr := net.SplitHostPort(endpoint)
+	endpointIP := ""
+	var herr error
+	if ra := c.RemoteAddr(); ra != nil {
+		if h, _, perr := net.SplitHostPort(ra.String()); perr == nil {
+			endpointIP = h
+		}
+	}
+	if endpointIP == "" {
+		endpointIP, _, herr = net.SplitHostPort(endpoint)
+	}
 	// W6b: the route guard fires whenever a route this client is about to
 	// install would carry the endpoint into the tunnel — not only for the
 	// literal 0.0.0.0/0. A split default (0.0.0.0/1 plus 128.0.0.0/1, the
@@ -754,23 +784,20 @@ func upClientSession(loop *reconnectLoop, ctx context.Context, cc *clientConf, e
 	// runner so it is logged (and printed in dry-run); the value comes from the
 	// resolver, which is never called in dry-run: no command runs there, so the
 	// placeholder stands in.
-	var egress string
+	var egress egressRoute
 	if needsGuard {
-		host, err := endpointHostFrom(endpoint)
-		if err != nil {
-			out.err = err
-			return out
-		}
+		host := endpointIP
 		if err := run.apply([]string{"ip", "-o", "route", "get", host}); err != nil {
 			out.err = fmt.Errorf("up: egress lookup for %s failed: %w", host, err)
 			return out
 		}
 		if dryRun {
-			egress = dryRunEgressPlaceholder
+			egress = egressRoute{dev: dryRunEgressPlaceholder}
 		} else {
-			egress, err = resolveEgress(ctx, host)
-			if err != nil {
-				out.err = err
+			var rerr error
+			egress, rerr = resolveEgress(ctx, host)
+			if rerr != nil {
+				out.err = rerr
 				return out
 			}
 		}
@@ -788,10 +815,18 @@ func upClientSession(loop *reconnectLoop, ctx context.Context, cc *clientConf, e
 		{apply: []string{"ip", "link", "set", name, "up", "mtu", strconv.Itoa(mtu)}},
 	}
 	pinEndpoint := func(dst []netcmd) []netcmd {
-		return append(dst, netcmd{
-			apply: []string{"ip", "route", "add", endpointIP + "/32", "dev", egress},
-			undo:  []string{"ip", "route", "del", endpointIP + "/32", "dev", egress},
-		})
+		// X3 (L3-11): reproduce the kernel's next hop when the endpoint is
+		// off-link; without the via the /32 lands as on-link and the
+		// transport loses its route out of the tunnel.
+		apply := []string{"ip", "route", "add", endpointIP + "/32"}
+		undo := []string{"ip", "route", "del", endpointIP + "/32"}
+		if egress.via != "" {
+			apply = append(apply, "via", egress.via)
+			undo = append(undo, "via", egress.via)
+		}
+		apply = append(apply, "dev", egress.dev)
+		undo = append(undo, "dev", egress.dev)
+		return append(dst, netcmd{apply: apply, undo: undo})
 	}
 	pinned := false
 	for _, p := range routes {
@@ -867,18 +902,23 @@ func upClientSession(loop *reconnectLoop, ctx context.Context, cc *clientConf, e
 			dst = append(dst, netcmd{
 				apply: []string{"ip", "-6", "-o", "route", "get", endpointIP},
 			})
-			egress6 := dryRunEgressPlaceholder
+			egress6 := egressRoute{dev: dryRunEgressPlaceholder}
 			if !dryRun {
-				e6, rerr := resolveEgress(ctx, endpointIP)
+				var rerr error
+				egress6, rerr = resolveEgress(ctx, endpointIP)
 				if rerr != nil {
 					return nil, rerr
 				}
-				egress6 = e6
 			}
-			return append(dst, netcmd{
-				apply: []string{"ip", "-6", "route", "add", endpointIP + "/128", "dev", egress6},
-				undo:  []string{"ip", "-6", "route", "del", endpointIP + "/128", "dev", egress6},
-			}), nil
+			apply := []string{"ip", "-6", "route", "add", endpointIP + "/128"}
+			undo := []string{"ip", "-6", "route", "del", endpointIP + "/128"}
+			if egress6.via != "" {
+				apply = append(apply, "via", egress6.via)
+				undo = append(undo, "via", egress6.via)
+			}
+			apply = append(apply, "dev", egress6.dev)
+			undo = append(undo, "dev", egress6.dev)
+			return append(dst, netcmd{apply: apply, undo: undo}), nil
 		}
 		pinned6 := false
 		for _, p := range routes6 {
@@ -946,7 +986,13 @@ func upClientSession(loop *reconnectLoop, ctx context.Context, cc *clientConf, e
 		return out
 	}
 	name = dev.Name()
-	upDone := cc.tun.upCmd == ""
+	// setupDone records that the up/setup phase was reached AND completed:
+	// the plan applied and, when configured, --up-cmd succeeded. --down-cmd
+	// is the counterpart of that phase and runs only after it (X3, L3-16):
+	// a setup that failed partway (say the first ip command) never reached
+	// the phase, and running the down hook for it tore down state the
+	// operator's script had never brought up.
+	setupDone := false
 	undoWalk := newUndoStack(run)
 	var lc *clientLifecycle
 	var cancelSession context.CancelFunc
@@ -959,7 +1005,11 @@ func upClientSession(loop *reconnectLoop, ctx context.Context, cc *clientConf, e
 		if cancelSession != nil {
 			cancelSession()
 		}
-		if cc.tun.downCmd != "" && upDone {
+		if cc.tun.downCmd != "" && setupDone {
+			// X3 (L4-9): the link still exists here — the forwarder only
+			// stopped packet I/O — so the hook sees the live interface, and
+			// the undo walk below deletes real routes rather than the ghost
+			// of an interface closed at pump end.
 			_ = runHook(stderr, "down", cc.tun.downCmd, name)
 		}
 		before := out.err
@@ -987,8 +1037,8 @@ func upClientSession(loop *reconnectLoop, ctx context.Context, cc *clientConf, e
 			out.err = err
 			return out
 		}
-		upDone = true
 	}
+	setupDone = true
 
 	// Step 8: the Phase P client lifecycle and the packet forwarder, to
 	// session end. The lifecycle's recorded reason classifies the exit (U3):
@@ -1007,7 +1057,11 @@ func upClientSession(loop *reconnectLoop, ctx context.Context, cc *clientConf, e
 	out.stage = stageSession
 	st := packet.NewStream(c)
 	st.SetMTU(mtu)
-	ferr := packet.ForwardClient(sctx, dev, st)
+	// X3 (L4-9): the forwarder's close stops packet I/O but keeps the link
+	// (ioStopCloser), so the session teardown can run --down-cmd and the
+	// route/address undo against a live interface before the device close
+	// destroys it.
+	ferr := packet.ForwardClient(sctx, ioStopCloser{dev}, st)
 	out.err = clientSessionEnd(cc.auth.clientID, lc.Reason(), sctx.Err(), ferr, stderr)
 	out.reason = lc.Reason()
 	return out
@@ -1104,14 +1158,17 @@ func upServer(ctx context.Context, stdin io.Reader, sc *serverConf, stdout, stde
 		return err
 	}
 	name := dev.Name()
-	upDone := sc.tun.upCmd == ""
+	// setupDone records that the [Interface] state applied and, when
+	// configured, --up-cmd succeeded; --down-cmd is its counterpart and runs
+	// only after it (X3, L3-16).
+	setupDone := false
 	var packetSrv *packet.Server
 	undoWalk := newUndoStack(run)
 	// Deferred LIFO teardown: DownCmd first, then the undo walk (addr del,
 	// link down; the server applies no routes), then the packet server,
 	// which closes the device. Teardown errors are logged and never fatal.
 	defer func() {
-		if sc.tun.downCmd != "" && upDone {
+		if sc.tun.downCmd != "" && setupDone {
 			_ = runHook(stderr, "down", sc.tun.downCmd, name)
 		}
 		undoTeardown(stderr, undoWalk, &retErr)
@@ -1132,8 +1189,8 @@ func upServer(ctx context.Context, stdin io.Reader, sc *serverConf, stdout, stde
 		if err := runHook(stderr, "up", sc.tun.upCmd, name); err != nil {
 			return err
 		}
-		upDone = true
 	}
+	setupDone = true
 
 	// dlog is the single serialized stderr writer for the whole daemon, plane
 	// watcher included: one lock for every daemon line.

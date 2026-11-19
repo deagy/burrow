@@ -58,17 +58,27 @@ func open(name string) (*Device, error) {
 	for n < ifnamsiz && req.Name[n] != 0 {
 		n++
 	}
+	openedName := string(req.Name[:n])
+	// X3 (L4-1): capture the identity of the link THIS open created while
+	// the name is still unique. The TUNSETIFF reply leaves ifindex 0 for a
+	// freshly bound tun, so the index is resolved by name with SIOCGIFINDEX.
+	// A lookup failure is not fatal: it leaves ifindex 0 and
+	// Close falls back to the historic name-bound deletion.
+	idx, err := linkIndex(openedName)
+	if err != nil {
+		idx = 0
+	}
 	// os.NewFile takes ownership of fd; from here Close goes through file.Close.
-	return &Device{file: os.NewFile(uintptr(fd), tunDev), name: string(req.Name[:n])}, nil
+	return &Device{file: os.NewFile(uintptr(fd), tunDev), name: openedName, ifindex: idx, keeper: -1}, nil
 }
 
-// fileLocked returns the live device file, or nil once Close has run. The
-// *os.File itself is never swapped, only closed, so the nil check is the only
-// work the lock must do for an operation.
+// fileLocked returns the live device file, or nil once Close (or StopIO) has
+// run. The *os.File itself is never swapped, only closed, so the nil check is
+// the only work the lock must do for an operation.
 func (d *Device) fileLocked() *os.File {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if d.closed {
+	if d.closed || d.ioStopped {
 		return nil
 	}
 	return d.file
@@ -106,8 +116,11 @@ func (d *Device) Write(p []byte) (int, error) {
 	return n, nil
 }
 
-// Close releases the device: it first deletes the interface (RTM_DELLINK), then
-// closes the file descriptor. It is idempotent.
+// Close destroys the interface: it deletes the link (RTM_DELLINK, bound to
+// this device's interface index when the identity was captured at open —
+// X3/L4-1, so a same-name replacement link meanwhile created by someone else
+// is never deleted in its place), then closes every descriptor this device
+// holds (the pump fd, and the StopIO keeper if one exists). It is idempotent.
 //
 // The delete comes first because it is what removes the interface, its addresses
 // and its routes — the behavior every burrow caller wants at session end (the
@@ -116,7 +129,9 @@ func (d *Device) Write(p []byte) (int, error) {
 // poller with os.ErrClosed (the device fd is non-blocking and owned by the
 // runtime poller since W6d), and the poller's fd reference means that wake cannot
 // land on a recycled fd number: the fd is released only once any in-flight
-// syscall returns.
+// syscall returns. After StopIO the pump fd is already gone and the wake has
+// already happened; Close then deletes the link the keeper was holding and
+// releases the keeper.
 func (d *Device) Close() error {
 	d.mu.Lock()
 	if d.closed {
@@ -124,24 +139,88 @@ func (d *Device) Close() error {
 		return nil
 	}
 	d.closed = true
-	f := d.file
+	f := d.file // nil after StopIO
+	keeper := d.keeper
 	d.file = nil
+	d.keeper = -1
 	name := d.name
+	idx := d.ifindex
 	d.mu.Unlock()
 
 	// Best effort: a failed delete (permissions, device already gone) leaves
 	// the fd close below to at least release this process's reference. The
-	// failure is not swallowed (U7): it is joined with the fd-close result so
-	// every caller that closes the device learns the interface survived.
-	dlErr := deleteLink(name)
-	if dlErr != nil {
-		dlErr = fmt.Errorf("tun: interface %s not deleted: %w", name, dlErr)
+	// failure is not swallowed (U7): it is joined with the fd-close results
+	// so every caller that closes the device learns the interface survived.
+	var errs []error
+	if dlErr := deleteLink(name, idx); dlErr != nil {
+		errs = append(errs, fmt.Errorf("tun: interface %s not deleted: %w", name, dlErr))
 	}
-	return errors.Join(dlErr, f.Close())
+	if f != nil {
+		errs = append(errs, f.Close())
+	}
+	if keeper >= 0 {
+		errs = append(errs, syscall.Close(keeper))
+	}
+	return errors.Join(errs...)
 }
 
-// Netlink request building for RTM_DELLINK. The whole request fits one datagram,
-// so the socket stays synchronous with a short receive timeout for the ACK.
+// StopIO closes the descriptor the packet pumps block on — waking them, with
+// later Read/Write returning the same "device closed" error they return after
+// Close — but keeps the network interface itself: the link is held by a
+// duplicate close-on-exec descriptor until Close runs or the process exits.
+// That window is what lets a lifecycle hook (--down-cmd) run against the live
+// interface before the device is destroyed (X3, L4-9/L3-16). StopIO then Close
+// is a split of Close; a second StopIO is a no-op, Close after StopIO deletes
+// the link and releases the keeper, and an abnormal exit drops the keeper
+// (CLOEXEC, process death) so the nonpersistent interface still disappears
+// with the process, preserving the documented down-after-kill -9 semantics.
+//
+// If no duplicate descriptor can be made (fd exhaustion), StopIO degrades to
+// Close's destroy semantics so the pumps still wake, and reports both causes.
+func (d *Device) StopIO() error {
+	d.mu.Lock()
+	if d.closed || d.ioStopped {
+		d.mu.Unlock()
+		return nil
+	}
+	d.ioStopped = true
+	f := d.file
+	d.file = nil
+	name := d.name
+	idx := d.ifindex
+	d.mu.Unlock()
+
+	keeper, kerr := dupCloexec(int(f.Fd()))
+	if kerr != nil {
+		// No reference to hold the interface: delete it here, exactly as
+		// Close would, so no interface outlives the failed StopIO.
+		dlErr := deleteLink(name, idx)
+		if dlErr != nil {
+			dlErr = fmt.Errorf("tun: interface %s not deleted: %w", name, dlErr)
+		}
+		return errors.Join(fmt.Errorf("tun: hold interface %s: %w", name, kerr), dlErr, f.Close())
+	}
+	d.mu.Lock()
+	d.keeper = keeper
+	d.mu.Unlock()
+	return f.Close()
+}
+
+// dupCloexec duplicates fd with the close-on-exec flag set in one syscall
+// (F_DUPFD_CLOEXEC), so a hook child can never inherit the keeper even if it
+// forks before the flag could be set separately (the M12 inheritance rule
+// every burrow descriptor follows).
+func dupCloexec(fd int) (int, error) {
+	n, _, e := syscall.RawSyscall(syscall.SYS_FCNTL, uintptr(fd), uintptr(syscall.F_DUPFD_CLOEXEC), 0)
+	if e != 0 {
+		return 0, e
+	}
+	return int(n), nil
+}
+
+// Netlink request building for RTM_DELLINK, plus the SIOCGIFINDEX identity
+// lookup. Requests fit one datagram; sockets stay synchronous with a short
+// receive timeout for the ACK.
 const (
 	netlinkRoute   = 0  // NETLINK_ROUTE protocol number
 	afNet          = 16 // AF_NET; absent from Linux's syscall const set, value fixed by socket.h
@@ -153,62 +232,133 @@ const (
 	nlmsgHeaderLen = 16
 	ifinfoMsgLen   = 16
 	rtaHeaderLen   = 4
+	// ifiIndexOff is the byte offset of struct ifinfomsg.ifi_index inside an
+	// ifinfomsg: family u8, pad u8, type u16, index i32.
+	ifiIndexOff = 4
 )
 
-// deleteLink sends RTM_DELLINK for the named interface over a NETLINK_ROUTE
-// socket, matching the kernel's name lookup (ifi_index 0 plus IFLA_IFNAME,
-// exactly what "ip link del <name>" sends). ENOENT counts as success: the
-// interface is already gone, which is the requested end state.
-func deleteLink(name string) error {
-	// SOCK_CLOEXEC so the netlink socket, like the device fd, is not inherited
-	// by any `ip`/hook child this process forks (M12).
+// netlinkAsk sends one request datagram over a short-lived NETLINK_ROUTE
+// socket and returns the first response datagram. SOCK_CLOEXEC so the socket,
+// like the device fd, is not inherited by any `ip`/hook child this process
+// forks (M12).
+func netlinkAsk(req []byte) ([]byte, error) {
 	fd, err := syscall.Socket(afNet, syscall.SOCK_RAW|syscall.SOCK_CLOEXEC, netlinkRoute)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer func() { _ = syscall.Close(fd) }()
 	if err := syscall.Bind(fd, &syscall.SockaddrNetlink{Family: afNet}); err != nil {
-		return err
+		return nil, err
 	}
 	tv := syscall.NsecToTimeval(int64(2 * time.Second))
 	if err := syscall.SetsockoptTimeval(fd, syscall.SOL_SOCKET, syscall.SO_RCVTIMEO, &tv); err != nil {
-		return err
+		return nil, err
 	}
+	if err := syscall.Sendto(fd, req, 0, &syscall.SockaddrNetlink{Family: afNet, Pid: 0, Groups: 0}); err != nil {
+		return nil, err
+	}
+	resp := make([]byte, 4096)
+	n, _, err := syscall.Recvfrom(fd, resp, 0)
+	if err != nil {
+		return nil, err
+	}
+	if n < nlmsgHeaderLen+4 {
+		return nil, syscall.EIO
+	}
+	return resp[:n], nil
+}
 
+// netlinkErrno reports the errno carried by an NLMSG_ERROR response, or
+// (0, nil) for an ACK.
+func netlinkErrno(resp []byte) (syscall.Errno, error) {
+	if typ := binary.LittleEndian.Uint16(resp[4:6]); typ == nlmsgError {
+		code := int32(binary.LittleEndian.Uint32(resp[nlmsgHeaderLen:]))
+		if code != 0 {
+			return syscall.Errno(-code), nil
+		}
+	}
+	return 0, nil
+}
+
+// buildLinkNameRequest assembles an RTM_DELLINK datagram for the named
+// interface: nlmsghdr + all-zero ifinfomsg + IFLA_IFNAME, exactly what
+// "ip link del <name>" sends. nlmsghdr is {u32 len; u16 type; u16 flags;
+// u32 seq; u32 pid}: the length is the first field, not the fifth (a zero
+// length is dropped silently).
+func buildLinkNameRequest(typ uint16, name string) []byte {
 	padded := (len(name) + 1 + 3) & ^3
 	buf := make([]byte, nlmsgHeaderLen+ifinfoMsgLen+rtaHeaderLen+padded)
 	copy(buf[nlmsgHeaderLen+ifinfoMsgLen+rtaHeaderLen:], name)
 	buf[nlmsgHeaderLen+ifinfoMsgLen+rtaHeaderLen+padded-1] = 0 // NUL-terminated name
-
-	// nlmsghdr is {u32 len; u16 type; u16 flags; u32 seq; u32 pid}: the length
-	// is the first field, not the fifth (a zero length is dropped silently).
 	binary.LittleEndian.PutUint32(buf[0:], uint32(len(buf)))
-	binary.LittleEndian.PutUint16(buf[4:], rtmDelLink)
+	binary.LittleEndian.PutUint16(buf[4:], typ)
 	binary.LittleEndian.PutUint16(buf[6:], nlmfRequest|nlmfAck)
-	// ifinfomsg is all zeros: ifi_index 0 selects the kernel's name lookup.
 	binary.LittleEndian.PutUint16(buf[nlmsgHeaderLen+ifinfoMsgLen:], uint16(rtaHeaderLen+padded)) // rta_len
 	binary.LittleEndian.PutUint16(buf[nlmsgHeaderLen+ifinfoMsgLen+2:], rtaIfname)                 // rta_type
+	return buf
+}
 
-	if err := syscall.Sendto(fd, buf, 0, &syscall.SockaddrNetlink{Family: afNet, Pid: 0, Groups: 0}); err != nil {
-		return err
+// linkIndex resolves an interface name to its index with SIOCGIFINDEX over
+// an AF_INET datagram socket — the same primitive Go's own net package uses.
+// It runs right after the TUN bind, while the name is unique, and lets
+// Close delete the link by identity (X3, L4-1). Ioctls are answered from the
+// process network namespace, so this is correct in every namespace a daemon
+// runs in. (RTM_GETLINK would work in theory, but this kernel — and this
+// kernel family — answer the request with a bare ACK or ENODEV instead of a
+// link dump, verified empirically; SIOCGIFINDEX does not care.)
+func linkIndex(name string) (int, error) {
+	fd, err := syscall.Socket(syscall.AF_INET, syscall.SOCK_DGRAM|syscall.SOCK_CLOEXEC, 0)
+	if err != nil {
+		return 0, err
 	}
+	defer func() { _ = syscall.Close(fd) }()
+	// struct ifreq for SIOCGIFINDEX: ifr_name[16] at offset 0, the
+	// ifr_ifindex union member (int) at offset 16.
+	var ifr [40]byte
+	copy(ifr[:16], name)
+	if _, _, e := syscall.Syscall(syscall.SYS_IOCTL, uintptr(fd), uintptr(syscall.SIOCGIFINDEX), uintptr(unsafe.Pointer(&ifr[0]))); e != 0 {
+		return 0, e
+	}
+	idx := int(int32(binary.LittleEndian.Uint32(ifr[16:20])))
+	if idx <= 0 {
+		return 0, syscall.ENOENT
+	}
+	return idx, nil
+}
 
-	resp := make([]byte, 4096)
-	n, _, err := syscall.Recvfrom(fd, resp, 0)
+// deleteLink deletes the named interface over RTM_DELLINK. When idx is a
+// known interface index the request carries it and no name, so the kernel
+// deletes THAT link: if the original was deleted out from under this device
+// and the name reused by a different link meanwhile, the replacement survives
+// (the kernel answer of "no such device" counts as success: this device's
+// link is gone, which is the requested end state). With idx 0 the request
+// keeps the historic name lookup.
+func deleteLink(name string, idx int) error {
+	var req []byte
+	if idx != 0 {
+		req = make([]byte, nlmsgHeaderLen+ifinfoMsgLen)
+		binary.LittleEndian.PutUint32(req[0:], uint32(len(req)))
+		binary.LittleEndian.PutUint16(req[4:], rtmDelLink)
+		binary.LittleEndian.PutUint16(req[6:], nlmfRequest|nlmfAck)
+		binary.LittleEndian.PutUint32(req[nlmsgHeaderLen+ifiIndexOff:], uint32(int32(idx)))
+	} else {
+		req = buildLinkNameRequest(rtmDelLink, name)
+	}
+	resp, err := netlinkAsk(req)
 	if err != nil {
 		return err
 	}
-	if n < nlmsgHeaderLen+4 {
-		return syscall.EIO
+	errno, err := netlinkErrno(resp)
+	if err != nil {
+		return err
 	}
-	if typ := binary.LittleEndian.Uint16(resp[4:6]); typ == nlmsgError {
-		code := int32(binary.LittleEndian.Uint32(resp[nlmsgHeaderLen:]))
-		if code == -int32(syscall.ENOENT) {
-			return nil
-		}
-		if code != 0 {
-			return syscall.Errno(-code)
-		}
+	// ENOENT/ENODEV mean this device's link is already gone (the kernel
+	// answers a by-index delete of a dead index with ENODEV), which is the
+	// requested end state. Anything but a clean ACK (errno 0) is a failure;
+	// note syscall.Errno(0) is a non-nil error, so it must not be returned.
+	switch errno {
+	case 0, syscall.ENOENT, syscall.ENODEV:
+		return nil
 	}
-	return nil
+	return errno
 }

@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -246,7 +247,14 @@ func namesTeardown(err, ctxErr error) bool {
 	if ctxErr != nil && errors.Is(err, ctxErr) {
 		return true
 	}
-	return errors.Is(err, io.ErrClosedPipe) || errors.Is(err, net.ErrClosed)
+	// X3 (L4-9): with stop-I/O wake semantics, the forwarder's watchdog closes
+	// the packet fd under a pump still blocked in Read, and os answers that
+	// race with EBADF wrapped as os.ErrClosed. The only os.Files a pump chain
+	// touches are this process's own ends (the TUN char device, stdio), and
+	// those are closed only by teardown, so a chain naming a closed file is
+	// its own close — the same class as the closed pipe and closed socket
+	// above.
+	return errors.Is(err, io.ErrClosedPipe) || errors.Is(err, net.ErrClosed) || errors.Is(err, os.ErrClosed)
 }
 
 // teardownFreeParts returns the parts of a teardown-touched end that teardown

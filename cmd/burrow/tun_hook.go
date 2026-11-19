@@ -90,6 +90,31 @@ func openTunDevice(name string) (tunDevice, error) {
 	return dev, nil
 }
 
+// ioStoppable is implemented by devices whose Close splits into two steps:
+// StopIO wakes the packet pumps (a later Read/Write returns the closed-device
+// error exactly as after Close) while the network interface itself survives
+// until Close destroys it. The real *tun.Device has it; test fakes need not.
+type ioStoppable interface {
+	StopIO() error
+}
+
+// ioStopCloser adapts a tunDevice for packet.ForwardClient so the close it
+// performs at pump end stops packet I/O without destroying the interface:
+// USAGE documents --down-cmd as running before the client closes the TUN,
+// and the session teardown now honors that — the link is deleted only when
+// the teardown closes the wrapped device (X3, L4-9/L3-16). A device without
+// StopIO (a fake) keeps its single-shot Close, which remains the destroy.
+type ioStopCloser struct {
+	tunDevice
+}
+
+func (w ioStopCloser) Close() error {
+	if s, ok := w.tunDevice.(ioStoppable); ok {
+		return s.StopIO()
+	}
+	return w.tunDevice.Close()
+}
+
 // endRW wraps a stream and closes done the first time a Read fails, which is
 // how a session learns that its packet stream ended. It also remembers that
 // first error so the session close line can classify the end (truncation vs

@@ -466,7 +466,10 @@ func runPacketClient(ctx context.Context, c *tunnel.Conn, mtu int, tf *tunFlags,
 	}
 	st := packet.NewStream(c)
 	st.SetMTU(mtu)
-	ferr := packet.ForwardClient(ctx, dev, st)
+	// X3 (L4-9): the forwarder's close stops packet I/O but keeps the link
+	// (ioStopCloser), so --down-cmd runs while the interface still exists and
+	// the device close below is the destroy.
+	ferr := packet.ForwardClient(ctx, ioStopCloser{dev}, st)
 	if tf.downCmd != "" {
 		_ = runHook(stderr, "down", tf.downCmd, dev.Name())
 	}

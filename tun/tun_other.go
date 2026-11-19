@@ -46,3 +46,9 @@ func (d *Device) Close() error {
 	d.closed = true
 	return nil
 }
+
+// StopIO mirrors Close for the non-Linux stub: there is no kernel link to
+// keep, so waking the pumps and destroying the device are the same no-op.
+func (d *Device) StopIO() error {
+	return d.Close()
+}
