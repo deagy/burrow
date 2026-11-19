@@ -14,6 +14,7 @@ import (
 	"math"
 	"net"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/deagy/burrow"
@@ -361,6 +362,89 @@ func (c *Conn) transportState(err error) error {
 	return err
 }
 
+// frameStage names where inside a frame the decoder was working when a
+// transport read failed: the 9-byte header (length + opcode) or the frame
+// body. It is part of the terminal-death message so an operator can tell a
+// peer that died between frames from one that died mid-payload.
+const (
+	frameStageHeader = "header"
+	frameStageBody   = "body"
+)
+
+// terminalTransportDeath reports whether err means the transport itself died,
+// as opposed to merely stalling: the peer's close without an EOF frame
+// (io.EOF), a torn frame (io.ErrUnexpectedEOF), a reset socket
+// (syscall.ECONNRESET — how a killed peer's connection actually dies, with no
+// FIN and no EOF frame), or a closed pipe. Anything else — above all a read
+// deadline — says the stream is slow, not dead.
+func terminalTransportDeath(err error) bool {
+	return errors.Is(err, io.EOF) ||
+		errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, syscall.ECONNRESET) ||
+		errors.Is(err, io.ErrClosedPipe) ||
+		errors.Is(err, net.ErrClosed)
+}
+
+// noteReadFailure turns a transport-read error into the session's terminal
+// truth and returns the error the reader must surface. n/want are the bytes
+// consumed and the bytes requested, so the frame stage survives.
+//
+// D2/D3 (unchanged): a transport end exactly at a frame boundary with no EOF
+// frame is ErrTruncated; a torn mid-frame read is ErrTruncated joined with
+// io.ErrUnexpectedEOF so io.ReadFull callers' partial-record classification
+// stays intact. A peer death outside those two shapes (a reset, a closed
+// pipe) is truncation too — it carries the cause alongside ErrTruncated, plus
+// the frame stage, because "the daemon RST mid-body" and "the session ended
+// cleanly" must never read the same. clientSessionEnd checks ErrTruncated
+// before ErrTransportClosed, so recording the truncation here is what stops
+// our own teardown from reclassifying a peer's violent death as exit 0.
+//
+// Two rules make the decoder honest:
+//   - A read that consumed PART of a frame desynchronized the stream
+//     forever, even when the error itself is a retryable deadline. That
+//     failure is recorded in streamEnd (sticky, naming the stage), so a
+//     later read repeats the decision instead of re-reading the leftover
+//     bytes as a phantom header.
+//   - A deadline that consumed NOTHING left the stream at a frame boundary:
+//     the error passes through untouched and the next read keeps waiting.
+//     This is the liveness timeout every idle session rides; it must never
+//     become terminal.
+//
+// A death that is terminal is also published: kill records it as the fatal
+// error and closes the transport (transportDone), so a Rekey parked on
+// REPLY, or an op queued behind a dead socket, fails now instead of burning
+// its deadline. Errors produced by our own teardown stay ErrTransportClosed
+// (V7 reserves that for local ends, and exit 0 with it).
+//
+// Callers hold readMu, which is the ownership discipline for streamEnd.
+func (c *Conn) noteReadFailure(err error, stage string, n, want int) error {
+	if !terminalTransportDeath(err) && n == 0 {
+		return err
+	}
+	if c.isClosed() {
+		return ErrTransportClosed
+	}
+	var joined error
+	switch {
+	case errors.Is(err, io.EOF):
+		joined = ErrTruncated
+	case errors.Is(err, io.ErrUnexpectedEOF):
+		joined = errors.Join(ErrTruncated, io.ErrUnexpectedEOF)
+	default:
+		if n == 0 {
+			joined = errors.Join(ErrTruncated, err, errors.New("died at a frame boundary"))
+		} else {
+			joined = errors.Join(ErrTruncated, err,
+				fmt.Errorf("partial %s: %d of %d bytes consumed before the transport failed", stage, n, want))
+		}
+	}
+	if c.streamEnd == nil {
+		c.streamEnd = joined
+	}
+	c.kill(joined)
+	return joined
+}
+
 // NewConnWithPolicy builds the session cipher from policy/name/seed and then
 // constructs a Conn whose handshake seed is the same seed. This is the safe
 // constructor: NewConn is low-level and requires the caller to build the cipher
@@ -425,16 +509,13 @@ func (c *Conn) Read(p []byte) (int, error) {
 				c.startControlPump()
 				return 0, io.EOF
 			}
-			// D2 strict close: a transport end at a frame boundary is
-			// io.EOF from the underlying reader with no EOF frame seen, and
-			// a torn mid-frame read is io.ErrUnexpectedEOF. Both are
-			// truncation. The joined io.ErrUnexpectedEOF keeps io.ReadFull
-			// callers' partial-record classification intact.
-			if errors.Is(err, io.EOF) {
-				c.streamEnd = ErrTruncated
-			} else if errors.Is(err, io.ErrUnexpectedEOF) {
-				c.streamEnd = errors.Join(ErrTruncated, io.ErrUnexpectedEOF)
-			}
+			// A terminal transport death is already decided and sticky:
+			// noteReadFailure classified it (D2/D3: a boundary end is
+			// ErrTruncated, a torn frame joins io.ErrUnexpectedEOF), recorded
+			// it in streamEnd, and published it to parked control ops, so
+			// both this Read and the control pump return the same truth.
+			// Anything still unclassified here is a live-session error: a
+			// protocol kill's fatal, or a transport-state race.
 			if c.streamEnd != nil {
 				return 0, c.streamEnd
 			}
@@ -515,8 +596,8 @@ func (c *Conn) readFrameOnce() (int, error) {
 		defer func() { _ = c.nc.SetReadDeadline(time.Time{}) }()
 	}
 	var hdr [9]byte
-	if _, err := io.ReadFull(c.rw, hdr[:]); err != nil {
-		return 0, err
+	if n, err := io.ReadFull(c.rw, hdr[:]); err != nil {
+		return 0, c.noteReadFailure(err, frameStageHeader, n, len(hdr))
 	}
 	length := binary.BigEndian.Uint64(hdr[:8])
 	op := hdr[8]
@@ -540,8 +621,8 @@ func (c *Conn) readFrameOnce() (int, error) {
 			_ = c.nc.SetReadDeadline(time.Now().Add(readTimeout))
 		}
 		ct := make([]byte, length)
-		if _, err := io.ReadFull(c.rw, ct); err != nil {
-			return nil, err
+		if n, err := io.ReadFull(c.rw, ct); err != nil {
+			return nil, c.noteReadFailure(err, frameStageBody, n, len(ct))
 		}
 		c.markRecv()
 		return ct, nil
