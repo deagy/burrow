@@ -427,7 +427,38 @@ var (
 		"clientkeyfile": true, "serverkeyfile": true, "tunqueue": true, "maxclients": true,
 		"shutdowntimeout": true, "rekeymax": true, "idletimeout": true, "statussocket": true,
 	}
+	// tunnelKeys is the shared [Tunnel] section key set (D-W1): transport knobs
+	// that are identical on a client (dial) and a server (serve) conf. It holds
+	// only WriteTimeout today — the per-frame write deadline that --write-timeout
+	// already sets on the flag path, now reachable from conf.
+	tunnelKeys = map[string]bool{
+		"writetimeout": true,
+	}
 )
+
+// applyTunnelSection parses the optional shared [Tunnel] section into shared
+// (D-W1). It is absent in most confs, in which case WriteTimeout keeps its flag
+// default of 0 (disabled). When present, the unknown-key machine applies as to
+// any other section and WriteTimeout is parsed as a duration, the same value
+// --write-timeout feeds. The default stays 0: a bounded Close (W1a) removes the
+// hang regardless, so a finite write deadline remains an explicit operator
+// choice, not a silent policy change.
+func applyTunnelSection(path string, cs *confSections, shared *tunnelFlags) error {
+	tun, ok := cs.get("Tunnel")
+	if !ok {
+		return nil
+	}
+	if err := checkKeys(path, tun, tunnelKeys, "Tunnel"); err != nil {
+		return err
+	}
+	if d, line, ok, derr := getDuration(tun, "WriteTimeout"); ok {
+		if derr != nil {
+			return fmt.Errorf("conf: %s:%d: WriteTimeout %s", path, line, derr)
+		}
+		shared.writeTimeout = d
+	}
+	return nil
+}
 
 // LoadClientConf parses and validates a client (dial) conf.
 func LoadClientConf(path string) (*clientConf, error) {
@@ -458,6 +489,11 @@ func LoadClientConf(path string) (*clientConf, error) {
 		endpoint: &endpointFlags{},
 		life:     &lifecycleFlags{},
 		tun:      &tunFlags{queue: 256},
+	}
+
+	// Optional shared [Tunnel] section (D-W1: WriteTimeout).
+	if err := applyTunnelSection(path, cs, cc.shared); err != nil {
+		return nil, err
 	}
 
 	if err := checkKeys(path, server, serverKeys, "Server"); err != nil {
@@ -649,6 +685,11 @@ func LoadServerConf(path string) (*serverConf, error) {
 		life:     &lifecycleFlags{},
 		tun:      &tunFlags{queue: 256},
 		daemon:   &daemonFlags{},
+	}
+
+	// Optional shared [Tunnel] section (D-W1: WriteTimeout).
+	if err := applyTunnelSection(path, cs, sc.shared); err != nil {
+		return nil, err
 	}
 
 	if err := checkKeys(path, daemon, daemonKeys, "Daemon"); err != nil {
@@ -855,7 +896,7 @@ func LoadServerConf(path string) (*serverConf, error) {
 // Interface/Server/Daemon, so an unknown section is fatal before per-section
 // key validation runs.
 func checkKnownSections(path string, cs *confSections, mode string) error {
-	allowed := map[string]bool{"interface": true, "server": true, "daemon": true}
+	allowed := map[string]bool{"interface": true, "server": true, "daemon": true, "tunnel": true}
 	for _, s := range cs.order {
 		if _, ok := allowed[strings.ToLower(s.name)]; ok {
 			continue
