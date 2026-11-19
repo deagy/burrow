@@ -35,6 +35,7 @@ import (
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -42,7 +43,6 @@ import (
 	"os"
 	"strings"
 	"time"
-	"unicode"
 )
 
 // KeySize is the key length in bits the adapter requests from the KME.
@@ -55,6 +55,13 @@ const KeyLen = KeySize / 8
 
 // maxBodyBytes bounds the response body read from the KME.
 const maxBodyBytes = 1 << 20
+
+// ErrKeyID means a KME key response carried a key ID that is not a UUID, as
+// ETSI GS QKD 004 requires. It is a named value so a caller can branch on it
+// with errors.Is, and its text describes the shape that failed rather than
+// quoting the offending ID: that ID is a KME-controlled string, and an error
+// here is written to logs, to the terminal, and into evidence records (W5b).
+var ErrKeyID = errors.New("etsi: key response holds a key id that is not a uuid")
 
 // Config configures a key management entity client.
 //
@@ -241,40 +248,62 @@ func (k *KME) RequestKey(ctx context.Context) ([]byte, string, error) {
 	return key.Material, key.ID, nil
 }
 
-// kmeErrorBodyMax bounds how much of a non-200 KME error body is read into
-// the returned error (U7): enough to carry a typical JSON problem document,
-// small enough that a hostile body cannot inflate an error line.
+// kmeErrorBodyMax bounds how much of a non-200 KME error body is read at all:
+// enough to hold a typical JSON problem document, small enough that a hostile
+// body cannot inflate an error line or hold the connection.
 const kmeErrorBodyMax = 512
 
-// kmeStatusError builds the error for a non-200 KME response. The KME's own
-// explanation is worth more than the status line alone, so a capped slice of
-// the body is appended, sanitised to a single printable-spaced line (every
-// whitespace run and control byte becomes one space) so it can never forge a
-// fake log line:
-//
-//	qkd: KME <status>: <body>
-//
-// With no body at all the error stops after the status.
-func kmeStatusError(op string, resp *http.Response) error {
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, kmeErrorBodyMax))
-	detail := sanitizeKMEBody(body)
-	if detail == "" {
-		return fmt.Errorf("etsi: %s: qkd: KME %s", op, resp.Status)
-	}
-	return fmt.Errorf("etsi: %s: qkd: KME %s: %s", op, resp.Status, detail)
+// kmeDiagnostic is the only shape the package reads out of a KME error body.
+// ETSI GS QKD 014's REST response object carries a numeric responseCode that
+// mirrors the HTTP status; that code is the sole field the KME contributes to
+// an error message. Every other field — responseDescription, diagnostic, or
+// whatever else a KME chooses to put in the body — is free text the KME
+// controls, and a KME response body is a hostile input here: none of it is
+// repeated back into a log line, terminal output, or an evidence record.
+type kmeDiagnostic struct {
+	ResponseCode *int `json:"responseCode"`
 }
 
-// sanitizeKMEBody collapses every whitespace run and non-printable byte of a
-// KME error body into single spaces and trims the result to one line.
-func sanitizeKMEBody(b []byte) string {
-	mapped := make([]rune, 0, len(b))
-	for _, r := range string(b) {
-		if r == ' ' || unicode.IsSpace(r) || !unicode.IsPrint(r) {
-			r = ' '
-		}
-		mapped = append(mapped, r)
+// kmeStatusError builds the error for a non-200 KME response. The only text it
+// takes from the response is the status line Go itself rendered from the
+// numeric status code; the body is read solely to recover a recognized
+// diagnostic code:
+//
+//	qkd: KME <status>[: response code <n>]
+//
+// A body that is not JSON, is not the recognized shape, does not fit inside
+// kmeErrorBodyMax, or carries no code contributes nothing, and the error stops
+// after the status.
+func kmeStatusError(op string, resp *http.Response) error {
+	status := fmt.Sprintf("etsi: %s: qkd: KME %s", op, resp.Status)
+	if resp.Body == nil {
+		return errors.New(status)
 	}
-	return strings.Join(strings.Fields(string(mapped)), " ")
+	code, ok := kmeDiagnosticCode(resp.Body)
+	if !ok {
+		return errors.New(status)
+	}
+	return fmt.Errorf("%s: response code %d", status, code)
+}
+
+// kmeDiagnosticCode reports the diagnostic code a KME error body carries when
+// the body is the recognized shape. The code has to be a JSON number inside the
+// HTTP status range, so a hostile body can contribute digits and nothing else:
+// a string, a nested object, or a number out of range contributes no text at
+// all.
+func kmeDiagnosticCode(body io.Reader) (int, bool) {
+	data, err := io.ReadAll(io.LimitReader(body, kmeErrorBodyMax))
+	if err != nil {
+		return 0, false
+	}
+	var d kmeDiagnostic
+	if err := json.Unmarshal(data, &d); err != nil || d.ResponseCode == nil {
+		return 0, false
+	}
+	if *d.ResponseCode < 100 || *d.ResponseCode > 599 {
+		return 0, false
+	}
+	return *d.ResponseCode, true
 }
 
 // FetchKey returns the key material the KME holds for keyID.
@@ -419,8 +448,11 @@ func decodeKeyResponse(r io.Reader) (*Key, error) {
 		return nil, fmt.Errorf("etsi: key response holds %d keys, want exactly 1", len(payload.Keys))
 	}
 	entry := payload.Keys[0]
+	// A key ID that is not a UUID is a protocol violation, and the offending
+	// value is text the KME controls: the named error says which shape failed
+	// without quoting it back (W5b).
 	if !isUUID(entry.KeyID) {
-		return nil, fmt.Errorf("etsi: key response holds key id %q, which is not a uuid", entry.KeyID)
+		return nil, ErrKeyID
 	}
 	material, err := base64.StdEncoding.DecodeString(entry.Key)
 	if err != nil {
