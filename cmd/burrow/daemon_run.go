@@ -132,6 +132,14 @@ func (l *lockedWriter) Write(p []byte) (int, error) {
 // the live connections, and the sinks the sessions share.
 type daemonRunner struct {
 	registry *daemon.Registry
+	// maxClients mirrors the registry's session cap (0 = unlimited) so the
+	// packet admission path can refuse a full daemon BEFORE writing the
+	// client's assignment record (X1/L3-3: an over-capacity client gets no
+	// assignment at all). The registry's Add stays the authoritative
+	// admission decision; this is the pre-record pre-check. The conf-path
+	// constructor in up.go leaves it 0 (pre-check off) — the registry still
+	// enforces the cap there.
+	maxClients int
 
 	mu sync.Mutex
 	// conns tracks the closable transport of every session. v1 sessions track a
@@ -385,6 +393,7 @@ func serveDaemonAuth(ctx context.Context, addr string, pool []string, policy, ne
 
 	runner := &daemonRunner{
 		registry:      daemon.NewRegistry(maxClients),
+		maxClients:    maxClients,
 		conns:         make(map[string]io.Closer),
 		policy:        policy,
 		mtu:           mtu,
@@ -408,6 +417,15 @@ func serveDaemonAuth(ctx context.Context, addr string, pool []string, policy, ne
 	// have no plane and leave it nil.
 	var pw *planeWatch
 	if packetMode {
+		// X1 (L4-7 + L3-17-MTU): the assignment record carries the MTU in a
+		// 16-bit field, so packet mode refuses an MTU outside 1..65535 here,
+		// before the device binds: a flag-path server at 65536 used to
+		// advertise 0 (every client rejects) and at 66956 to advertise 1420
+		// while the local stream cap was 65535. The per-session transport-cap
+		// check below still bounds MTU against MaxFrame and overhead.
+		if mtu < 1 || mtu > 65535 {
+			return fmt.Errorf("burrow: --mtu %d out of 1..65535 for --tun (the netinfo MTU field is 16-bit)", mtu)
+		}
 		// Steps 2-4: open the device, run --up-cmd, build the packet server.
 		dev, err := openTunDevice(tf.name)
 		if err != nil {
@@ -590,6 +608,7 @@ func (r *daemonRunner) handlerAuth(nc net.Conn) error {
 	}
 
 	var ss *packet.ServerSession
+	var stream *packet.Stream
 	var ew *endRW
 	// Both ends compose the same rekey binder from the authenticated session
 	// identity: pinned server key fingerprint, client id, and plane mode. The
@@ -597,7 +616,10 @@ func (r *daemonRunner) handlerAuth(nc net.Conn) error {
 	// the handshake, inside openPacketSession and runSession.
 	binder := composeRekeyBinder(sess.ServerKeyFingerprint, sess.ClientID, sess.Mode)
 	if r.packetSrv != nil {
-		ss, ew, err = r.openPacketSession(c, id, remote, sess.ClientID, binder, ring)
+		// Returns the session with its address claim RESERVED (no pumps
+		// running yet): activation waits for the admission decisions below
+		// (X1/L3-3/L4-5).
+		ss, stream, ew, err = r.openPacketSession(c, id, remote, sess.ClientID, binder, ring)
 		if err != nil {
 			return err
 		}
@@ -614,7 +636,9 @@ func (r *daemonRunner) handlerAuth(nc net.Conn) error {
 	}
 	if err := r.registry.Add(session); err != nil {
 		if ss != nil {
-			ss.Detach()
+			// Admission failed: give up the address claim. No pumps ever
+			// ran, so there is nothing to drain — Release, not Detach.
+			ss.Release()
 		}
 		err = errors.Join(err, c.Close()) // U2: a failed close is logged, not dropped
 		r.untrack(id)
@@ -643,7 +667,9 @@ func (r *daemonRunner) handlerAuth(nc net.Conn) error {
 	}); err != nil {
 		r.registry.Remove(id)
 		if ss != nil {
-			ss.Detach()
+			// Evidence failure ends the admission: the claim is given up,
+			// the pumps never started.
+			ss.Release()
 		}
 		// Fold the Close outcome into the logged error (U2): a clean close
 		// changes nothing; a failed one stops vanishing.
@@ -652,6 +678,41 @@ func (r *daemonRunner) handlerAuth(nc net.Conn) error {
 		r.logf("session=%s client=%s policy=%s auth=mlkem-1024 fingerprint=%s state=stopped err=%v\n",
 			id, sess.ClientID, r.policy, sess.ServerKeyFingerprint, err)
 		return err
+	}
+
+	// X1 (L3-3/L4-5): every admission decision has passed — capacity holds
+	// the registry slot, the address claim survived, the evidence is
+	// written — so the session Activates NOW, as the last step before it is
+	// published active. Before this point the session could not have
+	// forwarded a single packet; activation failure (the plane closed under
+	// it) is disposed of exactly like the admission failures above.
+	if ss != nil {
+		// X1 (L4-5): the last revocation decision lands here — after
+		// admission, before the plane starts. A key-ring reload that removed
+		// or rotated this client between the auth-time re-check and now would
+		// otherwise hand a revoked client a live session. The re-check
+		// records the reason and releases the transport; the session is given
+		// up without ever forwarding a packet, with the same evicted line a
+		// pre-admission eviction writes.
+		r.recheckRingAfterRegister(id, sess.ClientID, authKey)
+		if reason := r.evictReason(id); reason != "" {
+			aerr := errors.Join(errors.New("burrow: evicted before activation"), c.Close()) // U2
+			r.registry.Remove(id)
+			ss.Release()
+			r.untrack(id)
+			r.logf("session=%s client=%s remote=%s plane=packets state=evicted err=%s reason=%s\n",
+				id, sess.ClientID, remote, flatErr(aerr), reason)
+			return aerr
+		}
+		if aerr := ss.Activate(stream); aerr != nil {
+			r.registry.Remove(id)
+			ss.Release()
+			aerr = errors.Join(aerr, c.Close()) // U2: a failed close is logged, not dropped
+			r.untrack(id)
+			r.logf("session=%s client=%s policy=%s auth=mlkem-1024 fingerprint=%s state=stopped err=%v\n",
+				id, sess.ClientID, r.policy, sess.ServerKeyFingerprint, aerr)
+			return aerr
+		}
 	}
 
 	// The tracked raw connection is now owned by the session Conn.
@@ -710,6 +771,13 @@ func (r *daemonRunner) handlerAuth(nc net.Conn) error {
 		// including one remembered from an earlier eviction or drain Close,
 		// so a close failure can no longer vanish; it appends at line end.
 		cerr := c.Close()
+		// X1 (L4-6): the completion point. Detach revoked routing and stopped
+		// the pumps; the Close above is what unblocks a read pump parked on
+		// the stream. Wait joins both pumps, behind which the send queue was
+		// retired — every accepted push has reached its one final
+		// disposition (sent or dropped) — so the snapshot below is the final
+		// one and the close line cannot omit a late disposition.
+		ss.Wait()
 		st := ss.Stats()
 		r.untrackSession(id)
 		r.untrack(id)
@@ -746,15 +814,21 @@ func (r *daemonRunner) handlerAuth(nc net.Conn) error {
 	return err
 }
 
-// openPacketSession runs the tunnel handshake of a packet session and claims
-// the client's tun_ip. A duplicate IP is rejected before the --max-clients
-// slot is taken, so a rejected session never consumes a slot. A non-nil
-// binder is the v2 rekey binder, set right after the handshake and before
-// any user traffic. The ring is the session's key-ring snapshot, threaded in
-// from handlerAuth so the tun_ip/tun6_ip lookups read the same generation
-// the session authenticated against, not whatever the holder holds now.
-func (r *daemonRunner) openPacketSession(c *tunnel.Conn, id, remote, clientID string, binder []byte, ring *auth.KeyRing) (*packet.ServerSession, *endRW, error) {
-	fail := func(err error, extra string) (*packet.ServerSession, *endRW, error) {
+// openPacketSession runs the tunnel handshake of a packet session, applies the
+// admission decisions observable before activation, claims (Reserve) the
+// client's tun_ip, and returns the session WITHOUT starting its pumps: the
+// caller (handlerAuth) Activates only after the authoritative admission
+// decisions land — registry cap, evidence write — so a rejected client never
+// forwards a packet and an over-capacity client never even receives its
+// assignment record (X1/L3-3/L4-5, the reserve → decide → activate order).
+// A duplicate IP is rejected by Reserve, before the --max-clients slot is
+// taken, so a rejected session never consumes a slot. A non-nil binder is the
+// v2 rekey binder, set right after the handshake and before any user traffic.
+// The ring is the session's key-ring snapshot, threaded in from handlerAuth so
+// the tun_ip/tun6_ip lookups read the same generation the session
+// authenticated against, not whatever the holder holds now.
+func (r *daemonRunner) openPacketSession(c *tunnel.Conn, id, remote, clientID string, binder []byte, ring *auth.KeyRing) (*packet.ServerSession, *packet.Stream, *endRW, error) {
+	fail := func(err error, extra string) (*packet.ServerSession, *packet.Stream, *endRW, error) {
 		err = errors.Join(err, c.Close()) // U2: a failed close is logged, not dropped
 		r.untrack(id)
 		// W2a (SPEC-W): a session rejected before admission because an
@@ -769,7 +843,7 @@ func (r *daemonRunner) openPacketSession(c *tunnel.Conn, id, remote, clientID st
 		} else {
 			r.logf("session=%s client=%s remote=%s plane=packets state=rejected%s err=%v\n", id, clientID, remote, extra, err)
 		}
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	tunIP, ok := ring.TunIP(clientID)
 	if !ok {
@@ -802,17 +876,35 @@ func (r *daemonRunner) openPacketSession(c *tunnel.Conn, id, remote, clientID st
 		}
 	}
 
+	// X1 (L3-3/L4-5): the capacity decision lands BEFORE the assignment
+	// record is written — an over-capacity client gets no assignment and its
+	// session never reaches the plane. This probe mirrors the registry's own
+	// gate (both read the live-session count against the same cap); the
+	// registry's Add below stays the authoritative admission decision, so a
+	// probe that passes and then loses the race still ends with no packet
+	// delivery — the activation, not the record, is what opens the plane.
+	if r.maxClients > 0 && r.registry.Count() >= r.maxClients {
+		return fail(fmt.Errorf("%w (%d)", daemon.ErrMaxClients, r.maxClients), "")
+	}
+	// X1 (L3-3): a stopping daemon refuses new packet sessions here too —
+	// the drain has begun, and a session that activates into it can only be
+	// force-closed. (stdio sessions keep their existing accept-time gate.)
+	if r.stoppingNow() {
+		return fail(errors.New("burrow: daemon is stopping"), "")
+	}
+
 	// The network-info record is the server's first downlink write: the
 	// client's assigned tun_ip, the interface prefix, and the effective MTU.
-	// It is one sealed data frame, written before Register starts the session
-	// pumps so no downlink packet can precede it. A flag-path server (no conf
-	// Address) sends prefix = 0 (no subnet guidance); a `up`-started daemon
-	// sends the prefix of its conf [Interface].Address. IPv6 is opt-in per
-	// client: the record carries the client's ring tun6_ip (and the daemon's
-	// conf prefix6) only when the daemon's v6 device is enabled AND this
-	// client's ring entry pinned a tun6_ip — otherwise the record stays v6-off
-	// (zero tun6_ip forces prefix6 to 0 so the record is valid). A write
-	// failure ends the session, since it precedes any recoverable state.
+	// It is one sealed data frame, written before the session's pumps can
+	// start (the pumps begin at Activate, after admission) so no downlink
+	// packet can precede it. A flag-path server (no conf Address) sends
+	// prefix = 0 (no subnet guidance); a `up`-started daemon sends the prefix
+	// of its conf [Interface].Address. IPv6 is opt-in per client: the record
+	// carries the client's ring tun6_ip (and the daemon's conf prefix6) only
+	// when the daemon's v6 device is enabled AND this client's ring entry
+	// pinned a tun6_ip — otherwise the record stays v6-off (zero tun6_ip
+	// forces prefix6 to 0 so the record is valid). A write failure ends the
+	// session, since it precedes any recoverable state.
 	var tun6 netip.Addr
 	var prefix6 int
 	if r.tun6 {
@@ -828,14 +920,18 @@ func (r *daemonRunner) openPacketSession(c *tunnel.Conn, id, remote, clientID st
 	ew := newEndRW(c)
 	stream := packet.NewStream(ew)
 	stream.SetMTU(r.mtu)
-	ss, err := r.packetSrv.Register(clientID, tunIP, tun6, stream)
+	// Claim the addresses without activating: the duplicate-IP decision
+	// lives here (the pinned shape: the client has received the record by
+	// now, and its dial sees the close after it). The caller Activates once
+	// admission completes.
+	ss, err := r.packetSrv.Reserve(clientID, tunIP, tun6)
 	if err != nil {
 		if errors.Is(err, packet.ErrDuplicate) {
 			return fail(err, " reason=duplicate-ip")
 		}
 		return fail(err, "")
 	}
-	return ss, ew, nil
+	return ss, stream, ew, nil
 }
 
 // runSession runs the per-connection stdio logic of a daemon session:
@@ -987,6 +1083,16 @@ func (r *daemonRunner) untrack(id string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	delete(r.conns, id)
+}
+
+// stoppingNow reports whether the daemon has begun its shutdown (stopAccepting
+// has run). The packet admission path consults it so a session that is still
+// mid-handshake when the drain starts refuses to activate into it (X1/L3-3
+// decide set: cap / duplicate-IP / stopping / eviction re-check).
+func (r *daemonRunner) stoppingNow() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.stopping
 }
 
 // stopAccepting marks the daemon as draining so a connection that arrives

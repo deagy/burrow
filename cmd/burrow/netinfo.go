@@ -18,9 +18,9 @@ import (
 // (cmd/burrow), stdlib-only, and adds no new public API to tunnel or packet.
 //
 // The record is an ordinary sealed data frame on the tunnel.Conn, written with
-// one Write call before packet.Server.Register starts the session pumps and
-// consumed with io.ReadFull before packet.ForwardClient starts. The packet
-// codec and its zero-length-is-violation rule are untouched.
+// one Write call before the session is activated and consumed with
+// io.ReadFull before packet.ForwardClient starts. The packet codec and its
+// zero-length-is-violation rule are untouched.
 //
 // The record shipped as a 10-byte IPv4-only v1 codec in Phase Q and was
 // amended in place to version 0x02 (28 bytes) by Phase S: the decoder accepts
@@ -99,26 +99,38 @@ func encodeNetinfo(rec netinfoRecord) []byte {
 	return buf[:]
 }
 
-// decodeNetinfo reads a full record from r and validates it. A clean EOF before
-// a full record maps to errNetinfoClosed; a partial record then EOF is a
-// truncated-frame error; any other read error is surfaced as-is. Validation
-// order: version, reserved, prefix, prefix6 range, prefix6-without-assignment,
-// mtu, tun_ip.
+// decodeNetinfo reads a full record from r and validates it. The version byte
+// is read and checked FIRST (X1/L4-8): a real 10-byte v1 record (the Phase Q
+// width) is refused as soon as its first byte is in hand, without waiting for
+// bytes a v1 writer never sends — the pre-fix reader blocked on the 28-byte
+// ReadFull and hung whenever the writer kept the connection open. The record
+// width only matters once the version is known to be 0x02.
+//
+// A clean EOF before any byte of the record maps to errNetinfoClosed; a
+// partial v2 record then EOF is a truncated-frame error; any other read error
+// is surfaced as-is. Validation order: version (pre-width), reserved,
+// prefix, prefix6 range, prefix6-without-assignment, mtu, tun_ip.
 func decodeNetinfo(r io.Reader) (netinfoRecord, error) {
 	var buf [netinfoLen]byte
-	n, err := io.ReadFull(r, buf[:])
-	switch {
-	case err == nil:
-		// full record; validate below
-	case errors.Is(err, io.EOF):
-		return netinfoRecord{}, fmt.Errorf("%w", errNetinfoClosed)
-	case errors.Is(err, io.ErrUnexpectedEOF):
-		return netinfoRecord{}, fmt.Errorf("netinfo: truncated record (got %d of %d bytes)", n, netinfoLen)
-	default:
+	if _, err := io.ReadFull(r, buf[:1]); err != nil {
+		if errors.Is(err, io.EOF) {
+			return netinfoRecord{}, fmt.Errorf("%w", errNetinfoClosed)
+		}
 		return netinfoRecord{}, fmt.Errorf("netinfo: read record: %w", err)
 	}
-	var rec netinfoRecord
-	rec.version = buf[0]
+	rec := netinfoRecord{version: buf[0]}
+	if rec.version != netinfoVersion {
+		return netinfoRecord{}, fmt.Errorf("netinfo: unsupported version %d", rec.version)
+	}
+	n, err := io.ReadFull(r, buf[1:])
+	if err != nil {
+		switch {
+		case errors.Is(err, io.ErrUnexpectedEOF), errors.Is(err, io.EOF):
+			return netinfoRecord{}, fmt.Errorf("netinfo: truncated record (got %d of %d bytes)", n+1, netinfoLen)
+		default:
+			return netinfoRecord{}, fmt.Errorf("netinfo: read record: %w", err)
+		}
+	}
 	rec.tunIP = netip.AddrFrom4([4]byte{buf[1], buf[2], buf[3], buf[4]})
 	rec.prefix = int(buf[5])
 	rec.mtu = int(binary.BigEndian.Uint16(buf[6:8]))
@@ -130,9 +142,6 @@ func decodeNetinfo(r io.Reader) (netinfoRecord, error) {
 	rec.prefix6 = int(buf[24])
 	rec.reserved = int(buf[25])<<16 | int(buf[26])<<8 | int(buf[27])
 
-	if rec.version != netinfoVersion {
-		return netinfoRecord{}, fmt.Errorf("netinfo: unsupported version %d", rec.version)
-	}
 	if rec.reserved != 0 {
 		return netinfoRecord{}, fmt.Errorf("%w: got %d", errNetinfoReserved, rec.reserved)
 	}
@@ -158,9 +167,18 @@ func decodeNetinfo(r io.Reader) (netinfoRecord, error) {
 // writeNetinfoRecord writes the record for one session as a single sealed data
 // frame on c: version 0x02, the assigned v4 and v6 addresses (ip6 zero means
 // v6 off), the flag-path/server prefixes, and the effective MTU. It is the
-// server's first downlink write, before Register starts the session pumps. A
-// write failure is surfaced (session death).
+// server's first downlink write, before the session is activated so no
+// downlink packet can precede it. A write failure is surfaced (session death).
+//
+// X1 (L4-7): the MTU rides a 16-bit field, so a value outside 1..65535 is
+// refused here instead of silently wrapping (65536 advertising 0, 66956
+// advertising 1420). The daemon's packet-mode startup pre-binds the same
+// bound; this guard makes the record itself the last line of defence for
+// every caller, including the conf path.
 func writeNetinfoRecord(c *tunnel.Conn, ip, ip6 netip.Addr, prefix, prefix6, mtu int) error {
+	if mtu < 1 || mtu > 65535 {
+		return fmt.Errorf("%w: %d", errNetinfoMTU, mtu)
+	}
 	rec := netinfoRecord{version: netinfoVersion, tunIP: ip, tun6: ip6, prefix: prefix, prefix6: prefix6, mtu: mtu, reserved: 0}
 	_, err := c.Write(encodeNetinfo(rec))
 	return err
