@@ -600,6 +600,14 @@ func runTunnel(ctx context.Context, mode string, shared *tunnelFlags, ep *endpoi
 		if df.statusSocket != "" && !df.daemon {
 			return fmt.Errorf("burrow: --status-socket requires --daemon")
 		}
+		// D-W5: a daemon must keep its pre-auth bound. --auth-timeout 0 is
+		// legal on a one-shot stdio serve/dial (it means "no idle bound") but
+		// leaves an accept flood unbounded in daemon mode, so it is refused by
+		// name here; serveDaemonAuth repeats the refusal as a conf-path
+		// backstop with identical text.
+		if df.daemon && shared.authTimeout == 0 {
+			return errors.New(authTimeoutZeroDaemonMsg)
+		}
 	}
 
 	// A port pool is a TCP transport feature and is mutually exclusive with

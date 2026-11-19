@@ -158,7 +158,12 @@ type daemonRunner struct {
 	// proof. It is secret and never logged (only its fingerprint is).
 	serverKeySeed []byte
 	authTimeout   time.Duration
-	evidenceFile  string
+	// admission bounds the number of concurrent pre-auth (pre-registry-
+	// admission) handshakes a daemon runs (SPEC-W D-W5): past its cap a fresh
+	// connection is refused before its keygen, so an unauthenticated flood
+	// cannot spend a goroutine + fd + ML-KEM keygen per accept beyond the bound.
+	admission    *handshakeAdmission
+	evidenceFile string
 	// lf carries the v2 lifecycle policy (--rekey-max, --idle-timeout).
 	// Every v2 session monitor reads it; v1 sessions never see it.
 	lf *lifecycleFlags
@@ -343,6 +348,13 @@ func serveDaemonAuth(ctx context.Context, addr string, pool []string, policy, ne
 	// cancel the parent and take the same path.
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	// D-W5 backstop: a daemon with --auth-timeout 0 has no bound on a stalled
+	// pre-auth handshake. The CLI validator already refuses the flag path; this
+	// also covers the conf path and any future caller. (The conf `up` path
+	// coerces 0 to a default before reaching here, so it never trips.)
+	if authTimeout == 0 {
+		return errors.New(authTimeoutZeroDaemonMsg)
+	}
 	keyRing, ringSHA, err := loadKeyRingHashed(clientKeyFile)
 	if err != nil {
 		return err
@@ -381,6 +393,7 @@ func serveDaemonAuth(ctx context.Context, addr string, pool []string, policy, ne
 		keyRing:       newKeyRingHolder(keyRing, clientKeyFile, ringSHA),
 		serverKeySeed: serverKeySeed,
 		authTimeout:   authTimeout,
+		admission:     newHandshakeAdmission(maxClients),
 		evidenceFile:  evidenceFile,
 		lf:            lf,
 		statusSocket:  statusSocket,
@@ -486,6 +499,19 @@ func (r *daemonRunner) handlerAuth(nc net.Conn) error {
 	if ra := nc.RemoteAddr(); ra != nil {
 		remote = ra.String()
 	}
+	// D-W5 pre-auth admission gate: take a handshake slot BEFORE any keygen
+	// (auth.ServerEstablish below). If the budget is full, refuse now — log the
+	// counted overloaded= line, close, and return without spending a keygen.
+	// The slot is released the moment the session is admitted to the registry
+	// (maxClients then bounds it); every early return path releases via the
+	// deferred call.
+	releaseHandshake, ok := r.admission.acquire()
+	if !ok {
+		_ = nc.Close()
+		r.logOverloaded(id, remote)
+		return nil
+	}
+	defer releaseHandshake()
 	r.track(id, nc)
 
 	plane := ""
@@ -596,6 +622,11 @@ func (r *daemonRunner) handlerAuth(nc net.Conn) error {
 			id, sess.ClientID, remote, r.policy, sess.ServerKeyFingerprint, err)
 		return err
 	}
+	// Admitted: the registry now bounds this session (maxClients), so it no
+	// longer needs a pre-auth handshake slot. Releasing here (idempotent with
+	// the deferred call) frees the budget for the next flood arrival the moment
+	// a handshake graduates to an active session.
+	releaseHandshake()
 
 	// Record the admitted v2 session. The record carries provenance only and
 	// never the derived seed.
