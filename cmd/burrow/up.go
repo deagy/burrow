@@ -1032,6 +1032,7 @@ func upServer(ctx context.Context, stdin io.Reader, sc *serverConf, stdout, stde
 		keyRing:       newKeyRingHolder(keyRing, sc.auth.clientKeyFile, ringSHA),
 		serverKeySeed: serverKeySeed,
 		authTimeout:   authTimeout,
+		admission:     newHandshakeAdmission(sc.daemon.maxClients),
 		evidenceFile:  sc.shared.evidenceFile,
 		lf:            sc.life,
 		prefix:        sc.address.Bits(),

@@ -70,8 +70,14 @@ func newHandshakeAdmission(maxClients int) *handshakeAdmission {
 // acquire takes one handshake slot without blocking. ok is false when the
 // budget is already full, in which case the caller must refuse the connection.
 // On success it returns an idempotent release func; calling it more than once
-// frees the slot exactly once.
+// frees the slot exactly once. A nil receiver (a hand-wired daemonRunner built
+// without an admission budget — e.g. a white-box test) reports unlimited and
+// returns a no-op release, so such a runner behaves exactly as it did before
+// the budget existed.
 func (h *handshakeAdmission) acquire() (release func(), ok bool) {
+	if h == nil {
+		return func() {}, true
+	}
 	select {
 	case h.sem <- struct{}{}:
 		h.held.Add(1)
