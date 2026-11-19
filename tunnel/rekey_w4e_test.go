@@ -290,6 +290,31 @@ func TestRekeyUsesPinnedRegistryKey(t *testing.T) {
 		time.Sleep(5 * time.Millisecond)
 	}
 
+	// Join the responder's one-shot REPLY writer before touching its send
+	// cipher. That writer performs the send switch INSIDE writeMu and AFTER
+	// the REPLY flush, on its own goroutine: wire causality orders the
+	// switch before CONFIRM on the wire, but the CONFIRM path that publishes
+	// the epoch runs on the reader goroutine and never waits for it, so the
+	// epoch says nothing about the switch having completed. The writer's
+	// resetSendKeyStats is its last act under statsMu, so a zeroed sealed
+	// window is the observable proof it finished — and it gives the field
+	// read below its happens-before chain (reading the live field directly
+	// is the data race -race caught in the gate's count=100 soak).
+	deadline = time.Now().Add(rawPeerWait)
+	for c2.FramesSealedSinceKey() != 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("responder REPLY writer never completed its send switch")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	// Read the server's send cipher under writeMu: the production invariant
+	// is that sendCipher is only ever touched while writeMu is held, and a
+	// test reading it must honour the same discipline.
+	c2.writeMu.Lock()
+	serverSend := c2.sendCipher
+	c2.writeMu.Unlock()
+
 	// Every cipher that survived the rekey must still be the pinned custom
 	// constructor's product. Resolving the policy by cipher.Name() builds a
 	// plain built-in aesgcm here — a silent implementation swap.
@@ -299,7 +324,7 @@ func TestRekeyUsesPinnedRegistryKey(t *testing.T) {
 	}{
 		{"client send", c1.sendCipher},
 		{"client recv", c1.recvCipher},
-		{"server send", c2.sendCipher},
+		{"server send", serverSend},
 		{"server recv", c2.recvCipher},
 	} {
 		if _, ok := tc.cipher.(*pinnedCipher); !ok {
