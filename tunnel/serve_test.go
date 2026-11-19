@@ -27,27 +27,46 @@ const (
 	servePortCount = 100
 )
 
+// servePortCounter drives serveFreeAddresses. One counter walks the whole
+// private range so concurrent callers are never handed the same port twice:
+// the walk-from-servePortBase this replaced gave every caller the same first
+// free port, so two callers could both probe it while it was still free and
+// then race to bind it — under `make fuzz` the fuzz engine runs the suite
+// concurrently and TestServePoolCancellationClosesEveryAcceptedConn failed
+// with "listen tcp 127.0.0.1:20000: bind: address already in use". The
+// counter is the same allocation pattern cmd/burrow's reserveAddr uses.
+var servePortCounter int32
+
 // serveFreeAddresses returns n distinct free addresses from the private port
 // range. Each address is probed with a listener that is closed immediately so
 // the serve loop can bind it itself.
 func serveFreeAddresses(t *testing.T, n int) []string {
 	t.Helper()
 	addrs := make([]string, 0, n)
-	for port := servePortBase; len(addrs) < n && port < servePortBase+servePortCount; port++ {
-		addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
-		ln, err := net.Listen("tcp", addr)
-		if err != nil {
-			// The port is taken (by a leftover listener of an earlier test,
-			// for instance); try the next one.
-			continue
+	for len(addrs) < n {
+		var addr string
+		for attempt := 0; ; attempt++ {
+			if attempt >= servePortCount {
+				t.Fatalf("no free address in the private port range %d-%d after %d calls",
+					servePortBase, servePortBase+servePortCount-1, len(addrs))
+			}
+			port := servePortBase + int(atomic.AddInt32(&servePortCounter, 1)%int32(servePortCount))
+			addr = net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
+			ln, err := net.Listen("tcp", addr)
+			if err != nil {
+				// The port is taken (by a leftover listener of an earlier test,
+				// for instance); try the next one.
+				continue
+			}
+			if err := ln.Close(); err != nil {
+				t.Fatalf("close probe listener %s: %v", addr, err)
+			}
+			break
 		}
-		if err := ln.Close(); err != nil {
-			t.Fatalf("close probe listener %s: %v", addr, err)
-		}
+		// Brief pause so a departing socket is out of the way before the
+		// caller binds it, as in cmd/burrow's reserveAddr.
+		time.Sleep(20 * time.Millisecond)
 		addrs = append(addrs, addr)
-	}
-	if len(addrs) < n {
-		t.Fatalf("only %d free addresses in the private port range, want %d", len(addrs), n)
 	}
 	return addrs
 }

@@ -19,7 +19,7 @@ import (
 func TestDialTunRequiresPin(t *testing.T) {
 	dir := t.TempDir()
 	alice := makeTestIdentity(t, dir, "alice")
-	addr := reserveAddr(t, 21000)
+	addr := reserveAddr(t, phaseWBase)
 
 	err := runContext(context.Background(), []string{"dial", "--addr", addr, "--net", "tcp",
 		"--client-id", "alice", "--identity-file", alice.seedPath, "--tun", "cli0"},
@@ -46,7 +46,7 @@ func TestDialTunRequiresPin(t *testing.T) {
 func TestDialTunInsecureUnpinnedProceeds(t *testing.T) {
 	dir := t.TempDir()
 	alice := makeTestIdentity(t, dir, "alice")
-	addr := reserveAddr(t, 21000)
+	addr := reserveAddr(t, phaseWBase)
 
 	err := runContext(context.Background(), []string{"dial", "--addr", addr, "--net", "tcp",
 		"--client-id", "alice", "--identity-file", alice.seedPath, "--tun", "cli0", "--insecure-unpinned"},
@@ -68,7 +68,7 @@ func TestDialTunPinnedProceeds(t *testing.T) {
 	dir := t.TempDir()
 	alice := makeTestIdentity(t, dir, "alice")
 	sk := makeTestServerKey(t, dir)
-	addr := reserveAddr(t, 21000)
+	addr := reserveAddr(t, phaseWBase)
 
 	err := runContext(context.Background(), []string{"dial", "--addr", addr, "--net", "tcp",
 		"--client-id", "alice", "--identity-file", alice.seedPath, "--tun", "cli0", "--server-key", sk.pubPath},
@@ -87,7 +87,7 @@ func TestDialTunPinnedProceeds(t *testing.T) {
 func TestStdioDialUnpinnedUnchanged(t *testing.T) {
 	dir := t.TempDir()
 	alice := makeTestIdentity(t, dir, "alice")
-	addr := reserveAddr(t, 21000)
+	addr := reserveAddr(t, phaseWBase)
 
 	err := runContext(context.Background(), []string{"dial", "--addr", addr, "--net", "tcp",
 		"--client-id", "alice", "--identity-file", alice.seedPath},
@@ -114,7 +114,7 @@ func TestDialTunInsecureUnpinnedLine(t *testing.T) {
 	writeClientsFile(t, clients, alice)
 	sk := makeTestServerKey(t, dir)
 
-	addr := reserveAddr(t, 21000)
+	addr := reserveAddr(t, phaseWBase)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -164,7 +164,7 @@ func TestDialTunPinnedMatrix(t *testing.T) {
 	srv, cli := newFakeTun("srv0"), newFakeTun("cli0")
 	installFakeTuns(t, srv, cli)
 
-	addr := reserveAddr(t, 21000)
+	addr := reserveAddr(t, phaseWBase)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	dstderr := &safeBuffer{}

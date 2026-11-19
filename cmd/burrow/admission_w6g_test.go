@@ -220,8 +220,9 @@ func TestW6gAuthTimeoutZeroInDaemon(t *testing.T) {
 	writeClientsFile(t, clients, alice)
 
 	t.Run("daemon refuses auth-timeout 0", func(t *testing.T) {
+		addr := reserveAddr(t, phaseWBase)
 		err := runContext(context.Background(), []string{
-			"serve", "--daemon", "--addr", "127.0.0.1:21310",
+			"serve", "--daemon", "--addr", addr,
 			"--client-key-file", clients, "--auth-timeout", "0",
 		}, strings.NewReader(""), &safeBuffer{}, &safeBuffer{})
 		if err == nil || !strings.Contains(err.Error(), authTimeoutZeroDaemonMsg) {
@@ -232,8 +233,9 @@ func TestW6gAuthTimeoutZeroInDaemon(t *testing.T) {
 	t.Run("one-shot stdio serve keeps auth-timeout 0 legal", func(t *testing.T) {
 		// A one-shot stdio serve with --auth-timeout 0 and no seed must fail on
 		// the later seed requirement, proving it was NOT refused for auth-timeout.
+		addr := reserveAddr(t, phaseWBase)
 		err := runContext(context.Background(), []string{
-			"serve", "--addr", "127.0.0.1:21311", "--auth-timeout", "0",
+			"serve", "--addr", addr, "--auth-timeout", "0",
 		}, strings.NewReader(""), &safeBuffer{}, &safeBuffer{})
 		if err == nil {
 			t.Fatal("expected the seed-required refusal, got nil (would hang otherwise)")
