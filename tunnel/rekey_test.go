@@ -276,20 +276,22 @@ func rawHandshakeInitiator(w io.ReadWriter, seed []byte) error {
 
 // craftRekeyInit seals a raw INIT (opRekey, subtype 0) at the given epoch
 // under the initiator-role aesgcm cipher built from seed. It returns the
-// framed bytes and the ephemeral decapsulation key the fake peer would hold.
-func craftRekeyInit(epoch uint32, seed []byte) ([]byte, *mlkem.DecapsulationKey1024, error) {
+// framed bytes, the ephemeral decapsulation key the fake peer would hold, and
+// the sealed plaintext (so a fake that continues the exchange can recover
+// nonceI and the kem public key without re-parsing its own frame).
+func craftRekeyInit(epoch uint32, seed []byte) ([]byte, *mlkem.DecapsulationKey1024, []byte, error) {
 	p := NewPolicy()
 	cipher, err := p.MakeFor("aesgcm", seed, true)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	dk, err := mlkem.GenerateKey1024()
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	nonceI := make([]byte, rekeyNonceSize)
 	if _, err := rand.Read(nonceI); err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	pt := make([]byte, 0, rekeyMsgInitSize)
 	pt = append(pt, rekeySubInit)
@@ -305,9 +307,9 @@ func craftRekeyInit(epoch uint32, seed []byte) ([]byte, *mlkem.DecapsulationKey1
 	hdr[8] = opRekey
 	ct, err := cipher.Encrypt(pt, hdr[:])
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
-	return append(hdr[:], ct...), dk, nil
+	return append(hdr[:], ct...), dk, pt, nil
 }
 
 // craftControlFrame seals an arbitrary payload under the initiator-role
@@ -706,7 +708,7 @@ func TestRekeyStaleEpoch(t *testing.T) {
 	seed := []byte("test-seed-42")
 	for _, ep := range []uint32{1, 99} {
 		c2, frames, w, cleanup := serverFacingFakeInitiator(t, seed)
-		raw, _, err := craftRekeyInit(ep, seed)
+		raw, _, _, err := craftRekeyInit(ep, seed)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -729,11 +731,11 @@ func TestRekeyDuplicateInit(t *testing.T) {
 	c2, frames, w, cleanup := serverFacingFakeInitiator(t, seed)
 	defer cleanup()
 
-	raw1, _, err := craftRekeyInit(0, seed)
+	raw1, _, _, err := craftRekeyInit(0, seed)
 	if err != nil {
 		t.Fatal(err)
 	}
-	raw2, _, err := craftRekeyInit(0, seed)
+	raw2, _, _, err := craftRekeyInit(0, seed)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -805,46 +807,140 @@ func TestRekeyBadProof(t *testing.T) {
 	}
 }
 
+// TestRekeyWrongProofI drives the REAL responder's CONFIRM verification: a
+// fake rekey initiator completes INIT/REPLY against a real Conn, then sends a
+// CONFIRM whose proofI is wrong. handleRekeyConfirm's proof comparison must
+// fail closed — sticky ErrProtocol, epoch unchanged, transport closed. The
+// assertions observe the production Conn only; deleting the hmac.Equal check
+// in handleRekeyConfirm makes this test fail (mutation-pinned, W4a).
 func TestRekeyWrongProofI(t *testing.T) {
-	// Corrupt proofI in the CONFIRM: the fake peer's CONFIRM verification
-	// must fail closed while the initiator's own Rekey (correct proofs)
-	// succeeded.
 	seed := []byte("test-seed-42")
-	l, r := net.Pipe()
-	defer l.Close()
-	defer r.Close()
+	c2, frames, w, cleanup := serverFacingFakeInitiator(t, seed)
+	defer cleanup()
 
-	p := NewPolicy()
-	c1, err := NewConnWithPolicy(l, p, "aesgcm", seed, false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	fakeErrCh := make(chan error, 1)
-	go func() {
-		if err := rawHandshakeInitiator(r, seed); err != nil {
-			fakeErrCh <- err
-			return
+	fakeDone := make(chan error, 1)
+	go func() { fakeDone <- driveFakeRekeyInitiator(w, seed, true) }()
+
+	select {
+	case res := <-frames:
+		if !errors.Is(res.err, ErrProtocol) {
+			t.Fatalf("responder session end = %v, want sticky ErrProtocol", res.err)
 		}
-		fakeErrCh <- serveFakeInitiator(r, seed, fakeOpts{corruptConfirmProof: true})
-	}()
-	if err := c1.Handshake(); err != nil {
-		t.Fatalf("server handshake: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("responder did not fail closed on a wrong proofI")
 	}
-	pumpReads(c1, make(chan pumpResult, 1))
+	if ep := c2.KeyEpoch(); ep != 0 {
+		t.Fatalf("epoch = %d after a rejected CONFIRM, want 0 (nothing published)", ep)
+	}
+	if !c2.isClosed() {
+		t.Fatal("transport still open after a rejected CONFIRM proof")
+	}
+	select {
+	case err := <-fakeDone:
+		if err != nil {
+			t.Fatalf("fake rekey initiator: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("fake rekey initiator did not observe the transport close")
+	}
+}
 
-	rekeyErr := make(chan error, 1)
-	go func() { rekeyErr <- c1.Rekey(context.Background()) }()
+// driveFakeRekeyInitiator plays the rekey INITIATOR half of the exchange over
+// rw against a real, handshaken server Conn (the tunnel-handshake server, so
+// the real code path under test is the responder's: handleRekeyInit dispatch,
+// REPLY writer, handleRekeyConfirm). It sends a well-formed INIT at epoch 0,
+// opens the real REPLY and verifies proofR itself (so any failure it returns
+// names the fake, not production), then writes CONFIRM — flipping one proofI
+// byte when flipProofI — and finally reports how the transport ended: a nil
+// return means the real Conn closed it, which is the fail-closed outcome.
+func driveFakeRekeyInitiator(rw net.Conn, seed []byte, flipProofI bool) error {
+	p := NewPolicy()
+	// aesgcm is role-neutral (MakeFor delegates to Make), so one cipher
+	// object seals the fake's frames and opens the server's replies.
+	cipher, err := p.MakeFor("aesgcm", seed, true)
+	if err != nil {
+		return err
+	}
+	initFrame, dk, initPT, err := craftRekeyInit(0, seed)
+	if err != nil {
+		return err
+	}
+	nonceI := append([]byte(nil), initPT[1+4+kem1024KeySize:rekeyMsgInitSize]...)
+	kemPub := dk.EncapsulationKey().Bytes()
+	if _, err := rw.Write(initFrame); err != nil {
+		return err
+	}
 
-	fakeErr := <-fakeErrCh
-	if fakeErr == nil {
-		t.Fatal("fake peer accepted a CONFIRM with a wrong proof")
+	// Read REPLY.
+	var hdr [9]byte
+	if _, err := io.ReadFull(rw, hdr[:]); err != nil {
+		return err
 	}
-	if !errors.Is(fakeErr, ErrProtocol) {
-		t.Fatalf("fake peer err = %v, want ErrProtocol", fakeErr)
+	body := make([]byte, int(binary.BigEndian.Uint64(hdr[:8])))
+	if _, err := io.ReadFull(rw, body); err != nil {
+		return err
 	}
-	if err := <-rekeyErr; err != nil {
-		t.Fatalf("Rekey with valid proofs should succeed, got %v", err)
+	replyPT, err := cipher.Decrypt(body, hdr[:])
+	if err != nil {
+		return err
 	}
+	if len(replyPT) != rekeyMsgReplySize || replyPT[0] != rekeySubReply {
+		return errors.New("fake initiator: REPLY malformed")
+	}
+	if ep := binary.BigEndian.Uint32(replyPT[1:5]); ep != 0 {
+		return fmt.Errorf("fake initiator: REPLY epoch %d, want 0", ep)
+	}
+	kemCT := append([]byte(nil), replyPT[5:5+kem1024CiphertextSize]...)
+	nonceR := append([]byte(nil), replyPT[5+kem1024CiphertextSize:5+kem1024CiphertextSize+rekeyNonceSize]...)
+	proofR := replyPT[rekeyMsgReplySize-rekeyProofSize:]
+
+	shared, err := dk.Decapsulate(kemCT)
+	if err != nil {
+		return err
+	}
+	var binder [rekeyBinderSize]byte // both ends default: unset binder
+	newSeed, err := deriveRekeySeed(shared, nonceI, nonceR, 1, binder)
+	if err != nil {
+		return err
+	}
+	proofKey, err := rekeyProofKey(newSeed)
+	if err != nil {
+		return err
+	}
+	if want := rekeyProof(proofKey, rekeyRoleResponder, 1, nonceI, nonceR, kemPub, kemCT); !hmac.Equal(want, proofR) {
+		return errors.New("fake initiator: REPLY proof mismatch (fake-side derivation drift)")
+	}
+
+	// Send CONFIRM, optionally with a corrupted proofI.
+	proofI := rekeyProof(proofKey, rekeyRoleInitiator, 1, nonceI, nonceR, kemPub, kemCT)
+	if flipProofI {
+		proofI = append([]byte(nil), proofI...)
+		proofI[len(proofI)-1] ^= 0x01
+	}
+	confirm := make([]byte, 0, rekeyMsgConfirmSize)
+	confirm = append(confirm, rekeySubConfirm)
+	var eb [4]byte
+	binary.BigEndian.PutUint32(eb[:], 1)
+	confirm = append(confirm, eb[:]...)
+	confirm = append(confirm, proofI...)
+	chdrLen := len(confirm) + cipher.Overhead()
+	var chdr [9]byte
+	binary.BigEndian.PutUint64(chdr[:8], uint64(chdrLen))
+	chdr[8] = opRekey
+	ct, err := cipher.Encrypt(confirm, chdr[:])
+	if err != nil {
+		return err
+	}
+	if _, err := rw.Write(append(chdr[:], ct...)); err != nil {
+		return err
+	}
+	// The exchange's fate belongs to the real Conn: drain until the transport
+	// ends. The fail-closed kill closes it (peer close reads as EOF here).
+	_, err = io.Copy(io.Discard, rw)
+	if errors.Is(err, io.EOF) {
+		return nil
+	}
+	return err
 }
 
 func TestRekeyBinderMismatch(t *testing.T) {
@@ -1075,8 +1171,7 @@ func fatalEnded(err error) bool {
 
 // fakeOpts tunes serveFakeInitiator's corruptions.
 type fakeOpts struct {
-	corruptReplyCT      bool // flip one kemCT byte before writing REPLY
-	corruptConfirmProof bool // flip one proofI byte in the received CONFIRM
+	corruptReplyCT bool // flip one kemCT byte before writing REPLY
 }
 
 // serveFakeInitiator runs the initiator side of a rekey exchange against a
@@ -1173,23 +1268,13 @@ func serveFakeInitiator(rw net.Conn, seed []byte, opts fakeOpts) error {
 	if len(confPT) != rekeyMsgConfirmSize || confPT[0] != rekeySubConfirm {
 		return errors.New("fake initiator: CONFIRM malformed")
 	}
-	if opts.corruptConfirmProof {
-		confPT = append([]byte(nil), confPT...)
-		confPT[rekeyMsgConfirmSize-1] ^= 0x01
-	}
 	confEpoch := binary.BigEndian.Uint32(confPT[1:5])
 	if confEpoch != epoch+1 {
 		return errors.New("fake initiator: CONFIRM epoch mismatch")
 	}
 	want := rekeyProof(proofKey, rekeyRoleInitiator, confEpoch, nonceI, nonceR, kemPub, kemCT)
 	if !hmac.Equal(want, confPT[5:rekeyMsgConfirmSize]) {
-		return errFakeProof
+		return errors.New("fake initiator: CONFIRM proof mismatch")
 	}
 	return nil
 }
-
-// errFakeProof marks the fake initiator's CONFIRM proof rejection. It wraps
-// ErrProtocol because a proof mismatch is a protocol-fatal event; the test
-// asserts the fake failed closed on the same classification the real
-// implementation applies.
-var errFakeProof = fmt.Errorf("%w: fake initiator: CONFIRM proof mismatch", ErrProtocol)

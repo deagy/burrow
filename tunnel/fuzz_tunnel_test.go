@@ -63,30 +63,32 @@ func FuzzTunnelRoundTrip(f *testing.F) {
 		// Copy plaintext through c1, then Close() to emit the EOF frame so
 		// io.ReadAll stops. Run the writer concurrently with the reader below:
 		// net.Pipe is synchronous, so a single goroutine blocked writing would
-		// deadlock the reader.
+		// deadlock the reader. EVERY exit path closes c1: an early io.Copy
+		// failure (a frame over maxFrame) that left the Conn open would hang
+		// c2's ReadAll forever instead of reaching its skip point (W4a).
 		werr := make(chan error, 1)
 		go func() {
+			defer func() { _ = c1.Close() }() // idempotent; bounds the error path
 			if _, err := io.Copy(c1, bytes.NewReader(plaintext)); err != nil {
 				werr <- err
 				return
 			}
-			if err := c1.Close(); err != nil {
-				werr <- err
-				return
-			}
-			werr <- nil
+			werr <- c1.Close()
 		}()
 
 		got, rerr := io.ReadAll(c2)
 		we := <-werr
-		if rerr != nil || we != nil {
-			if errors.Is(rerr, ErrFrameTooLarge) || errors.Is(we, ErrFrameTooLarge) {
-				return // a single frame larger than maxFrame; a valid skip point
-			}
-			t.Fatalf("round trip I/O: read=%v write=%v", rerr, we)
+		if errors.Is(rerr, ErrFrameTooLarge) || errors.Is(we, ErrFrameTooLarge) {
+			return // a single frame larger than maxFrame; a valid skip point
 		}
+		// The payload comparison runs on EVERY path: a terminal error must
+		// never mask a short or corrupted stream (W4a — the old order
+		// returned or failed on I/O errors before comparing bytes).
 		if !bytes.Equal(got, plaintext) {
-			t.Fatalf("round trip mismatch: got %d bytes, want %d", len(got), len(plaintext))
+			t.Fatalf("round trip mismatch: got %d bytes, want %d (read=%v write=%v)", len(got), len(plaintext), rerr, we)
+		}
+		if rerr != nil || we != nil {
+			t.Fatalf("round trip I/O: read=%v write=%v", rerr, we)
 		}
 	})
 }
@@ -103,9 +105,10 @@ func FuzzControlFrame(f *testing.F) {
 	for _, op := range []byte{opData, opEOF, opRekey, opRekeyAsk, opPing, opPong} {
 		f.Add(op, []byte("fuzz control payload"))
 	}
-	// A well-formed INIT body stays reachable: sub || epoch(4) || kemPub(800)
-	// || nonce(16) with arbitrary bytes elsewhere.
-	f.Add(opRekey, bytes.Repeat([]byte{0x00}, 1+4+800+16))
+	// A well-formed INIT body stays reachable: its size comes from the same
+	// constants the production parser pins (subtype || epoch(4) || kemPub
+	// || nonce), so a constant change here cannot silently stale the corpus.
+	f.Add(opRekey, bytes.Repeat([]byte{0x00}, rekeyMsgInitSize))
 
 	f.Fuzz(func(t *testing.T, op byte, payload []byte) {
 		seed := []byte("fuzz-control-frame-seed")
@@ -140,11 +143,18 @@ func FuzzControlFrame(f *testing.F) {
 			!errors.Is(res.err, ErrTruncated) {
 			t.Fatalf("op=0x%02x: unexpected session end: %v", op, res.err)
 		}
+		if errors.Is(res.err, ErrFrameTooLarge) {
+			return // a fuzzed frame over maxFrame: valid skip point, no bytes expected
+		}
 		if op != opData && len(res.buf) != 0 {
 			t.Fatalf("op=0x%02x leaked %d bytes to user Read", op, len(res.buf))
 		}
-		if op == opData && res.err == nil && !bytes.Equal(res.buf, payload) {
-			t.Fatalf("op=0x00 data mismatch: got %d bytes, want %d", len(res.buf), len(payload))
+		// A DATA frame's payload must match whatever ended the stream: the
+		// comparison is independent of the terminal error, because the
+		// normal end of this test is a transport close that always leaves
+		// res.err set (W4a — gated on res.err == nil, this never compared).
+		if op == opData && !bytes.Equal(res.buf, payload) {
+			t.Fatalf("op=0x00 data mismatch: got %d bytes, want %d (end=%v)", len(res.buf), len(payload), res.err)
 		}
 	})
 }
