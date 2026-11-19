@@ -44,13 +44,16 @@ const (
 	confModeServer = "server"
 )
 
-// defaultRouteCIDR is the AllowedIPs entry that triggers the default-route
-// guard (endpoint /32 via the pre-session egress, then default dev tun).
+// defaultRouteCIDR is the AllowedIPs entry that emits `ip route add default`.
+// It also triggers the default-route guard (endpoint /32 via the pre-session
+// egress, then default dev tun); since W6b the guard fires for any route set that
+// would carry the endpoint into the tunnel, not only for this literal.
 const defaultRouteCIDR = "0.0.0.0/0"
 
-// defaultRoute6CIDR is the AllowedIPs6 entry that triggers the v6 default-route
+// defaultRoute6CIDR is the AllowedIPs6 entry that emits `ip -6 route add
+// default`, and (like its v4 twin) one of the route sets that trigger the v6
 // guard: when the endpoint is an IPv6 literal, pin the endpoint /128 via the
-// pre-session v6 egress before `ip -6 route add default dev <tun>`.
+// pre-session v6 egress before the default.
 const defaultRoute6CIDR = "::/0"
 
 // dryRunEgressPlaceholder stands in for the egress interface in dry-run
@@ -339,6 +342,42 @@ func endpointHostFrom(addr string) (string, error) {
 	return host, nil
 }
 
+// endpointFamilies classifies the host part of an endpoint for the route guard:
+// ep4 is set when it is an IPv4 literal (an IPv4-mapped literal is unmapped
+// first), ep6 when it is a true IPv6 literal. A DNS name yields neither, and
+// that is exactly the case containment cannot resolve — the guard then falls
+// back to the literal default route, as it always did.
+func endpointFamilies(host string) (ep4, ep6 netip.Addr) {
+	a, err := netip.ParseAddr(host)
+	if err != nil {
+		return netip.Addr{}, netip.Addr{}
+	}
+	if a.Is4In6() {
+		a = a.Unmap()
+	}
+	if a.Is4() {
+		return a, netip.Addr{}
+	}
+	return netip.Addr{}, a
+}
+
+// routeSetCarries reports whether any prefix in the set contains addr. This is
+// the test that catches a split default: 0.0.0.0/1 plus 128.0.0.0/1 covers every
+// IPv4 address without ever naming 0.0.0.0/0, so a route set built from it drags
+// the endpoint into the tunnel just like a real default does. An invalid addr (a
+// DNS endpoint) carries nothing.
+func routeSetCarries(routes []netip.Prefix, addr netip.Addr) bool {
+	if !addr.IsValid() {
+		return false
+	}
+	for _, p := range routes {
+		if p.Contains(addr) {
+			return true
+		}
+	}
+	return false
+}
+
 // netcmd is one planned apply command with its undo partner. The flows build
 // the full plan once; dry-run prints it and the live paths apply it, so the
 // preview can never drift from what would actually run.
@@ -542,7 +581,14 @@ func upClient(ctx context.Context, cc *clientConf, stdout, stderr io.Writer,
 		if rec.prefix > 0 {
 			bits = rec.prefix
 		}
-		routes = []netip.Prefix{netip.PrefixFrom(assigned, bits)}
+		// W6b (review H17): PrefixFrom keeps the host bits it is handed, so the
+		// fallback derived from the assigned address used to be emitted as
+		// 10.77.0.2/24, which `ip route add` refuses ("Invalid prefix for given
+		// prefix length") and the undo and log strings named a prefix the kernel
+		// never accepted. Masked, it is the network the assigned address actually
+		// belongs to — the prefix the daemon's [Interface].Address names, which
+		// is what this fallback means.
+		routes = []netip.Prefix{netip.PrefixFrom(assigned, bits).Masked()}
 	}
 	routeStrs := make([]string, 0, len(routes))
 	needsDefault := false
@@ -559,22 +605,31 @@ func upClient(ctx context.Context, cc *clientConf, stdout, stderr io.Writer,
 		endpoint = pool[0]
 	}
 	endpointIP, _, herr := net.SplitHostPort(endpoint)
-	if needsDefault {
-		if herr != nil {
-			return fmt.Errorf("up: endpoint %q is not host:port", endpoint)
-		}
+	// W6b: the route guard fires whenever a route this client is about to
+	// install would carry the endpoint into the tunnel — not only for the
+	// literal 0.0.0.0/0. A split default (0.0.0.0/1 plus 128.0.0.0/1, the
+	// wg-quick idiom for "everything except the LAN") covers every IPv4 address
+	// while never naming 0.0.0.0/0, so a literal-only check let the tunnel
+	// route its own uplink into itself. A DNS endpoint has no address to test
+	// containment against, so there the literal default stays the only trigger
+	// (unchanged behaviour, and unchanged refusal of a non host:port endpoint).
+	ep4, ep6 := endpointFamilies(endpointIP)
+	needsGuard := needsDefault || routeSetCarries(routes, ep4)
+	if needsGuard && herr != nil {
+		return fmt.Errorf("up: endpoint %q is not host:port", endpoint)
 	}
 
 	// Device name: the conf name in dry-run (no device opens), the opened
 	// device's name in the live path.
 	name := cc.tun.name
 
-	// Step 4: resolve the pre-session egress before the device opens. The
-	// probe goes through the runner so it is logged (and printed in
-	// dry-run); the value comes from the resolver, which is never called in
-	// dry-run: no command runs there, so the placeholder stands in.
+	// Step 4: resolve the pre-session egress before the device opens, for every
+	// route set that needs the endpoint pinned. The probe goes through the
+	// runner so it is logged (and printed in dry-run); the value comes from the
+	// resolver, which is never called in dry-run: no command runs there, so the
+	// placeholder stands in.
 	var egress string
-	if needsDefault {
+	if needsGuard {
 		host, err := endpointHostFrom(endpoint)
 		if err != nil {
 			return err
@@ -593,8 +648,9 @@ func upClient(ctx context.Context, cc *clientConf, stdout, stderr io.Writer,
 	}
 
 	// Build the apply plan (step 6): address, link, each AllowedIPs route in
-	// conf order, then for the default route the endpoint /32 via the
-	// pre-session egress and finally default dev tun.
+	// conf order with the endpoint /32 inserted ahead of the first route that
+	// would carry the endpoint with it, then for the default route the endpoint
+	// /32 via the pre-session egress and finally default dev tun.
 	plan := []netcmd{
 		{
 			apply: []string{"ip", "addr", "add", assigned.String() + "/32", "dev", name},
@@ -602,9 +658,22 @@ func upClient(ctx context.Context, cc *clientConf, stdout, stderr io.Writer,
 		},
 		{apply: []string{"ip", "link", "set", name, "up", "mtu", strconv.Itoa(mtu)}},
 	}
+	pinEndpoint := func(dst []netcmd) []netcmd {
+		return append(dst, netcmd{
+			apply: []string{"ip", "route", "add", endpointIP + "/32", "dev", egress},
+			undo:  []string{"ip", "route", "del", endpointIP + "/32", "dev", egress},
+		})
+	}
+	pinned := false
 	for _, p := range routes {
 		if p.String() == defaultRouteCIDR {
-			continue
+			continue // emitted last, as `default`
+		}
+		// The pin must exist before the route that swallows the endpoint does,
+		// or the endpoint's own traffic is already inside the tunnel (W6b).
+		if needsGuard && !pinned && p.Contains(ep4) {
+			plan = pinEndpoint(plan)
+			pinned = true
 		}
 		plan = append(plan, netcmd{
 			apply: []string{"ip", "route", "add", p.String(), "dev", name},
@@ -612,16 +681,13 @@ func upClient(ctx context.Context, cc *clientConf, stdout, stderr io.Writer,
 		})
 	}
 	if needsDefault {
-		plan = append(plan,
-			netcmd{
-				apply: []string{"ip", "route", "add", endpointIP + "/32", "dev", egress},
-				undo:  []string{"ip", "route", "del", endpointIP + "/32", "dev", egress},
-			},
-			netcmd{
-				apply: []string{"ip", "route", "add", "default", "dev", name},
-				undo:  []string{"ip", "route", "del", "default", "dev", name},
-			},
-		)
+		if needsGuard && !pinned {
+			plan = pinEndpoint(plan)
+		}
+		plan = append(plan, netcmd{
+			apply: []string{"ip", "route", "add", "default", "dev", name},
+			undo:  []string{"ip", "route", "del", "default", "dev", name},
+		})
 	}
 
 	// Phase S steps 4-5: the IPv6 block, appended after the v4 plan and run
@@ -641,7 +707,10 @@ func upClient(ctx context.Context, cc *clientConf, stdout, stderr io.Writer,
 			if rec.prefix6 > 0 {
 				bits6 = rec.prefix6
 			}
-			routes6 = []netip.Prefix{netip.PrefixFrom(rec.tun6, bits6)}
+			// W6b, v6 mirror of the v4 fallback: masked, so the emitted prefix
+			// is the network the assignment belongs to and not the host address
+			// with a prefix length glued onto it.
+			routes6 = []netip.Prefix{netip.PrefixFrom(rec.tun6, bits6).Masked()}
 		}
 		tun6CIDR := rec.tun6.String() + "/128"
 		plan = append(plan, netcmd{
@@ -652,7 +721,48 @@ func upClient(ctx context.Context, cc *clientConf, stdout, stderr io.Writer,
 		for _, p := range routes6 {
 			if p.String() == defaultRoute6CIDR {
 				needsDefault6 = true
-				continue
+				break
+			}
+		}
+		// W6b, v6 mirror of the v4 guard: pin the endpoint /128 whenever a v6
+		// route would carry a v6 endpoint into the tunnel (::/0 included). A v4
+		// or name endpoint keeps today's behaviour — the v6 default applies
+		// unguarded, the documented limitation, because the v4 guard already
+		// keeps that path out of the tunnel.
+		needsGuard6 := ep6.IsValid() && (needsDefault6 || routeSetCarries(routes6, ep6))
+		pinEndpoint6 := func(dst []netcmd) ([]netcmd, error) {
+			// The probe is logged through the runner (and printed in dry-run);
+			// keeping it a plan step holds it just ahead of the pinned /128. The
+			// egress value itself comes from the resolver, never called in
+			// dry-run, where the placeholder stands in.
+			dst = append(dst, netcmd{
+				apply: []string{"ip", "-6", "-o", "route", "get", endpointIP},
+			})
+			egress6 := dryRunEgressPlaceholder
+			if !dryRun {
+				e6, rerr := resolveEgress(ctx, endpointIP)
+				if rerr != nil {
+					return nil, rerr
+				}
+				egress6 = e6
+			}
+			return append(dst, netcmd{
+				apply: []string{"ip", "-6", "route", "add", endpointIP + "/128", "dev", egress6},
+				undo:  []string{"ip", "-6", "route", "del", endpointIP + "/128", "dev", egress6},
+			}), nil
+		}
+		pinned6 := false
+		for _, p := range routes6 {
+			if p.String() == defaultRoute6CIDR {
+				continue // emitted last, as the v6 default
+			}
+			if needsGuard6 && !pinned6 && p.Contains(ep6) {
+				next, perr := pinEndpoint6(plan)
+				if perr != nil {
+					return perr
+				}
+				plan = next
+				pinned6 = true
 			}
 			plan = append(plan, netcmd{
 				apply: []string{"ip", "-6", "route", "add", p.String(), "dev", name},
@@ -660,27 +770,12 @@ func upClient(ctx context.Context, cc *clientConf, stdout, stderr io.Writer,
 			})
 		}
 		if needsDefault6 {
-			if ep6, ep6err := netip.ParseAddr(endpointIP); ep6err == nil && ep6.Is6() && !ep6.Is4In6() {
-				// The probe is logged through the runner (and printed in
-				// dry-run); keeping it a plan step holds it just ahead of the
-				// pinned /128. The egress value itself comes from the resolver,
-				// never called in dry-run, where the placeholder stands in.
-				plan = append(plan, netcmd{
-					apply: []string{"ip", "-6", "-o", "route", "get", endpointIP},
-				})
-				var egress6 string
-				if dryRun {
-					egress6 = dryRunEgressPlaceholder
-				} else {
-					egress6, err = resolveEgress(ctx, endpointIP)
-					if err != nil {
-						return err
-					}
+			if needsGuard6 && !pinned6 {
+				next, perr := pinEndpoint6(plan)
+				if perr != nil {
+					return perr
 				}
-				plan = append(plan, netcmd{
-					apply: []string{"ip", "-6", "route", "add", endpointIP + "/128", "dev", egress6},
-					undo:  []string{"ip", "-6", "route", "del", endpointIP + "/128", "dev", egress6},
-				})
+				plan = next
 			}
 			plan = append(plan, netcmd{
 				apply: []string{"ip", "-6", "route", "add", "default", "dev", name},

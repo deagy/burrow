@@ -354,7 +354,7 @@ func TestUpIPv6MismatchRules(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// AC-S7: AllowedIPs6 fallback (unset → tun6/prefix6-or-128)
+// AC-S7: AllowedIPs6 fallback (unset -> tun6/prefix6-or-128, masked per W6b)
 // ---------------------------------------------------------------------------
 
 func TestUpIPv6FallbackRoutes(t *testing.T) {
@@ -363,7 +363,12 @@ func TestUpIPv6FallbackRoutes(t *testing.T) {
 		server6    string // server [Interface].Address6 (sets the record prefix6)
 		wantRoute6 string // expected fallback route prefix
 	}{
-		{"prefix6 from the server conf", "fd00::1/64", "fd00::2/64"},
+		// W6b (review H17): the fallback is MASKED, so a prefix shorter than a
+		// host route names the network the assignment belongs to (fd00::/64),
+		// not the assigned address with a prefix glued on (the old fd00::2/64,
+		// which `ip -6 route add` rejects). A /128 is already a host route, so
+		// masking it is the identity and it stays fd00::2/128.
+		{"prefix6 from the server conf", "fd00::1/64", "fd00::/64"},
 		{"prefix6 zero falls back to /128", "fd00::/0", "fd00::2/128"},
 	}
 	for _, tc := range cases {
