@@ -98,17 +98,10 @@ func composeRekeyBinder(serverKeyFingerprint, clientID, mode string) []byte {
 // rekeyBinderLen is tunnel.Conn.SetRekeyBinder's exact input size.
 const rekeyBinderLen = 32
 
-// keyAge and idleAge floor the P0 zero-value timestamps. tunnel.Conn reports
-// a zero LastKeyChange until the first rekey and a zero LastActivity until
-// the first received frame, so both ages count from the session start the
-// caller captured right after the handshake.
-func keyAge(c *tunnel.Conn, sessionStart time.Time) time.Duration {
-	if t := c.LastKeyChange(); !t.IsZero() {
-		return time.Since(t)
-	}
-	return time.Since(sessionStart)
-}
-
+// idleAge floors the P0 zero-value timestamp: tunnel.Conn reports a zero
+// LastActivity until the first received frame, so the idle clock counts from
+// the session start the caller captured right after the handshake. The key
+// clock does NOT use LastKeyChange — see keyClock.
 func idleAge(c *tunnel.Conn, sessionStart time.Time) time.Duration {
 	if t := c.LastActivity(); !t.IsZero() {
 		return time.Since(t)
@@ -472,6 +465,49 @@ func monitorTick(lf *lifecycleFlags) time.Duration {
 	return tick
 }
 
+// keyClock is the daemon monitor's key-age clock (X2/L1-9, REVIEW-X). It ages
+// from the last COMPLETED key rotation, measured by an advance of the tunnel
+// connection's key epoch, and NOT from Conn.LastKeyChange. That timestamp moves
+// at each direction's switch point INSIDE an exchange, so a rekey that has
+// switched one cipher but not yet committed its epoch — or one that then fails,
+// or loses its reservation (L1-10) — used to reset the daemon's clock on a half
+// exchange. A client whose rekeys keep starting and never completing could
+// therefore defer the ask and the 2x eviction forever. The epoch counter
+// advances only at the exchange's commit point (the responder publishes
+// rekeyEpoch when it verifies CONFIRM), so an epoch advance observed here is
+// exactly "a key completed": that instant, and only that instant, restarts the
+// clock.
+type keyClock struct {
+	start time.Time
+	epoch uint32
+	reset time.Time // zero until the first completed rotation
+}
+
+func newKeyClock(epoch uint32, start time.Time) *keyClock {
+	return &keyClock{start: start, epoch: epoch}
+}
+
+// observe feeds the connection's current epoch to the clock and reports whether
+// it advanced — the sole event that restarts the clock. Repeated observations
+// of the same epoch never reset it, no matter what else moved on the Conn.
+func (k *keyClock) observe(epoch uint32, now time.Time) bool {
+	if epoch == k.epoch {
+		return false
+	}
+	k.epoch = epoch
+	k.reset = now
+	return true
+}
+
+// age is the time since the last completed rotation, or since the session start
+// when no rotation has completed yet.
+func (k *keyClock) age(now time.Time) time.Duration {
+	if k.reset.IsZero() {
+		return now.Sub(k.start)
+	}
+	return now.Sub(k.reset)
+}
+
 // sessionMonitor watches one v2 daemon session: it asks the client to rekey
 // when the key ages past --rekey-max or the frame budget runs out, evicts the
 // session when the key ages past 2x --rekey-max (state=rekey-timeout) or the
@@ -501,8 +537,39 @@ func (m *sessionMonitor) setReason(reason string) {
 	m.mu.Unlock()
 }
 
-// stop cancels the goroutine and joins it, like the other per-session
-// goroutines at shutdown.
+// monitorJoinGrace bounds how long stop waits for an already-cancelled
+// monitor goroutine before concluding it is parked in a transport call and
+// interrupting the socket. A healthy monitor retires on cancel within a
+// scheduler hop, so this only elapses for the parked-in-RekeyAsk shape.
+const monitorJoinGrace = 100 * time.Millisecond
+
+// stop cancels the monitor goroutine and joins it, like the other per-session
+// goroutines at shutdown. The join is BOUNDED (X2/L3-8): a monitor parked in
+// c.RekeyAsk — a control write that observes no context, because the ask is
+// sent from the tick loop with no call site to cancel — would otherwise pin
+// this join (and with it the handler's close line) until the write's own
+// deadline, which --write-timeout 0 leaves unbounded. If the goroutine has
+// not retired within the grace, stop calls interrupt — the session's
+// CloseTransport, which provably wakes every parked reader and writer — and
+// only then joins unconditionally. interrupt runs ONLY when the join is
+// actually parked, so a normal session end never disturbs the transport
+// before the handler performs its own graceful close. A nil interrupt joins
+// unconditionally after the grace, the shape callers that have no transport
+// seam (tests) use.
+func (m *sessionMonitor) stopWithInterrupt(interrupt func() error) {
+	m.cancel()
+	select {
+	case <-m.done:
+		return
+	case <-time.After(monitorJoinGrace):
+	}
+	if interrupt != nil {
+		_ = interrupt()
+	}
+	<-m.done
+}
+
+// stop is the plain cancel-and-join form (no transport interrupt).
 func (m *sessionMonitor) stop() {
 	m.cancel()
 	<-m.done
@@ -527,7 +594,7 @@ func startSessionMonitor(ctx context.Context, cancel context.CancelFunc, logf fu
 		// instead of being asked forever.
 		askPending := false
 		askAt := time.Time{}
-		askEpoch := uint32(0)
+		clock := newKeyClock(c.KeyEpoch(), sessionStart)
 
 		for {
 			select {
@@ -536,17 +603,18 @@ func startSessionMonitor(ctx context.Context, cancel context.CancelFunc, logf fu
 			case <-ticker.C:
 			}
 
-			// Observe the completion of an ask-driven rekey and log it with
-			// the ask-to-completion duration. Client-timer rekeys are not
-			// logged here: the daemon would have no truthful reason or
-			// duration for them, and the client logs its own.
-			if askPending && c.KeyEpoch() != askEpoch {
+			// A completed rotation restarts the key clock and answers any
+			// outstanding ask; the ask-driven completion is logged with the
+			// ask-to-completion duration. Client-timer rekeys are not logged
+			// here: the daemon would have no truthful reason or duration for
+			// them, and the client logs its own.
+			if clock.observe(c.KeyEpoch(), time.Now()) && askPending {
 				logf("session=%s client=%s rekey epoch=%d reason=ask duration=%s\n",
 					id, clientID, c.KeyEpoch(), time.Since(askAt).Round(time.Millisecond))
 				askPending = false
 			}
 
-			age := keyAge(c, sessionStart)
+			age := clock.age(time.Now())
 			if lf.rekeyMax > 0 && age > 2*lf.rekeyMax {
 				m.setReason("rekey-timeout")
 				cancel()
@@ -569,7 +637,6 @@ func startSessionMonitor(ctx context.Context, cancel context.CancelFunc, logf fu
 				if err := c.RekeyAsk(); err == nil {
 					askPending = true
 					askAt = time.Now()
-					askEpoch = c.KeyEpoch()
 				} else {
 					// U7: a failed rekey-ask used to vanish; name it with the
 					// session so a stalled key rotation is attributable.

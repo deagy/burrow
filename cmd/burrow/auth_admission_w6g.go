@@ -24,6 +24,8 @@ package main
 //     allows 0, where it means "no idle bound" and there is no accept flood.
 
 import (
+	"context"
+	"fmt"
 	"sync"
 	"sync/atomic"
 )
@@ -69,11 +71,26 @@ func newHandshakeAdmission(maxClients int) *handshakeAdmission {
 // returns a no-op release, so such a runner behaves exactly as it did before
 // the budget existed.
 func (h *handshakeAdmission) acquire() (release func(), ok bool) {
+	release, ok, _ = h.acquireMeasured()
+	return release, ok
+}
+
+// acquireMeasured is acquire with the occupancy of the semaphore AT THE
+// DECISION INSTANT (X2/L3-20). The overloaded= line's pending= must describe
+// what the daemon was holding when it turned this connection away, so the
+// value is read inside the very select that made the decision: on success the
+// slot that was just taken (len after the send), on refusal the full budget as
+// observed by the default branch that refused. A value sampled later off a
+// separately-adjusted counter could read below or above the limit during
+// turnover — a session admitted between the decision and the log flipped it.
+// len(h.sem) is the semaphore's own truth and cannot leave 0..limit.
+func (h *handshakeAdmission) acquireMeasured() (release func(), ok bool, pending int) {
 	if h == nil {
-		return func() {}, true
+		return func() {}, true, 0
 	}
 	select {
 	case h.sem <- struct{}{}:
+		pending = len(h.sem)
 		h.held.Add(1)
 		var once sync.Once
 		return func() {
@@ -81,16 +98,51 @@ func (h *handshakeAdmission) acquire() (release func(), ok bool) {
 				<-h.sem
 				h.held.Add(-1)
 			})
-		}, true
+		}, true, pending
 	default:
-		return nil, false
+		return nil, false, len(h.sem)
+	}
+}
+
+// refusalLogQueue bounds how many undelivered overload-refusal lines the
+// daemon keeps. The lines exist to make a flood visible, not to be a
+// durable record; past the queue a refusal is still refused and counted in
+// the status document, only its log line is dropped (X2/L3-12).
+const refusalLogQueue = 64
+
+// drainRefusalLogs is the single writer for queued refusal lines. It is a
+// daemon-services goroutine with the daemon's own lifetime: a blocked sink
+// parks HERE, off every handler's path, instead of parking one handler per
+// refused connection on the shared log writer.
+func drainRefusalLogs(ctx context.Context, r *daemonRunner) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case line := <-r.refuseCh:
+			r.logf("%s", line)
+		}
 	}
 }
 
 // logOverloaded writes the single counted refusal line for a connection turned
 // away by the budget. It follows the existing session close-line shape and
-// carries the overloaded= reason plus the pending/limit counts (D-W5).
-func (r *daemonRunner) logOverloaded(id, remote string) {
-	r.logf("session=%s remote=%s policy=%s state=rejected overloaded=pre-auth handshake budget pending=%d limit=%d\n",
-		id, remote, r.policy, r.admission.held.Load(), r.admission.limit)
+// carries the overloaded= reason plus the pending/limit counts (D-W5), with
+// pending read at the acquire decision (X2/L3-20). Delivery is OFF the
+// enforcement path (X2/L3-12): the line is formatted here and handed to the
+// daemon's bounded refusal-log queue, so a blocked stderr cannot park the
+// refusing handler — that handler has already closed its socket and returns
+// now. When no queue exists (a hand-built runner) the line is written inline,
+// exactly as before.
+func (r *daemonRunner) logOverloaded(id, remote string, pending int) {
+	line := fmt.Sprintf("session=%s remote=%s policy=%s state=rejected overloaded=pre-auth handshake budget pending=%d limit=%d\n",
+		id, remote, r.policy, pending, r.admission.limit)
+	if r.refuseCh == nil {
+		r.logf("%s", line)
+		return
+	}
+	select {
+	case r.refuseCh <- line:
+	default:
+	}
 }

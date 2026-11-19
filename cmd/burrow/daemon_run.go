@@ -24,6 +24,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/deagy/burrow/auth"
@@ -128,6 +129,238 @@ func (l *lockedWriter) Write(p []byte) (int, error) {
 	return l.w.Write(p)
 }
 
+// stdinHub is the daemon's single reader of its shared stdin (X2/L3-6). Every
+// stdio session used to read the same descriptor under a mutex with no session
+// cancellation, so an ended session could park forever on a blocking terminal or
+// pipe read (retaining its slot and blocking completion) or consume-and-discard
+// the NEXT session's bytes after it had been killed. The hub reads the descriptor
+// in exactly one goroutine and hands each chunk to an active subscriber; a
+// subscriber's reads end the moment its session's context is cancelled (the
+// session's forced teardown) or the owner marks the copy side finished (EOF), so
+// an ended forwarder always returns and the hub never delivers to it again.
+//
+// A nil *stdinHub is usable from the subscriber side (subscribe falls back to a
+// direct reader) so a hand-built runner with no hub behaves exactly as before.
+type stdinHub struct {
+	r      io.Reader
+	mu     sync.Mutex
+	subs   []*stdinHubSub
+	rr     int
+	closed bool
+	// wake nudges the run loop when a subscriber appears while it is parked
+	// with no one to read for. Buffered(1): a burst of subscribes coalesces
+	// into one wake, and the loop re-checks the subscriber list under the lock.
+	wake chan struct{}
+}
+
+func newStdinHub(r io.Reader) *stdinHub {
+	return &stdinHub{r: r, wake: make(chan struct{}, 1)}
+}
+
+// run reads stdin until it ends, delivering each chunk to an active subscriber.
+// It is a daemon-lifetime goroutine: a blocking read on a terminal/pipe is not
+// cancellable, so the loop retires on stdin EOF or the process exit. ctx ends
+// the loop only between reads (it cannot interrupt a parked Read, which is the
+// very property that made the per-session reader unkillable — here it lives on a
+// daemon-owned goroutine instead of a session's).
+//
+// The loop NEVER reads ahead of its subscribers: with no session attached it
+// parks before the Read, so bytes a client sent before any session existed
+// wait in the descriptor for the first session to claim them — exactly what
+// the old shared-descriptor reader did by construction.
+func (h *stdinHub) run(ctx context.Context) {
+	buf := make([]byte, 4096)
+	for {
+		if !h.waitSubscriber(ctx) {
+			h.closeAll()
+			return
+		}
+		n, err := h.r.Read(buf)
+		if n > 0 {
+			chunk := make([]byte, n)
+			copy(chunk, buf[:n])
+			h.deliver(chunk)
+		}
+		if err != nil {
+			h.closeAll()
+			return
+		}
+	}
+}
+
+// waitSubscriber parks until at least one live subscriber exists. It reports
+// false when the hub is closing or ctx ended instead, which retires the loop.
+func (h *stdinHub) waitSubscriber(ctx context.Context) bool {
+	h.mu.Lock()
+	for len(h.subs) == 0 && !h.closed && ctx.Err() == nil {
+		h.mu.Unlock()
+		select {
+		case <-h.wake:
+		case <-ctx.Done():
+		}
+		h.mu.Lock()
+	}
+	ok := len(h.subs) > 0 && !h.closed && ctx.Err() == nil
+	h.mu.Unlock()
+	return ok
+}
+
+// deliver hands a freshly-read chunk to one active subscriber (round-robin, so
+// several sessions keep the original competing-reader semantics) and prunes any
+// dead subscribers it meets. A subscriber whose context is already done is
+// dropped; the chunk goes to the next live one, never to a dead session — which
+// is precisely the "never steals the next session's bytes" property.
+func (h *stdinHub) deliver(chunk []byte) {
+	h.mu.Lock()
+	n := len(h.subs)
+	for i := 0; i < n; i++ {
+		idx := (h.rr + i) % n
+		sub := h.subs[idx]
+		if sub == nil || sub.ctx.Err() != nil {
+			h.removeAtLocked(idx)
+			continue
+		}
+		h.rr = (idx + 1) % max(n, 1)
+		h.mu.Unlock()
+		// Blocking-but-cancellable send: a slow forwarder applies backpressure
+		// to the daemon's stdin (as the shared mutex did), while a subscriber
+		// that dies mid-delivery abandons the chunk rather than parking the hub.
+		select {
+		case sub.ch <- chunk:
+		case <-sub.ctx.Done():
+		}
+		return
+	}
+	h.mu.Unlock()
+	// No live subscriber: the chunk is dropped (no session existed to own it).
+}
+
+// closeAll ends every subscriber's stream (stdin EOF or the hub shutting down):
+// a forwarder parked on idle stdin sees EOF and retires.
+func (h *stdinHub) closeAll() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.closed = true
+	for _, s := range h.subs {
+		s.closeOnce()
+	}
+	h.subs = nil
+}
+
+// removeAtLocked removes the subscriber at idx, tolerating a slice that shrank.
+// Callers hold h.mu.
+func (h *stdinHub) removeAtLocked(idx int) {
+	if idx < 0 || idx >= len(h.subs) {
+		return
+	}
+	h.subs = append(h.subs[:idx], h.subs[idx+1:]...)
+	if h.rr >= len(h.subs) {
+		h.rr = 0
+	}
+}
+
+// subscribe attaches a cancellable subscriber and returns it with its detach
+// func. The forwarder reads through the subscriber; detach removes it from the
+// hub (and ends its delivery) and must be deferred by the forwarder so an ended
+// session stops receiving the shared stream immediately.
+func (h *stdinHub) subscribe(ctx context.Context) (*stdinHubSub, func()) {
+	sub := &stdinHubSub{ctx: ctx, ch: make(chan []byte, 64), eof: make(chan struct{})}
+	if h == nil {
+		sub.hub = nil
+		return sub, func() {}
+	}
+	h.mu.Lock()
+	if h.closed {
+		h.mu.Unlock()
+		sub.closeOnce()
+	} else {
+		h.subs = append(h.subs, sub)
+		// Nudge the run loop: bytes may already be waiting in the descriptor
+		// for this first subscriber.
+		select {
+		case h.wake <- struct{}{}:
+		default:
+		}
+		h.mu.Unlock()
+	}
+	sub.hub = h
+	return sub, sub.detach
+}
+
+// stdinHubSub is one session's view of the daemon stdin hub. Its Read returns
+// delivered chunks until the session's context is cancelled (forced teardown),
+// the owner marks the copy side finished (eof), or the hub ends (EOF). It reads
+// only from its own channel — never the shared descriptor — so it cannot steal
+// another session's bytes.
+type stdinHubSub struct {
+	ctx     context.Context
+	ch      chan []byte
+	hub     *stdinHub
+	eof     chan struct{} // closed by markEOF(); allocated eagerly so Read never races its creation
+	pending []byte        // touched only on the Read (forwarder) goroutine
+	eofOnce sync.Once
+	closed  bool // touched only under the hub's lock
+}
+
+// markEOF marks the peer's read side finished: the subscriber stops delivering
+// (returns EOF to the forwarder) so a forwarder parked on idle stdin retires
+// promptly when the copy side ends, releasing the session slot (X2/L3-6). Safe
+// to call more than once and safe against a concurrent Read.
+func (s *stdinHubSub) markEOF() {
+	if s == nil {
+		return
+	}
+	s.eofOnce.Do(func() { close(s.eof) })
+}
+
+func (s *stdinHubSub) closeOnce() {
+	if s.closed {
+		return
+	}
+	s.closed = true
+	close(s.ch)
+}
+
+func (s *stdinHubSub) detach() {
+	if s == nil || s.hub == nil {
+		return
+	}
+	h := s.hub
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for i, x := range h.subs {
+		if x == s {
+			h.removeAtLocked(i)
+			break
+		}
+	}
+	s.closeOnce()
+}
+
+func (s *stdinHubSub) Read(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	for {
+		if len(s.pending) > 0 {
+			n := copy(p, s.pending)
+			s.pending = s.pending[n:]
+			return n, nil
+		}
+		select {
+		case chunk, ok := <-s.ch:
+			if !ok {
+				return 0, io.EOF
+			}
+			s.pending = chunk
+		case <-s.eof:
+			return 0, io.EOF
+		case <-s.ctx.Done():
+			return 0, s.ctx.Err()
+		}
+	}
+}
+
 // daemonRunner holds the state of one daemon process: the session registry,
 // the live connections, and the sinks the sessions share.
 type daemonRunner struct {
@@ -146,9 +379,17 @@ type daemonRunner struct {
 	// *tunnel.Conn; v2 sessions track the raw net.Conn during auth and replace it
 	// with the session Conn once auth succeeds. The interface lets the drain path
 	// force-close a connection blocked in the v2 auth exchange.
-	conns    map[string]io.Closer
-	inflight int
-	stopping bool
+	conns map[string]io.Closer
+	// handshakes records the ids whose tunnel handshake has COMPLETED. The
+	// evictor reads it to choose the right release for a session it is killing:
+	// a completed handshake gets the authenticated-EOF Close, a still-parked
+	// handshake gets the raw CloseTransport that wakes it (X2/L3-9 — registry
+	// membership misread this because stdio registers before its handshake).
+	// Entries live exactly as long as a tracked conn: set after Handshake
+	// succeeds, cleared with the conn in untrack.
+	handshakes map[string]struct{}
+	inflight   int
+	stopping   bool
 
 	policy       string
 	mtu          int
@@ -170,7 +411,14 @@ type daemonRunner struct {
 	// admission) handshakes a daemon runs (SPEC-W D-W5): past its cap a fresh
 	// connection is refused before its keygen, so an unauthenticated flood
 	// cannot spend a goroutine + fd + ML-KEM keygen per accept beyond the bound.
-	admission    *handshakeAdmission
+	admission *handshakeAdmission
+	// refuseCh carries the counted overload-refusal lines off the handler
+	// goroutines (X2/L3-12): with a blocked stderr the refusal used to park
+	// every rejected handler on the shared log writer. A single drainer
+	// goroutine writes the lines; the queue is bounded and a full queue drops
+	// (refusal evidence must never become a new unbounded resource). nil on a
+	// hand-built runner, which then logs inline as before.
+	refuseCh     chan string
 	evidenceFile string
 	// lf carries the v2 lifecycle policy (--rekey-max, --idle-timeout).
 	// Every v2 session monitor reads it; v1 sessions never see it.
@@ -211,6 +459,14 @@ type daemonRunner struct {
 	// reloadMu serialises reloads so back-to-back SIGHUPs cannot interleave
 	// their read/swap of the holder.
 	reloadMu sync.Mutex
+	// reloadGen counts holder swaps. A session's live-ring recheck wraps its
+	// snapshot in a gen-read / snapshot / gen-recheck loop (X2/L3-12): the
+	// eviction pass now decides and dispatches BEFORE the swap publishes the
+	// new SHA, so a session that registered just before the pass scanned could
+	// otherwise snapshot the old ring and slip through unjudged. A gen change
+	// across the snapshot means a swap landed mid-decision and the snapshot is
+	// re-taken against the ring the daemon actually serves.
+	reloadGen atomic.Uint64
 	// evictMu guards evictables: the per-session cancel hooks registered for
 	// every admitted session so a key-ring reload that removes the session's
 	// client can evict it (Phase V, D-V4). Entries live exactly as long as
@@ -231,6 +487,29 @@ type daemonRunner struct {
 	stdin  *lockedReader
 	stdout *lockedWriter
 	log    *lockedWriter
+
+	// --- X2 termination-owner state (one owner: record cause → interrupt I/O →
+	// join workers) ---
+	//
+	// forceCtx is the session WORK base: it stays live across the whole drain
+	// window and is cancelled only when the drain force-closes the remaining
+	// sessions (or when runDaemonLifecycle finishes teardown). Session contexts
+	// derive from it, not from ctx, so a packet client keeps its shutdown-timeout
+	// window instead of dying at drain START (X2/L3-7), and the stdin hub's
+	// per-session reads release only at force-close/eviction — never at drain
+	// start, which would cut a healthy stdio forwarder short. forceCtx is nil on
+	// a hand-built runner (a unit test with no daemon services), in which case
+	// sessions fall back to ctx.
+	forceCtx    context.Context
+	forceCancel context.CancelFunc
+	// termCtx bounds the SIGHUP reload watcher's lifetime so SIGHUP keeps being
+	// CONSUMED (not terminating) through the whole teardown, not just to drain
+	// start (X2/L3-10). It is cancelled by runDaemonLifecycle as its last act.
+	termCtx    context.Context
+	termCancel context.CancelFunc
+	// hub is the daemon-owned single reader of stdin (X2/L3-6). nil on a
+	// hand-built runner; runSession then falls back to the raw shared stdin.
+	hub *stdinHub
 }
 
 // requireRingTunIPs is the pre-bind tun_ip completeness check shared by the
@@ -270,7 +549,33 @@ func requireRingTunIPs(keyRing *auth.KeyRing, what string) error {
 // and no key ring, so its document reports an empty fingerprint and a null
 // keyring; the v2 paths carry the server key fingerprint.
 func startDaemonServices(ctx context.Context, runner *daemonRunner, lf *lifecycleFlags, meta statusMeta) (func(), error) {
-	runner.watchKeyRingReload(ctx)
+	// X2 termination-owner wiring. The session-work context (forceCtx) and the
+	// reload-watcher lifetime (termCtx) are created here, where every daemon
+	// path passes, so neither up.go nor the flag path needs to know about them;
+	// runDaemonLifecycle cancels them. Both derive from a Background base, NOT
+	// the daemon ctx: they must survive drain START and end only at force-close
+	// (forceCtx) / final teardown (termCtx).
+	runner.forceCtx, runner.forceCancel = context.WithCancel(context.Background())
+	runner.termCtx, runner.termCancel = context.WithCancel(context.Background())
+	// The single daemon-owned stdin reader (X2/L3-6). It reads runner.stdin and
+	// hands chunks to cancellable per-session subscribers, so an ended session
+	// neither parks on the shared descriptor nor steals the next session's
+	// bytes. Its lifetime is the daemon's: it retires when stdin reaches EOF or
+	// the process exits.
+	if runner.stdin != nil {
+		runner.hub = newStdinHub(runner.stdin)
+		go runner.hub.run(ctx)
+	}
+	// The bounded overload-refusal log queue (X2/L3-12): handlers never block
+	// on the shared log writer for a refusal line; one drainer writes them, and
+	// a full queue drops rather than growing.
+	runner.refuseCh = make(chan string, refusalLogQueue)
+	go drainRefusalLogs(ctx, runner)
+	// The SIGHUP reload watcher (reloads from the ring path, swaps the holder on
+	// success, keeps the running ring on any failure). Its lifetime is the
+	// teardown context, not the daemon context: a SIGHUP that lands during the
+	// drain window is consumed, never terminating (X2/L3-10).
+	runner.watchKeyRingReload(runner.termCtx)
 	if lf != nil && lf.idleSet && lf.idleTimeout > 0 && lf.idleTimeout < 3*defaultClientKeepalive {
 		runner.logf("warning: --idle-timeout=%s is below 3x the default client --keepalive (30s); a default-rate keepalive client can be evicted as idle\n",
 			lf.idleTimeout)
@@ -300,6 +605,21 @@ func startDaemonServices(ctx context.Context, runner *daemonRunner, lf *lifecycl
 // the daemon down even though the cancellation made the shutdown look
 // orderly. The v1 path has no plane and passes nil.
 func runDaemonLifecycle(ctx context.Context, runner *daemonRunner, shutdownTimeout time.Duration, serve func() error, planeCause func() error) error {
+	// X2 termination-owner teardown: forceCtx and termCtx were created in
+	// startDaemonServices and are released here as the very last act of the
+	// lifecycle. forceCancel is also fired earlier (by drain, at force-close) to
+	// release session I/O that a transport close cannot reach — the stdin hub's
+	// parked reads — but this defer guarantees both contexts are gone even on the
+	// paths that never drain (the serve loop returned on its own). termCtx is
+	// cancelled last-of-the-defers so SIGHUP stays consumed until teardown is
+	// genuinely over (X2/L3-10).
+	if runner.termCancel != nil {
+		defer runner.termCancel()
+	}
+	if runner.forceCancel != nil {
+		defer runner.forceCancel()
+	}
+
 	// The serve loop owns the listeners and returns when the context is
 	// cancelled. The daemon watches it in the background so the shutdown
 	// sequence (stop accepting, drain, force-close) runs on this goroutine.
@@ -395,6 +715,7 @@ func serveDaemonAuth(ctx context.Context, addr string, pool []string, policy, ne
 		registry:      daemon.NewRegistry(maxClients),
 		maxClients:    maxClients,
 		conns:         make(map[string]io.Closer),
+		handshakes:    make(map[string]struct{}),
 		policy:        policy,
 		mtu:           mtu,
 		readTimeout:   readTimeout,
@@ -523,10 +844,10 @@ func (r *daemonRunner) handlerAuth(nc net.Conn) error {
 	// The slot is released the moment the session is admitted to the registry
 	// (maxClients then bounds it); every early return path releases via the
 	// deferred call.
-	releaseHandshake, ok := r.admission.acquire()
+	releaseHandshake, ok, pending := r.admission.acquireMeasured()
 	if !ok {
 		_ = nc.Close()
-		r.logOverloaded(id, remote)
+		r.logOverloaded(id, remote, pending)
 		return nil
 	}
 	defer releaseHandshake()
@@ -568,7 +889,7 @@ func (r *daemonRunner) handlerAuth(nc net.Conn) error {
 	// exactly KeyRing.Lookup(sess.ClientID) of this snapshot (auth.go), so
 	// these bytes are the identity the session proved, and the W2b diff
 	// compares them against the live ring.
-	sctx, cancelSession := context.WithCancel(r.ctx)
+	sctx, cancelSession := context.WithCancel(r.sessionBaseCtx())
 	defer cancelSession()
 	var authKey []byte
 	if ring != nil {
@@ -634,7 +955,7 @@ func (r *daemonRunner) handlerAuth(nc net.Conn) error {
 		StartedAt:  time.Now(),
 		State:      daemon.StateActive,
 	}
-	if err := r.registry.Add(session); err != nil {
+	if err := r.admitSession(session); err != nil {
 		if ss != nil {
 			// Admission failed: give up the address claim. No pumps ever
 			// ran, so there is nothing to drain — Release, not Detach.
@@ -724,7 +1045,11 @@ func (r *daemonRunner) handlerAuth(nc net.Conn) error {
 	if ss != nil {
 		r.trackSession(id, "packets", ss.Stats, func() int { return int(c.KeyEpoch()) })
 	} else {
-		r.trackSession(id, "stdio", nil, nil)
+		// X2/L3-19: stdio rows must report the session's real rekey count. The
+		// same Conn's KeyEpoch drives the close line's rekeys=, so wiring the
+		// accessor here keeps the status row and the close line agreeing instead
+		// of both a rekeys=0 row and a non-zero close line.
+		r.trackSession(id, "stdio", nil, func() int { return int(c.KeyEpoch()) })
 	}
 	r.logf("session=%s client=%s remote=%s policy=%s auth=mlkem-1024 fingerprint=%s state=active\n",
 		id, sess.ClientID, remote, r.policy, sess.ServerKeyFingerprint)
@@ -753,7 +1078,11 @@ func (r *daemonRunner) handlerAuth(nc net.Conn) error {
 		}
 		state := "stopped"
 		if mon != nil {
-			mon.stop()
+			// X2/L3-8: the monitor may be parked in a blocking rekey-ask (a
+			// control write on a backpressured peer that observes no context),
+			// which would deadlock this join. stop() interrupts the transport
+			// first ONLY when the monitor is actually parked, then joins.
+			mon.stopWithInterrupt(c.CloseTransport)
 			if s := mon.stopReason(); s != "" {
 				state = s
 			}
@@ -787,10 +1116,13 @@ func (r *daemonRunner) handlerAuth(nc net.Conn) error {
 		return nil
 	}
 
-	err = r.runSession(c, binder, sctx)
+	err = r.runSession(c, binder, sctx, id)
 	state := "stopped"
 	if mon != nil {
-		mon.stop()
+		// X2/L3-8: same bounded join as the packet path — a monitor parked in a
+		// blocking rekey-ask is released by interrupting the transport, but only
+		// when it is actually parked, so a normal end keeps its graceful close.
+		mon.stopWithInterrupt(c.CloseTransport)
 		if s := mon.stopReason(); s != "" {
 			state = s
 		}
@@ -869,6 +1201,9 @@ func (r *daemonRunner) openPacketSession(c *tunnel.Conn, id, remote, clientID st
 		return fail(fmt.Errorf("handshake: %w", err), "")
 	}
 	r.restoreHandshakeTimeout(c)
+	// X2/L3-9: from this point the evictor may use the authenticated-EOF Close;
+	// before it, a parked handshake must be released with the raw CloseTransport.
+	r.trackHandshake(id)
 	c.SetSeed(nil)
 	if binder != nil {
 		if err := c.SetRekeyBinder(binder); err != nil {
@@ -941,7 +1276,7 @@ func (r *daemonRunner) openPacketSession(c *tunnel.Conn, id, remote, clientID st
 // bounds the session: a plain session runs on the daemon context, while a
 // policy-monitored session gets a session-scoped cancel so an eviction can end
 // the session promptly.
-func (r *daemonRunner) runSession(c *tunnel.Conn, binder []byte, sctx context.Context) error {
+func (r *daemonRunner) runSession(c *tunnel.Conn, binder []byte, sctx context.Context, id string) error {
 	// W2a (SPEC-W, REVIEW-W H1): same auth-window bound on the post-auth
 	// handshake as openPacketSession applies on the packet plane.
 	r.armAuthWindowHandshake(c)
@@ -953,6 +1288,12 @@ func (r *daemonRunner) runSession(c *tunnel.Conn, binder []byte, sctx context.Co
 		return fmt.Errorf("handshake: %w", err)
 	}
 	r.restoreHandshakeTimeout(c)
+	// X2/L3-9: stdio registers BEFORE this handshake, so an eviction landing
+	// while the handler is parked here must use the raw CloseTransport (which
+	// wakes the parked read), not the authenticated-EOF Close that would queue
+	// behind it on writeMu. The completion marker switches the evictor's choice
+	// the instant the handshake succeeds.
+	r.trackHandshake(id)
 	// An authenticated Conn holds a copy of the session seed only for the
 	// handshake. Clear it once the handshake has derived its MAC key; the
 	// cipher key remains.
@@ -964,12 +1305,28 @@ func (r *daemonRunner) runSession(c *tunnel.Conn, binder []byte, sctx context.Co
 	}
 
 	// stdin -> burrow: framed in <= mtu-byte chunks when mtu > 0, half-closing
-	// once stdin is drained so the peer's reader sees EOF promptly.
+	// once stdin is drained so the peer's reader sees EOF promptly. The bytes
+	// come from the daemon-owned stdin hub (X2/L3-6): the forwarder reads a
+	// cancellable subscriber, not the shared descriptor, so this session neither
+	// parks forever on a blocking stdin read (retaining its slot past a terminal
+	// peer end and blocking completion) nor steals the next session's bytes. A
+	// hand-built runner with no hub falls back to the raw shared stdin, behaving
+	// exactly as before.
 	var forwardErr error
 	forwardDone := make(chan struct{})
+	var sub *stdinHubSub
+	var unsub func()
+	var src io.Reader = r.stdin
+	if r.hub != nil {
+		sub, unsub = r.hub.subscribe(sctx)
+		src = sub
+	}
 	go func() {
 		defer close(forwardDone)
-		_, ferr := tunnel.ForwardChunked(c, r.stdin, r.mtu)
+		if unsub != nil {
+			defer unsub()
+		}
+		_, ferr := tunnel.ForwardChunked(c, src, r.mtu)
 		forwardErr = ferr
 		if cerr := c.CloseWrite(); cerr != nil {
 			if forwardErr == nil {
@@ -982,6 +1339,16 @@ func (r *daemonRunner) runSession(c *tunnel.Conn, binder []byte, sctx context.Co
 
 	// The peer -> stdout direction runs until the peer closes its side.
 	_, copyErr := io.Copy(r.stdout, c)
+	// X2/L3-6: after a TERMINAL peer failure the session must not keep waiting
+	// on local input — release the forwarder parked on the shared stdin so the
+	// slot retires now instead of whenever stdin next moves. A clean EOF is NOT
+	// terminal: the documented (and pinned) shape is that a half-closed peer
+	// leaves the session living while its local input lives, so the forwarder
+	// stays attached and only the session's own teardown (its ctx, the drain's
+	// force-cancel, or an eviction) releases it.
+	if copyErr != nil {
+		sub.markEOF()
+	}
 	// The daemon names the end in its own close line (state, err=, and the
 	// truncated field), so the session reports no client identity or lifecycle
 	// reason here: it only needs the classifier's verdict, which keeps a plain
@@ -1078,11 +1445,76 @@ func (r *daemonRunner) track(id string, c io.Closer) {
 	r.conns[id] = c
 }
 
-// untrack forgets the connection of a finished session.
+// untrack forgets the connection of a finished session. It also clears the
+// session's handshake-completion marker, so the evictor's choice (raw close vs
+// authenticated EOF) and the tracked transport retire together — the marker can
+// never outlive the transport it describes (X2/L3-9: the right close is decided
+// before untracking).
 func (r *daemonRunner) untrack(id string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	delete(r.conns, id)
+	if r.handshakes != nil {
+		delete(r.handshakes, id)
+	}
+}
+
+// trackHandshake marks a session's tunnel handshake COMPLETED, switching the
+// evictor's release choice for that id from a raw CloseTransport to the
+// authenticated-EOF Close. It is called the instant Handshake returns nil on
+// either plane. The map is created lazily so hand-built runners (no daemon
+// services) stay valid.
+func (r *daemonRunner) trackHandshake(id string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.handshakes == nil {
+		r.handshakes = make(map[string]struct{})
+	}
+	r.handshakes[id] = struct{}{}
+}
+
+// handshakeDone reports whether a tracked session's tunnel handshake has
+// completed. The evictor reads it (under the same lock, together with the
+// tracked transport) to pick the right close (X2/L3-9).
+func (r *daemonRunner) handshakeDone(id string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	_, ok := r.handshakes[id]
+	return ok
+}
+
+// sessionBaseCtx is the base every session-scoped context derives from: the
+// force-close context when the daemon services are wired (so the session keeps
+// its full drain window and is cut only at force-close, X2/L3-7), and the daemon
+// context on a hand-built runner that never installed forceCtx.
+func (r *daemonRunner) sessionBaseCtx() context.Context {
+	if r.forceCtx != nil {
+		return r.forceCtx
+	}
+	if r.ctx != nil {
+		return r.ctx
+	}
+	return context.Background()
+}
+
+// admitSession adds a session to the registry under the runner lock, stamping
+// its state against the drain transition: a session that wins the race to admit
+// AFTER the daemon has begun draining is admitted as draining, never active,
+// so the status document cannot show an `active` row created after the
+// SetDraining sweep (X2/L3-7). The single lock across the stopping-read and the
+// Add is the whole proof: stopAccepting takes the same lock, so an admission
+// that saw stopping==false happened before stopAccepting and is therefore swept
+// by the SetDraining that follows it, while one that saw stopping==true lands
+// draining.
+func (r *daemonRunner) admitSession(s *daemon.Session) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.stopping {
+		s.State = daemon.StateDraining
+	} else {
+		s.State = daemon.StateActive
+	}
+	return r.registry.Add(s)
 }
 
 // stoppingNow reports whether the daemon has begun its shutdown (stopAccepting
@@ -1147,7 +1579,16 @@ func (r *daemonRunner) drain(timeout time.Duration) {
 	// their close lines before the daemon exits, so they are not silently
 	// dropped.
 	r.logf("drain: timeout with %d active session(s); force-closing\n", r.registry.Count())
+	// X2 termination-owner order: record cause (the line above) → interrupt I/O
+	// (force-close every transport, then release the reads a transport close
+	// cannot reach — a stdio forwarder parked on the daemon's shared stdin) →
+	// join workers (the bounded grace below). forceCancel ends every session's
+	// work context, so a forwarder parked on idle stdin returns and its handler
+	// can retire within the grace window.
 	r.forceCloseAll()
+	if r.forceCancel != nil {
+		r.forceCancel()
+	}
 	grace := time.Now().Add(forceCloseGrace)
 	for r.inflightCount() > 0 && time.Now().Before(grace) {
 		time.Sleep(drainPoll)

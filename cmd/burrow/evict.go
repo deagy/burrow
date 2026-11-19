@@ -153,13 +153,29 @@ func ringEvictReason(ring *auth.KeyRing, client string, authKey []byte) string {
 // the new generation here and is refused/evicted on the spot; a reload whose
 // swap lands AFTER the registration is caught by evictRemovedClients, which
 // already sees this hook. No reload can slip between the two observations
-// unobserved. A non-empty reason means the session was evicted through the
+// unobserved.
+//
+// X2/L3-12 moved the reload pass's decision+dispatch BEFORE the swap, which
+// reopens one interleave: a session that registers just before the pass
+// scans, then snapshots while the swap is still in flight, would read the old
+// generation and be judged retained although its (id,key) pair has just been
+// revoked. The gen check closes it: the snapshot is wrapped in a read-gen /
+// snapshot / re-read-gen loop, and a gen change means a swap landed across the
+// decision so it is re-taken against the generation the daemon actually
+// serves now. A non-empty reason means the session was evicted through the
 // same primitive the reload pass uses (reason first, then cancel, then the
 // dispatched transport release), and the session's ordinary handshake-failure
 // path writes its state=evicted close line naming the reason.
 func (r *daemonRunner) recheckRingAfterRegister(id, client string, authKey []byte) string {
-	live, _, _ := r.keyRing.Snapshot()
-	reason := ringEvictReason(live, client, authKey)
+	var reason string
+	for {
+		gen := r.reloadGen.Load()
+		live, _, _ := r.keyRing.Snapshot()
+		reason = ringEvictReason(live, client, authKey)
+		if r.reloadGen.Load() == gen {
+			break
+		}
+	}
 	if reason == "" {
 		return ""
 	}
@@ -191,71 +207,92 @@ func (r *daemonRunner) evictSession(id string, e *evictableSession, reason strin
 	go r.forceCloseSession(id)
 }
 
-// evictRemovedClients is the eviction pass a successful reload runs after
-// swapping the holder (Phase V D-V4 id-removal, extended to key rotation by
-// Phase W D-W2). Every registered session's authenticated (id, key) pair is
-// re-checked against the NEW ring generation: the id vanished ⇒ the pinned
-// evictCloseReason line; the same id under a different public_key ⇒
-// evictCloseReasonRotated, so a rotated-out session loses both its live
-// tunnel and its tun_ip claim (the thief no longer holds the ring's key, and
-// the honest client re-dialling on the new key is never told duplicate-ip,
-// REVIEW-W H16); retained-and-unchanged sessions are untouched, keeping the
-// ring they authenticated with (T5 stands) — a reload that evicts nobody logs
-// and does nothing here: failure-only semantics, byte-identical logs.
-//
-// Sessions are compared against the key they ACTUALLY authenticated with, not
-// against the previous generation the reload happened to read, so a session
-// that authenticated against an intermediate generation is judged truthfully
-// as well. Sessions sort by id to fix the eviction-dispatch order, so a
-// multi-victim reload dispatches deterministically.
-func (r *daemonRunner) evictRemovedClients(newRing *auth.KeyRing) {
+// pendingEviction is one victim recorded by the decision phase, waiting for
+// its release to be dispatched.
+type pendingEviction struct {
+	id     string
+	hook   *evictableSession
+	reason string
+}
+
+// decideEvictions is the decision phase of the eviction pass: it scans every
+// registered session's authenticated (id, key) pair against newRing and
+// RECORDS each victim's reason, returning the victims in id order (the sort
+// fixes the dispatch order, so a multi-victim reload dispatches
+// deterministically). Recording the reasons IS the dispatch decision: the
+// reload path runs this before publishing the new ring, so the SHA the status
+// document advertises is never ahead of the revocation it implies
+// (X2/L3-12). Cancels and closes happen only in dispatchEvictions.
+func (r *daemonRunner) decideEvictions(newRing *auth.KeyRing) []pendingEviction {
 	if newRing == nil {
-		return
-	}
-	type victim struct {
-		id     string
-		hook   *evictableSession
-		reason string
+		return nil
 	}
 	r.evictMu.Lock()
-	var victims []victim
+	var victims []pendingEviction
 	for id, e := range r.evictables {
 		if reason := ringEvictReason(newRing, e.client, e.authKey); reason != "" {
-			victims = append(victims, victim{id: id, hook: e, reason: reason})
+			e.setReason(reason)
+			victims = append(victims, pendingEviction{id: id, hook: e, reason: reason})
 		}
 	}
 	r.evictMu.Unlock()
-	if len(victims) == 0 {
-		return
-	}
 	sort.Slice(victims, func(i, j int) bool { return victims[i].id < victims[j].id })
+	return victims
+}
+
+// dispatchEvictions releases every decided victim: the session-context cancel
+// runs inline (cheap; it releases the pumps) and the transport close is
+// DISPATCHED (W2c) so one backpressured victim can never delay the next,
+// the reload pass, or the SIGHUP watcher. A reload that evicts nobody does
+// nothing here and logs nothing (failure-only semantics).
+func (r *daemonRunner) dispatchEvictions(victims []pendingEviction) {
 	for _, v := range victims {
-		r.evictSession(v.id, v.hook, v.reason)
+		v.hook.cancel()
+		go r.forceCloseSession(v.id)
 	}
 }
 
+// evictRemovedClients is the eviction pass in its single-call form: decide,
+// then dispatch. The reload path splits the two around its holder swap
+// (reloadKeyRing, X2/L3-12); direct callers (tests, and anything that judges
+// against an already-published ring) use this.
+func (r *daemonRunner) evictRemovedClients(newRing *auth.KeyRing) {
+	r.dispatchEvictions(r.decideEvictions(newRing))
+}
+
 // forceCloseSession releases one session's tracked transport through the conns
-// seam. Unlike forceCloseAll's CloseTransport, an eviction of an ADMITTED
-// session closes its tunnel Conn with Close, which sends the authenticated EOF
-// frame first: eviction is an operator action, not a deadline, so the evicted
-// client observes a clean tunnel end (exit class: clean, like every other peer
-// EOF) instead of a truncation. A session not yet in the registry is still
-// mid-handshake on the packet plane (registration follows the handshake there):
-// Close would queue behind that handshake on writeMu and could not release the
-// transport until the handshake's own deadline fires, so the eviction kills the
-// transport directly (tunnel.Conn.CloseTransport — the same primitive the
-// drain uses), which wakes the parked handshake immediately. The handshake
-// failure path then writes the evicted rejection line. A raw net.Conn — still
-// authenticating — is closed directly; an already-untracked id is a no-op.
+// seam. Unlike forceCloseAll's CloseTransport, an eviction of a session whose
+// tunnel handshake COMPLETED closes its tunnel Conn with Close, which sends the
+// authenticated EOF frame first: eviction is an operator action, not a
+// deadline, so the evicted client observes a clean tunnel end (exit class:
+// clean, like every other peer EOF) instead of a truncation. A session whose
+// handshake has NOT completed — Close would queue behind that handshake on
+// writeMu and could not release the transport until the handshake's own
+// deadline fires — is killed directly with tunnel.Conn.CloseTransport (the same
+// primitive the drain uses), which wakes the parked handshake immediately. The
+// handshake failure path then writes the evicted rejection line. A raw
+// net.Conn — still authenticating — is closed directly; an already-untracked id
+// is a no-op.
+//
+// The signal for that choice is the runner's explicit handshake-completion
+// marker (X2/L3-9), read under the same lock as the tracked transport: the
+// evictor's decision and the transport it describes retire together. Registry
+// membership is the WRONG signal — on the stdio plane a session registers
+// before its handshake runs, so an eviction landing while the handler is parked
+// in Handshake used to pick the authenticated EOF Close, queue behind the
+// parked handshake on writeMu, and leave the session alive until the handshake
+// deadline fired. The marker is set the instant Handshake returns nil on either
+// plane and cleared with the tracked conn in untrack.
 func (r *daemonRunner) forceCloseSession(id string) {
 	r.mu.Lock()
 	c := r.conns[id]
+	_, done := r.handshakes[id]
 	r.mu.Unlock()
 	if c == nil {
 		return
 	}
 	if tc, ok := c.(*tunnel.Conn); ok {
-		if _, admitted := r.registry.Get(id); !admitted {
+		if !done {
 			_ = tc.CloseTransport()
 			return
 		}

@@ -77,7 +77,10 @@ func (h *keyRingHolder) replace(ring *auth.KeyRing, path, sha string) {
 // (SPEC-T decisions T5 and T6). reloadMu serialises reloads so back-to-back
 // SIGHUPs cannot interleave their read/swap.
 //
-// A successful swap then runs the reload eviction pass (evict.go): every
+// A successful reload records the eviction decisions (evict.go) BEFORE the
+// swap and dispatches the closes immediately after it, so the new SHA is never
+// published to auth and status before its revocation has been decided, and no
+// log write sits between the decision and its enforcement (X2/L3-12). Every
 // registered session whose authenticated (id, key) pair no longer matches the
 // new ring loses its live session — the id removed evicts with the pinned
 // D-V4 line, and a retained id whose public_key was replaced evicts with
@@ -101,15 +104,26 @@ func (r *daemonRunner) reloadKeyRing() {
 		r.logf("daemon keyring reload failed path=%s: %v\n", path, err)
 		return
 	}
+	// X2/L3-12 — no sink I/O between a security decision and its enforcement.
+	// The order is: judge (record every victim's reason — the dispatch
+	// decision), swap (publish the new SHA to auth and status), dispatch the
+	// closes, and only THEN write the reload line. Before this, the success
+	// line was written between the swap and the eviction pass, so a blocked
+	// stderr parked reloadMu with removed sessions still running and the
+	// status document advertising a SHA whose revocation had not even been
+	// decided. With the decision recorded before the swap, the new SHA is
+	// never visible while its eviction pass is still undecided; and the swap
+	// + dispatch precede every write, so a wedged sink can delay a log line
+	// but never revocation. The gen bump rides the swap: a session's live-ring
+	// recheck (evict.go) retries when a swap lands across its snapshot, which
+	// is the window the old swap-first order used to close by itself.
+	victims := r.decideEvictions(newRing)
 	r.keyRing.replace(newRing, path, newSHA)
+	r.reloadGen.Add(1)
+	r.dispatchEvictions(victims)
 	// The spec pins this line as sha256=%x over the raw accepted bytes; the
 	// holder's hex string is the same 64 lowercase hex characters.
 	r.logf("daemon keyring reloaded path=%s clients=%d sha256=%s\n", path, len(newRing.IDs()), newSHA)
-	// D-V4 + D-W2: the eviction pass judges every registered session against
-	// the NEW ring (id removed or key rotated ⇒ evict, two distinct reasons);
-	// retained-and-unchanged sessions are untouched (T5). Force-closes are
-	// dispatched, so neither reloadMu nor the watcher outlives them.
-	r.evictRemovedClients(newRing)
 }
 
 // loadKeyRingBytes reads path exactly once and hashes the bytes it read, so a
