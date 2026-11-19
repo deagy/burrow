@@ -474,9 +474,16 @@ func startSessionMonitor(ctx context.Context, cancel context.CancelFunc, logf fu
 				// U2: an eviction close error is logged on its own line
 				// (the close itself stays best-effort); a clean close adds
 				// nothing, so every pinned session line stays byte-identical.
-				if cerr := c.Close(); cerr != nil {
+				// W2c (SPEC-W, B1 blast radius): the close is DISPATCHED, not
+				// run inline — a writer parked on a backpressured peer used to
+				// block this goroutine, and with it m.stop() and the handler's
+				// close line. W1a bounds Close itself; this dispatch keeps the
+				// monitor prompt independent of that. The close-err line may
+				// now land after the session's own close line; its wording is
+				// unchanged.
+				dispatchMonitorClose(c, func(cerr error) {
 					logf("session=%s client=%s state=rekey-timeout close-err=%v\n", id, clientID, cerr)
-				}
+				})
 				return
 			}
 			if lf.rekeyMax > 0 && !askPending && (age > lf.rekeyMax || c.FramesSinceKey() > rekeyFrameLimit) {
@@ -493,12 +500,30 @@ func startSessionMonitor(ctx context.Context, cancel context.CancelFunc, logf fu
 			if lf.idleTimeout > 0 && idleAge(c, sessionStart) > lf.idleTimeout {
 				m.setReason("idle-timeout")
 				cancel()
-				if cerr := c.Close(); cerr != nil { // U2: see rekey-timeout above
+				// W2c: dispatched close, same as the rekey-timeout eviction
+				// above (U2 close-err wording unchanged).
+				dispatchMonitorClose(c, func(cerr error) {
 					logf("session=%s client=%s state=idle-timeout close-err=%v\n", id, clientID, cerr)
-				}
+				})
 				return
 			}
 		}
 	}()
 	return m
+}
+
+// dispatchMonitorClose releases a monitored session's Conn on its own
+// goroutine (W2c, SPEC-W): the eviction close must never run on the monitor
+// goroutine, because a writer parked on a backpressured peer (REVIEW-W B1)
+// would block the monitor and, through m.stop()'s join, the handler's close
+// line too. The U2 contract is preserved verbatim: the close is best-effort,
+// a failing close is reported on its own dedicated line, and a clean close
+// adds nothing. The goroutine is bounded: tunnel.Conn.Close is bounded
+// end-to-end since W1a, and one such goroutine exists at most per session.
+func dispatchMonitorClose(c *tunnel.Conn, reportCloseErr func(error)) {
+	go func() {
+		if cerr := c.Close(); cerr != nil {
+			reportCloseErr(cerr)
+		}
+	}()
 }
