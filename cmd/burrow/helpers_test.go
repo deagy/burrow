@@ -31,6 +31,15 @@ const (
 	phaseVBase = 20900 // Phase V: one handshake, honest stdio exits (SPEC-V.md range)
 	phaseWBase = 21000 // Phase W: bounded teardown, revocation truth (SPEC-W.md range)
 	phaseYBase = 21100 // Phase Y: bounded reconnect suites
+	// Phase X (SPEC-X) lanes each own a hundred so the parallel lanes of
+	// wave 1 cannot probe each other's ports.
+	phaseX1Base = 21200 // SPEC-X X1: packet admission + plane contract
+	phaseX2Base = 21300 // SPEC-X X2: daemon termination owner
+	phaseX3Base = 21400 // SPEC-X X3: state identity (device/socket/route)
+	phaseX4Base = 21500 // SPEC-X X4: tunnel core hardening
+	phaseX5Base = 21600 // SPEC-X X5: portability suites
+	phaseX6Base = 21700 // SPEC-X X6: conf/ring/load consistency
+	phaseX7Base = 21800 // SPEC-X X7: gate/CI/doc truth
 )
 
 // reserveCounter drives reserveAddr. One counter serves every range: the ranges
