@@ -17,6 +17,7 @@ package tun
 import (
 	"errors"
 	"fmt"
+	"os"
 	"sync"
 )
 
@@ -32,10 +33,15 @@ var ErrUnsupported = errors.New("tun: unsupported platform")
 var ErrShortBuffer = errors.New("tun: buffer too short")
 
 // Device is an open TUN interface. It is safe for concurrent use by multiple
-// goroutines: every field access is guarded by mu, and the blocking syscall is
-// performed with the mutex released so Close can wake a pending Read.
+// goroutines: every field access is guarded by mu.
+//
+// The fd is wrapped in an *os.File (Linux) so the Go runtime poller owns it.
+// os.File keeps a reference on the fd for the duration of an in-flight Read or
+// Write and only releases it once that syscall returns, so a concurrent Close can
+// never race an in-flight syscall onto a recycled fd number (M12); a blocked read
+// wakes the moment Close runs. The non-Linux stub never sets file.
 type Device struct {
-	fd     int
+	file   *os.File
 	name   string
 	closed bool
 	mu     sync.Mutex

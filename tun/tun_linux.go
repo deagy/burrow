@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"os"
 	"syscall"
 	"time"
 	"unsafe"
@@ -33,8 +34,14 @@ type tunIfreq struct {
 // open creates a TUN interface named name with IFF_TUN | IFF_NO_PI. Without
 // CAP_NET_ADMIN the TUNSETIFF ioctl returns EPERM, which Open propagates so callers
 // (and tests) can skip the round trip.
+//
+// The character device is opened O_CLOEXEC (no `ip`/hook child inherits the
+// plaintext packet device — M12) and O_NONBLOCK, then wrapped in an *os.File so
+// the runtime poller drives it: Read/Write block in Go (epoll), Close wakes a
+// blocked read, and the poller holds the fd for the life of an in-flight syscall
+// so Close cannot race it onto a recycled fd number.
 func open(name string) (*Device, error) {
-	fd, err := syscall.Open(tunDev, syscall.O_RDWR, 0)
+	fd, err := syscall.Open(tunDev, syscall.O_RDWR|syscall.O_CLOEXEC|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -51,22 +58,32 @@ func open(name string) (*Device, error) {
 	for n < ifnamsiz && req.Name[n] != 0 {
 		n++
 	}
-	return &Device{fd: fd, name: string(req.Name[:n])}, nil
+	// os.NewFile takes ownership of fd; from here Close goes through file.Close.
+	return &Device{file: os.NewFile(uintptr(fd), tunDev), name: string(req.Name[:n])}, nil
+}
+
+// fileLocked returns the live device file, or nil once Close has run. The
+// *os.File itself is never swapped, only closed, so the nil check is the only
+// work the lock must do for an operation.
+func (d *Device) fileLocked() *os.File {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.closed {
+		return nil
+	}
+	return d.file
 }
 
 // Read implements io.Reader: it returns exactly one packet per call. When p is
 // shorter than the packet the kernel delivers it returns 0, ErrShortBuffer (never
-// truncates).
+// truncates). It blocks in the Go poller until a packet is available and returns
+// once Close runs.
 func (d *Device) Read(p []byte) (int, error) {
-	d.mu.Lock()
-	if d.closed {
-		d.mu.Unlock()
+	f := d.fileLocked()
+	if f == nil {
 		return 0, errClosed()
 	}
-	fd := d.fd
-	d.mu.Unlock()
-
-	n, err := syscall.Read(fd, p)
+	n, err := f.Read(p)
 	if err != nil {
 		if errors.Is(err, syscall.EMSGSIZE) {
 			return 0, ErrShortBuffer
@@ -78,15 +95,11 @@ func (d *Device) Read(p []byte) (int, error) {
 
 // Write implements io.Writer: one write(2) per call, delivering one packet.
 func (d *Device) Write(p []byte) (int, error) {
-	d.mu.Lock()
-	if d.closed {
-		d.mu.Unlock()
+	f := d.fileLocked()
+	if f == nil {
 		return 0, errClosed()
 	}
-	fd := d.fd
-	d.mu.Unlock()
-
-	n, err := syscall.Write(fd, p)
+	n, err := f.Write(p)
 	if err != nil {
 		return n, err
 	}
@@ -96,14 +109,14 @@ func (d *Device) Write(p []byte) (int, error) {
 // Close releases the device: it first deletes the interface (RTM_DELLINK), then
 // closes the file descriptor. It is idempotent.
 //
-// The delete comes first because closing the fd does not wake a Read blocked on
-// it: the blocked read holds a reference on the open file, which keeps the tun
-// device alive, so the fd-only close returns the reader to a blocking queue that
-// is now empty forever (verified on 6.x). RTM_DELLINK purges the queue and
-// wakes the blocked read with EBADF, which is also what wg-quick relies on
-// ("ip link del" as the teardown). With no pending reader the delete is still
-// correct: the interface, its addresses and its routes go away with it, the
-// behavior every burrow caller wants at session end.
+// The delete comes first because it is what removes the interface, its addresses
+// and its routes — the behavior every burrow caller wants at session end (the
+// "ip link del" teardown wg-quick uses) — and it also purges the kernel's read
+// queue. Closing the wrapped *os.File additionally wakes a Read parked in the Go
+// poller with os.ErrClosed (the device fd is non-blocking and owned by the
+// runtime poller since W6d), and the poller's fd reference means that wake cannot
+// land on a recycled fd number: the fd is released only once any in-flight
+// syscall returns.
 func (d *Device) Close() error {
 	d.mu.Lock()
 	if d.closed {
@@ -111,8 +124,8 @@ func (d *Device) Close() error {
 		return nil
 	}
 	d.closed = true
-	fd := d.fd
-	d.fd = -1
+	f := d.file
+	d.file = nil
 	name := d.name
 	d.mu.Unlock()
 
@@ -124,7 +137,7 @@ func (d *Device) Close() error {
 	if dlErr != nil {
 		dlErr = fmt.Errorf("tun: interface %s not deleted: %w", name, dlErr)
 	}
-	return errors.Join(dlErr, syscall.Close(fd))
+	return errors.Join(dlErr, f.Close())
 }
 
 // Netlink request building for RTM_DELLINK. The whole request fits one datagram,
@@ -147,7 +160,9 @@ const (
 // exactly what "ip link del <name>" sends). ENOENT counts as success: the
 // interface is already gone, which is the requested end state.
 func deleteLink(name string) error {
-	fd, err := syscall.Socket(afNet, syscall.SOCK_RAW, netlinkRoute)
+	// SOCK_CLOEXEC so the netlink socket, like the device fd, is not inherited
+	// by any `ip`/hook child this process forks (M12).
+	fd, err := syscall.Socket(afNet, syscall.SOCK_RAW|syscall.SOCK_CLOEXEC, netlinkRoute)
 	if err != nil {
 		return err
 	}
