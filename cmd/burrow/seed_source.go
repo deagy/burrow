@@ -363,24 +363,16 @@ func (o *seedSourceOptions) pqcConfig() seedlayer.PQCConfig {
 	}
 }
 
-// writeSeedFile writes the seed with mode 0600.
+// writeSeedFile writes the seed atomically with mode 0600.
 //
-// The mode is enforced explicitly: os.OpenFile does not change the
-// permissions of a file that already exists.
+// It publishes through writeSecretFile, so the seed is never readable under
+// looser permissions at any point of the write (the bytes go to a 0600 sibling
+// temp, are fsynced, then move into place); there is no write-then-chmod window
+// and a reader of an existing seed file never sees a truncated file. The seed
+// file is regenerated each run, so the publish is unconditional (force).
 func writeSeedFile(path string, data []byte) error {
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
-	if err != nil {
+	if err := writeSecretFile(path, data, true); err != nil {
 		return fmt.Errorf("burrow: write seed file: %w", err)
-	}
-	if _, err := f.Write(data); err != nil {
-		f.Close()
-		return fmt.Errorf("burrow: write seed file: %w", err)
-	}
-	if err := f.Close(); err != nil {
-		return fmt.Errorf("burrow: write seed file: %w", err)
-	}
-	if err := os.Chmod(path, 0o600); err != nil {
-		return fmt.Errorf("burrow: chmod seed file: %w", err)
 	}
 	return nil
 }
