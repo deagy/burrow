@@ -34,8 +34,10 @@ five authenticated-session-only flags — `--rekey` (default `1h`) and `--keepal
 `--dead-timeout` (default `0`, derives `3x --keepalive`) on `dial`, `--rekey-max`
 (default `1h`) and `--idle-timeout` (default `0`, off) on `serve --daemon` — with the
 client the only rekey initiator and each rotation a fresh sealed ML-KEM-1024 exchange;
-a failed rekey closes the session, so run `dial` under a supervisor that restarts it
-(see "Key rotation and liveness" in `USAGE.md`).
+a failed rekey closes the session and recovery is always a fresh one — either a supervisor
+that restarts `dial`, or the opt-in bounded reconnect budget (`--reconnect` /
+`[Tunnel] Reconnect`, Phase Y) that re-establishes fresh sessions in-process (see
+"Key rotation and liveness" in `USAGE.md`).
 
 `burrow up CONF` and `burrow down CONF` automate the interface setup (Phase Q): one
 wg-quick-flavored conf file per role. `up` applies address, MTU, and routes through a

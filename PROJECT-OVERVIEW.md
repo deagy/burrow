@@ -220,7 +220,10 @@ listening side), `dial.go` (the connecting side — the legacy stdio dial and th
 authenticated dial — and the client packet plane), `up.go` (`burrow up` / `burrow down`), `conf.go` (the wg-quick-style INI conf parser),
 `netconf.go` (the network-configuration command runner with LIFO rollback), `netinfo.go`
 (the network-info record codec), `lifecycle.go` (the rekey/keepalive/idle CLI layer and its
-session goroutines), `tun_hook.go` (packet-plane flag validation, the TUN device seam, the
+session goroutines), `reconnect.go` (the SPEC-Y bounded reconnect: jittered attempt
+schedule with the 600 s survival reset, the §Y2 trigger table and session-loop wiring the
+authenticated client paths drive, and the three pinned `reconnect …` log lines),
+`tun_hook.go` (packet-plane flag validation, the TUN device seam, the
 `--up-cmd`/`--down-cmd` hooks), `keyring_holder.go` (the SIGHUP-reloadable client key ring),
 `seed_source.go` (`seed-source`), `keygen.go`, `identity_keygen.go`, `server_keygen.go` (the
 three generators), and `status.go` (the daemon status socket and `burrow status`) — each with
@@ -436,7 +439,7 @@ make fuzz               # four fuzz targets: FuzzExpand, plus FuzzTunnelRoundTri
 ## Status
 
 Work is tracked in the per-phase spec documents — `SPEC.md` (roadmap and phase table)
-plus `SPEC-<phase>.md` for each phase (A, B, D–V). They live in the source vault
+plus `SPEC-<phase>.md` for each phase (A, B, D–Y). They live in the source vault
 (`dw-sb`, `04-projects/burrow-specs/`) and are not shipped in this repo. Current state:
 
 - **Phase A — P0 hardening (done).** Frame-DoS fix (`readFrame` checks `length` before
@@ -571,7 +574,9 @@ plus `SPEC-<phase>.md` for each phase (A, B, D–V). They live in the source vau
   `serve --daemon`. The client is the only rekey initiator; the daemon asks at key age
   past `--rekey-max` or a 2^28-frame budget and evicts at twice that age
   (`state=rekey-timeout`) or on idle past `--idle-timeout`. Any rekey failure ends the
-  session (`state=rekey-failed`); there is no soft abort and no auto-reconnect. Completed
+  session (`state=rekey-failed`); there is no soft abort and no retry inside the session
+  (in-session rekey retry remains a non-goal; from Phase Y an opt-in bounded reconnect
+  recovers with a fresh session). Completed
   rotations log an epoch line on each side and total on the close line as `rekeys=<n>`.
   The one-shot stdio paths are untouched. Final gate: `gofmt` clean, `go vet` clean,
   `go test -race ./...` green, `make fuzz` exits 0. See `SPEC-P.md` and
@@ -694,6 +699,33 @@ plus `SPEC-<phase>.md` for each phase (A, B, D–V). They live in the source vau
   `max(2×max-clients, 64)` with its counted `overloaded=` refusal line. The lane closed
   with the sanctioned file splits (`tunnel/handshake.go`, `tunnel/endpoint.go` out of
   `conn.go`), the docs-truth pass, and the lint sweep. See `SPEC-W.md`.
+- **Phase Y — session recovery: bounded client reconnect (shipped 2026-11-19).** The
+  SPEC-Y gate landed first: the exit classifier now reads the lifecycle reason at the
+  terminal decision (a session whose peer half-closed first used to log
+  `state=liveness-timeout` and still exit 0), suppression is attributed per part of the
+  session end so a published local failure survives a later signal, and the terminal
+  rekey-failure path got real observation-gated coverage. On top of it, an opt-in
+  bounded reconnect: `--reconnect <n>` (`0..1000`, default `0` is byte-identical to the
+  old terminal-session behavior) and `[Tunnel] Reconnect` on the client conf, with
+  flag/conf disagreement refused pre-dial and unauthenticated paths rejected; every
+  reconnect is a complete fresh v2 session — auth, pin verification, handshake, and a
+  new network-info record, no session-state carryover and no wire change. One
+  enforcement point classifies every end: rekey failure, liveness timeout, truncated
+  transport, connect failures including the *first* dial (so `up` can start before its
+  server), auth refusals (logged per burned attempt), and eviction re-dial; a clean
+  server EOF or an operator signal exits 0; a pinned server-identity mismatch is
+  terminal, fail closed. Backoff is fully jittered 1 s to 30 s with the consecutive
+  counter reset by any session that survives 600 s, and exhaustion exits 1 carrying the
+  last failure. The packet plane tears the interface down with the existing LIFO
+  rollback and rebuilds it from the new record between sessions (absent during the gap,
+  so a reassigned `tun_ip` is correct by construction); stdio suspends stdin draining
+  across the gap so the upstream pipe sees backpressure, not swallowed bytes. The three
+  `reconnect …` log lines are byte-pinned and key-material-free. Final gate:
+  `gofmt -l .` empty, `go vet ./...` clean, `go test -race -count=1 ./...` green twice,
+  `cmd/burrow -count=2`, the rooted `cmd/burrow`/`tun`/`packet` trio at `-count=2`,
+  `make fuzz` (5 targets) exits 0; the wire-freeze sweep shows only sanctioned
+  non-byte changes (`auth` acceptance blocklist, `packet` internal typed atomics). See
+  `SPEC-Y.md`.
 
 ### Known limits (not bugs, by design)
 
@@ -702,9 +734,14 @@ plus `SPEC-<phase>.md` for each phase (A, B, D–V). They live in the source vau
   seed (no forward secrecy). v2 sessions carry a fresh ephemeral ML-KEM-1024 seed, and
   Phase P rotates it: one key per epoch, rekeyed hourly or at 2^28 frames by default, so
   the per-frame random 96-bit nonces stay far inside their birthday bound within any one
-  key window. A captured frame still decrypts in another session that shares a seed, and
-  rekey failure ends the session rather than retrying (see "Key rotation and liveness" in
-  `USAGE.md`).
+  key window. A captured frame still decrypts in another session that shares a seed.
+  Rekey failure ends the session rather than retrying inside it — in-session rekey retry
+  is a standing non-goal (the Phase P ruling) — and recovery is a fresh full session:
+  Phase Y added an opt-in bounded reconnect (`--reconnect <n>` on `dial`/`up`,
+  `[Tunnel] Reconnect` on the client conf) that re-establishes fresh sessions with
+  jittered backoff after a failure end and exits non-zero when the budget is spent, while
+  a pinned server-identity mismatch stays terminal (fail closed). See "Key rotation and
+  liveness" in `USAGE.md`.
 - **Opcode in the clear for plain/otp.** An on-path attacker can flip `opData`↔`opEOF`
   under `plain`/`otp`; the data itself is not authenticated. Under `aesgcm` the header
   and the EOF frame are authenticated, so a forged EOF is rejected.

@@ -205,6 +205,7 @@ The two planes differ in what they authenticate, and there is no middle ground. 
 | `--identity-file PATH` | — | 32-byte Ed25519 private seed; required for an authenticated `dial` |
 | `--server-key PATH` | — | pinned server identity public key; optional for an authenticated `dial`, required by an authenticated `dial --tun` (or pass `--insecure-unpinned`) |
 | `--insecure-unpinned` | off | allow an authenticated `--tun` dial without `--server-key`, trusting an unauthenticated server identity on the path |
+| `--reconnect N` | `0` | after a failure end, establish up to N fresh sessions with 1s..30s jittered backoff; `0` ends the process on the first failure. Flag path: `dial` (authenticated) only; the conf path is `up` ([Bounded reconnect](#bounded-reconnect-phase-y)) |
 
 Rules (each is a validator in `runTunnel`, run before any network I/O). The quoted text below is the validator's message; these errors carry the `burrow: ` prefix inside themselves, so the terminal line reads `burrow: burrow: <message>`:
 
@@ -218,6 +219,7 @@ Rules (each is a validator in `runTunnel`, run before any network I/O). The quot
 - The five lifecycle flags (`--rekey`, `--keepalive`, `--dead-timeout`, `--rekey-max`, `--idle-timeout`) also require an authenticated session: `lifecycle flags require authenticated sessions (--rekey --keepalive --dead-timeout --rekey-max --idle-timeout)`.
 - `--auth-timeout` must be non-negative.
 - A daemon must keep its pre-auth bound: `--daemon` with `--auth-timeout 0` is refused, by the CLI validator and again inside the daemon constructor with byte-identical text: `burrow: --daemon requires --auth-timeout > 0: a zero timeout removes the only bound on pre-auth handshakes (stdio serve/dial still allow 0)` (Phase W, ruling D-W5).
+- `--reconnect` (Phase Y) requires an authenticated client: on an unauthenticated `dial` it fails with `burrow: --reconnect requires an authenticated session`, and the flag is registered on `dial` and `up` only — `up` with a `[Daemon]` conf takes the listening role and is refused with `burrow: --reconnect requires a client role (dial with auth, or up with a [Server] conf)`. The value must be in `0..1000`: `burrow: --reconnect must be 0..1000, got <n>`. All of these are refused before any network I/O (see [Bounded reconnect](#bounded-reconnect-phase-y)).
 
 ### Client identity and the server key ring
 
@@ -356,7 +358,7 @@ sudo ./burrow dial \
   --tun burrow0
 ```
 
-The client opens its own `burrow0`, runs the session, and forwards packets until the session ends. The TUN device closes when the session ends.
+The client opens its own `burrow0`, runs the session, and forwards packets until the session ends. The TUN device closes when the session ends. The end is terminal by default; `--reconnect <n>` recovers from failure ends by establishing fresh sessions until the budget runs out ([Bounded reconnect](#bounded-reconnect-phase-y)).
 
 ### Addressing model
 
@@ -450,7 +452,7 @@ Hook semantics:
 
 `up` and `down` are a conf-file layer over the `serve --daemon` and `dial` VPN flows: one file holds everything the flag path spells out on two command lines plus your own `ip` setup, and burrow applies that setup itself. The `up`/`down` conf path is the only place burrow runs `ip` commands (`down` runs exactly one: `ip link set <name> down`); the `serve`/`dial` flag path never touches network state (see [Hook recipes](#hook-recipes) for doing it yourself on the flag path).
 
-`up` runs in the foreground and needs root (or `CAP_NET_ADMIN`): it opens the TUN and runs `ip` commands until the session ends. Every command it applies is logged to stderr (`netconf cmd="ip ..." exit=<n>`), and every applied step is undone when a later step fails, when `SIGINT`/`SIGTERM` arrives, or when the session ends. Exit codes mirror `serve`/`dial`.
+`up` runs in the foreground and needs root (or `CAP_NET_ADMIN`): it opens the TUN and runs `ip` commands until the session ends. Every command it applies is logged to stderr (`netconf cmd="ip ..." exit=<n>`), and every applied step is undone when a later step fails, when `SIGINT`/`SIGTERM` arrives, or when the session ends. Exit codes mirror `serve`/`dial`, and on a client conf `--reconnect` / `[Tunnel] Reconnect` opts the process into bounded in-process recovery ([Bounded reconnect](#bounded-reconnect-phase-y)).
 
 `down CONF` runs exactly one command, `ip link set <tun> down`, and exits. It never contacts the daemon. A missing interface is the normal case: `up` closes the TUN when it exits, which deletes the interface with its addresses and routes, so `down` logs `down: interface <name> not present` and still exits 0. Safe to run twice, and after `kill -9`.
 
@@ -496,6 +498,9 @@ ServerKey = /etc/burrow/server.pub
 # Optional shared transport tuning; most confs omit the section entirely.
 # Per-frame write deadline (a Go duration); default 0 = no write deadline.
 # WriteTimeout = 10s
+# Client reconnect budget (integer 0..1000), same meaning and default (0 = off)
+# as --reconnect. Must equal --reconnect when the flag is also given.
+# Reconnect = 10
 ```
 
 Server (daemon) conf — the authenticated daemon, configured device included:
@@ -531,11 +536,12 @@ StatusSocket = /run/burrow.sock
 # IdleTimeout = 0
 
 [Tunnel]
-# Same optional shared section as the client conf.
+# Same optional shared section as the client conf, except Reconnect: it is a
+# client key and a [Daemon] conf that sets it is refused.
 # WriteTimeout = 10s
 ```
 
-The optional `[Tunnel]` section carries transport tuning shared by both sides (Phase W, ruling D-W1); most confs have no `[Tunnel]` section at all. Its only key today is `WriteTimeout`: the per-frame write deadline on the tunnel connection, a Go duration with the same meaning as the `--write-timeout` flag and the same default `0` — no per-frame write deadline. A bad value is fatal before anything opens, like every other value: `conf: /etc/burrow/server.conf:14: WriteTimeout "banana": time: invalid duration "banana"`. An unknown or duplicate key inside `[Tunnel]` is fatal under the same rule as in any other section.
+The optional `[Tunnel]` section carries transport tuning shared by both sides (Phase W, ruling D-W1); most confs have no `[Tunnel]` section at all. Its keys are `WriteTimeout`: the per-frame write deadline on the tunnel connection, a Go duration with the same meaning as the `--write-timeout` flag and the same default `0` — no per-frame write deadline; and `Reconnect` (Phase Y): the client reconnect budget, an integer `0..1000` with the same meaning and the same default (`0` = off) as the `--reconnect` flag. `Reconnect` is a client key: a `[Daemon]` conf that sets it is refused — `conf: <path>: [Tunnel] Reconnect is a client key; the listening side never reconnects` — and when `up` is given both the flag and the key they must be equal, or the run fails before dialing with `burrow: --reconnect 5 conflicts with [Tunnel] Reconnect 2 in <path>`. A bad value is fatal before anything opens, like every other value: `conf: /etc/burrow/server.conf:14: WriteTimeout "banana": time: invalid duration "banana"`. An unknown or duplicate key inside `[Tunnel]` is fatal under the same rule as in any other section.
 
 ### Running as root: conf and secret governance
 
@@ -600,7 +606,7 @@ For a server conf the summary shows the v4 address only, and `Address6` appears 
 
 ### Running under systemd
 
-`up` stays in the foreground, so a unit is a plain `Type=exec` service; `Restart=always` supplies the automatic reconnect [Key rotation and liveness](#key-rotation-and-liveness) deliberately does not (a rekey failure, dead-tunnel detection, or a truncated transport — a peer that died without a clean close, logged as `state=truncated` — ends the client with a non-zero exit; a clean session end exits 0 and systemd leaves it down):
+`up` stays in the foreground, so a unit is a plain `Type=exec` service. For recovery you have two mechanisms: `Restart=always` lets systemd restart the process — the supervision [Key rotation and liveness](#key-rotation-and-liveness) relied on before Phase Y — or the client recovers inside the process with a bounded budget, `up --reconnect <n>` or `[Tunnel] Reconnect` ([Bounded reconnect](#bounded-reconnect-phase-y)). Either way the exit classes hold: a rekey failure, dead-tunnel detection, or a truncated transport — a peer that died without a clean close, logged as `state=truncated` — ends the client with a non-zero exit; a clean session end exits 0 and systemd leaves it down:
 
 ```ini
 # /etc/systemd/system/burrow-vpn.service
@@ -619,7 +625,7 @@ RestartSec=5
 WantedBy=multi-user.target
 ```
 
-`ExecStopPost` covers the `kill -9` case; on a normal stop the interface is already gone and `down` exits 0. The server unit is the same shape with `ExecStart=/usr/local/bin/burrow up /etc/burrow/server.conf`.
+`ExecStopPost` covers the `kill -9` case; on a normal stop the interface is already gone and `down` exits 0. The server unit is the same shape with `ExecStart=/usr/local/bin/burrow up /etc/burrow/server.conf`. With a reconnect budget in place — `ExecStart=/usr/local/bin/burrow up --reconnect 100 /etc/burrow/alice.conf`, or `Reconnect` in the conf — ordinary failures never reach systemd at all, and because the first dial is retried like any other failure, `up` can start before the daemon exists and simply connects when the daemon comes up; `Restart=always` then remains only as the outer net for budget exhaustion.
 
 ### What up does NOT touch
 
@@ -659,7 +665,7 @@ What stays operator-owned for v6, same as v4: `net.ipv6.conf.all.forwarding=1` o
 
 Authenticated sessions rotate their session keys and detect dead tunnels while they run (Phase P). All five flags below require an authenticated session; giving any of them on a legacy one-shot stdio path is an error. The client is the only initiator of a rekey: the daemon asks, the client answers. A rekey is a short exchange on the control plane (10 s reply deadline); during it, packets in flight keep flowing on both ends.
 
-How those ends reach the exit code is the same on every plane (Phase V, ruling D-V3): a session that died of a failed rekey (`state=rekey-failed`), a dead tunnel (`state=liveness-timeout`), or a truncated transport (`state=truncated`, a peer that vanished without an authenticated EOF frame) exits `dial` non-zero naming that reason — even when a signal lands in the same instant, which used to swallow the end and exit 0. A genuinely clean end still exits 0: the peer's EOF frame, or a signal that stopped a healthy session. A supervisor therefore restarts a client that actually lost its tunnel and leaves down one you stopped on purpose.
+How those ends reach the exit code is the same on every plane (Phase V, ruling D-V3): a session that died of a failed rekey (`state=rekey-failed`), a dead tunnel (`state=liveness-timeout`), or a truncated transport (`state=truncated`, a peer that vanished without an authenticated EOF frame) exits `dial` non-zero naming that reason — even when a signal lands in the same instant, which used to swallow the end and exit 0. A genuinely clean end still exits 0: the peer's EOF frame, or a signal that stopped a healthy session. A supervisor therefore restarts a client that actually lost its tunnel and leaves down one you stopped on purpose. Phase Y added an opt-in alternative to the supervisor restart: `--reconnect` recovers from those failure ends inside the process with fresh full sessions, on the same exit contract — exit 0 exactly when the last session ended clean or a signal stopped it, exit 1 with the last recorded reason when the budget is spent ([Bounded reconnect](#bounded-reconnect-phase-y)).
 
 Client (`dial`):
 
@@ -681,7 +687,7 @@ What each clock measures:
 - The client pings every `--keepalive`; the daemon answers each ping with a pong. Pings are what keep the daemon's `--idle-timeout` clock from evicting a quiet-but-alive client. Pongs are what keep the client's `--dead-timeout` clock from declaring a dead tunnel.
 - The `--rekey` timer rotates keys on schedule. Even at `--rekey 0`, a daemon ask still triggers a rotation, so `--rekey 0` alone does not freeze the key.
 - `--dead-timeout 0` means "derive `3x --keepalive`", not "off". Both clocks are off only with `--keepalive 0 --dead-timeout 0`: no pings, no liveness detection, a silent tunnel stays open until one side's transport fails.
-- A rekey that fails for any non-trivial reason kills the session: the client logs `client=<id> state=rekey-failed` and closes. There is no soft abort and no automatic reconnect — run `dial` under a supervisor (see the systemd recipe below, and the complete unit for `up` in [Running under systemd](#running-under-systemd)).
+- A rekey that fails for any non-trivial reason kills the session: the client logs `client=<id> state=rekey-failed` and closes. There is no soft abort and no retry inside the session — recovery is always a fresh session, either supplied by a supervisor (see the systemd recipe below, and the complete unit for `up` in [Running under systemd](#running-under-systemd)) or driven by the client itself with an explicit reconnect budget, `--reconnect` ([Bounded reconnect](#bounded-reconnect-phase-y)).
 - The daemon checks each session at most every 15 s, so asks and evictions fire within 15 s of crossing a threshold.
 
 A successful rekey logs one line on each side:
@@ -709,7 +715,7 @@ sudo ./burrow dial ... --keepalive 10s --dead-timeout 60s
 sudo ./burrow dial ... --rekey 0 --keepalive 0
 ```
 
-Because a failed rekey or a liveness timeout ends `dial` instead of retrying, run the client under a supervisor:
+Because a failed rekey or a liveness timeout ends the session instead of retrying inside it, run the client under a supervisor — or give the process its own bounded recovery budget instead ([Bounded reconnect](#bounded-reconnect-phase-y)):
 
 ```ini
 [Service]
@@ -717,6 +723,41 @@ ExecStart=/usr/local/bin/burrow dial ...
 Restart=always
 RestartSec=5
 ```
+
+### Bounded reconnect (Phase Y)
+
+By default every session end is terminal for the client process. `--reconnect <n>` — on `dial` (authenticated) and on `up` with a client conf, or `[Tunnel] Reconnect = <n>` in that conf — opts into a bounded recovery budget: after a failure end the client tears the session down completely and establishes a fresh, full v2 session — TCP/pool dial, v2 auth with a new ephemeral ML-KEM-1024 and the usual identity-pin verification, tunnel handshake, a fresh network-info record consumed. There is no session resumption and no state carryover across a reconnect. The value is `0..1000`; `0` — the default — is off, and the client behaves exactly as before the flag existed. Where flag and conf key are both present they must be equal, or the run fails before dialing: `burrow: --reconnect 5 conflicts with [Tunnel] Reconnect 2 in /etc/burrow/alice.conf`.
+
+What earns a fresh session, and what stays terminal:
+
+| How the last session ended | Behavior with `--reconnect` |
+|---|---|
+| Operator signal (`SIGINT`/`SIGTERM`) | never reconnects; exit class as today (a signal that stopped a healthy session exits 0, a failure recorded in the same instant keeps its non-zero class per D-V3). A signal during a backoff wait interrupts the wait and exits 0 with no attempt charged |
+| Clean server close — the peer's authenticated EOF frame, including a server-side eviction close of a live session | terminal, exit 0: a clean close is an instruction, not a failure |
+| Local config/validation error (bad identity file, conf address disagreeing with the record, refused `ip` command) | terminal, exit 1: a retry cannot change the answer |
+| Pinned server identity mismatch | terminal, exit 1, zero attempts charged: the mismatch is revocation truth and is never retried — fail closed |
+| `state=rekey-failed` | reconnect |
+| `state=liveness-timeout` | reconnect |
+| Truncated transport (`state=truncated`) or other transport error | reconnect |
+| Dial failure — timeout, connection refused, including the very first dial | reconnect |
+| Auth refused by the server — unknown client, bad signature, `overloaded=` admission | reconnect, burning an attempt; each refusal logs `client=<id> state=rejected err=…` |
+| Eviction (key removed from the ring or rotated) | the closed session is the clean-close row above; a fresh dial that the server refuses burns attempts until the budget ends — the server is the source of truth |
+
+Backoff between attempts is `min(1s × 2^(k-1), 30s)` — doubling, capped at 30 s — fully jittered: each delay is a uniform draw from `crypto/rand` in `[0, cap]` at millisecond precision. `k` counts consecutive failed attempts since the last session that worked: a session that stays active for at least 600 s clears the counter, so the budget bounds consecutive failures, not the process lifetime. When the budget is exhausted the process exits 1 carrying the last session's failure — the same shape as a terminal failure without the flag.
+
+Three lines are added to the client log stream — one per scheduled attempt, per successful reconnect, and per exhaustion:
+
+```
+reconnect attempt=<k>/<n> in=<delay>s reason=<state>
+reconnect ok attempt=<k>/<n> session=<id> ip=<v4> ip6=<v6|none>
+reconnect exhausted attempts=<n> last=<state>
+```
+
+`<state>` reuses the close-reason vocabulary (`rekey-failed`, `liveness-timeout`, `truncated`, `rejected`, `evicted`) plus the one new value `connect-failed` for dial-level failures; `<delay>` renders like `1s`, `0.5s`, or `30s`. The `ok` line names the attempt it satisfies and the addresses from that session's own record — the first session of a run never logs one. No reconnect line carries seed or key material.
+
+The gap on the packet plane matters: before each attempt the reconnect runs the same LIFO `netconf` teardown a normal stop runs — the interface is deleted — and the fresh session then applies addresses, MTU, and routes from **the new session's record** through the same logged `ip` runner. During the gap between sessions the TUN interface is absent and traffic blackholes, identical to a manual restart. A reassigned `tun_ip`/`tun6_ip` (after a server key-ring edit) lands correctly because the interface is rebuilt from the new record; a stale address from the dead session is never kept. On the stdio plane, stdin forwarding is suspended during the gap — the upstream pipe sees backpressure, and bytes already buffered for the dead transport are lost exactly as they are on any transport death — and stdout is not reset: the server's stream continues into the same stdout.
+
+The operational upshot for systemd: `up` with a reconnect budget can start before the daemon exists — the first dial is retried like any other failure — and the teardown/rebuild between sessions logs exactly what a manual restart logs.
 
 ## Status and reload
 
@@ -1120,6 +1161,10 @@ material, err := kme.FetchKey(ctx, keyID)
 | `burrow: --daemon requires --auth-timeout > 0: a zero timeout removes the only bound on pre-auth handshakes (stdio serve/dial still allow 0)` | a daemon with no pre-auth timer lets a handshake flood sit forever. Give `--auth-timeout` a positive duration (the default is 10 s); `0` remains valid on the one-shot stdio paths (Phase W, ruling D-W5) |
 | `burrow: --tun requires a pinned server identity: pass --server-key PATH, or --insecure-unpinned to dial without a pin` | a `--tun` dial without a pin lets anyone on the path assign your addresses and see all your traffic. Point `--server-key` at the daemon's `server.pub`, or pass `--insecure-unpinned` deliberately (Phase W, ruling D-W3) |
 | `burrow: conf ...: mode ... owned by uid ..., writable outside root; refusing to run root hooks` | running as root, you are about to run `UpCmd`/`DownCmd` from a conf someone other than root could rewrite. Chown the conf to root and drop group/other write bits (or move the hooks), see [Running as root](#running-as-root-conf-and-secret-governance) (Phase W, ruling D-W4) |
+| `burrow: --reconnect requires an authenticated session` | `--reconnect` on a one-shot stdio `dial` (no `--client-id`/`--identity-file`): there is no authenticated session to reconnect. Add the auth flags or drop the flag — the legacy stdio path never reconnects (Phase Y) |
+| `burrow: --reconnect requires a client role (dial with auth, or up with a [Server] conf)` | `--reconnect` given to `up` with a `[Daemon]` conf: the listening side is reconnected to, it never reconnects. Drop the flag; a `[Tunnel] Reconnect` key in a `[Daemon]` conf is refused for the same reason — `conf: ...: [Tunnel] Reconnect is a client key; the listening side never reconnects` (Phase Y) |
+| `burrow: --reconnect must be 0..1000, got <n>` / `conf: ...: Reconnect must be 0..1000, got <n>` | a budget above 1000 is read as a typo, not a policy, and both spellings share the bound. Bring the value into `0..1000` (Phase Y) |
+| `burrow: --reconnect 5 conflicts with [Tunnel] Reconnect 2 in <path>` | the flag and the conf key disagree and the run refuses to guess which you meant: flag-only, conf-only, or both equal. Make them equal or drop one (Phase Y, see [Bounded reconnect](#bounded-reconnect-phase-y)) |
 | `daemon keyring reload failed path=<p>: <err>` after `SIGHUP` | the edit is bad (unreadable file, malformed JSON, duplicate or invalid `tun_ip`/`tun6_ip`) or the daemon cannot read it. **The daemon stayed up and is still running the previous ring** — `burrow status` shows which: its `keyring` line still prints the old `sha256`, and `status socket` clients keep authenticating. reproduce it offline with `up --dry-run <server.conf>`, which loads and validates the ring before it prints anything, or read it off the daemon's journal line; check the file's permissions and ownership for the daemon's user, fix it, and send `SIGHUP` again |
 | `burrow status` prints a `sha256` you do not recognize | the daemon is running bytes that are not your current file — you edited without `SIGHUP`, or the file changed after the reload. Compare `sha256sum /etc/burrow/clients.json` with the `keyring` line; the journal's `daemon keyring reloaded` lines tell you when it last changed |
 | A client you removed from the ring was disconnected on the next `SIGHUP` | by design (Phase V): removal is the revoke gesture, so the reload force-closes that client's live sessions with `state=evicted reason=key removed from ring`, and its `tun_ip`/`tun6_ip` is released. The client process ends clean (exit 0). Sessions of clients still in the ring *with the same public key* run on untouched; a client whose `public_key` you replaced is evicted the same way with `reason=key rotated` (Phase W, ruling D-W2; see [Reloading the key ring with SIGHUP](#reloading-the-key-ring-with-sighup)) |
