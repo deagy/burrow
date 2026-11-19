@@ -79,6 +79,22 @@ func runServerKeygen(opts *serverKeygenOptions, stderr io.Writer) error {
 	}
 	publicPath := opts.publicPath()
 
+	// L3-2: the seed and the public key must land in two different files. Left
+	// unchecked, --force let the public write replace the seed that was just
+	// published, so server.key ended up holding 32 public bytes at 0644 that
+	// the daemon then accepted as its private seed. The check runs before the
+	// key is generated, so a refusal writes nothing.
+	publicLabel := "--public-key-file"
+	if opts.publicKeyFile == "" {
+		publicLabel = "the default <out>.pub target"
+	}
+	if err := refuseCollidingDestinations(
+		destination{label: "--out", path: opts.out},
+		destination{label: publicLabel, path: publicPath},
+	); err != nil {
+		return err
+	}
+
 	// Lstat, not Stat: an existing symlink target is refused too, and the
 	// refusal never follows the link (the atomic publish uses os.Link, which
 	// likewise refuses without dereferencing).

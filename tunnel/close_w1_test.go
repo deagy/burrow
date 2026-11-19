@@ -40,7 +40,7 @@ func TestCloseBoundedWithParkedWriter(t *testing.T) {
 		// runner queue megabytes at run 44474583786), and the client's send
 		// buffer must be capped before the writer starts. Best-effort; the
 		// effective kernel sizes are logged below for triage.
-		c.Control(func(fd uintptr) {
+		_ = c.Control(func(fd uintptr) {
 			lctrlErr = syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_RCVBUF, 8192)
 		})
 		return nil // best-effort: a failure shows up in the logged sizes
@@ -89,7 +89,7 @@ func TestCloseBoundedWithParkedWriter(t *testing.T) {
 			return
 		}
 		if raw, err := tc.SyscallConn(); err == nil {
-			raw.Control(func(fd uintptr) {
+			_ = raw.Control(func(fd uintptr) {
 				if v, err := syscall.GetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_RCVBUF); err == nil {
 					rcv = v
 				}

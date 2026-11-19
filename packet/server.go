@@ -54,12 +54,18 @@ var ErrDuplicate = errors.New("packet: ip already registered")
 
 // client is one registered client's internal state on the server.
 type client struct {
-	id       string
-	ip       netip.Addr // assigned IPv4; always set, and the v4 table key
-	ip6      netip.Addr // assigned IPv6; zero when unset, and the v6 table key when set
-	st       *Stream
-	queue    chan []byte // bounded per-client send queue (server -> client)
-	stats    Stats
+	id    string
+	ip    netip.Addr // assigned IPv4; always set, and the v4 table key
+	ip6   netip.Addr // assigned IPv6; zero when unset, and the v6 table key when set
+	st    *Stream
+	queue chan []byte // bounded per-client send queue (server -> client)
+	// sent, recv, dropped and spoofed are the session's packet counters,
+	// read by Stats and the close line while the pumps update them. Typed
+	// atomics keep 64-bit access safe on 32-bit builds (L4-2).
+	sent     atomic.Int64
+	recv     atomic.Int64
+	dropped  atomic.Int64
+	spoofed  atomic.Int64
 	stop     chan struct{} // closed to stop the pumps
 	detached atomic.Bool   // set once by Detach/Close
 
@@ -107,10 +113,10 @@ type ServerSession struct {
 func (ss *ServerSession) Stats() Stats {
 	c := ss.cl
 	return Stats{
-		Sent:    atomic.LoadInt64(&c.stats.Sent),
-		Recv:    atomic.LoadInt64(&c.stats.Recv),
-		Dropped: atomic.LoadInt64(&c.stats.Dropped),
-		Spoofed: atomic.LoadInt64(&c.stats.Spoofed),
+		Sent:    c.sent.Load(),
+		Recv:    c.recv.Load(),
+		Dropped: c.dropped.Load(),
+		Spoofed: c.spoofed.Load(),
 	}
 }
 
@@ -163,10 +169,11 @@ type Server struct {
 	wg           sync.WaitGroup
 	closed       atomic.Bool
 	// tunRecv, tunSent, tunDropped are server-wide counters for the shared TUN
-	// read goroutine (drops with no owning client).
-	tunRecv    int64
-	tunSent    int64
-	tunDropped int64
+	// read goroutine (drops with no owning client). Typed atomics keep 64-bit
+	// access safe on 32-bit builds (L4-2).
+	tunRecv    atomic.Int64
+	tunSent    atomic.Int64
+	tunDropped atomic.Int64
 }
 
 // NewServer creates a Server over the shared TUN rw. opts.QueueSize defaults to
@@ -200,9 +207,9 @@ func NewServer(tunRW io.ReadWriter, opts ServerOptions) *Server {
 // pushed to client queues, and dropped as unroutable or non-IP).
 func (s *Server) Stats() Stats {
 	return Stats{
-		Sent:    atomic.LoadInt64(&s.tunSent),
-		Recv:    atomic.LoadInt64(&s.tunRecv),
-		Dropped: atomic.LoadInt64(&s.tunDropped),
+		Sent:    s.tunSent.Load(),
+		Recv:    s.tunRecv.Load(),
+		Dropped: s.tunDropped.Load(),
 	}
 }
 
@@ -411,12 +418,12 @@ func (s *Server) readTUN() {
 			}
 			return
 		}
-		atomic.AddInt64(&s.tunRecv, 1)
+		s.tunRecv.Add(1)
 		pkt := buf[:n]
 		owner, isIP := s.destClient(pkt)
 		if !isIP || owner == nil {
 			// Non-IP frame, or an unroutable v4/v6 destination.
-			atomic.AddInt64(&s.tunDropped, 1)
+			s.tunDropped.Add(1)
 			continue
 		}
 		s.push(owner, pkt)
@@ -436,7 +443,7 @@ func (s *Server) push(c *client, pkt []byte) {
 	// into a queue with no reader (U6).
 	select {
 	case <-c.stop:
-		atomic.AddInt64(&c.stats.Dropped, 1)
+		c.dropped.Add(1)
 		return
 	default:
 	}
@@ -444,9 +451,9 @@ func (s *Server) push(c *client, pkt []byte) {
 	copy(b, pkt)
 	select {
 	case c.queue <- b:
-		atomic.AddInt64(&s.tunSent, 1)
+		s.tunSent.Add(1)
 	default:
-		atomic.AddInt64(&c.stats.Dropped, 1)
+		c.dropped.Add(1)
 		if s.log != nil {
 			s.log("queue-full", "client", c.id, "ip", c.ip.String())
 		}
@@ -518,17 +525,17 @@ func (c *client) readPump(s *Server) {
 			c.end(err)
 			return
 		}
-		atomic.AddInt64(&c.stats.Recv, 1)
+		c.recv.Add(1)
 		other, isIP := s.destClient(pkt)
 		if !isIP {
-			atomic.AddInt64(&c.stats.Dropped, 1)
+			c.dropped.Add(1)
 			continue
 		}
 		// U8 source-address binding: drop a packet that claims an address the
 		// session was not assigned, count it, and warn the operator exactly
 		// once per session. The counter reaches the session's close line.
 		if src, bound := c.sourceBinding(pkt); !bound {
-			atomic.AddInt64(&c.stats.Spoofed, 1)
+			c.spoofed.Add(1)
 			if !c.spoofLogged.Swap(true) && s.onSpoofed != nil {
 				s.onSpoofed(c.id, src.String(), c.assignedFor(pkt))
 			}
@@ -550,7 +557,7 @@ func (c *client) readPump(s *Server) {
 		}
 		// Own address or unroutable (either family): uplink to the TUN.
 		if _, err := s.tunRW.Write(pkt); err != nil {
-			atomic.AddInt64(&c.stats.Dropped, 1)
+			c.dropped.Add(1)
 		}
 	}
 }
@@ -567,9 +574,9 @@ func (c *client) writePump(s *Server) {
 			return
 		case pkt := <-c.queue:
 			if err := c.st.WritePacket(pkt); err != nil {
-				atomic.AddInt64(&c.stats.Dropped, 1)
+				c.dropped.Add(1)
 			} else {
-				atomic.AddInt64(&c.stats.Sent, 1)
+				c.sent.Add(1)
 			}
 		}
 	}
@@ -582,9 +589,9 @@ func (c *client) drain(s *Server) {
 		select {
 		case pkt := <-c.queue:
 			if err := c.st.WritePacket(pkt); err != nil {
-				atomic.AddInt64(&c.stats.Dropped, 1)
+				c.dropped.Add(1)
 			} else {
-				atomic.AddInt64(&c.stats.Sent, 1)
+				c.sent.Add(1)
 			}
 		default:
 			return

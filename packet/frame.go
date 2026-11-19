@@ -45,11 +45,15 @@ type Stream struct {
 	rw io.ReadWriter
 	// mtu is the max WritePacket size; 0 means unlimited. Guarded by mu.
 	mtu int
-	// sent, recv and dropped count framed packets. They are updated with
-	// atomic ops so concurrent pumps can read them without the write lock.
-	sent    int64
-	recv    int64
-	dropped int64
+	// sent, recv and dropped count framed packets. They are typed atomics so
+	// concurrent pumps can read them without the write lock, and so 64-bit
+	// atomic access stays safe on 32-bit builds (L4-2: raw int64 fields at
+	// unaligned offsets panic under sync/atomic on 386/ARM; the align64
+	// guarantee for types containing atomic.Int64 lives in go.mod's go 1.19+
+	// directive).
+	sent    atomic.Int64
+	recv    atomic.Int64
+	dropped atomic.Int64
 }
 
 // NewStream wraps rw as a packet stream.
@@ -80,7 +84,7 @@ func (s *Stream) MTU() int {
 
 // Stats returns the number of packets written, read and dropped by the stream.
 func (s *Stream) Stats() (sent, recv, dropped int64) {
-	return atomic.LoadInt64(&s.sent), atomic.LoadInt64(&s.recv), atomic.LoadInt64(&s.dropped)
+	return s.sent.Load(), s.recv.Load(), s.dropped.Load()
 }
 
 // Close closes the stream's underlying writer if it is an io.Closer, unblocking
@@ -102,11 +106,11 @@ func (s *Stream) WritePacket(pkt []byte) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if mtu := s.mtu; mtu > 0 && len(pkt) > mtu {
-		atomic.AddInt64(&s.dropped, 1)
+		s.dropped.Add(1)
 		return fmt.Errorf("%w: %d > mtu %d", ErrTooLarge, len(pkt), mtu)
 	}
 	if len(pkt) > MaxPacket {
-		atomic.AddInt64(&s.dropped, 1)
+		s.dropped.Add(1)
 		return fmt.Errorf("%w: %d > %d", ErrTooLarge, len(pkt), MaxPacket)
 	}
 	frame := make([]byte, framePrefixLen+len(pkt))
@@ -115,7 +119,7 @@ func (s *Stream) WritePacket(pkt []byte) error {
 	if _, err := s.rw.Write(frame); err != nil {
 		return err
 	}
-	atomic.AddInt64(&s.sent, 1)
+	s.sent.Add(1)
 	return nil
 }
 
@@ -145,6 +149,6 @@ func (s *Stream) ReadPacket(buf []byte) ([]byte, error) {
 		return nil, fmt.Errorf("%w: payload: %w", ErrProtocol, err)
 	}
 	n := copy(buf, payload)
-	atomic.AddInt64(&s.recv, 1)
+	s.recv.Add(1)
 	return buf[:n], nil
 }

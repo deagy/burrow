@@ -125,6 +125,14 @@ func confModeOf(path string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	return confModeFromSections(path, sections)
+}
+
+// confModeFromSections decides which loader applies from already-lexed
+// sections. The up path drives it from the fd-bound snapshot (REVIEW-X L3-1)
+// so mode detection, validation, and the governance audit all act on one
+// read; the rules are identical to confModeOf's.
+func confModeFromSections(path string, sections []*iniSection) (string, error) {
 	hasServer, hasDaemon := false, false
 	for _, s := range sections {
 		switch strings.ToLower(s.name) {

@@ -15,6 +15,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"io"
 	"net/netip"
 	"os"
 	"strconv"
@@ -88,6 +89,12 @@ func (s *iniSection) get(key string) (iniKey, bool) {
 // structural checks: size cap, [Section] headers, "Key = value" lines, duplicate
 // sections, and duplicate keys within a section. Unknown keys, missing required
 // keys, and bad value types are checked by the callers.
+//
+// This is the pathname-based entry used by the non-privileged flows (`down`
+// and the exported loaders). The privileged up/serve flow reads through
+// openConfSnapshot instead, which lexes the bytes of one open descriptor so
+// the governance verdict and the parsed bytes cannot name different files
+// (REVIEW-X L3-1).
 func parseINI(path string) ([]*iniSection, error) {
 	info, err := os.Stat(path)
 	if err != nil {
@@ -101,7 +108,13 @@ func parseINI(path string) ([]*iniSection, error) {
 	if err != nil {
 		return nil, fmt.Errorf("conf: %s: read: %w", path, err)
 	}
+	return parseINIFromBytes(path, data)
+}
 
+// parseINIFromBytes lexes conf bytes already read from path. The caller owns
+// the size bound (maxConfBytes); the lexer itself allocates in proportion to
+// len(data).
+func parseINIFromBytes(path string, data []byte) ([]*iniSection, error) {
 	var sections []*iniSection
 	cur := (func() *iniSection { return nil })()
 	byName := map[string]*iniSection{}
@@ -466,6 +479,13 @@ func LoadClientConf(path string) (*clientConf, error) {
 	if err != nil {
 		return nil, err
 	}
+	return clientConfFromSections(path, sections)
+}
+
+// clientConfFromSections validates an already-lexed client conf. The up path
+// drives it from the fd-bound snapshot (REVIEW-X L3-1); the exported loader's
+// behavior for other callers is unchanged.
+func clientConfFromSections(path string, sections []*iniSection) (*clientConf, error) {
 	cs := newConfSections(sections)
 	if err := checkKnownSections(path, cs, "client"); err != nil {
 		return nil, err
@@ -661,6 +681,13 @@ func LoadServerConf(path string) (*serverConf, error) {
 	if err != nil {
 		return nil, err
 	}
+	return serverConfFromSections(path, sections)
+}
+
+// serverConfFromSections validates an already-lexed server conf. The up path
+// drives it from the fd-bound snapshot (REVIEW-X L3-1); the exported loader's
+// behavior for other callers is unchanged.
+func serverConfFromSections(path string, sections []*iniSection) (*serverConf, error) {
 	cs := newConfSections(sections)
 	if err := checkKnownSections(path, cs, "server"); err != nil {
 		return nil, err
@@ -909,21 +936,15 @@ type governanceFile struct {
 	leaky bool
 }
 
-// inspectGovernanceFile stats path and derives its governance bits. The check
-// is written for the privileged case: burrow `up` runs UpCmd/DownCmd through
-// /bin/sh -c as root, so a conf writable by anyone but root is an execution
-// grant a non-root user could silently use to run code as root, and a
-// group/other-readable secret leaks the key. A missing or stat-failing file is
-// reported as an error the caller skips: the flow that reads it reports the
-// absence, and governance must not invent a second error for the same cause.
-func inspectGovernanceFile(path string) (governanceFile, error) {
-	info, err := os.Stat(path)
-	if err != nil {
-		return governanceFile{}, err
-	}
+// governanceFromInfo derives the governance bits from already-obtained file
+// metadata — an fstat of the open conf descriptor, or an os.Stat of a secret
+// path. The bool reports whether the metadata carried what the ruling needs;
+// a false must be failed closed on by the caller (REVIEW-X L3-1), never
+// skipped as if it were compliant.
+func governanceFromInfo(path string, info os.FileInfo) (governanceFile, bool) {
 	st, ok := info.Sys().(*syscall.Stat_t)
 	if !ok {
-		return governanceFile{}, fmt.Errorf("governance: %s: unsupported file metadata", path)
+		return governanceFile{path: path}, false
 	}
 	mode := info.Mode().Perm()
 	owner := int(st.Uid)
@@ -931,26 +952,110 @@ func inspectGovernanceFile(path string) (governanceFile, error) {
 	// neither root nor the effective user running the privileged flow.
 	loose := mode&0o022 != 0 || (owner != 0 && owner != os.Geteuid())
 	leaky := mode&0o044 != 0
-	return governanceFile{path: path, mode: mode, owner: owner, loose: loose, leaky: leaky}, nil
+	return governanceFile{path: path, mode: mode, owner: owner, loose: loose, leaky: leaky}, true
 }
 
-// auditConfGovernance applies ruling D-W4 at the up/serve entry (NOT inside
+// inspectGovernanceFile stats path and derives its governance bits. It is the
+// pathname-based view, used for the secret files the audit only warns about
+// (their own reader reports an absent file) and for the compatibility wrapper
+// below. The privileged conf verdict does NOT come from here: it comes from
+// the conf snapshot's fstat (REVIEW-X L3-1). The check is written for the
+// privileged case: burrow `up` runs UpCmd/DownCmd through /bin/sh -c as root,
+// so a conf writable by anyone but root is an execution grant a non-root user
+// could silently use to run code as root, and a group/other-readable secret
+// leaks the key.
+func inspectGovernanceFile(path string) (governanceFile, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return governanceFile{}, err
+	}
+	gov, ok := governanceFromInfo(path, info)
+	if !ok {
+		return governanceFile{}, fmt.Errorf("governance: %s: unsupported file metadata", path)
+	}
+	return gov, nil
+}
+
+// confSnapshot is one conf file observed as a single immutable snapshot: the
+// bytes were read and lexed from the same open descriptor the governance
+// metadata (mode/owner) was taken from, so a pathname swap, chmod, or delete
+// after the open cannot change what the privileged flow executes versus what
+// the ownership check saw (REVIEW-X L3-1: the pre-fix audit re-STATed the
+// pathname after parsing and refused only when that later stat succeeded and
+// showed loose modes, so a stat failure passed and a swapped inode could run
+// root hooks uninspected).
+type confSnapshot struct {
+	path     string
+	gov      governanceFile
+	govOK    bool // false: the open descriptor's metadata was unavailable
+	sections []*iniSection
+}
+
+// openConfSnapshot opens path once, fstats the open file, reads its bytes
+// from that same descriptor under the maxConfBytes bound, and lexes exactly
+// those bytes. A failed open is an error like the legacy loader's. A failed
+// fstat does not fail the load: it sets govOK=false, which the privileged
+// audit turns into a refusal — fail closed at the point of the security
+// decision, not at the point of reading.
+func openConfSnapshot(path string) (*confSnapshot, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, fmt.Errorf("conf: %s: read: %w", path, err)
+	}
+	defer func() { _ = f.Close() }()
+
+	snap := &confSnapshot{path: path, gov: governanceFile{path: path}}
+	if info, serr := f.Stat(); serr == nil {
+		snap.gov, snap.govOK = governanceFromInfo(path, info)
+		if info.Size() > int64(maxConfBytes) {
+			return nil, fmt.Errorf("conf: %s: conf file too large (%d bytes, max %d)",
+				path, info.Size(), maxConfBytes)
+		}
+	}
+	// The bound lives on the READ, not on the stat: consuming at most
+	// maxConfBytes+1 bytes from the fd is what guarantees the lexer's input
+	// size even if the file grew after the stat or the stat was unavailable.
+	data, err := io.ReadAll(io.LimitReader(f, int64(maxConfBytes)+1))
+	if err != nil {
+		return nil, fmt.Errorf("conf: %s: read: %w", path, err)
+	}
+	if len(data) > maxConfBytes {
+		return nil, fmt.Errorf("conf: %s: conf file too large (over max %d bytes)", path, maxConfBytes)
+	}
+	sections, err := parseINIFromBytes(path, data)
+	if err != nil {
+		return nil, err
+	}
+	snap.sections = sections
+	return snap, nil
+}
+
+// auditConfSnapshot applies ruling D-W4 at the up/serve entry (NOT inside
 // LoadClientConf/LoadServerConf, which `down` also calls and which must not
-// refuse a teardown). It is pure of any writer: it returns the warning lines
-// (the caller routes them to its own locked writer) and a terminal refusal
-// error (the caller aborts startup), error last per Go convention. root is the
-// caller's os.Geteuid()==0; off-root the whole audit is a no-op because a
-// non-privileged process grants nothing it does not already hold. hasHooks is
-// true when UpCmd or DownCmd is set, and secretPaths are the private
-// key/identity files the conf names; files that cannot be stat'ed are skipped.
-// The conf-with-hooks loose case REFUSES (a real trust decision would be made
-// silently); every other finding is a WARN.
-func auditConfGovernance(confPath string, root, hasHooks bool, secretPaths []string) (warnings []string, refusal error) {
+// refuse a teardown). The conf verdict comes from gov — the governance view
+// fstat'ed from the descriptor the parsed bytes were read from — never from a
+// later observation of the pathname. Metadata unavailable (govOK=false)
+// REFUSES a privileged caller (REVIEW-X L3-1: the pre-fix path-based audit
+// passed on a stat failure). It is pure of any writer: it returns the warning
+// lines (the caller routes them to its own locked writer) and a terminal
+// refusal error (the caller aborts startup), error last per Go convention.
+// root is the caller's os.Geteuid()==0; off-root the whole audit is a no-op
+// because a non-privileged process grants nothing it does not already hold.
+// hasHooks is true when UpCmd or DownCmd is set, and secretPaths are the
+// private key/identity files the conf names; a secret that cannot be stat'ed
+// is skipped (its own reader reports the absence). The conf-with-hooks loose
+// case REFUSES (a real trust decision would be made silently); every other
+// finding is a WARN.
+func auditConfSnapshot(gov governanceFile, govOK, root, hasHooks bool, secretPaths []string) (warnings []string, refusal error) {
 	if !root {
 		return nil, nil
 	}
-	if conf, err := inspectGovernanceFile(confPath); err == nil && conf.loose {
-		line := fmt.Sprintf("burrow: conf %s: mode %04o owned by uid %d, writable outside root", conf.path, conf.mode, conf.owner)
+	if !govOK {
+		return nil, fmt.Errorf("burrow: conf %s: file metadata unavailable; refusing to start (%w)",
+			gov.path, ErrConfGovernance)
+	}
+	if gov.loose {
+		line := fmt.Sprintf("burrow: conf %s: mode %04o owned by uid %d, writable outside root", gov.path, gov.mode, gov.owner)
 		if hasHooks {
 			return nil, fmt.Errorf("%s; refusing to run root hooks (%w)", line, ErrConfGovernance)
 		}
@@ -965,6 +1070,18 @@ func auditConfGovernance(confPath string, root, hasHooks bool, secretPaths []str
 		}
 	}
 	return warnings, nil
+}
+
+// auditConfGovernance is the pathname-based entry kept for tests and callers
+// that hold only a path: it stats the path once and delegates to the
+// snapshot core. A stat failure now yields the metadata REFUSAL (L3-1),
+// where the pre-fix audit passed.
+func auditConfGovernance(confPath string, root, hasHooks bool, secretPaths []string) (warnings []string, refusal error) {
+	gov, err := inspectGovernanceFile(confPath)
+	if err != nil {
+		gov = governanceFile{path: confPath}
+	}
+	return auditConfSnapshot(gov, err == nil, root, hasHooks, secretPaths)
 }
 
 // checkKnownSections reports the first section whose name is not one of

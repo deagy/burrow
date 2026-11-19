@@ -235,7 +235,7 @@ burrow identity-keygen --id alice --out alice.key --public-key-file alice.pub
 
 `--out` holds the 32-byte Ed25519 private seed (mode 0600); `--public-key-file` holds the 32-byte public key as hex (mode 0644). Add the public key hex to `clients.json`. The daemon loads the ring at startup and re-reads it on `SIGHUP`, so adding or revoking a client is an edit plus `kill -HUP` — no restart (see [Reloading the key ring with SIGHUP](#reloading-the-key-ring-with-sighup)). The assignments an entry carries (`tun_ip`, `tun6_ip`) follow the same rule: a new session reads them from the ring generation it authenticated against, and a session already running keeps the address it was given.
 
-Both keygens refuse to overwrite an existing target without `--force`: `burrow: <path> already exists; pass --force to overwrite`. `identity-keygen` names what is at stake when it can — over a readable existing seed the refusal prints the identity that would be destroyed: `burrow: <path> already holds identity fingerprint=<hex>; pass --force to overwrite`. The writes themselves are atomic and mode-safe (Phase W): the seed lands at `0600` through a sibling temp file in the target's directory with no write-then-chmod window, and the publish refuses rather than follows an existing symlink.
+All three keygens — `identity-keygen`, `server-keygen`, and `keygen` — refuse to overwrite an existing target without `--force`: `burrow: <path> already exists; pass --force to overwrite`. `identity-keygen` names what is at stake when it can — over a readable existing seed the refusal prints the identity that would be destroyed: `burrow: <path> already holds identity fingerprint=<hex>; pass --force to overwrite`. Every generator also requires its output destinations to differ: two targets that name the same file — the same cleaned path, or, when both exist, the same inode, which catches symlink and hardlink aliases — are refused before anything is generated or fetched, so a refused run generates no key and leaves every file untouched: `burrow: <flagA> and <flagB> name the same file ("<pathA>" and "<pathB>"); the destinations must differ`. `seed-source` enforces the same rule over its whole write plan: `--out` and `--evidence-file` may not name each other or any file the invocation reads for its role (the ML-KEM key or ciphertext the seed is derived from), and the check runs before the fetch — a refusal neither reaches the key management entity nor truncates a file. The writes themselves are atomic and mode-safe (Phase W): the seed lands at `0600` through a sibling temp file in the target's directory with no write-then-chmod window, and the publish refuses rather than follows an existing symlink.
 
 ### Per-session key
 
@@ -546,7 +546,7 @@ The optional `[Tunnel]` section carries transport tuning shared by both sides (P
 - A secret the conf names (`IdentityFile`, `ServerKeyFile`) that is **readable by group or other** is a warning: `burrow: secret <path>: mode <mmmm> readable by group or other`.
 - Off-root the whole audit is a no-op: a non-privileged process grants nothing it does not already hold. `down` is never refused by it — teardown must always work — and `up --dry-run` skips it, since no hook runs there.
 
-The same rule holds the keys at the other end, when they are written: `server-keygen`, `identity-keygen`, and the `seed-source` seed file publish **atomically** at mode `0600` through a sibling temp file in the target directory — no write-then-chmod window. The two keygens refuse an existing target (symlinks included, never followed) unless you pass `--force`; `seed-source` regenerates its seed file each run, so its publish replaces unconditionally.
+The same rule holds the keys at the other end, when they are written: `server-keygen`, `identity-keygen`, and the `seed-source` seed file publish **atomically** at mode `0600` through a sibling temp file in the target directory — no write-then-chmod window. All three keygens (`keygen` included) refuse an existing target (symlinks included, never followed) unless you pass `--force`; `seed-source` regenerates its seed file each run, so its publish replaces unconditionally.
 
 ### What up applies, and in which order
 
@@ -956,7 +956,7 @@ Generate a keypair first:
 burrow keygen --private-key-file server.private --public-key-file server.public
 ```
 
-The private key is written mode 0600, the public key mode 0644, and the SHA-384 fingerprint of the public key is printed to stderr. The key material is never printed.
+The private key is written mode 0600, the public key mode 0644, and the SHA-384 fingerprint of the public key is printed to stderr. The key material is never printed. Existing targets are refused without `--force`, and the two targets must name different files — both checks run before the keypair is generated, like every keygen ([Client identity and the server key ring](#client-identity-and-the-server-key-ring)).
 
 The client side then encapsulates against the server's public key:
 

@@ -75,6 +75,15 @@ func runIdentityKeygen(opts *identityKeygenOptions, stderr io.Writer) error {
 	if err := opts.validate(); err != nil {
 		return err
 	}
+	// L3-2: the seed and the public key must land in two different files, so
+	// --force cannot replace the seed it just published with public bytes. The
+	// check runs before the seed is generated, so a refusal writes nothing.
+	if err := refuseCollidingDestinations(
+		destination{label: "--out", path: opts.out},
+		destination{label: "--public-key-file", path: opts.publicKeyFile},
+	); err != nil {
+		return err
+	}
 	// The overwrite guard runs before any file is touched, so a refused
 	// overwrite leaves no half-written identity. It mirrors server-keygen and
 	// additionally names the existing identity's fingerprint.

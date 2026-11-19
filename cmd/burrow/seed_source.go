@@ -71,6 +71,10 @@ The seed file is written with mode 0600 and is what "burrow serve" and
 "burrow dial" read with --seed-file. The optional evidence file records where
 the seed came from; it never carries seed material, and neither do the logs.
 
+The output and the evidence file must each name a file this run does not read
+or write elsewhere: --out and --evidence-file are refused, before the seed is
+fetched, when either names a key, ciphertext, or evidence file of the same run.
+
 Examples:
   burrow seed-source --source qkd --kme-url https://alicekme --sae enc-a --peer-sae enc-b --out seed.bin
   burrow seed-source --source qkd --kme-url https://bobkme --sae enc-b --peer-sae enc-a --key-id <uuid> --out seed.bin
@@ -129,6 +133,14 @@ func runSeedSource(ctx context.Context, shared *tunnelFlags, opts *seedSourceOpt
 	if err := opts.validate(); err != nil {
 		return err
 	}
+	// L3-2/L2-7: --out and --evidence-file are both written, so neither may name
+	// a file this invocation reads (the ML-KEM key or ciphertext the seed is
+	// derived from) or the other one. Checked after flag validation and before
+	// the fetch, so a refusal neither reaches the key management entity nor
+	// truncates or replaces any file.
+	if err := refuseCollidingDestinations(opts.destinations(shared.evidenceFile)...); err != nil {
+		return err
+	}
 	if opts.usesQKD() && strings.HasPrefix(strings.ToLower(opts.kmeURL), "http://") {
 		if !opts.insecureHTTP {
 			return fmt.Errorf("burrow: --kme-url %q is cleartext (http); pass --insecure-http to allow a cleartext key transport", opts.kmeURL)
@@ -178,6 +190,32 @@ func runSeedSource(ctx context.Context, shared *tunnelFlags, opts *seedSourceOpt
 // usesQKD reports whether the source needs the key management entity.
 func (o *seedSourceOptions) usesQKD() bool {
 	return o.source == "qkd" || o.source == "hybrid"
+}
+
+// destinations lists the files this invocation writes, plus the files it reads
+// that a write could clobber, each under the flag that names it. Only the paths
+// the selected source and role actually touch are listed: the pqc server role
+// never reads --public-key-file, and the pqc client role never reads
+// --private-key-file, so an unrelated flag pointing at --out is not a collision
+// for that role.
+func (o *seedSourceOptions) destinations(evidenceFile string) []destination {
+	dests := []destination{{label: "--out", path: o.out}}
+	if evidenceFile != "" {
+		dests = append(dests, destination{label: "--evidence-file", path: evidenceFile})
+	}
+	if o.source == "pqc" || o.source == "hybrid" {
+		switch o.role {
+		case seedlayer.RoleServer:
+			dests = append(dests,
+				destination{label: "--private-key-file", path: o.privateKeyFile},
+				destination{label: "--ciphertext-file", path: o.ciphertextFile})
+		case seedlayer.RoleClient:
+			dests = append(dests,
+				destination{label: "--public-key-file", path: o.publicKeyFile},
+				destination{label: "--ciphertext-file", path: o.ciphertextFile})
+		}
+	}
+	return dests
 }
 
 // validate checks the flags before any network or file access.
