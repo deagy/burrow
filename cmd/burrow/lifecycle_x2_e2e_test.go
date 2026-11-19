@@ -122,7 +122,7 @@ func TestX2PacketSessionRidesShutdownWindow(t *testing.T) {
 	if err != nil {
 		t.Fatalf("dial alice: %v", err)
 	}
-	defer c.Close()
+	defer func() { _ = c.Close() }()
 	if _, err := decodeNetinfo(c); err != nil {
 		t.Fatalf("read record: %v", err)
 	}
@@ -254,7 +254,7 @@ func TestX2ParkedHandshakeEvictionClosesPromptly(t *testing.T) {
 	if err != nil {
 		t.Fatalf("dial: %v", err)
 	}
-	defer nc.Close()
+	defer func() { _ = nc.Close() }()
 	sess, err := auth.ClientEstablish(ctx, nc, auth.ClientConfig{
 		ClientID:       alice.id,
 		PrivateKeySeed: alice.seed,
@@ -307,7 +307,7 @@ func TestX2RevocationDispatchedWithWedgedStderr(t *testing.T) {
 	if err != nil {
 		t.Fatalf("stderr pipe: %v", err)
 	}
-	defer pw.Close()
+	defer func() { _ = pw.Close() }()
 	// The daemon's stdin must stay OPEN: an EOFing stdin would make the
 	// daemon half-close every stdio session on its own (a clean authenticated
 	// EOF), which would mask whether the eviction was ever enforced.
@@ -315,7 +315,7 @@ func TestX2RevocationDispatchedWithWedgedStderr(t *testing.T) {
 	if err != nil {
 		t.Fatalf("stdin pipe: %v", err)
 	}
-	defer inW.Close()
+	defer func() { _ = inW.Close() }()
 	cmd := exec.Command(bin, "serve", "--daemon", "--addr", addr, "--net", "tcp",
 		"--client-key-file", clients, "--server-key-file", sk.seedPath, "--shutdown-timeout", "1s")
 	cmd.Stdin = inR
@@ -366,7 +366,7 @@ func TestX2RevocationDispatchedWithWedgedStderr(t *testing.T) {
 	if err != nil {
 		t.Fatalf("dial alice: %v", err)
 	}
-	defer c.Close()
+	defer func() { _ = c.Close() }()
 	haveLine("alice's active line", func(l string) bool {
 		return strings.Contains(l, "client=alice") && strings.Contains(l, "state=active")
 	})
@@ -451,7 +451,7 @@ func TestX2SIGHUPMidDrainCompletesTeardown(t *testing.T) {
 	if err != nil {
 		t.Fatalf("stdin pipe: %v", err)
 	}
-	defer inW.Close()
+	defer func() { _ = inW.Close() }()
 
 	cmd := exec.Command(bin, "serve", "--daemon", "--addr", addr, "--net", "tcp",
 		"--client-key-file", clients, "--server-key-file", sk.seedPath,
@@ -508,7 +508,7 @@ func TestX2SIGHUPMidDrainCompletesTeardown(t *testing.T) {
 	if err != nil {
 		t.Fatalf("dial alice: %v", err)
 	}
-	defer c.Close()
+	defer func() { _ = c.Close() }()
 
 	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
 		t.Fatalf("SIGTERM: %v", err)

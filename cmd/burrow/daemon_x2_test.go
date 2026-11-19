@@ -120,8 +120,8 @@ func TestX2StdinHubParksUntilFirstSubscriber(t *testing.T) {
 	if err != nil {
 		t.Fatalf("pipe: %v", err)
 	}
-	defer pr.Close()
-	defer pw.Close()
+	defer func() { _ = pr.Close() }()
+	defer func() { _ = pw.Close() }()
 	h := newStdinHub(pr)
 	go h.run(context.Background())
 
