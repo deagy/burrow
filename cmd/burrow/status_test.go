@@ -209,15 +209,21 @@ func TestStatusSocketLifecycle(t *testing.T) {
 		}
 	})
 
-	t.Run("stale file replaced", func(t *testing.T) {
+	t.Run("regular file refused and preserved", func(t *testing.T) {
 		sock := statusSocketPath(t, "stale.sock")
-		// A plain file (the shape a SIGKILLed daemon or a stray touch leaves).
+		// A plain file at the status path (the shape a stray `touch` leaves) is
+		// NOT a stale socket: W6c makes serveStatusSocket refuse it instead of
+		// deleting a file it did not create.
 		if err := os.WriteFile(sock, []byte("stale"), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		serveStatusForTest(t, sock, cannedStatusSnapshot)
-		if snap := parseStatusDocument(t, dialStatusDocument(t, sock)); snap.Version != statusVersion {
-			t.Errorf("version = %d, want %d", snap.Version, statusVersion)
+		if _, err := serveStatusSocket(context.Background(), sock, cannedStatusSnapshot, nil); err == nil {
+			t.Fatal("serveStatusSocket bound over a regular file (W6c: it must refuse)")
+		} else if !strings.Contains(err.Error(), "not a socket") {
+			t.Errorf("err = %q, want a not-a-socket refusal", err)
+		}
+		if b, rerr := os.ReadFile(sock); rerr != nil || string(b) != "stale" {
+			t.Errorf("regular file at the status path was not preserved: content=%q err=%v", b, rerr)
 		}
 	})
 

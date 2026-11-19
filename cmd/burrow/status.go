@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"os"
 	"sort"
@@ -230,20 +231,22 @@ func (r *daemonRunner) buildStatusSnapshot(meta statusMeta) statusSnapshot {
 }
 
 // loadKeyRingHashed loads the client key ring at path and reports the sha256
-// hex of the raw bytes of the file it loaded, so the status document and the
-// reload log can name the exact bytes the daemon is running (SPEC-T decision
-// T6). The ring loads first so a missing or malformed file keeps reporting the
-// same auth.LoadKeyRing error it reported before Phase T; the file is then read
-// again for its hash, while the daemon still has no sessions to misattribute it
-// to.
+// hex of the raw bytes it loaded, so the status document and the startup log can
+// name the exact bytes the daemon is running (SPEC-T decision T6). W6c made this
+// a SINGLE read: the bytes are read once, hashed, and the SAME buffer is parsed
+// through auth.ParseKeyRing, so the reported hash can never describe bytes other
+// than the ring the daemon validated (a concurrent editor between a read-for-
+// parse and a read-for-hash used to make that possible). The read failure is
+// wrapped exactly as auth.LoadKeyRing wraps its own, so a missing or unreadable
+// file reads the same here as on reload.
 func loadKeyRingHashed(path string) (*auth.KeyRing, string, error) {
-	ring, err := auth.LoadKeyRing(path)
-	if err != nil {
-		return nil, "", err
-	}
 	raw, err := os.ReadFile(path)
 	if err != nil {
-		return nil, "", fmt.Errorf("burrow: read key ring: %w", err)
+		return nil, "", fmt.Errorf("auth: read key ring: %w", err)
+	}
+	ring, err := auth.ParseKeyRing(raw)
+	if err != nil {
+		return nil, "", err
 	}
 	sum := sha256.Sum256(raw)
 	return ring, hex.EncodeToString(sum[:]), nil
@@ -278,25 +281,40 @@ func (r *daemonRunner) startStatusSocket(meta statusMeta) (func(), error) {
 	}, nil
 }
 
+// ErrStatusSocketNotSocket is returned when the configured status-socket path
+// exists but is not a Unix socket (W6c). serveStatusSocket only ever removes a
+// stale SOCKET a dead daemon left behind, because it knows how to recreate one;
+// a regular file, directory, or any other object at that path is not its to
+// delete, so it refuses and names it and the operator clears the path.
+var ErrStatusSocketNotSocket = errors.New("status socket path exists and is not a socket")
+
 // serveStatusSocket binds path and answers every connection with one status
 // document. The path is checked against sun_path before it is touched, an
 // existing path is probed by dialing (a live listener means another daemon owns
-// the socket and startup fails; anything else is a stale file that is removed),
-// and the bound socket is chmod'ed to 0600. On ctx cancellation, or when the
-// returned shutdown function runs, the listener is closed and the file removed.
+// the socket and startup fails; a stale socket file is removed; any other
+// existing object is refused rather than deleted), and the bound socket is
+// chmod'ed to 0600. On ctx cancellation, or when the returned shutdown function
+// runs, the listener is closed and the file removed.
 func serveStatusSocket(ctx context.Context, path string, snapshot func() statusSnapshot, logf func(string, ...any)) (func(), error) {
 	_ = logf // the socket logs nothing: a status client is not a daemon event
 
 	if len(path) > statusSocketPathMax {
 		return nil, fmt.Errorf("status socket path %q too long (%d bytes, max %d)", path, len(path), statusSocketPathMax)
 	}
-	// Stale-file rule: dial before removing. A successful dial is a live
-	// daemon, and taking its socket would silently split status traffic.
+	// Stale-file rule: dial before touching. A successful dial is a live daemon,
+	// and taking its socket would silently split status traffic. A failed dial
+	// over an existing path is either a stale socket (ours to remove) or some
+	// other object (not ours to remove).
 	if c, err := net.Dial("unix", path); err == nil {
 		_ = c.Close()
 		return nil, fmt.Errorf("status socket %q already in use", path)
-	} else if _, lerr := os.Lstat(path); lerr == nil {
-		// The dial failed (refused, ENOENT, not-a-socket): the file is stale.
+	} else if info, lerr := os.Lstat(path); lerr == nil {
+		if info.Mode().Type()&fs.ModeSocket == 0 {
+			// Not a socket: the dial could not have reached a daemon, and this
+			// is not a file serveStatusSocket created, so leave it alone (W6c).
+			return nil, fmt.Errorf("%w: %s", ErrStatusSocketNotSocket, path)
+		}
+		// A stale socket file from a daemon that is no longer listening.
 		if err := os.Remove(path); err != nil {
 			return nil, fmt.Errorf("status socket %q: %w", path, err)
 		}

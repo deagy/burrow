@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"sync"
 	"syscall"
 
@@ -117,7 +118,7 @@ func loadKeyRingBytes(path string) (*auth.KeyRing, string, error) {
 		return nil, "", fmt.Errorf("auth: read key ring: %w", err)
 	}
 	sum := sha256.Sum256(raw)
-	ring, err := validateKeyRingBytes(raw)
+	ring, err := validateKeyRingBytes(raw, filepath.Dir(path))
 	if err != nil {
 		return nil, "", err
 	}
@@ -125,12 +126,14 @@ func loadKeyRingBytes(path string) (*auth.KeyRing, string, error) {
 }
 
 // validateKeyRingBytes runs the frozen auth.LoadKeyRing validation over raw
-// bytes: the auth package exposes no byte-slice loader and stays frozen this
-// phase, so the bytes go through a 0600 temp file the loader can read. Parse
-// and validation error texts pass through byte-identical, which is what keeps
-// a reload's failure line consistent with the startup line for the same bytes.
-func validateKeyRingBytes(raw []byte) (*auth.KeyRing, error) {
-	tmp, err := os.CreateTemp("", "burrow-keyring-*.json")
+// bytes by way of a 0600 temp file the loader can read. The temp file is created
+// in dir — the directory of the ring being reloaded, passed by the caller — NOT
+// in $TMPDIR, so a reload keeps working when the system temp dir is unwritable
+// or gone (W6c). Parse and validation error texts pass through byte-identical,
+// which keeps a reload's failure line consistent with the startup line for the
+// same bytes. The temp file is removed before returning.
+func validateKeyRingBytes(raw []byte, dir string) (*auth.KeyRing, error) {
+	tmp, err := os.CreateTemp(dir, "burrow-keyring-*.json")
 	if err != nil {
 		return nil, fmt.Errorf("burrow: validate key ring: %w", err)
 	}

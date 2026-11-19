@@ -76,7 +76,11 @@ func NewKeyRing(entries []Entry) (*KeyRing, error) {
 	return &KeyRing{byID: byID, ids: ids, tunIPByID: tunIPByID, tun6ByID: tun6ByID}, nil
 }
 
-// LoadKeyRing reads and validates the clients.json key ring.
+// LoadKeyRing reads and validates the clients.json key ring at path. It is a
+// thin wrapper over ParseKeyRing so a caller that already holds the bytes can
+// validate exactly those bytes (the daemon's startup and reload hash the file
+// once and parse the same buffer, so the reported sha256 can never describe
+// bytes other than the ring it validated).
 //
 // Expected format:
 //
@@ -92,7 +96,15 @@ func LoadKeyRing(path string) (*KeyRing, error) {
 	if err != nil {
 		return nil, fmt.Errorf("auth: read key ring: %w", err)
 	}
+	return ParseKeyRing(data)
+}
 
+// ParseKeyRing validates an already-read clients.json document held in data.
+// Its validation rules and error texts are identical to LoadKeyRing's after the
+// read; LoadKeyRing is the file-reading entry point and ParseKeyRing is the
+// byte-slice entry point the daemon uses so the bytes it hashes are the bytes it
+// validates (W6c).
+func ParseKeyRing(data []byte) (*KeyRing, error) {
 	var file struct {
 		Clients []struct {
 			ID        string `json:"id"`
