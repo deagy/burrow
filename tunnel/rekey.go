@@ -93,6 +93,18 @@ type rekeySt struct {
 	isInitiator bool
 	replied     bool // initiator: a REPLY was already dispatched
 
+	// ready says the initiator's INIT material (dk, kemPub, nonceI) is
+	// filled and safe for the reader to open a REPLY against. The state is
+	// reserved before the (slow) key generation, so a peer that replies
+	// early must not read the zero values.
+	ready bool
+
+	// done claims the staged secrets. Whoever sets it under rekeyMu owns
+	// zeroizeRekeySt for this exchange; every other path leaves them alone.
+	// The REPLY writer goroutine and the reader's CONFIRM dispatch are the
+	// two claimants on the responder side (W4b/H12).
+	done bool
+
 	dk     *mlkem.DecapsulationKey1024 // initiator only
 	kemPub []byte                      // initiator: own EK; responder: peer's
 	nonceI []byte
@@ -376,37 +388,58 @@ func (c *Conn) Rekey(ctx context.Context) error {
 		c.rekeyMu.Unlock()
 		return errors.New("tunnel: rekey already in progress")
 	}
+	// Reserve the exchange and its epoch in ONE critical section, before any
+	// key generation (W4b/M7). Reading c.rekeyEpoch and reserving the state
+	// were separate steps, so a concurrently completing exchange could
+	// publish its new epoch in between and this call would still send INIT at
+	// the stale one — which the peer answers with a protocol kill, turning a
+	// benign local race into a dead session. The epoch this exchange adopts
+	// on success is the epoch reserved here.
 	epoch := c.rekeyEpoch
-	c.rekeyMu.Unlock()
-	newEpoch := epoch + 1
-
-	dk, err := mlkem.GenerateKey1024()
-	if err != nil {
-		return fmt.Errorf("tunnel: rekey keygen: %w", err)
-	}
-	kemPub := dk.EncapsulationKey().Bytes()
-	if len(kemPub) != kem1024KeySize {
-		return fmt.Errorf("tunnel: rekey keygen produced %d-byte key, want %d", len(kemPub), kem1024KeySize)
-	}
-	nonceI := make([]byte, rekeyNonceSize)
-	if _, err := rand.Read(nonceI); err != nil {
-		return fmt.Errorf("tunnel: rekey nonce: %w", err)
-	}
 	st := &rekeySt{
 		epoch:       epoch,
 		isInitiator: true,
-		dk:          dk,
-		kemPub:      kemPub,
-		nonceI:      nonceI,
 		reply:       make(chan error, 1),
-	}
-	c.rekeyMu.Lock()
-	if c.rekeyState != rekeyStateIdle {
-		c.rekeyMu.Unlock()
-		return errors.New("tunnel: rekey already in progress")
 	}
 	c.rekeyState = rekeyStateInitSent
 	c.rekeyCtx = st
+	c.rekeyMu.Unlock()
+	newEpoch := epoch + 1
+
+	// abandon releases a reservation that failed locally — before a byte of
+	// the exchange reached the wire — leaving the session alive and idle.
+	abandon := func(err error) error {
+		c.rekeyMu.Lock()
+		if c.rekeyCtx == st && !st.done {
+			st.done = true
+			c.rekeyState = rekeyStateIdle
+			c.rekeyCtx = nil
+		}
+		c.rekeyMu.Unlock()
+		return err
+	}
+
+	dk, err := mlkem.GenerateKey1024()
+	if err != nil {
+		return abandon(fmt.Errorf("tunnel: rekey keygen: %w", err))
+	}
+	kemPub := dk.EncapsulationKey().Bytes()
+	if len(kemPub) != kem1024KeySize {
+		return abandon(fmt.Errorf("tunnel: rekey keygen produced %d-byte key, want %d", len(kemPub), kem1024KeySize))
+	}
+	nonceI := make([]byte, rekeyNonceSize)
+	if _, err := rand.Read(nonceI); err != nil {
+		return abandon(fmt.Errorf("tunnel: rekey nonce: %w", err))
+	}
+	// Publish the INIT material before the frame goes out. The reservation
+	// above made the exchange visible to the reader before key generation
+	// finished, so handleRekeyReply refuses to open a REPLY until ready says
+	// these fields are real.
+	c.rekeyMu.Lock()
+	st.dk = dk
+	st.kemPub = kemPub
+	st.nonceI = nonceI
+	st.ready = true
 	c.rekeyMu.Unlock()
 
 	c.writeMu.Lock()
@@ -494,12 +527,18 @@ func (c *Conn) Rekey(ctx context.Context) error {
 	}
 
 	// Send switch point: CONFIRM was the last frame sealed under the old key;
-	// everything from here on seals under the new one.
+	// everything from here on seals under the new one. The epoch publish is
+	// guarded by the reservation still being ours: if the session was killed
+	// while CONFIRM was in flight, the exchange is dead and nothing is
+	// published on top of the kill.
 	c.sendCipher = sendNew
 	c.rekeyMu.Lock()
-	c.rekeyEpoch = newEpoch
-	c.rekeyState = rekeyStateIdle
-	c.rekeyCtx = nil
+	st.done = true
+	if c.rekeyCtx == st {
+		c.rekeyEpoch = newEpoch
+		c.rekeyState = rekeyStateIdle
+		c.rekeyCtx = nil
+	}
 	c.rekeyMu.Unlock()
 	c.resetKeyStats()
 
@@ -638,6 +677,31 @@ func (c *Conn) handleRekeyInit(pt []byte) error {
 	// the initiator cannot emit CONFIRM before this REPLY has fully arrived,
 	// and CONFIRM is dispatched by this same reader goroutine, which reaches
 	// the AwaitConfirm handoff below before it reads its next frame.
+	// Publish the staged exchange BEFORE the REPLY writer is dispatched
+	// (W4b/H12): the writer may put REPLY on the wire the instant it exists,
+	// so the state machine must already own this exchange when the next
+	// frame — including a speculative CONFIRM — is dispatched against it.
+	// Publishing after the dispatch left a window where a live exchange was
+	// invisible to CONFIRM, and the writer reached the staged proof key
+	// before the reader had published it at all.
+	c.rekeyMu.Lock()
+	c.rekeyState = rekeyStateAwaitConfirm
+	c.rekeyCtx = st
+	c.rekeyMu.Unlock()
+
+	// The REPLY write deliberately leaves the reader goroutine: a reader
+	// that blocks on a transport write stops draining the peer, and the
+	// peer's own inline control writes (a pong under a crossing ping, or its
+	// REPLY under a simultaneous rekey) need this reader to keep flowing —
+	// on a synchronous or buffer-full transport the two parked readers
+	// deadlock the session outright. The one-shot writer below holds writeMu
+	// across the frame write and the send switch, so every frame that wins
+	// the send path before it seals under the old key and every frame after
+	// it seals under the new one — exactly the bridge the synchronous write
+	// guaranteed. Wire causality keeps the CONFIRM race out of the ordering:
+	// the initiator cannot emit CONFIRM before this REPLY has fully arrived,
+	// and CONFIRM is dispatched by this same reader goroutine, which reaches
+	// the AwaitConfirm handoff above before it reads its next frame.
 	go func() {
 		c.writeMu.Lock()
 		werr := c.writeControl(opRekey, replyMsg)
@@ -645,16 +709,28 @@ func (c *Conn) handleRekeyInit(pt []byte) error {
 			c.sendCipher = sendNew
 		}
 		c.writeMu.Unlock()
-		if werr != nil {
-			zeroize(st.proofKey)
-			c.kill(fmt.Errorf("tunnel: rekey REPLY write: %w", werr))
+		if werr == nil {
+			return
 		}
+		// The REPLY never made it out. Claim the staged secrets the same way
+		// the reader's CONFIRM dispatch does — under rekeyMu, once — and
+		// then die. The writer never touches st.proofKey outside that
+		// critical section, so the two owners of the exchange cannot race on
+		// the proof key or zeroize it twice.
+		c.rekeyMu.Lock()
+		claim := c.rekeyCtx == st && !st.done
+		if claim {
+			st.done = true
+			c.rekeyState = rekeyStateIdle
+			c.rekeyCtx = nil
+		}
+		c.rekeyMu.Unlock()
+		if claim {
+			zeroizeRekeySt(st)
+		}
+		c.kill(fmt.Errorf("tunnel: rekey REPLY write: %w", werr))
 	}()
 
-	c.rekeyMu.Lock()
-	c.rekeyState = rekeyStateAwaitConfirm
-	c.rekeyCtx = st
-	c.rekeyMu.Unlock()
 	// The seed's job is done once the cipher and proof key exist; keep the
 	// proof key alive for CONFIRM and drop everything else now.
 	zeroize(sharedSecret, newSeed)
@@ -677,6 +753,12 @@ func (c *Conn) handleRekeyReply(pt []byte) error {
 	c.rekeyMu.Unlock()
 	if state != rekeyStateInitSent || st == nil || !st.isInitiator {
 		return c.kill(fmt.Errorf("%w: REPLY without a pending initiator", ErrProtocol))
+	}
+	if !st.ready {
+		// The peer answered an INIT it cannot have received yet: the
+		// initiator is still generating its ephemeral key, so the transcript
+		// fields a REPLY is verified against do not exist.
+		return c.kill(fmt.Errorf("%w: REPLY before INIT was sent", ErrProtocol))
 	}
 	if st.replied {
 		return c.kill(fmt.Errorf("%w: duplicate REPLY for epoch %d", ErrProtocol, st.epoch))
@@ -739,36 +821,51 @@ func (c *Conn) handleRekeyReply(pt []byte) error {
 // handleRekeyConfirm handles CONFIRM on the responder's reader: verify
 // proofI under the new key, adopt the staged cipher for receiving, and bump
 // the epoch. This is the responder's final adopt point.
+//
+// The whole decision — claim, epoch check, proof verification, publish, and
+// erase — runs inside one rekeyMu critical section (W4b/H12). The REPLY
+// writer goroutine is the only other party that can reach the staged
+// exchange, it claims through the same st.done flag, and neither path
+// touches st.proofKey outside the lock, so the proof key is verified by
+// exactly one owner and zeroized by that same owner exactly once.
 func (c *Conn) handleRekeyConfirm(pt []byte) error {
 	if len(pt) != rekeyMsgConfirmSize {
 		return c.kill(fmt.Errorf("%w: rekey CONFIRM payload %d bytes, want %d",
 			ErrProtocol, len(pt), rekeyMsgConfirmSize))
 	}
+	newEpoch := binary.BigEndian.Uint32(pt[1:5])
+	proofI := pt[5:rekeyMsgConfirmSize]
+
 	c.rekeyMu.Lock()
 	st := c.rekeyCtx
 	state := c.rekeyState
-	c.rekeyMu.Unlock()
-	if state != rekeyStateAwaitConfirm || st == nil || st.isInitiator {
+	if state != rekeyStateAwaitConfirm || st == nil || st.isInitiator || st.done {
+		c.rekeyMu.Unlock()
 		return c.kill(fmt.Errorf("%w: CONFIRM without a pending rekey", ErrProtocol))
 	}
-	newEpoch := binary.BigEndian.Uint32(pt[1:5])
+	// Claim the staged exchange before anything can race for it. Every
+	// terminal path below erases what it owns.
+	st.done = true
+	c.rekeyState = rekeyStateIdle
+	c.rekeyCtx = nil
 	if newEpoch != st.epoch+1 {
+		c.rekeyMu.Unlock()
+		zeroizeRekeySt(st)
 		return c.kill(fmt.Errorf("%w: CONFIRM epoch %d, want %d", ErrProtocol, newEpoch, st.epoch+1))
 	}
-	proofI := pt[5:rekeyMsgConfirmSize]
 	want := rekeyProof(st.proofKey, rekeyRoleInitiator, newEpoch, st.nonceI, st.nonceR, st.kemPub, st.kemCT)
 	if !hmac.Equal(want, proofI) {
+		c.rekeyMu.Unlock()
 		zeroizeRekeySt(st)
 		return c.kill(fmt.Errorf("%w: rekey CONFIRM proof verification failed", ErrProtocol))
 	}
 	// Recv switch point for the responder: every frame sent by the initiator
 	// after its CONFIRM seals under the new key, and CONFIRM itself was the
-	// initiator's last old-key frame, so adopting here is exact.
+	// initiator's last old-key frame, so adopting here is exact. The epoch
+	// publish rides the same critical section as the claim, so a stale
+	// exchange can never publish (W4b/M7).
 	c.recvCipher = st.newCipher
-	c.rekeyMu.Lock()
 	c.rekeyEpoch = newEpoch
-	c.rekeyState = rekeyStateIdle
-	c.rekeyCtx = nil
 	c.rekeyMu.Unlock()
 	c.resetKeyStats()
 	zeroizeRekeySt(st)
