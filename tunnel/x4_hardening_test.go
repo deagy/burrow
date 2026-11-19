@@ -91,25 +91,6 @@ func x4RawFrame(op byte, body []byte) []byte {
 	return append(hdr[:], body...)
 }
 
-// x4Holding is a held mutex with a safe release: t.Cleanup guarantees the
-// unlock even when an assertion fails mid-hold, so a red run reports the
-// assertion instead of hanging on the held lock.
-type x4Holding struct {
-	t    *testing.T
-	mu   *sync.Mutex
-	once sync.Once
-}
-
-func x4Hold(t *testing.T, mu *sync.Mutex) *x4Holding {
-	t.Helper()
-	mu.Lock()
-	h := &x4Holding{t: t, mu: mu}
-	t.Cleanup(h.release)
-	return h
-}
-
-func (h *x4Holding) release() { h.once.Do(h.mu.Unlock) }
-
 // x4WaitLocked observes (with a bound, by sampling) that mu is held.
 func x4WaitLocked(t *testing.T, mu *sync.Mutex, what string) {
 	t.Helper()
@@ -121,19 +102,6 @@ func x4WaitLocked(t *testing.T, mu *sync.Mutex, what string) {
 		}
 		time.Sleep(time.Millisecond)
 	}
-}
-
-// x4WaitUnlocked observes that a parked holder released mu.
-func x4WaitUnlocked(t *testing.T, mu *sync.Mutex, what string) {
-	t.Helper()
-	deadline := time.Now().Add(rawPeerWait)
-	for !mu.TryLock() {
-		if time.Now().After(deadline) {
-			dumpStacks(t, "holder of "+what+" never released")
-		}
-		time.Sleep(time.Millisecond)
-	}
-	mu.Unlock()
 }
 
 // x4DialRetry dials with bounded retries: the listener binds asynchronously,
