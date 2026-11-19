@@ -14,10 +14,15 @@
 #                 testdata/fuzz/<Target>/ (Phase U15), so runs deepen the
 #                 same corpus instead of starting cold.
 #   make all      vet test fmt (in order)
+#   make cross    cross-compile/vet matrix (X5, AC-X5): the Windows CLI
+#                 targets (386/amd64/arm64; windows/arm is not a Go platform)
+#                 and the Linux ABI targets whose byte order or ioctl ABI
+#                 differs from the fleet default (ppc64le, s390x) plus the
+#                 32-bit arm/386 alignment targets.
 #
 # `go` / `gofmt` are assumed on PATH. Only the Cobra dependency is external.
 
-.PHONY: all test vet fmt fuzz
+.PHONY: all test vet fmt fuzz cross
 
 all: vet test fmt
 
@@ -37,3 +42,20 @@ fuzz:
 	go test -fuzz=FuzzControlFrame -fuzztime=10s ./tunnel
 	go test -fuzz=FuzzConf -fuzztime=10s ./cmd/burrow
 	go test -fuzz=FuzzHybridSeed -fuzztime=10s ./seedlayer
+
+# X5 (AC-X5) portability matrix. `go build` proves the shipped CLI compiles
+# per target; `go vet` additionally type-checks the test files, which is how
+# a unix-only test symbol sneaking back into a Windows build gets caught.
+# GOOS=windows GOARCH=arm does not exist as a Go platform (Windows on 32-bit
+# ARM was never a supported port), so the arm column here is windows/arm64
+# plus the Linux arm build that the 32-bit alignment work covers.
+cross:
+	GOOS=windows GOARCH=386 go build ./...
+	GOOS=windows GOARCH=386 go vet ./...
+	GOOS=windows GOARCH=amd64 go build ./...
+	GOOS=windows GOARCH=amd64 go vet ./...
+	GOOS=windows GOARCH=arm64 go build ./...
+	GOOS=linux GOARCH=ppc64le go build ./...
+	GOOS=linux GOARCH=s390x go build ./...
+	GOOS=linux GOARCH=arm go build ./...
+	GOOS=linux GOARCH=386 go build ./...

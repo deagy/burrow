@@ -1,3 +1,5 @@
+//go:build unix
+
 package main
 
 // daemon_x2_test.go is the SPEC-X X2 white-box proof surface (daemon lifecycle:

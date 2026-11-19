@@ -9,7 +9,6 @@ import (
 	"os/exec"
 	"regexp"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/deagy/burrow/tun"
@@ -182,12 +181,15 @@ func runHookTimeout(logw io.Writer, hook, cmd, tunName string, timeout time.Dura
 	c.Stderr = logw
 	// Run the hook in its own process group so a timeout can kill the whole
 	// tree, not just the direct /bin/sh child. Without this, a hook that forks
-	// leaves its children orphaned and alive after the timeout (M/W6e).
-	c.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	// leaves its children orphaned and alive after the timeout (M/W6e). The
+	// platform pair hookproc_unix/hookproc_other supplies the behavior where
+	// process groups exist and a kill-direct-child fallback where they don't
+	// (X5, L4-12); on unix the bytes of behavior are unchanged.
+	c.SysProcAttr = hookSysProcAttr()
 	// On timeout, SIGKILL the entire group (negative pid). The default Cancel
 	// only signals the direct child, which a trapped-TERM shell ignores and
 	// whose forked children would survive.
-	c.Cancel = func() error { return syscall.Kill(-c.Process.Pid, syscall.SIGKILL) }
+	c.Cancel = func() error { return killHookGroup(c) }
 	c.WaitDelay = time.Second
 	start := time.Now()
 	err := c.Run()

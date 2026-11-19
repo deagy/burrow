@@ -51,6 +51,14 @@ jobs:
       - name: go vet
         run: go vet ./...
 
+      - name: cross-build matrix (X5, AC-X5)
+        # Windows CLI build + test-file vet and the Linux ABI/alignment
+        # targets (ppc64le, s390x, arm, 386). The tun ABI fixture
+        # (tun/x5_abi_test.go) pins the per-target TUNSETIFF value and the
+        # host-order netlink encoding on the native runner; this job proves
+        # every other target at least compiles that code path in.
+        run: make cross
+
       - name: go test -race
         run: go test -race -timeout 900s ./...
 

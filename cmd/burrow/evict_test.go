@@ -1,3 +1,5 @@
+//go:build unix
+
 package main
 
 // evict_test.go is the Phase W lane W2 proof surface (SPEC-W AC-W2):

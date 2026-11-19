@@ -1,3 +1,5 @@
+//go:build linux
+
 package tun
 
 // X3 (L4-1, L4-9): interface identity and split teardown.

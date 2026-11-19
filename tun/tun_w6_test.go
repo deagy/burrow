@@ -55,21 +55,97 @@ func TestW6dDeviceFdIsCloexecNonblock(t *testing.T) {
 	}
 }
 
-// TestW6dDeviceFdNotInheritedByChild proves the O_CLOEXEC bit end to end: a child
-// process forked while the device is open must not see the device fd in its own
-// /proc/self/fd. Without CLOEXEC the child would inherit the raw packet device.
+// childFdIdentity is one (st_dev, st_ino) identity plus the path a child
+// reported it at, from `stat -L` (which dereferences the /proc/self/fd
+// symlink, so the identity is the TARGET file's, not procfs').
+type childFdIdentity struct {
+	path     string
+	dev, ino uint64
+}
+
+// childFdIdentities enumerates every descriptor of a freshly forked child of
+// the test process (with extra fds passed through ExtraFiles) and returns
+// each one's target identity.
+func childFdIdentities(t *testing.T, extraFiles []*os.File) []childFdIdentity {
+	t.Helper()
+	if _, err := exec.LookPath("stat"); err != nil {
+		t.Skipf("stat(1) unavailable, cannot compare descriptor targets: %v", err)
+	}
+	c := exec.Command("sh", "-c", `for f in /proc/self/fd/*; do stat -L -c "%n %d %i" "$f" 2>/dev/null; done`)
+	c.ExtraFiles = extraFiles
+	out, err := c.Output()
+	if err != nil {
+		t.Fatalf("enumerate child fd identities: %v", err)
+	}
+	var got []childFdIdentity
+	for _, line := range strings.Split(string(out), "\n") {
+		f := strings.Fields(line)
+		if len(f) != 3 {
+			continue
+		}
+		dev, err1 := strconv.ParseUint(f[1], 10, 64)
+		ino, err2 := strconv.ParseUint(f[2], 10, 64)
+		if err1 != nil || err2 != nil {
+			continue // unparseable identity: not in our inode space
+		}
+		got = append(got, childFdIdentity{path: f[0], dev: dev, ino: ino})
+	}
+	if len(got) == 0 {
+		t.Fatalf("child reported no stat-able fds (output: %q)", out)
+	}
+	return got
+}
+
+// fdTargetIdentity is the (st_dev, st_ino) identity of the file an fd of
+// THIS process points at — the identity the child comparison uses.
+func fdTargetIdentity(t *testing.T, fd int) (dev, ino uint64) {
+	t.Helper()
+	fi, err := os.Stat(fmt.Sprintf("/proc/self/fd/%d", fd))
+	if err != nil {
+		t.Fatalf("stat target of fd %d: %v", fd, err)
+	}
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	if !ok {
+		t.Fatalf("fd %d: metadata carries no Stat_t", fd)
+	}
+	return uint64(st.Dev), st.Ino
+}
+
+// TestW6dDeviceFdNotInheritedByChild (rewritten by X5, L4-18) proves the
+// O_CLOEXEC bit end to end by descriptor TARGET identity (st_dev, st_ino),
+// not fd number: numbers are recycled the moment CLOEXEC does its job, so
+// the historic number-based check reported an unrelated inherited pipe as a
+// leak. Observation gate for the detector itself: a deliberately
+// CLOEXEC-free duplicate handed over through ExtraFiles — real inheritance
+// — MUST be found by the same identity comparison.
 func TestW6dDeviceFdNotInheritedByChild(t *testing.T) {
 	dev := openReal(t, "bwr-inherit")
 	fd := int(dev.file.Fd())
 
-	out, err := exec.Command("ls", "-1", "/proc/self/fd").Output()
+	// Positive control: dup(2) never sets CLOEXEC, and exec.Cmd clears it on
+	// ExtraFiles children anyway — so this target must show up in the child.
+	inherited, err := syscall.Dup(fd)
 	if err != nil {
-		t.Fatalf("enumerate child fds: %v", err)
+		t.Fatalf("dup device fd: %v", err)
 	}
-	for _, line := range strings.Fields(string(out)) {
-		if n, err := strconv.Atoi(line); err == nil && n == fd {
-			t.Errorf("device fd %d leaked into the child's fd table (O_CLOEXEC missing)", fd)
+	defer func() { _ = syscall.Close(inherited) }()
+
+	identities := childFdIdentities(t, []*os.File{os.NewFile(uintptr(inherited), "dup-device")})
+
+	dev_, ino := fdTargetIdentity(t, fd)
+	var sawInherited bool
+	for _, id := range identities {
+		if id.dev == dev_ && id.ino == ino {
+			if strings.HasSuffix(id.path, "/"+strconv.Itoa(fd)) {
+				// Present at the device's own number in the child: the
+				// device fd itself leaked (O_CLOEXEC missing).
+				t.Errorf("device fd (dev %d ino %d) present in child at fd %s (O_CLOEXEC missing)", dev_, ino, id.path)
+			}
+			sawInherited = true
 		}
+	}
+	if !sawInherited {
+		t.Errorf("detector blind: the deliberately-inherited dup of the device (dev %d ino %d) was not found in the child", dev_, ino)
 	}
 }
 

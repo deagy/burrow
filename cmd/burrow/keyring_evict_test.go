@@ -1,3 +1,5 @@
+//go:build unix
+
 package main
 
 // keyring_evict_test.go is the Phase V Track 2 proof of ruling D-V4 (AC-V3):

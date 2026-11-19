@@ -1,3 +1,5 @@
+//go:build unix
+
 package main
 
 // X6 key-ring/load consistency pins (SPEC-X AC-X6, review L2-3/L2-4/L3-14):

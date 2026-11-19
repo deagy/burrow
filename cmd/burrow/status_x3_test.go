@@ -1,3 +1,5 @@
+//go:build unix
+
 package main
 
 // X3 (L3-13): status-socket ownership. Overlapping start/stop must never

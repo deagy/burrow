@@ -1,3 +1,5 @@
+//go:build unix
+
 package tunnel
 
 // X4 (SPEC-X, REVIEW-X-2026-11-19 lane L1): tunnel-core hardening pins.

@@ -20,7 +20,6 @@ import (
 	"os"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 )
 
@@ -979,12 +978,11 @@ type governanceFile struct {
 // a false must be failed closed on by the caller (REVIEW-X L3-1), never
 // skipped as if it were compliant.
 func governanceFromInfo(path string, info os.FileInfo) (governanceFile, bool) {
-	st, ok := info.Sys().(*syscall.Stat_t)
+	owner, ok := fileOwnerUID(info)
 	if !ok {
 		return governanceFile{path: path}, false
 	}
 	mode := info.Mode().Perm()
-	owner := int(st.Uid)
 	// Writable outside root means a group/other write bit, or an owner who is
 	// neither root nor the effective user running the privileged flow.
 	loose := mode&0o022 != 0 || (owner != 0 && owner != os.Geteuid())

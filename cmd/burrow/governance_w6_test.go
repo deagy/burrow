@@ -1,3 +1,5 @@
+//go:build unix
+
 package main
 
 // governance_w6_test.go is the Phase W6e pin (SPEC-W.md AC-W6, review M14,

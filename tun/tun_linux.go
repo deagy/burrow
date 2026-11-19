@@ -14,12 +14,16 @@ import (
 
 const (
 	// tunDev is the character device every TUN/TAP interface is served through.
-	tunDev = "/dev/net/tun"
-	// TUNSETIFF is the ioctl number for creating/configuring a TUN/TAP interface:
-	// _IOW('T', 202, int). Verified empirically on arm64/x86-64.
-	TUNSETIFF = 0x400454ca
-	ifnamsiz  = 16
+	tunDev   = "/dev/net/tun"
+	ifnamsiz = 16
 )
+
+// TUNSETIFF is the ioctl number for creating/configuring a TUN/TAP interface.
+// Its value is architecture ABI: the asm-generic encoding _IOW('T', 202, int)
+// is 0x400454ca, but powerpc and MIPS encode the ioctl direction bits at the
+// opposite polarity, so their kernels expect 0x800454ca. The constant is
+// therefore defined per-target in tun_abi_linux_*.go (X5, L4-11);
+// x5_abi_test.go pins the per-arch table against the kernel uapi values.
 
 // tunIfreq mirrors the kernel's struct tun_ifreq passed to TUNSETIFF. The kernel
 // reads name, flags and ifindex; the trailing pad keeps the structure at least as
@@ -241,6 +245,14 @@ const (
 // socket and returns the first response datagram. SOCK_CLOEXEC so the socket,
 // like the device fd, is not inherited by any `ip`/hook child this process
 // forks (M12).
+//
+// All netlink message fields — nlmsghdr, rtattr, ifinfomsg — are encoded in
+// HOST byte order by the kernel ABI (X5, L4-11): binary.NativeEndian is
+// byte-identical to the historic LittleEndian on the little-endian developer
+// and production arches (amd64/arm64/386/arm/riscv64/loong64) and finally
+// correct on the big-endian ones (s390x, ppc64). This is kernel-facing
+// encoding only — the Burrow wire format (packet frames, netinfo) stays
+// explicitly big-endian in its own packages.
 func netlinkAsk(req []byte) ([]byte, error) {
 	fd, err := syscall.Socket(afNet, syscall.SOCK_RAW|syscall.SOCK_CLOEXEC, netlinkRoute)
 	if err != nil {
@@ -271,8 +283,8 @@ func netlinkAsk(req []byte) ([]byte, error) {
 // netlinkErrno reports the errno carried by an NLMSG_ERROR response, or
 // (0, nil) for an ACK.
 func netlinkErrno(resp []byte) (syscall.Errno, error) {
-	if typ := binary.LittleEndian.Uint16(resp[4:6]); typ == nlmsgError {
-		code := int32(binary.LittleEndian.Uint32(resp[nlmsgHeaderLen:]))
+	if typ := binary.NativeEndian.Uint16(resp[4:6]); typ == nlmsgError {
+		code := int32(binary.NativeEndian.Uint32(resp[nlmsgHeaderLen:]))
 		if code != 0 {
 			return syscall.Errno(-code), nil
 		}
@@ -290,11 +302,11 @@ func buildLinkNameRequest(typ uint16, name string) []byte {
 	buf := make([]byte, nlmsgHeaderLen+ifinfoMsgLen+rtaHeaderLen+padded)
 	copy(buf[nlmsgHeaderLen+ifinfoMsgLen+rtaHeaderLen:], name)
 	buf[nlmsgHeaderLen+ifinfoMsgLen+rtaHeaderLen+padded-1] = 0 // NUL-terminated name
-	binary.LittleEndian.PutUint32(buf[0:], uint32(len(buf)))
-	binary.LittleEndian.PutUint16(buf[4:], typ)
-	binary.LittleEndian.PutUint16(buf[6:], nlmfRequest|nlmfAck)
-	binary.LittleEndian.PutUint16(buf[nlmsgHeaderLen+ifinfoMsgLen:], uint16(rtaHeaderLen+padded)) // rta_len
-	binary.LittleEndian.PutUint16(buf[nlmsgHeaderLen+ifinfoMsgLen+2:], rtaIfname)                 // rta_type
+	binary.NativeEndian.PutUint32(buf[0:], uint32(len(buf)))
+	binary.NativeEndian.PutUint16(buf[4:], typ)
+	binary.NativeEndian.PutUint16(buf[6:], nlmfRequest|nlmfAck)
+	binary.NativeEndian.PutUint16(buf[nlmsgHeaderLen+ifinfoMsgLen:], uint16(rtaHeaderLen+padded)) // rta_len
+	binary.NativeEndian.PutUint16(buf[nlmsgHeaderLen+ifinfoMsgLen+2:], rtaIfname)                 // rta_type
 	return buf
 }
 
@@ -319,7 +331,7 @@ func linkIndex(name string) (int, error) {
 	if _, _, e := syscall.Syscall(syscall.SYS_IOCTL, uintptr(fd), uintptr(syscall.SIOCGIFINDEX), uintptr(unsafe.Pointer(&ifr[0]))); e != 0 {
 		return 0, e
 	}
-	idx := int(int32(binary.LittleEndian.Uint32(ifr[16:20])))
+	idx := int(int32(binary.NativeEndian.Uint32(ifr[16:20])))
 	if idx <= 0 {
 		return 0, syscall.ENOENT
 	}
@@ -337,10 +349,10 @@ func deleteLink(name string, idx int) error {
 	var req []byte
 	if idx != 0 {
 		req = make([]byte, nlmsgHeaderLen+ifinfoMsgLen)
-		binary.LittleEndian.PutUint32(req[0:], uint32(len(req)))
-		binary.LittleEndian.PutUint16(req[4:], rtmDelLink)
-		binary.LittleEndian.PutUint16(req[6:], nlmfRequest|nlmfAck)
-		binary.LittleEndian.PutUint32(req[nlmsgHeaderLen+ifiIndexOff:], uint32(int32(idx)))
+		binary.NativeEndian.PutUint32(req[0:], uint32(len(req)))
+		binary.NativeEndian.PutUint16(req[4:], rtmDelLink)
+		binary.NativeEndian.PutUint16(req[6:], nlmfRequest|nlmfAck)
+		binary.NativeEndian.PutUint32(req[nlmsgHeaderLen+ifiIndexOff:], uint32(int32(idx)))
 	} else {
 		req = buildLinkNameRequest(rtmDelLink, name)
 	}

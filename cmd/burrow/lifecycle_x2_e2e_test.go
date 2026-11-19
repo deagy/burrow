@@ -1,3 +1,5 @@
+//go:build linux
+
 package main
 
 // lifecycle_x2_e2e_test.go is the SPEC-X X2 end-to-end proof surface (daemon

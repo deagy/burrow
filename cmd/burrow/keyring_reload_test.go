@@ -1,3 +1,5 @@
+//go:build unix
+
 package main
 
 // keyring_reload_test.go is the Phase T (T-T03) test surface: the SIGHUP

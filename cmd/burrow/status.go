@@ -445,9 +445,10 @@ func removeSocketPathIfOurs(path string, owner os.FileInfo) {
 	if err != nil {
 		return
 	}
-	cs, ok1 := cur.Sys().(*syscall.Stat_t)
-	os_, ok2 := owner.Sys().(*syscall.Stat_t)
-	if ok1 && ok2 && cs.Dev == os_.Dev && cs.Ino == os_.Ino {
+	// Identity compare (st_dev/st_ino) is platform metadata: statowner_unix
+	// proves it, statowner_other can never prove it and leaves the path
+	// (X5, L4-12).
+	if sameFileIdentity(cur, owner) {
 		_ = os.Remove(path)
 	}
 }
