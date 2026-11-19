@@ -146,3 +146,62 @@ func TestDialTunInsecureUnpinnedLine(t *testing.T) {
 	}
 	<-cdone // the --tun client may exit with a TUN error once the line is logged
 }
+
+// TestDialTunPinnedMatrix pins the full D-W3 matrix on the packet plane against
+// one real pinned daemon: a real --tun client carrying the correct --server-key
+// verifies the server identity and establishes the session (one verified line,
+// session active), and the same --tun client with the wrong --server-key fails
+// ClientEstablish with the byte-identical auth mismatch line and logs no
+// identity line. The stdio-path wrong-pin twin already shipped in Phase R as
+// TestServerIdentityPinnedRejectsAttacker; this adds the packet-plane shape.
+func TestDialTunPinnedMatrix(t *testing.T) {
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	clients := filepath.Join(dir, "clients.json")
+	writeTunClients(t, clients, []testIdentity{alice}, []string{"10.77.0.2"})
+	sk := makeTestServerKey(t, dir)
+	wrong := makeTestServerKey(t, filepath.Join(dir, "wrong"))
+	srv, cli := newFakeTun("srv0"), newFakeTun("cli0")
+	installFakeTuns(t, srv, cli)
+
+	addr := reserveAddr(t, 21000)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	dstderr := &safeBuffer{}
+	done := startPacketDaemon(t, ctx, addr, clients, []string{"--server-key-file", sk.seedPath}, dstderr)
+
+	// (a) correct pin: the session establishes and logs one verified line.
+	cstderr := &safeBuffer{}
+	cdone := make(chan error, 1)
+	go func() {
+		cdone <- runContext(ctx, []string{"dial", "--addr", addr, "--net", "tcp",
+			"--client-id", "alice", "--identity-file", alice.seedPath, "--tun", "cli0", "--server-key", sk.pubPath},
+			strings.NewReader("never-read"), io.Discard, cstderr)
+	}()
+	waitFor(t, 5*time.Second, "the pinned packet session", func() bool {
+		return strings.Contains(dstderr.String(), "state=active")
+	})
+	if state, fp := countIdentityLines(t, cstderr.String()); state != "verified" || fp != sk.fingerprint {
+		t.Errorf("pinned client identity line = (%s, %s), want (verified, %s)", state, fp, sk.fingerprint)
+	}
+
+	// (b) wrong pin: the proof is rejected at ClientEstablish, before any
+	// session, with the byte-identical mismatch line naming both fingerprints.
+	wstderr := &safeBuffer{}
+	werr := runContext(ctx, []string{"dial", "--addr", addr, "--net", "tcp",
+		"--client-id", "alice", "--identity-file", alice.seedPath, "--tun", "cli0", "--server-key", wrong.pubPath},
+		strings.NewReader("never-read"), io.Discard, wstderr)
+	want := "auth: server identity mismatch: pinned " + wrong.fingerprint + ", presented " + sk.fingerprint
+	if werr == nil || !strings.Contains(werr.Error(), want) {
+		t.Fatalf("wrong-pin dial err = %v, want it to contain the byte-identical line %q", werr, want)
+	}
+	if identityLineRe.MatchString(wstderr.String()) {
+		t.Errorf("a rejected session must not log an identity line: %q", wstderr.String())
+	}
+
+	cancel()
+	<-cdone
+	if err := waitDaemonExit(t, done); err != nil {
+		t.Fatalf("daemon exit: %v", err)
+	}
+}

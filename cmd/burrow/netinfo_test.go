@@ -333,6 +333,9 @@ func TestNetinfoRejectPaths(t *testing.T) {
 		defer cancel()
 		startNetinfoV2Server(t, ctx, addr, clients, 0, 1420, false)
 
+		// D-W3: this fixture server pins its own throwaway identity; the test
+		// asserts the EOF->"closed before assignment" mapping, so identity is
+		// orthogonal to the assertion and --insecure-unpinned is the right opt-out.
 		err := runContext(ctx, []string{"dial", "--addr", addr, "--net", "tcp",
 			"--client-id", "alice", "--identity-file", alice.seedPath, "--tun", "cli0", "--insecure-unpinned"},
 			strings.NewReader("never-read"), io.Discard, io.Discard)
@@ -354,6 +357,7 @@ func TestNetinfoRejectPaths(t *testing.T) {
 		alice := makeTestIdentity(t, dir, "alice")
 		clients := filepath.Join(dir, "clients.json")
 		writeTunClients(t, clients, []testIdentity{alice}, []string{"10.77.0.2"})
+		sk := makeTestServerKey(t, dir)
 		srv, cli := newFakeTun("srv0"), newFakeTun("cli0")
 		installFakeTuns(t, srv, cli)
 
@@ -361,7 +365,7 @@ func TestNetinfoRejectPaths(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 		stderr := &safeBuffer{}
-		done := startPacketDaemon(t, ctx, addr, clients, nil, stderr)
+		done := startPacketDaemon(t, ctx, addr, clients, []string{"--server-key-file", sk.seedPath}, stderr)
 
 		c1, err := dialModeConn(t, ctx, addr, alice, "packet")
 		if err != nil {
@@ -372,12 +376,17 @@ func TestNetinfoRejectPaths(t *testing.T) {
 			return strings.Contains(stderr.String(), "state=active")
 		})
 
+		// D-W3: a real netinfo-delivery e2e runs the primary pinned path
+		// (--server-key), and the pinned handshake is asserted to succeed.
 		cstderr := &safeBuffer{}
 		err = runContext(ctx, []string{"dial", "--addr", addr, "--net", "tcp",
-			"--client-id", "alice", "--identity-file", alice.seedPath, "--tun", "cli0", "--insecure-unpinned"},
+			"--client-id", "alice", "--identity-file", alice.seedPath, "--tun", "cli0", "--server-key", sk.pubPath},
 			strings.NewReader("never-read"), io.Discard, cstderr)
 		if err != nil {
 			t.Fatalf("duplicate dial err = %v, want a clean EOF exit after the record", err)
+		}
+		if fp := "server identity=verified fingerprint=" + sk.fingerprint + "\n"; !strings.Contains(cstderr.String(), fp) {
+			t.Fatalf("duplicate client stderr missing the pinned identity line %q:\n%s", fp, cstderr.String())
 		}
 		if !strings.Contains(cstderr.String(), "netinfo client=alice ip=10.77.0.2 prefix=none mtu=1420 ip6=none prefix6=none") {
 			t.Fatalf("duplicate client stderr = %q, want the netinfo line", cstderr.String())
@@ -630,6 +639,7 @@ func TestTunFlagPathLogsNetinfo(t *testing.T) {
 		alice := makeTestIdentity(t, dir, "alice")
 		clients := filepath.Join(dir, "clients.json")
 		writeTunClients(t, clients, []testIdentity{alice}, []string{"10.77.0.2"})
+		sk := makeTestServerKey(t, dir)
 		srv, cli := newFakeTun("srv0"), newFakeTun("cli0")
 		installFakeTuns(t, srv, cli)
 
@@ -637,18 +647,22 @@ func TestTunFlagPathLogsNetinfo(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 		dstderr := &safeBuffer{}
-		done := startPacketDaemon(t, ctx, addr, clients, nil, dstderr)
+		done := startPacketDaemon(t, ctx, addr, clients, []string{"--server-key-file", sk.seedPath}, dstderr)
 
+		// D-W3: a real flag-path netinfo e2e runs the primary pinned path.
 		cstderr := &safeBuffer{}
 		cdone := make(chan error, 1)
 		go func() {
 			cdone <- runContext(ctx, []string{"dial", "--addr", addr, "--net", "tcp",
-				"--client-id", "alice", "--identity-file", alice.seedPath, "--tun", "cli0", "--insecure-unpinned"},
+				"--client-id", "alice", "--identity-file", alice.seedPath, "--tun", "cli0", "--server-key", sk.pubPath},
 				strings.NewReader("never-read"), io.Discard, cstderr)
 		}()
 		waitFor(t, 5*time.Second, "the netinfo log line", func() bool {
 			return strings.Contains(cstderr.String(), "netinfo client=alice ip=10.77.0.2 prefix=none mtu=1420 ip6=none prefix6=none\n")
 		})
+		if fp := "server identity=verified fingerprint=" + sk.fingerprint + "\n"; !strings.Contains(cstderr.String(), fp) {
+			t.Fatalf("pinned client stderr missing the identity line %q:\n%s", fp, cstderr.String())
+		}
 
 		cancel()
 		select {
@@ -679,6 +693,9 @@ func TestTunFlagPathLogsNetinfo(t *testing.T) {
 		// shape) and then holds the session open.
 		startNetinfoV2Server(t, ctx, addr, clients, 24, 1420, true)
 
+		// D-W3: the fixture server pins its own throwaway identity; this test
+		// asserts the prefix-24 record renders as decimal, so identity is
+		// orthogonal to the assertion and --insecure-unpinned is the right opt-out.
 		cstderr := &safeBuffer{}
 		cdone := make(chan error, 1)
 		go func() {

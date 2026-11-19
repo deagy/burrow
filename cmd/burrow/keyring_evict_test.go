@@ -199,6 +199,8 @@ func TestPacketPlaneEvictionCloseLine(t *testing.T) {
 		dialCtx, dialCancel := context.WithCancel(context.Background())
 		cstderr := &safeBuffer{}
 		cdone := make(chan error, 1)
+		// D-W3: this eviction test asserts keyring reload/eviction accounting,
+		// not server identity, so each --tun dial runs unpinned via opt-out.
 		go func() {
 			cdone <- runContext(dialCtx, []string{"dial", "--addr", addr, "--net", "tcp",
 				"--client-id", id.id, "--identity-file", id.seedPath, "--tun", tunName, "--insecure-unpinned"},

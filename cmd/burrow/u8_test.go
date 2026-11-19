@@ -84,6 +84,8 @@ func TestPacketUplinkSourceBinding(t *testing.T) {
 	cctx, ccancel := context.WithCancel(context.Background())
 	defer ccancel()
 	cdone := make(chan error, 1)
+	// D-W3: this U8 test asserts spoofed-frame accounting, not server identity,
+	// so the --tun dial runs unpinned via the --insecure-unpinned opt-out.
 	go func() {
 		cdone <- runContext(cctx, []string{"dial", "--addr", addr, "--net", "tcp",
 			"--client-id", "alice", "--identity-file", alice.seedPath, "--tun", "cli0", "--insecure-unpinned"},

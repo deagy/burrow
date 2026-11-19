@@ -2847,6 +2847,8 @@ func TestTunMTUValidation(t *testing.T) {
 	defer cancel()
 	stderr := &safeBuffer{}
 	done := startPacketDaemon(t, ctx, addr, clients, nil, stderr)
+	// D-W3: this test asserts the --mtu bound, not server identity, so the dial
+	// stays on the unpinned path via the --insecure-unpinned opt-out.
 	err := runContext(ctx, []string{"dial", "--addr", addr, "--net", "tcp",
 		"--client-id", "alice", "--identity-file", alice.seedPath, "--tun", "cli0", "--mtu", "16777200", "--insecure-unpinned"},
 		strings.NewReader(""), io.Discard, io.Discard)
@@ -2864,6 +2866,7 @@ func TestTunEndToEnd(t *testing.T) {
 	alice := makeTestIdentity(t, dir, "alice")
 	clients := filepath.Join(dir, "clients.json")
 	writeTunClients(t, clients, []testIdentity{alice}, []string{"10.77.0.2"})
+	sk := makeTestServerKey(t, dir)
 	srv, cli := newFakeTun("srv0"), newFakeTun("cli0")
 	installFakeTuns(t, srv, cli)
 
@@ -2871,20 +2874,26 @@ func TestTunEndToEnd(t *testing.T) {
 	sctx, scancel := context.WithCancel(context.Background())
 	defer scancel()
 	stderr := &safeBuffer{}
-	sdone := startPacketDaemon(t, sctx, addr, clients, nil, stderr)
+	sdone := startPacketDaemon(t, sctx, addr, clients, []string{"--server-key-file", sk.seedPath}, stderr)
 
 	cctx, ccancel := context.WithCancel(context.Background())
 	defer ccancel()
 	cstdout := &safeBuffer{}
+	cstderr := &safeBuffer{}
 	cdone := make(chan error, 1)
+	// D-W3: the primary packet-plane e2e runs the pinned path and asserts the
+	// pinned handshake succeeds (the client logs a verified identity line).
 	go func() {
 		cdone <- runContext(cctx, []string{"dial", "--addr", addr, "--net", "tcp",
-			"--client-id", "alice", "--identity-file", alice.seedPath, "--tun", "cli0", "--insecure-unpinned"},
-			strings.NewReader("never-read"), cstdout, io.Discard)
+			"--client-id", "alice", "--identity-file", alice.seedPath, "--tun", "cli0", "--server-key", sk.pubPath},
+			strings.NewReader("never-read"), cstdout, cstderr)
 	}()
 	waitFor(t, 5*time.Second, "the packet session", func() bool {
 		return strings.Contains(stderr.String(), "state=active")
 	})
+	if fp := "server identity=verified fingerprint=" + sk.fingerprint + "\n"; !strings.Contains(cstderr.String(), fp) {
+		t.Fatalf("pinned client stderr missing the identity line %q:\n%s", fp, cstderr.String())
+	}
 
 	// client TUN -> server TUN uplink.
 	up := ipv4Packet("8.8.8.8", "to-internet")
@@ -3584,6 +3593,7 @@ func TestTunRekeyUnderTraffic(t *testing.T) {
 	alice := makeTestIdentity(t, dir, "alice")
 	clients := filepath.Join(dir, "clients.json")
 	writeTunClients(t, clients, []testIdentity{alice}, []string{"10.77.0.2"})
+	sk := makeTestServerKey(t, dir)
 	srv, cli := newFakeTun("srv0"), newFakeTun("cli0")
 	installFakeTuns(t, srv, cli)
 
@@ -3591,7 +3601,7 @@ func TestTunRekeyUnderTraffic(t *testing.T) {
 	sctx, scancel := context.WithCancel(context.Background())
 	defer scancel()
 	sstderr := &safeBuffer{}
-	sdone := startPacketDaemon(t, sctx, addr, clients, nil, sstderr)
+	sdone := startPacketDaemon(t, sctx, addr, clients, []string{"--server-key-file", sk.seedPath}, sstderr)
 
 	cctx, ccancel := context.WithCancel(context.Background())
 	defer ccancel()
@@ -3600,15 +3610,19 @@ func TestTunRekeyUnderTraffic(t *testing.T) {
 	// A 200ms rekey timer fires repeatedly across the run; keepalive and the
 	// dead timeout are off (manual mode) so no liveness clock disturbs the
 	// stream and the only mid-session key changes are timer-driven.
+	// D-W3: the rekey-under-traffic e2e runs the primary pinned path.
 	go func() {
 		cdone <- runContext(cctx, []string{"dial", "--addr", addr, "--net", "tcp",
-			"--client-id", "alice", "--identity-file", alice.seedPath, "--tun", "cli0", "--insecure-unpinned",
+			"--client-id", "alice", "--identity-file", alice.seedPath, "--tun", "cli0", "--server-key", sk.pubPath,
 			"--rekey", "200ms", "--keepalive", "0", "--dead-timeout", "0"},
 			strings.NewReader("never-read"), io.Discard, cstderr)
 	}()
 	waitFor(t, 5*time.Second, "the packet session", func() bool {
 		return strings.Contains(sstderr.String(), "state=active")
 	})
+	if fp := "server identity=verified fingerprint=" + sk.fingerprint + "\n"; !strings.Contains(cstderr.String(), fp) {
+		t.Fatalf("pinned client stderr missing the identity line %q:\n%s", fp, cstderr.String())
+	}
 
 	// Drain both fake-device out channels into ordered collectors so a full
 	// channel never blocks a TUN pump and starves the rekey RTT.
