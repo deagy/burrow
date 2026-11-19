@@ -32,7 +32,7 @@ type x3Tun struct {
 func (x *x3Tun) mark(ev string) {
 	x.mu.Lock()
 	defer x.mu.Unlock()
-	fmt.Fprintf(x.w, "x3ev: %s\n", ev)
+	_, _ = fmt.Fprintf(x.w, "x3ev: %s\n", ev)
 }
 
 // StopIO is the wake-the-pumps half. The fake's Close is what unblocks its
@@ -104,7 +104,7 @@ func TestX3UpClientDownHookSeesLiveInterface(t *testing.T) {
 				t.Errorf("--down-cmd did not run at session end:\n%s", log)
 			case closeAt < 0:
 				t.Errorf("device was never destroyed:\n%s", log)
-			case !(stopAt < hookAt && hookAt < closeAt):
+			case stopAt >= hookAt || hookAt >= closeAt:
 				t.Errorf("teardown order is stop=%d hook=%d close=%d, want stop < hook < close:\n%s", stopAt, hookAt, closeAt, log)
 			}
 		})

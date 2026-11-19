@@ -90,7 +90,7 @@ func TestX3StatusStartupRefusesLockedSocket(t *testing.T) {
 	shutdown, err := serveStatusSocket(ctx, path, cannedStatusSnapshot, nil)
 	if err == nil {
 		shutdown()
-		token.Close()
+		_ = token.Close()
 		t.Fatalf("startup took over a socket still owned by a live token holder")
 	}
 	if !strings.Contains(err.Error(), "held by another status-socket owner") {
