@@ -74,6 +74,50 @@ func randomIndex(n int) (int, error) {
 	return int(idx.Int64()), nil
 }
 
+// shuffleOrder returns a permutation of 0..n-1 built by Fisher-Yates
+// (Durstenfeld) swaps, taking each swap index from next, which must return a
+// uniform index in [0,m). Every position of the result is uniform over the
+// index space, which is what makes the first element an unbiased first choice
+// and the rest an unbiased fallback order.
+//
+// next is a parameter rather than a call to crypto/rand so a test can replay a
+// fixed sequence of picks and pin the exact permutation; production passes
+// randomIndex.
+func shuffleOrder(n int, next func(m int) (int, error)) ([]int, error) {
+	if n <= 0 {
+		return nil, errors.New("tunnel: pool must not be empty")
+	}
+	order := make([]int, n)
+	for i := range order {
+		order[i] = i
+	}
+	for i := n - 1; i > 0; i-- {
+		j, err := next(i + 1)
+		if err != nil {
+			return nil, err
+		}
+		if j < 0 || j > i {
+			return nil, fmt.Errorf("tunnel: pool selection index %d out of range [0,%d]", j, i)
+		}
+		order[i], order[j] = order[j], order[i]
+	}
+	return order, nil
+}
+
+// poolDialOrder is the index order one pool dial attempt uses: one member
+// picked uniformly at random, then every remaining member in shuffled order,
+// each appearing exactly once.
+//
+// SPEC-J specifies shuffled fallback (SPEC-J.md:94,174). A rotation —
+// addresses[(start+i)%len] — is not shuffled: an observer who learns the first
+// choice predicts the entire retry sequence, and the retry order is fixed by
+// pool position rather than by luck, so every client that happens to pick
+// member k first hits k+1 next. The shuffle is drawn once per dial attempt and
+// consumed in full, which is what keeps the at-most-once-per-member rule.
+func poolDialOrder(n int) ([]int, error) {
+	return shuffleOrder(n, randomIndex)
+}
+
 func validatePool(addresses []string, network string) error {
 	if network != "tcp" {
 		return fmt.Errorf("tunnel: port pool requires tcp, got %q", network)
@@ -193,19 +237,22 @@ func ListenPool(addresses []string, policyName string, seed []byte) (*Conn, erro
 // DialPoolContext selects one pool member uniformly at random, then tries the
 // other members in shuffled order if the selected dial fails. Each member is
 // tried at most once; the caller's context bounds the whole attempt.
+//
+// The order comes from poolDialOrder, the same order the raw pool dialer uses,
+// so a framed and a raw session against one pool fall back the same way.
 func DialPoolContext(ctx context.Context, network string, addresses []string,
 	policyName string, seed []byte) (*Conn, error) {
 	if err := validatePool(addresses, network); err != nil {
 		return nil, err
 	}
-	start, err := randomIndex(len(addresses))
+	order, err := poolDialOrder(len(addresses))
 	if err != nil {
 		return nil, err
 	}
 
 	var lastErr error
-	for i := 0; i < len(addresses); i++ {
-		addr := addresses[(start+i)%len(addresses)]
+	for _, idx := range order {
+		addr := addresses[idx]
 		d := net.Dialer{Timeout: dialAttemptTimeout}
 		nc, err := d.DialContext(ctx, network, addr)
 		if err == nil {

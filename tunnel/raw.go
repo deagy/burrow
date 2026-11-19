@@ -151,11 +151,14 @@ func DialRawContext(ctx context.Context, network, addr string, timeout time.Dura
 // tried at most once. A per-attempt timeout bounds each member dial: the caller's
 // timeout when positive, otherwise dialAttemptTimeout. The caller's context
 // bounds the whole attempt.
+//
+// The order comes from poolDialOrder, the same order DialPoolContext consumes,
+// so both pool dialers fall back the same shuffled way (SPEC-J).
 func DialRawPoolContext(ctx context.Context, network string, addresses []string, timeout time.Duration) (net.Conn, error) {
 	if err := validatePool(addresses, network); err != nil {
 		return nil, err
 	}
-	start, err := randomIndex(len(addresses))
+	order, err := poolDialOrder(len(addresses))
 	if err != nil {
 		return nil, err
 	}
@@ -166,8 +169,8 @@ func DialRawPoolContext(ctx context.Context, network string, addresses []string,
 	}
 
 	var lastErr error
-	for i := 0; i < len(addresses); i++ {
-		addr := addresses[(start+i)%len(addresses)]
+	for _, idx := range order {
+		addr := addresses[idx]
 		d := net.Dialer{Timeout: attemptTimeout}
 		nc, err := d.DialContext(ctx, network, addr)
 		if err == nil {

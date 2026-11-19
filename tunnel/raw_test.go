@@ -381,3 +381,72 @@ func TestDialRawPoolContext(t *testing.T) {
 		t.Fatalf("raw pool serve did not return after cancellation")
 	}
 }
+
+// TestDialRawPoolContextReachesEveryMember drives the raw pool dialer over a
+// pool of three live members and requires every member to be reached over the
+// trials, with exactly one accept per dial (W5a).
+//
+// Every member is live, so the loop ends on the first successful dial: the
+// accept tally is therefore the first-choice distribution the uniform-start pin
+// covers, and "one accept per dial" is the at-most-once-per-member rule as the
+// servers see it.
+func TestDialRawPoolContextReachesEveryMember(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	const trials = 40
+	listeners := make([]*countingListener, 3)
+	addrs := make([]string, 3)
+	for i := range listeners {
+		listeners[i] = startCountingListener(t, "127.0.0.1:0")
+		addrs[i] = listeners[i].addr
+	}
+
+	for trial := 0; trial < trials; trial++ {
+		nc, err := DialRawPoolContext(ctx, "tcp", addrs, 200*time.Millisecond)
+		if err != nil {
+			t.Fatalf("trial %d: DialRawPoolContext: %v", trial, err)
+		}
+		_ = nc.Close()
+	}
+
+	total := awaitTotalAccepts(t, listeners, trials, 2*time.Second)
+	if total != trials {
+		t.Errorf("members accepted %d connections in %d dials, want %d: one dial reaches one member exactly once",
+			total, trials, trials)
+	}
+	for i, l := range listeners {
+		l.mu.Lock()
+		got := len(l.conns)
+		l.mu.Unlock()
+		if got == 0 {
+			t.Errorf("member %d (%s) was never reached in %d dials", i, addrs[i], trials)
+		}
+	}
+}
+
+// TestDialRawPoolContextFallbackWithDeadLeaders requires the raw pool dialer to
+// reach its live member from any position in the shuffled order, with the two
+// leading pool entries down (W5a).
+func TestDialRawPoolContextFallbackWithDeadLeaders(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	const trials = 6
+	dead := deadPoolAddresses(t, 2)
+	live := startCountingListener(t, "127.0.0.1:0")
+	addrs := append(append([]string{}, dead...), live.addr)
+
+	for trial := 0; trial < trials; trial++ {
+		nc, err := DialRawPoolContext(ctx, "tcp", addrs, 200*time.Millisecond)
+		if err != nil {
+			t.Fatalf("trial %d: DialRawPoolContext with two dead leading members: %v", trial, err)
+		}
+		_ = nc.Close()
+	}
+
+	if got := live.acceptsWithin(t, trials, 2*time.Second); got != trials {
+		t.Fatalf("live member accepted %d connections in %d dials, want %d: each member is tried at most once",
+			got, trials, trials)
+	}
+}

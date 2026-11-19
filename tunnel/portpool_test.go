@@ -3,6 +3,7 @@ package tunnel
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"strconv"
@@ -592,4 +593,346 @@ func TestPortPoolDuplicateAddr(t *testing.T) {
 		t.Fatalf("duplicate bind left a listener bound at %s: %v", addr, err)
 	}
 	_ = ln.Close()
+}
+
+// TestPoolDialOrderExactPermutation is the deterministic half of the SPEC-J
+// shuffle pin (W5a): with a scripted sequence of Fisher-Yates picks, the order
+// is exactly computable, so the expected permutation is pinned byte-for-byte
+// rather than sampled.
+//
+// Two of the cases are orders a rotation cannot produce at all: a rotation that
+// starts at s emits s, s+1, s+2, ... so order[1] == (order[0]+1)%n always. The
+// cases below include order[1] == order[0]-1 and order[1] == order[0]+2, which
+// is why they fail against the old (start+i)%len loop.
+func TestPoolDialOrderExactPermutation(t *testing.T) {
+	cases := []struct {
+		name  string
+		n     int
+		picks []int
+		want  []int
+	}{
+		{name: "single member", n: 1, picks: nil, want: []int{0}},
+		{name: "two members swapped", n: 2, picks: []int{0}, want: []int{1, 0}},
+		{name: "two members kept", n: 2, picks: []int{1}, want: []int{0, 1}},
+		{
+			// i=2 pick 0: [0 1 2] -> [2 1 0]; i=1 pick 1: unchanged.
+			name: "three members, fallback not a rotation", n: 3, picks: []int{0, 1}, want: []int{2, 1, 0},
+		},
+		{
+			// i=3 pick 0: [0 1 2 3] -> [3 1 2 0]; i=2 pick 0: -> [2 1 3 0];
+			// i=1 pick 1: unchanged. order[1] is 1, order[0]-1, and a rotation
+			// starting at 2 would put 3 next: this order is unreachable.
+			name: "four members, fallback not a rotation", n: 4, picks: []int{0, 0, 1}, want: []int{2, 1, 3, 0},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			src := &scriptedIndex{picks: tc.picks}
+			got, err := shuffleOrder(tc.n, src.next)
+			if err != nil {
+				t.Fatalf("shuffleOrder: %v", err)
+			}
+			if len(got) != len(tc.want) {
+				t.Fatalf("order = %v, want %v", got, tc.want)
+			}
+			for i := range tc.want {
+				if got[i] != tc.want[i] {
+					t.Fatalf("order = %v, want %v", got, tc.want)
+				}
+			}
+			if !src.exhausted() {
+				t.Fatalf("shuffleOrder consumed %d of %d scripted picks, want all of them", src.drawn, len(tc.picks))
+			}
+		})
+	}
+}
+
+// TestPoolDialOrderCoversEveryPermutation is the exact, non-statistical proof
+// that the fallback is shuffled and not rotated.
+//
+// Fisher-Yates over n members consumes one pick per swap position, so the pick
+// sequences form a product space of exactly n! elements, and the map from
+// sequence to permutation is a bijection: enumerating every sequence must
+// therefore reach every permutation, each once. A rotation reaches n orders at
+// most. For n=4 that is 24 versus 4 — the whole gap is the bug, and it is
+// checked by enumeration, not by sampling.
+func TestPoolDialOrderCoversEveryPermutation(t *testing.T) {
+	const n = 4
+
+	// One pick per swap position, each drawn from [0,i], so the sequence space
+	// is 4*3*2 = 24 = n!.
+	total := 1
+	for i := 1; i < n; i++ {
+		total *= i + 1
+	}
+	if total != 24 {
+		t.Fatalf("expected 24 pick sequences for %d members, got %d", n, total)
+	}
+
+	seen := make(map[string]int, total)
+	for seq := 0; seq < total; seq++ {
+		// Decode seq into one pick per swap position: position i draws from
+		// [0,i], so it is the digit of seq with weight i+1.
+		rem := seq
+		picks := make([]int, 0, n-1)
+		for i := n - 1; i > 0; i-- {
+			picks = append(picks, rem%(i+1))
+			rem /= i + 1
+		}
+		src := &scriptedIndex{picks: picks}
+		order, err := shuffleOrder(n, src.next)
+		if err != nil {
+			t.Fatalf("sequence %d: shuffleOrder: %v", seq, err)
+		}
+		if !src.exhausted() {
+			t.Fatalf("sequence %d: consumed %d of %d picks", seq, src.drawn, len(picks))
+		}
+		seen[fmt.Sprint(order)]++
+	}
+
+	if len(seen) != total {
+		t.Fatalf("pick sequences produced %d distinct orders, want %d: the order is not a full shuffle", len(seen), total)
+	}
+	for order, count := range seen {
+		if count != 1 {
+			t.Fatalf("order %s produced by %d pick sequences, want 1", order, count)
+		}
+	}
+}
+
+// TestPoolDialOrderShuffledDistribution is the statistical half of the SPEC-J
+// shuffle pin: over the real crypto/rand source, the first choice stays
+// uniform (the existing pin) and the fallback order behind it does too.
+//
+// The bounds are deliberately loose — roughly seven standard deviations from
+// the expectation — so the test cannot flake while still refusing the old
+// behaviour outright: a rotation puts every trial in exactly one cell of the
+// second-position table, so the other cells hold zero and fail a floor bound
+// by construction, not by chance.
+func TestPoolDialOrderShuffledDistribution(t *testing.T) {
+	const (
+		n       = 4
+		trials  = 4000
+		firstLo = 700  // expected 1000 per first position
+		firstHi = 1300 // ~9.5 sigma away from 1000
+		// secondLo/secondHi bound each (first, second) pair: expected 333,
+		// sigma about 16, so the bounds sit more than 10 sigma out.
+		secondLo = 200
+		secondHi = 470
+	)
+
+	first := make([]int, n)
+	second := make([][n]int, n)
+	rotationSuccessors := 0
+
+	for i := 0; i < trials; i++ {
+		order, err := poolDialOrder(n)
+		if err != nil {
+			t.Fatalf("trial %d: poolDialOrder: %v", i, err)
+		}
+		if len(order) != n {
+			t.Fatalf("trial %d: order %v is not %d long", i, order, n)
+		}
+		seen := make(map[int]bool, n)
+		for _, idx := range order {
+			if idx < 0 || idx >= n || seen[idx] {
+				t.Fatalf("trial %d: order %v is not a permutation", i, order)
+			}
+			seen[idx] = true
+		}
+		head := order[0]
+		first[head]++
+		second[head][order[1]]++
+		if order[1] == (head+1)%n {
+			rotationSuccessors++
+		}
+	}
+
+	for idx, count := range first {
+		if count < firstLo || count > firstHi {
+			t.Errorf("member %d was first choice %d times in %d trials, want %d..%d", idx, count, trials, firstLo, firstHi)
+		}
+	}
+	for head, successors := range second {
+		for succ, count := range successors {
+			if succ == head {
+				if count != 0 {
+					t.Errorf("member %d followed itself %d times, want 0: each member is tried at most once", head, count)
+				}
+				continue
+			}
+			if count < secondLo || count > secondHi {
+				t.Errorf("member %d followed %d %d times in %d trials, want %d..%d", succ, head, count, trials, secondLo, secondHi)
+			}
+		}
+	}
+	// A rotation puts the whole distribution in one successor cell per head,
+	// i.e. rotationSuccessors == trials. The uniform expectation is a third of
+	// that; anything above two thirds is rotation-shaped.
+	if rotationSuccessors*3 > trials*2 {
+		t.Errorf("%d of %d orders had successor (first+1)%%%d, want well under two thirds: the fallback rotates",
+			rotationSuccessors, trials, n)
+	}
+}
+
+// scriptedIndex replays a fixed sequence of Fisher-Yates picks. It records
+// every draw and fails when asked for a pick it does not hold, so a test pins
+// both the resulting order and the number of draws the algorithm makes.
+type scriptedIndex struct {
+	picks []int
+	drawn int
+	err   error
+}
+
+// next returns the next scripted pick, which must lie in [0,m).
+func (s *scriptedIndex) next(m int) (int, error) {
+	if s.err != nil {
+		return 0, s.err
+	}
+	if s.drawn >= len(s.picks) {
+		s.err = fmt.Errorf("index source exhausted after %d picks", len(s.picks))
+		return 0, s.err
+	}
+	v := s.picks[s.drawn]
+	s.drawn++
+	if v < 0 || v >= m {
+		s.err = fmt.Errorf("pick %d out of range [0,%d)", v, m)
+		return 0, s.err
+	}
+	return v, nil
+}
+
+// exhausted reports whether every scripted pick was consumed and no draw
+// failed.
+func (s *scriptedIndex) exhausted() bool { return s.err == nil && s.drawn == len(s.picks) }
+
+// countingListener holds a listener that records every connection it accepts
+// and keeps those connections open, so a test can count how many times a pool
+// member was reached. Accepted sockets are closed when the test ends.
+type countingListener struct {
+	addr  string
+	mu    sync.Mutex
+	conns []net.Conn
+}
+
+// startCountingListener binds addr and records its accepts. Pass
+// "127.0.0.1:0" for a member whose port must not collide with another test
+// binary's private-range ports; pass a probed address when the pool itself has
+// to name the member.
+func startCountingListener(t *testing.T, addr string) *countingListener {
+	t.Helper()
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		t.Fatalf("listen %s: %v", addr, err)
+	}
+	c := &countingListener{addr: ln.Addr().String()}
+	t.Cleanup(func() {
+		_ = ln.Close()
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		for _, nc := range c.conns {
+			_ = nc.Close()
+		}
+	})
+	go func() {
+		for {
+			nc, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			c.mu.Lock()
+			c.conns = append(c.conns, nc)
+			c.mu.Unlock()
+		}
+	}()
+	return c
+}
+
+// deadPoolAddresses returns n loopback addresses that refuse a connect, so a
+// pool test can put dead members in front of a live one. They are probed free
+// from the private port range and then dial-checked immediately, because a port
+// another process has taken would turn a dead member into a live one — the same
+// recycled-port trap the pool suites document — and the accept tally would then
+// measure the wrong thing.
+func deadPoolAddresses(t *testing.T, n int) []string {
+	t.Helper()
+	addrs := serveFreeAddresses(t, n)
+	for _, addr := range addrs {
+		nc, err := net.DialTimeout("tcp", addr, 200*time.Millisecond)
+		if err == nil {
+			_ = nc.Close()
+			t.Skipf("dead pool member %s was taken by another process before the dial", addr)
+		}
+	}
+	return addrs
+}
+
+// accepts reports how many connections have been recorded. The count is polled
+// with a deadline because an accept lands asynchronously after the dial
+// returns: want is the exact number the test expects.
+func (c *countingListener) acceptsWithin(t *testing.T, want int, wait time.Duration) int {
+	t.Helper()
+	deadline := time.Now().Add(wait)
+	for {
+		c.mu.Lock()
+		got := len(c.conns)
+		c.mu.Unlock()
+		if got >= want || time.Now().After(deadline) {
+			return got
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// awaitTotalAccepts waits until the listeners together have recorded want
+// connections, and returns that total. An accept is recorded on the server side
+// after the client's dial has already returned, so a test that counts accepts
+// after the last dial has to wait for the tally to settle before it can call a
+// shortfall real.
+func awaitTotalAccepts(t *testing.T, listeners []*countingListener, want int, wait time.Duration) int {
+	t.Helper()
+	deadline := time.Now().Add(wait)
+	for {
+		total := 0
+		for _, l := range listeners {
+			l.mu.Lock()
+			total += len(l.conns)
+			l.mu.Unlock()
+		}
+		if total >= want || time.Now().After(deadline) {
+			return total
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// TestDialPoolFallbackShuffledReachesLiveMember drives the framed pool dialer
+// over a three-member pool whose leading members are down, so the attempt has
+// to fall back from wherever the shuffle put the live member (W5a).
+//
+// Each trial must succeed and must produce exactly one accepted connection on
+// the live member: one accept per dial is the at-most-once-per-member rule seen
+// from the server side, and "the leading members are dead" is what makes the
+// fallback path, not the first choice, the thing under test.
+func TestDialPoolFallbackShuffledReachesLiveMember(t *testing.T) {
+	ctx := context.Background()
+	const trials = 6
+
+	dead := deadPoolAddresses(t, 2)
+	live := startCountingListener(t, "127.0.0.1:0")
+	addrs := append(append([]string{}, dead...), live.addr)
+
+	for trial := 0; trial < trials; trial++ {
+		client, err := DialPoolContext(ctx, "tcp", addrs, "plain", nil)
+		if err != nil {
+			t.Fatalf("trial %d: DialPoolContext with two dead leading members: %v", trial, err)
+		}
+		_ = client.Close()
+	}
+
+	if got := live.acceptsWithin(t, trials, 2*time.Second); got != trials {
+		t.Fatalf("live member accepted %d connections in %d dials, want %d: each member is tried at most once",
+			got, trials, trials)
+	}
 }
