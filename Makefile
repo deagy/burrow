@@ -9,6 +9,7 @@
 #                 go test -fuzz=FuzzTunnelRoundTrip -fuzztime=10s ./tunnel
 #                 go test -fuzz=FuzzControlFrame -fuzztime=10s ./tunnel
 #                 go test -fuzz=FuzzConf -fuzztime=10s ./cmd/burrow
+#                 go test -fuzz=FuzzHybridSeed -fuzztime=10s ./seedlayer
 #                 Every target seeds from its committed corpus under
 #                 testdata/fuzz/<Target>/ (Phase U15), so runs deepen the
 #                 same corpus instead of starting cold.
@@ -35,3 +36,4 @@ fuzz:
 	go test -fuzz=FuzzTunnelRoundTrip -fuzztime=10s ./tunnel
 	go test -fuzz=FuzzControlFrame -fuzztime=10s ./tunnel
 	go test -fuzz=FuzzConf -fuzztime=10s ./cmd/burrow
+	go test -fuzz=FuzzHybridSeed -fuzztime=10s ./seedlayer
