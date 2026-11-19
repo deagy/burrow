@@ -418,6 +418,16 @@ func terminalTransportDeath(err error) bool {
 //
 // Callers hold readMu, which is the ownership discipline for streamEnd.
 func (c *Conn) noteReadFailure(err error, stage string, n, want int) error {
+	// The authenticated EOF frame already ended this stream cleanly (D2:
+	// truncation is a transport end WITHOUT the EOF frame), so a transport
+	// death AFTER it is expected teardown, not truncation: record nothing and
+	// publish nothing. This is also what keeps the daemon's own end-of-session
+	// Close on its pre-classification path — kill() here would make our own
+	// teardown report ErrTransportClosed as the session's close error, and the
+	// pinned close lines (AC-T10) would grow an err= field they never had.
+	if c.eofSeen {
+		return err
+	}
 	if !terminalTransportDeath(err) && n == 0 {
 		return err
 	}
