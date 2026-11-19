@@ -64,7 +64,10 @@ stream:
 ### `tunnel` — framed, pluggably-encrypted stream connection
 
 `tunnel/*.go`. A `Conn` is a framed `io.Reader`/`io.Writer` over any `io.ReadWriter`
-(TCP, `net.Pipe`, a file, …) with a swappable `Cipher` policy. See
+(TCP, `net.Pipe`, a file, …) with a swappable `Cipher` policy. The Conn and its frame
+I/O live in `tunnel/conn.go`; the handshake codec and its MAC helpers live in
+`tunnel/handshake.go`, and the single-endpoint listen/dial factories in
+`tunnel/endpoint.go` (Phase W7a splits, behavior-neutral moves). See
 [`tunnel/README.md`](./tunnel/README.md) for the focused package docs.
 
 Phase N adds raw-connection helpers — `ServeRawContext`, `ServeRawPoolContext`,
@@ -672,6 +675,25 @@ plus `SPEC-<phase>.md` for each phase (A, B, D–V). They live in the source vau
   of the deferred list: version negotiation is declined (one version by construction), and
   the unauthenticated ML-KEM ciphertext channel stays a documented boundary rather than a
   tag an attacker with the same write access could rewrite. See `SPEC-V.md`.
+- **Phase W — review outcomes landed, end to end (W1–W7 shipped 2026-11-18).** The
+  gate command's REVIEW-W findings became tracks: bounded end-to-end `Close` and the
+  shared `[Tunnel] WriteTimeout` conf key (default `0`); revocation made truthful — the
+  eviction hook registers at auth success and every session re-checks the live ring
+  after registering, the reload diff is keyed by the authenticated (id, key) pair so a
+  rotated key evicts with `reason=key rotated` beside the removal reason, and the
+  force-closes are dispatched, never serial (the eviction surface moved out of
+  `daemon_run.go` into `cmd/burrow/evict.go`); secret writes became atomic `0600`
+  publishes with keygen `--force` guards; the rekey/serve state machines were settled
+  under one lock order (`handshakeMu → readMu → writeMu`), with rekey reservation before
+  key generation, one proof-key owner, per-direction frame counters, and the pinned
+  policy key; `seedlayer`/`etsi` got their conformance and identity-discipline fixes;
+  ops surfaces hardened — inter-client traffic through the bounded queue, `up` route
+  truth, `O_CLOEXEC` TUN fds, the status socket refusing a non-socket path, root
+  conf/secret governance with hook process groups, pinned `--tun` dials
+  (`--insecure-unpinned` as the escape), and the pre-auth admission budget
+  `max(2×max-clients, 64)` with its counted `overloaded=` refusal line. The lane closed
+  with the sanctioned file splits (`tunnel/handshake.go`, `tunnel/endpoint.go` out of
+  `conn.go`), the docs-truth pass, and the lint sweep. See `SPEC-W.md`.
 
 ### Known limits (not bugs, by design)
 
@@ -702,12 +724,15 @@ plus `SPEC-<phase>.md` for each phase (A, B, D–V). They live in the source vau
 - **`SIGHUP` reload evicts, but nothing else changes at runtime.** Removing a client from
   the ring is the revoke: the reload force-closes that client's live sessions
   (`state=evicted reason=key removed from ring`) and releases its `tun_ip`/`tun6_ip`, and
-  new sessions authenticate against the new ring. Sessions of *retained* clients are never
-  re-authenticated — they keep the ring generation they authenticated against, and a rekey
-  on such a session still succeeds after its entry changed. Everything else stays a
-  start-time value: the server identity key, the listen address, the policy, the MTU, and
-  the lifecycle knobs (`RekeyMax`, `IdleTimeout`). There is no revocation protocol and no
-  per-client expiry (see "Status and reload" in `USAGE.md`).
+  new sessions authenticate against the new ring. Replacing a retained client's
+  `public_key` is a revoke too: that client's live sessions are force-closed with
+  `reason=key rotated` (Phase W, ruling D-W2). Sessions of *retained-and-unchanged*
+  clients are never re-authenticated — they keep the ring generation they authenticated
+  against, and a rekey on such a session still succeeds after the file changed around
+  it. Everything else stays a start-time value: the server identity key, the listen
+  address, the policy, the MTU, and the lifecycle knobs (`RekeyMax`, `IdleTimeout`).
+  There is no revocation protocol and no per-client expiry (see "Status and reload" in
+  `USAGE.md`).
 - **The out-of-band seed material carries no integrity tag.** The `seed-source` PQC path
   writes a 1568-byte mode-`0600` ML-KEM ciphertext file that is unauthenticated: a local
   writer can substitute a ciphertext, and ML-KEM implicit rejection then yields a *different*

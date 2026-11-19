@@ -19,6 +19,27 @@ package tunnel
 // (initiator: REPLY; responder: CONFIRM). Wire order per direction is
 // therefore [old frames][rekey frames][new frames] with no interleaving.
 //
+// Lock model (Phase W4e/W4h). The package enforces ONE order for every
+// acquirer — handshakeMu → readMu → writeMu — and Read/Write/CloseWrite do
+// their brief handshakeMu admission handoff strictly before taking their
+// direction lock, so no data operation ever holds a direction lock while
+// waiting for handshakeMu. The rekey write sites take writeMu first and then
+// perform the same one-breath handshakeMu handoff (the Lock/Unlock pair with
+// nothing between is the handoff itself: it waits out any in-flight admission
+// change); this is safe against the handshake's own order because Rekey
+// refuses to start before the handshake completed, so the only handshakeMu
+// holder never contends for writeMu against an exchange. Epoch publication
+// and the per-direction key-window reset ride the SAME rekeyMu critical
+// section, reset first (W4h): an observer that acquires rekeyMu and sees the
+// new KeyEpoch necessarily sees the fresh counters too. statsMu is a leaf —
+// nothing takes another lock under it — so nesting it under rekeyMu cannot
+// invert any order.
+//
+// One exchange is in flight per Conn, reserved under rekeyMu BEFORE the slow
+// ML-KEM key generation (W4b), and its staged secrets — including the derived
+// proof key — have exactly one owner: whoever marks the exchange done under
+// rekeyMu zeroizes them, every other path leaves them alone.
+//
 // Any rekey failure (proof mismatch, stale epoch, out-of-order message,
 // timeout, transport death) terminates the session cleanly: the Conn records
 // a sticky fatal error and closes the transport. There is no soft abort.

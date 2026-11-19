@@ -15,10 +15,18 @@ frame protocol. Its read side (`Read`) implements `io.Reader` and returns the pl
 of the next frame; its write side (`Write`) implements `io.Writer` and emits one encrypted
 frame per call.
 
-- **Concurrency.** `Handshake` takes `handshakeMu` and serializes itself against
-  `Read`, `Write`, and `CloseWrite`. `Read`/`readFrame` guard on `readMu`;
-  `Write`/`Close*` guard on `writeMu`. The two data directions can run concurrently,
-  but callers should complete `Handshake` before starting data traffic.
+- **Concurrency and the lock model.** There is exactly **one lock order for every
+  acquirer: `handshakeMu → readMu → writeMu`** (Phase W4e; this supersedes the
+  direction-first order recorded as a deviation in `SPEC-P.md`, whose inversion could
+  permanently wedge a `Read` against a `Handshake`). `Handshake` takes all three in that
+  order and holds both direction locks across the exchange, so no frame can interleave
+  with the name/nonce/MAC fields. `Read`/`readFrame` guard on `readMu`; `Write`/`Close*`
+  guard on `writeMu`; each does its brief `handshakeMu` admission handoff strictly
+  *before* taking its direction lock, so no operation ever holds a direction lock while
+  waiting for `handshakeMu`. A frame that passes admission can reach the wire only after
+  a concurrent handshake releases the direction locks; a handshake may queue behind an
+  in-flight frame but can no longer die waiting. The two data directions still run
+  concurrently, and callers should complete `Handshake` before starting data traffic.
 - **Framing DoS guard.** `MaxFrame = 16 << 20` (16 MiB) bounds the ciphertext, checked
   *before* the `make`/`io.ReadFull` in `readFrame`, so a peer can't force a huge allocation
   with a malicious 64-bit length field. Oversized frames are drained and reported as
@@ -207,15 +215,22 @@ mismatched epoch, an out-of-order message, a failed proof, a timeout, or transpo
 records a sticky fatal error and closes the transport: there is no soft abort and no
 half-rotated session.
 
+Exactly one rekey exchange may be in flight per `Conn`, and it is **reserved before any key material exists**: the initiator's `Rekey` claims the exchange and its epoch in a single `rekeyMu` critical section *before* the (slow) ML-KEM key generation, so a peer that replies early can never open a REPLY against zero INIT material (Phase W4b). The staged secrets — including the derived proof key — have exactly **one owner**: whoever marks the exchange done under `rekeyMu` owns zeroizing them, every other path leaves them alone, so a failed or replaced exchange cannot leave the proof key readable and cannot double-zeroize a live one.
+
 Only the client initiates a rekey; a server that wants rotation sends `0x03` (`RekeyAsk`),
 and the `SetOnRekeyAsk` callback runs on the reader goroutine and must not block (the CLI
 turns it into a non-blocking "rekey now" signal). The new session seed is
 `HKDF-SHA384(ikm = ML-KEM-1024 shared secret, salt = nonceI || nonceR, info =
 "burrow:rekey:v1" || uint32BE(newEpoch) || binder, 32)`, where the 32-byte binder is set
 once, before user traffic, with `SetRekeyBinder` (unset means 32 zero bytes on **both**
-ends). `FramesSinceKey()` counts frames sealed and opened under the current keys; the CLI
-forces a rekey past `1 << 28`, conservative against the ~2^32 birthday bound of `aesgcm`'s
-random 96-bit nonce.
+ends). `FramesSealedSinceKey` and `FramesOpenedSinceKey` are the **per-direction**
+counters the nonce bound actually lives in (Phase W4e): each resets at its own
+direction's switch point and counts a frame only when its bytes actually reach the
+wire — the EOF frame included in the seal window, since it consumes a nonce.
+`FramesSinceKey()` is their sum; the CLI forces a rekey past `1 << 28` against that sum,
+which is conservative in every direction's favor (a sum can only pass the limit after
+every direction has), against the ~2^32 birthday bound of `aesgcm`'s random 96-bit
+nonce.
 
 ### Ping, pong, and the post-EOF control pump
 

@@ -66,7 +66,8 @@ exactly one JSON status document, and `burrow status /run/burrow.sock` renders i
 table (`--json` passes the daemon's bytes through for `jq`), while `SIGHUP` re-reads the
 client key ring so adding a client needs no restart and drops no session — and removing one
 revokes it: the reload force-closes that client's live sessions with
-`state=evicted reason=key removed from ring` (Phase V).
+`state=evicted reason=key removed from ring`, and force-closes a retained client whose
+`public_key` was replaced with `reason=key rotated` (Phase V, hardened in Phase W).
 A row reads `alice s3 packets active 203.0.113.7:52112 2m3s 1 120 98 2`, and session
 close lines now end with `duration=<n>s`; the wire is untouched. See "Status and reload"
 in `USAGE.md` and `SPEC-T.md`.

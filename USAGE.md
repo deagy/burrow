@@ -155,6 +155,23 @@ In daemon mode the daemon binds the listener (or pool), accepts in a loop, and r
 each accepted connection in its own goroutine. A session that ends or fails is closed
 and logged; the daemon keeps serving the other clients.
 
+Every accepted connection runs a full ML-KEM-1024 handshake *before* `--max-clients`
+can apply, so the daemon also bounds the pre-auth work: at most
+`max(2×--max-clients, 64)` handshakes are in flight at once (Phase W, `SPEC-W.md`
+ruling D-W5). Past that budget a connection is refused before the server spends a
+keygen on it — one counted log line and the socket closes:
+
+```
+session=<id> remote=<addr> policy=<policy> state=rejected overloaded=pre-auth handshake budget pending=<n> limit=<n>
+```
+
+The slot is released the moment the session is admitted to the registry, so
+steady-state sessions hold no handshake slot: `--max-clients` bounds live sessions,
+the budget bounds only in-flight handshakes, and a refused connection costs neither
+a keygen nor a `--max-clients` slot. Because `--auth-timeout 0` would remove the only
+timer that retires a stalled pre-auth handshake, a daemon refuses it; the one-shot
+stdio `serve`/`dial` still allow `0`, where there is no accept flood.
+
 On `SIGTERM` (or cancellation) the daemon stops accepting, marks its sessions as
 draining, waits up to `--shutdown-timeout` for them to finish, then closes the
 listeners and exits. Sessions still running when the timeout expires are closed.
@@ -181,12 +198,13 @@ The two planes differ in what they authenticate, and there is no middle ground. 
 | Flag | Default | Meaning |
 |---|---|---|
 | `--experimental` | off | allow `otp`/`plain` on authenticated sessions |
-| `--auth-timeout D` | 10 s | bounds the identity/KEM exchange |
+| `--auth-timeout D` | 10 s | bounds the identity/KEM exchange; `0` disables the bound and is refused in daemon mode |
 | `--client-key-file PATH` | — | server key ring; required for `serve --daemon` |
 | `--server-key-file PATH` | — | 32-byte Ed25519 server identity seed; required for `serve --daemon` |
 | `--client-id ID` | — | client identity; required for an authenticated `dial` |
 | `--identity-file PATH` | — | 32-byte Ed25519 private seed; required for an authenticated `dial` |
-| `--server-key PATH` | — | pinned server identity public key; optional for an authenticated `dial` |
+| `--server-key PATH` | — | pinned server identity public key; optional for an authenticated `dial`, required by an authenticated `dial --tun` (or pass `--insecure-unpinned`) |
+| `--insecure-unpinned` | off | allow an authenticated `--tun` dial without `--server-key`, trusting an unauthenticated server identity on the path |
 
 Rules (each is a validator in `runTunnel`, run before any network I/O). The quoted text below is the validator's message; these errors carry the `burrow: ` prefix inside themselves, so the terminal line reads `burrow: burrow: <message>`:
 
@@ -199,6 +217,7 @@ Rules (each is a validator in `runTunnel`, run before any network I/O). The quot
 - Authenticated sessions reject a static seed: `--seed is not allowed with authenticated sessions`, likewise `--seed-file` and `SEED_ENV`; the session seed comes from the exchange.
 - The five lifecycle flags (`--rekey`, `--keepalive`, `--dead-timeout`, `--rekey-max`, `--idle-timeout`) also require an authenticated session: `lifecycle flags require authenticated sessions (--rekey --keepalive --dead-timeout --rekey-max --idle-timeout)`.
 - `--auth-timeout` must be non-negative.
+- A daemon must keep its pre-auth bound: `--daemon` with `--auth-timeout 0` is refused, by the CLI validator and again inside the daemon constructor with byte-identical text: `burrow: --daemon requires --auth-timeout > 0: a zero timeout removes the only bound on pre-auth handshakes (stdio serve/dial still allow 0)` (Phase W, ruling D-W5).
 
 ### Client identity and the server key ring
 
@@ -215,6 +234,8 @@ burrow identity-keygen --id alice --out alice.key --public-key-file alice.pub
 ```
 
 `--out` holds the 32-byte Ed25519 private seed (mode 0600); `--public-key-file` holds the 32-byte public key as hex (mode 0644). Add the public key hex to `clients.json`. The daemon loads the ring at startup and re-reads it on `SIGHUP`, so adding or revoking a client is an edit plus `kill -HUP` — no restart (see [Reloading the key ring with SIGHUP](#reloading-the-key-ring-with-sighup)). The assignments an entry carries (`tun_ip`, `tun6_ip`) follow the same rule: a new session reads them from the ring generation it authenticated against, and a session already running keeps the address it was given.
+
+Both keygens refuse to overwrite an existing target without `--force`: `burrow: <path> already exists; pass --force to overwrite`. `identity-keygen` names what is at stake when it can — over a readable existing seed the refusal prints the identity that would be destroyed: `burrow: <path> already holds identity fingerprint=<hex>; pass --force to overwrite`. The writes themselves are atomic and mode-safe (Phase W): the seed lands at `0600` through a sibling temp file in the target's directory with no write-then-chmod window, and the publish refuses rather than follows an existing symlink.
 
 ### Per-session key
 
@@ -238,6 +259,7 @@ Pin semantics on the client:
 
 - **Pinned** (`dial --server-key /etc/burrow/server.pub`, or `ServerKey` in the conf — required there, so the conf path is always pinned): the presented key must equal the pinned key and the signature must verify against it. A different key with a valid signature is still a mismatch: the client exits with `auth: server identity mismatch: pinned <fp>, presented <fp>` before the tunnel handshake. Every session logs `server identity=verified fingerprint=<hex>`. There is no TOFU and no known-hosts file.
 - **Unpinned** (`dial` without `--server-key`): the client only checks that the signature is valid for the key *presented* — self-consistency. A MITM with its own identity key terminates the session and the client cannot tell. Each session logs `server identity=unpinned fingerprint=<hex>` so an operator can notice; that log line is the whole detection affordance, not an authentication guarantee.
+- **Pinned where it matters most** (`dial --tun`, Phase W ruling D-W3): a packet-plane client lets the server assign its addresses and carries all of its traffic, so an unpinned `--tun` dial is refused at dial time — `burrow: --tun requires a pinned server identity: pass --server-key PATH, or --insecure-unpinned to dial without a pin`. The stdio dial path stays unpinned-when-unpinned exactly as before; `--insecure-unpinned` restores the old behavior for a `--tun` dial knowingly.
 
 To check a fingerprint out of band, compare the daemon's startup line `daemon server-key fingerprint=<hex>` with the pin file on the client — `sha384sum /etc/burrow/server.pub` prints the same hex, because the fingerprint is the SHA-384 of the raw 32-byte public key. A mismatch means the client pins a different key than the daemon serves.
 
@@ -271,7 +293,7 @@ Client:
 
 An unknown client ID, a bad signature, a tampered ciphertext, or a malformed field fails closed. The daemon keeps serving, and a rejected client does not consume a `--max-clients` slot. Session logs carry the session ID, client ID, method `mlkem-1024`, and the SHA-384 fingerprint of the ephemeral server key, plus one `server identity=...` line per session; they never carry the seed. The per-session evidence record adds `client_id`.
 
-The server's identity is authenticated under Phase R: a pinned client (and every conf-path client) refuses a session whose server proof does not match its pin, before the tunnel handshake (see [Server identity](#server-identity)). A flag-path `dial` without `--server-key` still has no server authentication beyond self-consistency and the unpinned log line. Revoking a client is a key-ring edit plus `SIGHUP`: the reload authenticates new sessions against the new ring and evicts the removed client's live sessions (Phase V; see [Reloading the key ring with SIGHUP](#reloading-the-key-ring-with-sighup)). There is still no revocation protocol and no per-client expiry.
+The server's identity is authenticated under Phase R: a pinned client (and every conf-path client) refuses a session whose server proof does not match its pin, before the tunnel handshake (see [Server identity](#server-identity)). A flag-path `dial` without `--server-key` still has no server authentication beyond self-consistency and the unpinned log line. Revoking a client is a key-ring edit plus `SIGHUP`: the reload authenticates new sessions against the new ring and force-closes the live sessions of a removed client (Phase V) or a client whose `public_key` was replaced (Phase W, ruling D-W2) — revocation takes effect at reload time, not on the client's next connection (see [Reloading the key ring with SIGHUP](#reloading-the-key-ring-with-sighup)). There is still no revocation protocol and no per-client expiry.
 
 ## VPN / packet plane
 
@@ -306,6 +328,7 @@ Create each client identity with `burrow identity-keygen` as in [Client identity
 Rules:
 
 - `serve --tun` requires `--daemon`, `--client-key-file`, and `--server-key-file`.
+- `dial --tun` requires a pinned server identity: `--server-key` (or `ServerKey` on the conf path, which is required there), or `--insecure-unpinned` to opt out (Phase W, ruling D-W3; see [Server identity](#server-identity)).
 - `--up-cmd`, `--down-cmd`, and `--tun-queue` without `--tun` are errors. An empty hook string counts as unset.
 - A server started with `--tun` accepts only packet-mode clients. A server started without `--tun` accepts only stdio clients. A mismatch is rejected and the daemon keeps serving.
 - `--mtu` is validated against `MaxFrame` minus the cipher overhead minus 2 (the packet length prefix) once the session cipher exists.
@@ -468,6 +491,11 @@ ServerKey = /etc/burrow/server.pub
 # Rekey = 15m
 # Keepalive = 10s
 # DeadTimeout = 75s
+
+[Tunnel]
+# Optional shared transport tuning; most confs omit the section entirely.
+# Per-frame write deadline (a Go duration); default 0 = no write deadline.
+# WriteTimeout = 10s
 ```
 
 Server (daemon) conf — the authenticated daemon, configured device included:
@@ -501,7 +529,24 @@ StatusSocket = /run/burrow.sock
 # ShutdownTimeout = 10s
 # RekeyMax = 30m
 # IdleTimeout = 0
+
+[Tunnel]
+# Same optional shared section as the client conf.
+# WriteTimeout = 10s
 ```
+
+The optional `[Tunnel]` section carries transport tuning shared by both sides (Phase W, ruling D-W1); most confs have no `[Tunnel]` section at all. Its only key today is `WriteTimeout`: the per-frame write deadline on the tunnel connection, a Go duration with the same meaning as the `--write-timeout` flag and the same default `0` — no per-frame write deadline. A bad value is fatal before anything opens, like every other value: `conf: /etc/burrow/server.conf:14: WriteTimeout "banana": time: invalid duration "banana"`. An unknown or duplicate key inside `[Tunnel]` is fatal under the same rule as in any other section.
+
+### Running as root: conf and secret governance
+
+`up` runs `UpCmd`/`DownCmd` through `/bin/sh -c` as the invoking user — as root under systemd or sudo, which is the normal deployment. That makes two files trust-bearing: the conf (it names the hooks) and the identity/seed files it names. When burrow runs with effective uid 0, `up` audits both before the client or daemon starts (Phase W, ruling D-W4):
+
+- A conf **writable outside root** — a group/other write bit, or an owner who is neither root nor the effective user — that **names hooks** is refused outright: `burrow: conf <path>: mode <mmmm> owned by uid <n>, writable outside root; refusing to run root hooks`. A non-root user who could rewrite a root-run conf could otherwise silently rewrite the hook lines and run arbitrary code as root.
+- The same conf looseness **without hooks** is a warning line, and startup continues: `burrow: conf <path>: mode <mmmm> owned by uid <n>, writable outside root`.
+- A secret the conf names (`IdentityFile`, `ServerKeyFile`) that is **readable by group or other** is a warning: `burrow: secret <path>: mode <mmmm> readable by group or other`.
+- Off-root the whole audit is a no-op: a non-privileged process grants nothing it does not already hold. `down` is never refused by it — teardown must always work — and `up --dry-run` skips it, since no hook runs there.
+
+The same rule holds the keys at the other end, when they are written: `server-keygen`, `identity-keygen`, and the `seed-source` seed file publish **atomically** at mode `0600` through a sibling temp file in the target directory — no write-then-chmod window. The two keygens refuse an existing target (symlinks included, never followed) unless you pass `--force`; `seed-source` regenerates its seed file each run, so its publish replaces unconditionally.
 
 ### What up applies, and in which order
 
@@ -708,6 +753,7 @@ What the socket does:
 | File mode | `0600`, applied immediately after bind; the short window between bind and chmod carries the umask default |
 | Path exists and something is listening | startup fails with `status socket "/run/burrow.sock" already in use` — another daemon owns that socket, and taking it over would silently split status traffic |
 | Path exists and nothing is listening | the file is stale (a `kill -9`ed daemon, a stray `touch`): the next start dials it, the dial fails, the file is removed, and the bind proceeds. No manual cleanup after a hard kill |
+| Path exists and is *not a socket* (a regular file, a directory, a FIFO) | startup fails with `status socket path exists and is not a socket: <path>` — burrow removes only a stale socket it could recreate; any other object at that path is not its file to delete, so it refuses and names it instead of silently destroying someone else's (Phase W) |
 | Path longer than 108 bytes | `status socket path "<p>" too long (<n> bytes, max 108)` — Linux's `sun_path` limit, reported as a clear message instead of a raw syscall error |
 | The protocol | no request parsing: accept → exactly one newline-terminated JSON document → EOF. Concurrent readers are fine; each gets a whole document |
 | During and after shutdown | the socket keeps answering through the entire drain window, with `state=draining` session rows; when the daemon exits (clean, or after a drain-then-force) the listener closes and the socket file is removed |
@@ -777,8 +823,9 @@ A failing `status` exits 1, and its message arrives after burrow's usual `burrow
 
 Edit `/etc/burrow/clients.json` and send `SIGHUP` to the daemon. It re-reads the ring from the path it loaded at start (`--client-key-file`, or `[Daemon].ClientKeyFile` on the conf path). No restart.
 
-- **Retained sessions are untouched.** A new connection authenticates against the new ring and takes its `tun_ip`/`tun6_ip` from it. Sessions of clients that remain in the ring keep the ring generation they authenticated with: they are never re-authenticated, never dropped, and a rekey on an old session still succeeds after its entry changed.
-- **A removed client is evicted.** The reload diffs the two ring generations and force-closes the live sessions of every client-id that vanished, so revocation takes effect immediately, not on the client's next connection (Phase V). The daemon logs that session's close line with `state=evicted` and a line-end ` reason=key removed from ring`, and the evicted client sees a clean authenticated tunnel end — the same exit class as any other peer-side close (a client process exits 0, not as a truncated transport). The evicted session releases its `tun_ip`/`tun6_ip` claim when it closes, so the freed address can be reassigned on the next reload.
+- **Retained-and-unchanged clients notice nothing.** A new connection authenticates against the new ring and takes its `tun_ip`/`tun6_ip` from it. Sessions of clients whose entry is *unchanged* keep the ring generation they authenticated with: they are never re-authenticated, never dropped, and a rekey on an old session still succeeds after the file changed around them.
+- **Revocation takes effect immediately.** The reload diffs the two ring generations by each session's authenticated **(id, key) pair**, not just the id (Phase V for removal, Phase W ruling D-W2 for rotation): an id that vanished is force-closed with a line-end ` reason=key removed from ring`, and a retained id whose `public_key` was replaced — the stolen-device response — is force-closed with ` reason=key rotated`. Both log `state=evicted`, both release the session's `tun_ip`/`tun6_ip` claim when they close so the address can be reassigned on the next reload, and both end the client process clean (exit 0, the authenticated EOF frame, the same exit class as any peer-side close). The force-closes are **dispatched**, not serial (Phase W): one victim parked behind a backpressured writer delays neither the next eviction nor the `SIGHUP` watcher.
+- **A session mid-handshake cannot slip through the swap.** Each session re-checks the live ring exactly once, immediately after it registers its eviction hook at auth success (Phase W): a client that authenticated against the previous generation and is admitted only after the reload lands is refused or evicted on the spot, through the same primitive and with the same close line.
 - **A broken edit cannot kill the daemon.** Malformed JSON, a duplicate `tun_ip`/`tun6_ip`, an unreadable or missing file: the running ring stays in place, the daemon keeps serving and authenticating with it, and the failure is one log line. Fix the file and send `SIGHUP` again.
 - **Every daemon has a ring to reload.** Both daemon paths require their key ring at start (`--client-key-file`, `[Daemon].ClientKeyFile`), so `SIGHUP` always reloads; the old v1 no-ring skipped line is gone with Phase V.
 - **Daemon mode only.** `SIGHUP` is registered by the two daemon paths (`serve --daemon` and the `up` server conf); every other command — a one-shot `serve`, `dial`, a client `up` — keeps Go's default disposition, where `SIGHUP` terminates. `SIGINT`/`SIGTERM` handling is unchanged everywhere.
@@ -815,6 +862,8 @@ What each side does next:
 - **`bob` notices nothing.** His session keeps the ring generation he authenticated against, his close line is byte-identical to any other session's, and a reload that removes nobody logs nothing beyond the single reload line.
 
 On the packet plane the eviction is identical (the same seam serves both): the evicted session's `plane=packets` close line carries `state=evicted` in the state field and the same ` reason=key removed from ring` appended at line end, after its counters.
+
+A **key rotation** reads exactly the same except for the reason. Replace alice's `public_key` in the ring (her id stays) and send `SIGHUP`: her live session is force-closed with the identical close-line shape and ` reason=key rotated` instead (Phase W, ruling D-W2). The honest client re-dials on the new key and is never told duplicate-ip: the evicted session released her `tun_ip` claim on its way out.
 
 Recipe:
 
@@ -978,7 +1027,7 @@ The record never carries seed material. `compliance_profile` is `CNSA 2.0` for `
 | `--dial-timeout` | overall pool dial budget (default 10 s) |
 | `--timeout` (seed-source) | one KME or key request |
 
-Zero disables a timeout. `--dial-timeout` bounds the pool attempt, not the session.
+Zero disables a timeout. `--dial-timeout` bounds the pool attempt, not the session. On the conf paths the per-frame write deadline is the `[Tunnel] WriteTimeout` key (see [The conf file](#the-conf-file)), default `0`. A daemon keeps one more bound that is not a timeout: the pre-auth handshake budget (see [Daemon mode](#daemon-mode)).
 
 ## Security notes
 
@@ -1067,9 +1116,13 @@ material, err := kme.FetchKey(ctx, keyID)
 | `--status-socket requires --daemon` | the status socket only exists on the daemon paths; add `--daemon`, or drop the flag. Nothing binds before this check, so no socket file is left behind |
 | `status: cannot reach daemon at "<path>": ...` | wrong socket path, or the daemon is not running, or a stale socket file from a `kill -9` that nothing has replaced yet. Check the path against the daemon's `--status-socket`/`[Daemon].StatusSocket`, and that the process is up |
 | `status: daemon sent an unreadable document` / `status: daemon response too large` | something other than a burrow daemon answered that path (a stray `socat`/`nc` listener, a recycled socket), or the answer passed the 4 MiB read cap |
+| `status socket path exists and is not a socket: <path>` at daemon startup | the configured path is an object burrow does not own — a regular file, a directory, a FIFO. Unlike a stale *socket* file it is never removed automatically. Clear the path, or point `--status-socket`/`[Daemon].StatusSocket` at another one (Phase W) |
+| `burrow: --daemon requires --auth-timeout > 0: a zero timeout removes the only bound on pre-auth handshakes (stdio serve/dial still allow 0)` | a daemon with no pre-auth timer lets a handshake flood sit forever. Give `--auth-timeout` a positive duration (the default is 10 s); `0` remains valid on the one-shot stdio paths (Phase W, ruling D-W5) |
+| `burrow: --tun requires a pinned server identity: pass --server-key PATH, or --insecure-unpinned to dial without a pin` | a `--tun` dial without a pin lets anyone on the path assign your addresses and see all your traffic. Point `--server-key` at the daemon's `server.pub`, or pass `--insecure-unpinned` deliberately (Phase W, ruling D-W3) |
+| `burrow: conf ...: mode ... owned by uid ..., writable outside root; refusing to run root hooks` | running as root, you are about to run `UpCmd`/`DownCmd` from a conf someone other than root could rewrite. Chown the conf to root and drop group/other write bits (or move the hooks), see [Running as root](#running-as-root-conf-and-secret-governance) (Phase W, ruling D-W4) |
 | `daemon keyring reload failed path=<p>: <err>` after `SIGHUP` | the edit is bad (unreadable file, malformed JSON, duplicate or invalid `tun_ip`/`tun6_ip`) or the daemon cannot read it. **The daemon stayed up and is still running the previous ring** — `burrow status` shows which: its `keyring` line still prints the old `sha256`, and `status socket` clients keep authenticating. reproduce it offline with `up --dry-run <server.conf>`, which loads and validates the ring before it prints anything, or read it off the daemon's journal line; check the file's permissions and ownership for the daemon's user, fix it, and send `SIGHUP` again |
 | `burrow status` prints a `sha256` you do not recognize | the daemon is running bytes that are not your current file — you edited without `SIGHUP`, or the file changed after the reload. Compare `sha256sum /etc/burrow/clients.json` with the `keyring` line; the journal's `daemon keyring reloaded` lines tell you when it last changed |
-| A client you removed from the ring was disconnected on the next `SIGHUP` | by design (Phase V): removal is the revoke gesture, so the reload force-closes that client's live sessions with `state=evicted reason=key removed from ring`, and its `tun_ip`/`tun6_ip` is released. The client process ends clean (exit 0). Sessions of clients still in the ring run on untouched (see [Reloading the key ring with SIGHUP](#reloading-the-key-ring-with-sighup)) |
+| A client you removed from the ring was disconnected on the next `SIGHUP` | by design (Phase V): removal is the revoke gesture, so the reload force-closes that client's live sessions with `state=evicted reason=key removed from ring`, and its `tun_ip`/`tun6_ip` is released. The client process ends clean (exit 0). Sessions of clients still in the ring *with the same public key* run on untouched; a client whose `public_key` you replaced is evicted the same way with `reason=key rotated` (Phase W, ruling D-W2; see [Reloading the key ring with SIGHUP](#reloading-the-key-ring-with-sighup)) |
 
 ## More documentation
 
@@ -1092,4 +1145,5 @@ this repo.
 - `SPEC-T.md`: operability (status control socket, `burrow status`, `SIGHUP` key-ring reload, close-line `duration=`) design and acceptance criteria.
 - `SPEC-U.md`: post-review hardening (half-close survival, honest exit codes, accept-loop resilience, source-address binding, degenerate-key refusal, seedlayer truth, package split, CI) design and acceptance criteria.
 - `SPEC-V.md`: one authenticated handshake (v1 daemon mode removed), honest stdio exits, key-ring eviction on reload, and the accepted PQC ciphertext boundary.
+- `SPEC-W.md`: review-outcome hardening — bounded close and the `[Tunnel] WriteTimeout` key, immediate revocation (early hook registration, key-rotation eviction, dispatched closes), atomic `0600` secret writes, rekey/serve state-machine truth (one lock order, proof-key ownership, per-direction counters), seedlayer/etsi conformance, packet-plane and ops fixes (inter-client queue, route truth, `O_CLOEXEC`, status-socket refusals, root conf/secret governance, `--tun` pin, pre-auth admission budget), and the sanctioned file splits.
 - `REVIEW-2026-11-18.md`: the full-codebase security and quality review that Phases U and V answer, including the accepted-low findings whose boundaries are documented above.
