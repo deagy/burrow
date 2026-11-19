@@ -97,12 +97,18 @@ func TestW6cRingHashMatchesLoadedBytes(t *testing.T) {
 	})
 }
 
-// TestW6cReloadTempBesideTargetSurvivesBadTmpDir is the W6c reload-safety pin:
-// the validation temp file is created beside the ring, not in $TMPDIR, so a
-// missing or unwritable system temp dir does not break a reload. Go's
-// os.TempDir returns $TMPDIR verbatim on Linux, so /nonexistent makes a
-// $TMPDIR-based temp fail with ENOENT while the beside-target temp succeeds.
-func TestW6cReloadTempBesideTargetSurvivesBadTmpDir(t *testing.T) {
+// TestW6cReloadNeedsNoTempDir is the W6c reload-safety pin (X6-migrated).
+// W6c made the validation temp file live beside the ring instead of $TMPDIR;
+// X6/L2-4 deleted the temp file entirely — reload now parses the bytes it
+// hashed, through the same loadKeyRingHashed the startup path uses — so the
+// W6c property holds by construction: no temp file exists anywhere, TMPDIR
+// cannot matter, and nothing can be left beside the ring. The assertion is
+// unchanged (reload succeeds with TMPDIR pointed at a nonexistent dir and the
+// ring directory stays free of burrow-keyring-* artifacts); what changed is
+// that it now holds because the loader writes nothing at all. The companion
+// read-only-ring-directory case is TestX6ReloadReadOnlyRingDir in
+// keyring_x6_test.go, which the old temp-file design could not pass.
+func TestW6cReloadNeedsNoTempDir(t *testing.T) {
 	dir := t.TempDir()
 	alice := makeTestIdentity(t, dir, "alice")
 	clients := dir + "/clients.json"
@@ -116,9 +122,9 @@ func TestW6cReloadTempBesideTargetSurvivesBadTmpDir(t *testing.T) {
 
 	t.Setenv("TMPDIR", "/nonexistent")
 
-	ring, sha, err := loadKeyRingBytes(clients)
+	ring, sha, err := loadKeyRingHashed(clients)
 	if err != nil {
-		t.Fatalf("loadKeyRingBytes with TMPDIR=/nonexistent: %v (temp must not depend on $TMPDIR)", err)
+		t.Fatalf("reload load with TMPDIR=/nonexistent: %v (reload must not depend on any temp dir)", err)
 	}
 	if sha != hex.EncodeToString(wantSHA[:]) {
 		t.Errorf("reload hash = %s, want %s", sha, hex.EncodeToString(wantSHA[:]))
@@ -127,8 +133,7 @@ func TestW6cReloadTempBesideTargetSurvivesBadTmpDir(t *testing.T) {
 		t.Errorf("reload ring ids = %v, want [alice]", got)
 	}
 
-	// The temp file is created beside the ring and removed before returning:
-	// nothing else appeared in the ring's directory.
+	// The ring directory sees no loader artifact of any generation.
 	ents, err := os.ReadDir(dir)
 	if err != nil {
 		t.Fatal(err)

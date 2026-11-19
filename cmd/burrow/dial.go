@@ -184,6 +184,15 @@ func dialAuthSession(loop *reconnectLoop, relay *stdioRelay, packetMode bool,
 	}
 
 	out.stage = stageAuth
+	// X6/L3-15: bind cancellation to the raw socket for the FULL auth exchange.
+	// Before this, the cancellation-close was installed only after the tunnel
+	// handshake started, so a stalled or silent server left auth.ClientEstablish
+	// in its synchronous reads bounded only by --auth-timeout (which 0 disables),
+	// and SIGINT could not end the process until the exchange timed out on its
+	// own. stopAuthCancel retires the watcher the moment the exchange ends, so
+	// the session's own deadline management below is never overwritten by a
+	// late cancellation.
+	stopAuthCancel := interruptOnContext(ctx, nc)
 	sess, err := auth.ClientEstablish(ctx, nc, auth.ClientConfig{
 		ClientID:        clientID,
 		PrivateKeySeed:  identitySeed,
@@ -191,6 +200,7 @@ func dialAuthSession(loop *reconnectLoop, relay *stdioRelay, packetMode bool,
 		Mode:            map[bool]string{true: "packet", false: ""}[packetMode],
 		ServerPublicKey: serverPublicKey,
 	})
+	stopAuthCancel()
 	if err != nil {
 		_ = nc.Close()
 		out.err = fmt.Errorf("auth: %w", err)

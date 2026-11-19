@@ -2,6 +2,7 @@
 package auth
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"encoding/hex"
 	"encoding/json"
@@ -9,6 +10,7 @@ import (
 	"net/netip"
 	"os"
 	"sort"
+	"strings"
 )
 
 // Entry is one client identity in the key ring.
@@ -104,7 +106,17 @@ func LoadKeyRing(path string) (*KeyRing, error) {
 // read; LoadKeyRing is the file-reading entry point and ParseKeyRing is the
 // byte-slice entry point the daemon uses so the bytes it hashes are the bytes it
 // validates (W6c).
+//
+// Parsing is strict (X6/L2-3): an unknown field is refused, and a repeated key
+// or a key that differs from a known one only in case is refused, so what a
+// reviewer or grep reads in the file is exactly what the daemon authenticates.
+// Before this, json.Unmarshal's leniency let a duplicate key or a case variant
+// ("Public_Key", "ID", a second "clients" array) silently win, so the appended
+// attacker key authenticated while the listed one was reviewed.
 func ParseKeyRing(data []byte) (*KeyRing, error) {
+	if err := checkRingKeys(data); err != nil {
+		return nil, fmt.Errorf("auth: parse key ring: %v", err)
+	}
 	var file struct {
 		Clients []struct {
 			ID        string `json:"id"`
@@ -113,8 +125,20 @@ func ParseKeyRing(data []byte) (*KeyRing, error) {
 			Tun6IP    string `json:"tun6_ip,omitempty"`
 		} `json:"clients"`
 	}
-	if err := json.Unmarshal(data, &file); err != nil {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&file); err != nil {
 		return nil, fmt.Errorf("auth: parse key ring: %w", err)
+	}
+	// json.Unmarshal rejects trailing bytes; the streaming Decode above stops
+	// after the first value, so the same check is done explicitly here with the
+	// same wording. The walker already refused every non-canonical key, so
+	// DisallowUnknownFields stays a backstop rather than the primary unknown-key
+	// line.
+	if off := dec.InputOffset(); off < int64(len(data)) {
+		if rest := bytes.TrimLeft(data[off:], " \t\r\n"); len(rest) > 0 {
+			return nil, fmt.Errorf("auth: parse key ring: invalid character %q after top-level value", rest[0])
+		}
 	}
 
 	entries := make([]Entry, 0, len(file.Clients))
@@ -143,6 +167,133 @@ func ParseKeyRing(data []byte) (*KeyRing, error) {
 		entries = append(entries, Entry{ID: c.ID, PublicKey: ed25519.PublicKey(raw), TunIP: tunIP, Tun6IP: tun6IP})
 	}
 	return NewKeyRing(entries)
+}
+
+// ringObjectSchema names the exact keys one object of the ring format may
+// carry, and what schema (if any) governs each key's value. A nil value schema
+// means "any JSON value, keys below it unchecked": the values the ring defines
+// are strings, so anything structured below them is a type error the decode
+// reports, not a key-strictness concern.
+type ringObjectSchema struct {
+	fields map[string]ringValueSchema
+}
+
+type ringValueSchema struct {
+	obj  *ringObjectSchema // the value is an object with these keys
+	list *ringObjectSchema // the value is an array whose elements are objects with these keys
+}
+
+var (
+	ringClientSchema = &ringObjectSchema{fields: map[string]ringValueSchema{
+		"id":         {},
+		"public_key": {},
+		"tun_ip":     {},
+		"tun6_ip":    {},
+	}}
+	ringTopSchema = &ringObjectSchema{fields: map[string]ringValueSchema{
+		"clients": {list: ringClientSchema},
+	}}
+)
+
+// checkRingKeys walks the raw ring JSON token by token and rejects, before any
+// decoding, an object key that repeats inside its object (json's last-wins
+// otherwise lets an appended entry override the reviewed one), a key that
+// matches a known one only case-insensitively (json's case-insensitive field
+// match otherwise accepts "Public_Key" and "ID"), or a key the schema does not
+// name at that position. Syntax errors surface from the same decoder the
+// decode uses, so a malformed ring keeps its established error text.
+func checkRingKeys(data []byte) error {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	return walkRingValue(dec, ringValueSchema{obj: ringTopSchema})
+}
+
+func walkRingValue(dec *json.Decoder, vs ringValueSchema) error {
+	tok, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	delim, isDelim := tok.(json.Delim)
+	if !isDelim {
+		return nil // scalar value; its type is the decode's concern
+	}
+	switch delim {
+	case '{':
+		seen := map[string]bool{}
+		for dec.More() {
+			keyTok, err := dec.Token()
+			if err != nil {
+				return err
+			}
+			key, _ := keyTok.(string)
+			if seen[key] {
+				return fmt.Errorf("duplicate key %q", key)
+			}
+			seen[key] = true
+			if vs.obj != nil {
+				field, ok := vs.obj.fields[key]
+				if !ok {
+					for name := range vs.obj.fields {
+						if strings.EqualFold(name, key) {
+							return fmt.Errorf("key %q differs in case from %q; ring keys are case-sensitive", key, name)
+						}
+					}
+					return fmt.Errorf("unknown key %q", key)
+				}
+				if err := walkRingValue(dec, field); err != nil {
+					return err
+				}
+				continue
+			}
+			if err := skipRingValue(dec); err != nil {
+				return err
+			}
+		}
+		_, err := dec.Token() // consume the closing brace
+		return err
+	case '[':
+		for dec.More() {
+			if vs.list != nil {
+				if err := walkRingValue(dec, ringValueSchema{obj: vs.list}); err != nil {
+					return err
+				}
+				continue
+			}
+			if err := skipRingValue(dec); err != nil {
+				return err
+			}
+		}
+		_, err := dec.Token() // consume the closing bracket
+		return err
+	}
+	return nil
+}
+
+// skipRingValue consumes one complete value of any shape without inspecting
+// it, used below positions the schema does not govern.
+func skipRingValue(dec *json.Decoder) error {
+	tok, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	if _, isDelim := tok.(json.Delim); !isDelim {
+		return nil
+	}
+	for depth := 1; depth > 0; {
+		t, err := dec.Token()
+		if err != nil {
+			return err
+		}
+		if d, isDelim := t.(json.Delim); isDelim {
+			switch d {
+			case '{', '[':
+				depth++
+			case '}', ']':
+				depth--
+			}
+		}
+	}
+	return nil
 }
 
 // parseTunIP parses a tun_ip string as a canonical IPv4 address.

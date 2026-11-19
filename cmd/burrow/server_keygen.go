@@ -125,11 +125,19 @@ func runServerKeygen(opts *serverKeygenOptions, stderr io.Writer) error {
 	// write-then-chmod window, and an existing target is replaced only under
 	// --force (the preflight above is the friendly refusal; the helper's
 	// refuse-if-exists closes the check-to-write race).
+	//
+	// X6 (residual L3-2): the private target is staged first so a failure on
+	// the second publish cannot leave the new seed beside the stale public
+	// key — restore() puts the pair back before the error is returned.
+	staged, err := stageFile(opts.out, 0o600)
+	if err != nil {
+		return err
+	}
 	if err := writeSecretFile(opts.out, seed, opts.force); err != nil {
 		return fmt.Errorf("burrow: write private seed: %w", err)
 	}
 	if err := writePublishedFile(publicPath, publicKey, 0o644, opts.force); err != nil {
-		return fmt.Errorf("burrow: write public key: %w", err)
+		return staged.restore(fmt.Errorf("burrow: write public key: %w", err))
 	}
 
 	// The log names the fingerprint. It never names the seed.

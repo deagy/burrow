@@ -357,6 +357,15 @@ func parseDeviceAddress6(s string) (netip.Prefix, error) {
 // getDuration parses one optional duration key. It returns the value, its
 // source line, whether the key was present, and a parse error (without the
 // file:line prefix, which the caller adds).
+//
+// Negative durations are refused (X6/L3-17-conf): every duration reachable
+// from a conf key has a flag equivalent whose validator rejects negatives
+// ("timeouts must be non-negative", "--shutdown-timeout must be
+// non-negative", the lifecycle durations), but time.ParseDuration accepts
+// them, so the conf path used to accept what the flag path refuses — a
+// negative WriteTimeout disabled the write deadline it configured, and a
+// negative ShutdownTimeout put the drain deadline in the past. Validating
+// here keeps every conf duration at flag-path parity.
 func getDuration(section *iniSection, key string) (time.Duration, int, bool, error) {
 	k, ok := section.get(key)
 	if !ok {
@@ -365,6 +374,9 @@ func getDuration(section *iniSection, key string) (time.Duration, int, bool, err
 	d, err := time.ParseDuration(k.value)
 	if err != nil {
 		return 0, k.line, true, fmt.Errorf("%q: %w", k.value, err)
+	}
+	if d < 0 {
+		return 0, k.line, true, fmt.Errorf("must be non-negative, got %s", d)
 	}
 	return d, k.line, true, nil
 }

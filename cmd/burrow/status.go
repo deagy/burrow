@@ -504,12 +504,21 @@ open the socket sees client ids, remote addresses, and counters.`,
 
 // readStatusDocument dials the socket and reads the response to EOF, capped so
 // a daemon that never closes cannot grow the client without bound.
+//
+// X6/L3-15: cancellation is bound to the socket for the whole operation. The
+// dial already honored ctx; the read did not, so a daemon that accepted and
+// then stayed silent blocked `burrow status` forever (the 4-MiB cap bounds
+// bytes, not time) and SIGINT could not interrupt it. interruptOnContext fails
+// the blocked read the moment the command's context ends.
 func readStatusDocument(ctx context.Context, path string) ([]byte, error) {
 	conn, err := (&net.Dialer{}).DialContext(ctx, "unix", path)
 	if err != nil {
 		return nil, fmt.Errorf("status: cannot reach daemon at %q: %w", path, err)
 	}
 	defer func() { _ = conn.Close() }()
+
+	stop := interruptOnContext(ctx, conn)
+	defer stop()
 
 	body, err := readDocumentFrom(conn, path)
 	if err != nil {

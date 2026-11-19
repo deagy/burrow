@@ -90,6 +90,13 @@ type Config struct {
 	// https-to-http downgrade otherwise fails closed). Off by default: the
 	// standard's transport is mutual TLS, and cleartext is lab-only.
 	InsecureHTTP bool
+	// SystemRoots is the explicit opt-in to verify an https KME against the
+	// operating system trust store when CAFile is empty (X6/L2-5). Without
+	// it — and without CAFile — New refuses an https URL: an empty CA used to
+	// mean system roots silently, so an on-path attacker holding any
+	// system-CA certificate for the KME hostname could serve key material
+	// while the documentation said the CA file pins the KME.
+	SystemRoots bool
 }
 
 // Key is one key the KME holds.
@@ -119,7 +126,9 @@ type KME struct {
 // peer names the path the KME is asked for. The TLS material is loaded here,
 // before any request is made, so a missing or broken CA, certificate, or key
 // fails before the network is touched. An https:// URL requires a client key
-// pair: the standard's transport is mutual TLS.
+// pair: the standard's transport is mutual TLS. An https:// URL also requires
+// CAFile to pin the KME's certificate authority, unless SystemRoots opts in
+// to the operating system trust store explicitly (X6/L2-5).
 //
 // A timeout greater than zero bounds every request the client makes.
 func New(cfg Config) (*KME, error) {
@@ -157,6 +166,12 @@ func New(cfg Config) (*KME, error) {
 	}
 
 	tlsConfig := &tls.Config{MinVersion: tls.VersionTLS12}
+	// X6/L2-5: an https endpoint must pin its CA (CAFile) or say so with
+	// SystemRoots. Empty CAFile used to fall through to the operating system
+	// trust store silently, which is not the pin the package documents.
+	if u.Scheme == "https" && cfg.CAFile == "" && !cfg.SystemRoots {
+		return nil, errors.New("etsi: an https base url requires CAFile to pin the KME certificate authority; set SystemRoots to trust the operating system trust store")
+	}
 	pool, err := loadCAPool(cfg.CAFile)
 	if err != nil {
 		return nil, err

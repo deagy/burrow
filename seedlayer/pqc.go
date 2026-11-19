@@ -38,7 +38,8 @@ const (
 // the same inode) silently replaced the private seed with public bytes while
 // still reporting success. The public file is written first so that a failure
 // to publish it leaves the private key untouched; a failure on the private
-// write rolls back the public file when this invocation created it.
+// write rolls the public file back — removing it when this invocation created
+// it, republishing its captured prior content otherwise (X6, residual L3-2).
 //
 // The private key is never logged.
 func PQCKeygen(cfg PQCConfig) (string, string, error) {
@@ -73,15 +74,25 @@ func PQCKeygen(cfg PQCConfig) (string, string, error) {
 	defer clear(public)
 
 	// Public first: a failure here leaves the private seed exactly as it was.
-	pubExisted := fileExists(cfg.PublicKeyFile)
+	// X6 (residual L3-2): the public file's content is captured before the
+	// first publish so a private-publish failure restores the keypair peers
+	// actually hold, instead of leaving this run's new public key beside the
+	// old private key.
+	oldPublic, hadPublic, err := readFileIfPresent(cfg.PublicKeyFile)
+	if err != nil {
+		return "", "", fmt.Errorf("seedlayer: pqc keygen: %w", err)
+	}
 	if err := writeSecretFile(cfg.PublicKeyFile, public, 0o644, true); err != nil {
 		return "", "", fmt.Errorf("seedlayer: pqc keygen write public key: %w", err)
 	}
 	// Private second: if this invocation just created the public file and the
-	// private write fails, remove it so no half-written keypair survives.
+	// private write fails, remove it so no half-written keypair survives; if
+	// it replaced one, republish the captured bytes instead.
 	if err := writeSecretFile(cfg.PrivateKeyFile, private, 0o600, true); err != nil {
-		if !pubExisted {
+		if !hadPublic {
 			_ = os.Remove(cfg.PublicKeyFile)
+		} else if rerr := writeSecretFile(cfg.PublicKeyFile, oldPublic, 0o644, true); rerr != nil {
+			return "", "", errors.Join(err, fmt.Errorf("seedlayer: pqc keygen restore public key: %w", rerr))
 		}
 		return "", "", fmt.Errorf("seedlayer: pqc keygen write private key: %w", err)
 	}
@@ -110,11 +121,19 @@ func sameExistingFile(a, b string) (bool, error) {
 	return os.SameFile(sa, sb), nil
 }
 
-// fileExists reports whether path resolves to an existing file system entry,
-// following symlinks, without distinguishing the failure mode.
-func fileExists(path string) bool {
-	_, err := os.Lstat(path)
-	return err == nil
+// readFileIfPresent returns path's content and whether it exists, telling a
+// genuine "not there" apart from a stat/read failure the caller must not
+// guess about (X6 keygen staging: a capture error refuses the run before any
+// publish; only ErrNotExist means there is nothing to roll back to).
+func readFileIfPresent(path string) ([]byte, bool, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	return b, true, nil
 }
 
 // PQCSeed derives a seed from an ML-KEM-1024 exchange.

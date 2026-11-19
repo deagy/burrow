@@ -4,10 +4,12 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -32,6 +34,14 @@ type seedSourceOptions struct {
 	kmeCA   string
 	kmeCert string
 	kmeKey  string
+
+	// kmeSystemRoots is the explicit opt-in to verify the KME against the
+	// operating system trust store instead of a pinned CA (X6/L2-5). Without
+	// it, an https KME endpoint requires --kme-ca: an empty CA used to mean
+	// "system roots", letting an on-path attacker holding ANY system-CA cert
+	// for the KME hostname serve key material despite the docs saying the CA
+	// file pins the KME.
+	kmeSystemRoots bool
 
 	// insecureHTTP lets the QKD KME endpoint be cleartext http (U10). Off by
 	// default: a cleartext key transport is refused by both the seed layer
@@ -73,7 +83,8 @@ the seed came from; it never carries seed material, and neither do the logs.
 
 The output and the evidence file must each name a file this run does not read
 or write elsewhere: --out and --evidence-file are refused, before the seed is
-fetched, when either names a key, ciphertext, or evidence file of the same run.
+fetched, when either names a key, ciphertext, KME TLS, or evidence file of the
+same run.
 
 Examples:
   burrow seed-source --source qkd --kme-url https://alicekme --sae enc-a --peer-sae enc-b --out seed.bin
@@ -103,9 +114,10 @@ func newSeedSourceCommand(ctx context.Context, shared *tunnelFlags, stderr io.Wr
 	fl.StringVar(&opts.sae, "sae", "", "local secure application entity ID, the CN of the client certificate (qkd and hybrid)")
 	fl.StringVar(&opts.peerSAE, "peer-sae", "", "peer secure application entity ID, named in the URL path (required for qkd and hybrid)")
 	fl.StringVar(&opts.keyID, "key-id", "", "key ID to fetch from the KME; empty asks the KME to mint a new key (qkd and hybrid)")
-	fl.StringVar(&opts.kmeCA, "kme-ca", "", "PEM file with the CA certificate that signs the KME certificate (qkd and hybrid)")
+	fl.StringVar(&opts.kmeCA, "kme-ca", "", "PEM file with the CA certificate that signs the KME certificate (qkd and hybrid; required for an https KME URL unless --kme-system-roots is set)")
 	fl.StringVar(&opts.kmeCert, "kme-cert", "", "PEM client certificate presented to the KME (qkd and hybrid)")
 	fl.StringVar(&opts.kmeKey, "kme-key", "", "PEM private key for the client certificate (qkd and hybrid)")
+	fl.BoolVar(&opts.kmeSystemRoots, "kme-system-roots", false, "verify the https KME against the operating system trust store instead of a pinned --kme-ca (explicit opt-in; not combined with --kme-ca)")
 	fl.BoolVar(&opts.insecureHTTP, "insecure-http", false, "allow a cleartext http:// KME endpoint (lab only; off by default)")
 	fl.StringVar(&opts.role, "role", "", "pqc role: server or client (pqc and hybrid)")
 	fl.StringVar(&opts.publicKeyFile, "public-key-file", "", "ML-KEM-1024 public key file (pqc client and hybrid)")
@@ -203,6 +215,16 @@ func (o *seedSourceOptions) destinations(evidenceFile string) []destination {
 	if evidenceFile != "" {
 		dests = append(dests, destination{label: "--evidence-file", path: evidenceFile})
 	}
+	// X6: the read-only KME TLS inputs join the collision set. They are never
+	// written, but a --out or --evidence-file naming one of them would
+	// truncate the certificate or key the run depends on before it reads it
+	// back (same failure the ML-KEM inputs are guarded against).
+	if o.usesQKD() {
+		dests = append(dests,
+			destination{label: "--kme-ca", path: o.kmeCA},
+			destination{label: "--kme-cert", path: o.kmeCert},
+			destination{label: "--kme-key", path: o.kmeKey})
+	}
 	if o.source == "pqc" || o.source == "hybrid" {
 		switch o.role {
 		case seedlayer.RoleServer:
@@ -262,6 +284,12 @@ func (o *seedSourceOptions) validateQKD() error {
 	}
 	if (o.kmeCert == "") != (o.kmeKey == "") {
 		return fmt.Errorf("burrow: --kme-cert and --kme-key must be given together")
+	}
+	// X6/L2-5: the system trust store is an explicit choice, not the default.
+	// Combining the opt-in with a pinned CA is a contradiction the operator
+	// must resolve, not a precedence the CLI may guess.
+	if o.kmeSystemRoots && o.kmeCA != "" {
+		return fmt.Errorf("burrow: --kme-system-roots and --kme-ca must not be combined")
 	}
 	return nil
 }
@@ -338,6 +366,7 @@ func (o *seedSourceOptions) qkdSeed(ctx context.Context, session *seedlayer.Sess
 		KeyFile:      o.kmeKey,
 		Timeout:      o.timeout,
 		InsecureHTTP: o.insecureHTTP,
+		SystemRoots:  o.kmeSystemRoots,
 	})
 	if err != nil {
 		return nil, err
@@ -428,9 +457,9 @@ func writeSeedFile(path string, data []byte) error {
 // The record names the source, the method, the key ID, and the fingerprint. It
 // carries no seed material.
 func writeEvidenceFile(path string, rec seedlayer.Record) error {
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	f, err := openEvidenceFile(path, false)
 	if err != nil {
-		return fmt.Errorf("burrow: write evidence file: %w", err)
+		return err
 	}
 	if err := seedlayer.WriteRecord(f, rec); err != nil {
 		_ = f.Close()
@@ -440,6 +469,46 @@ func writeEvidenceFile(path string, rec seedlayer.Record) error {
 		return fmt.Errorf("burrow: write evidence file: %w", err)
 	}
 	return nil
+}
+
+// openEvidenceFile opens the shared evidence file for writing (truncate for
+// the seed-source record, append for the daemon's per-session records)
+// without ever following a trailing symlink and never against a non-regular
+// file (X6/L2-6): in a directory this process may write to, a planted
+// symlink used to let a root-run daemon append — or seed-source truncate —
+// some unrelated system file. O_NOFOLLOW fails the symlink open (ELOOP) and
+// the fstat refuses FIFOs, devices, and directories that open otherwise
+// succeeds on. The refusals carry the "burrow:" prefix already so callers
+// propagate them unchanged; ordinary open failures keep the established
+// wrap text.
+func openEvidenceFile(path string, appendMode bool) (*os.File, error) {
+	mode := os.O_WRONLY | os.O_CREATE | os.O_TRUNC
+	if appendMode {
+		mode = os.O_WRONLY | os.O_CREATE | os.O_APPEND
+	}
+	f, err := os.OpenFile(path, mode|oNoFollow, 0o600)
+	if err != nil {
+		if errors.Is(err, syscall.ELOOP) {
+			return nil, fmt.Errorf("burrow: evidence file %s is a symlink; refusing to follow it", path)
+		}
+		if appendMode {
+			return nil, fmt.Errorf("burrow: open evidence file: %w", err)
+		}
+		return nil, fmt.Errorf("burrow: write evidence file: %w", err)
+	}
+	st, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		if appendMode {
+			return nil, fmt.Errorf("burrow: open evidence file: %w", err)
+		}
+		return nil, fmt.Errorf("burrow: write evidence file: %w", err)
+	}
+	if !st.Mode().IsRegular() {
+		_ = f.Close()
+		return nil, fmt.Errorf("burrow: evidence file %s is not a regular file; refusing to write through a special file", path)
+	}
+	return f, nil
 }
 
 // newSessionID returns an identifier for one seed-source invocation.

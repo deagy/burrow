@@ -9,7 +9,7 @@ package main
 // mix ring generation A with hash generation B, so the status document's
 // keyring block and the auth path always describe the same bytes (SPEC-T
 // decision T6, AC-T8). The ring itself is immutable after construction
-// (auth.LoadKeyRing validates it), so swapping a generation is swapping the
+// (auth.ParseKeyRing validates it), so swapping a generation is swapping the
 // three fields together under the write lock; sessions keep the ring they
 // authenticated with because they hold the Snapshot, not the holder (T5).
 //
@@ -18,12 +18,8 @@ package main
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
-	"fmt"
 	"os"
 	"os/signal"
-	"path/filepath"
 	"sync"
 	"syscall"
 
@@ -99,10 +95,27 @@ func (r *daemonRunner) reloadKeyRing() {
 	defer r.reloadMu.Unlock()
 
 	_, path, _ := r.keyRing.Snapshot()
-	newRing, newSHA, err := loadKeyRingBytes(path)
+	// X6/L2-4+L3-14: startup and reload share ONE byte-based loader. The old
+	// reload validated through a temp file in the ring directory, so a
+	// read-only ring mount (ProtectSystem=strict) made every reload — every
+	// revocation — fail, and the parsed file was not the hashed bytes. Parsing
+	// the buffer that was just read and hashed restores the sha≡ring invariant
+	// and needs no write anywhere.
+	newRing, newSHA, err := loadKeyRingHashed(path)
 	if err != nil {
 		r.logf("daemon keyring reload failed path=%s: %v\n", path, err)
 		return
+	}
+	// X6/L3-14: reload re-runs startup's mode-specific validation before
+	// publication. The flag and conf paths refuse a packet-mode ring whose
+	// entries lack tun_ip before binding; without the same check here a reload
+	// could publish such a ring and serve a generation that fails per client
+	// only later. A refusal keeps the running ring in service.
+	if r.packetSrv != nil {
+		if err := requireRingTunIPs(newRing, "reload"); err != nil {
+			r.logf("daemon keyring reload failed path=%s: %v\n", path, err)
+			return
+		}
 	}
 	// X2/L3-12 — no sink I/O between a security decision and its enforcement.
 	// The order is: judge (record every victim's reason — the dispatch
@@ -124,51 +137,6 @@ func (r *daemonRunner) reloadKeyRing() {
 	// The spec pins this line as sha256=%x over the raw accepted bytes; the
 	// holder's hex string is the same 64 lowercase hex characters.
 	r.logf("daemon keyring reloaded path=%s clients=%d sha256=%s\n", path, len(newRing.IDs()), newSHA)
-}
-
-// loadKeyRingBytes reads path exactly once and hashes the bytes it read, so a
-// concurrent editor cannot make the daemon run ring generation A while
-// reporting hash generation B (the "hash that never was on disk" tear AC-T8
-// rules out). The single read is then validated through the frozen auth
-// loader.
-func loadKeyRingBytes(path string) (*auth.KeyRing, string, error) {
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		// Wrapped exactly as auth.LoadKeyRing wraps its own read failure, so
-		// the same missing or unreadable file reads the same at startup and
-		// on reload.
-		return nil, "", fmt.Errorf("auth: read key ring: %w", err)
-	}
-	sum := sha256.Sum256(raw)
-	ring, err := validateKeyRingBytes(raw, filepath.Dir(path))
-	if err != nil {
-		return nil, "", err
-	}
-	return ring, hex.EncodeToString(sum[:]), nil
-}
-
-// validateKeyRingBytes runs the frozen auth.LoadKeyRing validation over raw
-// bytes by way of a 0600 temp file the loader can read. The temp file is created
-// in dir — the directory of the ring being reloaded, passed by the caller — NOT
-// in $TMPDIR, so a reload keeps working when the system temp dir is unwritable
-// or gone (W6c). Parse and validation error texts pass through byte-identical,
-// which keeps a reload's failure line consistent with the startup line for the
-// same bytes. The temp file is removed before returning.
-func validateKeyRingBytes(raw []byte, dir string) (*auth.KeyRing, error) {
-	tmp, err := os.CreateTemp(dir, "burrow-keyring-*.json")
-	if err != nil {
-		return nil, fmt.Errorf("burrow: validate key ring: %w", err)
-	}
-	name := tmp.Name()
-	defer func() { _ = os.Remove(name) }()
-	if _, err := tmp.Write(raw); err != nil {
-		_ = tmp.Close()
-		return nil, fmt.Errorf("burrow: validate key ring: %w", err)
-	}
-	if err := tmp.Close(); err != nil {
-		return nil, fmt.Errorf("burrow: validate key ring: %w", err)
-	}
-	return auth.LoadKeyRing(name)
 }
 
 // signalWatcher is the seam the daemon-mode SIGHUP wiring installs through.

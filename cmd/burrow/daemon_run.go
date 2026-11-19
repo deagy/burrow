@@ -21,7 +21,6 @@ import (
 	"io"
 	"net"
 	"net/netip"
-	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1395,9 +1394,12 @@ func (r *daemonRunner) appendSessionEvidence(rec seedlayer.Record) error {
 	r.evidenceMu.Lock()
 	defer r.evidenceMu.Unlock()
 
-	f, err := os.OpenFile(r.evidenceFile, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o600)
+	// X6/L2-6: same no-follow + regular-file guard as the seed-source evidence
+	// write — a per-session append through a planted symlink used to let a
+	// directory writer aim a root daemon's appends at any file on the box.
+	f, err := openEvidenceFile(r.evidenceFile, true)
 	if err != nil {
-		return fmt.Errorf("burrow: open evidence file: %w", err)
+		return err
 	}
 	if err := seedlayer.WriteRecord(f, rec); err != nil {
 		_ = f.Close()
