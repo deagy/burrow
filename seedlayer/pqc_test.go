@@ -3,6 +3,7 @@ package seedlayer
 import (
 	"bytes"
 	"context"
+	"crypto/mlkem"
 	"crypto/sha512"
 	"encoding/hex"
 	"os"
@@ -206,5 +207,139 @@ func TestPQCUnsupportedConfig(t *testing.T) {
 	}
 	if _, err := PQCSeed(context.Background(), PQCConfig{Role: RoleClient, KEM: "ML-KEM-768"}); err == nil {
 		t.Fatal("expected an error for an unsupported KEM")
+	}
+}
+
+// TestPQCKeygenArtifactSizes pins the exact on-disk artifact lengths that the
+// bounded readers later rely on: the private key is the 64-byte d||z seed and
+// the public key is the full ML-KEM-1024 encapsulation key.
+func TestPQCKeygenArtifactSizes(t *testing.T) {
+	dir := t.TempDir()
+	private := filepath.Join(dir, "k.private")
+	public := filepath.Join(dir, "k.public")
+	if _, _, err := PQCKeygen(PQCConfig{PrivateKeyFile: private, PublicKeyFile: public}); err != nil {
+		t.Fatalf("PQCKeygen: %v", err)
+	}
+	priv, err := os.ReadFile(private)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(priv) != mlkem.SeedSize {
+		t.Errorf("private key = %d bytes, want %d", len(priv), mlkem.SeedSize)
+	}
+	pub, err := os.ReadFile(public)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pub) != mlkem.EncapsulationKeySize1024 {
+		t.Errorf("public key = %d bytes, want %d", len(pub), mlkem.EncapsulationKeySize1024)
+	}
+}
+
+// TestPQCKeygenRefusesSamePath pins review H2: --private-key == --public-key is
+// refused up front and the existing file at that path is left byte-identical,
+// never overwritten with public bytes.
+func TestPQCKeygenRefusesSamePath(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "aliased")
+	sentinel := []byte("do not destroy me")
+	if err := os.WriteFile(path, sentinel, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	_, _, err := PQCKeygen(PQCConfig{PrivateKeyFile: path, PublicKeyFile: path})
+	if err == nil {
+		t.Fatal("PQCKeygen accepted --private-key == --public-key")
+	}
+	if !strings.Contains(err.Error(), "must differ") {
+		t.Errorf("aliasing error does not name the problem: %v", err)
+	}
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, sentinel) {
+		t.Errorf("the aliased file changed: got %q, want %q", got, sentinel)
+	}
+}
+
+// TestPQCKeygenRefusesSameInode pins that two different paths resolving to the
+// same inode (a hardlink, the cheap same-file check) are refused before any
+// write.
+func TestPQCKeygenRefusesSameInode(t *testing.T) {
+	dir := t.TempDir()
+	a := filepath.Join(dir, "a")
+	b := filepath.Join(dir, "b")
+	sentinel := []byte("shared inode")
+	if err := os.WriteFile(a, sentinel, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(a, b); err != nil {
+		t.Fatalf("hardlink: %v", err)
+	}
+
+	_, _, err := PQCKeygen(PQCConfig{PrivateKeyFile: a, PublicKeyFile: b})
+	if err == nil {
+		t.Fatal("PQCKeygen accepted two paths to the same inode")
+	}
+	if !strings.Contains(err.Error(), "same file") {
+		t.Errorf("same-inode error does not name the problem: %v", err)
+	}
+	got, err := os.ReadFile(a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, sentinel) {
+		t.Errorf("the aliased inode changed: got %q, want %q", got, sentinel)
+	}
+}
+
+// TestPQCKeygenFailingPublicKeepsPrivate pins that when the public target cannot
+// be published the private key is left untouched (the public file is written
+// first, so the private seed is never even opened).
+func TestPQCKeygenFailingPublicKeepsPrivate(t *testing.T) {
+	dir := t.TempDir()
+	private := filepath.Join(dir, "server.private")
+	sentinel := []byte("the real private seed")
+	if err := os.WriteFile(private, sentinel, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// The public target sits in a directory that does not exist, so its publish
+	// fails.
+	public := filepath.Join(dir, "missing", "server.public")
+
+	_, _, err := PQCKeygen(PQCConfig{PrivateKeyFile: private, PublicKeyFile: public})
+	if err == nil {
+		t.Fatal("PQCKeygen accepted an unwritable public target")
+	}
+	if !strings.Contains(err.Error(), "public key") {
+		t.Errorf("error does not name the public-key write: %v", err)
+	}
+	got, rerr := os.ReadFile(private)
+	if rerr != nil {
+		t.Fatal(rerr)
+	}
+	if !bytes.Equal(got, sentinel) {
+		t.Errorf("the private key changed after a failed public write: got %q, want %q", got, sentinel)
+	}
+}
+
+// TestPQCKeygenRollbackOnPrivateFailure pins that when the private write fails
+// after a public file this invocation created is already on disk, that public
+// file is rolled back so no half-written keypair is left behind.
+func TestPQCKeygenRollbackOnPrivateFailure(t *testing.T) {
+	dir := t.TempDir()
+	public := filepath.Join(dir, "server.public") // writable, does not pre-exist
+	private := filepath.Join(dir, "missing", "server.private")
+
+	_, _, err := PQCKeygen(PQCConfig{PrivateKeyFile: private, PublicKeyFile: public})
+	if err == nil {
+		t.Fatal("PQCKeygen accepted an unwritable private target")
+	}
+	if !strings.Contains(err.Error(), "private key") {
+		t.Errorf("error does not name the private-key write: %v", err)
+	}
+	if _, statErr := os.Stat(public); !os.IsNotExist(statErr) {
+		t.Errorf("the public file created by the failed run was not rolled back: %v", statErr)
 	}
 }

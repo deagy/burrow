@@ -3,7 +3,9 @@ package seedlayer
 import (
 	"context"
 	"crypto/mlkem"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"strings"
 )
@@ -28,6 +30,15 @@ const (
 // the SHA-384 hex fingerprint of the public key bytes, which is the value the
 // client pins out of band.
 //
+// Both files are published atomically with their final mode (see
+// writeSecretFile), and the call refuses aliased targets: --private-key and
+// --public-key must name two different files. Without that guard, writing the
+// public key over the private key (the same file, or a symlink or hardlink to
+// the same inode) silently replaced the private seed with public bytes while
+// still reporting success. The public file is written first so that a failure
+// to publish it leaves the private key untouched; a failure on the private
+// write rolls back the public file when this invocation created it.
+//
 // The private key is never logged.
 func PQCKeygen(cfg PQCConfig) (string, string, error) {
 	if cfg.PrivateKeyFile == "" {
@@ -36,19 +47,65 @@ func PQCKeygen(cfg PQCConfig) (string, string, error) {
 	if cfg.PublicKeyFile == "" {
 		return "", "", fmt.Errorf("seedlayer: pqc keygen requires a public key file")
 	}
+	if cfg.PrivateKeyFile == cfg.PublicKeyFile {
+		return "", "", fmt.Errorf("seedlayer: pqc keygen: the private and public key files must differ (both %q)", cfg.PrivateKeyFile)
+	}
+	if same, err := sameExistingFile(cfg.PrivateKeyFile, cfg.PublicKeyFile); err != nil {
+		return "", "", fmt.Errorf("seedlayer: pqc keygen: %w", err)
+	} else if same {
+		return "", "", fmt.Errorf("seedlayer: pqc keygen: the private and public key files are the same file (%q and %q)",
+			cfg.PrivateKeyFile, cfg.PublicKeyFile)
+	}
 	dk, err := mlkem.GenerateKey1024()
 	if err != nil {
 		return "", "", fmt.Errorf("seedlayer: pqc keygen: %w", err)
 	}
 	private := dk.Bytes()
 	public := dk.EncapsulationKey().Bytes()
-	if err := writeFileMode(cfg.PrivateKeyFile, private, 0o600); err != nil {
-		return "", "", fmt.Errorf("seedlayer: pqc keygen write private key: %w", err)
-	}
-	if err := writeFileMode(cfg.PublicKeyFile, public, 0o644); err != nil {
+
+	// Public first: a failure here leaves the private seed exactly as it was.
+	pubExisted := fileExists(cfg.PublicKeyFile)
+	if err := writeSecretFile(cfg.PublicKeyFile, public, 0o644, true); err != nil {
 		return "", "", fmt.Errorf("seedlayer: pqc keygen write public key: %w", err)
 	}
+	// Private second: if this invocation just created the public file and the
+	// private write fails, remove it so no half-written keypair survives.
+	if err := writeSecretFile(cfg.PrivateKeyFile, private, 0o600, true); err != nil {
+		if !pubExisted {
+			_ = os.Remove(cfg.PublicKeyFile)
+		}
+		return "", "", fmt.Errorf("seedlayer: pqc keygen write private key: %w", err)
+	}
 	return cfg.PublicKeyFile, Fingerprint(public), nil
+}
+
+// sameExistingFile reports whether a and b both exist and resolve to the same
+// file (the same inode), so an aliased keygen target is caught even when the two
+// flags use different paths to it. A path that does not exist yet is never
+// "same" as another.
+func sameExistingFile(a, b string) (bool, error) {
+	sa, err := os.Stat(a)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return false, nil
+		}
+		return false, err
+	}
+	sb, err := os.Stat(b)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return false, nil
+		}
+		return false, err
+	}
+	return os.SameFile(sa, sb), nil
+}
+
+// fileExists reports whether path resolves to an existing file system entry,
+// following symlinks, without distinguishing the failure mode.
+func fileExists(path string) bool {
+	_, err := os.Lstat(path)
+	return err == nil
 }
 
 // PQCSeed derives a seed from an ML-KEM-1024 exchange.
@@ -116,7 +173,7 @@ func pqcClientSeed(ctx context.Context, cfg PQCConfig) (*Seed, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, fmt.Errorf("seedlayer: pqc: %w", err)
 	}
-	if err := writeFileMode(cfg.CiphertextFile, ciphertext, 0o600); err != nil {
+	if err := writeSecretFile(cfg.CiphertextFile, ciphertext, 0o600, true); err != nil {
 		return nil, fmt.Errorf("seedlayer: pqc write ciphertext: %w", err)
 	}
 	seedBytes, err := NormalizeSeed(shared, HashSHA384)
@@ -171,23 +228,4 @@ func pqcServerSeed(ctx context.Context, cfg PQCConfig) (*Seed, error) {
 		Method:      MethodPQC,
 		Fingerprint: fingerprint,
 	}, nil
-}
-
-// writeFileMode writes data to path with the given mode.
-//
-// The mode is enforced explicitly: os.OpenFile does not change the
-// permissions of a file that already exists.
-func writeFileMode(path string, data []byte, mode os.FileMode) error {
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, mode)
-	if err != nil {
-		return err
-	}
-	if _, err := f.Write(data); err != nil {
-		f.Close()
-		return err
-	}
-	if err := f.Close(); err != nil {
-		return err
-	}
-	return os.Chmod(path, mode)
 }
