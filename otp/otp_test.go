@@ -2,6 +2,10 @@ package otp
 
 import (
 	"bytes"
+	"crypto/fips140"
+	"errors"
+	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/deagy/burrow"
@@ -244,5 +248,87 @@ func TestStreamTransformNil(t *testing.T) {
 	}
 	if !bytes.Equal(s.Transform([]byte("abc")), fresh.Transform([]byte("abc"))) {
 		t.Fatalf("zero-length transform advanced the pad")
+	}
+}
+
+// TestZeroValueStreamIsRefusedByName is the W5d pin: a Stream that did not come
+// from NewStream has no keystream and so no seed at all. It used to fail inside
+// expand with a keystream error; it is refused by name, at this layer, because a
+// caller reading the message needs to know which of their streams is empty.
+func TestZeroValueStreamIsRefusedByName(t *testing.T) {
+	var zero Stream
+	assertPanicsWith(t, ErrZeroStream.Error(), func() { zero.Transform([]byte("abc")) })
+
+	var nilStream *Stream
+	assertPanicsWith(t, ErrZeroStream.Error(), func() { nilStream.Transform([]byte("abc")) })
+}
+
+// TestSafeTransformPropagatesTheSeedGuard pins that the guard one layer down
+// reaches callers here: SafeTransform's own check covers an empty seed, and any
+// other seed the expand package refuses — a seed that is too short for the FIPS
+// policy in force — comes back as an error rather than as a panic from crypto/hmac
+// at the first block (W5d).
+func TestSafeTransformPropagatesTheSeedGuard(t *testing.T) {
+	if _, err := SafeTransform(nil, []byte("abc")); err == nil {
+		t.Fatal("SafeTransform with an empty seed succeeded")
+	}
+	// A seed that expand does accept still transforms, unchanged in behavior.
+	out, err := SafeTransform([]byte("seed"), []byte("hello"))
+	if err != nil {
+		t.Fatalf("SafeTransform: %v", err)
+	}
+	back, err := SafeTransform([]byte("seed"), out)
+	if err != nil {
+		t.Fatalf("SafeTransform back: %v", err)
+	}
+	if string(back) != "hello" {
+		t.Errorf("round trip = %q, want %q", back, "hello")
+	}
+	// The error the guard raises is the named one, wrapped by nothing else:
+	// callers can branch on expand.ErrShortSeed through this API.
+	if _, err := NewStream(nil); err == nil || !strings.Contains(err.Error(), "otp:") {
+		t.Errorf("NewStream with an empty seed = %v, want an otp-wrapped error", err)
+	}
+}
+
+// assertPanicsWith runs fn and requires it to panic with the given text.
+func assertPanicsWith(t *testing.T, want string, fn func()) {
+	t.Helper()
+	defer func() {
+		t.Helper()
+		r := recover()
+		if r == nil {
+			t.Fatalf("want a panic naming %q, got none", want)
+		}
+		msg, ok := r.(string)
+		if !ok {
+			msg = fmt.Sprint(r)
+		}
+		if !strings.Contains(msg, want) {
+			t.Errorf("panic = %q, want it to name %q", msg, want)
+		}
+	}()
+	fn()
+}
+
+// TestShortSeedUnderFipsOnlyMode is the real-seam pin for the guard reaching
+// this layer: in FIPS 140-only mode crypto/hmac refuses a short key by panicking,
+// and the error-returning API has to turn that into a reportable error. In any
+// other mode the same call succeeds, so the assertion is skipped rather than
+// pretended — the suite is also run under GODEBUG=fips140=only, where this test
+// says what the guard actually did.
+func TestShortSeedUnderFipsOnlyMode(t *testing.T) {
+	if !fips140.Enforced() {
+		t.Skip("this process is not running in fips 140-only mode")
+	}
+	if _, err := SafeTransform(bytes.Repeat([]byte{0x01}, 13), []byte("abc")); !errors.Is(err, expand.ErrShortSeed) {
+		t.Errorf("SafeTransform with a 13-byte seed: err = %v, want expand.ErrShortSeed", err)
+	}
+	if _, err := NewStream(bytes.Repeat([]byte{0x02}, 13)); !errors.Is(err, expand.ErrShortSeed) {
+		t.Errorf("NewStream with a 13-byte seed: err = %v, want expand.ErrShortSeed", err)
+	}
+	// A full-length seed is unaffected by the mode.
+	if _, err := SafeTransform(bytes.Repeat([]byte{0x03}, 32), []byte("abc")); err != nil {
+		t.Errorf("SafeTransform with a 32-byte seed under fips-only mode: %v", err)
 	}
 }

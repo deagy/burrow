@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -102,16 +103,25 @@ func TestETSIRedirectPolicy(t *testing.T) {
 	})
 
 	t.Run("https to http allowed with the flag", func(t *testing.T) {
-		srv := newTLS(t, func(w http.ResponseWriter, r *http.Request) {
-			http.Redirect(w, r, plain.URL+r.URL.Path, http.StatusFound)
-		})
+		// The flag's job is to permit the cleartext transport, and W5d binds a
+		// redirect to the authority the caller configured, so the cleartext
+		// route the flag opens is a cleartext client that hops inside its own
+		// authority rather than a TLS client dropped onto a different host.
+		var plainURL string
+		plainHome := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Query().Get("hop") == "1" {
+				answers(w)
+				return
+			}
+			http.Redirect(w, r, plainURL+r.URL.Path+"?hop=1", http.StatusTemporaryRedirect)
+		}))
+		t.Cleanup(plainHome.Close)
+		plainURL = plainHome.URL
+
 		kme, err := New(Config{
-			BaseURL:      srv.URL,
+			BaseURL:      plainHome.URL,
 			LocalSAE:     "local-sae-a",
 			PeerSAE:      testPeerSAE,
-			CAFile:       mat.caPath,
-			CertFile:     mat.clientCert,
-			KeyFile:      mat.clientKey,
 			Timeout:      5 * time.Second,
 			InsecureHTTP: true,
 		})
@@ -127,6 +137,27 @@ func TestETSIRedirectPolicy(t *testing.T) {
 		}
 	})
 
+	t.Run("a cleartext redirect on the configured authority honors the same flag", func(t *testing.T) {
+		home, err := url.Parse("https://kme.invalid")
+		if err != nil {
+			t.Fatalf("parse home: %v", err)
+		}
+		via, err := http.NewRequest(http.MethodPost, "https://kme.invalid/api/v1/keys/peer-sae-b/enc_keys", nil)
+		if err != nil {
+			t.Fatalf("build via request: %v", err)
+		}
+		next, err := http.NewRequest(http.MethodPost, "http://kme.invalid/api/v1/keys/peer-sae-b/enc_keys", nil)
+		if err != nil {
+			t.Fatalf("build redirect request: %v", err)
+		}
+		if err := redirectPolicy(false, home)(next, []*http.Request{via}); err == nil || !strings.Contains(err.Error(), "cleartext") {
+			t.Errorf("a cleartext redirect without the flag: %v, want the cleartext refusal", err)
+		}
+		if err := redirectPolicy(true, home)(next, []*http.Request{via}); err != nil {
+			t.Errorf("a cleartext redirect with the flag: %v, want it allowed", err)
+		}
+	})
+
 	t.Run("same-scheme redirect followed", func(t *testing.T) {
 		var srvURL string
 		srv := newTLS(t, func(w http.ResponseWriter, r *http.Request) {
@@ -134,7 +165,9 @@ func TestETSIRedirectPolicy(t *testing.T) {
 				answers(w)
 				return
 			}
-			http.Redirect(w, r, srvURL+r.URL.Path+"?hop=1", http.StatusFound)
+			// 307 keeps the method: the mint route is a POST, and W5d refuses a
+			// redirect that would quietly turn it into a GET.
+			http.Redirect(w, r, srvURL+r.URL.Path+"?hop=1", http.StatusTemporaryRedirect)
 		})
 		srvURL = srv.URL
 		kme, err := New(Config{
@@ -155,6 +188,29 @@ func TestETSIRedirectPolicy(t *testing.T) {
 		}
 		if keyID != testKeyID || !bytes.Equal(got, material) {
 			t.Fatalf("key = %q %x, want %q %x", keyID, got, testKeyID, material)
+		}
+	})
+
+	t.Run("a 302 on the mint route is refused", func(t *testing.T) {
+		var srvURL string
+		srv := newTLS(t, func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, srvURL+r.URL.Path+"?hop=1", http.StatusFound)
+		})
+		srvURL = srv.URL
+		kme, err := New(Config{
+			BaseURL:  srv.URL,
+			LocalSAE: "local-sae-a",
+			PeerSAE:  testPeerSAE,
+			CAFile:   mat.caPath,
+			CertFile: mat.clientCert,
+			KeyFile:  mat.clientKey,
+			Timeout:  5 * time.Second,
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		if _, _, err := kme.RequestKey(context.Background()); err == nil || !strings.Contains(err.Error(), "into a get") {
+			t.Fatalf("RequestKey across a POST-to-GET redirect = %v, want the method refusal", err)
 		}
 	})
 }

@@ -17,6 +17,12 @@ import (
 //
 // FetchKey returns the key material for keyID. An empty keyID is rejected by
 // the caller before the KME is contacted.
+//
+// Buffer ownership: the returned slice belongs to the implementation. The seed
+// layer copies the bytes it keeps (deriveSeedBytes hands back its own copy), so
+// it never clears a buffer it did not allocate, and an implementation that
+// holds key material in a reusable buffer stays free to zeroize its own copy
+// the moment FetchKey returns (W5d).
 type KME interface {
 	FetchKey(ctx context.Context, keyID string) ([]byte, error)
 }

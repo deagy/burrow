@@ -2,10 +2,12 @@ package expand
 
 import (
 	"bytes"
+	"crypto/fips140"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
+	"strings"
 	"testing"
 )
 
@@ -260,4 +262,137 @@ func hexEncode(b []byte) string {
 		out[i*2+1] = hexDigits[c&0x0f]
 	}
 	return string(out)
+}
+
+// TestZeroValueKeystreamIsRefused is the W5d pin for the uninitialized stream:
+// a Keystream that did not come from NewKeystream carries no seed, and before
+// the guard it expanded an empty HMAC key into a stream unrelated to any seed
+// the caller holds — and, under FIPS 140-only mode, panicked on the first block.
+func TestZeroValueKeystreamIsRefused(t *testing.T) {
+	var zero Keystream
+	if _, err := zero.Next(16); !errors.Is(err, ErrZeroKeystream) {
+		t.Errorf("zero-value Next error = %v, want ErrZeroKeystream", err)
+	}
+	var nilStream *Keystream
+	if _, err := nilStream.Next(16); !errors.Is(err, ErrZeroKeystream) {
+		t.Errorf("nil receiver Next error = %v, want ErrZeroKeystream", err)
+	}
+	// A keystream that was created does expand.
+	live, err := NewKeystream([]byte("seed"))
+	if err != nil {
+		t.Fatalf("NewKeystream: %v", err)
+	}
+	if _, err := live.Next(16); err != nil {
+		t.Errorf("Next on a created keystream: %v", err)
+	}
+	// The one-shot entry points refuse an empty seed too, so no path here
+	// produces a keyless stream.
+	if _, err := Expand(nil, 16); err == nil {
+		t.Error("Expand(nil seed) succeeded")
+	}
+}
+
+// TestShortSeedIsRejectedOnlyWhereItIsFatal pins the FIPS guard: the same seed
+// is acceptable outside FIPS 140-only mode, where the published golden vectors
+// expand seeds this short, and refused inside it, where crypto/hmac would panic
+// at the first block instead of reporting anything (W5d).
+func TestShortSeedIsRejectedOnlyWhereItIsFatal(t *testing.T) {
+	short := bytes.Repeat([]byte{0x01}, 13)
+	comfortable := bytes.Repeat([]byte{0x02}, 32)
+
+	// Outside FIPS 140-only mode, nothing about the existing behavior changes:
+	// the real seams, untouched.
+	if _, err := NewKeystream(short); err != nil {
+		t.Errorf("a 13-byte seed outside fips-only mode: %v", err)
+	}
+
+	withFIPSOnly(t, fipsHMACRule(14), func() {
+		if _, err := NewKeystream(short); !errors.Is(err, ErrShortSeed) {
+			t.Errorf("a 13-byte seed under fips-only mode: err = %v, want ErrShortSeed", err)
+		}
+		if _, err := Expand(short, 16); !errors.Is(err, ErrShortSeed) {
+			t.Errorf("Expand with a 13-byte seed under fips-only mode: err = %v, want ErrShortSeed", err)
+		}
+		if _, err := NewKeystream(comfortable); err != nil {
+			t.Errorf("a 32-byte seed under fips-only mode: %v", err)
+		}
+		// The error names the length it rejected, which is what an operator
+		// needs in order to find the seed source that is too small.
+		if _, err := NewKeystream(short); err != nil && !strings.Contains(err.Error(), "13 bytes") {
+			t.Errorf("err = %v, want it to name the rejected length", err)
+		}
+	})
+}
+
+// TestTheHMACModuleIsTheAuthorityOnTheThreshold pins the mechanism, not just the
+// rule: the guard asks crypto/hmac whether the key works and never compares
+// against a length this package picked, so moving the module's rule moves the
+// guard with it instead of leaving a stale constant behind (W5d).
+func TestTheHMACModuleIsTheAuthorityOnTheThreshold(t *testing.T) {
+	rule := fipsHMACRule(20)
+	withFIPSOnly(t, rule, func() {
+		for _, n := range []int{19, 20, 21} {
+			_, err := NewKeystream(bytes.Repeat([]byte{0x03}, n))
+			if n < 20 && !errors.Is(err, ErrShortSeed) {
+				t.Errorf("a %d-byte seed: err = %v, want ErrShortSeed", n, err)
+			}
+			if n >= 20 && err != nil {
+				t.Errorf("a %d-byte seed: %v", n, err)
+			}
+		}
+		// Move the module's rule and the guard follows; nothing here is written
+		// against a fixed number of bytes.
+		hmacKeyAcceptable = fipsHMACRule(8)
+		if _, err := NewKeystream(bytes.Repeat([]byte{0x04}, 13)); err != nil {
+			t.Errorf("after the rule moved to 8 bytes, a 13-byte seed: %v", err)
+		}
+		if _, err := NewKeystream(bytes.Repeat([]byte{0x04}, 7)); !errors.Is(err, ErrShortSeed) {
+			t.Errorf("a 7-byte seed after the rule moved: err = %v, want ErrShortSeed", err)
+		}
+	})
+}
+
+// fipsHMACRule is a stand-in for what crypto/hmac does under FIPS 140-only mode:
+// a key below minimum is refused, here by returning an error rather than by
+// panicking, which is what the real module does and what hmacKeyUsable turns
+// into an error.
+func fipsHMACRule(minimum int) func([]byte) error {
+	return func(seed []byte) error {
+		if len(seed) < minimum {
+			return fmt.Errorf("crypto/hmac: length of key is less than %d bytes", minimum)
+		}
+		return nil
+	}
+}
+
+// withFIPSOnly drives the guard's two seams — the mode and the module's answer —
+// and restores both. The real mode is fixed by GODEBUG before main() and cannot
+// be switched from inside a test, so the package is also run under
+// GODEBUG=fips140=only, where the real seams are the ones under test.
+func withFIPSOnly(t *testing.T, probe func([]byte) error, run func()) {
+	t.Helper()
+	mode, current := fipsOnlyMode, hmacKeyAcceptable
+	t.Cleanup(func() { fipsOnlyMode, hmacKeyAcceptable = mode, current })
+
+	fipsOnlyMode = func() bool { return true }
+	hmacKeyAcceptable = probe
+	run()
+}
+
+// TestHmacKeyUsableMatchesTheRealModule checks the probe itself against the
+// module it stands in for, in whatever mode this process is running: whatever
+// hmac does with the key, the probe reports it as an error or as nil, and never
+// lets the panic out.
+func TestHmacKeyUsableMatchesTheRealModule(t *testing.T) {
+	// A panic escaping the probe would fail the test, which is the point.
+	if err := hmacKeyUsable(bytes.Repeat([]byte{0x05}, 32)); err != nil {
+		t.Errorf("a 32-byte key: %v", err)
+	}
+	err := hmacKeyUsable([]byte{0x06})
+	if fips140.Enforced() && err == nil {
+		t.Error("fips 140-only mode is enforced and the probe accepted a 1-byte key")
+	}
+	if !fips140.Enforced() && err != nil {
+		t.Errorf("outside fips-only mode the probe rejected a 1-byte key: %v", err)
+	}
 }

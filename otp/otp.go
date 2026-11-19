@@ -71,10 +71,23 @@ func NewStreamWithInfo(seed, info []byte) (*Stream, error) {
 	return &Stream{ks: ks}, nil
 }
 
+// ErrZeroStream means a Stream was used without being created by NewStream: the
+// zero value holds no keystream, so it has no seed behind it at all. It is the
+// same mistake expand.ErrZeroKeystream names one layer down, named here so the
+// message points at otp rather than at expand (W5d).
+var ErrZeroStream = errors.New("otp: zero-value Stream: create it with NewStream")
+
 // Transform XORs data with the next len(data) keystream bytes and advances the
 // pad. It panics if the keystream fails; the seed is validated at construction,
-// so this is effectively unreachable.
+// so the only way to reach a failure is a Stream that was never constructed.
+//
+// A Stream built by hand — var s otp.Stream — is that mistake, and it is
+// refused by name rather than reported as a keystream error from a stream the
+// caller can see is empty (W5d).
 func (s *Stream) Transform(data []byte) []byte {
+	if s == nil || s.ks == nil {
+		panic(ErrZeroStream.Error())
+	}
 	pad, err := s.ks.Next(len(data))
 	if err != nil {
 		panic("otp: " + err.Error())

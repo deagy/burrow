@@ -178,6 +178,10 @@ func deriveBytes(hash string, secret []byte, info string) ([]byte, error) {
 		out, err = hkdf.Key(sha512.New384, secret, nil, info, SeedLen)
 	}
 	if err != nil {
+		// out may hold bytes derived from the secret even when the expansion
+		// failed; it is this call's own buffer, so it is cleared rather than
+		// left for the garbage collector (W5d).
+		clear(out)
 		return nil, fmt.Errorf("seedlayer: hkdf: %w", err)
 	}
 	return out, nil

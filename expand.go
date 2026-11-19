@@ -10,12 +10,54 @@
 package expand
 
 import (
+	"crypto/fips140"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 )
+
+// ErrZeroKeystream means a Keystream was used without being created by
+// NewKeystream: the zero value carries no seed, so it would otherwise expand an
+// empty HMAC key into a stream that has nothing to do with any seed the caller
+// holds (W5d).
+var ErrZeroKeystream = errors.New("expand: zero-value Keystream: create it with NewKeystream")
+
+// ErrShortSeed means the seed is too short to be used as an HMAC key under the
+// FIPS 140 policy this process is running in. Outside FIPS 140-only mode no
+// seed length is rejected, because the published golden vectors — and every
+// existing caller — expand seeds as short as four bytes.
+var ErrShortSeed = errors.New("expand: seed is too short for FIPS 140-only mode")
+
+// fipsOnlyMode reports whether the process runs in FIPS 140-only mode, the one
+// mode in which crypto/hmac refuses a short key by panicking. It is a variable
+// so a test can drive the guard: the mode itself is fixed by GODEBUG before
+// main() and cannot be switched from inside a test.
+var fipsOnlyMode = fips140.Enforced
+
+// hmacKeyAcceptable reports whether crypto/hmac will take the seed as a key
+// under the policy in force. It is a variable for the same reason fipsOnlyMode
+// is: the answer depends on the process-wide mode.
+var hmacKeyAcceptable = hmacKeyUsable
+
+// hmacKeyUsable asks crypto/hmac the exact question the keystream will ask it
+// on the first block, and converts the panic FIPS 140-only mode raises into an
+// error. Asking rather than comparing against a length constant means the guard
+// cannot drift from the module's own rule; the rule (a 112-bit minimum HMAC key
+// as of Go 1.27) is what makes a 13-byte seed fatal and a 14-byte one fine.
+func hmacKeyUsable(seed []byte) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("%v", r)
+		}
+	}()
+	m := hmac.New(sha256.New, seed)
+	m.Write(seed)
+	_ = m.Sum(nil)
+	return nil
+}
 
 // BlockSize is the number of bytes produced per keystream block.
 const BlockSize = sha256.Size
@@ -55,6 +97,9 @@ func newKeystream(seed, info []byte) (*Keystream, error) {
 	if len(seed) == 0 {
 		return nil, fmt.Errorf("expand: seed must not be empty")
 	}
+	if err := checkSeed(seed); err != nil {
+		return nil, err
+	}
 	// Copy both slices so a caller that later mutates its seed/info does not
 	// change the stream's derived bytes.
 	return &Keystream{
@@ -62,6 +107,28 @@ func newKeystream(seed, info []byte) (*Keystream, error) {
 		info: append([]byte(nil), info...),
 		prev: make([]byte, 0, BlockSize+8),
 	}, nil
+}
+
+// checkSeed rejects a seed that crypto/hmac would refuse to use as a key, and
+// only does so under FIPS 140-only mode.
+//
+// The mechanism matters as much as the rule. Outside FIPS 140-only mode
+// crypto/hmac accepts a key of any length, so a length floor of its own would
+// break the published golden vectors and every caller that expands a short
+// seed. Inside FIPS 140-only mode the same call panics instead of returning an
+// error, and it panics at the first block — long after construction, usually
+// somewhere with no way to report the failure. So the guard asks the module
+// itself, at construction, by running one HMAC and converting the panic: the
+// caller gets a named error at the point where the seed was handed over, and
+// the package never hard-codes a threshold it could drift from (W5d).
+func checkSeed(seed []byte) error {
+	if !fipsOnlyMode() {
+		return nil
+	}
+	if err := hmacKeyAcceptable(seed); err != nil {
+		return fmt.Errorf("%w: %d bytes: %v", ErrShortSeed, len(seed), err)
+	}
+	return nil
 }
 
 // nextBlock produces the next BlockSize bytes with the same HMAC-SHA256
@@ -84,7 +151,14 @@ func (k *Keystream) nextBlock() []byte {
 // Next returns the next n bytes of the keystream and advances it. A negative n
 // is an error; n == 0 returns a non-nil empty slice. Bytes generated but not
 // consumed are kept for the next call, so the stream is continuous.
+//
+// A keystream that was not created by NewKeystream — the zero value, or a nil
+// receiver — reports ErrZeroKeystream instead of generating a stream from an
+// empty key, which is what FIPS 140-only mode would then panic over (W5d).
 func (k *Keystream) Next(n int) ([]byte, error) {
+	if k == nil || len(k.seed) == 0 {
+		return nil, ErrZeroKeystream
+	}
 	if n < 0 {
 		return nil, fmt.Errorf("expand: length must be non-negative, got %d", n)
 	}

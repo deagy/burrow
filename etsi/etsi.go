@@ -38,6 +38,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -140,6 +141,17 @@ func New(cfg Config) (*KME, error) {
 	if u.Host == "" {
 		return nil, fmt.Errorf("etsi: base url %q has no host", cfg.BaseURL)
 	}
+	// The base is a prefix, not a URL the client requests: every route is built
+	// by appending the standard's path, and the fetch route carries its own
+	// key_ID query. A base that already has a query or a fragment would end up
+	// with a fragment in the middle of the request URL, so it is refused here
+	// rather than silently mangled downstream (W5d).
+	if u.RawQuery != "" || u.ForceQuery {
+		return nil, fmt.Errorf("etsi: base url %q carries a query; the client builds the request query itself", cfg.BaseURL)
+	}
+	if u.Fragment != "" {
+		return nil, fmt.Errorf("etsi: base url %q carries a fragment; the client builds the request path itself", cfg.BaseURL)
+	}
 	if cfg.PeerSAE == "" {
 		return nil, fmt.Errorf("etsi: peer sae id must not be empty")
 	}
@@ -167,20 +179,20 @@ func New(cfg Config) (*KME, error) {
 		return nil, err
 	}
 
-	transport := http.DefaultTransport.(*http.Transport).Clone()
+	// The client needs a *http.Transport of its own so it can pin the TLS
+	// config without touching the process-wide default. Cloning
+	// http.DefaultTransport keeps whatever the environment configured — proxy,
+	// HTTP/2, connection pooling — and the type assertion is checked because
+	// an embedding application, or a future standard library, may replace the
+	// default with something else: an unchecked assertion there panics inside
+	// a library (W5d).
+	transport, ok := cloneDefaultTransport()
+	if !ok {
+		transport = fallbackTransport()
+	}
 	transport.TLSClientConfig = tlsConfig
 	client := &http.Client{Transport: transport}
-	// A redirect may not drop the connection to cleartext behind the
-	// caller's back: landing on http: is a downgrade from the mutual-TLS
-	// transport the standard specifies, and it is refused unless
-	// InsecureHTTP was set deliberately (U10). Redirects that stay on https
-	// are followed normally.
-	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
-		if req.URL.Scheme == "http" && !cfg.InsecureHTTP {
-			return fmt.Errorf("etsi: redirect to %q is cleartext; set InsecureHTTP to allow", req.URL)
-		}
-		return nil
-	}
+	client.CheckRedirect = redirectPolicy(cfg.InsecureHTTP, u)
 	if cfg.Timeout > 0 {
 		client.Timeout = cfg.Timeout
 	}
@@ -191,6 +203,113 @@ func New(cfg Config) (*KME, error) {
 		peerSAE:  cfg.PeerSAE,
 		client:   client,
 	}, nil
+}
+
+// maxRedirectHops is the redirect bound the client enforces. The standard
+// library applies its own ten-hop limit through the default CheckRedirect, and
+// installing a policy replaces that default, so the bound has to be restated
+// here or a KME could loop the client forever (W5d).
+const maxRedirectHops = 10
+
+// cloneDefaultTransport copies http.DefaultTransport so the client keeps what
+// the environment configured — proxy settings, HTTP/2, connection pooling —
+// and only overrides the TLS config. The assertion is checked: an embedding
+// application, or a later standard library, may replace the default with
+// something that is not a *http.Transport, and an unchecked assertion would
+// panic inside a library.
+func cloneDefaultTransport() (*http.Transport, bool) {
+	base, ok := http.DefaultTransport.(*http.Transport)
+	if !ok || base == nil {
+		return nil, false
+	}
+	return base.Clone(), true
+}
+
+// fallbackTransport is the transport used when there is no default to clone:
+// the shape the standard library's own default uses — proxy from the
+// environment, HTTP/2 attempted, ordinary keep-alives — with this package's
+// idle-connection bound, so the client is still built and still pinned to its
+// CA instead of failing or panicking (W5d).
+func fallbackTransport() *http.Transport {
+	return &http.Transport{
+		Proxy: http.ProxyFromEnvironment,
+		DialContext: (&net.Dialer{
+			Timeout:   30 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          100,
+		IdleConnTimeout:       30 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+	}
+}
+
+// redirectPolicy is the client's redirect rule: the U10 cleartext gate plus
+// three more bounds (W5d).
+//
+//   - At most maxRedirectHops hops, restated because installing a policy
+//     replaces the standard library's own bound.
+//   - The same authority the caller configured. The KME is one named entity
+//     pinned by one CA, so a redirect to another host — or to the same host on
+//     another port — would hand this client's certificate, and the key request,
+//     to a server the operator never named.
+//   - Never a mint that changes method. Go rewrites POST to GET for a 301, 302,
+//     or 303 answer before this policy runs, and a GET on the enc_keys route is
+//     not a key request at all, so only a method-preserving 307 or 308 may move
+//     a mint.
+//
+// A redirect that stays on http://, on the configured authority, is still a
+// cleartext transport: the U10 gate is unchanged and refuses it unless
+// InsecureHTTP was set deliberately.
+func redirectPolicy(insecureHTTP bool, home *url.URL) func(*http.Request, []*http.Request) error {
+	return func(req *http.Request, via []*http.Request) error {
+		if len(via) >= maxRedirectHops {
+			return fmt.Errorf("etsi: more than %d redirects", maxRedirectHops)
+		}
+		if req.URL.Scheme == "http" && !insecureHTTP {
+			return fmt.Errorf("etsi: redirect to %q is cleartext; set InsecureHTTP to allow", req.URL)
+		}
+		if !sameEndpoint(home, req.URL) {
+			return fmt.Errorf("etsi: redirect to %q leaves the configured key management entity %q", req.URL.Host, home.Host)
+		}
+		if len(via) > 0 && via[len(via)-1].Method == http.MethodPost && req.Method == http.MethodGet {
+			return fmt.Errorf("etsi: redirect turns the key request into a get; only 307 and 308 may move it")
+		}
+		return nil
+	}
+}
+
+// sameEndpoint reports whether a redirect target names the server the operator
+// configured. The host must match, case aside, and so must the port — with one
+// allowance: dropping from https to http moves to the new scheme's default
+// port, and that hop is the cleartext route the U10 flag governs, so a target
+// that spells out no port under a different scheme is the same server seen
+// another way. An explicit port that differs is a different service on the same
+// host, and a different service is a different KME (W5d).
+func sameEndpoint(home, next *url.URL) bool {
+	if !strings.EqualFold(home.Hostname(), next.Hostname()) {
+		return false
+	}
+	if next.Scheme == home.Scheme {
+		return effectivePort(home) == effectivePort(next)
+	}
+	return next.Port() == ""
+}
+
+// effectivePort is the port a URL means: the one it writes, or its scheme's
+// default.
+func effectivePort(u *url.URL) string {
+	if p := u.Port(); p != "" {
+		return p
+	}
+	switch u.Scheme {
+	case "https":
+		return "443"
+	case "http":
+		return "80"
+	}
+	return ""
 }
 
 // localSAEID settles the name this side uses for itself — in evidence records,
