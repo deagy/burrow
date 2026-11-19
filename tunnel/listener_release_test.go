@@ -38,10 +38,20 @@ import (
 //
 // The serve paths close their listeners synchronously (defer closeListeners,
 // backed by the cancellation AfterFunc), so a caller that has already observed
-// the loop return is not racing our own close: a LISTEN row of ours at this
-// point is the leak the teardown suites pin, and the failure then carries every
-// /proc/net/tcp row for the port, each tagged with the owning process, plus the
-// lease that handed the address out.
+// the loop return is not racing a leak in the tunnel code. What it can still
+// race is Go's own close: closing a net.Listener whose Accept is blocked in
+// accept4 drops the Go-side reference and defers the OS close until that syscall
+// unwinds, so the LISTEN row stays in procfs, and the fd stays in /proc/self/fd,
+// for a few milliseconds after the loop returns. The check is therefore polled:
+// a row of ours that survives ourListenerReleaseWait is the leak the teardown
+// suites pin.
+//
+// Polling also removes a false-attribution hazard: socket inode numbers are
+// recycled, so an inode that was ours a moment ago can name another process's
+// socket on the same port. Each attempt reads the rows and the fd table together
+// and the next attempt re-reads both, so a stale attribution cannot survive an
+// iteration; the failure carries the last pair read, every row for the port
+// tagged with its owning process, and the lease that handed the address out.
 func requireListenerClosed(t *testing.T, addr string) {
 	t.Helper()
 
@@ -49,41 +59,68 @@ func requireListenerClosed(t *testing.T, addr string) {
 	if err != nil {
 		t.Fatalf("%s: %v", addr, err)
 	}
-	ours, err := ownSocketInodes()
-	if err != nil {
-		// No procfs, or a mounted /proc that hides it: fall back to the old
-		// rebind proof, which is still sound when nothing else is racing.
-		requireAddrBindable(t, addr)
-		return
-	}
-	rows, err := procSocketRows(port)
-	if err != nil {
-		requireAddrBindable(t, addr)
-		return
-	}
 
+	deadline := time.Now().Add(ourListenerReleaseWait)
+	var waitingSince time.Time
+	for attempt := 1; ; attempt++ {
+		ours, err := ownSocketInodes()
+		if err != nil {
+			// No procfs, or a mounted /proc that hides it: fall back to the old
+			// rebind proof, which is still sound when nothing else is racing.
+			requireAddrBindable(t, addr)
+			return
+		}
+		rows, err := procSocketRows(port)
+		if err != nil {
+			requireAddrBindable(t, addr)
+			return
+		}
+
+		mine := ourListeners(rows, ours)
+		if len(mine) == 0 {
+			if attempt > 1 {
+				t.Logf("%s: listener fd finished closing %v after the loop returned",
+					addr, time.Since(waitingSince).Round(10*time.Millisecond))
+			}
+			// The invariant holds. A LISTEN that is not ours means the number is
+			// in use by another process, which is worth a log line: it explains
+			// any later rebind refusal in the run without implicating this loop.
+			if len(rows) > 0 {
+				t.Logf("%s: listener released; %s", addr, formatProcRows(rows, ours))
+			}
+			return
+		}
+		if waitingSince.IsZero() {
+			waitingSince = time.Now()
+		}
+		if time.Now().After(deadline) {
+			failure := fmt.Sprintf(
+				"%s: our listener is still bound %v after the serve loop returned: %s",
+				addr, time.Since(waitingSince).Round(10*time.Millisecond), formatProcRows(rows, ours))
+			if lease, ok := leaseOf(addr); ok {
+				failure += fmt.Sprintf(" (address leased as #%d by %s)", lease.index, lease.test)
+			}
+			t.Fatalf("%s", failure)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// ourListenerReleaseWait bounds how long a listener of ours may still appear in
+// procfs after its serve loop returned: the accept syscall unwinding is a
+// scheduling delay, not a lease, so the bound is the same order as the suite's
+// other kernel-timing tolerances.
+const ourListenerReleaseWait = 2 * time.Second
+
+// ourListeners returns the rows that are LISTEN sockets of this process.
+func ourListeners(rows []procSocketRow, ours map[string]bool) []procSocketRow {
 	var mine []procSocketRow
 	for _, row := range rows {
 		if row.state == tcpStateListen && ours[row.inode] {
 			mine = append(mine, row)
 		}
 	}
-	if len(mine) == 0 {
-		// The invariant holds. A LISTEN here that is not ours says the number
-		// is in use by another process, which is worth a log line: it explains
-		// any later rebind refusal in the run without implicating this loop.
-		if len(rows) > 0 {
-			t.Logf("%s: listener released; %s", addr, formatProcRows(rows, ours))
-		}
-		return
-	}
-
-	failure := fmt.Sprintf("%s: our listener is still bound after the serve loop returned: %s",
-		addr, formatProcRows(rows, ours))
-	if lease, ok := leaseOf(addr); ok {
-		failure += fmt.Sprintf(" (address leased as #%d by %s)", lease.index, lease.test)
-	}
-	t.Fatalf("%s", failure)
+	return mine
 }
 
 // requireAddrBindable is the procfs-free fallback: the address must become
