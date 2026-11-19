@@ -1,0 +1,603 @@
+package main
+
+// evict_test.go is the Phase W lane W2 proof surface (SPEC-W AC-W2):
+//
+//	W2a — a session that authenticated on the pre-reload ring is evictable
+//	      from the moment auth passes (early registration + live-ring
+//	      re-check): paused pre-handshake connections consume no registry
+//	      slot, carry no tun_ip claim, and are ALL catchable; the re-check
+//	      judges (removed / rotated / retained) against the live ring, and an
+//	      eviction against a still-raw tracked conn closes the socket directly.
+//	W2b — replacing a retained id's public_key evicts the live session with
+//	      the sanctioned line `reason=key rotated` and releases its tun_ip so
+//	      a fresh session on the new key is assigned the same address in the
+//	      same daemon lifetime; the removed-id line stays byte-identical (its
+//	      pins live in keyring_evict_test.go) and retained-and-unchanged
+//	      sessions are never touched.
+//	W2c — force-closes are dispatched: one victim parked on a stalled
+//	      transport (the B1 shape) neither delays the next victim's close nor
+//	      parks reloadKeyRing, and the blocked close still lands.
+//
+// Ports come from the Phase W range (21000-21099, reserveAddr(t, phaseWBase)).
+
+import (
+	"context"
+	"encoding/hex"
+	"io"
+	"net"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/deagy/burrow/auth"
+	"github.com/deagy/burrow/daemon"
+	"github.com/deagy/burrow/tunnel"
+)
+
+// parkedConn is a client that completed the auth exchange and stopped before
+// the tunnel handshake: the daemon-side handler is parked in Handshake, the
+// session is not yet admitted. This is exactly the REVIEW-W H1 window.
+type parkedConn struct {
+	conn *tunnel.Conn
+}
+
+// establishParked dials, runs the real v2 client exchange, builds the tunnel
+// Conn, and deliberately does NOT handshake.
+func establishParked(t *testing.T, ctx context.Context, addr string, id testIdentity, mode string) *parkedConn {
+	t.Helper()
+	nc, err := (&net.Dialer{}).DialContext(ctx, "tcp", addr)
+	if err != nil {
+		t.Fatalf("dial %s: %v", addr, err)
+	}
+	sess, err := auth.ClientEstablish(ctx, nc, auth.ClientConfig{
+		ClientID: id.id, PrivateKeySeed: id.seed, Timeout: 10 * time.Second, Mode: mode,
+	})
+	if err != nil {
+		_ = nc.Close()
+		t.Fatalf("client establish as %s: %v", id.id, err)
+	}
+	c, err := tunnel.NewConnWithPolicy(nc, tunnel.NewPolicy(), "aesgcm", sess.Seed, true)
+	auth.Zeroize(sess)
+	if err != nil {
+		_ = nc.Close()
+		t.Fatalf("new conn: %v", err)
+	}
+	return &parkedConn{conn: c}
+}
+
+// TestEvictPausedPreHandshakePacketSessions is the W2a end-to-end proof:
+// three connections authenticate and pause before the tunnel handshake, the
+// ring then drops the client, and a SIGHUP evicts ALL THREE — which was
+// impossible before W2a, because the evictable registry only ever held
+// admitted sessions (REVIEW-W H1). While parked they hold no registry slot
+// (the status document shows no rows: registration for the packet plane
+// happens after the handshake) and they hold no tun_ip claim; after the
+// eviction the retained client still connects normally, proving the daemon
+// and its slot budget survived the parked burst.
+func TestEvictPausedPreHandshakePacketSessions(t *testing.T) {
+	fw := useFakeSignalWatcher(t)
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	bob := makeTestIdentity(t, dir, "bob")
+	clients := filepath.Join(dir, "clients.json")
+	writeTunClients(t, clients, []testIdentity{alice, bob}, []string{"10.77.0.2", "10.77.0.3"})
+	srv := newFakeTun("srv0")
+	installFakeTuns(t, srv)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	addr := reserveAddr(t, phaseWBase)
+	sock := statusSocketPath(t, "evict-parked.sock")
+	dstderr := &safeBuffer{}
+	daemonDone := startPacketDaemon(t, ctx, addr, clients, []string{"--status-socket", sock}, dstderr)
+	waitFor(t, 5*time.Second, "the serving line", func() bool {
+		return strings.Contains(dstderr.String(), "daemon serving on "+addr)
+	})
+
+	parked := make([]*parkedConn, 3)
+	for i := range parked {
+		parked[i] = establishParked(t, ctx, addr, alice, "packet")
+	}
+
+	// Parked connections consume no registry slot: after letting the handlers
+	// reach their handshake, the session table is still empty.
+	time.Sleep(300 * time.Millisecond)
+	if s := parseStatusDocument(t, dialStatusDocument(t, sock)); len(s.Sessions) != 0 {
+		t.Fatalf("parked pre-handshake conns hold registry rows: %+v", s.Sessions)
+	}
+
+	// The operator removes alice; SIGHUP must catch every parked session.
+	writeTunClients(t, clients, []testIdentity{bob}, []string{"10.77.0.3"})
+	newSHA := sha256HexFile(t, clients)
+	fw.fire(t)
+	reloadLine := "daemon keyring reloaded path=" + clients + " clients=1 sha256=" + newSHA
+	waitFor(t, 5*time.Second, "the reload line", func() bool {
+		return logHasLine(dstderr.String(), reloadLine)
+	})
+
+	// Resume happens implicitly: the eviction kills the parked handshake's
+	// transport (CloseTransport — the handshake holds writeMu, so Close
+	// would queue behind it), so each parked handler fails its handshake on
+	// the spot and writes its close line without any client action.
+	// Each parked session ends on the evicted line: the handshake failed
+	// against the released transport and the rejection path named the
+	// eviction (the sanctioned evicted variant of the packet rejection line).
+	evicted := regexp.MustCompile(`(?m)^session=[0-9a-f]+ client=alice remote=\S+ plane=packets state=evicted err=handshake: .* reason=key removed from ring$`)
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) && len(evicted.FindAllString(dstderr.String(), -1)) != 3 {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if n := len(evicted.FindAllString(dstderr.String(), -1)); n != 3 {
+		t.Fatalf("got %d evicted lines, want 3; daemon log:\n%s", n, dstderr.String())
+	}
+	if s := parseStatusDocument(t, dialStatusDocument(t, sock)); len(s.Sessions) != 0 {
+		t.Errorf("parked sessions ever registered: %+v", s.Sessions)
+	}
+
+	// The parked clients' side of the release: their handshake fails against
+	// the dead transport and never becomes a session.
+	for _, p := range parked {
+		if err := p.conn.Handshake(); err == nil {
+			t.Error("parked client handshake succeeded after the eviction, want failure")
+		}
+		_ = p.conn.Close()
+	}
+
+	// The retained client still connects, on a healthy daemon.
+	cb, err := dialModeConn(t, ctx, addr, bob, "packet")
+	if err != nil {
+		t.Fatalf("dial bob after the evictions: %v", err)
+	}
+	defer cb.Close()
+	waitFor(t, 5*time.Second, "bob's session row", func() bool {
+		s := parseStatusDocument(t, dialStatusDocument(t, sock))
+		return len(s.Sessions) == 1 && s.Sessions[0].Client == "bob"
+	})
+
+	select {
+	case err := <-daemonDone:
+		t.Fatalf("daemon exited on the evictions: %v\n%s", err, dstderr.String())
+	default:
+	}
+	cancel()
+	if err := waitDaemonExit(t, daemonDone); err != nil {
+		t.Fatalf("daemon exit: %v", err)
+	}
+}
+
+// TestEvictKeyRotationReassignsTunIP is the W2b end-to-end proof (D-W2,
+// REVIEW-W H16): replacing alice's public_key under the SAME id evicts her
+// live session with the sanctioned `reason=key rotated` close line (the
+// removal line's shape, only the reason value differs), the rotated-out
+// client exits clean, bob's retained session is untouched, and alice's
+// tun_ip is immediately reassignable: a fresh session dialling on the NEW
+// key gets 10.77.0.2 in the same daemon lifetime (before W2b the thief's
+// session kept both the tunnel and the address claim).
+func TestEvictKeyRotationReassignsTunIP(t *testing.T) {
+	fw := useFakeSignalWatcher(t)
+	dir := t.TempDir()
+	aliceA := makeTestIdentity(t, dir, "alice")
+	rotated := makeTestIdentity(t, dir, "alice-rotated")
+	rotated.id = "alice" // same client id, different key — the stolen-device gesture
+	bob := makeTestIdentity(t, dir, "bob")
+	clients := filepath.Join(dir, "clients.json")
+	writeTunClients(t, clients, []testIdentity{aliceA, bob}, []string{"10.77.0.2", "10.77.0.3"})
+	srv := newFakeTun("srv0")
+	aliceTun := newFakeTun("acli0")
+	installFakeTuns(t, srv, aliceTun)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	addr := reserveAddr(t, phaseWBase)
+	sock := statusSocketPath(t, "evict-rotated.sock")
+	dstderr := &safeBuffer{}
+	daemonDone := startPacketDaemon(t, ctx, addr, clients, []string{"--status-socket", sock}, dstderr)
+	waitFor(t, 5*time.Second, "the serving line", func() bool {
+		return strings.Contains(dstderr.String(), "daemon serving on "+addr)
+	})
+
+	// alice dials for real on her old key; bob is the retained control.
+	// D-W3: like the V-era eviction test, these dials run unpinned via
+	// opt-out — this test asserts rotation eviction, not server identity.
+	startDial := func(id testIdentity, tunName string) (context.CancelFunc, <-chan error, *safeBuffer) {
+		dialCtx, dialCancel := context.WithCancel(context.Background())
+		cstderr := &safeBuffer{}
+		cdone := make(chan error, 1)
+		go func() {
+			cdone <- runContext(dialCtx, []string{"dial", "--addr", addr, "--net", "tcp",
+				"--client-id", id.id, "--identity-file", id.seedPath, "--tun", tunName, "--insecure-unpinned"},
+				strings.NewReader("never-read"), io.Discard, cstderr)
+		}()
+		return dialCancel, cdone, cstderr
+	}
+	aliceCancel, aliceDone, aliceErr := startDial(aliceA, "acli0")
+	defer aliceCancel()
+	waitFor(t, 5*time.Second, "alice's netinfo line", func() bool {
+		return strings.Contains(aliceErr.String(), "netinfo client=alice ip=10.77.0.2 prefix=none mtu=1420 ip6=none prefix6=none\n")
+	})
+	cb, err := dialModeConn(t, ctx, addr, bob, "packet")
+	if err != nil {
+		t.Fatalf("dial bob: %v", err)
+	}
+	defer cb.Close()
+	var aliceID, bobID string
+	waitFor(t, 5*time.Second, "both session rows", func() bool {
+		s := parseStatusDocument(t, dialStatusDocument(t, sock))
+		aliceID, bobID = "", ""
+		for _, row := range s.Sessions {
+			switch row.Client {
+			case "alice":
+				aliceID = row.ID
+			case "bob":
+				bobID = row.ID
+			}
+		}
+		return aliceID != "" && bobID != ""
+	})
+
+	// The operator rotates alice's key in place and reloads.
+	writeTunClients(t, clients, []testIdentity{rotated, bob}, []string{"10.77.0.2", "10.77.0.3"})
+	newSHA := sha256HexFile(t, clients)
+	fw.fire(t)
+	reloadLine := "daemon keyring reloaded path=" + clients + " clients=2 sha256=" + newSHA
+	waitFor(t, 5*time.Second, "the reload line", func() bool {
+		return logHasLine(dstderr.String(), reloadLine)
+	})
+
+	// The rotated-out session ends on the pinned line shape with the new
+	// reason value — the V-era packet eviction pin with ONLY the reason
+	// changed (D-W2's sanctioned variant).
+	rotatedLine := regexp.MustCompile(`(?m)^session=` + regexp.QuoteMeta(aliceID) +
+		` client=alice plane=packets sent=[0-9]+ recv=[0-9]+ dropped=[0-9]+ state=evicted rekeys=[0-9]+ duration=[0-9]+s reason=key rotated$`)
+	waitFor(t, 5*time.Second, "alice's rotated-key evicted close line", func() bool {
+		return rotatedLine.MatchString(dstderr.String())
+	})
+	// Bob is retained unchanged: no close line, row still active.
+	if closeLineFor(dstderr.String(), bobID) {
+		t.Errorf("the retained client got a close line on a rotation reload:\n%s", dstderr.String())
+	}
+	if s := parseStatusDocument(t, dialStatusDocument(t, sock)); len(s.Sessions) != 1 || s.Sessions[0].ID != bobID {
+		t.Errorf("sessions after the rotation = %v, want only bob's row", s.Sessions)
+	}
+
+	// The rotated-out client saw a clean tunnel end (the EOF-frame release).
+	aliceCancel()
+	select {
+	case err := <-aliceDone:
+		if err != nil {
+			t.Fatalf("rotated-out dial exit = %v, want 0 (clean end class)\n%s", err, aliceErr.String())
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatalf("rotated-out dial never exited\n%s", aliceErr.String())
+	}
+
+	// The evicted session released its tun_ip claim: a fresh session on the
+	// NEW key is assigned the same address in this same daemon lifetime —
+	// no duplicate-ip refusal.
+	alice2Cancel, alice2Done, alice2Err := startDial(rotated, "acli0")
+	defer alice2Cancel()
+	waitFor(t, 5*time.Second, "the re-keyed alice's netinfo line reusing 10.77.0.2", func() bool {
+		return strings.Contains(alice2Err.String(), "netinfo client=alice ip=10.77.0.2 prefix=none mtu=1420 ip6=none prefix6=none\n")
+	})
+	if strings.Contains(alice2Err.String(), "duplicate-ip") {
+		t.Errorf("the re-keyed client was refused duplicate-ip:\n%s", alice2Err.String())
+	}
+	alice2Cancel()
+	select {
+	case <-alice2Done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("re-keyed dial never exited")
+	}
+
+	cancel()
+	if err := waitDaemonExit(t, daemonDone); err != nil {
+		t.Fatalf("daemon exit: %v", err)
+	}
+}
+
+// blockingCloser is a tracked transport whose Close parks — the stalled-peer
+// shape from REVIEW-W B1 — until the test releases it.
+type blockingCloser struct {
+	release    chan struct{}
+	closedOnce sync.Once
+	closed     chan struct{} // signals Close was ENTERED (the dispatch ran)
+	doneOnce   sync.Once
+	done       chan struct{} // signals Close RETURNED
+}
+
+func (b *blockingCloser) Close() error {
+	b.closedOnce.Do(func() { close(b.closed) })
+	<-b.release
+	b.doneOnce.Do(func() { close(b.done) })
+	return nil
+}
+
+// fastCloser is a tracked transport that closes immediately and counts calls.
+type fastCloser struct {
+	mu     sync.Mutex
+	closes int
+}
+
+func (f *fastCloser) Close() error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.closes++
+	return nil
+}
+
+func (f *fastCloser) count() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.closes
+}
+
+// cancelFlag records that an eviction hook fired.
+type cancelFlag struct {
+	once  sync.Once
+	fired chan struct{}
+}
+
+func (c *cancelFlag) cancel() { c.once.Do(func() { close(c.fired) }) }
+
+func (c *cancelFlag) firedNow() bool {
+	select {
+	case <-c.fired:
+		return true
+	default:
+		return false
+	}
+}
+
+// w2TestRunner builds the hand-wired daemonRunner the white-box eviction
+// tests drive directly (same shape as the Phase T reload-concurrency test).
+func w2TestRunner(t *testing.T, ctx context.Context, ringPath string) *daemonRunner {
+	t.Helper()
+	ring, err := auth.LoadKeyRing(ringPath)
+	if err != nil {
+		t.Fatalf("load ring: %v", err)
+	}
+	logbuf := &safeBuffer{}
+	return &daemonRunner{
+		registry:    daemon.NewRegistry(0),
+		conns:       make(map[string]io.Closer),
+		evictables:  make(map[string]*evictableSession),
+		policy:      "aesgcm",
+		keyRing:     newKeyRingHolder(ring, ringPath, sha256HexFile(t, ringPath)),
+		authTimeout: 10 * time.Second,
+		ctx:         ctx,
+		stdin:       &lockedReader{r: strings.NewReader("")},
+		stdout:      &lockedWriter{w: io.Discard},
+		log:         &lockedWriter{w: logbuf},
+	}
+}
+
+func identityPub(t *testing.T, id testIdentity) []byte {
+	t.Helper()
+	key, err := hex.DecodeString(id.pubHex)
+	if err != nil {
+		t.Fatalf("decode %s public key: %v", id.id, err)
+	}
+	return key
+}
+
+// TestEvictDispatchKeepsReloadPrompt is the W2c proof: two victims of one
+// reload — the first one's transport parks its Close (the B1 shape) — plus a
+// retained client. The evicted second victim's transport must still be closed
+// promptly (<= ~1 s), reloadKeyRing must RETURN while the first victim is
+// still parked (the SIGHUP watcher goes back to Wait; a second SIGHUP is
+// processable), the retained client must never be touched, and the parked
+// close must still land when the peer is released. Before W2c the pass ran
+// forceCloseSession serially under reloadMu: victim two waited on victim one
+// and the second reload blocked forever.
+func TestEvictDispatchKeepsReloadPrompt(t *testing.T) {
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	bob := makeTestIdentity(t, dir, "bob")
+	clients := filepath.Join(dir, "clients.json")
+	writeClientsFile(t, clients, alice, bob)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	r := w2TestRunner(t, ctx, clients)
+
+	// s1: alice's session on a parked transport; s2: alice's second session,
+	// closing fast; s3: bob's retained, unchanged session.
+	release := make(chan struct{})
+	blocked := &blockingCloser{release: release, closed: make(chan struct{}), done: make(chan struct{})}
+	r.track("s1", blocked)
+	victim2 := &fastCloser{}
+	r.track("s2", victim2)
+	retained := &fastCloser{}
+	r.track("s3", retained)
+	f1, f2, f3 := &cancelFlag{fired: make(chan struct{})}, &cancelFlag{fired: make(chan struct{})}, &cancelFlag{fired: make(chan struct{})}
+	r.trackEvictable("s1", "alice", identityPub(t, alice), f1.cancel)
+	r.trackEvictable("s2", "alice", identityPub(t, alice), f2.cancel)
+	r.trackEvictable("s3", "bob", identityPub(t, bob), f3.cancel)
+
+	// The operator drops alice; bob stays byte-identical.
+	writeClientsFile(t, clients, bob)
+
+	start := time.Now()
+	r.reloadKeyRing()
+	if d := time.Since(start); d > time.Second {
+		t.Errorf("reloadKeyRing took %v with a parked victim: the pass is not dispatched", d)
+	}
+
+	// Both victims: reason recorded, hooks cancelled, closes dispatched —
+	// including the parked one, whose Close was ENTERED concurrently.
+	if got := r.evictReason("s1"); got != "key removed from ring" {
+		t.Errorf("s1 eviction reason = %q", got)
+	}
+	if got := r.evictReason("s2"); got != "key removed from ring" {
+		t.Errorf("s2 eviction reason = %q", got)
+	}
+	if !f1.firedNow() || !f2.firedNow() {
+		t.Error("eviction hooks were not cancelled")
+	}
+	waitFor(t, time.Second, "the parked victim's dispatched close to be entered", func() bool {
+		select {
+		case <-blocked.closed:
+			return true
+		default:
+			return false
+		}
+	})
+	// The second victim must not wait on the first: its close lands within
+	// the same ~1 s window.
+	deadline := time.Now().Add(time.Second)
+	for victim2.count() == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if victim2.count() == 0 {
+		t.Error("second victim's transport was not closed within 1s of the first victim's parked close")
+	}
+
+	// The retained client is untouched: never closed, never cancelled, no
+	// reason. (Byte-identical logging is pinned e2e by
+	// TestKeyRingReloadNoRemovalsLogsNothingNew.)
+	time.Sleep(200 * time.Millisecond)
+	if retained.count() != 0 {
+		t.Errorf("retained client's transport was closed %d times on a rotation-free reload", retained.count())
+	}
+	if f3.firedNow() {
+		t.Error("retained client's eviction hook was cancelled")
+	}
+	if got := r.evictReason("s3"); got != "" {
+		t.Errorf("retained client got an eviction reason: %q", got)
+	}
+
+	// A SECOND reload while the first victim is still parked returns
+	// promptly — the watcher is back at Wait and a second SIGHUP is
+	// processable — and the parked close has still not returned.
+	start = time.Now()
+	r.reloadKeyRing()
+	if d := time.Since(start); d > time.Second {
+		t.Errorf("second reloadKeyRing took %v behind a parked victim", d)
+	}
+	select {
+	case <-blocked.done:
+		t.Error("parked close returned before the peer was released")
+	default:
+	}
+
+	// Release the stalled peer: the dispatched close lands on its own.
+	close(release)
+	waitFor(t, 5*time.Second, "the dispatched close to land after release", func() bool {
+		select {
+		case <-blocked.done:
+			return true
+		default:
+			return false
+		}
+	})
+}
+
+// TestEvictRotationAndRecheckReasons is the W2b/W2a white-box matrix over the
+// eviction decision itself: under the new ring, a retained-unchanged session
+// is untouched, a same-id rotated-key session evicts with reason=key rotated,
+// a vanished id evicts with reason=key removed from ring, and the same three
+// verdicts come back from the W2a admission re-check. It also proves the
+// raw-conn case of forceCloseSession: an evicted session whose tracked
+// transport is still a raw net.Conn (mid-exchange or mid-handshake) has that
+// socket closed directly, which is what wakes a parked handshake.
+func TestEvictRotationAndRecheckReasons(t *testing.T) {
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice") // retained unchanged
+	carol := makeTestIdentity(t, dir, "carol") // same id, key rotated out
+	dave := makeTestIdentity(t, dir, "dave")   // authenticated, id removed
+	rotCarol := makeTestIdentity(t, dir, "carol-rotated")
+	rotCarol.id = "carol"
+
+	// The ring the sessions authenticated on, then the new ring: alice kept,
+	// carol rotated, dave gone.
+	v1 := filepath.Join(dir, "ring-v1.json")
+	writeClientsFile(t, v1, alice, carol, dave)
+	v2 := filepath.Join(dir, "ring-v2.json")
+	writeClientsFile(t, v2, alice, rotCarol)
+	newRing, err := auth.LoadKeyRing(v2)
+	if err != nil {
+		t.Fatalf("load ring v2: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	// The holder already presents the NEW generation: that is the state the
+	// W2a re-check observes for a session authenticated on the old snapshot.
+	r := w2TestRunner(t, ctx, v1)
+	r.keyRing.replace(newRing, v2, sha256HexFile(t, v2))
+
+	// Live sessions authenticated against the v1 generation.
+	a, c, d := &cancelFlag{fired: make(chan struct{})}, &cancelFlag{fired: make(chan struct{})}, &cancelFlag{fired: make(chan struct{})}
+	keptT, rotatedT := &fastCloser{}, &fastCloser{}
+	// dave is still mid-handshake: the conns seam holds his RAW socket.
+	davePeer, daveRaw := net.Pipe()
+	defer davePeer.Close()
+	r.track("sa", keptT)
+	r.track("sc", rotatedT)
+	r.track("sd", daveRaw)
+	r.trackEvictable("sa", "alice", identityPub(t, alice), a.cancel)
+	r.trackEvictable("sc", "carol", identityPub(t, carol), c.cancel)
+	r.trackEvictable("sd", "dave", identityPub(t, dave), d.cancel)
+
+	r.evictRemovedClients(newRing)
+
+	// Verdicts recorded on the hooks.
+	if got := r.evictReason("sa"); got != "" {
+		t.Errorf("retained-unchanged session got reason %q, want untouched", got)
+	}
+	if got := r.evictReason("sc"); got != "key rotated" {
+		t.Errorf("rotated session reason = %q, want %q", got, "key rotated")
+	}
+	if got := r.evictReason("sd"); got != "key removed from ring" {
+		t.Errorf("removed session reason = %q, want %q", got, "key removed from ring")
+	}
+	// Actions: alice untouched; carol cancelled and closed; dave cancelled
+	// and his RAW socket closed — his peer sees the socket death immediately.
+	time.Sleep(100 * time.Millisecond)
+	if keptT.count() != 0 || a.firedNow() {
+		t.Errorf("retained session was acted on: closes=%d cancelled=%v", keptT.count(), a.firedNow())
+	}
+	if !c.firedNow() || rotatedT.count() == 0 {
+		t.Errorf("rotated session not released: cancelled=%v closes=%d", c.firedNow(), rotatedT.count())
+	}
+	if !d.firedNow() {
+		t.Error("removed session's hook was not cancelled")
+	}
+	_ = davePeer.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if n, err := davePeer.Read(make([]byte, 1)); err == nil {
+		t.Errorf("evicted raw conn still open: read %d bytes, want a socket death", n)
+	}
+
+	// The same three verdicts from the W2a re-check, on fresh hooks. The
+	// retained one returns "" and acts on nothing.
+	ra := &cancelFlag{fired: make(chan struct{})}
+	rc := &cancelFlag{fired: make(chan struct{})}
+	rd := &cancelFlag{fired: make(chan struct{})}
+	keptT2, rotatedT2 := &fastCloser{}, &fastCloser{}
+	r.track("ra", keptT2)
+	r.track("rc", rotatedT2)
+	r.trackEvictable("ra", "alice", identityPub(t, alice), ra.cancel)
+	r.trackEvictable("rc", "carol", identityPub(t, carol), rc.cancel)
+	r.trackEvictable("rd", "dave", identityPub(t, dave), rd.cancel)
+	if got := r.recheckRingAfterRegister("ra", "alice", identityPub(t, alice)); got != "" {
+		t.Errorf("recheck retained verdict = %q, want empty", got)
+	}
+	if got := r.recheckRingAfterRegister("rc", "carol", identityPub(t, carol)); got != "key rotated" {
+		t.Errorf("recheck rotated verdict = %q, want %q", got, "key rotated")
+	}
+	if got := r.recheckRingAfterRegister("rd", "dave", identityPub(t, dave)); got != "key removed from ring" {
+		t.Errorf("recheck removed verdict = %q, want %q", got, "key removed from ring")
+	}
+	waitFor(t, time.Second, "the re-check evictions to release their transports", func() bool {
+		return rotatedT2.count() > 0
+	})
+	if keptT2.count() != 0 || ra.firedNow() {
+		t.Errorf("re-checked retained session was acted on: closes=%d cancelled=%v", keptT2.count(), ra.firedNow())
+	}
+	if !rc.firedNow() || !rd.firedNow() {
+		t.Error("re-check evictions did not cancel their hooks")
+	}
+}
