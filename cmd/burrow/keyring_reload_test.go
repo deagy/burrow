@@ -142,14 +142,17 @@ func TestKeyRingReloadSuccess(t *testing.T) {
 		return logHasLine(dstderr.String(), want)
 	})
 
-	// The document reports the bytes that were accepted.
-	snap := parseStatusDocument(t, dialStatusDocument(t, sock))
-	if snap.KeyRing == nil || snap.KeyRing.Path != clients || snap.KeyRing.Clients != 2 || snap.KeyRing.SHA256 != newSHA {
-		t.Errorf("keyring = %+v, want path=%s clients=2 sha256=%s", snap.KeyRing, clients, newSHA)
-	}
-	if len(snap.Sessions) != 1 || snap.Sessions[0].Client != "alice" || snap.Sessions[0].State != "active" {
-		t.Fatalf("sessions = %+v, want alice still active:\n%s", snap.Sessions, dstderr.String())
-	}
+	// The document reports the bytes that were accepted. Observation-gated
+	// (L5-8, SPEC-X X7): the accepted ring and the re-tracked live session
+	// land in the next snapshots at slightly different instants, so poll
+	// until both halves show instead of reading one snapshot and hoping.
+	var snap statusSnapshot
+	waitFor(t, 10*time.Second, "the accepted ring and alice's still-active row in the document", func() bool {
+		snap = parseStatusDocument(t, dialStatusDocument(t, sock))
+		return snap.KeyRing != nil && snap.KeyRing.Path == clients && snap.KeyRing.Clients == 2 &&
+			snap.KeyRing.SHA256 == newSHA &&
+			len(snap.Sessions) == 1 && snap.Sessions[0].Client == "alice" && snap.Sessions[0].State == "active"
+	})
 
 	// The old-ring packet session keeps running after the swap and its
 	// counters move: reload never drops a live session.

@@ -877,12 +877,20 @@ func TestStatusEndToEndStdio(t *testing.T) {
 		snap.KeyRing.SHA256 != sha256HexFile(t, clients) {
 		t.Errorf("keyring = %+v, want path=%s clients=1 sha256=%s", snap.KeyRing, clients, sha256HexFile(t, clients))
 	}
-	if snap.Clients != 1 {
-		t.Errorf("clients = %d, want 1", snap.Clients)
-	}
-	if len(snap.Sessions) != 1 {
-		t.Fatalf("sessions = %d, want 1:\ndaemon log:\n%s", len(snap.Sessions), dstderr.String())
-	}
+	// Observation gate (L5-8, SPEC-X X7): the dial reaches the document
+	// asynchronously, so poll until the tracked-client count and alice's
+	// active row are both visible instead of reading one snapshot and
+	// hoping the session was tracked yet; the assertions after this point
+	// run against the last document read.
+	waitFor(t, 10*time.Second, "alice's active row in the status document", func() bool {
+		jsonOut.Reset()
+		if err := runContext(context.Background(), []string{"status", sock, "--json"}, strings.NewReader(""), &jsonOut, io.Discard); err != nil {
+			return false
+		}
+		snap = parseStatusDocument(t, jsonOut.Bytes())
+		return snap.Clients == 1 && len(snap.Sessions) == 1 &&
+			snap.Sessions[0].Client == "alice" && snap.Sessions[0].State == "active"
+	})
 	row := snap.Sessions[0]
 	if row.Client != "alice" || row.Auth != "mlkem-1024" || row.Plane != "stdio" || row.State != "active" {
 		t.Errorf("session row = %+v, want alice/mlkem-1024/stdio/active", row)
@@ -962,10 +970,15 @@ func TestStatusEndToEndPacketCounters(t *testing.T) {
 		t.Fatalf("read record: %v", err)
 	}
 
-	snap := parseStatusDocument(t, dialStatusDocument(t, sock))
-	if len(snap.Sessions) != 1 {
-		t.Fatalf("sessions = %d, want 1:\n%s", len(snap.Sessions), dstderr.String())
-	}
+	// Observation gate (L5-8, SPEC-X X7): the freshly-opened session reaches
+	// the document asynchronously, so poll until alice's packet row shows
+	// instead of reading one snapshot and hoping.
+	var snap statusSnapshot
+	waitFor(t, 10*time.Second, "alice's packet row in the status document", func() bool {
+		snap = parseStatusDocument(t, dialStatusDocument(t, sock))
+		return len(snap.Sessions) == 1 && snap.Sessions[0].Client == "alice" &&
+			snap.Sessions[0].Plane == "packets"
+	})
 	row := snap.Sessions[0]
 	if row.Plane != "packets" || row.Client != "alice" {
 		t.Errorf("session row = %+v, want an alice packets row", row)
