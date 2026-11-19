@@ -71,7 +71,12 @@ func childFdIdentities(t *testing.T, extraFiles []*os.File) []childFdIdentity {
 	if _, err := exec.LookPath("stat"); err != nil {
 		t.Skipf("stat(1) unavailable, cannot compare descriptor targets: %v", err)
 	}
-	c := exec.Command("sh", "-c", `for f in /proc/self/fd/*; do stat -L -c "%n %d %i" "$f" 2>/dev/null; done`)
+	// `exit 0` because the loop's status is the LAST stat's status, and an
+	// entry the glob saw can be gone by the time stat runs (transient fds of
+	// the shell itself); a missing line only matters for the identity we
+	// grep for, and those (pipes 0-2, the ExtraFiles copy at 3) are stable
+	// for the child's whole life.
+	c := exec.Command("sh", "-c", `for f in /proc/self/fd/*; do stat -L -c "%n %d %i" "$f" 2>/dev/null; done; exit 0`)
 	c.ExtraFiles = extraFiles
 	out, err := c.Output()
 	if err != nil {
@@ -122,30 +127,35 @@ func TestW6dDeviceFdNotInheritedByChild(t *testing.T) {
 	dev := openReal(t, "bwr-inherit")
 	fd := int(dev.file.Fd())
 
-	// Positive control: dup(2) never sets CLOEXEC, and exec.Cmd clears it on
-	// ExtraFiles children anyway — so this target must show up in the child.
+	// Positive control: dup(2) never sets CLOEXEC — set it explicitly on the
+	// parent-side copy so it is NOT inherited itself — and hand the fd to
+	// exec.Cmd through ExtraFiles, which the child receives close-on-exec
+	// CLEARED (documented ExtraFiles semantics). Exactly one child entry
+	// must therefore carry the device identity: the ExtraFiles copy. The
+	// device fd's own entry is what a CLOEXEC failure would add.
 	inherited, err := syscall.Dup(fd)
 	if err != nil {
 		t.Fatalf("dup device fd: %v", err)
 	}
 	defer func() { _ = syscall.Close(inherited) }()
+	if _, _, e := syscall.RawSyscall(syscall.SYS_FCNTL, uintptr(inherited), uintptr(syscall.F_SETFD), uintptr(syscall.FD_CLOEXEC)); e != 0 {
+		t.Fatalf("set CLOEXEC on parent-side dup: %v", e)
+	}
 
 	identities := childFdIdentities(t, []*os.File{os.NewFile(uintptr(inherited), "dup-device")})
 
 	dev_, ino := fdTargetIdentity(t, fd)
-	var sawInherited bool
+	hits := 0
 	for _, id := range identities {
 		if id.dev == dev_ && id.ino == ino {
-			if strings.HasSuffix(id.path, "/"+strconv.Itoa(fd)) {
-				// Present at the device's own number in the child: the
-				// device fd itself leaked (O_CLOEXEC missing).
-				t.Errorf("device fd (dev %d ino %d) present in child at fd %s (O_CLOEXEC missing)", dev_, ino, id.path)
-			}
-			sawInherited = true
+			hits++
 		}
 	}
-	if !sawInherited {
-		t.Errorf("detector blind: the deliberately-inherited dup of the device (dev %d ino %d) was not found in the child", dev_, ino)
+	if hits == 0 {
+		t.Errorf("detector blind: the deliberately-inherited ExtraFiles dup of the device (dev %d ino %d) was not found in the child", dev_, ino)
+	}
+	if hits > 1 {
+		t.Errorf("device (dev %d ino %d) appears %d times in child, want 1 (the ExtraFiles copy only): the device fd itself leaked past O_CLOEXEC", dev_, ino, hits)
 	}
 }
 

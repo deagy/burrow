@@ -16,10 +16,12 @@ import (
 )
 
 // TestX5KeeperFdNotInheritedByChild opens a real device, splits it with
-// StopIO, and proves the keeper fd (a) carries O_CLOEXEC in its own
-// fdinfo and (b) is absent from a forked child's fd table by identity.
-// Observation gate: a deliberately CLOEXEC-free dup of the keeper passed
-// through ExtraFiles — real inheritance — must be found by the same scan.
+// StopIO, and proves the keeper fd (a) carries O_CLOEXEC in its own fdinfo
+// and (b) is absent from a forked child's fd table by identity.
+// Observation gate: a CLOEXEC-free dup handed to the child through
+// ExtraFiles — real inheritance — MUST be found by the same scan, and its
+// parent-side copy is CLOEXEC'd so the child's expected keeper-identity
+// count is exactly one; the keeper leaking through exec would make it two.
 func TestX5KeeperFdNotInheritedByChild(t *testing.T) {
 	dev := openReal(t, "b5x-keeper")
 	if err := dev.StopIO(); err != nil {
@@ -41,29 +43,23 @@ func TestX5KeeperFdNotInheritedByChild(t *testing.T) {
 		t.Fatalf("dup keeper fd: %v", err)
 	}
 	defer func() { _ = syscall.Close(inherited) }()
+	if _, _, e := syscall.RawSyscall(syscall.SYS_FCNTL, uintptr(inherited), uintptr(syscall.F_SETFD), uintptr(syscall.FD_CLOEXEC)); e != 0 {
+		t.Fatalf("set CLOEXEC on parent-side dup: %v", e)
+	}
 
 	identities := childFdIdentities(t, []*os.File{os.NewFile(uintptr(inherited), "dup-keeper")})
 
 	kdev, kino := fdTargetIdentity(t, keeper)
-	var saw bool
+	hits := 0
 	for _, id := range identities {
 		if id.dev == kdev && id.ino == kino {
-			saw = true
+			hits++
 		}
 	}
-	if !saw {
-		t.Errorf("detector blind: deliberately-inherited keeper dup (dev %d ino %d) not found in child", kdev, kino)
+	if hits == 0 {
+		t.Errorf("detector blind: the ExtraFiles dup of the keeper (dev %d ino %d) was not found in the child", kdev, kino)
 	}
-	// And the keeper itself must not be there: the child was forked while
-	// the keeper was open in this process, so any hit beyond the single
-	// positive-control entry is the keeper leaking through exec.
-	n := 0
-	for _, id := range identities {
-		if id.dev == kdev && id.ino == kino {
-			n++
-		}
-	}
-	if n > 1 {
-		t.Errorf("keeper identity appears %d times in child, want exactly 1 (the ExtraFiles positive control)", n)
+	if hits > 1 {
+		t.Errorf("keeper identity appears %d times in child, want 1 (the ExtraFiles copy only): the keeper itself leaked past O_CLOEXEC", hits)
 	}
 }
