@@ -662,11 +662,13 @@ func (c *Conn) startControlPump() {
 // half-closed session rides — L1-6, REVIEW-X-2026-11-19, retires the pump and
 // stops answering keepalives otherwise) and a DATA frame the peer sends after
 // we declared the stream finished (dropped: the sticky io.EOF is the
-// contract). It exits when the transport actually closes, and a transport
-// death publishes that close (CloseTransport) so a Rekey parked on REPLY
-// wakes on transportDone instead of burning its deadline; after that a
-// caller's Read resumes under readMu and keeps returning the sticky terminal
-// status.
+// contract). It exits when the transport actually closes; the close itself is
+// published by whoever killed the session (or by the host's Close), never by
+// the pump — a peer closing the socket after its EOF frame is the normal end
+// of a half-closed session and must not turn the host's own Close into a
+// transport-death close (pinned packet-plane close line, L1-6 review fix);
+// after the pump exits a caller's Read resumes under readMu and keeps
+// returning the sticky terminal status.
 func (c *Conn) controlPump() {
 	c.readMu.Lock()
 	defer c.readMu.Unlock()
@@ -685,9 +687,13 @@ func (c *Conn) controlPump() {
 			// a timer, not an error. Retry the read.
 			continue
 		default:
-			if terminalTransportDeath(err) {
-				_ = c.CloseTransport()
-			}
+			// Death ends the pump silently, exactly as before: a client that
+			// sent its EOF frame and then closed the socket is the NORMAL
+			// end of a post-EOF pump, and closing the transport from here
+			// would flip the host's own Close() to ErrTransportClosed and
+			// append an err= field the pinned packet-plane close line does
+			// not allow. Violent deaths still die through kill, which owns
+			// the publish.
 			return
 		}
 	}
