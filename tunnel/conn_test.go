@@ -1323,8 +1323,11 @@ func TestNewConnWithPolicy(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewConnWithPolicy: %v", err)
 	}
-	if c.cipher.Name() != "aesgcm" {
-		t.Fatalf("cipher name = %q, want aesgcm", c.cipher.Name())
+	if c.cipherName != "aesgcm" {
+		t.Fatalf("cipher name = %q, want aesgcm", c.cipherName)
+	}
+	if c.policyName != "aesgcm" {
+		t.Fatalf("pinned registry key = %q, want aesgcm", c.policyName)
 	}
 	if c.frameOverhead != aeadOverhead {
 		t.Fatalf("cached overhead = %d, want %d", c.frameOverhead, aeadOverhead)
@@ -1333,8 +1336,10 @@ func TestNewConnWithPolicy(t *testing.T) {
 		t.Fatalf("handshake seed = %q, want %q", c.seed, seed)
 	}
 	// The cipher must be derived from the same seed: a fresh cipher with that
-	// seed decrypts what this Conn's cipher encrypts.
-	ct, err := c.cipher.Encrypt([]byte("seed-coupling"), nil)
+	// seed decrypts what this Conn's session cipher encrypts. At construction
+	// the session cipher is the epoch-0 receive cipher; the Conn keeps no
+	// separate epoch-0 reference.
+	ct, err := c.recvCipher.Encrypt([]byte("seed-coupling"), nil)
 	if err != nil {
 		t.Fatalf("Encrypt: %v", err)
 	}

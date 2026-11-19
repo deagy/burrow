@@ -164,25 +164,40 @@ func (c *Conn) markRecv() {
 	c.statsMu.Unlock()
 }
 
-// countFrameSealed / countFrameOpened advance the per-key frame counter on
-// every frame sealed or opened under the current keys, including control
-// frames (conservative against the nonce birthday bound).
+// countFrameSealed / countFrameOpened advance the per-key frame counter of the
+// direction that touched the wire: seals count against the send window, opens
+// against the receive window. Every frame counts, including control frames
+// (conservative against the nonce birthday bound), and the nonce space is
+// per-direction — each direction gets its own key on rekey — so a shared
+// counter both over- and under-bills whichever direction it resets last (M6).
 func (c *Conn) countFrameSealed() {
 	c.statsMu.Lock()
-	c.framesSinceKey++
+	c.framesSealedSinceKey++
 	c.statsMu.Unlock()
 }
 
 func (c *Conn) countFrameOpened() {
 	c.statsMu.Lock()
-	c.framesSinceKey++
+	c.framesOpenedSinceKey++
 	c.statsMu.Unlock()
 }
 
-// resetKeyStats starts a fresh key window at each completed rekey.
-func (c *Conn) resetKeyStats() {
+// resetSendKeyStats / resetRecvKeyStats start a fresh key window for ONE
+// direction, at that direction's own cipher switch point. The two directions
+// switch at different instants during one exchange (and the two peers switch
+// at different instants too), so a single reset at the end of the exchange
+// wiped the counts of frames already sealed or opened under the new key (M6).
+// lastKeyChange tracks the most recent switch of either direction.
+func (c *Conn) resetSendKeyStats() {
 	c.statsMu.Lock()
-	c.framesSinceKey = 0
+	c.framesSealedSinceKey = 0
+	c.lastKeyChange = time.Now()
+	c.statsMu.Unlock()
+}
+
+func (c *Conn) resetRecvKeyStats() {
+	c.statsMu.Lock()
+	c.framesOpenedSinceKey = 0
 	c.lastKeyChange = time.Now()
 	c.statsMu.Unlock()
 }
@@ -342,13 +357,36 @@ func (c *Conn) LastKeyChange() time.Time {
 	return c.lastKeyChange
 }
 
-// FramesSinceKey counts frames sealed AND opened under the current keys. The
-// CLI forces a rekey past 1<<28 (conservative against the ~2^32 random-96-bit
-// nonce birthday bound of aesgcm).
+// FramesSinceKey counts frames sealed AND opened under the current keys — the
+// conservative view the CLI's volume policy rides: it forces a rekey past
+// 1<<28 (against the ~2^32 random-96-bit nonce birthday bound of aesgcm), and
+// a sum can only pass that limit after every single direction has, so the
+// policy fires no later than the busiest direction requires. The per-direction
+// windows are exposed separately below, because the nonce space itself is
+// per-direction and only those counters attribute usage to the right key.
 func (c *Conn) FramesSinceKey() uint64 {
 	c.statsMu.Lock()
 	defer c.statsMu.Unlock()
-	return c.framesSinceKey
+	return c.framesSealedSinceKey + c.framesOpenedSinceKey
+}
+
+// FramesSealedSinceKey counts frames this side sealed (encrypted and sent)
+// under the key its send path currently uses; the window restarts the moment
+// the send cipher switches, which during a rekey is before the exchange
+// finishes.
+func (c *Conn) FramesSealedSinceKey() uint64 {
+	c.statsMu.Lock()
+	defer c.statsMu.Unlock()
+	return c.framesSealedSinceKey
+}
+
+// FramesOpenedSinceKey counts frames this side opened (received and decrypted)
+// under the key its receive path currently uses; the window restarts when the
+// receive cipher adopts the new key.
+func (c *Conn) FramesOpenedSinceKey() uint64 {
+	c.statsMu.Lock()
+	defer c.statsMu.Unlock()
+	return c.framesOpenedSinceKey
 }
 
 // LastActivity reports the last time any frame of any opcode was RECEIVED,
@@ -532,6 +570,10 @@ func (c *Conn) Rekey(ctx context.Context) error {
 	// while CONFIRM was in flight, the exchange is dead and nothing is
 	// published on top of the kill.
 	c.sendCipher = sendNew
+	// The send window restarts with this switch, not at the end of the
+	// exchange: frames sealed from here on are new-key frames and must be
+	// billed to the new key (M6).
+	c.resetSendKeyStats()
 	c.rekeyMu.Lock()
 	st.done = true
 	if c.rekeyCtx == st {
@@ -540,7 +582,6 @@ func (c *Conn) Rekey(ctx context.Context) error {
 		c.rekeyCtx = nil
 	}
 	c.rekeyMu.Unlock()
-	c.resetKeyStats()
 
 	zeroize(st.newSeed, proofKey)
 	st.newSeed = nil
@@ -707,6 +748,10 @@ func (c *Conn) handleRekeyInit(pt []byte) error {
 		werr := c.writeControl(opRekey, replyMsg)
 		if werr == nil {
 			c.sendCipher = sendNew
+			// The responder's send window starts at ITS switch, inside this
+			// writeMu window, so every frame sealed after the REPLY is billed
+			// to the new key while CONFIRM is still in flight (M6).
+			c.resetSendKeyStats()
 		}
 		c.writeMu.Unlock()
 		if werr == nil {
@@ -803,7 +848,10 @@ func (c *Conn) handleRekeyReply(pt []byte) error {
 	}
 	// Recv switch point for the initiator: the peer switched send right
 	// before its REPLY... after REPLY, frames arrive under the peer's new key.
+	// The receive window restarts here so those frames are billed to the new
+	// key even though the exchange is still finishing (M6).
 	c.recvCipher = recvNew
+	c.resetRecvKeyStats()
 	zeroize(sharedSecret, proofKey)
 
 	// Publish the material for the Rekey goroutine, then signal: the channel
@@ -863,11 +911,13 @@ func (c *Conn) handleRekeyConfirm(pt []byte) error {
 	// after its CONFIRM seals under the new key, and CONFIRM itself was the
 	// initiator's last old-key frame, so adopting here is exact. The epoch
 	// publish rides the same critical section as the claim, so a stale
-	// exchange can never publish (W4b/M7).
+	// exchange can never publish (W4b/M7). The receive window restarts with
+	// this adoption: CONFIRM opened under the old key and is not billed to
+	// the new one, while frames after it are (M6).
 	c.recvCipher = st.newCipher
 	c.rekeyEpoch = newEpoch
 	c.rekeyMu.Unlock()
-	c.resetKeyStats()
+	c.resetRecvKeyStats()
 	zeroizeRekeySt(st)
 	return nil
 }

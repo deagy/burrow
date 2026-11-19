@@ -90,12 +90,19 @@ const (
 
 // Conn is an encrypted, framed connection over any io.ReadWriter.
 type Conn struct {
-	// handshakeMu serializes Handshake against data reads/writes. Handshake
-	// takes it first, then both direction mutexes; Read, Write, and CloseWrite
-	// take their own direction mutex first and handshakeMu only briefly for
-	// the handoff. A data operation therefore never holds handshakeMu while
-	// blocked on a direction mutex, which keeps every handshakeMu wait bounded
-	// even when a send parks on a synchronous transport.
+	// handshakeMu serializes Handshake against data reads/writes. One order
+	// rules every lock on this Conn: handshakeMu, then readMu, then writeMu.
+	// Handshake takes all three in that order and holds the direction mutexes
+	// across the exchange, so no frame can interleave with the handshake's
+	// name/nonce/MAC fields. Read, Write, and CloseWrite acquire handshakeMu
+	// only briefly and ALWAYS BEFORE their direction mutex, so a data
+	// operation never holds a direction mutex while waiting for handshakeMu —
+	// the inversion that used to sit here (direction first, handshakeMu
+	// second) put a Read holding readMu against a Handshake holding
+	// handshakeMu, and that cycle is a permanent deadlock (W4e/H9). Because
+	// the brief handoff never happens under a direction lock, every
+	// handshakeMu wait stays bounded even when a send parks on a synchronous
+	// transport.
 	handshakeMu sync.Mutex
 	// readMu guards Read/readFrame; writeMu guards Write/Close. Splitting them
 	// lets Read and Write on the same Conn proceed concurrently: bufio.ReadWriter
@@ -107,7 +114,7 @@ type Conn struct {
 	configMu         sync.RWMutex // guards seed and timeout configuration
 	raw              io.ReadWriter
 	rw               *bufio.ReadWriter
-	cipher           Cipher // original session cipher; its Name() is the handshake identity and never changes across rekeys
+	cipherName       string // handshake identity, captured at construction; never changes across rekeys and no cipher object is retained for it
 	sendCipher       Cipher // seals frames; read/mutated only by the goroutine holding writeMu
 	recvCipher       Cipher // opens frames; read/mutated only by the reader goroutine under readMu
 	maxFrame         int
@@ -161,18 +168,26 @@ type Conn struct {
 	// --- Phase P lifecycle state (rekey + keepalive) ---
 
 	// policy and policyName let rekey rebuild a session cipher via
-	// Policy.MakeFor with the same name and role. policy may be nil for a Conn
+	// Policy.MakeFor with the same role. policyName is the REGISTRY KEY the
+	// session was built with, pinned at construction: a registered constructor
+	// may return a cipher whose Name() differs from its key (the registry
+	// allows aliases), and rekey that resolves through Name() would silently
+	// swap the implementation mid-session (M8). policy may be nil for a Conn
 	// built with the low-level NewConn; rekey then falls back to NewPolicy()
-	// (built-in policies only).
+	// (built-in policies only) with the epoch-0 cipher's own name.
 	policy     *Policy
 	policyName string
 
 	// statsMu guards the frame/key counters below. They are touched by both
-	// the reader goroutine (opens, lastRecv) and writers (seals).
-	statsMu        sync.Mutex
-	framesSinceKey uint64
-	lastRecv       time.Time
-	lastKeyChange  time.Time
+	// the reader goroutine (opens, lastRecv) and writers (seals), and are
+	// counted PER DIRECTION: each direction switches to the new key at its own
+	// moment during a rekey, so one shared counter would bill (or erase)
+	// frames against the wrong key window (M6).
+	statsMu              sync.Mutex
+	framesSealedSinceKey uint64
+	framesOpenedSinceKey uint64
+	lastRecv             time.Time
+	lastKeyChange        time.Time
 
 	// rekeyMu guards the rekey state machine and the exported lifecycle
 	// accessors. It never serializes frame I/O; the cipher switch points
@@ -235,9 +250,9 @@ func NewConn(rw io.ReadWriter, cipher Cipher, isClient bool) (*Conn, error) {
 	conn := &Conn{
 		raw:              rw,
 		rw:               bufio.NewReadWriter(bufio.NewReader(rw), bufio.NewWriter(rw)),
-		cipher:           cipher,
 		sendCipher:       cipher,
 		recvCipher:       cipher,
+		cipherName:       cipher.Name(),
 		policyName:       cipher.Name(),
 		maxFrame:         maxFrame,
 		isClient:         isClient,
@@ -472,6 +487,11 @@ func NewConnWithPolicy(rw io.ReadWriter, policy *Policy, name string, seed []byt
 		return nil, err
 	}
 	c.policy = policy
+	// Pin the REGISTRY KEY, not cipher.Name(): an alias registered under one
+	// key may build a cipher that reports another name, and rekey must rebuild
+	// through this exact key so the session keeps the constructor it started
+	// with (M8). The handshake identity stays the cipher's own Name().
+	c.policyName = name
 	c.SetSeed(seed)
 	return c, nil
 }
@@ -484,15 +504,17 @@ func NewConnWithPolicy(rw io.ReadWriter, policy *Policy, name string, seed []byt
 // frame was seen, a background pump keeps reading and dispatching control
 // frames until the transport closes, so a half-closed session stays alive.
 func (c *Conn) Read(p []byte) (int, error) {
-	// The direction mutex is acquired BEFORE handshakeMu: Handshake takes
-	// handshakeMu and then the direction mutexes, so a handshake queues
-	// behind an in-flight frame, and a data op holds handshakeMu only for
-	// this handoff — never while waiting for readMu. That bound matters on a
-	// synchronous transport: a data writer parked on writeMu must not be
-	// able to hold handshakeMu and starve the reader that would drain it.
-	c.readMu.Lock()
+	// Admission happens BEFORE the direction mutex, in the Conn's single lock
+	// order (handshakeMu → readMu → writeMu): a data op never holds a
+	// direction lock while waiting for handshakeMu, so a handshake queued
+	// behind an in-flight frame and a frame queued behind a handshake cannot
+	// deadlock against each other (W4e/H9). The exchange still holds both
+	// direction locks end to end, so a frame that passes admission here can
+	// only reach the wire after the handshake has released them — no frame
+	// ever interleaves with the handshake's fields.
 	c.handshakeMu.Lock()
 	c.handshakeMu.Unlock()
+	c.readMu.Lock()
 	defer c.readMu.Unlock()
 	c.markUserTraffic()
 	if len(c.buf) == 0 {
@@ -751,12 +773,13 @@ func (c *Conn) answerPing() {
 
 // Write implements io.Writer: it encrypts p and writes one frame.
 func (c *Conn) Write(p []byte) (int, error) {
-	// Same lock order as Read: writeMu first, handshakeMu only for the
-	// handoff, so a writer queued behind a long send (e.g. Rekey's frame
-	// window) never holds handshakeMu and starves the reader.
-	c.writeMu.Lock()
+	// Same single lock order as Read: handshakeMu first (brief handoff), then
+	// writeMu. A writer queued behind a long send therefore never holds
+	// handshakeMu while waiting for writeMu, which is what used to deadlock it
+	// against an in-flight Handshake (W4e/H9).
 	c.handshakeMu.Lock()
 	c.handshakeMu.Unlock()
+	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
 	c.markUserTraffic()
 	if err := c.fatal(); err != nil {
@@ -808,9 +831,11 @@ func (c *Conn) Write(p []byte) (int, error) {
 // CloseWrite signals end-of-stream to the peer (tunnel-layer EOF) without
 // closing the transport, so this side can keep reading. It is idempotent.
 func (c *Conn) CloseWrite() error {
-	c.writeMu.Lock()
+	// Handshake admission before the direction lock, as in Read and Write
+	// (single order handshakeMu → writeMu).
 	c.handshakeMu.Lock()
 	c.handshakeMu.Unlock()
+	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
 	if c.isClosed() {
 		if c.closeSent && c.closeErr == nil {
@@ -880,6 +905,14 @@ func (c *Conn) writeControlEOF() error {
 	frame = append(frame, ct...)
 
 	n, werr := c.raw.Write(frame)
+	if n > 0 {
+		// The EOF frame consumed a nonce under the live key, so it belongs to
+		// the current key window (M6: the EOF path used to bypass the seal
+		// counter entirely). It is counted here — the only place the frame is
+		// emitted — and CloseWrite's closeSent guard means the frame, and its
+		// count, exist exactly once per session.
+		c.countFrameSealed()
+	}
 	if n == len(frame) {
 		// The full frame was emitted (even if the writer also reported an error),
 		// so the stream is at the frame boundary and retrying would duplicate it.
@@ -1010,7 +1043,7 @@ func (c *Conn) Handshake() error {
 		return err
 	}
 	if c.isClient {
-		if err := writeName(c.rw, c.cipher.Name()); err != nil {
+		if err := writeName(c.rw, c.cipherName); err != nil {
 			return err
 		}
 		nonce := make([]byte, nonceSize)
@@ -1020,7 +1053,7 @@ func (c *Conn) Handshake() error {
 		if _, err := c.rw.Write(nonce); err != nil {
 			return err
 		}
-		mac1 := hmacSHA256(key, macInput(c.cipher.Name(), nonce))
+		mac1 := hmacSHA256(key, macInput(c.cipherName, nonce))
 		if _, err := c.rw.Write(mac1); err != nil {
 			return err
 		}
@@ -1038,12 +1071,12 @@ func (c *Conn) Handshake() error {
 			return c.clientHandshakeFieldsFailure(key, mac1)
 		}
 		clientOK := hmac.Equal(mac2[:], hmacSHA256(key, mac2Input(mac1, serverName))) &&
-			serverName == c.cipher.Name()
+			serverName == c.cipherName
 		status := handshakeOK
 		if !clientOK {
 			status = handshakeFail
 		}
-		statusMAC := handshakeStatusMAC(key, status, c.cipher.Name(), serverName, mac1, mac2[:])
+		statusMAC := handshakeStatusMAC(key, status, c.cipherName, serverName, mac1, mac2[:])
 		if _, err := c.rw.Write([]byte{status}); err != nil {
 			return err
 		}
@@ -1062,7 +1095,7 @@ func (c *Conn) Handshake() error {
 			return c.clientHandshakeFinalFailure(key, mac1, status, statusMAC, mac2[:], serverName)
 		}
 		expectedFinalMAC := handshakeFinalMAC(key, final[0], status, statusMAC, mac1, mac2[:],
-			c.cipher.Name(), serverName)
+			c.cipherName, serverName)
 		finalOK := clientOK && final[0] == handshakeOK &&
 			hmac.Equal(finalMAC[:], expectedFinalMAC)
 		ack := handshakeOK
@@ -1070,7 +1103,7 @@ func (c *Conn) Handshake() error {
 			ack = handshakeFail
 		}
 		ackMAC := handshakeAckMAC(key, ack, finalMAC[:], statusMAC, mac1, mac2[:],
-			c.cipher.Name(), serverName)
+			c.cipherName, serverName)
 		if _, err := c.rw.Write([]byte{ack}); err != nil {
 			return err
 		}
@@ -1101,8 +1134,8 @@ func (c *Conn) Handshake() error {
 	}
 	// Write the server's policy name and mac2 BEFORE checking the client: the
 	// client is blocked reading them, so both ends can report ErrHandshake.
-	mac2 := hmacSHA256(key, mac2Input(mac1[:], c.cipher.Name()))
-	if err := writeName(c.rw, c.cipher.Name()); err != nil {
+	mac2 := hmacSHA256(key, mac2Input(mac1[:], c.cipherName))
+	if err := writeName(c.rw, c.cipherName); err != nil {
 		return err
 	}
 	if _, err := c.rw.Write(mac2); err != nil {
@@ -1121,16 +1154,16 @@ func (c *Conn) Handshake() error {
 		return fmt.Errorf("%w: %v", ErrHandshake, err)
 	}
 	serverOK := hmac.Equal(hmacSHA256(key, macInput(name, nonce[:])), mac1[:]) &&
-		name == c.cipher.Name()
+		name == c.cipherName
 	statusOK := hmac.Equal(clientStatusMAC[:], handshakeStatusMAC(key, clientStatus[0],
-		name, c.cipher.Name(), mac1[:], mac2))
+		name, c.cipherName, mac1[:], mac2))
 	finalOK := serverOK && clientStatus[0] == handshakeOK && statusOK
 	final := handshakeOK
 	if !finalOK {
 		final = handshakeFail
 	}
 	finalMAC := handshakeFinalMAC(key, final, clientStatus[0], clientStatusMAC[:],
-		mac1[:], mac2, name, c.cipher.Name())
+		mac1[:], mac2, name, c.cipherName)
 	if _, err := c.rw.Write([]byte{final}); err != nil {
 		return err
 	}
@@ -1152,7 +1185,7 @@ func (c *Conn) Handshake() error {
 	}
 	ackOK := ack[0] == handshakeOK &&
 		hmac.Equal(ackMAC[:], handshakeAckMAC(key, ack[0], finalMAC,
-			clientStatusMAC[:], mac1[:], mac2, name, c.cipher.Name()))
+			clientStatusMAC[:], mac1[:], mac2, name, c.cipherName))
 	if !finalOK || !ackOK {
 		return ErrHandshake
 	}
@@ -1165,7 +1198,7 @@ func (c *Conn) Handshake() error {
 // and sends a failure ack so the server is not left waiting on a status write.
 func (c *Conn) clientHandshakeFieldsFailure(key, mac1 []byte) error {
 	status := handshakeFail
-	statusMAC := handshakeStatusMAC(key, status, c.cipher.Name(), "", mac1, nil)
+	statusMAC := handshakeStatusMAC(key, status, c.cipherName, "", mac1, nil)
 	if _, err := c.rw.Write([]byte{status}); err != nil {
 		return err
 	}
@@ -1185,7 +1218,7 @@ func (c *Conn) clientHandshakeFieldsFailure(key, mac1 []byte) error {
 	}
 	ack := handshakeFail
 	ackMAC := handshakeAckMAC(key, ack, finalMAC[:], statusMAC, mac1, nil,
-		c.cipher.Name(), "")
+		c.cipherName, "")
 	if _, err := c.rw.Write([]byte{ack}); err != nil {
 		return err
 	}
@@ -1204,7 +1237,7 @@ func (c *Conn) clientHandshakeFinalFailure(key, mac1 []byte, status byte, status
 	serverName string) error {
 	ack := handshakeFail
 	ackMAC := handshakeAckMAC(key, ack, nil, statusMAC, mac1, mac2,
-		c.cipher.Name(), serverName)
+		c.cipherName, serverName)
 	if _, err := c.rw.Write([]byte{ack}); err != nil {
 		return err
 	}
@@ -1222,7 +1255,7 @@ func (c *Conn) clientHandshakeFinalFailure(key, mac1 []byte, status byte, status
 // truncated client handshake does not leave the peer blocked on a generic
 // io.ReadWriter. The returned error is ErrHandshake wrapped with the read cause.
 func (c *Conn) serverHandshakeFailure(key []byte, cause error) error {
-	serverName := c.cipher.Name()
+	serverName := c.cipherName
 	mac2 := hmacSHA256(key, mac2Input(nil, serverName))
 	if err := writeName(c.rw, serverName); err != nil {
 		return fmt.Errorf("%w: %v", ErrHandshake, err)
@@ -1398,12 +1431,12 @@ func (c *Conn) boundedDrain(n int64) error {
 // seed); otp and aesgcm require a non-empty seed and use a domain-separated
 // derivation so the MAC key is independent of the OTP pads and AES key.
 func (c *Conn) handshakeKey() ([]byte, error) {
-	if c.cipher.Name() == "plain" {
+	if c.cipherName == "plain" {
 		return make([]byte, macSize), nil
 	}
 	seed := c.seedValue()
 	if len(seed) == 0 {
-		return nil, fmt.Errorf("tunnel: handshake needs a seed for policy %q", c.cipher.Name())
+		return nil, fmt.Errorf("tunnel: handshake needs a seed for policy %q", c.cipherName)
 	}
 	return expand.ExpandWithInfo(seed, []byte(handshakeInfo), macSize)
 }
