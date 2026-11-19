@@ -256,7 +256,7 @@ func TestListenPoolBinding(t *testing.T) {
 }
 
 // TestListenPoolClosesUnused proves the listeners that did not accept the session
-// are closed, so every pool address can be bound again.
+// are closed, so no pool address is still being listened on.
 func TestListenPoolClosesUnused(t *testing.T) {
 	addrs := poolFreeAddresses(t, 3)
 	ctx := context.Background()
@@ -284,13 +284,7 @@ func TestListenPoolClosesUnused(t *testing.T) {
 	handshake(t, client, server)
 
 	for _, addr := range addrs {
-		ln, err := net.Listen("tcp", addr)
-		if err != nil {
-			t.Fatalf("pool listener still bound at %s: %v", addr, err)
-		}
-		if err := ln.Close(); err != nil {
-			t.Fatalf("close rebind listener %s: %v", addr, err)
-		}
+		requireListenerClosed(t, addr)
 	}
 }
 

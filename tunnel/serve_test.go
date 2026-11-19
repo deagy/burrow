@@ -6,6 +6,7 @@ import (
 	"io"
 	"log"
 	"net"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -22,6 +23,13 @@ const (
 	// it stolen by another test binary running in parallel, and a test that
 	// assumes a probed port stays dead is then broken by an unrelated
 	// process. A private range keeps the serve tests deterministic.
+	//
+	// "Private" means private to this suite, not to the host: another run of
+	// the same suite (a gate worktree, a parallel CI job on a shared runner)
+	// walks these same hundred ports, so no test may treat a leased number as
+	// exclusive to its own process. servePortCounter spreads concurrent runs
+	// apart, and requireListenerClosed proves a listener was released without
+	// needing the number to be unclaimed.
 	servePortBase = 20000
 	// servePortCount is how many ports the private range holds.
 	servePortCount = 100
@@ -35,7 +43,14 @@ const (
 // concurrently and TestServePoolCancellationClosesEveryAcceptedConn failed
 // with "listen tcp 127.0.0.1:20000: bind: address already in use". The
 // counter is the same allocation pattern cmd/burrow's reserveAddr uses.
-var servePortCounter int32
+//
+// The walk starts at a per-process offset rather than at the base because the
+// range is not exclusive to this binary: every other run of this suite on the
+// host (a gate worktree, a parallel CI job sharing the runner's namespace)
+// walks the same hundred ports from its own counter. Two binaries that both
+// start at servePortBase+1 track each other port for port and collide on every
+// round; a PID-derived offset makes them interleave instead.
+var servePortCounter = int32(os.Getpid() % servePortCount)
 
 // serveFreeAddresses returns n distinct free addresses from the private port
 // range. Each address is probed with a listener that is closed immediately so
@@ -50,7 +65,8 @@ func serveFreeAddresses(t *testing.T, n int) []string {
 				t.Fatalf("no free address in the private port range %d-%d after %d calls",
 					servePortBase, servePortBase+servePortCount-1, len(addrs))
 			}
-			port := servePortBase + int(atomic.AddInt32(&servePortCounter, 1)%int32(servePortCount))
+			leaseIndex := atomic.AddInt32(&servePortCounter, 1)
+			port := servePortBase + int(leaseIndex%int32(servePortCount))
 			addr = net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
 			ln, err := net.Listen("tcp", addr)
 			if err != nil {
@@ -61,6 +77,7 @@ func serveFreeAddresses(t *testing.T, n int) []string {
 			if err := ln.Close(); err != nil {
 				t.Fatalf("close probe listener %s: %v", addr, err)
 			}
+			recordLease(addr, leaseIndex, t.Name())
 			break
 		}
 		// Brief pause so a departing socket is out of the way before the
@@ -277,12 +294,8 @@ func TestServeContextCancel(t *testing.T) {
 		t.Fatalf("ServeContext did not return promptly after cancellation")
 	}
 
-	// The listener must be closed, so the address can be bound again.
-	ln, err := net.Listen("tcp", addr)
-	if err != nil {
-		t.Fatalf("listener still bound at %s after cancel: %v", addr, err)
-	}
-	_ = ln.Close()
+	// The listener must be closed.
+	requireListenerClosed(t, addr)
 }
 
 // TestServePoolContextRepeatedSessions serves three sequential sessions on a
@@ -347,13 +360,9 @@ func TestServePoolContextRepeatedSessions(t *testing.T) {
 		t.Fatalf("ServePoolContext did not return after cancellation")
 	}
 
-	// After the shutdown every listener is closed and the address is free.
+	// After the shutdown every listener is closed.
 	for _, addr := range addrs {
-		ln, err := net.Listen("tcp", addr)
-		if err != nil {
-			t.Fatalf("pool listener still bound at %s after cancel: %v", addr, err)
-		}
-		_ = ln.Close()
+		requireListenerClosed(t, addr)
 	}
 }
 

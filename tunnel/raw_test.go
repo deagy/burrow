@@ -183,12 +183,8 @@ func TestServeRawContextCancel(t *testing.T) {
 		t.Fatalf("ServeRawContext did not return promptly after cancellation")
 	}
 
-	// The listener must be closed, so the address can be bound again.
-	ln, err := net.Listen("tcp", addr)
-	if err != nil {
-		t.Fatalf("raw listener still bound at %s after cancel: %v", addr, err)
-	}
-	_ = ln.Close()
+	// The listener must be closed.
+	requireListenerClosed(t, addr)
 }
 
 // TestServeRawPoolContextRepeated serves repeated sessions on a two-member pool
@@ -247,13 +243,9 @@ func TestServeRawPoolContextRepeated(t *testing.T) {
 		t.Fatalf("ServeRawPoolContext did not return after cancellation")
 	}
 
-	// After shutdown every listener is closed and the address is free.
+	// After shutdown every listener is closed.
 	for _, addr := range addrs {
-		ln, err := net.Listen("tcp", addr)
-		if err != nil {
-			t.Fatalf("raw pool listener still bound at %s after cancel: %v", addr, err)
-		}
-		_ = ln.Close()
+		requireListenerClosed(t, addr)
 	}
 }
 
