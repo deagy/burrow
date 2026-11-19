@@ -442,10 +442,12 @@ var (
 	}
 	// tunnelKeys is the shared [Tunnel] section key set (D-W1): transport knobs
 	// that are identical on a client (dial) and a server (serve) conf. It holds
-	// only WriteTimeout today — the per-frame write deadline that --write-timeout
-	// already sets on the flag path, now reachable from conf.
+	// WriteTimeout (D-W1) — the per-frame write deadline that --write-timeout
+	// already sets on the flag path, now reachable from conf — and Reconnect
+	// (SPEC-Y Y1), the client-side reconnect budget --reconnect feeds.
 	tunnelKeys = map[string]bool{
 		"writetimeout": true,
+		"reconnect":    true,
 	}
 )
 
@@ -456,6 +458,11 @@ var (
 // --write-timeout feeds. The default stays 0: a bounded Close (W1a) removes the
 // hang regardless, so a finite write deadline remains an explicit operator
 // choice, not a silent policy change.
+//
+// Reconnect (SPEC-Y Y1) is parsed as an integer in 0..reconnectBudgetMax, the
+// same bound and the same default (0 = off) --reconnect carries. It is a client
+// key: serverConfFromSections refuses it on a [Daemon] conf rather than accept
+// a knob the listening side would ignore.
 func applyTunnelSection(path string, cs *confSections, shared *tunnelFlags) error {
 	tun, ok := cs.get("Tunnel")
 	if !ok {
@@ -469,6 +476,17 @@ func applyTunnelSection(path string, cs *confSections, shared *tunnelFlags) erro
 			return fmt.Errorf("conf: %s:%d: WriteTimeout %s", path, line, derr)
 		}
 		shared.writeTimeout = d
+	}
+	if k, ok := tun.get("Reconnect"); ok {
+		n, perr := strconv.Atoi(k.value)
+		if perr != nil {
+			return fmt.Errorf("conf: %s:%d: Reconnect %q: %w", path, k.line, k.value, perr)
+		}
+		if n < 0 || n > reconnectBudgetMax {
+			return fmt.Errorf("conf: %s:%d: Reconnect must be 0..%d, got %d", path, k.line, reconnectBudgetMax, n)
+		}
+		shared.reconnect = n
+		shared.reconnectSet = true
 	}
 	return nil
 }
@@ -717,6 +735,13 @@ func serverConfFromSections(path string, sections []*iniSection) (*serverConf, e
 	// Optional shared [Tunnel] section (D-W1: WriteTimeout).
 	if err := applyTunnelSection(path, cs, sc.shared); err != nil {
 		return nil, err
+	}
+	// Reconnect is a client key. The listening side is reconnected to, it never
+	// reconnects (SPEC-Y non-goals), so a [Daemon] conf that sets the key is
+	// refused rather than accepted inert — the same stance serve takes against
+	// --status-socket without --daemon.
+	if sc.shared.reconnectSet {
+		return nil, fmt.Errorf("conf: %s: [Tunnel] Reconnect is a client key; the listening side never reconnects", path)
 	}
 
 	if err := checkKeys(path, daemon, daemonKeys, "Daemon"); err != nil {

@@ -13,10 +13,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/deagy/burrow/packet"
 	"github.com/deagy/burrow/tunnel"
 )
 
@@ -184,11 +186,31 @@ func (l *clientLifecycle) Reason() string {
 // The reason wins because a lifecycle death closes the Conn itself and its
 // read error would otherwise classify as a local transport close; the
 // truncation check precedes the local-close rule so a peer that dies first is
-// still truthful when a cancel races in behind it. A local transport close
-// (V7) classifies clean without consulting ctx.Err(): ErrTransportClosed can
-// only come from our own teardown, and the teardown and this classification
-// race the cancellation itself, so sampling the signal here could flip the
-// exit class for the same end.
+// still truthful when a cancel races in behind it.
+//
+// What is left classifies clean only when every part of it is attributable to
+// intentional teardown (L3-5, REVIEW-X): our own transport close, a pump that
+// returned the cancellation it was waiting on, or a pump that hit an end this
+// process had already closed. Everything else is a failure the session
+// published on its own — a local input that stopped working, a stdout write
+// that could not be made — and it must survive a cancellation that merely
+// arrives afterwards, or a supervisor restarting on failure never sees the
+// failure it exists to react to. Before L3-5 a single teardown component in a
+// joined chain, or any cancellation at all, erased those independent failures
+// with it and the process exited 0.
+//
+// The split is therefore per PART of the end, not per chain: an end that names
+// a teardown cause at all is decomposed and only the parts teardown cannot
+// explain are reported, while an end that names none is reported whole (U3's
+// unclassified-forwarder-error class). The decomposition follows both error
+// shapes Go has — errors.Join, meaning "these happened separately", and a
+// wrapped chain, meaning "this failure has this cause" — because a session's
+// published failure rides inside either: the forwarder joins its own write
+// error with the close it attempted, and a frame decode rides the close as the
+// cause of a protocol error. A wrapper whose cause is teardown is teardown
+// itself ("protocol: length prefix: transport closed" is our close); a wrapper
+// whose cause is not ("write stdout: broken pipe") keeps its whole message, so
+// the operator still reads which direction failed.
 //
 // An empty clientID means the caller is a session that has no client identity
 // to name — a legacy one-shot stdio session, or a daemon session that reports
@@ -205,23 +227,80 @@ func clientSessionEnd(clientID string, reason string, ctxErr, ferr error, stderr
 		}
 		return fmt.Errorf("burrow: session ended state=truncated: %w", ferr)
 	}
-	// V7: a transport close in the end chain is always OUR OWN teardown —
-	// ErrTransportClosed is only ever produced by a local Close/CloseTransport
-	// (a peer's raw death reads back as ErrTruncated, and a policy death
-	// records a lifecycle reason, both checked above). Teardown races this
-	// classification: the pumps are woken by the same cancel that is still
-	// landing, so a ctx.Err() sample taken here can read nil even though the
-	// cancel caused the close. Classifying the self-caused end without
-	// consulting the signal removes the race deterministically: the error
-	// names its own cause. Truncation still outranks it (checked first), so
-	// a peer that died before the cancel stays truthful.
-	if errors.Is(ferr, tunnel.ErrTransportClosed) {
+	if !namesTeardown(ferr, ctxErr) {
+		return ferr
+	}
+	return teardownFreeParts(ferr, ctxErr)
+}
+
+// namesTeardown reports whether an end chain names a cause only this session's
+// own teardown — its close, its already-closed ends — or the cancellation the
+// caller reports, can produce.
+func namesTeardown(err, ctxErr error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, tunnel.ErrTransportClosed) {
+		return true
+	}
+	// V7, kept verbatim: ErrTransportClosed is only ever produced by a local
+	// Close/CloseTransport (a peer's raw death reads back as ErrTruncated,
+	// which the caller checks first, and a policy death records a lifecycle
+	// reason, checked before any of this), so a chain naming it needs no
+	// ctx.Err() sample at all — the teardown and this classification race the
+	// cancellation itself, and sampling the signal there could flip the exit
+	// class for the same end.
+	if ctxErr != nil && errors.Is(err, ctxErr) {
+		return true
+	}
+	return errors.Is(err, io.ErrClosedPipe) || errors.Is(err, net.ErrClosed)
+}
+
+// teardownFreeParts returns the parts of a teardown-touched end that teardown
+// cannot explain, joined, or nil when every part of it is its own teardown,
+// cancellation, or the noise either one produces.
+func teardownFreeParts(err, ctxErr error) error {
+	if err == nil {
 		return nil
 	}
-	if ctxErr != nil {
+	// errors.Join, or a multi-%w wrapper: both mean several errors share this
+	// node, and each is judged on its own.
+	if joined, ok := err.(interface{ Unwrap() []error }); ok {
+		var kept []error
+		for _, part := range joined.Unwrap() {
+			if k := teardownFreeParts(part, ctxErr); k != nil {
+				kept = append(kept, k)
+			}
+		}
+		return errors.Join(kept...)
+	}
+	if cause := errors.Unwrap(err); cause != nil {
+		// A wrapper is only as independent as its cause, and when the cause
+		// stands the wrapper stays whole: its text names the direction
+		// ("write stdout"), which is the half an operator needs.
+		if teardownFreeParts(cause, ctxErr) != nil {
+			return err
+		}
 		return nil
 	}
-	return ferr
+	// A leaf the chain's teardown explains.
+	if namesTeardown(err, ctxErr) {
+		return nil
+	}
+	// A packet protocol error inside a teardown-touched end is the frame
+	// decoder reading its own close land mid-frame (frame.go rides the close
+	// as its cause); on its own, with no teardown in the chain, the caller
+	// reports it whole as U3's unclassified class.
+	if errors.Is(err, packet.ErrProtocol) {
+		return nil
+	}
+	// A local end that reached its end of stream is teardown's footprint too:
+	// every close of a local end here is ours, and a peer's death never reads
+	// back as one (it is truncation, checked first).
+	if err == io.EOF || err == io.ErrUnexpectedEOF {
+		return nil
+	}
+	return err
 }
 
 func startClientLifecycle(ctx context.Context, cancel context.CancelFunc, c *tunnel.Conn, lf *lifecycleFlags, clientID string, logw io.Writer) *clientLifecycle {

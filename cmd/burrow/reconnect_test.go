@@ -1,0 +1,958 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"fmt"
+	"io"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+)
+
+// reconnect_test.go pins SPEC-Y's engine and policy surface: the §Y3 attempt
+// schedule (exponential, capped at 30 s, fully jittered from crypto/rand) and
+// the 600 s survival reset (AC-Y4), the three §Y6 log lines byte-exact with no
+// key material in them (AC-Y8, the unit half — the e2e half lands with the Y2
+// wiring lane), and the §Y1 policy surface (AC-Y2): the 0..1000 bound, the
+// [Tunnel] Reconnect conf key, the flag-vs-conf disagreement refusal, and the
+// refusal of --reconnect on paths that have no authenticated session to
+// reconnect.
+
+// fixedJitter is a deterministic jitter drawer for the schedule pins: it always
+// returns d, whatever the cap.
+func fixedJitter(d time.Duration) func(time.Duration) time.Duration {
+	return func(time.Duration) time.Duration { return d }
+}
+
+// halfJitter draws exactly half the cap: the midpoint of the full-jitter range.
+func halfJitter(max time.Duration) time.Duration { return max / 2 }
+
+// TestReconnectCapSchedule pins the un-jittered cap of SPEC-Y §Y3:
+// min(1s × 2^(k-1), 30s). The cap is monotonic in the attempt number and
+// saturates at the ceiling, which is what keeps a long failure loop honest about
+// how long it will wait without letting the shift overflow.
+func TestReconnectCapSchedule(t *testing.T) {
+	cases := []struct {
+		attempt int
+		want    time.Duration
+	}{
+		{1, time.Second},
+		{2, 2 * time.Second},
+		{3, 4 * time.Second},
+		{4, 8 * time.Second},
+		{5, 16 * time.Second},
+		{6, 30 * time.Second}, // 2^5 = 32s saturates at the 30s ceiling
+		{7, 30 * time.Second},
+		{64, 30 * time.Second},
+		{0, time.Second}, // defensive: a sub-1 attempt still waits a base interval
+		{-3, time.Second},
+	}
+	prev := time.Duration(-1)
+	for _, tc := range cases {
+		got := reconnectCap(tc.attempt)
+		if got != tc.want {
+			t.Errorf("reconnectCap(%d) = %s, want %s", tc.attempt, got, tc.want)
+		}
+		if tc.attempt >= 1 && prev >= 0 && got < prev {
+			t.Errorf("reconnectCap(%d) = %s went backwards from %s", tc.attempt, got, prev)
+		}
+		if tc.attempt >= 1 {
+			prev = got
+		}
+	}
+}
+
+// TestReconnectNextBackoffSchedule pins the charged schedule end to end: the
+// attempt counter advances one per failure, every returned delay sits inside the
+// cap for that attempt, and the counter counts consecutive failures only.
+func TestReconnectNextBackoffSchedule(t *testing.T) {
+	var log bytes.Buffer
+	p := newReconnectPolicy(6, &log).withJitter(halfJitter)
+
+	wantDelays := []time.Duration{
+		500 * time.Millisecond, // k=1: half of 1s
+		1 * time.Second,        // k=2: half of 2s
+		2 * time.Second,        // k=3: half of 4s
+		4 * time.Second,        // k=4: half of 8s
+		8 * time.Second,        // k=5: half of 16s
+		15 * time.Second,       // k=6: half of the 30s ceiling
+	}
+	for i, want := range wantDelays {
+		delay, attempt, ok := p.nextBackoff("truncated")
+		if !ok {
+			t.Fatalf("attempt %d was refused, budget 6 not yet spent", i+1)
+		}
+		if attempt != i+1 {
+			t.Errorf("attempt = %d, want %d", attempt, i+1)
+		}
+		if delay != want {
+			t.Errorf("attempt %d delay = %s, want %s", attempt, delay, want)
+		}
+		if cap := reconnectCap(attempt); delay < 0 || delay > cap {
+			t.Errorf("attempt %d delay %s outside [0, %s]", attempt, delay, cap)
+		}
+		if got := p.failures(); got != attempt {
+			t.Errorf("failures after attempt %d = %d, want %d", attempt, got, attempt)
+		}
+	}
+	// The budget is 6 consecutive attempts; the seventh is refused and named
+	// budget+1, so the exhausted line can report the attempt that will not run.
+	if _, attempt, ok := p.nextBackoff("connect-failed"); ok || attempt != 7 {
+		t.Errorf("exhausted nextBackoff = attempt %d, ok %v; want attempt 7, ok false", attempt, ok)
+	}
+	// One line per charged attempt, and nothing for the refusal.
+	if got := strings.Count(log.String(), "reconnect attempt="); got != 6 {
+		t.Errorf("attempt lines = %d, want 6:\n%s", got, log.String())
+	}
+}
+
+// TestReconnectDelayAlwaysInsideCap checks the bound over every attempt number
+// with a drawer that saturates the range, one that empties it, and one that
+// overshoots its bound (which must be clamped, not trusted).
+func TestReconnectDelayAlwaysInsideCap(t *testing.T) {
+	cases := []struct {
+		name   string
+		jitter func(time.Duration) time.Duration
+	}{
+		{"full range", func(max time.Duration) time.Duration { return max }},
+		{"zero", func(time.Duration) time.Duration { return 0 }},
+		{"negative", func(time.Duration) time.Duration { return -time.Second }},
+		{"overshoots the cap", func(max time.Duration) time.Duration { return max + time.Hour }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			for attempt := 1; attempt <= 12; attempt++ {
+				p := newReconnectPolicy(100, io.Discard).withJitter(tc.jitter)
+				var delay time.Duration
+				var ok bool
+				// Charge forward to the attempt under test.
+				for k := 1; k <= attempt; k++ {
+					var granted bool
+					delay, _, granted = p.nextBackoff("truncated")
+					if !granted {
+						t.Fatalf("attempt %d refused with budget 100", k)
+					}
+					ok = granted
+				}
+				if !ok {
+					t.Fatalf("attempt %d was not granted", attempt)
+				}
+				if cap := reconnectCap(attempt); delay < 0 || delay > cap {
+					t.Errorf("attempt %d delay = %s, want inside [0, %s]", attempt, delay, cap)
+				}
+				if delay != delay.Truncate(time.Millisecond) {
+					t.Errorf("attempt %d delay = %s is finer than the rendered millisecond precision", attempt, delay)
+				}
+			}
+		})
+	}
+}
+
+// TestReconnectCryptoJitter pins the production drawer's contract: a value in
+// [0, max] from crypto/rand at millisecond resolution that actually varies — a
+// drawer that always returned the cap would silently drop the jitter the spec
+// requires to de-synchronise a fleet of reconnecting clients.
+func TestReconnectCryptoJitter(t *testing.T) {
+	if got := cryptoJitter(0); got != 0 {
+		t.Errorf("cryptoJitter(0) = %s, want 0", got)
+	}
+	if got := cryptoJitter(-time.Second); got != 0 {
+		t.Errorf("cryptoJitter(-1s) = %s, want 0", got)
+	}
+	for _, max := range []time.Duration{time.Second, 16 * time.Second, 30 * time.Second} {
+		seen := map[time.Duration]bool{}
+		for i := 0; i < 200; i++ {
+			d := cryptoJitter(max)
+			if d < 0 || d > max {
+				t.Fatalf("cryptoJitter(%s) = %s, outside [0, %s]", max, d, max)
+			}
+			if d != d.Truncate(time.Millisecond) {
+				t.Fatalf("cryptoJitter(%s) = %s, want millisecond resolution", max, d)
+			}
+			seen[d] = true
+		}
+		if len(seen) < 2 {
+			t.Errorf("cryptoJitter(%s) returned the same value 200 times", max)
+		}
+	}
+}
+
+// TestCryptoJitterIsUniformOverTheWholeRange pins the shape of the production
+// draw: uniform over every millisecond bucket of 0..max inclusive, which is what
+// SPEC-Y §Y3's "full jitter" means. A biased drawer (say one that only ever
+// picked the extremes, or dropped the endpoints) fails here.
+func TestCryptoJitterIsUniformOverTheWholeRange(t *testing.T) {
+	const max = 10 * time.Millisecond
+	const draws = 40000
+	buckets := int(max/time.Millisecond) + 1
+	counts := map[time.Duration]int{}
+	for i := 0; i < draws; i++ {
+		counts[cryptoJitter(max)]++
+	}
+	if len(counts) != buckets {
+		t.Fatalf("draws landed in %d buckets, want all %d of 0..%dms", len(counts), buckets, max/time.Millisecond)
+	}
+	per := draws / buckets // ~3636 at these settings
+	for d, n := range counts {
+		if n < per/2 || n > per*2 {
+			t.Errorf("bucket %s got %d of %d draws, want roughly %d", d, n, draws, per)
+		}
+	}
+}
+
+// TestReconnectSurvivalReset pins AC-Y4's second half: a session that reached
+// the active state and stayed there at least 600 s clears the consecutive
+// failure counter; anything shorter leaves it alone. The clock is the injected
+// seam, so the pin is exact at the boundary.
+func TestReconnectSurvivalReset(t *testing.T) {
+	t0 := time.Date(2026, 11, 19, 12, 0, 0, 0, time.UTC)
+	cases := []struct {
+		name       string
+		active     bool // the session reached state=active at all
+		survived   time.Duration
+		wantReset  bool
+		wantFailed int
+	}{
+		{"599s active keeps the counter", true, 599 * time.Second, false, 2},
+		{"one nanosecond short keeps the counter", true, 600*time.Second - time.Nanosecond, false, 2},
+		{"600s active resets it", true, 600 * time.Second, true, 0},
+		{"1h active resets it", true, time.Hour, true, 0},
+		{"a session that never reached active keeps it", false, time.Hour, false, 2},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			now := t0
+			p := newReconnectPolicy(5, io.Discard).
+				withJitter(halfJitter).
+				withClock(func() time.Time { return now })
+
+			// Two charged failures first, so there is a counter to clear.
+			for i := 1; i <= 2; i++ {
+				if _, _, ok := p.nextBackoff("liveness-timeout"); !ok {
+					t.Fatalf("attempt %d refused with budget 5", i)
+				}
+			}
+			if tc.active {
+				p.markActive()
+			}
+			now = now.Add(tc.survived)
+			if got := p.sessionEnded(); got != tc.wantReset {
+				t.Errorf("sessionEnded() = %v, want %v", got, tc.wantReset)
+			}
+			if got := p.failures(); got != tc.wantFailed {
+				t.Errorf("counter after the session = %d, want %d", got, tc.wantFailed)
+			}
+			// After a reset the schedule restarts from the base interval; without
+			// one it keeps climbing the exponential. The half-cap drawer makes the
+			// delay itself evidence of which slot was charged.
+			delay, attempt, ok := p.nextBackoff("truncated")
+			if !ok {
+				t.Fatal("nextBackoff refused with budget 5")
+			}
+			wantAttempt, wantDelay := 3, 2*time.Second
+			if tc.wantReset {
+				wantAttempt, wantDelay = 1, 500*time.Millisecond
+			}
+			if attempt != wantAttempt {
+				t.Errorf("next attempt = %d, want %d", attempt, wantAttempt)
+			}
+			if delay != wantDelay {
+				t.Errorf("next delay = %s, want %s (attempt %d of the schedule)", delay, wantDelay, wantAttempt)
+			}
+		})
+	}
+}
+
+// TestReconnectSurvivalSpansMultipleBlips pins the operational point of the
+// reset: n bounds consecutive attempts, not the process lifetime, so a
+// long-lived client survives many isolated blips on a budget of 2.
+func TestReconnectSurvivalSpansMultipleBlips(t *testing.T) {
+	now := time.Now()
+	var log bytes.Buffer
+	p := newReconnectPolicy(2, &log).
+		withJitter(fixedJitter(time.Second)).
+		withClock(func() time.Time { return now })
+
+	for round := 1; round <= 5; round++ {
+		for i := 1; i <= 2; i++ {
+			if _, _, ok := p.nextBackoff("connect-failed"); !ok {
+				t.Fatalf("round %d: attempt %d refused, budget 2 spent", round, i)
+			}
+		}
+		p.markActive()
+		now = now.Add(reconnectSurvival + time.Second)
+		if !p.sessionEnded() {
+			t.Fatalf("round %d: a %s session must clear the counter", round, reconnectSurvival+time.Second)
+		}
+		p.logOK(2, fmt.Sprintf("s%d", round), netip.MustParseAddr("10.77.0.7"), netip.Addr{})
+	}
+	if got := p.failures(); got != 0 {
+		t.Errorf("counter after 5 surviving rounds = %d, want 0", got)
+	}
+	if got := strings.Count(log.String(), "reconnect ok "); got != 5 {
+		t.Errorf("ok lines = %d, want 5:\n%s", got, log.String())
+	}
+}
+
+// TestReconnectExhaustionCount pins the budget as a count of consecutive
+// attempts and the exhausted line that closes it (AC-Y5's log half).
+func TestReconnectExhaustionCount(t *testing.T) {
+	for _, n := range []int{1, 2, 3, 7, 1000} {
+		var log bytes.Buffer
+		p := newReconnectPolicy(n, &log).withJitter(fixedJitter(time.Second))
+		for i := 1; i <= n; i++ {
+			if _, attempt, ok := p.nextBackoff("rejected"); !ok || attempt != i {
+				t.Fatalf("budget %d: attempt %d = attempt %d, ok %v; want %d, true", n, i, attempt, ok, i)
+			}
+		}
+		if _, attempt, ok := p.nextBackoff("evicted"); ok {
+			t.Fatalf("budget %d: attempt %d was granted, want exhaustion", n, attempt)
+		}
+		if got := p.failures(); got != n {
+			t.Errorf("budget %d charged %d failures, want %d", n, got, n)
+		}
+		p.logExhausted("evicted")
+
+		lines := strings.Split(strings.TrimSuffix(log.String(), "\n"), "\n")
+		if len(lines) != n+1 {
+			t.Fatalf("budget %d logged %d lines, want %d (one per attempt plus exhausted):\n%s",
+				n, len(lines), n+1, log.String())
+		}
+		wantFirst := "reconnect attempt=1/" + strconv.Itoa(n) + " in=1s reason=rejected"
+		if lines[0] != wantFirst {
+			t.Errorf("first line = %q, want %q", lines[0], wantFirst)
+		}
+		wantLast := "reconnect exhausted attempts=" + strconv.Itoa(n) + " last=evicted"
+		if lines[len(lines)-1] != wantLast {
+			t.Errorf("last line = %q, want %q", lines[len(lines)-1], wantLast)
+		}
+		// No line was emitted for the attempt the budget refused.
+		if strings.Contains(log.String(), "attempt="+strconv.Itoa(n+1)+"/") {
+			t.Errorf("budget %d logged the refused attempt:\n%s", n, log.String())
+		}
+	}
+}
+
+// TestReconnectLogLinesPinned pins the three §Y6 lines byte-exact. The format is
+// an operator contract: field order, field names, and the none spelling of an
+// absent v6 address.
+func TestReconnectLogLinesPinned(t *testing.T) {
+	var log bytes.Buffer
+	p := newReconnectPolicy(3, &log).withJitter(func(max time.Duration) time.Duration {
+		return 500 * time.Millisecond
+	})
+
+	if _, _, ok := p.nextBackoff("rekey-failed"); !ok {
+		t.Fatal("attempt 1 refused with budget 3")
+	}
+	p.logOK(1, "9f2c1a7b4d5e6f01a2b3c4d5e6f70819", netip.MustParseAddr("10.77.0.7"), netip.Addr{})
+	if _, _, ok := p.nextBackoff("liveness-timeout"); !ok {
+		t.Fatal("attempt 2 refused with budget 3")
+	}
+	p.logOK(2, "0819a2b3c4d5e6f79f2c1a7b4d5e6f01", netip.MustParseAddr("10.77.0.9"), netip.MustParseAddr("fd00::9"))
+	if _, _, ok := p.nextBackoff("truncated"); !ok {
+		t.Fatal("attempt 3 refused with budget 3")
+	}
+	if _, _, ok := p.nextBackoff("connect-failed"); ok {
+		t.Fatal("attempt 4 granted with budget 3")
+	}
+	p.logExhausted("connect-failed")
+
+	want := "reconnect attempt=1/3 in=0.5s reason=rekey-failed\n" +
+		"reconnect ok attempt=1/3 session=9f2c1a7b4d5e6f01a2b3c4d5e6f70819 ip=10.77.0.7 ip6=none\n" +
+		"reconnect attempt=2/3 in=0.5s reason=liveness-timeout\n" +
+		"reconnect ok attempt=2/3 session=0819a2b3c4d5e6f79f2c1a7b4d5e6f01 ip=10.77.0.9 ip6=fd00::9\n" +
+		"reconnect attempt=3/3 in=0.5s reason=truncated\n" +
+		"reconnect exhausted attempts=3 last=connect-failed\n"
+	if got := log.String(); got != want {
+		t.Errorf("reconnect log =\n%q\nwant\n%q", got, want)
+	}
+}
+
+// TestReconnectLinesCarryNoKeyMaterial is the AC-Y8 guard: the pinned lines name
+// attempt counters, a session id, and addresses only. Nothing that looks like
+// seed, key, or binder material appears — the same hex-blob and seed-byte checks
+// the rekey log test applies.
+func TestReconnectLinesCarryNoKeyMaterial(t *testing.T) {
+	seed := []byte("0123456789abcdef0123456789abcdef") // 32 bytes of stand-in seed
+	var log bytes.Buffer
+	p := newReconnectPolicy(2, &log).withJitter(halfJitter)
+	p.nextBackoff("evicted")
+	p.logOK(1, newSessionID(), netip.MustParseAddr("10.77.0.7"), netip.MustParseAddr("fd00::7"))
+	p.nextBackoff("rejected")
+	p.logExhausted("rejected")
+
+	out := log.String()
+	hexBlob := regexp.MustCompile(`[0-9a-f]{64,}`)
+	attemptRE := regexp.MustCompile(`^reconnect attempt=\d+/\d+ in=[0-9]+(\.[0-9]+)?s reason=[a-z-]+$`)
+	okRE := regexp.MustCompile(`^reconnect ok attempt=\d+/\d+ session=\S+ ip=\S+ ip6=(none|[0-9a-f:.]+)$`)
+	exhaustedRE := regexp.MustCompile(`^reconnect exhausted attempts=\d+ last=[a-z-]+$`)
+
+	lines := strings.Split(strings.TrimSuffix(out, "\n"), "\n")
+	if len(lines) != 4 {
+		t.Fatalf("logged %d lines, want 4:\n%s", len(lines), out)
+	}
+	for _, line := range lines {
+		switch {
+		case strings.HasPrefix(line, "reconnect attempt="):
+			if !attemptRE.MatchString(line) {
+				t.Errorf("attempt line shape: %q", line)
+			}
+		case strings.HasPrefix(line, "reconnect ok "):
+			if !okRE.MatchString(line) {
+				t.Errorf("ok line shape: %q", line)
+			}
+		case strings.HasPrefix(line, "reconnect exhausted "):
+			if !exhaustedRE.MatchString(line) {
+				t.Errorf("exhausted line shape: %q", line)
+			}
+		default:
+			t.Errorf("unexpected line: %q", line)
+		}
+		if hexBlob.MatchString(line) {
+			t.Errorf("reconnect line leaks key material: %q", line)
+		}
+	}
+	assertNoSeedLeak(t, "reconnect log", []byte(out), seed)
+}
+
+// TestReconnectStatesVocabulary pins the §Y6 reason vocabulary: the existing
+// client-side states plus the one new value, connect-failed.
+func TestReconnectStatesVocabulary(t *testing.T) {
+	want := []string{"rekey-failed", "liveness-timeout", "truncated", "connect-failed", "rejected", "evicted"}
+	if got := strings.Join(reconnectStates, ","); got != strings.Join(want, ",") {
+		t.Errorf("reconnect states = %s, want %s", got, strings.Join(want, ","))
+	}
+}
+
+// TestReconnectDisabledIsSilent pins AC-Y1's engine half: a zero budget is
+// disabled, grants nothing, charges nothing, and writes nothing — so a client
+// built with the default behaves exactly as it did before Phase Y.
+func TestReconnectDisabledIsSilent(t *testing.T) {
+	var log bytes.Buffer
+	p := newReconnectPolicy(0, &log)
+	if p.enabled() {
+		t.Error("budget 0 must be disabled")
+	}
+	if _, _, ok := p.nextBackoff("truncated"); ok {
+		t.Error("nextBackoff granted on a disabled engine")
+	}
+	p.markActive()
+	p.logOK(1, "s1", netip.MustParseAddr("10.77.0.7"), netip.Addr{})
+	p.logExhausted("truncated")
+	if p.sessionEnded() {
+		t.Error("a session shorter than the survival window must not report a reset")
+	}
+	if p.failures() != 0 {
+		t.Errorf("disabled engine charged %d failures, want 0", p.failures())
+	}
+	if log.String() != "" {
+		t.Errorf("disabled engine logged %q, want nothing", log.String())
+	}
+
+	// A nil policy is usable too: the wiring lane can hold one unconditionally.
+	var nilPolicy *reconnectPolicy
+	if nilPolicy.enabled() {
+		t.Error("nil policy must read as disabled")
+	}
+	if _, _, ok := nilPolicy.nextBackoff("truncated"); ok {
+		t.Error("nil policy granted an attempt")
+	}
+	nilPolicy.markActive()
+	nilPolicy.logOK(1, "s", netip.Addr{}, netip.Addr{})
+	nilPolicy.logExhausted("truncated")
+	if nilPolicy.sessionEnded() {
+		t.Error("nil policy reported a reset")
+	}
+	if nilPolicy.failures() != 0 {
+		t.Errorf("nil policy charged %d failures", nilPolicy.failures())
+	}
+}
+
+// TestFormatReconnectDelay pins the in=<delay>s rendering: whole seconds carry no
+// fraction, sub-second jitter renders at millisecond precision with trailing
+// zeros trimmed.
+func TestFormatReconnectDelay(t *testing.T) {
+	cases := []struct {
+		d    time.Duration
+		want string
+	}{
+		{0, "0s"},
+		{time.Second, "1s"},
+		{2 * time.Second, "2s"},
+		{30 * time.Second, "30s"},
+		{500 * time.Millisecond, "0.5s"},
+		{1500 * time.Millisecond, "1.5s"},
+		{1001 * time.Millisecond, "1.001s"},
+		{999 * time.Millisecond, "0.999s"},
+		{-time.Second, "0s"},
+	}
+	for _, tc := range cases {
+		if got := formatReconnectDelay(tc.d); got != tc.want {
+			t.Errorf("formatReconnectDelay(%s) = %q, want %q", tc.d, got, tc.want)
+		}
+	}
+}
+
+// TestReconnectFlagValidate pins the §Y1 validation table: the bound, the
+// client-role rule, and the authenticated-session rule — including that an unset
+// flag is accepted everywhere (it is today's behavior) while an explicit
+// --reconnect 0 is still a flag, and so still needs a session to act on.
+func TestReconnectFlagValidate(t *testing.T) {
+	cases := []struct {
+		name    string
+		flag    reconnectFlag
+		role    string
+		auth    bool
+		wantErr string // exact message; empty means accepted
+	}{
+		{name: "unset accepted on a one-shot dial", flag: reconnectFlag{}, role: "dial"},
+		{name: "unset accepted on serve", flag: reconnectFlag{}, role: "serve"},
+		{
+			name: "explicit 0 on a one-shot dial refused",
+			flag: reconnectFlag{budget: 0, set: true}, role: "dial",
+			wantErr: reconnectAuthRequiredMsg,
+		},
+		{
+			name: "unauthenticated dial refused",
+			flag: reconnectFlag{budget: 5, set: true}, role: "dial",
+			wantErr: reconnectAuthRequiredMsg,
+		},
+		{
+			name: "serve refused even though it is authenticated",
+			flag: reconnectFlag{budget: 5, set: true}, role: "serve", auth: true,
+			wantErr: reconnectClientOnlyMsg,
+		},
+		{name: "authenticated dial accepts an explicit 0", flag: reconnectFlag{budget: 0, set: true}, role: "dial", auth: true},
+		{name: "authenticated dial accepts the bound", flag: reconnectFlag{budget: 1000, set: true}, role: "dial", auth: true},
+		{
+			name: "above the bound refused",
+			flag: reconnectFlag{budget: 1001, set: true}, role: "dial", auth: true,
+			wantErr: "burrow: --reconnect must be 0..1000, got 1001",
+		},
+		{
+			name: "negative refused",
+			flag: reconnectFlag{budget: -1, set: true}, role: "dial", auth: true,
+			wantErr: "burrow: --reconnect must be 0..1000, got -1",
+		},
+		{
+			name: "a wild value is refused before the role rule",
+			flag: reconnectFlag{budget: 1001}, role: "dial", auth: true,
+			wantErr: "burrow: --reconnect must be 0..1000, got 1001",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := tc.flag.validate(tc.role, tc.auth)
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("validate = %v, want accepted", err)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatalf("validate accepted %+v, want %q", tc.flag, tc.wantErr)
+			}
+			if err.Error() != tc.wantErr {
+				t.Errorf("validate = %q, want %q", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+// TestReconnectResolveUp pins the §Y1 flag-vs-conf rule for the up client path:
+// conf-path-only, flag-path-only, and equal are all accepted and land in the
+// shared flags the session path reads; a disagreement is fatal with a message
+// naming both values and the file.
+func TestReconnectResolveUp(t *testing.T) {
+	cases := []struct {
+		name      string
+		confValue int
+		confSet   bool
+		flag      reconnectFlag
+		want      int
+		wantSet   bool
+		wantErr   string
+	}{
+		{name: "neither side: default off", want: 0, wantSet: false},
+		{name: "conf only", confValue: 4, confSet: true, want: 4, wantSet: true},
+		{name: "conf only, explicit zero", confValue: 0, confSet: true, want: 0, wantSet: true},
+		{name: "flag only", flag: reconnectFlag{budget: 7, set: true}, want: 7, wantSet: true},
+		{name: "both equal", confValue: 7, confSet: true, flag: reconnectFlag{budget: 7, set: true}, want: 7, wantSet: true},
+		{
+			name: "disagreement refused", confValue: 3, confSet: true, flag: reconnectFlag{budget: 5, set: true},
+			want: 3, wantSet: true, wantErr: "conflict",
+		},
+		{
+			name: "flag above the bound refused against a valid conf", confValue: 3, confSet: true,
+			flag: reconnectFlag{budget: 5000, set: true}, want: 3, wantSet: true,
+			wantErr: "burrow: --reconnect must be 0..1000, got 5000",
+		},
+	}
+	const confPath = "/etc/burrow/client.conf"
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			shared := &tunnelFlags{reconnect: tc.confValue, reconnectSet: tc.confSet}
+			err := tc.flag.resolveUp(confPath, shared)
+			if tc.wantErr != "" {
+				if err == nil {
+					t.Fatalf("resolveUp accepted the run, want %q", tc.wantErr)
+				}
+				if !strings.Contains(err.Error(), tc.wantErr) {
+					t.Errorf("error %q does not contain %q", err, tc.wantErr)
+				}
+				if tc.wantErr == "conflict" {
+					want := fmt.Sprintf(reconnectConflictFmt, tc.flag.budget, tc.confValue, confPath)
+					if err.Error() != want {
+						t.Errorf("conflict message = %q, want %q", err, want)
+					}
+				}
+			} else if err != nil {
+				t.Fatalf("resolveUp: %v", err)
+			}
+			// A refusal leaves the resolved conf value standing: nothing is
+			// half-applied before the run dies.
+			if shared.reconnect != tc.want || shared.reconnectSet != tc.wantSet {
+				t.Errorf("resolved = %d (set %v), want %d (set %v)",
+					shared.reconnect, shared.reconnectSet, tc.want, tc.wantSet)
+			}
+		})
+	}
+}
+
+// TestConfTunnelReconnect pins the [Tunnel] Reconnect conf key (SPEC-Y Y1): it
+// parses on a client conf into the same field --reconnect feeds, keeps the 0
+// default when absent, is bounded 0..1000, follows the house conf error shape,
+// and is refused on a server conf, which owns no reconnect budget.
+func TestConfTunnelReconnect(t *testing.T) {
+	clientHead := "[Server]\nEndpoint = a:5000\nClientID = alice\nIdentityFile = k\nServerKey = s\n[Interface]\nTun = t\n"
+	serverHead := "[Daemon]\nListen = b:5000\nClientKeyFile = c\nServerKeyFile = s\n[Interface]\nTun = t\nAddress = 10.77.0.1/24\n"
+
+	cases := []struct {
+		name    string
+		conf    string
+		server  bool
+		want    int
+		wantSet bool
+		wantErr []string
+	}{
+		{name: "client absent keeps the default off", conf: clientHead},
+		{name: "client sets 5", conf: clientHead + "[Tunnel]\nReconnect = 5\n", want: 5, wantSet: true},
+		{name: "client explicit 0 is still a set key", conf: clientHead + "[Tunnel]\nReconnect = 0\n", want: 0, wantSet: true},
+		{name: "client bound accepted", conf: clientHead + "[Tunnel]\nReconnect = 1000\n", want: 1000, wantSet: true},
+		{
+			name: "case-insensitive section and key",
+			conf: clientHead + "[tunnel]\nreconnect = 3\n", want: 3, wantSet: true,
+		},
+		{
+			name: "client key coexists with WriteTimeout",
+			conf: clientHead + "[Tunnel]\nWriteTimeout = 2s\nReconnect = 4\n", want: 4, wantSet: true,
+		},
+		{
+			name: "above the bound rejected", conf: clientHead + "[Tunnel]\nReconnect = 1001\n",
+			wantErr: []string{"conf:", "Reconnect must be 0..1000, got 1001"},
+		},
+		{
+			name: "negative rejected", conf: clientHead + "[Tunnel]\nReconnect = -1\n",
+			wantErr: []string{"conf:", "Reconnect must be 0..1000, got -1"},
+		},
+		{
+			name: "non-integer rejected", conf: clientHead + "[Tunnel]\nReconnect = always\n",
+			wantErr: []string{"conf:", "Reconnect", `"always"`},
+		},
+		{
+			name: "duplicate key rejected", conf: clientHead + "[Tunnel]\nReconnect = 2\nReconnect = 3\n",
+			wantErr: []string{"conf:", "duplicate key Reconnect in [Tunnel]"},
+		},
+		{
+			name: "server conf refuses a client key", conf: serverHead + "[Tunnel]\nReconnect = 5\n", server: true,
+			wantErr: []string{"conf:", "Reconnect is a client key"},
+		},
+		{
+			name: "server conf refuses an explicit 0 too", conf: serverHead + "[Tunnel]\nReconnect = 0\n", server: true,
+			wantErr: []string{"conf:", "Reconnect is a client key"},
+		},
+		{name: "server conf without the key still loads", conf: serverHead, server: true},
+		{name: "server conf keeps WriteTimeout working", conf: serverHead + "[Tunnel]\nWriteTimeout = 2s\n", server: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			path := writeConf(t, "reconnect.conf", tc.conf)
+			var got, gotSet = 0, false
+			var err error
+			if tc.server {
+				sc, serr := LoadServerConf(path)
+				err = serr
+				if serr == nil {
+					got, gotSet = sc.shared.reconnect, sc.shared.reconnectSet
+				}
+			} else {
+				cc, cerr := LoadClientConf(path)
+				err = cerr
+				if cerr == nil {
+					got, gotSet = cc.shared.reconnect, cc.shared.reconnectSet
+				}
+			}
+			if len(tc.wantErr) > 0 {
+				if err == nil {
+					t.Fatalf("load was accepted, want error containing %q", tc.wantErr)
+				}
+				for _, sub := range tc.wantErr {
+					if !strings.Contains(err.Error(), sub) {
+						t.Errorf("error %q does not contain %q", err, sub)
+					}
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("load: %v", err)
+			}
+			if got != tc.want || gotSet != tc.wantSet {
+				t.Errorf("shared.reconnect = %d (set %v), want %d (set %v)", got, gotSet, tc.want, tc.wantSet)
+			}
+		})
+	}
+}
+
+// TestReconnectCLI pins AC-Y2 at the CLI seam: the bound is enforced pre-dial on
+// both client commands, --reconnect is refused on the unauthenticated one-shot
+// stdio dial and on serve, an up run on a server conf is refused, and a flag
+// that disagrees with the conf is refused — always with exit 1, and with no
+// reconnect line ever written.
+func TestReconnectCLI(t *testing.T) {
+	dir := t.TempDir()
+	// A real 32-byte Ed25519 seed, so the accepted authenticated dial reaches the
+	// socket instead of stopping on the identity.
+	identity := filepath.Join(dir, "alice.key")
+	seed := bytes.Repeat([]byte{0x2a}, ed25519.SeedSize)
+	if err := os.WriteFile(identity, seed, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	serverKey := filepath.Join(dir, "server.pub")
+	clientConfPath := filepath.Join(dir, "client.conf")
+	serverConfPath := filepath.Join(dir, "server.conf")
+
+	// 127.0.0.1:1 has nothing behind it. A run that reached the socket reports a
+	// transport error, which is how the "rejected pre-dial" half of AC-Y2 is
+	// observed: a refusal case must never contain one.
+	const dialReached = "dial tcp"
+
+	clientConfBody := func(body string) string {
+		return "[Server]\nEndpoint = 127.0.0.1:1\nClientID = alice\nIdentityFile = " + identity +
+			"\nServerKey = " + serverKey + "\n[Interface]\nTun = cli0\n" + body
+	}
+	if err := os.WriteFile(serverConfPath, []byte("[Daemon]\nListen = 127.0.0.1:1\nClientKeyFile = "+
+		filepath.Join(dir, "clients.json")+"\nServerKeyFile = "+serverKey+
+		"\n[Interface]\nTun = srv0\nAddress = 10.77.0.1/24\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		name     string
+		args     []string
+		confBody string // non-empty: CONF resolves to a fresh client conf with this [Tunnel] body
+		wantErr  string // exact, when non-empty
+		contains []string
+		accepted bool
+		// reconnects marks an accepted case whose engine is ENABLED (a
+		// non-zero budget that reaches the socket). Since the Y2 wiring such a
+		// run drives the engine for real: its pinned lines are the positive
+		// proof the surface was accepted. Accepted cases without it keep the
+		// AC-Y1 guarantee: an engine that is off logs no reconnect line ever.
+		reconnects bool
+	}{
+		{
+			name:    "one-shot stdio dial refused",
+			args:    []string{"dial", "--addr", "127.0.0.1:1", "--policy", "plain", "--reconnect", "3"},
+			wantErr: reconnectAuthRequiredMsg,
+		},
+		{
+			name:    "one-shot stdio dial refuses even an explicit 0",
+			args:    []string{"dial", "--addr", "127.0.0.1:1", "--policy", "plain", "--reconnect", "0"},
+			wantErr: reconnectAuthRequiredMsg,
+		},
+		{
+			name: "authenticated dial above the bound refused pre-dial",
+			args: []string{"dial", "--addr", "127.0.0.1:1", "--client-id", "alice", "--identity-file", identity,
+				"--reconnect", "1001"},
+			wantErr: "burrow: --reconnect must be 0..1000, got 1001",
+		},
+		{
+			name: "authenticated dial negative refused pre-dial",
+			args: []string{"dial", "--addr", "127.0.0.1:1", "--client-id", "alice", "--identity-file", identity,
+				"--reconnect", "-1"},
+			wantErr: "burrow: --reconnect must be 0..1000, got -1",
+		},
+		{
+			name: "authenticated dial inside the bound is accepted",
+			args: []string{"dial", "--addr", "127.0.0.1:1", "--dial-timeout", "1s",
+				"--client-id", "alice", "--identity-file", identity, "--reconnect", "5"},
+			accepted:   true,
+			reconnects: true,
+			// The run gets all the way to the socket and fails there, which is
+			// the proof that the policy surface accepted it.
+			contains: []string{"raw dial"},
+		},
+		{
+			name:     "serve refuses the flag outright",
+			args:     []string{"serve", "--addr", "127.0.0.1:1", "--policy", "plain", "--reconnect", "3"},
+			contains: []string{"unknown flag", "--reconnect"},
+		},
+		{
+			name: "serve --daemon refuses the flag too",
+			args: []string{"serve", "--daemon", "--addr", "127.0.0.1:1",
+				"--client-key-file", filepath.Join(dir, "clients.json"),
+				"--server-key-file", serverKey, "--reconnect", "3"},
+			contains: []string{"unknown flag", "--reconnect"},
+		},
+		{
+			name:    "up on a server conf refuses the flag",
+			args:    []string{"up", "--reconnect", "2", "SERVER"},
+			wantErr: reconnectClientOnlyMsg,
+		},
+		{
+			name:     "up on a client conf above the bound refused pre-dial",
+			args:     []string{"up", "--reconnect", "5000", "CONF"},
+			confBody: "",
+			wantErr:  "burrow: --reconnect must be 0..1000, got 5000",
+		},
+		{
+			name:     "up flag disagreeing with the conf is refused",
+			args:     []string{"up", "--reconnect", "5", "CONF"},
+			confBody: "[Tunnel]\nReconnect = 3\n",
+			contains: []string{"--reconnect 5", "[Tunnel] Reconnect 3", "conflicts"},
+		},
+		{
+			name:     "up flag equal to the conf is accepted",
+			args:     []string{"up", "--reconnect", "5", "CONF"},
+			confBody: "[Tunnel]\nReconnect = 5\n",
+			accepted: true,
+		},
+		{
+			name:     "up conf-only key is accepted",
+			args:     []string{"up", "CONF"},
+			confBody: "[Tunnel]\nReconnect = 5\n",
+			accepted: true,
+		},
+		{
+			name:     "up flag-only is accepted",
+			args:     []string{"up", "--reconnect", "1", "CONF"},
+			confBody: "",
+			accepted: true,
+		},
+		{
+			name:     "up default is accepted",
+			args:     []string{"up", "CONF"},
+			confBody: "",
+			accepted: true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			args := make([]string, len(tc.args))
+			copy(args, tc.args)
+			for i, a := range args {
+				switch a {
+				case "CONF":
+					if err := os.WriteFile(clientConfPath, []byte(clientConfBody(tc.confBody)), 0o600); err != nil {
+						t.Fatal(err)
+					}
+					args[i] = clientConfPath
+				case "SERVER":
+					args[i] = serverConfPath
+				}
+			}
+			var stderr bytes.Buffer
+			err := runContext(context.Background(), args, strings.NewReader(""), io.Discard, &stderr)
+
+			if tc.accepted {
+				// The accepted cases prove the reconnect surface never refused the
+				// run. They still fail (no server behind 127.0.0.1:1, or the
+				// pinned key file is absent). A case whose engine is enabled
+				// drives it for real after the Y2 wiring: its attempt lines and
+				// the exhaustion line with the last failure are the proof. Every
+				// other accepted case must print no reconnect line at all — the
+				// AC-Y1 guarantee for an engine that is off.
+				for _, leak := range []string{"--reconnect", reconnectAuthRequiredMsg, reconnectClientOnlyMsg} {
+					if err != nil && strings.Contains(err.Error(), leak) {
+						t.Errorf("accepted run reported %q, want no reconnect refusal", err)
+					}
+				}
+				out := stderr.String()
+				if tc.reconnects {
+					for _, want := range []string{
+						"reconnect attempt=1/5 in=",
+						"reconnect attempt=5/5 in=",
+						"reconnect exhausted attempts=5 last=connect-failed",
+					} {
+						if !strings.Contains(out, want) {
+							t.Errorf("accepted reconnecting run missing %q:\n%s", want, out)
+						}
+					}
+					if strings.Count(out, "reconnect attempt=") != 5 {
+						t.Errorf("accepted reconnecting run burned %d attempts, want 5:\n%s",
+							strings.Count(out, "reconnect attempt="), out)
+					}
+				} else if strings.Contains(out, "reconnect ") {
+					t.Errorf("accepted run with the engine off logged reconnect lines:\n%s", out)
+				}
+				for _, sub := range tc.contains {
+					if err == nil || !strings.Contains(err.Error(), sub) {
+						t.Errorf("accepted run error = %v, want it to reach %q", err, sub)
+					}
+				}
+				return
+			}
+
+			if err == nil {
+				t.Fatalf("run was accepted, want refusal (%s / %q)", tc.wantErr, tc.contains)
+			}
+			if got := exitCode(err); got != 1 {
+				t.Errorf("exit code = %d, want 1 (%v)", got, err)
+			}
+			if tc.wantErr != "" && err.Error() != tc.wantErr {
+				t.Errorf("error = %q, want %q", err, tc.wantErr)
+			}
+			for _, sub := range tc.contains {
+				if !strings.Contains(err.Error(), sub) {
+					t.Errorf("error %q does not contain %q", err, sub)
+				}
+			}
+			// Every refusal here is a pre-dial validation refusal: a run that
+			// reached the socket reports the socket, not the policy.
+			if strings.Contains(err.Error(), dialReached) {
+				t.Errorf("the run reached the socket before refusing: %v", err)
+			}
+		})
+	}
+}
+
+// TestReconnectFlagIsDocumented keeps the flag discoverable on both client
+// commands, in the same shape as the other client lifecycle flags.
+func TestReconnectFlagIsDocumented(t *testing.T) {
+	for _, cmd := range []string{"dial", "up"} {
+		var out bytes.Buffer
+		err := runContext(context.Background(), []string{cmd, "--help"}, strings.NewReader(""), io.Discard, &out)
+		if code := exitCode(err); code != 0 {
+			t.Fatalf("%s --help exit = %d (%v)", cmd, code, err)
+		}
+		if !strings.Contains(out.String(), "--reconnect") {
+			t.Errorf("%s --help does not document --reconnect:\n%s", cmd, out.String())
+		}
+	}
+	// serve never takes it, so its help must not advertise it either.
+	var out bytes.Buffer
+	if err := runContext(context.Background(), []string{"serve", "--help"}, strings.NewReader(""), io.Discard, &out); exitCode(err) != 0 {
+		t.Fatalf("serve --help: %v", err)
+	}
+	if strings.Contains(out.String(), "--reconnect") {
+		t.Errorf("serve help advertises a flag it refuses:\n%s", out.String())
+	}
+}

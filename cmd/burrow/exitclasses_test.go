@@ -40,6 +40,12 @@ func TestClientSessionEndClasses(t *testing.T) {
 		fmt.Errorf("%w: length prefix: %w", packet.ErrProtocol, tunnel.ErrTransportClosed),
 		fmt.Errorf("packet: close stream: %w", tunnel.ErrTransportClosed),
 	)
+	// The two independent failures L3-5 is about: a local input that stopped
+	// working and a stdout write that could not be made. Neither is produced by
+	// teardown, so neither may vanish because a signal closed the transport
+	// afterwards.
+	localInput := errors.New("read stdin: input/output error")
+	stdoutWrite := errors.New("write stdout: broken pipe")
 
 	for _, tc := range []struct {
 		name     string
@@ -62,7 +68,27 @@ func TestClientSessionEndClasses(t *testing.T) {
 		// close. The self-caused end must classify clean either way — this is
 		// the exact captured state of the pre-fix flake.
 		{name: "self-caused close with the cancel not yet observable", ferr: transportClosed, wantNil: true},
+		{name: "protocol error whose only cause is our own close", ctxErr: canceledCtx, ferr: fmt.Errorf("%w: length prefix: %w", packet.ErrProtocol, tunnel.ErrTransportClosed), wantNil: true},
 		{name: "packet teardown close with the cancel not yet observable", ferr: packetTeardown, wantNil: true},
+		// L3-5 (REVIEW-X): a failure the session published on its own — a local
+		// input that stopped working, a stdout write that could not be made —
+		// survives a cancellation that merely arrives afterwards, and it
+		// survives being joined with a teardown component in the same chain.
+		// Before the fix, any ctxErr at all, or one ErrTransportClosed member
+		// anywhere in the join, erased the independent failure and the process
+		// exited 0 on a real failure.
+		{name: "published local input failure with a later cancel", ctxErr: canceledCtx, ferr: localInput, contains: "input/output error"},
+		{name: "published failure joined with our own close, cancelled", ctxErr: canceledCtx, ferr: errors.Join(localInput, transportClosed), contains: "input/output error"},
+		{name: "published failure joined with our own close, not cancelled", ferr: errors.Join(localInput, transportClosed), contains: "input/output error"},
+		{name: "published stdout failure joined with a packet teardown", ctxErr: canceledCtx, ferr: errors.Join(stdoutWrite, packetTeardown), contains: "broken pipe"},
+		{name: "published failure joined with a locally closed end", ctxErr: canceledCtx, ferr: errors.Join(stdoutWrite, io.ErrClosedPipe), contains: "broken pipe"},
+		{name: "published failure beside a truncation and our own close", ctxErr: canceledCtx, ferr: errors.Join(stdoutWrite, transportClosed, truncated), contains: "broken pipe"},
+		// What cancellation DOES suppress: a pump whose outcome is the signal it
+		// was waiting on, and a pump that hit an end this process had already
+		// closed. Both are teardown's own footprint, not an independent failure.
+		{name: "pump reporting the cancellation it waited on", ctxErr: canceledCtx, ferr: context.Canceled, wantNil: true},
+		{name: "pump on a locally closed device", ctxErr: canceledCtx, ferr: fmt.Errorf("packet: tun write: %w", io.ErrClosedPipe), wantNil: true},
+		{name: "pump on a locally closed socket", ctxErr: canceledCtx, ferr: fmt.Errorf("read frame: %w", net.ErrClosed), wantNil: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			stderr := &safeBuffer{}

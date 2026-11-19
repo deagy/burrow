@@ -93,5 +93,5 @@ func serve(ctx context.Context, addr string, pool []string, policy, net string, 
 	// keep the process alive after cancellation.
 	// A legacy stdio session has no client identity and no lifecycle, so it
 	// classifies on the transport end alone (Phase V, D-V3).
-	return completion(ctx, forwardDone, &forwardErr, copyErr, "", "", stderr)
+	return completion(ctx, forwardDone, &forwardErr, copyErr, "", nil, stderr)
 }

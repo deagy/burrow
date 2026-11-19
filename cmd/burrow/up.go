@@ -68,9 +68,10 @@ const (
 	upDialTimeout = 10 * time.Second // mirrors --dial-timeout (main.go)
 )
 
-// newUpCommand builds `burrow up [--dry-run] CONF`.
+// newUpCommand builds `burrow up [--dry-run] [--reconnect N] CONF`.
 func newUpCommand(ctx context.Context, stdin io.Reader, stdout, stderr io.Writer) *cobra.Command {
 	var dryRun bool
+	var reconnect int
 	cmd := &cobra.Command{
 		Use:   "up CONF",
 		Short: "Bring up a burrow VPN from a conf file",
@@ -92,10 +93,13 @@ without binding. It opens no device, runs no command, runs no hook, and
 changes nothing.`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return runUp(ctx, stdin, args[0], dryRun, stdout, stderr)
+			return runUp(ctx, stdin, args[0], dryRun,
+				reconnectFlag{budget: reconnect, set: cmd.Flags().Changed("reconnect")},
+				stdout, stderr)
 		},
 	}
 	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "print the resolved command sequence without opening a device or running any command")
+	cmd.Flags().IntVar(&reconnect, "reconnect", 0, "after a failure end, establish up to N fresh sessions with 1s..30s jittered backoff; 0 ends the process on the first failure (client conf)")
 	return cmd
 }
 
@@ -157,26 +161,46 @@ func confModeFromSections(path string, sections []*iniSection) (string, error) {
 // runUp parses the conf, decides the mode, and runs the matching flow with
 // the production seams: execRunner on stderr (a dry-run prints to stdout
 // instead), the real TUN opener, and the real egress lookup.
-func runUp(ctx context.Context, stdin io.Reader, path string, dryRun bool, stdout, stderr io.Writer) error {
+//
+// rc is the --reconnect flag observation (SPEC-Y Y1). On a client conf it is
+// reconciled with [Tunnel] Reconnect into the conf's shared flags before the
+// flow starts; on a server conf the flag is refused, because the listening side
+// never reconnects.
+func runUp(ctx context.Context, stdin io.Reader, path string, dryRun bool, rc reconnectFlag, stdout, stderr io.Writer) error {
 	var run netconfRunner = newExecRunner(stderr)
 	if dryRun {
 		run = newDryRunRunner(stdout)
 	}
-	mode, err := confModeOf(path)
+	// REVIEW-X L3-1: open the conf ONCE and drive mode detection, validation,
+	// and the D-W4 governance audit from that single open descriptor, so the
+	// bytes that get parsed (and whose hooks may run as root) are exactly the
+	// bytes the ownership check saw.
+	snap, err := openConfSnapshot(path)
+	if err != nil {
+		return err
+	}
+	mode, err := confModeFromSections(path, snap.sections)
 	if err != nil {
 		return err
 	}
 	switch mode {
 	case confModeClient:
-		cc, err := LoadClientConf(path)
+		cc, err := clientConfFromSections(path, snap.sections)
 		if err != nil {
+			return err
+		}
+		// SPEC-Y Y1: reconcile --reconnect with [Tunnel] Reconnect (flag-only,
+		// conf-only, or equal; a disagreement is fatal) before anything dials.
+		if err := rc.resolveUp(path, cc.shared); err != nil {
 			return err
 		}
 		// W6e (D-W4): a root-run conf with hooks that is writable outside root
 		// is refused; a loose conf or a group/other-readable identity is
-		// warned about. Skipped on dry-run, where no hook runs as root.
+		// warned about. Skipped on dry-run, where no hook runs as root. The
+		// verdict comes from the snapshot's fstat (L3-1): metadata that the
+		// open descriptor cannot provide REFUSES instead of passing.
 		if !dryRun {
-			warns, refusal := auditConfGovernance(path, os.Geteuid() == 0,
+			warns, refusal := auditConfSnapshot(snap.gov, snap.govOK, os.Geteuid() == 0,
 				cc.tun.upCmd != "" || cc.tun.downCmd != "",
 				[]string{cc.auth.identityFile})
 			if refusal != nil {
@@ -189,12 +213,19 @@ func runUp(ctx context.Context, stdin io.Reader, path string, dryRun bool, stdou
 		}
 		return upClient(ctx, cc, stdout, stderr, run, openTunDevice, nil, dryRun)
 	case confModeServer:
-		sc, err := LoadServerConf(path)
+		// SPEC-Y Y1: --reconnect is a client flag. An up run on a [Daemon] conf
+		// takes the listening role, which never reconnects, so the flag is
+		// refused here (and [Tunnel] Reconnect inside that conf is refused by
+		// the parser).
+		if err := rc.validate("serve", true); err != nil {
+			return err
+		}
+		sc, err := serverConfFromSections(path, snap.sections)
 		if err != nil {
 			return err
 		}
 		if !dryRun {
-			warns, refusal := auditConfGovernance(path, os.Geteuid() == 0,
+			warns, refusal := auditConfSnapshot(snap.gov, snap.govOK, os.Geteuid() == 0,
 				sc.tun.upCmd != "" || sc.tun.downCmd != "",
 				[]string{sc.auth.serverKeyFile})
 			if refusal != nil {
@@ -467,11 +498,22 @@ type egressResolver func(ctx context.Context, host string) (string, error)
 // the device opener, and resolveEgress the egress lookup (nil selects the
 // production lookup). dryRun opens no device, runs no command beyond the
 // handshake against the daemon, runs no hook, and mutates nothing.
+//
+// SPEC-Y: the [Tunnel] Reconnect budget (--reconnect through the reconciled
+// flags) drives the loop below. With it off — the default — the loop runs
+// exactly one session and returns its error unchanged, byte-identically to
+// every pre-Phase-Y run (AC-Y1). With it on, a session the §Y2 trigger table
+// calls reconnectable is torn down (per-session LIFO undo), re-dialled, and
+// fully re-established from the NEW session's own network-info record (§Y5):
+// addresses, MTU, routes, and the endpoint guard of each attempt come from
+// that attempt's assignment, never one kept from the previous session.
 func upClient(ctx context.Context, cc *clientConf, stdout, stderr io.Writer,
 	run netconfRunner, openDev func(string) (tunDevice, error),
-	resolveEgress egressResolver, dryRun bool) (retErr error) {
+	resolveEgress egressResolver, dryRun bool) error {
 
 	warnPolicyDowngrade(cc.shared.policy, cc.explicitPolicy, stderr)
+	rp := newReconnectPolicy(cc.shared.reconnect, stderr)
+	loop := newReconnectLoop(ctx, rp, cc.auth.clientID, stderr)
 	ep := cc.endpoint
 	var pool []string
 	if ep.ports != "" {
@@ -509,12 +551,43 @@ func upClient(ctx context.Context, cc *clientConf, stdout, stderr io.Writer,
 		resolveEgress = defaultEgress
 	}
 
+	for {
+		out := upClientSession(loop, ctx, cc, ep, pool, identitySeed, serverPublicKey,
+			run, openDev, resolveEgress, dryRun, stdout, stderr)
+		retErr, retry := loop.afterSession(out)
+		if !retry {
+			return retErr
+		}
+		// The loop already logged the scheduled attempt and waited out its
+		// ctx-bounded delay; this iteration runs the full fresh session.
+	}
+}
+
+// upClientSession runs exactly one conf-path client session — dial, auth,
+// tunnel handshake, network-info record, device plan, lifecycle, packet
+// plane — and reports how it ended in the terms the reconnect trigger table
+// reads. Every log line, applied command, and error is what the same code
+// produced before Phase Y; the sessionOutcome records the stage as the steps
+// run, so no pinned message is re-worded. The deferred per-session teardown is
+// the pre-Phase-Y one-shot teardown (down hook, LIFO undo walk, link down,
+// device close) scoped to the session that registered it, which is also the
+// §Y5 requirement: the undo completes before the loop re-dials.
+func upClientSession(loop *reconnectLoop, ctx context.Context, cc *clientConf, ep *endpointFlags,
+	pool []string, identitySeed, serverPublicKey []byte, run netconfRunner,
+	openDev func(string) (tunDevice, error), resolveEgress egressResolver,
+	dryRun bool, stdout, stderr io.Writer) (out sessionOutcome) {
+	// An operator signal outranks every other end observation (SPEC-Y G3):
+	// this path's process context is cancelled only by SIGINT/SIGTERM.
+	defer func() { out.signal = ctx.Err() != nil }()
+
 	// Step 2: dial and run the v2 handshake with plane=packet. The session
 	// keeps the caller's context; only a pool attempt is bounded by the dial
 	// timeout, exactly like the flag path.
+	out.stage = stageDial
 	nc, err := dialUpConn(ctx, cc.shared.net, ep.addr, cc.shared.dialTimeout, pool)
 	if err != nil {
-		return err
+		out.err = err
+		return out
 	}
 	// The conf format carries no auth-timeout key, so an unset (zero) value
 	// takes the flag default rather than "disabled", matching the flags.
@@ -522,6 +595,7 @@ func upClient(ctx context.Context, cc *clientConf, stdout, stderr io.Writer,
 	if authTimeout == 0 {
 		authTimeout = upAuthTimeout
 	}
+	out.stage = stageAuth
 	sess, err := auth.ClientEstablish(ctx, nc, auth.ClientConfig{
 		ClientID:        cc.auth.clientID,
 		PrivateKeySeed:  identitySeed,
@@ -531,17 +605,22 @@ func upClient(ctx context.Context, cc *clientConf, stdout, stderr io.Writer,
 	})
 	if err != nil {
 		_ = nc.Close()
-		return fmt.Errorf("auth: %w", err)
+		out.err = fmt.Errorf("auth: %w", err)
+		return out
 	}
 	// The conf path always pins, so this reports verified; the same exact line
 	// form is shared with the flag path (one line per session, fingerprint only).
 	clientIdentityLog(stderr, sess)
+	out.stage = stageDial
 	c, err := tunnel.NewConnWithPolicy(nc, tunnel.NewPolicy(), cc.shared.policy, sess.Seed, true)
 	auth.Zeroize(sess)
 	if err != nil {
 		_ = nc.Close()
-		return err
+		out.err = err
+		return out
 	}
+	// The session's own close, in the position the pre-Phase-Y function-level
+	// defer held: after the pumps and classification, once per session.
 	defer closeLogged(c, stderr)
 	c.SetReadTimeout(cc.shared.readTimeout)
 	c.SetWriteTimeout(cc.shared.writeTimeout)
@@ -566,21 +645,28 @@ func upClient(ctx context.Context, cc *clientConf, stdout, stderr io.Writer,
 	}
 	if err := c.Handshake(); err != nil {
 		if ctx.Err() != nil {
-			return nil
+			return out // a signal during the handshake is a clean local close
 		}
-		return fmt.Errorf("handshake: %w", err)
+		out.err = fmt.Errorf("handshake: %w", err)
+		return out
 	}
 	c.SetSeed(nil)
 	if err := c.SetRekeyBinder(composeRekeyBinder(sess.ServerKeyFingerprint, sess.ClientID, sess.Mode)); err != nil {
-		return fmt.Errorf("rekey binder: %w", err)
+		out.stage = stageLocal
+		out.err = fmt.Errorf("rekey binder: %w", err)
+		return out
 	}
 
 	// Step 3: read and validate the network-info record, then resolve the
-	// device configuration from it.
+	// device configuration from it. Reconnect: every session configures itself
+	// from the record its own server just wrote (§Y5).
+	out.stage = stageRecord
 	rec, err := decodeNetinfo(c)
 	if err != nil {
-		return err
+		out.err = err
+		return out
 	}
+	out.stage = stageLocal
 	prefixStr := "none"
 	if rec.prefix > 0 {
 		prefixStr = strconv.Itoa(rec.prefix)
@@ -589,7 +675,8 @@ func upClient(ctx context.Context, cc *clientConf, stdout, stderr io.Writer,
 
 	assigned := rec.tunIP
 	if cc.addressSet && cc.address.Compare(assigned) != 0 {
-		return fmt.Errorf("address mismatch: conf %s, server assigned %s", cc.address, assigned)
+		out.err = fmt.Errorf("address mismatch: conf %s, server assigned %s", cc.address, assigned)
+		return out
 	}
 	// The v6 mismatch rules, evaluated before any command runs (this is above
 	// the egress probe and the apply plan). conf Address6 set but the record
@@ -598,17 +685,20 @@ func upClient(ctx context.Context, cc *clientConf, stdout, stderr io.Writer,
 	// carries v6 while the conf is silent applies v6 anyway (server knows best).
 	if cc.address6Set {
 		if !rec.tun6.IsValid() {
-			return fmt.Errorf("up: conf sets Address6 but server assigned no IPv6")
+			out.err = fmt.Errorf("up: conf sets Address6 but server assigned no IPv6")
+			return out
 		}
 		if cc.address6.Compare(rec.tun6) != 0 {
-			return fmt.Errorf("address mismatch: conf %s, server assigned %s", cc.address6, rec.tun6)
+			out.err = fmt.Errorf("address mismatch: conf %s, server assigned %s", cc.address6, rec.tun6)
+			return out
 		}
 	}
 	mtu := rec.mtu
 	maxMTU := tunnel.MaxFrame - c.Overhead() - 2 // the packet codec's 2-byte length prefix
 	if mtu > maxMTU {
-		return fmt.Errorf("burrow: assigned mtu %d exceeds %d for policy %q (MaxFrame %d - overhead %d)",
+		out.err = fmt.Errorf("burrow: assigned mtu %d exceeds %d for policy %q (MaxFrame %d - overhead %d)",
 			mtu, maxMTU, cc.shared.policy, tunnel.MaxFrame, c.Overhead())
+		return out
 	}
 	routes := cc.allowedIPs
 	if routes == nil {
@@ -651,7 +741,8 @@ func upClient(ctx context.Context, cc *clientConf, stdout, stderr io.Writer,
 	ep4, ep6 := endpointFamilies(endpointIP)
 	needsGuard := needsDefault || routeSetCarries(routes, ep4)
 	if needsGuard && herr != nil {
-		return fmt.Errorf("up: endpoint %q is not host:port", endpoint)
+		out.err = fmt.Errorf("up: endpoint %q is not host:port", endpoint)
+		return out
 	}
 
 	// Device name: the conf name in dry-run (no device opens), the opened
@@ -667,17 +758,20 @@ func upClient(ctx context.Context, cc *clientConf, stdout, stderr io.Writer,
 	if needsGuard {
 		host, err := endpointHostFrom(endpoint)
 		if err != nil {
-			return err
+			out.err = err
+			return out
 		}
 		if err := run.apply([]string{"ip", "-o", "route", "get", host}); err != nil {
-			return fmt.Errorf("up: egress lookup for %s failed: %w", host, err)
+			out.err = fmt.Errorf("up: egress lookup for %s failed: %w", host, err)
+			return out
 		}
 		if dryRun {
 			egress = dryRunEgressPlaceholder
 		} else {
 			egress, err = resolveEgress(ctx, host)
 			if err != nil {
-				return err
+				out.err = err
+				return out
 			}
 		}
 	}
@@ -794,7 +888,8 @@ func upClient(ctx context.Context, cc *clientConf, stdout, stderr io.Writer,
 			if needsGuard6 && !pinned6 && p.Contains(ep6) {
 				next, perr := pinEndpoint6(plan)
 				if perr != nil {
-					return perr
+					out.err = perr
+					return out
 				}
 				plan = next
 				pinned6 = true
@@ -808,7 +903,8 @@ func upClient(ctx context.Context, cc *clientConf, stdout, stderr io.Writer,
 			if needsGuard6 && !pinned6 {
 				next, perr := pinEndpoint6(plan)
 				if perr != nil {
-					return perr
+					out.err = perr
+					return out
 				}
 				plan = next
 			}
@@ -831,28 +927,48 @@ func upClient(ctx context.Context, cc *clientConf, stdout, stderr io.Writer,
 		}
 		_, _ = fmt.Fprintln(stdout, summary)
 		printDryRunPlan(stdout, plan)
-		return nil
+		return out // clean: dry-run ends 0 with its pinned lines unchanged
 	}
 
-	// Step 5: open the device, then register the deferred LIFO teardown
+	// Step 5: open the device, then register the per-session LIFO teardown
 	// (step 9) before anything can fail: DownCmd first, then the undo walk
 	// (route del per added route in reverse, addr del), then ip link set
 	// down last, then device close. Teardown errors are logged by the
 	// runner and the hook logger and never fatal. The DownCmd hook runs only
 	// when the UpCmd phase was reached and succeeded, matching the Phase O
-	// semantics.
+	// semantics. Reconnect: this teardown is also the §Y5 rollback — the dead
+	// session's undo walk completes here, before the loop's next dial, and
+	// the next session reopens the device and reconfigures it from its own
+	// fresh record.
 	dev, err := openDev(cc.tun.name)
 	if err != nil {
-		return err
+		out.err = err
+		return out
 	}
 	name = dev.Name()
 	upDone := cc.tun.upCmd == ""
 	undoWalk := newUndoStack(run)
+	var lc *clientLifecycle
+	var cancelSession context.CancelFunc
 	defer func() {
+		// The same order the pre-Phase-Y defers held at return: lifecycle
+		// stop, session cancel, down hook, undo walk, link down, device close.
+		if lc != nil {
+			lc.Stop()
+		}
+		if cancelSession != nil {
+			cancelSession()
+		}
 		if cc.tun.downCmd != "" && upDone {
 			_ = runHook(stderr, "down", cc.tun.downCmd, name)
 		}
-		undoTeardown(stderr, undoWalk, &retErr)
+		before := out.err
+		undoTeardown(stderr, undoWalk, &out.err)
+		if before == nil && out.err != nil {
+			// A teardown that could not finish is a local, operator-visible
+			// failure: never retried, exactly as a one-shot up treated it.
+			out.stage = stageLocal
+		}
 		linkDown(run, name)
 		if cerr := dev.Close(); cerr != nil { // U7: a dropped close error surfaces
 			_, _ = fmt.Fprintf(stderr, "up: tun close: err=%v\n", cerr)
@@ -860,14 +976,16 @@ func upClient(ctx context.Context, cc *clientConf, stdout, stderr io.Writer,
 	}()
 
 	if err := applyPlan(run, undoWalk, plan); err != nil {
-		return err
+		out.err = err
+		return out
 	}
 
 	// Step 7: the UpCmd hook after the device state is applied and before
 	// traffic; a failure unwinds through the deferred teardown.
 	if cc.tun.upCmd != "" {
 		if err := runHook(stderr, "up", cc.tun.upCmd, name); err != nil {
-			return err
+			out.err = err
+			return out
 		}
 		upDone = true
 	}
@@ -877,15 +995,22 @@ func upClient(ctx context.Context, cc *clientConf, stdout, stderr io.Writer,
 	// a rekey failure or liveness timeout ends non-zero naming the reason,
 	// truncation ends non-zero with state=truncated, and a clean end — or a
 	// user cancel whose transport teardown races the forwarder — ends 0.
-	sctx, cancelSession := context.WithCancel(ctx)
-	defer cancelSession()
-	lc := startClientLifecycle(sctx, cancelSession, c, cc.life, cc.auth.clientID, stderr)
-	defer lc.Stop()
+	sctx, cancel := context.WithCancel(ctx)
+	cancelSession = cancel
+	lc = startClientLifecycle(sctx, cancelSession, c, cc.life, cc.auth.clientID, stderr)
 
+	// The session is active the moment its device is configured from THIS
+	// session's record and its plane is about to run: the pinned reconnect ok
+	// line reports the addresses of this record, never ones kept from a
+	// previous session (§Y5).
+	loop.active(rec)
+	out.stage = stageSession
 	st := packet.NewStream(c)
 	st.SetMTU(mtu)
 	ferr := packet.ForwardClient(sctx, dev, st)
-	return clientSessionEnd(cc.auth.clientID, lc.Reason(), sctx.Err(), ferr, stderr)
+	out.err = clientSessionEnd(cc.auth.clientID, lc.Reason(), sctx.Err(), ferr, stderr)
+	out.reason = lc.Reason()
+	return out
 }
 
 // dialUpConn dials the conf's endpoint or port pool with the same raw-dial

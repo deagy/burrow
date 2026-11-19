@@ -891,7 +891,7 @@ func (r *daemonRunner) runSession(c *tunnel.Conn, binder []byte, sctx context.Co
 	// reason here: it only needs the classifier's verdict, which keeps a plain
 	// drain-time force close a clean (nil) end and makes a truncation truthful
 	// even when it races the shutdown cancel (Phase V, D-V3).
-	return completion(sctx, forwardDone, &forwardErr, copyErr, "", "", r.log)
+	return completion(sctx, forwardDone, &forwardErr, copyErr, "", nil, r.log)
 }
 
 // logf writes one structured log line to the daemon log.

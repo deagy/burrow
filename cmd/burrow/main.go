@@ -52,34 +52,70 @@ func exitCode(err error) int {
 }
 
 // completion waits for the stdin -> burrow forwarder to flush, then classifies
-// how the session ended (Phase V, ruling D-V3). A cancellation no longer erases
-// an end that already happened: the shared U3 classifier (clientSessionEnd)
-// decides all three classes, so truncation and lifecycle reasons surface on
-// every plane, while a plain signal-stop with healthy planes still returns nil
-// and keeps its pinned exit-0 behavior.
+// how the session ended (Phase V, ruling D-V3; hardened by SPEC-Y's gate items
+// L3-4 and L3-5). A cancellation no longer erases an end that already happened:
+// the shared U3 classifier (clientSessionEnd) decides all three classes, so
+// truncation and lifecycle reasons surface on every plane, while a plain
+// signal-stop with healthy planes still returns nil and keeps its pinned exit-0
+// behavior.
+//
+// reasonFn is the caller's lifecycle end reason, and it is read HERE, at the
+// terminal decision (L3-4). Passing it as a thunk is what makes the read late:
+// evaluated as a call argument it captured only what the lifecycle had
+// recorded before the wait began, so a session whose peer half-closed first and
+// then died of a liveness or rekey failure — stdin still open, no signal —
+// logged state=liveness-timeout and exited 0. Every lifecycle records its
+// reason before it cancels, so a reason read after the wait wakes is always the
+// reason the wake was about. A caller with no lifecycle passes nil.
 //
 // The forwarder publishes its error just before closing forwardDone, so
 // *forwardErr is only readable once that channel is closed. A finished
-// forwarder is therefore preferred over the cancel signal — both when it is
-// already done at entry (the pre-check keeps the choice deterministic instead
-// of letting select pick at random) and when it finishes while we wait. When
-// cancellation wins the race, the goroutine still owns its error and the copy
-// side is all that can be observed truthfully: a truncation there (the peer's
+// forwarder is therefore preferred over the cancel signal at every decision
+// point (L3-5): at entry, so the choice is deterministic instead of letting
+// select pick at random; while we wait; and when both are ready on the same
+// wake, because a forwarder that published a failure did end the session for a
+// reason and the copy side alone cannot tell that story truthfully. When
+// cancellation is all there is to observe, the goroutine still owns its error
+// and only the copy side can be reported: a truncation there (the peer's
 // transport died with no authenticated EOF frame) or a recorded lifecycle
-// reason still exits non-zero, and the local transport close a signal itself
-// causes stays class 3 (nil).
+// reason still exits non-zero, and the local teardown a signal itself causes
+// stays class 3 (nil).
 func completion(ctx context.Context, forwardDone <-chan struct{}, forwardErr *error, copyErr error,
-	clientID, reason string, stderr io.Writer) error {
+	clientID string, reasonFn func() string, stderr io.Writer) error {
+	classify := func(withForwarder bool) error {
+		reason := ""
+		if reasonFn != nil {
+			reason = reasonFn()
+		}
+		// The full end observation: the forwarder's published outcome beside
+		// the copy side's. errors.Join is how a session states that its parts
+		// are independent things that happened, and the classifier judges each
+		// part on its own, so a failure either direction published on its own
+		// decides the exit even when a signal cancelled the session too.
+		ferr := copyErr
+		if withForwarder {
+			ferr = errors.Join(*forwardErr, copyErr)
+		}
+		return clientSessionEnd(clientID, reason, ctx.Err(), ferr, stderr)
+	}
 	select {
 	case <-forwardDone:
-		return clientSessionEnd(clientID, reason, ctx.Err(), errors.Join(*forwardErr, copyErr), stderr)
+		return classify(true)
 	default:
 	}
 	select {
 	case <-forwardDone:
-		return clientSessionEnd(clientID, reason, ctx.Err(), errors.Join(*forwardErr, copyErr), stderr)
+		return classify(true)
 	case <-ctx.Done():
-		return clientSessionEnd(clientID, reason, ctx.Err(), copyErr, stderr)
+		// A forwarder that finished alongside the cancellation is still the
+		// truer witness (L3-5): its error is the end it published, the copy
+		// side only shows what the cancel interrupted.
+		select {
+		case <-forwardDone:
+			return classify(true)
+		default:
+			return classify(false)
+		}
 	}
 }
 
@@ -201,6 +237,14 @@ type tunnelFlags struct {
 	// mtuSet records whether --mtu was explicitly given (packet mode defaults
 	// an unset --mtu to 1420 but rejects an explicit 0).
 	mtuSet bool
+	// reconnect is the SPEC-Y bounded-reconnect budget: how many consecutive
+	// failed attempts an authenticated client may make before it exits 1
+	// (0 = off, today's terminal-session behavior). reconnectSet records
+	// whether --reconnect was given at all, which is what the
+	// authenticated-session rule and the flag-vs-conf reconciliation need: the
+	// value 0 is both the default and a meaningful explicit "off".
+	reconnect    int
+	reconnectSet bool
 }
 
 // authFlags holds the authenticated-session identity flags. It is passed to
@@ -421,6 +465,7 @@ Legacy seed flags are rejected with an authenticated dial.`,
 			lf.rekeySet = cmd.Flags().Changed("rekey")
 			lf.keepaliveSet = cmd.Flags().Changed("keepalive")
 			lf.deadSet = cmd.Flags().Changed("dead-timeout")
+			shared.reconnectSet = cmd.Flags().Changed("reconnect")
 			return runTunnel(ctx, "dial", shared, ep, nil, af, tf, lf, stdin, stdout, stderr)
 		},
 	}
@@ -428,6 +473,7 @@ Legacy seed flags are rejected with an authenticated dial.`,
 	fl.DurationVar(&lf.rekey, "rekey", defaultRekey, "client rekey interval; 0 rotates only on a server ask (authenticated dial)")
 	fl.DurationVar(&lf.keepalive, "keepalive", defaultKeepalive, "keepalive ping interval; 0 disables pings and the derived dead-timeout (authenticated dial)")
 	fl.DurationVar(&lf.deadTimeout, "dead-timeout", 0, "close the session when no frame arrives within this; 0 derives 3x --keepalive, must exceed it when set (authenticated dial)")
+	fl.IntVar(&shared.reconnect, "reconnect", 0, "after a failure end, establish up to N fresh sessions with 1s..30s jittered backoff; 0 ends the process on the first failure (authenticated dial)")
 	fl.StringVar(&ep.addr, "addr", "", "single address to dial; mutually exclusive with --ports")
 	fl.StringVar(&ep.ports, "ports", "", "comma-separated TCP port pool, e.g. 4000,4001,4002 (mutually exclusive with --addr)")
 	fl.StringVar(&ep.host, "host", "127.0.0.1", "host for the port pool")
@@ -544,6 +590,15 @@ func runTunnel(ctx context.Context, mode string, shared *tunnelFlags, ep *endpoi
 	// Phase P lifecycle flags follow the same rule and the same position:
 	// every check here runs before any network I/O.
 	if err := validateLifecycle(mode, auth, lf); err != nil {
+		return err
+	}
+	// SPEC-Y Y1: the bounded-reconnect budget is validated in the same place and
+	// with the same fail-closed stance — 0..1000, and only ever on a client that
+	// runs authenticated sessions. The serve branch is a backstop: --reconnect is
+	// registered on the client commands only, so the serve CLI refuses it earlier
+	// as an unknown flag, and the conf path refuses [Tunnel] Reconnect on a
+	// [Daemon] conf.
+	if err := (reconnectFlag{budget: shared.reconnect, set: shared.reconnectSet}).validate(mode, auth); err != nil {
 		return err
 	}
 
@@ -682,7 +737,7 @@ func runTunnel(ctx context.Context, mode string, shared *tunnelFlags, ep *endpoi
 		if auth {
 			return dialAuth(ctx, ep.addr, pool, shared.dialTimeout, policy, shared.net, shared.mtu,
 				shared.readTimeout, shared.writeTimeout, af.clientID, af.identityFile, af.serverKey, af.insecureUnpinned,
-				shared.authTimeout, tf, lf, stdin, stdout, stderr)
+				shared.authTimeout, tf, lf, shared.reconnect, stdin, stdout, stderr)
 		}
 		return dial(ctx, ep.addr, pool, shared.dialTimeout, shared.policy, shared.net, shared.mtu, shared.readTimeout, shared.writeTimeout, seed, stdin, stdout, stderr)
 	default:

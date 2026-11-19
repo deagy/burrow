@@ -383,21 +383,106 @@ func TestRunContextCancelHandshake(t *testing.T) {
 	}
 }
 
-// TestCompletionCancellationPriority verifies that a cancellation with a plain
-// (non-truncation, non-lifecycle) end still exits clean: the cancel class wins
-// over an ordinary forwarder or copy error (Phase V, D-V3).
+// TestCompletionCancellationPriority verifies the L3-5 rule at the completion
+// seam: a forwarder error the session published on its own survives a
+// cancellation (the forwarder was already finished, so its error is the truth
+// about the end), while an end that is only the cancellation — or the teardown
+// the cancellation caused — still classifies clean (Phase V, D-V3's exit-0 pin
+// for a plain signal stop).
+//
+// The first subtest is the pin this gate item changed: before L3-5 the same
+// state — forwardDone closed with a real local failure, ctx cancelled — exited
+// 0, because any cancellation at all, or one teardown component anywhere in the
+// joined chain, erased the independent failure.
 func TestCompletionCancellationPriority(t *testing.T) {
+	localInput := errors.New("read stdin: input/output error")
+
+	t.Run("a published forwarding failure survives the cancel", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		done := make(chan struct{})
+		close(done)
+
+		forwardErr := localInput
+		err := completion(ctx, done, &forwardErr, errors.New("copy error"), "alice", nil, &safeBuffer{})
+		if err == nil {
+			t.Fatalf("completion on a published local failure = nil, want non-zero (exit 1)")
+		}
+		if !strings.Contains(err.Error(), "input/output error") {
+			t.Errorf("completion error = %v, want it to name the local input failure", err)
+		}
+	})
+
+	t.Run("a published failure joined with our own close survives", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		done := make(chan struct{})
+		close(done)
+
+		forwardErr := errors.Join(localInput, fmt.Errorf("close write: %w", tunnel.ErrTransportClosed))
+		err := completion(ctx, done, &forwardErr, nil, "alice", nil, &safeBuffer{})
+		if err == nil {
+			t.Fatalf("completion = nil, want the local failure reported beside the teardown close")
+		}
+		if !strings.Contains(err.Error(), "input/output error") {
+			t.Errorf("completion error = %v, want it to name the local input failure", err)
+		}
+	})
+
+	t.Run("the cancellation itself stays clean", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		done := make(chan struct{})
+		close(done)
+
+		forwardErr := errors.Join(context.Canceled, fmt.Errorf("read: %w", tunnel.ErrTransportClosed))
+		if err := completion(ctx, done, &forwardErr, context.Canceled, "alice", nil, &safeBuffer{}); err != nil {
+			t.Fatalf("completion on an end that is only the cancellation = %v, want nil", err)
+		}
+	})
+}
+
+// TestCompletionReadsLifecycleReasonAfterTheWait is the L3-4 unit pin: the
+// lifecycle reason is read at the terminal decision, not when completion is
+// entered. Here the reason is still empty when completion starts (the shape of
+// a session whose peer half-closed first, so io.Copy had already returned), and
+// the lifecycle records it while completion is waiting; a reason captured as a
+// call argument would be invisible and the session would exit 0 while logging a
+// lifecycle failure.
+func TestCompletionReadsLifecycleReasonAfterTheWait(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
+	defer cancel()
 
-	done := make(chan struct{})
-	close(done)
-
-	forwardErr := errors.New("forwarder error")
-	err := completion(ctx, done, &forwardErr, errors.New("copy error"), "alice", "", &safeBuffer{})
-	if err != nil {
-		t.Fatalf("completion on cancellation = %v, want nil", err)
+	var mu sync.Mutex
+	reason := ""
+	reasonFn := func() string {
+		mu.Lock()
+		defer mu.Unlock()
+		return reason
 	}
+
+	done := make(chan struct{}) // the forwarder never finishes: stdin is still open
+	var forwardErr error
+	go func() {
+		time.Sleep(20 * time.Millisecond)
+		// The order the real lifecycle uses: record, then cancel.
+		mu.Lock()
+		reason = "liveness-timeout"
+		mu.Unlock()
+		cancel()
+	}()
+
+	err := completion(ctx, done, &forwardErr, nil, "alice", reasonFn, &safeBuffer{})
+	if err == nil {
+		t.Fatalf("completion = nil, want the reason recorded during the wait to decide the exit")
+	}
+	if !strings.Contains(err.Error(), "session ended by client lifecycle: liveness-timeout") {
+		t.Errorf("completion error = %v, want it to name the late-recorded lifecycle reason", err)
+	}
+	close(done)
 }
 
 // TestCompletionSelfCausedCloseNotYetCancelled is the V7 unit pin: it replays
@@ -415,7 +500,7 @@ func TestCompletionSelfCausedCloseNotYetCancelled(t *testing.T) {
 
 	forwardErr := tunnel.ErrTransportClosed
 	stderr := &safeBuffer{}
-	err := completion(ctx, done, &forwardErr, tunnel.ErrTransportClosed, "alice", "", stderr)
+	err := completion(ctx, done, &forwardErr, tunnel.ErrTransportClosed, "alice", nil, stderr)
 	if err != nil {
 		t.Fatalf("completion on a self-caused close = %v, want nil (clean class)", err)
 	}
@@ -438,7 +523,7 @@ func TestCompletionTruncationSurvivesCancellation(t *testing.T) {
 		close(done)
 		var forwardErr error
 		stderr := &safeBuffer{}
-		err := completion(ctx, done, &forwardErr, truncated, "alice", "", stderr)
+		err := completion(ctx, done, &forwardErr, truncated, "alice", nil, stderr)
 		if !errors.Is(err, tunnel.ErrTruncated) {
 			t.Fatalf("completion = %v, want the truncation to survive the cancel", err)
 		}
@@ -456,7 +541,7 @@ func TestCompletionTruncationSurvivesCancellation(t *testing.T) {
 			time.Sleep(20 * time.Millisecond)
 			cancel()
 		}()
-		err := completion(ctx, done, &forwardErr, truncated, "alice", "", stderr)
+		err := completion(ctx, done, &forwardErr, truncated, "alice", nil, stderr)
 		if !errors.Is(err, tunnel.ErrTruncated) {
 			t.Fatalf("completion = %v, want the truncation to survive the cancel", err)
 		}
@@ -471,20 +556,24 @@ func TestCompletionTruncationSurvivesCancellation(t *testing.T) {
 		cancel()
 		done := make(chan struct{})
 		var forwardErr error
-		err := completion(ctx, done, &forwardErr, errors.New("tunnel: transport closed"), "alice", "liveness-timeout", &safeBuffer{})
+		err := completion(ctx, done, &forwardErr, tunnel.ErrTransportClosed, "alice", func() string { return "liveness-timeout" }, &safeBuffer{})
 		if !strings.Contains(errString(err), "session ended by client lifecycle: liveness-timeout") {
 			t.Fatalf("completion = %v, want the lifecycle reason", err)
 		}
 		close(done)
 	})
 
+	// The fixture here is the sentinel, not a string that merely looks like it:
+	// a real teardown read error is tunnel.ErrTransportClosed (tunnel.Conn maps
+	// its own closed-socket I/O errors to it), and L3-5 attributes an end to
+	// teardown by identity, the way the classifier's V7 rule always did.
 	t.Run("clean signal stop stays nil", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
 		done := make(chan struct{})
 		var forwardErr error
 		stderr := &safeBuffer{}
-		err := completion(ctx, done, &forwardErr, errors.New("tunnel: transport closed"), "alice", "", stderr)
+		err := completion(ctx, done, &forwardErr, fmt.Errorf("read frame: %w", tunnel.ErrTransportClosed), "alice", nil, stderr)
 		if err != nil {
 			t.Fatalf("completion on a clean signal stop = %v, want nil", err)
 		}
@@ -2465,9 +2554,11 @@ func TestPolicyDowngradeRequiresExperimental(t *testing.T) {
 	writeClientsFile(t, clientsPath, alice)
 
 	ctx := context.Background()
+	// The policy gate refuses before bind, so one reserved address serves the loop.
+	addr := reserveAddr(t, phaseOBase)
 	for _, policy := range []string{"otp", "plain"} {
 		err := runContext(ctx, []string{
-			"serve", "--daemon", "--addr", "127.0.0.1:20050",
+			"serve", "--daemon", "--addr", addr,
 			"--client-key-file", clientsPath, "--policy", policy,
 		}, strings.NewReader(""), &safeBuffer{}, &safeBuffer{})
 		if err == nil {
@@ -2489,6 +2580,9 @@ func TestAuthFlagValidation(t *testing.T) {
 	writeClientsFile(t, clientsPath, alice)
 
 	ctx := context.Background()
+	// Every case below is a pre-bind validation refusal, so the reserved
+	// address only has to be a syntactically valid loopback endpoint.
+	addr := reserveAddr(t, phaseOBase)
 	cases := []struct {
 		name string
 		args []string
@@ -2496,42 +2590,42 @@ func TestAuthFlagValidation(t *testing.T) {
 	}{
 		{
 			name: "auth flag without daemon",
-			args: []string{"serve", "--addr", "127.0.0.1:20050",
+			args: []string{"serve", "--addr", addr,
 				"--client-key-file", clientsPath},
 			want: "auth flags (--client-key-file, --client-id, --identity-file) require --daemon",
 		},
 		{
 			name: "daemon without key file",
-			args: []string{"serve", "--daemon", "--addr", "127.0.0.1:20050"},
+			args: []string{"serve", "--daemon", "--addr", addr},
 			want: "serve --daemon requires --client-key-file",
 		},
 		{
 			name: "daemon without server key",
-			args: []string{"serve", "--daemon", "--addr", "127.0.0.1:20050",
+			args: []string{"serve", "--daemon", "--addr", addr,
 				"--client-key-file", clientsPath},
 			want: "serve --daemon requires --server-key-file",
 		},
 		{
 			name: "dial identity without client id",
-			args: []string{"dial", "--addr", "127.0.0.1:20050",
+			args: []string{"dial", "--addr", addr,
 				"--identity-file", alice.seedPath},
 			want: "authenticated dial requires --client-id",
 		},
 		{
 			name: "dial identity without identity file",
-			args: []string{"dial", "--addr", "127.0.0.1:20050",
+			args: []string{"dial", "--addr", addr,
 				"--client-id", alice.id},
 			want: "authenticated dial requires --identity-file",
 		},
 		{
 			name: "authenticated with legacy seed",
-			args: []string{"serve", "--daemon", "--addr", "127.0.0.1:20050",
+			args: []string{"serve", "--daemon", "--addr", addr,
 				"--client-key-file", clientsPath, "--seed", "6162"},
 			want: "--seed is not allowed",
 		},
 		{
 			name: "negative auth timeout",
-			args: []string{"serve", "--daemon", "--addr", "127.0.0.1:20050",
+			args: []string{"serve", "--daemon", "--addr", addr,
 				"--client-key-file", clientsPath, "--auth-timeout", "-1s"},
 			want: "--auth-timeout must be non-negative",
 		},
