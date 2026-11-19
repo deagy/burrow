@@ -18,6 +18,7 @@ package main
 // Ports come from the Phase V range (20900-20999).
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -76,9 +77,14 @@ func TestKeyRingReloadEvictsClientProcess(t *testing.T) {
 	sock := statusSocketPath(t, "evict-proc.sock")
 	dstderr := &safeBuffer{}
 	release := make(chan struct{})
+	// W11: the daemon stdin leads with a one-shot establishment probe and
+	// then behaves exactly like the old blockingReader (open stdin until
+	// `release`). See the gate at the SIGHUP below for why the probe must
+	// reach the client before the ring reload fires.
+	daemonStdinR := io.MultiReader(bytes.NewReader([]byte("w11-established\n")), blockingReader{done: release})
 	daemonDone := startAuthDaemonStdin(t, ctx, addr, clients,
 		[]string{"--server-key-file", sk.seedPath, "--status-socket", sock},
-		blockingReader{done: release}, io.Discard, dstderr)
+		daemonStdinR, io.Discard, dstderr)
 	waitFor(t, 5*time.Second, "the serving line", func() bool {
 		return strings.Contains(dstderr.String(), "daemon serving on "+addr)
 	})
@@ -89,12 +95,13 @@ func TestKeyRingReloadEvictsClientProcess(t *testing.T) {
 	dialCtx, dialCancel := context.WithCancel(context.Background())
 	defer dialCancel()
 	cstderr := &safeBuffer{}
+	cstdout := &safeBuffer{}
 	clientDone := make(chan error, 1)
 	go func() {
 		clientDone <- runContext(dialCtx,
 			[]string{"dial", "--addr", addr, "--net", "tcp",
 				"--client-id", "alice", "--identity-file", alice.seedPath},
-			daemonStdin(dialCtx), io.Discard, cstderr)
+			daemonStdin(dialCtx), cstdout, cstderr)
 	}()
 	waitFor(t, 5*time.Second, "the dial line", func() bool {
 		return strings.Contains(cstderr.String(), "dialing "+addr+" [tcp] policy=aesgcm auth=mlkem-1024 client=alice\n")
@@ -104,6 +111,30 @@ func TestKeyRingReloadEvictsClientProcess(t *testing.T) {
 		return len(s.Sessions) == 1 && s.Sessions[0].Client == "alice"
 	})
 	aliceID := parseStatusDocument(t, dialStatusDocument(t, sock)).Sessions[0].ID
+
+	// W11: the establishment gate — SIGHUP may only fire once the tunnel is
+	// OBSERVABLY established. The status row above is published at
+	// registry.Add (daemon_run.go), which runs BEFORE the stdio branch's
+	// tunnel handshake: runSession's first act is c.Handshake(). A reload
+	// fired inside that window hands the eviction a half-open tunnel: the
+	// dispatched force-close (evict.go, W2c) kills the transport mid-
+	// handshake, the session retires with the handshake error in the middle
+	// of its close line (`... rekeys=0 err=handshake: ... duration=0s
+	// reason=key removed from ring`), and the pinned clean line below never
+	// appears at ANY deadline — measured ~2/10 losses under `taskset -c 0,1`
+	// `-race` at b820835 (every loss carried exactly that err= variant;
+	// every pass logged reload→close within ~1 ms, so this was never CPU
+	// starvation). The probe byte closes the window structurally, in both
+	// directions: the daemon's forward pump starts only after its own
+	// Handshake returns, and the client surfacing the byte means the
+	// client's io.Copy — likewise started only after its Handshake — is
+	// running. From here on, an eviction always meets a fully-established
+	// session: the clean EOF-frame release and the pinned assertion below
+	// are exactly what that state produces, and the 5 s windows measure
+	// milliseconds.
+	waitFor(t, 5*time.Second, "alice's established tunnel (the probe byte at the client's stdout)", func() bool {
+		return strings.Contains(cstdout.String(), "w11-established\n")
+	})
 
 	// The operator removes alice from the ring and reloads.
 	writeClientsFile(t, clients, bob)

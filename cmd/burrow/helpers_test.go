@@ -37,7 +37,15 @@ const (
 // phases even though the counter advances for all of them. The per-phase
 // counters this replaced cycled the same 100 ports from the same base; only the
 // order in which a range is walked differs.
-var reserveCounter int32
+//
+// W11: the walk starts at a PID-derived offset, not at each base's zero, for
+// the same reason tunnel's servePortCounter does (W10, commit 40ce852): the
+// ranges are not exclusive to this binary. A second cmd/burrow test run — the
+// rooted trio invoking this package twice via -count, a gate worktree, or a
+// parallel CI job on a shared runner — walks the same hundred ports from its
+// own counter, and two counters that both start at 0 track each other
+// port-for-port and hand out identical leases until the range wraps.
+var reserveCounter = int32(os.Getpid() % 100)
 
 // reserveAddr reserves a free 127.0.0.1 address in the 100-port range that starts
 // at base. Every phase keeps its own base so the suites stay separable in
