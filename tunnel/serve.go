@@ -24,16 +24,18 @@ const (
 // acceptTemporary reports whether an Accept error is transient: the listener
 // is still healthy and a retry can succeed. net.ErrClosed is always terminal
 // (the listener is gone). Beyond that, two signals qualify: the error
-// implements net.Error and reports Temporary, or it wraps a syscall errno in
-// the known transient accept class (EMFILE/ENFILE descriptor exhaustion,
-// ECONNABORTED a connection died mid-accept, ENOBUFS/ENOMEM kernel memory
-// pressure, EINTR interrupted before completion).
+// implements net.Error and reports Timeout (the well-defined half of the
+// retired Temporary predicate — net.Error.Temporary is deprecated because
+// "temporary" was never specified beyond timeouts), or it wraps a syscall
+// errno in the known transient accept class (EMFILE/ENFILE descriptor
+// exhaustion, ECONNABORTED a connection died mid-accept, ENOBUFS/ENOMEM kernel
+// memory pressure, EINTR interrupted before completion).
 func acceptTemporary(err error) bool {
 	if err == nil || errors.Is(err, net.ErrClosed) {
 		return false
 	}
 	var ne net.Error
-	if errors.As(err, &ne) && ne.Temporary() {
+	if errors.As(err, &ne) && ne.Timeout() {
 		return true
 	}
 	var errno syscall.Errno
@@ -270,7 +272,7 @@ func runSession(nc net.Conn, policyName string, seed []byte, handler func(*Conn)
 		serveLogger.Load().Printf("session setup failed: %v", err)
 		return
 	}
-	defer c.Close()
+	defer func() { _ = c.Close() }()
 	if err := handler(c); err != nil {
 		serveLogger.Load().Printf("session failed: %v", err)
 	}

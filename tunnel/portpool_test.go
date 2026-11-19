@@ -189,7 +189,7 @@ func poolConnLive(t *testing.T, c *Conn, wait time.Duration) bool {
 	if err := raw.SetReadDeadline(time.Now().Add(wait)); err != nil {
 		t.Fatalf("set read deadline on pool connection: %v", err)
 	}
-	defer raw.SetReadDeadline(time.Time{})
+	defer func() { _ = raw.SetReadDeadline(time.Time{}) }()
 	n, err := raw.Read(make([]byte, 1))
 	if n > 0 {
 		t.Fatalf("pool connection carried %d byte(s) before the handshake", n)
@@ -221,14 +221,14 @@ func TestListenPoolBinding(t *testing.T) {
 	}()
 
 	client := dialPoolReady(t, ctx, addrs)
-	defer client.Close()
+	defer func() { _ = client.Close() }()
 
 	res := <-serverCh
 	if res.err != nil {
 		t.Fatalf("ListenPoolContext: %v", res.err)
 	}
 	server := res.c
-	defer server.Close()
+	defer func() { _ = server.Close() }()
 
 	handshake(t, client, server)
 
@@ -272,14 +272,14 @@ func TestListenPoolClosesUnused(t *testing.T) {
 	}()
 
 	client := dialPoolReady(t, ctx, addrs)
-	defer client.Close()
+	defer func() { _ = client.Close() }()
 
 	res := <-serverCh
 	if res.err != nil {
 		t.Fatalf("ListenPoolContext: %v", res.err)
 	}
 	server := res.c
-	defer server.Close()
+	defer func() { _ = server.Close() }()
 
 	handshake(t, client, server)
 
@@ -356,10 +356,10 @@ func TestDialPoolSelectsMember(t *testing.T) {
 			t.Fatalf("trial %d dial: %v", trial, err)
 		}
 		if err := client.Handshake(); err != nil {
-			client.Close()
+			_ = client.Close()
 			t.Fatalf("trial %d handshake: %v", trial, err)
 		}
-		client.Close()
+		_ = client.Close()
 
 		select {
 		case addr := <-hits:
@@ -384,7 +384,7 @@ func TestDialPoolFallback(t *testing.T) {
 	if err != nil {
 		t.Fatalf("listen live member: %v", err)
 	}
-	defer ln.Close()
+	defer func() { _ = ln.Close() }()
 	liveAddr := ln.Addr().String()
 
 	// TEST-NET-1 (RFC 5737): no local process can accept a connect to this
@@ -421,7 +421,7 @@ func TestDialPoolFallback(t *testing.T) {
 	if err != nil {
 		t.Fatalf("DialPoolContext fallback: %v", err)
 	}
-	defer client.Close()
+	defer func() { _ = client.Close() }()
 
 	if err := client.Handshake(); err != nil {
 		t.Fatalf("client handshake: %v", err)
@@ -451,14 +451,14 @@ func TestPortPoolTCPRoundTrip(t *testing.T) {
 	}()
 
 	client := dialPoolReady(t, ctx, addrs)
-	defer client.Close()
+	defer func() { _ = client.Close() }()
 
 	res := <-serverCh
 	if res.err != nil {
 		t.Fatalf("ListenPoolContext: %v", res.err)
 	}
 	server := res.c
-	defer server.Close()
+	defer func() { _ = server.Close() }()
 
 	handshake(t, client, server)
 
@@ -555,7 +555,7 @@ func TestPortPoolCancelAccept(t *testing.T) {
 	case res := <-ch:
 		if res.err == nil {
 			if res.c != nil {
-				res.c.Close()
+				_ = res.c.Close()
 			}
 			t.Fatalf("cancelled pool accept returned a session with nil error")
 		}
@@ -563,7 +563,7 @@ func TestPortPoolCancelAccept(t *testing.T) {
 			t.Fatalf("cancelled pool accept error = %v, want context.Canceled", res.err)
 		}
 		if res.c != nil {
-			res.c.Close()
+			_ = res.c.Close()
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatalf("pool accept did not return promptly after cancellation")

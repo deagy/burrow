@@ -15,11 +15,12 @@ import (
 )
 
 // tempAcceptErr is an accept error in the retryable class reported through the
-// net.Error Temporary signal.
+// net.Error Timeout signal (the production predicate retired net.Error.Temporary,
+// deprecated in the standard library: timeouts are the defined half of it).
 type tempAcceptErr struct{}
 
 func (tempAcceptErr) Error() string   { return "temporary accept failure" }
-func (tempAcceptErr) Timeout() bool   { return false }
+func (tempAcceptErr) Timeout() bool   { return true }
 func (tempAcceptErr) Temporary() bool { return true }
 
 // fakeAddr stands in for a bound address on a scripted listener.
@@ -147,7 +148,7 @@ func waitFor(t *testing.T, d time.Duration, what string, cond func() bool) {
 }
 
 // TestServeAcceptRetriesTemporaryError drives three temporary accept failures
-// (two via the net.Error Temporary signal, one via a syscall errno) followed by
+// (two via the net.Error Timeout signal, one via a syscall errno) followed by
 // a successful accept. The loop must retry, log exactly ONE retry line for the
 // run, and then serve the connection.
 func TestServeAcceptRetriesTemporaryError(t *testing.T) {
@@ -300,7 +301,7 @@ func TestServePoolTerminalErrorIsMostRecent(t *testing.T) {
 }
 
 // TestAcceptTemporaryClassification pins the retry/terminal split: descriptor
-// exhaustion and aborted-connection errnos and Temporary net.Errors retry;
+// exhaustion and aborted-connection errnos and Timeout net.Errors retry;
 // net.ErrClosed and unknown errors are terminal.
 func TestAcceptTemporaryClassification(t *testing.T) {
 	retry := []error{

@@ -323,8 +323,8 @@ func TestForward(t *testing.T) {
 
 	payload := []byte("forwarded through the tunnel")
 	go func() {
-		io.Copy(c1, bytes.NewReader(payload))
-		c1.Close()
+		_, _ = io.Copy(c1, bytes.NewReader(payload))
+		_ = c1.Close()
 	}()
 
 	buf := make([]byte, len(payload))
@@ -362,8 +362,8 @@ func TestWriteTooLarge(t *testing.T) {
 // rejected by the receiver, with the drain bounded by drainTimeout.
 func TestReceiverOversizedFrame(t *testing.T) {
 	l, r := net.Pipe()
-	defer l.Close()
-	defer r.Close()
+	defer func() { _ = l.Close() }()
+	defer func() { _ = r.Close() }()
 
 	cipher, err := NewPolicy().Make("plain", nil)
 	if err != nil {
@@ -1119,18 +1119,18 @@ func TestCloseIdempotentTCP(t *testing.T) {
 	if err != nil {
 		t.Skip("no tcp listen")
 	}
-	defer ln.Close()
+	defer func() { _ = ln.Close() }()
 	go func() {
 		c, err := ln.Accept()
 		if err == nil {
-			defer c.Close()
+			defer func() { _ = c.Close() }()
 		}
 	}()
 	client, err := net.Dial("tcp", ln.Addr().String())
 	if err != nil {
 		t.Skip("dial failed")
 	}
-	defer client.Close()
+	defer func() { _ = client.Close() }()
 
 	plain, _ := NewPolicy().Make("plain", nil)
 	c, _ := NewConn(client, plain, true)
@@ -1619,8 +1619,8 @@ func TestPlainHandshakeDifferentSeeds(t *testing.T) {
 // TestHandshakeTimeout verifies a stuck peer is bounded on a net.Conn.
 func TestHandshakeTimeout(t *testing.T) {
 	l, r := net.Pipe()
-	defer l.Close()
-	defer r.Close()
+	defer func() { _ = l.Close() }()
+	defer func() { _ = r.Close() }()
 
 	cipher, err := NewPolicy().Make("plain", nil)
 	if err != nil {
@@ -1646,7 +1646,7 @@ func TestHandshakeTimeout(t *testing.T) {
 // Handshake without waiting on handshakeMu.
 func TestCloseTransportUnblocksHandshake(t *testing.T) {
 	l, r := net.Pipe()
-	defer r.Close()
+	defer func() { _ = r.Close() }()
 
 	cipher, err := NewPolicy().Make("plain", nil)
 	if err != nil {
@@ -1756,8 +1756,8 @@ func TestCloseWriteRetry(t *testing.T) {
 // drain forever on a net.Conn.
 func TestOversizedDrainDeadline(t *testing.T) {
 	l, r := net.Pipe()
-	defer l.Close()
-	defer r.Close()
+	defer func() { _ = l.Close() }()
+	defer func() { _ = r.Close() }()
 
 	cipher, err := NewPolicy().Make("plain", nil)
 	if err != nil {
@@ -2109,7 +2109,7 @@ func TestDialContextCancel(t *testing.T) {
 // cipher construction fails.
 func TestConstructorClosesConn(t *testing.T) {
 	l, r := net.Pipe()
-	defer r.Close()
+	defer func() { _ = r.Close() }()
 
 	if _, err := newConnFromNet(l, "bogus", nil, true); err == nil {
 		t.Fatalf("newConnFromNet = nil error, want unknown-policy error")
@@ -2126,7 +2126,7 @@ func TestDialConstructorCloses(t *testing.T) {
 	if err != nil {
 		t.Fatalf("listen: %v", err)
 	}
-	defer ln.Close()
+	defer func() { _ = ln.Close() }()
 
 	peerErr := make(chan error, 1)
 	go func() {
@@ -2135,7 +2135,7 @@ func TestDialConstructorCloses(t *testing.T) {
 			peerErr <- err
 			return
 		}
-		defer nc.Close()
+		defer func() { _ = nc.Close() }()
 		if _, err := nc.Read(make([]byte, 1)); err != io.EOF {
 			peerErr <- err
 			return
@@ -2213,8 +2213,8 @@ func TestOverheadCacheConsistent(t *testing.T) {
 // TestFrameReadTimeout verifies a header-only stall is bounded by SetReadTimeout.
 func TestFrameReadTimeout(t *testing.T) {
 	l, r := net.Pipe()
-	defer l.Close()
-	defer r.Close()
+	defer func() { _ = l.Close() }()
+	defer func() { _ = r.Close() }()
 
 	cipher, err := NewPolicy().Make("plain", nil)
 	if err != nil {
@@ -2246,8 +2246,8 @@ func TestFrameReadTimeout(t *testing.T) {
 // SetWriteTimeout.
 func TestFrameWriteTimeout(t *testing.T) {
 	l, r := net.Pipe()
-	defer l.Close()
-	defer r.Close()
+	defer func() { _ = l.Close() }()
+	defer func() { _ = r.Close() }()
 
 	cipher, err := NewPolicy().Make("plain", nil)
 	if err != nil {
@@ -2272,8 +2272,8 @@ func TestFrameWriteTimeout(t *testing.T) {
 // fails still satisfies errors.Is(err, ErrProtocol).
 func TestProtocolDrainErrorJoins(t *testing.T) {
 	l, r := net.Pipe()
-	defer l.Close()
-	defer r.Close()
+	defer func() { _ = l.Close() }()
+	defer func() { _ = r.Close() }()
 
 	cipher, err := NewPolicy().Make("plain", nil)
 	if err != nil {
@@ -2306,8 +2306,8 @@ func TestProtocolDrainErrorJoins(t *testing.T) {
 // still satisfies errors.Is(err, ErrProtocol).
 func TestUnknownOpcodeDrainError(t *testing.T) {
 	l, r := net.Pipe()
-	defer l.Close()
-	defer r.Close()
+	defer func() { _ = l.Close() }()
+	defer func() { _ = r.Close() }()
 
 	cipher, err := NewPolicy().Make("plain", nil)
 	if err != nil {
@@ -2432,8 +2432,8 @@ func TestClosedTransportStickyEOF(t *testing.T) {
 // only if the previous frame's deadline was removed.
 func TestDeadlineClearedAfterFrame(t *testing.T) {
 	l, r := net.Pipe()
-	defer l.Close()
-	defer r.Close()
+	defer func() { _ = l.Close() }()
+	defer func() { _ = r.Close() }()
 
 	cipher, err := NewPolicy().Make("plain", nil)
 	if err != nil {
@@ -2480,8 +2480,8 @@ func TestDeadlineClearedAfterFrame(t *testing.T) {
 // succeeds only if the previous frame's deadline was removed.
 func TestWriteDeadlineClearedAfterFrame(t *testing.T) {
 	l, r := net.Pipe()
-	defer l.Close()
-	defer r.Close()
+	defer func() { _ = l.Close() }()
+	defer func() { _ = r.Close() }()
 
 	cipher, err := NewPolicy().Make("plain", nil)
 	if err != nil {
@@ -2534,8 +2534,8 @@ func TestWriteDeadlineClearedAfterFrame(t *testing.T) {
 // deadline instead of setting a deadline in the past.
 func TestNegativeTimeoutDisables(t *testing.T) {
 	l, r := net.Pipe()
-	defer l.Close()
-	defer r.Close()
+	defer func() { _ = l.Close() }()
+	defer func() { _ = r.Close() }()
 
 	cipher, err := NewPolicy().Make("plain", nil)
 	if err != nil {
@@ -2558,8 +2558,8 @@ func TestNegativeTimeoutDisables(t *testing.T) {
 	}
 
 	l2, r2 := net.Pipe()
-	defer l2.Close()
-	defer r2.Close()
+	defer func() { _ = l2.Close() }()
+	defer func() { _ = r2.Close() }()
 	c2, err := NewConn(l2, cipher, true)
 	if err != nil {
 		t.Fatalf("NewConn: %v", err)
@@ -2701,12 +2701,14 @@ type corruptingRW struct {
 func (c *corruptingRW) Read(p []byte) (int, error) { return c.rw.Read(p) }
 
 func (c *corruptingRW) Write(p []byte) (int, error) {
-	if !c.corrupted && c.offset <= c.at && c.at < c.offset+len(p) {
-		p[c.at-c.offset] ^= 0xff
+	// io.Writer must not modify p (SA1023): flip the byte on a copy.
+	q := append([]byte(nil), p...)
+	if !c.corrupted && c.offset <= c.at && c.at < c.offset+len(q) {
+		q[c.at-c.offset] ^= 0xff
 		c.corrupted = true
 	}
-	c.offset += len(p)
-	return c.rw.Write(p)
+	c.offset += len(q)
+	return c.rw.Write(q)
 }
 
 // TestConnHandshakeCorruptedClientField verifies a corrupted client name makes
@@ -2714,8 +2716,8 @@ func (c *corruptingRW) Write(p []byte) (int, error) {
 // fails.
 func TestConnHandshakeCorruptedClientField(t *testing.T) {
 	l, r := net.Pipe()
-	defer l.Close()
-	defer r.Close()
+	defer func() { _ = l.Close() }()
+	defer func() { _ = r.Close() }()
 
 	seed := []byte("test-seed-42")
 	p := NewPolicy()
@@ -2756,8 +2758,8 @@ func TestConnHandshakeCorruptedClientField(t *testing.T) {
 // both ends return ErrHandshake.
 func TestConnHandshakeCorruptedServerField(t *testing.T) {
 	l, r := net.Pipe()
-	defer l.Close()
-	defer r.Close()
+	defer func() { _ = l.Close() }()
+	defer func() { _ = r.Close() }()
 
 	seed := []byte("test-seed-42")
 	p := NewPolicy()
@@ -2798,8 +2800,8 @@ func TestConnHandshakeCorruptedServerField(t *testing.T) {
 // is detected by its status MAC, so both ends return ErrHandshake.
 func TestConnHandshakeCorruptedClientStatus(t *testing.T) {
 	l, r := net.Pipe()
-	defer l.Close()
-	defer r.Close()
+	defer func() { _ = l.Close() }()
+	defer func() { _ = r.Close() }()
 
 	seed := []byte("test-seed-42")
 	p := NewPolicy()
@@ -2841,8 +2843,8 @@ func TestConnHandshakeCorruptedClientStatus(t *testing.T) {
 // detected by the client's final MAC and acknowledged, so both ends fail.
 func TestConnHandshakeCorruptedFinalStatus(t *testing.T) {
 	l, r := net.Pipe()
-	defer l.Close()
-	defer r.Close()
+	defer func() { _ = l.Close() }()
+	defer func() { _ = r.Close() }()
 
 	seed := []byte("test-seed-42")
 	p := NewPolicy()
@@ -2885,8 +2887,8 @@ func TestConnHandshakeCorruptedFinalStatus(t *testing.T) {
 // io.ReadWriter peer blocked forever.
 func TestConnHandshakeCorruptedNameNoDeadlock(t *testing.T) {
 	l, r := net.Pipe()
-	defer l.Close()
-	defer r.Close()
+	defer func() { _ = l.Close() }()
+	defer func() { _ = r.Close() }()
 
 	seed := []byte("test-seed-42")
 	p := NewPolicy()
@@ -2943,8 +2945,8 @@ func TestForwardNilInputs(t *testing.T) {
 // before ErrTransportClosed.
 func TestClosedTransportPendingBuffer(t *testing.T) {
 	c1, c2 := newPair(t, "plain")
-	defer c1.Close()
-	defer c2.Close()
+	defer func() { _ = c1.Close() }()
+	defer func() { _ = c2.Close() }()
 	handshake(t, c1, c2)
 
 	payload := []byte("0123456789")
@@ -3012,8 +3014,8 @@ func TestCloseTransportGenericRW(t *testing.T) {
 // must report no data race.
 func TestSetReadTimeoutRace(t *testing.T) {
 	c1, c2 := newPair(t, "plain")
-	defer c1.Close()
-	defer c2.Close()
+	defer func() { _ = c1.Close() }()
+	defer func() { _ = c2.Close() }()
 	handshake(t, c1, c2)
 
 	writeDone := make(chan struct{})
@@ -3077,8 +3079,8 @@ func TestSetWriteTimeoutRace(t *testing.T) {
 // no data race.
 func TestSetSeedRace(t *testing.T) {
 	c1, c2 := newPair(t, "otp")
-	defer c1.Close()
-	defer c2.Close()
+	defer func() { _ = c1.Close() }()
+	defer func() { _ = c2.Close() }()
 	seed := []byte("test-seed-42")
 
 	setDone := make(chan struct{})

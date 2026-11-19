@@ -127,12 +127,12 @@ func tcpClientConn(t *testing.T, addr string, seed []byte) (*Conn, net.Conn) {
 		t.Fatalf("dial: %v", err)
 	}
 	if err := rawHandshakeInitiator(nc, seed); err != nil {
-		nc.Close()
+		_ = nc.Close()
 		t.Fatalf("raw initiator: %v", err)
 	}
 	c1, err := NewConnWithPolicy(nc, NewPolicy(), "aesgcm", seed, true)
 	if err != nil {
-		nc.Close()
+		_ = nc.Close()
 		t.Fatalf("NewConnWithPolicy: %v", err)
 	}
 	return c1, nc
@@ -157,7 +157,7 @@ func TestAbruptPeerResetReadsBackTruncated(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer ln.Close()
+			defer func() { _ = ln.Close() }()
 
 			peer := make(chan error, 1)
 			go func() {
@@ -168,12 +168,12 @@ func TestAbruptPeerResetReadsBackTruncated(t *testing.T) {
 				}
 				srv, err := NewConnWithPolicy(raw, NewPolicy(), "aesgcm", seed, false)
 				if err != nil {
-					raw.Close()
+					_ = raw.Close()
 					peer <- err
 					return
 				}
 				if err := srv.Handshake(); err != nil {
-					raw.Close()
+					_ = raw.Close()
 					peer <- err
 					return
 				}
@@ -193,7 +193,7 @@ func TestAbruptPeerResetReadsBackTruncated(t *testing.T) {
 			}()
 
 			c1, raw := tcpClientConn(t, ln.Addr().String(), seed)
-			defer raw.Close()
+			defer func() { _ = raw.Close() }()
 			_ = peer
 
 			var endErr error
@@ -238,7 +238,7 @@ func TestTerminalDeathFailsFastParkedRekey(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer ln.Close()
+	defer func() { _ = ln.Close() }()
 
 	accepted := make(chan net.Conn, 1)
 	go func() {
@@ -248,7 +248,7 @@ func TestTerminalDeathFailsFastParkedRekey(t *testing.T) {
 			return
 		}
 		if err := rawHandshakeResponder(raw, seed); err != nil {
-			raw.Close()
+			_ = raw.Close()
 			accepted <- nil
 			return
 		}
@@ -256,7 +256,7 @@ func TestTerminalDeathFailsFastParkedRekey(t *testing.T) {
 	}()
 
 	c1, raw := tcpClientConn(t, ln.Addr().String(), seed)
-	defer raw.Close()
+	defer func() { _ = raw.Close() }()
 	peer := <-accepted
 	if peer == nil {
 		t.Fatal("raw responder handshake failed")
@@ -312,7 +312,7 @@ func TestTerminalDeathFailsFastParkedRekey(t *testing.T) {
 func plainFrameConn(t *testing.T, timeout time.Duration) (*Conn, net.Conn) {
 	t.Helper()
 	l, r := net.Pipe()
-	t.Cleanup(func() { l.Close() })
+	t.Cleanup(func() { _ = l.Close() })
 	cipher, err := NewPolicy().Make("plain", nil)
 	if err != nil {
 		t.Fatal(err)

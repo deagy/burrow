@@ -30,7 +30,7 @@ func TestCloseBoundedWithParkedWriter(t *testing.T) {
 	if err != nil {
 		t.Skip("no tcp listen")
 	}
-	defer ln.Close()
+	defer func() { _ = ln.Close() }()
 
 	type accept struct {
 		conn net.Conn
@@ -46,13 +46,13 @@ func TestCloseBoundedWithParkedWriter(t *testing.T) {
 	if err != nil {
 		t.Skipf("dial failed: %v", err)
 	}
-	defer client.Close()
+	defer func() { _ = client.Close() }()
 	a := <-acc
 	if a.err != nil {
 		t.Fatalf("accept: %v", a.err)
 	}
 	peer := a.conn
-	defer peer.Close()
+	defer func() { _ = peer.Close() }()
 	// Shrink the peer's receive buffer so the window fills after a few frames
 	// rather than megabytes. Best-effort: a smaller buffer is not guaranteed,
 	// but the writer loop fills the window either way.

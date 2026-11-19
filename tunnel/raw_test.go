@@ -60,7 +60,7 @@ func TestServeRawContextMultiClient(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			nc := dialRawServeAddr(t, addr, 5*time.Second)
-			defer nc.Close()
+			defer func() { _ = nc.Close() }()
 			// Hold the session briefly so the handler runs while the client is
 			// still connected.
 			time.Sleep(20 * time.Millisecond)
@@ -127,7 +127,7 @@ func TestServeRawContextHandlerError(t *testing.T) {
 	}()
 
 	first := dialRawServeAddr(t, addr, 5*time.Second)
-	defer first.Close()
+	defer func() { _ = first.Close() }()
 	waitForServe(t, func() bool { return served.Load() == 1 },
 		"failing raw handler was never called")
 
@@ -139,7 +139,7 @@ func TestServeRawContextHandlerError(t *testing.T) {
 	}
 
 	second := dialRawServeAddr(t, addr, 5*time.Second)
-	defer second.Close()
+	defer func() { _ = second.Close() }()
 	waitForServe(t, func() bool { return served.Load() == 2 },
 		"raw serve loop stopped after a handler error")
 

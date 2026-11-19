@@ -12,8 +12,11 @@ package tunnel
 // derivation mismatch fails closed at a known point instead of silently
 // desynchronizing the stream. The cipher state is split (sendCipher /
 // recvCipher) and every switch happens at a frame boundary, performed by the
-// goroutine that owns that direction: the initiator holds writeMu from INIT
-// through CONFIRM and switches send after CONFIRM; the responder writes REPLY
+// goroutine that owns that direction: the initiator takes writeMu for the
+// INIT write, releases it across the REPLY wait (the peer answers from its
+// reader, whose REPLY write needs writeMu too — holding it through the wait
+// deadlocks the exchange on a synchronous transport), and re-acquires it for
+// CONFIRM, switching send after CONFIRM; the responder writes REPLY
 // and switches send inside its reader goroutine under writeMu; each side
 // switches recv in its reader when it dispatches the peer's switch frame
 // (initiator: REPLY; responder: CONFIRM). Wire order per direction is
@@ -23,12 +26,13 @@ package tunnel
 // acquirer — handshakeMu → readMu → writeMu — and Read/Write/CloseWrite do
 // their brief handshakeMu admission handoff strictly before taking their
 // direction lock, so no data operation ever holds a direction lock while
-// waiting for handshakeMu. The rekey write sites take writeMu first and then
-// perform the same one-breath handshakeMu handoff (the Lock/Unlock pair with
-// nothing between is the handoff itself: it waits out any in-flight admission
-// change); this is safe against the handshake's own order because Rekey
-// refuses to start before the handshake completed, so the only handshakeMu
-// holder never contends for writeMu against an exchange. Epoch publication
+// waiting for handshakeMu. The handoff is the handshakeAdmit helper in
+// conn.go: acquire and release handshakeMu with nothing between, waiting out
+// any in-flight admission change. The rekey write sites run the same handoff
+// inside writeMu (the INIT/CONFIRM writes must be frame-atomic); that is safe
+// against the handshake's own order because Rekey refuses to start before the
+// handshake completed, so the only handshakeMu holder never contends for
+// writeMu against an exchange. Epoch publication
 // and the per-direction key-window reset ride the SAME rekeyMu critical
 // section, reset first (W4h): an observer that acquires rekeyMu and sees the
 // new KeyEpoch necessarily sees the fresh counters too. statsMu is a leaf —
@@ -346,8 +350,7 @@ func (c *Conn) sendEmptyControl(ctx context.Context, op byte) error {
 		return err
 	}
 	c.writeMu.Lock()
-	c.handshakeMu.Lock()
-	c.handshakeMu.Unlock()
+	c.handshakeAdmit()
 	defer c.writeMu.Unlock()
 	if err := c.fatal(); err != nil {
 		return err
@@ -502,8 +505,7 @@ func (c *Conn) Rekey(ctx context.Context) error {
 	c.rekeyMu.Unlock()
 
 	c.writeMu.Lock()
-	c.handshakeMu.Lock()
-	c.handshakeMu.Unlock()
+	c.handshakeAdmit()
 
 	initMsg := make([]byte, 0, rekeyMsgInitSize)
 	initMsg = append(initMsg, rekeySubInit)
@@ -549,8 +551,7 @@ func (c *Conn) Rekey(ctx context.Context) error {
 	// Reacquire the send path for CONFIRM and the send switch. If the
 	// session died while we waited, report the sticky fatal error.
 	c.writeMu.Lock()
-	c.handshakeMu.Lock()
-	c.handshakeMu.Unlock()
+	c.handshakeAdmit()
 	defer c.writeMu.Unlock()
 	if err := c.fatal(); err != nil {
 		return err
@@ -794,7 +795,7 @@ func (c *Conn) handleRekeyInit(pt []byte) error {
 		if claim {
 			zeroizeRekeySt(st)
 		}
-		c.kill(fmt.Errorf("tunnel: rekey REPLY write: %w", werr))
+		_ = c.kill(fmt.Errorf("tunnel: rekey REPLY write: %w", werr))
 	}()
 
 	// The seed's job is done once the cipher and proof key exist; keep the

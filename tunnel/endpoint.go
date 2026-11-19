@@ -17,7 +17,7 @@ func ListenContext(ctx context.Context, network, addr, policyName string, seed [
 	if err != nil {
 		return nil, err
 	}
-	defer ln.Close()
+	defer func() { _ = ln.Close() }()
 
 	stop := context.AfterFunc(ctx, func() { _ = ln.Close() })
 	defer stop()
@@ -78,12 +78,9 @@ func newConnFromNet(nc net.Conn, policyName string, seed []byte, isClient bool) 
 	return c, nil
 }
 
+// acceptOnce accepts a single connection. (It exists so ListenContext reads
+// symmetrically with the dial path; the listener's error already carries the
+// reason a failed Accept failed, so no retry logic belongs here.)
 func acceptOnce(ln net.Listener) (net.Conn, error) {
-	for {
-		nc, err := ln.Accept()
-		if err != nil {
-			return nil, err
-		}
-		return nc, nil
-	}
+	return ln.Accept()
 }

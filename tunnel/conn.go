@@ -460,7 +460,9 @@ func (c *Conn) noteReadFailure(err error, stage string, n, want int) error {
 	if c.streamEnd == nil {
 		c.streamEnd = joined
 	}
-	c.kill(joined)
+	// kill returns the error it published (the same value the caller already
+	// holds as joined); the return is informational, never a new failure.
+	_ = c.kill(joined)
 	return joined
 }
 
@@ -490,6 +492,20 @@ func NewConnWithPolicy(rw io.ReadWriter, policy *Policy, name string, seed []byt
 	return c, nil
 }
 
+// handshakeAdmit performs the W4e admission handoff: it acquires and releases
+// handshakeMu with nothing done in between. The empty critical section IS the
+// handoff — it waits out any in-flight handshake state change so admission is
+// decided before the caller takes its direction lock (single order:
+// handshakeMu → readMu → writeMu). Every acquirer of a direction lock in the
+// package calls this before taking it: Read, Write, CloseWrite, and the rekey
+// write sites (which hold writeMu across the exchange and therefore run the
+// handoff inside it — safe because Rekey refuses to start before the handshake
+// completed, so the only handshakeMu holder never contends for writeMu here).
+func (c *Conn) handshakeAdmit() {
+	c.handshakeMu.Lock()
+	defer c.handshakeMu.Unlock()
+}
+
 // Read implements io.Reader: it returns the plaintext of the next data frame.
 // Control frames (rekey, rekey-ask, ping, pong) are dispatched internally and
 // never surface to the caller, so a Read either returns user bytes, io.EOF, or
@@ -506,8 +522,7 @@ func (c *Conn) Read(p []byte) (int, error) {
 	// direction locks end to end, so a frame that passes admission here can
 	// only reach the wire after the handshake has released them — no frame
 	// ever interleaves with the handshake's fields.
-	c.handshakeMu.Lock()
-	c.handshakeMu.Unlock()
+	c.handshakeAdmit()
 	c.readMu.Lock()
 	defer c.readMu.Unlock()
 	c.markUserTraffic()
@@ -771,8 +786,7 @@ func (c *Conn) Write(p []byte) (int, error) {
 	// writeMu. A writer queued behind a long send therefore never holds
 	// handshakeMu while waiting for writeMu, which is what used to deadlock it
 	// against an in-flight Handshake (W4e/H9).
-	c.handshakeMu.Lock()
-	c.handshakeMu.Unlock()
+	c.handshakeAdmit()
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
 	c.markUserTraffic()
@@ -827,8 +841,7 @@ func (c *Conn) Write(p []byte) (int, error) {
 func (c *Conn) CloseWrite() error {
 	// Handshake admission before the direction lock, as in Read and Write
 	// (single order handshakeMu → writeMu).
-	c.handshakeMu.Lock()
-	c.handshakeMu.Unlock()
+	c.handshakeAdmit()
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
 	if c.isClosed() {

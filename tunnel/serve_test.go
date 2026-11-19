@@ -128,7 +128,7 @@ func TestServeContextMultiClient(t *testing.T) {
 				dialErrs <- err
 				return
 			}
-			defer nc.Close()
+			defer func() { _ = nc.Close() }()
 			// Hold the session open briefly so the handler runs while the
 			// client is still connected.
 			time.Sleep(20 * time.Millisecond)
@@ -152,7 +152,7 @@ func TestServeContextMultiClient(t *testing.T) {
 	if err != nil {
 		t.Fatalf("dial after handlers returned: %v", err)
 	}
-	defer nc.Close()
+	defer func() { _ = nc.Close() }()
 	waitForServe(t, func() bool { return served.Load() == clients+1 },
 		"serve loop stopped serving after the handlers returned")
 
@@ -195,7 +195,7 @@ func TestServeContextHandlerError(t *testing.T) {
 	if err != nil {
 		t.Fatalf("first dial: %v", err)
 	}
-	defer first.Close()
+	defer func() { _ = first.Close() }()
 	waitForServe(t, func() bool { return served.Load() == 1 },
 		"failing handler was never called")
 
@@ -210,7 +210,7 @@ func TestServeContextHandlerError(t *testing.T) {
 	if err != nil {
 		t.Fatalf("second dial: %v", err)
 	}
-	defer second.Close()
+	defer func() { _ = second.Close() }()
 	waitForServe(t, func() bool { return served.Load() == 2 },
 		"serve loop stopped after a handler error")
 

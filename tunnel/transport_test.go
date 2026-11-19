@@ -26,7 +26,7 @@ func TestListenDialUnix(t *testing.T) {
 			done <- err
 			return
 		}
-		defer c.Close()
+		defer func() { _ = c.Close() }()
 		if err := c.Handshake(); err != nil {
 			done <- err
 			return
@@ -46,7 +46,7 @@ func TestListenDialUnix(t *testing.T) {
 			done <- err
 			return
 		}
-		defer c.Close()
+		defer func() { _ = c.Close() }()
 		if err := c.Handshake(); err != nil {
 			done <- err
 			return
@@ -88,7 +88,7 @@ func TestListenDialTCP(t *testing.T) {
 	if err != nil {
 		t.Fatalf("listen tcp: %v", err)
 	}
-	defer ln.Close()
+	defer func() { _ = ln.Close() }()
 
 	seed := []byte("tcp-seed")
 	payload := []byte("over tcp")
@@ -106,7 +106,7 @@ func TestListenDialTCP(t *testing.T) {
 			done <- err
 			return
 		}
-		defer c.Close()
+		defer func() { _ = c.Close() }()
 		if err := c.Handshake(); err != nil {
 			done <- err
 			return
@@ -124,7 +124,7 @@ func TestListenDialTCP(t *testing.T) {
 			done <- err
 			return
 		}
-		defer c.Close()
+		defer func() { _ = c.Close() }()
 		if err := c.Handshake(); err != nil {
 			done <- err
 			return

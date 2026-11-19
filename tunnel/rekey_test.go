@@ -508,8 +508,8 @@ func TestRekeyUnderTraffic(t *testing.T) {
 func TestRekeySequence(t *testing.T) {
 	seed := []byte("test-seed-42")
 	l, r := net.Pipe()
-	defer l.Close()
-	defer r.Close()
+	defer func() { _ = l.Close() }()
+	defer func() { _ = r.Close() }()
 
 	p := NewPolicy()
 	cipherL, err := p.MakeFor("aesgcm", seed, true)
@@ -783,8 +783,8 @@ func TestRekeyBadProof(t *testing.T) {
 	// and answers the exchange, so the real Conn is the handshake server.
 	seed := []byte("test-seed-42")
 	l, r := net.Pipe()
-	defer l.Close()
-	defer r.Close()
+	defer func() { _ = l.Close() }()
+	defer func() { _ = r.Close() }()
 
 	p := NewPolicy()
 	c1, err := NewConnWithPolicy(l, p, "aesgcm", seed, false)
@@ -1192,7 +1192,7 @@ func serverFacingFakeInitiator(t *testing.T, seed []byte) (*Conn, chan pumpResul
 			}
 		}
 	}()
-	return c2, frames, l, func() { l.Close() }
+	return c2, frames, l, func() { _ = l.Close() }
 }
 
 // fatalEnded reports whether a pump ended in a protocol-fatal session death:

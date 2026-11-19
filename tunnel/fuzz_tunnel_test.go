@@ -23,8 +23,8 @@ func FuzzTunnelRoundTrip(f *testing.F) {
 
 	f.Fuzz(func(t *testing.T, policy string, seed []byte, plaintext []byte) {
 		l, r := net.Pipe()
-		defer l.Close()
-		defer r.Close()
+		defer func() { _ = l.Close() }()
+		defer func() { _ = r.Close() }()
 
 		p := NewPolicy()
 		// Build one role-aware cipher per side: otp's pads are direction-specific,

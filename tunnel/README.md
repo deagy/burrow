@@ -200,8 +200,10 @@ possession of the **new** key inside the payload that was sealed under the **old
 The `Conn` keeps `sendCipher` and `recvCipher` apart, and **every key switch happens at a
 frame boundary**, performed only by the goroutine that owns that direction:
 
-- the initiator (`Rekey`) holds `writeMu` from `INIT` through `CONFIRM` and switches
-  `sendCipher` after `CONFIRM`;
+- the initiator (`Rekey`) holds `writeMu` for the `INIT` write, releases it
+  across the `REPLY` wait (the peer answers from its reader, whose `REPLY` write
+  needs `writeMu` too), and re-acquires it for `CONFIRM`, switching `sendCipher`
+  after `CONFIRM`;
 - the responder writes `REPLY` and switches its `sendCipher` inside its reader goroutine,
   under `writeMu`;
 - each side switches `recvCipher` in its reader, when it dispatches the peer's switch frame

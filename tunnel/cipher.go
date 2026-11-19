@@ -65,12 +65,14 @@ type Policy struct {
 // ciphers registered.
 func NewPolicy() *Policy {
 	p := &Policy{ctors: map[string]ctor{}, roleCtors: map[string]roleCtor{}}
-	p.Register("plain", NewPlain)
-	p.Register("otp", NewOTP)
-	p.Register("aesgcm", NewAESGCM)
+	// Register only fails on a duplicate or empty name; these are package
+	// constants registered once into a fresh map, so no error is possible.
+	_ = p.Register("plain", NewPlain)
+	_ = p.Register("otp", NewOTP)
+	_ = p.Register("aesgcm", NewAESGCM)
 	// "otp" also has a role-aware constructor so MakeFor can select the
 	// client/server pad direction; Make still uses the one-argument fallback.
-	p.RegisterRole("otp", NewOTPWithRole)
+	_ = p.RegisterRole("otp", NewOTPWithRole)
 	return p
 }
 
