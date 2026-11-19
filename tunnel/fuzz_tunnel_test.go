@@ -134,7 +134,9 @@ func FuzzControlFrame(f *testing.F) {
 		var res pumpResult
 		select {
 		case res = <-frames:
-		case <-time.After(10 * time.Second):
+		case <-time.After(rawPeerWait):
+			// Same scheduling tolerance as rawPeerWait documents: a hung pump
+			// is a real bug, a slow pump is a busy box.
 			t.Fatal("server pump hung on control frame dispatch")
 		}
 

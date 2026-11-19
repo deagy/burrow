@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -1110,6 +1111,21 @@ func TestServerInitiatedRekey(t *testing.T) {
 
 // --- fake-initiator plumbing ------------------------------------------------------
 
+// rawPeerWait bounds the waits in the raw-peer plumbing (a handshake against
+// a raw pipe end, and a server pump that must observe its session end). The
+// work on the other side of these waits is FIXED — a fixed seed, a fixed
+// policy, a handful of synchronous net.Pipe exchanges — so no fuzz input can
+// change how long it takes; only the machine can. Under `go test -fuzz` the
+// engine drives GOMAXPROCS coverage-instrumented workers, and on a box that is
+// also running the race suites a goroutine parked mid-handshake can simply be
+// waiting for a core. The previous 5s budget turned that scheduling wait into
+// the FuzzControlFrame flake: the deadline fired for whichever input happened
+// to be in flight, so the failing corpus entry differed on every run while
+// every saved input passed in isolation. The bound stays as a deadlock
+// detector (with a stack dump, above), not as a liveness contract; the test
+// binary's own -timeout is still the real hang bound.
+const rawPeerWait = 60 * time.Second
+
 // serverFacingFakeInitiator handshakes a real aesgcm SERVER Conn against a raw
 // pipe end acting as the initiator. It returns the server, a channel that
 // delivers the pump result when the server dies, a writer for raw frames in
@@ -1125,13 +1141,21 @@ func serverFacingFakeInitiator(t *testing.T, seed []byte) (*Conn, chan pumpResul
 	hs := make(chan error, 1)
 	go func() { hs <- rawHandshakeInitiator(l, seed) }()
 	go func() { _ = c2.Handshake() }()
+	hsStart := time.Now()
 	select {
 	case err := <-hs:
 		if err != nil {
 			t.Fatalf("raw handshake initiator: %v", err)
 		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("raw handshake timed out")
+	case <-time.After(rawPeerWait):
+		// A raw handshake is fixed work (fixed seed and policy, eight
+		// synchronous pipe exchanges), so only the box can make it slow —
+		// see rawPeerWait. Dump the stacks: the stall names itself instead of
+		// blaming whichever fuzz input happened to be in flight.
+		buf := make([]byte, 1<<20)
+		n := runtime.Stack(buf, true)
+		t.Fatalf("raw handshake made no progress in %s (elapsed %s)\n%s",
+			rawPeerWait, time.Since(hsStart), buf[:n])
 	}
 	frames := make(chan pumpResult, 1)
 	go func() {
