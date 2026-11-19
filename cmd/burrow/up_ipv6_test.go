@@ -673,7 +673,7 @@ func TestUpIPv6DryRunGuard(t *testing.T) {
 	if pi < 0 || gi < 0 || di < 0 {
 		t.Fatalf("dry-run guard lines missing:\n%s", out)
 	}
-	if !(pi < gi && gi < di) {
+	if pi >= gi || gi >= di {
 		t.Errorf("guard placement wrong: probe@%d guard@%d default@%d\n%s", pi, gi, di, out)
 	}
 
@@ -722,7 +722,7 @@ func TestUpIPv6DryRunServer(t *testing.T) {
 	v4i := strings.Index(out, "ip addr add 10.77.0.1/24 dev srv0")
 	v6i := strings.Index(out, "ip addr add fd00::1/64 dev srv0")
 	li := strings.Index(out, "ip link set srv0 up mtu 1420")
-	if !(v4i >= 0 && v6i > v4i && li > v6i) {
+	if v4i < 0 || v6i <= v4i || li <= v6i {
 		t.Errorf("server v6 step position wrong: v4@%d v6@%d link@%d\n%s", v4i, v6i, li, out)
 	}
 }

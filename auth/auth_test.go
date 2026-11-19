@@ -125,8 +125,8 @@ func roundTripIdentity(t *testing.T, ringID string, ringSeed []byte, clientID st
 	}
 
 	clientConn, serverConn := net.Pipe()
-	t.Cleanup(func() { clientConn.Close() })
-	t.Cleanup(func() { serverConn.Close() })
+	t.Cleanup(func() { _ = clientConn.Close() })
+	t.Cleanup(func() { _ = serverConn.Close() })
 
 	cRec := &recordingConn{rw: clientConn}
 	sRec := &recordingConn{rw: serverConn}
@@ -159,12 +159,12 @@ func roundTripIdentity(t *testing.T, ringID string, ringSeed []byte, clientID st
 	// identity proof the server never wrote) must not hang on the unbuffered
 	// pipe. Wait for one completion, close both ends, then wait for both.
 	unclog := func() {
-		clientConn.Close()
-		serverConn.Close()
+		_ = clientConn.Close()
+		_ = serverConn.Close()
 	}
-	awaitJoin(t, "auth exchange (client or server establish)", done, unclog)
+	_ = awaitJoin(t, "auth exchange (client or server establish)", done, unclog)
 	unclog()
-	awaitJoin(t, "auth exchange (second side)", done, unclog)
+	_ = awaitJoin(t, "auth exchange (second side)", done, unclog)
 
 	return clientSession, serverSession, cRec, sRec, clientErr, serverErr
 }
@@ -279,8 +279,8 @@ func TestAuthTamperedCiphertext(t *testing.T) {
 	}
 
 	clientConn, serverConn := net.Pipe()
-	defer clientConn.Close()
-	defer serverConn.Close()
+	defer func() { _ = clientConn.Close() }()
+	defer func() { _ = serverConn.Close() }()
 
 	var serverErr error
 	done := make(chan struct{}, 1)
@@ -330,8 +330,8 @@ func TestAuthTamperedCiphertext(t *testing.T) {
 	}
 
 	awaitJoin(t, "ServerEstablish after a tampered KEM ciphertext", done, func() {
-		clientConn.Close()
-		serverConn.Close()
+		_ = clientConn.Close()
+		_ = serverConn.Close()
 	})
 	if !errors.Is(serverErr, ErrIdentity) {
 		t.Fatalf("server error = %v, want ErrIdentity", serverErr)
@@ -388,7 +388,7 @@ func TestAuthNilInputs(t *testing.T) {
 	}); err == nil {
 		t.Error("33-byte private seed must error")
 	}
-	if _, err := ClientEstablish(nil, &bytes.Buffer{}, ClientConfig{
+	if _, err := ClientEstablish(context.TODO(), &bytes.Buffer{}, ClientConfig{
 		ClientID:       "alice",
 		PrivateKeySeed: validSeed,
 	}); err == nil {
@@ -671,8 +671,8 @@ func manualExchange(t *testing.T, ring *KeyRing, clientID string, clientSeed []b
 	t.Helper()
 
 	clientConn, serverConn := net.Pipe()
-	defer clientConn.Close()
-	defer serverConn.Close()
+	defer func() { _ = clientConn.Close() }()
+	defer func() { _ = serverConn.Close() }()
 
 	var (
 		clientSession, serverSession *Session
@@ -693,12 +693,12 @@ func manualExchange(t *testing.T, ring *KeyRing, clientID string, clientSeed []b
 		close(serverDone)
 	}()
 	awaitJoin(t, "manualExchange server side", serverDone, func() {
-		clientConn.Close()
-		serverConn.Close()
+		_ = clientConn.Close()
+		_ = serverConn.Close()
 	})
 	// Close both ends so the client's pending reads/writes return.
-	clientConn.Close()
-	serverConn.Close()
+	_ = clientConn.Close()
+	_ = serverConn.Close()
 	awaitJoin(t, "manualExchange client side", clientDone, nil)
 
 	return clientSession, serverSession, clientErr, serverErr
@@ -956,8 +956,8 @@ func dialProof(t *testing.T, clientSeed, pin []byte, build func(kemPublicKey, ch
 	const clientID = "alice"
 
 	clientConn, serverConn := net.Pipe()
-	t.Cleanup(func() { clientConn.Close() })
-	t.Cleanup(func() { serverConn.Close() })
+	t.Cleanup(func() { _ = clientConn.Close() })
+	t.Cleanup(func() { _ = serverConn.Close() })
 
 	var (
 		sess *Session
@@ -1025,8 +1025,8 @@ func dialProof(t *testing.T, clientSeed, pin []byte, build func(kemPublicKey, ch
 			t.Fatalf("write proof bytes: %v", err)
 		}
 	}
-	serverConn.Close()
-	awaitJoin(t, "ClientEstablish against a scripted server", done, func() { clientConn.Close() })
+	_ = serverConn.Close()
+	awaitJoin(t, "ClientEstablish against a scripted server", done, func() { _ = clientConn.Close() })
 	return sess, cerr
 }
 
@@ -1045,8 +1045,8 @@ func TestServerIdentityProof(t *testing.T) {
 	}
 
 	clientConn, serverConn := net.Pipe()
-	t.Cleanup(func() { clientConn.Close() })
-	t.Cleanup(func() { serverConn.Close() })
+	t.Cleanup(func() { _ = clientConn.Close() })
+	t.Cleanup(func() { _ = serverConn.Close() })
 
 	rec := &recordingConn{rw: serverConn}
 	var serverErr error
@@ -1096,8 +1096,8 @@ func TestServerIdentityProof(t *testing.T) {
 		t.Fatalf("read proof: %v", err)
 	}
 	awaitJoin(t, "ServerEstablish that must write the identity proof", done, func() {
-		clientConn.Close()
-		serverConn.Close()
+		_ = clientConn.Close()
+		_ = serverConn.Close()
 	})
 	if serverErr != nil {
 		t.Fatalf("ServerEstablish: %v", serverErr)
@@ -1165,8 +1165,8 @@ func TestServerIdentityNoProofOnReject(t *testing.T) {
 			}
 
 			clientConn, serverConn := net.Pipe()
-			t.Cleanup(func() { clientConn.Close() })
-			t.Cleanup(func() { serverConn.Close() })
+			t.Cleanup(func() { _ = clientConn.Close() })
+			t.Cleanup(func() { _ = serverConn.Close() })
 
 			rec := &recordingConn{rw: serverConn}
 			var serverErr error
@@ -1211,8 +1211,8 @@ func TestServerIdentityNoProofOnReject(t *testing.T) {
 			}
 
 			awaitJoin(t, "ServerEstablish that must reject the client", done, func() {
-				clientConn.Close()
-				serverConn.Close()
+				_ = clientConn.Close()
+				_ = serverConn.Close()
 			})
 			if !errors.Is(serverErr, ErrIdentity) {
 				t.Fatalf("server error = %v, want ErrIdentity", serverErr)

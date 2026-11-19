@@ -164,21 +164,6 @@ func writeAsync(st *Stream, pkt []byte) {
 	go func() { _ = st.WritePacket(pkt) }()
 }
 
-// writePacket writes pkt from st, failing the test on error or timeout.
-func writePacket(t *testing.T, st *Stream, pkt []byte) {
-	t.Helper()
-	done := make(chan error, 1)
-	go func() { done <- st.WritePacket(pkt) }()
-	select {
-	case err := <-done:
-		if err != nil {
-			t.Fatalf("WritePacket: %v", err)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("timeout writing packet")
-	}
-}
-
 func TestStreamStats(t *testing.T) {
 	a, b := newStreamPair()
 	writeThenRead(t, a, b, []byte("x"))

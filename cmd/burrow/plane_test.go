@@ -13,8 +13,8 @@ import (
 	"time"
 )
 
-// planeBoom is the injected TUN read failure for the U5 daemon tests.
-var planeBoom = errors.New("tun device gone")
+// errPlaneBoom is the injected TUN read failure for the U5 daemon tests.
+var errPlaneBoom = errors.New("tun device gone")
 
 // failReadTun is a TUN device whose every read fails: the server plane dies
 // the moment the packet server starts.
@@ -76,10 +76,10 @@ func TestPlaneWatchPinnedLine(t *testing.T) {
 	var buf safeBuffer
 	ctx, cancel := context.WithCancel(context.Background())
 	pw := newPlaneWatch(cancel, func(format string, args ...any) {
-		fmt.Fprintf(&buf, format, args...)
+		_, _ = fmt.Fprintf(&buf, format, args...)
 	})
 
-	pw.onPlaneDeath(planeBoom)
+	pw.onPlaneDeath(errPlaneBoom)
 	pw.onPlaneDeath(errors.New("second death"))
 
 	select {
@@ -90,12 +90,12 @@ func TestPlaneWatchPinnedLine(t *testing.T) {
 	if got := buf.String(); got != "state=server-plane-stopped err=tun device gone\n" {
 		t.Errorf("plane log = %q, want the pinned line once", got)
 	}
-	if err := pw.err(); !errors.Is(err, planeBoom) {
-		t.Errorf("recorded cause = %v, want the first death %v", err, planeBoom)
+	if err := pw.err(); !errors.Is(err, errPlaneBoom) {
+		t.Errorf("recorded cause = %v, want the first death %v", err, errPlaneBoom)
 	}
 
 	var nilWatch *planeWatch
-	nilWatch.onPlaneDeath(planeBoom) // must not panic
+	nilWatch.onPlaneDeath(errPlaneBoom) // must not panic
 	if err := nilWatch.err(); err != nil {
 		t.Errorf("nil watcher recorded %v, want nothing", err)
 	}
@@ -109,7 +109,7 @@ func TestPacketDaemonPlaneDeath(t *testing.T) {
 	alice := makeTestIdentity(t, dir, "alice")
 	clients := filepath.Join(dir, "clients.json")
 	writeTunClients(t, clients, []testIdentity{alice}, []string{"10.77.0.2"})
-	installFailReadTun(t, &failReadTun{name: "srv0", err: planeBoom, clost: make(chan struct{})})
+	installFailReadTun(t, &failReadTun{name: "srv0", err: errPlaneBoom, clost: make(chan struct{})})
 
 	addr := planeAddr(t)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -125,8 +125,8 @@ func TestPacketDaemonPlaneDeath(t *testing.T) {
 	if !strings.Contains(err.Error(), "server TUN plane stopped") {
 		t.Errorf("exit error = %v, want it to name the plane stop", err)
 	}
-	if !errors.Is(err, planeBoom) || !strings.Contains(err.Error(), planeBoom.Error()) {
-		t.Errorf("exit error = %v, want it to carry the cause %v", err, planeBoom)
+	if !errors.Is(err, errPlaneBoom) || !strings.Contains(err.Error(), errPlaneBoom.Error()) {
+		t.Errorf("exit error = %v, want it to carry the cause %v", err, errPlaneBoom)
 	}
 
 	logged := stderr.String()

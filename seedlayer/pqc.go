@@ -274,7 +274,7 @@ func readPQCFile(path string, size int64) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	data, err := io.ReadAll(io.LimitReader(f, size+1))
 	if err != nil {
 		// data may hold bytes read before the failure (a private seed for the

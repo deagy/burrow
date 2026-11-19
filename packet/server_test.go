@@ -213,7 +213,7 @@ func (w *stepRW) bytes() []byte {
 func TestServerTunQueueCopy(t *testing.T) {
 	f := newFakeTUN()
 	srv := NewServer(f, ServerOptions{})
-	defer srv.Close()
+	defer func() { _ = srv.Close() }()
 
 	cli := newStepRW()
 	if _, err := srv.Register("alice", mustIP("10.0.0.2"), netip.Addr{}, NewStream(cli)); err != nil {
@@ -259,7 +259,7 @@ func TestServerTunQueueCopy(t *testing.T) {
 func TestServerDemux(t *testing.T) {
 	f := newFakeTUN()
 	srv := NewServer(f, ServerOptions{})
-	defer srv.Close()
+	defer func() { _ = srv.Close() }()
 
 	aSrv, aCli := connPair()
 	bSrv, bCli := connPair()
@@ -313,7 +313,7 @@ func TestServerDemux(t *testing.T) {
 func TestServerClientToClient(t *testing.T) {
 	f := newFakeTUN()
 	srv := NewServer(f, ServerOptions{})
-	defer srv.Close()
+	defer func() { _ = srv.Close() }()
 
 	aSrv, aCli := connPair()
 	bSrv, bCli := connPair()
@@ -333,7 +333,7 @@ func TestServerClientToClient(t *testing.T) {
 func TestServerDropNoRoute(t *testing.T) {
 	f := newFakeTUN()
 	srv := NewServer(f, ServerOptions{})
-	defer srv.Close()
+	defer func() { _ = srv.Close() }()
 
 	aSrv, _ := connPair()
 	if _, err := srv.Register("alice", mustIP("10.0.0.2"), netip.Addr{}, aSrv); err != nil {
@@ -351,7 +351,7 @@ func TestServerDropNoRoute(t *testing.T) {
 func TestServerQueueDrop(t *testing.T) {
 	f := newFakeTUN()
 	srv := NewServer(f, ServerOptions{QueueSize: 5})
-	defer srv.Close()
+	defer func() { _ = srv.Close() }()
 
 	br := newBlockingRW()
 	bSt := NewStream(br)
@@ -377,7 +377,7 @@ func TestServerQueueDrop(t *testing.T) {
 func TestServerDuplicateRegister(t *testing.T) {
 	f := newFakeTUN()
 	srv := NewServer(f, ServerOptions{})
-	defer srv.Close()
+	defer func() { _ = srv.Close() }()
 
 	a1, _ := connPair()
 	if _, err := srv.Register("alice", mustIP("10.0.0.2"), netip.Addr{}, a1); err != nil {
@@ -413,7 +413,7 @@ func TestServerDetach(t *testing.T) {
 func TestServerDetachRacesReconnect(t *testing.T) {
 	f := newFakeTUN()
 	srv := NewServer(f, ServerOptions{})
-	defer srv.Close()
+	defer func() { _ = srv.Close() }()
 
 	ip := mustIP("10.0.0.2")
 	s1r, _ := connPair()

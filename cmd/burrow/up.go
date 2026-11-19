@@ -168,7 +168,7 @@ func runUp(ctx context.Context, stdin io.Reader, path string, dryRun bool, stdou
 		// is refused; a loose conf or a group/other-readable identity is
 		// warned about. Skipped on dry-run, where no hook runs as root.
 		if !dryRun {
-			refusal, warns := auditConfGovernance(path, os.Geteuid() == 0,
+			warns, refusal := auditConfGovernance(path, os.Geteuid() == 0,
 				cc.tun.upCmd != "" || cc.tun.downCmd != "",
 				[]string{cc.auth.identityFile})
 			if refusal != nil {
@@ -176,7 +176,7 @@ func runUp(ctx context.Context, stdin io.Reader, path string, dryRun bool, stdou
 			}
 			lw := &lockedWriter{w: stderr}
 			for _, w := range warns {
-				fmt.Fprintln(lw, w)
+				_, _ = fmt.Fprintln(lw, w)
 			}
 		}
 		return upClient(ctx, cc, stdout, stderr, run, openTunDevice, nil, dryRun)
@@ -186,7 +186,7 @@ func runUp(ctx context.Context, stdin io.Reader, path string, dryRun bool, stdou
 			return err
 		}
 		if !dryRun {
-			refusal, warns := auditConfGovernance(path, os.Geteuid() == 0,
+			warns, refusal := auditConfGovernance(path, os.Geteuid() == 0,
 				sc.tun.upCmd != "" || sc.tun.downCmd != "",
 				[]string{sc.auth.serverKeyFile})
 			if refusal != nil {
@@ -194,7 +194,7 @@ func runUp(ctx context.Context, stdin io.Reader, path string, dryRun bool, stdou
 			}
 			lw := &lockedWriter{w: stderr}
 			for _, w := range warns {
-				fmt.Fprintln(lw, w)
+				_, _ = fmt.Fprintln(lw, w)
 			}
 		}
 		return upServer(ctx, stdin, sc, stdout, stderr, run, openTunDevice, dryRun)
@@ -225,7 +225,7 @@ func undoTeardown(stderr io.Writer, walk *undoStack, retErr *error) {
 	if benign > 0 {
 		line += fmt.Sprintf(" (%d already gone)", benign)
 	}
-	fmt.Fprintf(stderr, "%s\n", line)
+	_, _ = fmt.Fprintf(stderr, "%s\n", line)
 	if *retErr == nil {
 		*retErr = errors.New(line)
 	}
@@ -246,9 +246,9 @@ func runDown(path string, stderr io.Writer, run netconfRunner) error {
 	}
 	if err := run.apply([]string{"ip", "link", "set", tunName, "down"}); err != nil {
 		if linkNotPresent(err) {
-			fmt.Fprintf(stderr, "down: interface %s not present\n", tunName)
+			_, _ = fmt.Fprintf(stderr, "down: interface %s not present\n", tunName)
 		} else {
-			fmt.Fprintf(stderr, "down: ip link set %s down failed: %v\n", tunName, err)
+			_, _ = fmt.Fprintf(stderr, "down: ip link set %s down failed: %v\n", tunName, err)
 		}
 	}
 	return nil
@@ -313,7 +313,7 @@ func downTunName(path, mode string) (string, error) {
 // documented opt-in (SPEC-Q.md policy tables).
 func warnPolicyDowngrade(policy string, explicit bool, w io.Writer) {
 	if explicit && (policy == "otp" || policy == "plain") {
-		fmt.Fprintf(w, "warning: conf policy %q is a downgrade from the default aesgcm; it authenticates nothing on its own\n", policy)
+		_, _ = fmt.Fprintf(w, "warning: conf policy %q is a downgrade from the default aesgcm; it authenticates nothing on its own\n", policy)
 	}
 }
 
@@ -444,7 +444,7 @@ func linkDown(run netconfRunner, name string) {
 // planned command, in the order the live path would apply them.
 func printDryRunPlan(w io.Writer, plan []netcmd) {
 	for _, c := range plan {
-		fmt.Fprintf(w, "up[dry-run]: %s\n", shlexJoin(c.apply))
+		_, _ = fmt.Fprintf(w, "up[dry-run]: %s\n", shlexJoin(c.apply))
 	}
 }
 
@@ -550,10 +550,10 @@ func upClient(ctx context.Context, cc *clientConf, stdout, stderr io.Writer,
 		if ra := c.RemoteAddr(); ra != nil {
 			selected = ra.String()
 		}
-		fmt.Fprintf(stderr, "dialing pool %s [tcp] selected %s policy=%s auth=mlkem-1024 client=%s\n",
+		_, _ = fmt.Fprintf(stderr, "dialing pool %s [tcp] selected %s policy=%s auth=mlkem-1024 client=%s\n",
 			strings.Join(pool, ","), selected, cc.shared.policy, cc.auth.clientID)
 	} else {
-		fmt.Fprintf(stderr, "dialing %s [%s] policy=%s auth=mlkem-1024 client=%s\n",
+		_, _ = fmt.Fprintf(stderr, "dialing %s [%s] policy=%s auth=mlkem-1024 client=%s\n",
 			ep.addr, cc.shared.net, cc.shared.policy, cc.auth.clientID)
 	}
 	if err := c.Handshake(); err != nil {
@@ -577,7 +577,7 @@ func upClient(ctx context.Context, cc *clientConf, stdout, stderr io.Writer,
 	if rec.prefix > 0 {
 		prefixStr = strconv.Itoa(rec.prefix)
 	}
-	fmt.Fprint(stderr, formatNetinfoLine(cc.auth.clientID, rec))
+	_, _ = fmt.Fprint(stderr, formatNetinfoLine(cc.auth.clientID, rec))
 
 	assigned := rec.tunIP
 	if cc.addressSet && cc.address.Compare(assigned) != 0 {
@@ -821,7 +821,7 @@ func upClient(ctx context.Context, cc *clientConf, stdout, stderr io.Writer,
 			}
 			summary += fmt.Sprintf(" ip6=%s prefix6=%s", rec.tun6.String(), prefix6)
 		}
-		fmt.Fprintln(stdout, summary)
+		_, _ = fmt.Fprintln(stdout, summary)
 		printDryRunPlan(stdout, plan)
 		return nil
 	}
@@ -847,7 +847,7 @@ func upClient(ctx context.Context, cc *clientConf, stdout, stderr io.Writer,
 		undoTeardown(stderr, undoWalk, &retErr)
 		linkDown(run, name)
 		if cerr := dev.Close(); cerr != nil { // U7: a dropped close error surfaces
-			fmt.Fprintf(stderr, "up: tun close: err=%v\n", cerr)
+			_, _ = fmt.Fprintf(stderr, "up: tun close: err=%v\n", cerr)
 		}
 	}()
 
@@ -942,7 +942,7 @@ func upServer(ctx context.Context, stdin io.Reader, sc *serverConf, stdout, stde
 		return err
 	}
 	serverKeyFingerprint := auth.IdentityFingerprint(serverPub)
-	fmt.Fprintf(stderr, "daemon server-key fingerprint=%s\n", serverKeyFingerprint)
+	_, _ = fmt.Fprintf(stderr, "daemon server-key fingerprint=%s\n", serverKeyFingerprint)
 
 	addrStr := sc.address.String()
 	// addr6Str is the v6 device CIDR the server applies ("" when Address6 is
@@ -955,7 +955,7 @@ func upServer(ctx context.Context, stdin io.Reader, sc *serverConf, stdout, stde
 		prefix6 = sc.address6.Bits()
 	}
 	if dryRun {
-		fmt.Fprintf(stdout, "up[dry-run]: tun=%s address=%s mtu=%d\n", sc.tun.name, addrStr, sc.mtu)
+		_, _ = fmt.Fprintf(stdout, "up[dry-run]: tun=%s address=%s mtu=%d\n", sc.tun.name, addrStr, sc.mtu)
 		printDryRunPlan(stdout, serverPlan(sc.tun.name, addrStr, addr6Str, sc.mtu))
 		return nil
 	}
@@ -985,10 +985,10 @@ func upServer(ctx context.Context, stdin io.Reader, sc *serverConf, stdout, stde
 		linkDown(run, name)
 		if packetSrv != nil {
 			if cerr := packetSrv.Close(); cerr != nil { // U7: no silent teardown errors
-				fmt.Fprintf(stderr, "up: packet server close: err=%v\n", cerr)
+				_, _ = fmt.Fprintf(stderr, "up: packet server close: err=%v\n", cerr)
 			}
 		} else if cerr := dev.Close(); cerr != nil {
-			fmt.Fprintf(stderr, "up: tun close: err=%v\n", cerr)
+			_, _ = fmt.Fprintf(stderr, "up: tun close: err=%v\n", cerr)
 		}
 	}()
 
@@ -1008,13 +1008,13 @@ func upServer(ctx context.Context, stdin io.Reader, sc *serverConf, stdout, stde
 	// pw records a server TUN plane death (U5, ruling D4): the daemon exits
 	// non-zero with the cause after the normal drain.
 	pw := newPlaneWatch(cancel, func(format string, args ...any) {
-		fmt.Fprintf(dlog, format, args...)
+		_, _ = fmt.Fprintf(dlog, format, args...)
 	})
 	packetSrv = packet.NewServer(dev, packet.ServerOptions{
 		QueueSize:    sc.tun.queue,
 		OnPlaneDeath: pw.onPlaneDeath,
 		OnSpoofed: func(clientID, src, assigned string) {
-			fmt.Fprintf(dlog, "spoofed source dropped: client=%s src=%s assigned=%s\n", clientID, src, assigned)
+			_, _ = fmt.Fprintf(dlog, "spoofed source dropped: client=%s src=%s assigned=%s\n", clientID, src, assigned)
 		},
 	})
 

@@ -371,7 +371,7 @@ func TestNetinfoRejectPaths(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer c1.Close()
+		defer func() { _ = c1.Close() }()
 		waitFor(t, 5*time.Second, "alice active", func() bool {
 			return strings.Contains(stderr.String(), "state=active")
 		})
@@ -427,7 +427,7 @@ func TestNetinfoWireOrder(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer c.Close()
+		defer func() { _ = c.Close() }()
 
 		// The first thing the client reads is the record: the exact golden
 		// bytes for the assigned ip, prefix 0 (flag-path server), the
@@ -492,7 +492,7 @@ func TestNetinfoWireOrder(t *testing.T) {
 		if err != nil {
 			t.Fatalf("listen: %v", err)
 		}
-		defer ln.Close()
+		defer func() { _ = ln.Close() }()
 		accepted := make(chan net.Conn, 1)
 		go func() {
 			nc, err := ln.Accept()
@@ -504,9 +504,9 @@ func TestNetinfoWireOrder(t *testing.T) {
 		if err != nil {
 			t.Fatalf("dial: %v", err)
 		}
-		defer clientTCP.Close()
+		defer func() { _ = clientTCP.Close() }()
 		serverTCP := <-accepted
-		defer serverTCP.Close()
+		defer func() { _ = serverTCP.Close() }()
 
 		spy := &frameSpy{rw: serverTCP}
 		srvConnCh := make(chan *tunnel.Conn, 1)
@@ -535,8 +535,8 @@ func TestNetinfoWireOrder(t *testing.T) {
 		}
 		<-hsDone
 		srv := <-srvConnCh
-		defer srv.Close()
-		defer cli.Close()
+		defer func() { _ = srv.Close() }()
+		defer func() { _ = cli.Close() }()
 
 		// Start recording after the handshake: only data-plane frames count.
 		spy.reset()
@@ -746,7 +746,7 @@ func startNetinfoV2Server(t *testing.T, ctx context.Context, addr, clientsPath s
 				return
 			}
 			go func() {
-				defer nc.Close()
+				defer func() { _ = nc.Close() }()
 				sess, err := auth.ServerEstablish(ctx, nc, auth.ServerConfig{KeyRing: keyRing, Timeout: 5 * time.Second, Plane: "packet", ServerPrivateKeySeed: sk.seed})
 				if err != nil {
 					return
@@ -797,7 +797,7 @@ func TestStdioNoNetinfoRecord(t *testing.T) {
 		strings.NewReader("stdio-downlink"), stdout, stderr)
 
 	c := dialAuthOK(t, ctx, addr, alice)
-	defer c.Close()
+	defer func() { _ = c.Close() }()
 	if _, err := c.Write([]byte("stdio-uplink")); err != nil {
 		t.Fatalf("client write: %v", err)
 	}

@@ -41,7 +41,7 @@ func TestServerCloseReturnsTunCloseError(t *testing.T) {
 	dev := &errCloseTUN{fakeTUN: newFakeTUN()}
 	srv := NewServer(dev, ServerOptions{})
 	cli, srvEnd := net.Pipe()
-	defer cli.Close()
+	defer func() { _ = cli.Close() }()
 	if _, err := srv.Register("a", netip.MustParseAddr("10.99.1.2"), netip.Addr{}, NewStream(srvEnd)); err != nil {
 		t.Fatalf("register: %v", err)
 	}
@@ -60,7 +60,7 @@ func TestForwardClientReturnsCloseError(t *testing.T) {
 	close(tunRW.in) // the TUN ends cleanly
 	pipeEnd, other := net.Pipe()
 	_ = other.Close() // the stream ends cleanly too
-	defer pipeEnd.Close()
+	defer func() { _ = pipeEnd.Close() }()
 
 	err := ForwardClient(t.Context(), tunRW, NewStream(pipeEnd))
 	if err == nil || !strings.Contains(err.Error(), "client tun boom") {

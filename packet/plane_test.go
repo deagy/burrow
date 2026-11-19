@@ -109,7 +109,7 @@ func TestServerPlaneDeathAfterReads(t *testing.T) {
 
 	addr := netip.MustParseAddr("10.99.0.2")
 	stC, stS := net.Pipe()
-	defer stC.Close()
+	defer func() { _ = stC.Close() }()
 	sess, err := srv.Register("c1", addr, netip.Addr{}, NewStream(stS))
 	if err != nil {
 		t.Fatalf("register: %v", err)
@@ -141,7 +141,7 @@ func TestServerCloseIsQuietTeardown(t *testing.T) {
 	if err := srv.Close(); err != nil {
 		t.Fatalf("close: %v", err)
 	}
-	dev.Close() // unblocks the read with io.EOF, after closed was set
+	_ = dev.Close() // unblocks the read with io.EOF, after closed was set
 	rec.quiet(t, 200*time.Millisecond)
 }
 
@@ -151,7 +151,7 @@ func TestServerCloseIsQuietTeardown(t *testing.T) {
 func TestServerCleanEndIsPlaneDeath(t *testing.T) {
 	rec := newPlaneRecorder()
 	srv := NewServer(deadEndTUN{}, ServerOptions{OnPlaneDeath: rec.onPlaneDeath})
-	defer srv.Close()
+	defer func() { _ = srv.Close() }()
 
 	if got := rec.one(t, "the clean end"); !errors.Is(got, io.EOF) {
 		t.Errorf("plane-death error = %v, want io.EOF", got)

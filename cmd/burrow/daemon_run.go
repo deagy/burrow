@@ -367,7 +367,7 @@ func serveDaemonAuth(ctx context.Context, addr string, pool []string, policy, ne
 		return err
 	}
 	serverKeyFingerprint := auth.IdentityFingerprint(serverPub)
-	fmt.Fprintf(stderr, "daemon server-key fingerprint=%s\n", serverKeyFingerprint)
+	_, _ = fmt.Fprintf(stderr, "daemon server-key fingerprint=%s\n", serverKeyFingerprint)
 	packetMode := tf != nil && tf.name != ""
 	if packetMode {
 		// Step 1: every client needs a tun_ip, checked before anything binds.
@@ -896,7 +896,7 @@ func (r *daemonRunner) runSession(c *tunnel.Conn, binder []byte, sctx context.Co
 
 // logf writes one structured log line to the daemon log.
 func (r *daemonRunner) logf(format string, args ...any) {
-	fmt.Fprintf(r.log, format, args...)
+	_, _ = fmt.Fprintf(r.log, format, args...)
 }
 
 // tunnelDefaultHandshakeTimeout mirrors tunnel's unexported

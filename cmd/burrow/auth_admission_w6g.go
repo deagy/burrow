@@ -24,7 +24,6 @@ package main
 //     allows 0, where it means "no idle bound" and there is no accept flood.
 
 import (
-	"errors"
 	"sync"
 	"sync/atomic"
 )
@@ -40,11 +39,6 @@ const handshakeAdmissionFloor = 64
 // constant so the CLI validator and the daemon constructor refuse with byte-
 // identical text and a single test pins both.
 const authTimeoutZeroDaemonMsg = "burrow: --daemon requires --auth-timeout > 0: a zero timeout removes the only bound on pre-auth handshakes (stdio serve/dial still allow 0)"
-
-// errDaemonOverloaded is the internal cause carried (only for clarity, not for
-// branching) on a connection refused by the admission budget. The handler logs
-// its own overloaded= line and returns, so this is not surfaced to the client.
-var errDaemonOverloaded = errors.New("burrow: pre-auth handshake budget exhausted")
 
 // handshakeAdmission is a non-blocking counting semaphore of handshake slots.
 type handshakeAdmission struct {

@@ -120,9 +120,7 @@ func parseINI(path string) ([]*iniSection, error) {
 		line := lineNum
 		raw := string(data[i:j])
 		// CRLF tolerance: drop a trailing '\r'.
-		if strings.HasSuffix(raw, "\r") {
-			raw = raw[:len(raw)-1]
-		}
+		raw = strings.TrimSuffix(raw, "\r")
 		i = j
 		// The for loop's i++ then advances past the consumed '\n' (at index j)
 		// to the first byte of the next line; the last line (no trailing '\n')
@@ -938,22 +936,23 @@ func inspectGovernanceFile(path string) (governanceFile, error) {
 
 // auditConfGovernance applies ruling D-W4 at the up/serve entry (NOT inside
 // LoadClientConf/LoadServerConf, which `down` also calls and which must not
-// refuse a teardown). It is pure of any writer: it returns a terminal refusal
-// (the caller aborts startup) and the warning lines (the caller routes them to
-// its own locked writer). root is the caller's os.Geteuid()==0; off-root the
-// whole audit is a no-op because a non-privileged process grants nothing it
-// does not already hold. hasHooks is true when UpCmd or DownCmd is set, and
-// secretPaths are the private key/identity files the conf names; files that
-// cannot be stat'ed are skipped. The conf-with-hooks loose case REFUSES (a real
-// trust decision would be made silently); every other finding is a WARN.
-func auditConfGovernance(confPath string, root, hasHooks bool, secretPaths []string) (refusal error, warnings []string) {
+// refuse a teardown). It is pure of any writer: it returns the warning lines
+// (the caller routes them to its own locked writer) and a terminal refusal
+// error (the caller aborts startup), error last per Go convention. root is the
+// caller's os.Geteuid()==0; off-root the whole audit is a no-op because a
+// non-privileged process grants nothing it does not already hold. hasHooks is
+// true when UpCmd or DownCmd is set, and secretPaths are the private
+// key/identity files the conf names; files that cannot be stat'ed are skipped.
+// The conf-with-hooks loose case REFUSES (a real trust decision would be made
+// silently); every other finding is a WARN.
+func auditConfGovernance(confPath string, root, hasHooks bool, secretPaths []string) (warnings []string, refusal error) {
 	if !root {
 		return nil, nil
 	}
 	if conf, err := inspectGovernanceFile(confPath); err == nil && conf.loose {
 		line := fmt.Sprintf("burrow: conf %s: mode %04o owned by uid %d, writable outside root", conf.path, conf.mode, conf.owner)
 		if hasHooks {
-			return fmt.Errorf("%s; refusing to run root hooks (%w)", line, ErrConfGovernance), nil
+			return nil, fmt.Errorf("%s; refusing to run root hooks (%w)", line, ErrConfGovernance)
 		}
 		warnings = append(warnings, line)
 	}
@@ -965,7 +964,7 @@ func auditConfGovernance(confPath string, root, hasHooks bool, secretPaths []str
 			warnings = append(warnings, fmt.Sprintf("burrow: secret %s: mode %04o readable by group or other", f.path, f.mode))
 		}
 	}
-	return nil, warnings
+	return warnings, nil
 }
 
 // checkKnownSections reports the first section whose name is not one of

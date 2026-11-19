@@ -153,10 +153,10 @@ func TestClientEstablishRejectsForgedIdentity(t *testing.T) {
 
 	clientConn, relayCli := net.Pipe()
 	relaySrv, serverConn := net.Pipe()
-	defer clientConn.Close()
-	defer relayCli.Close()
-	defer relaySrv.Close()
-	defer serverConn.Close()
+	defer func() { _ = clientConn.Close() }()
+	defer func() { _ = relayCli.Close() }()
+	defer func() { _ = relaySrv.Close() }()
+	defer func() { _ = serverConn.Close() }()
 
 	forgedProof := make([]byte, 0, identityProofSize)
 	forgedProof = append(forgedProof, mustHexKey(t, identityKeyHex)...)
@@ -205,10 +205,10 @@ func TestClientEstablishRejectsForgedIdentity(t *testing.T) {
 		t.Fatalf("ServerEstablish behind the relay: %v", err)
 	}
 	err = awaitJoin(t, "ClientEstablish behind the forging relay", clientErr, func() {
-		clientConn.Close()
-		relayCli.Close()
-		relaySrv.Close()
-		serverConn.Close()
+		_ = clientConn.Close()
+		_ = relayCli.Close()
+		_ = relaySrv.Close()
+		_ = serverConn.Close()
 	})
 	if err == nil {
 		t.Fatal("the client accepted the identity-element server key and its forged signature")

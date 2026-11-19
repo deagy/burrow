@@ -174,7 +174,7 @@ func runHookTimeout(logw io.Writer, hook, cmd, tunName string, timeout time.Dura
 			code = ee.ExitCode()
 		}
 	}
-	fmt.Fprintf(logw, "hook=%s tun=%s exit=%d duration=%s\n", hook, tunName, code, time.Since(start).Round(time.Millisecond))
+	_, _ = fmt.Fprintf(logw, "hook=%s tun=%s exit=%d duration=%s\n", hook, tunName, code, time.Since(start).Round(time.Millisecond))
 	if err != nil {
 		if ctx.Err() != nil {
 			return fmt.Errorf("%s hook timed out after %s", hook, timeout)

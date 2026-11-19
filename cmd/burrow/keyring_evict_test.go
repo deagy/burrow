@@ -150,7 +150,7 @@ func TestKeyRingReloadEvictsClientProcess(t *testing.T) {
 	if err != nil {
 		t.Fatalf("dial bob after the eviction: %v", err)
 	}
-	cb.Close()
+	_ = cb.Close()
 
 	close(release)
 	cancel()
@@ -355,12 +355,12 @@ func TestKeyRingReloadEvictsOnlyRemovedClient(t *testing.T) {
 	if err != nil {
 		t.Fatalf("dial alice: %v", err)
 	}
-	defer ca.Close()
+	defer func() { _ = ca.Close() }()
 	cb, err := dialModeConn(t, ctx, addr, bob, "")
 	if err != nil {
 		t.Fatalf("dial bob: %v", err)
 	}
-	defer cb.Close()
+	defer func() { _ = cb.Close() }()
 	var aliceID, bobID string
 	waitFor(t, 5*time.Second, "both session rows", func() bool {
 		s := parseStatusDocument(t, dialStatusDocument(t, sock))
@@ -449,12 +449,12 @@ func TestKeyRingReloadNoRemovalsLogsNothingNew(t *testing.T) {
 	if err != nil {
 		t.Fatalf("dial alice: %v", err)
 	}
-	defer ca.Close()
+	defer func() { _ = ca.Close() }()
 	cb, err := dialModeConn(t, ctx, addr, bob, "")
 	if err != nil {
 		t.Fatalf("dial bob: %v", err)
 	}
-	defer cb.Close()
+	defer func() { _ = cb.Close() }()
 	waitFor(t, 5*time.Second, "both session rows", func() bool {
 		return len(parseStatusDocument(t, dialStatusDocument(t, sock)).Sessions) == 2
 	})

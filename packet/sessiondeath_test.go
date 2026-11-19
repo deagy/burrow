@@ -29,10 +29,10 @@ func waitUntil(t *testing.T, d time.Duration, what string, cond func() bool) {
 func TestSessionDoneOnStreamDeath(t *testing.T) {
 	dev := newFakeTUN()
 	srv := NewServer(dev, ServerOptions{})
-	defer srv.Close()
+	defer func() { _ = srv.Close() }()
 
 	cli, srvEnd := net.Pipe()
-	defer cli.Close()
+	defer func() { _ = cli.Close() }()
 	ip := netip.MustParseAddr("10.99.0.2")
 	ss, err := srv.Register("alice", ip, netip.Addr{}, NewStream(srvEnd))
 	if err != nil {
@@ -68,7 +68,7 @@ func TestSessionDoneOnStreamDeath(t *testing.T) {
 func TestSessionDoneOnCleanEOF(t *testing.T) {
 	dev := newFakeTUN()
 	srv := NewServer(dev, ServerOptions{})
-	defer srv.Close()
+	defer func() { _ = srv.Close() }()
 
 	cli, srvEnd := net.Pipe()
 	ss, err := srv.Register("bob", netip.MustParseAddr("10.99.0.3"), netip.Addr{}, NewStream(srvEnd))
@@ -93,7 +93,7 @@ func TestSessionDoneOnCleanEOF(t *testing.T) {
 func TestAllReturnsToBaselineAfterReconnects(t *testing.T) {
 	dev := newFakeTUN()
 	srv := NewServer(dev, ServerOptions{})
-	defer srv.Close()
+	defer func() { _ = srv.Close() }()
 
 	ip := netip.MustParseAddr("10.99.0.4")
 	const rounds = 5
@@ -125,10 +125,10 @@ func TestAllReturnsToBaselineAfterReconnects(t *testing.T) {
 func TestPushAfterWritePumpEndCountsDropped(t *testing.T) {
 	dev := newFakeTUN()
 	srv := NewServer(dev, ServerOptions{})
-	defer srv.Close()
+	defer func() { _ = srv.Close() }()
 
 	cli, srvEnd := net.Pipe()
-	defer cli.Close()
+	defer func() { _ = cli.Close() }()
 	ss, err := srv.Register("carol", netip.MustParseAddr("10.99.0.5"), netip.Addr{}, NewStream(srvEnd))
 	if err != nil {
 		t.Fatalf("register: %v", err)
@@ -158,10 +158,10 @@ func TestPushAfterWritePumpEndCountsDropped(t *testing.T) {
 func TestDrainLineTotalsMatchPushedTraffic(t *testing.T) {
 	dev := newFakeTUN()
 	srv := NewServer(dev, ServerOptions{})
-	defer srv.Close()
+	defer func() { _ = srv.Close() }()
 
 	cli, srvEnd := net.Pipe()
-	defer cli.Close()
+	defer func() { _ = cli.Close() }()
 	ip := netip.MustParseAddr("10.99.0.6")
 	if _, err := srv.Register("dave", ip, netip.Addr{}, NewStream(srvEnd)); err != nil {
 		t.Fatalf("register: %v", err)

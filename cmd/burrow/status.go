@@ -372,7 +372,7 @@ func serveStatusSocket(ctx context.Context, path string, snapshot func() statusS
 // JSON document, then close. A failed write is not an error anyone can act on,
 // so it is dropped.
 func writeStatus(conn net.Conn, snapshot func() statusSnapshot) {
-	defer conn.Close()
+	defer func() { _ = conn.Close() }()
 	_ = conn.SetWriteDeadline(time.Now().Add(statusWriteDeadline))
 	enc := json.NewEncoder(conn)
 	_ = enc.Encode(snapshot())
@@ -425,7 +425,7 @@ func readStatusDocument(ctx context.Context, path string) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("status: cannot reach daemon at %q: %w", path, err)
 	}
-	defer conn.Close()
+	defer func() { _ = conn.Close() }()
 
 	body, err := readDocumentFrom(conn, path)
 	if err != nil {
@@ -454,16 +454,16 @@ func readDocumentFrom(r io.Reader, path string) ([]byte, error) {
 // a client id print "-" in CLIENT, and stdio rows print "-" counters.
 func renderStatus(w io.Writer, snap statusSnapshot) error {
 	tw := tabwriter.NewWriter(w, 0, 8, 2, ' ', 0)
-	fmt.Fprintf(tw, "burrow daemon %s handshake=%s policy=%s clients=%d/%d uptime=%s fingerprint=%s\n",
+	_, _ = fmt.Fprintf(tw, "burrow daemon %s handshake=%s policy=%s clients=%d/%d uptime=%s fingerprint=%s\n",
 		snap.Listening, snap.Handshake, snap.Policy, snap.Clients, snap.MaxClients,
 		time.Duration(snap.UptimeSeconds)*time.Second, snap.Fingerprint)
 	if snap.KeyRing != nil {
-		fmt.Fprintf(tw, "keyring: %s (%d clients, sha256 %s)\n",
+		_, _ = fmt.Fprintf(tw, "keyring: %s (%d clients, sha256 %s)\n",
 			snap.KeyRing.Path, snap.KeyRing.Clients, snap.KeyRing.SHA256)
 	} else {
-		fmt.Fprint(tw, "keyring: none\n")
+		_, _ = fmt.Fprint(tw, "keyring: none\n")
 	}
-	fmt.Fprint(tw, "CLIENT\tID\tPLANE\tSTATE\tREMOTE\tAGE\tREKEYS\tSENT\tRECV\tDROPPED\n")
+	_, _ = fmt.Fprint(tw, "CLIENT\tID\tPLANE\tSTATE\tREMOTE\tAGE\tREKEYS\tSENT\tRECV\tDROPPED\n")
 	for _, s := range snap.Sessions {
 		client := s.Client
 		if client == "" {
@@ -479,7 +479,7 @@ func renderStatus(w io.Writer, snap statusSnapshot) error {
 		if s.Dropped != nil {
 			dropped = strconv.FormatInt(*s.Dropped, 10)
 		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%d\t%s\t%s\t%s\n",
+		_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%d\t%s\t%s\t%s\n",
 			client, s.ID, s.Plane, s.State, s.Remote,
 			time.Duration(s.AgeSeconds)*time.Second, s.Rekeys, sent, recv, dropped)
 	}

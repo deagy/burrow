@@ -350,7 +350,7 @@ func TestRunContextCancelHandshake(t *testing.T) {
 	if err != nil {
 		t.Fatalf("listen: %v", err)
 	}
-	defer ln.Close()
+	defer func() { _ = ln.Close() }()
 
 	accepted := make(chan net.Conn, 1)
 	go func() {
@@ -379,7 +379,7 @@ func TestRunContextCancelHandshake(t *testing.T) {
 
 	nc := <-accepted
 	if nc != nil {
-		nc.Close()
+		_ = nc.Close()
 	}
 }
 
@@ -503,7 +503,7 @@ func freeTCPAddr(t *testing.T) string {
 		t.Fatalf("find free TCP address: %v", err)
 	}
 	addr := ln.Addr().String()
-	ln.Close()
+	_ = ln.Close()
 	return addr
 }
 
@@ -609,8 +609,8 @@ func TestRunSEEDENVEndToEnd(t *testing.T) {
 // ErrTransportClosed from CloseWrite, matching the CLI's error propagation path.
 func TestRunCloseWriteError(t *testing.T) {
 	l, r := net.Pipe()
-	defer l.Close()
-	defer r.Close()
+	defer func() { _ = l.Close() }()
+	defer func() { _ = r.Close() }()
 
 	cipher, err := tunnel.NewPolicy().Make("plain", nil)
 	if err != nil {
@@ -1898,7 +1898,7 @@ func TestServeDaemonShutdown(t *testing.T) {
 	// A client that stays connected keeps its session alive across the
 	// shutdown, so the daemon has to force-close it when the timeout expires.
 	c := dialAuthOK(t, ctx, addr, alice)
-	defer c.Close()
+	defer func() { _ = c.Close() }()
 
 	start := time.Now()
 	cancel()
@@ -3027,14 +3027,14 @@ func TestTunDuplicateAssignment(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer c1.Close()
+	defer func() { _ = c1.Close() }()
 	waitFor(t, 5*time.Second, "alice active", func() bool {
 		return strings.Contains(stderr.String(), "client=alice") && strings.Contains(stderr.String(), "state=active")
 	})
 
 	c2, err := dialModeConn(t, ctx, addr, alice, "packet")
 	if err == nil {
-		defer c2.Close()
+		defer func() { _ = c2.Close() }()
 	}
 	waitFor(t, 5*time.Second, "the duplicate rejection", func() bool {
 		return strings.Contains(stderr.String(), "state=rejected reason=duplicate-ip")
@@ -3045,7 +3045,7 @@ func TestTunDuplicateAssignment(t *testing.T) {
 	if err != nil {
 		t.Fatalf("bob after duplicate: %v", err)
 	}
-	defer c3.Close()
+	defer func() { _ = c3.Close() }()
 	waitFor(t, 5*time.Second, "bob active", func() bool {
 		return strings.Contains(stderr.String(), "client=bob") && strings.Contains(stderr.String(), "state=active")
 	})
@@ -3080,7 +3080,7 @@ func TestTunSessionDetach(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer cb.Close()
+	defer func() { _ = cb.Close() }()
 	waitFor(t, 5*time.Second, "both active", func() bool { return strings.Count(stderr.String(), "state=active") >= 2 })
 
 	_ = ca.Close()
@@ -3232,7 +3232,7 @@ func startHalfOpenV2Server(t *testing.T, ctx context.Context, addr, clientsPath 
 			return
 		}
 		go func() {
-			defer nc.Close()
+			defer func() { _ = nc.Close() }()
 			sess, err := auth.ServerEstablish(ctx, nc, auth.ServerConfig{KeyRing: keyRing, Timeout: 5 * time.Second, ServerPrivateKeySeed: sk.seed})
 			if err != nil {
 				return
@@ -3399,7 +3399,7 @@ func TestDaemonRekeyAskAndEviction(t *testing.T) {
 	stderrA := &safeBuffer{}
 	doneA := startAuthDaemonStdin(t, ctxA, addrA, clientsPath, []string{"--rekey-max", "150ms"}, daemonStdin(ctxA), &safeBuffer{}, stderrA)
 	c := dialAuthOK(t, ctxA, addrA, alice)
-	defer c.Close()
+	defer func() { _ = c.Close() }()
 	waitFor(t, 5*time.Second, "the 2x rekey-max eviction", func() bool {
 		return strings.Contains(stderrA.String(), "state=rekey-timeout")
 	})
@@ -3411,7 +3411,7 @@ func TestDaemonRekeyAskAndEviction(t *testing.T) {
 		t.Errorf("daemon logged a rekey the client never completed:\n%s", logA)
 	}
 	cancelA()
-	waitDaemonExit(t, doneA)
+	_ = waitDaemonExit(t, doneA)
 
 	// Phase B: a Phase P CLI client answers the ask and rekeys.
 	ctxB, cancelB := context.WithCancel(context.Background())
@@ -3441,7 +3441,7 @@ func TestDaemonRekeyAskAndEviction(t *testing.T) {
 	}
 
 	cancelB()
-	waitDaemonExit(t, doneB)
+	_ = waitDaemonExit(t, doneB)
 	<-clientDone
 	// Whichever close state won (a clean drain, or an eviction during a
 	// scheduling hiccup), the completed rekeys are counted on the close line.
@@ -3469,7 +3469,7 @@ func TestIdleTimeoutEviction(t *testing.T) {
 		t.Errorf("--idle-timeout below 3x the default keepalive must warn at startup:\n%s", stderrA.String())
 	}
 	c := dialAuthOK(t, ctxA, addrA, alice)
-	defer c.Close()
+	defer func() { _ = c.Close() }()
 	waitFor(t, 5*time.Second, "the idle eviction", func() bool {
 		return strings.Contains(stderrA.String(), "state=idle-timeout")
 	})
@@ -3477,7 +3477,7 @@ func TestIdleTimeoutEviction(t *testing.T) {
 		t.Errorf("idle-evicted session must report rekeys=0:\n%s", stderrA.String())
 	}
 	cancelA()
-	waitDaemonExit(t, doneA)
+	_ = waitDaemonExit(t, doneA)
 
 	// Phase B: a keepalive client survives the same idle window.
 	ctxB, cancelB := context.WithCancel(context.Background())
@@ -3498,7 +3498,7 @@ func TestIdleTimeoutEviction(t *testing.T) {
 		t.Errorf("keepalive client declared the live daemon dead:\n%s", s)
 	}
 	cancelB()
-	waitDaemonExit(t, doneB)
+	_ = waitDaemonExit(t, doneB)
 	<-clientDone
 	if s := stderrB.String(); !strings.Contains(s, "state=stopped rekeys=0") {
 		t.Errorf("survivor close line = want state=stopped rekeys=0:\n%s", s)
@@ -3559,7 +3559,7 @@ func TestRekeyLogs(t *testing.T) {
 	// Stop the client, then the daemon, and inspect the close line.
 	// The client exits first, so the session ends as a clean stop.
 	cancel()
-	waitDaemonExit(t, done)
+	_ = waitDaemonExit(t, done)
 	<-clientDone
 
 	dlog := stderr.String()
@@ -3762,7 +3762,7 @@ func TestTunRekeyUnderTraffic(t *testing.T) {
 		t.Fatalf("daemon close line missing packet counters and rekeys:\n%s", log)
 	}
 	var sSent, sRecv, sDrop, rekeys int
-	fmt.Sscanf(strings.Join(m[1:5], " "), "%d %d %d %d", &sSent, &sRecv, &sDrop, &rekeys)
+	_, _ = fmt.Sscanf(strings.Join(m[1:5], " "), "%d %d %d %d", &sSent, &sRecv, &sDrop, &rekeys)
 	if rekeys < 1 {
 		t.Errorf("close line must report rekeys>=1, got %d:\n%s", rekeys, log)
 	}

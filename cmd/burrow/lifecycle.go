@@ -201,7 +201,7 @@ func clientSessionEnd(clientID string, reason string, ctxErr, ferr error, stderr
 	}
 	if errors.Is(ferr, tunnel.ErrTruncated) {
 		if clientID != "" {
-			fmt.Fprintf(stderr, "client=%s state=truncated\n", clientID)
+			_, _ = fmt.Fprintf(stderr, "client=%s state=truncated\n", clientID)
 		}
 		return fmt.Errorf("burrow: session ended state=truncated: %w", ferr)
 	}
@@ -297,7 +297,7 @@ func startClientLifecycle(ctx context.Context, cancel context.CancelFunc, c *tun
 			rcancel()
 			switch {
 			case err == nil:
-				fmt.Fprintf(logw, "client=%s rekey epoch=%d reason=%s duration=%s\n",
+				_, _ = fmt.Fprintf(logw, "client=%s rekey epoch=%d reason=%s duration=%s\n",
 					clientID, c.KeyEpoch(), reason, time.Since(start).Round(time.Millisecond))
 				return false
 			case softRekeyErr(err):
@@ -308,11 +308,11 @@ func startClientLifecycle(ctx context.Context, cancel context.CancelFunc, c *tun
 				// pinned line must be written before the close. A failed
 				// close is reported on a dedicated line after it (U2); a
 				// clean close adds nothing.
-				fmt.Fprintf(logw, "client=%s state=rekey-failed err=%v\n", clientID, err)
+				_, _ = fmt.Fprintf(logw, "client=%s state=rekey-failed err=%v\n", clientID, err)
 				lc.setReason("rekey-failed")
 				stop()
 				if cerr := c.Close(); cerr != nil {
-					fmt.Fprintf(logw, "client=%s state=rekey-failed close-err=%v\n", clientID, cerr)
+					_, _ = fmt.Fprintf(logw, "client=%s state=rekey-failed close-err=%v\n", clientID, cerr)
 				}
 				return true
 			}
@@ -324,11 +324,11 @@ func startClientLifecycle(ctx context.Context, cancel context.CancelFunc, c *tun
 			if dead > 0 && idleAge(c, sessionStart) > dead {
 				// Log before stop() for the same reason as doRekey: the
 				// pinned line must exist before the session is released.
-				fmt.Fprintf(logw, "client=%s state=liveness-timeout\n", clientID)
+				_, _ = fmt.Fprintf(logw, "client=%s state=liveness-timeout\n", clientID)
 				lc.setReason("liveness-timeout")
 				stop()
 				if cerr := c.Close(); cerr != nil { // U2: report a failed close
-					fmt.Fprintf(logw, "client=%s state=liveness-timeout close-err=%v\n", clientID, cerr)
+					_, _ = fmt.Fprintf(logw, "client=%s state=liveness-timeout close-err=%v\n", clientID, cerr)
 				}
 				return true
 			}

@@ -147,7 +147,7 @@ func evictField(reason string) string {
 // when it actually fails (U2).
 func closeLogged(c *tunnel.Conn, stderr io.Writer) {
 	if err := c.Close(); err != nil {
-		fmt.Fprintf(stderr, "burrow: session close: err=%v\n", err)
+		_, _ = fmt.Fprintf(stderr, "burrow: session close: err=%v\n", err)
 	}
 }
 

@@ -23,7 +23,7 @@ import (
 func TestW6aInterClientUsesBoundedQueue(t *testing.T) {
 	f := newFakeTUN()
 	srv := NewServer(f, ServerOptions{QueueSize: 4})
-	defer srv.Close()
+	defer func() { _ = srv.Close() }()
 
 	aSrv, aCli := connPair()
 	as, err := srv.Register("alice", mustIP("10.0.0.2"), netip.Addr{}, aSrv)
@@ -37,7 +37,7 @@ func TestW6aInterClientUsesBoundedQueue(t *testing.T) {
 	}
 	// bCli is never read: bob's writePump parks in the first WritePacket and his
 	// queue (4 packets) fills, so every later forward has to be a drop.
-	defer bCli.Close()
+	defer func() { _ = bCli.Close() }()
 
 	const n = 64
 	dst := mkPktSrc(mustIP("10.0.0.2"), mustIP("10.0.0.3"))
@@ -92,7 +92,7 @@ func TestW6aInterClientUsesBoundedQueue(t *testing.T) {
 func TestW6aInterClientDeliveryStillCounted(t *testing.T) {
 	f := newFakeTUN()
 	srv := NewServer(f, ServerOptions{QueueSize: 8})
-	defer srv.Close()
+	defer func() { _ = srv.Close() }()
 
 	aSrv, aCli := connPair()
 	as, err := srv.Register("alice", mustIP("10.0.0.2"), netip.Addr{}, aSrv)

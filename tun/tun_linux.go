@@ -51,7 +51,7 @@ func open(name string) (*Device, error) {
 	if _, _, e := syscall.Syscall(
 		syscall.SYS_IOCTL, uintptr(fd), uintptr(TUNSETIFF), uintptr(unsafe.Pointer(&req)),
 	); e != 0 {
-		syscall.Close(fd)
+		_ = syscall.Close(fd)
 		return nil, e
 	}
 	n := 0
@@ -166,7 +166,7 @@ func deleteLink(name string) error {
 	if err != nil {
 		return err
 	}
-	defer syscall.Close(fd)
+	defer func() { _ = syscall.Close(fd) }()
 	if err := syscall.Bind(fd, &syscall.SockaddrNetlink{Family: afNet}); err != nil {
 		return err
 	}

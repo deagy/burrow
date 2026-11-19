@@ -403,7 +403,7 @@ func (k *KME) RequestKey(ctx context.Context) ([]byte, string, error) {
 	if err != nil {
 		return nil, "", fmt.Errorf("etsi: request key: %w", err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
 		return nil, "", kmeStatusError("request key", resp)
@@ -510,7 +510,7 @@ func (k *KME) FetchKey(ctx context.Context, keyID string) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("etsi: fetch key: %w", err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
 		return nil, kmeStatusError("fetch key", resp)

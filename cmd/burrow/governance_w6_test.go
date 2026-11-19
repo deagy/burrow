@@ -45,7 +45,7 @@ func TestW6eConfGovernanceAudit(t *testing.T) {
 	tightKey := writeMode("id.tight", 0o600)
 
 	t.Run("loose conf with hooks refuses", func(t *testing.T) {
-		refusal, warns := auditConfGovernance(looseConf, true, true, nil)
+		warns, refusal := auditConfGovernance(looseConf, true, true, nil)
 		if refusal == nil {
 			t.Fatal("loose conf with hooks must refuse (D-W4)")
 		}
@@ -61,7 +61,7 @@ func TestW6eConfGovernanceAudit(t *testing.T) {
 	})
 
 	t.Run("loose conf without hooks warns", func(t *testing.T) {
-		refusal, warns := auditConfGovernance(looseConf, true, false, nil)
+		warns, refusal := auditConfGovernance(looseConf, true, false, nil)
 		if refusal != nil {
 			t.Fatalf("loose conf without hooks must only warn, got refusal %v", refusal)
 		}
@@ -74,7 +74,7 @@ func TestW6eConfGovernanceAudit(t *testing.T) {
 	})
 
 	t.Run("group-readable secret warns", func(t *testing.T) {
-		refusal, warns := auditConfGovernance(tightConf, true, false, []string{leakyKey})
+		warns, refusal := auditConfGovernance(tightConf, true, false, []string{leakyKey})
 		if refusal != nil {
 			t.Fatalf("tight conf must not refuse: %v", refusal)
 		}
@@ -84,14 +84,14 @@ func TestW6eConfGovernanceAudit(t *testing.T) {
 	})
 
 	t.Run("tight conf and tight secret is silent", func(t *testing.T) {
-		refusal, warns := auditConfGovernance(tightConf, true, true, []string{tightKey})
+		warns, refusal := auditConfGovernance(tightConf, true, true, []string{tightKey})
 		if refusal != nil || len(warns) != 0 {
 			t.Errorf("tight everything: refusal=%v warns=%v, want none", refusal, warns)
 		}
 	})
 
 	t.Run("off-root is a no-op", func(t *testing.T) {
-		refusal, warns := auditConfGovernance(looseConf, false, true, []string{leakyKey})
+		warns, refusal := auditConfGovernance(looseConf, false, true, []string{leakyKey})
 		if refusal != nil || len(warns) != 0 {
 			t.Errorf("root=false must no-op: refusal=%v warns=%v", refusal, warns)
 		}

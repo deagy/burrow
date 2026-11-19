@@ -148,7 +148,7 @@ func TestServerIPv6Routes(t *testing.T) {
 
 	f := newFakeTUN()
 	srv := NewServer(f, ServerOptions{})
-	defer srv.Close()
+	defer func() { _ = srv.Close() }()
 
 	aSrv, aCli := connPair()
 	bSrv, bCli := connPair()
@@ -222,7 +222,7 @@ func TestServerIPv6Routes(t *testing.T) {
 func TestServerIPv6UnroutableToTun(t *testing.T) {
 	f := newFakeTUN()
 	srv := NewServer(f, ServerOptions{})
-	defer srv.Close()
+	defer func() { _ = srv.Close() }()
 
 	aSrv, aCli := connPair()
 	as, err := srv.Register("alice", mustIP("10.0.0.2"), mustIP("fd00::2"), aSrv)
@@ -318,7 +318,7 @@ func TestRegisterIPv6(t *testing.T) {
 		rec := &logRec{}
 		f := newFakeTUN()
 		srv := NewServer(f, ServerOptions{Log: rec.log})
-		defer srv.Close()
+		defer func() { _ = srv.Close() }()
 
 		st, _ := connPair()
 		if _, err := srv.Register("alice", mustIP("10.0.0.2"), netip.Addr{}, st); err != nil {
@@ -336,7 +336,7 @@ func TestRegisterIPv6(t *testing.T) {
 		rec := &logRec{}
 		f := newFakeTUN()
 		srv := NewServer(f, ServerOptions{Log: rec.log})
-		defer srv.Close()
+		defer func() { _ = srv.Close() }()
 
 		st, _ := connPair()
 		if _, err := srv.Register("alice", mustIP("10.0.0.2"), mustIP("fd00::2"), st); err != nil {
@@ -350,7 +350,7 @@ func TestRegisterIPv6(t *testing.T) {
 	t.Run("duplicate ip6 names the v6 address", func(t *testing.T) {
 		f := newFakeTUN()
 		srv := NewServer(f, ServerOptions{})
-		defer srv.Close()
+		defer func() { _ = srv.Close() }()
 
 		s1, _ := connPair()
 		if _, err := srv.Register("alice", mustIP("10.0.0.2"), mustIP("fd00::2"), s1); err != nil {
@@ -369,7 +369,7 @@ func TestRegisterIPv6(t *testing.T) {
 	t.Run("duplicate ip still names the v4 address", func(t *testing.T) {
 		f := newFakeTUN()
 		srv := NewServer(f, ServerOptions{})
-		defer srv.Close()
+		defer func() { _ = srv.Close() }()
 
 		s1, _ := connPair()
 		if _, err := srv.Register("alice", mustIP("10.0.0.2"), mustIP("fd00::2"), s1); err != nil {
@@ -388,7 +388,7 @@ func TestRegisterIPv6(t *testing.T) {
 	t.Run("detach releases the ip6 claim", func(t *testing.T) {
 		f := newFakeTUN()
 		srv := NewServer(f, ServerOptions{})
-		defer srv.Close()
+		defer func() { _ = srv.Close() }()
 
 		s1, _ := connPair()
 		ss, err := srv.Register("alice", mustIP("10.0.0.2"), mustIP("fd00::2"), s1)
@@ -409,7 +409,7 @@ func TestRegisterIPv6(t *testing.T) {
 	t.Run("ip is still required", func(t *testing.T) {
 		f := newFakeTUN()
 		srv := NewServer(f, ServerOptions{})
-		defer srv.Close()
+		defer func() { _ = srv.Close() }()
 
 		st, _ := connPair()
 		if _, err := srv.Register("alice", netip.Addr{}, mustIP("fd00::2"), st); err == nil {
@@ -422,7 +422,7 @@ func TestRegisterIPv6(t *testing.T) {
 	t.Run("Stats shape unchanged for a dual client", func(t *testing.T) {
 		f := newFakeTUN()
 		srv := NewServer(f, ServerOptions{})
-		defer srv.Close()
+		defer func() { _ = srv.Close() }()
 
 		st, c := connPair()
 		ss, err := srv.Register("alice", mustIP("10.0.0.2"), mustIP("fd00::2"), st)
@@ -446,7 +446,7 @@ func TestRegisterIPv6(t *testing.T) {
 func TestServerMixedFamilyQueueCopy(t *testing.T) {
 	f := newFakeTUN()
 	srv := NewServer(f, ServerOptions{QueueSize: 8})
-	defer srv.Close()
+	defer func() { _ = srv.Close() }()
 
 	cli := newStepRW()
 	ss, err := srv.Register("alice", mustIP("10.0.0.2"), mustIP("fd00::2"), NewStream(cli))

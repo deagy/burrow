@@ -48,7 +48,7 @@ func tryStatusDocument(path string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer conn.Close()
+	defer func() { _ = conn.Close() }()
 	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
 	body, err := io.ReadAll(conn)
 	if err != nil {
@@ -193,7 +193,7 @@ func TestStatusSocketLifecycle(t *testing.T) {
 					errs[i] = err
 					return
 				}
-				defer conn.Close()
+				defer func() { _ = conn.Close() }()
 				_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
 				results[i], errs[i] = io.ReadAll(conn)
 			}(i)
@@ -235,7 +235,7 @@ func TestStatusSocketLifecycle(t *testing.T) {
 		}
 		// Close the listener but keep its file: the file is now stale, because
 		// nothing is accepting on it.
-		ln.Close()
+		_ = ln.Close()
 		if _, err := serveStatusSocket(context.Background(), sock, cannedStatusSnapshot, nil); err != nil {
 			t.Fatalf("bind over a stale socket file: %v", err)
 		}
@@ -535,7 +535,7 @@ func TestStatusCommandGolden(t *testing.T) {
 		if err != nil {
 			t.Fatalf("listen: %v", err)
 		}
-		ln.Close() // leaves the file with nobody accepting
+		_ = ln.Close() // leaves the file with nobody accepting
 
 		err = runContext(context.Background(), []string{"status", sock}, strings.NewReader(""), io.Discard, io.Discard)
 		if err == nil {
@@ -609,7 +609,7 @@ func bodyStatus(t *testing.T, path, body string) {
 				return
 			}
 			go func(c net.Conn) {
-				defer c.Close()
+				defer func() { _ = c.Close() }()
 				_, _ = c.Write([]byte(body))
 			}(conn)
 		}
@@ -782,7 +782,7 @@ func TestStatusDaemonFlagLifecycle(t *testing.T) {
 		if err != nil {
 			t.Fatalf("dial alice: %v", err)
 		}
-		defer c.Close()
+		defer func() { _ = c.Close() }()
 		waitFor(t, 5*time.Second, "the active line", func() bool {
 			return strings.Contains(dstderr.String(), "state=active")
 		})
@@ -956,7 +956,7 @@ func TestStatusEndToEndPacketCounters(t *testing.T) {
 	if err != nil {
 		t.Fatalf("dial alice: %v", err)
 	}
-	defer c.Close()
+	defer func() { _ = c.Close() }()
 	// Consume the network-info record so the session is fully open.
 	if _, err := decodeNetinfo(c); err != nil {
 		t.Fatalf("read record: %v", err)

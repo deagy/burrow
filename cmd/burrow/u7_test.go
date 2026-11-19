@@ -158,7 +158,7 @@ func TestRekeyAskFailureLogged(t *testing.T) {
 	sctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	logged := &safeBuffer{}
-	logf := func(format string, args ...any) { fmt.Fprintf(logged, format, args...) }
+	logf := func(format string, args ...any) { _, _ = fmt.Fprintf(logged, format, args...) }
 	lf := &lifecycleFlags{rekeyMax: 40 * time.Millisecond}
 	m := startSessionMonitor(sctx, cancel, logf, c, "sess1", "alice", lf)
 	defer m.stop()
@@ -171,12 +171,12 @@ func TestRekeyAskFailureLogged(t *testing.T) {
 	}
 }
 
-// goneDeviceErr and epermErr are the two undo failure classes as the production
+// errGoneDevice and errEPerm are the two undo failure classes as the production
 // execRunner words them: the kernel saying the interface is gone (which the
 // teardown wanted anyway) and a real failure the operator must act on.
 var (
-	goneDeviceErr = errors.New(`netconf: ip exit=2: Cannot find device "cli0"`)
-	epermErr      = errors.New("netconf: ip exit=2: RTNETLINK answers: Operation not permitted")
+	errGoneDevice = errors.New(`netconf: ip exit=2: Cannot find device "cli0"`)
+	errEPerm      = errors.New("netconf: ip exit=2: RTNETLINK answers: Operation not permitted")
 )
 
 // TestUndoFailureBenignClassifiesGoneDevice is the U7 follow-up classifier: the
@@ -190,11 +190,11 @@ func TestUndoFailureBenignClassifiesGoneDevice(t *testing.T) {
 		err    error
 		benign bool
 	}{
-		{"route del on a deleted link", goneDeviceErr, true},
+		{"route del on a deleted link", errGoneDevice, true},
 		{"v6 addr del on a deleted link", errors.New(`netconf: ip exit=2: Cannot find device "burrow0"`), true},
 		{"addr label already gone", errors.New("netconf: ip exit=2: inet6 label ::2/128 does not exist"), true},
 		{"link already gone (netlink)", errors.New("netconf: ip exit=2: No such device"), true},
-		{"operation not permitted", epermErr, false},
+		{"operation not permitted", errEPerm, false},
 		{"route not present", errors.New("netconf: ip exit=2: RTNETLINK answers: No such process"), false},
 		{"bad argument", errors.New("netconf: ip exit=2: RTNETLINK answers: Invalid argument"), false},
 		{"ip missing from PATH", errors.New(`netconf: "ip" not found on PATH`), false},
@@ -221,9 +221,9 @@ func TestUndoStackCountsOnlyRealFailures(t *testing.T) {
 	stack.Push([]string{"ip", "-6", "route", "del", "fd00::/128", "dev", "cli0"})
 
 	// LIFO order: the v6 route del, the route del, the addr del.
-	rec.queueErr(0, goneDeviceErr)
-	rec.queueErr(1, epermErr)
-	rec.queueErr(2, goneDeviceErr)
+	rec.queueErr(0, errGoneDevice)
+	rec.queueErr(1, errEPerm)
+	rec.queueErr(2, errGoneDevice)
 
 	failed, benign := stack.Undo()
 	if failed != 1 || benign != 2 {
@@ -245,8 +245,8 @@ func TestUndoTeardownGoneDeviceIsComplete(t *testing.T) {
 		stack := newUndoStack(rec)
 		stack.Push([]string{"ip", "route", "del", "10.0.0.0/24", "dev", "cli0"})
 		stack.Push([]string{"ip", "addr", "del", "10.0.0.1/32", "dev", "cli0"})
-		rec.queueErr(0, goneDeviceErr)
-		rec.queueErr(1, goneDeviceErr)
+		rec.queueErr(0, errGoneDevice)
+		rec.queueErr(1, errGoneDevice)
 
 		stderr := &bytes.Buffer{}
 		var retErr error
@@ -265,8 +265,8 @@ func TestUndoTeardownGoneDeviceIsComplete(t *testing.T) {
 		stack := newUndoStack(rec)
 		stack.Push([]string{"ip", "route", "del", "10.0.0.0/24", "dev", "cli0"})
 		stack.Push([]string{"ip", "addr", "del", "10.0.0.1/32", "dev", "cli0"})
-		rec.queueErr(0, goneDeviceErr)
-		rec.queueErr(1, epermErr)
+		rec.queueErr(0, errGoneDevice)
+		rec.queueErr(1, errEPerm)
 
 		stderr := &bytes.Buffer{}
 		var retErr error
@@ -296,7 +296,7 @@ func TestUpClientTeardownAfterDeviceGone(t *testing.T) {
 		linkDown     = 5
 	)
 
-	run := func(t *testing.T, undoErrs map[int]error) (error, string, []string) {
+	run := func(t *testing.T, undoErrs map[int]error) (string, []string, error) {
 		t.Helper()
 		dir := t.TempDir()
 		alice := makeTestIdentity(t, dir, "alice")
@@ -333,14 +333,14 @@ func TestUpClientTeardownAfterDeviceGone(t *testing.T) {
 		if err := waitDaemonExit(t, daemonDone); err != nil {
 			t.Fatalf("daemon exit: %v", err)
 		}
-		return exit, stderr.String(), cmdLines(rec.commands())
+		return stderr.String(), cmdLines(rec.commands()), exit
 	}
 
 	t.Run("gone-device undos exit 0", func(t *testing.T) {
-		exit, stderr, cmds := run(t, map[int]error{
-			undoRouteDel: goneDeviceErr,
-			undoAddrDel:  goneDeviceErr,
-			linkDown:     goneDeviceErr,
+		stderr, cmds, exit := run(t, map[int]error{
+			undoRouteDel: errGoneDevice,
+			undoAddrDel:  errGoneDevice,
+			linkDown:     errGoneDevice,
 		})
 		if exit != nil {
 			t.Errorf("up client exit = %v, want 0: the routes died with the link\nstderr:\n%s", exit, stderr)
@@ -359,9 +359,9 @@ func TestUpClientTeardownAfterDeviceGone(t *testing.T) {
 	})
 
 	t.Run("a real undo failure still counts", func(t *testing.T) {
-		exit, stderr, _ := run(t, map[int]error{
-			undoRouteDel: goneDeviceErr,
-			undoAddrDel:  epermErr,
+		stderr, _, exit := run(t, map[int]error{
+			undoRouteDel: errGoneDevice,
+			undoAddrDel:  errEPerm,
 		})
 		want := "up: undo incomplete: 1 of 2 commands failed (1 already gone)"
 		if exit == nil || !strings.Contains(exit.Error(), want) {

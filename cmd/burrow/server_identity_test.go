@@ -258,7 +258,7 @@ func attackerV2Server(t *testing.T, ctx context.Context, addr, clientsPath strin
 			return
 		}
 		go func() {
-			defer nc.Close()
+			defer func() { _ = nc.Close() }()
 			sess, err := auth.ServerEstablish(ctx, nc, auth.ServerConfig{
 				KeyRing:              keyRing,
 				Timeout:              5 * time.Second,

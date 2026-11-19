@@ -34,7 +34,7 @@ func clientIdentityLog(w io.Writer, sess *auth.Session) {
 	if sess.ServerIdentityVerified {
 		state = "verified"
 	}
-	fmt.Fprintf(w, "server identity=%s fingerprint=%s\n", state, sess.ServerIdentityFingerprint)
+	_, _ = fmt.Fprintf(w, "server identity=%s fingerprint=%s\n", state, sess.ServerIdentityFingerprint)
 }
 
 // formatNetinfoLine renders the shared client-side network-info log line for a
@@ -171,10 +171,10 @@ func dialAuth(ctx context.Context, addr string, pool []string, dialTimeout time.
 		if ra := c.RemoteAddr(); ra != nil {
 			selected = ra.String()
 		}
-		fmt.Fprintf(stderr, "dialing pool %s [tcp] selected %s policy=%s auth=mlkem-1024 client=%s\n",
+		_, _ = fmt.Fprintf(stderr, "dialing pool %s [tcp] selected %s policy=%s auth=mlkem-1024 client=%s\n",
 			strings.Join(pool, ","), selected, policy, clientID)
 	} else {
-		fmt.Fprintf(stderr, "dialing %s [%s] policy=%s auth=mlkem-1024 client=%s\n", addr, netName, policy, clientID)
+		_, _ = fmt.Fprintf(stderr, "dialing %s [%s] policy=%s auth=mlkem-1024 client=%s\n", addr, netName, policy, clientID)
 	}
 	if err := c.Handshake(); err != nil {
 		if ctx.Err() != nil {
@@ -201,7 +201,7 @@ func dialAuth(ctx context.Context, addr string, pool []string, dialTimeout time.
 		if err != nil {
 			return err
 		}
-		fmt.Fprint(stderr, formatNetinfoLine(clientID, rec))
+		_, _ = fmt.Fprint(stderr, formatNetinfoLine(clientID, rec))
 	}
 	sctx, cancelSession := context.WithCancel(ctx)
 	defer cancelSession()
@@ -281,10 +281,10 @@ func dial(ctx context.Context, addr string, pool []string, dialTimeout time.Dura
 		if ra := c.RemoteAddr(); ra != nil {
 			selected = ra.String()
 		}
-		fmt.Fprintf(stderr, "dialing pool %s [tcp] selected %s policy=%s\n",
+		_, _ = fmt.Fprintf(stderr, "dialing pool %s [tcp] selected %s policy=%s\n",
 			strings.Join(pool, ","), selected, policy)
 	} else {
-		fmt.Fprintf(stderr, "dialing %s [%s] policy=%s\n", addr, net, policy)
+		_, _ = fmt.Fprintf(stderr, "dialing %s [%s] policy=%s\n", addr, net, policy)
 	}
 	if err := c.Handshake(); err != nil {
 		if ctx.Err() != nil {
@@ -336,7 +336,7 @@ func runPacketClient(ctx context.Context, c *tunnel.Conn, mtu int, tf *tunFlags,
 	if tf.upCmd != "" {
 		if err := runHook(stderr, "up", tf.upCmd, dev.Name()); err != nil {
 			if cerr := dev.Close(); cerr != nil { // U7: log, never drop
-				fmt.Fprintf(stderr, "burrow: tun close: err=%v\n", cerr)
+				_, _ = fmt.Fprintf(stderr, "burrow: tun close: err=%v\n", cerr)
 			}
 			return err
 		}
@@ -348,7 +348,7 @@ func runPacketClient(ctx context.Context, c *tunnel.Conn, mtu int, tf *tunFlags,
 		_ = runHook(stderr, "down", tf.downCmd, dev.Name())
 	}
 	if cerr := dev.Close(); cerr != nil { // U7: log, never drop (idempotent re-close after ForwardClient)
-		fmt.Fprintf(stderr, "burrow: tun close: err=%v\n", cerr)
+		_, _ = fmt.Fprintf(stderr, "burrow: tun close: err=%v\n", cerr)
 	}
 	closeLogged(c, stderr)
 	return clientSessionEnd(clientID, lc.Reason(), ctx.Err(), ferr, stderr)

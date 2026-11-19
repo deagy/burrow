@@ -74,7 +74,7 @@ func runKeygen(opts *keygenOptions, stderr io.Writer) error {
 	}
 	// The log names the public key file and its fingerprint. It never names
 	// the key material.
-	fmt.Fprintf(stderr, "public_key=%s fingerprint=%s\n", publicPath, fingerprint)
+	_, _ = fmt.Fprintf(stderr, "public_key=%s fingerprint=%s\n", publicPath, fingerprint)
 	return nil
 }
 

@@ -125,7 +125,7 @@ func TestNonUUIDKeyIDIsNamedAndDoesNotQuote(t *testing.T) {
 	for _, op := range []string{"request", "fetch"} {
 		t.Run(op, func(t *testing.T) {
 			kme := newMockKME(t, func(w http.ResponseWriter, r *http.Request) {
-				io.WriteString(w, `{"keys":[{"key_ID":"`+hostileID+`","key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}]}`)
+				_, _ = io.WriteString(w, `{"keys":[{"key_ID":"`+hostileID+`","key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}]}`)
 			})
 			var err error
 			if op == "request" {

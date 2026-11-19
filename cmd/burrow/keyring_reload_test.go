@@ -131,7 +131,7 @@ func TestKeyRingReloadSuccess(t *testing.T) {
 		_ = ca.Close()
 		t.Fatalf("alice netinfo: %v", err)
 	}
-	defer ca.Close()
+	defer func() { _ = ca.Close() }()
 
 	// The ring edit: add bob, keep alice's entry identical.
 	writeTunClients(t, clients, []testIdentity{alice, bob}, []string{"10.77.0.2", "10.77.0.3"})
@@ -165,7 +165,7 @@ func TestKeyRingReloadSuccess(t *testing.T) {
 	if err != nil {
 		t.Fatalf("dial bob after reload: %v", err)
 	}
-	defer cb.Close()
+	defer func() { _ = cb.Close() }()
 	rec, err := decodeNetinfo(cb)
 	if err != nil {
 		t.Fatalf("bob netinfo: %v", err)
@@ -220,7 +220,7 @@ func TestKeyRingReloadDroppedClientEvicted(t *testing.T) {
 	if err != nil {
 		t.Fatalf("dial alice: %v", err)
 	}
-	defer ca.Close()
+	defer func() { _ = ca.Close() }()
 	waitFor(t, 5*time.Second, "alice's session row", func() bool {
 		s := parseStatusDocument(t, dialStatusDocument(t, sock))
 		return len(s.Sessions) == 1 && s.Sessions[0].Client == "alice"
@@ -259,7 +259,7 @@ func TestKeyRingReloadDroppedClientEvicted(t *testing.T) {
 
 	// End the sessions and release the daemon's stdin so it drains promptly.
 	_ = ca.Close()
-	cb.Close()
+	_ = cb.Close()
 	close(release)
 	cancel()
 	if err := waitDaemonExit(t, done); err != nil {
@@ -326,7 +326,7 @@ func TestKeyRingReloadFailureMatrix(t *testing.T) {
 		if err != nil {
 			t.Fatalf("alice authentication after failed reload: %v", err)
 		}
-		c.Close()
+		_ = c.Close()
 	}
 
 	valid, err := os.ReadFile(clients)
@@ -382,7 +382,7 @@ func TestKeyRingReloadFailureMatrix(t *testing.T) {
 		if err != nil {
 			t.Fatalf("bob authentication after the fixed reload: %v", err)
 		}
-		c.Close()
+		_ = c.Close()
 	})
 
 	cancel()

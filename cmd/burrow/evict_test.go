@@ -151,7 +151,7 @@ func TestEvictPausedPreHandshakePacketSessions(t *testing.T) {
 	if err != nil {
 		t.Fatalf("dial bob after the evictions: %v", err)
 	}
-	defer cb.Close()
+	defer func() { _ = cb.Close() }()
 	waitFor(t, 5*time.Second, "bob's session row", func() bool {
 		s := parseStatusDocument(t, dialStatusDocument(t, sock))
 		return len(s.Sessions) == 1 && s.Sessions[0].Client == "bob"
@@ -222,7 +222,7 @@ func TestEvictKeyRotationReassignsTunIP(t *testing.T) {
 	if err != nil {
 		t.Fatalf("dial bob: %v", err)
 	}
-	defer cb.Close()
+	defer func() { _ = cb.Close() }()
 	var aliceID, bobID string
 	waitFor(t, 5*time.Second, "both session rows", func() bool {
 		s := parseStatusDocument(t, dialStatusDocument(t, sock))
@@ -534,7 +534,7 @@ func TestEvictRotationAndRecheckReasons(t *testing.T) {
 	keptT, rotatedT := &fastCloser{}, &fastCloser{}
 	// dave is still mid-handshake: the conns seam holds his RAW socket.
 	davePeer, daveRaw := net.Pipe()
-	defer davePeer.Close()
+	defer func() { _ = davePeer.Close() }()
 	r.track("sa", keptT)
 	r.track("sc", rotatedT)
 	r.track("sd", daveRaw)

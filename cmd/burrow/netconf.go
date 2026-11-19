@@ -84,7 +84,7 @@ func newExecRunner(w io.Writer) *execRunner {
 }
 
 func (r *execRunner) log(argv []string, exitCode int, firstOutputLine string) {
-	fmt.Fprintf(r.logw, "%s\n", cmdLogLine(argv, exitCode, firstOutputLine))
+	_, _ = fmt.Fprintf(r.logw, "%s\n", cmdLogLine(argv, exitCode, firstOutputLine))
 }
 
 func (r *execRunner) apply(argv []string) error {
@@ -192,7 +192,7 @@ func (r *recorderRunner) queueErr(step int, err error) {
 }
 
 func (r *recorderRunner) log(argv []string, exitCode int, firstOutputLine string) {
-	fmt.Fprintf(r.logw, "%s\n", cmdLogLine(argv, exitCode, firstOutputLine))
+	_, _ = fmt.Fprintf(r.logw, "%s\n", cmdLogLine(argv, exitCode, firstOutputLine))
 }
 
 func (r *recorderRunner) apply(argv []string) error {
@@ -240,7 +240,7 @@ func newDryRunRunner(w io.Writer) *dryRunRunner {
 }
 
 func (r *dryRunRunner) log(argv []string, exitCode int, firstOutputLine string) {
-	fmt.Fprintf(r.logw, "up[dry-run]: %s\n", shlexJoin(argv))
+	_, _ = fmt.Fprintf(r.logw, "up[dry-run]: %s\n", shlexJoin(argv))
 }
 
 func (r *dryRunRunner) apply(argv []string) error {

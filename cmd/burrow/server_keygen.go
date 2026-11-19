@@ -117,7 +117,7 @@ func runServerKeygen(opts *serverKeygenOptions, stderr io.Writer) error {
 	}
 
 	// The log names the fingerprint. It never names the seed.
-	fmt.Fprintf(stderr, "server-key fingerprint=%s\n", fingerprint)
+	_, _ = fmt.Fprintf(stderr, "server-key fingerprint=%s\n", fingerprint)
 	return nil
 }
 

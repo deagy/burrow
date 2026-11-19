@@ -110,7 +110,7 @@ func runIdentityKeygen(opts *identityKeygenOptions, stderr io.Writer) error {
 	}
 
 	// The log names the id and the fingerprint. It never names the seed.
-	fmt.Fprintf(stderr, "id=%s fingerprint=%s\n", opts.id, fingerprint)
+	_, _ = fmt.Fprintf(stderr, "id=%s fingerprint=%s\n", opts.id, fingerprint)
 	return nil
 }
 

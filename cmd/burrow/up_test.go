@@ -273,7 +273,7 @@ func TestUpServerLoopback(t *testing.T) {
 		if err != nil {
 			t.Fatalf("dial %s: %v", id.id, err)
 		}
-		defer c.Close()
+		defer func() { _ = c.Close() }()
 		nr, err := decodeNetinfo(c)
 		if err != nil {
 			t.Fatalf("read record as %s: %v", id.id, err)
@@ -333,7 +333,7 @@ func TestUpServerSendsPrefix(t *testing.T) {
 	if err != nil {
 		t.Fatalf("dial alice: %v", err)
 	}
-	defer c.Close()
+	defer func() { _ = c.Close() }()
 	nr, err := decodeNetinfo(c)
 	if err != nil {
 		t.Fatalf("read record: %v", err)
@@ -674,7 +674,7 @@ func TestUpDryRunServer(t *testing.T) {
 	if err != nil {
 		t.Errorf("Listen address %s was bound by the dry-run: %v", addr, err)
 	} else {
-		ln.Close()
+		_ = ln.Close()
 	}
 }
 
@@ -709,7 +709,7 @@ func TestUpLifecycleKeys(t *testing.T) {
 	if err != nil {
 		t.Fatalf("dial alice: %v", err)
 	}
-	defer c.Close()
+	defer func() { _ = c.Close() }()
 
 	waitFor(t, 5*time.Second, "the rekey-timeout eviction", func() bool {
 		return strings.Contains(stderr.String(), "state=rekey-timeout")

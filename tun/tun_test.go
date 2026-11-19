@@ -180,7 +180,7 @@ func sendProbe(t *testing.T, payload string) {
 	if err != nil {
 		t.Fatalf("dial probe peer: %v", err)
 	}
-	defer conn.Close()
+	defer func() { _ = conn.Close() }()
 	if _, err := conn.Write([]byte(payload)); err != nil {
 		t.Fatalf("send probe: %v", err)
 	}

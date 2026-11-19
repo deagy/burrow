@@ -66,7 +66,7 @@ func reserveAddrOn(t *testing.T, host string, base int) string {
 		if err != nil {
 			continue
 		}
-		ln.Close()
+		_ = ln.Close()
 		time.Sleep(20 * time.Millisecond)
 		return addr
 	}

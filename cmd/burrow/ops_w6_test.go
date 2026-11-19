@@ -40,7 +40,7 @@ func TestW6cStatusSocketRefusesNonSocket(t *testing.T) {
 		if err != nil {
 			t.Fatalf("listen: %v", err)
 		}
-		ln.Close() // leaves a stale socket file with nothing accepting
+		_ = ln.Close() // leaves a stale socket file with nothing accepting
 		shutdown, err := serveStatusSocket(context.Background(), sock, cannedStatusSnapshot, nil)
 		if err != nil {
 			t.Fatalf("bind over a stale socket must still succeed: %v", err)

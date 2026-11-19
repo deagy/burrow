@@ -133,7 +133,7 @@ func runSeedSource(ctx context.Context, shared *tunnelFlags, opts *seedSourceOpt
 		if !opts.insecureHTTP {
 			return fmt.Errorf("burrow: --kme-url %q is cleartext (http); pass --insecure-http to allow a cleartext key transport", opts.kmeURL)
 		}
-		fmt.Fprintf(stderr, "warning: kme url %q uses plain http; use https outside a lab\n", opts.kmeURL)
+		_, _ = fmt.Fprintf(stderr, "warning: kme url %q uses plain http; use https outside a lab\n", opts.kmeURL)
 	}
 
 	seed, err := opts.fetch(ctx)
@@ -170,7 +170,7 @@ func runSeedSource(ctx context.Context, shared *tunnelFlags, opts *seedSourceOpt
 
 	// The log names the source, the method, the key ID, and the fingerprint.
 	// It never names the seed.
-	fmt.Fprintf(stderr, "source=%s method=%s key_id=%s fingerprint=%s\n",
+	_, _ = fmt.Fprintf(stderr, "source=%s method=%s key_id=%s fingerprint=%s\n",
 		rec.Source, rec.Method, rec.KeyID, rec.KeyFingerprint)
 	return nil
 }
@@ -395,7 +395,7 @@ func writeEvidenceFile(path string, rec seedlayer.Record) error {
 		return fmt.Errorf("burrow: write evidence file: %w", err)
 	}
 	if err := seedlayer.WriteRecord(f, rec); err != nil {
-		f.Close()
+		_ = f.Close()
 		return fmt.Errorf("burrow: write evidence file: %w", err)
 	}
 	if err := f.Close(); err != nil {

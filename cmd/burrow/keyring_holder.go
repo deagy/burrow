@@ -146,7 +146,7 @@ func validateKeyRingBytes(raw []byte, dir string) (*auth.KeyRing, error) {
 		return nil, fmt.Errorf("burrow: validate key ring: %w", err)
 	}
 	name := tmp.Name()
-	defer os.Remove(name)
+	defer func() { _ = os.Remove(name) }()
 	if _, err := tmp.Write(raw); err != nil {
 		_ = tmp.Close()
 		return nil, fmt.Errorf("burrow: validate key ring: %w", err)

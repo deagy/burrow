@@ -22,7 +22,7 @@ func TestU8SourceBinding(t *testing.T) {
 		events = append(events, id+"|"+src+"|"+assigned)
 		mu.Unlock()
 	}})
-	defer srv.Close()
+	defer func() { _ = srv.Close() }()
 
 	// alice: IPv4 only. bob: dual-stack. carol: IPv4 only, used for the
 	// first-spoof-is-v6 case so the assigned field pins "none".

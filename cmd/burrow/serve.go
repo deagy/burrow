@@ -51,12 +51,12 @@ func serve(ctx context.Context, addr string, pool []string, policy, net string, 
 	}()
 
 	if len(pool) > 0 {
-		fmt.Fprintf(stderr, "serving pool %s [tcp] policy=%s\n", strings.Join(pool, ","), policy)
+		_, _ = fmt.Fprintf(stderr, "serving pool %s [tcp] policy=%s\n", strings.Join(pool, ","), policy)
 		if la := c.LocalAddr(); la != nil {
-			fmt.Fprintf(stderr, "accepted on %s\n", la)
+			_, _ = fmt.Fprintf(stderr, "accepted on %s\n", la)
 		}
 	} else {
-		fmt.Fprintf(stderr, "serving on %s [%s] policy=%s\n", addr, net, policy)
+		_, _ = fmt.Fprintf(stderr, "serving on %s [%s] policy=%s\n", addr, net, policy)
 	}
 	if err := c.Handshake(); err != nil {
 		if ctx.Err() != nil {

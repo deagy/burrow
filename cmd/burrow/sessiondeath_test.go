@@ -46,7 +46,7 @@ func TestPacketSessionDiesWithRealReason(t *testing.T) {
 	if err != nil {
 		t.Fatalf("dial packet-mode client: %v", err)
 	}
-	defer c.Close()
+	defer func() { _ = c.Close() }()
 	waitFor(t, 5*time.Second, "the packet session to activate", func() bool {
 		return strings.Contains(stderr.String(), "state=active")
 	})
@@ -78,7 +78,7 @@ func TestPacketSessionDiesWithRealReason(t *testing.T) {
 	if err != nil {
 		t.Fatalf("reconnect after the honest death: %v", err)
 	}
-	defer c2.Close()
+	defer func() { _ = c2.Close() }()
 	waitFor(t, 5*time.Second, "the reconnect to activate", func() bool {
 		return strings.Count(stderr.String(), "state=active") >= 2
 	})
