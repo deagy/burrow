@@ -371,10 +371,10 @@ func TestRekeyRoundTrip(t *testing.T) {
 			go func() { rekeyDone <- c1.Rekey(context.Background()) }()
 			// "after" queues behind Rekey's writeMu window, so it seals
 			// strictly after CONFIRM: the first new-key frame.
+			afterWrite := make(chan error, 1)
 			go func() {
-				if _, err := c1.Write([]byte("after")); err != nil {
-					t.Errorf("write after rekey: %v", err)
-				}
+				_, err := c1.Write([]byte("after"))
+				afterWrite <- err
 			}()
 			select {
 			case err := <-rekeyDone:
@@ -383,6 +383,20 @@ func TestRekeyRoundTrip(t *testing.T) {
 				}
 			case <-time.After(5 * time.Second):
 				t.Fatal("Rekey hung")
+			}
+			// Join the writer before our own CloseWrite. The frame was still
+			// queued behind Rekey's send window (the ordering this test
+			// pins), but under load the goroutine can be scheduled so late
+			// that CloseWrite reaches writeMu first, and the write then
+			// legitimately fails as "write after EOF": a sequencing race in
+			// the test, never a session behavior.
+			select {
+			case err := <-afterWrite:
+				if err != nil {
+					t.Fatalf("write after rekey: %v", err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("post-rekey write never completed")
 			}
 			if c1.KeyEpoch() != 1 {
 				t.Fatalf("client epoch = %d, want 1", c1.KeyEpoch())
