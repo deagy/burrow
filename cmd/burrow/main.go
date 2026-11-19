@@ -216,6 +216,10 @@ type authFlags struct {
 	// serverKey is the dial side's pinned server identity public key path
 	// (--server-key, optional on the flag path).
 	serverKey string
+	// insecureUnpinned opts an authenticated --tun dial out of the D-W3 pin
+	// requirement (--insecure-unpinned). Without it, --tun without --server-key
+	// is refused; with it the dial runs unpinned exactly as before D-W3.
+	insecureUnpinned bool
 }
 
 // endpointFlags holds the flags that say where a tunnel side listens or
@@ -429,7 +433,8 @@ Legacy seed flags are rejected with an authenticated dial.`,
 	fl.StringVar(&ep.host, "host", "127.0.0.1", "host for the port pool")
 	fl.StringVar(&af.clientID, "client-id", "", "client identity for an authenticated dial (1..64 bytes; requires --identity-file)")
 	fl.StringVar(&af.identityFile, "identity-file", "", "path to a 32-byte Ed25519 private seed for an authenticated dial (requires --client-id)")
-	fl.StringVar(&af.serverKey, "server-key", "", "path to the pinned server identity public key (optional; without it the session logs the fingerprint unpinned)")
+	fl.StringVar(&af.serverKey, "server-key", "", "path to the pinned server identity public key (required with --tun; otherwise optional, and without it the session logs the fingerprint unpinned)")
+	fl.BoolVar(&af.insecureUnpinned, "insecure-unpinned", false, "allow an authenticated --tun dial without --server-key, trusting an unauthenticated server identity on the path")
 	fl.StringVar(&tf.name, "tun", "", "client TUN device name; enables the packet plane (authenticated dial)")
 	fl.StringVar(&tf.upCmd, "up-cmd", "", "shell command run after the TUN opens and before traffic (needs --tun)")
 	fl.StringVar(&tf.downCmd, "down-cmd", "", "shell command run before the TUN closes (needs --tun)")
@@ -668,7 +673,7 @@ func runTunnel(ctx context.Context, mode string, shared *tunnelFlags, ep *endpoi
 	case "dial":
 		if auth {
 			return dialAuth(ctx, ep.addr, pool, shared.dialTimeout, policy, shared.net, shared.mtu,
-				shared.readTimeout, shared.writeTimeout, af.clientID, af.identityFile, af.serverKey,
+				shared.readTimeout, shared.writeTimeout, af.clientID, af.identityFile, af.serverKey, af.insecureUnpinned,
 				shared.authTimeout, tf, lf, stdin, stdout, stderr)
 		}
 		return dial(ctx, ep.addr, pool, shared.dialTimeout, shared.policy, shared.net, shared.mtu, shared.readTimeout, shared.writeTimeout, seed, stdin, stdout, stderr)

@@ -66,9 +66,17 @@ func formatNetinfoLine(clientID string, rec netinfoRecord) string {
 // dialAuth runs the v2 connecting side: raw dial, Ed25519/ML-KEM auth exchange,
 // then the existing tunnel handshake and stdio forwarding over the derived seed.
 func dialAuth(ctx context.Context, addr string, pool []string, dialTimeout time.Duration, policy, netName string, mtu int,
-	readTimeout, writeTimeout time.Duration, clientID, identityFile, serverKeyFile string, authTimeout time.Duration, tf *tunFlags,
+	readTimeout, writeTimeout time.Duration, clientID, identityFile, serverKeyFile string, insecureUnpinned bool, authTimeout time.Duration, tf *tunFlags,
 	lf *lifecycleFlags, stdin io.Reader, stdout, stderr io.Writer) error {
 	packetMode := tf != nil && tf.name != ""
+	// D-W3: an authenticated --tun client lets the server assign its addresses
+	// and carries all of its traffic, so an unpinned --tun dial is refused:
+	// anyone on the path could pose as the server. --insecure-unpinned restores
+	// the pre-D-W3 behavior (one unpinned identity line). The stdio dial path
+	// (no --tun) is unchanged and stays unpinned when no pin is given.
+	if packetMode && serverKeyFile == "" && !insecureUnpinned {
+		return fmt.Errorf("burrow: --tun requires a pinned server identity: pass --server-key PATH, or --insecure-unpinned to dial without a pin")
+	}
 	identitySeed, err := os.ReadFile(identityFile)
 	if err != nil {
 		return fmt.Errorf("read identity-file: %w", err)
