@@ -79,9 +79,12 @@ func runServerKeygen(opts *serverKeygenOptions, stderr io.Writer) error {
 	}
 	publicPath := opts.publicPath()
 
+	// Lstat, not Stat: an existing symlink target is refused too, and the
+	// refusal never follows the link (the atomic publish uses os.Link, which
+	// likewise refuses without dereferencing).
 	if !opts.force {
 		for _, path := range []string{opts.out, publicPath} {
-			if _, err := os.Stat(path); err == nil {
+			if _, err := os.Lstat(path); err == nil {
 				return fmt.Errorf("burrow: %s already exists; pass --force to overwrite", path)
 			} else if !errors.Is(err, os.ErrNotExist) {
 				return fmt.Errorf("burrow: check %s: %w", path, err)
@@ -102,18 +105,15 @@ func runServerKeygen(opts *serverKeygenOptions, stderr io.Writer) error {
 	}
 	fingerprint := auth.IdentityFingerprint(publicKey)
 
-	if err := os.WriteFile(opts.out, seed, 0o600); err != nil {
+	// The writes are atomic and mode-safe: the seed lands at 0600 with no
+	// write-then-chmod window, and an existing target is replaced only under
+	// --force (the preflight above is the friendly refusal; the helper's
+	// refuse-if-exists closes the check-to-write race).
+	if err := writeSecretFile(opts.out, seed, opts.force); err != nil {
 		return fmt.Errorf("burrow: write private seed: %w", err)
 	}
-	if err := os.Chmod(opts.out, 0o600); err != nil {
-		return fmt.Errorf("burrow: set private seed mode: %w", err)
-	}
-
-	if err := os.WriteFile(publicPath, publicKey, 0o644); err != nil {
+	if err := writePublishedFile(publicPath, publicKey, 0o644, opts.force); err != nil {
 		return fmt.Errorf("burrow: write public key: %w", err)
-	}
-	if err := os.Chmod(publicPath, 0o644); err != nil {
-		return fmt.Errorf("burrow: set public key mode: %w", err)
 	}
 
 	// The log names the fingerprint. It never names the seed.

@@ -4,8 +4,10 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 
 	"github.com/deagy/burrow/auth"
@@ -17,6 +19,7 @@ type identityKeygenOptions struct {
 	id            string
 	out           string
 	publicKeyFile string
+	force         bool
 }
 
 const identityKeygenLong = `identity-keygen generates an Ed25519 client identity for the v2 handshake.
@@ -26,10 +29,15 @@ key is written as 64 hex characters with mode 0644; the operator adds that hex
 to the server's clients.json key ring. The SHA-384 fingerprint is printed to
 stderr. The seed itself is never printed.
 
+Existing files are refused unless --force is given; both targets are checked
+before anything is written, so a refused overwrite leaves no half-written
+identity and names the existing identity's fingerprint.
+
 The command is offline: it opens no network connection.
 
 Examples:
   burrow identity-keygen --id alice --out alice.key --public-key-file alice.pub
+  burrow identity-keygen --id alice --out alice.key --public-key-file alice.pub --force
 `
 
 // newIdentityKeygenCommand builds the identity-keygen subcommand.
@@ -50,6 +58,7 @@ func newIdentityKeygenCommand(stderr io.Writer) *cobra.Command {
 	fl.StringVar(&opts.id, "id", "", "client identity (1..64 bytes; required)")
 	fl.StringVar(&opts.out, "out", "", "path of the 32-byte Ed25519 private seed to write (required; mode 0600)")
 	fl.StringVar(&opts.publicKeyFile, "public-key-file", "", "path of the public key hex to write (required; mode 0644)")
+	fl.BoolVar(&opts.force, "force", false, "overwrite existing identity files")
 
 	_ = cmd.MarkFlagRequired("id")
 	_ = cmd.MarkFlagRequired("out")
@@ -66,6 +75,14 @@ func runIdentityKeygen(opts *identityKeygenOptions, stderr io.Writer) error {
 	if err := opts.validate(); err != nil {
 		return err
 	}
+	// The overwrite guard runs before any file is touched, so a refused
+	// overwrite leaves no half-written identity. It mirrors server-keygen and
+	// additionally names the existing identity's fingerprint.
+	if !opts.force {
+		if err := identityOverwriteGuard(opts.out, opts.publicKeyFile); err != nil {
+			return err
+		}
+	}
 
 	seed := make([]byte, ed25519.SeedSize)
 	if _, err := rand.Read(seed); err != nil {
@@ -79,24 +96,58 @@ func runIdentityKeygen(opts *identityKeygenOptions, stderr io.Writer) error {
 	}
 	fingerprint := auth.IdentityFingerprint(publicKey)
 
-	if err := os.WriteFile(opts.out, seed, 0o600); err != nil {
+	// The writes are atomic and mode-safe: the seed lands at 0600 with no
+	// write-then-chmod window, and an existing target is replaced only under
+	// --force (the guard above is the friendly refusal; the helper's
+	// refuse-if-exists closes the check-to-write race).
+	if err := writeSecretFile(opts.out, seed, opts.force); err != nil {
 		return fmt.Errorf("burrow: write private seed: %w", err)
-	}
-	if err := os.Chmod(opts.out, 0o600); err != nil {
-		return fmt.Errorf("burrow: set private seed mode: %w", err)
 	}
 
 	publicHex := []byte(hex.EncodeToString(publicKey))
-	if err := os.WriteFile(opts.publicKeyFile, publicHex, 0o644); err != nil {
+	if err := writePublishedFile(opts.publicKeyFile, publicHex, 0o644, opts.force); err != nil {
 		return fmt.Errorf("burrow: write public key: %w", err)
-	}
-	if err := os.Chmod(opts.publicKeyFile, 0o644); err != nil {
-		return fmt.Errorf("burrow: set public key mode: %w", err)
 	}
 
 	// The log names the id and the fingerprint. It never names the seed.
 	fmt.Fprintf(stderr, "id=%s fingerprint=%s\n", opts.id, fingerprint)
 	return nil
+}
+
+// identityOverwriteGuard refuses to overwrite an existing target without
+// --force. It names the existing path, and when the existing private seed is
+// readable it names the fingerprint of the identity that would be destroyed, so
+// an operator who reruns keygen by habit can see which pinned identity is at
+// stake before reaching for --force.
+func identityOverwriteGuard(privatePath, publicPath string) error {
+	for _, path := range []string{privatePath, publicPath} {
+		_, err := os.Lstat(path)
+		if err == nil {
+			if path == privatePath {
+				if fp, ok := existingIdentityFingerprint(path); ok {
+					return fmt.Errorf("burrow: %s already holds identity fingerprint=%s; pass --force to overwrite", path, fp)
+				}
+			}
+			return fmt.Errorf("burrow: %s already exists; pass --force to overwrite", path)
+		}
+		if !errors.Is(err, fs.ErrNotExist) {
+			return fmt.Errorf("burrow: check %s: %w", path, err)
+		}
+	}
+	return nil
+}
+
+// existingIdentityFingerprint derives the SHA-384 fingerprint of the Ed25519
+// identity whose 32-byte seed sits at path. It returns ok=false when the file
+// is not a readable 32-byte seed, so a guard refusal falls back to naming the
+// path alone rather than reporting a bogus fingerprint.
+func existingIdentityFingerprint(path string) (string, bool) {
+	seed, err := os.ReadFile(path)
+	if err != nil || len(seed) != ed25519.SeedSize {
+		return "", false
+	}
+	pub := ed25519.NewKeyFromSeed(seed).Public().(ed25519.PublicKey)
+	return auth.IdentityFingerprint(pub), true
 }
 
 // validate checks the flags before any file is written.
