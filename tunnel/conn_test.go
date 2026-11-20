@@ -1128,7 +1128,12 @@ func TestCloseIdempotentTCP(t *testing.T) {
 	}()
 	client, err := net.Dial("tcp", ln.Addr().String())
 	if err != nil {
-		t.Skip("dial failed")
+		// X7/L5-7: this listener was created by this test on 127.0.0.1:0, so
+		// a dial failure is a real signal (listener-address regression, fd
+		// exhaustion), not an environment limitation — it must retire the
+		// test no more than a failed assertion would. Only the net.Listen
+		// failure above stays a skip.
+		t.Fatalf("dial to own listener: %v", err)
 	}
 	defer func() { _ = client.Close() }()
 

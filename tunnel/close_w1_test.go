@@ -65,7 +65,10 @@ func TestCloseBoundedWithParkedWriter(t *testing.T) {
 
 	client, err := net.Dial("tcp", ln.Addr().String())
 	if err != nil {
-		t.Skipf("dial failed: %v", err)
+		// X7/L5-7: the listener is this test's own 127.0.0.1:0 socket; a dial
+		// failure here is a regression signal, not an environment skip — and
+		// silently skipping would retire the W9/W9b post-Close backlog proof.
+		t.Fatalf("dial to own listener: %v", err)
 	}
 	defer func() { _ = client.Close() }()
 	a := <-acc
