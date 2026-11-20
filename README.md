@@ -165,7 +165,7 @@ make lint   # staticcheck ./... + golangci-lint run ./... (the static half of th
 make fuzz   # five fuzz targets: FuzzExpand (root), FuzzTunnelRoundTrip and
             # FuzzControlFrame (./tunnel), FuzzConf (cmd/burrow), FuzzHybridSeed
             # (seedlayer). Target count and corpus size are generated claims:
-            # seed corpus of 395 files (pinned by TestFuzzSurface)
+            # seed corpus of 396 files (pinned by TestFuzzSurface)
 ```
 
 CI (`.github/workflows/ci.yml`) runs `gofmt`, `go vet`, `make lint`, the

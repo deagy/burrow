@@ -17,9 +17,12 @@ import (
 //   - the prefix invariant Expand(seed, n) == Expand(seed, m)[:n] must hold
 //     for n <= m — the counter-mode KDF is internally consistent across
 //     32-byte block boundaries, which the 32-byte goldens never exercised;
-//   - domain separation must actually separate: for non-empty info and a
-//     non-empty output, Expand(seed, n) != ExpandWithInfo(seed, info, n)
-//     (a collision here is a 2^-256 event on 32+ bytes);
+//   - domain separation must actually separate: for non-empty info and an
+//     output of at least one full block (BlockSize = 32 bytes),
+//     Expand(seed, n) != ExpandWithInfo(seed, info, n) — a collision there
+//     is a 2^-256 event. Shorter outputs skip only this clause: a 1-byte
+//     collision is a 1/256 event, not a defect (found by the fuzzer, kept
+//     as corpus regression seed fc36fdd9a4cd472e);
 //   - determinism across calls, as before.
 //
 // A negative length is mapped into range (0..200) so the target stays fast;
@@ -72,8 +75,13 @@ func FuzzExpand(f *testing.F) {
 			if len(c) != length {
 				t.Fatalf("ExpandWithInfo(_, _, %d) returned %d bytes, want %d", length, len(c), length)
 			}
-			// Domain separation: the two derivations must not coincide.
-			if bytes.Equal(a, c) {
+			// Domain separation: two domains must not produce one equal
+			// FULL BLOCK of output (a 2^-256 event). Below BlockSize the
+			// comparison is not a cryptographic statement at all — a
+			// one-byte collision is a 1/256 event, which the fuzzer found
+			// within seconds (corpus fc36fdd9a4cd472e) — so the pin
+			// applies only where it actually means something.
+			if length >= BlockSize && bytes.Equal(a, c) {
 				t.Fatalf("Expand and ExpandWithInfo agree on %d bytes: info did not separate", length)
 			}
 			// Prefix invariant: half the output must be the prefix of the
