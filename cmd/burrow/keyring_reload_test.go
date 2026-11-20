@@ -243,11 +243,29 @@ func TestKeyRingReloadDroppedClientEvicted(t *testing.T) {
 
 	// The dropped client's session is EVICTED (D-V4): the daemon logs the
 	// evicted close line for it and her status row is gone.
+	//
+	// Two sanctioned shapes, from X2/L3-9: the usual one, when the daemon
+	// side of the tunnel handshake has completed and the eviction releases
+	// the transport with the authenticated EOF Close (clean end, no err=
+	// field); and the racing one, when the reload's dispatched close lands
+	// while the handler is still parked in Handshake — the evictor then uses
+	// the raw CloseTransport (the pinned X2/L3-9 choice, which is what wakes
+	// the parked read), and the handler's ordinary handshake-failure close
+	// line carries the sanctioned err= field before duration=. Under CPU
+	// load the racing shape is what happens (measured 2026-11-19: 9/30 runs
+	// under a full spinner load took it), so a pin that accepts only the
+	// clean shape flakes on a correct daemon. Both shapes must name the
+	// eviction: same state=evicted, same line-end reason.
 	aliceEvicted := regexp.MustCompile(`(?m)^session=` + regexp.QuoteMeta(aliceID) +
-		` client=alice policy=aesgcm auth=mlkem-1024 fingerprint=[0-9a-f]+ state=evicted rekeys=[0-9]+ duration=[0-9]+s reason=key removed from ring$`)
+		` client=alice policy=aesgcm auth=mlkem-1024 fingerprint=[0-9a-f]+ state=evicted rekeys=[0-9]+` +
+		`(?: err=handshake: tunnel: handshake key confirmation failed: (?:read|write) tcp [0-9a-zA-Z.:\[\]%]+->[0-9a-zA-Z.:\[\]%]+: use of closed network connection)?` +
+		` duration=[0-9]+s reason=key removed from ring$`)
 	waitFor(t, 5*time.Second, "alice's evicted close line", func() bool {
 		return aliceEvicted.MatchString(dstderr.String())
 	})
+	if n := len(aliceEvicted.FindAllString(dstderr.String(), -1)); n != 1 {
+		t.Errorf("alice logged %d evicted close lines, want exactly 1:\n%s", n, dstderr.String())
+	}
 	waitFor(t, 5*time.Second, "alice's row to leave the status document", func() bool {
 		s := parseStatusDocument(t, dialStatusDocument(t, sock))
 		return len(s.Sessions) == 0
