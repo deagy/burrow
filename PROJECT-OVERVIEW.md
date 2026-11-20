@@ -735,6 +735,52 @@ plus `SPEC-<phase>.md` for each phase (A, B, D–Y). They live in the source vau
   non-byte changes (`auth` acceptance blocklist, `packet` internal typed atomics). See
   `SPEC-Y.md`.
 
+- **Phase X — SPEC-X review-driven hardening (shipped 2026-11-19).** The REVIEW-X
+  consolidated review (73 findings) was triaged into buckets; SPEC-X's seven lanes closed
+  the hardening bucket in dependency-ordered waves, each reconciled under a merged gate.
+  X1 rebuilt packet admission — reserve, decide, activate — so capacity, duplicate-IP,
+  and eviction decisions are final before the netinfo record is written; a downlink
+  stream-write failure now ends the session while packet-local framing failures stay
+  counted drops; detached readers lose routing authority before their table claim is
+  reusable; queue retirement is serialized against producer admission with final counters
+  before the close line; MTU is bounded 1..65535 pre-bind and the netinfo version byte is
+  validated before record width (a real v1 record refuses promptly, writer intact). X2
+  gave the daemon one termination owner: a single daemon-owned stdin reader with
+  cancellable per-session delivery, a stop-accepting/forced-cancel context split that
+  makes `--shutdown-timeout` real, cancellation priority through monitor join, an explicit
+  handshake-completion marker so evictors pick the sanctioned close, SIGHUP consumed
+  through teardown, ring swap + eviction dispatch recorded before any log write, and
+  key-age advancing only on completed epochs. X3 pinned state identity: TUN links are
+  deleted by ifindex so a same-name replacement survives an old handle, stop-I/O is
+  separated from destroy so `--down-cmd` runs against a live interface and only after
+  setup completed, route guards carry the next hop and the connected socket's resolved
+  endpoint, and the status socket binds an abstract-namespace ownership token before
+  touching the path. X4 hardened the tunnel core: fixed-seed OTP listeners refuse at
+  config time, graceful close is bounded independently of the mutable write deadline,
+  zero-progress retries happen only at header start, incomplete drains are terminal, the
+  volume rekey limit is scheduled independently of keepalive, `Rekey` reports success only
+  on committed reservation, abort paths erase owned secret buffers, and close completion
+  is published separately from close start. X5 made the tree portable: per-arch
+  `TUNSETIFF`, `binary.NativeEndian` netlink encoding, compiler-proven unix/non-unix
+  splits, identity-based fd-inheritance pins, and a `make cross` + CI matrix. X6 unified
+  configuration: strict ring grammar (duplicate/case-variant/unknown keys) fed to one
+  byte-based loader shared by startup and reload — read-only ring dirs now reload —
+  negative conf durations refused, auth/status cancellation on the raw socket, evidence
+  files refuse symlinks and special files, https KME requires a pinned CA unless system
+  roots are explicitly opted into, and keypair staging rolls the second publish back. X7
+  closed verification: `make lint` + CI lint steps, a CI root axis that fails when it did
+  not run (`BURROW_REQUIRE_ROOT=1`), fuzz target/corpus counts generated from the tree with
+  a real `FuzzExpand` oracle, a skip→fail audit, a timing-free exit-class e2e subtest,
+  multi-block `expand` goldens in the freeze list, and an eviction pin that accepts both
+  sanctioned close shapes with an exactly-one-line assertion — which resolved the last
+  known load flake (root cause: under load the eviction of a still-handshaking session
+  legitimately emits the handshake-interrupt close shape). Final gate at `dd6f916`:
+  `make lint` and `make cross` exit 0, `go test -race -count=1 ./...` green twice,
+  `cmd/burrow -count=2`, the rooted trio at `-count=2` plus a `BURROW_REQUIRE_ROOT=1`
+  proof, `make fuzz` fully green, and 30× keyring-reload plus the full rooted race trio
+  passing under full spinner load; the wire-freeze sweep (incl. `expand.go`) is
+  byte-format-clean. See `SPEC-X.md`.
+
 ### Known limits (not bugs, by design)
 
 - **One key per seed — per session, and now per epoch.** `aesgcm` derives its AES key
