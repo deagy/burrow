@@ -14,7 +14,7 @@ package main
 //	      the sanctioned line `reason=key rotated` and releases its tun_ip so
 //	      a fresh session on the new key is assigned the same address in the
 //	      same daemon lifetime; the removed-id line stays byte-identical (its
-//	      pins live in keyring_evict_test.go) and retained-and-unchanged
+//	      pins live in keyring_unix_test.go) and retained-and-unchanged
 //	      sessions are never touched.
 //	W2c — force-closes are dispatched: one victim parked on a stalled
 //	      transport (the B1 shape) neither delays the next victim's close nor

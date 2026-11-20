@@ -82,7 +82,7 @@ jobs:
       - name: cross-build matrix (X5, AC-X5)
         # Windows CLI build + test-file vet and the Linux ABI/alignment
         # targets (ppc64le, s390x, arm, 386). The tun ABI fixture
-        # (tun/x5_abi_test.go) pins the per-target TUNSETIFF value and the
+        # (tun/tun_abi_test.go) pins the per-target TUNSETIFF value and the
         # host-order netlink encoding on the native runner; this job proves
         # every other target at least compiles the code path in.
         run: make cross

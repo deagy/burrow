@@ -2,7 +2,7 @@
 
 package main
 
-// daemon_x2_test.go is the SPEC-X X2 white-box proof surface (daemon lifecycle:
+// daemon_unix_test.go is the SPEC-X X2 white-box proof surface (daemon lifecycle:
 // one termination owner). Every test here is observation-gated: it waits on the
 // state it asserts (a channel, a polled condition), never on a bare sleep.
 //

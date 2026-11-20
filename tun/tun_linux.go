@@ -23,7 +23,7 @@ const (
 // is 0x400454ca, but powerpc and MIPS encode the ioctl direction bits at the
 // opposite polarity, so their kernels expect 0x800454ca. The constant is
 // therefore defined per-target in tun_abi_linux_*.go (X5, L4-11);
-// x5_abi_test.go pins the per-arch table against the kernel uapi values.
+// tun_abi_test.go pins the per-arch table against the kernel uapi values.
 
 // tunIfreq mirrors the kernel's struct tun_ifreq passed to TUNSETIFF. The kernel
 // reads name, flags and ifindex; the trailing pad keeps the structure at least as

@@ -1,10 +1,5 @@
 package main
 
-// u10_test.go pins the command-layer cleartext gate (U10): a cleartext
-// --kme-url is refused before the KME is contacted unless --insecure-http
-// says the deployment accepts a cleartext key transport, and with the flag it
-// works and warns.
-
 import (
 	"bytes"
 	"io"
@@ -13,6 +8,11 @@ import (
 	"strings"
 	"testing"
 )
+
+// Pins the command-layer cleartext gate (U10): a cleartext
+// --kme-url is refused before the KME is contacted unless --insecure-http
+// says the deployment accepts a cleartext key transport, and with the flag it
+// works and warns.
 
 func TestSeedSourceCleartextKMEURL(t *testing.T) {
 	material := bytes.Repeat([]byte{0x6C}, 32)

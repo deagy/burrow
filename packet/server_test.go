@@ -2,10 +2,13 @@ package packet
 
 import (
 	"bytes"
+	"errors"
 	"io"
 	"net"
 	"net/netip"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -458,4 +461,1152 @@ func TestServerCloseIdempotent(t *testing.T) {
 
 func isDuplicate(err error) bool {
 	return err != nil && bytes.Contains([]byte(err.Error()), []byte("already registered"))
+}
+
+// gatedConn wraps one end of a net.Pipe with a write gate: every Write either
+// blocks until release (delivering normally, or failing with err when one is
+// given). attempts signals each write attempt before it blocks, so a test can
+// pin the pump at exactly one in-flight write.
+type gatedConn struct {
+	net.Conn
+	mu        sync.Mutex
+	gate      chan struct{} // closed by release()
+	err       error         // delivery failure, if any
+	attempts  chan struct{} // one token per Write attempt, buffered generously
+	firstOnce sync.Once
+}
+
+func newGatedConn(c net.Conn) *gatedConn {
+	return &gatedConn{Conn: c, gate: make(chan struct{}), attempts: make(chan struct{}, 4096)}
+}
+
+func (g *gatedConn) Write(p []byte) (int, error) {
+	select {
+	case g.attempts <- struct{}{}:
+	default:
+	}
+	<-g.gate
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.err != nil {
+		return 0, g.err
+	}
+	return g.Conn.Write(p)
+}
+
+func (g *gatedConn) release(err error) {
+	g.mu.Lock()
+	g.err = err
+	g.mu.Unlock()
+	g.firstOnce.Do(func() { close(g.gate) })
+}
+
+// drainStream consumes everything the session's pump writes to st's peer so
+// a gated downlink can finish its frames once released (net.Pipe is
+// synchronous: a server-side write completes only when the test side reads).
+func drainStream(st *Stream) {
+	go func() {
+		buf := make([]byte, MaxPacket)
+		for {
+			if _, err := st.ReadPacket(buf); err != nil {
+				return
+			}
+		}
+	}()
+}
+
+// waitPacket makes sure st's pump has consumed the frame from the pipe before
+// the test moves on (net.Pipe hands a frame over only when the reader takes
+// it).
+func waitPacket(t *testing.T, st *Stream, pkt []byte) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() {
+		_ = st.WritePacket(pkt)
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("server pump did not consume the frame")
+	}
+}
+
+// TestX1ReserveActivateRelease pins the X1/L3-3 lifecycle split: Reserve
+// claims addresses WITHOUT starting any pump (nothing is forwarded, no
+// register event yet), Activate starts traffic, and Release gives an
+// un-activated claim back so the very next reservation succeeds.
+func TestX1ReserveActivateRelease(t *testing.T) {
+	dev := newFakeTUN()
+	var mu sync.Mutex
+	var events []string
+	srv := NewServer(dev, ServerOptions{Log: func(event string, kv ...any) {
+		mu.Lock()
+		events = append(events, event)
+		mu.Unlock()
+	}})
+	defer func() { _ = srv.Close() }()
+
+	ip := netip.MustParseAddr("10.99.0.2")
+
+	ss, err := srv.Reserve("alice", ip, netip.Addr{})
+	if err != nil {
+		t.Fatalf("reserve: %v", err)
+	}
+
+	// The claim is live: a second reservation of the address is refused.
+	if _, err := srv.Reserve("bob", ip, netip.Addr{}); !errors.Is(err, ErrDuplicate) {
+		t.Fatalf("second reserve of a claimed ip: got %v, want ErrDuplicate", err)
+	}
+	// ... while nothing has been announced: the register event belongs to
+	// Activate, not to the claim.
+	mu.Lock()
+	nEvents := len(events)
+	mu.Unlock()
+	if nEvents != 0 {
+		t.Fatalf("log events after a bare reservation = %v, want none (register must wait for Activate)", events)
+	}
+
+	// Releasing an un-activated reservation frees the address immediately.
+	ss.Release()
+	carol, err := srv.Reserve("carol", ip, netip.Addr{})
+	if err != nil {
+		t.Fatalf("reserve after release: %v", err)
+	}
+	carol.Release()
+
+	// Activating with a live stream starts traffic: an uplink packet reaches
+	// the TUN only after Activate, and the register event fires there.
+	cli, srvEnd := net.Pipe()
+	defer func() { _ = cli.Close() }()
+	ss2, err := srv.Reserve("dave", ip, netip.Addr{})
+	if err != nil {
+		t.Fatalf("reserve dave: %v", err)
+	}
+	go func() { _ = NewStream(cli).WritePacket(mkPktSrc(ip, ip)) }() // parked: no pump reads yet
+	if err := ss2.Activate(NewStream(srvEnd)); err != nil {
+		t.Fatalf("activate: %v", err)
+	}
+	select {
+	case got := <-dev.toOS:
+		if !bytes.Equal(got, mkPktSrc(ip, ip)) {
+			t.Fatalf("uplink packet = %v, want %v", got, mkPktSrc(ip, ip))
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("activated session did not forward the pending uplink")
+	}
+	mu.Lock()
+	registered := false
+	for _, e := range events {
+		if e == "register" {
+			registered = true
+		}
+	}
+	mu.Unlock()
+	if !registered {
+		t.Fatalf("register event never fired; events=%v", events)
+	}
+}
+
+// TestX1TerminalWriteEndsSession pins X1/L4-3: a stream-write failure that is
+// not a packet-local validation drop ends the session with that cause,
+// instead of the pump owning the address and counting drops forever on the
+// tunnel Conn's sticky write error.
+func TestX1TerminalWriteEndsSession(t *testing.T) {
+	dev := newFakeTUN()
+	srv := NewServer(dev, ServerOptions{})
+	defer func() { _ = srv.Close() }()
+
+	ip := netip.MustParseAddr("10.99.0.2")
+	cli, srvEnd := net.Pipe()
+	defer func() { _ = cli.Close() }()
+	gated := newGatedConn(srvEnd)
+	ss, err := srv.Register("alice", ip, netip.Addr{}, NewStream(gated))
+	if err != nil {
+		t.Fatalf("register: %v", err)
+	}
+
+	const n = 3
+	for i := 0; i < n; i++ {
+		// From the TUN side to alice: routed onto her send queue.
+		dev.inject(mkPkt(ip))
+	}
+	// Pin the write pump at its first in-flight write.
+	select {
+	case <-gated.attempts:
+	case <-time.After(5 * time.Second):
+		t.Fatal("write pump never attempted the first queued packet")
+	}
+
+	// Release with a hard write failure: every delivery from here fails.
+	werr := errors.New("x1-test: injected write failure")
+	gated.release(werr)
+
+	select {
+	case <-ss.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("terminal downlink write failure did not end the session (the L4-3 wedge)")
+	}
+	if err := ss.Err(); !errors.Is(err, werr) {
+		t.Fatalf("session end reason = %v, want the injected write failure", err)
+	}
+	// The pump has joined, the queue is retired: the counters are final, the
+	// undeliverable packets are counted (never silently vanished), and the
+	// close-line wait returns. The read side is still parked on the live
+	// stream — exactly what the daemon's conn Close ends — so close it first,
+	// mirroring the close-line order (Detach-side close, then Wait).
+	_ = cli.Close()
+	ss.Wait()
+	st := ss.Stats()
+	if st.Sent != 0 || int(st.Dropped) != n {
+		t.Fatalf("stats after terminal write failure = %+v, want %d drops and no sends", st, n)
+	}
+}
+
+// TestX1DetachedPumpStopsRouting pins X1/L4-4 from the two angles the fix
+// closes: a read pump quiesces the moment the session is stopped (a packet
+// consumed after Detach is a drop, never a forward), and an uplink requires
+// that the session still holds its table claim (comparing the packet's source
+// to the session's own addresses is not ownership).
+func TestX1DetachedPumpStopsRouting(t *testing.T) {
+	t.Run("stop revokes authority", func(t *testing.T) {
+		dev := newFakeTUN()
+		srv := NewServer(dev, ServerOptions{})
+		defer func() { _ = srv.Close() }()
+
+		ipA := netip.MustParseAddr("10.99.0.2")
+		ipB := netip.MustParseAddr("10.99.0.3")
+		cliA, srvA := net.Pipe()
+		defer func() { _ = cliA.Close() }()
+		cliB, srvB := net.Pipe()
+		defer func() { _ = cliB.Close() }()
+		gatedB := newGatedConn(srvB)
+		drainStream(NewStream(cliB))
+
+		a, err := srv.Register("alice", ipA, netip.Addr{}, NewStream(srvA))
+		if err != nil {
+			t.Fatalf("register alice: %v", err)
+		}
+		if _, err := srv.Register("bob", ipB, netip.Addr{}, NewStream(gatedB)); err != nil {
+			t.Fatalf("register bob: %v", err)
+		}
+
+		// Park alice's pump mid-route: a packet to bob is stuck in bob's
+		// blocked downlink (via bob's queue).
+		waitPacket(t, NewStream(cliA), mkPktSrc(ipA, ipB))
+		select {
+		case <-gatedB.attempts:
+		case <-time.After(5 * time.Second):
+			t.Fatal("bob's pump never attempted the first packet")
+		}
+
+		// Detach alice while her pump is parked; then let bob drain.
+		a.Detach()
+		gatedB.release(nil)
+
+		// alice's pump resumes and blocks in ReadPacket. A new packet arrives.
+		waitPacket(t, NewStream(cliA), mkPktSrc(ipA, ipB))
+		// Let the pump consume it and settle its disposition.
+		deadline := time.Now().Add(5 * time.Second)
+		for a.Stats().Recv < 2 && time.Now().Before(deadline) {
+			time.Sleep(time.Millisecond)
+		}
+		if got := a.Stats().Recv; got != 2 {
+			t.Fatalf("alice recv = %d, want 2", got)
+		}
+		// The post-Detach packet must be dropped, not routed, and nothing of
+		// alice's may reach the TUN.
+		deadline = time.Now().Add(2 * time.Second)
+		for a.Stats().Dropped < 1 && time.Now().Before(deadline) {
+			time.Sleep(time.Millisecond)
+		}
+		if got := a.Stats().Dropped; got != 1 {
+			t.Fatalf("alice dropped = %d, want 1 (post-Detach packet must not be routed)", got)
+		}
+		select {
+		case pkt := <-dev.toOS:
+			t.Fatalf("detached session uplinked %v to the TUN", pkt)
+		default:
+		}
+	})
+
+	t.Run("uplink requires the table claim", func(t *testing.T) {
+		dev := newFakeTUN()
+		srv := NewServer(dev, ServerOptions{})
+		defer func() { _ = srv.Close() }()
+
+		ipA := netip.MustParseAddr("10.99.0.2")
+		cliA, srvA := net.Pipe()
+		defer func() { _ = cliA.Close() }()
+		a, err := srv.Register("alice", ipA, netip.Addr{}, NewStream(srvA))
+		if err != nil {
+			t.Fatalf("register: %v", err)
+		}
+
+		// While the claim is held, own-address traffic uplinks.
+		waitPacket(t, NewStream(cliA), mkPktSrc(ipA, ipA))
+		select {
+		case <-dev.toOS:
+		case <-time.After(5 * time.Second):
+			t.Fatal("live session's own-address packet never uplinked")
+		}
+
+		// Detach WITHOUT reassignment: the pump stays alive (the stream does),
+		// the claim is gone. A new own-address packet must not reach the TUN.
+		a.Detach()
+		waitPacket(t, NewStream(cliA), mkPktSrc(ipA, ipA))
+		deadline := time.Now().Add(5 * time.Second)
+		for a.Stats().Recv < 2 && time.Now().Before(deadline) {
+			time.Sleep(time.Millisecond)
+		}
+		select {
+		case pkt := <-dev.toOS:
+			t.Fatalf("session without a table claim uplinked %v (the L4-4 ownership gap)", pkt)
+		case <-time.After(200 * time.Millisecond):
+		}
+		if got := a.Stats().Dropped; got < 1 {
+			t.Fatalf("dropped = %d, want the unowned packet counted", got)
+		}
+	})
+}
+
+// TestX1QueueConservationUnderDetachRace hammers X1/L4-6: producers push into
+// a client's send queue while that client is detached and its write pump runs
+// its final drain. Every push a producer completed must land exactly one
+// final disposition (sent or dropped) before the pumps exit and the counters
+// go final — the pre-fix window between push's stop-check and its enqueue
+// could strand a counted-in-nobody's-bookkeeping packet in a queue whose
+// final drain had already run, so the close line could under-report.
+func TestX1QueueConservationUnderDetachRace(t *testing.T) {
+	const producers = 8
+	const per = 5000 // saturates the 256-packet queue and keeps pushes racing the detach
+
+	dev := newFakeTUN()
+	srv := NewServer(dev, ServerOptions{})
+	defer func() { _ = srv.Close() }()
+
+	ipB := netip.MustParseAddr("10.99.0.3")
+	cliB, srvB := net.Pipe()
+	defer func() { _ = cliB.Close() }()
+	gatedB := newGatedConn(srvB)
+	drainStream(NewStream(cliB))
+	b, err := srv.Register("bob", ipB, netip.Addr{}, NewStream(gatedB))
+	if err != nil {
+		t.Fatalf("register bob: %v", err)
+	}
+	var wg sync.WaitGroup
+	for p := 0; p < producers; p++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			pkt := mkPkt(ipB)
+			for i := 0; i < per; i++ {
+				srv.push(b.cl, pkt)
+			}
+		}()
+	}
+
+	// Pin bob's write pump at its first in-flight write (the gate is closed,
+	// so the pump parks there and the queue backs up).
+	select {
+	case <-gatedB.attempts:
+	case <-time.After(5 * time.Second):
+		t.Fatal("bob's pump never took the first packet")
+	}
+
+	// Observation-gated: detach the moment the queue is saturated (the first
+	// queue-full drop on bob is observable), so the detach lands mid-push-storm.
+	deadline := time.Now().Add(5 * time.Second)
+	for b.Stats().Dropped == 0 && time.Now().Before(deadline) {
+		time.Sleep(100 * time.Microsecond)
+	}
+	if b.Stats().Dropped == 0 {
+		t.Fatal("push storm never filled the queue")
+	}
+	b.Detach()
+
+	// Let the pumps run out: the drain delivers (gate open), the conn Close
+	// (the daemon's step) wakes the parked read pump, Wait joins.
+	gatedB.release(nil)
+	wg.Wait() // every push call has returned: nothing is between check and enqueue
+	_ = cliB.Close()
+	b.Wait()
+
+	st := b.Stats()
+	want := int64(producers * per) // every issued push, including the one the pump holds in flight
+	if st.Sent+st.Dropped != want {
+		t.Fatalf("sent=%d dropped=%d, want sent+dropped=%d — a completed push never reached "+
+			"a disposition (L4-6 stranding)", st.Sent, st.Dropped, want)
+	}
+}
+
+// TestX1WaitJoinsPumps pins the close-line ordering primitive: Wait returns
+// only after the pumps have run their final drain (while Detach alone does
+// not wait), so a daemon that snapshots Stats behind Wait cannot lose a late
+// disposition.
+func TestX1WaitJoinsPumps(t *testing.T) {
+	dev := newFakeTUN()
+	srv := NewServer(dev, ServerOptions{})
+	defer func() { _ = srv.Close() }()
+
+	ip := netip.MustParseAddr("10.99.0.2")
+	cli, srvEnd := net.Pipe()
+	defer func() { _ = cli.Close() }()
+	gated := newGatedConn(srvEnd)
+	drainStream(NewStream(cli))
+	ss, err := srv.Register("alice", ip, netip.Addr{}, NewStream(gated))
+	if err != nil {
+		t.Fatalf("register: %v", err)
+	}
+	dev.inject(mkPkt(ip))
+	<-gated.attempts
+
+	done := make(chan struct{})
+	go func() {
+		// The daemon's order: Detach revokes, the conn Close wakes the read
+		// pump, Wait joins the finished pumps.
+		ss.Detach()
+		_ = cli.Close()
+		ss.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		t.Fatal("Wait returned while the drain was still gated")
+	case <-time.After(100 * time.Millisecond):
+	}
+	gated.release(nil)
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Wait never returned after the pumps could finish")
+	}
+	st := ss.Stats()
+	if st.Sent+st.Dropped != 1 {
+		t.Fatalf("post-Wait stats = %+v, want the single packet disposed exactly once", st)
+	}
+}
+
+// This is the Phase W6a pin (SPEC-W.md AC-W6, review M1):
+// client-to-client forwarding goes through the destination's bounded queue, so
+// one client that stops reading can stall itself but never its senders.
+//
+// The fixture is deliberately the worst case the review described: net.Pipe is
+// unbuffered and synchronous, so a client that never reads parks its own
+// writePump inside WritePacket for the life of the session — which is exactly
+// what used to park every SENDER too, because forwarding wrote into the peer's
+// stream from inside the sender's readPump.
+
+// TestW6aInterClientUsesBoundedQueue: bob never reads his stream, alice sends
+// him far more than his queue holds. Alice must keep flowing (uplink delivered,
+// her own session responsive, her pumps finishable), and the undeliverable
+// packets must surface as bob's drops.
+func TestW6aInterClientUsesBoundedQueue(t *testing.T) {
+	f := newFakeTUN()
+	srv := NewServer(f, ServerOptions{QueueSize: 4})
+	defer func() { _ = srv.Close() }()
+
+	aSrv, aCli := connPair()
+	as, err := srv.Register("alice", mustIP("10.0.0.2"), netip.Addr{}, aSrv)
+	if err != nil {
+		t.Fatalf("register alice: %v", err)
+	}
+	bSrv, bCli := connPair()
+	bs, err := srv.Register("bob", mustIP("10.0.0.3"), netip.Addr{}, bSrv)
+	if err != nil {
+		t.Fatalf("register bob: %v", err)
+	}
+	// bCli is never read: bob's writePump parks in the first WritePacket and his
+	// queue (4 packets) fills, so every later forward has to be a drop.
+	defer func() { _ = bCli.Close() }()
+
+	const n = 64
+	dst := mkPktSrc(mustIP("10.0.0.2"), mustIP("10.0.0.3"))
+	for i := 0; i < n; i++ {
+		// writeClient times out after 2 s. With synchronous forwarding inside
+		// alice's pump the second of these never completes, which is the red
+		// this test exists to catch.
+		writeClient(t, aCli, dst)
+	}
+
+	// The undeliverable packets are bob's drops, not alice's.
+	poll(t, func() bool { return bs.Stats().Dropped > 0 })
+	// A full queue means far more drops than the queue can hold, and nothing
+	// delivered (bob never read), so the delivered half of the accounting is
+	// empty by construction.
+	if s := bs.Stats(); s.Sent != 0 {
+		t.Fatalf("bob was charged %d sends with no reader: %+v", s.Sent, s)
+	}
+	if s := as.Stats(); s.Dropped != 0 {
+		t.Fatalf("sender alice was charged %d drops for a stalled destination: %+v", s.Dropped, s)
+	}
+
+	// Alice's uplink still works after the flood: her pump is alive.
+	up := mkPktSrc(mustIP("10.0.0.2"), mustIP("8.8.8.8"))
+	writeClient(t, aCli, up)
+	if got := f.readPacket(t); !bytes.Equal(got, up) {
+		t.Fatalf("alice's post-flood uplink did not reach the TUN: %v", got)
+	}
+	if got := as.Stats().Recv; got != n+1 {
+		t.Fatalf("alice recv = %d, want %d", got, n+1)
+	}
+
+	// No parked goroutine: closing alice's own stream ends her session even
+	// though bob's stalled stream is still open. Under the old synchronous
+	// forward her pump was unreachable inside bob's stream lock and done never
+	// closed until bob himself went away.
+	_ = aCli.Close()
+	poll(t, func() bool {
+		select {
+		case <-as.Done():
+			return true
+		default:
+			return false
+		}
+	})
+}
+
+// TestW6aInterClientDeliveryStillCounted pins the other half of W6a's "counted"
+// rule: with a reader on the far side, a forwarded packet still lands in the
+// destination's Sent, and the server-wide pushed counter now covers the
+// client-to-client route as well as the TUN one.
+func TestW6aInterClientDeliveryStillCounted(t *testing.T) {
+	f := newFakeTUN()
+	srv := NewServer(f, ServerOptions{QueueSize: 8})
+	defer func() { _ = srv.Close() }()
+
+	aSrv, aCli := connPair()
+	as, err := srv.Register("alice", mustIP("10.0.0.2"), netip.Addr{}, aSrv)
+	if err != nil {
+		t.Fatalf("register alice: %v", err)
+	}
+	bSrv, bCli := connPair()
+	bs, err := srv.Register("bob", mustIP("10.0.0.3"), netip.Addr{}, bSrv)
+	if err != nil {
+		t.Fatalf("register bob: %v", err)
+	}
+
+	pkt := mkPktSrc(mustIP("10.0.0.2"), mustIP("10.0.0.3"))
+	writeClient(t, aCli, pkt)
+	if got := readOne(t, bCli); !bytes.Equal(got, pkt) {
+		t.Fatalf("bob did not receive the direct forward: %v", got)
+	}
+	poll(t, func() bool { return bs.Stats().Sent == 1 })
+	if s := srv.Stats(); s.Sent != 1 {
+		t.Fatalf("server-wide pushed count = %d, want 1 (the inter-client forward)", s.Sent)
+	}
+	if s := as.Stats(); s.Dropped != 0 || s.Sent != 0 {
+		t.Fatalf("sender counters = %+v, want Sent 0 Dropped 0", s)
+	}
+}
+
+// waitUntil polls cond until it holds or the deadline passes.
+func waitUntil(t *testing.T, d time.Duration, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(d)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %s", what)
+}
+
+// TestSessionDoneOnStreamDeath is the U6 packet-layer guarantee: a protocol
+// error on the client stream — the wedge that used to leave the session
+// active until an unrelated eviction — closes the session's Done channel and
+// records the real reason in Err.
+func TestSessionDoneOnStreamDeath(t *testing.T) {
+	dev := newFakeTUN()
+	srv := NewServer(dev, ServerOptions{})
+	defer func() { _ = srv.Close() }()
+
+	cli, srvEnd := net.Pipe()
+	defer func() { _ = cli.Close() }()
+	ip := netip.MustParseAddr("10.99.0.2")
+	ss, err := srv.Register("alice", ip, netip.Addr{}, NewStream(srvEnd))
+	if err != nil {
+		t.Fatalf("register: %v", err)
+	}
+
+	// A zero-length declared frame: the stream is unusable from here on.
+	if _, err := cli.Write([]byte{0x00, 0x00}); err != nil {
+		t.Fatalf("write zero-length frame: %v", err)
+	}
+
+	select {
+	case <-ss.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("protocol error did not end the session (the U6 wedge)")
+	}
+	if err := ss.Err(); !errors.Is(err, ErrProtocol) {
+		t.Errorf("session end reason = %v, want it to be ErrProtocol", err)
+	}
+
+	// An honest death plus Detach releases the address claim: the very next
+	// registration of the same IP must be admitted, no eviction grace needed.
+	ss.Detach()
+	reborn, err := srv.Register("alice-again", ip, netip.Addr{}, NewStream(srvEnd))
+	if err != nil {
+		t.Fatalf("re-register after an honest death: %v", err)
+	}
+	_ = reborn
+}
+
+// TestSessionDoneOnCleanEOF records the clean end: Done closes, but Err stays
+// nil so the daemon's close line keeps its byte-identical stopped shape.
+func TestSessionDoneOnCleanEOF(t *testing.T) {
+	dev := newFakeTUN()
+	srv := NewServer(dev, ServerOptions{})
+	defer func() { _ = srv.Close() }()
+
+	cli, srvEnd := net.Pipe()
+	ss, err := srv.Register("bob", netip.MustParseAddr("10.99.0.3"), netip.Addr{}, NewStream(srvEnd))
+	if err != nil {
+		t.Fatalf("register: %v", err)
+	}
+	_ = cli.Close() // clean end: peer closed with nothing pending
+
+	select {
+	case <-ss.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("clean EOF did not end the session")
+	}
+	if err := ss.Err(); err != nil {
+		t.Errorf("clean end recorded reason %v, want nil", err)
+	}
+}
+
+// TestAllReturnsToBaselineAfterReconnects is the lane-3 DP1 fix: the live
+// client set must return to its baseline after N reconnects, not carry one
+// dead client per reconnect.
+func TestAllReturnsToBaselineAfterReconnects(t *testing.T) {
+	dev := newFakeTUN()
+	srv := NewServer(dev, ServerOptions{})
+	defer func() { _ = srv.Close() }()
+
+	ip := netip.MustParseAddr("10.99.0.4")
+	const rounds = 5
+	for i := 0; i < rounds; i++ {
+		cli, srvEnd := net.Pipe()
+		ss, err := srv.Register("reconnect", ip, netip.Addr{}, NewStream(srvEnd))
+		if err != nil {
+			t.Fatalf("round %d register: %v", i, err)
+		}
+		// The client goes away for real: the stream ends, the session is
+		// detached — the exact order the daemon follows at session end.
+		_ = cli.Close()
+		<-ss.Done()
+		ss.Detach()
+
+		// The reaper drops the client once both pumps are gone.
+		waitUntil(t, 5*time.Second, "Server.all to return to baseline", func() bool {
+			srv.mu.Lock()
+			defer srv.mu.Unlock()
+			return len(srv.all) == 0
+		})
+	}
+}
+
+// TestPushAfterWritePumpEndCountsDropped pins the U6 counter honesty: once the
+// session's writer has stopped, a packet pushed into its queue can never be
+// delivered, so it counts as dropped for the client and never inflates the
+// server-wide sent total.
+func TestPushAfterWritePumpEndCountsDropped(t *testing.T) {
+	dev := newFakeTUN()
+	srv := NewServer(dev, ServerOptions{})
+	defer func() { _ = srv.Close() }()
+
+	cli, srvEnd := net.Pipe()
+	defer func() { _ = cli.Close() }()
+	ss, err := srv.Register("carol", netip.MustParseAddr("10.99.0.5"), netip.Addr{}, NewStream(srvEnd))
+	if err != nil {
+		t.Fatalf("register: %v", err)
+	}
+	c := ss.cl
+	sentBefore := srv.Stats().Sent
+
+	ss.Detach()
+	// Let the write pump finish its final drain so no leftover queue entry
+	// can still be delivered.
+	time.Sleep(50 * time.Millisecond)
+
+	srv.push(c, []byte{0x45, 0x01})
+
+	if got := srv.Stats().Sent; got != sentBefore {
+		t.Errorf("server Sent = %d after push, want the unchanged baseline %d", got, sentBefore)
+	}
+	if got := ss.Stats().Dropped; got == 0 {
+		t.Error("push after the write pump ended must count a client drop")
+	}
+}
+
+// TestDrainLineTotalsMatchPushedTraffic is the packet-side counterpart of the
+// drain-line append: the server-wide totals must reflect what the demux
+// actually did (one routed packet counted as a send, one unroutable as a
+// drop) so the fields the daemon logs are the truth.
+func TestDrainLineTotalsMatchPushedTraffic(t *testing.T) {
+	dev := newFakeTUN()
+	srv := NewServer(dev, ServerOptions{})
+	defer func() { _ = srv.Close() }()
+
+	cli, srvEnd := net.Pipe()
+	defer func() { _ = cli.Close() }()
+	ip := netip.MustParseAddr("10.99.0.6")
+	if _, err := srv.Register("dave", ip, netip.Addr{}, NewStream(srvEnd)); err != nil {
+		t.Fatalf("register: %v", err)
+	}
+
+	routed := mkPkt(ip)
+	dev.inject(routed)
+	got := readOne(t, NewStream(cli))
+	if !bytes.Equal(got, routed) {
+		t.Fatalf("routed packet = %v, want %v", got, routed)
+	}
+	dev.inject(mkPkt(netip.MustParseAddr("10.99.0.9"))) // unroutable
+	waitUntil(t, 5*time.Second, "the unroutable packet to be dropped", func() bool {
+		return srv.Stats().Dropped == 1
+	})
+
+	st := srv.Stats()
+	if st.Recv != 2 {
+		t.Errorf("Recv = %d, want 2", st.Recv)
+	}
+	if st.Sent != 1 {
+		t.Errorf("Sent = %d, want 1", st.Sent)
+	}
+}
+
+// errPlaneGone is the injected TUN read failure for the plane-death tests.
+var errPlaneGone = errors.New("tun device gone")
+
+// failingTUN serves the packets pushed to in, then — once more than failAfter
+// reads have happened — fails every read with err. Closing it ends reads with
+// io.EOF like a real device teardown.
+type failingTUN struct {
+	in        chan []byte
+	failAfter int
+	err       error
+	closed    chan struct{}
+	once      sync.Once
+
+	mu    sync.Mutex
+	reads int
+}
+
+func newFailingTUN(failAfter int, err error) *failingTUN {
+	return &failingTUN{
+		in:        make(chan []byte, 16),
+		failAfter: failAfter,
+		err:       err,
+		closed:    make(chan struct{}),
+	}
+}
+
+func (f *failingTUN) Read(p []byte) (int, error) {
+	f.mu.Lock()
+	f.reads++
+	n := f.reads
+	f.mu.Unlock()
+	if f.failAfter > 0 && n > f.failAfter {
+		return 0, f.err
+	}
+	pkt, ok := <-f.in
+	if !ok {
+		return 0, io.EOF
+	}
+	return copy(p, pkt), nil
+}
+
+func (f *failingTUN) Write(p []byte) (int, error) { return len(p), nil }
+
+func (f *failingTUN) Close() error {
+	f.once.Do(func() { close(f.closed) })
+	return nil
+}
+
+// deadEndTUN ends the first read with (0, nil): a clean end nobody asked for.
+type deadEndTUN struct{}
+
+func (deadEndTUN) Read([]byte) (int, error)    { return 0, nil }
+func (deadEndTUN) Write(p []byte) (int, error) { return len(p), nil }
+func (deadEndTUN) Close() error                { return nil }
+
+// planeRecorder collects OnPlaneDeath calls on a buffered channel so tests can
+// assert the callback fired, with what, and how often.
+type planeRecorder struct {
+	calls chan error
+}
+
+func newPlaneRecorder() *planeRecorder {
+	return &planeRecorder{calls: make(chan error, 8)}
+}
+
+func (r *planeRecorder) onPlaneDeath(err error) { r.calls <- err }
+
+// one waits for a call; it fails the test when none arrives.
+func (r *planeRecorder) one(t *testing.T, what string) error {
+	t.Helper()
+	select {
+	case err := <-r.calls:
+		return err
+	case <-time.After(5 * time.Second):
+		t.Fatalf("no plane-death call for %s", what)
+		return nil
+	}
+}
+
+// quiet asserts no call arrives within the grace window.
+func (r *planeRecorder) quiet(t *testing.T, within time.Duration) {
+	t.Helper()
+	select {
+	case err := <-r.calls:
+		t.Fatalf("unexpected plane-death call: %v", err)
+	case <-time.After(within):
+	}
+}
+
+// TestServerPlaneDeathAfterReads covers AC-U5 at the packet layer: a TUN read
+// error that is not the server's own teardown fires OnPlaneDeath exactly once,
+// carrying the read error.
+func TestServerPlaneDeathAfterReads(t *testing.T) {
+	dev := newFailingTUN(2, errPlaneGone)
+	rec := newPlaneRecorder()
+	srv := NewServer(dev, ServerOptions{OnPlaneDeath: rec.onPlaneDeath})
+
+	addr := netip.MustParseAddr("10.99.0.2")
+	stC, stS := net.Pipe()
+	defer func() { _ = stC.Close() }()
+	sess, err := srv.Register("c1", addr, netip.Addr{}, NewStream(stS))
+	if err != nil {
+		t.Fatalf("register: %v", err)
+	}
+	defer sess.Detach()
+
+	// Two packets survive; the third read fails.
+	dev.in <- []byte{0x45, 0x01}
+	dev.in <- []byte{0x45, 0x02}
+
+	if got := rec.one(t, "the failing read"); !errors.Is(got, errPlaneGone) {
+		t.Errorf("plane-death error = %v, want %v", got, errPlaneGone)
+	}
+	// Exactly once: the loop returns after reporting, and a later Close must
+	// not report the expected teardown as a second death.
+	rec.quiet(t, 100*time.Millisecond)
+	_ = srv.Close()
+	rec.quiet(t, 100*time.Millisecond)
+}
+
+// TestServerCloseIsQuietTeardown pins the other half of the rule: a read error
+// that follows the server's own Close is expected teardown and never reaches
+// OnPlaneDeath.
+func TestServerCloseIsQuietTeardown(t *testing.T) {
+	dev := newFakeTUN()
+	rec := newPlaneRecorder()
+	srv := NewServer(dev, ServerOptions{OnPlaneDeath: rec.onPlaneDeath})
+
+	if err := srv.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	_ = dev.Close() // unblocks the read with io.EOF, after closed was set
+	rec.quiet(t, 200*time.Millisecond)
+}
+
+// TestServerCleanEndIsPlaneDeath covers the (0, nil) end: a TUN that ends its
+// reads on its own, while nobody closed the server, is a dead plane reported
+// with io.EOF as the cause.
+func TestServerCleanEndIsPlaneDeath(t *testing.T) {
+	rec := newPlaneRecorder()
+	srv := NewServer(deadEndTUN{}, ServerOptions{OnPlaneDeath: rec.onPlaneDeath})
+	defer func() { _ = srv.Close() }()
+
+	if got := rec.one(t, "the clean end"); !errors.Is(got, io.EOF) {
+		t.Errorf("plane-death error = %v, want io.EOF", got)
+	}
+}
+
+// TestU8SourceBinding pins the uplink source-address binding: a session may
+// only send packets whose source is one of its assigned addresses of the
+// packet's family. A mismatch is dropped, counted per session (Spoofed, not
+// Dropped), and warned to the operator exactly once per session; a v6 packet
+// on a v4-only session is a mismatch with assigned "none"; non-IP frames keep
+// counting as ordinary drops.
+func TestU8SourceBinding(t *testing.T) {
+	f := newFakeTUN()
+	var mu sync.Mutex
+	var events []string
+	srv := NewServer(f, ServerOptions{OnSpoofed: func(id, src, assigned string) {
+		mu.Lock()
+		events = append(events, id+"|"+src+"|"+assigned)
+		mu.Unlock()
+	}})
+	defer func() { _ = srv.Close() }()
+
+	// alice: IPv4 only. bob: dual-stack. carol: IPv4 only, used for the
+	// first-spoof-is-v6 case so the assigned field pins "none".
+	aSrv, aCli := connPair()
+	as, err := srv.Register("alice", mustIP("10.0.0.2"), netip.Addr{}, aSrv)
+	if err != nil {
+		t.Fatalf("register alice: %v", err)
+	}
+	bSrv, bCli := connPair()
+	bs, err := srv.Register("bob", mustIP("10.0.0.3"), mustIP("fd00::3"), bSrv)
+	if err != nil {
+		t.Fatalf("register bob: %v", err)
+	}
+	cSrv, cCli := connPair()
+	cs, err := srv.Register("carol", mustIP("10.0.0.4"), netip.Addr{}, cSrv)
+	if err != nil {
+		t.Fatalf("register carol: %v", err)
+	}
+
+	t.Run("own source uplinks", func(t *testing.T) {
+		pkt := mkPktSrc(mustIP("10.0.0.2"), mustIP("8.8.8.8"))
+		writeClient(t, aCli, pkt)
+		if got := f.readPacket(t); !bytes.Equal(got, pkt) {
+			t.Fatalf("own-source uplink did not reach the TUN: %v", got)
+		}
+	})
+
+	t.Run("own source forwards peer to peer", func(t *testing.T) {
+		pkt := mkPktSrc(mustIP("10.0.0.2"), mustIP("10.0.0.3"))
+		writeClient(t, aCli, pkt)
+		if got := readOne(t, bCli); !bytes.Equal(got, pkt) {
+			t.Fatalf("bob did not receive the direct forward: %v", got)
+		}
+	})
+
+	t.Run("theft of another client address is dropped", func(t *testing.T) {
+		// alice claims bob's address as her source; the packet must not be
+		// forwarded to bob and must not reach the TUN.
+		writeClient(t, aCli, mkPktSrc(mustIP("10.0.0.3"), mustIP("10.0.0.3")))
+		poll(t, func() bool { return as.Stats().Spoofed == 1 })
+		// alice's pump is single-threaded, so by the time the spoof counted,
+		// the earlier forward already landed: bob's sent total is still 1.
+		if s := bs.Stats(); s.Sent != 1 {
+			t.Fatalf("the spoofed packet was routed anyway: bob %+v", s)
+		}
+	})
+
+	t.Run("second spoof counts but does not re-log", func(t *testing.T) {
+		writeClient(t, aCli, mkPktSrc(mustIP("10.99.99.99"), mustIP("9.9.9.9")))
+		poll(t, func() bool { return as.Stats().Spoofed == 2 })
+		mu.Lock()
+		n := len(events)
+		mu.Unlock()
+		if n != 1 {
+			t.Fatalf("spoof log fired %d times for one session: %v", n, events)
+		}
+	})
+
+	t.Run("v6 packet on a v4-only session is spoofed", func(t *testing.T) {
+		writeClient(t, aCli, v6PktSrc(mustIP("fd00::9"), mustIP("2001:4860::8888")))
+		poll(t, func() bool { return as.Stats().Spoofed == 3 })
+	})
+
+	t.Run("non-IP still counts as a plain drop", func(t *testing.T) {
+		writeClient(t, aCli, mkNonIPv4())
+		poll(t, func() bool { return as.Stats().Dropped == 1 })
+		if s := as.Stats(); s.Spoofed != 3 {
+			t.Fatalf("a non-IP frame counted as spoofed: %+v", s)
+		}
+	})
+
+	t.Run("dual-stack session may use its v6 source", func(t *testing.T) {
+		pkt := v6PktSrc(mustIP("fd00::3"), mustIP("2001:4860::1"))
+		writeClient(t, bCli, pkt)
+		if got := f.readPacket(t); !bytes.Equal(got, pkt) {
+			t.Fatalf("bob's own-source v6 uplink did not reach the TUN: %v", got)
+		}
+	})
+
+	t.Run("wrong v6 source on a dual-stack session is spoofed", func(t *testing.T) {
+		writeClient(t, bCli, v6PktSrc(mustIP("fd00::2"), mustIP("2001:4860::1")))
+		poll(t, func() bool { return bs.Stats().Spoofed == 1 })
+	})
+
+	t.Run("v6-first spoof logs assigned none", func(t *testing.T) {
+		writeClient(t, cCli, v6PktSrc(mustIP("fd00::9"), mustIP("2001:4860::8888")))
+		poll(t, func() bool { return cs.Stats().Spoofed == 1 })
+	})
+
+	mu.Lock()
+	got := append([]string(nil), events...)
+	mu.Unlock()
+	want := []string{"alice|10.0.0.3|10.0.0.2", "bob|fd00::2|fd00::3", "carol|fd00::9|none"}
+	if len(got) != len(want) {
+		t.Fatalf("spoof events = %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("spoof event %d = %q, want %q", i, got[i], want[i])
+		}
+	}
+}
+
+// L4-2 regression tests: the packet counters are typed atomics (atomic.Int64)
+// so 64-bit access is safe on 32-bit builds, where raw int64 fields at
+// unaligned offsets panic under sync/atomic. These cover the round trip, the
+// Stats value semantics, and the counters under concurrent pumps + concurrent
+// Stats readers (run with -race).
+
+// xfixIPv4 builds a minimal 20-byte IPv4 header packet with the given source
+// and destination; ParseIPv4Src/ParseIPv4Dest only need the fixed offsets.
+func xfixIPv4(src, dst netip.Addr) []byte {
+	pkt := make([]byte, 20)
+	pkt[0] = 0x45 // IPv4, 20-byte header
+	copy(pkt[12:16], src.AsSlice())
+	copy(pkt[16:20], dst.AsSlice())
+	return pkt
+}
+
+// TestL42ServerCountersConcurrent drives both server pump directions while
+// Stats is read concurrently from the session and the server, verifying the
+// typed-atomic session and server-wide counters (sent/recv/dropped/spoofed and
+// the tunSent/tunRecv/tunDropped trio) exactly and race-free.
+func TestL42ServerCountersConcurrent(t *testing.T) {
+	const up, down, spoofed = 40, 40, 5
+	ip := netip.MustParseAddr("10.99.0.2")
+	other := netip.MustParseAddr("10.9.9.9")
+
+	srvCA, cliCA := net.Pipe() // server <-> test-side client stream
+	srvTun, testTun := net.Pipe()
+	srv := NewServer(srvTun, ServerOptions{})
+	ss, err := srv.Register("l42", ip, netip.Addr{}, NewStream(srvCA))
+	if err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	cli := NewStream(cliCA)
+	cliUp := xfixIPv4(ip, ip)       // src and dst are the client's own -> uplink
+	cliSpoof := xfixIPv4(other, ip) // wrong source -> spoofed drop
+	tunDown := xfixIPv4(other, ip)  // from the TUN toward the client -> queue
+
+	// Drain the uplink side of the shared TUN; uplink writes must not block the
+	// read pump. Exits when the server closes its end on Close.
+	var uplinkSeen atomic.Int64
+	var tunDrain sync.WaitGroup
+	tunDrain.Add(1)
+	go func() {
+		defer tunDrain.Done()
+		buf := make([]byte, MaxPacket)
+		for {
+			n, err := testTun.Read(buf)
+			if err != nil {
+				return
+			}
+			if n > 0 {
+				uplinkSeen.Add(1)
+			}
+		}
+	}()
+
+	// Read the client side of the session stream so writePump never stalls.
+	var downSeen atomic.Int64
+	var cliRead sync.WaitGroup
+	cliRead.Add(1)
+	go func() {
+		defer cliRead.Done()
+		buf := make([]byte, MaxPacket)
+		for {
+			if _, err := cli.ReadPacket(buf); err != nil {
+				return
+			}
+			downSeen.Add(1)
+		}
+	}()
+
+	// Hammer Stats from both surfaces while traffic flows.
+	var statsDone sync.WaitGroup
+	statsDone.Add(2)
+	go func() {
+		defer statsDone.Done()
+		for i := 0; i < 2000; i++ {
+			_ = ss.Stats()
+			_ = srv.Stats()
+		}
+	}()
+	go func() {
+		defer statsDone.Done()
+		for i := 0; i < 2000; i++ {
+			_ = ss.Stats()
+			cli.Stats()
+		}
+	}()
+
+	go func() {
+		for i := 0; i < up; i++ {
+			if err := cli.WritePacket(cliUp); err != nil {
+				t.Errorf("uplink write: %v", err)
+				return
+			}
+		}
+	}()
+	go func() {
+		for i := 0; i < spoofed; i++ {
+			if err := cli.WritePacket(cliSpoof); err != nil {
+				t.Errorf("spoof write: %v", err)
+				return
+			}
+		}
+	}()
+	go func() {
+		for i := 0; i < down; i++ {
+			if _, err := testTun.Write(tunDown); err != nil {
+				t.Errorf("downlink inject: %v", err)
+				return
+			}
+		}
+	}()
+
+	statsDone.Wait()
+	xfixWaitFor(t, "all uplink drained", func() bool { return uplinkSeen.Load() == up })
+	xfixWaitFor(t, "all downlink delivered", func() bool { return downSeen.Load() == down })
+	xfixWaitFor(t, "session counters settled", func() bool {
+		st := ss.Stats()
+		return st.Sent == down && st.Recv == up+spoofed && st.Spoofed == spoofed && st.Dropped == 0
+	})
+	xfixWaitFor(t, "server counters settled", func() bool {
+		st := srv.Stats()
+		return st.Sent == down && st.Recv == down && st.Dropped == 0
+	})
+	st := ss.Stats()
+	if st.Sent != down || st.Recv != up+spoofed || st.Dropped != 0 || st.Spoofed != spoofed {
+		t.Errorf("session Stats() = %+v, want {Sent:%d Recv:%d Dropped:0 Spoofed:%d}", st, down, up+spoofed, spoofed)
+	}
+	if srvSt := srv.Stats(); srvSt.Sent != down || srvSt.Recv != down || srvSt.Dropped != 0 {
+		t.Errorf("server Stats() = %+v, want {Sent:%d Recv:%d Dropped:0}", srvSt, down, down)
+	}
+
+	if err := srv.Close(); err != nil {
+		t.Errorf("server Close: %v", err)
+	}
+	tunDrain.Wait()
+	cliRead.Wait()
+}
+
+// errCloseTUN wraps the fake TUN and fails Close, mimicking the tun.Device
+// that reports an undeletable interface (U7). It still performs the real
+// close so blocked readers unblock.
+type errCloseTUN struct{ *fakeTUN }
+
+func (e *errCloseTUN) Close() error {
+	_ = e.fakeTUN.Close()
+	return errors.New("server tun boom")
+}
+
+// TestServerCloseReturnsTunCloseError is the U7 packet/server bullet: the
+// shared TUN's close failure rides out of Server.Close instead of vanishing.
+func TestServerCloseReturnsTunCloseError(t *testing.T) {
+	dev := &errCloseTUN{fakeTUN: newFakeTUN()}
+	srv := NewServer(dev, ServerOptions{})
+	cli, srvEnd := net.Pipe()
+	defer func() { _ = cli.Close() }()
+	if _, err := srv.Register("a", netip.MustParseAddr("10.99.1.2"), netip.Addr{}, NewStream(srvEnd)); err != nil {
+		t.Fatalf("register: %v", err)
+	}
+	err := srv.Close()
+	if err == nil || !strings.Contains(err.Error(), "server tun boom") {
+		t.Fatalf("Server.Close error = %v, want it to carry the TUN close failure", err)
+	}
 }

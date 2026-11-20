@@ -226,3 +226,125 @@ func (f *bufferRW) Read(p []byte) (int, error) {
 	}
 	return n, err
 }
+
+// L4-2 regression tests: the packet counters are typed atomics (atomic.Int64)
+// so 64-bit access is safe on 32-bit builds, where raw int64 fields at
+// unaligned offsets panic under sync/atomic. These cover the round trip, the
+// Stats value semantics, and the counters under concurrent pumps + concurrent
+// Stats readers (run with -race).
+
+// xfixWaitFor polls check until it reports true or the deadline passes.
+func xfixWaitFor(t *testing.T, what string, check func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if check() {
+			return
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %s", what)
+}
+
+// TestL42StreamStatsRoundTrip covers the single-threaded paths: zero-value
+// stats, a framed round trip counted on both sides, and MTU drops.
+func TestL42StreamStatsRoundTrip(t *testing.T) {
+	ca, cb := net.Pipe()
+	a, b := NewStream(ca), NewStream(cb)
+
+	if s, r, d := a.Stats(); s != 0 || r != 0 || d != 0 {
+		t.Fatalf("fresh Stats() = (%d,%d,%d), want (0,0,0)", s, r, d)
+	}
+
+	pkt := []byte("l4-2 round trip")
+	const n = 3
+	go func() {
+		for i := 0; i < n; i++ {
+			if err := a.WritePacket(pkt); err != nil {
+				t.Errorf("WritePacket: %v", err)
+				return
+			}
+		}
+	}()
+	buf := make([]byte, 128)
+	for i := 0; i < n; i++ {
+		got, err := b.ReadPacket(buf)
+		if err != nil {
+			t.Fatalf("ReadPacket %d: %v", i, err)
+		}
+		if !bytes.Equal(got, pkt) {
+			t.Fatalf("ReadPacket %d = %q, want %q", i, got, pkt)
+		}
+	}
+	// The writer goroutine's sent++ lands just after the final Write returns;
+	// wait for it to settle before asserting.
+	xfixWaitFor(t, "writer sent to settle", func() bool { s, _, _ := a.Stats(); return s == n })
+	if s, r, d := a.Stats(); s != n || r != 0 || d != 0 {
+		t.Errorf("writer Stats() = (%d,%d,%d), want (%d,0,0)", s, r, d, n)
+	}
+	if s, r, d := b.Stats(); s != 0 || r != n || d != 0 {
+		t.Errorf("reader Stats() = (%d,%d,%d), want (0,%d,0)", s, r, d, n)
+	}
+
+	// Oversized packets count as drops on the writer and never reach the wire.
+	a.SetMTU(4)
+	if err := a.WritePacket(make([]byte, 5)); err == nil {
+		t.Fatal("oversized WritePacket = nil error, want ErrTooLarge")
+	}
+	if s, _, d := a.Stats(); s != n || d != 1 {
+		t.Errorf("after MTU drop Stats() = (%d,%d), want (%d,1)", s, d, n)
+	}
+	_ = b.Close()
+	_ = a.Close()
+}
+
+// TestL42StreamCountersConcurrent hammers sent/dropped from many writer
+// goroutines and Stats from reader goroutines at the same time, and checks the
+// exact totals afterwards — the exact interleaving the old raw-int64 atomics
+// raced on (and panicked on when unaligned on 32-bit).
+func TestL42StreamCountersConcurrent(t *testing.T) {
+	const writers, perWriter = 8, 64
+	ca, cb := net.Pipe()
+	a, b := NewStream(ca), NewStream(cb)
+	a.SetMTU(4) // every 8-byte write is oversized: pure dropped traffic
+
+	var done sync.WaitGroup
+	readStats := func() {
+		for i := 0; i < 200_000; i++ {
+			a.Stats()
+			b.Stats()
+		}
+	}
+	done.Add(3)
+	go func() { defer done.Done(); readStats() }()
+	go func() { defer done.Done(); readStats() }()
+	go func() {
+		defer done.Done()
+		buf := make([]byte, 16)
+		for {
+			if _, err := b.ReadPacket(buf); err != nil {
+				return
+			}
+		}
+	}()
+
+	var wg sync.WaitGroup
+	for w := 0; w < writers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < perWriter; i++ {
+				if err := a.WritePacket(make([]byte, 8)); err == nil {
+					t.Error("oversized write should fail")
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	if s, _, d := a.Stats(); s != 0 || d != writers*perWriter {
+		t.Errorf("Stats() = (sent %d, dropped %d), want (0, %d)", s, d, writers*perWriter)
+	}
+	_ = b.Close() // unblock the reader pump
+	done.Wait()
+}

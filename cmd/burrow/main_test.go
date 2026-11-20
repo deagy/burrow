@@ -1147,6 +1147,11 @@ func TestCobraSeedSourceQKD(t *testing.T) {
 		t.Error("the evidence must carry a timestamp")
 	}
 
+	// The fetch names the peer SAE in the path.
+	if !containsPath(mock.requestPaths(), "/api/v1/keys/sae-2/dec_keys") {
+		t.Errorf("the kme was not asked for the peer sae: %v", mock.requestPaths())
+	}
+
 	evidenceBytes, err := os.ReadFile(evidence)
 	if err != nil {
 		t.Fatalf("read evidence file: %v", err)
@@ -1587,75 +1592,6 @@ func TestCobraSeedSourceQKDRequest(t *testing.T) {
 	if !strings.Contains(log, "key_id="+keyID) {
 		t.Errorf("log missing the key id the kme assigned: %q", log)
 	}
-}
-
-// TestCobraSeedSourceQKDFetch fetches a key by ID (--key-id set) and checks
-// that the seed and the evidence carry that ID.
-func TestCobraSeedSourceQKDFetch(t *testing.T) {
-	material := bytes.Repeat([]byte{0x5A}, 32)
-	keyID := "2c5f3d1e-8b7a-4f2c-9d0e-3a4b5c6d7e8f"
-	mock := newMockETSIServer(t, material, keyID)
-
-	dir := t.TempDir()
-	out := filepath.Join(dir, "seed")
-	evidence := filepath.Join(dir, "evidence.json")
-
-	var stderr bytes.Buffer
-	err := run(
-		[]string{
-			"seed-source",
-			"--source", "qkd",
-			"--kme-url", mock.URL,
-			"--insecure-http",
-			"--sae", "sae-2",
-			"--peer-sae", "sae-1",
-			"--key-id", keyID,
-			"--out", out,
-			"--evidence-file", evidence,
-		},
-		strings.NewReader(""), io.Discard, &stderr,
-	)
-	if err != nil {
-		t.Fatalf("seed-source qkd fetch: %v", err)
-	}
-
-	seed := readSeedFile(t, out)
-	if len(seed) != 32 {
-		t.Fatalf("seed length = %d, want 32", len(seed))
-	}
-	if !bytes.Equal(seed, material) {
-		t.Error("the seed must be the key material the kme returned")
-	}
-	assertMode(t, out, 0o600)
-
-	rec := readEvidence(t, evidence)
-	if rec.Source != "qkd" {
-		t.Errorf("evidence source = %q, want %q", rec.Source, "qkd")
-	}
-	if rec.Method != string(seedlayer.MethodQKD) {
-		t.Errorf("evidence method = %q, want %q", rec.Method, seedlayer.MethodQKD)
-	}
-	if rec.KeyID != keyID {
-		t.Errorf("evidence key id = %q, want %q", rec.KeyID, keyID)
-	}
-	if rec.KeySourceID != "sae-2" {
-		t.Errorf("evidence key source id = %q, want %q", rec.KeySourceID, "sae-2")
-	}
-	if !rec.Consumed {
-		t.Error("the evidence must record the key as consumed")
-	}
-
-	// The fetch names the peer SAE in the path.
-	if !containsPath(mock.requestPaths(), "/api/v1/keys/sae-1/dec_keys") {
-		t.Errorf("the kme was not asked for the peer sae: %v", mock.requestPaths())
-	}
-
-	evidenceBytes, err := os.ReadFile(evidence)
-	if err != nil {
-		t.Fatalf("read evidence file: %v", err)
-	}
-	assertNoSeedLeak(t, "evidence file", evidenceBytes, seed)
-	assertNoSeedLeak(t, "log", stderr.Bytes(), seed)
 }
 
 // TestCobraSeedSourcePeerSAERequired checks that a qkd source without
@@ -3904,4 +3840,755 @@ func orderedSubsequence(got, want [][]byte) bool {
 		w++
 	}
 	return true
+}
+
+// This section is the SPEC-W D-W5 / AC-W6 pin for the pre-auth
+// admission budget: (a) the handshakeAdmission semaphore and its
+// max(2*maxClients,64) sizing, (b) a live daemon that refuses pre-auth
+// connections past the cap with a counted overloaded= line while in-cap
+// connections are unaffected, and (c) the CLI refusal of --auth-timeout 0 in
+// daemon mode (one-shot stdio keeps 0 legal).
+
+// TestW6gHandshakeAdmissionBudget pins the semaphore sizing formula and its
+// non-blocking acquire/release/idempotency semantics.
+func TestW6gHandshakeAdmissionBudget(t *testing.T) {
+	t.Run("sizing is max(2*maxClients,64)", func(t *testing.T) {
+		cases := []struct {
+			maxClients int
+			want       int
+		}{
+			{0, 64},   // unlimited registry -> floor
+			{1, 64},   // 2 < 64 -> floor
+			{40, 80},  // 80 > 64 -> 2x
+			{64, 128}, //
+			{1000, 2000},
+		}
+		for _, tc := range cases {
+			if got := newHandshakeAdmission(tc.maxClients).limit; got != tc.want {
+				t.Errorf("newHandshakeAdmission(%d).limit = %d, want %d", tc.maxClients, got, tc.want)
+			}
+		}
+	})
+
+	t.Run("acquire is non-blocking and release frees a slot", func(t *testing.T) {
+		h := newHandshakeAdmission(1) // limit 64
+		var releases []func()
+		for i := 0; i < 64; i++ {
+			rel, ok := h.acquire()
+			if !ok {
+				t.Fatalf("acquire %d failed with cap 64", i)
+			}
+			releases = append(releases, rel)
+		}
+		if h.held.Load() != 64 {
+			t.Fatalf("held = %d, want 64", h.held.Load())
+		}
+		// Budget full: the next acquire must refuse, not block.
+		if _, ok := h.acquire(); ok {
+			t.Fatal("acquire succeeded past the cap (it must refuse)")
+		}
+		// Release one; the next now succeeds.
+		releases[0]()
+		if _, ok := h.acquire(); !ok {
+			t.Fatal("acquire failed after a slot was released")
+		}
+	})
+
+	t.Run("release is idempotent", func(t *testing.T) {
+		h := newHandshakeAdmission(1)
+		rel, ok := h.acquire()
+		if !ok {
+			t.Fatal("first acquire failed")
+		}
+		rel()
+		rel() // second call must not over-free
+		if h.held.Load() != 0 {
+			t.Errorf("held = %d after double release, want 0", h.held.Load())
+		}
+		// The single slot is still fully available.
+		if _, ok := h.acquire(); !ok {
+			t.Fatal("slot not reusable after idempotent release")
+		}
+	})
+}
+
+// w6gOverloadedLine pins the exact shape of the counted refusal line (D-W5):
+// a rejected session close line naming the overloaded= budget with pending and
+// limit counts.
+var w6gOverloadedLine = regexp.MustCompile(
+	`session=\S+ remote=\S+ policy=\S+ state=rejected overloaded=pre-auth handshake budget pending=(\d+) limit=(\d+)`)
+
+// countOverloaded returns the number of overloaded= refusal lines in a daemon
+// log, and reports the pending/limit pair seen on each (all must agree).
+func countOverloaded(t *testing.T, log string) (n int, pend, lim string) {
+	t.Helper()
+	n = 0
+	for _, m := range w6gOverloadedLine.FindAllStringSubmatch(log, -1) {
+		n++
+		if pend == "" {
+			pend, lim = m[1], m[2]
+		} else if m[1] != pend || m[2] != lim {
+			t.Errorf("overloaded line disagrees: pending=%s limit=%s, earlier pending=%s limit=%s", m[1], m[2], pend, lim)
+		}
+	}
+	return n, pend, lim
+}
+
+// TestW6gDaemonRefusesExcessPreAuth drives a real daemon with raw TCP
+// connections that connect and stay silent mid-handshake (so they occupy a
+// pre-auth slot without ever authenticating). With the floor cap of 64, the
+// first 64 park; every additional connection is refused with exactly one
+// counted overloaded= line naming pending=64. In-cap connections are never
+// refused.
+func TestW6gDaemonRefusesExcessPreAuth(t *testing.T) {
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	clients := dir + "/clients.json"
+	writeClientsFile(t, clients, alice)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	addr := reserveAddr(t, phaseWBase)
+	var logw safeBuffer
+	done := startAuthDaemonStdin(t, ctx, addr, clients, []string{"--max-clients", "0"}, strings.NewReader(""), io.Discard, &logw)
+
+	const cap = 64
+	const extra = 20
+
+	// Hold `cap` sockets parked in their handshakes first.
+	conns := make([]net.Conn, 0, cap+extra)
+	defer func() {
+		for _, c := range conns {
+			_ = c.Close()
+		}
+	}()
+	// dialHeld connects and keeps the socket open without writing (the daemon
+	// parks it in auth.ServerEstablish). It returns false on a dial error so the
+	// expected-refusal count can be derived from what actually connected.
+	dialHeld := func() bool {
+		c, err := net.DialTimeout("tcp", addr, 3*time.Second)
+		if err != nil {
+			return false
+		}
+		conns = append(conns, c)
+		return true
+	}
+	connected := 0
+	for i := 0; i < cap; i++ {
+		if dialHeld() {
+			connected++
+		}
+	}
+	// Let the first `cap` connections be accepted and park before any excess
+	// arrives, so the in-cap ones cannot be starved by the excess.
+	deadlinePark := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadlinePark) {
+		if n, _, _ := countOverloaded(t, logw.String()); n == 0 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if n, _, _ := countOverloaded(t, logw.String()); n != 0 {
+		t.Fatalf("in-cap connections were refused before the budget filled: %d overloaded lines with %d parked conns", n, connected)
+	}
+	inCap := connected
+
+	// Now push `extra` more past the cap.
+	for i := 0; i < extra; i++ {
+		dialHeld()
+	}
+	want := len(conns) - inCap // every connection beyond the parked in-cap set is refused
+
+	// Poll for the refusals to settle.
+	var got int
+	deadline := time.Now().Add(6 * time.Second)
+	for time.Now().Before(deadline) {
+		got, _, _ = countOverloaded(t, logw.String())
+		if got >= want {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	log := logw.String()
+	if got != want {
+		t.Fatalf("overloaded refusals = %d, want %d (connected=%d, in-cap parked=%d)\nlog tail:\n%s",
+			got, want, len(conns), inCap, tail(log, 1500))
+	}
+	// A little settle time: nothing more should have been refused, proving the
+	// 64 in-cap connections were held, not turned away.
+	time.Sleep(200 * time.Millisecond)
+	if got2, pend, lim := countOverloaded(t, logw.String()); got2 != want {
+		t.Errorf("overloaded refusals drifted to %d, want %d (in-cap connections must not be refused)", got2, want)
+	} else if want > 0 && (pend != "64" || lim != "64") {
+		t.Errorf("overloaded line counts pending=%s limit=%s, want 64/64", pend, lim)
+	}
+	if !strings.Contains(log, "daemon serving") {
+		t.Errorf("daemon did not start cleanly; log:\n%s", tail(log, 1500))
+	}
+
+	// Close every parked socket BEFORE cancelling so the handlers blocked in
+	// auth.ServerEstablish see EOF and return at once; otherwise the daemon's
+	// drain waits for each parked handshake to hit its (10s) auth timeout.
+	for _, c := range conns {
+		_ = c.Close()
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(8 * time.Second):
+		t.Errorf("daemon did not exit after closing sockets and cancelling")
+	}
+}
+
+// TestW6gAuthTimeoutZeroInDaemon pins the CLI contract: a daemon refuses
+// --auth-timeout 0 by name, while a one-shot stdio serve keeps 0 legal (proved
+// by reaching a later, unrelated validation failure rather than the
+// auth-timeout refusal).
+func TestW6gAuthTimeoutZeroInDaemon(t *testing.T) {
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	clients := dir + "/clients.json"
+	writeClientsFile(t, clients, alice)
+
+	t.Run("daemon refuses auth-timeout 0", func(t *testing.T) {
+		addr := reserveAddr(t, phaseWBase)
+		err := runContext(context.Background(), []string{
+			"serve", "--daemon", "--addr", addr,
+			"--client-key-file", clients, "--auth-timeout", "0",
+		}, strings.NewReader(""), &safeBuffer{}, &safeBuffer{})
+		if err == nil || !strings.Contains(err.Error(), authTimeoutZeroDaemonMsg) {
+			t.Fatalf("daemon + --auth-timeout 0: err = %v, want the named refusal %q", err, authTimeoutZeroDaemonMsg)
+		}
+	})
+
+	t.Run("one-shot stdio serve keeps auth-timeout 0 legal", func(t *testing.T) {
+		// A one-shot stdio serve with --auth-timeout 0 and no seed must fail on
+		// the later seed requirement, proving it was NOT refused for auth-timeout.
+		addr := reserveAddr(t, phaseWBase)
+		err := runContext(context.Background(), []string{
+			"serve", "--addr", addr, "--auth-timeout", "0",
+		}, strings.NewReader(""), &safeBuffer{}, &safeBuffer{})
+		if err == nil {
+			t.Fatal("expected the seed-required refusal, got nil (would hang otherwise)")
+		}
+		if strings.Contains(err.Error(), "auth-timeout") {
+			t.Fatalf("one-shot serve refused --auth-timeout 0 (must stay legal): err = %v", err)
+		}
+		if !strings.Contains(err.Error(), "seed required") {
+			t.Fatalf("err = %v, want the later 'seed required' validation to win", err)
+		}
+	})
+}
+
+// tail returns the last n bytes of s (for failure messages).
+func tail(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return s[len(s)-n:]
+}
+
+// X6 cancellation pins (SPEC-X AC-X6, review L3-15): cancellation is bound to
+// the CONNECTED socket, not just the dial. Before X6, `burrow dial` could sit
+// in the pre-handshake auth exchange — bounded only by --auth-timeout, which
+// 0 disables — after SIGINT, and `burrow status` could sit forever on a
+// daemon that accepted and then said nothing. Both now fail their blocked
+// socket I/O the moment the command's context ends.
+
+// holdListener accepts connections and never writes a byte: the stall every
+// cancellation test exercises.
+func x6HoldingListener(t *testing.T) (addr string, accepted <-chan struct{}) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	ch := make(chan struct{})
+	go func() {
+		held := make([]net.Conn, 0, 8)
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				for _, h := range held {
+					_ = h.Close()
+				}
+				return
+			}
+			held = append(held, c)
+			if len(ch) == 0 {
+				close(ch)
+			}
+		}
+	}()
+	return ln.Addr().String(), ch
+}
+
+// TestX6StatusReadCancellation: a daemon that accepts the status connection
+// and then stays silent used to block `burrow status` indefinitely — the
+// 4 MiB cap bounds bytes, not time — and SIGINT could not end it. Cancelling
+// the command context must end the read promptly with an error.
+func TestX6StatusReadCancellation(t *testing.T) {
+	path := statusSocketPath(t, "silent-daemon.sock")
+	ln, err := net.Listen("unix", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	accepted := make(chan struct{})
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer func() { _ = c.Close() }() // hold it, read nothing, until closed
+		close(accepted)
+		time.Sleep(5 * time.Second)
+	}()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	type result struct{ err error }
+	done := make(chan result, 1)
+	go func() {
+		_, err := readStatusDocument(ctx, path)
+		done <- result{err}
+	}()
+	<-accepted
+	time.Sleep(100 * time.Millisecond) // let the read block for real
+	cancel()
+
+	select {
+	case r := <-done:
+		if r.err == nil {
+			t.Error("readStatusDocument returned no error after cancellation")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("readStatusDocument stayed blocked after cancellation (L3-15: the socket read ignored ctx)")
+	}
+}
+
+// TestX6DialAuthCancellation: with --auth-timeout 0 (legal on the dial side)
+// a silent server left auth.ClientEstablish in its synchronous reads with no
+// deadline at all, and the cancellation-close was only installed after the
+// tunnel handshake began — so a signal could not end the session. One
+// dialAuthSession against a stalling server must end promptly once the
+// process context is cancelled, and the outcome must be classified as the
+// signal it was.
+func TestX6DialAuthCancellation(t *testing.T) {
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	addr, accepted := x6HoldingListener(t)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	loop := newReconnectLoop(ctx, &reconnectPolicy{}, "alice", io.Discard)
+	start := time.Now()
+	done := make(chan sessionOutcome, 1)
+	go func() {
+		done <- dialAuthSession(loop, nil, false, alice.seed, nil, ctx, addr, nil,
+			5*time.Second, "aesgcm", "tcp", 1400, 0, 0, "alice", 0,
+			&tunFlags{}, &lifecycleFlags{}, strings.NewReader(""), io.Discard, io.Discard)
+	}()
+	<-accepted
+	time.Sleep(100 * time.Millisecond) // the exchange is stalled in its read
+	cancel()
+
+	select {
+	case out := <-done:
+		if elapsed := time.Since(start); elapsed > 3*time.Second {
+			t.Fatalf("the stalled auth exchange took %s to notice cancellation", elapsed)
+		}
+		if out.err == nil {
+			t.Error("the stalled auth session ended without an error")
+		}
+		if !out.signal {
+			t.Errorf("the cancelled session was not classified as a signal: %+v", out)
+		}
+	case <-time.After(4 * time.Second):
+		t.Fatal("dialAuthSession ignored cancellation during the auth exchange (L3-15)")
+	}
+}
+
+// TestX6InterruptOnContextRetirement pins the watcher contract the dial and
+// status paths rely on: while armed, cancellation interrupts the socket; once
+// retired, a late cancellation must not touch the socket's deadlines — the
+// session that owns the socket afterwards sets deadlines of its own.
+func TestX6InterruptOnContextRetirement(t *testing.T) {
+	// Armed: cancellation fails a blocked write.
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	a, b := net.Pipe()
+	defer func() { _ = a.Close(); _ = b.Close() }()
+	stop := interruptOnContext(ctx1, a)
+	writerDone := make(chan error, 1)
+	go func() {
+		_, err := a.Write([]byte("never read")) // net.Pipe has no buffer
+		writerDone <- err
+	}()
+	time.Sleep(50 * time.Millisecond)
+	cancel1()
+	select {
+	case err := <-writerDone:
+		stop() // the exchange is over; retire the watcher as its users do
+		if err == nil {
+			t.Error("the blocked write succeeded through cancellation")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("cancellation did not interrupt the armed socket")
+	}
+
+	// Retired: cancellation leaves the socket alone.
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	c, d := net.Pipe()
+	defer func() { _ = c.Close(); _ = d.Close() }()
+	stop2 := interruptOnContext(ctx2, c)
+	stop2()
+	stop2() // retiring twice is a no-op
+	cancel2()
+	time.Sleep(50 * time.Millisecond)
+	readerDone := make(chan error, 1)
+	go func() {
+		buf := make([]byte, 4)
+		_, err := c.Read(buf)
+		readerDone <- err
+	}()
+	time.Sleep(50 * time.Millisecond)
+	if _, err := d.Write([]byte("ok")); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-readerDone:
+		if err != nil {
+			t.Errorf("the retired socket was still interrupted: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("the retired socket lost its peer traffic")
+	}
+}
+
+// TestPacketDaemonPlaneCloseErrorLogged covers the two discard layers at the
+// daemon's last line of defence: the packet server's Close now returns the
+// TUN device's close failure (packet.Server), and the daemon logs it instead
+// of dropping it (main.go). A clean close keeps the shutdown byte-identical
+// (TestPacketDaemonHealthyPlaneQuiet).
+func TestPacketDaemonPlaneCloseErrorLogged(t *testing.T) {
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	clients := filepath.Join(dir, "clients.json")
+	writeTunClients(t, clients, []testIdentity{alice}, []string{"10.77.0.2"})
+	srv := newFakeTun("srv0")
+	srv.closeErr = errors.New("tun close boom")
+	installFakeTuns(t, srv)
+
+	addr := planeAddr(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	stderr := &safeBuffer{}
+	done := startPacketDaemon(t, ctx, addr, clients, nil, stderr)
+	time.Sleep(200 * time.Millisecond)
+	cancel()
+	if err := waitDaemonExit(t, done); err != nil {
+		t.Fatalf("a logged close error must not change the exit status: %v", err)
+	}
+	logged := stderr.String()
+	if !strings.Contains(logged, "packet server close: err=") {
+		t.Errorf("the daemon must log the packet server close failure:\n%s", logged)
+	}
+	if !strings.Contains(logged, "tun close boom") {
+		t.Errorf("the logged close failure must carry the device's cause:\n%s", logged)
+	}
+}
+
+// TestRekeyAskFailureLogged is the U7 lifecycle bullet: a rekey ask that
+// cannot reach the client names the session instead of vanishing.
+func TestRekeyAskFailureLogged(t *testing.T) {
+	// A Conn whose transport is already dead: every RekeyAsk write fails.
+	p1, p2 := net.Pipe()
+	_ = p2.Close()
+	c, err := tunnel.NewConnWithPolicy(p1, tunnel.NewPolicy(), "plain", nil, false)
+	if err != nil {
+		t.Fatalf("new conn: %v", err)
+	}
+
+	sctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	logged := &safeBuffer{}
+	logf := func(format string, args ...any) { _, _ = fmt.Fprintf(logged, format, args...) }
+	lf := &lifecycleFlags{rekeyMax: 40 * time.Millisecond}
+	m := startSessionMonitor(sctx, cancel, logf, c, "sess1", "alice", lf)
+	defer m.stop()
+
+	waitFor(t, 5*time.Second, "the rekey-ask failure line", func() bool {
+		return strings.Contains(logged.String(), "rekey-ask: err=")
+	})
+	if !strings.Contains(logged.String(), "session=sess1 client=alice rekey-ask: err=") {
+		t.Errorf("rekey-ask line must name the session and client:\n%s", logged.String())
+	}
+}
+
+// TestX1MaxClientsPacketGetsNoAssignment pins X1/L3-3 at the wire: when the
+// daemon is at --max-clients, a second packet client is refused BEFORE the
+// assignment record is written, so its decoder ends on "server closed before
+// assignment" and never sees an address it does not get to use. The pre-fix
+// order wrote the record first (Register started the pumps before the
+// registry cap ran), so the over-capacity client received a full 28-byte
+// assignment and then a clean EOF.
+func TestX1MaxClientsPacketGetsNoAssignment(t *testing.T) {
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	bob := makeTestIdentity(t, dir, "bob")
+	clients := filepath.Join(dir, "clients.json")
+	writeTunClients(t, clients, []testIdentity{alice, bob}, []string{"10.77.0.2", "10.77.0.3"})
+	sk := makeTestServerKey(t, dir)
+	installFakeTuns(t, newFakeTun("srv0"))
+
+	addr := reserveAddr(t, phaseX1Base)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	stderr := &safeBuffer{}
+	done := startPacketDaemon(t, ctx, addr, clients,
+		[]string{"--server-key-file", sk.seedPath, "--max-clients", "1"}, stderr)
+
+	c1, err := dialModeConn(t, ctx, addr, alice, "packet")
+	if err != nil {
+		t.Fatalf("alice dial: %v", err)
+	}
+	defer func() { _ = c1.Close() }()
+	waitFor(t, 5*time.Second, "alice active", func() bool {
+		return strings.Contains(stderr.String(), "state=active")
+	})
+
+	c2, err := dialModeConn(t, ctx, addr, bob, "packet")
+	if err != nil {
+		t.Fatalf("bob dial: %v", err)
+	}
+	defer func() { _ = c2.Close() }()
+
+	// The admission refusal must arrive as "no record at all": the client's
+	// first read ends on the closed connection, not on an assignment.
+	_, err = decodeNetinfo(c2)
+	if err == nil {
+		t.Fatal("over-capacity packet client received an assignment record (the L3-3 pre-fix order)")
+	}
+	if !strings.Contains(err.Error(), "server closed before assignment") {
+		t.Fatalf("over-capacity client decode err = %v, want %q", err, "netinfo: server closed before assignment")
+	}
+	waitFor(t, 5*time.Second, "the cap rejection", func() bool {
+		return strings.Contains(stderr.String(), "client=bob") &&
+			strings.Contains(stderr.String(), "state=rejected") &&
+			strings.Contains(stderr.String(), "client cap reached")
+	})
+	if strings.Contains(stderr.String(), "client=bob plane=packets state=active") {
+		t.Fatalf("the over-capacity client reached active:\n%s", stderr.String())
+	}
+
+	cancel()
+	if err := waitDaemonExit(t, done); err != nil {
+		t.Fatalf("daemon exit: %v", err)
+	}
+}
+
+// TestX1PacketDaemonRefusesWideMTU pins X1/L4-7 + L3-17-MTU at startup: the
+// assignment record carries the MTU in a 16-bit field, so a flag-path packet
+// daemon refuses an MTU outside 1..65535 before the device binds, instead of
+// starting and advertising a wrapped value (65536 advertised 0, every client
+// rejecting its own assignment).
+func TestX1PacketDaemonRefusesWideMTU(t *testing.T) {
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	clients := filepath.Join(dir, "clients.json")
+	writeTunClients(t, clients, []testIdentity{alice}, []string{"10.77.0.2"})
+	addr := reserveAddr(t, phaseX1Base+1)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	for _, mtu := range []string{"65536", "66956"} {
+		done := startPacketDaemon(t, ctx, addr, clients, []string{"--mtu", mtu}, &safeBuffer{})
+		err := waitDaemonExit(t, done)
+		if err == nil {
+			t.Fatalf("the packet daemon started with --mtu %s, want a startup refusal", mtu)
+		}
+		if !strings.Contains(err.Error(), "out of 1..65535") {
+			t.Fatalf("--mtu %s exit err = %v, want the MTU range refusal", mtu, err)
+		}
+	}
+}
+
+// TestX1PacketDaemonAdvertisesMTU65535 pins the accepted edge: 65535 is the
+// largest value the 16-bit record field can carry, so it starts and the
+// client's record advertises exactly 65535 (not a wrapped value).
+func TestX1PacketDaemonAdvertisesMTU65535(t *testing.T) {
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	clients := filepath.Join(dir, "clients.json")
+	writeTunClients(t, clients, []testIdentity{alice}, []string{"10.77.0.2"})
+	installFakeTuns(t, newFakeTun("srv0"))
+	addr := reserveAddr(t, phaseX1Base+2)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := startPacketDaemon(t, ctx, addr, clients, []string{"--mtu", "65535"}, &safeBuffer{})
+
+	c, err := dialModeConn(t, ctx, addr, alice, "packet")
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer func() { _ = c.Close() }()
+	rec, err := decodeNetinfo(c)
+	if err != nil {
+		t.Fatalf("decode record: %v", err)
+	}
+	if rec.mtu != 65535 {
+		t.Fatalf("advertised mtu = %d, want 65535", rec.mtu)
+	}
+	cancel()
+	if err := waitDaemonExit(t, done); err != nil {
+		t.Fatalf("daemon exit: %v", err)
+	}
+}
+
+// Holds the U8 end to end: a dialing packet client whose uplink
+// frames carry a source address other than its assigned one is dropped by the
+// daemon, counted per session, warned exactly once on the daemon log, and
+// reported at line end on the session's close line.
+
+var u8Port int32
+
+// u8Addr returns a free 127.0.0.1 address in the U8 range 20900-20949.
+func u8Addr(t *testing.T) string {
+	t.Helper()
+	for i := 0; i < 50; i++ {
+		port := 20900 + int(atomic.AddInt32(&u8Port, 1)%50)
+		addr := fmt.Sprintf("127.0.0.1:%d", port)
+		ln, err := net.Listen("tcp", addr)
+		if err != nil {
+			continue
+		}
+		_ = ln.Close()
+		time.Sleep(20 * time.Millisecond)
+		return addr
+	}
+	t.Fatal("no free port in 20900-20949")
+	return ""
+}
+
+// drainTun moves every packet currently waiting on the fake TUN's write side
+// into got; a test polls it to observe uplink deliveries without blocking.
+func drainTun(f *fakeTun, got *[][]byte) {
+	for {
+		select {
+		case p := <-f.out:
+			*got = append(*got, p)
+		default:
+			return
+		}
+	}
+}
+
+// tunHasPayload reports whether any drained packet carries the payload.
+func tunHasPayload(pkts [][]byte, payload string) bool {
+	for _, p := range pkts {
+		if bytes.Contains(p, []byte(payload)) {
+			return true
+		}
+	}
+	return false
+}
+
+// TestPacketUplinkSourceBinding is the AC-U8 end to end: over a real daemon
+// and a real dial, a client may only send from its assigned address. Own-source
+// IPv4 flows; a stolen IPv4 source, and any IPv6 frame on a v4-only session,
+// are dropped and counted; the operator sees exactly one warning line for the
+// session; a non-IP frame still counts as an ordinary drop; and the close line
+// carries the spoofed total at line end.
+func TestPacketUplinkSourceBinding(t *testing.T) {
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	clients := filepath.Join(dir, "clients.json")
+	writeTunClients(t, clients, []testIdentity{alice}, []string{"10.77.0.2"})
+	srv, cli := newFakeTun("srv0"), newFakeTun("cli0")
+	installFakeTuns(t, srv, cli)
+
+	addr := u8Addr(t)
+	sctx, scancel := context.WithCancel(context.Background())
+	defer scancel()
+	sstderr := &safeBuffer{}
+	sdone := startPacketDaemon(t, sctx, addr, clients, nil, sstderr)
+
+	cctx, ccancel := context.WithCancel(context.Background())
+	defer ccancel()
+	cdone := make(chan error, 1)
+	// D-W3: this U8 test asserts spoofed-frame accounting, not server identity,
+	// so the --tun dial runs unpinned via the --insecure-unpinned opt-out.
+	go func() {
+		cdone <- runContext(cctx, []string{"dial", "--addr", addr, "--net", "tcp",
+			"--client-id", "alice", "--identity-file", alice.seedPath, "--tun", "cli0", "--insecure-unpinned"},
+			strings.NewReader(""), io.Discard, io.Discard)
+	}()
+	waitFor(t, 10*time.Second, "alice's packet session to activate", func() bool {
+		return strings.Contains(sstderr.String(), "client=alice") &&
+			strings.Contains(sstderr.String(), "state=active")
+	})
+
+	// Own-source IPv4 flows to the server TUN.
+	cli.in <- ipv4Packet("8.8.8.8", "own-src")
+	var up [][]byte
+	waitFor(t, 5*time.Second, "the own-source packet to reach the server TUN", func() bool {
+		drainTun(srv, &up)
+		return tunHasPayload(up, "own-src")
+	})
+
+	// Two stolen-source IPv4 frames, two IPv6 frames on a v4-only session,
+	// and one non-IP frame.
+	cli.in <- ipv4PacketSrc("10.77.0.9", "8.8.8.8", "steal-1")
+	cli.in <- ipv4PacketSrc("10.77.0.9", "1.1.1.1", "steal-2")
+	cli.in <- ipv6PacketSrc("fd00::9", "2001:4860::8888", "v6-on-v4-1")
+	cli.in <- ipv6PacketSrc("fd00::9", "2001:4860::8888", "v6-on-v4-2")
+	cli.in <- bytes.Repeat([]byte{0xff}, 14) // non-IP: counted as before
+
+	// None of the dropped frames may reach the server TUN. Wait long enough
+	// that any (wrong) delivery would have landed, then drain and check.
+	waitFor(t, 5*time.Second, "the spoof warning line", func() bool {
+		return strings.Contains(sstderr.String(), "spoofed source dropped:")
+	})
+	time.Sleep(200 * time.Millisecond)
+	drainTun(srv, &up)
+	for _, payload := range []string{"steal-1", "steal-2", "v6-on-v4-1", "v6-on-v4-2"} {
+		if tunHasPayload(up, payload) {
+			t.Errorf("spoofed packet %q reached the server TUN", payload)
+		}
+	}
+
+	// Exactly one warning line for the session, from the first stolen frame,
+	// naming the claimant, the claimed source, and the assigned address.
+	if n := strings.Count(sstderr.String(), "spoofed source dropped:"); n != 1 {
+		t.Errorf("spoof warning fired %d times, want exactly 1:\n%s", n, sstderr.String())
+	}
+	if !strings.Contains(sstderr.String(), "spoofed source dropped: client=alice src=10.77.0.9 assigned=10.77.0.2\n") {
+		t.Errorf("spoof warning line is not the pinned one:\n%s", sstderr.String())
+	}
+
+	// Retire the session and read the close line: the four violating frames
+	// are counted in the line-end spoofed field, the non-IP frame stays in
+	// dropped.
+	ccancel()
+	if err := <-cdone; err != nil {
+		t.Logf("client exit after cancel: %v", err)
+	}
+	waitFor(t, 5*time.Second, "the packet session close line", func() bool {
+		return packetsCloseLine(sstderr.String(), 1) != ""
+	})
+	line := packetsCloseLine(sstderr.String(), 1)
+	for _, want := range []string{" recv=6 ", " dropped=1 ", " spoofed=4"} {
+		if !strings.Contains(line, want) {
+			t.Errorf("close line %q lacks %q", line, want)
+		}
+	}
+	if strings.Contains(line, "spoofed=0") {
+		t.Errorf("close line carries a zero spoofed field: %q", line)
+	}
+
+	scancel()
+	if err := waitDaemonExit(t, sdone); err != nil {
+		t.Fatalf("daemon exit: %v", err)
+	}
 }

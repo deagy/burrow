@@ -13,6 +13,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -407,7 +408,7 @@ func TestTunOpenRoundTrip(t *testing.T) {
 //
 // Parsing the source rather than grepping keeps the teeth without the string
 // fragility the repo already accepted in
-// cmd/burrow/keyring_reload_test.go:TestSIGHUPRegistrationSites: renames and
+// cmd/burrow/keyring_unix_test.go:TestSIGHUPRegistrationSites: renames and
 // reformatting survive, deleting the mapping does not.
 func TestReadEMSGSIZEContract(t *testing.T) {
 	const file = "tun_linux.go"
@@ -494,4 +495,405 @@ func isEMSGSIZECheck(cond ast.Expr) bool {
 	}
 	pkgName, ok := errno.X.(*ast.Ident)
 	return ok && pkgName.Name == "syscall"
+}
+
+// Pins the Phase W6c→W6d TUN file-descriptor hygiene
+// finding (review M12): the device fd and the netlink fd are opened close-on-exec,
+// the device fd is non-blocking, and Close wakes a blocked Read without racing it
+// onto a recycled fd number. Every test here opens a REAL device, so it is
+// root-gated exactly like the rest of the real-device suite (gateAction): it
+// skips off-root and fails as root if the device is unavailable.
+
+// fdOpenFlags reads /proc/self/fdinfo/<fd> and returns its octal `flags` field.
+func fdOpenFlags(t *testing.T, fd int) uint64 {
+	t.Helper()
+	b, err := os.ReadFile(fmt.Sprintf("/proc/self/fdinfo/%d", fd))
+	if err != nil {
+		t.Fatalf("read fdinfo for fd %d: %v", fd, err)
+	}
+	for _, line := range strings.Split(string(b), "\n") {
+		f := strings.Fields(line)
+		if len(f) == 2 && f[0] == "flags:" {
+			v, err := strconv.ParseUint(f[1], 8, 64)
+			if err != nil {
+				t.Fatalf("parse fdinfo flags %q: %v", f[1], err)
+			}
+			return v
+		}
+	}
+	t.Fatalf("no flags line in fdinfo for fd %d", fd)
+	return 0
+}
+
+// TestW6dDeviceFdIsCloexecNonblock asserts the wrapped device fd carries
+// O_CLOEXEC (so no `ip`/hook child inherits the plaintext packet device) and
+// O_NONBLOCK (so the Go runtime poller owns it and Close wakes a blocked read).
+func TestW6dDeviceFdIsCloexecNonblock(t *testing.T) {
+	dev := openReal(t, "bwr-flags")
+	flags := fdOpenFlags(t, int(dev.file.Fd()))
+	if flags&uint64(syscall.O_CLOEXEC) == 0 {
+		t.Errorf("device fd flags = %#o, missing O_CLOEXEC (%#o)", flags, syscall.O_CLOEXEC)
+	}
+	if flags&uint64(syscall.O_NONBLOCK) == 0 {
+		t.Errorf("device fd flags = %#o, missing O_NONBLOCK (%#o)", flags, syscall.O_NONBLOCK)
+	}
+}
+
+// childFdIdentity is one (st_dev, st_ino) identity plus the path a child
+// reported it at, from `stat -L` (which dereferences the /proc/self/fd
+// symlink, so the identity is the TARGET file's, not procfs').
+type childFdIdentity struct {
+	path     string
+	dev, ino uint64
+}
+
+// childFdIdentities enumerates every descriptor of a freshly forked child of
+// the test process (with extra fds passed through ExtraFiles) and returns
+// each one's target identity.
+func childFdIdentities(t *testing.T, extraFiles []*os.File) []childFdIdentity {
+	t.Helper()
+	if _, err := exec.LookPath("stat"); err != nil {
+		t.Skipf("stat(1) unavailable, cannot compare descriptor targets: %v", err)
+	}
+	// `exit 0` because the loop's status is the LAST stat's status, and an
+	// entry the glob saw can be gone by the time stat runs (transient fds of
+	// the shell itself); a missing line only matters for the identity we
+	// grep for, and those (pipes 0-2, the ExtraFiles copy at 3) are stable
+	// for the child's whole life.
+	c := exec.Command("sh", "-c", `for f in /proc/self/fd/*; do stat -L -c "%n %d %i" "$f" 2>/dev/null; done; exit 0`)
+	c.ExtraFiles = extraFiles
+	out, err := c.Output()
+	if err != nil {
+		t.Fatalf("enumerate child fd identities: %v", err)
+	}
+	var got []childFdIdentity
+	for _, line := range strings.Split(string(out), "\n") {
+		f := strings.Fields(line)
+		if len(f) != 3 {
+			continue
+		}
+		dev, err1 := strconv.ParseUint(f[1], 10, 64)
+		ino, err2 := strconv.ParseUint(f[2], 10, 64)
+		if err1 != nil || err2 != nil {
+			continue // unparseable identity: not in our inode space
+		}
+		got = append(got, childFdIdentity{path: f[0], dev: dev, ino: ino})
+	}
+	if len(got) == 0 {
+		t.Fatalf("child reported no stat-able fds (output: %q)", out)
+	}
+	return got
+}
+
+// fdTargetIdentity is the (st_dev, st_ino) identity of the file an fd of
+// THIS process points at — the identity the child comparison uses.
+func fdTargetIdentity(t *testing.T, fd int) (dev, ino uint64) {
+	t.Helper()
+	fi, err := os.Stat(fmt.Sprintf("/proc/self/fd/%d", fd))
+	if err != nil {
+		t.Fatalf("stat target of fd %d: %v", fd, err)
+	}
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	if !ok {
+		t.Fatalf("fd %d: metadata carries no Stat_t", fd)
+	}
+	return uint64(st.Dev), st.Ino
+}
+
+// TestW6dDeviceFdNotInheritedByChild (rewritten by X5, L4-18) proves the
+// O_CLOEXEC bit end to end by descriptor TARGET identity (st_dev, st_ino),
+// not fd number: numbers are recycled the moment CLOEXEC does its job, so
+// the historic number-based check reported an unrelated inherited pipe as a
+// leak. Observation gate for the detector itself: a deliberately
+// CLOEXEC-free duplicate handed over through ExtraFiles — real inheritance
+// — MUST be found by the same identity comparison.
+func TestW6dDeviceFdNotInheritedByChild(t *testing.T) {
+	dev := openReal(t, "bwr-inherit")
+	fd := int(dev.file.Fd())
+
+	// Positive control: dup(2) never sets CLOEXEC — set it explicitly on the
+	// parent-side copy so it is NOT inherited itself — and hand the fd to
+	// exec.Cmd through ExtraFiles, which the child receives close-on-exec
+	// CLEARED (documented ExtraFiles semantics). Exactly one child entry
+	// must therefore carry the device identity: the ExtraFiles copy. The
+	// device fd's own entry is what a CLOEXEC failure would add.
+	inherited, err := syscall.Dup(fd)
+	if err != nil {
+		t.Fatalf("dup device fd: %v", err)
+	}
+	defer func() { _ = syscall.Close(inherited) }()
+	if _, _, e := syscall.RawSyscall(syscall.SYS_FCNTL, uintptr(inherited), uintptr(syscall.F_SETFD), uintptr(syscall.FD_CLOEXEC)); e != 0 {
+		t.Fatalf("set CLOEXEC on parent-side dup: %v", e)
+	}
+
+	identities := childFdIdentities(t, []*os.File{os.NewFile(uintptr(inherited), "dup-device")})
+
+	dev_, ino := fdTargetIdentity(t, fd)
+	hits := 0
+	for _, id := range identities {
+		if id.dev == dev_ && id.ino == ino {
+			hits++
+		}
+	}
+	if hits == 0 {
+		t.Errorf("detector blind: the deliberately-inherited ExtraFiles dup of the device (dev %d ino %d) was not found in the child", dev_, ino)
+	}
+	if hits > 1 {
+		t.Errorf("device (dev %d ino %d) appears %d times in child, want 1 (the ExtraFiles copy only): the device fd itself leaked past O_CLOEXEC", dev_, ino, hits)
+	}
+}
+
+// TestW6dCloseWakesBlockedRead parks a Read in the poller with no traffic
+// pending, then Closes from another goroutine and asserts the Read wakes inside
+// the read window. This is the "Close can't race an in-flight syscall onto a
+// recycled fd and blocked reads wake on close" half of M12; the -race detector
+// (run with -count=100) covers the concurrency.
+func TestW6dCloseWakesBlockedRead(t *testing.T) {
+	dev := openReal(t, "bwr-rdclose")
+
+	woken := make(chan error, 1)
+	go func() {
+		_, err := dev.Read(make([]byte, 65535))
+		woken <- err
+	}()
+	// Give the reader time to enter the poller before Close runs.
+	time.Sleep(50 * time.Millisecond)
+
+	start := time.Now()
+	if err := dev.Close(); err != nil {
+		t.Logf("Close returned: %v", err)
+	}
+	select {
+	case err := <-woken:
+		if err == nil {
+			t.Errorf("blocked Read returned no error after Close")
+		}
+		if elapsed := time.Since(start); elapsed > readWindow {
+			t.Errorf("Read woke after %s, want within %s", elapsed, readWindow)
+		}
+	case <-time.After(readWindow):
+		t.Fatalf("blocked Read did not wake within %s of Close", readWindow)
+	}
+}
+
+// X3 (L4-1, L4-9): interface identity and split teardown.
+//
+//   - Close must delete the link THIS handle opened, never a same-name
+//     replacement created after it (netns test).
+//   - StopIO must wake the pumps while keeping the interface alive until
+//     Close destroys it (rooted device test).
+//
+// Both tests compile against the pre-X3 tree so each is a behavior red, not
+// a compile red: the identity test only uses Open/Close and sysfs, and the
+// StopIO test reaches the method through an inline interface assertion that
+// fails (red) on a tree without StopIO.
+
+// x3NetnsEnv marks the re-executed child that runs the scenario inside a
+// fresh network namespace (unshare --net), where same-name churn is private
+// to the test.
+const x3NetnsEnv = "BURROW_X3_NETNS"
+
+// x3LinkIndex resolves a link's ifindex with `ip -o link show`, the way the
+// kernel answers it over netlink — netlink sockets follow the PROCESS
+// network namespace, so this sees the unshared child's private interfaces
+// (sysfs would not: it belongs to the mount namespace). A non-existent link
+// returns an error, which is the "link gone" signal.
+func x3LinkIndex(t *testing.T, name string) (int, error) {
+	t.Helper()
+	out, err := exec.Command("ip", "-o", "link", "show", name).Output()
+	if err != nil {
+		return 0, err
+	}
+	// Line shape: "12: bx3rep0: <POINTOPOINT,...> mtu 1500 ..."
+	i := strings.Index(string(out), ":")
+	if i <= 0 {
+		return 0, errors.New("unparsable ip output: " + string(out))
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(string(out[:i])))
+	if err != nil {
+		return 0, err
+	}
+	return n, nil
+}
+
+// x3OpenX opens a device applying the shared root gate, WITHOUT registering a
+// cleanup close: these tests control Close explicitly because Close is the
+// behavior under test. A best-effort Close still runs via t.Cleanup so a
+// failed assertion does not strand an interface.
+func x3OpenX(t *testing.T, name string) *Device {
+	t.Helper()
+	dev, err := Open(name)
+	if err != nil {
+		switch rootAxisAction(err, os.Geteuid() == 0, requireRootRequested()) {
+		case "skip":
+			t.Skipf("TUN device unavailable here: %v", err)
+		case "fail":
+			if requireRootRequested() {
+				t.Fatalf("%s=1 but the root axis could not run: Open(%q): %v", rootAxisEnv, name, err)
+			}
+			t.Fatalf("Open(%q): %v", name, err)
+		}
+	}
+	t.Cleanup(func() { _ = dev.Close() })
+	return dev
+}
+
+func TestX3CloseDeletesOwnLinkNotSameNameReplacement(t *testing.T) {
+	if os.Getenv(x3NetnsEnv) == "1" {
+		x3RunNetnsIdentityScenario(t)
+		return
+	}
+	if os.Geteuid() != 0 {
+		if requireRootRequested() {
+			t.Fatalf("%s=1 but the netns identity test is not running as root (it must run under sudo)", rootAxisEnv)
+		}
+		t.Skip("same-name replacement test needs root to unshare a network namespace")
+	}
+	if _, err := exec.LookPath("unshare"); err != nil {
+		if requireRootRequested() {
+			t.Fatalf("%s=1 but unshare is unavailable, the netns identity test cannot run: %v", rootAxisEnv, err)
+		}
+		t.Skipf("no unshare binary: %v", err)
+	}
+	cmd := exec.Command("unshare", "--net", os.Args[0],
+		"-test.run", "^"+t.Name()+"$", "-test.count", "1", "-test.timeout", "60s")
+	cmd.Env = append(os.Environ(), x3NetnsEnv+"=1")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("netns child failed: %v\n%s", err, out)
+	}
+	t.Logf("netns child passed:\n%s", out)
+}
+
+// x3RunNetnsIdentityScenario is the AC-X3 clause-1 scenario: open a device,
+// have its interface deleted from underneath it and the name reused by a new
+// link, then Close the original handle. The replacement must survive.
+func x3RunNetnsIdentityScenario(t *testing.T) {
+	const name = "bx3rep0"
+	d1 := x3OpenX(t, name)
+	idx1, err := x3LinkIndex(t, name)
+	if err != nil {
+		t.Fatalf("first device link missing: %v", err)
+	}
+
+	// Delete d1's link out from under the handle, then bind the name to a
+	// fresh interface: same name, different identity.
+	mustNetCmd(t, "link", "del", name)
+	d2 := x3OpenX(t, name)
+	idx2, err := x3LinkIndex(t, name)
+	if err != nil {
+		t.Fatalf("replacement link missing: %v", err)
+	}
+	if idx2 == idx1 {
+		t.Fatalf("replacement reused ifindex %d; test cannot tell the links apart", idx1)
+	}
+
+	// Closing the original handle must destroy ITS link (already gone: that
+	// is success) and leave the replacement alone.
+	if err := d1.Close(); err != nil {
+		t.Fatalf("Close of the original handle: %v", err)
+	}
+	if got, err := x3LinkIndex(t, name); err != nil || got != idx2 {
+		t.Fatalf("same-name replacement did not survive Close of the old handle: index=%d err=%v, want %d", got, err, idx2)
+	}
+
+	// The replacement's own handle still destroys its link.
+	if err := d2.Close(); err != nil {
+		t.Fatalf("Close of the replacement handle: %v", err)
+	}
+	if _, err := x3LinkIndex(t, name); err == nil {
+		t.Fatalf("replacement link survived its own Close: still present")
+	}
+}
+
+func TestX3StopIOStopsPacketsButKeepsInterface(t *testing.T) {
+	const name = "bx3io0"
+	dev := x3OpenX(t, name)
+
+	// Inline interface: on a tree without StopIO the assertion itself is the
+	// failure (behavioral red, file still compiles).
+	s, ok := interface{}(dev).(interface{ StopIO() error })
+	if !ok {
+		t.Fatal("*tun.Device has no StopIO: packet I/O cannot stop while the interface lives")
+	}
+
+	if _, err := x3LinkIndex(t, name); err != nil {
+		t.Fatalf("fresh device link missing: %v", err)
+	}
+	if err := s.StopIO(); err != nil {
+		t.Fatalf("StopIO: %v", err)
+	}
+	// The interface, its identity, and the sysfs entry are still there for a
+	// --down-cmd hook to act on.
+	if _, err := x3LinkIndex(t, name); err != nil {
+		t.Fatalf("StopIO destroyed the interface: %v", err)
+	}
+	// And packet I/O is over: a Read returns the closed-device error rather
+	// than parking forever.
+	p := make([]byte, 64)
+	if n, err := dev.Read(p); err == nil {
+		t.Fatalf("Read after StopIO returned %d bytes with nil error, want closed-device error", n)
+	}
+	if err := dev.Close(); err != nil {
+		t.Fatalf("Close after StopIO: %v", err)
+	}
+	if _, err := x3LinkIndex(t, name); err == nil {
+		t.Fatalf("Close did not destroy the held interface: still present")
+	}
+}
+
+// X5: the StopIO keeper is the one descriptor X3 added to
+// the device's fd set, and the M12 rule is that NO burrow descriptor may
+// reach a hook child. It is created with F_DUPFD_CLOEXEC; this asserts the
+// flag directly and the no-inheritance end-to-end by descriptor IDENTITY,
+// the same method L4-18 prescribes (numbers are recycled, identities are
+// not). Root-gated exactly like the rest of the real-device suite.
+
+// TestX5KeeperFdNotInheritedByChild opens a real device, splits it with
+// StopIO, and proves the keeper fd (a) carries O_CLOEXEC in its own fdinfo
+// and (b) is absent from a forked child's fd table by identity.
+// Observation gate: a CLOEXEC-free dup handed to the child through
+// ExtraFiles — real inheritance — MUST be found by the same scan, and its
+// parent-side copy is CLOEXEC'd so the child's expected keeper-identity
+// count is exactly one; the keeper leaking through exec would make it two.
+func TestX5KeeperFdNotInheritedByChild(t *testing.T) {
+	dev := openReal(t, "b5x-keeper")
+	if err := dev.StopIO(); err != nil {
+		t.Fatalf("StopIO: %v", err)
+	}
+	dev.mu.Lock()
+	keeper := dev.keeper
+	dev.mu.Unlock()
+	if keeper < 0 {
+		t.Skipf("StopIO degraded to destroy here (no keeper): %v", dev.Close())
+	}
+
+	if flags := fdOpenFlags(t, keeper); flags&uint64(syscall.O_CLOEXEC) == 0 {
+		t.Errorf("keeper fd flags = %#o, missing O_CLOEXEC (%#o)", flags, syscall.O_CLOEXEC)
+	}
+
+	inherited, err := syscall.Dup(keeper)
+	if err != nil {
+		t.Fatalf("dup keeper fd: %v", err)
+	}
+	defer func() { _ = syscall.Close(inherited) }()
+	if _, _, e := syscall.RawSyscall(syscall.SYS_FCNTL, uintptr(inherited), uintptr(syscall.F_SETFD), uintptr(syscall.FD_CLOEXEC)); e != 0 {
+		t.Fatalf("set CLOEXEC on parent-side dup: %v", e)
+	}
+
+	identities := childFdIdentities(t, []*os.File{os.NewFile(uintptr(inherited), "dup-keeper")})
+
+	kdev, kino := fdTargetIdentity(t, keeper)
+	hits := 0
+	for _, id := range identities {
+		if id.dev == kdev && id.ino == kino {
+			hits++
+		}
+	}
+	if hits == 0 {
+		t.Errorf("detector blind: the ExtraFiles dup of the keeper (dev %d ino %d) was not found in the child", kdev, kino)
+	}
+	if hits > 1 {
+		t.Errorf("keeper identity appears %d times in child, want 1 (the ExtraFiles copy only): the keeper itself leaked past O_CLOEXEC", hits)
+	}
 }

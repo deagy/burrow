@@ -29,7 +29,7 @@ import (
 //
 // The seven values are derived and verified from the curve equation, not
 // copied from memory: TestSmallOrderBlocklistDerivation in
-// cmd/burrow/pubkey_xfix_test.go enumerates the 8-torsion with math/big
+// cmd/burrow/pubkey_test.go enumerates the 8-torsion with math/big
 // (affine group law over p = 2^255 - 19, d = -121665/121666) and asserts
 // that every blocked masked y has order <= 8, that every encoding of every
 // enumerated small-order point is blocked, and that sampled real public

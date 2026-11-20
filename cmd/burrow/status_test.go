@@ -1,19 +1,12 @@
 package main
 
-// status_test.go is the Phase T (T-T01/T-T02) test surface: the status socket
-// lifecycle, the pinned JSON document, the `burrow status` CLI rendering and
-// error paths, the daemon wiring (flag, conf key, live-session tracker, close-
-// line duration), and the end-to-end loopback flows.
-//
-// Ports come from the Phase T range 20600-20699 (reserveAddr(t, phaseTBase));
-// every socket lives under t.TempDir().
-
 import (
 	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -28,6 +21,14 @@ import (
 	"github.com/deagy/burrow/daemon"
 	"github.com/deagy/burrow/packet"
 )
+
+// status_test.go is the Phase T (T-T01/T-T02) test surface: the status socket
+// lifecycle, the pinned JSON document, the `burrow status` CLI rendering and
+// error paths, the daemon wiring (flag, conf key, live-session tracker, close-
+// line duration), and the end-to-end loopback flows.
+//
+// Ports come from the Phase T range 20600-20699 (reserveAddr(t, phaseTBase));
+// every socket lives under t.TempDir().
 
 // statusSocketPath returns a socket path under the test's temp dir, short
 // enough for sun_path so a long-path failure cannot be mistaken for the case
@@ -1200,5 +1201,65 @@ func TestStatusConfPathSocket(t *testing.T) {
 		if _, err := os.Stat(sock); !os.IsNotExist(err) {
 			t.Errorf("dry-run bound a status socket: %v", err)
 		}
+	})
+}
+
+// TestStatusShortReadIsNotReachability is the U7 status bullet: when the
+// document read breaks after the daemon was reached, the error names the
+// short read, not the (successful) connect.
+func TestStatusShortReadIsNotReachability(t *testing.T) {
+	boom := errors.New("connection reset by peer")
+	_, err := readDocumentFrom(io.MultiReader(strings.NewReader(`{"version":1,"the-do`), errReader{boom}), "/run/burrow/status.sock")
+	if err == nil {
+		t.Fatal("readDocumentFrom accepted a truncated document")
+	}
+	wantPrefix := `status: short read from /run/burrow/status.sock: `
+	if !strings.HasPrefix(err.Error(), wantPrefix) {
+		t.Errorf("err = %q, want prefix %q", err, wantPrefix)
+	}
+	if !errors.Is(err, boom) {
+		t.Errorf("the read failure must stay wrapped: %v", err)
+	}
+	if strings.Contains(err.Error(), "cannot reach daemon") {
+		t.Errorf("a mid-document failure must not blame reachability: %v", err)
+	}
+}
+
+// errReader yields its content then fails.
+type errReader struct{ err error }
+
+func (r errReader) Read(p []byte) (int, error) { return 0, r.err }
+
+// TestW6cStatusSocketRefusesNonSocket pins the new refusal: a regular file at
+// the configured status path is left untouched and the bind fails with the named
+// sentinel, while a stale SOCKET from a dead listener is still replaced.
+func TestW6cStatusSocketRefusesNonSocket(t *testing.T) {
+	t.Run("regular file refused and preserved", func(t *testing.T) {
+		sock := statusSocketPath(t, "ring-file.sock")
+		if err := os.WriteFile(sock, []byte("do not delete me"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_, err := serveStatusSocket(context.Background(), sock, cannedStatusSnapshot, nil)
+		if !errors.Is(err, ErrStatusSocketNotSocket) {
+			t.Fatalf("err = %v, want errors.Is(..., ErrStatusSocketNotSocket)", err)
+		}
+		b, rerr := os.ReadFile(sock)
+		if rerr != nil || string(b) != "do not delete me" {
+			t.Errorf("regular file at the status path was not preserved: content=%q err=%v", b, rerr)
+		}
+	})
+
+	t.Run("stale socket still replaced", func(t *testing.T) {
+		sock := statusSocketPath(t, "ring-sock.sock")
+		ln, err := net.Listen("unix", sock)
+		if err != nil {
+			t.Fatalf("listen: %v", err)
+		}
+		_ = ln.Close() // leaves a stale socket file with nothing accepting
+		shutdown, err := serveStatusSocket(context.Background(), sock, cannedStatusSnapshot, nil)
+		if err != nil {
+			t.Fatalf("bind over a stale socket must still succeed: %v", err)
+		}
+		shutdown()
 	})
 }

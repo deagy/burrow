@@ -12,6 +12,8 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
+	"io"
 	"math/big"
 	"net"
 	"net/http"
@@ -614,4 +616,784 @@ func writePEM(t *testing.T, path, blockType string, der []byte) {
 	if err := os.WriteFile(path, block, 0o600); err != nil {
 		t.Fatalf("write %s: %v", path, err)
 	}
+}
+
+// TestX6HTTPSRequiresPinnedCA pins the three-state CA policy (L2-5): an
+// https endpoint either pins its CA (CAFile) or opts into the operating
+// system trust store explicitly (SystemRoots). Before this, an empty CAFile
+// silently meant system roots, so an on-path attacker holding any system-CA
+// certificate for the KME hostname could serve key material while the
+// documentation said the CA file pins the KME.
+func TestX6HTTPSRequiresPinnedCA(t *testing.T) {
+	dir := t.TempDir()
+	mat := writeTestMaterial(t, dir)
+	const refusal = "etsi: an https base url requires CAFile to pin the KME certificate authority; " +
+		"set SystemRoots to trust the operating system trust store"
+
+	t.Run("https without CAFile or SystemRoots is refused", func(t *testing.T) {
+		_, err := New(Config{
+			BaseURL:  "https://kme.invalid",
+			PeerSAE:  testPeerSAE,
+			CertFile: mat.clientCert,
+			KeyFile:  mat.clientKey,
+		})
+		if err == nil || err.Error() != refusal {
+			t.Fatalf("New without a pinned CA = %v, want exactly %q", err, refusal)
+		}
+	})
+
+	t.Run("https with CAFile pins", func(t *testing.T) {
+		if _, err := New(Config{
+			BaseURL:  "https://kme.invalid",
+			PeerSAE:  testPeerSAE,
+			CAFile:   mat.caPath,
+			CertFile: mat.clientCert,
+			KeyFile:  mat.clientKey,
+		}); err != nil {
+			t.Fatalf("New with a pinned CA: %v", err)
+		}
+	})
+
+	t.Run("https with the SystemRoots opt-in is allowed", func(t *testing.T) {
+		if _, err := New(Config{
+			BaseURL:     "https://kme.invalid",
+			PeerSAE:     testPeerSAE,
+			SystemRoots: true,
+			CertFile:    mat.clientCert,
+			KeyFile:     mat.clientKey,
+		}); err != nil {
+			t.Fatalf("New with the SystemRoots opt-in: %v", err)
+		}
+	})
+
+	t.Run("a named CA file is still read even with the opt-in", func(t *testing.T) {
+		_, err := New(Config{
+			BaseURL:     "https://kme.invalid",
+			PeerSAE:     testPeerSAE,
+			CAFile:      dir + "/no-such-ca.pem",
+			SystemRoots: true,
+			CertFile:    mat.clientCert,
+			KeyFile:     mat.clientKey,
+		})
+		if err == nil || !strings.Contains(err.Error(), "read ca file") {
+			t.Errorf("New with SystemRoots and a missing CAFile = %v, want the CA read failure", err)
+		}
+	})
+
+	t.Run("the mutual TLS pair requirement survives the CA gate", func(t *testing.T) {
+		_, err := New(Config{
+			BaseURL:     "https://kme.invalid",
+			PeerSAE:     testPeerSAE,
+			SystemRoots: true,
+		})
+		if err == nil || strings.Contains(err.Error(), "requires CAFile") {
+			t.Errorf("https without a client pair under SystemRoots = %v, want the client-pair refusal", err)
+		}
+	})
+}
+
+// TestKMEErrorBodyContributesNoText is the W5b pin, replacing the U7 behaviour
+// that spliced a capped, sanitised slice of the KME error body into the error:
+// a hostile body can now contribute nothing at all.
+//
+// The body here is deliberately 500 bytes of printable text carrying a marker
+// that must not appear anywhere in the error. A body that reaches the message
+// would put KME-chosen words into a log line, the terminal, and the evidence
+// record, which is the finding this closes.
+func TestKMEErrorBodyContributesNoText(t *testing.T) {
+	const marker = "SYNTHETIC-SECRET-MARKER"
+	hostile := marker + " " + strings.Repeat("x", 500-len(marker)-1)
+	if len(hostile) != 500 {
+		t.Fatalf("test body is %d bytes, want 500", len(hostile))
+	}
+	kme := newMockKME(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = io.WriteString(w, hostile)
+	})
+
+	_, _, err := kme.RequestKey(context.Background())
+	if err == nil {
+		t.Fatal("RequestKey accepted a 500 from the KME")
+	}
+	msg := err.Error()
+	if want := "etsi: request key: qkd: KME 500 Internal Server Error"; msg != want {
+		t.Fatalf("err = %q, want exactly %q", msg, want)
+	}
+	if strings.Contains(msg, marker) {
+		t.Errorf("error quotes the kme body: %q", msg)
+	}
+	if strings.Contains(msg, "xxxx") {
+		t.Errorf("error quotes the kme body: %q", msg)
+	}
+}
+
+// TestKMEErrorBodyJSONFieldsContributeNoText covers the shape a real KME
+// actually answers with: a JSON problem document whose free-text fields are
+// KME-controlled, so they contribute nothing either. Only the numeric
+// diagnostic code is recognized.
+func TestKMEErrorBodyJSONFieldsContributeNoText(t *testing.T) {
+	kme := newMockKME(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = io.WriteString(w, `{"responseCode":403,"responseDescription":"no key for you","diagnostic":"peer unknown"}`)
+	})
+
+	_, err := kme.FetchKey(context.Background(), testKeyID)
+	if err == nil {
+		t.Fatal("FetchKey accepted a 403 from the KME")
+	}
+	msg := err.Error()
+	if want := "etsi: fetch key: qkd: KME 403 Forbidden: response code 403"; msg != want {
+		t.Fatalf("err = %q, want %q", msg, want)
+	}
+}
+
+// TestKMEErrorDiagnosticCodeIsStrict pins what counts as a recognized code: a
+// JSON number in the HTTP status range. Anything else — a string, a number out
+// of range, a body that does not parse as the recognized shape, or a body over
+// the read cap — contributes no text.
+func TestKMEErrorDiagnosticCodeIsStrict(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+		code int
+		ok   bool
+	}{
+		{name: "number in range", body: `{"responseCode":404}`, code: 404, ok: true},
+		{name: "other fields ignored", body: `{"responseDescription":"boom","responseCode":429,"diagnostic":"x"}`, code: 429, ok: true},
+		{name: "no code", body: `{"responseDescription":"boom"}`},
+		{name: "code is a string", body: `{"responseCode":"500"}`},
+		{name: "code below the status range", body: `{"responseCode":7}`},
+		{name: "code above the status range", body: `{"responseCode":999999}`},
+		{name: "code is null", body: `{"responseCode":null}`},
+		{name: "code is nested", body: `{"diagnostic":{"code":503}}`},
+		{name: "not json", body: "kme says no"},
+		{name: "empty", body: ""},
+		{name: "truncated by the read cap", body: `{"responseCode":503,"padding":"` + strings.Repeat("y", kmeErrorBodyMax) + `"}`},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := kmeDiagnosticCode(strings.NewReader(tc.body))
+			if ok != tc.ok {
+				t.Fatalf("ok = %v, want %v (code %d)", ok, tc.ok, got)
+			}
+			if ok && got != tc.code {
+				t.Errorf("code = %d, want %d", got, tc.code)
+			}
+		})
+	}
+}
+
+// TestKMEEmptyErrorBodyStopsAtStatus pins the no-body shape: nothing is
+// invented when the KME says nothing.
+func TestKMEEmptyErrorBodyStopsAtStatus(t *testing.T) {
+	kme := newMockKME(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	})
+	_, err := kme.FetchKey(context.Background(), testKeyID)
+	if err == nil {
+		t.Fatal("FetchKey accepted a 503 from the KME")
+	}
+	if want := "etsi: fetch key: qkd: KME 503 Service Unavailable"; err.Error() != want {
+		t.Errorf("err = %q, want %q", err, want)
+	}
+}
+
+// TestNonUUIDKeyIDIsNamedAndDoesNotQuote is the W5b half that covers the key
+// ID: a KME that answers with a key ID that is not a UUID fails with a named
+// protocol error, and the offending value — a KME-controlled string — is not
+// quoted back at the caller.
+func TestNonUUIDKeyIDIsNamedAndDoesNotQuote(t *testing.T) {
+	const hostileID = `../../etc/passwd fake log line`
+	for _, op := range []string{"request", "fetch"} {
+		t.Run(op, func(t *testing.T) {
+			kme := newMockKME(t, func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.WriteString(w, `{"keys":[{"key_ID":"`+hostileID+`","key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}]}`)
+			})
+			var err error
+			if op == "request" {
+				_, _, err = kme.RequestKey(context.Background())
+			} else {
+				_, err = kme.FetchKey(context.Background(), testKeyID)
+			}
+			if err == nil {
+				t.Fatal("a non-uuid key id was accepted")
+			}
+			if !errors.Is(err, ErrKeyID) {
+				t.Errorf("err = %v, want errors.Is(err, etsi.ErrKeyID)", err)
+			}
+			if strings.Contains(err.Error(), "passwd") || strings.Contains(err.Error(), "fake log line") {
+				t.Errorf("error quotes the offending key id: %q", err.Error())
+			}
+			if strings.ContainsAny(err.Error(), "\n") {
+				t.Errorf("error is not one line: %q", err.Error())
+			}
+		})
+	}
+}
+
+// TestETSIInsecureHTTPGate pins the U10 build-time gate: an http:// base URL
+// is refused unless InsecureHTTP says the cleartext key transport is meant,
+// while https is unaffected.
+func TestETSIInsecureHTTPGate(t *testing.T) {
+	if _, err := New(Config{BaseURL: "http://kme.invalid", PeerSAE: testPeerSAE}); err == nil ||
+		!strings.Contains(err.Error(), "cleartext") {
+		t.Fatalf("New(http) error = %v, want a cleartext refusal", err)
+	}
+	if _, err := New(Config{BaseURL: "http://kme.invalid", PeerSAE: testPeerSAE, InsecureHTTP: true}); err != nil {
+		t.Fatalf("New(http) with InsecureHTTP: %v", err)
+	}
+	dir := t.TempDir()
+	mat := writeTestMaterial(t, dir)
+	if _, err := New(Config{
+		BaseURL:  "https://kme.invalid",
+		PeerSAE:  testPeerSAE,
+		CAFile:   mat.caPath,
+		CertFile: mat.clientCert,
+		KeyFile:  mat.clientKey,
+	}); err != nil {
+		t.Fatalf("New(https) must not need the flag: %v", err)
+	}
+}
+
+// TestETSIRedirectPolicy pins the U10 redirect policy on the KME client: a
+// redirect that lands on http:// is refused as a cleartext downgrade unless
+// InsecureHTTP is set, and a redirect that stays on https:// is followed
+// normally.
+func TestETSIRedirectPolicy(t *testing.T) {
+	dir := t.TempDir()
+	mat := writeTestMaterial(t, dir)
+	material := bytes.Repeat([]byte{0x8D}, KeyLen)
+	pool := x509.NewCertPool()
+	pool.AddCert(mat.ca)
+	pair, err := tls.LoadX509KeyPair(mat.serverCert, mat.serverKey)
+	if err != nil {
+		t.Fatalf("load server key pair: %v", err)
+	}
+	answers := func(w http.ResponseWriter) {
+		writeKeys(w, []testKeyEntry{{
+			KeyID: testKeyID,
+			Key:   base64.StdEncoding.EncodeToString(material),
+		}})
+	}
+
+	// A cleartext KME that answers key requests over plain http.
+	plain := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		answers(w)
+	}))
+	t.Cleanup(plain.Close)
+
+	// newTLS starts an https KME driven by handler.
+	newTLS := func(t *testing.T, handler http.HandlerFunc) *httptest.Server {
+		t.Helper()
+		srv := httptest.NewUnstartedServer(handler)
+		srv.TLS = &tls.Config{
+			MinVersion:   tls.VersionTLS12,
+			Certificates: []tls.Certificate{pair},
+			ClientAuth:   tls.RequireAndVerifyClientCert,
+			ClientCAs:    pool,
+		}
+		srv.StartTLS()
+		t.Cleanup(srv.Close)
+		return srv
+	}
+
+	t.Run("https to http downgrade refused", func(t *testing.T) {
+		srv := newTLS(t, func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, plain.URL+r.URL.Path, http.StatusFound)
+		})
+		kme, err := New(Config{
+			BaseURL:  srv.URL,
+			LocalSAE: "local-sae-a",
+			PeerSAE:  testPeerSAE,
+			CAFile:   mat.caPath,
+			CertFile: mat.clientCert,
+			KeyFile:  mat.clientKey,
+			Timeout:  5 * time.Second,
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		_, _, err = kme.RequestKey(context.Background())
+		if err == nil || !strings.Contains(err.Error(), "cleartext") {
+			t.Fatalf("RequestKey error = %v, want the cleartext redirect refusal", err)
+		}
+	})
+
+	t.Run("https to http allowed with the flag", func(t *testing.T) {
+		// The flag's job is to permit the cleartext transport, and W5d binds a
+		// redirect to the authority the caller configured, so the cleartext
+		// route the flag opens is a cleartext client that hops inside its own
+		// authority rather than a TLS client dropped onto a different host.
+		var plainURL string
+		plainHome := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Query().Get("hop") == "1" {
+				answers(w)
+				return
+			}
+			http.Redirect(w, r, plainURL+r.URL.Path+"?hop=1", http.StatusTemporaryRedirect)
+		}))
+		t.Cleanup(plainHome.Close)
+		plainURL = plainHome.URL
+
+		kme, err := New(Config{
+			BaseURL:      plainHome.URL,
+			LocalSAE:     "local-sae-a",
+			PeerSAE:      testPeerSAE,
+			Timeout:      5 * time.Second,
+			InsecureHTTP: true,
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		got, keyID, err := kme.RequestKey(context.Background())
+		if err != nil {
+			t.Fatalf("RequestKey with InsecureHTTP: %v", err)
+		}
+		if keyID != testKeyID || !bytes.Equal(got, material) {
+			t.Fatalf("key = %q %x, want %q %x", keyID, got, testKeyID, material)
+		}
+	})
+
+	t.Run("a cleartext redirect on the configured authority honors the same flag", func(t *testing.T) {
+		home, err := url.Parse("https://kme.invalid")
+		if err != nil {
+			t.Fatalf("parse home: %v", err)
+		}
+		via, err := http.NewRequest(http.MethodPost, "https://kme.invalid/api/v1/keys/peer-sae-b/enc_keys", nil)
+		if err != nil {
+			t.Fatalf("build via request: %v", err)
+		}
+		next, err := http.NewRequest(http.MethodPost, "http://kme.invalid/api/v1/keys/peer-sae-b/enc_keys", nil)
+		if err != nil {
+			t.Fatalf("build redirect request: %v", err)
+		}
+		if err := redirectPolicy(false, home)(next, []*http.Request{via}); err == nil || !strings.Contains(err.Error(), "cleartext") {
+			t.Errorf("a cleartext redirect without the flag: %v, want the cleartext refusal", err)
+		}
+		if err := redirectPolicy(true, home)(next, []*http.Request{via}); err != nil {
+			t.Errorf("a cleartext redirect with the flag: %v, want it allowed", err)
+		}
+	})
+
+	t.Run("same-scheme redirect followed", func(t *testing.T) {
+		var srvURL string
+		srv := newTLS(t, func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Query().Get("hop") == "1" {
+				answers(w)
+				return
+			}
+			// 307 keeps the method: the mint route is a POST, and W5d refuses a
+			// redirect that would quietly turn it into a GET.
+			http.Redirect(w, r, srvURL+r.URL.Path+"?hop=1", http.StatusTemporaryRedirect)
+		})
+		srvURL = srv.URL
+		kme, err := New(Config{
+			BaseURL:  srv.URL,
+			LocalSAE: "local-sae-a",
+			PeerSAE:  testPeerSAE,
+			CAFile:   mat.caPath,
+			CertFile: mat.clientCert,
+			KeyFile:  mat.clientKey,
+			Timeout:  5 * time.Second,
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		got, keyID, err := kme.RequestKey(context.Background())
+		if err != nil {
+			t.Fatalf("RequestKey across an https-to-https redirect: %v", err)
+		}
+		if keyID != testKeyID || !bytes.Equal(got, material) {
+			t.Fatalf("key = %q %x, want %q %x", keyID, got, testKeyID, material)
+		}
+	})
+
+	t.Run("a 302 on the mint route is refused", func(t *testing.T) {
+		var srvURL string
+		srv := newTLS(t, func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, srvURL+r.URL.Path+"?hop=1", http.StatusFound)
+		})
+		srvURL = srv.URL
+		kme, err := New(Config{
+			BaseURL:  srv.URL,
+			LocalSAE: "local-sae-a",
+			PeerSAE:  testPeerSAE,
+			CAFile:   mat.caPath,
+			CertFile: mat.clientCert,
+			KeyFile:  mat.clientKey,
+			Timeout:  5 * time.Second,
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		if _, _, err := kme.RequestKey(context.Background()); err == nil || !strings.Contains(err.Error(), "into a get") {
+			t.Fatalf("RequestKey across a POST-to-GET redirect = %v, want the method refusal", err)
+		}
+	})
+}
+
+// TestLocalSAEComesFromTheClientCertificate is the W5c pin for the local
+// identity: with no LocalSAE configured, the client takes it from the CN of the
+// certificate it authenticates with, so the name in an evidence record is the
+// name the KME actually saw.
+func TestLocalSAEComesFromTheClientCertificate(t *testing.T) {
+	dir := t.TempDir()
+	mat := writeTestMaterial(t, dir)
+
+	kme, err := New(Config{
+		BaseURL:  "https://kme.invalid",
+		PeerSAE:  testPeerSAE,
+		CAFile:   mat.caPath,
+		CertFile: mat.clientCert,
+		KeyFile:  mat.clientKey,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if got, want := kme.LocalSAE(), "local-sae-a"; got != want {
+		t.Errorf("LocalSAE() = %q, want the client certificate cn %q", got, want)
+	}
+}
+
+// TestLocalSAEConflictingWithTheCertificateCN pins the other half: an explicit
+// ID that contradicts the certificate is a configuration mistake, it fails at
+// construction, and the error names both values so the operator can see which
+// one is wrong.
+func TestLocalSAEConflictingWithTheCertificateCN(t *testing.T) {
+	caPath, certPath, keyPath := writeIdentityMaterial(t, "sae-in-the-certificate")
+
+	_, err := New(Config{
+		BaseURL:  "https://kme.invalid",
+		LocalSAE: "sae-in-the-config",
+		PeerSAE:  testPeerSAE,
+		CAFile:   caPath,
+		CertFile: certPath,
+		KeyFile:  keyPath,
+	})
+	if err == nil {
+		t.Fatal("a local sae id that contradicts the client certificate was accepted")
+	}
+	for _, want := range []string{"sae-in-the-config", "sae-in-the-certificate"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("err = %q, want it to name %q", err, want)
+		}
+	}
+}
+
+// TestLocalSAEOfACertificateWithNoCommonName pins the one shape that leaves
+// this side with no name at all: a certificate whose subject carries no CN and
+// no configured ID. It fails at construction rather than recording an empty
+// identity, and an explicit ID still works, because that is the only name left.
+func TestLocalSAEOfACertificateWithNoCommonName(t *testing.T) {
+	caPath, certPath, keyPath := writeIdentityMaterial(t, "")
+
+	_, err := New(Config{
+		BaseURL:  "https://kme.invalid",
+		PeerSAE:  testPeerSAE,
+		CAFile:   caPath,
+		CertFile: certPath,
+		KeyFile:  keyPath,
+	})
+	if err == nil {
+		t.Fatal("a client with no name at all was accepted")
+	}
+	if !strings.Contains(err.Error(), "common name") {
+		t.Errorf("err = %q, want it to say the certificate carries no common name", err)
+	}
+
+	kme, err := New(Config{
+		BaseURL:  "https://kme.invalid",
+		LocalSAE: "configured-only",
+		PeerSAE:  testPeerSAE,
+		CAFile:   caPath,
+		CertFile: certPath,
+		KeyFile:  keyPath,
+	})
+	if err != nil {
+		t.Fatalf("a certificate with no cn and an explicit id: %v", err)
+	}
+	if got := kme.LocalSAE(); got != "configured-only" {
+		t.Errorf("LocalSAE() = %q, want the configured id", got)
+	}
+}
+
+// TestLocalSAEWithoutACertificateStaysAsGiven covers the lab route: on the
+// cleartext transport there is no certificate to derive an identity from, so
+// the configured ID is used exactly as the caller wrote it.
+func TestLocalSAEWithoutACertificateStaysAsGiven(t *testing.T) {
+	kme, err := New(Config{
+		BaseURL:      "http://kme.invalid",
+		LocalSAE:     "Lab-SAE-A",
+		PeerSAE:      testPeerSAE,
+		InsecureHTTP: true,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if got := kme.LocalSAE(); got != "Lab-SAE-A" {
+		t.Errorf("LocalSAE() = %q, want the configured id as given", got)
+	}
+}
+
+// TestRequestCanonicalsTheAssignedKeyID pins that the ID the caller gets back —
+// and therefore the ID that lands in a seed and an evidence record — is the
+// canonical spelling, whatever case the KME answered in.
+func TestRequestCanonicalsTheAssignedKeyID(t *testing.T) {
+	material := bytes.Repeat([]byte{0x11}, KeyLen)
+	kme := newMockKME(t, func(w http.ResponseWriter, r *http.Request) {
+		writeKeys(w, []testKeyEntry{{
+			KeyID: strings.ToUpper(testKeyID),
+			Key:   base64.StdEncoding.EncodeToString(material),
+		}})
+	})
+
+	_, keyID, err := kme.RequestKey(context.Background())
+	if err != nil {
+		t.Fatalf("RequestKey: %v", err)
+	}
+	if keyID != testKeyID {
+		t.Errorf("key id = %q, want the canonical %q", keyID, testKeyID)
+	}
+}
+
+// TestFetchAcceptsAnyCaseOfTheUUIDItAskedFor pins the fetch comparison: a KME
+// that answers in the other case is answering about the same key, because RFC
+// 9562 makes the hex fields of a UUID case-insensitive.
+func TestFetchAcceptsAnyCaseOfTheUUIDItAskedFor(t *testing.T) {
+	material := bytes.Repeat([]byte{0x22}, KeyLen)
+	kme := newMockKME(t, func(w http.ResponseWriter, r *http.Request) {
+		writeKeys(w, []testKeyEntry{{
+			KeyID: testKeyID,
+			Key:   base64.StdEncoding.EncodeToString(material),
+		}})
+	})
+
+	got, err := kme.FetchKey(context.Background(), strings.ToUpper(testKeyID))
+	if err != nil {
+		t.Fatalf("FetchKey with an upper-case key id: %v", err)
+	}
+	if !bytes.Equal(got, material) {
+		t.Errorf("material = %x, want %x", got, material)
+	}
+}
+
+// TestCanonicalKeyID pins the rule the identity discipline rests on: a
+// UUID-shaped ID is lowercased, anything else is opaque and keeps its case, so
+// the two spellings of an opaque ID stay two different IDs.
+func TestCanonicalKeyID(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{in: testKeyID, want: testKeyID},
+		{in: strings.ToUpper(testKeyID), want: testKeyID},
+		{in: "6F1C2F3E-4a5b-4C6D-8e9f-0A1B2c3d4E5f", want: testKeyID},
+		{in: "Key-From-Vendor-A", want: "Key-From-Vendor-A"},
+		{in: "key-from-vendor-a", want: "key-from-vendor-a"},
+		{in: "6f1c2f3e-4a5b-4c6d-8e9f-0a1b2c3d4e5", want: "6f1c2f3e-4a5b-4c6d-8e9f-0a1b2c3d4e5"},
+		{in: "", want: ""},
+	}
+	for _, tc := range cases {
+		if got := canonicalKeyID(tc.in); got != tc.want {
+			t.Errorf("canonicalKeyID(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
+// writeIdentityMaterial writes a CA plus one client key pair whose CN is cn,
+// and returns the three paths. A test needs this shape — a certificate with a
+// name of its own — to pin what the local SAE identity is derived from.
+func writeIdentityMaterial(t *testing.T, cn string) (caPath, certPath, keyPath string) {
+	t.Helper()
+	dir := t.TempDir()
+	caKey, ca, caDER := newTestCA(t)
+	caPath = filepath.Join(dir, "ca.pem")
+	writePEM(t, caPath, "CERTIFICATE", caDER)
+	certPath, keyPath = newTestLeaf(t, dir, "client", ca, caKey, cn, x509.ExtKeyUsageClientAuth, false)
+	return caPath, certPath, keyPath
+}
+
+// notATransport stands in for an embedding application that replaced
+// http.DefaultTransport with something that is not a *http.Transport. The
+// client used to assert the type and panic on the spot.
+type notATransport struct{}
+
+func (notATransport) RoundTrip(*http.Request) (*http.Response, error) {
+	return nil, io.ErrUnexpectedEOF
+}
+
+// TestNewSurvivesAnUnclonableDefaultTransport pins the checked assertion: with
+// no *http.Transport to clone, the client is still built — with its own
+// transport, its pinned CA, and no panic (W5d).
+func TestNewSurvivesAnUnclonableDefaultTransport(t *testing.T) {
+	saved := http.DefaultTransport
+	http.DefaultTransport = notATransport{}
+	t.Cleanup(func() { http.DefaultTransport = saved })
+
+	kme, err := New(Config{BaseURL: "http://kme.invalid", LocalSAE: "local-sae-a", PeerSAE: testPeerSAE, InsecureHTTP: true})
+	if err != nil {
+		t.Fatalf("New with an unclonable default transport: %v", err)
+	}
+	tr, ok := kme.client.Transport.(*http.Transport)
+	if !ok || tr == nil {
+		t.Fatalf("transport = %T, want the fallback *http.Transport", kme.client.Transport)
+	}
+	if tr.TLSClientConfig == nil {
+		t.Error("the fallback transport lost the pinned tls config")
+	}
+}
+
+// TestNewRefusesABaseURLWithAQueryOrFragment pins the construction guard: the
+// base is a prefix that every route is built from, and the fetch route adds its
+// own key_ID query, so a base that already carries a query or a fragment would
+// end up mangled into the middle of a request URL (W5d).
+func TestNewRefusesABaseURLWithAQueryOrFragment(t *testing.T) {
+	for _, raw := range []string{
+		"http://kme.invalid/?admin=1",
+		"http://kme.invalid/api/v1#frag",
+		"http://kme.invalid/keys?x=1/",
+	} {
+		_, err := New(Config{BaseURL: raw, LocalSAE: "local-sae-a", PeerSAE: testPeerSAE, InsecureHTTP: true})
+		if err == nil {
+			t.Errorf("New(%q) accepted a base url with a query or fragment", raw)
+			continue
+		}
+		if !strings.Contains(err.Error(), "query") && !strings.Contains(err.Error(), "fragment") {
+			t.Errorf("New(%q) err = %q, want it to name the query or the fragment", raw, err)
+		}
+	}
+
+	// A trailing slash and a plain path stay fine: the guard is about a query
+	// or fragment, not about shape.
+	if _, err := New(Config{BaseURL: "http://kme.invalid/api/v1/", LocalSAE: "local-sae-a", PeerSAE: testPeerSAE, InsecureHTTP: true}); err != nil {
+		t.Errorf("New with a path base url: %v", err)
+	}
+}
+
+// TestFetchRefusesARedirectToAnotherAuthority pins the W5d authority bound over
+// the wire: the KME is one named entity pinned by one CA, so a bounce to a
+// different host may not carry this client's certificate and key request.
+func TestFetchRefusesARedirectToAnotherAuthority(t *testing.T) {
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		t.Error("the client followed a redirect to another authority")
+	}))
+	t.Cleanup(other.Close)
+
+	home := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, other.URL+r.URL.Path, http.StatusTemporaryRedirect)
+	}))
+	t.Cleanup(home.Close)
+
+	kme, err := New(Config{BaseURL: home.URL, LocalSAE: "local-sae-a", PeerSAE: testPeerSAE, InsecureHTTP: true})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	_, err = kme.FetchKey(context.Background(), testKeyID)
+	if err == nil || !strings.Contains(err.Error(), "key management entity") {
+		t.Fatalf("FetchKey error = %v, want the authority refusal", err)
+	}
+}
+
+// TestFetchFollowsARedirectWithinTheConfiguredAuthority pins the shape that is
+// still allowed: the same host and port, a method-preserving hop.
+func TestFetchFollowsARedirectWithinTheConfiguredAuthority(t *testing.T) {
+	material := bytes.Repeat([]byte{0x33}, KeyLen)
+	var homeURL string
+	home := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("hop") == "1" {
+			writeKeys(w, []testKeyEntry{{KeyID: testKeyID, Key: base64.StdEncoding.EncodeToString(material)}})
+			return
+		}
+		http.Redirect(w, r, homeURL+r.URL.Path+"&hop=1", http.StatusTemporaryRedirect)
+	}))
+	t.Cleanup(home.Close)
+	homeURL = home.URL + "/api/v1/keys/peer-sae-b/dec_keys?key_ID="
+
+	kme, err := New(Config{BaseURL: home.URL, LocalSAE: "local-sae-a", PeerSAE: testPeerSAE, InsecureHTTP: true})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	got, err := kme.FetchKey(context.Background(), testKeyID)
+	if err != nil {
+		t.Fatalf("FetchKey across a same-authority redirect: %v", err)
+	}
+	if len(got) != KeyLen {
+		t.Errorf("material is %d bytes, want %d", len(got), KeyLen)
+	}
+}
+
+// TestRedirectPolicy pins the redirect rules directly, including the two that
+// are awkward to drive over the wire: the hop bound and the split between a
+// host and the same host on another port.
+func TestRedirectPolicy(t *testing.T) {
+	home := mustParse(t, "https://kme.invalid")
+
+	post := mustRequest(t, http.MethodPost, "https://kme.invalid/api/v1/keys/p/enc_keys")
+	get := mustRequest(t, http.MethodGet, "https://kme.invalid/api/v1/keys/p/dec_keys")
+
+	// A chain of nine hops: the tenth is still allowed, the eleventh is not.
+	nine := make([]*http.Request, 0, 10)
+	for i := 0; i < 9; i++ {
+		nine = append(nine, get)
+	}
+
+	cases := []struct {
+		name    string
+		via     []*http.Request
+		target  string
+		wantErr string
+	}{
+		{name: "same authority", via: []*http.Request{get}, target: "https://kme.invalid:443/api/v1/keys/p/dec_keys"},
+		{name: "host name case", via: []*http.Request{get}, target: "https://KME.Invalid/api/v1/keys/p/dec_keys"},
+		{name: "other host refused", via: []*http.Request{get}, target: "https://elsewhere.invalid/k", wantErr: "key management entity"},
+		{name: "other port refused", via: []*http.Request{get}, target: "https://kme.invalid:8443/k", wantErr: "key management entity"},
+		{name: "explicit default port is the same server", via: []*http.Request{get}, target: "https://user@kme.invalid:443/k"},
+		{name: "tenth hop allowed", via: nine, target: "https://kme.invalid/k"},
+		{name: "eleventh hop refused", via: append(nine, get), target: "https://kme.invalid/k", wantErr: "more than"},
+		{name: "post to get refused", via: []*http.Request{post}, target: "https://kme.invalid/api/v1/keys/p/enc_keys", wantErr: "into a get"},
+		{name: "post with method kept", via: []*http.Request{post}, target: "https://kme.invalid/api/v1/keys/p/enc_keys"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			next := mustRequest(t, http.MethodGet, tc.target)
+			if tc.name == "post with method kept" {
+				next = mustRequest(t, http.MethodPost, tc.target)
+			}
+			err := redirectPolicy(false, home)(next, tc.via)
+			switch {
+			case tc.wantErr == "" && err != nil:
+				t.Errorf("policy refused %s: %v", tc.target, err)
+			case tc.wantErr != "" && err == nil:
+				t.Errorf("policy accepted %s, want an error naming %q", tc.target, tc.wantErr)
+			case tc.wantErr != "" && !strings.Contains(err.Error(), tc.wantErr):
+				t.Errorf("err = %v, want it to name %q", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+// mustParse parses a URL or fails the test.
+func mustParse(t *testing.T, raw string) *url.URL {
+	t.Helper()
+	u, err := url.Parse(raw)
+	if err != nil {
+		t.Fatalf("parse %q: %v", raw, err)
+	}
+	return u
+}
+
+// mustRequest builds a request or fails the test.
+func mustRequest(t *testing.T, method, raw string) *http.Request {
+	t.Helper()
+	var body io.Reader
+	if method == http.MethodPost {
+		body = strings.NewReader("{}")
+	}
+	req, err := http.NewRequest(method, raw, body)
+	if err != nil {
+		t.Fatalf("build %s %s: %v", method, raw, err)
+	}
+	return req
 }

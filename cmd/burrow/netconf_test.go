@@ -237,3 +237,28 @@ func TestDryRunPrinterEmitsLinesMutatesNothing(t *testing.T) {
 		t.Fatalf("dry-run output =\n%q\nwant\n%q", got, want)
 	}
 }
+
+// TestUndoStackCountsOnlyRealFailures pins the split at the stack itself: a walk
+// where two undos hit the gone-device class and one fails for real reports one
+// counted failure and two benign, and never stops early.
+func TestUndoStackCountsOnlyRealFailures(t *testing.T) {
+	var buf bytes.Buffer
+	rec := newRecorderRunner(&buf)
+	stack := newUndoStack(rec)
+	stack.Push([]string{"ip", "addr", "del", "10.0.0.1/32", "dev", "cli0"})
+	stack.Push([]string{"ip", "route", "del", "10.0.0.0/24", "dev", "cli0"})
+	stack.Push([]string{"ip", "-6", "route", "del", "fd00::/128", "dev", "cli0"})
+
+	// LIFO order: the v6 route del, the route del, the addr del.
+	rec.queueErr(0, errGoneDevice)
+	rec.queueErr(1, errEPerm)
+	rec.queueErr(2, errGoneDevice)
+
+	failed, benign := stack.Undo()
+	if failed != 1 || benign != 2 {
+		t.Fatalf("Undo() failed,benign = %d,%d, want 1,2", failed, benign)
+	}
+	if n := rec.applyCount(); n != 3 {
+		t.Errorf("applyCount() = %d, want 3 (the walk does not stop on a benign failure)", n)
+	}
+}

@@ -14,7 +14,7 @@ import (
 	"time"
 )
 
-// listener_release_test.go holds the proof every serve suite uses that a serve
+// helpers_test.go holds the proof every serve suite uses that a serve
 // loop gave up its listener, and the port-lease registry that lets a failure
 // name the test that was holding the address.
 //

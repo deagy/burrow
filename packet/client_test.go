@@ -3,8 +3,10 @@ package packet
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"net"
+	"strings"
 	"testing"
 	"time"
 )
@@ -146,5 +148,38 @@ func readTUNPacket(t *testing.T, f *fakeTUN) []byte {
 	case <-time.After(2 * time.Second):
 		t.Fatal("timeout reading TUN packet")
 		return nil
+	}
+}
+
+// namedErrRW is a clean-ended ReadWriter whose Close fails, standing in for
+// a client TUN whose teardown fails after an otherwise normal session.
+type namedErrRW struct {
+	in  chan []byte
+	err error
+}
+
+func (r *namedErrRW) Read(p []byte) (int, error) {
+	if _, ok := <-r.in; !ok {
+		return 0, io.EOF // clean end
+	}
+	return 0, io.EOF
+}
+func (r *namedErrRW) Write(p []byte) (int, error) { return len(p), nil }
+func (r *namedErrRW) Close() error                { return r.err }
+
+// TestForwardClientReturnsCloseError is the U7 packet/client bullet: after an
+// otherwise clean end, teardown close failures are joined into the returned
+// error instead of vanishing; the clean pump result stays the primary cause
+// for errors.Is purposes when there is one.
+func TestForwardClientReturnsCloseError(t *testing.T) {
+	tunRW := &namedErrRW{in: make(chan []byte), err: errors.New("client tun boom")}
+	close(tunRW.in) // the TUN ends cleanly
+	pipeEnd, other := net.Pipe()
+	_ = other.Close() // the stream ends cleanly too
+	defer func() { _ = pipeEnd.Close() }()
+
+	err := ForwardClient(t.Context(), tunRW, NewStream(pipeEnd))
+	if err == nil || !strings.Contains(err.Error(), "client tun boom") {
+		t.Fatalf("ForwardClient error = %v, want it to carry the close failure", err)
 	}
 }

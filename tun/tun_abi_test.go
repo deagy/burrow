@@ -2,7 +2,7 @@
 
 package tun
 
-// x5_abi_test.go is the X5 ABI fixture (AC-X5, finding L4-11): it pins the
+// tun_abi_test.go is the X5 ABI fixture (AC-X5, finding L4-11): it pins the
 // per-target TUNSETIFF constant to the kernel uapi value for the arch the
 // test binary was built for, and pins the netlink message encoding to HOST
 // byte order with explicit little- and big-endian goldens. All pure

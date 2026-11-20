@@ -964,34 +964,6 @@ func TestAEADTamper(t *testing.T) {
 	}
 }
 
-// TestEOFAfterData verifies Close() delivers io.EOF to the peer after all data.
-func TestEOFAfterData(t *testing.T) {
-	c1, c2 := newPair(t, "plain")
-	handshake(t, c1, c2)
-
-	pt := []byte("data before close")
-	done := make(chan error, 1)
-	go func() {
-		_, werr := c1.Write(pt)
-		cerr := c1.Close()
-		done <- errors.Join(werr, cerr)
-	}()
-
-	buf := make([]byte, len(pt))
-	if _, err := io.ReadFull(c2, buf); err != nil {
-		t.Fatalf("read data: %v", err)
-	}
-	if !bytes.Equal(buf, pt) {
-		t.Fatalf("data mismatch: %q", buf)
-	}
-	if _, err := c2.Read(make([]byte, 1)); err != io.EOF {
-		t.Fatalf("expected io.EOF after data, got %v", err)
-	}
-	if err := <-done; err != nil {
-		t.Fatalf("close: %v", err)
-	}
-}
-
 // TestEOFDistinctFromEmpty verifies an EOF frame is distinguishable from an
 // empty DATA frame.
 func TestEOFDistinctFromEmpty(t *testing.T) {

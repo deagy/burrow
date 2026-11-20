@@ -2,6 +2,17 @@
 
 package main
 
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"net"
+	"os"
+	"strings"
+	"syscall"
+	"testing"
+)
+
 // X3 (L3-13): status-socket ownership. Overlapping start/stop must never
 // unlink a live socket:
 //
@@ -14,17 +25,6 @@ package main
 //     about to be;
 //   - a live listener still fails startup with the historic "already in
 //     use" line.
-
-import (
-	"context"
-	"crypto/sha256"
-	"encoding/hex"
-	"net"
-	"os"
-	"strings"
-	"syscall"
-	"testing"
-)
 
 func TestX3StatusShutdownNeverUnlinksReplacedSocket(t *testing.T) {
 	path := statusSocketPath(t, "x3swap.sock")

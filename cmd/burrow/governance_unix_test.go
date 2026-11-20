@@ -2,11 +2,6 @@
 
 package main
 
-// governance_w6_test.go is the Phase W6e pin (SPEC-W.md AC-W6, review M14,
-// ruling D-W4): conf + secret file governance when the up/serve flow runs as
-// root, and root-run hooks that die as a process group on timeout with their
-// output routed through the daemon's writer rather than raw os.Stderr.
-
 import (
 	"bytes"
 	"errors"
@@ -18,6 +13,11 @@ import (
 	"testing"
 	"time"
 )
+
+// This section is the Phase W6e pin (SPEC-W.md AC-W6, review M14,
+// ruling D-W4): conf + secret file governance when the up/serve flow runs as
+// root, and root-run hooks that die as a process group on timeout with their
+// output routed through the daemon's writer rather than raw os.Stderr.
 
 // TestW6eConfGovernanceAudit exercises auditConfGovernance directly so the
 // ruled verdicts (refuse conf-with-hooks, warn the rest, no-op off-root) are

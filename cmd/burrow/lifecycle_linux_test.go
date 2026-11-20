@@ -2,7 +2,7 @@
 
 package main
 
-// lifecycle_x2_e2e_test.go is the SPEC-X X2 end-to-end proof surface (daemon
+// lifecycle_linux_test.go is the SPEC-X X2 end-to-end proof surface (daemon
 // lifecycle: one termination owner). Every clause is observation-gated — a
 // status document, a log line, an exit state — never a bare sleep, and each
 // one fails against the pre-X2 daemon:

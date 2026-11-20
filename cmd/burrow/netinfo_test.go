@@ -824,3 +824,63 @@ func TestStdioNoNetinfoRecord(t *testing.T) {
 		t.Fatalf("daemon exit: %v", err)
 	}
 }
+
+// TestX1NetinfoRecordRefusesMTUOverflow pins the write-side 16-bit guard
+// (X1/L4-7): the record encoder refuses an out-of-range MTU instead of
+// silently truncating it (65536 -> 0, 66956 -> 1420). The guard precedes any
+// I/O, so a nil Conn proves nothing was written for a rejected record.
+func TestX1NetinfoRecordRefusesMTUOverflow(t *testing.T) {
+	ip := netip.MustParseAddr("10.77.0.2")
+	for _, mtu := range []int{0, 65536, 66956, 1 << 20} {
+		err := writeNetinfoRecord(nil, ip, netip.Addr{}, 0, 0, mtu)
+		if err == nil {
+			t.Fatalf("writeNetinfoRecord(mtu=%d) = nil, want the 16-bit range refusal", mtu)
+		}
+		if !errors.Is(err, errNetinfoMTU) {
+			t.Fatalf("writeNetinfoRecord(mtu=%d) err = %v, want it to wrap errNetinfoMTU", mtu, err)
+		}
+	}
+}
+
+// TestX1NetinfoV1RefusedBeforeWidth pins X1/L4-8: the decoder checks the
+// version byte FIRST, so a real 10-byte v1 record (the Phase Q width) is
+// refused as soon as its first byte is in hand. The pre-fix reader wanted all
+// 28 bytes up front and hung whenever the v1 writer kept the connection open.
+func TestX1NetinfoV1RefusedBeforeWidth(t *testing.T) {
+	for _, version := range []byte{0x00, 0x01, 0x03} {
+		version := version
+		t.Run(versionName(version), func(t *testing.T) {
+			pr, pw := io.Pipe()
+			defer func() { _ = pw.Close() }()
+			// A complete 10-byte v1 record; the writer then goes silent with
+			// the pipe still OPEN — exactly the mixed-version wire shape.
+			go func() {
+				_, _ = pw.Write([]byte{version, 10, 77, 0, 2, 24, 5, 0xdc, 0, 0})
+			}()
+			errCh := make(chan error, 1)
+			go func() {
+				_, err := decodeNetinfo(pr)
+				errCh <- err
+			}()
+			select {
+			case err := <-errCh:
+				if err == nil || !strings.Contains(err.Error(), "unsupported version") {
+					t.Fatalf("decodeNetinfo err = %v, want an unsupported-version refusal", err)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("decoder waited for the 28-byte width before refusing the version (the L4-8 hang)")
+			}
+		})
+	}
+}
+
+func versionName(v byte) string {
+	switch v {
+	case 0:
+		return "version 0"
+	case 1:
+		return "version 1 (Phase Q width)"
+	default:
+		return "future version"
+	}
+}

@@ -4,13 +4,301 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"crypto/sha512"
+	"encoding/hex"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
+
+	"github.com/deagy/burrow/seedlayer"
 )
 
-// keygen_collide_xfix_test.go pins the REVIEW-X now-bucket fix for L3-2 and
+// TestServerKeygen checks the server key files: a 32-byte 0600 seed, a raw
+// 32-byte 0644 public key at the default <out>.pub path, a fingerprint-only log
+// line, and the --force overwrite guard.
+func TestServerKeygen(t *testing.T) {
+	dir := t.TempDir()
+	seedPath := filepath.Join(dir, "server.key")
+	publicPath := seedPath + ".pub"
+
+	stderr := &safeBuffer{}
+	err := runContext(context.Background(), []string{"server-keygen", "--out", seedPath},
+		strings.NewReader(""), &safeBuffer{}, stderr)
+	if err != nil {
+		t.Fatalf("server-keygen: %v", err)
+	}
+
+	// The default public-key path is <out>.pub.
+	if _, err := os.Stat(publicPath); err != nil {
+		t.Fatalf("default public key path: %v", err)
+	}
+
+	seed := readSeedFile(t, seedPath)
+	if len(seed) != ed25519.SeedSize {
+		t.Fatalf("server key seed is %d bytes, want %d", len(seed), ed25519.SeedSize)
+	}
+	assertMode(t, seedPath, 0o600)
+
+	publicKey := readSeedFile(t, publicPath)
+	if len(publicKey) != ed25519.PublicKeySize {
+		t.Fatalf("public key is %d raw bytes, want %d", len(publicKey), ed25519.PublicKeySize)
+	}
+	assertMode(t, publicPath, 0o644)
+
+	wantPublic := ed25519.NewKeyFromSeed(seed).Public().(ed25519.PublicKey)
+	if string(publicKey) != string(wantPublic) {
+		t.Errorf("public key does not match the seed: got %x, want %x", publicKey, wantPublic)
+	}
+
+	wantFingerprint := sum384Hex(publicKey)
+	logged := stderr.String()
+	m := regexp.MustCompile(`(?m)^server-key fingerprint=([0-9a-f]{96})\n$`).FindStringSubmatch(logged)
+	if m == nil {
+		t.Fatalf("the log misses the fingerprint line: %q", logged)
+	}
+	if m[1] != wantFingerprint {
+		t.Errorf("logged fingerprint = %s, want %s", m[1], wantFingerprint)
+	}
+	assertNoSeedLeak(t, "server-keygen log", stderr.Bytes(), seed)
+
+	// Without --force an existing key pair is refused, and nothing changes.
+	beforeSeed := append([]byte(nil), seed...)
+	beforePublic := append([]byte(nil), publicKey...)
+	err = runContext(context.Background(), []string{"server-keygen", "--out", seedPath},
+		strings.NewReader(""), &safeBuffer{}, &safeBuffer{})
+	if err == nil {
+		t.Fatal("server-keygen overwrote an existing key without --force")
+	}
+	if !strings.Contains(err.Error(), "force") {
+		t.Errorf("overwrite error does not mention --force: %v", err)
+	}
+	if got := readSeedFile(t, seedPath); string(got) != string(beforeSeed) {
+		t.Errorf("the seed changed on the refused run: got %x, want %x", got, beforeSeed)
+	}
+	if got := readSeedFile(t, publicPath); string(got) != string(beforePublic) {
+		t.Errorf("the public key changed on the refused run: got %x, want %x", got, beforePublic)
+	}
+
+	// With --force the same invocation rewrites both files.
+	err = runContext(context.Background(), []string{"server-keygen", "--out", seedPath, "--force"},
+		strings.NewReader(""), &safeBuffer{}, &safeBuffer{})
+	if err != nil {
+		t.Fatalf("server-keygen --force: %v", err)
+	}
+	seed = readSeedFile(t, seedPath)
+	if string(seed) == string(beforeSeed) {
+		t.Error("server-keygen --force did not replace the seed")
+	}
+	assertMode(t, seedPath, 0o600)
+	publicKey = readSeedFile(t, publicPath)
+	assertMode(t, publicPath, 0o644)
+	wantPublic = ed25519.NewKeyFromSeed(seed).Public().(ed25519.PublicKey)
+	if string(publicKey) != string(wantPublic) {
+		t.Errorf("rewritten public key does not match the seed: got %x, want %x", publicKey, wantPublic)
+	}
+
+	// An explicit --public-key-file is honoured instead of <out>.pub.
+	explicitPublic := filepath.Join(dir, "pinned.pub")
+	err = runContext(context.Background(), []string{
+		"server-keygen", "--out", filepath.Join(dir, "other.key"), "--public-key-file", explicitPublic,
+	}, strings.NewReader(""), &safeBuffer{}, &safeBuffer{})
+	if err != nil {
+		t.Fatalf("server-keygen --public-key-file: %v", err)
+	}
+	assertMode(t, explicitPublic, 0o644)
+	if _, err := os.Stat(filepath.Join(dir, "other.key.pub")); !os.IsNotExist(err) {
+		t.Errorf("the default path was written next to --public-key-file: %v", err)
+	}
+}
+
+// TestServerKeyLoad round-trips what server-keygen wrote through the loaders
+// and checks the size and missing-file rejections.
+func TestServerKeyLoad(t *testing.T) {
+	dir := t.TempDir()
+	seedPath := filepath.Join(dir, "server.key")
+	publicPath := seedPath + ".pub"
+
+	err := runContext(context.Background(), []string{"server-keygen", "--out", seedPath},
+		strings.NewReader(""), &safeBuffer{}, &safeBuffer{})
+	if err != nil {
+		t.Fatalf("server-keygen: %v", err)
+	}
+
+	onDiskSeed := readSeedFile(t, seedPath)
+	onDiskPublic := readSeedFile(t, publicPath)
+
+	seed, pub, err := loadServerKeySeed(seedPath)
+	if err != nil {
+		t.Fatalf("loadServerKeySeed: %v", err)
+	}
+	if string(seed) != string(onDiskSeed) {
+		t.Errorf("loaded seed = %x, want %x", seed, onDiskSeed)
+	}
+	if string(pub) != string(onDiskPublic) {
+		t.Errorf("loaded public key = %x, want %x", pub, onDiskPublic)
+	}
+
+	loadedPublic, err := loadServerPublicKey(publicPath)
+	if err != nil {
+		t.Fatalf("loadServerPublicKey: %v", err)
+	}
+	if string(loadedPublic) != string(onDiskPublic) {
+		t.Errorf("loaded pinned public key = %x, want %x", loadedPublic, onDiskPublic)
+	}
+
+	for _, size := range []int{31, 33} {
+		badSeed := filepath.Join(dir, "bad-seed.key")
+		badPublic := filepath.Join(dir, "bad-public.pub")
+		if err := os.WriteFile(badSeed, make([]byte, size), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(badPublic, make([]byte, size), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		want := "expected 32 bytes, got " + itoa(size)
+
+		if _, _, err := loadServerKeySeed(badSeed); err == nil {
+			t.Errorf("loadServerKeySeed accepted a %d-byte file", size)
+		} else {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("loadServerKeySeed error = %v, want %q", err, want)
+			}
+			if !strings.Contains(err.Error(), badSeed) {
+				t.Errorf("loadServerKeySeed error does not name the path: %v", err)
+			}
+		}
+		if _, err := loadServerPublicKey(badPublic); err == nil {
+			t.Errorf("loadServerPublicKey accepted a %d-byte file", size)
+		} else {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("loadServerPublicKey error = %v, want %q", err, want)
+			}
+			if !strings.Contains(err.Error(), badPublic) {
+				t.Errorf("loadServerPublicKey error does not name the path: %v", err)
+			}
+		}
+	}
+
+	missingSeed := filepath.Join(dir, "gone.key")
+	if _, _, err := loadServerKeySeed(missingSeed); err == nil {
+		t.Error("loadServerKeySeed accepted a missing file")
+	} else if !strings.Contains(err.Error(), missingSeed) {
+		t.Errorf("loadServerKeySeed missing-file error does not name the path: %v", err)
+	}
+
+	missingPublic := filepath.Join(dir, "gone.pub")
+	if _, err := loadServerPublicKey(missingPublic); err == nil {
+		t.Error("loadServerPublicKey accepted a missing file")
+	} else if !strings.Contains(err.Error(), missingPublic) {
+		t.Errorf("loadServerPublicKey missing-file error does not name the path: %v", err)
+	}
+}
+
+// sum384Hex returns the SHA-384 digest of publicKey as lowercase hex, the same
+// fingerprint identity-keygen and server-keygen print.
+func sum384Hex(publicKey []byte) string {
+	sum := sha512.Sum384(publicKey)
+	return hex.EncodeToString(sum[:])
+}
+
+// keygen_test.go pins the --force overwrite guard identity-keygen
+// gained from server-keygen: a rerun without --force is refused and leaves the
+// existing identity byte-identical, the refusal names both the existing path and
+// the existing identity's fingerprint, and --force replaces the files.
+
+func TestIdentityKeygenForceGuard(t *testing.T) {
+	dir := t.TempDir()
+	seedPath := filepath.Join(dir, "alice.key")
+	publicPath := filepath.Join(dir, "alice.pub")
+
+	stderr := &safeBuffer{}
+	if err := runContext(context.Background(), []string{
+		"identity-keygen", "--id", "alice", "--out", seedPath, "--public-key-file", publicPath,
+	}, strings.NewReader(""), &safeBuffer{}, stderr); err != nil {
+		t.Fatalf("identity-keygen: %v", err)
+	}
+
+	firstSeed := readSeedFile(t, seedPath)
+	firstPub := readSeedFile(t, publicPath)
+	assertMode(t, seedPath, 0o600)
+	assertMode(t, publicPath, 0o644)
+
+	// The fingerprint the existing identity prints, derived from its on-disk
+	// seed: the guard's refusal must name this value.
+	wantFP := sum384Hex(ed25519.NewKeyFromSeed(firstSeed).Public().(ed25519.PublicKey))
+
+	// A rerun without --force is refused and changes nothing.
+	err := runContext(context.Background(), []string{
+		"identity-keygen", "--id", "alice", "--out", seedPath, "--public-key-file", publicPath,
+	}, strings.NewReader(""), &safeBuffer{}, &safeBuffer{})
+	if err == nil {
+		t.Fatal("identity-keygen overwrote an existing identity without --force")
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, "force") {
+		t.Errorf("refusal does not mention --force: %v", err)
+	}
+	if !strings.Contains(msg, seedPath) {
+		t.Errorf("refusal does not name the existing path %q: %v", seedPath, err)
+	}
+	if !strings.Contains(msg, wantFP) {
+		t.Errorf("refusal does not name the existing fingerprint %s: %v", wantFP, err)
+	}
+	if got := readSeedFile(t, seedPath); string(got) != string(firstSeed) {
+		t.Errorf("the seed changed on the refused run: got %x, want %x", got, firstSeed)
+	}
+	if got := readSeedFile(t, publicPath); string(got) != string(firstPub) {
+		t.Errorf("the public key changed on the refused run: got %x, want %x", got, firstPub)
+	}
+
+	// With --force the same invocation rewrites both files at the right modes.
+	if err := runContext(context.Background(), []string{
+		"identity-keygen", "--id", "alice", "--out", seedPath, "--public-key-file", publicPath, "--force",
+	}, strings.NewReader(""), &safeBuffer{}, &safeBuffer{}); err != nil {
+		t.Fatalf("identity-keygen --force: %v", err)
+	}
+	newSeed := readSeedFile(t, seedPath)
+	if string(newSeed) == string(firstSeed) {
+		t.Error("identity-keygen --force did not replace the seed")
+	}
+	assertMode(t, seedPath, 0o600)
+	newPub := readSeedFile(t, publicPath)
+	if string(newPub) == string(firstPub) {
+		t.Error("identity-keygen --force did not replace the public key")
+	}
+	assertMode(t, publicPath, 0o644)
+	wantHex := hex.EncodeToString(ed25519.NewKeyFromSeed(newSeed).Public().(ed25519.PublicKey))
+	if string(newPub) != wantHex {
+		t.Errorf("the rewritten public key = %q, want the hex of the seed's public key %q", newPub, wantHex)
+	}
+}
+
+// TestIdentityKeygenGuardNamesPublicPath pins that when only the public target
+// exists the guard still refuses and names that path (no private seed is
+// present to derive a fingerprint from, so the generic refusal is correct).
+func TestIdentityKeygenGuardNamesPublicPath(t *testing.T) {
+	dir := t.TempDir()
+	seedPath := filepath.Join(dir, "alice.key")
+	publicPath := filepath.Join(dir, "alice.pub")
+	if err := os.WriteFile(publicPath, []byte("deadbeef"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	err := runContext(context.Background(), []string{
+		"identity-keygen", "--id", "alice", "--out", seedPath, "--public-key-file", publicPath,
+	}, strings.NewReader(""), &safeBuffer{}, &safeBuffer{})
+	if err == nil || !strings.Contains(err.Error(), publicPath) {
+		t.Fatalf("err = %v, want it to name the existing public path %q", err, publicPath)
+	}
+	// The private seed must not have been created by the refused run.
+	if _, statErr := os.Stat(seedPath); !os.IsNotExist(statErr) {
+		t.Errorf("the refused run created a private seed: %v", statErr)
+	}
+}
+
+// keygen_test.go pins the REVIEW-X now-bucket fix for L3-2 and
 // L2-7: a keygen or seed-source run whose destinations collide is refused
 // before anything is generated, fetched, or published, and plain keygen no
 // longer replaces an existing ML-KEM keypair without --force. Every refusal is
@@ -551,4 +839,175 @@ func mustReadFile(t *testing.T, path string) []byte {
 		t.Fatalf("read %s: %v", path, err)
 	}
 	return data
+}
+
+// X6 keypair staging pins (SPEC-X X6, review residual L3-2 window): the
+// server-keygen and identity-keygen paths publish two files in sequence.
+// Each publish is atomic, but a failure of the SECOND publish used to leave
+// the first file already replaced — a keypair no peer pins and no operator
+// chose. The staged pair now goes back exactly as it was: prior bytes
+// restored when the run replaced a file, the new file removed when the run
+// created it.
+//
+// The fault injection is a non-empty DIRECTORY at the second publish's
+// target: the atomic publish cannot link or rename over it (EEXIST /
+// ENOTEMPTY even for root), and everything before it succeeds. Permission
+// bits cannot be the fault here — these tests also run under root, where
+// 0555 directories are still writable.
+
+// x6BlockPublish makes path an un-replaceable target: a non-empty directory
+// at the path, so the run can neither link nor rename the final file into
+// place. Returns the path of the occupant file inside, used to prove the
+// refused run left the blocked target itself untouched.
+func x6BlockPublish(t *testing.T, path string) string {
+	t.Helper()
+	if err := os.Mkdir(path, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	occupant := filepath.Join(path, "occupant")
+	if err := os.WriteFile(occupant, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return occupant
+}
+
+// x6PQCKeygen drives the library keygen directly (the cmd wrapper only adds
+// flag parsing around this one call).
+func x6PQCKeygen(priv, pub string) (string, string, error) {
+	return seedlayer.PQCKeygen(seedlayer.PQCConfig{
+		PrivateKeyFile: priv,
+		PublicKeyFile:  pub,
+	})
+}
+
+func TestX6ServerKeygenRollsBackPairOnPublicFailure(t *testing.T) {
+	t.Run("existing pair is restored", func(t *testing.T) {
+		dir := t.TempDir()
+		out := filepath.Join(dir, "server.key")
+		pub := filepath.Join(dir, "server.pub")
+		if err := os.WriteFile(out, []byte("OLD-SEED"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		// The public target exists (old content) and then is replaced by the
+		// blocking directory: --force is what lets the run attempt the
+		// publish at all.
+		if err := os.WriteFile(pub, []byte("OLD-PUB"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(pub); err != nil {
+			t.Fatal(err)
+		}
+		occupant := x6BlockPublish(t, pub)
+
+		err := run([]string{"server-keygen", "--out", out, "--public-key-file", pub, "--force"},
+			strings.NewReader(""), &safeBuffer{}, &safeBuffer{})
+		if err == nil || !strings.Contains(err.Error(), "write public key") {
+			t.Fatalf("server-keygen with a failing public publish = %v, want the write failure", err)
+		}
+		if got := mustReadFile(t, out); !bytes.Equal(got, []byte("OLD-SEED")) {
+			t.Errorf("the private seed was left replaced: %q, want OLD-SEED", got)
+		}
+		if _, err := os.Stat(occupant); err != nil {
+			t.Errorf("the refused run disturbed the blocked public target: %v", err)
+		}
+	})
+
+	t.Run("a created seed is removed", func(t *testing.T) {
+		dir := t.TempDir()
+		out := filepath.Join(dir, "server.key")
+		pub := filepath.Join(dir, "server.pub")
+		x6BlockPublish(t, pub)
+
+		err := run([]string{"server-keygen", "--out", out, "--public-key-file", pub, "--force"},
+			strings.NewReader(""), &safeBuffer{}, &safeBuffer{})
+		if err == nil || !strings.Contains(err.Error(), "write public key") {
+			t.Fatalf("server-keygen with a failing public publish = %v, want the write failure", err)
+		}
+		if _, err := os.Stat(out); !os.IsNotExist(err) {
+			t.Errorf("the refused run left a new private seed behind: %v", err)
+		}
+	})
+}
+
+func TestX6IdentityKeygenRollsBackPairOnPublicFailure(t *testing.T) {
+	t.Run("existing pair is restored", func(t *testing.T) {
+		dir := t.TempDir()
+		out := filepath.Join(dir, "alice.key")
+		pub := filepath.Join(dir, "alice.pub")
+		if err := os.WriteFile(out, []byte("OLD-SEED"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		occupant := x6BlockPublish(t, pub)
+
+		err := run([]string{"identity-keygen", "--id", "alice", "--out", out,
+			"--public-key-file", pub, "--force"},
+			strings.NewReader(""), &safeBuffer{}, &safeBuffer{})
+		if err == nil || !strings.Contains(err.Error(), "write public key") {
+			t.Fatalf("identity-keygen with a failing public publish = %v, want the write failure", err)
+		}
+		if got := mustReadFile(t, out); !bytes.Equal(got, []byte("OLD-SEED")) {
+			t.Errorf("the identity seed was left replaced: %q, want OLD-SEED", got)
+		}
+		if _, err := os.Stat(occupant); err != nil {
+			t.Errorf("the refused run disturbed the blocked public target: %v", err)
+		}
+	})
+
+	t.Run("a created seed is removed", func(t *testing.T) {
+		dir := t.TempDir()
+		out := filepath.Join(dir, "alice.key")
+		pub := filepath.Join(dir, "alice.pub")
+		x6BlockPublish(t, pub)
+
+		err := run([]string{"identity-keygen", "--id", "alice", "--out", out,
+			"--public-key-file", pub, "--force"},
+			strings.NewReader(""), &safeBuffer{}, &safeBuffer{})
+		if err == nil || !strings.Contains(err.Error(), "write public key") {
+			t.Fatalf("identity-keygen with a failing public publish = %v, want the write failure", err)
+		}
+		if _, err := os.Stat(out); !os.IsNotExist(err) {
+			t.Errorf("the refused run left a new identity seed behind: %v", err)
+		}
+	})
+}
+
+// TestX6PQCKeygenRollsBackPublicOnPrivateFailure covers the third keygen
+// (seedlayer.PQCKeygen, publish order public-then-private), which had the
+// window mirrored: only a CREATED public file was removed, so a replaced
+// pair could end up with this run's new public key beside the old private
+// key. Both branches are pinned: restore of the captured prior content, and
+// removal when this run created the file.
+func TestX6PQCKeygenRollsBackPublicOnPrivateFailure(t *testing.T) {
+	t.Run("existing public is restored", func(t *testing.T) {
+		dir := t.TempDir()
+		priv := filepath.Join(dir, "server.private")
+		pub := filepath.Join(dir, "server.public")
+		if err := os.WriteFile(pub, []byte("OLD-PUBLIC"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		x6BlockPublish(t, priv)
+
+		_, _, err := x6PQCKeygen(priv, pub)
+		if err == nil || !strings.Contains(err.Error(), "write private key") {
+			t.Fatalf("PQCKeygen with a failing private publish = %v, want the write failure", err)
+		}
+		if got := mustReadFile(t, pub); !bytes.Equal(got, []byte("OLD-PUBLIC")) {
+			t.Errorf("the public key was left replaced: %q, want OLD-PUBLIC", got)
+		}
+	})
+
+	t.Run("a created public is removed", func(t *testing.T) {
+		dir := t.TempDir()
+		priv := filepath.Join(dir, "server.private")
+		pub := filepath.Join(dir, "server.public")
+		x6BlockPublish(t, priv)
+
+		_, _, err := x6PQCKeygen(priv, pub)
+		if err == nil || !strings.Contains(err.Error(), "write private key") {
+			t.Fatalf("PQCKeygen with a failing private publish = %v, want the write failure", err)
+		}
+		if _, err := os.Stat(pub); !os.IsNotExist(err) {
+			t.Errorf("the run left its own new public key beside a failed private key: %v", err)
+		}
+	})
 }
