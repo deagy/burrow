@@ -1460,11 +1460,26 @@ func TestRekeyResponderWriteFailureRace(t *testing.T) {
 	}
 }
 
-// TestRekeyResponderWrongProofAfterWriteFailure pins the ownership outcome the
-// race resolves to: when the REPLY write has already failed, a later CONFIRM —
-// even one the responder can open — must not resurrect the exchange. The
-// staged state is claimed exactly once, under rekeyMu, by whoever gets there
-// first.
+// TestRekeyResponderWrongProofAfterWriteFailure pins two outcomes of a CONFIRM
+// the responder cannot verify.
+//
+// Case 1 is the ownership outcome the race resolves to: when the REPLY write
+// has already failed, a later CONFIRM — even one the responder can open — must
+// not resurrect the exchange. The staged state is claimed exactly once, under
+// rekeyMu, by whoever gets there first. That race is what makes case 1 unable
+// to carry this test's name on its own: the parked REPLY write and the CONFIRM
+// dispatch both end the session with a fail-closed ErrProtocol death and no
+// published epoch, so whichever one wins, the assertions hold with or without
+// proof verification.
+//
+// Case 2 is what makes the name load-bearing. The fake initiator READS the
+// REPLY, so the responder's one-shot writer completes and returns without
+// claiming the staged exchange, and the transport is never closed by the test:
+// proof verification is then the only check left that can reject the CONFIRM
+// (right size, right epoch, opens under the old key, wrong proofI). Red
+// baseline: delete the hmac.Equal(want, proofI) rejection in
+// handleRekeyConfirm and case 2 fails — the responder publishes epoch 1 and
+// the session outlives the frame that should have killed it.
 func TestRekeyResponderWrongProofAfterWriteFailure(t *testing.T) {
 	seed := []byte("test-seed-42")
 	c2, frames, w, cleanup := serverFacingFakeInitiator(t, seed)
@@ -1500,6 +1515,72 @@ func TestRekeyResponderWrongProofAfterWriteFailure(t *testing.T) {
 	}
 	if ep := c2.KeyEpoch(); ep != 0 {
 		t.Fatalf("epoch = %d, want 0", ep)
+	}
+
+	// Case 2: the REPLY reaches the wire, so the writer completes and the
+	// staged exchange is still live (claimed by nobody, done=false) when the
+	// wrong-proof CONFIRM is dispatched.
+	c3, frames3, w3, cleanup3 := serverFacingFakeInitiator(t, seed)
+	defer cleanup3()
+
+	initFrame2, _, _, err := craftRekeyInit(0, seed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w3.Write(initFrame2); err != nil {
+		t.Fatal(err)
+	}
+	// Drain the REPLY: net.Pipe is synchronous, so a complete read is proof
+	// the responder's REPLY write SUCCEEDED (and that its writer goroutine
+	// returned without claiming the exchange).
+	replyErr := make(chan error, 1)
+	go func() {
+		var hdr [9]byte
+		if _, err := io.ReadFull(w3, hdr[:]); err != nil {
+			replyErr <- err
+			return
+		}
+		_, err := io.ReadFull(w3, make([]byte, int(binary.BigEndian.Uint64(hdr[:8]))))
+		replyErr <- err
+	}()
+	select {
+	case err := <-replyErr:
+		if err != nil {
+			t.Fatalf("read REPLY: %v", err)
+		}
+	case <-time.After(rawPeerWait):
+		t.Fatal("responder never wrote REPLY")
+	}
+
+	// Right shape, right epoch, sealed under the OLD key so the responder can
+	// open it, and a proofI nobody derived: every other check passes, so only
+	// proof verification stands between this frame and a published epoch.
+	wrongProof := make([]byte, rekeyMsgConfirmSize)
+	wrongProof[0] = rekeySubConfirm
+	wrongProof[4] = 1 // the epoch the responder staged
+	confirm2, err := craftControlFrame(opRekey, wrongProof, seed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w3.Write(confirm2); err != nil {
+		t.Fatalf("write wrong-proof CONFIRM: %v", err)
+	}
+
+	// The test never closes this transport: the only way the session dies is
+	// the proof rejection itself.
+	select {
+	case res := <-frames3:
+		if !errors.Is(res.err, ErrProtocol) {
+			t.Fatalf("session end = %v, want the ErrProtocol proof rejection", res.err)
+		}
+		if !strings.Contains(res.err.Error(), "rekey CONFIRM proof verification failed") {
+			t.Fatalf("session end = %v, want the CONFIRM proof verification rejection", res.err)
+		}
+	case <-time.After(rawPeerWait):
+		t.Fatal("wrong-proof CONFIRM ended nothing: CONFIRM proof verification is not load-bearing")
+	}
+	if ep := c3.KeyEpoch(); ep != 0 {
+		t.Fatalf("epoch = %d, want 0: a rejected CONFIRM must publish no key", ep)
 	}
 }
 

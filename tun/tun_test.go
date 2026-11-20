@@ -128,6 +128,37 @@ func rootAxisAction(err error, root, requireRoot bool) string {
 	}
 }
 
+// rootAxisSkipAction is the override-table entry for root-axis prerequisites
+// a test checks DIRECTLY — stat(1)/unshare availability, running as root, the
+// StopIO keeper existing — where there is no Open error to feed gateAction.
+// The verdict comes from the switch alone: an absent prerequisite is a "skip"
+// when the axis is optional and a "fail" when it was required.
+// TestRootAxisActions pins both rows.
+func rootAxisSkipAction(requireRoot bool) string {
+	if requireRoot {
+		return "fail"
+	}
+	return "skip"
+}
+
+// skipOrFatalOnRootAxis routes every non-Open root-axis skip in this package
+// through one decision — the twin of skipOrFatalOnOpenFailure in
+// cmd/burrow/helpers_test.go applied to prerequisites instead of tun.Open.
+// Without BURROW_REQUIRE_ROOT the site keeps its honest skip with the reason,
+// byte-comparable to what these sites did before (ordinary unprivileged dev
+// runs are unchanged); with the switch set, a prerequisite that stops a
+// root-axis test from running fails the test: X7/L5-3 exists precisely so a
+// rooted suite that silently never ran cannot report green.
+func skipOrFatalOnRootAxis(t *testing.T, reason string) {
+	t.Helper()
+	switch rootAxisSkipAction(requireRootRequested()) {
+	case "skip":
+		t.Skip(reason)
+	case "fail":
+		t.Fatalf("%s=1 but the root axis could not run: %s", rootAxisEnv, reason)
+	}
+}
+
 // TestRootAxisActions pins the override table for this package (the twin of
 // cmd/burrow's TestRootAxisActions).
 func TestRootAxisActions(t *testing.T) {
@@ -150,6 +181,22 @@ func TestRootAxisActions(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := rootAxisAction(tc.err, tc.root, tc.requireRoot); got != tc.want {
 				t.Errorf("rootAxisAction(%v, root=%v, requireRoot=%v) = %q, want %q", tc.err, tc.root, tc.requireRoot, got, tc.want)
+			}
+		})
+	}
+	// The non-Open prerequisite rows behind skipOrFatalOnRootAxis: the
+	// skip → fail flip must be pinned behavior, not just a code path.
+	for _, tc := range []struct {
+		name        string
+		requireRoot bool
+		want        string
+	}{
+		{"prerequisite absent, axis not required", false, "skip"},
+		{"prerequisite absent, axis required", true, "fail"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := rootAxisSkipAction(tc.requireRoot); got != tc.want {
+				t.Errorf("rootAxisSkipAction(requireRoot=%v) = %q, want %q", tc.requireRoot, got, tc.want)
 			}
 		})
 	}
@@ -553,7 +600,11 @@ type childFdIdentity struct {
 func childFdIdentities(t *testing.T, extraFiles []*os.File) []childFdIdentity {
 	t.Helper()
 	if _, err := exec.LookPath("stat"); err != nil {
-		t.Skipf("stat(1) unavailable, cannot compare descriptor targets: %v", err)
+		// Both callers are real-device (root-axis) tests: if the axis ran and
+		// stat is missing, the identity comparison — including the detector's
+		// observation gate — never executed, which is exactly the green-but-
+		// never-ran shape BURROW_REQUIRE_ROOT exists to refuse.
+		skipOrFatalOnRootAxis(t, fmt.Sprintf("stat(1) unavailable, cannot compare descriptor targets: %v", err))
 	}
 	// `exit 0` because the loop's status is the LAST stat's status, and an
 	// entry the glob saw can be gone by the time stat runs (transient fds of
@@ -744,16 +795,10 @@ func TestX3CloseDeletesOwnLinkNotSameNameReplacement(t *testing.T) {
 		return
 	}
 	if os.Geteuid() != 0 {
-		if requireRootRequested() {
-			t.Fatalf("%s=1 but the netns identity test is not running as root (it must run under sudo)", rootAxisEnv)
-		}
-		t.Skip("same-name replacement test needs root to unshare a network namespace")
+		skipOrFatalOnRootAxis(t, "same-name replacement test needs root to unshare a network namespace (it must run under sudo)")
 	}
 	if _, err := exec.LookPath("unshare"); err != nil {
-		if requireRootRequested() {
-			t.Fatalf("%s=1 but unshare is unavailable, the netns identity test cannot run: %v", rootAxisEnv, err)
-		}
-		t.Skipf("no unshare binary: %v", err)
+		skipOrFatalOnRootAxis(t, fmt.Sprintf("no unshare binary: %v", err))
 	}
 	cmd := exec.Command("unshare", "--net", os.Args[0],
 		"-test.run", "^"+t.Name()+"$", "-test.count", "1", "-test.timeout", "60s")
@@ -865,7 +910,17 @@ func TestX5KeeperFdNotInheritedByChild(t *testing.T) {
 	keeper := dev.keeper
 	dev.mu.Unlock()
 	if keeper < 0 {
-		t.Skipf("StopIO degraded to destroy here (no keeper): %v", dev.Close())
+		// A StopIO that returned nil yet holds no keeper: AC-X5 pins the
+		// KEEPING descriptor's CLOEXEC flag, so with no keeper the pin has
+		// nothing to observe and the test silently never ran (L5-3). The
+		// degraded-to-destroy path is StopIO's documented fd-exhaustion
+		// emergency fallback, not a supported alternate mode — and it
+		// reports a non-nil error, which the StopIO check above already
+		// fails out on — so on the required axis this state is a failure,
+		// not a skip. No explicit Close either way: openReal registered an
+		// idempotent t.Cleanup close (the old dev.Close() call sat in the
+		// Skipf argument — a side effect in a log line).
+		skipOrFatalOnRootAxis(t, "StopIO returned nil but holds no keeper: the keeper CLOEXEC pin has nothing to observe")
 	}
 
 	if flags := fdOpenFlags(t, keeper); flags&uint64(syscall.O_CLOEXEC) == 0 {

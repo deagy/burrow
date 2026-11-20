@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -84,25 +85,124 @@ func TestForwardClientEitherDirectionEOF(t *testing.T) {
 	}
 }
 
+// gatedErrTUN is an io.ReadWriter with independent failure gates so a test can
+// force which pump fails first: Read blocks until releaseRead closes then fails
+// with errRead; Write signals writeStarted on entry, blocks until failWrite
+// closes then fails with errWrite; Close signals closed and fails with errClose.
+// A pump calls closeResources — and thus Close — only after recording its
+// outcome, so receiving from closed orders a test strictly after the first
+// pump's recordFirst.
+type gatedErrTUN struct {
+	releaseRead  chan struct{}
+	failWrite    chan struct{}
+	writeStarted chan struct{}
+	closed       chan struct{}
+	errRead      error
+	errWrite     error
+	errClose     error
+	writeOnce    sync.Once
+	closeOnce    sync.Once
+}
+
+func (g *gatedErrTUN) Read(p []byte) (int, error) {
+	<-g.releaseRead
+	return 0, g.errRead
+}
+
+func (g *gatedErrTUN) Write(p []byte) (int, error) {
+	g.writeOnce.Do(func() { close(g.writeStarted) })
+	<-g.failWrite
+	return 0, g.errWrite
+}
+
+func (g *gatedErrTUN) Close() error {
+	g.closeOnce.Do(func() { close(g.closed) })
+	return g.errClose
+}
+
 func TestForwardClientFirstError(t *testing.T) {
-	r, w := net.Pipe()
-	st := NewStream(r)
-	peer := NewStream(w)
+	// The TUN-read pump fails and nothing else can: the returned error must
+	// carry that pump's error identity, not a teardown or close error.
+	t.Run("pump error survives as the returned error", func(t *testing.T) {
+		r, w := net.Pipe()
+		defer func() { _ = w.Close() }()
+		st := NewStream(r)
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	done := make(chan error, 1)
-	go func() { done <- ForwardClient(ctx, errTUN{}, st) }()
-
-	select {
-	case err := <-done:
-		if err == nil {
-			t.Fatal("expected a non-nil error")
+		err := ForwardClient(t.Context(), errTUN{}, st)
+		if !errors.Is(err, io.ErrUnexpectedEOF) {
+			t.Fatalf("ForwardClient error = %v, want the TUN pump's io.ErrUnexpectedEOF in its chain", err)
 		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("ForwardClient did not return")
-	}
-	_ = peer
+	})
+
+	// Both pumps fail with distinct errors, ordered deterministically: the
+	// TUN->stream pump records its error first, the stream->TUN pump only
+	// fails after that, and the returned error must keep the first and drop
+	// the later one. The teardown close failure rides along, chain-findable.
+	t.Run("first pump error is not overwritten by the later pump", func(t *testing.T) {
+		errRead := errors.New("first pump: TUN read boom")
+		errWrite := errors.New("later pump: TUN write boom")
+		errClose := errors.New("tun teardown boom")
+
+		tunRW := &gatedErrTUN{
+			releaseRead:  make(chan struct{}),
+			failWrite:    make(chan struct{}),
+			writeStarted: make(chan struct{}),
+			closed:       make(chan struct{}),
+			errRead:      errRead,
+			errWrite:     errWrite,
+			errClose:     errClose,
+		}
+		r, w := net.Pipe()
+		st := NewStream(r)
+		peer := NewStream(w)
+		defer func() { _ = peer.Close() }()
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		done := make(chan error, 1)
+		go func() { done <- ForwardClient(ctx, tunRW, st) }()
+
+		// Park the stream->TUN pump inside the gated TUN Write so its only
+		// possible failure point is strictly after the TUN pump's.
+		writeClient(t, peer, mkPkt(mustIP("8.8.8.8")))
+		select {
+		case <-tunRW.writeStarted:
+		case <-time.After(2 * time.Second):
+			t.Fatal("stream->TUN pump never entered the gated TUN Write")
+		}
+
+		// Fail the TUN pump first.
+		close(tunRW.releaseRead)
+		// Close runs inside closeResources, which each pump calls only after
+		// recordFirst; this receive therefore happens after the TUN pump
+		// recorded errRead and nothing else could have recorded yet.
+		select {
+		case <-tunRW.closed:
+		case <-time.After(2 * time.Second):
+			t.Fatal("ForwardClient never closed the TUN")
+		}
+		// Only now unblock the parked Write: the second pump fails, but late.
+		close(tunRW.failWrite)
+
+		var err error
+		select {
+		case err = <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("ForwardClient did not return")
+		}
+		if !errors.Is(err, errRead) {
+			t.Fatalf("ForwardClient error = %v, want the first pump's %v in its chain", err, errRead)
+		}
+		if errors.Is(err, errWrite) {
+			t.Fatalf("ForwardClient error = %v, want the later pump's %v dropped, not in the chain", err, errWrite)
+		}
+		if strings.Contains(err.Error(), errWrite.Error()) {
+			t.Fatalf("ForwardClient error text = %q, want the later pump's %q absent", err, errWrite)
+		}
+		if !errors.Is(err, errClose) {
+			t.Fatalf("ForwardClient error = %v, want the teardown close failure %v in its chain (U7)", err, errClose)
+		}
+	})
 }
 
 func TestForwardClientMTUDrop(t *testing.T) {

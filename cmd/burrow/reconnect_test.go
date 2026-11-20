@@ -1499,14 +1499,28 @@ func TestY2RekeyFailureReconnects(t *testing.T) {
 	waitFor(t, 5*time.Second, "a rekey INIT on the wire", func() bool { return srv.rekeys.Load() >= 1 })
 	srv.end <- "truncate" // the parked exchange dies with its transport
 
-	// One kill, two witnesses: the parked rekey fails terminally for the
-	// lifecycle (its pinned line, unchanged from the one-session world), and
-	// the transport death is the §Y2 end that schedules the attempt. Whichever
-	// witness publishes first names the attempt's state — both rows reconnect.
-	attempt := regexp.MustCompile(`reconnect attempt=1/3 in=[0-9.]+s reason=(rekey-failed|truncated)`)
+	// One kill, two witnesses. The parked rekey exchange fails terminally for the
+	// lifecycle (its pinned line, unchanged from the one-session world), and the
+	// transport dies mid-exchange so the down pump reports truncation. Both are
+	// §Y2 reconnect rows — SPEC-Y.md:71 (`state=rekey-failed` -> yes) and
+	// SPEC-Y.md:73 (`truncated end (state=truncated) / transport error` -> yes) —
+	// and §Y6 (SPEC-Y.md:128) lets reason= carry either name from the existing
+	// vocabulary. Whichever the session loop's classifier observes first names the
+	// attempt, per the deliberate L3-4/L3-5 decision order in dial.go: a lifecycle
+	// reason that exists outranks the truncation the same teardown caused, but the
+	// down pump can publish truncation first. So the attempt line's reason is
+	// genuinely one of {rekey-failed, truncated} — a race in EMISSION ORDER
+	// between two true rows, not an unpinned verdict (observed ~50/50 across
+	// repeated runs). What is pinned below so the alternation cannot hide a
+	// regression: the reason is exactly that set, named exactly once for
+	// attempt=1, and the deterministic row — the lifecycle's own
+	// client=alice state=rekey-failed line — appears exactly once, so the test
+	// cannot pass if the rekey row vanishes entirely.
+	attempt := regexp.MustCompile(`^reconnect attempt=1/3 in=[0-9.]+s reason=(\S+)$`)
 	waitFor(t, 5*time.Second, "the failed rekey scheduled an attempt", func() bool {
 		log := stderr.String()
-		return strings.Contains(log, "client=alice state=rekey-failed err=") && attempt.MatchString(log)
+		return strings.Contains(log, "client=alice state=rekey-failed err=") &&
+			strings.Contains(log, "reconnect attempt=1/3 in=")
 	})
 	waitFor(t, 5*time.Second, "the reconnected session active", func() bool {
 		return strings.Contains(stderr.String(), "reconnect ok attempt=1/3 session=") &&
@@ -1524,9 +1538,32 @@ func TestY2RekeyFailureReconnects(t *testing.T) {
 		t.Fatalf("exit = %v, want 0 after a successful reconnect\n%s", exit, stderr.String())
 	}
 	log := stderr.String()
+	// The attempt line carries exactly one reason, drawn exactly from the two
+	// §Y2 rows this kill can produce; no third value and no duplicate reason can
+	// hide in the alternation.
+	var attemptReasons []string
+	for _, line := range strings.Split(log, "\n") {
+		if m := attempt.FindStringSubmatch(line); m != nil {
+			attemptReasons = append(attemptReasons, m[1])
+		}
+	}
+	if got := strings.Count(log, "reconnect attempt="); got != 1 || len(attemptReasons) != 1 {
+		t.Fatalf("attempt lines = %d (captured reasons %v), want exactly 1:\n%s", got, attemptReasons, log)
+	}
+	switch attemptReasons[0] {
+	case "rekey-failed", "truncated":
+	default:
+		t.Errorf("attempt=1 reason=%q, want rekey-failed or truncated (the two §Y2 rows this kill produces):\n%s", attemptReasons[0], log)
+	}
+	if got := strings.Count(log, "reconnect ok "); got != 1 {
+		t.Errorf("ok lines = %d, want 1 (only the failed session reconnects):\n%s", got, log)
+	}
 	// The dead session's own vocabulary, unchanged from the one-session world:
 	// the lifecycle's rekey-failed line plus its close-time twin. Exactly one
 	// exchange failed, and the reconnected session reported no failure at all.
+	// This is the deterministic row of the race above: it pins that the lifecycle
+	// really recorded rekey-failed, so the test fails even if the attempt line's
+	// reason comes out truncated every time.
 	if got := strings.Count(log, "client=alice state=rekey-failed err="); got != 1 {
 		t.Errorf("rekey-failed lines = %d, want exactly 1 (only the dead session reports it):\n%s", got, log)
 	}
