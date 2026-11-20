@@ -152,14 +152,72 @@ func TestTunGateActions(t *testing.T) {
 	}
 }
 
+// rootAxisEnv is the X7 root-axis switch (SPEC-X AC-X7, finding L5-3, ruling
+// Q2 of 2026-11-19): with BURROW_REQUIRE_ROOT=1 every skip in the
+// root-requiring axis becomes a failure, so a CI runner on which the rooted
+// suite silently never ran (no /dev/net/tun, no CAP_NET_ADMIN, no unshare)
+// cannot report green. The U12 skip semantics stay exactly as they were for
+// ordinary unprivileged development runs, where the variable is unset and an
+// absent device remains an honest skip with a reason.
+const rootAxisEnv = "BURROW_REQUIRE_ROOT"
+
+// requireRootRequested reports whether the process was asked to fail closed
+// on the root axis.
+func requireRootRequested() bool { return os.Getenv(rootAxisEnv) == "1" }
+
+// rootAxisAction is tunGateAction with the root-axis override applied: a
+// "skip" verdict plus BURROW_REQUIRE_ROOT=1 means the axis was required and
+// the environment will not run it — that is a failure, not a skip.
+func rootAxisAction(err error, root, requireRoot bool) string {
+	if action := tunGateAction(err, root); action == "skip" && requireRoot {
+		return "fail"
+	} else {
+		return action
+	}
+}
+
+// TestRootAxisActions pins the override table: it must flip every skip branch
+// to fail and must never change a "fail" verdict (the U12 table stays the
+// single source for the underlying decisions).
+func TestRootAxisActions(t *testing.T) {
+	cases := []struct {
+		name        string
+		err         error
+		root        bool
+		requireRoot bool
+		want        string
+	}{
+		{"device node absent, unprivileged, axis not required", syscall.ENOENT, false, false, "skip"},
+		{"device node absent, unprivileged, axis required", syscall.ENOENT, false, true, "fail"},
+		{"device node absent, root, axis required", syscall.ENOENT, true, true, "fail"},
+		{"capability denied, unprivileged, axis required", syscall.EPERM, false, true, "fail"},
+		{"capability denied, root, axis required", syscall.EPERM, true, true, "fail"},
+		{"capability denied, root, axis not required stays fail", syscall.EPERM, true, false, "fail"},
+		{"EINVAL, axis required", syscall.EINVAL, false, true, "fail"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := rootAxisAction(tc.err, tc.root, tc.requireRoot); got != tc.want {
+				t.Errorf("rootAxisAction(%v, root=%v, requireRoot=%v) = %q, want %q", tc.err, tc.root, tc.requireRoot, got, tc.want)
+			}
+		})
+	}
+}
+
 // skipOrFatalOnOpenFailure applies tunGateAction to a failed tun.Open: skip with
 // a reason when the environment cannot host the device, fail with a reason when
-// it should have been able to.
+// it should have been able to. With BURROW_REQUIRE_ROOT=1 even the honest-skip
+// branches fail — that is the whole point of the root-axis job (rootAxisEnv).
 func skipOrFatalOnOpenFailure(t *testing.T, what string, err error) {
 	t.Helper()
 	reason := fmt.Sprintf("%s: %v", what, err)
-	if tunGateAction(err, os.Geteuid() == 0) == "skip" {
+	switch rootAxisAction(err, os.Geteuid() == 0, requireRootRequested()) {
+	case "skip":
 		t.Skipf("TUN device unavailable here: %s", reason)
+	case "fail":
+		if requireRootRequested() {
+			t.Fatalf("%s=1 but the root axis could not run: %s", rootAxisEnv, reason)
+		}
+		t.Fatalf("TUN device expected but unavailable: %s", reason)
 	}
-	t.Fatalf("TUN device expected but unavailable: %s", reason)
 }

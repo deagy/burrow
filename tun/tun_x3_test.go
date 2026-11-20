@@ -59,10 +59,15 @@ func x3OpenX(t *testing.T, name string) *Device {
 	t.Helper()
 	dev, err := Open(name)
 	if err != nil {
-		if gateAction(err, os.Geteuid() == 0) == "skip" {
+		switch rootAxisAction(err, os.Geteuid() == 0, requireRootRequested()) {
+		case "skip":
 			t.Skipf("TUN device unavailable here: %v", err)
+		case "fail":
+			if requireRootRequested() {
+				t.Fatalf("%s=1 but the root axis could not run: Open(%q): %v", rootAxisEnv, name, err)
+			}
+			t.Fatalf("Open(%q): %v", name, err)
 		}
-		t.Fatalf("Open(%q): %v", name, err)
 	}
 	t.Cleanup(func() { _ = dev.Close() })
 	return dev
@@ -74,9 +79,15 @@ func TestX3CloseDeletesOwnLinkNotSameNameReplacement(t *testing.T) {
 		return
 	}
 	if os.Geteuid() != 0 {
+		if requireRootRequested() {
+			t.Fatalf("%s=1 but the netns identity test is not running as root (it must run under sudo)", rootAxisEnv)
+		}
 		t.Skip("same-name replacement test needs root to unshare a network namespace")
 	}
 	if _, err := exec.LookPath("unshare"); err != nil {
+		if requireRootRequested() {
+			t.Fatalf("%s=1 but unshare is unavailable, the netns identity test cannot run: %v", rootAxisEnv, err)
+		}
 		t.Skipf("no unshare binary: %v", err)
 	}
 	cmd := exec.Command("unshare", "--net", os.Args[0],

@@ -105,6 +105,55 @@ func TestOpenGateDecisions(t *testing.T) {
 	}
 }
 
+// rootAxisEnv is the X7 root-axis switch (SPEC-X AC-X7, finding L5-3): with
+// BURROW_REQUIRE_ROOT=1 every skip of the root-requiring axis becomes a
+// failure, so a CI runner where the rooted suite silently never ran cannot
+// report green. The twin of rootAxisEnv in cmd/burrow/helpers_test.go; the
+// two tables keep moving together, exactly like gateAction/tunGateAction.
+const rootAxisEnv = "BURROW_REQUIRE_ROOT"
+
+// requireRootRequested reports whether the process was asked to fail closed
+// on the root axis.
+func requireRootRequested() bool { return os.Getenv(rootAxisEnv) == "1" }
+
+// rootAxisAction is gateAction with the root-axis override applied: a "skip"
+// verdict plus BURROW_REQUIRE_ROOT=1 means the axis was required and the
+// environment will not run it — a failure, not a skip.
+func rootAxisAction(err error, root, requireRoot bool) string {
+	if action := gateAction(err, root); action == "skip" && requireRoot {
+		return "fail"
+	} else {
+		return action
+	}
+}
+
+// TestRootAxisActions pins the override table for this package (the twin of
+// cmd/burrow's TestRootAxisActions).
+func TestRootAxisActions(t *testing.T) {
+	cases := []struct {
+		name        string
+		err         error
+		root        bool
+		requireRoot bool
+		want        string
+	}{
+		{"device node absent, unprivileged, axis not required", syscall.ENOENT, false, false, "skip"},
+		{"device node absent, unprivileged, axis required", syscall.ENOENT, false, true, "fail"},
+		{"device node absent, root, axis required", syscall.ENOENT, true, true, "fail"},
+		{"capability denied, unprivileged, axis required", syscall.EPERM, false, true, "fail"},
+		{"capability denied, root, axis required", syscall.EPERM, true, true, "fail"},
+		{"capability denied, root, axis not required stays fail", syscall.EPERM, true, false, "fail"},
+		{"EINVAL, axis required", syscall.EINVAL, false, true, "fail"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := rootAxisAction(tc.err, tc.root, tc.requireRoot); got != tc.want {
+				t.Errorf("rootAxisAction(%v, root=%v, requireRoot=%v) = %q, want %q", tc.err, tc.root, tc.requireRoot, got, tc.want)
+			}
+		})
+	}
+}
+
 // mustNetCmd runs an iproute2 command required by a real-device test. These
 // tests only get this far when the device opened, i.e. as root with
 // CAP_NET_ADMIN, so a failed command is a broken environment and must be said
@@ -117,15 +166,22 @@ func mustNetCmd(t *testing.T, args ...string) {
 	}
 }
 
-// openReal opens a real device and applies the root gate.
+// openReal opens a real device and applies the root gate. With
+// BURROW_REQUIRE_ROOT=1 the honest-skip branches fail instead (X7 root axis:
+// a required axis that did not run is red, never a green skip).
 func openReal(t *testing.T, name string) *Device {
 	t.Helper()
 	dev, err := Open(name)
 	if err != nil {
-		if gateAction(err, os.Geteuid() == 0) == "skip" {
+		switch rootAxisAction(err, os.Geteuid() == 0, requireRootRequested()) {
+		case "skip":
 			t.Skipf("TUN device unavailable here: %v", err)
+		case "fail":
+			if requireRootRequested() {
+				t.Fatalf("%s=1 but the root axis could not run: Open(%q): %v", rootAxisEnv, name, err)
+			}
+			t.Fatalf("Open(%q): %v", name, err)
 		}
-		t.Fatalf("Open(%q): %v", name, err)
 	}
 	t.Cleanup(func() {
 		if err := dev.Close(); err != nil {
