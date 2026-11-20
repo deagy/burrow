@@ -312,7 +312,15 @@ handshake successfully.
 
 The 32-byte handshake `nonce` provides freshness and key confirmation; it is **not** the
 per-frame nonce. `name` is bound into `mac1` (via `macInput`) so an attacker can't downgrade
-the policy by rewriting the advertised name.
+the policy by rewriting the advertised name. Freshness, qualified (L1-13): in the fixed-seed
+path only the **client** contributes a fresh nonce — the server answers with a MAC over the
+shared seed and the two nonces, but issues no challenge of its own and keeps no remembered
+state. So `Handshake()` success on a fixed-seed connection proves the peer holds the seed
+and saw this exchange's server nonce; it does **not** by itself prove the client is live
+*now* from the server's side (a recorded initiator stream can complete the handshake until
+the record keys expire). Where liveness of the initiator matters, run the v2 authenticated
+plane (`auth` + daemon), which supplies server-side freshness, or treat the first
+application-data frame under the new keys as the liveness signal.
 
 ## Close / CloseWrite / EOF
 

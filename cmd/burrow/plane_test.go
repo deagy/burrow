@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -49,7 +50,12 @@ func installFailReadTun(t *testing.T, dev *failReadTun) {
 	t.Cleanup(func() { openTun = old })
 }
 
-var planePort int32
+// planePort carries the W10/W11 PID-derived start offset (X7, L5-10): the
+// 20800-20849 range is "not exclusive to this binary", so two concurrent
+// cmd/burrow test processes (a rooted -count=2 pass, a gate worktree, a
+// parallel CI job) must not both probe 20801 first and race to bind — the
+// exact W8 bind-collision failure. Same pattern as reserveCounter.
+var planePort = int32(os.Getpid() % 50)
 
 // planeAddr returns a free 127.0.0.1 address in the U5 range 20800-20849.
 func planeAddr(t *testing.T) string {
