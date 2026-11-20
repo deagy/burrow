@@ -76,8 +76,38 @@ func FuzzTunnelRoundTrip(f *testing.F) {
 			werr <- c1.Close()
 		}()
 
-		got, rerr := io.ReadAll(c2)
-		we := <-werr
+		// X7/L5-6: bound the observation the way FuzzControlFrame bounds its
+		// pump wait (rawPeerWait, same scheduling tolerance). Before this, a
+		// reader whose terminal frame never arrived parked io.ReadAll forever
+		// and the WHOLE tunnel package died at the package timeout — under
+		// `make fuzz` and CI alike — instead of failing THIS input and saving
+		// it to the corpus. The deadline is shared across both joins, so the
+		// per-input bound stays rawPeerWait regardless of which side parks.
+		type readEnd struct {
+			got []byte
+			err error
+		}
+		reads := make(chan readEnd, 1)
+		go func() {
+			got, err := io.ReadAll(c2)
+			reads <- readEnd{got, err}
+		}()
+		var got []byte
+		var rerr, we error
+		var gotRead, gotWrite bool
+		deadline := time.NewTimer(rawPeerWait)
+		defer deadline.Stop()
+		for !gotRead || !gotWrite {
+			select {
+			case r := <-reads:
+				got, rerr, gotRead = r.got, r.err, true
+			case e := <-werr:
+				we, gotWrite = e, true
+			case <-deadline.C:
+				t.Fatalf("round trip hung: read=%v write=%v",
+					endStatus(gotRead, rerr), endStatus(gotWrite, we))
+			}
+		}
 		if errors.Is(rerr, ErrFrameTooLarge) || errors.Is(we, ErrFrameTooLarge) {
 			return // a single frame larger than maxFrame; a valid skip point
 		}
@@ -91,6 +121,19 @@ func FuzzTunnelRoundTrip(f *testing.F) {
 			t.Fatalf("round trip I/O: read=%v write=%v", rerr, we)
 		}
 	})
+}
+
+// endStatus renders one side of the bounded round-trip join for the hang
+// message: done with its terminal error, or "parked" when that side never
+// returned before rawPeerWait expired.
+func endStatus(done bool, err error) string {
+	if !done {
+		return "parked"
+	}
+	if err != nil {
+		return err.Error()
+	}
+	return "ok"
 }
 
 // FuzzControlFrame delivers one arbitrary control frame (every defined opcode

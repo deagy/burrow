@@ -161,11 +161,18 @@ b, _ := expand.Expand([]byte("seed"), 32)
 ```
 go vet ./...
 go test -race ./...
-make fuzz   # four fuzz targets: expand, tunnel round-trip, control frame, conf parser
+make lint   # staticcheck ./... + golangci-lint run ./... (the static half of the gate)
+make fuzz   # five fuzz targets: FuzzExpand (root), FuzzTunnelRoundTrip and
+            # FuzzControlFrame (./tunnel), FuzzConf (cmd/burrow), FuzzHybridSeed
+            # (seedlayer). Target count and corpus size are generated claims:
+            # seed corpus of 395 files (pinned by TestFuzzSurface)
 ```
 
-CI (`.github/workflows/ci.yml`) runs these three plus a `gofmt -l .` gate on every push and
-pull request.
+CI (`.github/workflows/ci.yml`) runs `gofmt`, `go vet`, `make lint`, the
+cross-build matrix, the race suite and `make fuzz` on every push and pull
+request, plus a `root-axis` job that runs the rooted trio under
+`BURROW_REQUIRE_ROOT=1` so the root axis fails when it did not run instead of
+skipping green.
 
 ## License
 

@@ -422,9 +422,16 @@ Use the `Makefile` or the Go toolchain directly:
 go test -race ./...     # full suite under the race detector
 go vet ./...            # static analysis
 gofmt -l .              # list unformatted files (empty == clean)
-make fuzz               # four fuzz targets: FuzzExpand, plus FuzzTunnelRoundTrip and
-                        # FuzzControlFrame in ./tunnel, plus the conf-parser target
+make lint               # staticcheck + golangci-lint (the static half of the gate)
+make fuzz               # five fuzz targets: FuzzExpand (root package),
+                        # FuzzTunnelRoundTrip and FuzzControlFrame (./tunnel),
+                        # FuzzConf (cmd/burrow), and FuzzHybridSeed (seedlayer)
 ```
+
+The fuzz target set and corpus are generated claims. The tree holds a
+seed corpus of 395 files (pinned by TestFuzzSurface), and that test re-counts
+the Makefile, the tree and `testdata/fuzz/` on every run, failing if any of
+them — or this file, or README.md — disagrees.
 
 ### Makefile targets
 
@@ -434,7 +441,8 @@ make fuzz               # four fuzz targets: FuzzExpand, plus FuzzTunnelRoundTri
 | `test` | `go test -race ./...` |
 | `vet` | `go vet ./...` |
 | `fmt` | `gofmt -l .` then `gofmt -w .` |
-| `fuzz` | four fuzz targets, 10 s each: `FuzzExpand` (root package), `FuzzTunnelRoundTrip` and `FuzzControlFrame` (`./tunnel`), and the conf-parser target added in Phase U |
+| `fuzz` | five fuzz targets, 10 s each: `FuzzExpand` (root package), `FuzzTunnelRoundTrip` and `FuzzControlFrame` (`./tunnel`), `FuzzConf` (`cmd/burrow`, added in Phase U), `FuzzHybridSeed` (`seedlayer`) |
+| `lint` | `staticcheck ./...` then `golangci-lint run ./...` (added in X7 so CI and the local gate run one command list) |
 
 ## Status
 

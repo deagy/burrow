@@ -41,6 +41,54 @@ func TestDeterminismGoldenVectors(t *testing.T) {
 	}
 }
 
+// TestDeterminismMultiBlockGolden pins THREE blocks (96 bytes), closing the
+// X7/L5-5 gap that the two goldens above are single-block: the counter-mode
+// chaining across block boundaries — the part every multi-32-byte consumer
+// (tunnel handshake MAC via "tunnel:handshake:v1", record keys via
+// "tunnel:aesgcm:v1") actually depends on — was pinned by no golden. The
+// prefix clause additionally pins that block N+1 chains off the counter and
+// not off anything length-dependent: the 96-byte stream must begin with the
+// 32-byte stream for the same inputs.
+func TestDeterminismMultiBlockGolden(t *testing.T) {
+	seed := []byte("github.com/deagy/burrow")
+
+	got, err := Expand(seed, 96)
+	if err != nil {
+		t.Fatalf("Expand: %v", err)
+	}
+	const want96 = "ef5d8328fbe87334e3357d23b1eb3bdeb880732fc3753182c74f972335691782" +
+		"b2030902893ca1727b3d8d377e3a3d74645330c01729dd7312b24b6a37d0685c" +
+		"2520bc2dfc8f1b1bb83ca00a67ec6cf9552083c385c0429a69a2e7139238edae"
+	if hex.EncodeToString(got) != want96 {
+		t.Fatalf("golden 96-byte Expand:\n got %s\nwant %s", hex.EncodeToString(got), want96)
+	}
+	short, err := Expand(seed, 32)
+	if err != nil {
+		t.Fatalf("Expand(32): %v", err)
+	}
+	if !bytes.Equal(got[:32], short) {
+		t.Fatalf("96-byte stream does not begin with the 32-byte stream: %x vs %x", got[:32], short)
+	}
+
+	gotInfo, err := ExpandWithInfo(seed, []byte("tunnel:handshake:v1"), 96)
+	if err != nil {
+		t.Fatalf("ExpandWithInfo: %v", err)
+	}
+	const wantInfo96 = "1f590ff70684be9a53bd19a8d711ebe202e5141f10a7393db6e9f0c5fa498d73" +
+		"a49c2d35fc65415e228c26eeea8d9f6606bb5a6b5145972aa23d2c9bbb4d9d03" +
+		"a44eaec9d862486bd17d1bd1097fe9b168ecc41806cda8b1c55b18fe44efce73"
+	if hex.EncodeToString(gotInfo) != wantInfo96 {
+		t.Fatalf("golden 96-byte ExpandWithInfo(tunnel:handshake:v1):\n got %s\nwant %s", hex.EncodeToString(gotInfo), wantInfo96)
+	}
+	shortInfo, err := ExpandWithInfo(seed, []byte("tunnel:handshake:v1"), 32)
+	if err != nil {
+		t.Fatalf("ExpandWithInfo(32): %v", err)
+	}
+	if !bytes.Equal(gotInfo[:32], shortInfo) {
+		t.Fatalf("96-byte info stream does not begin with the 32-byte info stream")
+	}
+}
+
 // TestExpandPureFunction asserts that Expand(seed, length) and
 // ExpandWithInfo(seed, info, length) are each stable across two calls over the
 // full (seed, info, length) grid — the same inputs always yield the same bytes.
