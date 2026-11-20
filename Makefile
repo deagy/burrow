@@ -13,6 +13,12 @@
 #                 Every target seeds from its committed corpus under
 #                 testdata/fuzz/<Target>/ (Phase U15), so runs deepen the
 #                 same corpus instead of starting cold.
+#   make lint     staticcheck ./... + golangci-lint run ./... (X7, AC-X7).
+#                 The same command list CI runs, so the orchestrator gate and
+#                 CI cannot drift apart (finding L5-2: the documented
+#                 "staticcheck + golangci clean" half of the gate existed only
+#                 as a manual act, ran nowhere automatically, and was already
+#                 false at HEAD).
 #   make all      vet test fmt (in order)
 #   make cross    cross-compile/vet matrix (X5, AC-X5): the Windows CLI
 #                 targets (386/amd64/arm64; windows/arm is not a Go platform)
@@ -22,7 +28,7 @@
 #
 # `go` / `gofmt` are assumed on PATH. Only the Cobra dependency is external.
 
-.PHONY: all test vet fmt fuzz cross
+.PHONY: all test vet fmt fuzz cross lint
 
 all: vet test fmt
 
@@ -31,6 +37,14 @@ test:
 
 vet:
 	go vet ./...
+
+# lint is the gate's static half, in one place so CI and the orchestrator
+# gate run literally the same commands (X7, AC-X7 / finding L5-2). Both tools
+# are pinned by version in .github/workflows/ci.yml; local runs should use the
+# same pins.
+lint:
+	staticcheck ./...
+	golangci-lint run ./...
 
 fmt:
 	gofmt -l .
