@@ -48,11 +48,21 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Set up Go
-        # go.mod declares `go 1.27`; setup-go resolves it from the file so the
-        # toolchain and the module declaration cannot drift apart.
+        # Patched toolchain pinned EXPLICITLY, not resolved from go.mod: the
+        # file declares `go 1.27`, and `go-version-file` therefore installs the
+        # newest published patch (run 44749059264 got 1.27.4), whose stdlib
+        # export data is version 5 — too new for the export-data reader inside
+        # the pinned staticcheck 2026.2.1, so `make lint` died with
+        # `internal error in importing "internal/byteorder" … export data
+        # version 5 is greater than maximum supported version 4` before it read
+        # a single project file. 1.27.1 is the toolchain the local orchestrator
+        # gate runs (PHASE-WORKFLOW §3), so a lint-tool pin cannot expire just
+        # because Go shipped a patch. Bumping this and bumping the lint pins
+        # below are one edit; a newer Go that outruns staticcheck's reader
+        # fails loudly here rather than silently drifting.
         uses: actions/setup-go@v5
         with:
-          go-version-file: go.mod
+          go-version: 1.27.1
           cache: true
 
       - name: gofmt (fail if anything is unformatted)
@@ -106,9 +116,11 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Set up Go
+        # Same explicit patch as the unrooted job above: both jobs must run the
+        # toolchain the local gate runs, or the two halves of the gate disagree.
         uses: actions/setup-go@v5
         with:
-          go-version-file: go.mod
+          go-version: 1.27.1
           cache: true
 
       - name: TUN device preflight
