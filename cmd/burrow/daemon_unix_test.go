@@ -2,31 +2,31 @@
 
 package main
 
-// daemon_unix_test.go is the SPEC-X X2 white-box proof surface (daemon lifecycle:
-// one termination owner). Every test here is observation-gated: it waits on the
+// daemon_unix_test.go is the white-box proof surface for the daemon lifecycle:
+// one termination owner. Every test here is observation-gated: it waits on the
 // state it asserts (a channel, a polled condition), never on a bare sleep.
 //
-//	X2-L3-6  the daemon-owned stdin reader delivers to a LIVE subscriber and is
+//	stdin hub — the daemon-owned stdin reader delivers to a LIVE subscriber and is
 //	         cancellable per session: an ended forwarder returns on its context,
 //	         never receives another session's bytes, and bytes sent before any
 //	         session existed wait in the descriptor for the first one.
-//	X2-L3-8  the monitor join interrupts the transport ONLY when the monitor is
+//	monitor join — the monitor join interrupts the transport ONLY when the monitor is
 //	         actually parked, and never when it retires on its own.
-//	X2-L3-7  a late admission can never land `active` after the drain
+//	late admission — a late admission can never land `active` after the drain
 //	         transition: stopAccepting and the registry Add share one lock, so
 //	         every admission that completes after stopAccepting returns is
 //	         stamped draining.
-//	X2-L3-9  the handshake-completion marker is set on completion and retired
+//	handshake marker — the handshake-completion marker is set on completion and retired
 //	         with the tracked transport, so the evictor's close choice and the
 //	         transport it describes cannot diverge.
-//	X2-L3-12 no sink I/O between the revocation decision and its enforcement:
+//	revoke before logging — no sink I/O between the revocation decision and its enforcement:
 //	         with a blocked log writer the reload records every reason, swaps
 //	         the ring, and dispatches the closes BEFORE the reload line is
 //	         written; overload refusals deliver their line off the handler path
 //	         through a bounded queue that drops instead of parking.
-//	X2-L1-9  the key clock restarts only on a COMPLETED epoch, never on the
+//	key clock — the key clock restarts only on a COMPLETED epoch, never on the
 //	         mid-exchange LastKeyChange moves that used to refresh it.
-//	X2-L3-20 the overload line's pending= is the occupancy AT THE DECISION
+//	overload pending — the overload line's pending= is the occupancy AT THE DECISION
 //	         INSTANT, not a counter sampled after turnover.
 
 import (
@@ -72,13 +72,13 @@ func readWithin(t *testing.T, r io.Reader, d time.Duration, what string) string 
 	}
 }
 
-// TestX2StdinHubDeliversToLiveSubscriberOnly is the L3-6 core: one daemon-owned
+// TestStdinHubDeliversToLiveSubscriberOnly is the stdin-hub core: one daemon-owned
 // reader, cancellable per-session delivery. Subscriber one receives its chunk;
 // after its session context ends its Read returns the cancellation (the parked
 // forwarder RETURNS, it does not hold the descriptor), it is detached, and the
 // NEXT chunk goes to the next live subscriber — the dead session never steals
 // the next session's bytes.
-func TestX2StdinHubDeliversToLiveSubscriberOnly(t *testing.T) {
+func TestStdinHubDeliversToLiveSubscriberOnly(t *testing.T) {
 	pr, pw := io.Pipe()
 	h := newStdinHub(pr)
 	go h.run(context.Background())
@@ -113,11 +113,11 @@ func TestX2StdinHubDeliversToLiveSubscriberOnly(t *testing.T) {
 	_ = pw.Close()
 }
 
-// TestX2StdinHubParksUntilFirstSubscriber pins the semantics the shared
+// TestStdinHubParksUntilFirstSubscriber pins the semantics the shared
 // descriptor had by construction: bytes that arrive before any session exists
 // are NOT consumed and discarded by the daemon reader — they wait in the
 // descriptor for the first session to claim them.
-func TestX2StdinHubParksUntilFirstSubscriber(t *testing.T) {
+func TestStdinHubParksUntilFirstSubscriber(t *testing.T) {
 	pr, pw, err := os.Pipe()
 	if err != nil {
 		t.Fatalf("pipe: %v", err)
@@ -143,10 +143,10 @@ func TestX2StdinHubParksUntilFirstSubscriber(t *testing.T) {
 	}
 }
 
-// TestX2StdinHubEOFReleasesParkedForwarders: stdin reaching its end ends every
+// TestStdinHubEOFReleasesParkedForwarders: stdin reaching its end ends every
 // subscriber's stream, so a forwarder parked on idle stdin retires instead of
 // retaining its slot forever.
-func TestX2StdinHubEOFReleasesParkedForwarders(t *testing.T) {
+func TestStdinHubEOFReleasesParkedForwarders(t *testing.T) {
 	pr, pw := io.Pipe()
 	h := newStdinHub(pr)
 	go h.run(context.Background())
@@ -160,12 +160,12 @@ func TestX2StdinHubEOFReleasesParkedForwarders(t *testing.T) {
 	}
 }
 
-// TestX2MonitorStopInterruptsOnlyAParkedJoin is the L3-8 proof in both
+// TestMonitorStopInterruptsOnlyAParkedJoin is the monitor-join proof in both
 // directions. A monitor parked past the join grace (the shape of a rekey-ask
 // stuck on writeMu with no deadline) is released by the interrupt, and the
 // join returns bounded; a monitor that has already retired never has its
 // transport touched, so a normal session end keeps its graceful close.
-func TestX2MonitorStopInterruptsOnlyAParkedJoin(t *testing.T) {
+func TestMonitorStopInterruptsOnlyAParkedJoin(t *testing.T) {
 	t.Run("parked monitor is interrupted and joined", func(t *testing.T) {
 		release := make(chan struct{})
 		m := &sessionMonitor{cancel: func() {}, done: make(chan struct{})}
@@ -211,12 +211,12 @@ func TestX2MonitorStopInterruptsOnlyAParkedJoin(t *testing.T) {
 	})
 }
 
-// TestX2LateAdmissionNeverLandsActive is the L3-7 admission half: the drain
+// TestLateAdmissionNeverLandsActive is the late-admission half: the drain
 // transition and the registry Add are serialised under the runner lock, so a
 // session that wins the race to admit AFTER stopAccepting has returned is
 // stamped draining at birth — the status document can never gain an `active`
 // row behind the SetDraining sweep.
-func TestX2LateAdmissionNeverLandsActive(t *testing.T) {
+func TestLateAdmissionNeverLandsActive(t *testing.T) {
 	r := &daemonRunner{
 		registry: daemon.NewRegistry(0),
 		conns:    make(map[string]io.Closer),
@@ -265,12 +265,12 @@ func TestX2LateAdmissionNeverLandsActive(t *testing.T) {
 	}
 }
 
-// TestX2HandshakeMarkerRetiresWithTransport is the L3-9 bookkeeping half: the
+// TestHandshakeMarkerRetiresWithTransport is the marker-bookkeeping half: the
 // marker that decides the evictor's close choice exists only while the
 // handshake it describes is live — set on completion, cleared with the tracked
 // transport, so an evictor reading both under one lock can never choose the
 // authenticated-EOF Close for a transport whose handshake never completed.
-func TestX2HandshakeMarkerRetiresWithTransport(t *testing.T) {
+func TestHandshakeMarkerRetiresWithTransport(t *testing.T) {
 	r := &daemonRunner{
 		registry: daemon.NewRegistry(0),
 		conns:    make(map[string]io.Closer),
@@ -293,7 +293,7 @@ func TestX2HandshakeMarkerRetiresWithTransport(t *testing.T) {
 }
 
 // blockingLogWriter parks forever on its first Write: the blocked-stderr shape
-// L3-12 names.
+// the revocation-ordering proof needs.
 type blockingLogWriter struct {
 	once    sync.Once
 	entered chan struct{}
@@ -307,13 +307,13 @@ func (w *blockingLogWriter) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-// TestX2ReloadEnforcesRevocationBeforeTheLogWrite is the L3-12 proof: with the
+// TestReloadEnforcesRevocationBeforeTheLogWrite is the revoke-before-logging proof: with the
 // log sink blocked, a reload must STILL record every eviction reason, publish
 // the new ring, and dispatch the closes — all before the reload line touches
 // the writer. At base the reload wrote the success line between the swap and
 // the eviction pass, so a blocked stderr left the reasons unset and the victims
 // live behind a published SHA; this test fails there at the entry assertions.
-func TestX2ReloadEnforcesRevocationBeforeTheLogWrite(t *testing.T) {
+func TestReloadEnforcesRevocationBeforeTheLogWrite(t *testing.T) {
 	dir := t.TempDir()
 	alice := makeTestIdentity(t, dir, "alice")
 	bob := makeTestIdentity(t, dir, "bob")
@@ -417,11 +417,11 @@ func (c *signalCloser) Close() error {
 	return nil
 }
 
-// TestX2OverloadRefusalLogsAreBoundedAndOffPath is the L3-12 refusal half: with
+// TestOverloadRefusalLogsAreBoundedAndOffPath is the refusal half of that proof: with
 // the sink blocked and the queue full, a refusal logs without parking the
 // handler — the line is dropped, never queued unboundedly — and with a live
 // drainer the lines still land verbatim.
-func TestX2OverloadRefusalLogsAreBoundedAndOffPath(t *testing.T) {
+func TestOverloadRefusalLogsAreBoundedAndOffPath(t *testing.T) {
 	r := &daemonRunner{
 		policy:    "aesgcm",
 		admission: newHandshakeAdmission(1),
@@ -457,12 +457,12 @@ func TestX2OverloadRefusalLogsAreBoundedAndOffPath(t *testing.T) {
 	})
 }
 
-// TestX2OverloadPendingIsTheDecisionInstantOccupancy is the L3-20 proof: the
+// TestOverloadPendingIsTheDecisionInstantOccupancy is the decision-instant proof: the
 // refusal line's pending= is the semaphore occupancy recorded by the very
 // decision that refused. Even after a slot is released between the decision and
 // the write — the turnover that let the old late sample read below the limit —
 // the line still names the full budget the daemon held when it refused.
-func TestX2OverloadPendingIsTheDecisionInstantOccupancy(t *testing.T) {
+func TestOverloadPendingIsTheDecisionInstantOccupancy(t *testing.T) {
 	adm := newHandshakeAdmission(1) // limit = max(2, floor 64) = 64
 	var releases []func()
 	for i := 0; i < adm.limit; i++ {
@@ -500,13 +500,13 @@ func TestX2OverloadPendingIsTheDecisionInstantOccupancy(t *testing.T) {
 	}
 }
 
-// TestX2KeyClockRestartsOnlyOnCompletedEpochs is the L1-9 proof: the key clock
+// TestKeyClockRestartsOnlyOnCompletedEpochs is the key-clock proof: the key clock
 // counts from the last COMPLETED rotation (an epoch advance, published only at
 // the exchange's commit point). An exchange that moves the Conn's
 // LastKeyChange at its mid-exchange switch points but never commits — a failed
 // or reservation-lost rekey — must not refresh the age, because that let a
 // client whose rekeys never complete defer the ask and the 2x eviction forever.
-func TestX2KeyClockRestartsOnlyOnCompletedEpochs(t *testing.T) {
+func TestKeyClockRestartsOnlyOnCompletedEpochs(t *testing.T) {
 	start := time.Now().Add(-3 * time.Hour)
 	k := newKeyClock(0, start)
 	now := start.Add(3 * time.Hour)

@@ -9,5 +9,5 @@ package tun
 // arch/powerpc/include/uapi/asm/ioctls.h and arch/mips/include/uapi/asm/
 // ioctls.h combined with their if_tun.h; golang.org/x/sys/unix mirrors
 // 0x800454ca in zerrors_linux_ppc64{,le}.go and all four zerrors_linux_mips*
-// files (X5, L4-11).
+// files.
 const TUNSETIFF = 0x800454ca

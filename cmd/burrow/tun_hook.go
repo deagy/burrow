@@ -45,7 +45,7 @@ var tunNameRE = regexp.MustCompile(`^[a-zA-Z0-9._-]+$`)
 
 // validateTun checks the packet-plane flags that do not depend on other
 // flags. Empty hook strings are treated as unset. auth reports whether the
-// side runs an authenticated session (Phase V: the packet plane always needs
+// side runs an authenticated session (the packet plane always needs
 // one; the old --handshake gate is gone).
 func validateTun(mode string, tf *tunFlags, daemon bool, clientKeyFile string, auth bool) error {
 	if tf.name == "" {
@@ -101,7 +101,7 @@ type ioStoppable interface {
 // performs at pump end stops packet I/O without destroying the interface:
 // USAGE documents --down-cmd as running before the client closes the TUN,
 // and the session teardown now honors that — the link is deleted only when
-// the teardown closes the wrapped device (X3, L4-9/L3-16). A device without
+// the teardown closes the wrapped device. A device without
 // StopIO (a fake) keeps its single-shot Close, which remains the destroy.
 type ioStopCloser struct {
 	tunDevice
@@ -176,15 +176,15 @@ func runHookTimeout(logw io.Writer, hook, cmd, tunName string, timeout time.Dura
 	c.Env = append(os.Environ(), "BURROW_TUN_NAME="+tunName)
 	// Hook output goes to the daemon's writer (the locked writer in the daemon
 	// path), never raw os.Stderr, so it cannot interleave with other log lines
-	// out from under the lock (W6e).
+	// out from under the lock.
 	c.Stdout = logw
 	c.Stderr = logw
 	// Run the hook in its own process group so a timeout can kill the whole
 	// tree, not just the direct /bin/sh child. Without this, a hook that forks
-	// leaves its children orphaned and alive after the timeout (M/W6e). The
+	// leaves its children orphaned and alive after the timeout. The
 	// platform pair hookproc_unix/hookproc_other supplies the behavior where
-	// process groups exist and a kill-direct-child fallback where they don't
-	// (X5, L4-12); on unix the bytes of behavior are unchanged.
+	// process groups exist and a kill-direct-child fallback where they don't;
+	// on unix the bytes of behavior are unchanged.
 	c.SysProcAttr = hookSysProcAttr()
 	// On timeout, SIGKILL the entire group (negative pid). The default Cancel
 	// only signals the direct child, which a trapped-TERM shell ignores and

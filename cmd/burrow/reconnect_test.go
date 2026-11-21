@@ -23,11 +23,11 @@ import (
 	"github.com/deagy/burrow/tunnel"
 )
 
-// reconnect_test.go pins SPEC-Y's engine and policy surface: the §Y3 attempt
+// reconnect_test.go pins the reconnect engine and policy surface: the attempt
 // schedule (exponential, capped at 30 s, fully jittered from crypto/rand) and
-// the 600 s survival reset (AC-Y4), the three §Y6 log lines byte-exact with no
-// key material in them (AC-Y8, the unit half — the e2e half lands with the Y2
-// wiring lane), and the §Y1 policy surface (AC-Y2): the 0..1000 bound, the
+// the 600 s survival reset, the three pinned log lines byte-exact with no
+// key material in them (the unit half — the e2e half lands with the
+// wiring lane), and the policy surface: the 0..1000 bound, the
 // [Tunnel] Reconnect conf key, the flag-vs-conf disagreement refusal, and the
 // refusal of --reconnect on paths that have no authenticated session to
 // reconnect.
@@ -41,7 +41,7 @@ func fixedJitter(d time.Duration) func(time.Duration) time.Duration {
 // halfJitter draws exactly half the cap: the midpoint of the full-jitter range.
 func halfJitter(max time.Duration) time.Duration { return max / 2 }
 
-// TestReconnectCapSchedule pins the un-jittered cap of SPEC-Y §Y3:
+// TestReconnectCapSchedule pins the un-jittered cap of the schedule:
 // min(1s × 2^(k-1), 30s). The cap is monotonic in the attempt number and
 // saturates at the ceiling, which is what keeps a long failure loop honest about
 // how long it will wait without letting the shift overflow.
@@ -193,7 +193,7 @@ func TestReconnectCryptoJitter(t *testing.T) {
 
 // TestCryptoJitterIsUniformOverTheWholeRange pins the shape of the production
 // draw: uniform over every millisecond bucket of 0..max inclusive, which is what
-// SPEC-Y §Y3's "full jitter" means. A biased drawer (say one that only ever
+// the full-jitter rule means. A biased drawer (say one that only ever
 // picked the extremes, or dropped the endpoints) fails here.
 func TestCryptoJitterIsUniformOverTheWholeRange(t *testing.T) {
 	const max = 10 * time.Millisecond
@@ -214,7 +214,7 @@ func TestCryptoJitterIsUniformOverTheWholeRange(t *testing.T) {
 	}
 }
 
-// TestReconnectSurvivalReset pins AC-Y4's second half: a session that reached
+// TestReconnectSurvivalReset pins the survival reset's second half: a session that reached
 // the active state and stayed there at least 600 s clears the consecutive
 // failure counter; anything shorter leaves it alone. The clock is the injected
 // seam, so the pin is exact at the boundary.
@@ -309,7 +309,7 @@ func TestReconnectSurvivalSpansMultipleBlips(t *testing.T) {
 }
 
 // TestReconnectExhaustionCount pins the budget as a count of consecutive
-// attempts and the exhausted line that closes it (AC-Y5's log half).
+// attempts and the exhausted line that closes it (the log half of that rule).
 func TestReconnectExhaustionCount(t *testing.T) {
 	for _, n := range []int{1, 2, 3, 7, 1000} {
 		var log bytes.Buffer
@@ -347,7 +347,7 @@ func TestReconnectExhaustionCount(t *testing.T) {
 	}
 }
 
-// TestReconnectLogLinesPinned pins the three §Y6 lines byte-exact. The format is
+// TestReconnectLogLinesPinned pins the three reconnect log lines byte-exact. The format is
 // an operator contract: field order, field names, and the none spelling of an
 // absent v6 address.
 func TestReconnectLogLinesPinned(t *testing.T) {
@@ -383,7 +383,7 @@ func TestReconnectLogLinesPinned(t *testing.T) {
 	}
 }
 
-// TestReconnectLinesCarryNoKeyMaterial is the AC-Y8 guard: the pinned lines name
+// TestReconnectLinesCarryNoKeyMaterial is the no-key-material guard: the pinned lines name
 // attempt counters, a session id, and addresses only. Nothing that looks like
 // seed, key, or binder material appears — the same hex-blob and seed-byte checks
 // the rekey log test applies.
@@ -430,7 +430,7 @@ func TestReconnectLinesCarryNoKeyMaterial(t *testing.T) {
 	assertNoSeedLeak(t, "reconnect log", []byte(out), seed)
 }
 
-// TestReconnectStatesVocabulary pins the §Y6 reason vocabulary: the existing
+// TestReconnectStatesVocabulary pins the pinned reason vocabulary: the existing
 // client-side states plus the one new value, connect-failed.
 func TestReconnectStatesVocabulary(t *testing.T) {
 	want := []string{"rekey-failed", "liveness-timeout", "truncated", "connect-failed", "rejected", "evicted"}
@@ -439,9 +439,9 @@ func TestReconnectStatesVocabulary(t *testing.T) {
 	}
 }
 
-// TestReconnectDisabledIsSilent pins AC-Y1's engine half: a zero budget is
+// TestReconnectDisabledIsSilent pins the default-off engine rule: a zero budget is
 // disabled, grants nothing, charges nothing, and writes nothing — so a client
-// built with the default behaves exactly as it did before Phase Y.
+// built with the default behaves exactly as it did without the feature.
 func TestReconnectDisabledIsSilent(t *testing.T) {
 	var log bytes.Buffer
 	p := newReconnectPolicy(0, &log)
@@ -508,7 +508,7 @@ func TestFormatReconnectDelay(t *testing.T) {
 	}
 }
 
-// TestReconnectFlagValidate pins the §Y1 validation table: the bound, the
+// TestReconnectFlagValidate pins the validation table: the bound, the
 // client-role rule, and the authenticated-session rule — including that an unset
 // flag is accepted everywhere (it is today's behavior) while an explicit
 // --reconnect 0 is still a flag, and so still needs a session to act on.
@@ -574,7 +574,7 @@ func TestReconnectFlagValidate(t *testing.T) {
 	}
 }
 
-// TestReconnectResolveUp pins the §Y1 flag-vs-conf rule for the up client path:
+// TestReconnectResolveUp pins the flag-vs-conf rule for the up client path:
 // conf-path-only, flag-path-only, and equal are all accepted and land in the
 // shared flags the session path reads; a disagreement is fatal with a message
 // naming both values and the file.
@@ -634,7 +634,7 @@ func TestReconnectResolveUp(t *testing.T) {
 	}
 }
 
-// TestConfTunnelReconnect pins the [Tunnel] Reconnect conf key (SPEC-Y Y1): it
+// TestConfTunnelReconnect pins the [Tunnel] Reconnect conf key: it
 // parses on a client conf into the same field --reconnect feeds, keeps the 0
 // default when absent, is bounded 0..1000, follows the house conf error shape,
 // and is refused on a server conf, which owns no reconnect budget.
@@ -728,7 +728,7 @@ func TestConfTunnelReconnect(t *testing.T) {
 	}
 }
 
-// TestReconnectCLI pins AC-Y2 at the CLI seam: the bound is enforced pre-dial on
+// TestReconnectCLI pins the bound rule at the CLI seam: the bound is enforced pre-dial on
 // both client commands, --reconnect is refused on the unauthenticated one-shot
 // stdio dial and on serve, an up run on a server conf is refused, and a flag
 // that disagrees with the conf is refused — always with exit 1, and with no
@@ -747,7 +747,7 @@ func TestReconnectCLI(t *testing.T) {
 	serverConfPath := filepath.Join(dir, "server.conf")
 
 	// 127.0.0.1:1 has nothing behind it. A run that reached the socket reports a
-	// transport error, which is how the "rejected pre-dial" half of AC-Y2 is
+	// transport error, which is how the "rejected pre-dial" half of that rule is
 	// observed: a refusal case must never contain one.
 	const dialReached = "dial tcp"
 
@@ -769,10 +769,10 @@ func TestReconnectCLI(t *testing.T) {
 		contains []string
 		accepted bool
 		// reconnects marks an accepted case whose engine is ENABLED (a
-		// non-zero budget that reaches the socket). Since the Y2 wiring such a
+		// non-zero budget that reaches the socket). Since the engine was wired in, such a
 		// run drives the engine for real: its pinned lines are the positive
 		// proof the surface was accepted. Accepted cases without it keep the
-		// AC-Y1 guarantee: an engine that is off logs no reconnect line ever.
+		// default-off guarantee: an engine that is off logs no reconnect line ever.
 		reconnects bool
 	}{
 		{
@@ -883,10 +883,10 @@ func TestReconnectCLI(t *testing.T) {
 				// The accepted cases prove the reconnect surface never refused the
 				// run. They still fail (no server behind 127.0.0.1:1, or the
 				// pinned key file is absent). A case whose engine is enabled
-				// drives it for real after the Y2 wiring: its attempt lines and
+				// drives it for real once the engine is wired in: its attempt lines and
 				// the exhaustion line with the last failure are the proof. Every
 				// other accepted case must print no reconnect line at all — the
-				// AC-Y1 guarantee for an engine that is off.
+				// default-off guarantee for an engine that is off.
 				for _, leak := range []string{"--reconnect", reconnectAuthRequiredMsg, reconnectClientOnlyMsg} {
 					if err != nil && strings.Contains(err.Error(), leak) {
 						t.Errorf("accepted run reported %q, want no reconnect refusal", err)
@@ -964,19 +964,19 @@ func TestReconnectFlagIsDocumented(t *testing.T) {
 	}
 }
 
-// Holds the end-to-end proof SPEC-Y's gate names (REVIEW-X L5-1), written
-// before Phase Y's reconnect lanes build on them:
+// Holds the end-to-end proof the gate asked for, written
+// before the reconnect lanes built on them:
 //
-//   - L5-1: the terminal rekey-failure path (state=rekey-failed ⇒ the session
+//   - the terminal rekey-failure path (state=rekey-failed ⇒ the session
 //     ends, the reason drives the exit, and the exchange is never retried) is
 //     executed by this test; at dcbc071 a panic injected into that branch
 //     survived the whole suite.
 //
-// Its sibling proof, REVIEW-X L3-4 (a lifecycle failure recorded AFTER the
+// Its sibling proof (a lifecycle failure recorded AFTER the
 // peer ended the read direction must still decide the exit code, not only the
-// log line), lives in exitclasses_test.go: that is the subject and the port
-// range (phaseVBase) it belongs to, while this file's subject owns
-// rekey/keepalive (phasePBase).
+// log line) lives in exitclasses_test.go: that is the subject and the port
+// range (handshakeStdioPortBase) it belongs to, while this file's subject owns
+// rekey/keepalive (rekeyNetinfoPortBase).
 
 // rekeyFatalPeer authenticates one stdio-plane client, completes the tunnel
 // handshake, then drains the raw socket without answering a single burrow frame
@@ -1053,7 +1053,7 @@ func rekeyFatalPeer(t *testing.T, ctx context.Context, addr, clientsPath string,
 }
 
 // TestRekeyFailureIsTerminal executes the client's terminal rekey-failure path
-// (lifecycle.go doRekey's default branch), which REVIEW-X L5-1 proved was dead to
+// (lifecycle.go doRekey's default branch), which was proved dead to
 // every test in the repository: a panic injected into that branch left the suite
 // green at dcbc071. Deleting the branch, downgrading it to a soft retry, dropping
 // its stop(), or misnaming the reason all ship undetected — and forward secrecy
@@ -1078,7 +1078,7 @@ func TestRekeyFailureIsTerminal(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	addr := reserveAddr(t, phasePBase)
+	addr := reserveAddr(t, rekeyNetinfoPortBase)
 	endCmd := make(chan string, 1)
 	var rekeyFrames atomic.Int64
 	rekeyFatalPeer(t, ctx, addr, clients, sk, endCmd, &rekeyFrames)
@@ -1124,7 +1124,7 @@ func TestRekeyFailureIsTerminal(t *testing.T) {
 	}
 	log := stderr.String()
 	// The pinned line, exactly once: one failed exchange and no retry, fail
-	// closed (SPEC-P). A retrying loop would repeat it at the 50 ms tick.
+	// closed. A retrying loop would repeat it at the 50 ms tick.
 	if got := strings.Count(log, "client=alice state=rekey-failed err="); got != 1 {
 		t.Errorf("rekey-failed line count = %d, want exactly 1 (never retry):\n%s", got, log)
 	}
@@ -1147,24 +1147,23 @@ func TestRekeyFailureIsTerminal(t *testing.T) {
 	}
 }
 
-// Holds the SPEC-Y Y2 wiring proofs: the §Y2 trigger table
+// Holds the engine-wiring proofs: the trigger table
 // driving a real reconnecting client against a fake daemon that is killed and
-// respawned, the §Y4 stdio rules across a session gap (suspend, backpressure,
-// nothing swallowed, no duplicate stdout), the §Y5 rule that a re-established
+// respawned, the stdio relay rules across a session gap (suspend, backpressure,
+// nothing swallowed, no duplicate stdout), the rule that a re-established
 // session configures itself from the NEW session's own record, and the pinned
-// attempt/ok/exhausted lines with their exit outcomes (AC-Y5, AC-Y6, AC-Y7,
-// AC-Y8, AC-Y9).
+// attempt/ok/exhausted lines with their exit outcomes.
 //
 // Everything here is observation-gated: each step waits for the log line or
 // counter that proves the previous one landed. No sleep decides an ordering.
 
-// y2Server is the SPEC-Y "kill and respawn" fake: one address serving session
+// respawnServer is the "kill and respawn" fake: one address serving session
 // after session, like a daemon that keeps being restarted. Every session runs a
 // complete fresh handshake (auth, tunnel, and in packet mode its own
 // network-info record carrying the address the test chose for that session
 // index), and ends when the test commands it through end. Nothing about a
 // previous session survives into the next one — that is the point.
-type y2Server struct {
+type respawnServer struct {
 	t          *testing.T
 	ctx        context.Context
 	addr       string
@@ -1189,7 +1188,7 @@ type y2Server struct {
 	upText []string // per-session up-direction text (1-based index padded at 0)
 }
 
-func newY2Server(t *testing.T, ctx context.Context, s *y2Server) *y2Server {
+func newRespawnServer(t *testing.T, ctx context.Context, s *respawnServer) *respawnServer {
 	t.Helper()
 	s.mu.Lock()
 	s.upText = []string{""}
@@ -1199,7 +1198,7 @@ func newY2Server(t *testing.T, ctx context.Context, s *y2Server) *y2Server {
 
 // start begins accepting. The test controls when the address comes up, which is
 // what lets the first dial itself be a reconnectable attempt.
-func (s *y2Server) start() {
+func (s *respawnServer) start() {
 	s.t.Helper()
 	ln, err := net.Listen("tcp", s.addr)
 	if err != nil {
@@ -1220,7 +1219,7 @@ func (s *y2Server) start() {
 	}()
 }
 
-func (s *y2Server) session(nc net.Conn) {
+func (s *respawnServer) session(nc net.Conn) {
 	n := int(s.sessions.Add(1))
 	keyRing, err := auth.LoadKeyRing(s.ring)
 	if err != nil {
@@ -1231,7 +1230,7 @@ func (s *y2Server) session(nc net.Conn) {
 		KeyRing: keyRing, Timeout: 5 * time.Second, ServerPrivateKeySeed: s.sk.seed, Plane: s.plane,
 	})
 	if err != nil {
-		_ = nc.Close() // the admission refusal the §Y2 "rejected" row reads
+		_ = nc.Close() // the admission refusal the "rejected" trigger row reads
 		return
 	}
 	c, err := tunnel.NewConnWithPolicy(nc, tunnel.NewPolicy(), "aesgcm", sess.Seed, false)
@@ -1335,7 +1334,7 @@ func (s *y2Server) session(nc net.Conn) {
 	}
 }
 
-func (s *y2Server) up(n int) string {
+func (s *respawnServer) up(n int) string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if n < len(s.upText) {
@@ -1344,7 +1343,7 @@ func (s *y2Server) up(n int) string {
 	return ""
 }
 
-// reconnectLineGuard is AC-Y8: a reconnect line, or the refusal line that names
+// reconnectLineGuard is the key-material guard: a reconnect line, or the refusal line that names
 // a refused attempt, carries no long hex blob (no seed, key, or binder
 // material). The session id is 32 hex characters, below the blob bound.
 var reconnectLineGuard = regexp.MustCompile(`[0-9a-f]{64,}`)
@@ -1364,12 +1363,12 @@ func dialLine(addr string) string {
 	return "dialing " + addr + " [tcp] policy=aesgcm auth=mlkem-1024 client=alice\n"
 }
 
-// TestY2StdioTruncateReconnectThenCleanEOF is the §Y2/§Y4 end-to-end: a stdio
+// TestStdioTruncateReconnectThenCleanEOF is the truncated-stdio reconnect end-to-end: a stdio
 // client with --reconnect whose server dies (raw truncation) mid-session, with
 // local stdin still open, reconnects into a full fresh session, keeps feeding
-// it from the same stdin in order (nothing swallowed, §Y4), never repeats
-// stdout (AC-Y6), and ends 0 on the next session's clean EOF.
-func TestY2StdioTruncateReconnectThenCleanEOF(t *testing.T) {
+// it from the same stdin in order (nothing swallowed), never repeats
+// stdout, and ends 0 on the next session's clean EOF.
+func TestStdioTruncateReconnectThenCleanEOF(t *testing.T) {
 	dir := t.TempDir()
 	alice := makeTestIdentity(t, dir, "alice")
 	clients := filepath.Join(dir, "clients.json")
@@ -1378,8 +1377,8 @@ func TestY2StdioTruncateReconnectThenCleanEOF(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	addr := reserveAddr(t, phaseYBase)
-	srv := newY2Server(t, ctx, &y2Server{
+	addr := reserveAddr(t, reconnectPortBase)
+	srv := newRespawnServer(t, ctx, &respawnServer{
 		t: t, ctx: ctx, addr: addr, ring: clients, sk: sk,
 		marker: "s", readUp: true, end: make(chan string, 1),
 	})
@@ -1417,13 +1416,13 @@ func TestY2StdioTruncateReconnectThenCleanEOF(t *testing.T) {
 			srv.ready.Load() >= 2
 	})
 
-	// §Y4/AC-Y6 across the gap: the same stdin, in order, delivered to session 2.
+	// The relay rule across the gap: the same stdin, in order, delivered to session 2.
 	if _, err := fmt.Fprintln(stdinW, "hello-2"); err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, 5*time.Second, "hello-2 at the new server", func() bool { return strings.Contains(srv.up(2), "hello-2") })
 
-	// Drained stdin (AC-Y6): closing stdin must reach the session as a real
+	// Drained stdin: closing stdin must reach the session as a real
 	// stream end (the relay's EOF sentinel), not hang the relay and not read as
 	// a truncation.
 	_ = stdinW.Close()
@@ -1455,22 +1454,22 @@ func TestY2StdioTruncateReconnectThenCleanEOF(t *testing.T) {
 	if strings.Contains(log, "reconnect exhausted") {
 		t.Errorf("a successful reconnect reported exhaustion:\n%s", log)
 	}
-	// AC-Y6: every stdout marker arrived exactly once — no reset, no
+	// No duplicate stdout: every stdout marker arrived exactly once — no reset, no
 	// duplication across the session boundary.
 	for _, want := range []string{"s-1", "s-2"} {
 		if got := strings.Count(stdout.String(), want); got != 1 {
 			t.Errorf("stdout marker %s appeared %d times, want exactly 1:\n%s", want, got, stdout.String())
 		}
 	}
-	// AC-Y8: no key material rode any reconnect or refusal line.
+	// And no reconnect or refusal line carried key material.
 	checkReconnectLineGuard(t, log)
 }
 
-// TestY2RekeyFailureReconnects is the §Y2 rekey-failed row end-to-end: a parked
+// TestRekeyFailureReconnects is the rekey-failed trigger row end-to-end: a parked
 // rekey exchange whose transport dies ends the session terminally for the
 // lifecycle (state=rekey-failed, never retried there) but reconnectably for the
 // process — a full fresh session, the ok line, and a clean 0 exit after.
-func TestY2RekeyFailureReconnects(t *testing.T) {
+func TestRekeyFailureReconnects(t *testing.T) {
 	dir := t.TempDir()
 	alice := makeTestIdentity(t, dir, "alice")
 	clients := filepath.Join(dir, "clients.json")
@@ -1479,8 +1478,8 @@ func TestY2RekeyFailureReconnects(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	addr := reserveAddr(t, phaseYBase)
-	srv := newY2Server(t, ctx, &y2Server{
+	addr := reserveAddr(t, reconnectPortBase)
+	srv := newRespawnServer(t, ctx, &respawnServer{
 		t: t, ctx: ctx, addr: addr, ring: clients, sk: sk,
 		countRekey: true, end: make(chan string, 1),
 	})
@@ -1502,11 +1501,11 @@ func TestY2RekeyFailureReconnects(t *testing.T) {
 	// One kill, two witnesses. The parked rekey exchange fails terminally for the
 	// lifecycle (its pinned line, unchanged from the one-session world), and the
 	// transport dies mid-exchange so the down pump reports truncation. Both are
-	// §Y2 reconnect rows — SPEC-Y.md:71 (`state=rekey-failed` -> yes) and
-	// SPEC-Y.md:73 (`truncated end (state=truncated) / transport error` -> yes) —
-	// and §Y6 (SPEC-Y.md:128) lets reason= carry either name from the existing
+	// reconnect rows: `state=rekey-failed` -> yes and
+	// `truncated end (state=truncated) / transport error` -> yes —
+	// and the pinned line format lets reason= carry either name from the existing
 	// vocabulary. Whichever the session loop's classifier observes first names the
-	// attempt, per the deliberate L3-4/L3-5 decision order in dial.go: a lifecycle
+	// attempt, per the deliberate decision order in dial.go: a lifecycle
 	// reason that exists outranks the truncation the same teardown caused, but the
 	// down pump can publish truncation first. So the attempt line's reason is
 	// genuinely one of {rekey-failed, truncated} — a race in EMISSION ORDER
@@ -1539,7 +1538,7 @@ func TestY2RekeyFailureReconnects(t *testing.T) {
 	}
 	log := stderr.String()
 	// The attempt line carries exactly one reason, drawn exactly from the two
-	// §Y2 rows this kill can produce; no third value and no duplicate reason can
+	// trigger rows this kill can produce; no third value and no duplicate reason can
 	// hide in the alternation.
 	var attemptReasons []string
 	for _, line := range strings.Split(log, "\n") {
@@ -1553,7 +1552,7 @@ func TestY2RekeyFailureReconnects(t *testing.T) {
 	switch attemptReasons[0] {
 	case "rekey-failed", "truncated":
 	default:
-		t.Errorf("attempt=1 reason=%q, want rekey-failed or truncated (the two §Y2 rows this kill produces):\n%s", attemptReasons[0], log)
+		t.Errorf("attempt=1 reason=%q, want rekey-failed or truncated (the two trigger rows this kill produces):\n%s", attemptReasons[0], log)
 	}
 	if got := strings.Count(log, "reconnect ok "); got != 1 {
 		t.Errorf("ok lines = %d, want 1 (only the failed session reconnects):\n%s", got, log)
@@ -1576,11 +1575,11 @@ func TestY2RekeyFailureReconnects(t *testing.T) {
 	checkReconnectLineGuard(t, log)
 }
 
-// TestY2AuthRefusalIsLoggedAndRetried is the §Y2 rejected row: a client the
+// TestAuthRefusalIsLoggedAndRetried is the rejected trigger row: a client the
 // ring does not know is turned away, and every turn-away is both logged (the
 // operator's whole diagnosis) and charged against the budget, with the last
 // failure and exit 1 at exhaustion.
-func TestY2AuthRefusalIsLoggedAndRetried(t *testing.T) {
+func TestAuthRefusalIsLoggedAndRetried(t *testing.T) {
 	dir := t.TempDir()
 	alice := makeTestIdentity(t, dir, "alice")
 	clients := filepath.Join(dir, "clients.json")
@@ -1589,8 +1588,8 @@ func TestY2AuthRefusalIsLoggedAndRetried(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	addr := reserveAddr(t, phaseYBase)
-	srv := newY2Server(t, ctx, &y2Server{
+	addr := reserveAddr(t, reconnectPortBase)
+	srv := newRespawnServer(t, ctx, &respawnServer{
 		t: t, ctx: ctx, addr: addr, ring: clients, sk: sk, end: make(chan string, 1),
 	})
 	srv.start()
@@ -1624,10 +1623,10 @@ func TestY2AuthRefusalIsLoggedAndRetried(t *testing.T) {
 	checkReconnectLineGuard(t, log)
 }
 
-// TestY2IdentityMismatchIsTerminal is the §Y2 identity row: a pin that does not
+// TestIdentityMismatchIsTerminal is the identity trigger row: a pin that does not
 // match the server's proof is a config fact, so the run ends immediately —
 // exit 1, zero attempts, no reconnect line ever.
-func TestY2IdentityMismatchIsTerminal(t *testing.T) {
+func TestIdentityMismatchIsTerminal(t *testing.T) {
 	dir := t.TempDir()
 	alice := makeTestIdentity(t, dir, "alice")
 	clients := filepath.Join(dir, "clients.json")
@@ -1641,8 +1640,8 @@ func TestY2IdentityMismatchIsTerminal(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	addr := reserveAddr(t, phaseYBase)
-	srv := newY2Server(t, ctx, &y2Server{
+	addr := reserveAddr(t, reconnectPortBase)
+	srv := newRespawnServer(t, ctx, &respawnServer{
 		t: t, ctx: ctx, addr: addr, ring: clients, sk: sk, end: make(chan string, 1),
 	})
 	srv.start()
@@ -1667,10 +1666,10 @@ func TestY2IdentityMismatchIsTerminal(t *testing.T) {
 	}
 }
 
-// TestY2FirstDialFailureIsRetried is the Q3 ruling: the FIRST dial is an
+// TestFirstDialFailureIsRetried pins the ruled behavior that the FIRST dial is an
 // attempt like any other. Nothing listens yet; the server comes up while the
 // client is backing off, and the run then succeeds.
-func TestY2FirstDialFailureIsRetried(t *testing.T) {
+func TestFirstDialFailureIsRetried(t *testing.T) {
 	dir := t.TempDir()
 	alice := makeTestIdentity(t, dir, "alice")
 	clients := filepath.Join(dir, "clients.json")
@@ -1679,8 +1678,8 @@ func TestY2FirstDialFailureIsRetried(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	addr := reserveAddr(t, phaseYBase)
-	srv := newY2Server(t, ctx, &y2Server{
+	addr := reserveAddr(t, reconnectPortBase)
+	srv := newRespawnServer(t, ctx, &respawnServer{
 		t: t, ctx: ctx, addr: addr, ring: clients, sk: sk, end: make(chan string, 1),
 	})
 	// No start(): the address is dark for the first attempts.
@@ -1720,11 +1719,11 @@ func TestY2FirstDialFailureIsRetried(t *testing.T) {
 	checkReconnectLineGuard(t, log)
 }
 
-// TestY2ExhaustionPinsLastFailure is AC-Y5's pinned shape: the budget spent on
+// TestExhaustionPinsLastFailure pins the exhaustion shape: the budget spent on
 // a server that dies every session, the attempt ladder, the exhaustion line
 // naming the last state, exit 1 carrying that last failure, and exactly one
 // truncation line per dead session.
-func TestY2ExhaustionPinsLastFailure(t *testing.T) {
+func TestExhaustionPinsLastFailure(t *testing.T) {
 	dir := t.TempDir()
 	alice := makeTestIdentity(t, dir, "alice")
 	clients := filepath.Join(dir, "clients.json")
@@ -1733,8 +1732,8 @@ func TestY2ExhaustionPinsLastFailure(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	addr := reserveAddr(t, phaseYBase)
-	srv := newY2Server(t, ctx, &y2Server{
+	addr := reserveAddr(t, reconnectPortBase)
+	srv := newRespawnServer(t, ctx, &respawnServer{
 		t: t, ctx: ctx, addr: addr, ring: clients, sk: sk, end: make(chan string, 1),
 	})
 	srv.start()
@@ -1788,10 +1787,10 @@ func TestY2ExhaustionPinsLastFailure(t *testing.T) {
 	checkReconnectLineGuard(t, log)
 }
 
-// TestY2SignalDuringBackoffExitsZero is AC-Y9: SIGINT (the process context
+// TestSignalDuringBackoffExitsZero pins the signal rule: SIGINT (the process context
 // ending) while the client is waiting out a backoff interrupts the wait, exits
 // 0, and starts no further session.
-func TestY2SignalDuringBackoffExitsZero(t *testing.T) {
+func TestSignalDuringBackoffExitsZero(t *testing.T) {
 	dir := t.TempDir()
 	alice := makeTestIdentity(t, dir, "alice")
 	clients := filepath.Join(dir, "clients.json")
@@ -1799,7 +1798,7 @@ func TestY2SignalDuringBackoffExitsZero(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	addr := reserveAddr(t, phaseYBase) // nothing ever listens here
+	addr := reserveAddr(t, reconnectPortBase) // nothing ever listens here
 
 	stderr := &safeBuffer{}
 	done := make(chan error, 1)
@@ -1832,12 +1831,12 @@ func TestY2SignalDuringBackoffExitsZero(t *testing.T) {
 	}
 }
 
-// TestY2UpReconnectReappliesNewRecord is AC-Y7 without root: the conf-path
+// TestUpReconnectReappliesNewRecord proves the new-record rule without root: the conf-path
 // client reconnects onto a server that assigned a DIFFERENT address, and the
 // rebuilt interface is configured from the NEW session's record — the dead
 // session's state is undone first (LIFO), then the new address, MTU, and routes
 // are applied from the new record, and the pinned ok line names the new one.
-func TestY2UpReconnectReappliesNewRecord(t *testing.T) {
+func TestUpReconnectReappliesNewRecord(t *testing.T) {
 	dir := t.TempDir()
 	alice := makeTestIdentity(t, dir, "alice")
 	clients := filepath.Join(dir, "clients.json")
@@ -1848,8 +1847,8 @@ func TestY2UpReconnectReappliesNewRecord(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	addr := reserveAddr(t, phaseYBase)
-	srv := newY2Server(t, ctx, &y2Server{
+	addr := reserveAddr(t, reconnectPortBase)
+	srv := newRespawnServer(t, ctx, &respawnServer{
 		t: t, ctx: ctx, addr: addr, ring: clients, sk: sk,
 		plane: "packet",
 		// Session 1 owns 10.77.0.2; the respawned server reassigns.
@@ -1912,7 +1911,7 @@ func TestY2UpReconnectReappliesNewRecord(t *testing.T) {
 		t.Fatalf("exit = %v, want 0\n%s", exit, stderr.String())
 	}
 
-	// AC-Y7's rollback ordering, read off the applied-command sequence: the
+	// The rollback ordering, read off the applied-command sequence: the
 	// dead session's undo walk (addr del 10.77.0.2) completes BEFORE the new
 	// session's state lands (addr add 10.99.0.2).
 	cmds := cmdLines(rec.commands())
@@ -1946,13 +1945,13 @@ func (c *chanReader) Read(p []byte) (int, error) {
 	return copy(p, b), nil
 }
 
-// TestY2StdioRelayParksQueuesAndNamesLoss reads SPEC-Y §Y4 directly off the
+// TestStdioRelayParksQueuesAndNamesLoss reads the stdio relay rules directly off the
 // relay, with no transport in the way: while no session is attached it starts no
 // read at all; a chunk read while no session can take it rides the queue and
 // reaches the NEXT session in order (nothing swallowed); and a chunk that can
 // never be delivered again is counted and named at shutdown instead of dropped
 // in silence.
-func TestY2StdioRelayParksQueuesAndNamesLoss(t *testing.T) {
+func TestStdioRelayParksQueuesAndNamesLoss(t *testing.T) {
 	src := &chanReader{ch: make(chan []byte)}
 	stderr := &safeBuffer{}
 	r := newStdioRelay(src, stderr, "alice")

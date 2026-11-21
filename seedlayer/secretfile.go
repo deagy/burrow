@@ -13,8 +13,8 @@ import (
 // This is seedlayer's own copy of the atomic-publish helper that cmd/burrow
 // also carries. The two packages have no dependency edge on purpose: seedlayer
 // stays stdlib-only and importable without the CLI, so the implementation is
-// duplicated rather than shared through an internal package (declined this
-// cycle to keep the Phase W diff surgical; revisit if a third copy is needed).
+// duplicated rather than shared through an internal package (duplication was
+// accepted to keep the change surgical; revisit if a third copy is needed).
 //
 // The bytes are written to a sibling temp file created 0600, fsynced, and only
 // then moved into place, so a secret (mode 0600) is never readable under looser

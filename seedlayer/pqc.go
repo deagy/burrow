@@ -39,7 +39,7 @@ const (
 // still reporting success. The public file is written first so that a failure
 // to publish it leaves the private key untouched; a failure on the private
 // write rolls the public file back — removing it when this invocation created
-// it, republishing its captured prior content otherwise (X6, residual L3-2).
+// it, republishing its captured prior content otherwise.
 //
 // The private key is never logged.
 func PQCKeygen(cfg PQCConfig) (string, string, error) {
@@ -67,14 +67,14 @@ func PQCKeygen(cfg PQCConfig) (string, string, error) {
 	// Both are this call's own serialized scratch buffers and are dropped once
 	// written: private is the 64-byte ML-KEM seed, public is the encapsulation
 	// key handed to writeSecretFile. They are cleared on every path (success and
-	// each write failure) so neither outlives the call (W5d). The deferred clear
+	// each write failure) so neither outlives the call. The deferred clear
 	// runs after the return value is computed, which is safe because Fingerprint
 	// has already rendered public to a string by then.
 	defer clear(private)
 	defer clear(public)
 
 	// Public first: a failure here leaves the private seed exactly as it was.
-	// X6 (residual L3-2): the public file's content is captured before the
+	// The public file's content is captured before the
 	// first publish so a private-publish failure restores the keypair peers
 	// actually hold, instead of leaving this run's new public key beside the
 	// old private key.
@@ -123,7 +123,7 @@ func sameExistingFile(a, b string) (bool, error) {
 
 // readFileIfPresent returns path's content and whether it exists, telling a
 // genuine "not there" apart from a stat/read failure the caller must not
-// guess about (X6 keygen staging: a capture error refuses the run before any
+// guess about (keygen staging relies on this: a capture error refuses the run before any
 // publish; only ErrNotExist means there is nothing to roll back to).
 func readFileIfPresent(path string) ([]byte, bool, error) {
 	b, err := os.ReadFile(path)
@@ -190,7 +190,7 @@ func pqcClientSeed(ctx context.Context, cfg PQCConfig) (*Seed, error) {
 		return nil, fmt.Errorf("seedlayer: pqc read public key: %w", err)
 	}
 	// public is this call's own buffer (readPQCFile hands ownership over); it is
-	// cleared at return, after Encapsulate has consumed the encapsulation key (W5d).
+	// cleared at return, after Encapsulate has consumed the encapsulation key.
 	defer clear(public)
 	fingerprint := Fingerprint(public)
 	if !strings.EqualFold(cfg.Fingerprint, fingerprint) {
@@ -203,7 +203,7 @@ func pqcClientSeed(ctx context.Context, cfg PQCConfig) (*Seed, error) {
 	shared, ciphertext := ek.Encapsulate()
 	// Both are this call's own buffers: shared is the 32-byte ML-KEM shared secret,
 	// ciphertext is handed to writeSecretFile. They are cleared on every path,
-	// including the ctx/write/normalize failures below (W5d). NormalizeSeed
+	// including the ctx/write/normalize failures below. NormalizeSeed
 	// returns a fresh HKDF output, so clearing shared cannot disturb the seed.
 	defer clear(shared)
 	defer clear(ciphertext)
@@ -238,7 +238,7 @@ func pqcServerSeed(ctx context.Context, cfg PQCConfig) (*Seed, error) {
 		return nil, fmt.Errorf("seedlayer: pqc read private key: %w", err)
 	}
 	// private is this call's own copy of the 64-byte ML-KEM seed (readPQCFile
-	// transfers ownership); cleared at return, after Decapsulate has consumed it (W5d).
+	// transfers ownership); cleared at return, after Decapsulate has consumed it.
 	defer clear(private)
 	dk, err := mlkem.NewDecapsulationKey1024(private)
 	if err != nil {
@@ -253,7 +253,7 @@ func pqcServerSeed(ctx context.Context, cfg PQCConfig) (*Seed, error) {
 		return nil, fmt.Errorf("seedlayer: pqc read ciphertext: %w", err)
 	}
 	// ciphertext is this call's own buffer (readPQCFile transfers ownership);
-	// cleared at return, after Decapsulate has consumed it (W5d).
+	// cleared at return, after Decapsulate has consumed it.
 	defer clear(ciphertext)
 	shared, err := dk.Decapsulate(ciphertext)
 	if err != nil {
@@ -261,7 +261,7 @@ func pqcServerSeed(ctx context.Context, cfg PQCConfig) (*Seed, error) {
 	}
 	// shared is the 32-byte ML-KEM shared secret and this call's own buffer;
 	// cleared on every path. NormalizeSeed returns a fresh HKDF output, so
-	// clearing shared cannot disturb the derived seed (W5d).
+	// clearing shared cannot disturb the derived seed.
 	defer clear(shared)
 	if err := ctx.Err(); err != nil {
 		return nil, fmt.Errorf("seedlayer: pqc: %w", err)
@@ -298,7 +298,7 @@ func readPQCFile(path string, size int64) ([]byte, error) {
 	if err != nil {
 		// data may hold bytes read before the failure (a private seed for the
 		// private-key path); it is dropped without being returned, so it is
-		// cleared rather than left for the garbage collector (W5d).
+		// cleared rather than left for the garbage collector.
 		clear(data)
 		return nil, err
 	}

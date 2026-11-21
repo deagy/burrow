@@ -147,7 +147,7 @@ func (p *Policy) MakeFor(name string, seed []byte, isClient bool) (Cipher, error
 // WITHOUT building a cipher. A Conn captures the result at construction and
 // rebuilds every later key epoch through that snapshot, so replacing the
 // constructor under the name afterwards (Register allows it) cannot change
-// what a live session rotates to (L1-12, REVIEW-X-2026-11-19).
+// what a live session rotates to.
 func (p *Policy) lookupFor(name string, isClient bool) (roleCtor, error) {
 	p.mu.RLock()
 	role := p.roleCtors[name]

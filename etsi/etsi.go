@@ -61,7 +61,7 @@ const maxBodyBytes = 1 << 20
 // ETSI GS QKD 004 requires. It is a named value so a caller can branch on it
 // with errors.Is, and its text describes the shape that failed rather than
 // quoting the offending ID: that ID is a KME-controlled string, and an error
-// here is written to logs, to the terminal, and into evidence records (W5b).
+// here is written to logs, to the terminal, and into evidence records.
 var ErrKeyID = errors.New("etsi: key response holds a key id that is not a uuid")
 
 // Config configures a key management entity client.
@@ -76,7 +76,7 @@ var ErrKeyID = errors.New("etsi: key response holds a key id that is not a uuid"
 // configured it must equal that certificate's CN — the certificate is the
 // identity the KME sees, so an ID that disagrees with it is a configuration
 // mistake and New refuses it; without a certificate, as on the cleartext lab
-// route, LocalSAE is used as given (W5c).
+// route, LocalSAE is used as given.
 type Config struct {
 	BaseURL  string
 	LocalSAE string
@@ -91,7 +91,7 @@ type Config struct {
 	// standard's transport is mutual TLS, and cleartext is lab-only.
 	InsecureHTTP bool
 	// SystemRoots is the explicit opt-in to verify an https KME against the
-	// operating system trust store when CAFile is empty (X6/L2-5). Without
+	// operating system trust store when CAFile is empty. Without
 	// it — and without CAFile — New refuses an https URL: an empty CA used to
 	// mean system roots silently, so an on-path attacker holding any
 	// system-CA certificate for the KME hostname could serve key material
@@ -102,7 +102,7 @@ type Config struct {
 // Key is one key the KME holds.
 //
 // Material is exactly KeyLen bytes. The ID is the KME's key UUID in canonical
-// form — lowercase, the spelling every comparison and record uses (W5c); it is
+// form — lowercase, the spelling every comparison and record uses; it is
 // an identifier, not secret, and is the only part of a key that may be logged.
 type Key struct {
 	ID       string
@@ -128,7 +128,7 @@ type KME struct {
 // fails before the network is touched. An https:// URL requires a client key
 // pair: the standard's transport is mutual TLS. An https:// URL also requires
 // CAFile to pin the KME's certificate authority, unless SystemRoots opts in
-// to the operating system trust store explicitly (X6/L2-5).
+// to the operating system trust store explicitly.
 //
 // A timeout greater than zero bounds every request the client makes.
 func New(cfg Config) (*KME, error) {
@@ -154,7 +154,7 @@ func New(cfg Config) (*KME, error) {
 	// by appending the standard's path, and the fetch route carries its own
 	// key_ID query. A base that already has a query or a fragment would end up
 	// with a fragment in the middle of the request URL, so it is refused here
-	// rather than silently mangled downstream (W5d).
+	// rather than silently mangled downstream.
 	if u.RawQuery != "" || u.ForceQuery {
 		return nil, fmt.Errorf("etsi: base url %q carries a query; the client builds the request query itself", cfg.BaseURL)
 	}
@@ -166,7 +166,7 @@ func New(cfg Config) (*KME, error) {
 	}
 
 	tlsConfig := &tls.Config{MinVersion: tls.VersionTLS12}
-	// X6/L2-5: an https endpoint must pin its CA (CAFile) or say so with
+	// An https endpoint must pin its CA (CAFile) or say so with
 	// SystemRoots. Empty CAFile used to fall through to the operating system
 	// trust store silently, which is not the pin the package documents.
 	if u.Scheme == "https" && cfg.CAFile == "" && !cfg.SystemRoots {
@@ -200,7 +200,7 @@ func New(cfg Config) (*KME, error) {
 	// HTTP/2, connection pooling — and the type assertion is checked because
 	// an embedding application, or a future standard library, may replace the
 	// default with something else: an unchecked assertion there panics inside
-	// a library (W5d).
+	// a library.
 	transport, ok := cloneDefaultTransport()
 	if !ok {
 		transport = fallbackTransport()
@@ -223,7 +223,7 @@ func New(cfg Config) (*KME, error) {
 // maxRedirectHops is the redirect bound the client enforces. The standard
 // library applies its own ten-hop limit through the default CheckRedirect, and
 // installing a policy replaces that default, so the bound has to be restated
-// here or a KME could loop the client forever (W5d).
+// here or a KME could loop the client forever.
 const maxRedirectHops = 10
 
 // cloneDefaultTransport copies http.DefaultTransport so the client keeps what
@@ -244,7 +244,7 @@ func cloneDefaultTransport() (*http.Transport, bool) {
 // the shape the standard library's own default uses — proxy from the
 // environment, HTTP/2 attempted, ordinary keep-alives — with this package's
 // idle-connection bound, so the client is still built and still pinned to its
-// CA instead of failing or panicking (W5d).
+// CA instead of failing or panicking.
 func fallbackTransport() *http.Transport {
 	return &http.Transport{
 		Proxy: http.ProxyFromEnvironment,
@@ -260,8 +260,8 @@ func fallbackTransport() *http.Transport {
 	}
 }
 
-// redirectPolicy is the client's redirect rule: the U10 cleartext gate plus
-// three more bounds (W5d).
+// redirectPolicy is the client's redirect rule: the cleartext gate plus
+// three more bounds.
 //
 //   - At most maxRedirectHops hops, restated because installing a policy
 //     replaces the standard library's own bound.
@@ -275,7 +275,7 @@ func fallbackTransport() *http.Transport {
 //     a mint.
 //
 // A redirect that stays on http://, on the configured authority, is still a
-// cleartext transport: the U10 gate is unchanged and refuses it unless
+// cleartext transport: the cleartext gate is unchanged and refuses it unless
 // InsecureHTTP was set deliberately.
 func redirectPolicy(insecureHTTP bool, home *url.URL) func(*http.Request, []*http.Request) error {
 	return func(req *http.Request, via []*http.Request) error {
@@ -298,10 +298,10 @@ func redirectPolicy(insecureHTTP bool, home *url.URL) func(*http.Request, []*htt
 // sameEndpoint reports whether a redirect target names the server the operator
 // configured. The host must match, case aside, and so must the port — with one
 // allowance: dropping from https to http moves to the new scheme's default
-// port, and that hop is the cleartext route the U10 flag governs, so a target
+// port, and that hop is the cleartext route the InsecureHTTP flag governs, so a target
 // that spells out no port under a different scheme is the same server seen
 // another way. An explicit port that differs is a different service on the same
-// host, and a different service is a different KME (W5d).
+// host, and a different service is a different KME.
 func sameEndpoint(home, next *url.URL) bool {
 	if !strings.EqualFold(home.Hostname(), next.Hostname()) {
 		return false
@@ -335,7 +335,7 @@ func effectivePort(u *url.URL) string {
 // 004 binds an SAE's name to it. So an explicit Config.LocalSAE has to agree
 // with the CN exactly — a configuration that labels evidence with an identity
 // the peer never saw is a mistake, not a preference, and it fails at
-// construction naming both values (W5c).
+// construction naming both values.
 //
 // Without a client certificate there is nothing to derive from: that is the
 // cleartext lab route and any point-to-point setup, where the configured ID
@@ -537,7 +537,7 @@ func (k *KME) FetchKey(ctx context.Context, keyID string) ([]byte, error) {
 	}
 	// Compared in canonical form: the KME may spell the UUID it was given in
 	// either case, and an ID that is not UUID-shaped is opaque, so it has to
-	// match byte for byte (W5c).
+	// match byte for byte.
 	if key.ID != canonicalKeyID(keyID) {
 		return nil, fmt.Errorf("etsi: fetch key: the kme returned key id %q, want %q", key.ID, keyID)
 	}
@@ -636,7 +636,7 @@ func decodeKeyResponse(r io.Reader) (*Key, error) {
 	entry := payload.Keys[0]
 	// A key ID that is not a UUID is a protocol violation, and the offending
 	// value is text the KME controls: the named error says which shape failed
-	// without quoting it back (W5b).
+	// without quoting it back.
 	if !isUUID(entry.KeyID) {
 		return nil, ErrKeyID
 	}
@@ -648,7 +648,7 @@ func decodeKeyResponse(r io.Reader) (*Key, error) {
 		return nil, fmt.Errorf("etsi: key material is %d bytes, want %d", len(material), KeyLen)
 	}
 	// The ID is handed back in canonical form, so every consumer — the seed, the
-	// reuse guard, the evidence record — sees one spelling of one key (W5c).
+	// reuse guard, the evidence record — sees one spelling of one key.
 	return &Key{ID: canonicalKeyID(entry.KeyID), Material: material}, nil
 }
 
@@ -656,7 +656,7 @@ func decodeKeyResponse(r io.Reader) (*Key, error) {
 // UUID-shaped ID is lowercased, because RFC 9562 makes the hex fields
 // case-insensitive: two spellings of one key must not look like two different
 // keys to the single-use guard, or to the comparison against the ID a fetch
-// asked for (W5c). Anything that is not UUID-shaped is opaque and keeps its
+// asked for. Anything that is not UUID-shaped is opaque and keeps its
 // case exactly as the caller wrote it.
 func canonicalKeyID(id string) string {
 	if isUUID(id) {

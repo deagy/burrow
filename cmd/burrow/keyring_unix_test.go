@@ -25,25 +25,25 @@ import (
 	"github.com/deagy/burrow/tunnel"
 )
 
-// This section is the Phase V Track 2 proof of ruling D-V4 (AC-V3):
+// This section is the eviction proof:
 // removing a client from the key ring and sending SIGHUP force-closes that
 // client's live sessions through the daemon's conns seam, while sessions of
-// retained clients keep running untouched (SPEC-T T5 semantics unchanged).
+// retained clients keep running untouched (retained-session semantics unchanged).
 //
 // The pinned close-line shape is the existing stdio close line with
 // state=evicted in the state field and the eviction reason appended at line
-// end (` reason=key removed from ring`) — the T7 line-end append idiom, so
+// end (` reason=key removed from ring`) — the line-end append idiom, so
 // every close line of a session that was not evicted stays byte-identical.
 // The eviction releases the transport with the authenticated EOF frame (not a
 // raw transport death), so the evicted client observes a CLEAN tunnel end:
-// the same exit class as any other peer-side EOF (exit 0 under the D-V3
+// the same exit class as any other peer-side EOF (exit 0 under the documented
 // contract), never state=truncated. Contrast TestStdioDialExitClasses, where
 // a raw transport death followed by a signal exits non-zero.
 //
-// Ports come from the Phase V range (20900-20999).
+// Ports come from the 20900-20999 range.
 
 // evictedCloseLine builds the pinned regexp for an evicted stdio close line:
-// the AC-T10 duration-bearing close line with state=evicted and the line-end
+// the duration-bearing close line with state=evicted and the line-end
 // eviction reason.
 func evictedCloseLine(id, client string) *regexp.Regexp {
 	return regexp.MustCompile(`(?m)^session=` + regexp.QuoteMeta(id) +
@@ -68,12 +68,12 @@ func onlyReloadAdded(oldLog, newLog, reloadLine string) bool {
 	return newLog[len(oldLog):] == reloadLine+"\n"
 }
 
-// TestKeyRingReloadEvictsClientProcess is the D-V4 end-to-end scenario on the
+// TestKeyRingReloadEvictsClientProcess is the eviction end-to-end scenario on the
 // real stdio client path: a `dial` client connects, the ring drops it, the
 // SIGHUP reload evicts the session (pinned close line in the daemon log, the
 // status row gone), the daemon stays up and serves the retained client, and
 // the evicted client observes a clean tunnel end — a subsequent signal stop
-// exits 0 with no state line (the clean class of the D-V3 contract, not the
+// exits 0 with no state line (the clean class of the documented contract, not the
 // truncation class).
 func TestKeyRingReloadEvictsClientProcess(t *testing.T) {
 	fw := useFakeSignalWatcher(t)
@@ -86,15 +86,15 @@ func TestKeyRingReloadEvictsClientProcess(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	addr := reserveAddr(t, phaseVBase)
+	addr := reserveAddr(t, handshakeStdioPortBase)
 	sock := statusSocketPath(t, "evict-proc.sock")
 	dstderr := &safeBuffer{}
 	release := make(chan struct{})
-	// W11: the daemon stdin leads with a one-shot establishment probe and
+	// The daemon stdin leads with a one-shot establishment probe and
 	// then behaves exactly like the old blockingReader (open stdin until
 	// `release`). See the gate at the SIGHUP below for why the probe must
 	// reach the client before the ring reload fires.
-	daemonStdinR := io.MultiReader(bytes.NewReader([]byte("w11-established\n")), blockingReader{done: release})
+	daemonStdinR := io.MultiReader(bytes.NewReader([]byte("conn-established\n")), blockingReader{done: release})
 	daemonDone := startAuthDaemonStdin(t, ctx, addr, clients,
 		[]string{"--server-key-file", sk.seedPath, "--status-socket", sock},
 		daemonStdinR, io.Discard, dstderr)
@@ -103,7 +103,7 @@ func TestKeyRingReloadEvictsClientProcess(t *testing.T) {
 	})
 
 	// The evicted client runs the real stdio dial path with its own context
-	// that the test only cancels AFTER the eviction has happened — the D-V3
+	// that the test only cancels AFTER the eviction has happened — the documented
 	// shape "an end that already happened must survive the cancel".
 	dialCtx, dialCancel := context.WithCancel(context.Background())
 	defer dialCancel()
@@ -125,12 +125,12 @@ func TestKeyRingReloadEvictsClientProcess(t *testing.T) {
 	})
 	aliceID := parseStatusDocument(t, dialStatusDocument(t, sock)).Sessions[0].ID
 
-	// W11: the establishment gate — SIGHUP may only fire once the tunnel is
+	// The establishment gate — SIGHUP may only fire once the tunnel is
 	// OBSERVABLY established. The status row above is published at
 	// registry.Add (daemon_run.go), which runs BEFORE the stdio branch's
 	// tunnel handshake: runSession's first act is c.Handshake(). A reload
 	// fired inside that window hands the eviction a half-open tunnel: the
-	// dispatched force-close (evict.go, W2c) kills the transport mid-
+	// dispatched force-close (evict.go) kills the transport mid-
 	// handshake, the session retires with the handshake error in the middle
 	// of its close line (`... rekeys=0 err=handshake: ... duration=0s
 	// reason=key removed from ring`), and the pinned clean line below never
@@ -146,7 +146,7 @@ func TestKeyRingReloadEvictsClientProcess(t *testing.T) {
 	// are exactly what that state produces, and the 5 s windows measure
 	// milliseconds.
 	waitFor(t, 5*time.Second, "alice's established tunnel (the probe byte at the client's stdout)", func() bool {
-		return strings.Contains(cstdout.String(), "w11-established\n")
+		return strings.Contains(cstdout.String(), "conn-established\n")
 	})
 
 	// The operator removes alice from the ring and reloads.
@@ -170,7 +170,7 @@ func TestKeyRingReloadEvictsClientProcess(t *testing.T) {
 
 	// The evicted client saw a CLEAN tunnel end: the signal stop afterwards
 	// exits 0 and logs no state line (a truncation would have exited
-	// non-zero with state=truncated instead — the D-V3 classes).
+	// non-zero with state=truncated instead — the documented classes).
 	dialCancel()
 	select {
 	case err := <-clientDone:
@@ -203,14 +203,14 @@ func TestKeyRingReloadEvictsClientProcess(t *testing.T) {
 	}
 }
 
-// TestPacketPlaneEvictionCloseLine is the V8 end-to-end pin that the Phase V
-// eviction seam (ruling D-V4) serves the packet plane too: two packet clients
+// TestPacketPlaneEvictionCloseLine is the end-to-end pin that the
+// eviction seam serves the packet plane too: two packet clients
 // connect, a key-ring reload drops alice, and her session retires on the
 // pinned packet close line — the packet counters after plane=packets,
 // state=evicted, and ` reason=key removed from ring` at line end, with no
 // truncation/close/stream/spoofed fields behind it (the EOF-frame release is
 // clean). Her status row leaves the document and she exits 0 with no state
-// line (the D-V3 clean class). Bob's packet session is untouched: his row
+// line (the documented clean class). Bob's packet session is untouched: his row
 // stays active, he gets no close line, and his uplink still crosses the
 // daemon after the reload. The fake TUN devices keep this root-free, like
 // every other packet e2e in this package.
@@ -227,7 +227,7 @@ func TestPacketPlaneEvictionCloseLine(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	addr := reserveAddr(t, phaseVBase)
+	addr := reserveAddr(t, handshakeStdioPortBase)
 	sock := statusSocketPath(t, "evict-packets.sock")
 	dstderr := &safeBuffer{}
 	daemonDone := startPacketDaemon(t, ctx, addr, clients, []string{"--status-socket", sock}, dstderr)
@@ -236,14 +236,14 @@ func TestPacketPlaneEvictionCloseLine(t *testing.T) {
 	})
 
 	// Two real packet-plane dials on fake TUNs. Their own contexts are only
-	// cancelled after the eviction — the D-V3 shape: an end that already
+	// cancelled after the eviction — the documented shape: an end that already
 	// happened must survive the cancel.
 	startPacketDial := func(id testIdentity, tunName string) (context.CancelFunc, <-chan error, *safeBuffer) {
 		t.Helper()
 		dialCtx, dialCancel := context.WithCancel(context.Background())
 		cstderr := &safeBuffer{}
 		cdone := make(chan error, 1)
-		// D-W3: this eviction test asserts keyring reload/eviction accounting,
+		// This eviction test asserts keyring reload/eviction accounting,
 		// not server identity, so each --tun dial runs unpinned via opt-out.
 		go func() {
 			cdone <- runContext(dialCtx, []string{"dial", "--addr", addr, "--net", "tcp",
@@ -318,7 +318,7 @@ func TestPacketPlaneEvictionCloseLine(t *testing.T) {
 
 	// The evicted packet client saw a CLEAN tunnel end: the signal stop
 	// afterwards exits 0 and logs no state line (a truncation would have
-	// exited non-zero with state=truncated instead — the D-V3 classes).
+	// exited non-zero with state=truncated instead — the documented classes).
 	aliceCancel()
 	select {
 	case err := <-aliceDone:
@@ -352,7 +352,7 @@ func TestPacketPlaneEvictionCloseLine(t *testing.T) {
 	default:
 	}
 	// The retained client's own signal stop is the ordinary clean-cancel
-	// packet exit (the V7(b) class): exit 0.
+	// packet exit (the clean-cancel class): exit 0.
 	bobCancel()
 	select {
 	case err := <-bobDone:
@@ -371,7 +371,7 @@ func TestPacketPlaneEvictionCloseLine(t *testing.T) {
 // TestKeyRingReloadEvictsOnlyRemovedClient proves the eviction is surgical:
 // two clients are connected, the ring drops one, and only that session dies.
 // The retained client's session is never touched — its row stays active, it
-// gets no close line, and it still carries traffic after the reload (T5: a
+// gets no close line, and it still carries traffic after the reload (the rule that a
 // session keeps the ring generation it authenticated with).
 func TestKeyRingReloadEvictsOnlyRemovedClient(t *testing.T) {
 	fw := useFakeSignalWatcher(t)
@@ -384,7 +384,7 @@ func TestKeyRingReloadEvictsOnlyRemovedClient(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	addr := reserveAddr(t, phaseVBase)
+	addr := reserveAddr(t, handshakeStdioPortBase)
 	sock := statusSocketPath(t, "evict-two.sock")
 	dstdout, dstderr := &safeBuffer{}, &safeBuffer{}
 	release := make(chan struct{})
@@ -465,7 +465,7 @@ func TestKeyRingReloadEvictsOnlyRemovedClient(t *testing.T) {
 }
 
 // TestKeyRingReloadNoRemovalsLogsNothingNew pins the failure-only half of
-// AC-V3: a successful reload that removes nobody adds exactly the pinned
+// reload: a successful reload that removes nobody adds exactly the pinned
 // reload line to the log and nothing else — no close lines, no evictions —
 // and both live sessions keep running.
 func TestKeyRingReloadNoRemovalsLogsNothingNew(t *testing.T) {
@@ -479,7 +479,7 @@ func TestKeyRingReloadNoRemovalsLogsNothingNew(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	addr := reserveAddr(t, phaseVBase)
+	addr := reserveAddr(t, handshakeStdioPortBase)
 	sock := statusSocketPath(t, "evict-none.sock")
 	dstdout, dstderr := &safeBuffer{}, &safeBuffer{}
 	release := make(chan struct{})
@@ -538,11 +538,11 @@ func TestKeyRingReloadNoRemovalsLogsNothingNew(t *testing.T) {
 	}
 }
 
-// This section is the Phase T (T-T03) test surface: the SIGHUP
-// key-ring reload (AC-T6 success, AC-T7 failure matrix and no-ring skip),
-// reload concurrency (AC-T8), and the handler's daemon-only scope (AC-T9).
+// This section is the SIGHUP
+// key-ring reload surface (success, the failure matrix and no-ring skip),
+// reload concurrency, and the handler's daemon-only scope.
 //
-// Ports come from the Phase T range 20600-20699 (reserveAddr(t, phaseTBase)); every socket
+// Ports come from the 20600-20699 range (reserveAddr(t, statusControlPortBase)); every socket
 // and ring file lives under t.TempDir(). Daemons here run in-process through
 // runContext, so the daemon-mode watcher installs on this process: the tests
 // swap daemonSignalWatcher for a fake to drive the wiring deterministically,
@@ -613,7 +613,7 @@ func logHasLine(log, want string) bool {
 	return false
 }
 
-// TestKeyRingReloadSuccess pins AC-T6 on a real loopback v2 packet daemon:
+// TestKeyRingReloadSuccess pins the reload-success path on a real loopback v2 packet daemon:
 // the ring is edited on disk to add bob (alice's entry identical), a SIGHUP
 // through the daemon-mode wiring reloads it, the exact success line is
 // logged, alice's live session survives with moving counters, bob then
@@ -630,7 +630,7 @@ func TestKeyRingReloadSuccess(t *testing.T) {
 	installFakeTuns(t, srv)
 	sk := makeTestServerKey(t, dir)
 
-	addr := reserveAddr(t, phaseTBase)
+	addr := reserveAddr(t, statusControlPortBase)
 	sock := statusSocketPath(t, "reload.sock")
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -658,8 +658,8 @@ func TestKeyRingReloadSuccess(t *testing.T) {
 		return logHasLine(dstderr.String(), want)
 	})
 
-	// The document reports the bytes that were accepted. Observation-gated
-	// (L5-8, SPEC-X X7): the accepted ring and the re-tracked live session
+	// The document reports the bytes that were accepted. Observation-gated:
+	// the accepted ring and the re-tracked live session
 	// land in the next snapshots at slightly different instants, so poll
 	// until both halves show instead of reading one snapshot and hoping.
 	var snap statusSnapshot
@@ -706,11 +706,11 @@ func TestKeyRingReloadSuccess(t *testing.T) {
 	}
 }
 
-// TestKeyRingReloadDroppedClientEvicted pins the Phase V (ruling D-V4)
+// TestKeyRingReloadDroppedClientEvicted pins the ruled
 // behavior of removing a still-connected client from the ring: the SIGHUP
 // reload evicts its session with the evicted close line and releases its
-// claim. This replaces the SPEC-T risk-4 pin (dropped client kept its session
-// until it ended on its own terms), which D-V4 dispositioned: ring removal is
+// claim. This replaces the earlier pin (dropped client kept its session
+// until it ended on its own terms), which the ruling dispositioned: ring removal is
 // the operator's "cut this client off" gesture. A new dial from the dropped
 // client is refused, and a client in the new ring still connects.
 func TestKeyRingReloadDroppedClientEvicted(t *testing.T) {
@@ -722,7 +722,7 @@ func TestKeyRingReloadDroppedClientEvicted(t *testing.T) {
 	writeClientsFile(t, clients, alice)
 	sk := makeTestServerKey(t, dir)
 
-	addr := reserveAddr(t, phaseTBase)
+	addr := reserveAddr(t, statusControlPortBase)
 	sock := statusSocketPath(t, "drop.sock")
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -755,15 +755,15 @@ func TestKeyRingReloadDroppedClientEvicted(t *testing.T) {
 		return logHasLine(dstderr.String(), want)
 	})
 
-	// The dropped client's session is EVICTED (D-V4): the daemon logs the
+	// The dropped client's session is EVICTED: the daemon logs the
 	// evicted close line for it and her status row is gone.
 	//
-	// Two sanctioned shapes, from X2/L3-9: the usual one, when the daemon
+	// Two sanctioned shapes: the usual one, when the daemon
 	// side of the tunnel handshake has completed and the eviction releases
 	// the transport with the authenticated EOF Close (clean end, no err=
 	// field); and the racing one, when the reload's dispatched close lands
 	// while the handler is still parked in Handshake — the evictor then uses
-	// the raw CloseTransport (the pinned X2/L3-9 choice, which is what wakes
+	// the raw CloseTransport (the pinned choice, which is what wakes
 	// the parked read), and the handler's ordinary handshake-failure close
 	// line carries the sanctioned err= field before duration=. Under CPU
 	// load the racing shape is what happens (measured 2026-11-19: 9/30 runs
@@ -804,7 +804,7 @@ func TestKeyRingReloadDroppedClientEvicted(t *testing.T) {
 	}
 }
 
-// TestKeyRingReloadFailureMatrix pins AC-T7: truncated JSON, a duplicate
+// TestKeyRingReloadFailureMatrix pins the failure matrix: truncated JSON, a duplicate
 // tun_ip, and a missing file each log the exact failure line, keep the old
 // ring authenticating, keep the daemon alive and the reported hash unchanged;
 // then a fixed file plus a reload succeeds.
@@ -818,7 +818,7 @@ func TestKeyRingReloadFailureMatrix(t *testing.T) {
 	sk := makeTestServerKey(t, dir)
 	oldSHA := sha256HexFile(t, clients)
 
-	addr := reserveAddr(t, phaseTBase)
+	addr := reserveAddr(t, statusControlPortBase)
 	sock := statusSocketPath(t, "fail.sock")
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -928,7 +928,7 @@ func TestKeyRingReloadFailureMatrix(t *testing.T) {
 	}
 }
 
-// TestKeyRingReloadConcurrency pins AC-T8 under -race: one goroutine rewrites
+// TestKeyRingReloadConcurrency pins reload concurrency under -race: one goroutine rewrites
 // the ring file between two valid variants and reloads, three goroutines
 // authenticate and drop sessions, and a poller reads the status document.
 // Every sha256 ever reported in any document is one of the hashes of bytes
@@ -960,7 +960,7 @@ func TestKeyRingReloadConcurrency(t *testing.T) {
 	if err != nil {
 		t.Fatalf("load initial ring: %v", err)
 	}
-	addr := reserveAddr(t, phaseTBase)
+	addr := reserveAddr(t, statusControlPortBase)
 	sock := statusSocketPath(t, "conc.sock")
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -1113,7 +1113,7 @@ func TestKeyRingReloadConcurrency(t *testing.T) {
 	}
 }
 
-// TestSIGHUPRegistrationSites pins AC-T9 by build-path inspection: the
+// TestSIGHUPRegistrationSites pins the daemon-only scope by build-path inspection: the
 // daemon-mode watcher is installed from exactly the two daemon paths, and
 // the SIGHUP wiring token lives only in the holder file, so no non-daemon
 // command can take SIGHUP off its default (terminate) disposition.
@@ -1165,12 +1165,12 @@ func TestSIGHUPRegistrationSites(t *testing.T) {
 	}
 
 	want := map[string]int{
-		// U11: the watcher now installs in exactly ONE place — the shared
+		// The watcher now installs in exactly ONE place — the shared
 		// daemon-startup constructor — replacing the three verbatim call
-		// sites the review flagged (H4). Deliberate change from the
-		// pre-U11 pin of one site per daemon path; the daemon paths are
+		// sites the review flagged. Deliberate change from the
+		// earlier pin of one site per daemon path; the daemon paths are
 		// pinned to the constructor by the startDaemonServices map below.
-		// The U11 main.go split moved the constructor to daemon_run.go;
+		// The main.go split moved the constructor to daemon_run.go;
 		// this pin tracks the move.
 		"daemon_run.go:startDaemonServices": 1,
 	}
@@ -1183,9 +1183,9 @@ func TestSIGHUPRegistrationSites(t *testing.T) {
 	}
 	wantStartups := map[string]int{
 		// The daemon paths route through the shared constructor (and nothing
-		// else does): this is the AC-T9 guarantee that every daemon installs
+		// else does): this is the guarantee that every daemon installs
 		// the watcher and no non-daemon command does. The two serve-daemon
-		// paths live in daemon_run.go after the U11 split; Phase V removed
+		// paths live in daemon_run.go after the daemon split; the removal of
 		// the v1 serveDaemon, leaving the authenticated flag-path daemon and
 		// the conf-path upServer.
 		"daemon_run.go:serveDaemonAuth": 1,
@@ -1253,7 +1253,7 @@ func TestSIGHUPLiveProcessReload(t *testing.T) {
 	}
 }
 
-// X6 key-ring/load consistency pins (SPEC-X AC-X6, review L2-3/L2-4/L3-14):
+// Key-ring/load consistency pins:
 //
 //   - the ring parser is strict at the byte level: duplicate keys, keys that
 //     differ from a canonical one only in case, and unknown keys are all
@@ -1266,11 +1266,11 @@ func TestSIGHUPLiveProcessReload(t *testing.T) {
 //     ring whose entries lack tun_ip is refused on reload and the previously
 //     accepted ring keeps serving.
 
-// TestX6StrictRingJSONParse pins the strict key grammar of ParseKeyRing.
-// Before X6, json.Unmarshal's leniency accepted every refusal below and let
+// TestStrictRingParse pins the strict key grammar of ParseKeyRing.
+// Before the strict parser, json.Unmarshal's leniency accepted every refusal below and let
 // the last duplicate silently win, so the "extra" attacker key authenticated
 // while the listed one was the one a reviewer saw.
-func TestX6StrictRingParse(t *testing.T) {
+func TestStrictRingParse(t *testing.T) {
 	ok1 := `{"clients":[{"id":"alice","public_key":"` + strings.Repeat("aa", 32) + `"}]}`
 	cases := []struct {
 		name    string
@@ -1331,11 +1331,11 @@ func TestX6StrictRingParse(t *testing.T) {
 	}
 }
 
-// TestX6StrictErrorsCarryRingPrefix pins the error prefix the daemon's reload
+// TestStrictErrorsCarryRingPrefix pins the error prefix the daemon's reload
 // failure line and the startup failure both carry, byte for byte on the part
 // that names the ring: every strictness refusal arrives as
 // "auth: parse key ring: ...".
-func TestX6StrictErrorsCarryRingPrefix(t *testing.T) {
+func TestStrictErrorsCarryRingPrefix(t *testing.T) {
 	for _, doc := range []string{
 		`{"clients":[],"clients":[]}`,
 		`{"Clients":[]}`,
@@ -1351,12 +1351,12 @@ func TestX6StrictErrorsCarryRingPrefix(t *testing.T) {
 	}
 }
 
-// TestX6StartupAndReloadShareOneLoader pins L2-4 at the function the daemon
+// TestStartupAndReloadShareOneLoader pins the shared-loader rule at the function the daemon
 // uses: a duplicate-key ring is refused identically by the startup loader
 // (auth.LoadKeyRing), the shared byte loader (loadKeyRingHashed), and
 // ParseKeyRing. The old reload path could not drift here because it wrote the
 // bytes to a temp file; the shared loader cannot drift at all.
-func TestX6StartupAndReloadShareOneLoader(t *testing.T) {
+func TestStartupAndReloadShareOneLoader(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "clients.json")
 	doc := `{"clients":[{"id":"alice","public_key":"` + strings.Repeat("aa", 32) + `"}],"admin":true}`
@@ -1376,14 +1376,14 @@ func TestX6StartupAndReloadShareOneLoader(t *testing.T) {
 	}
 }
 
-// TestX6ReloadReadOnlyRingDir is the AC-X6 read-only-ring-directory clause and
-// the flip of the W6c world: with the ring's DIRECTORY read-only (a ring
+// TestReloadReadOnlyRingDir is the read-only-ring-directory clause and
+// the flip of the current world: with the ring's DIRECTORY read-only (a ring
 // mounted under ProtectSystem=strict), SIGHUP reloads the ring and logs the
 // exact success line with the sha256 of the accepted bytes. Under the old
 // reload the validation temp file could not be created beside the ring, so
 // every reload — every revocation — failed with a permission error while the
 // daemon kept serving a stale ring forever.
-func TestX6ReloadReadOnlyRingDir(t *testing.T) {
+func TestReloadReadOnlyRingDir(t *testing.T) {
 	fw := useFakeSignalWatcher(t)
 	dir := t.TempDir()
 	alice := makeTestIdentity(t, dir, "alice")
@@ -1394,7 +1394,7 @@ func TestX6ReloadReadOnlyRingDir(t *testing.T) {
 	srvTun := newFakeTun("srv0")
 	installFakeTuns(t, srvTun)
 
-	addr := reserveAddr(t, phaseX6Base)
+	addr := reserveAddr(t, confRingPortBase)
 	sock := statusSocketPath(t, "ro-ring.sock")
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -1443,14 +1443,14 @@ func TestX6ReloadReadOnlyRingDir(t *testing.T) {
 	}
 }
 
-// TestX6ReloadPacketRingWithoutTunIPIsRefused is the AC-X6 --out reload
+// TestReloadPacketRingWithoutTunIPIsRefused is the --out reload
 // clause: replacing the live ring with a packet-mode-invalid ring (an entry
 // lost its tun_ip) is refused BEFORE the swap, logs the exact failure line,
 // keeps the previously accepted ring in service (alice still authenticates on
 // her old address, the reported hash is unchanged), and leaves the daemon
 // alive; a subsequent valid reload succeeds. Under the old reload the
 // invalid ring published and failed only per client later.
-func TestX6ReloadPacketRingWithoutTunIPIsRefused(t *testing.T) {
+func TestReloadPacketRingWithoutTunIPIsRefused(t *testing.T) {
 	fw := useFakeSignalWatcher(t)
 	dir := t.TempDir()
 	alice := makeTestIdentity(t, dir, "alice")
@@ -1462,7 +1462,7 @@ func TestX6ReloadPacketRingWithoutTunIPIsRefused(t *testing.T) {
 	srvTun := newFakeTun("srv0")
 	installFakeTuns(t, srvTun)
 
-	addr := reserveAddr(t, phaseX6Base)
+	addr := reserveAddr(t, confRingPortBase)
 	sock := statusSocketPath(t, "bad-ring.sock")
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -1519,14 +1519,14 @@ func TestX6ReloadPacketRingWithoutTunIPIsRefused(t *testing.T) {
 	}
 }
 
-// TestX6EvidenceFileRefusesSymlink pins L2-6 on the shared opener every
+// TestEvidenceFileRefusesSymlink pins the symlink guard on the shared opener every
 // evidence write goes through: a trailing symlink is refused (ELOOP turned
 // into the refusal) instead of followed, and a non-regular target (here
 // /dev/null) is refused after the open. Both the truncate open (seed-source)
 // and the append open (daemon per-session records) share the guard; without
 // it a symlink planted by a directory writer aimed a root daemon's appends —
 // or a seed-source's O_TRUNC — at any file on the box.
-func TestX6EvidenceFileRefusesSymlink(t *testing.T) {
+func TestEvidenceFileRefusesSymlink(t *testing.T) {
 	dir := t.TempDir()
 	target := filepath.Join(dir, "watched.log")
 	if err := os.WriteFile(target, []byte("do not touch me\n"), 0o600); err != nil {
@@ -1568,10 +1568,10 @@ func TestX6EvidenceFileRefusesSymlink(t *testing.T) {
 	}
 }
 
-// TestX6EvidenceSymlinkE2E drives the refusal through the real seed-source
+// TestEvidenceSymlinkE2E drives the refusal through the real seed-source
 // command: the fetch succeeds, and the evidence write refuses the symlinked
 // evidence path without truncating or appending through it.
-func TestX6EvidenceSymlinkE2E(t *testing.T) {
+func TestEvidenceSymlinkE2E(t *testing.T) {
 	mock := newMockETSIServer(t, bytes.Repeat([]byte{0xA5}, 32), "1b4e28ba-2fa1-4d1d-883f-8b9f6b3a1f6c")
 	dir := t.TempDir()
 	target := filepath.Join(dir, "watched.log")
@@ -1600,10 +1600,10 @@ func TestX6EvidenceSymlinkE2E(t *testing.T) {
 	}
 }
 
-// TestX6OutCollidesWithKMEInputs pins the destinations-guard extension: a
+// TestOutCollidesWithKMEInputs pins the destinations-guard extension: a
 // --out or --evidence-file naming a KME TLS input of the same run is refused
 // before the KME is reached, exactly like the ML-KEM inputs already are.
-func TestX6OutCollidesWithKMEInputs(t *testing.T) {
+func TestOutCollidesWithKMEInputs(t *testing.T) {
 	dir := t.TempDir()
 	ca := filepath.Join(dir, "kme-ca.pem")
 	if err := os.WriteFile(ca, []byte("PEM"), 0o600); err != nil {
@@ -1635,11 +1635,11 @@ func TestX6OutCollidesWithKMEInputs(t *testing.T) {
 	}
 }
 
-// TestX6KMESystemRootsTriState pins L2-5's three-state CA policy at the CLI:
+// TestKMESystemRootsTriState pins the three-state CA policy at the CLI:
 // an https KME without --kme-ca is refused; --kme-system-roots opts into the
 // operating system trust store; --kme-ca keeps pinning; the opt-in and the
 // pin must not be combined.
-func TestX6KMESystemRootsTriState(t *testing.T) {
+func TestKMESystemRootsTriState(t *testing.T) {
 	dir := t.TempDir()
 	out := filepath.Join(dir, "seed")
 	base := []string{"seed-source", "--source", "qkd",
@@ -1679,9 +1679,9 @@ func TestX6KMESystemRootsTriState(t *testing.T) {
 	}
 }
 
-// TestX6NoFollowConstIsPortable keeps the build-tag seam honest: the unix
+// TestNoFollowConstIsPortable keeps the build-tag seam honest: the unix
 // constant is the real O_NOFOLLOW and the fallback is 0.
-func TestX6NoFollowConstIsPortable(t *testing.T) {
+func TestNoFollowConstIsPortable(t *testing.T) {
 	if oNoFollow != syscall.O_NOFOLLOW {
 		t.Errorf("oNoFollow = %v, want syscall.O_NOFOLLOW on unix", oNoFollow)
 	}

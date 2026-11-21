@@ -9,7 +9,7 @@ Cobra (a CLI-only dependency exception) · no external dependencies in the libra
    built on it).
 2. A **framed, pluggably-encrypted point-to-point stream tunnel** (`tunnel`, with a
    `cmd/burrow` stdio forwarder).
-3. A **packet data plane** (Phase O: `tun` and `packet`) that carries IPv4 and IPv6 packets from a
+3. A **packet data plane** (the `tun` and `packet` packages) that carries IPv4 and IPv6 packets from a
    Linux TUN interface through the authenticated v2 tunnel.
 
 For how to run the CLI end to end, see [`USAGE.md`](./USAGE.md).
@@ -67,16 +67,16 @@ stream:
 (TCP, `net.Pipe`, a file, …) with a swappable `Cipher` policy. The Conn and its frame
 I/O live in `tunnel/conn.go`; the handshake codec and its MAC helpers live in
 `tunnel/handshake.go`, and the single-endpoint listen/dial factories in
-`tunnel/endpoint.go` (Phase W7a splits, behavior-neutral moves). See
+`tunnel/endpoint.go` (behavior-neutral ownership splits, file moves only). See
 [`tunnel/README.md`](./tunnel/README.md) for the focused package docs.
 
-Phase N adds raw-connection helpers — `ServeRawContext`, `ServeRawPoolContext`,
-`DialRawContext`, `DialRawPoolContext` — that hand a `net.Conn` to an auth exchange before a
+Raw-connection helpers — `ServeRawContext`, `ServeRawPoolContext`,
+`DialRawContext`, `DialRawPoolContext` — hand a `net.Conn` to an auth exchange before a
 `Conn` is built, plus `Conn.Overhead()` so the CLI can validate `--mtu` after the session
 cipher exists. The raw helpers and `Conn.Overhead()` are in `tunnel/raw.go` and
 `tunnel/conn.go`; the `auth` package is in `auth/auth.go` and `auth/keyring.go`, and the
 v2 CLI wiring is complete. Raw serve pools are
-capped at 16 members and raw dial pools at 64. See `SPEC-N.md`.
+capped at 16 members and raw dial pools at 64.
 
 ### `daemon` — session registry for the multi-session daemon
 
@@ -93,10 +93,10 @@ live sessions of a running daemon and enforces the client cap.
 `NewRegistry(maxClients)` bounds the registry: `Add` fails closed once the registry is
 at the cap, so an over-cap daemon refuses the connection instead of growing without
 bound. `SetDraining` moves every active session to `StateDraining` when shutdown
-starts. Phase T reads the package without changing it: the status document is
+starts. The status-socket work reads the package without changing it: the status document is
 built from `Count` (the live total, draining sessions included) plus one `Get` per
 tracked session, which is what keeps a `draining` session visible in `burrow status`.
-Phase V reduced the package's surface to exactly what the CLI and the status document
+A later cleanup reduced the package's surface to exactly what the CLI and the status document
 use: `NewRegistry`, `Add`, `Remove`, `Get`, `Count`, `SetDraining`, the two states, and
 `ErrMaxClients` — the test-only `Active()` accessor and the unused `Session.LastActive`
 field are gone, and `ClientID`/`AuthMethod` are always populated because the v1 daemon
@@ -107,10 +107,10 @@ mode that left them empty was removed in the same phase.
 `seedlayer/*.go`. An optional layer above the tunnel that derives a 32-byte shared
 seed from a QKD key (ETSI 014 via an injectable `KME` interface), an ML-KEM-1024
 shared secret, or a hybrid of both, and records provenance without ever exposing
-the seed. See `SPEC-K.md` for the API, the one-key-per-session rule, and the
+the seed. The API, the one-key-per-session rule, and the
 SHA-384 fingerprint key pin — a pin, not an authenticator: the out-of-band key and
 ciphertext channel carries no integrity tag of its own, an accepted-low boundary
-recorded in `REVIEW-2026-11-18` and re-affirmed by Phase V (ruling D-V5).
+recorded in the 2026-11-18 full-codebase review and re-affirmed by the one-handshake round.
 
 ### `etsi` — ETSI GS QKD 014 key management entity client
 
@@ -119,11 +119,11 @@ recorded in `REVIEW-2026-11-18` and re-affirmed by Phase V (ruling D-V5).
 key per call, requires a UUID key ID, and fails closed on any deviation. A
 cleartext `http://` base URL is refused unless `Config.InsecureHTTP` is set, and a
 redirect that would land on `http://` from an `https://` request is refused the same
-way as a downgrade (Phase U, U10).
+way as a downgrade.
 `seedlayer` keeps its own interface and `etsi` satisfies it structurally, so
 the two packages stay decoupled.
 
-### `auth` — client and server identity and per-session seed (Phases N and R)
+### `auth` — client and server identity and per-session seed
 
 `auth/*.go`. A stdlib-only package (`crypto/ed25519`, `crypto/hkdf`, `crypto/mlkem`) for
 v2 session establishment. The client proves its identity with an Ed25519 challenge-response
@@ -133,16 +133,16 @@ seed with HKDF-SHA-384 (info `burrow:session:v2`). The server discards its ephem
 per session, so two sessions never share a seed.
 
 - `Session` — `ClientID`, `Seed` (32 bytes), `Method` (`"mlkem-1024"`), and
-  `ServerKeyFingerprint` (SHA-384 hex). Phase O adds `Mode` (`"stdio"` or `"packet"`).
-  Phase R adds `ServerIdentityFingerprint` (SHA-384 hex of the presented server identity
+  `ServerKeyFingerprint` (SHA-384 hex). The packet-plane work adds `Mode` (`"stdio"` or `"packet"`).
+  The server-identity work adds `ServerIdentityFingerprint` (SHA-384 hex of the presented server identity
   key) and `ServerIdentityVerified` (`true` only when a configured pin matched and the
   signature verified; the server side always reports `false` with its own fingerprint).
-- Phase O extensions: the v2 hello carries a 1-byte mode (`0x00` stdio, `0x01` packet) bound
+- Packet-plane extensions: the v2 hello carries a 1-byte mode (`0x00` stdio, `0x01` packet) bound
   into the signature transcript; `ServerConfig.Plane` and `ClientConfig.Mode` select the
   plane, and a mismatch fails closed with `ErrProtocol`. Key ring entries gain an optional
   IPv4 `tun_ip` (`Entry.TunIP`); `LoadKeyRing` rejects non-IPv4, non-canonical, and
-  duplicate values. See `SPEC-O.md`.
-- Phase R extensions (server identity): `ServerConfig.ServerPrivateKeySeed` (required
+  duplicate values.
+- Server-identity extensions: `ServerConfig.ServerPrivateKeySeed` (required
   32-byte Ed25519 seed) makes `ServerEstablish` write a 96-byte proof — identity public
   key plus an Ed25519 signature over the domain-tagged `serverTranscript`
   (`"burrow:auth:v2:server"`) — only after the client's signature verifies;
@@ -151,11 +151,11 @@ per session, so two sessions never share a seed.
   `ErrServerIdentity` (`auth: server identity mismatch: ...`, `... signature invalid`,
   `... proof truncated ...`, `auth: server closed before identity proof`) fail closed with
   no session. `IdentityFingerprint(publicKey)` is the shared SHA-384-hex helper. The proof
-  does not feed `deriveSeed`. See `SPEC-R.md`.
-- Phase S extensions (IPv6): key ring entries gain an optional `tun6_ip`
+  does not feed `deriveSeed`. See the "Server identity" section of `USAGE.md`.
+- IPv6 extensions: key ring entries gain an optional `tun6_ip`
   (`Entry.Tun6IP`) with the same strictness as `tun_ip` for IPv6 — canonical, true
   IPv6 (not IPv4, IPv4-mapped, unspecified, loopback, link-local, or multicast) and
-  unique across the ring (v4 and v6 assignments never collide). See `SPEC-S.md`.
+  unique across the ring (v4 and v6 assignments never collide).
 - `ClientConfig` / `ServerConfig` — client ID, 32-byte private seed, optional pinned
   server identity public key, and timeout; key ring, server identity private seed, and
   timeout.
@@ -167,27 +167,26 @@ per session, so two sessions never share a seed.
 
 No static ML-KEM key file, and no reload of its own — `auth` loads a ring with
 `LoadKeyRing` and never re-reads it, and there is no revocation protocol. The
-daemon's hot reload is a CLI-side concern (Phase T): `cmd/burrow` re-runs
+daemon's hot reload is a CLI-side concern: `cmd/burrow` re-runs
 `LoadKeyRing` validation over the file's bytes on `SIGHUP` and swaps the generation
 in a holder, so a ring edit takes effect for new sessions without a restart;
 sessions of clients the new ring still lists keep the generation they authenticated
-against, and Phase V added the other half of revoke — a client the new ring no longer
+against, and the one-handshake round added the other half of revoke — a client the new ring no longer
 lists has its live sessions force-closed (`state=evicted reason=key removed from
 ring`). Server identity
-authentication shipped in Phase R: the pinned server proof is
-verified before any session state exists; unpinned clients get self-consistency plus the
+authentication verifies the pinned server proof before any session state exists; unpinned clients get self-consistency plus the
 fingerprint log line only. The package is in `auth/auth.go` and `auth/keyring.go`, and
-the v2 CLI wiring is complete. See `SPEC-N.md` and `SPEC-R.md`.
+the v2 CLI wiring is complete.
 
-### `tun` — Linux TUN device (Phase O)
+### `tun` — Linux TUN device
 
 `tun/*.go`. A stdlib-only package (`syscall`, `unsafe`) that opens a Linux TUN interface
 through `/dev/net/tun` (`TUNSETIFF`, `IFF_TUN | IFF_NO_PI`). `Open(name)` returns a `Device`
 with `Read` and `Write` (one packet per call), `Name`, and an idempotent `Close`. On other
 operating systems `Open` returns an error wrapping `ErrUnsupported`. Opening the device needs
-`CAP_NET_ADMIN`. The package does not set addresses or routes. See `SPEC-O.md`.
+`CAP_NET_ADMIN`. The package does not set addresses or routes.
 
-### `packet` — packet framing and forwarding engine (Phase O)
+### `packet` — packet framing and forwarding engine
 
 `packet/*.go`. A stdlib-only package that imports neither `tun` nor `tunnel`; both ends are
 plain `io.ReadWriter` values.
@@ -209,19 +208,17 @@ plain `io.ReadWriter` values.
 - `ParseIPv4Dest` — destination address of an IPv4 packet.
   `ParseIPv6Dest` — destination address of an IPv6 packet.
 
-See `SPEC-O.md` for the engine and `SPEC-S.md` for the dual-stack extension.
-
 ### `cmd/burrow` — stdio and packet-plane CLI on Cobra
 
-One package, split by ownership in the Phase U U11 pass (file moves only, same package, no
+One package, split by ownership during the first post-review hardening round (file moves only, same package, no
 new interfaces): `main.go` (the Cobra root command, the shared `tunnelFlags`, `runContext`),
 `daemon_run.go` (the daemon runtime and its session handlers), `serve.go` (the one-shot
 listening side), `dial.go` (the connecting side — the legacy stdio dial and the
 authenticated dial — and the client packet plane), `up.go` (`burrow up` / `burrow down`), `conf.go` (the wg-quick-style INI conf parser),
 `netconf.go` (the network-configuration command runner with LIFO rollback), `netinfo.go`
 (the network-info record codec), `lifecycle.go` (the rekey/keepalive/idle CLI layer and its
-session goroutines), `reconnect.go` (the SPEC-Y bounded reconnect: jittered attempt
-schedule with the 600 s survival reset, the §Y2 trigger table and session-loop wiring the
+session goroutines), `reconnect.go` (the bounded reconnect: jittered attempt
+schedule with the 600 s survival reset, the reconnect trigger table and session-loop wiring the
 authenticated client paths drive, and the three pinned `reconnect …` log lines),
 `tun_hook.go` (packet-plane flag validation, the TUN device seam, the
 `--up-cmd`/`--down-cmd` hooks), `keyring_holder.go` (the SIGHUP-reloadable client key ring),
@@ -230,8 +227,8 @@ three generators), and `status.go` (the daemon status socket and `burrow status`
 its own `*_test.go`, including the root-gated `up_root_test.go`. The `etsi` package backs
 `seed-source`. The CLI is a Cobra tree
 with nine subcommands: `burrow serve`, `burrow dial`, `burrow seed-source`,
-`burrow keygen`, `burrow identity-keygen` (Phase N), `burrow server-keygen` (Phase R),
-`burrow up`/`burrow down` (Phase Q), and `burrow status` (Phase T). `serve` and `dial`
+`burrow keygen`, `burrow identity-keygen`, `burrow server-keygen`,
+`burrow up`/`burrow down`, and `burrow status`. `serve` and `dial`
 run one side of the tunnel with the same `--policy` and seed; `seed-source` derives a
 seed from QKD/PQC/hybrid material and writes a 0600 seed file plus an optional evidence
 record; `keygen` generates an ML-KEM-1024 keypair (private 0600, public 0644) and prints
@@ -247,29 +244,29 @@ verbatim).
   `--read-timeout`, `--write-timeout`, `--dial-timeout`, `--evidence-file`,
   `--experimental`, and `--auth-timeout` (default 10 s).
 - `serve`/`dial` local flags: `--addr`, `--ports`, `--host`.
-- Auth flags (Phase N): `serve` gains `--client-key-file`; `dial` gains
+- Auth flags: `serve` gains `--client-key-file`; `dial` gains
   `--client-id` and `--identity-file`. A daemon is always authenticated
   (`serve --daemon` requires `--client-key-file`); an authenticated `dial` requires
   `--client-id` and `--identity-file`. Authenticated sessions default to `aesgcm`;
   `otp`/`plain` require `--experimental`, and `--seed`, `--seed-file`, and `SEED_ENV`
-  are rejected. Phase N shipped this behind a `--handshake` flag (default `v1`);
-  Phase V removed the flag and the v1 daemon mode it selected, so exactly one
+  are rejected. The authenticated mode shipped behind a `--handshake` flag (default `v1`);
+  a later round removed the flag and the v1 daemon mode it selected, so exactly one
   authenticated handshake exists and the mode is inferred from the auth flags.
-- Phase R server-identity flags: `serve` gains `--server-key-file` (required on the
+- Server-identity flags: `serve` gains `--server-key-file` (required on the
   authenticated daemon, validated before bind); `dial` gains `--server-key`
   (optional pinned server public key, refused on an unauthenticated `dial`). The daemon logs
   `daemon server-key fingerprint=<hex>` once after load; each authenticated client session logs
   `server identity=verified|unpinned fingerprint=<hex>`. The conf path requires
   `[Server].ServerKey` and `[Daemon].ServerKeyFile`. No key material appears in any log.
-- Phase O packet-plane flags: `--tun NAME` on `serve` and `dial` (requires an
+- Packet-plane flags: `--tun NAME` on `serve` and `dial` (requires an
   authenticated session; `serve` also requires `--daemon` and `--client-key-file`),
   `--tun-queue` on `serve`
   (`16..4096`, default 256), and `--up-cmd`/`--down-cmd` on both (operator hooks run through
   `/bin/sh -c` with `BURROW_TUN_NAME` set, 30 s timeout). Packet mode defaults `--mtu` to
   1420 and rejects `--mtu 0`.
 - `serve` daemon flags: `--daemon`, `--max-clients` (default 64; `0` means
-  unlimited), `--shutdown-timeout` (default 10 s), and the Phase T
-  `--status-socket` (Unix control socket path; requires `--daemon`, and
+  unlimited), `--shutdown-timeout` (default 10 s), and `--status-socket`
+  (Unix control socket path; requires `--daemon`, and
   `[Daemon].StatusSocket` is its conf-path equivalent).
 - `serve --daemon` runs a long-running daemon: it keeps its listeners open, accepts
   many clients concurrently with one goroutine per session, tracks every session in
@@ -277,7 +274,7 @@ verbatim).
   within `--shutdown-timeout`, then closes the listeners. Without `--daemon`, `serve`
   stays one-shot. A port pool in daemon mode keeps every listener open and is capped
   at 16 members.
-- Phase T operability (`cmd/burrow/status.go`, `cmd/burrow/keyring_holder.go`): the
+- Daemon operability (`cmd/burrow/status.go`, `cmd/burrow/keyring_holder.go`): the
   daemon binds its status socket before the listener serves (mode `0600`; a path that
   answers a dial is a live daemon and startup fails `status socket %q already in use`,
   anything else at that path is a stale file it removes and re-binds; paths over 108
@@ -288,15 +285,15 @@ verbatim).
   document joins `daemon.Registry` (`Count`, `Get` — identity, state, timing) with a
   cmd-local live-session tracker (plane, packet counters, rekey epoch), which is why
   the join lives in `cmd/burrow` and the frozen packages stay untouched. Its
-  `handshake` field is the constant `"v2"` since Phase V removed the mode the flag used
-  to select (schema `version: 1` and the field set are unchanged). `SIGHUP` is
+  `handshake` field is the constant `"v2"` since the flag and the mode it used
+  to select were removed (schema `version: 1` and the field set are unchanged). `SIGHUP` is
   installed by the two daemon paths only — `serve --daemon` and the `up` server conf
   (a grep-driven test pins the sites and
   confines the `syscall.SIGHUP` symbol to `keyring_holder.go`) — and re-reads the client
   key ring into a mutex-guarded holder that hands each session a generation snapshot:
   new sessions authenticate and resolve `tun_ip`/`tun6_ip` against the new ring,
   sessions of retained clients keep theirs, and a failed read/parse/validation keeps
-  the running ring and logs. Phase V added eviction to the same reload: the holder
+  the running ring and logs. The one-handshake round added eviction to the same reload: the holder
   diffs the old and new client-id sets and the runner force-closes the sessions of
   every vanished client through the daemon's connection seam, with
   `state=evicted` and a line-end `reason=key removed from ring` on that session's
@@ -411,7 +408,7 @@ for `otp`/`aesgcm`, domain-separated from the OTP pads and AES key. `plain` igno
 and always uses a fixed zero MAC key, so two `plain` peers with different seeds still
 handshake; `otp`/`aesgcm` require a seed. `Handshake` is bounded by a configurable timeout
 (default 10 s) on a `net.Conn`, and `CloseTransport` force-closes the transport to unblock
-it. This Phase I handshake is incompatible with pre-I peers; there is no version
+it. This fixed-width-name handshake revision is incompatible with peers that predate it; there is no version
 negotiation.
 
 ## Build / test / lint
@@ -441,41 +438,43 @@ them — or this file, or README.md — disagrees.
 | `test` | `go test -race ./...` |
 | `vet` | `go vet ./...` |
 | `fmt` | `gofmt -l .` then `gofmt -w .` |
-| `fuzz` | five fuzz targets, 10 s each: `FuzzExpand` (root package), `FuzzTunnelRoundTrip` and `FuzzControlFrame` (`./tunnel`), `FuzzConf` (`cmd/burrow`, added in Phase U), `FuzzHybridSeed` (`seedlayer`) |
-| `lint` | `staticcheck ./...` then `golangci-lint run ./...` (added in X7 so CI and the local gate run one command list) |
+| `fuzz` | five fuzz targets, 10 s each: `FuzzExpand` (root package), `FuzzTunnelRoundTrip` and `FuzzControlFrame` (`./tunnel`), `FuzzConf` (`cmd/burrow`, added during post-review hardening), `FuzzHybridSeed` (`seedlayer`) |
+| `lint` | `staticcheck ./...` then `golangci-lint run ./...` (added during the consolidated-review verification lane so CI and the local gate run one command list) |
 
 ## Status
 
-Work is tracked in the per-phase spec documents — `SPEC.md` (roadmap and phase table)
-plus `SPEC-<phase>.md` for each phase (A, B, D–Y). They live in the source vault
-(`dw-sb`, `04-projects/burrow-specs/`) and are not shipped in this repo. Current state:
+Work was tracked in per-phase design specs kept in the source vault (`dw-sb`,
+`04-projects/burrow-specs/`) and not shipped in this repo; the criterion-to-test links
+are in that folder's `TRACEABILITY.md`. The record below keeps the work in chronological
+order. Current state:
 
-- **Phase A — P0 hardening (done).** Frame-DoS fix (`readFrame` checks `length` before
+- **P0 hardening (done).** Frame-DoS fix (`readFrame` checks `length` before
   allocating), `gofmt` clean, `Conn` concurrency guard (split `readMu`/`writeMu`),
   `otp.SafeTransform` non-panicking path. `go test -race ./...` green, `go vet` clean.
-- **Phase B — aesgcm + EOF frame (done).** `aesgcm` AEAD policy registered and
+- **aesgcm + EOF frame (done).** `aesgcm` AEAD policy registered and
   round-tripping under `-race`; random per-frame nonce inside `ct`; `CloseWrite`/`Close`
   with sticky EOF; the 9-byte header authenticated as GCM AAD; `Overhead` cached on
   `Conn`.
-- **Phase C — streaming expand + cmd flags + fuzz + determinism + docs (done).**
+- **Streaming expand + cmd flags + fuzz + determinism + docs (done).**
   `expand.ExpandInto` streaming API and the `cmd/burrow` CLI are present; fuzz targets,
   a cross-version determinism test, and this documentation are present.
-- **Phase D — hardening (done).** D0 fixes hostile `readName` lengths, oversized-frame
-  drains, plain-policy empty seeds, and symmetric policy-mismatch detection. D1 makes
-  `Overhead()` mandatory, verifies exact `len(ct)` framing, authenticates the EOF frame,
-  and makes `otp` continuous per direction. D2 adds `NewConnWithPolicy`, policy-name
-  length validation, handshake locking, exported `MaxFrame`, `--mtu` validation, error
-  propagation, and `flag.ContinueOnError`. D3 corrects docs/status and splits the fuzz
+- **Hardening (done).** Four fix sets: the first corrects hostile `readName` lengths,
+  oversized-frame drains, plain-policy empty seeds, and symmetric policy-mismatch
+  detection. The second makes `Overhead()` mandatory, verifies exact `len(ct)` framing,
+  authenticates the EOF frame, and makes `otp` continuous per direction. The third adds
+  `NewConnWithPolicy`, policy-name length validation, handshake locking, exported
+  `MaxFrame`, `--mtu` validation, error propagation, and `flag.ContinueOnError`. The
+  fourth corrects docs/status and splits the fuzz
   targets. Final gate: `gofmt`/`vet` clean, `go test -race ./...` green, `make fuzz`
   exits 0.
-- **Phase E — residual review hardening (done).** Domain-separated OTP pads and handshake
+- **First residual-hardening round (done).** Domain-separated OTP pads and handshake
   MAC key, consistent `plain` zero-key semantics, handshake timeout/force close,
   EOF-writer resilience (direct raw write, retryable `closeSent`, zero-length body
   skipped), sender-side `MaxFrame` cap, bounded oversized drains, `chunkWriter` error
   handling, corrected CLI help/cancellation, and the remaining test/documentation gaps.
   Final gate: `gofmt` clean, `go vet` clean, `go test -race ./...` green, `make fuzz`
-  exits 0. See `SPEC-E.md`.
-- **Phase F — post-E residual hardening (done).** Reject `Write` after
+  exits 0.
+- **Second residual-hardening round (done).** Reject `Write` after
   `CloseWrite` (`ErrWriteAfterEOF`), make the EOF frame atomic and treat partial writes
   as fatal, check the `closed` transport state in `Read`/`Write`/`CloseWrite`, add
   `ListenContext`/`DialContext`, make CLI cancellation start before setup and select on
@@ -484,32 +483,29 @@ plus `SPEC-<phase>.md` for each phase (A, B, D–Y). They live in the source vau
   on constructor errors, support role-aware policy registration for custom `otp`,
   validate `ForwardChunked` `mtu`, and clean up stale comments/docs/test names. Final
   gate: `gofmt` clean, `go vet` clean, `go test -race ./...` green, `make fuzz` exits 0.
-  See `SPEC-F.md`.
-- **Phase G — post-F residual hardening (done).** Closed the post-F review
+- **Third residual-hardening round (done).** Closed the second round's review
   residuals: cancellation wins over a completed forwarder, `CloseTransport`
   races return `ErrTransportClosed`, `chunkWriter` detects short writes,
   negative timeout setters are disabled, `Names()` includes role-only
-  registrations, zero-byte EOF writes are retryable, the AC-F3/F7 and CLI test
-  gaps are covered, and stale doc claims are corrected. Final gate: `gofmt`
+  registrations, zero-byte EOF writes are retryable, the remaining acceptance-criterion
+  and CLI test gaps are covered, and stale doc claims are corrected. Final gate: `gofmt`
   clean, `go vet` clean, `go test -race ./...` green, `make fuzz` exits 0.
-  See `SPEC-G.md`.
-- **Phase H — full-review residual hardening (done).** `ExpandInto` detects
+- **Full-review residual hardening (done).** `ExpandInto` detects
   short writes and nil writers; the handshake exchanges status bytes so both
   ends agree on success/failure; `chunkWriter` reports delivered bytes and
   surfaces short flushes; `Read` drains pending plaintext before
   `ErrTransportClosed`; `NewConn` rejects nil `ReadWriter`; seed/timeout setters
   are lock-protected; `CloseWrite` marks a flush failure as fatal; and the
   stale doc/test claims are corrected. Final gate: `gofmt` clean, `go vet`
-  clean, `go test -race ./...` green, `make fuzz` exits 0. See `SPEC-H.md`.
-- **Phase I — post-H residual hardening (done).** The handshake uses fixed-width policy
+  clean, `go test -race ./...` green, `make fuzz` exits 0.
+- **Handshake wire revision (done).** The handshake uses fixed-width policy
   names and HMAC-authenticated client status, final status, and client ack bytes; a
   corrupted final status fails on both ends. Malformed/truncated client fields get a server
   failure frame so a generic `io.ReadWriter` peer does not deadlock; `Forward` rejects nil
   inputs; `expand`/`otp` constructors copy caller seed/info slices; cancellation during
   `Handshake` returns `nil` from the CLI; docs and tests are corrected. Final gate:
-  `gofmt` clean, `go vet` clean, `go test -race ./...` green, `make fuzz` exits 0. See
-  `SPEC-I.md`.
-- **Phase J — port-pool hopping (done).** `tunnel/portpool.go` adds optional TCP
+  `gofmt` clean, `go vet` clean, `go test -race ./...` green, `make fuzz` exits 0.
+- **Port-pool hopping (done).** `tunnel/portpool.go` adds optional TCP
   port-pool transport: validated pool parsing (unique ports `1..65535`, ≤64 members),
   `ListenPoolContext` binds every member and accepts the first connection then closes
   unused listeners, `DialPoolContext` selects a member with `crypto/rand` and tries each
@@ -517,10 +513,9 @@ plus `SPEC-<phase>.md` for each phase (A, B, D–Y). They live in the source vau
   background-context conveniences. The CLI adds `--ports`, `--host`, and `--dial-timeout`,
   rejects `--addr`+`--ports` and Unix pools, and logs the pool plus the selected member or
   accepted listener without the seed. `Conn.LocalAddr`/`RemoteAddr` expose the underlying
-  transport address. The Phase I handshake and frame protocol are unchanged. Final gate:
-  `gofmt` clean, `go vet` clean, `go test -race ./...` green, `make fuzz` exits 0. See
-  `SPEC-J.md`.
-- **Phase K — QKD/PQC seed layering and Cobra CLI (done).** `seedlayer`
+  transport address. The fixed-width-name handshake and frame protocol are unchanged. Final gate:
+  `gofmt` clean, `go vet` clean, `go test -race ./...` green, `make fuzz` exits 0.
+- **QKD/PQC seed layering and Cobra CLI (done).** `seedlayer`
   adds ETSI 014 QKD via an injectable `KME` interface, ML-KEM-1024 PQC, and hybrid
   HKDF-SHA-384/512 seed sources with normalization, zeroization, and provenance
   records that never carry seed material. `cmd/burrow` is now a Cobra tree with
@@ -528,8 +523,8 @@ plus `SPEC-<phase>.md` for each phase (A, B, D–Y). They live in the source vau
   exception while the library packages stay stdlib-only. The tunnel protocol is
   unchanged; one key per session; provenance is recorded without the seed.
   Final gate: `gofmt` clean, `go vet` clean, `go test -race ./...` green,
-  `make fuzz` exits 0. See `SPEC-K.md`.
-- **Phase L — keygen subcommand and ETSI GS QKD 014 adapter (done).**
+  `make fuzz` exits 0.
+- **Keygen subcommand and ETSI GS QKD 014 adapter (done).**
   `etsi` speaks the standard's `enc_keys` and `dec_keys` routes over mTLS with
   exactly-one-key validation and UUID key IDs; `seedlayer` gains `Requester`
   and `QKDRequest` so the master side can mint a key and the request path
@@ -537,16 +532,16 @@ plus `SPEC-<phase>.md` for each phase (A, B, D–Y). They live in the source vau
   subcommand (private 0600, public 0644, SHA-384 fingerprint to stderr) and
   request/fetch wiring for the QKD source with `--peer-sae`. Final gate:
   `gofmt` clean, `go vet` clean, `go test -race ./...` green, `make fuzz`
-  exits 0. See `SPEC-L.md`.
-- **Phase M — multi-session daemon (done).**
+  exits 0.
+- **Multi-session daemon (done).**
   `tunnel` gains `ServeContext` and `ServePoolContext` that keep listeners
   open and accept in a loop; a new `daemon` package adds a concurrent-safe
   session registry with max-clients and draining; and `burrow serve --daemon`
   runs as a long-running daemon with graceful shutdown. The one-shot `serve`
   path is unchanged. Final gate: `gofmt` clean, `go vet` clean,
   `go test -race ./...` green, `make fuzz` exits 0. Packet forwarding and
-  rekey are later milestones. See `SPEC-M.md`.
-- **Phase N — authenticated session establishment (done).**
+  rekey came in later work rounds.
+- **Authenticated session establishment (done).**
   The `auth` package (`auth/auth.go` and `auth/keyring.go`) authenticates each
   client with an Ed25519 challenge-response signature and derives a fresh
   32-byte seed from an ephemeral ML-KEM-1024 exchange per session; the raw
@@ -555,22 +550,21 @@ plus `SPEC-<phase>.md` for each phase (A, B, D–Y). They live in the source vau
   and the authenticated handshake requires `aesgcm` unless `--experimental`. Per-session
   provenance records carry client ID, method, fingerprint, and session ID, never
   the seed. The one-shot stdio `serve` and `dial` paths are untouched.
-  Phase N shipped the authenticated mode behind a `--handshake` flag (default `v1`,
-  config-selected, no negotiation); Phase V removed the flag and the v1 daemon mode,
+  The authenticated mode shipped behind a `--handshake` flag (default `v1`,
+  config-selected, no negotiation); the one-handshake round removed the flag and the v1 daemon mode,
   leaving one authenticated handshake. Final gate:
   `gofmt` clean, `go vet` clean, `go test -race ./...` green, `make fuzz`
-  exits 0. See `SPEC-N.md`.
-- **Phase O — packet data plane (done, shipped).**
+  exits 0.
+- **Packet data plane (done, shipped).**
   New `tun` and `packet` packages; the v2 hello gains a mode byte bound into the
   transcript; key ring entries gain `tun_ip`; `serve --daemon --tun` and
   `dial --tun` move IPv4 packets between a Linux TUN device and the
   encrypted tunnel with destination-based demux, bounded per-client queues with counted
   drops, and operator `--up-cmd`/`--down-cmd` hooks. Addressing, routes, and NAT stay
-  with the operator. Rekey and keepalive shipped in Phase P; automated interface
-  configuration shipped in Phase Q (`burrow up`/`down` conf path); server identity
-  shipped in Phase R; IPv6 dual-stack shipped in Phase S (`SPEC-S.md`). See `SPEC-O.md`
-  and the VPN section of `USAGE.md`.
-- **Phase P — session rekey and keepalive (done, shipped).**
+  with the operator. Rekey and keepalive, automated interface configuration (the
+  `burrow up`/`down` conf path), server identity, and IPv6 dual-stack all shipped in
+  later rounds. See the VPN section of `USAGE.md`.
+- **Session rekey and keepalive (done, shipped).**
   Four control opcodes ride the existing frame codec (`0x02` rekey, `0x03` rekey-ask,
   `0x04` ping, `0x05` pong), each authenticated under the keys in force. A rekey is a
   fresh ephemeral ML-KEM-1024 round trip sealed under the old keys with HMAC-SHA-384
@@ -583,13 +577,13 @@ plus `SPEC-<phase>.md` for each phase (A, B, D–Y). They live in the source vau
   past `--rekey-max` or a 2^28-frame budget and evicts at twice that age
   (`state=rekey-timeout`) or on idle past `--idle-timeout`. Any rekey failure ends the
   session (`state=rekey-failed`); there is no soft abort and no retry inside the session
-  (in-session rekey retry remains a non-goal; from Phase Y an opt-in bounded reconnect
-  recovers with a fresh session). Completed
+  (in-session rekey retry remains a non-goal; an opt-in bounded reconnect, added
+  later, recovers with a fresh session). Completed
   rotations log an epoch line on each side and total on the close line as `rekeys=<n>`.
   The one-shot stdio paths are untouched. Final gate: `gofmt` clean, `go vet` clean,
-  `go test -race ./...` green, `make fuzz` exits 0. See `SPEC-P.md` and
+  `go test -race ./...` green, `make fuzz` exits 0. See
   "Key rotation and liveness" in `USAGE.md`.
-- **Phase Q — automated interface configuration (done).** wg-quick-style `up`/`down`:
+- **Automated interface configuration (done).** wg-quick-style `up`/`down`:
   the server sends a network-info record (assigned `tun_ip`, prefix, MTU) as the first
   sealed packet-mode downlink frame; `burrow up CONF` reads a wg-quick-flavored INI
   conf, runs the v2 client, and applies address/MTU/routes itself through a logged
@@ -598,9 +592,9 @@ plus `SPEC-<phase>.md` for each phase (A, B, D–Y). They live in the source vau
   full handshake without touching the system. NAT/forwarding/DNS stay in hooks. The
   flag path is unchanged apart from the record emit and log. Root-gated
   `TestUpRealIPCommands` exercises the real `ip`/TUN path. Final gate: `gofmt` clean,
-  `go vet` clean, `go test -race ./...` green, `make fuzz` exits 0. See `SPEC-Q.md`
-  and "Automated VPN: up and down" in `USAGE.md`.
-- **Phase R — server identity (done).** `burrow server-keygen` mints the long-lived
+  `go vet` clean, `go test -race ./...` green, `make fuzz` exits 0. See
+  "Automated VPN: up and down" in `USAGE.md`.
+- **Server identity (done).** `burrow server-keygen` mints the long-lived
   Ed25519 server identity (32-byte seed
   `0600`, raw public key `0644` default `<out>.pub`, SHA-384 fingerprint to stderr, never
   the seed). The v2 auth exchange carries a 96-byte server proof (`serverPK || serverSig`
@@ -613,8 +607,8 @@ plus `SPEC-<phase>.md` for each phase (A, B, D–Y). They live in the source vau
   `--server-key-file`, validated before bind; the daemon logs `daemon server-key
   fingerprint=<hex>` once. Rotation is redeploy-and-restart; the one-shot stdio paths are byte-identical. Final
   gate: `gofmt` clean, `go vet` clean, `go test -race ./...` green, `make fuzz` exits 0
-  (orchestrator, 2026-11-18). See `SPEC-R.md` and "Server identity" in `USAGE.md`.
-- **Phase S — IPv6 dual-stack (done).** The key ring gains an
+  (orchestrator, 2026-11-18). See "Server identity" in `USAGE.md`.
+- **IPv6 dual-stack (done).** The key ring gains an
   optional `tun6_ip` per entry (canonical true-IPv6, unique across the ring, same
   strictness as `tun_ip`); the network-info record is amended in place to a 28-byte
   v2 message (`tun6_ip` 16 bytes all-zero = v6 off, `prefix6`, 3 reserved bytes; v1
@@ -624,14 +618,15 @@ plus `SPEC-<phase>.md` for each phase (A, B, D–Y). They live in the source vau
   `/128` and routes plus a v6 default-route guard for v6-literal endpoints and the
   server's `Address6` step before bind; the session log line always shows both
   families (`ip6=none prefix6=none` when off). The flag path and the stdio mode are
-  unchanged apart from the widened record and log fields. AC-S10 is verified on
+  unchanged apart from the widened record and log fields. The dual-stack end-to-end case
+  is verified on
   real hardware: the root-gated `TestUpRealIPCommands` now runs the dual-stack flow
   and pins one real `ping6` through both TUN devices (client-device TX and
   server-device RX counters confirm the request rode the tunnel, not a host-local
   route). Final gate: `gofmt` clean, `go vet` clean, `go test -race ./...` green,
-  `make fuzz` exits 0, rooted dual-stack test green. See `SPEC-S.md` and
+  `make fuzz` exits 0, rooted dual-stack test green. See
   "IPv6 dual-stack" in `USAGE.md`.
-- **Phase T — operability (done).** Two operator
+- **Operability (done).** Two operator
   surfaces for a running daemon, and no wire change. `serve --daemon --status-socket` /
   `[Daemon].StatusSocket` binds a Unix control socket — mode `0600`, bound before the
   listener serves, a stale file dial-probed and replaced, `status socket %q already in
@@ -649,18 +644,18 @@ plus `SPEC-<phase>.md` for each phase (A, B, D–Y). They live in the source vau
   ring and take `tun_ip`/`tun6_ip` from it, sessions of retained clients keep the
   generation they authenticated against, and a broken edit keeps the running ring and logs
   instead of killing the daemon; the `sha256` marker ties every reload line to what
-  `burrow status` reports. Phase T shipped reload as new-sessions-only with no eviction;
-  Phase V added eviction.
+  `burrow status` reports. The operability round shipped reload as new-sessions-only with no eviction;
+  the one-handshake round added eviction.
   Session close lines gained `duration=<n>s`. The server identity key stays start-time
-  (Phase R's redeploy-and-restart rule stands), as do listen/policy/MTU/lifecycle
-  knobs. Final gate (T3, 2026-11-18): `gofmt -l .` empty, `go vet ./...` clean,
+  (the server identity redeploy-and-restart rule stands), as do listen/policy/MTU/lifecycle
+  knobs. Final gate (2026-11-18): `gofmt -l .` empty, `go vet ./...` clean,
   `go test -race -timeout 900s -count=1 ./...` green in every package, `make fuzz` exits
-  0, `-count=3` stress over the Phase T suites
+  0, `-count=3` stress over the operability suites
   (`TestStatus|TestKeyRingReload|TestSIGHUP|TestServe|TestUp|TestConf|TestDial|TestStdio`) green,
   and the root-gated `TestUpRealIPCommands` re-run green against the widened close lines.
-  See `SPEC-T.md` and "Status and reload" in `USAGE.md`.
-- **Phase U — post-review hardening (done).** The 8-lane full-codebase review
-  (`REVIEW-2026-11-18`) drove fifteen work items in four tracks: control frames survive a
+  See "Status and reload" in `USAGE.md`.
+- **Post-review hardening (done).** The 8-lane full-codebase review
+  (2026-11-18) drove fifteen work items in four tracks: control frames survive a
   half-closed session, close errors stop vanishing (line-end ` err=`/` stream_err=`
   appends), `burrow up` honors its exit-code contract, accept loops survive transient
   errors, server TUN plane death is terminal and loud, dead packet sessions die honestly,
@@ -670,10 +665,9 @@ plus `SPEC-<phase>.md` for each phase (A, B, D–Y). They live in the source vau
   one-daemon-lifecycle package split (`cmd/burrow` split by ownership — file moves only),
   test-sufficiency fixes, CI, a hygiene pass, and deeper fuzz targets. Final gate:
   `gofmt -l .` empty, `go vet ./...` clean, `go test -race ./...` green, the rooted
-  `cmd/burrow`/`tun`/`packet` run green, and `make fuzz` (4 targets) exits 0. See
-  `SPEC-U.md`.
-- **Phase V — one handshake, honest exits, a service that notices (V1–V6 shipped
-  2026-11-18; the AC-V7 phase gate is the closeout).** The v1 daemon auth mode and the
+  `cmd/burrow`/`tun`/`packet` run green, and `make fuzz` (4 targets) exits 0.
+- **One handshake, honest exits, a service that notices (done).** The items
+  shipped 2026-11-18, closed out by the phase gate. The v1 daemon auth mode and the
   `--handshake` flag are removed, so exactly one authenticated handshake exists and the
   mode is inferred from the auth flags (the retired `[Daemon].Handshake` conf key is
   rejected with a named `conf:` error; the status document keeps its `handshake` field at
@@ -687,9 +681,9 @@ plus `SPEC-<phase>.md` for each phase (A, B, D–Y). They live in the source vau
   package shed its test-only `Active()` and `Session.LastActive`. Rulings closed the rest
   of the deferred list: version negotiation is declined (one version by construction), and
   the unauthenticated ML-KEM ciphertext channel stays a documented boundary rather than a
-  tag an attacker with the same write access could rewrite. See `SPEC-V.md`.
-- **Phase W — review outcomes landed, end to end (W1–W7 shipped 2026-11-18).** The
-  gate command's REVIEW-W findings became tracks: bounded end-to-end `Close` and the
+  tag an attacker with the same write access could rewrite.
+- **Review outcomes landed, end to end (done, shipped 2026-11-18).** The
+  gate command's review findings became tracks: bounded end-to-end `Close` and the
   shared `[Tunnel] WriteTimeout` conf key (default `0`); revocation made truthful — the
   eviction hook registers at auth success and every session re-checks the live ring
   after registering, the reload diff is keyed by the authenticated (id, key) pair so a
@@ -706,9 +700,9 @@ plus `SPEC-<phase>.md` for each phase (A, B, D–Y). They live in the source vau
   (`--insecure-unpinned` as the escape), and the pre-auth admission budget
   `max(2×max-clients, 64)` with its counted `overloaded=` refusal line. The lane closed
   with the sanctioned file splits (`tunnel/handshake.go`, `tunnel/endpoint.go` out of
-  `conn.go`), the docs-truth pass, and the lint sweep. See `SPEC-W.md`.
-- **Phase Y — session recovery: bounded client reconnect (shipped 2026-11-19).** The
-  SPEC-Y gate landed first: the exit classifier now reads the lifecycle reason at the
+  `conn.go`), the docs-truth pass, and the lint sweep.
+- **Session recovery: bounded client reconnect (shipped 2026-11-19).** The
+  gate for this work landed first: the exit classifier now reads the lifecycle reason at the
   terminal decision (a session whose peer half-closed first used to log
   `state=liveness-timeout` and still exit 0), suppression is attributed per part of the
   session end so a published local failure survives a later signal, and the terminal
@@ -732,42 +726,42 @@ plus `SPEC-<phase>.md` for each phase (A, B, D–Y). They live in the source vau
   `gofmt -l .` empty, `go vet ./...` clean, `go test -race -count=1 ./...` green twice,
   `cmd/burrow -count=2`, the rooted `cmd/burrow`/`tun`/`packet` trio at `-count=2`,
   `make fuzz` (5 targets) exits 0; the wire-freeze sweep shows only sanctioned
-  non-byte changes (`auth` acceptance blocklist, `packet` internal typed atomics). See
-  `SPEC-Y.md`.
+  non-byte changes (`auth` acceptance blocklist, `packet` internal typed atomics).
 
-- **Phase X — SPEC-X review-driven hardening (shipped 2026-11-19).** The REVIEW-X
-  consolidated review (73 findings) was triaged into buckets; SPEC-X's seven lanes closed
+- **Review-driven hardening in seven lanes (shipped 2026-11-19).** The
+  consolidated review (73 findings) was triaged into buckets; seven lanes closed
   the hardening bucket in dependency-ordered waves, each reconciled under a merged gate.
-  X1 rebuilt packet admission — reserve, decide, activate — so capacity, duplicate-IP,
+  The first lane rebuilt packet admission — reserve, decide, activate — so capacity, duplicate-IP,
   and eviction decisions are final before the netinfo record is written; a downlink
   stream-write failure now ends the session while packet-local framing failures stay
   counted drops; detached readers lose routing authority before their table claim is
   reusable; queue retirement is serialized against producer admission with final counters
   before the close line; MTU is bounded 1..65535 pre-bind and the netinfo version byte is
-  validated before record width (a real v1 record refuses promptly, writer intact). X2
+  validated before record width (a real v1 record refuses promptly, writer intact). The
+  second lane
   gave the daemon one termination owner: a single daemon-owned stdin reader with
   cancellable per-session delivery, a stop-accepting/forced-cancel context split that
   makes `--shutdown-timeout` real, cancellation priority through monitor join, an explicit
   handshake-completion marker so evictors pick the sanctioned close, SIGHUP consumed
   through teardown, ring swap + eviction dispatch recorded before any log write, and
-  key-age advancing only on completed epochs. X3 pinned state identity: TUN links are
+  key-age advancing only on completed epochs. The third lane pinned state identity: TUN links are
   deleted by ifindex so a same-name replacement survives an old handle, stop-I/O is
   separated from destroy so `--down-cmd` runs against a live interface and only after
   setup completed, route guards carry the next hop and the connected socket's resolved
   endpoint, and the status socket binds an abstract-namespace ownership token before
-  touching the path. X4 hardened the tunnel core: fixed-seed OTP listeners refuse at
+  touching the path. The fourth lane hardened the tunnel core: fixed-seed OTP listeners refuse at
   config time, graceful close is bounded independently of the mutable write deadline,
   zero-progress retries happen only at header start, incomplete drains are terminal, the
   volume rekey limit is scheduled independently of keepalive, `Rekey` reports success only
   on committed reservation, abort paths erase owned secret buffers, and close completion
-  is published separately from close start. X5 made the tree portable: per-arch
+  is published separately from close start. The fifth lane made the tree portable: per-arch
   `TUNSETIFF`, `binary.NativeEndian` netlink encoding, compiler-proven unix/non-unix
-  splits, identity-based fd-inheritance pins, and a `make cross` + CI matrix. X6 unified
+  splits, identity-based fd-inheritance pins, and a `make cross` + CI matrix. The sixth lane unified
   configuration: strict ring grammar (duplicate/case-variant/unknown keys) fed to one
   byte-based loader shared by startup and reload — read-only ring dirs now reload —
   negative conf durations refused, auth/status cancellation on the raw socket, evidence
   files refuse symlinks and special files, https KME requires a pinned CA unless system
-  roots are explicitly opted into, and keypair staging rolls the second publish back. X7
+  roots are explicitly opted into, and keypair staging rolls the second publish back. The seventh lane
   closed verification: `make lint` + CI lint steps, a CI root axis that fails when it did
   not run (`BURROW_REQUIRE_ROOT=1`), fuzz target/corpus counts generated from the tree with
   a real `FuzzExpand` oracle, a skip→fail audit, a timing-free exit-class e2e subtest,
@@ -779,19 +773,19 @@ plus `SPEC-<phase>.md` for each phase (A, B, D–Y). They live in the source vau
   `cmd/burrow -count=2`, the rooted trio at `-count=2` plus a `BURROW_REQUIRE_ROOT=1`
   proof, `make fuzz` fully green, and 30× keyring-reload plus the full rooted race trio
   passing under full spinner load; the wire-freeze sweep (incl. `expand.go`) is
-  byte-format-clean. See `SPEC-X.md`.
+  byte-format-clean.
 
 ### Known limits (not bugs, by design)
 
 - **One key per seed — per session, and now per epoch.** `aesgcm` derives its AES key
   from the seed only, so a frame captured in one session decrypts in another on the same
   seed (no forward secrecy). v2 sessions carry a fresh ephemeral ML-KEM-1024 seed, and
-  Phase P rotates it: one key per epoch, rekeyed hourly or at 2^28 frames by default, so
+  session rekeying rotates it: one key per epoch, rekeyed hourly or at 2^28 frames by default, so
   the per-frame random 96-bit nonces stay far inside their birthday bound within any one
   key window. A captured frame still decrypts in another session that shares a seed.
   Rekey failure ends the session rather than retrying inside it — in-session rekey retry
-  is a standing non-goal (the Phase P ruling) — and recovery is a fresh full session:
-  Phase Y added an opt-in bounded reconnect (`--reconnect <n>` on `dial`/`up`,
+  is a standing non-goal — and recovery is a fresh full session:
+  an opt-in bounded reconnect (`--reconnect <n>` on `dial`/`up`,
   `[Tunnel] Reconnect` on the client conf) that re-establishes fresh sessions with
   jittered backoff after a failure end and exits non-zero when the budget is spent, while
   a pinned server-identity mismatch stays terminal (fail closed). See "Key rotation and
@@ -811,13 +805,13 @@ plus `SPEC-<phase>.md` for each phase (A, B, D–Y). They live in the source vau
   (same uid, or root) reads client ids, peer addresses, and traffic counters, and the
   socket answers during the drain window like it answers at any other time. There is no
   per-connection authentication, no request verb, and no TLS: it is a local file-mode
-  trust boundary, not an API surface (Phase T).
+  trust boundary, not an API surface.
 - **`SIGHUP` reload evicts, but nothing else changes at runtime.** Removing a client from
   the ring is the revoke: the reload force-closes that client's live sessions
   (`state=evicted reason=key removed from ring`) and releases its `tun_ip`/`tun6_ip`, and
   new sessions authenticate against the new ring. Replacing a retained client's
   `public_key` is a revoke too: that client's live sessions are force-closed with
-  `reason=key rotated` (Phase W, ruling D-W2). Sessions of *retained-and-unchanged*
+  `reason=key rotated`. Sessions of *retained-and-unchanged*
   clients are never re-authenticated — they keep the ring generation they authenticated
   against, and a rekey on such a session still succeeds after the file changed around
   it. Everything else stays a start-time value: the server identity key, the listen
@@ -830,5 +824,5 @@ plus `SPEC-<phase>.md` for each phase (A, B, D–Y). They live in the source vau
   seed with no error — under `aesgcm` the session simply fails to come up, under `otp`/`plain`
   it silently mis-decrypts. A keyed tag would sit beside the ciphertext under the same write
   access, so the documented requirement to carry the material over a channel you already
-  trust is the control. Recorded as an accepted low in `REVIEW-2026-11-18` and re-affirmed by
-  Phase V (ruling D-V5); see "Seed sources" in `USAGE.md`.
+  trust is the control. Recorded as an accepted low in the 2026-11-18 full-codebase review and re-affirmed by
+  the one-handshake round; see "Seed sources" in `USAGE.md`.

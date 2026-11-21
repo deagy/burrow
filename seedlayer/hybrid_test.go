@@ -97,7 +97,7 @@ func TestHybridConsumedHalf(t *testing.T) {
 	}
 }
 
-// TestHybridHalvesMustMatchTheirPosition is the W5d pin for the provenance
+// TestHybridHalvesMustMatchTheirPosition pins the provenance
 // claim: a hybrid record names both sources, so the halves have to be the seeds
 // their positions say they are. Halves swapped round, the same QKD seed passed
 // twice, or a seed from anywhere else all fail rather than produce a record

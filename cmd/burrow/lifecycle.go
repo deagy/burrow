@@ -1,11 +1,11 @@
 package main
 
-// lifecycle.go holds the Phase P CLI layer for session rekey and keepalive:
+// lifecycle.go holds the CLI layer for session rekey and keepalive:
 // the five v2-only lifecycle flags and their validation, the rekey binder
 // composition shared by both ends, and the two session goroutines (the client
 // control loop and the daemon session monitor) that drive the tunnel/rekey
 // primitives. v1 sessions never start either goroutine: without v2 the
-// behavior is exactly what it was before Phase P.
+// behavior is exactly what it was without the lifecycle flags.
 
 import (
 	"context"
@@ -65,7 +65,7 @@ func (lf *lifecycleFlags) anySet() bool {
 // validateLifecycle checks the lifecycle flags before any network I/O. The
 // unauthenticated rejection mirrors the auth-flag rule in runTunnel: a
 // lifecycle flag on a legacy stdio path would be silently ignored by the peer,
-// so it is an error. (Phase V: this replaced the old --handshake v1 check.)
+// so it is an error. (This replaced the old --handshake v1 check.)
 func validateLifecycle(mode string, auth bool, lf *lifecycleFlags) error {
 	if !auth && lf.anySet() {
 		return fmt.Errorf("burrow: lifecycle flags require authenticated sessions (--rekey --keepalive --dead-timeout --rekey-max --idle-timeout)")
@@ -139,7 +139,7 @@ func softRekeyErr(err error) bool {
 // Reason reports why the lifecycle itself ended the session — the same
 // vocabulary the daemon monitor uses for its close lines ("liveness-timeout",
 // "rekey-failed") — and empty when the session ended for any other cause.
-// U3: the client exit code is keyed on this recorded reason, never on
+// The client exit code is keyed on this recorded reason, never on
 // error-string matching.
 type clientLifecycle struct {
 	stopFn func()
@@ -169,7 +169,7 @@ func (l *clientLifecycle) Reason() string {
 }
 
 // clientSessionEnd classifies a client packet-plane session end into the
-// three documented classes (U3, USAGE "Key rotation and liveness"):
+// three documented classes (see USAGE "Key rotation and liveness"):
 //
 //	lifecycle-cancelled (rekey failure, liveness timeout) ⇒ error naming the
 //	    recorded reason, so Restart=on-failure-style units react;
@@ -183,19 +183,19 @@ func (l *clientLifecycle) Reason() string {
 // still truthful when a cancel races in behind it.
 //
 // What is left classifies clean only when every part of it is attributable to
-// intentional teardown (L3-5, REVIEW-X): our own transport close, a pump that
+// intentional teardown: our own transport close, a pump that
 // returned the cancellation it was waiting on, or a pump that hit an end this
 // process had already closed. Everything else is a failure the session
 // published on its own — a local input that stopped working, a stdout write
 // that could not be made — and it must survive a cancellation that merely
 // arrives afterwards, or a supervisor restarting on failure never sees the
-// failure it exists to react to. Before L3-5 a single teardown component in a
+// failure it exists to react to. Before the split, a single teardown component in a
 // joined chain, or any cancellation at all, erased those independent failures
 // with it and the process exited 0.
 //
 // The split is therefore per PART of the end, not per chain: an end that names
 // a teardown cause at all is decomposed and only the parts teardown cannot
-// explain are reported, while an end that names none is reported whole (U3's
+// explain are reported, while an end that names none is reported whole (the
 // unclassified-forwarder-error class). The decomposition follows both error
 // shapes Go has — errors.Join, meaning "these happened separately", and a
 // wrapped chain, meaning "this failure has this cause" — because a session's
@@ -208,7 +208,7 @@ func (l *clientLifecycle) Reason() string {
 //
 // An empty clientID means the caller is a session that has no client identity
 // to name — a legacy one-shot stdio session, or a daemon session that reports
-// its own close line (Phase V, D-V3: the stdio paths reuse this classifier).
+// its own close line (the stdio paths reuse this classifier).
 // Such a caller still gets the non-zero exit; only the standalone `client=`
 // state line is skipped, so no line ever reads `client= state=truncated`.
 func clientSessionEnd(clientID string, reason string, ctxErr, ferr error, stderr io.Writer) error {
@@ -237,7 +237,7 @@ func namesTeardown(err, ctxErr error) bool {
 	if errors.Is(err, tunnel.ErrTransportClosed) {
 		return true
 	}
-	// V7, kept verbatim: ErrTransportClosed is only ever produced by a local
+	// Kept verbatim: ErrTransportClosed is only ever produced by a local
 	// Close/CloseTransport (a peer's raw death reads back as ErrTruncated,
 	// which the caller checks first, and a policy death records a lifecycle
 	// reason, checked before any of this), so a chain naming it needs no
@@ -247,7 +247,7 @@ func namesTeardown(err, ctxErr error) bool {
 	if ctxErr != nil && errors.Is(err, ctxErr) {
 		return true
 	}
-	// X3 (L4-9): with stop-I/O wake semantics, the forwarder's watchdog closes
+	// With stop-I/O wake semantics, the forwarder's watchdog closes
 	// the packet fd under a pump still blocked in Read, and os answers that
 	// race with EBADF wrapped as os.ErrClosed. The only os.Files a pump chain
 	// touches are this process's own ends (the TUN char device, stdio), and
@@ -291,7 +291,7 @@ func teardownFreeParts(err, ctxErr error) error {
 	// A packet protocol error inside a teardown-touched end is the frame
 	// decoder reading its own close land mid-frame (frame.go rides the close
 	// as its cause); on its own, with no teardown in the chain, the caller
-	// reports it whole as U3's unclassified class.
+	// reports it whole as the unclassified class.
 	if errors.Is(err, packet.ErrProtocol) {
 		return nil
 	}
@@ -386,7 +386,7 @@ func startClientLifecycle(ctx context.Context, cancel context.CancelFunc, c *tun
 				// Log first: stop() releases the session and the CLI can
 				// return while this goroutine is still running, so the
 				// pinned line must be written before the close. A failed
-				// close is reported on a dedicated line after it (U2); a
+				// close is reported on a dedicated line after it; a
 				// clean close adds nothing.
 				_, _ = fmt.Fprintf(logw, "client=%s state=rekey-failed err=%v\n", clientID, err)
 				lc.setReason("rekey-failed")
@@ -407,7 +407,7 @@ func startClientLifecycle(ctx context.Context, cancel context.CancelFunc, c *tun
 				_, _ = fmt.Fprintf(logw, "client=%s state=liveness-timeout\n", clientID)
 				lc.setReason("liveness-timeout")
 				stop()
-				if cerr := c.Close(); cerr != nil { // U2: report a failed close
+				if cerr := c.Close(); cerr != nil { // report a failed close
 					_, _ = fmt.Fprintf(logw, "client=%s state=liveness-timeout close-err=%v\n", clientID, cerr)
 				}
 				return true
@@ -473,12 +473,12 @@ func monitorTick(lf *lifecycleFlags) time.Duration {
 	return tick
 }
 
-// keyClock is the daemon monitor's key-age clock (X2/L1-9, REVIEW-X). It ages
+// keyClock is the daemon monitor's key-age clock. It ages
 // from the last COMPLETED key rotation, measured by an advance of the tunnel
 // connection's key epoch, and NOT from Conn.LastKeyChange. That timestamp moves
 // at each direction's switch point INSIDE an exchange, so a rekey that has
 // switched one cipher but not yet committed its epoch — or one that then fails,
-// or loses its reservation (L1-10) — used to reset the daemon's clock on a half
+// or loses its reservation — used to reset the daemon's clock on a half
 // exchange. A client whose rekeys keep starting and never completing could
 // therefore defer the ask and the 2x eviction forever. The epoch counter
 // advances only at the exchange's commit point (the responder publishes
@@ -552,7 +552,7 @@ func (m *sessionMonitor) setReason(reason string) {
 const monitorJoinGrace = 100 * time.Millisecond
 
 // stop cancels the monitor goroutine and joins it, like the other per-session
-// goroutines at shutdown. The join is BOUNDED (X2/L3-8): a monitor parked in
+// goroutines at shutdown. The join is BOUNDED: a monitor parked in
 // c.RekeyAsk — a control write that observes no context, because the ask is
 // sent from the tick loop with no call site to cancel — would otherwise pin
 // this join (and with it the handler's close line) until the write's own
@@ -626,13 +626,13 @@ func startSessionMonitor(ctx context.Context, cancel context.CancelFunc, logf fu
 			if lf.rekeyMax > 0 && age > 2*lf.rekeyMax {
 				m.setReason("rekey-timeout")
 				cancel()
-				// U2: an eviction close error is logged on its own line
+				// An eviction close error is logged on its own line
 				// (the close itself stays best-effort); a clean close adds
 				// nothing, so every pinned session line stays byte-identical.
-				// W2c (SPEC-W, B1 blast radius): the close is DISPATCHED, not
+				// The close is DISPATCHED, not
 				// run inline — a writer parked on a backpressured peer used to
 				// block this goroutine, and with it m.stop() and the handler's
-				// close line. W1a bounds Close itself; this dispatch keeps the
+				// close line. The close deadline bounds Close itself; this dispatch keeps the
 				// monitor prompt independent of that. The close-err line may
 				// now land after the session's own close line; its wording is
 				// unchanged.
@@ -646,7 +646,7 @@ func startSessionMonitor(ctx context.Context, cancel context.CancelFunc, logf fu
 					askPending = true
 					askAt = time.Now()
 				} else {
-					// U7: a failed rekey-ask used to vanish; name it with the
+					// A failed rekey-ask used to vanish; name it with the
 					// session so a stalled key rotation is attributable.
 					logf("session=%s client=%s rekey-ask: err=%v\n", id, clientID, err)
 				}
@@ -654,8 +654,8 @@ func startSessionMonitor(ctx context.Context, cancel context.CancelFunc, logf fu
 			if lf.idleTimeout > 0 && idleAge(c, sessionStart) > lf.idleTimeout {
 				m.setReason("idle-timeout")
 				cancel()
-				// W2c: dispatched close, same as the rekey-timeout eviction
-				// above (U2 close-err wording unchanged).
+				// Dispatched close, same as the rekey-timeout eviction
+				// above (close-err wording unchanged).
 				dispatchMonitorClose(c, func(cerr error) {
 					logf("session=%s client=%s state=idle-timeout close-err=%v\n", id, clientID, cerr)
 				})
@@ -667,13 +667,13 @@ func startSessionMonitor(ctx context.Context, cancel context.CancelFunc, logf fu
 }
 
 // dispatchMonitorClose releases a monitored session's Conn on its own
-// goroutine (W2c, SPEC-W): the eviction close must never run on the monitor
-// goroutine, because a writer parked on a backpressured peer (REVIEW-W B1)
+// goroutine: the eviction close must never run on the monitor
+// goroutine, because a writer parked on a backpressured peer
 // would block the monitor and, through m.stop()'s join, the handler's close
-// line too. The U2 contract is preserved verbatim: the close is best-effort,
+// line too. The close-reporting contract is preserved verbatim: the close is best-effort,
 // a failing close is reported on its own dedicated line, and a clean close
 // adds nothing. The goroutine is bounded: tunnel.Conn.Close is bounded
-// end-to-end since W1a, and one such goroutine exists at most per session.
+// end-to-end by the close deadline, and one such goroutine exists at most per session.
 func dispatchMonitorClose(c *tunnel.Conn, reportCloseErr func(error)) {
 	go func() {
 		if cerr := c.Close(); cerr != nil {

@@ -13,8 +13,8 @@ import (
 	"testing"
 )
 
-// The literals below come from the scratch probe under /tmp/opencode
-// (probe-ed25519-u9), which ran Go's own ed25519.Verify against them.
+// The literals below come from a scratch probe that ran Go's own
+// ed25519.Verify against them.
 const (
 	// identityKeyHex is the canonical compressed encoding of the Ed25519
 	// identity element: 0x01 followed by 31 zero bytes.
@@ -29,7 +29,7 @@ const (
 )
 
 // Every encoding Go's verifier decodes to a small-order point, including the
-// non-canonical ones the pre-xfix exact-match check let through (L2-1): the
+// non-canonical ones the earlier exact-match check let through: the
 // identity point with the x sign bit set (01…80) and unreduced as p+1
 // (eeff…7f / eeff…ff), y = 0 with the sign bit (00…80) or unreduced as p
 // (edff…7f / edff…ff), and the order-2 point y = -1 unreduced as p-1
@@ -55,7 +55,7 @@ const (
 )
 
 // TestSmallOrderVariantsVerify pins the attack that made the exact-match list
-// bypassable (L2-1): the non-canonical small-order encodings are accepted by
+// bypassable: the non-canonical small-order encodings are accepted by
 // ed25519.Verify itself. The identity encodings verify the R=identity, S=0
 // forgery for EVERY message; the order-4 and order-2 encodings verify it for
 // about one message in four / two, so the tests below search a fixed set of
@@ -83,7 +83,7 @@ func TestSmallOrderVariantsVerify(t *testing.T) {
 				}
 				hits := 0
 				for i := 0; i < 256; i++ {
-					msg := []byte("burrow xfix forgery probe " + string(rune('A'+i/26)) + string(rune('a'+i%26)))
+					msg := []byte("burrow forgery probe " + string(rune('A'+i/26)) + string(rune('a'+i%26)))
 					if ed25519.Verify(key, msg, sig) {
 						hits++
 					}
@@ -112,8 +112,8 @@ func mustHexKey(t *testing.T, s string) ed25519.PublicKey {
 	return ed25519.PublicKey(raw)
 }
 
-// TestIdentityElementForgeryVerifies pins the pre-fix state that makes U9
-// necessary: Go's own ed25519.Verify accepts the universal forgery under the
+// TestIdentityElementForgeryVerifies pins the pre-fix state that made this
+// rejection necessary: Go's own ed25519.Verify accepts the universal forgery under the
 // identity-element key (and under the all-zero key) for any message. Verify
 // itself cannot reject it — only intake can.
 func TestIdentityElementForgeryVerifies(t *testing.T) {
@@ -123,14 +123,14 @@ func TestIdentityElementForgeryVerifies(t *testing.T) {
 	if err != nil {
 		t.Fatalf("decode forged signature: %v", err)
 	}
-	msgA := []byte("burrow u9 forge probe")
+	msgA := []byte("burrow degenerate key forge probe")
 	msgB := []byte("a completely different message")
 
 	if !ed25519.Verify(identity, msgA, sig) || !ed25519.Verify(identity, msgB, sig) {
-		t.Fatal("the identity-element key must verify the forged signature for ANY message (the forge U9 refuses)")
+		t.Fatal("the identity-element key must verify the forged signature for ANY message (the forgery the intake check refuses)")
 	}
 	if !ed25519.Verify(zero, msgA, sig) {
-		t.Fatal("the all-zero key must verify the same forged signature (the forge U9 refuses)")
+		t.Fatal("the all-zero key must verify the same forged signature (the forgery the intake check refuses)")
 	}
 	// A real key rejects it: the forgery is specific to the degenerate keys.
 	real := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{0x2A}, ed25519.SeedSize)).
@@ -225,7 +225,8 @@ func TestKeyRingRejectsDegenerateKeys(t *testing.T) {
 // TestClientEstablishRejectsForgedIdentity drives the wire intake: a
 // man-in-the-middle relays a real handshake but replaces the server identity
 // proof with a small-order identity-point key (canonical and non-canonical
-// encodings) and the universal forgery. Pre-U9/xfix the client would have
+// encodings) and the universal forgery. Before the intake check existed the
+// client would have
 // accepted it (the forgery verifies against that key for any transcript);
 // the intake check must reject every encoding of it instead.
 func TestClientEstablishRejectsForgedIdentity(t *testing.T) {

@@ -31,7 +31,7 @@ func mkPkt6(ip6 netip.Addr) []byte {
 }
 
 // v6PktSrc builds a 40-byte IPv6 packet with an explicit source and
-// destination. U8 source binding makes the source matter for every
+// destination. Source binding makes the source matter for every
 // client-sent frame, so uplink and forward tests set it to the sending
 // session's assigned address.
 func v6PktSrc(src, dst netip.Addr) []byte {
@@ -430,7 +430,7 @@ func TestRegisterIPv6(t *testing.T) {
 			t.Fatalf("register: %v", err)
 		}
 		// One routed v6 downlink and one non-IP uplink drop, counted in the
-		// same three counters as before Phase S.
+		// same three counters as the IPv4-only paths.
 		f.inject(mkPkt6(mustIP("fd00::2")))
 		_ = readOne(t, c)
 		writeClient(t, c, mkNonIPv4())
@@ -438,7 +438,7 @@ func TestRegisterIPv6(t *testing.T) {
 	})
 }
 
-// TestServerMixedFamilyQueueCopy extends the Phase O queue-aliasing coverage to
+// TestServerMixedFamilyQueueCopy extends the queue-aliasing coverage to
 // dual stack: several packets of mixed families are queued for one client while
 // an earlier one is parked inside a blocked Write, so the shared TUN read buffer
 // must not overwrite anything still queued — and every family must still reach

@@ -14,8 +14,7 @@ import (
 	"time"
 )
 
-// This section is the REVIEW-X L3-1 pin (REVIEW-X-2026-11-19 lane
-// L3, blocker): the privileged conf audit is bound to the OPEN file — the
+// This section is the conf-audit pin (a blocker finding): the privileged conf audit is bound to the OPEN file — the
 // descriptor whose bytes were parsed — not to a pathname state observed after
 // parsing. Proven here:
 //
@@ -27,7 +26,7 @@ import (
 //	    the audited bytes;
 //	(c) the ruled loose/leaky shapes are unchanged, the snapshot read stays
 //	    bounded by maxConfBytes, and `down` still loads a loose conf without
-//	    refusing (D-W4 placement stays at the up/serve entries).
+//	    refusing (the audit placement stays at the up/serve entries).
 
 // fakeFileInfo is an fs.FileInfo whose Sys carries no platform metadata: the
 // seam that produces govOK=false without racing the kernel, mirroring what
@@ -41,10 +40,10 @@ func (fakeFileInfo) ModTime() time.Time { return time.Time{} }
 func (fakeFileInfo) IsDir() bool        { return false }
 func (fakeFileInfo) Sys() any           { return nil }
 
-// TestL31MetadataMissingRefuses pins (a): the governance view is built from
+// TestMetadataMissingRefuses pins (a): the governance view is built from
 // metadata that the audit can actually rule on, and when it cannot, a
 // privileged caller REFUSES instead of passing.
-func TestL31MetadataMissingRefuses(t *testing.T) {
+func TestMetadataMissingRefuses(t *testing.T) {
 	// Metadata without platform stat maps to not-ok, it does not silently
 	// rule "tight".
 	if _, ok := governanceFromInfo("/x.conf", fakeFileInfo{}); ok {
@@ -54,7 +53,7 @@ func TestL31MetadataMissingRefuses(t *testing.T) {
 	gov := governanceFile{path: "/gone/absent.conf"}
 	warns, refusal := auditConfSnapshot(gov, false, true, true, nil)
 	if refusal == nil {
-		t.Fatal("missing metadata must REFUSE a privileged caller (L3-1: it used to pass)")
+		t.Fatal("missing metadata must REFUSE a privileged caller (it used to pass)")
 	}
 	if !errors.Is(refusal, ErrConfGovernance) {
 		t.Errorf("refusal %v does not wrap ErrConfGovernance", refusal)
@@ -92,11 +91,11 @@ func TestL31MetadataMissingRefuses(t *testing.T) {
 	}
 }
 
-// TestL31AuditFollowsOpenFile pins (b): once openConfSnapshot has fstat'ed
+// TestAuditFollowsOpenFile pins (b): once openConfSnapshot has fstat'ed
 // and read the descriptor, later PATHNAME state — chmod, a swapped inode, or
 // outright deletion — cannot change the verdict, and the bytes that would
 // feed the root hooks are exactly the audited bytes.
-func TestL31AuditFollowsOpenFile(t *testing.T) {
+func TestAuditFollowsOpenFile(t *testing.T) {
 	dir := t.TempDir()
 	sk := makeTestServerKey(t, dir)
 	alice := makeTestIdentity(t, dir, "alice")
@@ -104,7 +103,7 @@ func TestL31AuditFollowsOpenFile(t *testing.T) {
 
 	confPath := writeUpClientConf(t, dir, addr, alice.seedPath, sk.pubPath, "UpCmd = true")
 	// Loose AFTER writing: os.WriteFile masks the mode with the umask, so set
-	// the exact bits explicitly (the W6e test's lesson).
+	// the exact bits explicitly.
 	if err := os.Chmod(confPath, 0o666); err != nil {
 		t.Fatal(err)
 	}
@@ -183,10 +182,10 @@ func TestL31AuditFollowsOpenFile(t *testing.T) {
 	}
 }
 
-// TestL31RemoveAfterOpenStillRefuses pins the finding's other half: with the
+// TestRemoveAfterOpenStillRefuses pins the finding's other half: with the
 // pathname gone, the pre-fix re-stat FAILED and the gate PASSED. The
 // fd-bound metadata is still in hand, so the refusal stands.
-func TestL31RemoveAfterOpenStillRefuses(t *testing.T) {
+func TestRemoveAfterOpenStillRefuses(t *testing.T) {
 	dir := t.TempDir()
 	sk := makeTestServerKey(t, dir)
 	alice := makeTestIdentity(t, dir, "alice")
@@ -211,10 +210,10 @@ func TestL31RemoveAfterOpenStillRefuses(t *testing.T) {
 	}
 }
 
-// TestL31RuledShapesUnchanged pins (c, first half): the loose refusal and
+// TestRuledShapesUnchanged pins (c, first half): the loose refusal and
 // leaky warning keep their ruled shapes through the fd-bound core, with the
 // conf verdict taken from the open descriptor's metadata.
-func TestL31RuledShapesUnchanged(t *testing.T) {
+func TestRuledShapesUnchanged(t *testing.T) {
 	dir := t.TempDir()
 	writeMode := func(name string, mode os.FileMode) string {
 		p := filepath.Join(dir, name)
@@ -259,10 +258,10 @@ func TestL31RuledShapesUnchanged(t *testing.T) {
 	}
 }
 
-// TestL31SnapshotStaysBounded pins that the fd-bound read keeps the
+// TestSnapshotStaysBounded pins that the fd-bound read keeps the
 // maxConfBytes ceiling: the bound is enforced by the LimitReader, not only
 // by the advisory stat.
-func TestL31SnapshotStaysBounded(t *testing.T) {
+func TestSnapshotStaysBounded(t *testing.T) {
 	p := filepath.Join(t.TempDir(), "big.conf")
 	data := bytes.Repeat([]byte("# x\n"), maxConfBytes/4+16) // > maxConfBytes
 	if err := os.WriteFile(p, data, 0o600); err != nil {
@@ -277,10 +276,10 @@ func TestL31SnapshotStaysBounded(t *testing.T) {
 	}
 }
 
-// TestL31DownLoadsLooseConf pins (c, second half): D-W4 placement is
+// TestDownLoadsLooseConf pins (c, second half): the audit placement is
 // unchanged — the shared loader and the down teardown do not gain a
 // governance refusal, loose conf or not.
-func TestL31DownLoadsLooseConf(t *testing.T) {
+func TestDownLoadsLooseConf(t *testing.T) {
 	dir := t.TempDir()
 	sk := makeTestServerKey(t, dir)
 	alice := makeTestIdentity(t, dir, "alice")
@@ -303,16 +302,16 @@ func TestL31DownLoadsLooseConf(t *testing.T) {
 	}
 }
 
-// This section is the Phase W6c pin (SPEC-W.md AC-W6, review M12/M13/M14):
+// This section is the ring-hash pin:
 // the key ring the daemon reports the hash of is exactly the bytes it
-// validated. The companion W6c pin — the status socket never clobbers a
+// validated. The companion pin — the status socket never clobbers a
 // non-socket file — lives in status_test.go, beside the socket it exercises.
 
-// TestW6cRingHashMatchesLoadedBytes pins that loadKeyRingHashed reports the
+// TestRingHashMatchesLoadedBytes pins that loadKeyRingHashed reports the
 // sha256 of the exact bytes it parsed (single read), and that the read/parse
 // error texts match what auth.LoadKeyRing reports so a missing or malformed ring
-// reads the same as before W6c.
-func TestW6cRingHashMatchesLoadedBytes(t *testing.T) {
+// reads the same as before.
+func TestRingHashMatchesLoadedBytes(t *testing.T) {
 	dir := t.TempDir()
 	alice := makeTestIdentity(t, dir, "alice")
 	bob := makeTestIdentity(t, dir, "bob")
@@ -356,18 +355,18 @@ func TestW6cRingHashMatchesLoadedBytes(t *testing.T) {
 	})
 }
 
-// TestW6cReloadNeedsNoTempDir is the W6c reload-safety pin (X6-migrated).
-// W6c made the validation temp file live beside the ring instead of $TMPDIR;
-// X6/L2-4 deleted the temp file entirely — reload now parses the bytes it
+// TestReloadNeedsNoTempDir is the reload-safety pin.
+// The validation temp file once lived beside the ring instead of $TMPDIR;
+// the loader that replaced it deleted the temp file entirely — reload now parses the bytes it
 // hashed, through the same loadKeyRingHashed the startup path uses — so the
-// W6c property holds by construction: no temp file exists anywhere, TMPDIR
+// property holds by construction: no temp file exists anywhere, TMPDIR
 // cannot matter, and nothing can be left beside the ring. The assertion is
 // unchanged (reload succeeds with TMPDIR pointed at a nonexistent dir and the
 // ring directory stays free of burrow-keyring-* artifacts); what changed is
 // that it now holds because the loader writes nothing at all. The companion
-// read-only-ring-directory case is TestX6ReloadReadOnlyRingDir in
+// read-only-ring-directory case is TestReloadReadOnlyRingDir in
 // keyring_unix_test.go, which the old temp-file design could not pass.
-func TestW6cReloadNeedsNoTempDir(t *testing.T) {
+func TestReloadNeedsNoTempDir(t *testing.T) {
 	dir := t.TempDir()
 	alice := makeTestIdentity(t, dir, "alice")
 	clients := dir + "/clients.json"

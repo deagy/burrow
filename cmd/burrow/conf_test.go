@@ -367,10 +367,10 @@ func TestConfValidation(t *testing.T) {
 			load: serverLoad, wantErr: true, errSubstr: "unknown key Foo in [Interface]",
 		},
 		{
-			// Phase V removed the handshake concept from conf: daemons are
+			// The handshake concept is gone from conf: daemons are
 			// authenticated, so the retired [Daemon].Handshake key is rejected
-			// through the standard unknown-key path (key removed in Phase V,
-			// daemons are authenticated-only).
+			// through the standard unknown-key path (the key was removed when
+			// daemons became authenticated-only).
 			name: "server retired handshake key",
 			conf: "[Daemon]\nListen = b:5000\nClientKeyFile = c\nServerKeyFile = s\nHandshake = v1\n[Interface]\nTun = t\nAddress = 10.77.0.1/24\n",
 			load: serverLoad, wantErr: true, errSubstr: "unknown key Handshake in [Daemon]",
@@ -668,7 +668,7 @@ Address = 10.77.0.1/24
 	}
 }
 
-// TestConfIPv6 covers the Phase S v6 conf surface (AC-S5/AC-S6): the client
+// TestConfIPv6 covers the v6 conf surface: the client
 // [Interface].Address6 / AllowedIPs6 and server [Interface].Address6 keys parse
 // into the right typed fields, their absence leaves the v4-only zero values, and
 // malformed v6 values fail with a precise, line-located message.
@@ -811,10 +811,10 @@ func TestConfIPv6(t *testing.T) {
 	}
 }
 
-// TestConfTunnelWriteTimeout pins the D-W1 conf key: [Tunnel] WriteTimeout,
+// TestConfTunnelWriteTimeout pins the write-timeout conf key: [Tunnel] WriteTimeout,
 // reachable from both a client (dial) and a server (serve) conf, wired into the
 // same shared.writeTimeout field --write-timeout feeds. The default stays 0
-// (disabled) when the key is absent, so a bounded Close (W1a) carries revocation
+// (disabled) when the key is absent, so a bounded Close carries revocation
 // without a silent policy change. An unparseable value fails through the house
 // "conf:" error format.
 func TestConfTunnelWriteTimeout(t *testing.T) {
@@ -915,15 +915,15 @@ func TestConfTunnelWriteTimeout(t *testing.T) {
 	}
 }
 
-// X6 conf/flag consistency pins (SPEC-X AC-X6, review L3-17): every conf
+// Conf/flag consistency pins: every conf
 // duration key has a flag equivalent whose validator refuses negatives, but
 // the conf path used to accept them — a negative WriteTimeout disabled the
 // write deadline it configured and a negative ShutdownTimeout put the drain
 // deadline in the past. The conf parser now refuses them with flag-path
 // parity, at the key's own file:line.
 
-// x6WriteConf writes one conf file in dir and returns its path.
-func x6WriteConf(t *testing.T, dir, name, body string) string {
+// writeConfFile writes one conf file in dir and returns its path.
+func writeConfFile(t *testing.T, dir, name, body string) string {
 	t.Helper()
 	path := filepath.Join(dir, name)
 	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
@@ -932,12 +932,12 @@ func x6WriteConf(t *testing.T, dir, name, body string) string {
 	return path
 }
 
-const x6ClientConfHeader = "[Server]\nEndpoint = 127.0.0.1:5000\nClientID = alice\nIdentityFile = /keys/alice.key\n"
-const x6ClientConfFooter = "[Interface]\nTun = burrow0\n"
-const x6ServerConfHeader = "[Daemon]\nListen = 127.0.0.1:5000\nClientKeyFile = /keys/clients.json\n"
-const x6ServerConfFooter = "[Interface]\nTun = burrow0\nAddress = 10.77.0.1/24\n"
+const clientConfHeader = "[Server]\nEndpoint = 127.0.0.1:5000\nClientID = alice\nIdentityFile = /keys/alice.key\n"
+const clientConfFooter = "[Interface]\nTun = burrow0\n"
+const serverConfHeader = "[Daemon]\nListen = 127.0.0.1:5000\nClientKeyFile = /keys/clients.json\n"
+const serverConfFooter = "[Interface]\nTun = burrow0\nAddress = 10.77.0.1/24\n"
 
-func TestX6ConfNegativeDurationsRefused(t *testing.T) {
+func TestConfNegativeDurationsRefused(t *testing.T) {
 	cases := []struct {
 		name  string
 		load  func(string) (any, error)
@@ -949,7 +949,7 @@ func TestX6ConfNegativeDurationsRefused(t *testing.T) {
 		{
 			name:  "client Tunnel WriteTimeout",
 			load:  func(p string) (any, error) { return LoadClientConf(p) },
-			body:  x6ClientConfHeader + "[Tunnel]\nWriteTimeout = -5s\n" + x6ClientConfFooter,
+			body:  clientConfHeader + "[Tunnel]\nWriteTimeout = -5s\n" + clientConfFooter,
 			key:   "WriteTimeout",
 			value: "-5s",
 			line:  6,
@@ -957,7 +957,7 @@ func TestX6ConfNegativeDurationsRefused(t *testing.T) {
 		{
 			name:  "client Server Rekey",
 			load:  func(p string) (any, error) { return LoadClientConf(p) },
-			body:  x6ClientConfHeader + "Rekey = -1h\n" + x6ClientConfFooter,
+			body:  clientConfHeader + "Rekey = -1h\n" + clientConfFooter,
 			key:   "Rekey",
 			value: "-1h0m0s",
 			line:  5,
@@ -965,7 +965,7 @@ func TestX6ConfNegativeDurationsRefused(t *testing.T) {
 		{
 			name:  "client Server Keepalive",
 			load:  func(p string) (any, error) { return LoadClientConf(p) },
-			body:  x6ClientConfHeader + "Keepalive = -30s\n" + x6ClientConfFooter,
+			body:  clientConfHeader + "Keepalive = -30s\n" + clientConfFooter,
 			key:   "Keepalive",
 			value: "-30s",
 			line:  5,
@@ -973,7 +973,7 @@ func TestX6ConfNegativeDurationsRefused(t *testing.T) {
 		{
 			name:  "client Server DeadTimeout",
 			load:  func(p string) (any, error) { return LoadClientConf(p) },
-			body:  x6ClientConfHeader + "DeadTimeout = -45s\n" + x6ClientConfFooter,
+			body:  clientConfHeader + "DeadTimeout = -45s\n" + clientConfFooter,
 			key:   "DeadTimeout",
 			value: "-45s",
 			line:  5,
@@ -981,7 +981,7 @@ func TestX6ConfNegativeDurationsRefused(t *testing.T) {
 		{
 			name:  "server Tunnel WriteTimeout",
 			load:  func(p string) (any, error) { return LoadServerConf(p) },
-			body:  x6ServerConfHeader + "[Tunnel]\nWriteTimeout = -5s\n" + x6ServerConfFooter,
+			body:  serverConfHeader + "[Tunnel]\nWriteTimeout = -5s\n" + serverConfFooter,
 			key:   "WriteTimeout",
 			value: "-5s",
 			line:  5,
@@ -989,7 +989,7 @@ func TestX6ConfNegativeDurationsRefused(t *testing.T) {
 		{
 			name:  "server Daemon ShutdownTimeout",
 			load:  func(p string) (any, error) { return LoadServerConf(p) },
-			body:  x6ServerConfHeader + "ShutdownTimeout = -5s\n" + x6ServerConfFooter,
+			body:  serverConfHeader + "ShutdownTimeout = -5s\n" + serverConfFooter,
 			key:   "ShutdownTimeout",
 			value: "-5s",
 			line:  4,
@@ -997,7 +997,7 @@ func TestX6ConfNegativeDurationsRefused(t *testing.T) {
 		{
 			name:  "server Daemon RekeyMax",
 			load:  func(p string) (any, error) { return LoadServerConf(p) },
-			body:  x6ServerConfHeader + "RekeyMax = -2h\n" + x6ServerConfFooter,
+			body:  serverConfHeader + "RekeyMax = -2h\n" + serverConfFooter,
 			key:   "RekeyMax",
 			value: "-2h0m0s",
 			line:  4,
@@ -1005,7 +1005,7 @@ func TestX6ConfNegativeDurationsRefused(t *testing.T) {
 		{
 			name:  "server Daemon IdleTimeout",
 			load:  func(p string) (any, error) { return LoadServerConf(p) },
-			body:  x6ServerConfHeader + "IdleTimeout = -45s\n" + x6ServerConfFooter,
+			body:  serverConfHeader + "IdleTimeout = -45s\n" + serverConfFooter,
 			key:   "IdleTimeout",
 			value: "-45s",
 			line:  4,
@@ -1014,7 +1014,7 @@ func TestX6ConfNegativeDurationsRefused(t *testing.T) {
 	dir := t.TempDir()
 	for i, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			path := x6WriteConf(t, dir, fmt.Sprintf("neg-%d.conf", i), tc.body)
+			path := writeConfFile(t, dir, fmt.Sprintf("neg-%d.conf", i), tc.body)
 			_, err := tc.load(path)
 			if err == nil {
 				t.Fatalf("%s = %s accepted; the conf path must refuse what the flag path refuses", tc.key, tc.value)
@@ -1027,13 +1027,13 @@ func TestX6ConfNegativeDurationsRefused(t *testing.T) {
 	}
 }
 
-// TestX6ConfZeroDurationsStayLegal guards the other side of the boundary: 0
+// TestConfZeroDurationsStayLegal guards the other side of the boundary: 0
 // keeps meaning "disabled" on the conf path exactly as it does on the flag
 // path — only negatives are new refusals.
-func TestX6ConfZeroDurationsStayLegal(t *testing.T) {
+func TestConfZeroDurationsStayLegal(t *testing.T) {
 	dir := t.TempDir()
-	cc, err := LoadClientConf(x6WriteConf(t, dir, "zero-client.conf",
-		x6ClientConfHeader+"ServerKey = /keys/server.pub\nRekey = 0s\n[Tunnel]\nWriteTimeout = 0s\n"+x6ClientConfFooter))
+	cc, err := LoadClientConf(writeConfFile(t, dir, "zero-client.conf",
+		clientConfHeader+"ServerKey = /keys/server.pub\nRekey = 0s\n[Tunnel]\nWriteTimeout = 0s\n"+clientConfFooter))
 	if err != nil {
 		t.Fatalf("zero durations refused on the client conf: %v", err)
 	}
@@ -1044,8 +1044,8 @@ func TestX6ConfZeroDurationsStayLegal(t *testing.T) {
 	if client.shared.writeTimeout != 0*time.Second {
 		t.Errorf("WriteTimeout = %s, want 0", client.shared.writeTimeout)
 	}
-	sc, err := LoadServerConf(x6WriteConf(t, dir, "zero-server.conf",
-		x6ServerConfHeader+"ServerKeyFile = /keys/server.key\nShutdownTimeout = 0s\nIdleTimeout = 0s\n"+x6ServerConfFooter))
+	sc, err := LoadServerConf(writeConfFile(t, dir, "zero-server.conf",
+		serverConfHeader+"ServerKeyFile = /keys/server.key\nShutdownTimeout = 0s\nIdleTimeout = 0s\n"+serverConfFooter))
 	if err != nil {
 		t.Fatalf("zero durations refused on the server conf: %v", err)
 	}
@@ -1058,12 +1058,12 @@ func TestX6ConfZeroDurationsStayLegal(t *testing.T) {
 	}
 }
 
-// TestX6ConfPositiveDurationsUnchanged keeps the happy path byte-identical:
+// TestConfPositiveDurationsUnchanged keeps the happy path byte-identical:
 // every duration key still parses its positive values into the same fields.
-func TestX6ConfPositiveDurationsUnchanged(t *testing.T) {
+func TestConfPositiveDurationsUnchanged(t *testing.T) {
 	dir := t.TempDir()
-	cc, err := LoadClientConf(x6WriteConf(t, dir, "pos-client.conf",
-		x6ClientConfHeader+"ServerKey = /keys/server.pub\nRekey = 1h\nKeepalive = 30s\nDeadTimeout = 90s\n[Tunnel]\nWriteTimeout = 5s\n"+x6ClientConfFooter))
+	cc, err := LoadClientConf(writeConfFile(t, dir, "pos-client.conf",
+		clientConfHeader+"ServerKey = /keys/server.pub\nRekey = 1h\nKeepalive = 30s\nDeadTimeout = 90s\n[Tunnel]\nWriteTimeout = 5s\n"+clientConfFooter))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1072,8 +1072,8 @@ func TestX6ConfPositiveDurationsUnchanged(t *testing.T) {
 		client.life.deadTimeout != 90*time.Second || client.shared.writeTimeout != 5*time.Second {
 		t.Errorf("positive client durations changed meaning: %+v", client.life)
 	}
-	sc, err := LoadServerConf(x6WriteConf(t, dir, "pos-server.conf",
-		x6ServerConfHeader+"ServerKeyFile = /keys/server.key\nShutdownTimeout = 15s\nRekeyMax = 2h\nIdleTimeout = 45s\n"+x6ServerConfFooter))
+	sc, err := LoadServerConf(writeConfFile(t, dir, "pos-server.conf",
+		serverConfHeader+"ServerKeyFile = /keys/server.key\nShutdownTimeout = 15s\nRekeyMax = 2h\nIdleTimeout = 45s\n"+serverConfFooter))
 	if err != nil {
 		t.Fatal(err)
 	}

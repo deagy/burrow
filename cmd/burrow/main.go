@@ -52,15 +52,14 @@ func exitCode(err error) int {
 }
 
 // completion waits for the stdin -> burrow forwarder to flush, then classifies
-// how the session ended (Phase V, ruling D-V3; hardened by SPEC-Y's gate items
-// L3-4 and L3-5). A cancellation no longer erases an end that already happened:
-// the shared U3 classifier (clientSessionEnd) decides all three classes, so
+// how the session ended. A cancellation no longer erases an end that already happened:
+// the shared classifier (clientSessionEnd) decides all three classes, so
 // truncation and lifecycle reasons surface on every plane, while a plain
 // signal-stop with healthy planes still returns nil and keeps its pinned exit-0
 // behavior.
 //
 // reasonFn is the caller's lifecycle end reason, and it is read HERE, at the
-// terminal decision (L3-4). Passing it as a thunk is what makes the read late:
+// terminal decision. Passing it as a thunk is what makes the read late:
 // evaluated as a call argument it captured only what the lifecycle had
 // recorded before the wait began, so a session whose peer half-closed first and
 // then died of a liveness or rekey failure — stdin still open, no signal —
@@ -71,7 +70,7 @@ func exitCode(err error) int {
 // The forwarder publishes its error just before closing forwardDone, so
 // *forwardErr is only readable once that channel is closed. A finished
 // forwarder is therefore preferred over the cancel signal at every decision
-// point (L3-5): at entry, so the choice is deterministic instead of letting
+// point: at entry, so the choice is deterministic instead of letting
 // select pick at random; while we wait; and when both are ready on the same
 // wake, because a forwarder that published a failure did end the session for a
 // reason and the copy side alone cannot tell that story truthfully. When
@@ -108,7 +107,7 @@ func completion(ctx context.Context, forwardDone <-chan struct{}, forwardErr *er
 		return classify(true)
 	case <-ctx.Done():
 		// A forwarder that finished alongside the cancellation is still the
-		// truer witness (L3-5): its error is the end it published, the copy
+		// truer witness: its error is the end it published, the copy
 		// side only shows what the cancel interrupted.
 		select {
 		case <-forwardDone:
@@ -119,7 +118,7 @@ func completion(ctx context.Context, forwardDone <-chan struct{}, forwardErr *er
 	}
 }
 
-// truncatedField returns the line-end `state=truncated` field (T7 append idiom:
+// truncatedField returns the line-end `state=truncated` field (the append idiom:
 // fields append at end of line) for a session whose end error is a tunnel
 // truncation (transport ended without an authenticated EOF frame), and "" for
 // every other end so existing close lines stay byte-identical.
@@ -130,7 +129,7 @@ func truncatedField(err error) string {
 	return ""
 }
 
-// closeErrField returns the line-end ` err=%v` field (T7 append idiom) for a
+// closeErrField returns the line-end ` err=%v` field (the append idiom) for a
 // non-nil Conn.Close error, so close-path failures stop vanishing; a clean
 // close keeps every close line byte-identical.
 func closeErrField(err error) string {
@@ -140,12 +139,12 @@ func closeErrField(err error) string {
 	return fmt.Sprintf(" err=%v", err)
 }
 
-// streamErrField returns the line-end ` stream_err=%v` field (T7 append idiom)
+// streamErrField returns the line-end ` stream_err=%v` field (the append idiom)
 // naming why a packet session's stream died, for the ends no other field
 // already carries. A clean EOF and the transport-level ends (closed transport,
 // truncation, reported by state=truncated) keep every close line
 // byte-identical; a protocol error or any other stream failure names itself so
-// a session that died of a bad stream retires with its real reason (U6).
+// a session that died of a bad stream retires with its real reason.
 func streamErrField(err error) string {
 	if err == nil || errors.Is(err, io.EOF) ||
 		errors.Is(err, tunnel.ErrTransportClosed) || errors.Is(err, tunnel.ErrTruncated) {
@@ -154,9 +153,9 @@ func streamErrField(err error) string {
 	return fmt.Sprintf(" stream_err=%v", err)
 }
 
-// spoofedField returns the line-end ` spoofed=%d` field (T7 append idiom) for
-// a packet session that dropped at least one source-address-violating uplink
-// (U8); a session with no spoofed packets keeps every close line
+// spoofedField returns the line-end ` spoofed=%d` field (the append idiom) for
+// a packet session that dropped at least one source-address-violating uplink;
+// a session with no spoofed packets keeps every close line
 // byte-identical.
 func spoofedField(n int64) string {
 	if n == 0 {
@@ -165,9 +164,9 @@ func spoofedField(n int64) string {
 	return fmt.Sprintf(" spoofed=%d", n)
 }
 
-// evictField returns the line-end ` reason=%s` field (T7 append idiom) naming
+// evictField returns the line-end ` reason=%s` field (the append idiom) naming
 // why the daemon evicted a session — a client-id removed from the key ring at
-// SIGHUP reload (Phase V, ruling D-V4). An evicted session's close line also
+// SIGHUP reload. An evicted session's close line also
 // carries state=evicted in the existing state field; every close line of a
 // session that was not evicted stays byte-identical.
 func evictField(reason string) string {
@@ -180,7 +179,7 @@ func evictField(reason string) string {
 // closeLogged closes the session Conn and reports a non-nil close error on
 // stderr: the client paths have no structured close lines, so a failing
 // Close() (half-closed or not) surfaces as one dedicated stderr line only
-// when it actually fails (U2).
+// when it actually fails.
 func closeLogged(c *tunnel.Conn, stderr io.Writer) {
 	if err := c.Close(); err != nil {
 		_, _ = fmt.Fprintf(stderr, "burrow: session close: err=%v\n", err)
@@ -237,7 +236,7 @@ type tunnelFlags struct {
 	// mtuSet records whether --mtu was explicitly given (packet mode defaults
 	// an unset --mtu to 1420 but rejects an explicit 0).
 	mtuSet bool
-	// reconnect is the SPEC-Y bounded-reconnect budget: how many consecutive
+	// reconnect is the bounded-reconnect budget: how many consecutive
 	// failed attempts an authenticated client may make before it exits 1
 	// (0 = off, today's terminal-session behavior). reconnectSet records
 	// whether --reconnect was given at all, which is what the
@@ -260,9 +259,10 @@ type authFlags struct {
 	// serverKey is the dial side's pinned server identity public key path
 	// (--server-key, optional on the flag path).
 	serverKey string
-	// insecureUnpinned opts an authenticated --tun dial out of the D-W3 pin
+	// insecureUnpinned opts an authenticated --tun dial out of the pin
 	// requirement (--insecure-unpinned). Without it, --tun without --server-key
-	// is refused; with it the dial runs unpinned exactly as before D-W3.
+	// is refused; with it the dial runs unpinned exactly as it did before the
+	// pin existed.
 	insecureUnpinned bool
 }
 
@@ -542,7 +542,7 @@ func runTunnel(ctx context.Context, mode string, shared *tunnelFlags, ep *endpoi
 	if af == nil {
 		af = &authFlags{}
 	}
-	// Phase V (ruling D-V1) removed the --handshake flag: the authenticated
+	// The --handshake flag is gone: the authenticated
 	// session is the only daemon handshake, and a dial is authenticated when
 	// it carries identity flags. A stdio tunnel built from the legacy shared
 	// seed stays available on the one-shot serve and dial paths.
@@ -566,8 +566,8 @@ func runTunnel(ctx context.Context, mode string, shared *tunnelFlags, ep *endpoi
 		(af.clientKeyFile != "" || af.clientID != "" || af.identityFile != "") {
 		return fmt.Errorf("burrow: auth flags (--client-key-file, --client-id, --identity-file) require --daemon")
 	}
-	// The Phase R server-identity flags keep their own message naming the
-	// flag, as the spec's CLI contract requires.
+	// The server-identity flags keep their own message naming the
+	// flag, as the CLI contract requires.
 	for _, f := range []struct {
 		name string
 		set  bool
@@ -587,12 +587,12 @@ func runTunnel(ctx context.Context, mode string, shared *tunnelFlags, ep *endpoi
 		}
 	}
 
-	// Phase P lifecycle flags follow the same rule and the same position:
+	// The lifecycle flags follow the same rule and the same position:
 	// every check here runs before any network I/O.
 	if err := validateLifecycle(mode, auth, lf); err != nil {
 		return err
 	}
-	// SPEC-Y Y1: the bounded-reconnect budget is validated in the same place and
+	// The bounded-reconnect budget is validated in the same place and
 	// with the same fail-closed stance — 0..1000, and only ever on a client that
 	// runs authenticated sessions. The serve branch is a backstop: --reconnect is
 	// registered on the client commands only, so the serve CLI refuses it earlier
@@ -655,7 +655,7 @@ func runTunnel(ctx context.Context, mode string, shared *tunnelFlags, ep *endpoi
 		if df.statusSocket != "" && !df.daemon {
 			return fmt.Errorf("burrow: --status-socket requires --daemon")
 		}
-		// D-W5: a daemon must keep its pre-auth bound. --auth-timeout 0 is
+		// A daemon must keep its pre-auth bound. --auth-timeout 0 is
 		// legal on a one-shot stdio serve/dial (it means "no idle bound") but
 		// leaves an accept flood unbounded in daemon mode, so it is refused by
 		// name here; serveDaemonAuth repeats the refusal as a conf-path

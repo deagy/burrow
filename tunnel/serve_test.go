@@ -392,7 +392,7 @@ func TestServePoolContextCap(t *testing.T) {
 	}
 }
 
-// W4d (SPEC-W, H11): cancellation must leave no accepted socket without an
+// Cancellation must leave no accepted socket without an
 // owner. Each shape drives a backlog of clients into a serve loop and
 // cancels while connections are still being accepted and handed off; then
 // every client socket must observably close (its read stops blocking), and
@@ -414,7 +414,7 @@ func TestRawPoolCancellationClosesEveryAcceptedConn(t *testing.T) {
 	cancellationClosesBacklog(t, true, true)
 }
 
-// cancellationClosesBacklog runs one H11 shape: n clients pile onto the
+// cancellationClosesBacklog runs one shape: n clients pile onto the
 // listener(s), cancel lands with no synchronization against the accept path
 // — that unsynchronized moment IS the test — and the serve loop must return
 // nil with every accepted socket closed and every accept goroutine gone.

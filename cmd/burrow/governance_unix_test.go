@@ -14,16 +14,15 @@ import (
 	"time"
 )
 
-// This section is the Phase W6e pin (SPEC-W.md AC-W6, review M14,
-// ruling D-W4): conf + secret file governance when the up/serve flow runs as
+// This section is the root-run governance pin: conf + secret file governance when the up/serve flow runs as
 // root, and root-run hooks that die as a process group on timeout with their
 // output routed through the daemon's writer rather than raw os.Stderr.
 
-// TestW6eConfGovernanceAudit exercises auditConfGovernance directly so the
+// TestConfGovernanceAudit exercises auditConfGovernance directly so the
 // ruled verdicts (refuse conf-with-hooks, warn the rest, no-op off-root) are
 // pinned without needing the test process to be uid 0: the function's `root`
 // argument is what gates the audit, not the live euid.
-func TestW6eConfGovernanceAudit(t *testing.T) {
+func TestConfGovernanceAudit(t *testing.T) {
 	dir := t.TempDir()
 	// os.WriteFile masks the mode with the process umask, so set the exact
 	// permission bits explicitly afterwards.
@@ -49,7 +48,7 @@ func TestW6eConfGovernanceAudit(t *testing.T) {
 	t.Run("loose conf with hooks refuses", func(t *testing.T) {
 		warns, refusal := auditConfGovernance(looseConf, true, true, nil)
 		if refusal == nil {
-			t.Fatal("loose conf with hooks must refuse (D-W4)")
+			t.Fatal("loose conf with hooks must refuse")
 		}
 		if !errors.Is(refusal, ErrConfGovernance) {
 			t.Errorf("refusal %v does not wrap ErrConfGovernance", refusal)
@@ -105,11 +104,11 @@ func processAlive(pid int) bool {
 	return syscall.Kill(pid, 0) == nil
 }
 
-// TestW6eHookKilledAsGroupOnTimeout proves the W6e process-group fix: a hook
+// TestHookKilledAsGroupOnTimeout proves the process-group fix: a hook
 // that traps SIGTERM and forks a child must leave BOTH the shell and its child
-// dead once the timeout fires. Killing only the direct child (the pre-W6e
+// dead once the timeout fires. Killing only the direct child (the old
 // behavior) would orphan the backgrounded `sleep`, leaving it alive.
-func TestW6eHookKilledAsGroupOnTimeout(t *testing.T) {
+func TestHookKilledAsGroupOnTimeout(t *testing.T) {
 	dir := t.TempDir()
 	pidFile := filepath.Join(dir, "child.pid")
 	// Background a long sleep, record its pid, then wait. Trapping (ignoring)
@@ -146,10 +145,10 @@ func TestW6eHookKilledAsGroupOnTimeout(t *testing.T) {
 	}
 }
 
-// TestW6eHookOutputGoesThroughWriter pins that a hook's stdout and stderr land
+// TestHookOutputGoesThroughWriter pins that a hook's stdout and stderr land
 // on the daemon's writer (not raw os.Stderr), alongside the pinned one-line
 // hook summary.
-func TestW6eHookOutputGoesThroughWriter(t *testing.T) {
+func TestHookOutputGoesThroughWriter(t *testing.T) {
 	var buf bytes.Buffer
 	logw := &lockedWriter{w: &buf}
 	script := "echo HOOK-STDOUT; echo HOOK-STDERR 1>&2"

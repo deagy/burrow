@@ -21,7 +21,7 @@ import (
 	"github.com/spf13/cobra"
 )
 
-// up.go is the Phase Q wg-quick-style CLI: `burrow up CONF` and `burrow down
+// up.go is the wg-quick-style CLI: `burrow up CONF` and `burrow down
 // CONF`. The mode comes from the conf section present ([Server] client,
 // [Daemon] server), never from argv. The client flow authenticates against
 // the daemon, reads the network-info record from the session, and applies the
@@ -46,7 +46,7 @@ const (
 
 // defaultRouteCIDR is the AllowedIPs entry that emits `ip route add default`.
 // It also triggers the default-route guard (endpoint /32 via the pre-session
-// egress, then default dev tun); since W6b the guard fires for any route set that
+// egress, then default dev tun); the guard fires for any route set that
 // would carry the endpoint into the tunnel, not only for this literal.
 const defaultRouteCIDR = "0.0.0.0/0"
 
@@ -133,7 +133,7 @@ func confModeOf(path string) (string, error) {
 }
 
 // confModeFromSections decides which loader applies from already-lexed
-// sections. The up path drives it from the fd-bound snapshot (REVIEW-X L3-1)
+// sections. The up path drives it from the fd-bound snapshot
 // so mode detection, validation, and the governance audit all act on one
 // read; the rules are identical to confModeOf's.
 func confModeFromSections(path string, sections []*iniSection) (string, error) {
@@ -162,7 +162,7 @@ func confModeFromSections(path string, sections []*iniSection) (string, error) {
 // the production seams: execRunner on stderr (a dry-run prints to stdout
 // instead), the real TUN opener, and the real egress lookup.
 //
-// rc is the --reconnect flag observation (SPEC-Y Y1). On a client conf it is
+// rc is the --reconnect flag observation. On a client conf it is
 // reconciled with [Tunnel] Reconnect into the conf's shared flags before the
 // flow starts; on a server conf the flag is refused, because the listening side
 // never reconnects.
@@ -171,8 +171,8 @@ func runUp(ctx context.Context, stdin io.Reader, path string, dryRun bool, rc re
 	if dryRun {
 		run = newDryRunRunner(stdout)
 	}
-	// REVIEW-X L3-1: open the conf ONCE and drive mode detection, validation,
-	// and the D-W4 governance audit from that single open descriptor, so the
+	// Open the conf ONCE and drive mode detection, validation,
+	// and the governance audit from that single open descriptor, so the
 	// bytes that get parsed (and whose hooks may run as root) are exactly the
 	// bytes the ownership check saw.
 	snap, err := openConfSnapshot(path)
@@ -189,15 +189,15 @@ func runUp(ctx context.Context, stdin io.Reader, path string, dryRun bool, rc re
 		if err != nil {
 			return err
 		}
-		// SPEC-Y Y1: reconcile --reconnect with [Tunnel] Reconnect (flag-only,
+		// Reconcile --reconnect with [Tunnel] Reconnect (flag-only,
 		// conf-only, or equal; a disagreement is fatal) before anything dials.
 		if err := rc.resolveUp(path, cc.shared); err != nil {
 			return err
 		}
-		// W6e (D-W4): a root-run conf with hooks that is writable outside root
+		// A root-run conf with hooks that is writable outside root
 		// is refused; a loose conf or a group/other-readable identity is
 		// warned about. Skipped on dry-run, where no hook runs as root. The
-		// verdict comes from the snapshot's fstat (L3-1): metadata that the
+		// verdict comes from the snapshot's fstat: metadata that the
 		// open descriptor cannot provide REFUSES instead of passing.
 		if !dryRun {
 			warns, refusal := auditConfSnapshot(snap.gov, snap.govOK, os.Geteuid() == 0,
@@ -213,7 +213,7 @@ func runUp(ctx context.Context, stdin io.Reader, path string, dryRun bool, rc re
 		}
 		return upClient(ctx, cc, stdout, stderr, run, openTunDevice, nil, dryRun)
 	case confModeServer:
-		// SPEC-Y Y1: --reconnect is a client flag. An up run on a [Daemon] conf
+		// --reconnect is a client flag. An up run on a [Daemon] conf
 		// takes the listening role, which never reconnects, so the flag is
 		// refused here (and [Tunnel] Reconnect inside that conf is refused by
 		// the parser).
@@ -243,7 +243,7 @@ func runUp(ctx context.Context, stdin io.Reader, path string, dryRun bool, rc re
 }
 
 // undoTeardown unwinds the undo stack during deferred teardown and reports an
-// incomplete result (U7): undo commands that fail for a real reason print a
+// incomplete result: undo commands that fail for a real reason print a
 // named line to stderr, and when the main flow itself succeeded, the failure
 // becomes the exit reason, so `up` exits non-zero instead of pretending a
 // half-undone interface is fine. When retErr already carries a cause, that cause
@@ -254,7 +254,7 @@ func runUp(ctx context.Context, stdin io.Reader, path string, dryRun bool, rc re
 // the interface they name — and with it its routes and addresses — is already
 // gone. A teardown whose every failure is of that class is a complete teardown.
 // The benign count is only named on the line when real failures are also being
-// reported, so a run with none stays byte-identical to the U7 format.
+// reported, so a run with none stays byte-identical to the established format.
 func undoTeardown(stderr io.Writer, walk *undoStack, retErr *error) {
 	failed, benign := walk.Undo()
 	if failed == 0 {
@@ -273,7 +273,7 @@ func undoTeardown(stderr io.Writer, walk *undoStack, retErr *error) {
 // runDown parses either conf shape, requires [Interface].Tun, and runs the
 // single idempotent teardown command through the runner. A failure naming a
 // missing device logs the not-present notice; any other ip failure says so
-// explicitly (U7). The exit status is 0 in every case, per the down contract.
+// explicitly. The exit status is 0 in every case, per the down contract.
 func runDown(path string, stderr io.Writer, run netconfRunner) error {
 	mode, err := confModeOf(path)
 	if err != nil {
@@ -309,7 +309,7 @@ func linkNotPresent(err error) bool {
 	return false
 }
 
-// undoFailureBenign is the teardown-after-detach rule (U7 follow-up): an undo
+// undoFailureBenign is the teardown-after-detach rule: an undo
 // command that fails because the interface it names is already gone does not
 // count against the teardown.
 //
@@ -349,7 +349,7 @@ func downTunName(path, mode string) (string, error) {
 
 // warnPolicyDowngrade prints the startup warning for an explicit otp/plain
 // conf policy. The conf format has no --experimental key: the warning is the
-// documented opt-in (SPEC-Q.md policy tables).
+// documented opt-in (see the policy tables in the conf documentation).
 func warnPolicyDowngrade(policy string, explicit bool, w io.Writer) {
 	if explicit && (policy == "otp" || policy == "plain") {
 		_, _ = fmt.Fprintf(w, "warning: conf policy %q is a downgrade from the default aesgcm; it authenticates nothing on its own\n", policy)
@@ -359,7 +359,8 @@ func warnPolicyDowngrade(policy string, explicit bool, w io.Writer) {
 // egressRoute is the pre-session path to the endpoint: the interface the
 // kernel selects and, for an off-link target, the next hop that route names
 // (empty when the target is on-link). The guard's pin must reproduce both
-// (X3, L3-11): `ip route add <ep>/32 dev <dev>` alone is wrong for an
+// The guard's pin must reproduce both:
+// `ip route add <ep>/32 dev <dev>` alone is wrong for an
 // off-link endpoint — the kernel installs the /32 as on-link, ARPs for the
 // endpoint on the egress device, and the transport loses its gateway.
 type egressRoute struct {
@@ -369,7 +370,7 @@ type egressRoute struct {
 
 // parseEgressRoute extracts the egress device and next hop from `ip -o route
 // get` output: the tokens following "dev" and (when present) "via" on the
-// first line that has a dev field. Minimal by design (SPEC-Q.md risk 2): an
+// first line that has a dev field. Minimal by design: an
 // output without a usable dev field is an error, and the up flow aborts
 // before any mutation.
 func parseEgressRoute(out string) (egressRoute, error) {
@@ -472,9 +473,9 @@ type netcmd struct {
 // failure returns an error naming the failed command; the caller's deferred
 // teardown unwinds what was applied.
 //
-// The link-up command deliberately carries a nil undo: the spec's teardown
+// The link-up command deliberately carries a nil undo: the teardown
 // order is the route dels (LIFO), then addr del, then ip link set down last
-// (SPEC-Q.md step 9, the wg-quick delete idiom), so the link-down command is
+// (the wg-quick delete idiom), so the link-down command is
 // run by the teardown itself, after the undo walk, not inside it.
 func applyPlan(run netconfRunner, undo *undoStack, plan []netcmd) error {
 	for _, c := range plan {
@@ -514,12 +515,12 @@ type egressResolver func(ctx context.Context, host string) (egressRoute, error)
 // production lookup). dryRun opens no device, runs no command beyond the
 // handshake against the daemon, runs no hook, and mutates nothing.
 //
-// SPEC-Y: the [Tunnel] Reconnect budget (--reconnect through the reconciled
+// The [Tunnel] Reconnect budget (--reconnect through the reconciled
 // flags) drives the loop below. With it off — the default — the loop runs
 // exactly one session and returns its error unchanged, byte-identically to
-// every pre-Phase-Y run (AC-Y1). With it on, a session the §Y2 trigger table
-// calls reconnectable is torn down (per-session LIFO undo), re-dialled, and
-// fully re-established from the NEW session's own network-info record (§Y5):
+// every run without the feature. With it on, a session the
+// trigger table calls reconnectable is torn down (per-session LIFO undo), re-dialled, and
+// fully re-established from the NEW session's own network-info record:
 // addresses, MTU, routes, and the endpoint guard of each attempt come from
 // that attempt's assignment, never one kept from the previous session.
 func upClient(ctx context.Context, cc *clientConf, stdout, stderr io.Writer,
@@ -550,7 +551,7 @@ func upClient(ctx context.Context, cc *clientConf, stdout, stderr io.Writer,
 	if len(identitySeed) != ed25519.SeedSize {
 		return fmt.Errorf("burrow: --identity-file must hold exactly %d bytes, got %d", ed25519.SeedSize, len(identitySeed))
 	}
-	// U9: refuse a degenerate client identity (identity element / all-zero)
+	// Refuse a degenerate client identity (identity element / all-zero)
 	// at load: its key would accept forged signatures.
 	if err := auth.ValidatePublicKey(ed25519.NewKeyFromSeed(identitySeed).Public().(ed25519.PublicKey)); err != nil {
 		return fmt.Errorf("burrow: identity-file %s: %w", cc.auth.identityFile, err)
@@ -582,16 +583,16 @@ func upClient(ctx context.Context, cc *clientConf, stdout, stderr io.Writer,
 // tunnel handshake, network-info record, device plan, lifecycle, packet
 // plane — and reports how it ended in the terms the reconnect trigger table
 // reads. Every log line, applied command, and error is what the same code
-// produced before Phase Y; the sessionOutcome records the stage as the steps
+// produced before the reconnect loop existed; the sessionOutcome records the stage as the steps
 // run, so no pinned message is re-worded. The deferred per-session teardown is
-// the pre-Phase-Y one-shot teardown (down hook, LIFO undo walk, link down,
+// the one-shot teardown (down hook, LIFO undo walk, link down,
 // device close) scoped to the session that registered it, which is also the
-// §Y5 requirement: the undo completes before the loop re-dials.
+// rebuild requirement: the undo completes before the loop re-dials.
 func upClientSession(loop *reconnectLoop, ctx context.Context, cc *clientConf, ep *endpointFlags,
 	pool []string, identitySeed, serverPublicKey []byte, run netconfRunner,
 	openDev func(string) (tunDevice, error), resolveEgress egressResolver,
 	dryRun bool, stdout, stderr io.Writer) (out sessionOutcome) {
-	// An operator signal outranks every other end observation (SPEC-Y G3):
+	// An operator signal outranks every other end observation:
 	// this path's process context is cancelled only by SIGINT/SIGTERM.
 	defer func() { out.signal = ctx.Err() != nil }()
 
@@ -634,7 +635,7 @@ func upClientSession(loop *reconnectLoop, ctx context.Context, cc *clientConf, e
 		out.err = err
 		return out
 	}
-	// The session's own close, in the position the pre-Phase-Y function-level
+	// The session's own close, in the position the pre-reconnect function-level
 	// defer held: after the pumps and classification, once per session.
 	defer closeLogged(c, stderr)
 	c.SetReadTimeout(cc.shared.readTimeout)
@@ -674,7 +675,7 @@ func upClientSession(loop *reconnectLoop, ctx context.Context, cc *clientConf, e
 
 	// Step 3: read and validate the network-info record, then resolve the
 	// device configuration from it. Reconnect: every session configures itself
-	// from the record its own server just wrote (§Y5).
+	// from the record its own server just wrote.
 	out.stage = stageRecord
 	rec, err := decodeNetinfo(c)
 	if err != nil {
@@ -721,7 +722,7 @@ func upClientSession(loop *reconnectLoop, ctx context.Context, cc *clientConf, e
 		if rec.prefix > 0 {
 			bits = rec.prefix
 		}
-		// W6b (review H17): PrefixFrom keeps the host bits it is handed, so the
+		// PrefixFrom keeps the host bits it is handed, so the
 		// fallback derived from the assigned address used to be emitted as
 		// 10.77.0.2/24, which `ip route add` refuses ("Invalid prefix for given
 		// prefix length") and the undo and log strings named a prefix the kernel
@@ -739,8 +740,8 @@ func upClientSession(loop *reconnectLoop, ctx context.Context, cc *clientConf, e
 		}
 	}
 
-	// The endpoint address the default-route guard pins a /32 for. X3
-	// (L3-11): the address the session socket ACTUALLY carries —
+	// The endpoint address the default-route guard pins a /32 for:
+	// the address the session socket ACTUALLY carries —
 	// c.RemoteAddr() — not the conf string: a port pool dials a selected
 	// port and a DNS endpoint resolves, and the /32 must name the address
 	// the kernel routes the transport to, in the family the socket really
@@ -760,7 +761,7 @@ func upClientSession(loop *reconnectLoop, ctx context.Context, cc *clientConf, e
 	if endpointIP == "" {
 		endpointIP, _, herr = net.SplitHostPort(endpoint)
 	}
-	// W6b: the route guard fires whenever a route this client is about to
+	// The route guard fires whenever a route this client is about to
 	// install would carry the endpoint into the tunnel — not only for the
 	// literal 0.0.0.0/0. A split default (0.0.0.0/1 plus 128.0.0.0/1, the
 	// wg-quick idiom for "everything except the LAN") covers every IPv4 address
@@ -815,7 +816,7 @@ func upClientSession(loop *reconnectLoop, ctx context.Context, cc *clientConf, e
 		{apply: []string{"ip", "link", "set", name, "up", "mtu", strconv.Itoa(mtu)}},
 	}
 	pinEndpoint := func(dst []netcmd) []netcmd {
-		// X3 (L3-11): reproduce the kernel's next hop when the endpoint is
+		// Reproduce the kernel's next hop when the endpoint is
 		// off-link; without the via the /32 lands as on-link and the
 		// transport loses its route out of the tunnel.
 		apply := []string{"ip", "route", "add", endpointIP + "/32"}
@@ -834,7 +835,7 @@ func upClientSession(loop *reconnectLoop, ctx context.Context, cc *clientConf, e
 			continue // emitted last, as `default`
 		}
 		// The pin must exist before the route that swallows the endpoint does,
-		// or the endpoint's own traffic is already inside the tunnel (W6b).
+		// or the endpoint's own traffic is already inside the tunnel.
 		if needsGuard && !pinned && p.Contains(ep4) {
 			plan = pinEndpoint(plan)
 			pinned = true
@@ -854,7 +855,7 @@ func upClientSession(loop *reconnectLoop, ctx context.Context, cc *clientConf, e
 		})
 	}
 
-	// Phase S steps 4-5: the IPv6 block, appended after the v4 plan and run
+	// The IPv6 block, appended after the v4 plan and run
 	// only when the record carries a v6 assignment. The client address is a
 	// point-to-point /128 (the network is routed, not on-link), mirroring the
 	// v4 /32. routes6 is AllowedIPs6, or — when unset — the assigned address at
@@ -871,7 +872,7 @@ func upClientSession(loop *reconnectLoop, ctx context.Context, cc *clientConf, e
 			if rec.prefix6 > 0 {
 				bits6 = rec.prefix6
 			}
-			// W6b, v6 mirror of the v4 fallback: masked, so the emitted prefix
+			// v6 mirror of the v4 fallback: masked, so the emitted prefix
 			// is the network the assignment belongs to and not the host address
 			// with a prefix length glued onto it.
 			routes6 = []netip.Prefix{netip.PrefixFrom(rec.tun6, bits6).Masked()}
@@ -888,7 +889,7 @@ func upClientSession(loop *reconnectLoop, ctx context.Context, cc *clientConf, e
 				break
 			}
 		}
-		// W6b, v6 mirror of the v4 guard: pin the endpoint /128 whenever a v6
+		// v6 mirror of the v4 guard: pin the endpoint /128 whenever a v6
 		// route would carry a v6 endpoint into the tunnel (::/0 included). A v4
 		// or name endpoint keeps today's behaviour — the v6 default applies
 		// unguarded, the documented limitation, because the v4 guard already
@@ -975,8 +976,9 @@ func upClientSession(loop *reconnectLoop, ctx context.Context, cc *clientConf, e
 	// (route del per added route in reverse, addr del), then ip link set
 	// down last, then device close. Teardown errors are logged by the
 	// runner and the hook logger and never fatal. The DownCmd hook runs only
-	// when the UpCmd phase was reached and succeeded, matching the Phase O
-	// semantics. Reconnect: this teardown is also the §Y5 rollback — the dead
+	// when the UpCmd phase was reached and succeeded, matching the
+	// single-session semantics. Reconnect: this teardown is also the
+	// rollback — the dead
 	// session's undo walk completes here, before the loop's next dial, and
 	// the next session reopens the device and reconfigures it from its own
 	// fresh record.
@@ -988,7 +990,7 @@ func upClientSession(loop *reconnectLoop, ctx context.Context, cc *clientConf, e
 	name = dev.Name()
 	// setupDone records that the up/setup phase was reached AND completed:
 	// the plan applied and, when configured, --up-cmd succeeded. --down-cmd
-	// is the counterpart of that phase and runs only after it (X3, L3-16):
+	// is the counterpart of that phase and runs only after it:
 	// a setup that failed partway (say the first ip command) never reached
 	// the phase, and running the down hook for it tore down state the
 	// operator's script had never brought up.
@@ -997,7 +999,7 @@ func upClientSession(loop *reconnectLoop, ctx context.Context, cc *clientConf, e
 	var lc *clientLifecycle
 	var cancelSession context.CancelFunc
 	defer func() {
-		// The same order the pre-Phase-Y defers held at return: lifecycle
+		// The same order the pre-reconnect defers held at return: lifecycle
 		// stop, session cancel, down hook, undo walk, link down, device close.
 		if lc != nil {
 			lc.Stop()
@@ -1006,7 +1008,7 @@ func upClientSession(loop *reconnectLoop, ctx context.Context, cc *clientConf, e
 			cancelSession()
 		}
 		if cc.tun.downCmd != "" && setupDone {
-			// X3 (L4-9): the link still exists here — the forwarder only
+			// The link still exists here — the forwarder only
 			// stopped packet I/O — so the hook sees the live interface, and
 			// the undo walk below deletes real routes rather than the ghost
 			// of an interface closed at pump end.
@@ -1020,7 +1022,7 @@ func upClientSession(loop *reconnectLoop, ctx context.Context, cc *clientConf, e
 			out.stage = stageLocal
 		}
 		linkDown(run, name)
-		if cerr := dev.Close(); cerr != nil { // U7: a dropped close error surfaces
+		if cerr := dev.Close(); cerr != nil { // a dropped close error surfaces
 			_, _ = fmt.Fprintf(stderr, "up: tun close: err=%v\n", cerr)
 		}
 	}()
@@ -1040,8 +1042,8 @@ func upClientSession(loop *reconnectLoop, ctx context.Context, cc *clientConf, e
 	}
 	setupDone = true
 
-	// Step 8: the Phase P client lifecycle and the packet forwarder, to
-	// session end. The lifecycle's recorded reason classifies the exit (U3):
+	// Step 8: the client lifecycle and the packet forwarder, to
+	// session end. The lifecycle's recorded reason classifies the exit:
 	// a rekey failure or liveness timeout ends non-zero naming the reason,
 	// truncation ends non-zero with state=truncated, and a clean end — or a
 	// user cancel whose transport teardown races the forwarder — ends 0.
@@ -1052,12 +1054,12 @@ func upClientSession(loop *reconnectLoop, ctx context.Context, cc *clientConf, e
 	// The session is active the moment its device is configured from THIS
 	// session's record and its plane is about to run: the pinned reconnect ok
 	// line reports the addresses of this record, never ones kept from a
-	// previous session (§Y5).
+	// previous session.
 	loop.active(rec)
 	out.stage = stageSession
 	st := packet.NewStream(c)
 	st.SetMTU(mtu)
-	// X3 (L4-9): the forwarder's close stops packet I/O but keeps the link
+	// The forwarder's close stops packet I/O but keeps the link
 	// (ioStopCloser), so the session teardown can run --down-cmd and the
 	// route/address undo against a live interface before the device close
 	// destroys it.
@@ -1111,7 +1113,7 @@ func upServer(ctx context.Context, stdin io.Reader, sc *serverConf, stdout, stde
 	// The key ring loads before any bind or mutation: a missing or
 	// unreadable file must not leave a configured device behind. The hash is of
 	// the raw bytes that were accepted, which is what the status document
-	// reports (SPEC-T decision T6).
+	// reports.
 	keyRing, ringSHA, err := loadKeyRingHashed(sc.auth.clientKeyFile)
 	if err != nil {
 		return err
@@ -1133,7 +1135,7 @@ func upServer(ctx context.Context, stdin io.Reader, sc *serverConf, stdout, stde
 
 	addrStr := sc.address.String()
 	// addr6Str is the v6 device CIDR the server applies ("" when Address6 is
-	// absent, leaving the v4-only plan byte-identical to pre-Phase-S). prefix6
+	// absent, leaving the v4-only plan byte-identical to the pre-v6 plan). prefix6
 	// is its prefix length, carried into every v6-bearing session record.
 	addr6Str := ""
 	prefix6 := 0
@@ -1147,7 +1149,7 @@ func upServer(ctx context.Context, stdin io.Reader, sc *serverConf, stdout, stde
 		return nil
 	}
 
-	// The server owns a cancellation of its own (U5): a server plane death
+	// The server owns a cancellation of its own: a server plane death
 	// cancels this context so the pinned drain sequence still runs, while
 	// signals cancel the parent and take the same path.
 	ctx, cancel := context.WithCancel(ctx)
@@ -1160,7 +1162,7 @@ func upServer(ctx context.Context, stdin io.Reader, sc *serverConf, stdout, stde
 	name := dev.Name()
 	// setupDone records that the [Interface] state applied and, when
 	// configured, --up-cmd succeeded; --down-cmd is its counterpart and runs
-	// only after it (X3, L3-16).
+	// only after it.
 	setupDone := false
 	var packetSrv *packet.Server
 	undoWalk := newUndoStack(run)
@@ -1174,7 +1176,7 @@ func upServer(ctx context.Context, stdin io.Reader, sc *serverConf, stdout, stde
 		undoTeardown(stderr, undoWalk, &retErr)
 		linkDown(run, name)
 		if packetSrv != nil {
-			if cerr := packetSrv.Close(); cerr != nil { // U7: no silent teardown errors
+			if cerr := packetSrv.Close(); cerr != nil { // no silent teardown errors
 				_, _ = fmt.Fprintf(stderr, "up: packet server close: err=%v\n", cerr)
 			}
 		} else if cerr := dev.Close(); cerr != nil {
@@ -1195,7 +1197,7 @@ func upServer(ctx context.Context, stdin io.Reader, sc *serverConf, stdout, stde
 	// dlog is the single serialized stderr writer for the whole daemon, plane
 	// watcher included: one lock for every daemon line.
 	dlog := &lockedWriter{w: stderr}
-	// pw records a server TUN plane death (U5, ruling D4): the daemon exits
+	// pw records a server TUN plane death: the daemon exits
 	// non-zero with the cause after the normal drain.
 	pw := newPlaneWatch(cancel, func(format string, args ...any) {
 		_, _ = fmt.Fprintf(dlog, format, args...)
@@ -1269,7 +1271,7 @@ func upServer(ctx context.Context, stdin io.Reader, sc *serverConf, stdout, stde
 	// The serve loop, drain, and shutdown-timeout handling are the shared
 	// daemon lifecycle, so SIGINT/SIGTERM (the caller's context) take the
 	// same drain -> teardown path as the flag-path daemon. pw.err keeps
-	// ruling D4's precedence: a dead server plane ends the daemon non-zero
+	// its precedence: a dead server plane ends the daemon non-zero
 	// with its cause.
 	serve := func() error {
 		if len(pool) > 0 {

@@ -16,8 +16,8 @@ import (
 	"github.com/deagy/burrow/tun"
 )
 
-// up_root_test.go is the single root-gated Phase Q test (SPEC-Q.md Test plan),
-// extended by Phase S to a dual-stack run (SPEC-S.md AC-S10): real TUN devices
+// up_root_test.go is the single root-gated up-flow test,
+// extended to a dual-stack run: real TUN devices
 // and the real `ip` binary, driven by the production seams of the up.go flows
 // (newExecRunner, openTunDevice, defaultEgress) instead of the recorder and
 // fake devices the up_test.go suites pin the command sequence with. Server and
@@ -31,7 +31,7 @@ import (
 // The v6 topology mirrors the v4 one: the client's assigned `tun6_ip` lives
 // INSIDE the daemon's `Address6` prefix (so the daemon's device prefix route is
 // what hands return traffic to the TUN, where the v6 demux table finishes the
-// job — SPEC-S.md risk 3), while the two devices keep disjoint v4 subnets so
+// job), while the two devices keep disjoint v4 subnets so
 // their auto-generated link routes cannot collide in the host's one main table.
 // The client's `AllowedIPs6` is a single /128 host route to the server's v6
 // address: the v6 mirror of the documented v4 recipe (`ip route add
@@ -161,7 +161,7 @@ func rootV6State(t *testing.T, names ...string) string {
 // leave through the client TUN, ride the tunnel, be uplinked by the daemon, and
 // be answered on a return path that goes out the daemon's v6 device-prefix route
 // into the daemon TUN, where the v6 demux table hands it back to the session
-// (SPEC-S.md risk 3). bin is the resolved ping6 path the caller looked up so a
+// (the v6 return-path hazard). bin is the resolved ping6 path the caller looked up so a
 // host without the binary can skip this leg before the flows start.
 // rootLinkCounters returns the RX and TX packet counters iproute2 reports for
 // one device. On a TUN device RX counts packets the daemon wrote into the host
@@ -255,7 +255,7 @@ func TestUpRealIPCommands(t *testing.T) {
 	// addressing instead: the client's assigned tun6_ip sits inside the
 	// daemon's Address6 prefix (fd50:78::/64), because that prefix route is
 	// what hands return traffic to the daemon TUN for the v6 demux to finish
-	// (SPEC-S.md risk 3); the client therefore only routes a /128 host route to
+	// (the v6 return-path hazard); the client therefore only routes a /128 host route to
 	// the server's v6 address, which cannot collide with that /64.
 	const (
 		srvName  = "burrow-q-root-s"
@@ -279,7 +279,7 @@ func TestUpRealIPCommands(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	addr := reserveAddr(t, phaseQBase)
+	addr := reserveAddr(t, ifaceConfigPortBase)
 
 	// Server: [Interface] Tun/Address/Address6/MTU + [Daemon] Listen/
 	// ClientKeyFile. The up_test.go writers hardcode srv0/cli0, so the root
@@ -305,7 +305,7 @@ func TestUpRealIPCommands(t *testing.T) {
 		t.Errorf("server %s lacks %s: %+v", srvName, srvCIDR, srv.AddrInfo)
 	}
 	// The conf's Address6 is applied on the same device, right after the v4
-	// address step (SPEC-S.md CLI contract), so the prefix travels to clients
+	// address step, so the prefix travels to clients
 	// as prefix6 and the device owns the tunnel's v6 network.
 	if !srv.hasAddr6(srvIP6, 64) {
 		t.Errorf("server %s lacks %s: %+v", srvName, srvCIDR6, srv.AddrInfo)
@@ -355,7 +355,7 @@ func TestUpRealIPCommands(t *testing.T) {
 		t.Errorf("client %s lacks %s/32: %+v", cliName, cliIP, cli.AddrInfo)
 	}
 	// The record's v6 assignment lands as a point-to-point /128, mirroring the
-	// v4 /32 (SPEC-S.md client address form).
+	// v4 /32 point-to-point form.
 	if !cli.hasAddr6(cliIP6, 128) {
 		t.Errorf("client %s lacks %s/128: %+v", cliName, cliIP6, cli.AddrInfo)
 	}
@@ -396,7 +396,7 @@ func TestUpRealIPCommands(t *testing.T) {
 	}
 
 	// One real ping6 from the client side to the server's v6 device address
-	// (SPEC-S.md AC-S10). Hosts without the ping6 binary skip this one leg.
+	// Hosts without the ping6 binary skip this one leg.
 	if ping6Err != nil {
 		t.Logf("ping6 leg skipped: host has no ping6 binary (%v)", ping6Err)
 	} else {
@@ -417,7 +417,7 @@ func TestUpRealIPCommands(t *testing.T) {
 	}
 
 	// down on the destroyed interface: exactly the idempotent exit-0 path,
-	// twice (the SPEC-Q.md down contract).
+	// twice (the idempotent down contract).
 	if err := runDown(cliConf, io.Discard, newExecRunner(io.Discard)); err != nil {
 		t.Errorf("down after teardown: %v, want exit 0", err)
 	}

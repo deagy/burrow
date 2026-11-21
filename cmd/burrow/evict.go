@@ -2,15 +2,14 @@ package main
 
 // evict.go is the daemon's revocation-execution surface: the evictable-session
 // registry the key-ring reload diff drives, the (id, key)-keyed eviction pass,
-// and the force-close seam that releases a session's transport. Phase V ruled
-// D-V4 ("ring removal evicts") and pinned the evicted close line; Phase W
-// hardens the mechanism it sits on (SPEC-W): W2a registers the hook at auth
-// success rather than admission, W2b extends the diff to key rotation under
-// ruling D-W2, and W2c dispatches the force-closes so one backpressured victim
+// and the force-close seam that releases a session's transport. The project
+// ruled that "ring removal evicts" and pinned the evicted close line; the
+// mechanism it sits on was then hardened: the hook registers at auth
+// success rather than admission, the diff extends to key rotation,
+// and the force-closes are dispatched so one backpressured victim
 // can never delay another eviction or park the SIGHUP watcher. The block was
-// lifted out of daemon_run.go here as the phase's sanctioned layout move
-// (review "settled", W7a lists it done); semantic changes are marked W2a/W2b/
-// W2c at their sites.
+// lifted out of daemon_run.go here as a sanctioned layout move; the
+// semantic changes are described at their sites.
 
 import (
 	"bytes"
@@ -23,10 +22,10 @@ import (
 )
 
 // flatErr renders err on a single physical log line. errors.Join puts a
-// newline between joined members, and the W2a eviction path reliably produces
+// newline between joined members, and the eviction path reliably produces
 // a joined error on the packet rejection line (a handshake failure plus the
 // transport already killed by the eviction's CloseTransport) — a daemon log
-// line is one event per line (T7). The shape only reaches the W2-era evicted
+// line is one event per line. The shape only reaches the evicted
 // rejection line; ordinary rejections log their single error byte-identically.
 func flatErr(err error) string {
 	if err == nil {
@@ -36,12 +35,12 @@ func flatErr(err error) string {
 }
 
 // evictCloseState is the state= value an evicted session's close line carries,
-// and evictCloseReason the reason= value appended at line end (Phase V, D-V4):
+// and evictCloseReason the reason= value appended at line end:
 // key-ring removal is the operator's "cut this client off" gesture, so the
 // close line names it. Both appear only on evicted close lines; every other
-// close line stays byte-identical (the T7 line-end append idiom).
+// close line stays byte-identical (the line-end append idiom).
 //
-// evictCloseReasonRotated is Phase W's second sanctioned reason (D-W2): the
+// evictCloseReasonRotated is the second sanctioned reason: the
 // retained id's public_key was replaced (the stolen-device response). The
 // close-line shape is identical to the removal line's, only the reason value
 // differs, so operators and tests can tell the two gestures apart.
@@ -53,7 +52,7 @@ const (
 
 // evictableSession is one registered session's eviction hook: the client it
 // authenticated as, the public-key bytes the auth exchange verified that
-// client's signature against (the W2b diff compares keys, not just ids), the
+// client's signature against (the reload diff compares keys, not just ids), the
 // session-context cancel the reloader fires, and the eviction reason the
 // reloader records before releasing the transport so the handler's close line
 // can name it. reason is written once by the reload goroutine and read once by
@@ -82,14 +81,14 @@ func (e *evictableSession) closeReason() string {
 }
 
 // trackEvictable registers a session's eviction hook, and untrackEvictable
-// removes it when the session's handler returns. Since Phase W W2a (REVIEW-W
-// H1) registration runs immediately after auth.ServerEstablish succeeds, not
+// removes it when the session's handler returns. Registration runs immediately
+// after auth.ServerEstablish succeeds, not
 // at admission: a session that authenticated against the previous ring
 // generation and is admitted only after a reload lands was previously
 // invisible to the eviction pass forever. The old comment asserted the wrong
 // assumption — that a connection still handshaking "is by construction one the
 // session authenticated against, and a client dropped from the ring cannot
-// start a NEW session on the reloaded ring anyway" — but T5 keeps a session
+// start a NEW session on the reloaded ring anyway" — but a session keeps
 // running against the ring it authenticated with, so the snapshot, not the
 // live ring, decided its identity, and the eviction pass scanned only
 // fully-admitted sessions. The hook now covers the whole registered life: the
@@ -127,7 +126,7 @@ func (r *daemonRunner) evictReason(id string) string {
 
 // ringEvictReason reports the eviction reason a session identified by its
 // authenticated (client, authKey) pair deserves under the given ring
-// generation, or "" when the session is retained unchanged (D-W2): the id
+// generation, or "" when the session is retained unchanged: the id
 // vanished ⇒ evictCloseReason; the same id under a different public key ⇒
 // evictCloseReasonRotated; retained with the same key ⇒ "". A nil ring (a
 // hand-built runner with no holder) retains everything, and a hook with no
@@ -146,7 +145,7 @@ func ringEvictReason(ring *auth.KeyRing, client string, authKey []byte) string {
 	}
 }
 
-// recheckRingAfterRegister is the W2a admission-window closure: every session
+// recheckRingAfterRegister is the admission-window closure: every session
 // re-reads the live ring exactly once, right after its hook has made it
 // visible to the eviction pass. The ordering is the entire proof: register
 // first, then snapshot. A reload whose swap lands BEFORE this snapshot reads
@@ -155,7 +154,7 @@ func ringEvictReason(ring *auth.KeyRing, client string, authKey []byte) string {
 // already sees this hook. No reload can slip between the two observations
 // unobserved.
 //
-// X2/L3-12 moved the reload pass's decision+dispatch BEFORE the swap, which
+// The reload pass moves its decision+dispatch BEFORE the swap, which
 // reopens one interleave: a session that registers just before the pass
 // scans, then snapshots while the swap is still in flight, would read the old
 // generation and be judged retained although its (id,key) pair has just been
@@ -192,15 +191,16 @@ func (r *daemonRunner) recheckRingAfterRegister(id, client string, authKey []byt
 // reason rides first: the handler reads it when it writes its close line,
 // which happens after the dispatched close wakes it. The cancel runs inline
 // (cheap; it is what releases the session's pumps). The force-close is
-// DISPATCHED (W2c, part of the B1 blast-radius containment): the eviction
+// DISPATCHED (part of the blast-radius containment): the eviction
 // pass never runs a transport Close inline, so one victim parked behind a
 // backpressured writer can never delay the next victim, and the SIGHUP
 // watcher returns to Wait without waiting on any transport. The dispatch is
 // bounded on both axes: at most one goroutine per registered session (the
 // evictables map, capped by --max-clients) and each tunnel.Conn.Close is
-// bounded end-to-end since W1a, so the goroutines drain on their own. Even if
+// bounded end-to-end by the close deadline, so the goroutines drain on their
+// own. Even if
 // that Close bound ever regressed, the pass stays concurrent — which is the
-// guarantee W2c states independent of W1a.
+// guarantee the dispatch rule states on its own.
 func (r *daemonRunner) evictSession(id string, e *evictableSession, reason string) {
 	e.setReason(reason)
 	e.cancel()
@@ -221,8 +221,8 @@ type pendingEviction struct {
 // fixes the dispatch order, so a multi-victim reload dispatches
 // deterministically). Recording the reasons IS the dispatch decision: the
 // reload path runs this before publishing the new ring, so the SHA the status
-// document advertises is never ahead of the revocation it implies
-// (X2/L3-12). Cancels and closes happen only in dispatchEvictions.
+// document advertises is never ahead of the revocation it implies.
+// Cancels and closes happen only in dispatchEvictions.
 func (r *daemonRunner) decideEvictions(newRing *auth.KeyRing) []pendingEviction {
 	if newRing == nil {
 		return nil
@@ -242,7 +242,7 @@ func (r *daemonRunner) decideEvictions(newRing *auth.KeyRing) []pendingEviction 
 
 // dispatchEvictions releases every decided victim: the session-context cancel
 // runs inline (cheap; it releases the pumps) and the transport close is
-// DISPATCHED (W2c) so one backpressured victim can never delay the next,
+// DISPATCHED so one backpressured victim can never delay the next,
 // the reload pass, or the SIGHUP watcher. A reload that evicts nobody does
 // nothing here and logs nothing (failure-only semantics).
 func (r *daemonRunner) dispatchEvictions(victims []pendingEviction) {
@@ -254,7 +254,7 @@ func (r *daemonRunner) dispatchEvictions(victims []pendingEviction) {
 
 // evictRemovedClients is the eviction pass in its single-call form: decide,
 // then dispatch. The reload path splits the two around its holder swap
-// (reloadKeyRing, X2/L3-12); direct callers (tests, and anything that judges
+// (reloadKeyRing); direct callers (tests, and anything that judges
 // against an already-published ring) use this.
 func (r *daemonRunner) evictRemovedClients(newRing *auth.KeyRing) {
 	r.dispatchEvictions(r.decideEvictions(newRing))
@@ -275,7 +275,7 @@ func (r *daemonRunner) evictRemovedClients(newRing *auth.KeyRing) {
 // is a no-op.
 //
 // The signal for that choice is the runner's explicit handshake-completion
-// marker (X2/L3-9), read under the same lock as the tracked transport: the
+// marker, read under the same lock as the tracked transport: the
 // evictor's decision and the transport it describes retire together. Registry
 // membership is the WRONG signal — on the stdio plane a session registers
 // before its handshake runs, so an eviction landing while the handler is parked

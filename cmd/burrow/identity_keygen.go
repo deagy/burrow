@@ -75,7 +75,7 @@ func runIdentityKeygen(opts *identityKeygenOptions, stderr io.Writer) error {
 	if err := opts.validate(); err != nil {
 		return err
 	}
-	// L3-2: the seed and the public key must land in two different files, so
+	// The seed and the public key must land in two different files, so
 	// --force cannot replace the seed it just published with public bytes. The
 	// check runs before the seed is generated, so a refusal writes nothing.
 	if err := refuseCollidingDestinations(
@@ -99,7 +99,7 @@ func runIdentityKeygen(opts *identityKeygenOptions, stderr io.Writer) error {
 	}
 	privateKey := ed25519.NewKeyFromSeed(seed)
 	publicKey := privateKey.Public().(ed25519.PublicKey)
-	// U9: never mint a degenerate identity (identity element / all-zero).
+	// Never mint a degenerate identity (identity element / all-zero).
 	if err := auth.ValidatePublicKey(publicKey); err != nil {
 		return fmt.Errorf("burrow: generated identity key: %w", err)
 	}
@@ -110,7 +110,7 @@ func runIdentityKeygen(opts *identityKeygenOptions, stderr io.Writer) error {
 	// --force (the guard above is the friendly refusal; the helper's
 	// refuse-if-exists closes the check-to-write race).
 	//
-	// X6 (residual L3-2): the private target is staged first so a failure on
+	// The private target is staged first so a failure on
 	// the second publish cannot leave the new seed beside the stale public
 	// hex — restore() puts the pair back before the error is returned.
 	staged, err := stageFile(opts.out, 0o600)

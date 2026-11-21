@@ -65,7 +65,7 @@ func FuzzTunnelRoundTrip(f *testing.F) {
 		// net.Pipe is synchronous, so a single goroutine blocked writing would
 		// deadlock the reader. EVERY exit path closes c1: an early io.Copy
 		// failure (a frame over maxFrame) that left the Conn open would hang
-		// c2's ReadAll forever instead of reaching its skip point (W4a).
+		// c2's ReadAll forever instead of reaching its skip point.
 		werr := make(chan error, 1)
 		go func() {
 			defer func() { _ = c1.Close() }() // idempotent; bounds the error path
@@ -76,7 +76,7 @@ func FuzzTunnelRoundTrip(f *testing.F) {
 			werr <- c1.Close()
 		}()
 
-		// X7/L5-6: bound the observation the way FuzzControlFrame bounds its
+		// Bound the observation the way FuzzControlFrame bounds its
 		// pump wait (rawPeerWait, same scheduling tolerance). Before this, a
 		// reader whose terminal frame never arrived parked io.ReadAll forever
 		// and the WHOLE tunnel package died at the package timeout — under
@@ -112,7 +112,7 @@ func FuzzTunnelRoundTrip(f *testing.F) {
 			return // a single frame larger than maxFrame; a valid skip point
 		}
 		// The payload comparison runs on EVERY path: a terminal error must
-		// never mask a short or corrupted stream (W4a — the old order
+		// never mask a short or corrupted stream (the old order
 		// returned or failed on I/O errors before comparing bytes).
 		if !bytes.Equal(got, plaintext) {
 			t.Fatalf("round trip mismatch: got %d bytes, want %d (read=%v write=%v)", len(got), len(plaintext), rerr, we)
@@ -197,7 +197,7 @@ func FuzzControlFrame(f *testing.F) {
 		// A DATA frame's payload must match whatever ended the stream: the
 		// comparison is independent of the terminal error, because the
 		// normal end of this test is a transport close that always leaves
-		// res.err set (W4a — gated on res.err == nil, this never compared).
+		// res.err set (gated on res.err == nil, this once never compared).
 		if op == opData && !bytes.Equal(res.buf, payload) {
 			t.Fatalf("op=0x00 data mismatch: got %d bytes, want %d (end=%v)", len(res.buf), len(payload), res.err)
 		}

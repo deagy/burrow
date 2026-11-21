@@ -200,7 +200,7 @@ func TestForwardClientFirstError(t *testing.T) {
 			t.Fatalf("ForwardClient error text = %q, want the later pump's %q absent", err, errWrite)
 		}
 		if !errors.Is(err, errClose) {
-			t.Fatalf("ForwardClient error = %v, want the teardown close failure %v in its chain (U7)", err, errClose)
+			t.Fatalf("ForwardClient error = %v, want the teardown close failure %v in its chain", err, errClose)
 		}
 	})
 }
@@ -267,7 +267,7 @@ func (r *namedErrRW) Read(p []byte) (int, error) {
 func (r *namedErrRW) Write(p []byte) (int, error) { return len(p), nil }
 func (r *namedErrRW) Close() error                { return r.err }
 
-// TestForwardClientReturnsCloseError is the U7 packet/client bullet: after an
+// TestForwardClientReturnsCloseError is the client-side close-error rule: after an
 // otherwise clean end, teardown close failures are joined into the returned
 // error instead of vanishing; the clean pump result stays the primary cause
 // for errors.Is purposes when there is one.

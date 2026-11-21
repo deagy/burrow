@@ -264,7 +264,7 @@ func hexEncode(b []byte) string {
 	return string(out)
 }
 
-// TestZeroValueKeystreamIsRefused is the W5d pin for the uninitialized stream:
+// TestZeroValueKeystreamIsRefused pins the uninitialized-stream guard:
 // a Keystream that did not come from NewKeystream carries no seed, and before
 // the guard it expanded an empty HMAC key into a stream unrelated to any seed
 // the caller holds — and, under FIPS 140-only mode, panicked on the first block.
@@ -295,7 +295,7 @@ func TestZeroValueKeystreamIsRefused(t *testing.T) {
 // TestShortSeedIsRejectedOnlyWhereItIsFatal pins the FIPS guard: the same seed
 // is acceptable outside FIPS 140-only mode, where the published golden vectors
 // expand seeds this short, and refused inside it, where crypto/hmac would panic
-// at the first block instead of reporting anything (W5d).
+// at the first block instead of reporting anything.
 func TestShortSeedIsRejectedOnlyWhereItIsFatal(t *testing.T) {
 	short := bytes.Repeat([]byte{0x01}, 13)
 	comfortable := bytes.Repeat([]byte{0x02}, 32)
@@ -327,7 +327,7 @@ func TestShortSeedIsRejectedOnlyWhereItIsFatal(t *testing.T) {
 // TestTheHMACModuleIsTheAuthorityOnTheThreshold pins the mechanism, not just the
 // rule: the guard asks crypto/hmac whether the key works and never compares
 // against a length this package picked, so moving the module's rule moves the
-// guard with it instead of leaving a stale constant behind (W5d).
+// guard with it instead of leaving a stale constant behind.
 func TestTheHMACModuleIsTheAuthorityOnTheThreshold(t *testing.T) {
 	rule := fipsHMACRule(20)
 	withFIPSOnly(t, rule, func() {
@@ -433,7 +433,7 @@ func TestDeterminismGoldenVectors(t *testing.T) {
 }
 
 // TestDeterminismMultiBlockGolden pins THREE blocks (96 bytes), closing the
-// X7/L5-5 gap that the two goldens above are single-block: the counter-mode
+// gap that the two goldens above are single-block: the counter-mode
 // chaining across block boundaries — the part every multi-32-byte consumer
 // (tunnel handshake MAC via "tunnel:handshake:v1", record keys via
 // "tunnel:aesgcm:v1") actually depends on — was pinned by no golden. The

@@ -9,7 +9,7 @@ import (
 	"time"
 )
 
-// dial_pin_test.go pins D-W3: an authenticated --tun dial without a server
+// dial_pin_test.go pins the server-identity pin requirement: an authenticated --tun dial without a server
 // identity pin is refused with a named error and a hint, --insecure-unpinned
 // restores the prior unpinned behavior (byte-identical identity line), and the
 // stdio dial path (with or without --tun absent) is unchanged.
@@ -19,7 +19,7 @@ import (
 func TestDialTunRequiresPin(t *testing.T) {
 	dir := t.TempDir()
 	alice := makeTestIdentity(t, dir, "alice")
-	addr := reserveAddr(t, phaseWBase)
+	addr := reserveAddr(t, teardownRevocationPortBase)
 
 	err := runContext(context.Background(), []string{"dial", "--addr", addr, "--net", "tcp",
 		"--client-id", "alice", "--identity-file", alice.seedPath, "--tun", "cli0"},
@@ -46,7 +46,7 @@ func TestDialTunRequiresPin(t *testing.T) {
 func TestDialTunInsecureUnpinnedProceeds(t *testing.T) {
 	dir := t.TempDir()
 	alice := makeTestIdentity(t, dir, "alice")
-	addr := reserveAddr(t, phaseWBase)
+	addr := reserveAddr(t, teardownRevocationPortBase)
 
 	err := runContext(context.Background(), []string{"dial", "--addr", addr, "--net", "tcp",
 		"--client-id", "alice", "--identity-file", alice.seedPath, "--tun", "cli0", "--insecure-unpinned"},
@@ -68,7 +68,7 @@ func TestDialTunPinnedProceeds(t *testing.T) {
 	dir := t.TempDir()
 	alice := makeTestIdentity(t, dir, "alice")
 	sk := makeTestServerKey(t, dir)
-	addr := reserveAddr(t, phaseWBase)
+	addr := reserveAddr(t, teardownRevocationPortBase)
 
 	err := runContext(context.Background(), []string{"dial", "--addr", addr, "--net", "tcp",
 		"--client-id", "alice", "--identity-file", alice.seedPath, "--tun", "cli0", "--server-key", sk.pubPath},
@@ -82,12 +82,12 @@ func TestDialTunPinnedProceeds(t *testing.T) {
 }
 
 // TestStdioDialUnpinnedUnchanged pins that the stdio authenticated dial (no
-// --tun) is unaffected by D-W3: it proceeds to connect unpinned exactly as
+// --tun) is unaffected: it proceeds to connect unpinned exactly as
 // before.
 func TestStdioDialUnpinnedUnchanged(t *testing.T) {
 	dir := t.TempDir()
 	alice := makeTestIdentity(t, dir, "alice")
-	addr := reserveAddr(t, phaseWBase)
+	addr := reserveAddr(t, teardownRevocationPortBase)
 
 	err := runContext(context.Background(), []string{"dial", "--addr", addr, "--net", "tcp",
 		"--client-id", "alice", "--identity-file", alice.seedPath},
@@ -96,7 +96,7 @@ func TestStdioDialUnpinnedUnchanged(t *testing.T) {
 		t.Fatal("expected the dial to fail at the dead socket")
 	}
 	if strings.Contains(err.Error(), "pinned server identity") {
-		t.Errorf("the stdio dial was newly refused by D-W3: %v", err)
+		t.Errorf("the stdio dial was newly refused by the pin requirement: %v", err)
 	}
 	if !strings.Contains(err.Error(), "connection refused") {
 		t.Errorf("dial did not reach the connect stage as expected: %v", err)
@@ -114,7 +114,7 @@ func TestDialTunInsecureUnpinnedLine(t *testing.T) {
 	writeClientsFile(t, clients, alice)
 	sk := makeTestServerKey(t, dir)
 
-	addr := reserveAddr(t, phaseWBase)
+	addr := reserveAddr(t, teardownRevocationPortBase)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -147,12 +147,12 @@ func TestDialTunInsecureUnpinnedLine(t *testing.T) {
 	<-cdone // the --tun client may exit with a TUN error once the line is logged
 }
 
-// TestDialTunPinnedMatrix pins the full D-W3 matrix on the packet plane against
+// TestDialTunPinnedMatrix pins the full pin matrix on the packet plane against
 // one real pinned daemon: a real --tun client carrying the correct --server-key
 // verifies the server identity and establishes the session (one verified line,
 // session active), and the same --tun client with the wrong --server-key fails
 // ClientEstablish with the byte-identical auth mismatch line and logs no
-// identity line. The stdio-path wrong-pin twin already shipped in Phase R as
+// identity line. The stdio-path wrong-pin twin already ships as
 // TestServerIdentityPinnedRejectsAttacker; this adds the packet-plane shape.
 func TestDialTunPinnedMatrix(t *testing.T) {
 	dir := t.TempDir()
@@ -164,7 +164,7 @@ func TestDialTunPinnedMatrix(t *testing.T) {
 	srv, cli := newFakeTun("srv0"), newFakeTun("cli0")
 	installFakeTuns(t, srv, cli)
 
-	addr := reserveAddr(t, phaseWBase)
+	addr := reserveAddr(t, teardownRevocationPortBase)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	dstderr := &safeBuffer{}

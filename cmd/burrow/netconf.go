@@ -13,7 +13,7 @@ import (
 	"time"
 )
 
-// netconf.go holds the flow-agnostic command runner for Phase Q's wg-quick
+// netconf.go holds the flow-agnostic command runner for the wg-quick
 // style "up"/"down": it applies one network-configuration command (an argv
 // such as ip addr add 10.77.0.2/32 dev burrow0), logs exactly one line per
 // command, and rolls the applied commands back in LIFO order on failure.
@@ -284,7 +284,7 @@ func (s *undoStack) Push(argv []string) {
 //
 // Only the first count is a real failure: a missing interface is the goal
 // state, while EPERM, an unusable ip binary, or a rejected argument means work
-// the operator still has to do (AC-U7).
+// the operator still has to do.
 func (s *undoStack) Undo() (failed, benign int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

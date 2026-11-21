@@ -227,7 +227,7 @@ func (f *bufferRW) Read(p []byte) (int, error) {
 	return n, err
 }
 
-// L4-2 regression tests: the packet counters are typed atomics (atomic.Int64)
+// Regression tests: the packet counters are typed atomics (atomic.Int64)
 // so 64-bit access is safe on 32-bit builds, where raw int64 fields at
 // unaligned offsets panic under sync/atomic. These cover the round trip, the
 // Stats value semantics, and the counters under concurrent pumps + concurrent
@@ -246,9 +246,9 @@ func xfixWaitFor(t *testing.T, what string, check func() bool) {
 	t.Fatalf("timed out waiting for %s", what)
 }
 
-// TestL42StreamStatsRoundTrip covers the single-threaded paths: zero-value
+// TestStreamStatsRoundTrip covers the single-threaded paths: zero-value
 // stats, a framed round trip counted on both sides, and MTU drops.
-func TestL42StreamStatsRoundTrip(t *testing.T) {
+func TestStreamStatsRoundTrip(t *testing.T) {
 	ca, cb := net.Pipe()
 	a, b := NewStream(ca), NewStream(cb)
 
@@ -298,11 +298,11 @@ func TestL42StreamStatsRoundTrip(t *testing.T) {
 	_ = a.Close()
 }
 
-// TestL42StreamCountersConcurrent hammers sent/dropped from many writer
+// TestStreamCountersConcurrent hammers sent/dropped from many writer
 // goroutines and Stats from reader goroutines at the same time, and checks the
 // exact totals afterwards — the exact interleaving the old raw-int64 atomics
 // raced on (and panicked on when unaligned on 32-bit).
-func TestL42StreamCountersConcurrent(t *testing.T) {
+func TestStreamCountersConcurrent(t *testing.T) {
 	const writers, perWriter = 8, 64
 	ca, cb := net.Pipe()
 	a, b := NewStream(ca), NewStream(cb)

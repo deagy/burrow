@@ -16,8 +16,8 @@ of the next frame; its write side (`Write`) implements `io.Writer` and emits one
 frame per call.
 
 - **Concurrency and the lock model.** There is exactly **one lock order for every
-  acquirer: `handshakeMu → readMu → writeMu`** (Phase W4e; this supersedes the
-  direction-first order recorded as a deviation in `SPEC-P.md`, whose inversion could
+  acquirer: `handshakeMu → readMu → writeMu`** (this supersedes the
+  direction-first order recorded earlier as a deviation, whose inversion could
   permanently wedge a `Read` against a `Handshake`). `Handshake` takes all three in that
   order and holds both direction locks across the exchange, so no frame can interleave
   with the name/nonce/MAC fields. `Read`/`readFrame` guard on `readMu`; `Write`/`Close*`
@@ -114,9 +114,9 @@ PING      frame:  [len = cipher.Overhead()]            [0x04 opPing]    [ct of e
 PONG      frame:  [len = cipher.Overhead()]            [0x05 opPong]    [ct of empty plaintext]
 ```
 
-`0x00` is the original data opcode and `0x01` arrived with Phase B's authenticated EOF frame;
-`0x02`-`0x05` were added in Phase P and ride the same codec — see
-[Control plane: rekey and keepalive](#control-plane-rekey-and-keepalive-phase-p).
+`0x00` is the original data opcode and `0x01` arrived with the authenticated EOF frame;
+`0x02`-`0x05` were added with session rekeying and ride the same codec — see
+[Control plane: rekey and keepalive](#control-plane-rekey-and-keepalive).
 
 - `length` counts only the bytes after the opcode, so it means `len(ct)` — correct for the
   expanding `aesgcm` policy too.
@@ -141,7 +141,7 @@ length and opcode are authenticated, an on-path attacker cannot silently rewrite
 type without `aesgcm`'s tag failing to verify. `writeControlEOF` uses the same mechanism for
 the EOF frame.
 
-## Control plane: rekey and keepalive (Phase P)
+## Control plane: rekey and keepalive
 
 Four control opcodes (`0x02`-`0x05`) ride the existing frame codec: no new framing, no new
 record layout, no handshake change. They are consumed inside `Read`/`readFrame` and never
@@ -217,7 +217,7 @@ mismatched epoch, an out-of-order message, a failed proof, a timeout, or transpo
 records a sticky fatal error and closes the transport: there is no soft abort and no
 half-rotated session.
 
-Exactly one rekey exchange may be in flight per `Conn`, and it is **reserved before any key material exists**: the initiator's `Rekey` claims the exchange and its epoch in a single `rekeyMu` critical section *before* the (slow) ML-KEM key generation, so a peer that replies early can never open a REPLY against zero INIT material (Phase W4b). The staged secrets — including the derived proof key — have exactly **one owner**: whoever marks the exchange done under `rekeyMu` owns zeroizing them, every other path leaves them alone, so a failed or replaced exchange cannot leave the proof key readable and cannot double-zeroize a live one.
+Exactly one rekey exchange may be in flight per `Conn`, and it is **reserved before any key material exists**: the initiator's `Rekey` claims the exchange and its epoch in a single `rekeyMu` critical section *before* the (slow) ML-KEM key generation, so a peer that replies early can never open a REPLY against zero INIT material. The staged secrets — including the derived proof key — have exactly **one owner**: whoever marks the exchange done under `rekeyMu` owns zeroizing them, every other path leaves them alone, so a failed or replaced exchange cannot leave the proof key readable and cannot double-zeroize a live one.
 
 Only the client initiates a rekey; a server that wants rotation sends `0x03` (`RekeyAsk`),
 and the `SetOnRekeyAsk` callback runs on the reader goroutine and must not block (the CLI
@@ -226,7 +226,7 @@ turns it into a non-blocking "rekey now" signal). The new session seed is
 "burrow:rekey:v1" || uint32BE(newEpoch) || binder, 32)`, where the 32-byte binder is set
 once, before user traffic, with `SetRekeyBinder` (unset means 32 zero bytes on **both**
 ends). `FramesSealedSinceKey` and `FramesOpenedSinceKey` are the **per-direction**
-counters the nonce bound actually lives in (Phase W4e): each resets at its own
+counters the nonce bound actually lives in: each resets at its own
 direction's switch point and counts a frame only when its bytes actually reach the
 wire — the EOF frame included in the seal window, since it consumes a nonce.
 `FramesSinceKey()` is their sum; the CLI forces a rekey past `1 << 28` against that sum,
@@ -240,7 +240,7 @@ nonce.
 reader**. `answerPing` hands the write to a one-shot goroutine that takes `writeMu` only
 when it is immediately available (`TryLock`): a reader blocked on a transport write stops
 draining the peer, and on a synchronous or buffer-full transport that parks the exchange
-outright (Phase P hit exactly this deadlock between a crossing `REPLY` and pong). While the
+outright (the original rekey implementation hit exactly this deadlock between a crossing `REPLY` and pong). While the
 initiator's own rekey window briefly freezes the send path the pong is **dropped** instead;
 a dropped pong costs at most one keepalive round, and the CLI's dead-tunnel detection has
 that slack built in. A pong has no callback — its effect is the liveness refresh that feeds
@@ -248,8 +248,7 @@ that slack built in. A pong has no callback — its effect is the liveness refre
 (server, off by default) clocks. The default keepalive interval is 30 s, and an unset
 `--dead-timeout` derives three times it.
 
-**After the peer's `0x01` EOF frame ends the DATA stream, the transport stays alive**
-(Phase U, H1). The `Read` that returns `io.EOF` starts a once-only background *control
+**After the peer's `0x01` EOF frame ends the DATA stream, the transport stays alive**. The `Read` that returns `io.EOF` starts a once-only background *control
 pump* (`startControlPump` → `controlPump`, `tunnel/conn.go`) that holds `readMu` for its
 whole life and keeps reading and dispatching control frames through the same code path
 `Read` uses: pings are still answered, rekey frames still run the state machine, and every
@@ -296,8 +295,8 @@ writes its fields and a failure final/status, reads the client status/ack, and r
 
 Writing the server's name and `mac2` before the server checks the client keeps the client
 from blocking, and reading both server fields before the client checks leaves the stream
-aligned. This Phase I handshake is a wire revision: fixed-width names plus status/final/ack
-MACs are incompatible with pre-I peers, and the project has no version negotiation.
+aligned. This handshake is a wire revision: fixed-width names plus status/final/ack
+MACs are incompatible with peers that predate it, and the project has no version negotiation.
 
 `Handshake` has a configurable timeout (`SetHandshakeTimeout`, default 10 s) applied as read
 and write deadlines when the underlying connection is a `net.Conn`; the deadlines are cleared
@@ -312,7 +311,7 @@ handshake successfully.
 
 The 32-byte handshake `nonce` provides freshness and key confirmation; it is **not** the
 per-frame nonce. `name` is bound into `mac1` (via `macInput`) so an attacker can't downgrade
-the policy by rewriting the advertised name. Freshness, qualified (L1-13): in the fixed-seed
+the policy by rewriting the advertised name. Freshness, qualified: in the fixed-seed
 path only the **client** contributes a fresh nonce — the server answers with a MAC over the
 shared seed and the two nonces, but issues no challenge of its own and keeps no remembered
 state. So `Handshake()` success on a fixed-seed connection proves the peer holds the seed
@@ -346,7 +345,7 @@ application-data frame under the new keys as the liveness signal.
   stream is desynchronized, so the caller must `CloseTransport` and reconnect. If the
   pre-EOF `rw.Flush()` fails, `closeSent`/`closeErr` are set and retries return the stored
   error without emitting the EOF frame; the caller must also reconnect.
-- **Strict end-of-stream classification (Phase U, decision D2).** `io.EOF` from `Read` means
+- **Strict end-of-stream classification.** `io.EOF` from `Read` means
   exactly one thing: the peer sent an authenticated `0x01` EOF frame. If the transport ends
   without one, `Read` returns `ErrTruncated` — a clean transport end at a frame boundary, or
   a torn mid-frame read, both of which mean the DATA stream stopped early and the tail is
@@ -372,13 +371,13 @@ application-data frame under the new keys as the liveness signal.
 length-0 `opData` frame (read back as `(0, nil)`), while `CloseWrite` emits the `opEOF` frame
 (read back as `io.EOF`).
 
-## Port pool (Phase J)
+## Port pool
 
 An optional **TCP port-pool transport** hops the endpoint at session establishment, so an
 attacker sniffing one port sees only the sessions that happened to select that port. The
 pool is public configuration: it is **obscurity against a single-port sniffer, not
 cryptographic secrecy**. An attacker sniffing every pool member still sees the session; a
-scanner can discover the bound listeners. The Phase I frame/handshake wire protocol is
+scanner can discover the bound listeners. The frame/handshake wire protocol is
 unchanged — only which `net.Conn` backs the session changes.
 
 ```go
@@ -395,7 +394,7 @@ func (c *Conn) RemoteAddr() net.Addr                            // nil for gener
 
 - **Server.** `ListenPoolContext` binds every pool member, waits for the first connection on
   any of them, then closes the unused listeners. A pool invocation serves one session; for a
-  repeated-session loop see [Serve loops](#serve-loops-phase-m). If any bind fails, the
+  repeated-session loop see [Serve loops](#serve-loops). If any bind fails, the
   already-bound listeners are closed. Cancellation closes all listeners.
 - **Client.** `DialPoolContext` selects a member uniformly with `crypto/rand`, then tries
   each member at most once in shuffled order (per-attempt 2 s). The caller's context bounds
@@ -415,7 +414,7 @@ burrow serve --ports 4000,4001,4002 --policy aesgcm --seed-file /path/seed
 burrow dial  --ports 4000,4001,4002 --policy aesgcm --seed-file /path/seed
 ```
 
-## Serve loops (Phase M)
+## Serve loops
 
 The one-shot factories (`Listen`, `ListenContext`, `ListenPoolContext`) return a single
 `Conn` after one accepted connection. The serve loops stay bound and accept
@@ -451,13 +450,13 @@ err := tunnel.ServeContext(ctx, "tcp", "127.0.0.1:9000", "aesgcm", seed,
 
 `ServePoolContext` takes the same handler; pass the pool members instead of a single
 address. History: `burrow serve --daemon` ran on these seeded loops behind a
-`--handshake v1` flag until Phase V removed that unauthenticated daemon mode, so the CLI
+`--handshake v1` flag until that unauthenticated daemon mode was removed, so the CLI
 daemon now runs on the raw helpers below; the loops stay part of the package API for
 callers that bring their own shared seed.
 
-## Raw serve and dial helpers (Phase N)
+## Raw serve and dial helpers
 
-Phase N adds raw-connection helpers beside the seeded factories, so a daemon can run the
+Raw-connection helpers sit beside the seeded factories, so a daemon can run the
 v2 auth exchange on a `net.Conn` before building a `Conn`. The helpers are in
 `tunnel/raw.go`, `Conn.Overhead()` is in `tunnel/conn.go`, and the v2 CLI wiring is complete.
 
@@ -515,7 +514,7 @@ func (c *Conn) CloseTransport() error
 func (c *Conn) Handshake() error
 func (c *Conn) LocalAddr() net.Addr
 func (c *Conn) RemoteAddr() net.Addr
-func (c *Conn) Overhead() int // Phase N: cipher overhead cached at construction
+func (c *Conn) Overhead() int // cipher overhead cached at construction
 
 // Factories
 func Listen(addr, policyName string, seed []byte) (*Conn, error)      // server side, isClient=false
@@ -535,7 +534,7 @@ func ForwardChunked(dst io.Writer, src io.Reader, mtu int) (int64, error) // fra
 func ServeContext(ctx context.Context, network, addr, policyName string, seed []byte, handler func(*Conn) error) error
 func ServePoolContext(ctx context.Context, network string, addresses []string, policyName string, seed []byte, handler func(*Conn) error) error
 
-// Raw helpers (Phase N)
+// Raw helpers
 func ServeRawContext(ctx context.Context, network, addr string, handler func(net.Conn) error) error
 func ServeRawPoolContext(ctx context.Context, network string, addresses []string, handler func(net.Conn) error) error
 func DialRawContext(ctx context.Context, network, addr string, timeout time.Duration) (net.Conn, error)
@@ -553,7 +552,7 @@ var ErrTransportClosed = errors.New("tunnel: transport closed")
 var ErrTruncated = errors.New("tunnel: stream truncated: transport ended without EOF frame")
 ```
 
-### Rekey and keepalive signatures (Phase P)
+### Rekey and keepalive signatures
 
 ```go
 func (c *Conn) Rekey(ctx context.Context) error  // full INIT -> REPLY -> CONFIRM; client only

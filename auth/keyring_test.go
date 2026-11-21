@@ -16,7 +16,7 @@ func keyRingPubHex(b byte) string {
 	return hex.EncodeToString(publicFromSeed(bytes.Repeat([]byte{b}, ed25519.SeedSize)))
 }
 
-// TestKeyRingTun6Parse pins AC-S3 parse strictness: parseTun6IP accepts global
+// TestKeyRingTun6Parse pins parse strictness: parseTun6IP accepts global
 // unicast and unique-local addresses in canonical form, and rejects everything
 // else with an error that names the tun6_ip field and the offending class.
 func TestKeyRingTun6Parse(t *testing.T) {
@@ -80,7 +80,7 @@ func TestKeyRingTun6Parse(t *testing.T) {
 	}
 }
 
-// TestKeyRingTun6 pins AC-S3 at the ring level: tun6_ip is optional and
+// TestKeyRingTun6 pins tun6_ip at the ring level: it is optional and
 // round-trips next to tun_ip, a v6-only entry is valid, uniqueness for tun6_ip
 // uses a map separate from tun_ip, and the LoadKeyRing error format is
 // unchanged.

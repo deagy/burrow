@@ -44,7 +44,7 @@ type aesGCMCipher struct{ aed cipher.AEAD }
 // another session on the same seed. This is not forward secrecy (the key never
 // depends on a per-connection value); per-frame randomness is inside ct, so the
 // only nonce-reuse bound is ~2^32 frames/key (~64 PiB at 16 MiB frames). A
-// per-connection rekey is a Phase C decision (see SPEC-B Q1).
+// per-connection rekey is a deliberate design decision.
 func NewAESGCM(seed []byte) (Cipher, error) {
 	if len(seed) == 0 {
 		return nil, fmt.Errorf("tunnel: aesgcm seed must not be empty")

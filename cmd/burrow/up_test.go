@@ -16,7 +16,7 @@ import (
 	"time"
 )
 
-// up_test.go pins the Phase Q conf-path flows: the exact applied-command
+// up_test.go pins the conf-path flows: the exact applied-command
 // sequence and teardown order for `up`, the fail-closed mismatch and
 // malformed-egress gates, LIFO rollback on apply failure, idempotent `down`,
 // the dry-run preview for both shapes, and lifecycle keys flowing through
@@ -77,9 +77,9 @@ func writeUpServerConf(t *testing.T, dir, addr, clientsPath, serverKeyFilePath s
 	fmt.Fprintf(&b, "Listen = %s\n", addr)
 	fmt.Fprintf(&b, "ClientKeyFile = %s\n", clientsPath)
 	fmt.Fprintf(&b, "ServerKeyFile = %s\n", serverKeyFilePath)
-	// AC-X2/1 (X2/L3-7) made the drain window real: a live session now rides
+	// The drain-window fix made this real: a live session now rides
 	// the full [Daemon].ShutdownTimeout before the force-close, where the
-	// pre-X2 daemon exited the instant cancel landed. These suites are not
+	// pre-fix daemon exited the instant cancel landed. These suites are not
 	// under test for long-window behaviour, so the shared conf pins a short
 	// window (which also exercises the ShutdownTimeout knob); every awaitDone
 	// budget stays clearly above it, so the assertion is "done arrives within
@@ -146,7 +146,7 @@ func runUpClientAsync(ctx context.Context, cc *clientConf, stderr io.Writer, run
 // awaitDone fails the test unless done returns within 5s and reports err. The
 // budget must clearly exceed the drain window the shared confs configure
 // (writeUpServerConf pins ShutdownTimeout = 1s; live sessions legitimately
-// ride that window per AC-X2/1), so it reads as "shutdown-timeout + margin".
+// ride that window), so it reads as "shutdown-timeout + margin".
 // Every awaited exit is either a client (returns on cancel) or a server whose
 // sessions have already ended or ride the 1s window.
 func awaitDone(t *testing.T, label string, done <-chan error) error {
@@ -169,7 +169,7 @@ func TestUpClientAppliesCommands(t *testing.T) {
 	installFakeTuns(t, newFakeTun("srv0"), newFakeTun("cli0"))
 	daemonCtx, daemonCancel := context.WithCancel(context.Background())
 	defer daemonCancel()
-	addr := reserveAddr(t, phaseQBase)
+	addr := reserveAddr(t, ifaceConfigPortBase)
 	sk := makeTestServerKey(t, dir)
 	dstderr := &safeBuffer{}
 	daemonDone := startPacketDaemon(t, daemonCtx, addr, clients, []string{"--server-key-file", sk.seedPath}, dstderr)
@@ -233,7 +233,7 @@ func TestUpClientMismatch(t *testing.T) {
 	installFakeTuns(t, newFakeTun("srv0"), newFakeTun("cli0"))
 	daemonCtx, daemonCancel := context.WithCancel(context.Background())
 	defer daemonCancel()
-	addr := reserveAddr(t, phaseQBase)
+	addr := reserveAddr(t, ifaceConfigPortBase)
 	sk := makeTestServerKey(t, dir)
 	daemonDone := startPacketDaemon(t, daemonCtx, addr, clients, []string{"--server-key-file", sk.seedPath}, &safeBuffer{})
 
@@ -277,7 +277,7 @@ func TestUpServerLoopback(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	addr := reserveAddr(t, phaseQBase)
+	addr := reserveAddr(t, ifaceConfigPortBase)
 	sk := makeTestServerKey(t, dir)
 	confPath := writeUpServerConf(t, dir, addr, clients, sk.seedPath)
 	sc, err := LoadServerConf(confPath)
@@ -345,7 +345,7 @@ func TestUpServerSendsPrefix(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	addr := reserveAddr(t, phaseQBase)
+	addr := reserveAddr(t, ifaceConfigPortBase)
 	sk := makeTestServerKey(t, dir)
 	confPath := writeUpServerConf(t, dir, addr, clients, sk.seedPath)
 	sc, err := LoadServerConf(confPath)
@@ -405,7 +405,7 @@ func TestUpDefaultRouteGuard(t *testing.T) {
 		installFakeTuns(t, newFakeTun("srv0"), newFakeTun("cli0"))
 		daemonCtx, daemonCancel := context.WithCancel(context.Background())
 		defer daemonCancel()
-		addr := reserveAddr(t, phaseQBase)
+		addr := reserveAddr(t, ifaceConfigPortBase)
 		sk := makeTestServerKey(t, t.TempDir())
 		daemonDone := startPacketDaemon(t, daemonCtx, addr, clients, []string{"--server-key-file", sk.seedPath}, &safeBuffer{})
 
@@ -464,7 +464,7 @@ func TestUpDefaultRouteGuard(t *testing.T) {
 		installFakeTuns(t, newFakeTun("srv0"), newFakeTun("cli0"))
 		daemonCtx, daemonCancel := context.WithCancel(context.Background())
 		defer daemonCancel()
-		addr := reserveAddr(t, phaseQBase)
+		addr := reserveAddr(t, ifaceConfigPortBase)
 		sk := makeTestServerKey(t, t.TempDir())
 		daemonDone := startPacketDaemon(t, daemonCtx, addr, clients, []string{"--server-key-file", sk.seedPath}, &safeBuffer{})
 
@@ -511,7 +511,7 @@ func TestUpRollback(t *testing.T) {
 	installFakeTuns(t, newFakeTun("srv0"), newFakeTun("cli0"))
 	daemonCtx, daemonCancel := context.WithCancel(context.Background())
 	defer daemonCancel()
-	addr := reserveAddr(t, phaseQBase)
+	addr := reserveAddr(t, ifaceConfigPortBase)
 	sk := makeTestServerKey(t, t.TempDir())
 	daemonDone := startPacketDaemon(t, daemonCtx, addr, clients, []string{"--server-key-file", sk.seedPath}, &safeBuffer{})
 
@@ -617,7 +617,7 @@ func TestUpDryRunClient(t *testing.T) {
 	installFakeTuns(t, newFakeTun("srv0"), newFakeTun("cli0"))
 	daemonCtx, daemonCancel := context.WithCancel(context.Background())
 	defer daemonCancel()
-	addr := reserveAddr(t, phaseQBase)
+	addr := reserveAddr(t, ifaceConfigPortBase)
 	sk := makeTestServerKey(t, dir)
 	daemonDone := startPacketDaemon(t, daemonCtx, addr, clients, []string{"--server-key-file", sk.seedPath}, &safeBuffer{})
 
@@ -667,7 +667,7 @@ func TestUpDryRunServer(t *testing.T) {
 	clients := filepath.Join(dir, "clients.json")
 	writeTunClients(t, clients, []testIdentity{alice}, []string{"10.77.0.2"})
 
-	addr := reserveAddr(t, phaseQBase)
+	addr := reserveAddr(t, ifaceConfigPortBase)
 	sk := makeTestServerKey(t, dir)
 	confPath := writeUpServerConf(t, dir, addr, clients, sk.seedPath)
 	sc, err := LoadServerConf(confPath)
@@ -717,8 +717,8 @@ func TestUpLifecycleKeys(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	addr := reserveAddr(t, phaseQBase)
-	// A conf RekeyMax at ms scale drives the Phase P monitor unchanged: a raw
+	addr := reserveAddr(t, ifaceConfigPortBase)
+	// A conf RekeyMax at ms scale drives the rekey monitor unchanged: a raw
 	// v2 client that never rekeys is evicted at 2x rekey-max with
 	// state=rekey-timeout, exactly as on the flag path.
 	sk := makeTestServerKey(t, dir)
@@ -755,7 +755,7 @@ func TestUpLifecycleKeys(t *testing.T) {
 	}
 }
 
-// X3 (L4-9, L3-16): session teardown hook semantics for the `up` client.
+// Session teardown hook semantics for the `up` client.
 //
 //   - The --down-cmd hook runs after packet I/O stopped but BEFORE the TUN
 //     device is destroyed, so the hook sees a live interface (event order
@@ -763,16 +763,16 @@ func TestUpLifecycleKeys(t *testing.T) {
 //   - A setup that failed partway (the first applied command errored) never
 //     reached the up phase, and its teardown must not run --down-cmd.
 
-// x3Tun records, onto the session's stderr in session order, the two device
+// recordingTun records, onto the session's stderr in session order, the two device
 // events the hook ordering is about: packet I/O stopping (the adapter's
 // Close lands here for a device that implements StopIO) and the destroy.
-type x3Tun struct {
+type recordingTun struct {
 	*fakeTun
 	mu sync.Mutex
 	w  io.Writer
 }
 
-func (x *x3Tun) mark(ev string) {
+func (x *recordingTun) mark(ev string) {
 	x.mu.Lock()
 	defer x.mu.Unlock()
 	_, _ = fmt.Fprintf(x.w, "x3ev: %s\n", ev)
@@ -780,22 +780,22 @@ func (x *x3Tun) mark(ev string) {
 
 // StopIO is the wake-the-pumps half. The fake's Close is what unblocks its
 // Read/Write, so the wake and the "I/O stopped" marker are the same event.
-func (x *x3Tun) StopIO() error {
+func (x *recordingTun) StopIO() error {
 	x.mark("stopio")
 	return x.fakeTun.Close()
 }
 
 // Close is the destroy half: after it the interface is gone.
-func (x *x3Tun) Close() error {
+func (x *recordingTun) Close() error {
 	x.mark("close")
 	return x.fakeTun.Close()
 }
 
-// TestX3UpClientDownHookSeesLiveInterface drives the conf-path `up` client
+// TestUpClientDownHookSeesLiveInterface drives the conf-path `up` client
 // to each session end (authenticated peer EOF, and a cancel) and asserts the
 // teardown order: packet I/O stops first, --down-cmd runs against the still
 // existing interface, and the device close destroys it last.
-func TestX3UpClientDownHookSeesLiveInterface(t *testing.T) {
+func TestUpClientDownHookSeesLiveInterface(t *testing.T) {
 	for _, mode := range []string{"eof", "cancel"} {
 		t.Run(mode, func(t *testing.T) {
 			dir := t.TempDir()
@@ -806,7 +806,7 @@ func TestX3UpClientDownHookSeesLiveInterface(t *testing.T) {
 
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
-			addr := reserveAddr(t, phaseX3Base)
+			addr := reserveAddr(t, stateIdentityPortBase)
 			endCmd := make(chan string, 1)
 			exitClassServer(t, ctx, addr, clients, sk, endCmd)
 
@@ -819,7 +819,7 @@ func TestX3UpClientDownHookSeesLiveInterface(t *testing.T) {
 			cc.life = &lifecycleFlags{keepalive: 60 * time.Millisecond, keepaliveSet: true, deadTimeout: 200 * time.Millisecond, deadSet: true}
 
 			stderr := &safeBuffer{}
-			xdev := &x3Tun{fakeTun: newFakeTun("cli0"), w: stderr}
+			xdev := &recordingTun{fakeTun: newFakeTun("cli0"), w: stderr}
 			rec := newRecorderRunner(io.Discard)
 			op := &tunOpener{dev: xdev}
 			done, clientCancel := runUpClientAsync(ctx, cc, stderr, rec, op)
@@ -854,13 +854,13 @@ func TestX3UpClientDownHookSeesLiveInterface(t *testing.T) {
 	}
 }
 
-// TestX3UpClientNoDownHookAfterEarlyApplyFailure pins the counterpart rule:
+// TestUpClientNoDownHookAfterEarlyApplyFailure pins the counterpart rule:
 // when the first plan command fails after the session was established, the
 // up/setup phase never completed, and running --down-cmd would tear down
 // state the operator's script never brought up. The conf configures ONLY
 // --down-cmd: with an up hook configured the historic tree already skipped,
 // so the no-up-hook shape is the one that regressed.
-func TestX3UpClientNoDownHookAfterEarlyApplyFailure(t *testing.T) {
+func TestUpClientNoDownHookAfterEarlyApplyFailure(t *testing.T) {
 	dir := t.TempDir()
 	alice := makeTestIdentity(t, dir, "alice")
 	clients := filepath.Join(dir, "clients.json")
@@ -869,7 +869,7 @@ func TestX3UpClientNoDownHookAfterEarlyApplyFailure(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	addr := reserveAddr(t, phaseX3Base)
+	addr := reserveAddr(t, stateIdentityPortBase)
 	endCmd := make(chan string, 1)
 	exitClassServer(t, ctx, addr, clients, sk, endCmd)
 
@@ -904,7 +904,7 @@ func TestX3UpClientNoDownHookAfterEarlyApplyFailure(t *testing.T) {
 	}
 }
 
-// TestDownDistinguishesIpFailure is the U7 down bullet: a teardown command
+// TestDownDistinguishesIpFailure is the down-error bullet: a teardown command
 // that fails for a reason OTHER than a missing device must say so instead of
 // mislabelling every failure as "not present". The exit stays 0 either way,
 // per the down contract.
@@ -929,7 +929,7 @@ func TestDownDistinguishesIpFailure(t *testing.T) {
 	}
 }
 
-// TestUpServerUndoIncompleteExitsNonZero is the U7 undo bullet: when an undo
+// TestUpServerUndoIncompleteExitsNonZero is the undo-failure bullet: when an undo
 // command fails during teardown, `up` prints the counted line and exits
 // non-zero instead of reporting a clean run with a half-undone interface.
 func TestUpServerUndoIncompleteExitsNonZero(t *testing.T) {
@@ -940,7 +940,7 @@ func TestUpServerUndoIncompleteExitsNonZero(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	addr := reserveAddr(t, phaseQBase)
+	addr := reserveAddr(t, ifaceConfigPortBase)
 	sk := makeTestServerKey(t, dir)
 	confPath := writeUpServerConf(t, dir, addr, clients, sk.seedPath)
 	sc, err := LoadServerConf(confPath)
@@ -982,7 +982,7 @@ var (
 	errEPerm      = errors.New("netconf: ip exit=2: RTNETLINK answers: Operation not permitted")
 )
 
-// TestUndoFailureBenignClassifiesGoneDevice is the U7 follow-up classifier: the
+// TestUndoFailureBenignClassifiesGoneDevice is the benign-failure classifier: the
 // gone-device class is benign, everything else counts. "No such process" (a
 // route that is simply not there) and the missing-ip-binary error are pinned as
 // counted on purpose — the exemption is about the device being gone, not about
@@ -1013,7 +1013,7 @@ func TestUndoFailureBenignClassifiesGoneDevice(t *testing.T) {
 }
 
 // TestUndoTeardownGoneDeviceIsComplete pins undoTeardown on both halves of the
-// U7 rule: a walk whose only failures are gone-device neither prints nor sets an
+// benign/gone-device rule: a walk whose only failures are gone-device neither prints nor sets an
 // exit cause, while one real failure keeps the counted line and the cause, with
 // the benign ones named alongside it.
 func TestUndoTeardownGoneDeviceIsComplete(t *testing.T) {
@@ -1084,7 +1084,7 @@ func TestUpClientTeardownAfterDeviceGone(t *testing.T) {
 		installFakeTuns(t, newFakeTun("srv0"), newFakeTun("cli0"))
 		daemonCtx, daemonCancel := context.WithCancel(context.Background())
 		defer daemonCancel()
-		addr := reserveAddr(t, phaseQBase)
+		addr := reserveAddr(t, ifaceConfigPortBase)
 		sk := makeTestServerKey(t, dir)
 		daemonDone := startPacketDaemon(t, daemonCtx, addr, clients, []string{"--server-key-file", sk.seedPath}, &safeBuffer{})
 

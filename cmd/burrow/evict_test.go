@@ -2,25 +2,25 @@
 
 package main
 
-// evict_test.go is the Phase W lane W2 proof surface (SPEC-W AC-W2):
+// evict_test.go is the eviction-mechanism proof surface:
 //
-//	W2a — a session that authenticated on the pre-reload ring is evictable
-//	      from the moment auth passes (early registration + live-ring
+//	early registration — a session that authenticated on the pre-reload ring is
+//	      evictable from the moment auth passes (early registration + live-ring
 //	      re-check): paused pre-handshake connections consume no registry
 //	      slot, carry no tun_ip claim, and are ALL catchable; the re-check
 //	      judges (removed / rotated / retained) against the live ring, and an
 //	      eviction against a still-raw tracked conn closes the socket directly.
-//	W2b — replacing a retained id's public_key evicts the live session with
-//	      the sanctioned line `reason=key rotated` and releases its tun_ip so
-//	      a fresh session on the new key is assigned the same address in the
+//	key rotation — replacing a retained id's public_key evicts the live session
+//	      with the sanctioned line `reason=key rotated` and releases its tun_ip
+//	      so a fresh session on the new key is assigned the same address in the
 //	      same daemon lifetime; the removed-id line stays byte-identical (its
 //	      pins live in keyring_unix_test.go) and retained-and-unchanged
 //	      sessions are never touched.
-//	W2c — force-closes are dispatched: one victim parked on a stalled
-//	      transport (the B1 shape) neither delays the next victim's close nor
-//	      parks reloadKeyRing, and the blocked close still lands.
+//	dispatched force-closes — one victim parked on a stalled
+//	      transport (the backpressure shape) neither delays the next victim's
+//	      close nor parks reloadKeyRing, and the blocked close still lands.
 //
-// Ports come from the Phase W range (21000-21099, reserveAddr(t, phaseWBase)).
+// Ports come from the 21000-21099 range (reserveAddr(t, teardownRevocationPortBase)).
 
 import (
 	"context"
@@ -41,7 +41,7 @@ import (
 
 // parkedConn is a client that completed the auth exchange and stopped before
 // the tunnel handshake: the daemon-side handler is parked in Handshake, the
-// session is not yet admitted. This is exactly the REVIEW-W H1 window.
+// session is not yet admitted — exactly the window early registration closes.
 type parkedConn struct {
 	conn *tunnel.Conn
 }
@@ -70,11 +70,11 @@ func establishParked(t *testing.T, ctx context.Context, addr string, id testIden
 	return &parkedConn{conn: c}
 }
 
-// TestEvictPausedPreHandshakePacketSessions is the W2a end-to-end proof:
+// TestEvictPausedPreHandshakePacketSessions is the early-registration end-to-end proof:
 // three connections authenticate and pause before the tunnel handshake, the
 // ring then drops the client, and a SIGHUP evicts ALL THREE — which was
-// impossible before W2a, because the evictable registry only ever held
-// admitted sessions (REVIEW-W H1). While parked they hold no registry slot
+// impossible before the early registration, because the evictable registry only ever held
+// admitted sessions. While parked they hold no registry slot
 // (the status document shows no rows: registration for the packet plane
 // happens after the handshake) and they hold no tun_ip claim; after the
 // eviction the retained client still connects normally, proving the daemon
@@ -91,7 +91,7 @@ func TestEvictPausedPreHandshakePacketSessions(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	addr := reserveAddr(t, phaseWBase)
+	addr := reserveAddr(t, teardownRevocationPortBase)
 	sock := statusSocketPath(t, "evict-parked.sock")
 	dstderr := &safeBuffer{}
 	daemonDone := startPacketDaemon(t, ctx, addr, clients, []string{"--status-socket", sock}, dstderr)
@@ -170,13 +170,13 @@ func TestEvictPausedPreHandshakePacketSessions(t *testing.T) {
 	}
 }
 
-// TestEvictKeyRotationReassignsTunIP is the W2b end-to-end proof (D-W2,
-// REVIEW-W H16): replacing alice's public_key under the SAME id evicts her
+// TestEvictKeyRotationReassignsTunIP is the key-rotation end-to-end proof:
+// replacing alice's public_key under the SAME id evicts her
 // live session with the sanctioned `reason=key rotated` close line (the
 // removal line's shape, only the reason value differs), the rotated-out
 // client exits clean, bob's retained session is untouched, and alice's
 // tun_ip is immediately reassignable: a fresh session dialling on the NEW
-// key gets 10.77.0.2 in the same daemon lifetime (before W2b the thief's
+// key gets 10.77.0.2 in the same daemon lifetime (before the rotation rule the thief's
 // session kept both the tunnel and the address claim).
 func TestEvictKeyRotationReassignsTunIP(t *testing.T) {
 	fw := useFakeSignalWatcher(t)
@@ -193,7 +193,7 @@ func TestEvictKeyRotationReassignsTunIP(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	addr := reserveAddr(t, phaseWBase)
+	addr := reserveAddr(t, teardownRevocationPortBase)
 	sock := statusSocketPath(t, "evict-rotated.sock")
 	dstderr := &safeBuffer{}
 	daemonDone := startPacketDaemon(t, ctx, addr, clients, []string{"--status-socket", sock}, dstderr)
@@ -202,7 +202,7 @@ func TestEvictKeyRotationReassignsTunIP(t *testing.T) {
 	})
 
 	// alice dials for real on her old key; bob is the retained control.
-	// D-W3: like the V-era eviction test, these dials run unpinned via
+	// Like the eviction test above, these dials run unpinned via
 	// opt-out — this test asserts rotation eviction, not server identity.
 	startDial := func(id testIdentity, tunName string) (context.CancelFunc, <-chan error, *safeBuffer) {
 		dialCtx, dialCancel := context.WithCancel(context.Background())
@@ -250,8 +250,8 @@ func TestEvictKeyRotationReassignsTunIP(t *testing.T) {
 	})
 
 	// The rotated-out session ends on the pinned line shape with the new
-	// reason value — the V-era packet eviction pin with ONLY the reason
-	// changed (D-W2's sanctioned variant).
+	// reason value — the packet eviction pin with ONLY the reason
+	// changed (the sanctioned rotation variant).
 	rotatedLine := regexp.MustCompile(`(?m)^session=` + regexp.QuoteMeta(aliceID) +
 		` client=alice plane=packets sent=[0-9]+ recv=[0-9]+ dropped=[0-9]+ state=evicted rekeys=[0-9]+ duration=[0-9]+s reason=key rotated$`)
 	waitFor(t, 5*time.Second, "alice's rotated-key evicted close line", func() bool {
@@ -301,7 +301,7 @@ func TestEvictKeyRotationReassignsTunIP(t *testing.T) {
 }
 
 // blockingCloser is a tracked transport whose Close parks — the stalled-peer
-// shape from REVIEW-W B1 — until the test releases it.
+// shape — until the test releases it.
 type blockingCloser struct {
 	release    chan struct{}
 	closedOnce sync.Once
@@ -353,9 +353,9 @@ func (c *cancelFlag) firedNow() bool {
 	}
 }
 
-// w2TestRunner builds the hand-wired daemonRunner the white-box eviction
-// tests drive directly (same shape as the Phase T reload-concurrency test).
-func w2TestRunner(t *testing.T, ctx context.Context, ringPath string) *daemonRunner {
+// handWiredRunner builds the hand-wired daemonRunner the white-box eviction
+// tests drive directly (same shape as the reload-concurrency test).
+func handWiredRunner(t *testing.T, ctx context.Context, ringPath string) *daemonRunner {
 	t.Helper()
 	ring, err := auth.LoadKeyRing(ringPath)
 	if err != nil {
@@ -385,13 +385,13 @@ func identityPub(t *testing.T, id testIdentity) []byte {
 	return key
 }
 
-// TestEvictDispatchKeepsReloadPrompt is the W2c proof: two victims of one
-// reload — the first one's transport parks its Close (the B1 shape) — plus a
+// TestEvictDispatchKeepsReloadPrompt is the dispatch proof: two victims of one
+// reload — the first one's transport parks its Close (the stalled-peer shape) — plus a
 // retained client. The evicted second victim's transport must still be closed
 // promptly (<= ~1 s), reloadKeyRing must RETURN while the first victim is
 // still parked (the SIGHUP watcher goes back to Wait; a second SIGHUP is
 // processable), the retained client must never be touched, and the parked
-// close must still land when the peer is released. Before W2c the pass ran
+// close must still land when the peer is released. Before the dispatch rule the pass ran
 // forceCloseSession serially under reloadMu: victim two waited on victim one
 // and the second reload blocked forever.
 func TestEvictDispatchKeepsReloadPrompt(t *testing.T) {
@@ -403,7 +403,7 @@ func TestEvictDispatchKeepsReloadPrompt(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	r := w2TestRunner(t, ctx, clients)
+	r := handWiredRunner(t, ctx, clients)
 
 	// s1: alice's session on a parked transport; s2: alice's second session,
 	// closing fast; s3: bob's retained, unchanged session.
@@ -497,11 +497,11 @@ func TestEvictDispatchKeepsReloadPrompt(t *testing.T) {
 	})
 }
 
-// TestEvictRotationAndRecheckReasons is the W2b/W2a white-box matrix over the
+// TestEvictRotationAndRecheckReasons is the white-box matrix over the
 // eviction decision itself: under the new ring, a retained-unchanged session
 // is untouched, a same-id rotated-key session evicts with reason=key rotated,
 // a vanished id evicts with reason=key removed from ring, and the same three
-// verdicts come back from the W2a admission re-check. It also proves the
+// verdicts come back from the admission re-check. It also proves the
 // raw-conn case of forceCloseSession: an evicted session whose tracked
 // transport is still a raw net.Conn (mid-exchange or mid-handshake) has that
 // socket closed directly, which is what wakes a parked handshake.
@@ -527,8 +527,8 @@ func TestEvictRotationAndRecheckReasons(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	// The holder already presents the NEW generation: that is the state the
-	// W2a re-check observes for a session authenticated on the old snapshot.
-	r := w2TestRunner(t, ctx, v1)
+	// the admission re-check observes for a session authenticated on the old snapshot.
+	r := handWiredRunner(t, ctx, v1)
 	r.keyRing.replace(newRing, v2, sha256HexFile(t, v2))
 
 	// Live sessions authenticated against the v1 generation.
@@ -573,7 +573,7 @@ func TestEvictRotationAndRecheckReasons(t *testing.T) {
 		t.Errorf("evicted raw conn still open: read %d bytes, want a socket death", n)
 	}
 
-	// The same three verdicts from the W2a re-check, on fresh hooks. The
+	// The same three verdicts from the admission re-check, on fresh hooks. The
 	// retained one returns "" and acts on nothing.
 	ra := &cancelFlag{fired: make(chan struct{})}
 	rc := &cancelFlag{fired: make(chan struct{})}

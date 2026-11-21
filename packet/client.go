@@ -96,7 +96,7 @@ func ForwardClient(ctx context.Context, tunRW io.ReadWriter, st *Stream) error {
 	}
 	// closeResources closes both ends once so the other pump, if blocked in a
 	// Read, unblocks and returns. Close failures are collected and joined into
-	// the returned error instead of vanishing (U7).
+	// the returned error instead of vanishing.
 	var closeOnce sync.Once
 	var closeMu sync.Mutex
 	var closeErrs error
@@ -160,7 +160,7 @@ func ForwardClient(ctx context.Context, tunRW io.ReadWriter, st *Stream) error {
 	cerr := closeErrs
 	closeMu.Unlock()
 	// The pump outcome stays the primary cause (errors.Is still finds it);
-	// teardown close failures ride along instead of vanishing (U7).
+	// teardown close failures ride along instead of vanishing.
 	return errors.Join(err, cerr)
 }
 

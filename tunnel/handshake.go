@@ -1,7 +1,7 @@
 package tunnel
 
 // Handshake encoding/decoding: the key-confirmation exchange and its wire
-// helpers. Split out of conn.go unchanged (Phase W7a layout; behavior-neutral
+// helpers. Split out of conn.go unchanged (a layout split; behavior-neutral
 // moves). The lock-order rules that gate Handshake against frame I/O stay
 // documented on the Conn in conn.go.
 
@@ -37,7 +37,7 @@ func (c *Conn) Handshake() error {
 	defer c.writeMu.Unlock()
 
 	// A repeat Handshake on a session whose handshake already completed is a
-	// DEFINED no-op (L1-5, REVIEW-X-2026-11-19). The keys exist; running the
+	// DEFINED no-op. The keys exist; running the
 	// exchange a second time would put another name/nonce/MAC sequence on a
 	// stream the peer is already framing (and on a synchronous transport it
 	// parks the caller on writes nobody reads), while the locks it takes make

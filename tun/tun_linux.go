@@ -22,7 +22,7 @@ const (
 // Its value is architecture ABI: the asm-generic encoding _IOW('T', 202, int)
 // is 0x400454ca, but powerpc and MIPS encode the ioctl direction bits at the
 // opposite polarity, so their kernels expect 0x800454ca. The constant is
-// therefore defined per-target in tun_abi_linux_*.go (X5, L4-11);
+// therefore defined per-target in tun_abi_linux_*.go;
 // tun_abi_test.go pins the per-arch table against the kernel uapi values.
 
 // tunIfreq mirrors the kernel's struct tun_ifreq passed to TUNSETIFF. The kernel
@@ -40,7 +40,7 @@ type tunIfreq struct {
 // (and tests) can skip the round trip.
 //
 // The character device is opened O_CLOEXEC (no `ip`/hook child inherits the
-// plaintext packet device — M12) and O_NONBLOCK, then wrapped in an *os.File so
+// plaintext packet device) and O_NONBLOCK, then wrapped in an *os.File so
 // the runtime poller drives it: Read/Write block in Go (epoll), Close wakes a
 // blocked read, and the poller holds the fd for the life of an in-flight syscall
 // so Close cannot race it onto a recycled fd number.
@@ -63,7 +63,7 @@ func open(name string) (*Device, error) {
 		n++
 	}
 	openedName := string(req.Name[:n])
-	// X3 (L4-1): capture the identity of the link THIS open created while
+	// Capture the identity of the link THIS open created while
 	// the name is still unique. The TUNSETIFF reply leaves ifindex 0 for a
 	// freshly bound tun, so the index is resolved by name with SIOCGIFINDEX.
 	// A lookup failure is not fatal: it leaves ifindex 0 and
@@ -121,8 +121,8 @@ func (d *Device) Write(p []byte) (int, error) {
 }
 
 // Close destroys the interface: it deletes the link (RTM_DELLINK, bound to
-// this device's interface index when the identity was captured at open —
-// X3/L4-1, so a same-name replacement link meanwhile created by someone else
+// this device's interface index when the identity was captured at open,
+// so a same-name replacement link meanwhile created by someone else
 // is never deleted in its place), then closes every descriptor this device
 // holds (the pump fd, and the StopIO keeper if one exists). It is idempotent.
 //
@@ -131,7 +131,7 @@ func (d *Device) Write(p []byte) (int, error) {
 // "ip link del" teardown wg-quick uses) — and it also purges the kernel's read
 // queue. Closing the wrapped *os.File additionally wakes a Read parked in the Go
 // poller with os.ErrClosed (the device fd is non-blocking and owned by the
-// runtime poller since W6d), and the poller's fd reference means that wake cannot
+// runtime poller), and the poller's fd reference means that wake cannot
 // land on a recycled fd number: the fd is released only once any in-flight
 // syscall returns. After StopIO the pump fd is already gone and the wake has
 // already happened; Close then deletes the link the keeper was holding and
@@ -153,7 +153,7 @@ func (d *Device) Close() error {
 
 	// Best effort: a failed delete (permissions, device already gone) leaves
 	// the fd close below to at least release this process's reference. The
-	// failure is not swallowed (U7): it is joined with the fd-close results
+	// failure is not swallowed: it is joined with the fd-close results
 	// so every caller that closes the device learns the interface survived.
 	var errs []error
 	if dlErr := deleteLink(name, idx); dlErr != nil {
@@ -173,7 +173,7 @@ func (d *Device) Close() error {
 // Close — but keeps the network interface itself: the link is held by a
 // duplicate close-on-exec descriptor until Close runs or the process exits.
 // That window is what lets a lifecycle hook (--down-cmd) run against the live
-// interface before the device is destroyed (X3, L4-9/L3-16). StopIO then Close
+// interface before the device is destroyed. StopIO then Close
 // is a split of Close; a second StopIO is a no-op, Close after StopIO deletes
 // the link and releases the keeper, and an abnormal exit drops the keeper
 // (CLOEXEC, process death) so the nonpersistent interface still disappears
@@ -212,7 +212,7 @@ func (d *Device) StopIO() error {
 
 // dupCloexec duplicates fd with the close-on-exec flag set in one syscall
 // (F_DUPFD_CLOEXEC), so a hook child can never inherit the keeper even if it
-// forks before the flag could be set separately (the M12 inheritance rule
+// forks before the flag could be set separately (the inheritance rule
 // every burrow descriptor follows).
 func dupCloexec(fd int) (int, error) {
 	n, _, e := syscall.RawSyscall(syscall.SYS_FCNTL, uintptr(fd), uintptr(syscall.F_DUPFD_CLOEXEC), 0)
@@ -244,10 +244,10 @@ const (
 // netlinkAsk sends one request datagram over a short-lived NETLINK_ROUTE
 // socket and returns the first response datagram. SOCK_CLOEXEC so the socket,
 // like the device fd, is not inherited by any `ip`/hook child this process
-// forks (M12).
+// forks.
 //
 // All netlink message fields — nlmsghdr, rtattr, ifinfomsg — are encoded in
-// HOST byte order by the kernel ABI (X5, L4-11): binary.NativeEndian is
+// HOST byte order by the kernel ABI: binary.NativeEndian is
 // byte-identical to the historic LittleEndian on the little-endian developer
 // and production arches (amd64/arm64/386/arm/riscv64/loong64) and finally
 // correct on the big-endian ones (s390x, ppc64). This is kernel-facing
@@ -313,7 +313,7 @@ func buildLinkNameRequest(typ uint16, name string) []byte {
 // linkIndex resolves an interface name to its index with SIOCGIFINDEX over
 // an AF_INET datagram socket — the same primitive Go's own net package uses.
 // It runs right after the TUN bind, while the name is unique, and lets
-// Close delete the link by identity (X3, L4-1). Ioctls are answered from the
+// Close delete the link by identity. Ioctls are answered from the
 // process network namespace, so this is correct in every namespace a daemon
 // runs in. (RTM_GETLINK would work in theory, but this kernel — and this
 // kernel family — answer the request with a bare ACK or ENODEV instead of a

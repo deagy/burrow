@@ -1,7 +1,7 @@
-// Package packet is the Phase O packet data plane for burrow. It frames IP
+// Package packet is the packet data plane for burrow. It frames IP
 // packets over a byte stream (the tunnel.Conn does not preserve message
 // boundaries), demultiplexes server-side packets to clients by destination
-// address (IPv4 and, from Phase S, IPv6), and runs the client-side forwarder.
+// address (IPv4 and IPv6), and runs the client-side forwarder.
 // It is stdlib-only and never imports
 // the `tun`, `tunnel`, `auth`, or `daemon` packages: both transports are plain
 // io.ReadWriter values, so every test runs on net.Pipe and in-memory fakes.
@@ -47,7 +47,7 @@ type Stream struct {
 	mtu int
 	// sent, recv and dropped count framed packets. They are typed atomics so
 	// concurrent pumps can read them without the write lock, and so 64-bit
-	// atomic access stays safe on 32-bit builds (L4-2: raw int64 fields at
+	// atomic access stays safe on 32-bit builds (raw int64 fields at
 	// unaligned offsets panic under sync/atomic on 386/ARM; the align64
 	// guarantee for types containing atomic.Int64 lives in go.mod's go 1.19+
 	// directive).
@@ -131,7 +131,7 @@ func (s *Stream) ReadPacket(buf []byte) ([]byte, error) {
 	if _, err := io.ReadFull(s.rw, prefix[:]); err != nil {
 		// A clean EOF (peer closed with no bytes to read) ends the stream; a
 		// partial prefix is a truncated frame and treated as protocol error.
-		// The cause rides the error chain with %w (U3) — text unchanged — so
+		// The cause rides the error chain with %w — text unchanged — so
 		// callers can classify with errors.Is (tunnel.ErrTruncated,
 		// tunnel.ErrTransportClosed) instead of matching strings.
 		if err == io.EOF {

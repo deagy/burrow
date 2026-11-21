@@ -9,13 +9,13 @@ import (
 // ErrHybridMethod means a hybrid half does not carry the method its position
 // requires: the first half has to come from the QKD source and the second from
 // the PQC source. Halves that are swapped, or that came from somewhere else,
-// would put the wrong provenance on the record (W5d).
+// would put the wrong provenance on the record.
 var ErrHybridMethod = errors.New("seedlayer: hybrid seed has the wrong method for its position")
 
 // ErrHybridLength means a hybrid half is not exactly SeedLen bytes. Every
 // producer in this package normalizes to SeedLen, so a half of another length
 // means a normalization step was skipped rather than that the source is merely
-// generous (W5d).
+// generous.
 var ErrHybridLength = errors.New("seedlayer: hybrid seed is not exactly 32 bytes")
 
 // checkHybridHalf validates one half of a hybrid combination against what its
@@ -41,7 +41,7 @@ func checkHybridHalf(position string, want Method, seed *Seed) error {
 // provenance the record carries would be a lie. A half that is longer than
 // SeedLen is rejected rather than truncated, because every producer in this
 // package already normalizes to exactly SeedLen and a longer half means a step
-// was skipped (W5d). There is no silent downgrade to a single source. The halves
+// was skipped. There is no silent downgrade to a single source. The halves
 // are combined as one HKDF keying material, so the result is not merely one half
 // of the input.
 //
@@ -88,7 +88,7 @@ func HybridSeed(ctx context.Context, cfg HybridConfig, qkd *Seed, pqc *Seed) (*S
 	// material is this call's own copy of both halves, so it is the only buffer
 	// here that the package owns and may clear. The halves themselves belong to
 	// the caller, who zeroizes them; the key material a KME hands the seed layer
-	// is the client's buffer for the same reason (W5d).
+	// is the client's buffer for the same reason.
 	defer clear(material)
 	seedBytes, err := deriveBytes(cfg.Hash, material, info)
 	if err != nil {

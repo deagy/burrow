@@ -1,6 +1,6 @@
 package main
 
-// cancelconn_x6.go is the X6/L3-15 seam: bind cancellation to a CONNECTED
+// cancelconn.go is the cancellation seam: bind cancellation to a CONNECTED
 // socket, not just to the dial. DialContext and the pool dialers already
 // honor ctx while connecting, but once the socket exists the CLI's blocking
 // reads (the auth exchange, the status-document read) ignored cancellation

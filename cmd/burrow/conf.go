@@ -1,6 +1,6 @@
 package main
 
-// conf.go holds the Phase Q wg-quick-flavored INI conf parser for `burrow up`
+// conf.go holds the wg-quick-flavored INI conf parser for `burrow up`
 // and `burrow down`: a hand-rolled lexer, the two typed conf structs
 // (clientConf for a [Server] client, serverConf for a [Daemon] server), and
 // the validation that reuses the flag structs and validateLifecycle from
@@ -25,7 +25,7 @@ import (
 
 // maxConfBytes caps a conf file's size. The lexer reads the whole file, so
 // bound it so a pathological file cannot exhaust memory. 64 KiB covers every
-// key in the Phase Q tables many times over.
+// key in the conf tables many times over.
 const maxConfBytes = 64 * 1024
 
 // --- INI lexer-lite ---------------------------------------------------------
@@ -66,8 +66,8 @@ func newConfSections(sections []*iniSection) *confSections {
 	return &confSections{order: order, byName: m}
 }
 
-// get returns the section by name, matched case-insensitively. The spec pins
-// keys as case-insensitive and leaves sections unspecified; we extend the same
+// get returns the section by name, matched case-insensitively. The conf format
+// pins keys as case-insensitive and leaves sections unspecified; we extend the same
 // case-insensitivity to section names (operator-friendly, and wg-quick itself is
 // case-insensitive for section headers).
 func (c *confSections) get(name string) (*iniSection, bool) {
@@ -92,8 +92,7 @@ func (s *iniSection) get(key string) (iniKey, bool) {
 // This is the pathname-based entry used by the non-privileged flows (`down`
 // and the exported loaders). The privileged up/serve flow reads through
 // openConfSnapshot instead, which lexes the bytes of one open descriptor so
-// the governance verdict and the parsed bytes cannot name different files
-// (REVIEW-X L3-1).
+// the governance verdict and the parsed bytes cannot name different files.
 func parseINI(path string) ([]*iniSection, error) {
 	info, err := os.Stat(path)
 	if err != nil {
@@ -357,7 +356,7 @@ func parseDeviceAddress6(s string) (netip.Prefix, error) {
 // source line, whether the key was present, and a parse error (without the
 // file:line prefix, which the caller adds).
 //
-// Negative durations are refused (X6/L3-17-conf): every duration reachable
+// Negative durations are refused: every duration reachable
 // from a conf key has a flag equivalent whose validator rejects negatives
 // ("timeouts must be non-negative", "--shutdown-timeout must be
 // non-negative", the lifecycle durations), but time.ParseDuration accepts
@@ -398,10 +397,10 @@ type clientConf struct {
 	address        netip.Addr // [Interface].Address (zero if absent)
 	addressSet     bool
 	allowedIPs     []netip.Prefix // [Interface].AllowedIPs (nil if absent)
-	// The Phase S v6 surface. address6 (optional bare canonical IPv6) must
+	// The v6 surface. address6 (optional bare canonical IPv6) must
 	// equal the server-assigned tun6_ip when set; allowedIPs6 (optional CSV of
 	// strict IPv6 CIDRs, order preserved) is the v6 route set. Absent v6 keys
-	// reproduce the pre-Phase-S v4-only behavior exactly.
+	// reproduce the v4-only behavior exactly.
 	address6    netip.Addr // [Interface].Address6 (zero if absent)
 	address6Set bool
 	allowedIPs6 []netip.Prefix // [Interface].AllowedIPs6 (nil if absent)
@@ -451,26 +450,26 @@ var (
 		"clientkeyfile": true, "serverkeyfile": true, "tunqueue": true, "maxclients": true,
 		"shutdowntimeout": true, "rekeymax": true, "idletimeout": true, "statussocket": true,
 	}
-	// tunnelKeys is the shared [Tunnel] section key set (D-W1): transport knobs
+	// tunnelKeys is the shared [Tunnel] section key set: transport knobs
 	// that are identical on a client (dial) and a server (serve) conf. It holds
-	// WriteTimeout (D-W1) — the per-frame write deadline that --write-timeout
-	// already sets on the flag path, now reachable from conf — and Reconnect
-	// (SPEC-Y Y1), the client-side reconnect budget --reconnect feeds.
+	// WriteTimeout — the per-frame write deadline that --write-timeout
+	// already sets on the flag path, now reachable from conf — and Reconnect,
+	// the client-side reconnect budget --reconnect feeds.
 	tunnelKeys = map[string]bool{
 		"writetimeout": true,
 		"reconnect":    true,
 	}
 )
 
-// applyTunnelSection parses the optional shared [Tunnel] section into shared
-// (D-W1). It is absent in most confs, in which case WriteTimeout keeps its flag
+// applyTunnelSection parses the optional shared [Tunnel] section into shared.
+// It is absent in most confs, in which case WriteTimeout keeps its flag
 // default of 0 (disabled). When present, the unknown-key machine applies as to
 // any other section and WriteTimeout is parsed as a duration, the same value
-// --write-timeout feeds. The default stays 0: a bounded Close (W1a) removes the
+// --write-timeout feeds. The default stays 0: a bounded Close removes the
 // hang regardless, so a finite write deadline remains an explicit operator
 // choice, not a silent policy change.
 //
-// Reconnect (SPEC-Y Y1) is parsed as an integer in 0..reconnectBudgetMax, the
+// Reconnect is parsed as an integer in 0..reconnectBudgetMax, the
 // same bound and the same default (0 = off) --reconnect carries. It is a client
 // key: serverConfFromSections refuses it on a [Daemon] conf rather than accept
 // a knob the listening side would ignore.
@@ -512,7 +511,7 @@ func LoadClientConf(path string) (*clientConf, error) {
 }
 
 // clientConfFromSections validates an already-lexed client conf. The up path
-// drives it from the fd-bound snapshot (REVIEW-X L3-1); the exported loader's
+// drives it from the fd-bound snapshot; the exported loader's
 // behavior for other callers is unchanged.
 func clientConfFromSections(path string, sections []*iniSection) (*clientConf, error) {
 	cs := newConfSections(sections)
@@ -540,7 +539,7 @@ func clientConfFromSections(path string, sections []*iniSection) (*clientConf, e
 		tun:      &tunFlags{queue: 256},
 	}
 
-	// Optional shared [Tunnel] section (D-W1: WriteTimeout).
+	// Optional shared [Tunnel] section (WriteTimeout).
 	if err := applyTunnelSection(path, cs, cc.shared); err != nil {
 		return nil, err
 	}
@@ -714,7 +713,7 @@ func LoadServerConf(path string) (*serverConf, error) {
 }
 
 // serverConfFromSections validates an already-lexed server conf. The up path
-// drives it from the fd-bound snapshot (REVIEW-X L3-1); the exported loader's
+// drives it from the fd-bound snapshot; the exported loader's
 // behavior for other callers is unchanged.
 func serverConfFromSections(path string, sections []*iniSection) (*serverConf, error) {
 	cs := newConfSections(sections)
@@ -743,12 +742,12 @@ func serverConfFromSections(path string, sections []*iniSection) (*serverConf, e
 		daemon:   &daemonFlags{},
 	}
 
-	// Optional shared [Tunnel] section (D-W1: WriteTimeout).
+	// Optional shared [Tunnel] section (WriteTimeout).
 	if err := applyTunnelSection(path, cs, sc.shared); err != nil {
 		return nil, err
 	}
 	// Reconnect is a client key. The listening side is reconnected to, it never
-	// reconnects (SPEC-Y non-goals), so a [Daemon] conf that sets the key is
+	// reconnects, so a [Daemon] conf that sets the key is
 	// refused rather than accepted inert — the same stance serve takes against
 	// --status-socket without --daemon.
 	if sc.shared.reconnectSet {
@@ -956,12 +955,12 @@ func serverConfFromSections(path string, sections []*iniSection) (*serverConf, e
 }
 
 // ErrConfGovernance is the terminal refusal returned by auditConfGovernance
-// when a conf that configures root-run hooks is writable outside root (W6e,
-// ruling D-W4). It is a sentinel so the up path and its tests can name the
+// when a conf that configures root-run hooks is writable outside root.
+// It is a sentinel so the up path and its tests can name the
 // governance refusal apart from a parse error.
 var ErrConfGovernance = errors.New("conf writable outside root with hooks configured")
 
-// governanceFile is the governance view of one on-disk file (W6e, ruling D-W4).
+// governanceFile is the governance view of one on-disk file.
 type governanceFile struct {
 	path  string
 	mode  os.FileMode
@@ -975,7 +974,7 @@ type governanceFile struct {
 // governanceFromInfo derives the governance bits from already-obtained file
 // metadata — an fstat of the open conf descriptor, or an os.Stat of a secret
 // path. The bool reports whether the metadata carried what the ruling needs;
-// a false must be failed closed on by the caller (REVIEW-X L3-1), never
+// a false must be failed closed on by the caller, never
 // skipped as if it were compliant.
 func governanceFromInfo(path string, info os.FileInfo) (governanceFile, bool) {
 	owner, ok := fileOwnerUID(info)
@@ -994,7 +993,7 @@ func governanceFromInfo(path string, info os.FileInfo) (governanceFile, bool) {
 // pathname-based view, used for the secret files the audit only warns about
 // (their own reader reports an absent file) and for the compatibility wrapper
 // below. The privileged conf verdict does NOT come from here: it comes from
-// the conf snapshot's fstat (REVIEW-X L3-1). The check is written for the
+// the conf snapshot's fstat. The check is written for the
 // privileged case: burrow `up` runs UpCmd/DownCmd through /bin/sh -c as root,
 // so a conf writable by anyone but root is an execution grant a non-root user
 // could silently use to run code as root, and a group/other-readable secret
@@ -1015,7 +1014,7 @@ func inspectGovernanceFile(path string) (governanceFile, error) {
 // bytes were read and lexed from the same open descriptor the governance
 // metadata (mode/owner) was taken from, so a pathname swap, chmod, or delete
 // after the open cannot change what the privileged flow executes versus what
-// the ownership check saw (REVIEW-X L3-1: the pre-fix audit re-STATed the
+// the ownership check saw (the pre-fix audit re-STATed the
 // pathname after parsing and refused only when that later stat succeeded and
 // showed loose modes, so a stat failure passed and a swapped inode could run
 // root hooks uninspected).
@@ -1065,12 +1064,12 @@ func openConfSnapshot(path string) (*confSnapshot, error) {
 	return snap, nil
 }
 
-// auditConfSnapshot applies ruling D-W4 at the up/serve entry (NOT inside
+// auditConfSnapshot applies the governance ruling at the up/serve entry (NOT inside
 // LoadClientConf/LoadServerConf, which `down` also calls and which must not
 // refuse a teardown). The conf verdict comes from gov — the governance view
 // fstat'ed from the descriptor the parsed bytes were read from — never from a
 // later observation of the pathname. Metadata unavailable (govOK=false)
-// REFUSES a privileged caller (REVIEW-X L3-1: the pre-fix path-based audit
+// REFUSES a privileged caller (the pre-fix path-based audit
 // passed on a stat failure). It is pure of any writer: it returns the warning
 // lines (the caller routes them to its own locked writer) and a terminal
 // refusal error (the caller aborts startup), error last per Go convention.
@@ -1109,7 +1108,7 @@ func auditConfSnapshot(gov governanceFile, govOK, root, hasHooks bool, secretPat
 
 // auditConfGovernance is the pathname-based entry kept for tests and callers
 // that hold only a path: it stats the path once and delegates to the
-// snapshot core. A stat failure now yields the metadata REFUSAL (L3-1),
+// snapshot core. A stat failure now yields the metadata REFUSAL,
 // where the pre-fix audit passed.
 func auditConfGovernance(confPath string, root, hasHooks bool, secretPaths []string) (warnings []string, refusal error) {
 	gov, err := inspectGovernanceFile(confPath)

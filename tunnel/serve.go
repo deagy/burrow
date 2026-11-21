@@ -13,7 +13,7 @@ import (
 	"time"
 )
 
-// Accept-retry backoff bounds (U4). A transient accept failure (descriptor
+// Accept-retry backoff bounds. A transient accept failure (descriptor
 // exhaustion, a connection aborted between accept and handoff) is retried with
 // capped exponential backoff instead of ending the serve loop: one EMFILE
 // burst must not take the whole daemon down.
@@ -61,8 +61,8 @@ const maxServePoolSize = 16
 // is written.
 var ErrServePolicyRefused = errors.New("tunnel: serve policy refused")
 
-// refuseFixedSeedOTP rejects the one serve configuration L1-1
-// (REVIEW-X-2026-11-19) rules out: "otp" driven by a FIXED seed on a shared
+// refuseFixedSeedOTP rejects the one serve configuration the policy rules
+// out: "otp" driven by a FIXED seed on a shared
 // listener. otp is a stream cipher whose pads come from expanding the seed
 // alone — the handshake nonce never feeds the streams — so every session the
 // listener accepts starts the same directional pads at offset zero and two
@@ -181,7 +181,7 @@ func serveListeners(ctx context.Context, listeners []net.Listener, policyName st
 	defer stop()
 
 	// The handoff channel is UNBUFFERED so socket ownership is provable at
-	// every instant (W4d/H11): an accepted conn is either still owned by its
+	// every instant: an accepted conn is either still owned by its
 	// accept loop — whose send is guarded by ctx.Done and closes the conn on
 	// that branch — or it has been received here, where it goes to a session
 	// goroutine or is closed when the context is already done. A buffered

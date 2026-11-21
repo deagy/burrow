@@ -123,7 +123,7 @@ func TestPortPoolRejectsUnix(t *testing.T) {
 //     listener goroutine is still binding means a member that is not bound yet
 //     answers ECONNREFUSED. When the dial happened to try that member last the
 //     whole call failed — "connect: connection refused" at portpool_test.go:191
-//     in the U11 run. Retrying the dial is how the serve suite solves the same
+//     in an earlier run. Retrying the dial is how the serve suite solves the same
 //     problem (dialServeAddr), and a bind probe instead would race the pool's own
 //     bind, or be accepted by it and steal the session slot the test still wants.
 //   - A connection can also come back established and then die before the
@@ -589,8 +589,8 @@ func TestPortPoolDuplicateAddr(t *testing.T) {
 	_ = ln.Close()
 }
 
-// TestPoolDialOrderExactPermutation is the deterministic half of the SPEC-J
-// shuffle pin (W5a): with a scripted sequence of Fisher-Yates picks, the order
+// TestPoolDialOrderExactPermutation is the deterministic half of the
+// shuffle pin: with a scripted sequence of Fisher-Yates picks, the order
 // is exactly computable, so the expected permutation is pinned byte-for-byte
 // rather than sampled.
 //
@@ -695,7 +695,7 @@ func TestPoolDialOrderCoversEveryPermutation(t *testing.T) {
 	}
 }
 
-// TestPoolDialOrderShuffledDistribution is the statistical half of the SPEC-J
+// TestPoolDialOrderShuffledDistribution is the statistical half of the
 // shuffle pin: over the real crypto/rand source, the first choice stays
 // uniform (the existing pin) and the fallback order behind it does too.
 //
@@ -903,7 +903,7 @@ func awaitTotalAccepts(t *testing.T, listeners []*countingListener, want int, wa
 
 // TestDialPoolFallbackShuffledReachesLiveMember drives the framed pool dialer
 // over a three-member pool whose leading members are down, so the attempt has
-// to fall back from wherever the shuffle put the live member (W5a).
+// to fall back from wherever the shuffle put the live member.
 //
 // Each trial must succeed and must produce exactly one accepted connection on
 // the live member: one accept per dial is the at-most-once-per-member rule seen

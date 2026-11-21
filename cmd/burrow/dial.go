@@ -1,7 +1,7 @@
 package main
 
-// dial.go is the connecting side of the tunnel, split out of main.go by
-// U11 (file move only, same package): the v1 one-shot dial, the v2
+// dial.go is the connecting side of the tunnel, split out of main.go
+// (file move only, same package): the v1 one-shot dial, the v2
 // authenticated dial, and the client packet plane. clientIdentityLog and
 // formatNetinfoLine live here too because the flag-path dial is their
 // primary user and the conf-path `up` client (up.go) calls the same two
@@ -43,8 +43,8 @@ func clientIdentityLog(w io.Writer, sess *auth.Session) {
 //
 //	netinfo client=<id> ip=<a> prefix=<n|none> mtu=<n> ip6=<a|none> prefix6=<n|none>
 //
-// The two v4 fields are unchanged from Phase Q; the v6 fields were added by
-// Phase S and render "none" for a zero assignment / zero prefix, exactly like
+// The two v4 fields are unchanged; the v6 fields were added later
+// and render "none" for a zero assignment / zero prefix, exactly like
 // the prefix field already does for absent subnet guidance.
 func formatNetinfoLine(clientID string, rec netinfoRecord) string {
 	prefix := "none"
@@ -66,13 +66,13 @@ func formatNetinfoLine(clientID string, rec netinfoRecord) string {
 // dialAuth runs the v2 connecting side: raw dial, Ed25519/ML-KEM auth exchange,
 // then the existing tunnel handshake and stdio forwarding over the derived seed.
 //
-// reconnect is the SPEC-Y bounded-reconnect budget (--reconnect, 0 = off).
-// With it on, the session body runs inside the reconnect loop: an end the §Y2
+// reconnect is the bounded-reconnect budget (--reconnect, 0 = off).
+// With it on, the session body runs inside the reconnect loop: an end the
 // trigger table calls reconnectable tears the session down and re-establishes a
 // full fresh one (dial, auth, handshake, record, pumps) within the attempt
 // budget. With it off — the default — the loop runs exactly one session and
-// returns its error unchanged, byte-identically to every pre-Phase-Y run
-// (AC-Y1): the loop is consulted only after that session ends, and a disabled
+// returns its error unchanged, byte-identically to every run without the
+// feature: the loop is consulted only after that session ends, and a disabled
 // engine adds no line and changes no exit.
 func dialAuth(ctx context.Context, addr string, pool []string, dialTimeout time.Duration, policy, netName string, mtu int,
 	readTimeout, writeTimeout time.Duration, clientID, identityFile, serverKeyFile string, insecureUnpinned bool, authTimeout time.Duration, tf *tunFlags,
@@ -80,10 +80,10 @@ func dialAuth(ctx context.Context, addr string, pool []string, dialTimeout time.
 	packetMode := tf != nil && tf.name != ""
 	rp := newReconnectPolicy(reconnect, stderr)
 	loop := newReconnectLoop(ctx, rp, clientID, stderr)
-	// D-W3: an authenticated --tun client lets the server assign its addresses
+	// An authenticated --tun client lets the server assign its addresses
 	// and carries all of its traffic, so an unpinned --tun dial is refused:
 	// anyone on the path could pose as the server. --insecure-unpinned restores
-	// the pre-D-W3 behavior (one unpinned identity line). The stdio dial path
+	// the old behavior (one unpinned identity line). The stdio dial path
 	// (no --tun) is unchanged and stays unpinned when no pin is given.
 	if packetMode && serverKeyFile == "" && !insecureUnpinned {
 		return fmt.Errorf("burrow: --tun requires a pinned server identity: pass --server-key PATH, or --insecure-unpinned to dial without a pin")
@@ -95,7 +95,7 @@ func dialAuth(ctx context.Context, addr string, pool []string, dialTimeout time.
 	if len(identitySeed) != ed25519.SeedSize {
 		return fmt.Errorf("burrow: --identity-file must hold exactly %d bytes, got %d", ed25519.SeedSize, len(identitySeed))
 	}
-	// U9: the client's own identity, derived from this seed, is the key the
+	// The client's own identity, derived from this seed, is the key the
 	// server verifies against the ring. A degenerate identity (identity
 	// element / all-zero) accepts forged signatures, so it is refused here at
 	// load, before any session, rather than trusted at verify time.
@@ -113,8 +113,8 @@ func dialAuth(ctx context.Context, addr string, pool []string, dialTimeout time.
 	}
 
 	// Reconnect on, stdio plane: one goroutine owns stdin and hands chunks to
-	// each session's forwarder in turn (SPEC-Y §Y4). Reconnect off: nil, and
-	// the forwarder reads stdin directly like every pre-Phase-Y run.
+	// each session's forwarder in turn. Reconnect off: nil, and
+	// the forwarder reads stdin directly like every run without the feature.
 	var relay *stdioRelay
 	if !packetMode && rp.enabled() {
 		relay = newStdioRelay(stdin, stderr, clientID)
@@ -137,16 +137,17 @@ func dialAuth(ctx context.Context, addr string, pool []string, dialTimeout time.
 // dialAuthSession runs exactly one authenticated session — dial, auth, tunnel
 // handshake, network-info record, one plane of pumps — and reports how it ended
 // in the terms the reconnect trigger table reads. Every log line and error is
-// what the same code produced before Phase Y: the sessionOutcome records the
+// what the same code produced before the reconnect loop existed: the
+// sessionOutcome records the
 // stage as the steps run (rather than deriving it from error text), so no
-// message here is re-worded and every pre-Phase-Y exit and line survives.
+// message here is re-worded and every pre-existing exit and line survives.
 func dialAuthSession(loop *reconnectLoop, relay *stdioRelay, packetMode bool,
 	identitySeed, serverPublicKey []byte, ctx context.Context,
 	addr string, pool []string, dialTimeout time.Duration,
 	policy, netName string, mtu int, readTimeout, writeTimeout time.Duration,
 	clientID string, authTimeout time.Duration, tf *tunFlags, lf *lifecycleFlags,
 	stdin io.Reader, stdout, stderr io.Writer) (out sessionOutcome) {
-	// An operator signal outranks every other end observation (SPEC-Y G3):
+	// An operator signal outranks every other end observation:
 	// this path's process context is cancelled only by SIGINT/SIGTERM.
 	defer func() { out.signal = ctx.Err() != nil }()
 
@@ -184,7 +185,7 @@ func dialAuthSession(loop *reconnectLoop, relay *stdioRelay, packetMode bool,
 	}
 
 	out.stage = stageAuth
-	// X6/L3-15: bind cancellation to the raw socket for the FULL auth exchange.
+	// Bind cancellation to the raw socket for the FULL auth exchange.
 	// Before this, the cancellation-close was installed only after the tunnel
 	// handshake started, so a stalled or silent server left auth.ClientEstablish
 	// in its synchronous reads bounded only by --auth-timeout (which 0 disables),
@@ -219,7 +220,7 @@ func dialAuthSession(loop *reconnectLoop, relay *stdioRelay, packetMode bool,
 		out.err = err
 		return out
 	}
-	// The session's own close, in the same position the pre-Phase-Y
+	// The session's own close, in the same position the pre-reconnect
 	// function-level defer held: after the pumps and the end classification,
 	// once per session.
 	defer closeLogged(c, stderr)
@@ -278,7 +279,7 @@ func dialAuthSession(loop *reconnectLoop, relay *stdioRelay, packetMode bool,
 	// Read it before the lifecycle monitor and the packet forwarder start so
 	// the packet stream sees only framed packets. A decode error ends the dial.
 	// Reconnect: every session consumes the record its own server just wrote —
-	// the addresses of a rebuilt session always come from the NEW record (§Y5).
+	// the addresses of a rebuilt session always come from the NEW record.
 	var rec netinfoRecord
 	if packetMode {
 		out.stage = stageRecord
@@ -310,7 +311,7 @@ func dialAuthSession(loop *reconnectLoop, relay *stdioRelay, packetMode bool,
 	// stdin -> burrow: framed in <= mtu-byte chunks when mtu > 0, half-closing
 	// once stdin is drained so the peer's reader sees EOF promptly. With the
 	// relay (reconnect on) the forwarder reads a pipe the relay feeds and
-	// suspends between sessions (§Y4); without it, stdin directly (AC-Y1).
+	// suspends between sessions; without it, stdin directly.
 	var forwardErr error
 	forwardDone := make(chan struct{})
 	upSrc := stdin
@@ -342,10 +343,10 @@ func dialAuthSession(loop *reconnectLoop, relay *stdioRelay, packetMode bool,
 		// Reconnect on: the down pump runs on its own goroutine, and when it
 		// ends the session ends even while local stdin is still parked — that
 		// is what makes a truncated or cleanly-closed session end promptly
-		// enough to reconnect (§Y2/§Y4). The forwarder is released by detaching
+		// enough to reconnect. The forwarder is released by detaching
 		// the relay's pipe, NOT by cancelling the session: a lifecycle failure
 		// records its reason before its own cancel, so leaving the cancel to
-		// the lifecycle keeps completion's L3-4/L3-5 decision order — the
+		// the lifecycle keeps completion's decision order — the
 		// forwarder that published stays the truer witness, and a reason that
 		// exists still outranks the truncation the same teardown caused.
 		copyDone := make(chan error, 1)
@@ -361,10 +362,10 @@ func dialAuthSession(loop *reconnectLoop, relay *stdioRelay, packetMode bool,
 		_, copyErr = io.Copy(stdout, c)
 	}
 
-	// Phase V (D-V3): the lifecycle's own end reason and the client identity ride
+	// The lifecycle's own end reason and the client identity ride
 	// into the end classification, so a stdio session that died of truncation or
 	// a liveness/rekey failure exits non-zero even when a signal cancels it too.
-	// L3-4: the reason rides as a thunk so completion reads it after its wait
+	// The reason rides as a thunk so completion reads it after its wait
 	// wakes — a lifecycle failure recorded while the peer had already
 	// half-closed must still decide the exit, not just the log line.
 	out.err = completion(sctx, forwardDone, &forwardErr, copyErr, sess.ClientID, lc.Reason, stderr)
@@ -453,13 +454,13 @@ func dial(ctx context.Context, addr string, pool []string, dialTimeout time.Dura
 	// truncate in-flight writes and drop frames. A blocked local stdin must not
 	// keep the process alive after cancellation.
 	// A legacy stdio session has no client identity and no lifecycle, so it
-	// classifies on the transport end alone (Phase V, D-V3).
+	// classifies on the transport end alone.
 	return completion(ctx, forwardDone, &forwardErr, copyErr, "", nil, stderr)
 }
 
 // runPacketClient is the client packet plane: open the TUN, run --up-cmd, move
 // packets until the session ends, run --down-cmd, then close both ends. It
-// never touches stdin or stdout. The lifecycle carries the U3 end
+// never touches stdin or stdout. The lifecycle carries the end
 // classification (lifecycle reason vs truncation vs clean).
 func runPacketClient(ctx context.Context, c *tunnel.Conn, mtu int, tf *tunFlags, stderr io.Writer, clientID string, lc *clientLifecycle) error {
 	dev, err := openTunDevice(tf.name)
@@ -468,7 +469,7 @@ func runPacketClient(ctx context.Context, c *tunnel.Conn, mtu int, tf *tunFlags,
 	}
 	if tf.upCmd != "" {
 		if err := runHook(stderr, "up", tf.upCmd, dev.Name()); err != nil {
-			if cerr := dev.Close(); cerr != nil { // U7: log, never drop
+			if cerr := dev.Close(); cerr != nil { // log, never drop (idempotent re-close after ForwardClient)
 				_, _ = fmt.Fprintf(stderr, "burrow: tun close: err=%v\n", cerr)
 			}
 			return err
@@ -476,14 +477,14 @@ func runPacketClient(ctx context.Context, c *tunnel.Conn, mtu int, tf *tunFlags,
 	}
 	st := packet.NewStream(c)
 	st.SetMTU(mtu)
-	// X3 (L4-9): the forwarder's close stops packet I/O but keeps the link
+	// The forwarder's close stops packet I/O but keeps the link
 	// (ioStopCloser), so --down-cmd runs while the interface still exists and
 	// the device close below is the destroy.
 	ferr := packet.ForwardClient(ctx, ioStopCloser{dev}, st)
 	if tf.downCmd != "" {
 		_ = runHook(stderr, "down", tf.downCmd, dev.Name())
 	}
-	if cerr := dev.Close(); cerr != nil { // U7: log, never drop (idempotent re-close after ForwardClient)
+	if cerr := dev.Close(); cerr != nil { // log, never drop (idempotent re-close after ForwardClient)
 		_, _ = fmt.Fprintf(stderr, "burrow: tun close: err=%v\n", cerr)
 	}
 	closeLogged(c, stderr)

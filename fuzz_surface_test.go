@@ -1,12 +1,12 @@
 package expand
 
-// fuzz_surface_test.go (X7, finding L5-4, AC-X7) is the mechanism that makes
+// fuzz_surface_test.go is the mechanism that makes
 // the fuzz-count and corpus-size claims GENERATED rather than hand-written:
 // one test reads the Makefile, the tree, the committed seed corpora and the
-// two docs, and fails if any of the four disagree. AC-U14 established the
-// style (TestSIGHUPRegistrationSites pins the SIGHUP wiring claim the same
-// way); Phase W proved why: "four fuzz targets" was stated in four places,
-// the Makefile ran five, and the SPEC-era "385-file corpus" had drifted to
+// two docs, and fails if any of the four disagree. TestSIGHUPRegistrationSites
+// established the style (it pins the SIGHUP wiring claim the same way); the
+// drift this guards is real: "four fuzz targets" was stated in four places,
+// the Makefile ran five, and the documented "385-file corpus" had drifted to
 // 395 with nothing checking either.
 
 import (

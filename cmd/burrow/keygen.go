@@ -72,7 +72,7 @@ func newKeygenCommand(stderr io.Writer) *cobra.Command {
 //
 // The flags are validated before the first file is touched, so a mistyped
 // invocation never leaves a half-written key behind. The overwrite guard and
-// the destination-collision guard (REVIEW-X L2-7/L3-2) also run before
+// the destination-collision guard also run before
 // generation: a refused run replaces nothing and writes nothing.
 func runKeygen(opts *keygenOptions, stderr io.Writer) error {
 	if err := opts.validate(); err != nil {
@@ -126,7 +126,7 @@ type destination struct {
 }
 
 // refuseCollidingDestinations refuses a write plan in which two destinations
-// name the same file (REVIEW-X L3-2/L2-7): the same cleaned path, or, when both
+// name the same file: the same cleaned path, or, when both
 // exist, the same inode (a symlink or hardlink alias). Empty paths are not
 // destinations. The check must run before anything is generated, fetched, or
 // published, so a refusal never leaves a half-written key or a clobbered seed.

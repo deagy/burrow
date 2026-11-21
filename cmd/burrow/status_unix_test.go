@@ -13,7 +13,7 @@ import (
 	"testing"
 )
 
-// X3 (L3-13): status-socket ownership. Overlapping start/stop must never
+// Status-socket ownership. Overlapping start/stop must never
 // unlink a live socket:
 //
 //   - shutdown removes the path only while the path still names the
@@ -26,7 +26,7 @@ import (
 //   - a live listener still fails startup with the historic "already in
 //     use" line.
 
-func TestX3StatusShutdownNeverUnlinksReplacedSocket(t *testing.T) {
+func TestStatusShutdownNeverUnlinksReplacedSocket(t *testing.T) {
 	path := statusSocketPath(t, "x3swap.sock")
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -58,7 +58,7 @@ func TestX3StatusShutdownNeverUnlinksReplacedSocket(t *testing.T) {
 	}
 }
 
-func TestX3StatusStartupRefusesLockedSocket(t *testing.T) {
+func TestStatusStartupRefusesLockedSocket(t *testing.T) {
 	path := statusSocketPath(t, "x3lock.sock")
 	l, err := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
 	if err != nil {
@@ -119,7 +119,7 @@ func TestX3StatusStartupRefusesLockedSocket(t *testing.T) {
 	shutdown2()
 }
 
-func TestX3StatusLiveListenerStillAlreadyInUse(t *testing.T) {
+func TestStatusLiveListenerStillAlreadyInUse(t *testing.T) {
 	path := statusSocketPath(t, "x3live.sock")
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

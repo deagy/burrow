@@ -13,7 +13,7 @@ import (
 // to and read from the client's stream; Dropped counts packets the session
 // discarded (queue full, no route, non-IP, or oversized); Spoofed counts
 // uplink packets dropped because their source address was not one assigned to
-// the session (U8 source-address binding). Spoofed drops are not also counted
+// the session (source-address binding). Spoofed drops are not also counted
 // in Dropped.
 type Stats struct {
 	Sent    int64
@@ -33,12 +33,12 @@ type ServerOptions struct {
 	// loop ends on an error that is NOT the server's own teardown: the data
 	// plane is dead while the process still believes it is up, and only the
 	// caller can decide what that means (the daemon takes itself down with a
-	// non-zero exit; ruling D4). It is never called after Close, and never
+	// non-zero exit). It is never called after Close, and never
 	// called twice.
 	OnPlaneDeath func(err error)
 	// OnSpoofed, when non-nil, is called at most once per session the first
 	// time that session sends an uplink packet whose source address is not
-	// one of its assigned addresses (U8). The arguments are the client ID,
+	// one of its assigned addresses. The arguments are the client ID,
 	// the packet's claimed source, and the session's assigned address for
 	// that packet's family ("none" when the session has no address in that
 	// family). It is a notification for the operator log; the drop itself
@@ -58,7 +58,7 @@ type client struct {
 	ip  netip.Addr // assigned IPv4; always set, and the v4 table key
 	ip6 netip.Addr // assigned IPv6; zero when unset, and the v6 table key when set
 	// st is the client's stream. It is nil between Reserve and Activate
-	// (X1/L3-3: the claim exists before the pumps that consume the stream),
+	// (the claim exists before the pumps that consume the stream),
 	// and read by the pumps only once Activate has started them.
 	st    *Stream
 	queue chan []byte // bounded per-client send queue (server -> client)
@@ -68,12 +68,12 @@ type client struct {
 	// before retirement starts — so the final drain gives the packet a
 	// disposition — or sees retired and counts the drop itself, so every
 	// accepted push lands exactly one final disposition before the pumps
-	// exit (X1/L4-6). retired latches that state for the producers.
+	// exit. retired latches that state for the producers.
 	admitMu sync.Mutex
 	retired atomic.Bool
 	// sent, recv, dropped and spoofed are the session's packet counters,
 	// read by Stats and the close line while the pumps update them. Typed
-	// atomics keep 64-bit access safe on 32-bit builds (L4-2).
+	// atomics keep 64-bit access safe on 32-bit builds.
 	sent     atomic.Int64
 	recv     atomic.Int64
 	dropped  atomic.Int64
@@ -81,16 +81,16 @@ type client struct {
 	stop     chan struct{} // closed to stop the pumps
 	detached atomic.Bool   // set once by Detach/Close
 
-	// spoofLogged latches the one operator-log line per session for U8
+	// spoofLogged latches the one operator-log line per session for
 	// source-address binding: the first spoofed uplink is reported, the rest
 	// are only counted (the session's close line carries the total).
 	spoofLogged atomic.Bool
 
 	// done closes when the session is gone for good: the read pump ended (on
 	// any error, or a clean EOF), the downlink write pump hit a terminal
-	// stream-write failure (L4-3), or the session was detached. This is how a
+	// stream-write failure, or the session was detached. This is how a
 	// dead stream reaches the session's lifecycle owner NOW instead of
-	// leaving an active-but-undeliverable session behind (U6). endErr
+	// leaving an active-but-undeliverable session behind. endErr
 	// carries the first real reason, nil for clean ends.
 	done     chan struct{}
 	doneOnce sync.Once
@@ -98,7 +98,7 @@ type client struct {
 	endErr   error
 
 	// pumps tracks the session's two pumps so the reaper can drop the client
-	// from the server's live set exactly when both are gone (U6: Register
+	// from the server's live set exactly when both are gone (Register
 	// adds, session exit removes; the set no longer grows per reconnect).
 	pumps sync.WaitGroup
 }
@@ -135,15 +135,15 @@ func (ss *ServerSession) Stats() Stats {
 
 // Done returns a channel closed when this session ends for good: its stream
 // died (any read error, including a clean EOF), its downlink write failed
-// terminally (L4-3), or the session was detached. A daemon selects on it so a
+// terminally, or the session was detached. A daemon selects on it so a
 // dead stream retires the session immediately with its real reason instead of
-// letting it linger as active (U6).
+// letting it linger as active.
 func (ss *ServerSession) Done() <-chan struct{} { return ss.cl.done }
 
 // Err reports why the session's stream died: nil while it runs, nil for a
 // clean end-of-file, and the first read error or terminal downlink write
-// error otherwise (a protocol error, a closed transport, and so on). X1
-// (L4-3) added the write side: a stream-write failure that is not a
+// error otherwise (a protocol error, a closed transport, and so on). The
+// write side is covered too: a stream-write failure that is not a
 // packet-local validation drop ends the session and rides here.
 func (ss *ServerSession) Err() error {
 	c := ss.cl
@@ -157,7 +157,7 @@ func (ss *ServerSession) Err() error {
 // the completion point after which the session's counters are final. The
 // daemon takes its close-line snapshot behind a Wait so every accepted
 // queue push has reached its one disposition (sent or dropped) before the
-// line is written (X1/L4-6). It returns immediately for a reserved session
+// line is written. It returns immediately for a reserved session
 // that was never activated, as it has no pumps.
 func (ss *ServerSession) Wait() { ss.cl.pumps.Wait() }
 
@@ -168,7 +168,7 @@ func (ss *ServerSession) Wait() { ss.cl.pumps.Wait() }
 // makes the address immediately reusable by the next registration. It is
 // idempotent.
 //
-// X1 (L4-4) fixes the ordering the release depends on: the stop signal that
+// The release depends on a fixed ordering: the stop signal that
 // revokes the old reader's routing authority closes BEFORE the table claim
 // becomes reusable, so a reader paused mid-read sees its authority revoked
 // by the time the next generation can claim the address, and the read pump
@@ -201,7 +201,7 @@ type Server struct {
 	closed       atomic.Bool
 	// tunRecv, tunSent, tunDropped are server-wide counters for the shared TUN
 	// read goroutine (drops with no owning client). Typed atomics keep 64-bit
-	// access safe on 32-bit builds (L4-2).
+	// access safe on 32-bit builds.
 	tunRecv    atomic.Int64
 	tunSent    atomic.Int64
 	tunDropped atomic.Int64
@@ -250,7 +250,7 @@ func (s *Server) Stats() Stats {
 // on success the client's addresses are no longer registrable by anyone else.
 // Nothing flows until the session is Activated, and a reservation that
 // admission rejects is undone with Release — the reserve → decide → activate
-// lifecycle X1 (L3-3/L4-5) splits out of the old Register so the daemon's
+// lifecycle splits out of the old Register so the daemon's
 // admission decisions (registry cap, duplicate IP, stopping, eviction
 // re-check) all land before a single packet is forwarded. It returns
 // ErrDuplicate naming the colliding address when either address is already
@@ -368,7 +368,7 @@ func (ss *ServerSession) Release() {
 // Close stops every pump, drains queues, closes the shared TUN (if it is an
 // io.Closer), and waits for goroutines. It is idempotent. Close failures from
 // the client streams and the shared TUN are joined into the returned error
-// instead of vanishing (U7); a clean close still returns nil.
+// instead of vanishing; a clean close still returns nil.
 func (s *Server) Close() error {
 	if !s.closed.CompareAndSwap(false, true) {
 		return nil
@@ -390,7 +390,7 @@ func (s *Server) Close() error {
 		}
 		c.end(nil)
 		// Close the client stream so a read-pump blocked in ReadPacket returns.
-		// A reservation that never activated holds no stream (X1/L3-3): there
+		// A reservation that never activated holds no stream: there
 		// is nothing to interrupt and no pump joined the wait group.
 		if c.st != nil {
 			if err := c.st.Close(); err != nil {
@@ -421,7 +421,7 @@ func (s *Server) evict(c *client) {
 }
 
 // reap waits for the session's pumps to finish and then drops the client from
-// the server's live set. This is the U6 removal-symmetry point: Register adds
+// the server's live set. This is the removal-symmetry point: Register adds
 // every client to Server.all, and every path that ends a session — a dead
 // stream retiring on its own (readPump closing done), Detach, the lifecycle
 // monitor's eviction, and drain's force-close, all of which close the stream
@@ -455,7 +455,7 @@ func (s *Server) lookup6(ip6 netip.Addr) (*client, bool) {
 }
 
 // owns reports whether c still holds its address claims in both family
-// tables it was registered for (X1/L4-4): a session whose claim was evicted
+// tables it was registered for: a session whose claim was evicted
 // — detached and possibly reassigned to a newer generation — has lost its
 // authority to route, whatever its own copy of the addresses says.
 func (s *Server) owns(c *client) bool {
@@ -511,7 +511,7 @@ func (s *Server) destClient(pkt []byte) (owner *client, isIP bool) {
 //
 // The loop ends on any read error or empty read. When the server was not being
 // closed, that end is a PLANE DEATH: the shared TUN went away underneath a
-// running daemon (U5, ruling D4), so the failure is reported once through
+// running daemon, so the failure is reported once through
 // ServerOptions.OnPlaneDeath before the goroutine returns. An error that
 // follows Close is expected teardown and stays silent.
 func (s *Server) readTUN() {
@@ -544,12 +544,12 @@ func (s *Server) readTUN() {
 
 // push enqueues pkt for c without blocking; a full queue counts as a drop for c.
 // It serves both routes into a client's queue: the shared TUN read goroutine and
-// another client's readPump (W6a). The queue outlives the caller's buffer — both
-// loops reuse a single read buffer — so the enqueue takes an owned copy. (Phase P
-// found the aliasing this prevents: a queued packet was overwritten by the next
-// TUN read while writePump still referenced it.)
+// another client's readPump. The queue outlives the caller's buffer — both
+// loops reuse a single read buffer — so the enqueue takes an owned copy:
+// a queued packet must never be overwritten by the next TUN read while
+// writePump still references it.
 //
-// Admission is serialized against queue retirement (X1/L4-6): the stop check
+// Admission is serialized against queue retirement: the stop check
 // and the enqueue happen under the client's admission mutex, so a producer
 // that was pre-empted between checking stop and enqueuing cannot strand a
 // counted packet in a queue whose final drain already ran. Either the push
@@ -561,7 +561,7 @@ func (s *Server) push(c *client, pkt []byte) {
 	// Once the session's writer has retired its queue (detached, evicted, or
 	// drained closed), the queue nobody drains anymore: a packet pushed now
 	// is never delivered, so it counts as dropped, not as a server-side send
-	// into a queue with no reader (U6).
+	// into a queue with no reader.
 	c.admitMu.Lock()
 	defer c.admitMu.Unlock()
 	if c.retired.Load() {
@@ -581,7 +581,7 @@ func (s *Server) push(c *client, pkt []byte) {
 	}
 }
 
-// sourceBinding enforces U8 source-address binding on an uplink packet: the
+// sourceBinding enforces source-address binding on an uplink packet: the
 // packet's source must be one of the session's assigned addresses of the
 // packet's own family. It returns the claimed source and whether the packet is
 // bound to this session. A v6 packet on a session with no v6 assignment is a
@@ -629,10 +629,10 @@ func (c *client) assignedFor(pkt []byte) string {
 // uplink.
 // The destination is resolved in the table of the packet's own family. Non-IP
 // frames are counted drops. A packet whose source is not one of this session's
-// assigned addresses is dropped as spoofed (U8): counted per session, logged
+// assigned addresses is dropped as spoofed: counted per session, logged
 // once.
 //
-// Routing authority is bounded two ways (X1/L4-4): the pump stops routing at
+// Routing authority is bounded two ways: the pump stops routing at
 // once once the session is stopped (Detach closes stop before releasing the
 // claim, so a reader paused mid-read is quiesced by the time the address is
 // reusable), and an uplink additionally re-validates that this session still
@@ -645,7 +645,7 @@ func (c *client) readPump(s *Server) {
 	for {
 		pkt, err := c.st.ReadPacket(buf)
 		if err != nil {
-			// U6: the stream is finished — protocol error, closed transport,
+			// The stream is finished — protocol error, closed transport,
 			// or a clean EOF. Closing the session's done channel here is what
 			// makes the daemon retire the session NOW, with this error as its
 			// recorded reason, instead of holding it active until an unrelated
@@ -654,7 +654,7 @@ func (c *client) readPump(s *Server) {
 			return
 		}
 		c.recv.Add(1)
-		// L4-4: stop revokes routing authority before the claim becomes
+		// Stop revokes routing authority before the claim becomes
 		// reusable. The packet just consumed from the stream still gets its
 		// disposition (a drop) on the way out.
 		select {
@@ -668,7 +668,7 @@ func (c *client) readPump(s *Server) {
 			c.dropped.Add(1)
 			continue
 		}
-		// U8 source-address binding: drop a packet that claims an address the
+		// Source-address binding: drop a packet that claims an address the
 		// session was not assigned, count it, and warn the operator exactly
 		// once per session. The counter reaches the session's close line.
 		if src, bound := c.sourceBinding(pkt); !bound {
@@ -679,7 +679,7 @@ func (c *client) readPump(s *Server) {
 			continue
 		}
 		if other != nil && other != c {
-			// W6a (review M1): forward through the destination's bounded queue,
+			// Forward through the destination's bounded queue,
 			// exactly like the TUN path, instead of writing into its stream from
 			// inside this pump. A direct WritePacket takes the peer's stream
 			// lock and, with the default write timeout of 0, never returns while
@@ -710,7 +710,7 @@ func (c *client) readPump(s *Server) {
 // until stopped, then retires the queue: settles a final disposition for every
 // packet still queued and blocks no further admissions.
 //
-// Write failures split two ways (X1/L4-3). A packet-local validation failure
+// Write failures split two ways. A packet-local validation failure
 // (ErrTooLarge, ErrEmpty: this packet is not frameable) stays what it always
 // was — a counted drop of one packet, pump keeps running. Any other error is a
 // terminal stream-write failure: the downlink is dead (the tunnel Conn makes
@@ -745,7 +745,7 @@ func (c *client) writePump(s *Server) {
 // then drains everything already queued so every accepted push ends as a send
 // or a drop — never as a packet counted into a queue nobody reads. It runs
 // from writePump's exit paths only, so once the pump has returned the
-// session's counters are final (X1/L4-6).
+// session's counters are final.
 func (c *client) retire(s *Server) {
 	c.admitMu.Lock()
 	defer c.admitMu.Unlock()
@@ -755,11 +755,11 @@ func (c *client) retire(s *Server) {
 
 // drain settles every remaining queued packet, one at a time, until the queue
 // is empty: each packet gets exactly one disposition (a delivered send or a
-// counted drop) — the close line's conservation guarantee (X1/L4-6). Once a
+// counted drop) — the close line's conservation guarantee. Once a
 // write fails terminally (not a packet-local validation drop) the downlink is
 // dead, so the rest are counted as drops without further attempts: a dead
 // peer must neither strand packets behind it nor block the pump on writes
-// nobody will ever read (X1/L4-3).
+// nobody will ever read.
 func (c *client) drain(s *Server) {
 	dead := false
 	for {

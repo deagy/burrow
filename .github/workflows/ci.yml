@@ -1,4 +1,4 @@
-# Burrow CI (Phase U, U13 — decision D7; X7 gate truth, SPEC-X AC-X7).
+# Burrow CI.
 #
 # This workflow lives in the Go module directory and runs on the GitHub mirror
 # (`deagy/burrow`); the parent vault (`dw-sb`) stays CI-free, so the module
@@ -10,17 +10,17 @@
 #               root-gated tests skip here, with the reason logged)
 #   root-axis   the rooted trio (`cmd/burrow`, `tun`, `packet` under sudo)
 #               with BURROW_REQUIRE_ROOT=1, so the root axis FAILS when it
-#               did not run instead of skipping green (finding L5-3, ruling
-#               Q2 of 2026-11-19: non-execution must be red).
+#               did not run instead of skipping green: non-execution must be
+#               red.
 #
-# Root axis — why this shape (X7 / AC-X7, ruling Q2): the root-gated tests
-# self-skip when /dev/net/tun is absent (ENOENT, the U12 gate), so on a
+# Root axis — why this shape: the root-gated tests
+# self-skip when /dev/net/tun is absent (ENOENT), so on a
 # runner that cannot host the device the whole rooted axis is indistinguishable
 # from green. BURROW_REQUIRE_ROOT=1 converts every root-axis skip (tun open,
 # netns unshare) into a hard failure, so `root-axis` is red whenever the axis
 # did not actually execute — a runner that lost /dev/net/tun, the tun module,
 # or CAP_NET_ADMIN cannot silently retire the only real-`ip`/real-TUN/real-ICMP
-# coverage. A future self-hosted root-capable runner (deferred by the ruling)
+# coverage. A future self-hosted root-capable runner (deliberately deferred)
 # would change nothing here: it would only make the job pass.
 #
 # Required-check note (repo settings, outside this file): `root-axis` must be a
@@ -56,7 +56,7 @@ jobs:
         # `internal error in importing "internal/byteorder" … export data
         # version 5 is greater than maximum supported version 4` before it read
         # a single project file. 1.27.1 is the toolchain the local orchestrator
-        # gate runs (PHASE-WORKFLOW §3), so a lint-tool pin cannot expire just
+        # gate runs, so a lint-tool pin cannot expire just
         # because Go shipped a patch. Bumping this and bumping the lint pins
         # below are one edit; a newer Go that outruns staticcheck's reader
         # fails loudly here rather than silently drifting.
@@ -77,10 +77,10 @@ jobs:
       - name: go vet
         run: go vet ./...
 
-      - name: staticcheck + golangci-lint (X7, AC-X7)
+      - name: staticcheck + golangci-lint
         # The documented gate's static half (gofmt/vet/staticcheck/golangci
         # clean) previously ran in no job at all, which is how two live
-        # errcheck findings sat unnoticed at HEAD (finding L5-2). Versions are
+        # errcheck reports sat unnoticed at HEAD. Versions are
         # pinned here — the same versions the local gate runs — and CI calls
         # `make lint`, so the gate command list and this job are one text.
         run: |
@@ -89,7 +89,7 @@ jobs:
           echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
           make lint
 
-      - name: cross-build matrix (X5, AC-X5)
+      - name: cross-build matrix
         # Windows CLI build + test-file vet and the Linux ABI/alignment
         # targets (ppc64le, s390x, arm, 386). The tun ABI fixture
         # (tun/tun_abi_test.go) pins the per-target TUNSETIFF value and the
@@ -103,7 +103,7 @@ jobs:
       - name: make fuzz
         # `make fuzz` is invoked verbatim so CI tracks the Makefile, not a copy
         # of its command list. The fuzz target set is pinned against the docs
-        # by TestFuzzSurface (X7, finding L5-4) — this step, the Makefile,
+        # by TestFuzzSurface — this step, the Makefile,
         # README.md and PROJECT-OVERVIEW.md cannot silently disagree.
         run: make fuzz
 
@@ -132,9 +132,9 @@ jobs:
           sudo modprobe tun || true
           ls -l /dev/net/tun || echo "preflight: /dev/net/tun absent (rooted tests will fail, not skip)"
 
-      - name: rooted cmd/burrow + tun + packet with fail-on-not-run (X7, AC-X7)
-        # The exact house gate command (PHASE-WORKFLOW §3) plus
-        # BURROW_REQUIRE_ROOT=1: ENOENT — which the U12 gate would otherwise
+      - name: rooted cmd/burrow + tun + packet with fail-on-not-run
+        # The exact house gate command plus
+        # BURROW_REQUIRE_ROOT=1: ENOENT — which the rooted suite would otherwise
         # report as an honest skip — fails the job, because on this axis a
         # suite that silently never ran cannot report green.
         run: |

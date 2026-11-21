@@ -36,14 +36,14 @@ type seedSourceOptions struct {
 	kmeKey  string
 
 	// kmeSystemRoots is the explicit opt-in to verify the KME against the
-	// operating system trust store instead of a pinned CA (X6/L2-5). Without
+	// operating system trust store instead of a pinned CA. Without
 	// it, an https KME endpoint requires --kme-ca: an empty CA used to mean
 	// "system roots", letting an on-path attacker holding ANY system-CA cert
 	// for the KME hostname serve key material despite the docs saying the CA
 	// file pins the KME.
 	kmeSystemRoots bool
 
-	// insecureHTTP lets the QKD KME endpoint be cleartext http (U10). Off by
+	// insecureHTTP lets the QKD KME endpoint be cleartext http. Off by
 	// default: a cleartext key transport is refused by both the seed layer
 	// and the ETSI client unless this flag is set.
 	insecureHTTP bool
@@ -145,7 +145,7 @@ func runSeedSource(ctx context.Context, shared *tunnelFlags, opts *seedSourceOpt
 	if err := opts.validate(); err != nil {
 		return err
 	}
-	// L3-2/L2-7: --out and --evidence-file are both written, so neither may name
+	// --out and --evidence-file are both written, so neither may name
 	// a file this invocation reads (the ML-KEM key or ciphertext the seed is
 	// derived from) or the other one. Checked after flag validation and before
 	// the fetch, so a refusal neither reaches the key management entity nor
@@ -215,7 +215,7 @@ func (o *seedSourceOptions) destinations(evidenceFile string) []destination {
 	if evidenceFile != "" {
 		dests = append(dests, destination{label: "--evidence-file", path: evidenceFile})
 	}
-	// X6: the read-only KME TLS inputs join the collision set. They are never
+	// The read-only KME TLS inputs join the collision set. They are never
 	// written, but a --out or --evidence-file naming one of them would
 	// truncate the certificate or key the run depends on before it reads it
 	// back (same failure the ML-KEM inputs are guarded against).
@@ -285,7 +285,7 @@ func (o *seedSourceOptions) validateQKD() error {
 	if (o.kmeCert == "") != (o.kmeKey == "") {
 		return fmt.Errorf("burrow: --kme-cert and --kme-key must be given together")
 	}
-	// X6/L2-5: the system trust store is an explicit choice, not the default.
+	// The system trust store is an explicit choice, not the default.
 	// Combining the opt-in with a pinned CA is a contradiction the operator
 	// must resolve, not a precedence the CLI may guess.
 	if o.kmeSystemRoots && o.kmeCA != "" {
@@ -374,7 +374,7 @@ func (o *seedSourceOptions) qkdSeed(ctx context.Context, session *seedlayer.Sess
 	// The evidence record names the identity this side actually presented to
 	// the KME, which the client resolves from its client certificate: taking it
 	// from the client rather than from the flag keeps the record and the
-	// handshake honest about the same SAE (W5c).
+	// handshake honest about the same SAE.
 	cfg := o.qkdConfig()
 	if id := kme.LocalSAE(); id != "" {
 		cfg.SAEID = id
@@ -474,7 +474,7 @@ func writeEvidenceFile(path string, rec seedlayer.Record) error {
 // openEvidenceFile opens the shared evidence file for writing (truncate for
 // the seed-source record, append for the daemon's per-session records)
 // without ever following a trailing symlink and never against a non-regular
-// file (X6/L2-6): in a directory this process may write to, a planted
+// file: in a directory this process may write to, a planted
 // symlink used to let a root-run daemon append — or seed-source truncate —
 // some unrelated system file. O_NOFOLLOW fails the symlink open (ELOOP) and
 // the fstat refuses FIFOs, devices, and directories that open otherwise

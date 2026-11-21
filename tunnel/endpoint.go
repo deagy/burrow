@@ -1,7 +1,7 @@
 package tunnel
 
 // Single-endpoint listen/dial factories. Split out of conn.go unchanged
-// (Phase W7a layout; behavior-neutral moves).
+// (a layout split; behavior-neutral moves).
 
 import (
 	"context"

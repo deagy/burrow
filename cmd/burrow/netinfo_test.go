@@ -20,18 +20,18 @@ import (
 	"github.com/deagy/burrow/tunnel"
 )
 
-// netinfo_test.go is the Phase Q T-Q01 test slice (SPEC-Q.md "Test plan"):
+// netinfo_test.go is the network-info record test slice:
 // golden-byte codec, field rejections, EOF/truncation mapping, wire order
 // (record frame before every packet frame), the flag-path log line, and the
 // stdio plane's zero record bytes.
 
 // ---------------------------------------------------------------------------
-// Phase Q: test port allocation (SPEC-Q.md: range 20300-20399,
-// reserveAddr(t, phaseQBase) from helpers_test.go)
+// Test port allocation (range 20300-20399,
+// reserveAddr(t, ifaceConfigPortBase) from helpers_test.go)
 // ---------------------------------------------------------------------------
 
 // ---------------------------------------------------------------------------
-// Codec: golden bytes and field rejections (AC-Q2)
+// Codec: golden bytes and field rejections
 // ---------------------------------------------------------------------------
 
 // TestNetinfoCodec pins the exact 28-byte v2 wire form of known records (a
@@ -156,7 +156,7 @@ func TestNetinfoCodec(t *testing.T) {
 	}
 }
 
-// TestNetinfoRejectPaths pins every record-rejection rule from SPEC-Q.md's
+// TestNetinfoRejectPaths pins every record-rejection rule from the
 // protocol table, including the EOF-before-record and truncated-record
 // messages.
 func TestNetinfoRejectPaths(t *testing.T) {
@@ -186,7 +186,7 @@ func TestNetinfoRejectPaths(t *testing.T) {
 		}{
 			{
 				// The old 10-byte-era v1 record fails at the version
-				// check — no compat shim (SPEC-S.md settled decision).
+				// check — no compat shim.
 				name:   "old version 1 record rejected",
 				rec:    base(func(b []byte) { b[0] = 0x01 }),
 				wantIn: "unsupported version 1",
@@ -328,12 +328,12 @@ func TestNetinfoRejectPaths(t *testing.T) {
 		writeTunClients(t, clients, []testIdentity{alice}, []string{"10.77.0.2"})
 		installFakeTuns(t, newFakeTun("cli0"))
 
-		addr := reserveAddr(t, phaseQBase)
+		addr := reserveAddr(t, ifaceConfigPortBase)
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 		startNetinfoV2Server(t, ctx, addr, clients, 0, 1420, false)
 
-		// D-W3: this fixture server pins its own throwaway identity; the test
+		// This fixture server pins its own throwaway identity; the test
 		// asserts the EOF->"closed before assignment" mapping, so identity is
 		// orthogonal to the assertion and --insecure-unpinned is the right opt-out.
 		err := runContext(ctx, []string{"dial", "--addr", addr, "--net", "tcp",
@@ -350,7 +350,7 @@ func TestNetinfoRejectPaths(t *testing.T) {
 	t.Run("duplicate-ip rejection closes after the record", func(t *testing.T) {
 		// The daemon writes the record pre-Register, so the duplicate client
 		// receives the record and then a clean EOF: the dial exits without
-		// error while the daemon logs the rejection. (SPEC-Q.md's "pre-record"
+		// error while the daemon logs the rejection. (The "pre-record"
 		// parenthetical describes the EOF case; the shipped wiring places the
 		// record before Register, so the duplicate path lands after it.)
 		dir := t.TempDir()
@@ -361,7 +361,7 @@ func TestNetinfoRejectPaths(t *testing.T) {
 		srv, cli := newFakeTun("srv0"), newFakeTun("cli0")
 		installFakeTuns(t, srv, cli)
 
-		addr := reserveAddr(t, phaseQBase)
+		addr := reserveAddr(t, ifaceConfigPortBase)
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 		stderr := &safeBuffer{}
@@ -376,7 +376,7 @@ func TestNetinfoRejectPaths(t *testing.T) {
 			return strings.Contains(stderr.String(), "state=active")
 		})
 
-		// D-W3: a real netinfo-delivery e2e runs the primary pinned path
+		// A real netinfo-delivery e2e runs the primary pinned path
 		// (--server-key), and the pinned handshake is asserted to succeed.
 		cstderr := &safeBuffer{}
 		err = runContext(ctx, []string{"dial", "--addr", addr, "--net", "tcp",
@@ -402,7 +402,7 @@ func TestNetinfoRejectPaths(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// Wire order: the record frame precedes every packet frame (AC-Q2)
+// Wire order: the record frame precedes every packet frame
 // ---------------------------------------------------------------------------
 
 // TestNetinfoWireOrder asserts the record is the first framed payload the
@@ -417,7 +417,7 @@ func TestNetinfoWireOrder(t *testing.T) {
 		srv := newFakeTun("srv0")
 		installFakeTuns(t, srv)
 
-		addr := reserveAddr(t, phaseQBase)
+		addr := reserveAddr(t, ifaceConfigPortBase)
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 		stderr := &safeBuffer{}
@@ -487,7 +487,7 @@ func TestNetinfoWireOrder(t *testing.T) {
 		// pinned: the first downlink frame seals exactly the 28-byte record,
 		// the second seals the packet.
 		seed := bytes.Repeat([]byte{0x51}, 32)
-		addr := reserveAddr(t, phaseQBase)
+		addr := reserveAddr(t, ifaceConfigPortBase)
 		ln, err := net.Listen("tcp", addr)
 		if err != nil {
 			t.Fatalf("listen: %v", err)
@@ -626,7 +626,7 @@ func frameLens(frames [][]byte) []int {
 }
 
 // ---------------------------------------------------------------------------
-// Flag-path log line (AC-Q3)
+// Flag-path log line
 // ---------------------------------------------------------------------------
 
 // TestTunFlagPathLogsNetinfo pins the flag-path client log line
@@ -643,13 +643,13 @@ func TestTunFlagPathLogsNetinfo(t *testing.T) {
 		srv, cli := newFakeTun("srv0"), newFakeTun("cli0")
 		installFakeTuns(t, srv, cli)
 
-		addr := reserveAddr(t, phaseQBase)
+		addr := reserveAddr(t, ifaceConfigPortBase)
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 		dstderr := &safeBuffer{}
 		done := startPacketDaemon(t, ctx, addr, clients, []string{"--server-key-file", sk.seedPath}, dstderr)
 
-		// D-W3: a real flag-path netinfo e2e runs the primary pinned path.
+		// A real flag-path netinfo e2e runs the primary pinned path.
 		cstderr := &safeBuffer{}
 		cdone := make(chan error, 1)
 		go func() {
@@ -686,14 +686,14 @@ func TestTunFlagPathLogsNetinfo(t *testing.T) {
 		cli := newFakeTun("cli0")
 		installFakeTuns(t, cli)
 
-		addr := reserveAddr(t, phaseQBase)
+		addr := reserveAddr(t, ifaceConfigPortBase)
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 		// A v2 server that writes the record with prefix 24 (the conf-path
 		// shape) and then holds the session open.
 		startNetinfoV2Server(t, ctx, addr, clients, 24, 1420, true)
 
-		// D-W3: the fixture server pins its own throwaway identity; this test
+		// The fixture server pins its own throwaway identity; this test
 		// asserts the prefix-24 record renders as decimal, so identity is
 		// orthogonal to the assertion and --insecure-unpinned is the right opt-out.
 		cstderr := &safeBuffer{}
@@ -776,7 +776,7 @@ func startNetinfoV2Server(t *testing.T, ctx context.Context, addr, clientsPath s
 }
 
 // ---------------------------------------------------------------------------
-// Stdio plane: zero record bytes (AC-Q3)
+// Stdio plane: zero record bytes
 // ---------------------------------------------------------------------------
 
 // TestStdioNoNetinfoRecord asserts stdio-plane v2 sessions carry no record:
@@ -788,7 +788,7 @@ func TestStdioNoNetinfoRecord(t *testing.T) {
 	clients := filepath.Join(dir, "clients.json")
 	writeClientsFile(t, clients, alice)
 
-	addr := reserveAddr(t, phaseQBase)
+	addr := reserveAddr(t, ifaceConfigPortBase)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	stdout := &safeBuffer{}
@@ -825,11 +825,11 @@ func TestStdioNoNetinfoRecord(t *testing.T) {
 	}
 }
 
-// TestX1NetinfoRecordRefusesMTUOverflow pins the write-side 16-bit guard
-// (X1/L4-7): the record encoder refuses an out-of-range MTU instead of
+// TestNetinfoRecordRefusesMTUOverflow pins the write-side 16-bit guard:
+// the record encoder refuses an out-of-range MTU instead of
 // silently truncating it (65536 -> 0, 66956 -> 1420). The guard precedes any
 // I/O, so a nil Conn proves nothing was written for a rejected record.
-func TestX1NetinfoRecordRefusesMTUOverflow(t *testing.T) {
+func TestNetinfoRecordRefusesMTUOverflow(t *testing.T) {
 	ip := netip.MustParseAddr("10.77.0.2")
 	for _, mtu := range []int{0, 65536, 66956, 1 << 20} {
 		err := writeNetinfoRecord(nil, ip, netip.Addr{}, 0, 0, mtu)
@@ -842,11 +842,11 @@ func TestX1NetinfoRecordRefusesMTUOverflow(t *testing.T) {
 	}
 }
 
-// TestX1NetinfoV1RefusedBeforeWidth pins X1/L4-8: the decoder checks the
-// version byte FIRST, so a real 10-byte v1 record (the Phase Q width) is
+// TestNetinfoV1RefusedBeforeWidth pins the version-first check: the decoder checks the
+// version byte FIRST, so a real 10-byte v1 record (the original width) is
 // refused as soon as its first byte is in hand. The pre-fix reader wanted all
 // 28 bytes up front and hung whenever the v1 writer kept the connection open.
-func TestX1NetinfoV1RefusedBeforeWidth(t *testing.T) {
+func TestNetinfoV1RefusedBeforeWidth(t *testing.T) {
 	for _, version := range []byte{0x00, 0x01, 0x03} {
 		version := version
 		t.Run(versionName(version), func(t *testing.T) {
@@ -868,7 +868,7 @@ func TestX1NetinfoV1RefusedBeforeWidth(t *testing.T) {
 					t.Fatalf("decodeNetinfo err = %v, want an unsupported-version refusal", err)
 				}
 			case <-time.After(2 * time.Second):
-				t.Fatal("decoder waited for the 28-byte width before refusing the version (the L4-8 hang)")
+				t.Fatal("decoder waited for the 28-byte width before refusing the version (the pre-fix hang)")
 			}
 		})
 	}
@@ -879,7 +879,7 @@ func versionName(v byte) string {
 	case 0:
 		return "version 0"
 	case 1:
-		return "version 1 (Phase Q width)"
+		return "version 1 (original width)"
 	default:
 		return "future version"
 	}

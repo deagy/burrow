@@ -7,9 +7,9 @@ import (
 )
 
 // FuzzExpand exercises Expand and ExpandWithInfo across arbitrary seeds and
-// small lengths. X7 (finding L5-5) replaced the determinism-only oracle,
-// which passed on any input class where Expand merely errored (both calls
-// returned (nil, err) and compared equal), with the accepted contract:
+// small lengths. The determinism-only oracle was replaced with the accepted
+// contract, because it passed on any input class where Expand merely errored
+// (both calls returned (nil, err) and compared equal):
 //
 //   - a non-empty seed must succeed (outside FIPS 140-only mode, where a
 //     short seed is the one sanctioned ErrShortSeed skip) and return exactly

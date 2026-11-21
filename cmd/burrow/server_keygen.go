@@ -79,7 +79,7 @@ func runServerKeygen(opts *serverKeygenOptions, stderr io.Writer) error {
 	}
 	publicPath := opts.publicPath()
 
-	// L3-2: the seed and the public key must land in two different files. Left
+	// The seed and the public key must land in two different files. Left
 	// unchecked, --force let the public write replace the seed that was just
 	// published, so server.key ended up holding 32 public bytes at 0644 that
 	// the daemon then accepted as its private seed. The check runs before the
@@ -114,7 +114,7 @@ func runServerKeygen(opts *serverKeygenOptions, stderr io.Writer) error {
 	}
 	privateKey := ed25519.NewKeyFromSeed(seed)
 	publicKey := privateKey.Public().(ed25519.PublicKey)
-	// U9: a degenerate generated key (astronomically unlikely, but intake
+	// A degenerate generated key (astronomically unlikely, but intake
 	// policy is intake policy) never leaves the generator.
 	if err := auth.ValidatePublicKey(publicKey); err != nil {
 		return fmt.Errorf("burrow: generated server key: %w", err)
@@ -126,7 +126,7 @@ func runServerKeygen(opts *serverKeygenOptions, stderr io.Writer) error {
 	// --force (the preflight above is the friendly refusal; the helper's
 	// refuse-if-exists closes the check-to-write race).
 	//
-	// X6 (residual L3-2): the private target is staged first so a failure on
+	// The private target is staged first so a failure on
 	// the second publish cannot leave the new seed beside the stale public
 	// key — restore() puts the pair back before the error is returned.
 	staged, err := stageFile(opts.out, 0o600)
@@ -161,7 +161,7 @@ func loadServerKeySeed(path string) (seed []byte, pub []byte, err error) {
 	privateKey := ed25519.NewKeyFromSeed(seed)
 	pub = make([]byte, ed25519.PublicKeySize)
 	copy(pub, privateKey.Public().(ed25519.PublicKey))
-	// U9: the derived identity is what the world pins and verifies; a seed
+	// The derived identity is what the world pins and verifies; a seed
 	// that derives a degenerate key is refused here, before any session.
 	if err := auth.ValidatePublicKey(ed25519.PublicKey(pub)); err != nil {
 		return nil, nil, fmt.Errorf("server key file %s: %w", path, err)
@@ -180,7 +180,7 @@ func loadServerPublicKey(path string) ([]byte, error) {
 	if len(pub) != ed25519.PublicKeySize {
 		return nil, fmt.Errorf("server public key file %s: expected %d bytes, got %d", path, ed25519.PublicKeySize, len(pub))
 	}
-	// U9: the pinned server key is the client's trust anchor; the identity
+	// The pinned server key is the client's trust anchor; the identity
 	// element under it accepts any signature, so a pinned degenerate key is
 	// refused at load.
 	if err := auth.ValidatePublicKey(ed25519.PublicKey(pub)); err != nil {

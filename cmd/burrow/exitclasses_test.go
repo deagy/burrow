@@ -17,14 +17,14 @@ import (
 	"github.com/deagy/burrow/tunnel"
 )
 
-// exitclasses_test.go holds the U3 exit-code contract: the table test mapping
+// exitclasses_test.go holds the exit-code contract: the table test mapping
 // each client session-end class to its exit outcome, and the end-to-end proof
 // on the conf-path (up) client that each class exits as documented in
 // USAGE.md "Key rotation and liveness": clean ⇒ 0, lifecycle-cancelled ⇒
 // non-zero naming the reason, transport truncation ⇒ non-zero with
 // state=truncated.
 
-// TestClientSessionEndClasses is the U3 table: every end class maps to its
+// TestClientSessionEndClasses is the end-class table: every end class maps to its
 // documented exit outcome (nil error ⇒ exit 0; non-nil ⇒ non-zero).
 func TestClientSessionEndClasses(t *testing.T) {
 	canceledCtx := context.Canceled
@@ -40,7 +40,7 @@ func TestClientSessionEndClasses(t *testing.T) {
 		fmt.Errorf("%w: length prefix: %w", packet.ErrProtocol, tunnel.ErrTransportClosed),
 		fmt.Errorf("packet: close stream: %w", tunnel.ErrTransportClosed),
 	)
-	// The two independent failures L3-5 is about: a local input that stopped
+	// The two independent failures the split is about: a local input that stopped
 	// working and a stdout write that could not be made. Neither is produced by
 	// teardown, so neither may vanish because a signal closed the transport
 	// afterwards.
@@ -63,14 +63,14 @@ func TestClientSessionEndClasses(t *testing.T) {
 		{name: "truncation racing a cancel", ferr: truncated, ctxErr: canceledCtx, contains: "state=truncated"},
 		{name: "lifecycle reason outranks a racing truncation", reason: "rekey-failed", ferr: truncated, contains: "rekey-failed"},
 		{name: "unclassified forwarder error", ferr: packet.ErrProtocol, contains: "protocol violation"},
-		// V7: the teardown races the classification, so the ctx.Err() sample
+		// The teardown races the classification, so the ctx.Err() sample
 		// taken there can still read nil even though the cancel caused the
 		// close. The self-caused end must classify clean either way — this is
 		// the exact captured state of the pre-fix flake.
 		{name: "self-caused close with the cancel not yet observable", ferr: transportClosed, wantNil: true},
 		{name: "protocol error whose only cause is our own close", ctxErr: canceledCtx, ferr: fmt.Errorf("%w: length prefix: %w", packet.ErrProtocol, tunnel.ErrTransportClosed), wantNil: true},
 		{name: "packet teardown close with the cancel not yet observable", ferr: packetTeardown, wantNil: true},
-		// L3-5 (REVIEW-X): a failure the session published on its own — a local
+		// A failure the session published on its own — a local
 		// input that stopped working, a stdout write that could not be made —
 		// survives a cancellation that merely arrives afterwards, and it
 		// survives being joined with a teardown component in the same chain.
@@ -111,7 +111,7 @@ func TestClientSessionEndClasses(t *testing.T) {
 		})
 	}
 
-	// The truncation class logs its own state line, U1's field vocabulary.
+	// The truncation class logs its own state line, from the pinned field vocabulary.
 	stderr := &safeBuffer{}
 	_ = clientSessionEnd("alice", "", nil, truncated, stderr)
 	if !strings.Contains(stderr.String(), "client=alice state=truncated\n") {
@@ -142,7 +142,7 @@ func TestReadPacketRidesTheCause(t *testing.T) {
 	}
 }
 
-// exitClassServer is the U3 end-class trigger: it completes auth and the
+// exitClassServer is the end-class trigger: it completes auth and the
 // tunnel handshake, sends the netinfo record, then holds the session silent
 // (burrow-layer dead, TCP alive) until the test names the end mode.
 func exitClassServer(t *testing.T, ctx context.Context, addr, clientsPath string, sk testServerKey, endCmd <-chan string) {
@@ -222,7 +222,7 @@ func TestUpClientExitClasses(t *testing.T) {
 
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
-			addr := reserveAddr(t, phaseUBase)
+			addr := reserveAddr(t, lifecyclePortBase)
 			endCmd := make(chan string, 1)
 			exitClassServer(t, ctx, addr, clients, sk, endCmd)
 
@@ -280,9 +280,9 @@ func errString(err error) string {
 	return err.Error()
 }
 
-// This section is the Phase V exit-code contract for the one-shot stdio
-// paths (SPEC-V ruling D-V3, AC-V2): a cancellation must not erase a session
-// end that already happened. The stdio paths share the U3 classifier with the
+// This section is the exit-code contract for the one-shot stdio
+// paths: a cancellation must not erase a session
+// end that already happened. The stdio paths share the classifier with the
 // packet plane, so the three documented classes hold on every plane: a
 // transport truncation exits non-zero with state=truncated, a lifecycle reason
 // exits non-zero naming that reason, and a clean signal stop still exits 0 with
@@ -290,9 +290,9 @@ func errString(err error) string {
 //
 // The scenario that motivated the ruling is the first subtest: the peer's raw
 // transport dies with no authenticated EOF frame, and a signal arrives after.
-// Before D-V3 the dial exited 0, hiding a dead tunnel from a supervisor.
+// Before the fix the dial exited 0, hiding a dead tunnel from a supervisor.
 //
-// Ports come from the Phase V range (20900-20999).
+// Ports come from the 20900-20999 range.
 
 // stdioExitServer is the stdio twin of exitClassServer: it authenticates one
 // client on the stdio plane (no network-info record), completes the tunnel
@@ -355,17 +355,17 @@ func TestStdioDialExitClasses(t *testing.T) {
 		name       string
 		end        string // "eof" | "truncate" | "" (keep the peer silent)
 		lifecycle  bool   // drive a real liveness timeout instead of a signal
-		observeEnd bool   // gate on the reported end instead of sleeping (L5-8)
+		observeEnd bool   // gate on the reported end instead of sleeping
 		wantNil    bool
 		contains   string // required substring of the exit error
 	}{
 		{name: "truncated then signal stop", end: "truncate", contains: "state=truncated"},
-		// L5-8 (PHASE-WORKFLOW §4b): the sleep above is a mitigation, not a
+		// The sleep above is a mitigation, not a
 		// gate — "the truncation already happened" rests on a timer. This
 		// subtest removes every timing assumption: the peer transport dies
 		// and the LOCAL INPUT ends (pipe close) instead of a signal, so by
 		// the time the run can retire at all, both facts are certain — and
-		// the pinned classifier (X2/L3-10: an end that happened wins over
+		// the pinned classifier (an end that happened wins over
 		// the local retirement) must name state=truncated. Exit 0 here can
 		// only mean the classifier lost, never that the timer lost.
 		{name: "truncated, local input ends (no signal)", end: "truncate", observeEnd: true, contains: "state=truncated"},
@@ -382,7 +382,7 @@ func TestStdioDialExitClasses(t *testing.T) {
 
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
-			addr := reserveAddr(t, phaseVBase)
+			addr := reserveAddr(t, handshakeStdioPortBase)
 			endCmd := make(chan string, 1)
 			stdioExitServer(t, ctx, addr, clients, sk, endCmd)
 
@@ -398,7 +398,7 @@ func TestStdioDialExitClasses(t *testing.T) {
 			stdin := daemonStdin(ctx)
 			var stdinEOF *io.PipeWriter
 			if tc.observeEnd {
-				// L5-8: controllable local input — closing it retires the
+				// Controllable local input — closing it retires the
 				// process in place of a signal, with no timer involved.
 				var pr *io.PipeReader
 				pr, stdinEOF = io.Pipe()
@@ -422,7 +422,7 @@ func TestStdioDialExitClasses(t *testing.T) {
 					// input ends, each a definite fact (kernel-visible socket
 					// death; pipe EOF). Whichever the process notices first,
 					// both ends are certainly ended by the time it can run its
-					// classifier at all, and the pinned priority (X2/L3-10)
+					// classifier at all, and the pinned priority
 					// makes it name the truncation — exit 0 here is a real
 					// bug, not a timing accident, so the strongest assertion
 					// in this file no longer rests on a sleep.
@@ -468,7 +468,7 @@ func TestStdioDialExitClasses(t *testing.T) {
 				t.Errorf("dial exit = %v, want it to name %q", exit, tc.contains)
 			}
 			if tc.end == "truncate" {
-				// The truncation class carries its own state line (U1 field
+				// The truncation class carries its own state line (the field
 				// vocabulary), naming the authenticated identity.
 				if !strings.Contains(stderr.String(), "client=alice state=truncated\n") {
 					t.Errorf("truncation state line missing:\n%s", stderr.String())
@@ -482,14 +482,14 @@ func TestStdioDialExitClasses(t *testing.T) {
 }
 
 // TestStdioServeTruncationSurvivesCancel covers the other one-shot side named
-// by AC-V2: a legacy (shared-seed, unauthenticated) `serve` whose peer's raw
+// here: a legacy (shared-seed, unauthenticated) `serve` whose peer's raw
 // transport dies exits non-zero for the cancel. With no client identity the
 // session carries no standalone `client=` state line — its exit error is the
 // report.
 func TestStdioServeTruncationSurvivesCancel(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	addr := reserveAddr(t, phaseVBase)
+	addr := reserveAddr(t, handshakeStdioPortBase)
 
 	stderr := &safeBuffer{}
 	done := make(chan error, 1)
@@ -552,7 +552,7 @@ func TestStdioServeTruncationSurvivesCancel(t *testing.T) {
 	}
 }
 
-// TestStdioDialLifecycleFailureAfterPeerHalfClose is the L3-4 proof. The peer
+// TestStdioDialLifecycleFailureAfterPeerHalfClose is the late-lifecycle-reason proof. The peer
 // half-closes first — an authenticated EOF frame, socket left open — so the
 // client's copy direction is finished while its own stdin is still open. The
 // failure that ends the session is recorded later, while completion is still
@@ -574,7 +574,7 @@ func TestStdioDialLifecycleFailureAfterPeerHalfClose(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	addr := reserveAddr(t, phaseVBase)
+	addr := reserveAddr(t, handshakeStdioPortBase)
 	endCmd := make(chan string, 1)
 	stdioExitServer(t, ctx, addr, clients, sk, endCmd)
 

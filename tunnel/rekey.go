@@ -1,6 +1,6 @@
 package tunnel
 
-// In-session rekey and keepalive (Phase P). Four control opcodes ride the
+// In-session rekey and keepalive. Four control opcodes ride the
 // existing frame codec: 0x02 rekey (sealed payload with a subtype byte),
 // 0x03 rekey-ask, 0x04 ping, 0x05 pong (the latter three seal an empty
 // plaintext exactly like the EOF frame, so the authenticated header plus the
@@ -22,7 +22,7 @@ package tunnel
 // (initiator: REPLY; responder: CONFIRM). Wire order per direction is
 // therefore [old frames][rekey frames][new frames] with no interleaving.
 //
-// Lock model (Phase W4e/W4h). The package enforces ONE order for every
+// Lock model. The package enforces ONE order for every
 // acquirer — handshakeMu → readMu → writeMu — and Read/Write/CloseWrite do
 // their brief handshakeMu admission handoff strictly before taking their
 // direction lock, so no data operation ever holds a direction lock while
@@ -34,13 +34,13 @@ package tunnel
 // handshake completed, so the only handshakeMu holder never contends for
 // writeMu against an exchange. Epoch publication
 // and the per-direction key-window reset ride the SAME rekeyMu critical
-// section, reset first (W4h): an observer that acquires rekeyMu and sees the
+// section, reset first: an observer that acquires rekeyMu and sees the
 // new KeyEpoch necessarily sees the fresh counters too. statsMu is a leaf —
 // nothing takes another lock under it — so nesting it under rekeyMu cannot
 // invert any order.
 //
 // One exchange is in flight per Conn, reserved under rekeyMu BEFORE the slow
-// ML-KEM key generation (W4b), and its staged secrets — including the derived
+// ML-KEM key generation, and its staged secrets — including the derived
 // proof key — have exactly one owner: whoever marks the exchange done under
 // rekeyMu zeroizes them, every other path leaves them alone.
 //
@@ -87,7 +87,7 @@ const (
 
 	// rekeyInfo domain-separates the new-seed HKDF; the proof messages use
 	// rekeyProofInfo, and the proof key derives via expand under
-	// rekeyProofSeedInfo. These match SPEC-P.md "Protocol amendments".
+	// rekeyProofSeedInfo.
 	rekeyInfo         = "burrow:rekey:v1"
 	rekeyProofInfo    = "burrow:rekey:v1:proof"
 	rekeyProofSeedKey = "tunnel:rekey:proof"
@@ -127,7 +127,7 @@ type rekeySt struct {
 	// done claims the staged secrets. Whoever sets it under rekeyMu owns
 	// zeroizeRekeySt for this exchange; every other path leaves them alone.
 	// The REPLY writer goroutine and the reader's CONFIRM dispatch are the
-	// two claimants on the responder side (W4b/H12).
+	// two claimants on the responder side.
 	done bool
 
 	dk     *mlkem.DecapsulationKey1024 // initiator only
@@ -162,8 +162,8 @@ func (c *Conn) fatal() error {
 // in-flight rekey state, and closes the transport so blocked readers and
 // writers wake up. It returns err so dispatch sites can tail-return it.
 //
-// A session death drops the staged exchange with it (L1-11,
-// REVIEW-X-2026-11-19): whoever's turn it was to zeroize the staged seed,
+// A session death drops the staged exchange with it:
+// whoever's turn it was to zeroize the staged seed,
 // proof key, and nonces may never come back once the session is dead, so kill
 // claims the buffers under the publication lock whenever no other owner has.
 // st.done is that claim: the CONFIRM dispatch and the REPLY writer set it when
@@ -194,7 +194,7 @@ func (c *Conn) kill(err error) error {
 // path routes through, and a staged exchange that no owner claimed (peer sent
 // REPLY, then the connection closed before CONFIRM ever arrived) would
 // otherwise outlive the session with its derived seed and proof key in heap
-// memory (L1-11, REVIEW-X-2026-11-19).
+// memory.
 func (c *Conn) clearStagedSecrets() {
 	c.rekeyMu.Lock()
 	st := c.rekeyCtx
@@ -246,8 +246,8 @@ func (c *Conn) markRecv() {
 // against the receive window. Every frame counts, including control frames
 // (conservative against the nonce birthday bound), and the nonce space is
 // per-direction — each direction gets its own key on rekey — so a shared
-// counter both over- and under-bills whichever direction it resets last (M6).
-// Each increment also runs the Conn's own volume-rekey check (L1-8): the
+// counter both over- and under-bills whichever direction it resets last.
+// Each increment also runs the Conn's own volume-rekey check: the
 // schedule for "this key has carried enough frames" rides the frame counters
 // themselves, so it stays live no matter what the caller's keepalive cadence
 // does.
@@ -271,8 +271,8 @@ func (c *Conn) countFrameOpened() {
 	}
 }
 
-// SetVolumeRekeyLimit arms the Conn-side volume check (L1-8,
-// REVIEW-X-2026-11-19): once FramesSinceKey — the summed view across both
+// SetVolumeRekeyLimit arms the Conn-side volume check:
+// once FramesSinceKey — the summed view across both
 // directions — passes frames, the Conn delivers the registered rekey-ask
 // callback exactly once per key window, from whichever goroutine crossed the
 // line but never under a Conn lock. This is the same signal a peer's 0x03 ask
@@ -328,12 +328,12 @@ func (c *Conn) deliverVolumeRekeyAsk() {
 // direction, at that direction's own cipher switch point. The two directions
 // switch at different instants during one exchange (and the two peers switch
 // at different instants too), so a single reset at the end of the exchange
-// wiped the counts of frames already sealed or opened under the new key (M6).
+// wiped the counts of frames already sealed or opened under the new key.
 // lastKeyChange tracks the most recent switch of either direction.
 func (c *Conn) resetSendKeyStats() {
 	c.statsMu.Lock()
 	c.framesSealedSinceKey = 0
-	// Re-arm the volume ask with the window (L1-8). The two directions switch
+	// Re-arm the volume ask with the window. The two directions switch
 	// at different instants, so the summed counter can still sit past the
 	// limit between the send reset and the receive reset: at worst one extra
 	// ask is delivered, and an ask is an idempotent "rekey now" signal, not a
@@ -409,8 +409,8 @@ func ctxDeadline(ctx context.Context) time.Time {
 
 // makeSessionCipher rebuilds a session cipher for a new seed under the
 // session's policy name and role. A Conn built by NewConnWithPolicy rebuilds
-// through the constructor captured at construction (L1-12,
-// REVIEW-X-2026-11-19), so a later Register under the same name cannot change
+// through the constructor captured at construction,
+// so a later Register under the same name cannot change
 // what a live session rotates to; the low-level NewConn keeps the registry
 // lookup (built-in policies only, with the epoch-0 cipher's own name).
 func (c *Conn) makeSessionCipher(seed []byte) (Cipher, error) {
@@ -427,8 +427,8 @@ func (c *Conn) makeSessionCipher(seed []byte) (Cipher, error) {
 // --- exported lifecycle surface (policy-free; the CLI owns all clocks) ---
 
 // SetRekeyBinder sets the 32-byte rekey binder that pins rekey derivation to
-// the session identity. It is valid once, before user traffic starts (see
-// SPEC-P.md "Library API"): the daemon calls it right after the tunnel
+// the session identity. It is valid once, before user traffic starts:
+// the daemon calls it right after the tunnel
 // handshake with SHA-384("burrow:rekey:v1:binder" || ServerKeyFingerprint ||
 // ClientID || Mode). An unset binder defaults to 32 zero bytes: both ends
 // must agree, so the default is only safe when neither side sets one.
@@ -478,7 +478,7 @@ func (c *Conn) sendEmptyControl(ctx context.Context, op byte) error {
 	if err := c.fatal(); err != nil {
 		return err
 	}
-	// Admission BEFORE writeMu (L1-5, REVIEW-X-2026-11-19), the single order
+	// Admission BEFORE writeMu, the single order
 	// handshakeMu → readMu → writeMu that Read, Write, and CloseWrite already
 	// obey: Ping and RekeyAsk used to take writeMu first and only then wait for
 	// handshakeMu, while Handshake takes handshakeMu and then writeMu — the
@@ -565,7 +565,7 @@ func (c *Conn) LastActivity() time.Time {
 // to write), then reacquires writeMu for CONFIRM, adopts the send switch,
 // and returns once CONFIRM is written and both ciphers are staged; the
 // receive switch already happened in the reader when it dispatched REPLY.
-// Any failure is fatal to the session (fail closed), per SPEC-P.md. Only
+// Any failure is fatal to the session (fail closed). Only
 // the CLI's serialized rekey goroutine calls this.
 func (c *Conn) Rekey(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
@@ -587,7 +587,7 @@ func (c *Conn) Rekey(ctx context.Context) error {
 		return errors.New("tunnel: rekey already in progress")
 	}
 	// Reserve the exchange and its epoch in ONE critical section, before any
-	// key generation (W4b/M7). Reading c.rekeyEpoch and reserving the state
+	// key generation. Reading c.rekeyEpoch and reserving the state
 	// were separate steps, so a concurrently completing exchange could
 	// publish its new epoch in between and this call would still send INIT at
 	// the stale one — which the peer answers with a protocol kill, turning a
@@ -605,7 +605,7 @@ func (c *Conn) Rekey(ctx context.Context) error {
 	newEpoch := epoch + 1
 
 	// release takes the erase ownership for a path where this goroutine is
-	// leaving mid-exchange (L1-11). It may erase only when the REPLY worker
+	// leaving mid-exchange. It may erase only when the REPLY worker
 	// cannot still be inside its derivation — never claimed (INIT material
 	// only, or a killer already erased: zeroizeRekeySt is idempotent) or
 	// done publishing (handoff, which hands the material to this goroutine
@@ -655,7 +655,7 @@ func (c *Conn) Rekey(ctx context.Context) error {
 	// above made the exchange visible to the reader before key generation
 	// finished, so handleRekeyReply refuses to open a REPLY until ready says
 	// these fields are real. The staged fields are COPIES: a concurrent
-	// kill/CloseTransport may claim and zeroize st at any instant (L1-11),
+	// kill/CloseTransport may claim and zeroize st at any instant,
 	// and it must never erase the very bytes this goroutine is still
 	// building the INIT frame from or computing proofI over.
 	c.rekeyMu.Lock()
@@ -666,7 +666,7 @@ func (c *Conn) Rekey(ctx context.Context) error {
 	c.rekeyMu.Unlock()
 
 	// INIT is written under the single lock order: admission handoff first,
-	// then writeMu (L1-5, REVIEW-X-2026-11-19; the rekey exchange holds writeMu
+	// then writeMu (the rekey exchange holds writeMu
 	// across the frame write only, never handshakeMu while waiting for it).
 	c.handshakeAdmit()
 	c.writeMu.Lock()
@@ -715,8 +715,8 @@ func (c *Conn) Rekey(ctx context.Context) error {
 		return c.kill(fmt.Errorf("tunnel: rekey: transport closed mid-exchange: %w", ErrTransportClosed))
 	}
 
-	// Take ownership of the staged buffers the moment the REPLY lands
-	// (L1-11, REVIEW-X-2026-11-19): from here until the commit below, this
+	// Take ownership of the staged buffers the moment the REPLY lands:
+	// from here until the commit below, this
 	// goroutine reads st.newSeed/nonceI/nonceR/kemPub/kemCT, so whoever
 	// erases must not be anyone else. st.done is the claim; if a concurrent
 	// kill or CloseTransport already holds it, that path is zeroizing (or
@@ -792,7 +792,7 @@ func (c *Conn) Rekey(ctx context.Context) error {
 	c.sendCipher = sendNew
 	// The send window restarts with this switch, not at the end of the
 	// exchange: frames sealed from here on are new-key frames and must be
-	// billed to the new key (M6).
+	// billed to the new key.
 	c.resetSendKeyStats()
 	c.rekeyMu.Lock()
 	st.done = true
@@ -810,8 +810,8 @@ func (c *Conn) Rekey(ctx context.Context) error {
 	zeroize(proofKey, kemPub, nonceI)
 	zeroizeRekeySt(st)
 	if !published {
-		// The reservation was NOT ours at the commit instant (L1-10,
-		// REVIEW-X-2026-11-19): a concurrent kill (or another exchange) took
+		// The reservation was NOT ours at the commit instant:
+		// a concurrent kill (or another exchange) took
 		// the epoch's ownership while CONFIRM was in flight, so this exchange
 		// never advanced c.rekeyEpoch — reporting success here let the CLI log
 		// rekeys= against a key that had not rotated. Commitment is a
@@ -955,8 +955,8 @@ func (c *Conn) handleRekeyInit(pt []byte) error {
 	// the initiator cannot emit CONFIRM before this REPLY has fully arrived,
 	// and CONFIRM is dispatched by this same reader goroutine, which reaches
 	// the AwaitConfirm handoff below before it reads its next frame.
-	// Publish the staged exchange BEFORE the REPLY writer is dispatched
-	// (W4b/H12): the writer may put REPLY on the wire the instant it exists,
+	// Publish the staged exchange BEFORE the REPLY writer is dispatched:
+	// the writer may put REPLY on the wire the instant it exists,
 	// so the state machine must already own this exchange when the next
 	// frame — including a speculative CONFIRM — is dispatched against it.
 	// Publishing after the dispatch left a window where a live exchange was
@@ -981,7 +981,7 @@ func (c *Conn) handleRekeyInit(pt []byte) error {
 	// and CONFIRM is dispatched by this same reader goroutine, which reaches
 	// the AwaitConfirm handoff above before it reads its next frame.
 	go func() {
-		// The same single order as every other writer (L1-5): hand off on
+		// The same single order as every other writer: hand off on
 		// handshakeMu before taking writeMu.
 		c.handshakeAdmit()
 		c.writeMu.Lock()
@@ -990,7 +990,7 @@ func (c *Conn) handleRekeyInit(pt []byte) error {
 			c.sendCipher = sendNew
 			// The responder's send window starts at ITS switch, inside this
 			// writeMu window, so every frame sealed after the REPLY is billed
-			// to the new key while CONFIRM is still in flight (M6).
+			// to the new key while CONFIRM is still in flight.
 			c.resetSendKeyStats()
 		}
 		c.writeMu.Unlock()
@@ -1036,7 +1036,7 @@ func (c *Conn) handleRekeyReply(pt []byte) error {
 	state := c.rekeyState
 	binder := c.rekeyBinder
 	// Readiness and the duplicate-REPLY claim are decided INSIDE the
-	// publication lock (L1-7, REVIEW-X-2026-11-19). Rekey fills the INIT
+	// publication lock. Rekey fills the INIT
 	// material and flips ready under this lock; an early or speculative REPLY
 	// used to snapshot st here and then test st.ready after unlocking, racing
 	// the very write that makes the material safe to read — which is exactly
@@ -1045,7 +1045,7 @@ func (c *Conn) handleRekeyReply(pt []byte) error {
 	claim := ready && !st.replied
 	if claim {
 		st.replied = true
-		// Taking REPLY also takes the erase ownership (L1-11): the killer
+		// Taking REPLY also takes the erase ownership: the killer
 		// skips a done exchange, so from this instant the staged material
 		// can only be erased by this call (error paths below) or, once
 		// published, by the Rekey goroutine this hands off to.
@@ -1053,7 +1053,7 @@ func (c *Conn) handleRekeyReply(pt []byte) error {
 	}
 	// The derivation below reads the INIT material for as long as the
 	// decapsulation and KDF take, and a concurrent kill/CloseTransport now
-	// claims and ZEROIZES the staged buffers (L1-11). Take the working copies
+	// claims and ZEROIZES the staged buffers. Take the working copies
 	// inside the same critical section as the CLAIM: whoever holds the claim
 	// is the one path guaranteed not to erase, so a lost claim (which
 	// immediately returns through kill below) reads nothing after unlock.
@@ -1131,7 +1131,7 @@ func (c *Conn) handleRekeyReply(pt []byte) error {
 	// Recv switch point for the initiator: the peer switched send right
 	// before its REPLY... after REPLY, frames arrive under the peer's new key.
 	// The receive window restarts here so those frames are billed to the new
-	// key even though the exchange is still finishing (M6).
+	// key even though the exchange is still finishing.
 	c.recvCipher = recvNew
 	c.resetRecvKeyStats()
 	zeroize(sharedSecret, proofKey)
@@ -1139,8 +1139,7 @@ func (c *Conn) handleRekeyReply(pt []byte) error {
 	// Publish the material for the Rekey goroutine, then signal: the channel
 	// send orders these writes before the receive. The publish itself runs
 	// under the publication lock so a concurrent kill/CloseTransport erase
-	// (clearStagedSecrets) can never observe or fight a half-published state
-	// (L1-7 + L1-11, REVIEW-X-2026-11-19).
+	// (clearStagedSecrets) can never observe or fight a half-published state.
 	c.rekeyMu.Lock()
 	if c.rekeyCtx == st {
 		st.nonceR = append([]byte(nil), nonceR...)
@@ -1168,7 +1167,7 @@ func (c *Conn) handleRekeyReply(pt []byte) error {
 // the epoch. This is the responder's final adopt point.
 //
 // The whole decision — claim, epoch check, proof verification, publish, and
-// erase — runs inside one rekeyMu critical section (W4b/H12). The REPLY
+// erase — runs inside one rekeyMu critical section. The REPLY
 // writer goroutine is the only other party that can reach the staged
 // exchange, it claims through the same st.done flag, and neither path
 // touches st.proofKey outside the lock, so the proof key is verified by
@@ -1208,14 +1207,14 @@ func (c *Conn) handleRekeyConfirm(pt []byte) error {
 	// after its CONFIRM seals under the new key, and CONFIRM itself was the
 	// initiator's last old-key frame, so adopting here is exact. The epoch
 	// publish rides the same critical section as the claim, so a stale
-	// exchange can never publish (W4b/M7). The receive window restarts with
+	// exchange can never publish. The receive window restarts with
 	// this adoption: CONFIRM opened under the old key and is not billed to
-	// the new one, while frames after it are (M6). The reset must precede
+	// the new one, while frames after it are. The reset must precede
 	// the publish INSIDE the rekeyMu section: an observer that acquires
 	// rekeyMu and sees the new epoch (KeyEpoch, the CLI's rekey-urgency
 	// polls, tests) then necessarily also sees the fresh window. Publishing
 	// first and resetting after the unlock let exactly one frame window be
-	// read while still billed to the old key (W4h: the gate caught the
+	// read while still billed to the old key (the gate caught the
 	// CONFIRM-era old-key opens surviving the publish-vs-reset gap).
 	// statsMu is a leaf — nothing takes rekeyMu under it — so nesting here
 	// cannot invert any order.
@@ -1282,8 +1281,8 @@ func rekeyProof(proofKey []byte, role byte, newEpoch uint32, nonceI, nonceR, kem
 	return h.Sum(nil)[:rekeyProofSize]
 }
 
-// zeroizeRekeySt clears the secret material an in-flight exchange holds
-// (L1-11, REVIEW-X-2026-11-19): the derived seed, the proof key, both nonces,
+// zeroizeRekeySt clears the secret material an in-flight exchange holds:
+// the derived seed, the proof key, both nonces,
 // the encapsulation ciphertext, the initiator's decapsulation key, and its
 // encapsulation key. kemPub and nonceI ride along because an abandoned or
 // killed exchange may hold them published-but-unused, and the erase rule is

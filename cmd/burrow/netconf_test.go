@@ -16,7 +16,7 @@ func applySeq(r *recorderRunner, seq ...[]string) {
 }
 
 // TestNetconfRecorderGoldenSequence pins the exact argv order a recorder
-// captures, matching the client apply sequence in SPEC-Q.md §CLI contract.
+// captures, matching the documented client apply sequence.
 func TestNetconfRecorderGoldenSequence(t *testing.T) {
 	var buf bytes.Buffer
 	r := newRecorderRunner(&buf)

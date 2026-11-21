@@ -84,7 +84,7 @@ const unclogGrace = 2 * time.Second
 // and never time out. A protocol-ordering bug (one side waits for a message the
 // other side never sends) therefore parks a goroutine indefinitely, and the bare
 // `<-done` this replaces turned that bug into a package-wide 10-minute test
-// timeout whose only output was a goroutine dump — the mutation R-M1 was killed
+// timeout whose only output was a goroutine dump — the mutation was killed
 // by an assertion that fired in milliseconds, and the run still took ten minutes
 // to report it because the *next* helper in the suite had no deadline.
 //
@@ -176,7 +176,7 @@ func roundTrip(t *testing.T, ringID string, ringSeed []byte, clientID string, cl
 	return client, server, clientErr, serverErr
 }
 
-// TestAuthRoundTrip pins AC-N1: a valid exchange derives the same 32-byte seed
+// TestAuthRoundTrip pins that a valid exchange derives the same 32-byte seed
 // on both sides and returns the same client ID.
 func TestAuthRoundTrip(t *testing.T) {
 	seed := bytes.Repeat([]byte{0x11}, ed25519.SeedSize)
@@ -214,7 +214,7 @@ func TestAuthRoundTrip(t *testing.T) {
 	}
 }
 
-// TestAuthFreshSessionSeed pins AC-N3: two exchanges produce different seeds
+// TestAuthFreshSessionSeed pins that two exchanges produce different seeds
 // and different ephemeral ML-KEM public keys.
 func TestAuthFreshSessionSeed(t *testing.T) {
 	seed := bytes.Repeat([]byte{0x22}, ed25519.SeedSize)
@@ -239,7 +239,7 @@ func TestAuthFreshSessionSeed(t *testing.T) {
 	}
 }
 
-// TestAuthUnknownClient pins AC-N2: an unknown client ID fails with ErrIdentity.
+// TestAuthUnknownClient pins that an unknown client ID fails with ErrIdentity.
 func TestAuthUnknownClient(t *testing.T) {
 	seed := bytes.Repeat([]byte{0x33}, ed25519.SeedSize)
 
@@ -252,7 +252,7 @@ func TestAuthUnknownClient(t *testing.T) {
 	}
 }
 
-// TestAuthBadSignature pins AC-N2: a signature made with an unpinned key fails.
+// TestAuthBadSignature pins that a signature made with an unpinned key fails.
 func TestAuthBadSignature(t *testing.T) {
 	ringSeed := bytes.Repeat([]byte{0x44}, ed25519.SeedSize)
 	clientSeed := bytes.Repeat([]byte{0x55}, ed25519.SeedSize)
@@ -266,7 +266,7 @@ func TestAuthBadSignature(t *testing.T) {
 	}
 }
 
-// TestAuthTamperedCiphertext pins AC-N2: a ciphertext altered after signing
+// TestAuthTamperedCiphertext pins that a ciphertext altered after signing
 // fails with ErrIdentity.
 func TestAuthTamperedCiphertext(t *testing.T) {
 	ringSeed := bytes.Repeat([]byte{0x66}, ed25519.SeedSize)
@@ -338,7 +338,7 @@ func TestAuthTamperedCiphertext(t *testing.T) {
 	}
 }
 
-// TestAuthProtocol pins AC-N2: a wrong version or a client ID length outside
+// TestAuthProtocol pins that a wrong version or a client ID length outside
 // 1..64 fails with ErrProtocol.
 func TestAuthProtocol(t *testing.T) {
 	ring, err := NewKeyRing([]Entry{{ID: "alice", PublicKey: publicFromSeed(bytes.Repeat([]byte{0x88}, ed25519.SeedSize))}})
@@ -427,7 +427,7 @@ func TestAuthNilInputs(t *testing.T) {
 	}
 }
 
-// TestKeyRingLoad pins AC-N11: valid JSON parses, IDs sort, and duplicates,
+// TestKeyRingLoad pins that valid JSON parses, IDs sort, and duplicates,
 // malformed JSON, bad hex, and wrong key lengths all fail.
 func TestKeyRingLoad(t *testing.T) {
 	dir := t.TempDir()
@@ -762,7 +762,7 @@ func clientManual(rw io.ReadWriter, clientID string, clientSeed []byte, wireMode
 	}, nil
 }
 
-// TestAuthModeBinding pins AC-O5: the mode byte is bound into the Ed25519
+// TestAuthModeBinding pins that the mode byte is bound into the Ed25519
 // transcript, so a tampered mode byte fails ErrIdentity.
 func TestAuthModeBinding(t *testing.T) {
 	seed := bytes.Repeat([]byte{0x51}, ed25519.SeedSize)
@@ -794,7 +794,7 @@ func TestAuthModeBinding(t *testing.T) {
 	}
 }
 
-// TestAuthUnknownMode pins AC-O5: a mode byte outside {0x00, 0x01} fails
+// TestAuthUnknownMode pins that a mode byte outside {0x00, 0x01} fails
 // ErrProtocol with no seed.
 func TestAuthUnknownMode(t *testing.T) {
 	seed := bytes.Repeat([]byte{0x53}, ed25519.SeedSize)
@@ -812,7 +812,7 @@ func TestAuthUnknownMode(t *testing.T) {
 	}
 }
 
-// TestAuthPlaneMismatch pins AC-O5: a valid signature but a server plane that
+// TestAuthPlaneMismatch pins that a valid signature but a server plane that
 // does not match the client mode fails ErrProtocol after auth (fail-closed).
 func TestAuthPlaneMismatch(t *testing.T) {
 	seed := bytes.Repeat([]byte{0x55}, ed25519.SeedSize)
@@ -932,7 +932,7 @@ func TestKeyRingDuplicateTunIP(t *testing.T) {
 	}
 }
 
-// --- Phase R: server identity ---
+// --- Server identity ---
 
 // serverProofBytes builds the canonical 96-byte identity proof
 // (public key || signature over serverTranscript) signed by seed.
@@ -1030,7 +1030,7 @@ func dialProof(t *testing.T, clientSeed, pin []byte, build func(kemPublicKey, ch
 	return sess, cerr
 }
 
-// TestServerIdentityProof pins AC-R1: ServerEstablish writes exactly the
+// TestServerIdentityProof pins that ServerEstablish writes exactly the
 // golden 96-byte proof (serverPK || serverSig over serverTranscript) after
 // client verification, on the wire and byte-for-byte.
 func TestServerIdentityProof(t *testing.T) {
@@ -1141,7 +1141,7 @@ func TestServerIdentityProof(t *testing.T) {
 	}
 }
 
-// TestServerIdentityNoProofOnReject pins AC-R1: unknown IDs and bad client
+// TestServerIdentityNoProofOnReject pins that unknown IDs and bad client
 // signatures close with zero proof bytes on the stream.
 func TestServerIdentityNoProofOnReject(t *testing.T) {
 	ringSeed := bytes.Repeat([]byte{0xDB}, ed25519.SeedSize)
@@ -1234,7 +1234,7 @@ func TestServerIdentityNoProofOnReject(t *testing.T) {
 	}
 }
 
-// TestServerIdentityVerify pins AC-R2: ClientEstablish verifies the proof
+// TestServerIdentityVerify pins that ClientEstablish verifies the proof
 // before returning a Session. Bad signatures, truncations, and EOF-before-
 // proof fail closed with the exact protocol messages, all wrapping
 // ErrServerIdentity. Valid proofs (pinned and unpinned) return a Session with
@@ -1316,7 +1316,7 @@ func TestServerIdentityVerify(t *testing.T) {
 	// (0, io.ErrUnexpectedEOF).
 }
 
-// TestServerIdentityMismatch pins AC-R3: pinned mode compares keys before
+// TestServerIdentityMismatch pins that pinned mode compares keys before
 // signatures, and the message names both fingerprints.
 func TestServerIdentityMismatch(t *testing.T) {
 	const clientID = "alice"
@@ -1376,7 +1376,7 @@ func TestServerIdentityMismatch(t *testing.T) {
 	}
 }
 
-// TestServerIdentityUnpinned pins AC-R4: unpinned mode verifies
+// TestServerIdentityUnpinned pins that unpinned mode verifies
 // self-consistency, sets ServerIdentityVerified=false, and produces
 // byte-identical wire traffic to pinned mode (same per-field write framing
 // and totals; only the random kem key, challenge, and ciphertext differ).

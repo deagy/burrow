@@ -10,58 +10,58 @@ The CLI (`cmd/burrow`) uses Cobra, a deliberate CLI-only dependency exception.
 This README covers the `expand` package. The repository also contains `otp`, `tunnel`,
 `daemon`, `seedlayer`, `etsi`, `auth`, `tun`, `packet`, and `cmd/burrow`; see `USAGE.md` for the CLI end to end, and
 `PROJECT-OVERVIEW.md` and `tunnel/README.md` for those packages. The per-phase design
-specs are named throughout the docs (`SPEC.md`, `SPEC-<phase>.md`); they are kept in the
-source vault (`dw-sb`, `04-projects/burrow-specs/`) and are not shipped in this repo.
+specs and the spec-criterion-to-test traceability map are kept in the source vault
+(`dw-sb`, `04-projects/burrow-specs/`) and are not shipped in this repo.
 
 `burrow serve --daemon` runs the tunnel as a long-running multi-session daemon: it keeps
 its listeners open, serves many clients at once under a client cap, and shuts down
 gracefully.
 
-`burrow serve --daemon` is always authenticated (Phase V removed the `--handshake`
-flag): the client proves an Ed25519 identity, the server proves its own
-long-lived Ed25519 identity under a client-side pin (Phase R, below), and both sides
+`burrow serve --daemon` is always authenticated (the `--handshake` flag was
+removed): the client proves an Ed25519 identity, the server proves its own
+long-lived Ed25519 identity under a client-side pin (described below), and both sides
 derive a fresh per-session seed from an ephemeral ML-KEM-1024 exchange.
 
 `burrow serve --daemon --tun NAME` and `burrow dial --tun NAME`
-run the packet plane (Phase O): IPv4 and IPv6 packets move between a Linux TUN interface and
+run the packet plane: IPv4 and IPv6 packets move between a Linux TUN interface and
 the encrypted tunnel, and the server routes them to clients by destination address in the
 packet's own family. TUN is Linux-only, and the `tun` and `packet` packages are stdlib-only.
 Addressing, routes, and NAT stay with the operator on the flag path; see the VPN section of
-`USAGE.md` and `SPEC-O.md`.
+`USAGE.md`.
 
-Authenticated sessions rotate their session keys and detect dead tunnels while they run (Phase P):
+Authenticated sessions rotate their session keys and detect dead tunnels while they run:
 five authenticated-session-only flags — `--rekey` (default `1h`) and `--keepalive` (default `30s`) and
 `--dead-timeout` (default `0`, derives `3x --keepalive`) on `dial`, `--rekey-max`
 (default `1h`) and `--idle-timeout` (default `0`, off) on `serve --daemon` — with the
 client the only rekey initiator and each rotation a fresh sealed ML-KEM-1024 exchange;
 a failed rekey closes the session and recovery is always a fresh one — either a supervisor
 that restarts `dial`, or the opt-in bounded reconnect budget (`--reconnect` /
-`[Tunnel] Reconnect`, Phase Y) that re-establishes fresh sessions in-process (see
+`[Tunnel] Reconnect`) that re-establishes fresh sessions in-process (see
 "Key rotation and liveness" in `USAGE.md`).
 
-`burrow up CONF` and `burrow down CONF` automate the interface setup (Phase Q): one
+`burrow up CONF` and `burrow down CONF` automate the interface setup: one
 wg-quick-flavored conf file per role. `up` applies address, MTU, and routes through a
 logged `ip` command runner and undoes them in reverse order; `down` brings the interface
 down. The `serve`/`dial` flag path stays hands-off. See "Automated VPN: up and down" in
-`USAGE.md` and `SPEC-Q.md`.
+`USAGE.md`.
 
 `burrow server-keygen --out /etc/burrow/server.key` mints the server identity and
-`burrow serve --daemon --server-key-file /etc/burrow/server.key` uses it
-(Phase R): the daemon signs each v2 session's transcript with its long-lived Ed25519 key,
+`burrow serve --daemon --server-key-file /etc/burrow/server.key` uses it:
+the daemon signs each v2 session's transcript with its long-lived Ed25519 key,
 and a client that pins the public key — `burrow dial ... --server-key
 /etc/burrow/server.pub`, or `ServerKey` in the conf — verifies that proof before the
 tunnel handshake and fails closed with `auth: server identity mismatch` on the wrong
-server. See the "Server identity" section of `USAGE.md` and `SPEC-R.md`.
+server. See the "Server identity" section of `USAGE.md`.
 
-IPv6 is live on the packet plane (Phase S): the key ring gains an optional `tun6_ip` per
+IPv6 is live on the packet plane: the key ring gains an optional `tun6_ip` per
 client, the network-info record is a 28-byte v2 message carrying the v6 assignment and the
 daemon's `Address6` prefix, the server demux routes both families, and `up` applies v6
 addresses and routes with a v6 default-route guard (`Address6`/`AllowedIPs6` conf keys).
 Assignment is conf-path and per-client: the flag path stays v4-only in assignment, and a v1
 record is rejected outright (`netinfo: unsupported version 1`). See the "IPv6 dual-stack"
-section of `USAGE.md` and `SPEC-S.md`.
+section of `USAGE.md`.
 
-A running daemon can be inspected and reconfigured without restarting it (Phase T):
+A running daemon can be inspected and reconfigured without restarting it:
 `burrow serve --daemon --status-socket /run/burrow.sock` — or `[Daemon].StatusSocket`
 in the server conf — binds a Unix control socket that answers every connection with
 exactly one JSON status document, and `burrow status /run/burrow.sock` renders it as a
@@ -69,10 +69,10 @@ table (`--json` passes the daemon's bytes through for `jq`), while `SIGHUP` re-r
 client key ring so adding a client needs no restart and drops no session — and removing one
 revokes it: the reload force-closes that client's live sessions with
 `state=evicted reason=key removed from ring`, and force-closes a retained client whose
-`public_key` was replaced with `reason=key rotated` (Phase V, hardened in Phase W).
+`public_key` was replaced with `reason=key rotated`.
 A row reads `alice s3 packets active 203.0.113.7:52112 2m3s 1 120 98 2`, and session
 close lines now end with `duration=<n>s`; the wire is untouched. See "Status and reload"
-in `USAGE.md` and `SPEC-T.md`.
+in `USAGE.md`.
 
 ## Why
 
@@ -177,3 +177,14 @@ skipping green.
 ## License
 
 MIT — see [LICENSE](LICENSE).
+
+## Further reading
+
+The design specs and traceability records below live in the source vault (`dw-sb`,
+`04-projects/burrow-specs/`); they are named here for provenance and are not shipped
+in this repo.
+
+- [`../burrow-specs/TRACEABILITY.md`](../burrow-specs/TRACEABILITY.md): maps each spec
+  criterion to the test that covers it — the reference for anything the docs describe.
+- [`../burrow-specs/SPEC.md`](../burrow-specs/SPEC.md): roadmap; per-phase design specs
+  are `SPEC-<letter>.md` in the same folder.

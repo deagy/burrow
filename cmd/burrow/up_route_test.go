@@ -11,7 +11,7 @@ import (
 	"time"
 )
 
-// up_route_test.go is the Phase W6b pin (SPEC-W.md AC-W6, review H17 and the
+// up_route_test.go is the route-plan pin (the masked-fallback fix and the
 // default-route-guard low finding). Two behaviours changed in up.go and are
 // pinned here against the recorder runner:
 //
@@ -25,9 +25,9 @@ import (
 //     The endpoint /32 is pinned ahead of the first carrying route, and a route
 //     set with no literal default keeps emitting its routes and never a `default`.
 
-// w6IpShim installs an `ip` shim in dir that answers every `ip ... route get`
+// installIPShim installs an `ip` shim in dir that answers every `ip ... route get`
 // probe with the given body (so the egress resolver parses a fixed device).
-func w6IpShim(t *testing.T, dir, body string) {
+func installIPShim(t *testing.T, dir, body string) {
 	t.Helper()
 	p := filepath.Join(dir, "ip")
 	if err := os.WriteFile(p, []byte("#!/bin/sh\n"+body+"\n"), 0o700); err != nil {
@@ -36,15 +36,15 @@ func w6IpShim(t *testing.T, dir, body string) {
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 }
 
-// w6RunClient starts a v4 daemon, runs `up` with cc against it on a recorder,
+// runClientWithEgressProbe starts a v4 daemon, runs `up` with cc against it on a recorder,
 // waits for the whole apply plan, cancels, and returns the recorded argv lines.
 // The daemon is torn down before returning. egressBody is the `ip route get`
 // shim output (it pins the egress device the guard writes the /32 to). sk is the
 // SAME server key the conf pins via [Server].ServerKey, so the handshake confirms.
-func w6RunClient(t *testing.T, cc *clientConf, addr string, alice testIdentity, sk testServerKey, egressBody string) []string {
+func runClientWithEgressProbe(t *testing.T, cc *clientConf, addr string, alice testIdentity, sk testServerKey, egressBody string) []string {
 	t.Helper()
 	dir := t.TempDir()
-	w6IpShim(t, dir, egressBody)
+	installIPShim(t, dir, egressBody)
 
 	installFakeTuns(t, newFakeTun("srv0"), newFakeTun("cli0"))
 	daemonCtx, daemonCancel := context.WithCancel(context.Background())
@@ -68,7 +68,7 @@ func w6RunClient(t *testing.T, cc *clientConf, addr string, alice testIdentity, 
 	return cmdLines(rec.commands())
 }
 
-func TestW6bFallbackPrefixIsMasked(t *testing.T) {
+func TestFallbackPrefixIsMasked(t *testing.T) {
 	dir := t.TempDir()
 	alice := makeTestIdentity(t, dir, "alice")
 	clients := filepath.Join(dir, "clients.json")
@@ -77,7 +77,7 @@ func TestW6bFallbackPrefixIsMasked(t *testing.T) {
 
 	daemonCtx, daemonCancel := context.WithCancel(context.Background())
 	defer daemonCancel()
-	addr := reserveAddr(t, phaseWBase)
+	addr := reserveAddr(t, teardownRevocationPortBase)
 	sk := makeTestServerKey(t, dir)
 	// A conf-path daemon (Address = 10.77.0.1/24) sends netinfo prefix=24, which
 	// the AllowedIPs fallback uses. (The flag path sends prefix=0 -> a /32 host
@@ -95,7 +95,7 @@ func TestW6bFallbackPrefixIsMasked(t *testing.T) {
 	if err != nil {
 		t.Fatalf("load client conf: %v", err)
 	}
-	w6IpShim(t, dir, `echo "127.0.0.1 dev eth-test scope link src 127.0.0.1"`)
+	installIPShim(t, dir, `echo "127.0.0.1 dev eth-test scope link src 127.0.0.1"`)
 	rec := newRecorderRunner(io.Discard)
 	op := &tunOpener{dev: openTunFake(t, "cli0")}
 	done, cancel := runUpClientAsync(daemonCtx, cc, &safeBuffer{}, rec, op)
@@ -115,15 +115,15 @@ func TestW6bFallbackPrefixIsMasked(t *testing.T) {
 	}
 	for _, c := range got {
 		if strings.HasPrefix(c, "ip route add 10.77.0.2/24 ") {
-			t.Errorf("unmasked fallback %q emitted (the H17 bug):\n%v", c, got)
+			t.Errorf("unmasked fallback %q emitted (the pre-fix bug):\n%v", c, got)
 		}
 	}
 }
 
-func TestW6bGuardPinsBeforeSplitDefault(t *testing.T) {
+func TestGuardPinsBeforeSplitDefault(t *testing.T) {
 	dir := t.TempDir()
 	alice := makeTestIdentity(t, dir, "alice")
-	addr := reserveAddr(t, phaseWBase)
+	addr := reserveAddr(t, teardownRevocationPortBase)
 	sk := makeTestServerKey(t, dir)
 	// A split default (the wg-quick "everything but the LAN" idiom) covers every
 	// IPv4 address without naming 0.0.0.0/0. 127.0.0.1 (the endpoint) falls in
@@ -134,7 +134,7 @@ func TestW6bGuardPinsBeforeSplitDefault(t *testing.T) {
 	if err != nil {
 		t.Fatalf("load client conf: %v", err)
 	}
-	got := w6RunClient(t, cc, addr, alice, sk, `echo "127.0.0.1 dev eth-test scope link src 127.0.0.1"`)
+	got := runClientWithEgressProbe(t, cc, addr, alice, sk, `echo "127.0.0.1 dev eth-test scope link src 127.0.0.1"`)
 	host, _, _ := net.SplitHostPort(addr) // 127.0.0.1
 	want := []string{
 		"ip -o route get " + host,
@@ -160,10 +160,10 @@ func TestW6bGuardPinsBeforeSplitDefault(t *testing.T) {
 	}
 }
 
-func TestW6bGuardPinsBeforeCarryingSupernet(t *testing.T) {
+func TestGuardPinsBeforeCarryingSupernet(t *testing.T) {
 	dir := t.TempDir()
 	alice := makeTestIdentity(t, dir, "alice")
-	addr := reserveAddr(t, phaseWBase)
+	addr := reserveAddr(t, teardownRevocationPortBase)
 	sk := makeTestServerKey(t, dir)
 	// No default anywhere, but 127.0.0.0/8 carries the endpoint 127.0.0.1, so the
 	// endpoint /32 must be pinned ahead of that route; 8.8.8.8/32 follows as-is.
@@ -172,7 +172,7 @@ func TestW6bGuardPinsBeforeCarryingSupernet(t *testing.T) {
 	if err != nil {
 		t.Fatalf("load client conf: %v", err)
 	}
-	got := w6RunClient(t, cc, addr, alice, sk, `echo "127.0.0.1 dev eth-test scope link src 127.0.0.1"`)
+	got := runClientWithEgressProbe(t, cc, addr, alice, sk, `echo "127.0.0.1 dev eth-test scope link src 127.0.0.1"`)
 	host, _, _ := net.SplitHostPort(addr)
 	want := []string{
 		"ip -o route get " + host,
@@ -192,10 +192,10 @@ func TestW6bGuardPinsBeforeCarryingSupernet(t *testing.T) {
 	}
 }
 
-func TestW6bNoGuardWhenEndpointNotCarried(t *testing.T) {
+func TestNoGuardWhenEndpointNotCarried(t *testing.T) {
 	dir := t.TempDir()
 	alice := makeTestIdentity(t, dir, "alice")
-	addr := reserveAddr(t, phaseWBase)
+	addr := reserveAddr(t, teardownRevocationPortBase)
 	sk := makeTestServerKey(t, dir)
 	// The tunnel network does not contain the endpoint 127.0.0.1, so no guard:
 	// no egress probe, no endpoint /32, just the configured route.
@@ -205,7 +205,7 @@ func TestW6bNoGuardWhenEndpointNotCarried(t *testing.T) {
 		t.Fatalf("load client conf: %v", err)
 	}
 	// The shim would answer a probe, but none must be issued.
-	got := w6RunClient(t, cc, addr, alice, sk, `echo "127.0.0.1 dev eth-test scope link src 127.0.0.1"`)
+	got := runClientWithEgressProbe(t, cc, addr, alice, sk, `echo "127.0.0.1 dev eth-test scope link src 127.0.0.1"`)
 	want := []string{
 		"ip addr add 10.77.0.2/32 dev cli0",
 		"ip link set cli0 up mtu 1420",
@@ -233,7 +233,7 @@ func containsLine(lines []string, want string) bool {
 	return false
 }
 
-// X3 (L3-11): the default-route guard must reproduce the endpoint's real
+// The default-route guard must reproduce the endpoint's real
 // pre-session path. Two defects are pinned here:
 //
 //   - An off-link endpoint is reached through a next hop; the pinned /32
@@ -243,20 +243,20 @@ func containsLine(lines []string, want string) bool {
 //   - The /32 must name the address the session socket actually carries: a
 //     DNS endpoint resolves, and "ip route add localhost/32" is not a route.
 
-// TestX3GuardPinCarriesNextHop pins the via form: the `ip -o route get` shim
+// TestGuardPinCarriesNextHop pins the via form: the `ip -o route get` shim
 // answers with a next hop, and both the applied and the undone /32 must
 // reproduce it.
-func TestX3GuardPinCarriesNextHop(t *testing.T) {
+func TestGuardPinCarriesNextHop(t *testing.T) {
 	dir := t.TempDir()
 	alice := makeTestIdentity(t, dir, "alice")
-	addr := reserveAddr(t, phaseX3Base)
+	addr := reserveAddr(t, stateIdentityPortBase)
 	sk := makeTestServerKey(t, dir)
 	cc, err := LoadClientConf(writeUpClientConf(t, dir, addr, alice.seedPath, sk.pubPath,
 		"AllowedIPs = 127.0.0.0/8"))
 	if err != nil {
 		t.Fatalf("load client conf: %v", err)
 	}
-	got := w6RunClient(t, cc, addr, alice, sk,
+	got := runClientWithEgressProbe(t, cc, addr, alice, sk,
 		`echo "127.0.0.1 via 10.99.0.1 dev eth-test proto kernel scope link src 10.99.0.2"`)
 	host, _, _ := net.SplitHostPort(addr)
 	if !containsLine(got, "ip route add "+host+"/32 via 10.99.0.1 dev eth-test") {
@@ -272,15 +272,15 @@ func TestX3GuardPinCarriesNextHop(t *testing.T) {
 	}
 }
 
-// TestX3GuardPinsResolvedEndpointAddress runs the session against a
+// TestGuardPinsResolvedEndpointAddress runs the session against a
 // "localhost" endpoint: the guard must pin the address the connected socket
 // carries (127.0.0.1), not the conf string. The shim answers every route get
 // with the same body, so the only signal is which host the probe and the
 // /32 name.
-func TestX3GuardPinsResolvedEndpointAddress(t *testing.T) {
+func TestGuardPinsResolvedEndpointAddress(t *testing.T) {
 	dir := t.TempDir()
 	alice := makeTestIdentity(t, dir, "alice")
-	addr := reserveAddr(t, phaseX3Base)
+	addr := reserveAddr(t, stateIdentityPortBase)
 	sk := makeTestServerKey(t, dir)
 	_, port, err := net.SplitHostPort(addr)
 	if err != nil {
@@ -293,7 +293,7 @@ func TestX3GuardPinsResolvedEndpointAddress(t *testing.T) {
 	if err != nil {
 		t.Fatalf("load client conf: %v", err)
 	}
-	got := w6RunClient(t, cc, addr, alice, sk,
+	got := runClientWithEgressProbe(t, cc, addr, alice, sk,
 		`echo "127.0.0.1 dev eth-test scope link src 127.0.0.1"`)
 	if !containsLine(got, "ip -o route get 127.0.0.1") {
 		t.Errorf("egress probe did not name the resolved endpoint address:\n%v", got)

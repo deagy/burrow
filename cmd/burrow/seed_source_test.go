@@ -9,7 +9,7 @@ import (
 	"testing"
 )
 
-// Pins the command-layer cleartext gate (U10): a cleartext
+// Pins the command-layer cleartext gate: a cleartext
 // --kme-url is refused before the KME is contacted unless --insecure-http
 // says the deployment accepts a cleartext key transport, and with the flag it
 // works and warns.

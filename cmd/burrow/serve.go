@@ -1,7 +1,7 @@
 package main
 
 // serve.go is the one-shot listening side of the tunnel, split out of
-// main.go by U11 (the same-package daemon and dial splits live in
+// main.go (the same-package daemon and dial splits live in
 // daemon_run.go and dial.go). serve handles exactly one connection and
 // exits; the long-lived daemon serving loops are in daemon_run.go.
 //
@@ -92,6 +92,6 @@ func serve(ctx context.Context, addr string, pool []string, policy, net string, 
 	// truncate in-flight writes and drop frames. A blocked local stdin must not
 	// keep the process alive after cancellation.
 	// A legacy stdio session has no client identity and no lifecycle, so it
-	// classifies on the transport end alone (Phase V, D-V3).
+	// classifies on the transport end alone.
 	return completion(ctx, forwardDone, &forwardErr, copyErr, "", nil, stderr)
 }

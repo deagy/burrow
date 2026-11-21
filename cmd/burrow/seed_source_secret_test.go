@@ -8,7 +8,7 @@ import (
 	"testing"
 )
 
-// seed_source_secret_test.go pins W3c: the seed file write routes through the
+// seed_source_secret_test.go pins the atomic secret write: the seed file write routes through the
 // atomic secret helper, so the seed lands at 0600 with no write-then-chmod
 // window, and a pre-existing seed file is replaced atomically (force).
 

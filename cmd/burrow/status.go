@@ -1,6 +1,6 @@
 package main
 
-// status.go is the Phase T operability surface: the daemon's Unix status
+// status.go is the daemon's operability surface: the daemon's Unix status
 // control socket, the status document it answers with, and the `burrow status`
 // client that renders it.
 //
@@ -157,7 +157,7 @@ func (r *daemonRunner) buildStatusSnapshot(meta statusMeta) statusSnapshot {
 		Version:     statusVersion,
 		Fingerprint: meta.fingerprint,
 		Listening:   meta.listening,
-		// Phase V made every daemon an authenticated one; the field stays in
+		// Every daemon is an authenticated one now; the field stays in
 		// the document (schema version 1, same field set) as a constant so
 		// consumers keep parsing it.
 		Handshake:     "v2",
@@ -233,7 +233,7 @@ func (r *daemonRunner) buildStatusSnapshot(meta statusMeta) statusSnapshot {
 
 // loadKeyRingHashed loads the client key ring at path and reports the sha256
 // hex of the raw bytes it loaded, so the status document and the startup log can
-// name the exact bytes the daemon is running (SPEC-T decision T6). W6c made this
+// name the exact bytes the daemon is running. This is
 // a SINGLE read: the bytes are read once, hashed, and the SAME buffer is parsed
 // through auth.ParseKeyRing, so the reported hash can never describe bytes other
 // than the ring the daemon validated (a concurrent editor between a read-for-
@@ -283,7 +283,7 @@ func (r *daemonRunner) startStatusSocket(meta statusMeta) (func(), error) {
 }
 
 // ErrStatusSocketNotSocket is returned when the configured status-socket path
-// exists but is not a Unix socket (W6c). serveStatusSocket only ever removes a
+// exists but is not a Unix socket. serveStatusSocket only ever removes a
 // stale SOCKET a dead daemon left behind, because it knows how to recreate one;
 // a regular file, directory, or any other object at that path is not its to
 // delete, so it refuses and names it and the operator clears the path.
@@ -297,7 +297,7 @@ var ErrStatusSocketNotSocket = errors.New("status socket path exists and is not 
 // chmod'ed to 0600. On ctx cancellation, or when the returned shutdown function
 // runs, the listener is closed and the file removed.
 //
-// Ownership (X3, L3-13): every removal of the path is ownership-aware and
+// Ownership: every removal of the path is ownership-aware and
 // serialized. Socket inodes cannot be open(2)ed (ENXIO), so ownership is
 // tokened in the abstract unix namespace: serveStatusSocket binds the
 // abstract name statusTokenName(path) before it touches the filesystem path
@@ -324,11 +324,11 @@ func serveStatusSocket(ctx context.Context, path string, snapshot func() statusS
 	} else if info, lerr := os.Lstat(path); lerr == nil {
 		if info.Mode().Type()&fs.ModeSocket == 0 {
 			// Not a socket: the dial could not have reached a daemon, and this
-			// is not a file serveStatusSocket created, so leave it alone (W6c).
+			// is not a file serveStatusSocket created, so leave it alone.
 			return nil, fmt.Errorf("%w: %s", ErrStatusSocketNotSocket, path)
 		}
-		// Only "nobody is listening" (ECONNREFUSED) makes a socket file stale
-		// (X3, L3-13): another dial error — EACCES, resource pressure — can
+		// Only "nobody is listening" (ECONNREFUSED) makes a socket file stale:
+		// another dial error — EACCES, resource pressure — can
 		// come from a LIVE daemon we merely failed to reach, and removing its
 		// socket would silently split status traffic.
 		if !errors.Is(err, syscall.ECONNREFUSED) {
@@ -362,8 +362,8 @@ func serveStatusSocket(ctx context.Context, path string, snapshot func() statusS
 		_ = token.Close()
 		return nil, fmt.Errorf("status socket %q: %w", path, err)
 	}
-	// The brief default-mode window between bind and chmod is documented in
-	// SPEC-T risk 2; the mode is what an operator observes and tests assert.
+	// The default-mode window between bind and chmod is a known risk;
+	// the mode is what an operator observes and tests assert.
 	if err := os.Chmod(path, 0o600); err != nil {
 		_ = ln.Close()
 		_ = os.Remove(path)
@@ -418,7 +418,7 @@ func serveStatusSocket(ctx context.Context, path string, snapshot func() statusS
 		once.Do(func() { close(stop) })
 		<-loopDone
 		<-watcherDone
-		// The one ownership-aware cleanup (X3, L3-13): remove the path only
+		// The one ownership-aware cleanup: remove the path only
 		// while it still names THIS socket. Anything already replaced by
 		// someone outside this protocol is left alone.
 		removeSocketPathIfOurs(path, owner)
@@ -439,15 +439,14 @@ func statusTokenName(path string) string {
 
 // removeSocketPathIfOurs removes path only when it still names the same
 // object owner was captured for (same st_dev/st_ino). Anything else —
-// already gone, already replaced — is left alone (X3, L3-13).
+// already gone, already replaced — is left alone.
 func removeSocketPathIfOurs(path string, owner os.FileInfo) {
 	cur, err := os.Lstat(path)
 	if err != nil {
 		return
 	}
 	// Identity compare (st_dev/st_ino) is platform metadata: statowner_unix
-	// proves it, statowner_other can never prove it and leaves the path
-	// (X5, L4-12).
+	// proves it; statowner_other can never prove it and leaves the path.
 	if sameFileIdentity(cur, owner) {
 		_ = os.Remove(path)
 	}
@@ -506,7 +505,7 @@ open the socket sees client ids, remote addresses, and counters.`,
 // readStatusDocument dials the socket and reads the response to EOF, capped so
 // a daemon that never closes cannot grow the client without bound.
 //
-// X6/L3-15: cancellation is bound to the socket for the whole operation. The
+// Cancellation is bound to the socket for the whole operation. The
 // dial already honored ctx; the read did not, so a daemon that accepted and
 // then stayed silent blocked `burrow status` forever (the 4-MiB cap bounds
 // bytes, not time) and SIGINT could not interrupt it. interruptOnContext fails
@@ -530,7 +529,7 @@ func readStatusDocument(ctx context.Context, path string) ([]byte, error) {
 
 // readDocumentFrom reads the response document off the connection. A read
 // that breaks mid-document is a short read against the daemon's socket, not a
-// reachability failure (U7): the connect already succeeded, and saying so is
+// reachability failure: the connect already succeeded, and saying so is
 // what keeps a wedged or truncated daemon from being misdiagnosed.
 func readDocumentFrom(r io.Reader, path string) ([]byte, error) {
 	body, err := io.ReadAll(io.LimitReader(r, statusResponseMax+1))

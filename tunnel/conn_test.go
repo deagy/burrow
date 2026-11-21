@@ -1100,7 +1100,7 @@ func TestCloseIdempotentTCP(t *testing.T) {
 	}()
 	client, err := net.Dial("tcp", ln.Addr().String())
 	if err != nil {
-		// X7/L5-7: this listener was created by this test on 127.0.0.1:0, so
+		// This listener was created by this test on 127.0.0.1:0, so
 		// a dial failure is a real signal (listener-address regression, fd
 		// exhaustion), not an environment limitation — it must retire the
 		// test no more than a failed assertion would. Only the net.Listen
@@ -3113,7 +3113,7 @@ func TestCloseWriteFlushFailure(t *testing.T) {
 	}
 }
 
-// TestReadTransportCloseWithoutEOFFrameIsTruncated pins the D2 strict close
+// TestReadTransportCloseWithoutEOFFrameIsTruncated pins the strict close
 // semantics: a transport that ends without the peer's authenticated EOF frame
 // ends the stream with ErrTruncated — never io.EOF — and every later Read
 // keeps returning it (sticky).
@@ -3178,7 +3178,7 @@ func TestReadPartialFrameAtTransportCloseIsTruncated(t *testing.T) {
 }
 
 // TestControlPumpAnswersPingAfterEOFFrame proves the half-closed stream keeps
-// dispatching control frames (H1): after the authenticated EOF frame ended the
+// dispatching control frames: after the authenticated EOF frame ended the
 // DATA stream and the user Read stopped, a ping is still received (refreshing
 // liveness) and answered with a pong on the wire.
 func TestControlPumpAnswersPingAfterEOFFrame(t *testing.T) {
@@ -3271,7 +3271,7 @@ func newTrapConn(t *testing.T, trap *closeTrap) *Conn {
 	return c
 }
 
-// TestCloseReturnsFirstClosePathError pins U2: Close reports the first
+// TestCloseReturnsFirstClosePathError pins that Close reports the first
 // close-path error, the classified CloseWrite error outranks a plain
 // transport-close error, and a second Close reports the same first end.
 func TestCloseReturnsFirstClosePathError(t *testing.T) {

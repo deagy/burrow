@@ -104,7 +104,7 @@ type QKDConfig struct {
 	KeyID  string
 	CAFile string
 	// InsecureHTTP allows a cleartext http:// KME endpoint named in KMEURL.
-	// Without it, an http:// endpoint is refused (U10): the QKD key
+	// Without it, an http:// endpoint is refused: the QKD key
 	// transport is meant to be mutual TLS, and the flag has to say so on
 	// purpose.
 	InsecureHTTP bool
@@ -180,7 +180,7 @@ func deriveBytes(hash string, secret []byte, info string) ([]byte, error) {
 	if err != nil {
 		// out may hold bytes derived from the secret even when the expansion
 		// failed; it is this call's own buffer, so it is cleared rather than
-		// left for the garbage collector (W5d).
+		// left for the garbage collector.
 		clear(out)
 		return nil, fmt.Errorf("seedlayer: hkdf: %w", err)
 	}

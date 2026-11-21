@@ -1,13 +1,13 @@
 package main
 
-// auth_admission_w6g.go is the SPEC-W D-W5 pre-auth admission budget.
+// auth_admission.go is the daemon's pre-auth admission budget.
 //
 // The daemon spawns a goroutine and runs a full ML-KEM-1024 keygen for every
 // accepted connection BEFORE --max-clients (the registry cap) applies
-// (REVIEW-W: the unauthenticated-flood finding). A flood therefore costs a
+// (the unauthenticated-flood finding). A flood therefore costs a
 // goroutine + fd + expensive keygen per accept with nothing bounding it, and a
 // zero --auth-timeout removes the only timer that would ever retire a stalled
-// handshake. D-W5 rules two bounds:
+// handshake. The budget has two bounds:
 //
 //  1. A bounded pending-handshake semaphore: at most max(2*maxClients, 64)
 //     concurrent pre-auth (pre-registry-admission) handshakes. Past the cap a
@@ -76,7 +76,7 @@ func (h *handshakeAdmission) acquire() (release func(), ok bool) {
 }
 
 // acquireMeasured is acquire with the occupancy of the semaphore AT THE
-// DECISION INSTANT (X2/L3-20). The overloaded= line's pending= must describe
+// DECISION INSTANT. The overloaded= line's pending= must describe
 // what the daemon was holding when it turned this connection away, so the
 // value is read inside the very select that made the decision: on success the
 // slot that was just taken (len after the send), on refusal the full budget as
@@ -107,7 +107,7 @@ func (h *handshakeAdmission) acquireMeasured() (release func(), ok bool, pending
 // refusalLogQueue bounds how many undelivered overload-refusal lines the
 // daemon keeps. The lines exist to make a flood visible, not to be a
 // durable record; past the queue a refusal is still refused and counted in
-// the status document, only its log line is dropped (X2/L3-12).
+// the status document, only its log line is dropped.
 const refusalLogQueue = 64
 
 // drainRefusalLogs is the single writer for queued refusal lines. It is a
@@ -127,9 +127,9 @@ func drainRefusalLogs(ctx context.Context, r *daemonRunner) {
 
 // logOverloaded writes the single counted refusal line for a connection turned
 // away by the budget. It follows the existing session close-line shape and
-// carries the overloaded= reason plus the pending/limit counts (D-W5), with
-// pending read at the acquire decision (X2/L3-20). Delivery is OFF the
-// enforcement path (X2/L3-12): the line is formatted here and handed to the
+// carries the overloaded= reason plus the pending/limit counts, with
+// pending read at the acquire decision. Delivery is OFF the
+// enforcement path: the line is formatted here and handed to the
 // daemon's bounded refusal-log queue, so a blocked stderr cannot park the
 // refusing handler — that handler has already closed its socket and returns
 // now. When no queue exists (a hand-built runner) the line is written inline,

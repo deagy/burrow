@@ -24,7 +24,7 @@ func packetsCloseLine(log string, n int) string {
 	return ""
 }
 
-// TestPacketSessionDiesWithRealReason is AC-U6 end to end: a client whose
+// TestPacketSessionDiesWithRealReason is the session-death proof end to end: a client whose
 // packet stream breaks on a protocol error retires immediately with that
 // reason recorded, its tun_ip is immediately reusable by a reconnect, and the
 // drain line carries the server-wide packet totals at line end.

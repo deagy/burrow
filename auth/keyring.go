@@ -47,7 +47,7 @@ func NewKeyRing(entries []Entry) (*KeyRing, error) {
 		if len(e.PublicKey) != ed25519.PublicKeySize {
 			return nil, fmt.Errorf("auth: key ring public key for %q must be %d bytes", e.ID, ed25519.PublicKeySize)
 		}
-		// U9: a degenerate key (identity element, all-zero) verifies forged
+		// A degenerate key (identity element, all-zero) verifies forged
 		// signatures, so the ring refuses it at intake.
 		if err := ValidatePublicKey(e.PublicKey); err != nil {
 			return nil, fmt.Errorf("auth: key ring public key for %q: %w", e.ID, err)
@@ -105,9 +105,9 @@ func LoadKeyRing(path string) (*KeyRing, error) {
 // Its validation rules and error texts are identical to LoadKeyRing's after the
 // read; LoadKeyRing is the file-reading entry point and ParseKeyRing is the
 // byte-slice entry point the daemon uses so the bytes it hashes are the bytes it
-// validates (W6c).
+// validates.
 //
-// Parsing is strict (X6/L2-3): an unknown field is refused, and a repeated key
+// Parsing is strict: an unknown field is refused, and a repeated key
 // or a key that differs from a known one only in case is refused, so what a
 // reviewer or grep reads in the file is exactly what the daemon authenticates.
 // Before this, json.Unmarshal's leniency let a duplicate key or a case variant

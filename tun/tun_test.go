@@ -106,7 +106,7 @@ func TestOpenGateDecisions(t *testing.T) {
 	}
 }
 
-// rootAxisEnv is the X7 root-axis switch (SPEC-X AC-X7, finding L5-3): with
+// rootAxisEnv is the root-axis switch: with
 // BURROW_REQUIRE_ROOT=1 every skip of the root-requiring axis becomes a
 // failure, so a CI runner where the rooted suite silently never ran cannot
 // report green. The twin of rootAxisEnv in cmd/burrow/helpers_test.go; the
@@ -147,7 +147,7 @@ func rootAxisSkipAction(requireRoot bool) string {
 // Without BURROW_REQUIRE_ROOT the site keeps its honest skip with the reason,
 // byte-comparable to what these sites did before (ordinary unprivileged dev
 // runs are unchanged); with the switch set, a prerequisite that stops a
-// root-axis test from running fails the test: X7/L5-3 exists precisely so a
+// root-axis test from running fails the test: the switch exists precisely so a
 // rooted suite that silently never ran cannot report green.
 func skipOrFatalOnRootAxis(t *testing.T, reason string) {
 	t.Helper()
@@ -215,8 +215,8 @@ func mustNetCmd(t *testing.T, args ...string) {
 }
 
 // openReal opens a real device and applies the root gate. With
-// BURROW_REQUIRE_ROOT=1 the honest-skip branches fail instead (X7 root axis:
-// a required axis that did not run is red, never a green skip).
+// BURROW_REQUIRE_ROOT=1 the honest-skip branches fail instead (a required axis
+// that did not run is red, never a green skip).
 func openReal(t *testing.T, name string) *Device {
 	t.Helper()
 	dev, err := Open(name)
@@ -354,10 +354,10 @@ func readIPv4(t *testing.T, dev *Device, bufSize int) readOutcome {
 // including the short-buffer and read-back paths, which are what make the
 // Open/ioctl/Read/Write encoding in tun_linux.go observable at all.
 func TestTunOpenRoundTrip(t *testing.T) {
-	dev := openConfigured(t, "burrow-o-test-0")
+	dev := openConfigured(t, "burrow-test-0")
 
 	t.Run("Name", func(t *testing.T) {
-		if got, want := dev.Name(), "burrow-o-test-0"; got != want {
+		if got, want := dev.Name(), "burrow-test-0"; got != want {
 			t.Errorf("Name() = %q, want %q", got, want)
 		}
 	})
@@ -450,7 +450,7 @@ func TestTunOpenRoundTrip(t *testing.T) {
 // 51-byte queued packet, all of which returned bytes and a nil error. The
 // ShortBuffer subtest above therefore accepts both the documented and the
 // observed kernel behaviour; this pin is what makes deleting the mapping —
-// mutation TUN-M1, which survived every non-root test in the repo and every
+// a mutation that survived every non-root test in the repo and every
 // root test too — fail instead of shipping.
 //
 // Parsing the source rather than grepping keeps the teeth without the string
@@ -544,8 +544,8 @@ func isEMSGSIZECheck(cond ast.Expr) bool {
 	return ok && pkgName.Name == "syscall"
 }
 
-// Pins the Phase W6c→W6d TUN file-descriptor hygiene
-// finding (review M12): the device fd and the netlink fd are opened close-on-exec,
+// Pins the TUN file-descriptor hygiene rule: the device fd and the netlink fd
+// are opened close-on-exec,
 // the device fd is non-blocking, and Close wakes a blocked Read without racing it
 // onto a recycled fd number. Every test here opens a REAL device, so it is
 // root-gated exactly like the rest of the real-device suite (gateAction): it
@@ -572,10 +572,10 @@ func fdOpenFlags(t *testing.T, fd int) uint64 {
 	return 0
 }
 
-// TestW6dDeviceFdIsCloexecNonblock asserts the wrapped device fd carries
+// TestDeviceFdIsCloexecNonblock asserts the wrapped device fd carries
 // O_CLOEXEC (so no `ip`/hook child inherits the plaintext packet device) and
 // O_NONBLOCK (so the Go runtime poller owns it and Close wakes a blocked read).
-func TestW6dDeviceFdIsCloexecNonblock(t *testing.T) {
+func TestDeviceFdIsCloexecNonblock(t *testing.T) {
 	dev := openReal(t, "bwr-flags")
 	flags := fdOpenFlags(t, int(dev.file.Fd()))
 	if flags&uint64(syscall.O_CLOEXEC) == 0 {
@@ -651,14 +651,14 @@ func fdTargetIdentity(t *testing.T, fd int) (dev, ino uint64) {
 	return uint64(st.Dev), st.Ino
 }
 
-// TestW6dDeviceFdNotInheritedByChild (rewritten by X5, L4-18) proves the
+// TestDeviceFdNotInheritedByChild proves the
 // O_CLOEXEC bit end to end by descriptor TARGET identity (st_dev, st_ino),
 // not fd number: numbers are recycled the moment CLOEXEC does its job, so
 // the historic number-based check reported an unrelated inherited pipe as a
 // leak. Observation gate for the detector itself: a deliberately
 // CLOEXEC-free duplicate handed over through ExtraFiles — real inheritance
 // — MUST be found by the same identity comparison.
-func TestW6dDeviceFdNotInheritedByChild(t *testing.T) {
+func TestDeviceFdNotInheritedByChild(t *testing.T) {
 	dev := openReal(t, "bwr-inherit")
 	fd := int(dev.file.Fd())
 
@@ -694,12 +694,12 @@ func TestW6dDeviceFdNotInheritedByChild(t *testing.T) {
 	}
 }
 
-// TestW6dCloseWakesBlockedRead parks a Read in the poller with no traffic
+// TestCloseWakesBlockedRead parks a Read in the poller with no traffic
 // pending, then Closes from another goroutine and asserts the Read wakes inside
 // the read window. This is the "Close can't race an in-flight syscall onto a
-// recycled fd and blocked reads wake on close" half of M12; the -race detector
+// recycled fd and blocked reads wake on close" half of the fd-hygiene rule; the -race detector
 // (run with -count=100) covers the concurrency.
-func TestW6dCloseWakesBlockedRead(t *testing.T) {
+func TestCloseWakesBlockedRead(t *testing.T) {
 	dev := openReal(t, "bwr-rdclose")
 
 	woken := make(chan error, 1)
@@ -727,35 +727,35 @@ func TestW6dCloseWakesBlockedRead(t *testing.T) {
 	}
 }
 
-// X3 (L4-1, L4-9): interface identity and split teardown.
+// Interface identity and split teardown.
 //
 //   - Close must delete the link THIS handle opened, never a same-name
 //     replacement created after it (netns test).
 //   - StopIO must wake the pumps while keeping the interface alive until
 //     Close destroys it (rooted device test).
 //
-// Both tests compile against the pre-X3 tree so each is a behavior red, not
-// a compile red: the identity test only uses Open/Close and sysfs, and the
-// StopIO test reaches the method through an inline interface assertion that
-// fails (red) on a tree without StopIO.
+// Both tests are written against the plain Open/Close surface so each is a
+// behavior red, not a compile red: the identity test only uses Open/Close and
+// sysfs, and the StopIO test reaches the method through an inline interface
+// assertion that fails (red) on a tree without StopIO.
 
-// x3NetnsEnv marks the re-executed child that runs the scenario inside a
+// netnsReexecEnv marks the re-executed child that runs the scenario inside a
 // fresh network namespace (unshare --net), where same-name churn is private
 // to the test.
-const x3NetnsEnv = "BURROW_X3_NETNS"
+const netnsReexecEnv = "BURROW_TEST_NETNS"
 
-// x3LinkIndex resolves a link's ifindex with `ip -o link show`, the way the
+// ipLinkIndex resolves a link's ifindex with `ip -o link show`, the way the
 // kernel answers it over netlink — netlink sockets follow the PROCESS
 // network namespace, so this sees the unshared child's private interfaces
 // (sysfs would not: it belongs to the mount namespace). A non-existent link
 // returns an error, which is the "link gone" signal.
-func x3LinkIndex(t *testing.T, name string) (int, error) {
+func ipLinkIndex(t *testing.T, name string) (int, error) {
 	t.Helper()
 	out, err := exec.Command("ip", "-o", "link", "show", name).Output()
 	if err != nil {
 		return 0, err
 	}
-	// Line shape: "12: bx3rep0: <POINTOPOINT,...> mtu 1500 ..."
+	// Line shape: "12: brw-rep0: <POINTOPOINT,...> mtu 1500 ..."
 	i := strings.Index(string(out), ":")
 	if i <= 0 {
 		return 0, errors.New("unparsable ip output: " + string(out))
@@ -767,11 +767,11 @@ func x3LinkIndex(t *testing.T, name string) (int, error) {
 	return n, nil
 }
 
-// x3OpenX opens a device applying the shared root gate, WITHOUT registering a
+// openDeviceForTest opens a device applying the shared root gate, WITHOUT registering a
 // cleanup close: these tests control Close explicitly because Close is the
 // behavior under test. A best-effort Close still runs via t.Cleanup so a
 // failed assertion does not strand an interface.
-func x3OpenX(t *testing.T, name string) *Device {
+func openDeviceForTest(t *testing.T, name string) *Device {
 	t.Helper()
 	dev, err := Open(name)
 	if err != nil {
@@ -789,9 +789,9 @@ func x3OpenX(t *testing.T, name string) *Device {
 	return dev
 }
 
-func TestX3CloseDeletesOwnLinkNotSameNameReplacement(t *testing.T) {
-	if os.Getenv(x3NetnsEnv) == "1" {
-		x3RunNetnsIdentityScenario(t)
+func TestCloseDeletesOwnLinkNotSameNameReplacement(t *testing.T) {
+	if os.Getenv(netnsReexecEnv) == "1" {
+		runNetnsIdentityScenario(t)
 		return
 	}
 	if os.Geteuid() != 0 {
@@ -802,7 +802,7 @@ func TestX3CloseDeletesOwnLinkNotSameNameReplacement(t *testing.T) {
 	}
 	cmd := exec.Command("unshare", "--net", os.Args[0],
 		"-test.run", "^"+t.Name()+"$", "-test.count", "1", "-test.timeout", "60s")
-	cmd.Env = append(os.Environ(), x3NetnsEnv+"=1")
+	cmd.Env = append(os.Environ(), netnsReexecEnv+"=1")
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("netns child failed: %v\n%s", err, out)
@@ -810,13 +810,13 @@ func TestX3CloseDeletesOwnLinkNotSameNameReplacement(t *testing.T) {
 	t.Logf("netns child passed:\n%s", out)
 }
 
-// x3RunNetnsIdentityScenario is the AC-X3 clause-1 scenario: open a device,
+// runNetnsIdentityScenario is the interface-identity scenario: open a device,
 // have its interface deleted from underneath it and the name reused by a new
 // link, then Close the original handle. The replacement must survive.
-func x3RunNetnsIdentityScenario(t *testing.T) {
-	const name = "bx3rep0"
-	d1 := x3OpenX(t, name)
-	idx1, err := x3LinkIndex(t, name)
+func runNetnsIdentityScenario(t *testing.T) {
+	const name = "brw-rep0"
+	d1 := openDeviceForTest(t, name)
+	idx1, err := ipLinkIndex(t, name)
 	if err != nil {
 		t.Fatalf("first device link missing: %v", err)
 	}
@@ -824,8 +824,8 @@ func x3RunNetnsIdentityScenario(t *testing.T) {
 	// Delete d1's link out from under the handle, then bind the name to a
 	// fresh interface: same name, different identity.
 	mustNetCmd(t, "link", "del", name)
-	d2 := x3OpenX(t, name)
-	idx2, err := x3LinkIndex(t, name)
+	d2 := openDeviceForTest(t, name)
+	idx2, err := ipLinkIndex(t, name)
 	if err != nil {
 		t.Fatalf("replacement link missing: %v", err)
 	}
@@ -838,7 +838,7 @@ func x3RunNetnsIdentityScenario(t *testing.T) {
 	if err := d1.Close(); err != nil {
 		t.Fatalf("Close of the original handle: %v", err)
 	}
-	if got, err := x3LinkIndex(t, name); err != nil || got != idx2 {
+	if got, err := ipLinkIndex(t, name); err != nil || got != idx2 {
 		t.Fatalf("same-name replacement did not survive Close of the old handle: index=%d err=%v, want %d", got, err, idx2)
 	}
 
@@ -846,14 +846,14 @@ func x3RunNetnsIdentityScenario(t *testing.T) {
 	if err := d2.Close(); err != nil {
 		t.Fatalf("Close of the replacement handle: %v", err)
 	}
-	if _, err := x3LinkIndex(t, name); err == nil {
+	if _, err := ipLinkIndex(t, name); err == nil {
 		t.Fatalf("replacement link survived its own Close: still present")
 	}
 }
 
-func TestX3StopIOStopsPacketsButKeepsInterface(t *testing.T) {
-	const name = "bx3io0"
-	dev := x3OpenX(t, name)
+func TestStopIOStopsPacketsButKeepsInterface(t *testing.T) {
+	const name = "brw-io0"
+	dev := openDeviceForTest(t, name)
 
 	// Inline interface: on a tree without StopIO the assertion itself is the
 	// failure (behavioral red, file still compiles).
@@ -862,7 +862,7 @@ func TestX3StopIOStopsPacketsButKeepsInterface(t *testing.T) {
 		t.Fatal("*tun.Device has no StopIO: packet I/O cannot stop while the interface lives")
 	}
 
-	if _, err := x3LinkIndex(t, name); err != nil {
+	if _, err := ipLinkIndex(t, name); err != nil {
 		t.Fatalf("fresh device link missing: %v", err)
 	}
 	if err := s.StopIO(); err != nil {
@@ -870,7 +870,7 @@ func TestX3StopIOStopsPacketsButKeepsInterface(t *testing.T) {
 	}
 	// The interface, its identity, and the sysfs entry are still there for a
 	// --down-cmd hook to act on.
-	if _, err := x3LinkIndex(t, name); err != nil {
+	if _, err := ipLinkIndex(t, name); err != nil {
 		t.Fatalf("StopIO destroyed the interface: %v", err)
 	}
 	// And packet I/O is over: a Read returns the closed-device error rather
@@ -882,27 +882,27 @@ func TestX3StopIOStopsPacketsButKeepsInterface(t *testing.T) {
 	if err := dev.Close(); err != nil {
 		t.Fatalf("Close after StopIO: %v", err)
 	}
-	if _, err := x3LinkIndex(t, name); err == nil {
+	if _, err := ipLinkIndex(t, name); err == nil {
 		t.Fatalf("Close did not destroy the held interface: still present")
 	}
 }
 
-// X5: the StopIO keeper is the one descriptor X3 added to
-// the device's fd set, and the M12 rule is that NO burrow descriptor may
+// The StopIO keeper is the one descriptor the split-teardown work added to
+// the device's fd set, and the rule is that NO burrow descriptor may
 // reach a hook child. It is created with F_DUPFD_CLOEXEC; this asserts the
-// flag directly and the no-inheritance end-to-end by descriptor IDENTITY,
-// the same method L4-18 prescribes (numbers are recycled, identities are
-// not). Root-gated exactly like the rest of the real-device suite.
+// flag directly and the no-inheritance end-to-end by descriptor IDENTITY
+// (numbers are recycled, identities are not). Root-gated exactly like the
+// rest of the real-device suite.
 
-// TestX5KeeperFdNotInheritedByChild opens a real device, splits it with
+// TestKeeperFdNotInheritedByChild opens a real device, splits it with
 // StopIO, and proves the keeper fd (a) carries O_CLOEXEC in its own fdinfo
 // and (b) is absent from a forked child's fd table by identity.
 // Observation gate: a CLOEXEC-free dup handed to the child through
 // ExtraFiles — real inheritance — MUST be found by the same scan, and its
 // parent-side copy is CLOEXEC'd so the child's expected keeper-identity
 // count is exactly one; the keeper leaking through exec would make it two.
-func TestX5KeeperFdNotInheritedByChild(t *testing.T) {
-	dev := openReal(t, "b5x-keeper")
+func TestKeeperFdNotInheritedByChild(t *testing.T) {
+	dev := openReal(t, "brw-keeper")
 	if err := dev.StopIO(); err != nil {
 		t.Fatalf("StopIO: %v", err)
 	}
@@ -910,9 +910,9 @@ func TestX5KeeperFdNotInheritedByChild(t *testing.T) {
 	keeper := dev.keeper
 	dev.mu.Unlock()
 	if keeper < 0 {
-		// A StopIO that returned nil yet holds no keeper: AC-X5 pins the
+		// A StopIO that returned nil yet holds no keeper: the pin is on the
 		// KEEPING descriptor's CLOEXEC flag, so with no keeper the pin has
-		// nothing to observe and the test silently never ran (L5-3). The
+		// nothing to observe and the test silently never ran. The
 		// degraded-to-destroy path is StopIO's documented fd-exhaustion
 		// emergency fallback, not a supported alternate mode — and it
 		// reports a non-nil error, which the StopIO check above already

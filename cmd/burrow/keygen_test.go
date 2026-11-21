@@ -298,8 +298,8 @@ func TestIdentityKeygenGuardNamesPublicPath(t *testing.T) {
 	}
 }
 
-// keygen_test.go pins the REVIEW-X now-bucket fix for L3-2 and
-// L2-7: a keygen or seed-source run whose destinations collide is refused
+// keygen_test.go pins the destination-collision fix:
+// a keygen or seed-source run whose destinations collide is refused
 // before anything is generated, fetched, or published, and plain keygen no
 // longer replaces an existing ML-KEM keypair without --force. Every refusal is
 // checked for both halves of the contract: the retained bytes of what was
@@ -337,7 +337,7 @@ func refuseOK(t *testing.T, err error, wantSubstrings ...string) {
 	}
 }
 
-// TestServerKeygenRefusesCollidingDestinations pins L3-2 for server-keygen: the
+// TestServerKeygenRefusesCollidingDestinations pins the collision rule for server-keygen: the
 // private seed and the public key must be two different files, even under
 // --force, or the public write replaces the seed it just published and the
 // daemon later reads 32 public bytes as its private seed.
@@ -441,7 +441,7 @@ func TestServerKeygenRefusesCollidingDestinations(t *testing.T) {
 	assertMode(t, seedPath, 0o600)
 }
 
-// TestIdentityKeygenRefusesCollidingDestinations pins L3-2 for identity-keygen,
+// TestIdentityKeygenRefusesCollidingDestinations pins the collision rule for identity-keygen,
 // whose private seed and hex public key are both required flags.
 func TestIdentityKeygenRefusesCollidingDestinations(t *testing.T) {
 	dir := t.TempDir()
@@ -518,7 +518,7 @@ func TestIdentityKeygenRefusesCollidingDestinations(t *testing.T) {
 	})
 }
 
-// TestKeygenForceGuardAndCollisions pins L2-7 for plain keygen: a rerun no
+// TestKeygenForceGuardAndCollisions pins the force guard for plain keygen: a rerun no
 // longer replaces an existing ML-KEM keypair behind the operator's back, and
 // two destinations naming one file are refused before the keypair is generated.
 func TestKeygenForceGuardAndCollisions(t *testing.T) {
@@ -627,7 +627,7 @@ func TestKeygenForceGuardAndCollisions(t *testing.T) {
 	}
 }
 
-// TestSeedSourceRefusesCollidingDestinations pins L3-2/L2-7 for seed-source:
+// TestSeedSourceRefusesCollidingDestinations pins the collision rule for seed-source:
 // --out and --evidence-file may not name a file the same run reads or writes,
 // and the refusal happens before the fetch, so it also proves the KME is not
 // reached and no file is truncated.
@@ -841,7 +841,7 @@ func mustReadFile(t *testing.T, path string) []byte {
 	return data
 }
 
-// X6 keypair staging pins (SPEC-X X6, review residual L3-2 window): the
+// Keypair staging pins: the
 // server-keygen and identity-keygen paths publish two files in sequence.
 // Each publish is atomic, but a failure of the SECOND publish used to leave
 // the first file already replaced — a keypair no peer pins and no operator
@@ -855,11 +855,11 @@ func mustReadFile(t *testing.T, path string) []byte {
 // bits cannot be the fault here — these tests also run under root, where
 // 0555 directories are still writable.
 
-// x6BlockPublish makes path an un-replaceable target: a non-empty directory
+// blockPublishTarget makes path an un-replaceable target: a non-empty directory
 // at the path, so the run can neither link nor rename the final file into
 // place. Returns the path of the occupant file inside, used to prove the
 // refused run left the blocked target itself untouched.
-func x6BlockPublish(t *testing.T, path string) string {
+func blockPublishTarget(t *testing.T, path string) string {
 	t.Helper()
 	if err := os.Mkdir(path, 0o755); err != nil {
 		t.Fatal(err)
@@ -871,16 +871,16 @@ func x6BlockPublish(t *testing.T, path string) string {
 	return occupant
 }
 
-// x6PQCKeygen drives the library keygen directly (the cmd wrapper only adds
+// runPQCKeygen drives the library keygen directly (the cmd wrapper only adds
 // flag parsing around this one call).
-func x6PQCKeygen(priv, pub string) (string, string, error) {
+func runPQCKeygen(priv, pub string) (string, string, error) {
 	return seedlayer.PQCKeygen(seedlayer.PQCConfig{
 		PrivateKeyFile: priv,
 		PublicKeyFile:  pub,
 	})
 }
 
-func TestX6ServerKeygenRollsBackPairOnPublicFailure(t *testing.T) {
+func TestServerKeygenRollsBackPairOnPublicFailure(t *testing.T) {
 	t.Run("existing pair is restored", func(t *testing.T) {
 		dir := t.TempDir()
 		out := filepath.Join(dir, "server.key")
@@ -897,7 +897,7 @@ func TestX6ServerKeygenRollsBackPairOnPublicFailure(t *testing.T) {
 		if err := os.Remove(pub); err != nil {
 			t.Fatal(err)
 		}
-		occupant := x6BlockPublish(t, pub)
+		occupant := blockPublishTarget(t, pub)
 
 		err := run([]string{"server-keygen", "--out", out, "--public-key-file", pub, "--force"},
 			strings.NewReader(""), &safeBuffer{}, &safeBuffer{})
@@ -916,7 +916,7 @@ func TestX6ServerKeygenRollsBackPairOnPublicFailure(t *testing.T) {
 		dir := t.TempDir()
 		out := filepath.Join(dir, "server.key")
 		pub := filepath.Join(dir, "server.pub")
-		x6BlockPublish(t, pub)
+		blockPublishTarget(t, pub)
 
 		err := run([]string{"server-keygen", "--out", out, "--public-key-file", pub, "--force"},
 			strings.NewReader(""), &safeBuffer{}, &safeBuffer{})
@@ -929,7 +929,7 @@ func TestX6ServerKeygenRollsBackPairOnPublicFailure(t *testing.T) {
 	})
 }
 
-func TestX6IdentityKeygenRollsBackPairOnPublicFailure(t *testing.T) {
+func TestIdentityKeygenRollsBackPairOnPublicFailure(t *testing.T) {
 	t.Run("existing pair is restored", func(t *testing.T) {
 		dir := t.TempDir()
 		out := filepath.Join(dir, "alice.key")
@@ -937,7 +937,7 @@ func TestX6IdentityKeygenRollsBackPairOnPublicFailure(t *testing.T) {
 		if err := os.WriteFile(out, []byte("OLD-SEED"), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		occupant := x6BlockPublish(t, pub)
+		occupant := blockPublishTarget(t, pub)
 
 		err := run([]string{"identity-keygen", "--id", "alice", "--out", out,
 			"--public-key-file", pub, "--force"},
@@ -957,7 +957,7 @@ func TestX6IdentityKeygenRollsBackPairOnPublicFailure(t *testing.T) {
 		dir := t.TempDir()
 		out := filepath.Join(dir, "alice.key")
 		pub := filepath.Join(dir, "alice.pub")
-		x6BlockPublish(t, pub)
+		blockPublishTarget(t, pub)
 
 		err := run([]string{"identity-keygen", "--id", "alice", "--out", out,
 			"--public-key-file", pub, "--force"},
@@ -971,13 +971,13 @@ func TestX6IdentityKeygenRollsBackPairOnPublicFailure(t *testing.T) {
 	})
 }
 
-// TestX6PQCKeygenRollsBackPublicOnPrivateFailure covers the third keygen
+// TestPQCKeygenRollsBackPublicOnPrivateFailure covers the third keygen
 // (seedlayer.PQCKeygen, publish order public-then-private), which had the
 // window mirrored: only a CREATED public file was removed, so a replaced
 // pair could end up with this run's new public key beside the old private
 // key. Both branches are pinned: restore of the captured prior content, and
 // removal when this run created the file.
-func TestX6PQCKeygenRollsBackPublicOnPrivateFailure(t *testing.T) {
+func TestPQCKeygenRollsBackPublicOnPrivateFailure(t *testing.T) {
 	t.Run("existing public is restored", func(t *testing.T) {
 		dir := t.TempDir()
 		priv := filepath.Join(dir, "server.private")
@@ -985,9 +985,9 @@ func TestX6PQCKeygenRollsBackPublicOnPrivateFailure(t *testing.T) {
 		if err := os.WriteFile(pub, []byte("OLD-PUBLIC"), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		x6BlockPublish(t, priv)
+		blockPublishTarget(t, priv)
 
-		_, _, err := x6PQCKeygen(priv, pub)
+		_, _, err := runPQCKeygen(priv, pub)
 		if err == nil || !strings.Contains(err.Error(), "write private key") {
 			t.Fatalf("PQCKeygen with a failing private publish = %v, want the write failure", err)
 		}
@@ -1000,9 +1000,9 @@ func TestX6PQCKeygenRollsBackPublicOnPrivateFailure(t *testing.T) {
 		dir := t.TempDir()
 		priv := filepath.Join(dir, "server.private")
 		pub := filepath.Join(dir, "server.public")
-		x6BlockPublish(t, priv)
+		blockPublishTarget(t, priv)
 
-		_, _, err := x6PQCKeygen(priv, pub)
+		_, _, err := runPQCKeygen(priv, pub)
 		if err == nil || !strings.Contains(err.Error(), "write private key") {
 			t.Fatalf("PQCKeygen with a failing private publish = %v, want the write failure", err)
 		}

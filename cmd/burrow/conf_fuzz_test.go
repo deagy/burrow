@@ -8,7 +8,7 @@ import (
 )
 
 // FuzzConf drives the 866-LOC conf parser (LoadClientConf + LoadServerConf)
-// with arbitrary file contents. Phase U15 added it because the hand-written
+// with arbitrary file contents. It was added because the hand-written
 // conf_test.go table only reaches the error classes somebody thought of; the
 // fuzzer reaches the ones nobody did, which on this parser means the lexer
 // (section headers, `Key = value` splitting, comment trimming) and the

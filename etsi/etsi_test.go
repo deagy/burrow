@@ -102,7 +102,7 @@ func writeKeys(w http.ResponseWriter, entries []testKeyEntry) {
 }
 
 // newMockKME starts a mock KME and returns a client wired to it. The mock is
-// plain http, so the client is built with the cleartext opt-in (U10).
+// plain http, so the client is built with the cleartext opt-in.
 func newMockKME(t *testing.T, handler http.HandlerFunc) *KME {
 	t.Helper()
 	srv := httptest.NewServer(handler)
@@ -418,7 +418,7 @@ func TestETSITLSConfig(t *testing.T) {
 	})
 
 	t.Run("http without tls material", func(t *testing.T) {
-		// Cleartext needs the explicit InsecureHTTP opt-in (U10); with it,
+		// Cleartext needs the explicit InsecureHTTP opt-in; with it,
 		// the client builds with no TLS material at all.
 		kme, err := New(Config{
 			BaseURL:      "http://kme.invalid",
@@ -618,13 +618,13 @@ func writePEM(t *testing.T, path, blockType string, der []byte) {
 	}
 }
 
-// TestX6HTTPSRequiresPinnedCA pins the three-state CA policy (L2-5): an
+// TestHTTPSRequiresPinnedCA pins the three-state CA policy: an
 // https endpoint either pins its CA (CAFile) or opts into the operating
 // system trust store explicitly (SystemRoots). Before this, an empty CAFile
 // silently meant system roots, so an on-path attacker holding any system-CA
 // certificate for the KME hostname could serve key material while the
 // documentation said the CA file pins the KME.
-func TestX6HTTPSRequiresPinnedCA(t *testing.T) {
+func TestHTTPSRequiresPinnedCA(t *testing.T) {
 	dir := t.TempDir()
 	mat := writeTestMaterial(t, dir)
 	const refusal = "etsi: an https base url requires CAFile to pin the KME certificate authority; " +
@@ -692,14 +692,14 @@ func TestX6HTTPSRequiresPinnedCA(t *testing.T) {
 	})
 }
 
-// TestKMEErrorBodyContributesNoText is the W5b pin, replacing the U7 behaviour
-// that spliced a capped, sanitised slice of the KME error body into the error:
-// a hostile body can now contribute nothing at all.
+// TestKMEErrorBodyContributesNoText pins that an error body contributes nothing
+// to the error: the earlier behaviour spliced a capped, sanitised slice of the
+// KME error body into the error; a hostile body can now contribute nothing at all.
 //
 // The body here is deliberately 500 bytes of printable text carrying a marker
 // that must not appear anywhere in the error. A body that reaches the message
 // would put KME-chosen words into a log line, the terminal, and the evidence
-// record, which is the finding this closes.
+// record — the leak this closes.
 func TestKMEErrorBodyContributesNoText(t *testing.T) {
 	const marker = "SYNTHETIC-SECRET-MARKER"
 	hostile := marker + " " + strings.Repeat("x", 500-len(marker)-1)
@@ -799,7 +799,7 @@ func TestKMEEmptyErrorBodyStopsAtStatus(t *testing.T) {
 	}
 }
 
-// TestNonUUIDKeyIDIsNamedAndDoesNotQuote is the W5b half that covers the key
+// TestNonUUIDKeyIDIsNamedAndDoesNotQuote is the half that covers the key
 // ID: a KME that answers with a key ID that is not a UUID fails with a named
 // protocol error, and the offending value — a KME-controlled string — is not
 // quoted back at the caller.
@@ -832,7 +832,7 @@ func TestNonUUIDKeyIDIsNamedAndDoesNotQuote(t *testing.T) {
 	}
 }
 
-// TestETSIInsecureHTTPGate pins the U10 build-time gate: an http:// base URL
+// TestETSIInsecureHTTPGate pins the build-time cleartext gate: an http:// base URL
 // is refused unless InsecureHTTP says the cleartext key transport is meant,
 // while https is unaffected.
 func TestETSIInsecureHTTPGate(t *testing.T) {
@@ -856,7 +856,7 @@ func TestETSIInsecureHTTPGate(t *testing.T) {
 	}
 }
 
-// TestETSIRedirectPolicy pins the U10 redirect policy on the KME client: a
+// TestETSIRedirectPolicy pins the cleartext redirect policy on the KME client: a
 // redirect that lands on http:// is refused as a cleartext downgrade unless
 // InsecureHTTP is set, and a redirect that stays on https:// is followed
 // normally.
@@ -921,9 +921,9 @@ func TestETSIRedirectPolicy(t *testing.T) {
 	})
 
 	t.Run("https to http allowed with the flag", func(t *testing.T) {
-		// The flag's job is to permit the cleartext transport, and W5d binds a
-		// redirect to the authority the caller configured, so the cleartext
-		// route the flag opens is a cleartext client that hops inside its own
+		// The flag's job is to permit the cleartext transport, and the redirect
+		// policy binds a redirect to the authority the caller configured, so the
+		// cleartext route the flag opens is a cleartext client that hops inside its own
 		// authority rather than a TLS client dropped onto a different host.
 		var plainURL string
 		plainHome := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -983,7 +983,7 @@ func TestETSIRedirectPolicy(t *testing.T) {
 				answers(w)
 				return
 			}
-			// 307 keeps the method: the mint route is a POST, and W5d refuses a
+			// 307 keeps the method: the mint route is a POST, and the policy refuses a
 			// redirect that would quietly turn it into a GET.
 			http.Redirect(w, r, srvURL+r.URL.Path+"?hop=1", http.StatusTemporaryRedirect)
 		})
@@ -1033,7 +1033,7 @@ func TestETSIRedirectPolicy(t *testing.T) {
 	})
 }
 
-// TestLocalSAEComesFromTheClientCertificate is the W5c pin for the local
+// TestLocalSAEComesFromTheClientCertificate pins the rule for the local
 // identity: with no LocalSAE configured, the client takes it from the CN of the
 // certificate it authenticates with, so the name in an evidence record is the
 // name the KME actually saw.
@@ -1225,7 +1225,7 @@ func (notATransport) RoundTrip(*http.Request) (*http.Response, error) {
 
 // TestNewSurvivesAnUnclonableDefaultTransport pins the checked assertion: with
 // no *http.Transport to clone, the client is still built — with its own
-// transport, its pinned CA, and no panic (W5d).
+// transport, its pinned CA, and no panic.
 func TestNewSurvivesAnUnclonableDefaultTransport(t *testing.T) {
 	saved := http.DefaultTransport
 	http.DefaultTransport = notATransport{}
@@ -1247,7 +1247,7 @@ func TestNewSurvivesAnUnclonableDefaultTransport(t *testing.T) {
 // TestNewRefusesABaseURLWithAQueryOrFragment pins the construction guard: the
 // base is a prefix that every route is built from, and the fetch route adds its
 // own key_ID query, so a base that already carries a query or a fragment would
-// end up mangled into the middle of a request URL (W5d).
+// end up mangled into the middle of a request URL.
 func TestNewRefusesABaseURLWithAQueryOrFragment(t *testing.T) {
 	for _, raw := range []string{
 		"http://kme.invalid/?admin=1",
@@ -1271,7 +1271,7 @@ func TestNewRefusesABaseURLWithAQueryOrFragment(t *testing.T) {
 	}
 }
 
-// TestFetchRefusesARedirectToAnotherAuthority pins the W5d authority bound over
+// TestFetchRefusesARedirectToAnotherAuthority pins the authority bound over
 // the wire: the KME is one named entity pinned by one CA, so a bounce to a
 // different host may not carry this client's certificate and key request.
 func TestFetchRefusesARedirectToAnotherAuthority(t *testing.T) {

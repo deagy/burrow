@@ -11,16 +11,16 @@
 #                 go test -fuzz=FuzzConf -fuzztime=10s ./cmd/burrow
 #                 go test -fuzz=FuzzHybridSeed -fuzztime=10s ./seedlayer
 #                 Every target seeds from its committed corpus under
-#                 testdata/fuzz/<Target>/ (Phase U15), so runs deepen the
+#                 testdata/fuzz/<Target>/, so runs deepen the
 #                 same corpus instead of starting cold.
-#   make lint     staticcheck ./... + golangci-lint run ./... (X7, AC-X7).
+#   make lint     staticcheck ./... + golangci-lint run ./...
 #                 The same command list CI runs, so the orchestrator gate and
-#                 CI cannot drift apart (finding L5-2: the documented
-#                 "staticcheck + golangci clean" half of the gate existed only
+#                 CI cannot drift apart: the documented
+#                 "staticcheck + golangci clean" half of the gate once existed only
 #                 as a manual act, ran nowhere automatically, and was already
-#                 false at HEAD).
+#                 false at HEAD.
 #   make all      vet test fmt (in order)
-#   make cross    cross-compile/vet matrix (X5, AC-X5): the Windows CLI
+#   make cross    cross-compile/vet matrix: the Windows CLI
 #                 targets (386/amd64/arm64; windows/arm is not a Go platform)
 #                 and the Linux ABI targets whose byte order or ioctl ABI
 #                 differs from the fleet default (ppc64le, s390x) plus the
@@ -39,7 +39,7 @@ vet:
 	go vet ./...
 
 # lint is the gate's static half, in one place so CI and the orchestrator
-# gate run literally the same commands (X7, AC-X7 / finding L5-2). Both tools
+# gate run literally the same commands. Both tools
 # are pinned by version in .github/workflows/ci.yml; local runs should use the
 # same pins.
 lint:
@@ -57,7 +57,7 @@ fuzz:
 	go test -fuzz=FuzzConf -fuzztime=10s ./cmd/burrow
 	go test -fuzz=FuzzHybridSeed -fuzztime=10s ./seedlayer
 
-# X5 (AC-X5) portability matrix. `go build` proves the shipped CLI compiles
+# Portability matrix. `go build` proves the shipped CLI compiles
 # per target; `go vet` additionally type-checks the test files, which is how
 # a unix-only test symbol sneaking back into a Windows build gets caught.
 # GOOS=windows GOARCH=arm does not exist as a Go platform (Windows on 32-bit

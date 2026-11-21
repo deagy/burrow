@@ -1,8 +1,8 @@
 package main
 
-// halfclose_test.go holds the Phase U close-semantics proofs: the AC-U1
-// half-closed stdio transfer, and the U1/U2 line-end append helpers. Ports
-// come from the Phase U range 20700-20799 (reserveAddr(t, phaseUBase)).
+// halfclose_test.go holds the close-semantics proofs: the
+// half-closed stdio transfer, and the line-end append helpers. Ports
+// come from the 20700-20799 range (reserveAddr(t, lifecyclePortBase)).
 
 import (
 	"bytes"
@@ -36,15 +36,15 @@ func (r *pacedReader) Read(p []byte) (int, error) {
 	return n, nil
 }
 
-// TestHalfClosedStdioTransfer is the AC-U1 proof (H1): a v2 stdio session in
+// TestHalfClosedStdioTransfer is the half-close proof: a v2 stdio session in
 // which the daemon's stdin is an immediate EOF — the systemd
 // StandardInput=null shape — moves 1 MiB from the client's stdin to the
 // daemon's stdout byte-exactly and both sides exit 0. The daemon's early EOF
-// frame ends the client's data read at once, so before U1 the client's frame
+// frame ends the client's data read at once, so before the fix the client's frame
 // reader stopped with it: pongs went unread, LastActivity froze, and the
 // client invented a liveness-timeout at ~3x keepalive, closing the session
 // mid-transfer. The truncated upload still exited 0 on both sides, and the
-// daemon's capture came up short. After U1 the control pump keeps dispatching
+// daemon's capture came up short. After the fix the control pump keeps dispatching
 // control frames on the half-closed stream, so no timeout fires and every
 // byte lands.
 func TestHalfClosedStdioTransfer(t *testing.T) {
@@ -55,7 +55,7 @@ func TestHalfClosedStdioTransfer(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	addr := reserveAddr(t, phaseUBase)
+	addr := reserveAddr(t, lifecyclePortBase)
 	dlog := &safeBuffer{}
 	dstout := &safeBuffer{}
 	// Immediate-EOF daemon stdin: the first Read returns io.EOF, so the
@@ -64,8 +64,8 @@ func TestHalfClosedStdioTransfer(t *testing.T) {
 	waitFor(t, 5*time.Second, "the daemon banner", func() bool { return strings.Contains(dlog.String(), "daemon serving") })
 
 	// 1 MiB of positional bytes, paced at 16 KiB per 3 ms (~200 ms total).
-	// The client pings every 30 ms with a 90 ms dead timeout: before the U1
-	// fix the liveness-timeout fired at ~120 ms, roughly 80 ms before the
+	// The client pings every 30 ms with a 90 ms dead timeout: before the fix
+	// the liveness-timeout fired at ~120 ms, roughly 80 ms before the
 	// transfer could finish.
 	payload := make([]byte, 1<<20)
 	for i := range payload {
@@ -111,7 +111,7 @@ func TestHalfClosedStdioTransfer(t *testing.T) {
 	}
 }
 
-// TestCloseAndTruncatedFields pins the U1/U2 line-end append helpers: clean
+// TestCloseAndTruncatedFields pins the line-end append helpers: clean
 // ends append nothing (existing close lines stay byte-identical), truncation
 // appends state=truncated, and a non-nil Close error appends err=.
 func TestCloseAndTruncatedFields(t *testing.T) {

@@ -8,9 +8,9 @@ import (
 )
 
 // hookSysProcAttr puts the hook child in its own process group so a timeout
-// can kill the whole tree, not just the direct /bin/sh child (M/W6e). The
+// can kill the whole tree, not just the direct /bin/sh child. The
 // attribute is a unix ABI concept: on platforms without process groups the
-// sibling stub in hookproc_other.go is a no-op (X5, L4-12).
+// sibling stub in hookproc_other.go is a no-op.
 func hookSysProcAttr() *syscall.SysProcAttr {
 	return &syscall.SysProcAttr{Setpgid: true}
 }

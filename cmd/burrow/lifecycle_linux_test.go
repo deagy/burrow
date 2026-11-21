@@ -2,38 +2,37 @@
 
 package main
 
-// lifecycle_linux_test.go is the SPEC-X X2 end-to-end proof surface (daemon
-// lifecycle: one termination owner). Every clause is observation-gated — a
+// lifecycle_linux_test.go is the end-to-end proof surface for the daemon
+// lifecycle: one termination owner. Every clause is observation-gated — a
 // status document, a log line, an exit state — never a bare sleep, and each
-// one fails against the pre-X2 daemon:
+// one fails against the pre-fix daemon:
 //
-//	AC-X2/1  an established PACKET client keeps its whole --shutdown-timeout
+//	drain window — an established PACKET client keeps its whole --shutdown-timeout
 //	         window: the drain publishes it draining, force-closes it at the
 //	         timeout, and the daemon exits clean after the window. At base the
 //	         session's context derived from the daemon context, so SIGTERM
 //	         killed the packet session at drain START and the daemon exited
-//	         immediately. (L3-7)
-//	AC-X2/2  a client whose transport dies with a terminal failure releases
+//	         immediately.
+//	slot release — a client whose transport dies with a terminal failure releases
 //	         its registry slot even while the daemon's own stdin is still
 //	         open: at base the forwarder stayed parked on the shared
-//	         descriptor and held the slot. (L3-6)
-//	AC-X2/4  evicting a session parked in its tunnel handshake closes the
+//	         descriptor and held the slot.
+//	parked-handshake eviction — evicting a session parked in its tunnel handshake closes the
 //	         transport immediately: at base the evictor chose the
 //	         authenticated-EOF Close for every registered session and that
 //	         close queued behind the parked handshake until the handshake
-//	         deadline. (L3-9)
-//	AC-X2/6  a revocation is enforced even when the log sink is wedged: the
+//	         deadline.
+//	wedged-sink revocation — a revocation is enforced even when the log sink is wedged: the
 //	         decision, the ring swap and the close dispatch all happen
 //	         BEFORE the reload line touches the blocked writer. At base the
 //	         success line sat between the swap and the eviction pass, so the
-//	         wedge held the revocation. (L3-12)
-//	AC-X2/5  SIGHUP arriving mid-drain is CONSUMED (a reload), never
+//	         wedge held the revocation.
+//	SIGHUP mid-drain — SIGHUP arriving mid-drain is CONSUMED (a reload), never
 //	         terminating: at base the reload watcher uninstalled itself when
 //	         the daemon context cancelled — at drain start — and the next
-//	         SIGHUP killed the process before teardown finished. (L3-10)
-//	AC-X2/8  a stdio status row reports the session's real rekey count: at
+//	         SIGHUP killed the process before teardown finished.
+//	stdio rekey count — a stdio status row reports the session's real rekey count: at
 //	         base the row's epoch accessor was nil and it always read 0.
-//	(L3-19)
 
 import (
 	"bufio"
@@ -95,11 +94,11 @@ func dialAuthConnRaw(t *testing.T, ctx context.Context, addr string, id testIden
 	}
 }
 
-// TestX2PacketSessionRidesShutdownWindow is AC-X2/1 (L3-7): a healthy packet
+// TestPacketSessionRidesShutdownWindow is the drain-window proof: a healthy packet
 // client gets its whole shutdown window. The drain must PUBLISH the session as
 // draining (not delete it), keep serving it, and release it only at the
 // timeout's force close, after which the daemon exits clean.
-func TestX2PacketSessionRidesShutdownWindow(t *testing.T) {
+func TestPacketSessionRidesShutdownWindow(t *testing.T) {
 	dir := t.TempDir()
 	alice := makeTestIdentity(t, dir, "alice")
 	clients := filepath.Join(dir, "clients.json")
@@ -108,8 +107,8 @@ func TestX2PacketSessionRidesShutdownWindow(t *testing.T) {
 	installFakeTuns(t, srv)
 	sk := makeTestServerKey(t, dir)
 
-	addr := reserveAddr(t, phaseX2Base)
-	sock := statusSocketPath(t, "x2-drain.sock")
+	addr := reserveAddr(t, terminationOwnerPortBase)
+	sock := statusSocketPath(t, "drain-window.sock")
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	dstderr := &safeBuffer{}
@@ -152,7 +151,7 @@ func TestX2PacketSessionRidesShutdownWindow(t *testing.T) {
 	if !strings.Contains(dstderr.String(), "state=draining") {
 		t.Fatalf("daemon log never published the drain transition:\n%s", dstderr.String())
 	}
-	// No `active` row may exist anywhere during the window (AC-X2: the drain
+	// No `active` row may exist anywhere during the window (the drain
 	// transition and the registry Add share one lock, so a late admission can
 	// never land active behind the sweep).
 	if s := parseStatusDocument(t, dialStatusDocument(t, sock)); len(s.Sessions) != 0 {
@@ -175,21 +174,21 @@ func TestX2PacketSessionRidesShutdownWindow(t *testing.T) {
 	}
 }
 
-// TestX2TerminalPeerEndReleasesSlotWhileStdinOpen is AC-X2/2 (L3-6): a client
+// TestTerminalPeerEndReleasesSlotWhileStdinOpen is the slot-release proof: a client
 // whose transport dies with a terminal failure (the descriptor dies — no
 // authenticated EOF frame) releases its registry slot even though the
 // daemon's own stdin is still open. At base the session's forwarder stayed
 // parked on the shared descriptor and held the slot — and every later
 // session's claim on that descriptor — until the next drain or eviction.
-func TestX2TerminalPeerEndReleasesSlotWhileStdinOpen(t *testing.T) {
+func TestTerminalPeerEndReleasesSlotWhileStdinOpen(t *testing.T) {
 	dir := t.TempDir()
 	alice := makeTestIdentity(t, dir, "alice")
 	clients := filepath.Join(dir, "clients.json")
 	writeClientsFile(t, clients, alice)
 	sk := makeTestServerKey(t, dir)
 
-	addr := reserveAddr(t, phaseX2Base)
-	sock := statusSocketPath(t, "x2-slot.sock")
+	addr := reserveAddr(t, terminationOwnerPortBase)
+	sock := statusSocketPath(t, "slot-release.sock")
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	release := make(chan struct{})
@@ -221,13 +220,13 @@ func TestX2TerminalPeerEndReleasesSlotWhileStdinOpen(t *testing.T) {
 	}
 }
 
-// TestX2ParkedHandshakeEvictionClosesPromptly is AC-X2/4 (L3-9): a session
+// TestParkedHandshakeEvictionClosesPromptly is the parked-handshake eviction proof: a session
 // admitted but still parked in its tunnel handshake is released by a raw
 // transport close that WAKES the parked read, not by an authenticated-EOF
 // Close that queues behind it. The daemon's handshake read is bounded only by
 // --auth-timeout (30 s here), so the pinned 5 s window is what separates the
 // two choices: the base commit's registry-driven evictor misses it.
-func TestX2ParkedHandshakeEvictionClosesPromptly(t *testing.T) {
+func TestParkedHandshakeEvictionClosesPromptly(t *testing.T) {
 	fw := useFakeSignalWatcher(t)
 	dir := t.TempDir()
 	alice := makeTestIdentity(t, dir, "alice")
@@ -236,8 +235,8 @@ func TestX2ParkedHandshakeEvictionClosesPromptly(t *testing.T) {
 	writeClientsFile(t, clients, alice, bob)
 	sk := makeTestServerKey(t, dir)
 
-	addr := reserveAddr(t, phaseX2Base)
-	sock := statusSocketPath(t, "x2-parked.sock")
+	addr := reserveAddr(t, terminationOwnerPortBase)
+	sock := statusSocketPath(t, "parked-handshake.sock")
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	release := make(chan struct{})
@@ -288,14 +287,14 @@ func TestX2ParkedHandshakeEvictionClosesPromptly(t *testing.T) {
 	}
 }
 
-// TestX2RevocationDispatchedWithWedgedStderr is AC-X2/6 (L3-12) on a real
+// TestRevocationDispatchedWithWedgedStderr is the wedged-sink revocation proof on a real
 // process: the daemon's stderr pipe is filled so the next log write blocks
 // forever, THEN a revocation lands. The eviction must still be enforced — the
 // revoked client sees its tunnel end — because decide, swap and dispatch all
 // precede the reload line. At base the reload wrote the success line between
 // the swap and the eviction pass, so the wedge held the revocation and the
 // revoked client stayed live.
-func TestX2RevocationDispatchedWithWedgedStderr(t *testing.T) {
+func TestRevocationDispatchedWithWedgedStderr(t *testing.T) {
 	bin := buildBurrowBinary(t)
 	dir := t.TempDir()
 	alice := makeTestIdentity(t, dir, "alice")
@@ -303,7 +302,7 @@ func TestX2RevocationDispatchedWithWedgedStderr(t *testing.T) {
 	clients := filepath.Join(dir, "clients.json")
 	writeClientsFile(t, clients, alice, bob)
 	sk := makeTestServerKey(t, dir)
-	addr := reserveAddr(t, phaseX2Base)
+	addr := reserveAddr(t, terminationOwnerPortBase)
 
 	pr, pw, err := os.Pipe()
 	if err != nil {
@@ -432,20 +431,20 @@ func TestX2RevocationDispatchedWithWedgedStderr(t *testing.T) {
 	}
 }
 
-// TestX2SIGHUPMidDrainCompletesTeardown is AC-X2/5 (L3-10), the marker test on
+// TestSIGHUPMidDrainCompletesTeardown is the mid-drain reload test on
 // a real process: SIGTERM opens a drain window, SIGHUP lands INSIDE it and
 // must be consumed as a reload, and the daemon must still finish teardown and
 // exit 0. At base the reload watcher had already uninstalled SIGHUP when the
 // daemon context cancelled — at drain START — so this signal took its default
 // disposition and killed the daemon mid-teardown.
-func TestX2SIGHUPMidDrainCompletesTeardown(t *testing.T) {
+func TestSIGHUPMidDrainCompletesTeardown(t *testing.T) {
 	bin := buildBurrowBinary(t)
 	dir := t.TempDir()
 	alice := makeTestIdentity(t, dir, "alice")
 	clients := filepath.Join(dir, "clients.json")
 	writeClientsFile(t, clients, alice)
 	sk := makeTestServerKey(t, dir)
-	addr := reserveAddr(t, phaseX2Base)
+	addr := reserveAddr(t, terminationOwnerPortBase)
 
 	// A stdin that never ends: the dialed stdio session's forwarder stays
 	// parked, so the session rides the drain window instead of ending early.
@@ -543,18 +542,18 @@ func TestX2SIGHUPMidDrainCompletesTeardown(t *testing.T) {
 	}
 }
 
-// TestX2StdioStatusRowReportsRealRekeys is AC-X2/8 (L3-19): a stdio session
+// TestStdioStatusRowReportsRealRekeys is the stdio rekey-count proof: a stdio session
 // that rekeys shows its real epoch in its status row — the same number its
 // close line reports — instead of the permanent 0 the nil accessor produced.
-func TestX2StdioStatusRowReportsRealRekeys(t *testing.T) {
+func TestStdioStatusRowReportsRealRekeys(t *testing.T) {
 	dir := t.TempDir()
 	alice := makeTestIdentity(t, dir, "alice")
 	clients := filepath.Join(dir, "clients.json")
 	writeClientsFile(t, clients, alice)
 	sk := makeTestServerKey(t, dir)
 
-	addr := reserveAddr(t, phaseX2Base)
-	sock := statusSocketPath(t, "x2-rekeys.sock")
+	addr := reserveAddr(t, terminationOwnerPortBase)
+	sock := statusSocketPath(t, "stdio-rekeys.sock")
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	dstderr := &safeBuffer{}

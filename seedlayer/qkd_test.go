@@ -369,7 +369,7 @@ func TestQKDRequestTimeout(t *testing.T) {
 	}
 }
 
-// TestQKDSessionSingleUseIgnoresUUIDCase is the W5c pin for the reuse guard: a
+// TestQKDSessionSingleUseIgnoresUUIDCase pins the reuse guard: a
 // key is one key whatever case the KME spells its UUID in, because RFC 9562
 // makes the hex fields case-insensitive. The second spelling is refused, and it
 // is refused by the guard rather than by the KME, so the key is never fetched
@@ -457,7 +457,7 @@ func TestQKDRequestRecordsTheCanonicalKeyID(t *testing.T) {
 	}
 }
 
-// TestQKDConfigCleartextEndpoint pins U10 in the seed layer: a QKDConfig that
+// TestQKDConfigCleartextEndpoint pins cleartext-endpoint refusal in the seed layer: a QKDConfig that
 // names an http:// KME endpoint is refused unless InsecureHTTP is set, before
 // the KME is contacted, and the refusal carries the pinned message. An
 // https endpoint, and any endpoint with InsecureHTTP set, passes.
@@ -477,8 +477,8 @@ func TestQKDConfigCleartextEndpoint(t *testing.T) {
 		kme := &mockKME{material: material}
 		_, err := NewSession().QKDSeed(context.Background(), QKDConfig{
 			KMEURL: plain.URL,
-			KeyID:  "u10-seed-refused",
-			SAEID:  "sae-u10",
+			KeyID:  "kme-seed-refused",
+			SAEID:  "sae-kme",
 		}, kme)
 		if err == nil || !strings.Contains(err.Error(), `is cleartext; set InsecureHTTP to allow`) {
 			t.Fatalf("QKDSeed error = %v, want the cleartext refusal", err)
@@ -492,14 +492,14 @@ func TestQKDConfigCleartextEndpoint(t *testing.T) {
 		kme := &mockKME{material: material}
 		seed, err := NewSession().QKDSeed(context.Background(), QKDConfig{
 			KMEURL:       plain.URL,
-			KeyID:        "u10-seed-allowed",
-			SAEID:        "sae-u10",
+			KeyID:        "kme-seed-allowed",
+			SAEID:        "sae-kme",
 			InsecureHTTP: true,
 		}, kme)
 		if err != nil {
 			t.Fatalf("QKDSeed with InsecureHTTP: %v", err)
 		}
-		if seed == nil || seed.KeyID != "u10-seed-allowed" {
+		if seed == nil || seed.KeyID != "kme-seed-allowed" {
 			t.Fatalf("seed = %+v, want the fetched seed", seed)
 		}
 	})
@@ -508,18 +508,18 @@ func TestQKDConfigCleartextEndpoint(t *testing.T) {
 		kme := &mockKME{material: material}
 		if _, err := NewSession().QKDSeed(context.Background(), QKDConfig{
 			KMEURL: secure.URL,
-			KeyID:  "u10-seed-https",
-			SAEID:  "sae-u10",
+			KeyID:  "kme-seed-https",
+			SAEID:  "sae-kme",
 		}, kme); err != nil {
 			t.Fatalf("QKDSeed over an https endpoint: %v", err)
 		}
 	})
 
 	t.Run("request path refused without the flag", func(t *testing.T) {
-		r := &mockRequester{material: material, keyID: "u10-req-refused"}
+		r := &mockRequester{material: material, keyID: "kme-req-refused"}
 		_, err := NewSession().QKDRequest(context.Background(), QKDConfig{
 			KMEURL: plain.URL,
-			SAEID:  "sae-u10",
+			SAEID:  "sae-kme",
 		}, r)
 		if err == nil || !strings.Contains(err.Error(), `is cleartext; set InsecureHTTP to allow`) {
 			t.Fatalf("QKDRequest error = %v, want the cleartext refusal", err)
@@ -530,16 +530,16 @@ func TestQKDConfigCleartextEndpoint(t *testing.T) {
 	})
 
 	t.Run("request path accepted with the flag", func(t *testing.T) {
-		r := &mockRequester{material: material, keyID: "u10-req-allowed"}
+		r := &mockRequester{material: material, keyID: "kme-req-allowed"}
 		seed, err := NewSession().QKDRequest(context.Background(), QKDConfig{
 			KMEURL:       plain.URL,
-			SAEID:        "sae-u10",
+			SAEID:        "sae-kme",
 			InsecureHTTP: true,
 		}, r)
 		if err != nil {
 			t.Fatalf("QKDRequest with InsecureHTTP: %v", err)
 		}
-		if seed == nil || seed.KeyID != "u10-req-allowed" {
+		if seed == nil || seed.KeyID != "kme-req-allowed" {
 			t.Fatalf("seed = %+v, want the requested seed", seed)
 		}
 	})

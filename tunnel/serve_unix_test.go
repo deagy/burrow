@@ -12,19 +12,19 @@ import (
 	"time"
 )
 
-// X4 (SPEC-X, REVIEW-X-2026-11-19 lane L1): tunnel-core hardening pins.
+// Tunnel-core hardening pins.
 //
 // Every test here is observation-gated — bounded waits on real state, never
 // naked sleeps as correctness devices — and was red against base b6bf714
-// before its fix landed. One test per AC-X4 line.
+// before its fix landed.
 
 // ---------------------------------------------------------------------------
 // helpers
 // ---------------------------------------------------------------------------
 
-// x4DialRetry dials with bounded retries: the listener binds asynchronously,
+// dialRetry dials with bounded retries: the listener binds asynchronously,
 // so the first attempts may be refused; success is the observation.
-func x4DialRetry(t *testing.T, addr string) net.Conn {
+func dialRetry(t *testing.T, addr string) net.Conn {
 	t.Helper()
 	deadline := time.Now().Add(rawPeerWait)
 	for {
@@ -40,10 +40,10 @@ func x4DialRetry(t *testing.T, addr string) net.Conn {
 }
 
 // ---------------------------------------------------------------------------
-// L1-1 / AC-X4: fixed-seed otp on a shared listener is refused at config time
+// Fixed-seed otp on a shared listener is refused at config time
 // ---------------------------------------------------------------------------
 
-func TestX4ServeRefusesFixedSeedOTP(t *testing.T) {
+func TestServeRefusesFixedSeedOTP(t *testing.T) {
 	addr := serveFreeAddress(t)
 	seed := []byte("shared-pad-seed")
 	handler := func(*Conn) error { return nil }
@@ -98,7 +98,7 @@ func TestX4ServeRefusesFixedSeedOTP(t *testing.T) {
 				return err
 			})
 		}()
-		nc := x4DialRetry(t, addr) // dial success == the config passed the gate and bound
+		nc := dialRetry(t, addr) // dial success == the config passed the gate and bound
 		_ = nc.Close()
 		time.Sleep(20 * time.Millisecond) // let the session goroutine surface any refusal
 		cancel()
@@ -127,7 +127,7 @@ func TestX4ServeRefusesFixedSeedOTP(t *testing.T) {
 			// session outcome, it must NOT be the config refusal.
 			listenErr <- err
 		}()
-		nc := x4DialRetry(t, addr)
+		nc := dialRetry(t, addr)
 		_ = nc.Close()
 		select {
 		case err := <-listenErr:

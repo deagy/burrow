@@ -72,7 +72,7 @@ func serveRawListeners(ctx context.Context, listeners []net.Listener, handler fu
 	stop := context.AfterFunc(ctx, func() { closeListeners(listeners) })
 	defer stop()
 
-	// Unbuffered ownership handoff, exactly as in serveListeners (W4d/H11):
+	// Unbuffered ownership handoff, exactly as in serveListeners:
 	// a conn is owned by its accept loop until this loop receives it, and
 	// every path that stops receiving also closes what the loops hold, so no
 	// accepted socket can end up buffered without an owner.
@@ -143,7 +143,7 @@ func DialRawContext(ctx context.Context, network, addr string, timeout time.Dura
 // bounds the whole attempt.
 //
 // The order comes from poolDialOrder, the same order DialPoolContext consumes,
-// so both pool dialers fall back the same shuffled way (SPEC-J).
+// so both pool dialers fall back the same shuffled way.
 func DialRawPoolContext(ctx context.Context, network string, addresses []string, timeout time.Duration) (net.Conn, error) {
 	if err := validatePool(addresses, network); err != nil {
 		return nil, err

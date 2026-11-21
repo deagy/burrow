@@ -251,7 +251,7 @@ func TestStreamTransformNil(t *testing.T) {
 	}
 }
 
-// TestZeroValueStreamIsRefusedByName is the W5d pin: a Stream that did not come
+// TestZeroValueStreamIsRefusedByName pins that a Stream that did not come
 // from NewStream has no keystream and so no seed at all. It used to fail inside
 // expand with a keystream error; it is refused by name, at this layer, because a
 // caller reading the message needs to know which of their streams is empty.
@@ -267,7 +267,7 @@ func TestZeroValueStreamIsRefusedByName(t *testing.T) {
 // reaches callers here: SafeTransform's own check covers an empty seed, and any
 // other seed the expand package refuses — a seed that is too short for the FIPS
 // policy in force — comes back as an error rather than as a panic from crypto/hmac
-// at the first block (W5d).
+// at the first block.
 func TestSafeTransformPropagatesTheSeedGuard(t *testing.T) {
 	if _, err := SafeTransform(nil, []byte("abc")); err == nil {
 		t.Fatal("SafeTransform with an empty seed succeeded")

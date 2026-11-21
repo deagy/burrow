@@ -376,7 +376,7 @@ func TestDialRawPoolContext(t *testing.T) {
 
 // TestDialRawPoolContextReachesEveryMember drives the raw pool dialer over a
 // pool of three live members and requires every member to be reached over the
-// trials, with exactly one accept per dial (W5a).
+// trials, with exactly one accept per dial.
 //
 // Every member is live, so the loop ends on the first successful dial: the
 // accept tally is therefore the first-choice distribution the uniform-start pin
@@ -419,7 +419,7 @@ func TestDialRawPoolContextReachesEveryMember(t *testing.T) {
 
 // TestDialRawPoolContextFallbackWithDeadLeaders requires the raw pool dialer to
 // reach its live member from any position in the shuffled order, with the two
-// leading pool entries down (W5a).
+// leading pool entries down.
 func TestDialRawPoolContextFallbackWithDeadLeaders(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

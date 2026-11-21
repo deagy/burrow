@@ -10,7 +10,7 @@ import (
 // hookSysProcAttr: process groups are a unix concept, so there is no
 // attribute to set off unix (nil keeps exec's default). TUN itself is
 // unsupported there — tun.Open returns ErrUnsupported — so this exists to
-// keep the CLI compiling on Windows, not to run the packet plane (X5, L4-12).
+// keep the CLI compiling on Windows, not to run the packet plane.
 func hookSysProcAttr() *syscall.SysProcAttr { return nil }
 
 // killHookGroup falls back to killing the direct child: without a process

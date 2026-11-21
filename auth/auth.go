@@ -222,7 +222,7 @@ func ClientEstablish(ctx context.Context, rw io.ReadWriter, cfg ClientConfig) (*
 	serverPublicKey := proof[:serverPublicKeySize]
 	serverSignature := proof[serverPublicKeySize:]
 
-	// U9: the presented key is the one intake an on-path attacker controls
+	// The presented key is the one intake an on-path attacker controls
 	// outright, and unpinned mode verifies against exactly this key. The
 	// identity element accepts R=identity, S=0 for ANY message, so it is
 	// refused before anything is verified against it.

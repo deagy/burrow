@@ -13,7 +13,7 @@ import (
 	"github.com/deagy/burrow/auth"
 )
 
-// pubkey_test.go is the independent derivation behind the L2-1 fix to
+// pubkey_test.go is the independent derivation behind the small-order fix to
 // auth.ValidatePublicKey: the small-order blocklist is verified against the
 // curve itself using math/big only (affine group law over the Edwards curve),
 // not against remembered constants. It also pins the end-to-end consequence:
@@ -309,7 +309,7 @@ func TestSmallOrderBlocklistDerivation(t *testing.T) {
 		t.Fatal("no unreduced full-order test vector exists (helper bug?)")
 	}
 
-	// The two constants the L2-1 brief quoted for "the order-8 y values" are
+	// The two constants the original brief quoted for "the order-8 y values" are
 	// wrong — they are valid FULL-order y values (the real ones are the two
 	// derived above, which match libsodium's ge_frombytes reject list). Pin
 	// that the fix does not block them.
@@ -385,7 +385,7 @@ func TestKeyRingRefusesNonCanonicalSmallOrder(t *testing.T) {
 	}
 }
 
-// Covers the command-layer U9 intakes: a pinned server public key
+// Covers the command-layer small-order intakes: a pinned server public key
 // file holding any encoding of a small-order point (identity element, the
 // all-zero/order-4 point, the order-2 and order-8 points, canonical or
 // non-canonical) is refused at load, because ed25519.Verify accepts forged

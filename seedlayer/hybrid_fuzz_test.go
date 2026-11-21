@@ -9,7 +9,7 @@ import (
 // FuzzHybridSeed feeds the hybrid combination arbitrary shapes: halves of any
 // length, methods of any spelling. The combination takes provenance on trust, so
 // the shape guards are what keep a record from naming a source that was never
-// there (W5d). Whatever comes in, three things must hold: the call does not
+// there. Whatever comes in, three things must hold: the call does not
 // panic, it either returns an error or a seed of exactly SeedLen bytes, and it
 // never consumes or rewrites a half the caller still owns.
 func FuzzHybridSeed(f *testing.F) {

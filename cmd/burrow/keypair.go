@@ -1,6 +1,6 @@
 package main
 
-// keypair_x6.go is the X6 keypair staging seam (residual L3-2 window): the
+// keypair.go is the keypair staging seam: the
 // identity and server keygens publish two files in sequence — the private
 // seed first, the public key second. An atomic publish leaves each target
 // wholly old or wholly new, but a disk failure on the SECOND publish used to

@@ -1,20 +1,20 @@
 package main
 
-// reconnect.go is the SPEC-Y bounded-reconnect engine: the attempt schedule of
-// §Y3 (delay = min(1s × 2^(k-1), 30s), full jitter from crypto/rand), the
+// reconnect.go is the bounded-reconnect engine: the attempt schedule
+// (delay = min(1s × 2^(k-1), 30s), full jitter from crypto/rand), the
 // survival reset that clears the consecutive-failure counter once a session has
-// been active for at least 600 s, and the three pinned log lines of §Y6.
+// been active for at least 600 s, and the three pinned log lines.
 //
 // The engine is deliberately pure: it owns the schedule, the counter, and the
 // lines, and nothing else. It does not dial, does not tear anything down, and
 // does not decide the exit status — it answers "how long do I wait, is the
 // budget spent" and renders what happened, so the session loop that consults it
-// (SPEC-Y §Y2, wiring lane Y2) keeps ownership of the transport, the teardown,
+// (the session loop, wiring lane) keeps ownership of the transport, the teardown,
 // and the honest exit.
 //
 // The two seams — the jitter drawer and the clock — exist so the schedule and
 // the 600 s reset are testable without sleeping or waiting: tests inject a
-// deterministic drawer and a stepped clock (AC-Y4). Production draws jitter
+// deterministic drawer and a stepped clock. Production draws jitter
 // from crypto/rand, per the spec.
 //
 // Usage sketch for the wiring lane:
@@ -22,7 +22,7 @@ package main
 //	rp := newReconnectPolicy(shared.reconnect, stderr) // 0 => disabled
 //	for {
 //		err, rec := runOneSession(ctx, ...)            // dial + auth + handshake + pumps
-//		if terminal(err) { rp.sessionEnded(); return classify(err) } // §Y2 trigger table:
+//		if terminal(err) { rp.sessionEnded(); return classify(err) } // trigger table:
 //		//   clean EOF / signal / local error / ErrServerIdentity all return here
 //		if rp.sessionEnded() { /* 600 s survival: counter cleared */ }
 //		state := endState(err)                         // rekey-failed, truncated, …
@@ -41,7 +41,8 @@ package main
 //	}
 //
 // With --reconnect 0 — the default — enabled() is false and the engine is never
-// consulted: the client paths behave byte-identically to pre-Phase-Y.
+// consulted: the client paths behave byte-identically to every run without
+// the feature.
 
 import (
 	"context"
@@ -61,21 +62,21 @@ import (
 )
 
 const (
-	// reconnectBudgetMax is the largest --reconnect / [Tunnel] Reconnect value
-	// (SPEC-Y §Y1). Anything larger is a typo, not a policy.
+	// reconnectBudgetMax is the largest --reconnect / [Tunnel] Reconnect value.
+	// Anything larger is a typo, not a policy.
 	reconnectBudgetMax = 1000
 	// reconnectBackoffBase is the k=1 cap the exponential schedule starts from,
-	// and reconnectBackoffCeiling is the cap it saturates at (SPEC-Y §Y3:
-	// delay = min(1s × 2^(k-1), 30s)).
+	// and reconnectBackoffCeiling is the cap it saturates at
+	// (delay = min(1s × 2^(k-1), 30s)).
 	reconnectBackoffBase    = time.Second
 	reconnectBackoffCeiling = 30 * time.Second
 	// reconnectSurvival is how long a session must stay active before it clears
-	// the consecutive-failure counter (SPEC-Y §Y3, open question 2 ruled at 10
+	// the consecutive-failure counter (ruled at 10
 	// minutes): n bounds consecutive attempts, not the process lifetime.
 	reconnectSurvival = 600 * time.Second
 )
 
-// The pinned refusal messages of SPEC-Y §Y1. They are named constants so the
+// The pinned refusal messages. They are named constants so the
 // CLI tests pin them verbatim instead of restating them.
 const (
 	// reconnectAuthRequiredMsg is --reconnect on a stdio path that has no
@@ -91,7 +92,7 @@ const (
 
 // reconnectStates are the reason values the pinned lines accept: the existing
 // client-side state vocabulary, plus connect-failed for dial-level failures
-// (SPEC-Y §Y6). Exported as a table so a test can pin the whole set.
+// (the pinned line set). Exported as a table so a test can pin the whole set.
 var reconnectStates = []string{
 	"rekey-failed",
 	"liveness-timeout",
@@ -110,7 +111,7 @@ type reconnectFlag struct {
 	set    bool
 }
 
-// validate enforces the SPEC-Y §Y1 rules before any network I/O: the 0..1000
+// validate enforces the reconnect rules before any network I/O: the 0..1000
 // bound always applies to a value that was given, an unset flag is accepted on
 // any path (it is today's behavior), a set flag needs a client role, and on a
 // client it needs an authenticated session. role is the runTunnel mode.
@@ -131,7 +132,7 @@ func (r reconnectFlag) validate(role string, auth bool) error {
 }
 
 // resolveUp reconciles the --reconnect flag with a client conf's
-// [Tunnel] Reconnect key into shared, per SPEC-Y §Y1: conf-path-only,
+// [Tunnel] Reconnect key into shared: conf-path-only,
 // flag-path-only, or both equal. A disagreement is fatal before the dial, the
 // same fail-closed stance the conf's Address override takes against the
 // server-assigned address. The conf's own value is already bound-checked by the
@@ -153,7 +154,7 @@ func (r reconnectFlag) resolveUp(path string, shared *tunnelFlags) error {
 
 // reconnectPolicy is the bounded-reconnect engine: a budget of n consecutive
 // failed attempts, the counter of failures since the last session that cleared
-// it, and the log stream the pinned §Y6 lines go to.
+// it, and the log stream the pinned lines go to.
 //
 // It is not safe for concurrent use: one session loop owns one policy, exactly
 // like the client lifecycle it sits beside.
@@ -311,7 +312,7 @@ func (p *reconnectPolicy) markActive() {
 // sessionEnded closes the survival window for the session that just ended and
 // reports whether it cleared the consecutive-failure counter. Only a session
 // that reached the active state and stayed there for at least 600 s clears it
-// (SPEC-Y §Y3); a shorter session, or one that never got to active, leaves the
+// (the survival rule); a shorter session, or one that never got to active, leaves the
 // counter alone so a blip loop still burns its budget.
 func (p *reconnectPolicy) sessionEnded() (reset bool) {
 	if p == nil {
@@ -346,7 +347,7 @@ func reconnectIPField(a netip.Addr) string {
 }
 
 // ---------------------------------------------------------------------------
-// Session-loop wiring (SPEC-Y §Y2/§Y4/§Y5/§Y7).
+// Session-loop wiring.
 //
 // Everything above is the engine: schedule, counter, lines. Everything below is
 // the trigger table and the loop shape the authenticated client paths drive it
@@ -358,11 +359,11 @@ func reconnectIPField(a netip.Addr) string {
 
 // sessionStage names where in one session's establishment it ended, which is
 // what separates a local refusal (terminal) from a transport failure the trigger
-// table sends to a reconnect (SPEC-Y §Y2). The session body RECORDS the stage as
+// table sends to a reconnect. The session body RECORDS the stage as
 // it walks its own steps rather than the loop deriving it from error text, so
-// every pre-Phase-Y message stays byte-identical when --reconnect is off —
+// every pre-existing message stays byte-identical when --reconnect is off —
 // re-wording an error to make it classifiable would have broken the exit/log
-// pins AC-Y1 exists to protect.
+// pins the no-engine-by-default contract exists to protect.
 type sessionStage int
 
 const (
@@ -407,7 +408,7 @@ type sessionOutcome struct {
 // signature, and an admission refusal all reach the client exactly this way:
 // the connection closes with zero proof bytes. Every OTHER ErrServerIdentity is
 // a real proof failure — pinned mismatch, rejected key, bad signature — and
-// stays terminal, because a pin mismatch is revocation truth (SPEC-Y G4), not a
+// stays terminal, because a pin mismatch is revocation truth, not a
 // blip.
 const authProofRefusalMsg = "server closed before identity proof"
 
@@ -429,20 +430,20 @@ func isReconnectState(state string) bool {
 	return false
 }
 
-// reconnectEnd applies the SPEC-Y §Y2 trigger table to one session end. It
+// reconnectEnd applies the trigger table to one session end. It
 // returns the pinned <state> name and whether the end is reconnectable;
 // retry=false is terminal, and the caller exits with o.err (nil ⇒ exit 0).
 func reconnectEnd(o sessionOutcome) (state string, retry bool) {
-	// Row: operator signal ⇒ exit 0. G3 is explicit that a reconnect-enabled
-	// process exits 0 exactly when the last session ended clean or a signal
-	// stopped it, so a signal outranks a failure recorded in the same end: the
-	// operator asked for this process to stop, and the budget is not the reason
-	// it did.
+	// Row: operator signal ⇒ exit 0. The reconnect contract is explicit that a
+	// reconnect-enabled process exits 0 exactly when the last session ended
+	// clean or a signal stopped it, so a signal outranks a failure recorded in
+	// the same end: the operator asked for this process to stop, and the budget
+	// is not the reason it did.
 	if o.signal {
 		return "", false
 	}
 	// Row: clean authenticated EOF (the server closed the session) ⇒ exit 0. A
-	// clean close is an instruction, not a failure (§ open question 1).
+	// clean close is an instruction, not a failure.
 	if o.err == nil {
 		return "", false
 	}
@@ -454,14 +455,14 @@ func reconnectEnd(o sessionOutcome) (state string, retry bool) {
 	}
 	// Rows: state=rekey-failed and state=liveness-timeout. These are ends the
 	// client's own lifecycle recorded and reported; recovery is a fresh session
-	// (Phase P ruling: no in-session rekey retry).
+	// (ruled: no in-session rekey retry).
 	if o.reason != "" {
 		if !isReconnectState(o.reason) {
 			return "", false
 		}
 		return o.reason, true
 	}
-	// Row: pinned server identity mismatch ⇒ terminal, fail closed (G4).
+	// Row: pinned server identity mismatch ⇒ terminal, fail closed.
 	// Row: auth rejected by the server ⇒ burns an attempt, logs the refusal.
 	// Both ride the ErrServerIdentity sentinel (auth's proof errors are one
 	// family), so the protocol-pinned message text is what separates them.
@@ -506,7 +507,7 @@ func reconnectEnd(o sessionOutcome) (state string, retry bool) {
 
 // reconnectWait waits for d with the caller's context as its bound: a signal
 // during the backoff interrupts the wait immediately and the process exits 0
-// (SPEC-Y §Y7). The engine never sleeps — this is the only wait in the loop, and
+// (a signal during backoff is a clean local close). The engine never sleeps — this is the only wait in the loop, and
 // it holds no lock and charges nothing, so an interrupted wait costs no attempt.
 func reconnectWait(ctx context.Context, d time.Duration) error {
 	if d <= 0 {
@@ -575,7 +576,7 @@ func (l *reconnectLoop) active(rec netinfoRecord) {
 // afterSession closes one session against the trigger table and either ends the
 // process or schedules the next attempt. Its error is what the caller returns as
 // the process result — today's error, unchanged, whenever the end is terminal or
-// the engine is off (AC-Y1). retry=true means the caller must run one more full
+// the engine is off. retry=true means the caller must run one more full
 // session.
 func (l *reconnectLoop) afterSession(o sessionOutcome) (retErr error, retry bool) {
 	// The engine's own contract: the survival window closes before the next
@@ -585,7 +586,7 @@ func (l *reconnectLoop) afterSession(o sessionOutcome) (retErr error, retry bool
 
 	state, reconnectable := reconnectEnd(o)
 	// With the engine off — the default — nothing below runs: one session, its
-	// own error, no new line. This is AC-Y1's hinge.
+	// own error, no new line. This is the no-engine-by-default hinge.
 	if !reconnectable || !l.rp.enabled() {
 		return o.err, false
 	}
@@ -604,13 +605,13 @@ func (l *reconnectLoop) afterSession(o sessionOutcome) (retErr error, retry bool
 	delay, attempt, ok := l.rp.nextBackoff(state)
 	if !ok {
 		// Budget spent: n consecutive attempts failed. Exit 1 carrying this
-		// session's failure, same shape as today's terminal failure (AC-Y5).
+		// session's failure, same shape as today's terminal failure.
 		l.rp.logExhausted(state)
 		return o.err, false
 	}
 	if err := reconnectWait(l.ctx, delay); err != nil {
 		// Signal during the backoff: class-3 local close, exit 0, and nothing
-		// more was charged (AC-Y9).
+		// more was charged.
 		return nil, false
 	}
 	l.attempt = attempt
@@ -619,21 +620,21 @@ func (l *reconnectLoop) afterSession(o sessionOutcome) (retErr error, retry bool
 }
 
 // ---------------------------------------------------------------------------
-// Stdin relay (SPEC-Y §Y4).
+// Stdin relay.
 // ---------------------------------------------------------------------------
 
 // stdioRelay is the stdio plane's cross-session stdin forwarder: ONE goroutine
 // owns the process's stdin and hands chunks to the currently attached session's
 // forwarder in strict order. Between sessions no session exists to receive, so
 // the relay parks — it reads no further chunk while a chunk is undelivered and
-// reads nothing at all while detached, which is the §Y4 "suspend forwarding
+// reads nothing at all while detached, which is the "suspend forwarding
 // during the gap, backpressure, nothing silently swallowed": a chunk read from
 // stdin is either in a session's stream, queued for the next one, or counted in
 // the shutdown line when the process ends before delivery.
 //
 // With the engine OFF the stdio path does not use a relay at all: the
-// forwarder reads stdin directly, byte-identically to every pre-Phase-Y run
-// (AC-Y1). The relay exists only once reconnecting is on.
+// forwarder reads stdin directly, byte-identically to every run without
+// the feature. The relay exists only once reconnecting is on.
 type stdioRelay struct {
 	stdin    io.Reader
 	stderr   io.Writer
@@ -669,7 +670,7 @@ func (r *stdioRelay) attach(w *io.PipeWriter) {
 }
 
 // detach ends one session's stdin pipe: a forwarder parked on it unblocks at
-// once (SPEC-Y §Y4: suspend forwarding between sessions, never strand a
+// once (suspend forwarding between sessions, never strand a
 // session), and the relay parks until the next session attaches. Only the
 // session that owns w is detached, so a late detach can never cut short a
 // session that has already taken the relay.
@@ -708,7 +709,7 @@ func (r *stdioRelay) Close() {
 //
 // Between sessions the relay parks holding that queue: it starts no further
 // read while detached, and it never reads a second chunk while an earlier one
-// is undelivered. That is SPEC-Y §Y4's "suspend forwarding during the gap,
+// is undelivered. That is the "suspend forwarding during the gap,
 // backpressure, nothing silently swallowed" — bytes read from stdin are always
 // either in a session's stream, still in the queue for the next one, or counted
 // and named on the log when the process ends before delivery.

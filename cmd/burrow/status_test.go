@@ -22,12 +22,12 @@ import (
 	"github.com/deagy/burrow/packet"
 )
 
-// status_test.go is the Phase T (T-T01/T-T02) test surface: the status socket
+// status_test.go is the status surface: the status socket
 // lifecycle, the pinned JSON document, the `burrow status` CLI rendering and
 // error paths, the daemon wiring (flag, conf key, live-session tracker, close-
 // line duration), and the end-to-end loopback flows.
 //
-// Ports come from the Phase T range 20600-20699 (reserveAddr(t, phaseTBase));
+// Ports come from the 20600-20699 range (reserveAddr(t, statusControlPortBase));
 // every socket lives under t.TempDir().
 
 // statusSocketPath returns a socket path under the test's temp dir, short
@@ -149,7 +149,7 @@ func cannedStatusSnapshot() statusSnapshot {
 	}
 }
 
-// TestStatusSocketLifecycle pins the socket lifecycle (AC-T1): bind and 0600
+// TestStatusSocketLifecycle pins the socket lifecycle: bind and 0600
 // mode, one document plus EOF per connection, concurrent readers, a stale file
 // replaced, a live listener refused, the long-path error, and removal by both
 // shutdown paths.
@@ -213,13 +213,13 @@ func TestStatusSocketLifecycle(t *testing.T) {
 	t.Run("regular file refused and preserved", func(t *testing.T) {
 		sock := statusSocketPath(t, "stale.sock")
 		// A plain file at the status path (the shape a stray `touch` leaves) is
-		// NOT a stale socket: W6c makes serveStatusSocket refuse it instead of
+		// NOT a stale socket: serveStatusSocket refuses it instead of
 		// deleting a file it did not create.
 		if err := os.WriteFile(sock, []byte("stale"), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := serveStatusSocket(context.Background(), sock, cannedStatusSnapshot, nil); err == nil {
-			t.Fatal("serveStatusSocket bound over a regular file (W6c: it must refuse)")
+			t.Fatal("serveStatusSocket bound over a regular file (it must refuse)")
 		} else if !strings.Contains(err.Error(), "not a socket") {
 			t.Errorf("err = %q, want a not-a-socket refusal", err)
 		}
@@ -323,7 +323,7 @@ func normalizeStatusDocument(raw []byte) string {
 	return s
 }
 
-// TestStatusDocumentGolden pins the document shape (AC-T2, AC-T3): the exact
+// TestStatusDocumentGolden pins the document shape: the exact
 // field set and order, session rows ordered by startedAt ascending, packet rows
 // with counters and stdio rows without them, a draining row, a tracked-but-
 // unregistered session left out, and the null keyring case.
@@ -447,7 +447,7 @@ func TestStatusDocumentGolden(t *testing.T) {
 
 // --- burrow status CLI ------------------------------------------------------
 
-// TestStatusCommandGolden pins the CLI (AC-T4): the tabwriter transcript, the
+// TestStatusCommandGolden pins the CLI: the tabwriter transcript, the
 // --json passthrough, and each pinned error with exit 1.
 func TestStatusCommandGolden(t *testing.T) {
 	t.Run("table transcript", func(t *testing.T) {
@@ -617,10 +617,10 @@ func bodyStatus(t *testing.T, path, body string) {
 	}()
 }
 
-// --- flag and conf surface (AC-T5) ------------------------------------------
+// --- flag and conf surface -------------------------------------------------
 
 func TestStatusSocketFlagRequiresDaemon(t *testing.T) {
-	addr := reserveAddr(t, phaseTBase)
+	addr := reserveAddr(t, statusControlPortBase)
 	err := runContext(context.Background(), []string{
 		"serve", "--addr", addr, "--policy", "plain", "--status-socket", "/tmp/burrow-status.sock",
 	}, strings.NewReader(""), io.Discard, io.Discard)
@@ -702,7 +702,7 @@ func TestStatusDaemonFlagLifecycle(t *testing.T) {
 		writeClientsFile(t, clients, alice)
 		sk := makeTestServerKey(t, dir)
 
-		addr := reserveAddr(t, phaseTBase)
+		addr := reserveAddr(t, statusControlPortBase)
 		sock := filepath.Join(dir, "missing-dir", "status.sock")
 		stderr := &safeBuffer{}
 		err := runContext(context.Background(), []string{
@@ -728,7 +728,7 @@ func TestStatusDaemonFlagLifecycle(t *testing.T) {
 		writeClientsFile(t, clients, alice)
 		sk := makeTestServerKey(t, dir)
 
-		addr := reserveAddr(t, phaseTBase)
+		addr := reserveAddr(t, statusControlPortBase)
 		sock := statusSocketPath(t, "daemon.sock")
 		ctx, cancel := context.WithCancel(context.Background())
 		stderr := &safeBuffer{}
@@ -764,7 +764,7 @@ func TestStatusDaemonFlagLifecycle(t *testing.T) {
 		writeClientsFile(t, clients, alice)
 		sk := makeTestServerKey(t, dir)
 
-		addr := reserveAddr(t, phaseTBase)
+		addr := reserveAddr(t, statusControlPortBase)
 		sock := statusSocketPath(t, "drain.sock")
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
@@ -829,7 +829,7 @@ func TestStatusEndToEndStdio(t *testing.T) {
 	writeClientsFile(t, clients, alice)
 	sk := makeTestServerKey(t, dir)
 
-	addr := reserveAddr(t, phaseTBase)
+	addr := reserveAddr(t, statusControlPortBase)
 	sock := statusSocketPath(t, "status.sock")
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -878,7 +878,7 @@ func TestStatusEndToEndStdio(t *testing.T) {
 		snap.KeyRing.SHA256 != sha256HexFile(t, clients) {
 		t.Errorf("keyring = %+v, want path=%s clients=1 sha256=%s", snap.KeyRing, clients, sha256HexFile(t, clients))
 	}
-	// Observation gate (L5-8, SPEC-X X7): the dial reaches the document
+	// Observation gate: the dial reaches the document
 	// asynchronously, so poll until the tracked-client count and alice's
 	// active row are both visible instead of reading one snapshot and
 	// hoping the session was tracked yet; the assertions after this point
@@ -953,7 +953,7 @@ func TestStatusEndToEndPacketCounters(t *testing.T) {
 	installFakeTuns(t, srv)
 	sk := makeTestServerKey(t, dir)
 
-	addr := reserveAddr(t, phaseTBase)
+	addr := reserveAddr(t, statusControlPortBase)
 	sock := statusSocketPath(t, "packet.sock")
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -971,7 +971,7 @@ func TestStatusEndToEndPacketCounters(t *testing.T) {
 		t.Fatalf("read record: %v", err)
 	}
 
-	// Observation gate (L5-8, SPEC-X X7): the freshly-opened session reaches
+	// Observation gate: the freshly-opened session reaches
 	// the document asynchronously, so poll until alice's packet row shows
 	// instead of reading one snapshot and hoping.
 	var snap statusSnapshot
@@ -1012,9 +1012,9 @@ func TestStatusEndToEndPacketCounters(t *testing.T) {
 	}
 }
 
-// TestCloseLinesCarryDuration pins AC-T10 on every close site: the daemon auth
-// close line and the packet close line both end with duration=<n>s. (Phase V
-// removed the v1 daemon close line with the v1 daemon.)
+// TestCloseLinesCarryDuration pins the duration field on every close site: the daemon auth
+// close line and the packet close line both end with duration=<n>s. (The
+// v1 daemon close line went away with the v1 daemon.)
 func TestCloseLinesCarryDuration(t *testing.T) {
 	t.Run("v2 daemon stdio", func(t *testing.T) {
 		dir := t.TempDir()
@@ -1023,7 +1023,7 @@ func TestCloseLinesCarryDuration(t *testing.T) {
 		writeClientsFile(t, clients, alice)
 		sk := makeTestServerKey(t, dir)
 
-		addr := reserveAddr(t, phaseTBase)
+		addr := reserveAddr(t, statusControlPortBase)
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 		dstderr := &safeBuffer{}
@@ -1058,7 +1058,7 @@ func TestCloseLinesCarryDuration(t *testing.T) {
 		installFakeTuns(t, srv)
 		sk := makeTestServerKey(t, dir)
 
-		addr := reserveAddr(t, phaseTBase)
+		addr := reserveAddr(t, statusControlPortBase)
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 		dstderr := &safeBuffer{}
@@ -1085,7 +1085,7 @@ func TestCloseLinesCarryDuration(t *testing.T) {
 }
 
 var (
-	// Every close line ends with duration=<n>s (SPEC-T decision T7).
+	// Every close line ends with duration=<n>s.
 	authCloseLineRe   = regexp.MustCompile(`(?m)^session=[0-9a-f]+ client=alice policy=aesgcm auth=mlkem-1024 fingerprint=[0-9a-f]+ state=stopped rekeys=[0-9]+( err=.*)? duration=[0-9]+s$`)
 	packetCloseLineRe = regexp.MustCompile(`(?m)^session=[0-9a-f]+ client=alice plane=packets sent=[0-9]+ recv=[0-9]+ dropped=[0-9]+ state=stopped rekeys=[0-9]+ duration=[0-9]+s$`)
 )
@@ -1101,7 +1101,7 @@ func TestStatusConfPathSocket(t *testing.T) {
 	sk := makeTestServerKey(t, dir)
 
 	t.Run("conf path binds and answers", func(t *testing.T) {
-		addr := reserveAddr(t, phaseTBase)
+		addr := reserveAddr(t, statusControlPortBase)
 		sock := statusSocketPath(t, "up.sock")
 		confPath := writeUpServerConf(t, dir, addr, clients, sk.seedPath, "StatusSocket = "+sock)
 		sc, err := LoadServerConf(confPath)
@@ -1150,7 +1150,7 @@ func TestStatusConfPathSocket(t *testing.T) {
 	})
 
 	t.Run("absent key leaves no socket", func(t *testing.T) {
-		addr := reserveAddr(t, phaseTBase)
+		addr := reserveAddr(t, statusControlPortBase)
 		sock := statusSocketPath(t, "absent.sock")
 		confPath := writeUpServerConf(t, dir, addr, clients, sk.seedPath)
 		sc, err := LoadServerConf(confPath)
@@ -1180,7 +1180,7 @@ func TestStatusConfPathSocket(t *testing.T) {
 	})
 
 	t.Run("dry-run unchanged", func(t *testing.T) {
-		addr := reserveAddr(t, phaseTBase)
+		addr := reserveAddr(t, statusControlPortBase)
 		sock := statusSocketPath(t, "dry.sock")
 		plain := writeUpServerConf(t, dir, addr, clients, sk.seedPath)
 		withSock := writeUpServerConf(t, dir, addr, clients, sk.seedPath, "StatusSocket = "+sock)
@@ -1204,7 +1204,7 @@ func TestStatusConfPathSocket(t *testing.T) {
 	})
 }
 
-// TestStatusShortReadIsNotReachability is the U7 status bullet: when the
+// TestStatusShortReadIsNotReachability is the status reachability bullet: when the
 // document read breaks after the daemon was reached, the error names the
 // short read, not the (successful) connect.
 func TestStatusShortReadIsNotReachability(t *testing.T) {
@@ -1230,10 +1230,10 @@ type errReader struct{ err error }
 
 func (r errReader) Read(p []byte) (int, error) { return 0, r.err }
 
-// TestW6cStatusSocketRefusesNonSocket pins the new refusal: a regular file at
+// TestStatusSocketRefusesNonSocket pins the new refusal: a regular file at
 // the configured status path is left untouched and the bind fails with the named
 // sentinel, while a stale SOCKET from a dead listener is still replaced.
-func TestW6cStatusSocketRefusesNonSocket(t *testing.T) {
+func TestStatusSocketRefusesNonSocket(t *testing.T) {
 	t.Run("regular file refused and preserved", func(t *testing.T) {
 		sock := statusSocketPath(t, "ring-file.sock")
 		if err := os.WriteFile(sock, []byte("do not delete me"), 0o600); err != nil {

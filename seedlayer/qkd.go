@@ -22,7 +22,7 @@ import (
 // layer copies the bytes it keeps (deriveSeedBytes hands back its own copy), so
 // it never clears a buffer it did not allocate, and an implementation that
 // holds key material in a reusable buffer stays free to zeroize its own copy
-// the moment FetchKey returns (W5d).
+// the moment FetchKey returns.
 type KME interface {
 	FetchKey(ctx context.Context, keyID string) ([]byte, error)
 }
@@ -118,7 +118,7 @@ func (s *Session) QKDSeed(ctx context.Context, cfg QKDConfig, kme KME) (*Seed, e
 	return &Seed{
 		Bytes: seedBytes,
 		// The canonical spelling, so the evidence record and the single-use
-		// guard name the key the same way (W5c).
+		// guard name the key the same way.
 		KeyID:       canonicalKeyID(cfg.KeyID),
 		KeySourceID: cfg.SAEID,
 		Method:      MethodQKD,
@@ -184,14 +184,14 @@ func (s *Session) QKDRequest(ctx context.Context, cfg QKDConfig, r Requester) (*
 	}
 	return &Seed{
 		Bytes: seedBytes,
-		// The canonical spelling of the ID the KME assigned (W5c).
+		// The canonical spelling of the ID the KME assigned.
 		KeyID:       canonicalKeyID(keyID),
 		KeySourceID: cfg.SAEID,
 		Method:      MethodQKD,
 	}, nil
 }
 
-// checkEndpoint honors QKDConfig.InsecureHTTP (U10). The seed layer speaks no
+// checkEndpoint honors QKDConfig.InsecureHTTP. The seed layer speaks no
 // HTTP itself — the transport is supplied by the caller — so when the config
 // names the KME endpoint, this is the layer's own gate: an http:// endpoint is
 // refused unless InsecureHTTP says the deployment accepts a cleartext key
@@ -216,7 +216,7 @@ func checkEndpoint(cfg QKDConfig) error {
 //
 // The map is keyed by the canonical spelling of the ID (canonicalKeyID), so a
 // KME that spells one UUID in two cases cannot slip the same key through the
-// single-use guard twice (W5c).
+// single-use guard twice.
 func (s *Session) claim(keyID string) error {
 	canonical := canonicalKeyID(keyID)
 	s.mu.Lock()
@@ -233,7 +233,7 @@ func (s *Session) claim(keyID string) error {
 
 // KeyUsed reports whether keyID has already been claimed by the session. The
 // comparison is on the canonical spelling, so it answers for every spelling of
-// the same key (W5c).
+// the same key.
 func (s *Session) KeyUsed(keyID string) bool {
 	if s == nil {
 		return false
@@ -248,7 +248,7 @@ func (s *Session) KeyUsed(keyID string) bool {
 // canonicalKeyID is the spelling a key ID is remembered and compared in. A
 // UUID-shaped ID is lowercased because RFC 9562 makes the hex fields
 // case-insensitive; an ID that is not UUID-shaped is opaque and keeps its case
-// exactly as written (W5c).
+// exactly as written.
 //
 // The rules are the etsi package's rules, restated here rather than imported:
 // the seed layer keeps its own narrow interface to the key management entity

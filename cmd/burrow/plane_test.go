@@ -14,7 +14,7 @@ import (
 	"time"
 )
 
-// errPlaneBoom is the injected TUN read failure for the U5 daemon tests.
+// errPlaneBoom is the injected TUN read failure for the plane-watcher daemon tests.
 var errPlaneBoom = errors.New("tun device gone")
 
 // failReadTun is a TUN device whose every read fails: the server plane dies
@@ -50,14 +50,14 @@ func installFailReadTun(t *testing.T, dev *failReadTun) {
 	t.Cleanup(func() { openTun = old })
 }
 
-// planePort carries the W10/W11 PID-derived start offset (X7, L5-10): the
+// planePort carries the PID-derived start offset: the
 // 20800-20849 range is "not exclusive to this binary", so two concurrent
 // cmd/burrow test processes (a rooted -count=2 pass, a gate worktree, a
 // parallel CI job) must not both probe 20801 first and race to bind — the
-// exact W8 bind-collision failure. Same pattern as reserveCounter.
+// bind-collision failure this pattern avoids. Same pattern as reserveCounter.
 var planePort = int32(os.Getpid() % 50)
 
-// planeAddr returns a free 127.0.0.1 address in the U5 range 20800-20849.
+// planeAddr returns a free 127.0.0.1 address in the 20800-20849 range.
 func planeAddr(t *testing.T) string {
 	t.Helper()
 	for i := 0; i < 50; i++ {
@@ -75,7 +75,7 @@ func planeAddr(t *testing.T) string {
 	return ""
 }
 
-// TestPlaneWatchPinnedLine pins the U5 wiring unit by unit: the first death
+// TestPlaneWatchPinnedLine pins the plane-watcher wiring unit by unit: the first death
 // logs exactly the pinned line, cancels the daemon context once, records the
 // first cause, and a nil watcher is inert.
 func TestPlaneWatchPinnedLine(t *testing.T) {
@@ -107,9 +107,9 @@ func TestPlaneWatchPinnedLine(t *testing.T) {
 	}
 }
 
-// TestPacketDaemonPlaneDeath is the AC-U5 daemon test: a server TUN that dies
+// TestPacketDaemonPlaneDeath is the plane-death daemon test: a server TUN that dies
 // outside teardown logs the plane-stopped line, still runs the pinned drain
-// sequence, and the daemon exits non-zero with the cause (ruling D4).
+// sequence, and the daemon exits non-zero with the cause.
 func TestPacketDaemonPlaneDeath(t *testing.T) {
 	dir := t.TempDir()
 	alice := makeTestIdentity(t, dir, "alice")
@@ -145,7 +145,7 @@ func TestPacketDaemonPlaneDeath(t *testing.T) {
 	}
 }
 
-// TestPacketDaemonHealthyPlaneQuiet is the other half of AC-U5: a healthy
+// TestPacketDaemonHealthyPlaneQuiet is the other half of that proof: a healthy
 // plane stopped by a signal stays silent about plane death and exits clean
 // with the pinned sequence.
 func TestPacketDaemonHealthyPlaneQuiet(t *testing.T) {

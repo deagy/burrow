@@ -22,7 +22,7 @@ import (
 	"github.com/deagy/burrow"
 )
 
-// TestCloseBoundedWithParkedWriter is the SPEC-W W1a (B1/D-W1) red→green proof.
+// TestCloseBoundedWithParkedWriter is a red→green proof.
 //
 // Over a REAL TCP pair (net.Pipe has no write deadline, so it cannot show the
 // bound), the peer stops reading and the downlink window fills so a data Write
@@ -31,10 +31,10 @@ import (
 // closeWriteTimeout plus scheduling slack, and the transport must be provably
 // dead (the peer sees EOF/reset).
 //
-// Before W1a this test hangs: CloseWrite acquired writeMu before any deadline
+// Before the fix this test hangs: CloseWrite acquired writeMu before any deadline
 // existed, the 200 ms closeWriteTimeout only reached the EOF-frame write inside
 // writeControlEOF, and the parked Write held writeMu forever — so Close never
-// reached CloseTransport and the socket never died. W1a installs the write
+// reached CloseTransport and the socket never died. Installing the write
 // deadline on the socket before waiting on writeMu, so the in-flight writer is
 // released when the deadline expires and Close always proceeds to close the
 // transport.
@@ -42,12 +42,12 @@ func TestCloseBoundedWithParkedWriter(t *testing.T) {
 	lc := net.ListenConfig{}
 	var lctrlErr error
 	lc.Control = func(_, _ string, c syscall.RawConn) error {
-		// W9b: cap BOTH sockets' buffers BEFORE any data flows so the
+		// Cap BOTH sockets' buffers BEFORE any data flows so the
 		// backlog left behind when the client closes with a full window is
 		// tens of KB, not megabytes. Placement is everything: the accepted
 		// socket inherits the LISTENER's SO_RCVBUF at connection setup
 		// (net.ListenConfig Control runs on the listener fd before bind;
-		// a SetReadBuffer AFTER accept — the pre-W9b placement — does not
+		// a SetReadBuffer AFTER accept — an earlier placement — does not
 		// shrink the already-allocated buffer, which is what let the CI
 		// runner queue megabytes at run 44474583786), and the client's send
 		// buffer must be capped before the writer starts. Best-effort; the
@@ -75,9 +75,9 @@ func TestCloseBoundedWithParkedWriter(t *testing.T) {
 
 	client, err := net.Dial("tcp", ln.Addr().String())
 	if err != nil {
-		// X7/L5-7: the listener is this test's own 127.0.0.1:0 socket; a dial
+		// The listener is this test's own 127.0.0.1:0 socket; a dial
 		// failure here is a regression signal, not an environment skip — and
-		// silently skipping would retire the W9/W9b post-Close backlog proof.
+		// silently skipping would retire the post-Close backlog proof.
 		t.Fatalf("dial to own listener: %v", err)
 	}
 	defer func() { _ = client.Close() }()
@@ -133,12 +133,12 @@ func TestCloseBoundedWithParkedWriter(t *testing.T) {
 
 	// Park a writer: keep writing large frames from a goroutine until the peer
 	// window fills and a Write blocks inside the deadline-less socket write.
-	// With both buffers capped (W9b) the ~tens-of-KB window fills INSIDE the
+	// With both buffers capped the ~tens-of-KB window fills INSIDE the
 	// first frame's socket write rather than mid-loop — the parked state is
-	// the same B1 scenario W1a bounds (writeMu held by a deadline-less parked
+	// the same scenario the bounded close covers (writeMu held by a deadline-less parked
 	// Write; Close arms the socket deadline before waiting on writeMu), so
 	// the park/elapsed/writeDone assertions exercise exactly the same path.
-	// The peer never reads, so the parked Write stays parked until W1a's
+	// The peer never reads, so the parked Write stays parked until the
 	// deadline releases it.
 	frame := make([]byte, 256<<10) // 256 KiB, well under maxFrame
 	writeDone := make(chan error, 1)
@@ -177,7 +177,7 @@ func TestCloseBoundedWithParkedWriter(t *testing.T) {
 		t.Fatalf("parked Write not released after Close: transport did not unblock the writer")
 	}
 
-	// AC-W1 bound. The sticky buffered error makes the post-acquire EOF path fail
+	// The bounded-close assertion. The sticky buffered error makes the post-acquire EOF path fail
 	// fast, so this is normally closeWriteTimeout + a few ms; the generous slack
 	// covers -race load under -count=100.
 	if limit := closeWriteTimeout*4 + time.Second; elapsed > limit {
@@ -188,11 +188,11 @@ func TestCloseBoundedWithParkedWriter(t *testing.T) {
 	// still delivers after close (a socket closed with a full window keeps
 	// pushing its send backlog, then sends FIN — or RST once it gives up),
 	// then sees EOF or a reset. A QUIET read means the socket stayed open,
-	// which is exactly the B1 failure.
+	// which is exactly the hang this test rules out.
 	//
-	// Two mirror-CI findings shaped this assertion:
+	// Two CI failures shaped this assertion:
 	//
-	// W9 (run 44470838255): the pre-W9 form used ONE fixed 2 s deadline set
+	// The first (run 44470838255): the original form used ONE fixed 2 s deadline set
 	// before draining, so a multi-MB autotuned backlog that outlived the
 	// absolute deadline read as "still open" (deterministic 2.50 s; locally
 	// reproduced with ~8 MB queued: 9/40 failures with the same signature;
@@ -203,7 +203,7 @@ func TestCloseBoundedWithParkedWriter(t *testing.T) {
 	// arriving are drain progress, not liveness. 64 KiB reads keep the
 	// syscall count low.
 	//
-	// W9b (run 44474583786): the W9 dump proved production Close RIGHT (fd
+	// The second (run 44474583786): that dump proved production Close RIGHT (fd
 	// closed — post-Close probes returned "use of closed network connection";
 	// Close 200 ms; writer released 200 ms) but the closed client socket
 	// dribbled its multi-MB backlog into the peer at ~40 KB/s (145 reads,
@@ -267,7 +267,7 @@ func TestCloseBoundedWithParkedWriter(t *testing.T) {
 		reads, drained, time.Since(drainStart), rerr, elapsed, writerReleased)
 }
 
-// W4c (SPEC-W, H13/H14): the transport-read boundary tells the truth about
+// The transport-read boundary tells the truth about
 // how the peer died, publishes that death to parked control ops, and refuses
 // to keep decoding a stream whose frame it already half-consumed.
 
@@ -393,7 +393,7 @@ func tcpClientConn(t *testing.T, addr string, seed []byte) (*Conn, net.Conn) {
 // tunnel must classify that as truncation — sticky, and sticky across our own
 // teardown. Before the fix the reset error passed through raw, so cmd/burrow
 // saw no ErrTruncated in the end chain, the lifecycle's own Close followed,
-// and the session could exit 0 ("V7: ErrTransportClosed is our own teardown")
+// and the session could exit 0 ("ErrTransportClosed is our own teardown")
 // against a peer that died mid-stream without an EOF frame.
 func TestAbruptPeerResetReadsBackTruncated(t *testing.T) {
 	for _, atBoundary := range []bool{false, true} {
@@ -466,7 +466,7 @@ func TestAbruptPeerResetReadsBackTruncated(t *testing.T) {
 			// close error — the transport is already dead, so one is
 			// expected). Our own teardown must NOT reclassify the peer's
 			// death as a clean local close: truncation outranks it
-			// (clientSessionEnd checks it first, and V7 reserves
+			// (clientSessionEnd checks it first, and the classification reserves
 			// ErrTransportClosed for local ends).
 			_ = c1.Close()
 			if _, err := c1.Read(make([]byte, 16)); !errors.Is(err, ErrTruncated) {
@@ -696,7 +696,7 @@ func TestPartialBodyTimeoutIsStickyNamed(t *testing.T) {
 	}
 }
 
-// W4e (SPEC-W, H9): handshake admission must never hold handshakeMu while
+// Handshake admission must never hold handshakeMu while
 // blocked on a direction mutex. The historic order in Handshake was
 // handshakeMu → readMu → writeMu, while Read/Write/CloseWrite took their
 // direction lock first and handshakeMu second — a textbook inversion. A Read
@@ -960,20 +960,20 @@ func dumpStacks(t *testing.T, msg string) {
 	t.Fatalf("%s\n%s", msg, buf[:n])
 }
 
-// X4 (SPEC-X, REVIEW-X-2026-11-19 lane L1): tunnel-core hardening pins.
+// Tunnel-core hardening pins.
 //
 // Every test here is observation-gated — bounded waits on real state, never
 // naked sleeps as correctness devices — and was red against base b6bf714
-// before its fix landed. One test per AC-X4 line.
+// before its fix landed.
 
 // ---------------------------------------------------------------------------
 // helpers
 // ---------------------------------------------------------------------------
 
-// x4TCPPair builds a real TCP pair (deadline support, real socket buffers —
+// tcpPair builds a real TCP pair (deadline support, real socket buffers —
 // the things net.Pipe cannot model) with the plain policy and a completed
 // handshake. It returns the underlying net.Conns so tests can play raw peer.
-func x4TCPPair(t *testing.T) (c1, c2 *Conn, nc1, nc2 net.Conn) {
+func tcpPair(t *testing.T) (c1, c2 *Conn, nc1, nc2 net.Conn) {
 	t.Helper()
 	addr := serveFreeAddress(t)
 	ln, err := net.Listen("tcp", addr)
@@ -1025,19 +1025,19 @@ func x4TCPPair(t *testing.T) (c1, c2 *Conn, nc1, nc2 net.Conn) {
 	return c1, c2, nc1, nc2
 }
 
-// x4RawFrame seals a frame the way the raw initiator's cipher would, but the
+// sealRawFrame seals a frame the way the raw initiator's cipher would, but the
 // integrity of the payload never matters to these tests: the decoder fails
 // (or times out) on framing long before the AEAD tag is checked, and the
 // plain policy does not check tags at all.
-func x4RawFrame(op byte, body []byte) []byte {
+func sealRawFrame(op byte, body []byte) []byte {
 	var hdr [9]byte
 	binary.BigEndian.PutUint64(hdr[:8], uint64(len(body)))
 	hdr[8] = op
 	return append(hdr[:], body...)
 }
 
-// x4WaitLocked observes (with a bound, by sampling) that mu is held.
-func x4WaitLocked(t *testing.T, mu *sync.Mutex, what string) {
+// waitLocked observes (with a bound, by sampling) that mu is held.
+func waitLocked(t *testing.T, mu *sync.Mutex, what string) {
 	t.Helper()
 	deadline := time.Now().Add(rawPeerWait)
 	for mu.TryLock() {
@@ -1049,20 +1049,20 @@ func x4WaitLocked(t *testing.T, mu *sync.Mutex, what string) {
 	}
 }
 
-// x4NoDeadlinePipe forwards Read/Write/Close only: the Conn sees an
+// noDeadlinePipe forwards Read/Write/Close only: the Conn sees an
 // io.ReadWriter + io.Closer but NOT a net.Conn, so no socket deadline can
 // ever be installed on it (c.nc == nil). This is the transport class the
 // independent close watchdog exists for.
-type x4NoDeadlinePipe struct {
+type noDeadlinePipe struct {
 	io.ReadWriter
 	c io.Closer
 }
 
-func (p *x4NoDeadlinePipe) Close() error { return p.c.Close() }
+func (p *noDeadlinePipe) Close() error { return p.c.Close() }
 
-// x4WrappedPair is newPair over deadline-blind wrapped pipes with a
+// wrappedPair is newPair over deadline-blind wrapped pipes with a
 // completed handshake.
-func x4WrappedPair(t *testing.T) (*Conn, *Conn) {
+func wrappedPair(t *testing.T) (*Conn, *Conn) {
 	t.Helper()
 	l, r := net.Pipe()
 	seed := []byte("test-seed-42")
@@ -1075,12 +1075,12 @@ func x4WrappedPair(t *testing.T) (*Conn, *Conn) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	c1, err := NewConn(&x4NoDeadlinePipe{ReadWriter: l, c: l}, cl, true)
+	c1, err := NewConn(&noDeadlinePipe{ReadWriter: l, c: l}, cl, true)
 	if err != nil {
 		t.Fatal(err)
 	}
 	c1.SetSeed(seed)
-	c2, err := NewConn(&x4NoDeadlinePipe{ReadWriter: r, c: r}, cr, false)
+	c2, err := NewConn(&noDeadlinePipe{ReadWriter: r, c: r}, cr, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1090,17 +1090,17 @@ func x4WrappedPair(t *testing.T) (*Conn, *Conn) {
 }
 
 // ---------------------------------------------------------------------------
-// L1-2 / AC-X4: Close is bounded independently of the mutable write deadline
+// Close is bounded independently of the mutable write deadline
 // ---------------------------------------------------------------------------
 
-func TestX4CloseBoundedIndependently(t *testing.T) {
+func TestCloseBoundedIndependently(t *testing.T) {
 	// A transport whose writes CANNOT be deadline-broken: the wrapped pipe
-	// hides net.Conn from the Conn (c.nc == nil), so W1a's socket write
+	// hides net.Conn from the Conn (c.nc == nil), so the socket write
 	// deadline has no purchase — exactly the case the independent close
 	// watchdog exists for. A writer parked inside the synchronous pipe
 	// holds writeMu; Close must still finish on its own clock and physically
 	// close.
-	c1, c2 := x4WrappedPair(t)
+	c1, c2 := wrappedPair(t)
 	// A long mutable write deadline must not stretch the close bound.
 	c1.SetWriteTimeout(30 * time.Second)
 
@@ -1109,7 +1109,7 @@ func TestX4CloseBoundedIndependently(t *testing.T) {
 		_, err := c1.Write(bytes.Repeat([]byte("x"), 1<<20)) // nobody reads: parks
 		parked <- err
 	}()
-	x4WaitLocked(t, &c1.writeMu, "Write")
+	waitLocked(t, &c1.writeMu, "Write")
 
 	done := make(chan error, 1)
 	start := time.Now()
@@ -1142,7 +1142,7 @@ func TestX4CloseBoundedIndependently(t *testing.T) {
 		t.Fatal("Close returned before CloseCompleted was published")
 	}
 	// The abandoned CloseWrite goroutine records its own late result, so a
-	// repeated Close reports the same end, never nil (U2 first-error rule).
+	// repeated Close reports the same end, never nil (first-error rule).
 	if err := c1.Close(); err == nil {
 		t.Fatal("repeated Close returned nil after an abandoned graceful close")
 	}
@@ -1152,30 +1152,30 @@ func TestX4CloseBoundedIndependently(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// L1-15 / AC-X4: close completion is published separately from close start
+// Close completion is published separately from close start
 // ---------------------------------------------------------------------------
 
-// x4SlowCloser records when the physical close ENTERS and blocks until the
+// slowCloser records when the physical close ENTERS and blocks until the
 // test releases it, modelling a kernel close that has not finished.
-type x4SlowCloser struct {
+type slowCloser struct {
 	net.Conn
 	entered chan struct{}
 	release chan struct{}
 	once    sync.Once
 }
 
-func (c *x4SlowCloser) Close() error {
+func (c *slowCloser) Close() error {
 	c.once.Do(func() { close(c.entered) })
 	<-c.release
 	return c.Conn.Close()
 }
 
-func TestX4CloseCompletionPublishedSeparately(t *testing.T) {
+func TestCloseCompletionPublishedSeparately(t *testing.T) {
 	l, r := net.Pipe()
 	_ = r
 	entered := make(chan struct{})
 	release := make(chan struct{})
-	wrapped := &x4SlowCloser{Conn: l, entered: entered, release: release}
+	wrapped := &slowCloser{Conn: l, entered: entered, release: release}
 	p := NewPolicy()
 	c, err := NewConnWithPolicy(wrapped, p, "plain", []byte("test-seed-42"), true)
 	if err != nil {
@@ -1193,8 +1193,8 @@ func TestX4CloseCompletionPublishedSeparately(t *testing.T) {
 	default:
 	}
 	// A second caller sees close START (closed flag) and returns nil while
-	// the first caller's closer is still running — the disagreement L1-15
-	// describes. It must not be able to infer COMPLETION from that.
+	// the first caller's closer is still running — the disagreement between
+	// start and completion. It must not be able to infer COMPLETION from that.
 	second := make(chan error, 1)
 	go func() { second <- c.CloseTransport() }()
 	select {
@@ -1232,18 +1232,18 @@ func TestX4CloseCompletionPublishedSeparately(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// L1-3 / AC-X4: zero-progress retries exist ONLY at header start
+// Zero-progress retries exist ONLY at header start
 // ---------------------------------------------------------------------------
 
-func TestX4BodyStageDeadlineIsTerminal(t *testing.T) {
-	_, c2, nc1, _ := x4TCPPair(t) // c2 is the plain-policy reader side; nc1 plays the raw peer
+func TestBodyStageDeadlineIsTerminal(t *testing.T) {
+	_, c2, nc1, _ := tcpPair(t) // c2 is the plain-policy reader side; nc1 plays the raw peer
 
 	// A header consumed, then NO body bytes at all: the stream sits
 	// mid-frame with zero progress inside the body. A read deadline now is
 	// NOT the idle-at-a-boundary case — the old code passed ANY n==0 timeout
 	// through, and the next read then decoded arriving body bytes as a
 	// phantom header. Only header-start zero progress may be retried.
-	header := x4RawFrame(opData, make([]byte, 100))
+	header := sealRawFrame(opData, make([]byte, 100))
 	if _, err := nc1.Write(header[:9]); err != nil {
 		t.Fatal(err)
 	}
@@ -1272,8 +1272,8 @@ func TestX4BodyStageDeadlineIsTerminal(t *testing.T) {
 	}
 }
 
-func TestX4HeaderDeadlineStaysNonTerminal(t *testing.T) {
-	c1, c2, _, _ := x4TCPPair(t)
+func TestHeaderDeadlineStaysNonTerminal(t *testing.T) {
+	c1, c2, _, _ := tcpPair(t)
 	c2.SetReadTimeout(80 * time.Millisecond)
 
 	// Nothing at all arrives: zero progress AT the header. That is the idle
@@ -1309,11 +1309,11 @@ func TestX4HeaderDeadlineStaysNonTerminal(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// L1-4 (+ L4-10) / AC-X4: a failed drain is terminal, never a bare class error
+// A failed drain is terminal, never a bare class error
 // ---------------------------------------------------------------------------
 
-func TestX4DrainFailureIsTerminal(t *testing.T) {
-	_, c2, nc1, _ := x4TCPPair(t)
+func TestDrainFailureIsTerminal(t *testing.T) {
+	_, c2, nc1, _ := tcpPair(t)
 	c2.SetDrainTimeout(60 * time.Millisecond)
 	buf := make([]byte, 4096)
 
@@ -1345,15 +1345,15 @@ func TestX4DrainFailureIsTerminal(t *testing.T) {
 	}
 }
 
-func TestX4ProtocolDrainFailureIsTerminal(t *testing.T) {
-	_, c2, nc1, _ := x4TCPPair(t)
+func TestProtocolDrainFailureIsTerminal(t *testing.T) {
+	_, c2, nc1, _ := tcpPair(t)
 	c2.SetDrainTimeout(60 * time.Millisecond)
 	buf := make([]byte, 4096)
 
 	// Unknown opcode with a declared body that never arrives: the
 	// align-for-retry drain fails, so the protocol error must carry the
-	// terminal too (L4-10: mid-frame EOF is not a clean end).
-	frame := x4RawFrame(0x7E, make([]byte, 32))
+	// terminal too (mid-frame EOF is not a clean end).
+	frame := sealRawFrame(0x7E, make([]byte, 32))
 	if _, err := nc1.Write(frame[:9]); err != nil {
 		t.Fatal(err)
 	}
@@ -1370,11 +1370,11 @@ func TestX4ProtocolDrainFailureIsTerminal(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// L1-5 / AC-X4: every control writer admits BEFORE taking writeMu
+// Every control writer admits BEFORE taking writeMu
 // ---------------------------------------------------------------------------
 
-// TestX4ControlAdmitsBeforeWriteMu reproduces the L1-5 deadlock with the
-// same construction as the W4e admission rounds (net.Pipe, so a parked op
+// TestControlAdmitsBeforeWriteMu reproduces the admission deadlock with the
+// same construction as the handshake-admission rounds (net.Pipe, so a parked op
 // is provably parked):
 //
 //	opA (a Read) holds readMu, parked on the pipe.
@@ -1389,7 +1389,7 @@ func TestX4ProtocolDrainFailureIsTerminal(t *testing.T) {
 // and this test goes red on a bounded watchdog. With admission first there
 // is no cycle: the exchange finishes, then Ping's frame goes out and is
 // drained here (the far side only reads during the exchange).
-func TestX4ControlAdmitsBeforeWriteMu(t *testing.T) {
+func TestControlAdmitsBeforeWriteMu(t *testing.T) {
 	seed := []byte("test-seed-42")
 	l, r := net.Pipe()
 	t.Cleanup(func() {
@@ -1439,7 +1439,7 @@ func TestX4ControlAdmitsBeforeWriteMu(t *testing.T) {
 			t.Fatalf("Handshake: %v", err)
 		}
 	case <-time.After(rawPeerWait):
-		dumpStacks(t, "deadlock: Ping holds writeMu waiting handshakeMu while Handshake holds handshakeMu waiting writeMu (L1-5)")
+		dumpStacks(t, "deadlock: Ping holds writeMu waiting handshakeMu while Handshake holds handshakeMu waiting writeMu")
 	}
 	select {
 	case err := <-hsErr:
@@ -1473,12 +1473,12 @@ func TestX4ControlAdmitsBeforeWriteMu(t *testing.T) {
 	}
 }
 
-// TestX4RepeatHandshakeIsDefinedNoOp closes the other half of L1-5: after a
+// TestRepeatHandshakeIsDefinedNoOp closes the other half of the admission rule: after a
 // completed handshake the direction locks are the control path's, and a
 // re-run Handshake — which takes all three — used to re-enter the exchange
 // and wedge against queued ops. It is now a no-op decided under the same
 // admission discipline.
-func TestX4RepeatHandshakeIsDefinedNoOp(t *testing.T) {
+func TestRepeatHandshakeIsDefinedNoOp(t *testing.T) {
 	c1, c2 := newPair(t, "aesgcm")
 	handshake(t, c1, c2)
 	if err := c1.Handshake(); err != nil {
@@ -1499,10 +1499,10 @@ func TestX4RepeatHandshakeIsDefinedNoOp(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// L1-6 / AC-X4: the post-EOF control pump survives idle deadlines and stray DATA
+// The post-EOF control pump survives idle deadlines and stray DATA
 // ---------------------------------------------------------------------------
 
-func TestX4ControlPumpSurvivesIdleAndStrayData(t *testing.T) {
+func TestControlPumpSurvivesIdleAndStrayData(t *testing.T) {
 	seed := []byte("test-seed-42")
 	l, r := net.Pipe()
 	t.Cleanup(func() {
@@ -1578,7 +1578,7 @@ func TestX4ControlPumpSurvivesIdleAndStrayData(t *testing.T) {
 	_ = l.SetReadDeadline(time.Now().Add(rawPeerWait))
 	var hdr [9]byte
 	if _, err := io.ReadFull(l, hdr[:]); err != nil {
-		dumpStacks(t, "no PONG after the idle deadline / stray DATA (L1-6 pump retirement)")
+		dumpStacks(t, "no PONG after the idle deadline / stray DATA (pump retirement)")
 	}
 	body := make([]byte, binary.BigEndian.Uint64(hdr[:8]))
 	if _, err := io.ReadFull(l, body); err != nil {
@@ -1596,10 +1596,10 @@ func TestX4ControlPumpSurvivesIdleAndStrayData(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// L1-8 / AC-X4: the volume check rides the frame counters, not a keepalive tick
+// The volume check rides the frame counters, not a keepalive tick
 // ---------------------------------------------------------------------------
 
-func TestX4VolumeRekeyAskIndependentOfKeepalive(t *testing.T) {
+func TestVolumeRekeyAskIndependentOfKeepalive(t *testing.T) {
 	c1, c2 := newPair(t, "aesgcm")
 	handshake(t, c1, c2)
 	// Both ends pumped: on the synchronous pipe every write only completes
@@ -1665,10 +1665,10 @@ func TestX4VolumeRekeyAskIndependentOfKeepalive(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// L1-10 / AC-X4: Rekey reports success only on a committed reservation
+// Rekey reports success only on a committed reservation
 // ---------------------------------------------------------------------------
 
-func TestX4RekeySuccessRequiresCommit(t *testing.T) {
+func TestRekeySuccessRequiresCommit(t *testing.T) {
 	// The window this pin exists for: REPLY has been dispatched (the
 	// initiator's reader has claimed it), CONFIRM is being written, and the
 	// commit lock has not been taken yet. A killer that OBSERVES st.replied
@@ -1709,7 +1709,7 @@ func TestX4RekeySuccessRequiresCommit(t *testing.T) {
 				claimed := st != nil && st.replied
 				c1.rekeyMu.Unlock()
 				if claimed {
-					_ = c1.kill(errors.New("x4: death inside the commit window"))
+					_ = c1.kill(errors.New("session death inside the commit window"))
 					return
 				}
 				select {
@@ -1729,7 +1729,7 @@ func TestX4RekeySuccessRequiresCommit(t *testing.T) {
 		epoch := c1.KeyEpoch()
 		if err == nil {
 			if epoch != 1 {
-				t.Fatalf("round %d: Rekey reported success but epoch = %d (reservation lost before commit, L1-10)", round, epoch)
+				t.Fatalf("round %d: Rekey reported success but epoch = %d (reservation lost before commit)", round, epoch)
 			}
 		} else if epoch != 0 {
 			t.Fatalf("round %d: failed Rekey = %v published epoch %d", round, err, epoch)
@@ -1741,10 +1741,10 @@ func TestX4RekeySuccessRequiresCommit(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// L1-11 / AC-X4: every path that drops a staged exchange erases its secrets
+// Every path that drops a staged exchange erases its secrets
 // ---------------------------------------------------------------------------
 
-func TestX4DroppedSecretsAreErased(t *testing.T) {
+func TestDroppedSecretsAreErased(t *testing.T) {
 	t.Run("kill claims and erases an unclaimed exchange", func(t *testing.T) {
 		c1, c2 := newPair(t, "aesgcm")
 		handshake(t, c1, c2)
@@ -1758,7 +1758,7 @@ func TestX4DroppedSecretsAreErased(t *testing.T) {
 		c1.rekeyCtx = st
 		c1.rekeyMu.Unlock()
 
-		_ = c1.kill(errors.New("x4: death"))
+		_ = c1.kill(errors.New("session death"))
 
 		c1.rekeyMu.Lock()
 		claimed, ctxNil := st.done, c1.rekeyCtx == nil
@@ -1775,7 +1775,7 @@ func TestX4DroppedSecretsAreErased(t *testing.T) {
 	})
 
 	t.Run("CloseTransport claims an exchange no owner reached", func(t *testing.T) {
-		// The L1-11 leak: peer answered REPLY, then the connection died
+		// The leak this pins: peer answered REPLY, then the connection died
 		// before CONFIRM ever arrived. The REPLY handler published newSeed
 		// and returned; no other owner exists to erase it.
 		c1, c2 := newPair(t, "aesgcm")
@@ -1826,19 +1826,19 @@ func TestX4DroppedSecretsAreErased(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// L1-12 / AC-X4: the cipher constructor is pinned to the session, not the registry
+// The cipher constructor is pinned to the session, not the registry
 // ---------------------------------------------------------------------------
 
-// x4TaggedCipher wraps a real cipher with a build-generation pointer, so a
+// taggedCipher wraps a real cipher with a build-generation pointer, so a
 // test can tell WHICH constructor in the registry built a session cipher.
-type x4TaggedCipher struct {
+type taggedCipher struct {
 	Cipher
 	gen *int
 }
 
-func (c *x4TaggedCipher) Name() string { return "x4tag" }
+func (c *taggedCipher) Name() string { return "pintag" }
 
-func TestX4ConstructorPinnedPerSession(t *testing.T) {
+func TestConstructorPinnedPerSession(t *testing.T) {
 	seed := []byte("test-seed-42")
 	gen1, gen2 := 1, 2
 	tagged := func(base string, tag *int) ctor {
@@ -1847,33 +1847,33 @@ func TestX4ConstructorPinnedPerSession(t *testing.T) {
 			if err != nil {
 				return nil, err
 			}
-			return &x4TaggedCipher{Cipher: c, gen: tag}, nil
+			return &taggedCipher{Cipher: c, gen: tag}, nil
 		}
 	}
 	p := NewPolicy()
-	if err := p.Register("x4tag", tagged("aesgcm", &gen1)); err != nil {
+	if err := p.Register("pintag", tagged("aesgcm", &gen1)); err != nil {
 		t.Fatal(err)
 	}
 
 	l, r := net.Pipe()
-	client, err := NewConnWithPolicy(l, p, "x4tag", seed, true)
+	client, err := NewConnWithPolicy(l, p, "pintag", seed, true)
 	if err != nil {
 		t.Fatal(err)
 	}
-	server, err := NewConnWithPolicy(r, p, "x4tag", seed, false)
+	server, err := NewConnWithPolicy(r, p, "pintag", seed, false)
 	if err != nil {
 		t.Fatal(err)
 	}
 	handshake(t, client, server)
-	if tc, ok := client.recvCipher.(*x4TaggedCipher); !ok || *tc.gen != 1 {
+	if tc, ok := client.recvCipher.(*taggedCipher); !ok || *tc.gen != 1 {
 		t.Fatal("epoch-0 cipher was not built by the constructor registered at build time")
 	}
 
-	// The registry mutation L1-12 targets: a shared registry swaps the
-	// constructor under the SAME name after the session exists. W4's name
-	// pinning still re-consulted the registry, so the next epoch would be
+	// The registry mutation this pins: a shared registry swaps the
+	// constructor under the SAME name after the session exists. The earlier
+	// name pinning still re-consulted the registry, so the next epoch would be
 	// built by gen2 mid-session.
-	if err := p.Register("x4tag", tagged("aesgcm", &gen2)); err != nil {
+	if err := p.Register("pintag", tagged("aesgcm", &gen2)); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1884,12 +1884,12 @@ func TestX4ConstructorPinnedPerSession(t *testing.T) {
 	if err := client.Rekey(ctx); err != nil {
 		t.Fatalf("Rekey with a mid-session constructor swap: %v", err)
 	}
-	tc, ok := client.recvCipher.(*x4TaggedCipher)
+	tc, ok := client.recvCipher.(*taggedCipher)
 	if !ok {
 		t.Fatal("rekeyed recvCipher is not the session's tagged cipher")
 	}
 	if *tc.gen != 1 {
-		t.Fatalf("rekeyed cipher built by registry generation %d, want the session-pinned generation 1 (L1-12)", *tc.gen)
+		t.Fatalf("rekeyed cipher built by registry generation %d, want the session-pinned generation 1", *tc.gen)
 	}
 	// And the session still works on the pinned constructor.
 	pumpReads(client, make(chan pumpResult, 1))
@@ -1901,10 +1901,10 @@ func TestX4ConstructorPinnedPerSession(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// L1-7 / AC-X4: REPLY admission and the duplicate claim live inside rekeyMu
+// REPLY admission and the duplicate claim live inside rekeyMu
 // ---------------------------------------------------------------------------
 
-func TestX4RekeyReplyClaimsUnderLock(t *testing.T) {
+func TestRekeyReplyClaimsUnderLock(t *testing.T) {
 	seed := []byte("test-seed-42")
 	// A REPLY arriving with no reservation at all must die fail-closed — and
 	// with the claim now taken under the publication lock, it must also
@@ -1933,9 +1933,9 @@ func TestX4RekeyReplyClaimsUnderLock(t *testing.T) {
 }
 
 // The soft-loser path (TestRekeyRacingInitiators) plus this soak cover the
-// claim/commit protocol under contention; soak is required by the lane rules
-// (run with -count >= 100 in the gate).
-func TestX4RekeyCommitSoak(t *testing.T) {
+// claim/commit protocol under contention; the gate runs this soak with
+// -count >= 100.
+func TestRekeyCommitSoak(t *testing.T) {
 	if testing.Short() {
 		t.Skip("soak test")
 	}

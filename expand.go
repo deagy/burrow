@@ -22,7 +22,7 @@ import (
 // ErrZeroKeystream means a Keystream was used without being created by
 // NewKeystream: the zero value carries no seed, so it would otherwise expand an
 // empty HMAC key into a stream that has nothing to do with any seed the caller
-// holds (W5d).
+// holds.
 var ErrZeroKeystream = errors.New("expand: zero-value Keystream: create it with NewKeystream")
 
 // ErrShortSeed means the seed is too short to be used as an HMAC key under the
@@ -120,7 +120,7 @@ func newKeystream(seed, info []byte) (*Keystream, error) {
 // somewhere with no way to report the failure. So the guard asks the module
 // itself, at construction, by running one HMAC and converting the panic: the
 // caller gets a named error at the point where the seed was handed over, and
-// the package never hard-codes a threshold it could drift from (W5d).
+// the package never hard-codes a threshold it could drift from.
 func checkSeed(seed []byte) error {
 	if !fipsOnlyMode() {
 		return nil
@@ -154,7 +154,7 @@ func (k *Keystream) nextBlock() []byte {
 //
 // A keystream that was not created by NewKeystream — the zero value, or a nil
 // receiver — reports ErrZeroKeystream instead of generating a stream from an
-// empty key, which is what FIPS 140-only mode would then panic over (W5d).
+// empty key, which is what FIPS 140-only mode would then panic over.
 func (k *Keystream) Next(n int) ([]byte, error) {
 	if k == nil || len(k.seed) == 0 {
 		return nil, ErrZeroKeystream

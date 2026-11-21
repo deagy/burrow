@@ -17,11 +17,11 @@ import (
 	"github.com/deagy/burrow/auth"
 )
 
-// server_identity_test.go is the Phase R (T-R03) test surface: the server
+// server_identity_test.go is the server-identity test surface: the server
 // identity key plumbing, the CLI/conf flags that carry it, and the exact
 // startup and per-session log lines it produces. The shared helper
-// makeTestServerKey mints a fresh server identity for a suite; reserveAddr(t, phaseRBase)
-// reserves loopback ports from the Phase R range.
+// makeTestServerKey mints a fresh server identity for a suite; reserveAddr(t, serverIdentityPortBase)
+// reserves loopback ports for this suite.
 //
 // testServerKey holds one minted server identity: the raw seed file the daemon
 // signs with, the raw public key file a client pins with, the parsed public
@@ -74,7 +74,7 @@ var identityLineRe = regexp.MustCompile(`(?m)^server identity=(verified|unpinned
 
 // countIdentityLines returns how many server-identity lines are in log and the
 // captured (state, fingerprint) of the first, failing the test if there is not
-// exactly one. AC-R7: both dial paths log exactly one such line.
+// exactly one. Both dial paths must log exactly one such line.
 func countIdentityLines(t *testing.T, log string) (state, fingerprint string) {
 	t.Helper()
 	m := identityLineRe.FindAllStringSubmatch(log, -1)
@@ -92,7 +92,7 @@ func TestServeDaemonRequiresServerKey(t *testing.T) {
 	alice := makeTestIdentity(t, dir, "alice")
 	clients := filepath.Join(dir, "clients.json")
 	writeClientsFile(t, clients, alice)
-	addr := reserveAddr(t, phaseRBase)
+	addr := reserveAddr(t, serverIdentityPortBase)
 
 	stderr := &safeBuffer{}
 	err := runContext(context.Background(), []string{
@@ -121,7 +121,7 @@ func TestServeDaemonRequiresServerKey(t *testing.T) {
 
 // TestServerKeyFlagRequiresAuthenticatedSession checks that the server-identity
 // flags refuse to sit on an unauthenticated stdio side, naming the specific
-// flag and what it actually needs (Phase V: the --handshake flag is gone).
+// flag and what it actually needs (the --handshake flag is gone).
 func TestServerKeyFlagRequiresAuthenticatedSession(t *testing.T) {
 	ctx := context.Background()
 	cases := []struct {
@@ -155,7 +155,7 @@ func TestServerIdentityStdioMode(t *testing.T) {
 	writeClientsFile(t, clients, alice)
 	sk := makeTestServerKey(t, dir)
 
-	addr := reserveAddr(t, phaseRBase)
+	addr := reserveAddr(t, serverIdentityPortBase)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -203,7 +203,7 @@ func TestServerIdentityUnpinned(t *testing.T) {
 	writeClientsFile(t, clients, alice)
 	sk := makeTestServerKey(t, dir)
 
-	addr := reserveAddr(t, phaseRBase)
+	addr := reserveAddr(t, serverIdentityPortBase)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -284,7 +284,7 @@ func TestServerIdentityPinnedRejectsAttacker(t *testing.T) {
 	attacker := makeTestServerKey(t, filepath.Join(dir, "attacker"))
 	victim := makeTestServerKey(t, filepath.Join(dir, "victim"))
 
-	addr := reserveAddr(t, phaseRBase)
+	addr := reserveAddr(t, serverIdentityPortBase)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	attackerV2Server(t, ctx, addr, clients, attacker.seed)
@@ -314,7 +314,7 @@ func TestServerIdentityUnpinnedAcceptsAttacker(t *testing.T) {
 	writeClientsFile(t, clients, alice)
 	attacker := makeTestServerKey(t, filepath.Join(dir, "attacker"))
 
-	addr := reserveAddr(t, phaseRBase)
+	addr := reserveAddr(t, serverIdentityPortBase)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	attackerV2Server(t, ctx, addr, clients, attacker.seed)
@@ -347,7 +347,7 @@ func TestServerIdentityNoKeyMaterial(t *testing.T) {
 	writeClientsFile(t, clients, alice)
 	sk := makeTestServerKey(t, dir)
 
-	addr := reserveAddr(t, phaseRBase)
+	addr := reserveAddr(t, serverIdentityPortBase)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	dstderr := &safeBuffer{}
@@ -378,7 +378,7 @@ func TestServerIdentityNoKeyMaterial(t *testing.T) {
 	<-cdone
 }
 
-// TestConfServerIdentityKeys covers the conf keys T-R03 adds: [Server].ServerKey
+// TestConfServerIdentityKeys covers the server-identity conf keys: [Server].ServerKey
 // on the client shape and [Daemon].ServerKeyFile on the server shape, each
 // required, and each captured onto the authFlags the flows read.
 func TestConfServerIdentityKeys(t *testing.T) {

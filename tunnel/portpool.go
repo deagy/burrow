@@ -108,7 +108,7 @@ func shuffleOrder(n int, next func(m int) (int, error)) ([]int, error) {
 // picked uniformly at random, then every remaining member in shuffled order,
 // each appearing exactly once.
 //
-// SPEC-J specifies shuffled fallback (SPEC-J.md:94,174). A rotation —
+// The retry order must be shuffled. A rotation —
 // addresses[(start+i)%len] — is not shuffled: an observer who learns the first
 // choice predicts the entire retry sequence, and the retry order is fixed by
 // pool position rather than by luck, so every client that happens to pick

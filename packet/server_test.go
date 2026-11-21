@@ -71,7 +71,7 @@ func mkPkt(ip netip.Addr) []byte {
 }
 
 // mkPktSrc builds a 20-byte IPv4 packet with an explicit source address.
-// U8 source binding makes the source matter for every client-sent frame, so
+// Source binding makes the source matter for every client-sent frame, so
 // uplink and forward tests set it to the sending session's assigned address.
 func mkPktSrc(src, dst netip.Addr) []byte {
 	pkt := mkPkt(dst)
@@ -211,8 +211,10 @@ func (w *stepRW) bytes() []byte {
 
 // TestServerTunQueueCopy pins that the TUN->client queue owns its packets:
 // readTUN reuses a single read buffer, so a packet still queued while the
-// next TUN read lands must not be overwritten. Phase O aliased the queue
-// entry into that buffer; the Phase P rekey test surfaced it under -race.
+// next TUN read lands must not be overwritten. The enqueue therefore takes an
+// owned copy instead of aliasing the reused buffer — the aliasing shows up as
+// a race-detector failure when the next read lands while an earlier packet is
+// still queued.
 func TestServerTunQueueCopy(t *testing.T) {
 	f := newFakeTUN()
 	srv := NewServer(f, ServerOptions{})
@@ -532,11 +534,11 @@ func waitPacket(t *testing.T, st *Stream, pkt []byte) {
 	}
 }
 
-// TestX1ReserveActivateRelease pins the X1/L3-3 lifecycle split: Reserve
+// TestReserveActivateRelease pins the lifecycle split: Reserve
 // claims addresses WITHOUT starting any pump (nothing is forwarded, no
 // register event yet), Activate starts traffic, and Release gives an
 // un-activated claim back so the very next reservation succeeds.
-func TestX1ReserveActivateRelease(t *testing.T) {
+func TestReserveActivateRelease(t *testing.T) {
 	dev := newFakeTUN()
 	var mu sync.Mutex
 	var events []string
@@ -608,11 +610,11 @@ func TestX1ReserveActivateRelease(t *testing.T) {
 	}
 }
 
-// TestX1TerminalWriteEndsSession pins X1/L4-3: a stream-write failure that is
+// TestTerminalWriteEndsSession pins that a stream-write failure that is
 // not a packet-local validation drop ends the session with that cause,
 // instead of the pump owning the address and counting drops forever on the
 // tunnel Conn's sticky write error.
-func TestX1TerminalWriteEndsSession(t *testing.T) {
+func TestTerminalWriteEndsSession(t *testing.T) {
 	dev := newFakeTUN()
 	srv := NewServer(dev, ServerOptions{})
 	defer func() { _ = srv.Close() }()
@@ -639,13 +641,13 @@ func TestX1TerminalWriteEndsSession(t *testing.T) {
 	}
 
 	// Release with a hard write failure: every delivery from here fails.
-	werr := errors.New("x1-test: injected write failure")
+	werr := errors.New("injected write failure")
 	gated.release(werr)
 
 	select {
 	case <-ss.Done():
 	case <-time.After(5 * time.Second):
-		t.Fatal("terminal downlink write failure did not end the session (the L4-3 wedge)")
+		t.Fatal("terminal downlink write failure did not end the session (the wedged-session case)")
 	}
 	if err := ss.Err(); !errors.Is(err, werr) {
 		t.Fatalf("session end reason = %v, want the injected write failure", err)
@@ -663,12 +665,12 @@ func TestX1TerminalWriteEndsSession(t *testing.T) {
 	}
 }
 
-// TestX1DetachedPumpStopsRouting pins X1/L4-4 from the two angles the fix
-// closes: a read pump quiesces the moment the session is stopped (a packet
+// TestDetachedPumpStopsRouting pins routing authority from the two angles the
+// fix closes: a read pump quiesces the moment the session is stopped (a packet
 // consumed after Detach is a drop, never a forward), and an uplink requires
 // that the session still holds its table claim (comparing the packet's source
 // to the session's own addresses is not ownership).
-func TestX1DetachedPumpStopsRouting(t *testing.T) {
+func TestDetachedPumpStopsRouting(t *testing.T) {
 	t.Run("stop revokes authority", func(t *testing.T) {
 		dev := newFakeTUN()
 		srv := NewServer(dev, ServerOptions{})
@@ -761,7 +763,7 @@ func TestX1DetachedPumpStopsRouting(t *testing.T) {
 		}
 		select {
 		case pkt := <-dev.toOS:
-			t.Fatalf("session without a table claim uplinked %v (the L4-4 ownership gap)", pkt)
+			t.Fatalf("session without a table claim uplinked %v (the ownership gap)", pkt)
 		case <-time.After(200 * time.Millisecond):
 		}
 		if got := a.Stats().Dropped; got < 1 {
@@ -770,14 +772,14 @@ func TestX1DetachedPumpStopsRouting(t *testing.T) {
 	})
 }
 
-// TestX1QueueConservationUnderDetachRace hammers X1/L4-6: producers push into
+// TestQueueConservationUnderDetachRace hammers queue conservation: producers push into
 // a client's send queue while that client is detached and its write pump runs
 // its final drain. Every push a producer completed must land exactly one
 // final disposition (sent or dropped) before the pumps exit and the counters
 // go final — the pre-fix window between push's stop-check and its enqueue
 // could strand a counted-in-nobody's-bookkeeping packet in a queue whose
 // final drain had already run, so the close line could under-report.
-func TestX1QueueConservationUnderDetachRace(t *testing.T) {
+func TestQueueConservationUnderDetachRace(t *testing.T) {
 	const producers = 8
 	const per = 5000 // saturates the 256-packet queue and keeps pushes racing the detach
 
@@ -836,15 +838,15 @@ func TestX1QueueConservationUnderDetachRace(t *testing.T) {
 	want := int64(producers * per) // every issued push, including the one the pump holds in flight
 	if st.Sent+st.Dropped != want {
 		t.Fatalf("sent=%d dropped=%d, want sent+dropped=%d — a completed push never reached "+
-			"a disposition (L4-6 stranding)", st.Sent, st.Dropped, want)
+			"a disposition (a stranded packet)", st.Sent, st.Dropped, want)
 	}
 }
 
-// TestX1WaitJoinsPumps pins the close-line ordering primitive: Wait returns
+// TestWaitJoinsPumps pins the close-line ordering primitive: Wait returns
 // only after the pumps have run their final drain (while Detach alone does
 // not wait), so a daemon that snapshots Stats behind Wait cannot lose a late
 // disposition.
-func TestX1WaitJoinsPumps(t *testing.T) {
+func TestWaitJoinsPumps(t *testing.T) {
 	dev := newFakeTUN()
 	srv := NewServer(dev, ServerOptions{})
 	defer func() { _ = srv.Close() }()
@@ -887,21 +889,21 @@ func TestX1WaitJoinsPumps(t *testing.T) {
 	}
 }
 
-// This is the Phase W6a pin (SPEC-W.md AC-W6, review M1):
+// The inter-client queueing pin:
 // client-to-client forwarding goes through the destination's bounded queue, so
 // one client that stops reading can stall itself but never its senders.
 //
-// The fixture is deliberately the worst case the review described: net.Pipe is
-// unbuffered and synchronous, so a client that never reads parks its own
+// The fixture is deliberately the worst case: net.Pipe is unbuffered and
+// synchronous, so a client that never reads parks its own
 // writePump inside WritePacket for the life of the session — which is exactly
 // what used to park every SENDER too, because forwarding wrote into the peer's
 // stream from inside the sender's readPump.
 
-// TestW6aInterClientUsesBoundedQueue: bob never reads his stream, alice sends
+// TestInterClientUsesBoundedQueue: bob never reads his stream, alice sends
 // him far more than his queue holds. Alice must keep flowing (uplink delivered,
 // her own session responsive, her pumps finishable), and the undeliverable
 // packets must surface as bob's drops.
-func TestW6aInterClientUsesBoundedQueue(t *testing.T) {
+func TestInterClientUsesBoundedQueue(t *testing.T) {
 	f := newFakeTUN()
 	srv := NewServer(f, ServerOptions{QueueSize: 4})
 	defer func() { _ = srv.Close() }()
@@ -966,11 +968,11 @@ func TestW6aInterClientUsesBoundedQueue(t *testing.T) {
 	})
 }
 
-// TestW6aInterClientDeliveryStillCounted pins the other half of W6a's "counted"
+// TestInterClientDeliveryStillCounted pins the other half of the "counted"
 // rule: with a reader on the far side, a forwarded packet still lands in the
 // destination's Sent, and the server-wide pushed counter now covers the
 // client-to-client route as well as the TUN one.
-func TestW6aInterClientDeliveryStillCounted(t *testing.T) {
+func TestInterClientDeliveryStillCounted(t *testing.T) {
 	f := newFakeTUN()
 	srv := NewServer(f, ServerOptions{QueueSize: 8})
 	defer func() { _ = srv.Close() }()
@@ -1013,7 +1015,8 @@ func waitUntil(t *testing.T, d time.Duration, what string, cond func() bool) {
 	t.Fatalf("timed out waiting for %s", what)
 }
 
-// TestSessionDoneOnStreamDeath is the U6 packet-layer guarantee: a protocol
+// TestSessionDoneOnStreamDeath is the packet-layer session-lifecycle
+// guarantee: a protocol
 // error on the client stream — the wedge that used to leave the session
 // active until an unrelated eviction — closes the session's Done channel and
 // records the real reason in Err.
@@ -1038,7 +1041,7 @@ func TestSessionDoneOnStreamDeath(t *testing.T) {
 	select {
 	case <-ss.Done():
 	case <-time.After(5 * time.Second):
-		t.Fatal("protocol error did not end the session (the U6 wedge)")
+		t.Fatal("protocol error did not end the session (the wedged-session case)")
 	}
 	if err := ss.Err(); !errors.Is(err, ErrProtocol) {
 		t.Errorf("session end reason = %v, want it to be ErrProtocol", err)
@@ -1078,7 +1081,7 @@ func TestSessionDoneOnCleanEOF(t *testing.T) {
 	}
 }
 
-// TestAllReturnsToBaselineAfterReconnects is the lane-3 DP1 fix: the live
+// TestAllReturnsToBaselineAfterReconnects pins the live-set fix: the live
 // client set must return to its baseline after N reconnects, not carry one
 // dead client per reconnect.
 func TestAllReturnsToBaselineAfterReconnects(t *testing.T) {
@@ -1109,7 +1112,7 @@ func TestAllReturnsToBaselineAfterReconnects(t *testing.T) {
 	}
 }
 
-// TestPushAfterWritePumpEndCountsDropped pins the U6 counter honesty: once the
+// TestPushAfterWritePumpEndCountsDropped pins counter honesty: once the
 // session's writer has stopped, a packet pushed into its queue can never be
 // delivered, so it counts as dropped for the client and never inflates the
 // server-wide sent total.
@@ -1267,7 +1270,7 @@ func (r *planeRecorder) quiet(t *testing.T, within time.Duration) {
 	}
 }
 
-// TestServerPlaneDeathAfterReads covers AC-U5 at the packet layer: a TUN read
+// TestServerPlaneDeathAfterReads covers plane death at the packet layer: a TUN read
 // error that is not the server's own teardown fires OnPlaneDeath exactly once,
 // carrying the read error.
 func TestServerPlaneDeathAfterReads(t *testing.T) {
@@ -1326,13 +1329,13 @@ func TestServerCleanEndIsPlaneDeath(t *testing.T) {
 	}
 }
 
-// TestU8SourceBinding pins the uplink source-address binding: a session may
+// TestSourceBinding pins the uplink source-address binding: a session may
 // only send packets whose source is one of its assigned addresses of the
 // packet's family. A mismatch is dropped, counted per session (Spoofed, not
 // Dropped), and warned to the operator exactly once per session; a v6 packet
 // on a v4-only session is a mismatch with assigned "none"; non-IP frames keep
 // counting as ordinary drops.
-func TestU8SourceBinding(t *testing.T) {
+func TestSourceBinding(t *testing.T) {
 	f := newFakeTUN()
 	var mu sync.Mutex
 	var events []string
@@ -1445,7 +1448,7 @@ func TestU8SourceBinding(t *testing.T) {
 	}
 }
 
-// L4-2 regression tests: the packet counters are typed atomics (atomic.Int64)
+// Regression tests: the packet counters are typed atomics (atomic.Int64)
 // so 64-bit access is safe on 32-bit builds, where raw int64 fields at
 // unaligned offsets panic under sync/atomic. These cover the round trip, the
 // Stats value semantics, and the counters under concurrent pumps + concurrent
@@ -1461,11 +1464,11 @@ func xfixIPv4(src, dst netip.Addr) []byte {
 	return pkt
 }
 
-// TestL42ServerCountersConcurrent drives both server pump directions while
+// TestServerCountersConcurrent drives both server pump directions while
 // Stats is read concurrently from the session and the server, verifying the
 // typed-atomic session and server-wide counters (sent/recv/dropped/spoofed and
 // the tunSent/tunRecv/tunDropped trio) exactly and race-free.
-func TestL42ServerCountersConcurrent(t *testing.T) {
+func TestServerCountersConcurrent(t *testing.T) {
 	const up, down, spoofed = 40, 40, 5
 	ip := netip.MustParseAddr("10.99.0.2")
 	other := netip.MustParseAddr("10.9.9.9")
@@ -1586,7 +1589,7 @@ func TestL42ServerCountersConcurrent(t *testing.T) {
 }
 
 // errCloseTUN wraps the fake TUN and fails Close, mimicking the tun.Device
-// that reports an undeletable interface (U7). It still performs the real
+// that reports an undeletable interface. It still performs the real
 // close so blocked readers unblock.
 type errCloseTUN struct{ *fakeTUN }
 
@@ -1595,7 +1598,7 @@ func (e *errCloseTUN) Close() error {
 	return errors.New("server tun boom")
 }
 
-// TestServerCloseReturnsTunCloseError is the U7 packet/server bullet: the
+// TestServerCloseReturnsTunCloseError is the server-side close-error rule: the
 // shared TUN's close failure rides out of Server.Close instead of vanishing.
 func TestServerCloseReturnsTunCloseError(t *testing.T) {
 	dev := &errCloseTUN{fakeTUN: newFakeTUN()}

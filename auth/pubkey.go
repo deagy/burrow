@@ -128,7 +128,7 @@ var smallOrderEncodings = []struct {
 // forgeries, which is why the check runs at every intake, not inside the
 // verify call sites.
 //
-// This closes the deferral recorded under ruling D6 (2026-11-18), which
+// This closes an earlier deferral, which
 // accepted small-order points on the belief that rejecting them needed full
 // canonical point validation through the non-stdlib edwards25519 package.
 // It does not: the small-order test is a masked byte comparison against the

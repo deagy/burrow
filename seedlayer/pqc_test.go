@@ -237,7 +237,7 @@ func TestPQCKeygenArtifactSizes(t *testing.T) {
 	}
 }
 
-// TestPQCKeygenRefusesSamePath pins review H2: --private-key == --public-key is
+// TestPQCKeygenRefusesSamePath pins that --private-key == --public-key is
 // refused up front and the existing file at that path is left byte-identical,
 // never overwritten with public bytes.
 func TestPQCKeygenRefusesSamePath(t *testing.T) {
@@ -345,7 +345,7 @@ func TestPQCKeygenRollbackOnPrivateFailure(t *testing.T) {
 	}
 }
 
-// TestPQCOversizedArtifactsFailFast pins W3d (review M4): an oversized PQC
+// TestPQCOversizedArtifactsFailFast pins that an oversized PQC
 // artifact is rejected with a named "oversized" error without loading the whole
 // file, so a 10 MiB impostor for a 1568-byte artifact fails well inside a short
 // deadline. The same bounded reader rejects too-small artifacts with an exact
@@ -409,7 +409,7 @@ func TestPQCOversizedArtifactsFailFast(t *testing.T) {
 	}
 }
 
-// TestPQCExactSizeRoundTripStillGreen is the regression guard for W3d: the
+// TestPQCExactSizeRoundTripStillGreen is the regression guard: the
 // exact-size artifacts keygen and the client produce still load and
 // round-trip through the bounded readers.
 func TestPQCExactSizeRoundTripStillGreen(t *testing.T) {

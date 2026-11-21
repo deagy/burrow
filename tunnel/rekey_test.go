@@ -21,7 +21,7 @@ import (
 	"github.com/deagy/burrow"
 )
 
-// --- Phase P test plumbing --------------------------------------------------
+// --- Rekey test plumbing --------------------------------------------------
 //
 // rawwire_test.go's helpers speak the wire directly (raw handshake initiator,
 // hand-crafted control frames), and the tap/frameSink pair below observes a
@@ -334,7 +334,7 @@ func craftControlFrame(op byte, payload, seed []byte) ([]byte, error) {
 	return append(hdr[:], ct...), nil
 }
 
-// --- AC-P1: rekey rotates keys mid-session --------------------------------
+// --- Rekey rotates keys mid-session --------------------------------
 
 func TestRekeyRoundTrip(t *testing.T) {
 	for _, policy := range []string{"aesgcm", "otp", "plain"} {
@@ -505,7 +505,7 @@ func TestRekeyUnderTraffic(t *testing.T) {
 	}
 }
 
-// --- AC-P2: switch discipline and byte-exactness ----------------------------
+// --- Switch discipline and byte-exactness ----------------------------
 
 func TestRekeySequence(t *testing.T) {
 	seed := []byte("test-seed-42")
@@ -719,7 +719,7 @@ func repeatedRekeyByteExact(t *testing.T, policy string) {
 	}
 }
 
-// --- AC-P3: epoch and ordering enforcement -----------------------------------
+// --- Epoch and ordering enforcement -----------------------------------
 
 func TestRekeyStaleEpoch(t *testing.T) {
 	seed := []byte("test-seed-42")
@@ -775,7 +775,7 @@ func TestRekeyDuplicateInit(t *testing.T) {
 	}
 }
 
-// --- AC-P4: proofs and binder fail closed ------------------------------------
+// --- Proofs and binder fail closed ------------------------------------
 
 func TestRekeyBadProof(t *testing.T) {
 	// Tampered kemCT: flip one byte of the REPLY's ciphertext field after the
@@ -829,7 +829,7 @@ func TestRekeyBadProof(t *testing.T) {
 // CONFIRM whose proofI is wrong. handleRekeyConfirm's proof comparison must
 // fail closed — sticky ErrProtocol, epoch unchanged, transport closed. The
 // assertions observe the production Conn only; deleting the hmac.Equal check
-// in handleRekeyConfirm makes this test fail (mutation-pinned, W4a).
+// in handleRekeyConfirm makes this test fail (mutation-pinned).
 func TestRekeyWrongProofI(t *testing.T) {
 	seed := []byte("test-seed-42")
 	c2, frames, w, cleanup := serverFacingFakeInitiator(t, seed)
@@ -1217,7 +1217,7 @@ type fakeOpts struct {
 // serveFakeInitiator runs the initiator side of a rekey exchange against a
 // real server Conn on rw (already handshaken): it reads INIT, encapsulates,
 // writes REPLY, then reads and verifies CONFIRM. Corruption options inject
-// the AC-P4 failures. It returns the terminal error (nil on success).
+// the proof and binder failures. It returns the terminal error (nil on success).
 func serveFakeInitiator(rw net.Conn, seed []byte, opts fakeOpts) error {
 	p := NewPolicy()
 	// aesgcm is role-neutral (MakeFor delegates to Make), and the fake plays
@@ -1319,10 +1319,10 @@ func serveFakeInitiator(rw net.Conn, seed []byte, opts fakeOpts) error {
 	return nil
 }
 
-// W4b (SPEC-W, H12/M7): the rekey exchange and its epoch are one reservation,
-// and exactly one synchronized owner touches the staged proof key.
+// The rekey exchange and its epoch are one reservation, and exactly one
+// synchronized owner touches the staged proof key.
 
-// TestRekeyRacingInitiators pins the M7 fix: two Rekey calls racing on one
+// TestRekeyRacingInitiators pins that two Rekey calls racing on one
 // Conn must never corrupt the epoch or kill the session. The loser takes the
 // soft "already in progress" reject (cmd/burrow's softRekeyErr matches that
 // substring and keeps the session alive), no error in the race may be
@@ -1584,7 +1584,7 @@ func TestRekeyResponderWrongProofAfterWriteFailure(t *testing.T) {
 	}
 }
 
-// W4e (SPEC-W, M6/M8): the per-key frame window is counted per DIRECTION and
+// The per-key frame window is counted per DIRECTION and
 // reset at each direction's own cipher switch, and a rekey rebuilds the
 // session cipher through the registry key captured at construction — not
 // through whatever name the epoch-0 cipher happens to report.
@@ -1663,7 +1663,7 @@ func TestRekeyFrameCountsSurviveDirectionSwitches(t *testing.T) {
 // driveGapInitiator is driveFakeRekeyInitiator with a gap: after REPLY it
 // waits for replyRead, then reads one frame the responder must have sealed
 // under the NEW key, verifies it, and only then sends CONFIRM. This pins the
-// window M6 describes to exact wire order.
+// window to exact wire order.
 func driveGapInitiator(rw net.Conn, seed []byte, replyRead chan struct{}) error {
 	p := NewPolicy()
 	cipher, err := p.MakeFor("aesgcm", seed, true)

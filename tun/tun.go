@@ -38,13 +38,13 @@ var ErrShortBuffer = errors.New("tun: buffer too short")
 // The fd is wrapped in an *os.File (Linux) so the Go runtime poller owns it.
 // os.File keeps a reference on the fd for the duration of an in-flight Read or
 // Write and only releases it once that syscall returns, so a concurrent Close can
-// never race an in-flight syscall onto a recycled fd number (M12); a blocked read
+// never race an in-flight syscall onto a recycled fd number; a blocked read
 // wakes the moment Close runs. The non-Linux stub never sets file.
 //
 // The Linux device also carries the link identity captured at open (ifindex,
 // so Close deletes the interface it opened and not a same-name replacement),
 // the stop-IO flag, and the descriptor StopIO keeps as the interface's
-// reference until Close destroys the link (X3, L4-1/L4-9).
+// reference until Close destroys the link.
 type Device struct {
 	file   *os.File
 	name   string

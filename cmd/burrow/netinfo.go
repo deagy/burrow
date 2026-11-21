@@ -22,10 +22,10 @@ import (
 // io.ReadFull before packet.ForwardClient starts. The packet codec and its
 // zero-length-is-violation rule are untouched.
 //
-// The record shipped as a 10-byte IPv4-only v1 codec in Phase Q and was
-// amended in place to version 0x02 (28 bytes) by Phase S: the decoder accepts
+// The record shipped as a 10-byte IPv4-only v1 codec and was
+// amended in place to version 0x02 (28 bytes): the decoder accepts
 // 0x02 only, so an old v1 record fails "netinfo: unsupported version 1"
-// (no-compat-shim precedent: the Q record and the R proof).
+// (no-compat-shim precedent: the original record and the server-identity proof).
 //
 // Layout (28 bytes):
 //
@@ -100,7 +100,7 @@ func encodeNetinfo(rec netinfoRecord) []byte {
 }
 
 // decodeNetinfo reads a full record from r and validates it. The version byte
-// is read and checked FIRST (X1/L4-8): a real 10-byte v1 record (the Phase Q
+// is read and checked FIRST: a real 10-byte v1 record (the original
 // width) is refused as soon as its first byte is in hand, without waiting for
 // bytes a v1 writer never sends — the pre-fix reader blocked on the 28-byte
 // ReadFull and hung whenever the writer kept the connection open. The record
@@ -170,7 +170,7 @@ func decodeNetinfo(r io.Reader) (netinfoRecord, error) {
 // server's first downlink write, before the session is activated so no
 // downlink packet can precede it. A write failure is surfaced (session death).
 //
-// X1 (L4-7): the MTU rides a 16-bit field, so a value outside 1..65535 is
+// The MTU rides a 16-bit field, so a value outside 1..65535 is
 // refused here instead of silently wrapping (65536 advertising 0, 66956
 // advertising 1420). The daemon's packet-mode startup pre-binds the same
 // bound; this guard makes the record itself the last line of defence for
