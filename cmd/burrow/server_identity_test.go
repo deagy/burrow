@@ -14,7 +14,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/deagy/burrow/auth"
+	"github.com/deagy/burrow/pkg/auth"
 )
 
 // server_identity_test.go is the server-identity test surface: the server

@@ -41,8 +41,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/deagy/burrow/auth"
-	"github.com/deagy/burrow/daemon"
+	"github.com/deagy/burrow/pkg/auth"
+	"github.com/deagy/burrow/pkg/daemon"
 )
 
 // readWithin reads from r, failing the test if nothing arrives within d. The

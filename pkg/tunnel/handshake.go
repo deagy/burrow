@@ -15,7 +15,7 @@ import (
 	"io"
 	"time"
 
-	"github.com/deagy/burrow"
+	"github.com/deagy/burrow/pkg/expand"
 )
 
 // Handshake performs mutual key confirmation with a symmetric fixed-width name

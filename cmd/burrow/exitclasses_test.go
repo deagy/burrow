@@ -12,9 +12,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/deagy/burrow/auth"
-	"github.com/deagy/burrow/packet"
-	"github.com/deagy/burrow/tunnel"
+	"github.com/deagy/burrow/pkg/auth"
+	"github.com/deagy/burrow/pkg/packet"
+	"github.com/deagy/burrow/pkg/tunnel"
 )
 
 // exitclasses_test.go holds the exit-code contract: the table test mapping

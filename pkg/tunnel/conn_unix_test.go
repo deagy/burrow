@@ -19,7 +19,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/deagy/burrow"
+	"github.com/deagy/burrow/pkg/expand"
 )
 
 // TestCloseBoundedWithParkedWriter is a red→green proof.

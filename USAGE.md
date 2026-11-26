@@ -14,7 +14,7 @@ burrow is a Go module with two halves:
 - A **library**: deterministic seed expansion (`expand`), a one-time-pad transform (`otp`), a framed encrypted tunnel (`tunnel`), optional seed sources (`seedlayer`), an ETSI GS QKD 014 client (`etsi`), client authentication and server identity (`auth`), a Linux TUN device (`tun`), and an IPv4 packet framing and forwarding engine (`packet`).
 - A **CLI**: `tunnel`, a Cobra command that forwards stdio through an encrypted point-to-point connection and derives its seed from a file, a QKD key, an ML-KEM-1024 shared secret, or a hybrid of both. With `--tun` it also carries IPv4 packets from a Linux TUN device (see [VPN / packet plane](#vpn--packet-plane)).
 
-This guide covers the CLI end to end. For package internals, see `README.md`, `tunnel/README.md`, and `PROJECT-OVERVIEW.md`.
+This guide covers the CLI end to end. For package internals, see `README.md`, `pkg/tunnel/README.md`, and `PROJECT-OVERVIEW.md`.
 
 ## Build
 
@@ -1175,7 +1175,7 @@ The `SPEC-*.md` files below are design documents from the source vault (`dw-sb`,
 this repo.
 
 - `README.md`: the `expand` package.
-- `tunnel/README.md`: the tunnel wire format, handshake, close semantics, port pool, serve loops.
+- `pkg/tunnel/README.md`: the tunnel wire format, handshake, close semantics, port pool, serve loops.
 - `PROJECT-OVERVIEW.md`: package map and phase history.
 - `SPEC-K.md`: seed layer design and acceptance criteria.
 - `SPEC-L.md`: keygen and ETSI GS QKD 014 adapter design.

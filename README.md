@@ -4,12 +4,13 @@ A small Go library that **deterministically expands a seed into
 an arbitrary-length byte stream**. The same seed and length always produce the
 same bytes, on any machine or Go version.
 
-The library packages (`expand`, `otp`, `tunnel`, `daemon`, `seedlayer`, `etsi`, `auth`, `tun`, `packet`) are stdlib-only.
+The library packages (`pkg/expand`, `pkg/otp`, `pkg/tunnel`, `pkg/daemon`, `pkg/seedlayer`, `pkg/etsi`, `pkg/auth`, `pkg/tun`, `pkg/packet`) are stdlib-only.
 The CLI (`cmd/burrow`) uses Cobra, a deliberate CLI-only dependency exception.
 
-This README covers the `expand` package. The repository also contains `otp`, `tunnel`,
-`daemon`, `seedlayer`, `etsi`, `auth`, `tun`, `packet`, and `cmd/burrow`; see `USAGE.md` for the CLI end to end, and
-`PROJECT-OVERVIEW.md` and `tunnel/README.md` for those packages. The per-phase design
+This README covers the `pkg/expand` package. The library packages live under `pkg/` —
+`pkg/otp`, `pkg/tunnel`, `pkg/daemon`, `pkg/seedlayer`, `pkg/etsi`, `pkg/auth`, `pkg/tun`,
+`pkg/packet`, alongside `cmd/burrow`; see `USAGE.md` for the CLI end to end, and
+`PROJECT-OVERVIEW.md` and `pkg/tunnel/README.md` for those packages. The per-phase design
 specs and the spec-criterion-to-test traceability map are kept in the source vault
 (`dw-sb`, `04-projects/burrow-specs/`) and are not shipped in this repo.
 
@@ -88,7 +89,7 @@ go get github.com/deagy/burrow
 ```
 
 ```go
-import "github.com/deagy/burrow"
+import "github.com/deagy/burrow/pkg/expand"
 ```
 
 ## API
@@ -162,9 +163,9 @@ b, _ := expand.Expand([]byte("seed"), 32)
 go vet ./...
 go test -race ./...
 make lint   # staticcheck ./... + golangci-lint run ./... (the static half of the gate)
-make fuzz   # five fuzz targets: FuzzExpand (root), FuzzTunnelRoundTrip and
-            # FuzzControlFrame (./tunnel), FuzzConf (cmd/burrow), FuzzHybridSeed
-            # (seedlayer). Target count and corpus size are generated claims:
+make fuzz   # five fuzz targets: FuzzExpand (./pkg/expand), FuzzTunnelRoundTrip and
+            # FuzzControlFrame (./pkg/tunnel), FuzzConf (cmd/burrow), FuzzHybridSeed
+            # (./pkg/seedlayer). Target count and corpus size are generated claims:
             # seed corpus of 396 files (pinned by TestFuzzSurface)
 ```
 

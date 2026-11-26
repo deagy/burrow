@@ -7,7 +7,7 @@ import (
 	"io"
 	"net/netip"
 
-	"github.com/deagy/burrow/tunnel"
+	"github.com/deagy/burrow/pkg/tunnel"
 )
 
 // netinfo.go is the network-info record codec: the 28-byte v2 value the

@@ -19,8 +19,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/deagy/burrow/packet"
-	"github.com/deagy/burrow/tunnel"
+	"github.com/deagy/burrow/pkg/packet"
+	"github.com/deagy/burrow/pkg/tunnel"
 )
 
 // Flag defaults. The dead timeout derives 3x the effective keepalive interval

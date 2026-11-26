@@ -34,9 +34,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/deagy/burrow/auth"
-	"github.com/deagy/burrow/daemon"
-	"github.com/deagy/burrow/tunnel"
+	"github.com/deagy/burrow/pkg/auth"
+	"github.com/deagy/burrow/pkg/daemon"
+	"github.com/deagy/burrow/pkg/tunnel"
 )
 
 // parkedConn is a client that completed the auth exchange and stopped before

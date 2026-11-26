@@ -19,8 +19,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/deagy/burrow/auth"
-	"github.com/deagy/burrow/tunnel"
+	"github.com/deagy/burrow/pkg/auth"
+	"github.com/deagy/burrow/pkg/tunnel"
 )
 
 // reconnect_test.go pins the reconnect engine and policy surface: the attempt

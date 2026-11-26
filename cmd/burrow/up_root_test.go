@@ -13,7 +13,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/deagy/burrow/tun"
+	"github.com/deagy/burrow/pkg/tun"
 )
 
 // up_root_test.go is the single root-gated up-flow test,

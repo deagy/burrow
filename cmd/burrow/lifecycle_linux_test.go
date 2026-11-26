@@ -50,8 +50,8 @@ import (
 	"time"
 	"unsafe"
 
-	"github.com/deagy/burrow/auth"
-	"github.com/deagy/burrow/tunnel"
+	"github.com/deagy/burrow/pkg/auth"
+	"github.com/deagy/burrow/pkg/tunnel"
 )
 
 // dialAuthConnRaw runs the auth exchange and the tunnel handshake and returns

@@ -7,7 +7,7 @@ deterministic pad.
 ## API
 
 ```go
-import "github.com/deagy/burrow/otp"
+import "github.com/deagy/burrow/pkg/otp"
 
 // One-shot transforms. Each derives a fresh pad from (seed, len(data)).
 func Transform(seed, data []byte) []byte

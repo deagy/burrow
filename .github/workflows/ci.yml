@@ -8,8 +8,8 @@
 #   test        gofmt + go vet + staticcheck + golangci-lint + cross-build
 #               matrix + race suite + make fuzz (the unrooted subset: the
 #               root-gated tests skip here, with the reason logged)
-#   root-axis   the rooted trio (`cmd/burrow`, `tun`, `packet` under sudo)
-#               with BURROW_REQUIRE_ROOT=1, so the root axis FAILS when it
+#   root-axis   the rooted trio (`cmd/burrow`, `pkg/tun`, `pkg/packet` under
+#               sudo) with BURROW_REQUIRE_ROOT=1, so the root axis FAILS when it
 #               did not run instead of skipping green: non-execution must be
 #               red.
 #
@@ -92,7 +92,7 @@ jobs:
       - name: cross-build matrix
         # Windows CLI build + test-file vet and the Linux ABI/alignment
         # targets (ppc64le, s390x, arm, 386). The tun ABI fixture
-        # (tun/tun_abi_test.go) pins the per-target TUNSETIFF value and the
+        # (pkg/tun/tun_abi_test.go) pins the per-target TUNSETIFF value and the
         # host-order netlink encoding on the native runner; this job proves
         # every other target at least compiles the code path in.
         run: make cross
@@ -132,11 +132,11 @@ jobs:
           sudo modprobe tun || true
           ls -l /dev/net/tun || echo "preflight: /dev/net/tun absent (rooted tests will fail, not skip)"
 
-      - name: rooted cmd/burrow + tun + packet with fail-on-not-run
+      - name: rooted cmd/burrow + pkg/tun + pkg/packet with fail-on-not-run
         # The exact house gate command plus
         # BURROW_REQUIRE_ROOT=1: ENOENT — which the rooted suite would otherwise
         # report as an honest skip — fails the job, because on this axis a
         # suite that silently never ran cannot report green.
         run: |
           sudo -n env PATH="$PATH" BURROW_REQUIRE_ROOT=1 \
-            go test -race -timeout 900s -count=1 ./cmd/burrow/ ./tun/ ./packet/
+            go test -race -timeout 900s -count=1 ./cmd/burrow/ ./pkg/tun/ ./pkg/packet/

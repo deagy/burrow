@@ -10,7 +10,7 @@ import (
 	"io/fs"
 	"os"
 
-	"github.com/deagy/burrow/auth"
+	"github.com/deagy/burrow/pkg/auth"
 	"github.com/spf13/cobra"
 )
 

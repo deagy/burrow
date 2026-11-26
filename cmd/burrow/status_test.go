@@ -18,8 +18,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/deagy/burrow/daemon"
-	"github.com/deagy/burrow/packet"
+	"github.com/deagy/burrow/pkg/daemon"
+	"github.com/deagy/burrow/pkg/packet"
 )
 
 // status_test.go is the status surface: the status socket

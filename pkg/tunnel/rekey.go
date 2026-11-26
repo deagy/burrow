@@ -60,7 +60,7 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/deagy/burrow"
+	"github.com/deagy/burrow/pkg/expand"
 )
 
 const (

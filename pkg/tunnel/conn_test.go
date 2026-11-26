@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/deagy/burrow"
+	"github.com/deagy/burrow/pkg/expand"
 )
 
 func newPair(t *testing.T, policy string) (*Conn, *Conn) {

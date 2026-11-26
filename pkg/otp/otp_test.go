@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/deagy/burrow"
+	"github.com/deagy/burrow/pkg/expand"
 )
 
 func TestRoundTrip(t *testing.T) {

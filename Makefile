@@ -1,15 +1,17 @@
 # burrow — build/test/lint helpers (module `burrow`, go 1.27).
-# The library packages (`expand`, `otp`, `tunnel`, `seedlayer`, `etsi`) are stdlib-only;
-# `cmd/burrow` uses Cobra (a deliberate CLI-only dependency exception).
+# Layout: `cmd/burrow` is the CLI; the library packages live under pkg/
+# (pkg/expand, pkg/otp, pkg/tunnel, pkg/seedlayer, pkg/etsi, ...) and are
+# stdlib-only; `cmd/burrow` uses Cobra (a deliberate CLI-only dependency
+# exception).
 #
 #   make test     go test -race ./...
 #   make vet      go vet ./...
 #   make fmt      gofmt -l . (list unformatted) + gofmt -w . (write in place)
-#   make fuzz     go test -fuzz=FuzzExpand -fuzztime=10s .
-#                 go test -fuzz=FuzzTunnelRoundTrip -fuzztime=10s ./tunnel
-#                 go test -fuzz=FuzzControlFrame -fuzztime=10s ./tunnel
+#   make fuzz     go test -fuzz=FuzzExpand -fuzztime=10s ./pkg/expand
+#                 go test -fuzz=FuzzTunnelRoundTrip -fuzztime=10s ./pkg/tunnel
+#                 go test -fuzz=FuzzControlFrame -fuzztime=10s ./pkg/tunnel
 #                 go test -fuzz=FuzzConf -fuzztime=10s ./cmd/burrow
-#                 go test -fuzz=FuzzHybridSeed -fuzztime=10s ./seedlayer
+#                 go test -fuzz=FuzzHybridSeed -fuzztime=10s ./pkg/seedlayer
 #                 Every target seeds from its committed corpus under
 #                 testdata/fuzz/<Target>/, so runs deepen the
 #                 same corpus instead of starting cold.
@@ -51,11 +53,11 @@ fmt:
 	gofmt -w .
 
 fuzz:
-	go test -fuzz=FuzzExpand -fuzztime=10s .
-	go test -fuzz=FuzzTunnelRoundTrip -fuzztime=10s ./tunnel
-	go test -fuzz=FuzzControlFrame -fuzztime=10s ./tunnel
+	go test -fuzz=FuzzExpand -fuzztime=10s ./pkg/expand
+	go test -fuzz=FuzzTunnelRoundTrip -fuzztime=10s ./pkg/tunnel
+	go test -fuzz=FuzzControlFrame -fuzztime=10s ./pkg/tunnel
 	go test -fuzz=FuzzConf -fuzztime=10s ./cmd/burrow
-	go test -fuzz=FuzzHybridSeed -fuzztime=10s ./seedlayer
+	go test -fuzz=FuzzHybridSeed -fuzztime=10s ./pkg/seedlayer
 
 # Portability matrix. `go build` proves the shipped CLI compiles
 # per target; `go vet` additionally type-checks the test files, which is how

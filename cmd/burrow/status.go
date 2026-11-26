@@ -35,8 +35,8 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/deagy/burrow/auth"
-	"github.com/deagy/burrow/packet"
+	"github.com/deagy/burrow/pkg/auth"
+	"github.com/deagy/burrow/pkg/packet"
 )
 
 const (

@@ -11,7 +11,7 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/deagy/burrow/seedlayer"
+	"github.com/deagy/burrow/pkg/seedlayer"
 )
 
 // keygenOptions holds the keygen flags.

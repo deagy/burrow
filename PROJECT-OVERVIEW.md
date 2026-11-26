@@ -1,6 +1,6 @@
 # burrow — Project Overview
 
-Module `github.com/deagy/burrow` · Go 1.27 · library packages stdlib-only; `cmd/burrow` uses
+Module `github.com/deagy/burrow` · Go 1.27 · library packages under `pkg/` stdlib-only; `cmd/burrow` uses
 Cobra (a CLI-only dependency exception) · no external dependencies in the library packages.
 
 `burrow` is two things:
@@ -23,7 +23,7 @@ tunnel is stateful per connection: the `otp` policy advances a continuous pad, a
 
 ### `expand` — the seed→bytes core
 
-`expand.go` derives pseudo-random bytes from a seed. The output is a pure function of
+`pkg/expand/expand.go` derives pseudo-random bytes from a seed. The output is a pure function of
 `(seed[, info], length)`; `Expand`/`ExpandWithInfo`/`ExpandString` all share one
 implementation.
 
@@ -49,7 +49,7 @@ implementation.
 
 ### `otp` — XOR one-time-pad transform
 
-`otp/otp.go`. The package offers both stateless one-shot transforms and a continuous
+`pkg/otp/otp.go`. The package offers both stateless one-shot transforms and a continuous
 stream:
 
 - `Transform(seed, data []byte) []byte` — XORs `data` with `Expand(seed, len(data))`;
@@ -63,24 +63,24 @@ stream:
 
 ### `tunnel` — framed, pluggably-encrypted stream connection
 
-`tunnel/*.go`. A `Conn` is a framed `io.Reader`/`io.Writer` over any `io.ReadWriter`
+`pkg/tunnel/*.go`. A `Conn` is a framed `io.Reader`/`io.Writer` over any `io.ReadWriter`
 (TCP, `net.Pipe`, a file, …) with a swappable `Cipher` policy. The Conn and its frame
-I/O live in `tunnel/conn.go`; the handshake codec and its MAC helpers live in
-`tunnel/handshake.go`, and the single-endpoint listen/dial factories in
-`tunnel/endpoint.go` (behavior-neutral ownership splits, file moves only). See
-[`tunnel/README.md`](./tunnel/README.md) for the focused package docs.
+I/O live in `pkg/tunnel/conn.go`; the handshake codec and its MAC helpers live in
+`pkg/tunnel/handshake.go`, and the single-endpoint listen/dial factories in
+`pkg/tunnel/endpoint.go` (behavior-neutral ownership splits, file moves only). See
+[`pkg/tunnel/README.md`](./pkg/tunnel/README.md) for the focused package docs.
 
 Raw-connection helpers — `ServeRawContext`, `ServeRawPoolContext`,
 `DialRawContext`, `DialRawPoolContext` — hand a `net.Conn` to an auth exchange before a
 `Conn` is built, plus `Conn.Overhead()` so the CLI can validate `--mtu` after the session
-cipher exists. The raw helpers and `Conn.Overhead()` are in `tunnel/raw.go` and
-`tunnel/conn.go`; the `auth` package is in `auth/auth.go` and `auth/keyring.go`, and the
+cipher exists. The raw helpers and `Conn.Overhead()` are in `pkg/tunnel/raw.go` and
+`pkg/tunnel/conn.go`; the `auth` package is in `pkg/auth/auth.go` and `pkg/auth/keyring.go`, and the
 v2 CLI wiring is complete. Raw serve pools are
 capped at 16 members and raw dial pools at 64.
 
 ### `daemon` — session registry for the multi-session daemon
 
-`daemon/*.go`. A stdlib-only package behind `burrow serve --daemon`. It tracks the
+`pkg/daemon/*.go`. A stdlib-only package behind `burrow serve --daemon`. It tracks the
 live sessions of a running daemon and enforces the client cap.
 
 - `Session` — one accepted connection: `ID`, `RemoteAddr`, `Policy`, `ClientID`,
@@ -104,7 +104,7 @@ mode that left them empty was removed in the same phase.
 
 ### `seedlayer` — optional QKD/PQC/hybrid seed sources
 
-`seedlayer/*.go`. An optional layer above the tunnel that derives a 32-byte shared
+`pkg/seedlayer/*.go`. An optional layer above the tunnel that derives a 32-byte shared
 seed from a QKD key (ETSI 014 via an injectable `KME` interface), an ML-KEM-1024
 shared secret, or a hybrid of both, and records provenance without ever exposing
 the seed. The API, the one-key-per-session rule, and the
@@ -114,7 +114,7 @@ recorded in the 2026-11-18 full-codebase review and re-affirmed by the one-hands
 
 ### `etsi` — ETSI GS QKD 014 key management entity client
 
-`etsi/*.go`. A stdlib-only client for the standard's two key routes
+`pkg/etsi/*.go`. A stdlib-only client for the standard's two key routes
 (`enc_keys` and `dec_keys`) over mutual TLS. It requests exactly one 256-bit
 key per call, requires a UUID key ID, and fails closed on any deviation. A
 cleartext `http://` base URL is refused unless `Config.InsecureHTTP` is set, and a
@@ -125,7 +125,7 @@ the two packages stay decoupled.
 
 ### `auth` — client and server identity and per-session seed
 
-`auth/*.go`. A stdlib-only package (`crypto/ed25519`, `crypto/hkdf`, `crypto/mlkem`) for
+`pkg/auth/*.go`. A stdlib-only package (`crypto/ed25519`, `crypto/hkdf`, `crypto/mlkem`) for
 v2 session establishment. The client proves its identity with an Ed25519 challenge-response
 signature over the transcript; the server sends an ephemeral ML-KEM-1024 encapsulation key
 and a 32-byte challenge, the client encapsulates and signs, and both derive a fresh 32-byte
@@ -175,12 +175,12 @@ against, and the one-handshake round added the other half of revoke — a client
 lists has its live sessions force-closed (`state=evicted reason=key removed from
 ring`). Server identity
 authentication verifies the pinned server proof before any session state exists; unpinned clients get self-consistency plus the
-fingerprint log line only. The package is in `auth/auth.go` and `auth/keyring.go`, and
+fingerprint log line only. The package is in `pkg/auth/auth.go` and `pkg/auth/keyring.go`, and
 the v2 CLI wiring is complete.
 
 ### `tun` — Linux TUN device
 
-`tun/*.go`. A stdlib-only package (`syscall`, `unsafe`) that opens a Linux TUN interface
+`pkg/tun/*.go`. A stdlib-only package (`syscall`, `unsafe`) that opens a Linux TUN interface
 through `/dev/net/tun` (`TUNSETIFF`, `IFF_TUN | IFF_NO_PI`). `Open(name)` returns a `Device`
 with `Read` and `Write` (one packet per call), `Name`, and an idempotent `Close`. On other
 operating systems `Open` returns an error wrapping `ErrUnsupported`. Opening the device needs
@@ -188,7 +188,7 @@ operating systems `Open` returns an error wrapping `ErrUnsupported`. Opening the
 
 ### `packet` — packet framing and forwarding engine
 
-`packet/*.go`. A stdlib-only package that imports neither `tun` nor `tunnel`; both ends are
+`pkg/packet/*.go`. A stdlib-only package that imports neither `tun` nor `tunnel`; both ends are
 plain `io.ReadWriter` values.
 
 - `Stream` — frames packets over the tunnel byte stream as a 2-byte big-endian length
@@ -420,9 +420,9 @@ go test -race ./...     # full suite under the race detector
 go vet ./...            # static analysis
 gofmt -l .              # list unformatted files (empty == clean)
 make lint               # staticcheck + golangci-lint (the static half of the gate)
-make fuzz               # five fuzz targets: FuzzExpand (root package),
-                        # FuzzTunnelRoundTrip and FuzzControlFrame (./tunnel),
-                        # FuzzConf (cmd/burrow), and FuzzHybridSeed (seedlayer)
+make fuzz               # five fuzz targets: FuzzExpand (./pkg/expand),
+                        # FuzzTunnelRoundTrip and FuzzControlFrame (./pkg/tunnel),
+                        # FuzzConf (cmd/burrow), and FuzzHybridSeed (./pkg/seedlayer)
 ```
 
 The fuzz target set and corpus are generated claims. The tree holds a
@@ -438,7 +438,7 @@ them — or this file, or README.md — disagrees.
 | `test` | `go test -race ./...` |
 | `vet` | `go vet ./...` |
 | `fmt` | `gofmt -l .` then `gofmt -w .` |
-| `fuzz` | five fuzz targets, 10 s each: `FuzzExpand` (root package), `FuzzTunnelRoundTrip` and `FuzzControlFrame` (`./tunnel`), `FuzzConf` (`cmd/burrow`, added during post-review hardening), `FuzzHybridSeed` (`seedlayer`) |
+| `fuzz` | five fuzz targets, 10 s each: `FuzzExpand` (./pkg/expand), `FuzzTunnelRoundTrip` and `FuzzControlFrame` (`./pkg/tunnel`), `FuzzConf` (`cmd/burrow`, added during post-review hardening), `FuzzHybridSeed` (`./pkg/seedlayer`) |
 | `lint` | `staticcheck ./...` then `golangci-lint run ./...` (added during the consolidated-review verification lane so CI and the local gate run one command list) |
 
 ## Status
@@ -505,7 +505,7 @@ order. Current state:
   inputs; `expand`/`otp` constructors copy caller seed/info slices; cancellation during
   `Handshake` returns `nil` from the CLI; docs and tests are corrected. Final gate:
   `gofmt` clean, `go vet` clean, `go test -race ./...` green, `make fuzz` exits 0.
-- **Port-pool hopping (done).** `tunnel/portpool.go` adds optional TCP
+- **Port-pool hopping (done).** `pkg/tunnel/portpool.go` adds optional TCP
   port-pool transport: validated pool parsing (unique ports `1..65535`, ≤64 members),
   `ListenPoolContext` binds every member and accepts the first connection then closes
   unused listeners, `DialPoolContext` selects a member with `crypto/rand` and tries each
@@ -542,10 +542,10 @@ order. Current state:
   `go test -race ./...` green, `make fuzz` exits 0. Packet forwarding and
   rekey came in later work rounds.
 - **Authenticated session establishment (done).**
-  The `auth` package (`auth/auth.go` and `auth/keyring.go`) authenticates each
+  The `auth` package (`pkg/auth/auth.go` and `pkg/auth/keyring.go`) authenticates each
   client with an Ed25519 challenge-response signature and derives a fresh
   32-byte seed from an ephemeral ML-KEM-1024 exchange per session; the raw
-  `tunnel` serve/dial helpers (`tunnel/raw.go`) let the daemon authenticate
+  `tunnel` serve/dial helpers (`pkg/tunnel/raw.go`) let the daemon authenticate
   before building a `Conn`; `daemon.Session` gains `ClientID` and `AuthMethod`;
   and the authenticated handshake requires `aesgcm` unless `--experimental`. Per-session
   provenance records carry client ID, method, fingerprint, and session ID, never
@@ -699,7 +699,7 @@ order. Current state:
   conf/secret governance with hook process groups, pinned `--tun` dials
   (`--insecure-unpinned` as the escape), and the pre-auth admission budget
   `max(2×max-clients, 64)` with its counted `overloaded=` refusal line. The lane closed
-  with the sanctioned file splits (`tunnel/handshake.go`, `tunnel/endpoint.go` out of
+  with the sanctioned file splits (`pkg/tunnel/handshake.go`, `pkg/tunnel/endpoint.go` out of
   `conn.go`), the docs-truth pass, and the lint sweep.
 - **Session recovery: bounded client reconnect (shipped 2026-11-19).** The
   gate for this work landed first: the exit classifier now reads the lifecycle reason at the
@@ -772,7 +772,7 @@ order. Current state:
   `make lint` and `make cross` exit 0, `go test -race -count=1 ./...` green twice,
   `cmd/burrow -count=2`, the rooted trio at `-count=2` plus a `BURROW_REQUIRE_ROOT=1`
   proof, `make fuzz` fully green, and 30× keyring-reload plus the full rooted race trio
-  passing under full spinner load; the wire-freeze sweep (incl. `expand.go`) is
+  passing under full spinner load; the wire-freeze sweep (incl. `pkg/expand/expand.go`) is
   byte-format-clean.
 
 ### Known limits (not bugs, by design)

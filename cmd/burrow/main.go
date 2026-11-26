@@ -31,7 +31,7 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/deagy/burrow/tunnel"
+	"github.com/deagy/burrow/pkg/tunnel"
 )
 
 func main() {

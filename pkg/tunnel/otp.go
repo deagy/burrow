@@ -3,7 +3,7 @@ package tunnel
 import (
 	"fmt"
 
-	"github.com/deagy/burrow/otp"
+	"github.com/deagy/burrow/pkg/otp"
 )
 
 const (

@@ -12,7 +12,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/deagy/burrow/seedlayer"
+	"github.com/deagy/burrow/pkg/seedlayer"
 )
 
 // TestServerKeygen checks the server key files: a 32-byte 0600 seed, a raw

@@ -27,9 +27,33 @@ var englishOnes = map[int]string{
 	8: "eight", 9: "nine", 10: "ten", 11: "eleven", 12: "twelve",
 }
 
+// repoRoot returns the module root (the directory holding go.mod). This test
+// runs with its working directory at pkg/expand, while the Makefile, the docs,
+// the tree walk, and the committed corpora below are all addressed from the
+// module root.
+func repoRoot(t *testing.T) string {
+	t.Helper()
+	dir, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for {
+		if _, err := os.Stat(filepath.Join(dir, "go.mod")); err == nil {
+			return dir
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			t.Fatal("no go.mod found at or above the test's working directory")
+		}
+		dir = parent
+	}
+}
+
 func TestFuzzSurface(t *testing.T) {
+	root := repoRoot(t)
+
 	// 1. The Makefile's fuzz command list.
-	makefile, err := os.ReadFile("Makefile")
+	makefile, err := os.ReadFile(filepath.Join(root, "Makefile"))
 	if err != nil {
 		t.Fatalf("read Makefile: %v", err)
 	}
@@ -53,8 +77,8 @@ func TestFuzzSurface(t *testing.T) {
 
 	// 2. Every func Fuzz declaration in the module tree.
 	declRe := regexp.MustCompile(`^func (Fuzz\w+)\(`)
-	declDirs := map[string]string{} // target -> package dir ("" == module root)
-	err = filepath.WalkDir(".", func(path string, d fs.DirEntry, err error) error {
+	declDirs := map[string]string{} // target -> package dir, relative to the module root
+	err = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
@@ -74,7 +98,10 @@ func TestFuzzSurface(t *testing.T) {
 		}
 		for _, line := range strings.Split(string(data), "\n") {
 			if m := declRe.FindStringSubmatch(line); m != nil {
-				dir := filepath.Dir(path)
+				dir, err := filepath.Rel(root, filepath.Dir(path))
+				if err != nil {
+					return err
+				}
 				if dir == "." {
 					dir = ""
 				}
@@ -120,7 +147,7 @@ func TestFuzzSurface(t *testing.T) {
 	corpus := map[string]int{}
 	for _, tgt := range makeTargets {
 		dir := declDirs[tgt]
-		path := filepath.Join(dir, "testdata", "fuzz", tgt)
+		path := filepath.Join(root, dir, "testdata", "fuzz", tgt)
 		entries, err := os.ReadDir(path)
 		if err != nil {
 			t.Errorf("target %s has no committed seed corpus at %s: %v", tgt, path, err)
@@ -147,7 +174,7 @@ func TestFuzzSurface(t *testing.T) {
 	countClaim := word + " fuzz targets"
 	corpusClaim := fmt.Sprintf("seed corpus of %d files (pinned by TestFuzzSurface)", total)
 	for _, doc := range []string{"README.md", "PROJECT-OVERVIEW.md"} {
-		data, err := os.ReadFile(doc)
+		data, err := os.ReadFile(filepath.Join(root, doc))
 		if err != nil {
 			t.Fatalf("read %s: %v", doc, err)
 		}
@@ -183,15 +210,23 @@ func corpusKeys(m map[string]int) []string {
 // replay mechanism addresses a corpus only by the Fuzz<Target> directory name,
 // so this test fails if any corpus dir ever loses that exact prefix.
 func TestFuzzCorpusPinsSeedSubtests(t *testing.T) {
-	sub, err := filepath.Glob("*/testdata/fuzz/*")
-	if err != nil {
-		t.Fatal(err)
+	repo := repoRoot(t)
+	// Corpus directories live at most two package levels below the module
+	// root since the pkg/ move (cmd/<cli>/ and pkg/<pkg>/); the root-level
+	// and one-level patterns keep the invariant if a package ever sits
+	// closer to the root again.
+	var entries []string
+	for _, pattern := range []string{
+		filepath.Join(repo, "testdata", "fuzz", "*"),
+		filepath.Join(repo, "*", "testdata", "fuzz", "*"),
+		filepath.Join(repo, "*", "*", "testdata", "fuzz", "*"),
+	} {
+		matches, err := filepath.Glob(pattern)
+		if err != nil {
+			t.Fatal(err)
+		}
+		entries = append(entries, matches...)
 	}
-	root, err := filepath.Glob("testdata/fuzz/*")
-	if err != nil {
-		t.Fatal(err)
-	}
-	entries := append(sub, root...)
 	if len(entries) == 0 {
 		t.Fatal("no fuzz corpus directories found")
 	}

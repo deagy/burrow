@@ -8,7 +8,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	"github.com/deagy/burrow/tunnel"
+	"github.com/deagy/burrow/pkg/tunnel"
 	"io"
 	"path/filepath"
 	"strings"

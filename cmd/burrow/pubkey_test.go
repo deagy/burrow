@@ -10,7 +10,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/deagy/burrow/auth"
+	"github.com/deagy/burrow/pkg/auth"
 )
 
 // pubkey_test.go is the independent derivation behind the small-order fix to

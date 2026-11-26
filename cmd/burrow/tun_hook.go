@@ -11,7 +11,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/deagy/burrow/tun"
+	"github.com/deagy/burrow/pkg/tun"
 )
 
 // defaultPacketMTU is the --mtu applied in packet mode when the flag is unset.

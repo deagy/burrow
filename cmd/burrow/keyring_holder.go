@@ -23,7 +23,7 @@ import (
 	"sync"
 	"syscall"
 
-	"github.com/deagy/burrow/auth"
+	"github.com/deagy/burrow/pkg/auth"
 )
 
 // keyRingHolder is the daemon's current key-ring generation: the ring, the

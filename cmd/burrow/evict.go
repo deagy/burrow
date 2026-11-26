@@ -17,8 +17,8 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/deagy/burrow/auth"
-	"github.com/deagy/burrow/tunnel"
+	"github.com/deagy/burrow/pkg/auth"
+	"github.com/deagy/burrow/pkg/tunnel"
 )
 
 // flatErr renders err on a single physical log line. errors.Join puts a

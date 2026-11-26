@@ -17,7 +17,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/deagy/burrow/tunnel"
+	"github.com/deagy/burrow/pkg/tunnel"
 )
 
 func serve(ctx context.Context, addr string, pool []string, policy, net string, mtu int, readTimeout, writeTimeout time.Duration, seed []byte, stdin io.Reader, stdout, stderr io.Writer) error {
