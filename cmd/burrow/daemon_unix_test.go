@@ -9,7 +9,10 @@ package main
 //	stdin hub — the daemon-owned stdin reader delivers to a LIVE subscriber and is
 //	         cancellable per session: an ended forwarder returns on its context,
 //	         never receives another session's bytes, and bytes sent before any
-//	         session existed wait in the descriptor for the first one.
+//	         session existed wait in the descriptor for the first one. The
+//	         delivery scan re-bounds every probe to the live slice: a subscriber
+//	         pruned mid-scan cannot push the round-robin index past the slice
+//	         end and panic the unrecovered hub goroutine.
 //	monitor join — the monitor join interrupts the transport ONLY when the monitor is
 //	         actually parked, and never when it retires on its own.
 //	late admission — a late admission can never land `active` after the drain
@@ -158,6 +161,111 @@ func TestStdinHubEOFReleasesParkedForwarders(t *testing.T) {
 	if got := readWithin(t, sub, 2*time.Second, "the parked forwarder to see EOF"); got != "err:EOF" {
 		t.Fatalf("subscriber read %q, want EOF", got)
 	}
+}
+
+// deliverLiveSubs calls the hub's delivery scan directly, the way the hub
+// goroutine calls it, and converts a panic into a named test failure instead of
+// taking the whole test binary (and every other test's verdict) down with it —
+// production runs this call on a goroutine with NO recover, where a panic is a
+// dead daemon.
+//
+// Every assertion in TestStdinHubDeliverPrunesMidScanAndServesSurvivor pins
+// exactly one production control: the scan re-bounds each probe to the live
+// subscriber slice. Restore the stale bound — capture len(h.subs) once before
+// the loop and index through that captured length — and every scenario below
+// fails right here with "index out of range" (the removed bound is the only
+// code between the mid-scan removal and the out-of-range read).
+func deliverLiveSubs(t *testing.T, h *stdinHub, chunk []byte) {
+	t.Helper()
+	var panicked any
+	func() {
+		defer func() { panicked = recover() }()
+		h.deliver(chunk)
+	}()
+	if panicked != nil {
+		t.Fatalf("deliver panicked instead of bounding its scan to the live subscribers: %v", panicked)
+	}
+}
+
+// TestStdinHubDeliverPrunesMidScanAndServesSurvivor pins the live bound of the
+// delivery scan. A pruned dead subscriber shrinks the slice mid-scan, so every
+// later probe must be re-bounded against the shrunken slice: with a length
+// captured once before the loop, the next round-robin index after a removal
+// reads past the end and the unrecovered hub goroutine takes the whole daemon
+// — every live session with it. Each scenario is driven as a direct call into
+// the scan with the victim's context already ended (the scan meets it dead on
+// a probe, exactly as a session that died between the read and the delivery
+// appears in production), so the trigger is exact, never a timing race.
+// Detach funcs are deliberately not deferred: under the stale bound the scan
+// has already panicked holding the hub lock, and a deferred detach would turn
+// the named failure into a suite-wide timeout.
+func TestStdinHubDeliverPrunesMidScanAndServesSurvivor(t *testing.T) {
+	t.Run("dead subscriber at the scan head", func(t *testing.T) {
+		h := newStdinHub(strings.NewReader("")) // the scan is called directly; the reader is not touched
+		ctx1, cancel1 := context.WithCancel(context.Background())
+		defer cancel1()
+		ctx2, cancel2 := context.WithCancel(context.Background())
+		defer cancel2()
+		_, _ = h.subscribe(ctx1)
+		sub2, _ := h.subscribe(ctx2)
+		// Two subscribers are registered, and the first one's session ends:
+		// the scan prunes it on its first probe and shrinks the slice under
+		// its own loop.
+		cancel1()
+		deliverLiveSubs(t, h, []byte("for-the-survivor"))
+		if got := readWithin(t, sub2, 2*time.Second, "the survivor's chunk"); got != "for-the-survivor" {
+			t.Fatalf("survivor read %q, want the chunk (a pruned subscriber must not swallow it)", got)
+		}
+	})
+	t.Run("dead subscriber behind the round-robin pointer", func(t *testing.T) {
+		h := newStdinHub(strings.NewReader(""))
+		ctxA, cancelA := context.WithCancel(context.Background())
+		defer cancelA()
+		ctxB, cancelB := context.WithCancel(context.Background())
+		defer cancelB()
+		subA, _ := h.subscribe(ctxA)
+		_, _ = h.subscribe(ctxB)
+		// Round the pointer honestly: a first delivery serves the head, so the
+		// pointer now rests on the subscriber whose session ends next.
+		deliverLiveSubs(t, h, []byte("round-one"))
+		if got := readWithin(t, subA, 2*time.Second, "the first round's chunk"); got != "round-one" {
+			t.Fatalf("first subscriber read %q, want the round-robin chunk", got)
+		}
+		cancelB()
+		deliverLiveSubs(t, h, []byte("round-two"))
+		if got := readWithin(t, subA, 2*time.Second, "the survivor's second chunk"); got != "round-two" {
+			t.Fatalf("survivor read %q, want the chunk after the pointer passed the dead subscriber", got)
+		}
+	})
+	t.Run("every subscriber dead drops the chunk", func(t *testing.T) {
+		h := newStdinHub(strings.NewReader(""))
+		ctx1, cancel1 := context.WithCancel(context.Background())
+		defer cancel1()
+		ctx2, cancel2 := context.WithCancel(context.Background())
+		defer cancel2()
+		sub1, _ := h.subscribe(ctx1)
+		sub2, _ := h.subscribe(ctx2)
+		cancel1()
+		cancel2()
+		// The scan walks the slice pruning every corpse and returns without a
+		// panic and without an index into emptied territory.
+		deliverLiveSubs(t, h, []byte("ownerless"))
+		h.mu.Lock()
+		remaining := len(h.subs)
+		h.mu.Unlock()
+		if remaining != 0 {
+			t.Fatalf("%d subscribers remain after the scan pruned every dead one", remaining)
+		}
+		// The chunk belongs to no session and is dropped, never queued onto a
+		// dead subscriber's channel on the way out.
+		for i, s := range []*stdinHubSub{sub1, sub2} {
+			select {
+			case c := <-s.ch:
+				t.Fatalf("dead subscriber %d was handed chunk %q after its session ended", i+1, c)
+			default:
+			}
+		}
+	})
 }
 
 // TestMonitorStopInterruptsOnlyAParkedJoin is the monitor-join proof in both

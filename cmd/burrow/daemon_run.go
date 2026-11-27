@@ -211,15 +211,19 @@ func (h *stdinHub) waitSubscriber(ctx context.Context) bool {
 // is precisely the "never steals the next session's bytes" property.
 func (h *stdinHub) deliver(chunk []byte) {
 	h.mu.Lock()
-	n := len(h.subs)
-	for i := 0; i < n; i++ {
-		idx := (h.rr + i) % n
+	// The scan bound is the LIVE slice, re-evaluated every iteration: pruning a
+	// dead subscriber shrinks h.subs mid-scan, so a length captured before the
+	// loop lets the next round-robin index run past its end — with two
+	// subscribers and one dying mid-scan the read of h.subs[idx] panics out of
+	// range, and this goroutine has no recover: the whole daemon goes with it.
+	for len(h.subs) > 0 {
+		idx := h.rr % len(h.subs)
 		sub := h.subs[idx]
 		if sub == nil || sub.ctx.Err() != nil {
 			h.removeAtLocked(idx)
 			continue
 		}
-		h.rr = (idx + 1) % max(n, 1)
+		h.rr = (idx + 1) % len(h.subs)
 		h.mu.Unlock()
 		// Blocking-but-cancellable send: a slow forwarder applies backpressure
 		// to the daemon's stdin (as the shared mutex did), while a subscriber
