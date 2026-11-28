@@ -188,7 +188,7 @@ func TestControlFrameWireSizes(t *testing.T) {
 // --- unknown opcodes (0x06+) remain fatal ErrProtocol --------------------------
 
 func TestUnknownOpcodeProtocol(t *testing.T) {
-	seed := []byte("test-seed-42")
+	seed := []byte("tunnel-suite-seed")
 	c2, frames, w, cleanup := serverFacingFakeInitiator(t, seed)
 	defer cleanup()
 
@@ -214,7 +214,7 @@ func TestUnknownOpcodeProtocol(t *testing.T) {
 // --- malformed control payloads die closed -------------------------------------
 
 func TestControlFrameBadLength(t *testing.T) {
-	seed := []byte("test-seed-42")
+	seed := []byte("tunnel-suite-seed")
 	_, frames, w, cleanup := serverFacingFakeInitiator(t, seed)
 	defer cleanup()
 
@@ -233,7 +233,7 @@ func TestControlFrameBadLength(t *testing.T) {
 }
 
 func TestRekeyUnknownSubtype(t *testing.T) {
-	seed := []byte("test-seed-42")
+	seed := []byte("tunnel-suite-seed")
 	_, frames, w, cleanup := serverFacingFakeInitiator(t, seed)
 	defer cleanup()
 
@@ -289,7 +289,7 @@ func TestControlFramesInvisibleToRead(t *testing.T) {
 // --- fatal error is sticky across the API surface --------------------------------
 
 func TestFatalIsSticky(t *testing.T) {
-	seed := []byte("test-seed-42")
+	seed := []byte("tunnel-suite-seed")
 	c2, frames, w, cleanup := serverFacingFakeInitiator(t, seed)
 	defer cleanup()
 

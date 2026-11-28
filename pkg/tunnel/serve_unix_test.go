@@ -86,8 +86,8 @@ func TestServeRefusesFixedSeedOTP(t *testing.T) {
 		seed   []byte
 	}{
 		{"otp", nil},
-		{"aesgcm", []byte("fixed-seed")},
-		{"plain", []byte("fixed-seed")},
+		{"aesgcm", []byte("fixed-seed-value")},
+		{"plain", []byte("fixed-seed-value")},
 	} {
 		ctx, cancel := context.WithCancel(context.Background())
 		done := make(chan error, 1)

@@ -18,7 +18,7 @@ import (
 // rather than failures.
 func FuzzTunnelRoundTrip(f *testing.F) {
 	for _, policy := range []string{"plain", "otp", "aesgcm"} {
-		f.Add(policy, []byte("seed-for-fuzz"), []byte("hello world"))
+		f.Add(policy, []byte("seed-for-fuzz-x"), []byte("hello world"))
 	}
 
 	f.Fuzz(func(t *testing.T, policy string, seed []byte, plaintext []byte) {

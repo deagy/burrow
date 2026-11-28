@@ -508,7 +508,7 @@ func TestRekeyUnderTraffic(t *testing.T) {
 // --- Switch discipline and byte-exactness ----------------------------
 
 func TestRekeySequence(t *testing.T) {
-	seed := []byte("test-seed-42")
+	seed := []byte("tunnel-suite-seed")
 	l, r := net.Pipe()
 	defer func() { _ = l.Close() }()
 	defer func() { _ = r.Close() }()
@@ -722,7 +722,7 @@ func repeatedRekeyByteExact(t *testing.T, policy string) {
 // --- Epoch and ordering enforcement -----------------------------------
 
 func TestRekeyStaleEpoch(t *testing.T) {
-	seed := []byte("test-seed-42")
+	seed := []byte("tunnel-suite-seed")
 	for _, ep := range []uint32{1, 99} {
 		c2, frames, w, cleanup := serverFacingFakeInitiator(t, seed)
 		raw, _, _, err := craftRekeyInit(ep, seed)
@@ -744,7 +744,7 @@ func TestRekeyStaleEpoch(t *testing.T) {
 }
 
 func TestRekeyDuplicateInit(t *testing.T) {
-	seed := []byte("test-seed-42")
+	seed := []byte("tunnel-suite-seed")
 	c2, frames, w, cleanup := serverFacingFakeInitiator(t, seed)
 	defer cleanup()
 
@@ -783,7 +783,7 @@ func TestRekeyBadProof(t *testing.T) {
 	// kemCT) must fail closed. The real Conn plays the exchange's initiator
 	// (it calls Rekey); the raw pipe end is the tunnel-handshake initiator
 	// and answers the exchange, so the real Conn is the handshake server.
-	seed := []byte("test-seed-42")
+	seed := []byte("tunnel-suite-seed")
 	l, r := net.Pipe()
 	defer func() { _ = l.Close() }()
 	defer func() { _ = r.Close() }()
@@ -831,7 +831,7 @@ func TestRekeyBadProof(t *testing.T) {
 // assertions observe the production Conn only; deleting the hmac.Equal check
 // in handleRekeyConfirm makes this test fail (mutation-pinned).
 func TestRekeyWrongProofI(t *testing.T) {
-	seed := []byte("test-seed-42")
+	seed := []byte("tunnel-suite-seed")
 	c2, frames, w, cleanup := serverFacingFakeInitiator(t, seed)
 	defer cleanup()
 
@@ -1410,7 +1410,7 @@ func TestRekeyRacingInitiators(t *testing.T) {
 // transport, publish no epoch, and never race on the staged proof key.
 func TestRekeyResponderWriteFailureRace(t *testing.T) {
 	const rounds = 200
-	seed := []byte("test-seed-42")
+	seed := []byte("tunnel-suite-seed")
 	// A CONFIRM with the right shape and size but a proof nobody derived:
 	// sealed under the old key, so the responder opens it and then rejects it.
 	confirmPayload := make([]byte, rekeyMsgConfirmSize)
@@ -1481,7 +1481,7 @@ func TestRekeyResponderWriteFailureRace(t *testing.T) {
 // handleRekeyConfirm and case 2 fails — the responder publishes epoch 1 and
 // the session outlives the frame that should have killed it.
 func TestRekeyResponderWrongProofAfterWriteFailure(t *testing.T) {
-	seed := []byte("test-seed-42")
+	seed := []byte("tunnel-suite-seed")
 	c2, frames, w, cleanup := serverFacingFakeInitiator(t, seed)
 	defer cleanup()
 
@@ -1595,7 +1595,7 @@ func TestRekeyResponderWrongProofAfterWriteFailure(t *testing.T) {
 // erase exactly that traffic, lying to the volume-rotation policy about how
 // much of the new key was already spent.
 func TestRekeyFrameCountsSurviveDirectionSwitches(t *testing.T) {
-	seed := []byte("test-seed-42")
+	seed := []byte("tunnel-suite-seed")
 	c2, _, l, cleanup := serverFacingFakeInitiator(t, seed)
 
 	replyRead := make(chan struct{})
@@ -1780,7 +1780,7 @@ func (*pinnedCipher) Name() string { return "aesgcm" }
 // post-rekey cipher is still the custom one; resolving through Name() instead
 // silently swaps the implementation under the session.
 func TestRekeyUsesPinnedRegistryKey(t *testing.T) {
-	seed := []byte("test-seed-42")
+	seed := []byte("tunnel-suite-seed")
 	p := NewPolicy()
 	var built atomic.Int64
 	if err := p.Register("quantum", func(sd []byte) (Cipher, error) {

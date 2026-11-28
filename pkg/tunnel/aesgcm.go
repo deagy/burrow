@@ -3,7 +3,6 @@ package tunnel
 import (
 	"crypto/aes"
 	"crypto/cipher"
-	"crypto/rand"
 	"errors"
 	"fmt"
 
@@ -21,7 +20,8 @@ const (
 	aeadInfo = "tunnel:aesgcm:v1"
 )
 
-// aeadOverhead = nonce (12) + tag (16) = 28, verified against the Go 1.27 stdlib.
+// aeadOverhead = nonce (12) + tag (16) = 28, the exact overhead the
+// random-nonce AEAD reports from its own Overhead method (Go 1.27 stdlib).
 var aeadOverhead = aeadNonceSize + aeadTagSize
 
 var (
@@ -32,9 +32,14 @@ var (
 )
 
 // aesGCMCipher is the "aesgcm" policy: AES-256-GCM with a random per-frame
-// nonce. It is stateless (rand.Read is goroutine-safe), so a single instance can
-// back both ends of a Conn pair. Unlike otp, aesgcm does not need role-aware
-// pads; plain and aesgcm are role-neutral, while otp is direction-specific.
+// nonce generated inside the AEAD (cipher.NewGCMWithRandomNonce). The nonce is
+// still written at the frame front, so the wire format — nonce || ct || tag —
+// is byte-identical to the explicit-nonce construction this policy used before,
+// but sealing no longer passes a caller-chosen IV, which FIPS 140-only mode
+// forbids for GCM. It is stateless (the AEAD's nonce source is goroutine-safe),
+// so a single instance can back both ends of a Conn pair. Unlike otp, aesgcm
+// does not need role-aware pads; plain and aesgcm are role-neutral, while otp
+// is direction-specific.
 type aesGCMCipher struct{ aed cipher.AEAD }
 
 // NewAESGCM builds an AES-256-GCM cipher from a non-empty seed.
@@ -57,7 +62,12 @@ func NewAESGCM(seed []byte) (Cipher, error) {
 	if err != nil {
 		return nil, err
 	}
-	aed, err := cipher.NewGCM(block)
+	// NewGCMWithRandomNonce, not NewGCM: FIPS 140-only mode rejects GCM with a
+	// caller-supplied IV outright ("use of GCM with arbitrary IVs is not
+	// allowed in FIPS 140-only mode"), and under fips140=on every explicit-IV
+	// Seal would be a non-approved service. This constructor generates the
+	// nonce internally and prepends it, keeping the wire format unchanged.
+	aed, err := cipher.NewGCMWithRandomNonce(block)
 	if err != nil {
 		return nil, err
 	}
@@ -66,28 +76,26 @@ func NewAESGCM(seed []byte) (Cipher, error) {
 
 func (c *aesGCMCipher) Name() string { return "aesgcm" }
 
-// Encrypt emits nonce || ctext || tag, sealing pt under aad. Seal appends the
-// ciphertext+tag to the nonce prefix, so the nonce stays at the front for
-// Decrypt to recover, and aad (the 9-byte frame header) is authenticated.
+// Encrypt emits nonce || ctext || tag, sealing pt under aad. The AEAD draws
+// the random nonce itself and prepends it to the seal output, so the nonce
+// stays at the front for Decrypt to recover and aad (the 9-byte frame header)
+// is authenticated. The nonce argument must be nil for this AEAD.
 func (c *aesGCMCipher) Encrypt(pt, aad []byte) ([]byte, error) {
-	n := make([]byte, aeadNonceSize)
-	if _, err := rand.Read(n); err != nil {
-		return nil, err
-	}
-	buf := make([]byte, 0, aeadNonceSize+len(pt)+c.aed.Overhead())
-	buf = append(buf, n...)
-	return c.aed.Seal(buf, n, pt, aad), nil
+	buf := make([]byte, 0, aeadOverhead+len(pt))
+	return c.aed.Seal(buf, nil, pt, aad), nil
 }
 
-// Decrypt recovers the nonce (first aeadNonceSize bytes) and tag (last 16),
-// returning the plaintext. The length guard prevents cipher.AEAD.Open from
-// panicking on a short frame (GCM.Open panics when len(ct) < NonceSize). The
-// aad (frame header) is authenticated, so flipping the opcode byte fails Open.
+// Decrypt recovers the nonce (first aeadNonceSize bytes) and tag (last 16)
+// from ct, returning the plaintext; the nil nonce argument tells the AEAD to
+// take the nonce from the ciphertext front. The length guard prevents
+// cipher.AEAD.Open from rejecting (or panicking over) a frame that cannot hold
+// nonce+tag. The aad (frame header) is authenticated, so flipping the opcode
+// byte fails Open.
 func (c *aesGCMCipher) Decrypt(ct, aad []byte) ([]byte, error) {
 	if len(ct) < aeadOverhead {
 		return nil, fmt.Errorf("%w: %d bytes, want >= %d", ErrFrameTooShort, len(ct), aeadOverhead)
 	}
-	pt, err := c.aed.Open(nil, ct[:aeadNonceSize], ct[aeadNonceSize:], aad)
+	pt, err := c.aed.Open(nil, nil, ct, aad)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrAuthFailed, err)
 	}

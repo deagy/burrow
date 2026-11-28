@@ -21,6 +21,12 @@
 #                 "staticcheck + golangci clean" half of the gate once existed only
 #                 as a manual act, ran nowhere automatically, and was already
 #                 false at HEAD.
+#   make fips     GODEBUG=fips140=only go test -race ./pkg/tunnel/
+#                 The aesgcm policy must stay operable in FIPS 140-only mode:
+#                 this target is the gate that keeps the arbitrary-IV GCM
+#                 construction (cipher.NewGCM, refused in that mode) from
+#                 coming back, and keeps the suite's seeds inside what the
+#                 FIPS 140 policy accepts.
 #   make all      vet test fmt (in order)
 #   make cross    cross-compile/vet matrix: the Windows CLI
 #                 targets (386/amd64/arm64; windows/arm is not a Go platform)
@@ -30,7 +36,7 @@
 #
 # `go` / `gofmt` are assumed on PATH. Only the Cobra dependency is external.
 
-.PHONY: all test vet fmt fuzz cross lint
+.PHONY: all test vet fmt fuzz cross lint fips
 
 all: vet test fmt
 
@@ -51,6 +57,13 @@ lint:
 fmt:
 	gofmt -l .
 	gofmt -w .
+
+# fips runs the tunnel suite in FIPS 140-only mode, the strictest posture the
+# Go module supports. The data cipher is the production control under test:
+# cipher.NewGCM (explicit caller-supplied IV) is refused outright in this
+# mode, so a revert fails the aesgcm suites here, not just a compliance check.
+fips:
+	GODEBUG=fips140=only go test -race ./pkg/tunnel/
 
 fuzz:
 	go test -fuzz=FuzzExpand -fuzztime=10s ./pkg/expand

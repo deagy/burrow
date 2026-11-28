@@ -14,7 +14,7 @@ func TestListenDialUnix(t *testing.T) {
 	dir := t.TempDir()
 	sock := filepath.Join(dir, "t.sock")
 
-	seed := []byte("unix-seed")
+	seed := []byte("unix-seed-value")
 	payload := []byte("over a unix socket")
 
 	done := make(chan error, 2)
@@ -90,7 +90,7 @@ func TestListenDialTCP(t *testing.T) {
 	}
 	defer func() { _ = ln.Close() }()
 
-	seed := []byte("tcp-seed")
+	seed := []byte("tcp-seed-value")
 	payload := []byte("over tcp")
 	done := make(chan error, 2)
 

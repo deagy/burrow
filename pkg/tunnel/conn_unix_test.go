@@ -402,7 +402,7 @@ func TestAbruptPeerResetReadsBackTruncated(t *testing.T) {
 			name = "frame-boundary"
 		}
 		t.Run(name, func(t *testing.T) {
-			seed := []byte("test-seed-42")
+			seed := []byte("tunnel-suite-seed")
 			ln, err := net.Listen("tcp", "127.0.0.1:0")
 			if err != nil {
 				t.Fatal(err)
@@ -483,7 +483,7 @@ func TestAbruptPeerResetReadsBackTruncated(t *testing.T) {
 // reply coming; the abrupt close then resets the connection while a reader
 // (the shape every production session has) is running.
 func TestTerminalDeathFailsFastParkedRekey(t *testing.T) {
-	seed := []byte("test-seed-42")
+	seed := []byte("tunnel-suite-seed")
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -735,7 +735,7 @@ func TestHandshakeAdmissionWriteSideNeverDeadlocks(t *testing.T) {
 func admissionReadRound(t *testing.T) {
 	t.Helper()
 
-	seed := []byte("test-seed-42")
+	seed := []byte("tunnel-suite-seed")
 	l, r := net.Pipe()
 	t.Cleanup(func() {
 		_ = l.Close()
@@ -855,7 +855,7 @@ func admissionReadRound(t *testing.T) {
 func admissionWriteRound(t *testing.T) {
 	t.Helper()
 
-	seed := []byte("test-seed-42")
+	seed := []byte("tunnel-suite-seed")
 	l, r := net.Pipe()
 	t.Cleanup(func() {
 		_ = l.Close()
@@ -1009,11 +1009,11 @@ func tcpPair(t *testing.T) (c1, c2 *Conn, nc1, nc2 net.Conn) {
 	}
 	_ = ln.Close()
 	p := NewPolicy()
-	c1, err = NewConnWithPolicy(nc1, p, "plain", []byte("test-seed-42"), true)
+	c1, err = NewConnWithPolicy(nc1, p, "plain", []byte("tunnel-suite-seed"), true)
 	if err != nil {
 		t.Fatal(err)
 	}
-	c2, err = NewConnWithPolicy(nc2, p, "plain", []byte("test-seed-42"), false)
+	c2, err = NewConnWithPolicy(nc2, p, "plain", []byte("tunnel-suite-seed"), false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1065,7 +1065,7 @@ func (p *noDeadlinePipe) Close() error { return p.c.Close() }
 func wrappedPair(t *testing.T) (*Conn, *Conn) {
 	t.Helper()
 	l, r := net.Pipe()
-	seed := []byte("test-seed-42")
+	seed := []byte("tunnel-suite-seed")
 	p := NewPolicy()
 	cl, err := p.MakeFor("aesgcm", seed, true)
 	if err != nil {
@@ -1177,7 +1177,7 @@ func TestCloseCompletionPublishedSeparately(t *testing.T) {
 	release := make(chan struct{})
 	wrapped := &slowCloser{Conn: l, entered: entered, release: release}
 	p := NewPolicy()
-	c, err := NewConnWithPolicy(wrapped, p, "plain", []byte("test-seed-42"), true)
+	c, err := NewConnWithPolicy(wrapped, p, "plain", []byte("tunnel-suite-seed"), true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1390,7 +1390,7 @@ func TestProtocolDrainFailureIsTerminal(t *testing.T) {
 // is no cycle: the exchange finishes, then Ping's frame goes out and is
 // drained here (the far side only reads during the exchange).
 func TestControlAdmitsBeforeWriteMu(t *testing.T) {
-	seed := []byte("test-seed-42")
+	seed := []byte("tunnel-suite-seed")
 	l, r := net.Pipe()
 	t.Cleanup(func() {
 		_ = l.Close()
@@ -1503,7 +1503,7 @@ func TestRepeatHandshakeIsDefinedNoOp(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestControlPumpSurvivesIdleAndStrayData(t *testing.T) {
-	seed := []byte("test-seed-42")
+	seed := []byte("tunnel-suite-seed")
 	l, r := net.Pipe()
 	t.Cleanup(func() {
 		_ = l.Close()
@@ -1678,7 +1678,7 @@ func TestRekeySuccessRequiresCommit(t *testing.T) {
 	// red pre-fix on any round where the kill lands inside the window
 	// (Rekey returned nil while the commit was lost), and can only ever be
 	// green post-fix.
-	seed := []byte("test-seed-42")
+	seed := []byte("tunnel-suite-seed")
 	for round := 0; round < 60; round++ {
 		l, r := net.Pipe()
 		p := NewPolicy()
@@ -1839,7 +1839,7 @@ type taggedCipher struct {
 func (c *taggedCipher) Name() string { return "pintag" }
 
 func TestConstructorPinnedPerSession(t *testing.T) {
-	seed := []byte("test-seed-42")
+	seed := []byte("tunnel-suite-seed")
 	gen1, gen2 := 1, 2
 	tagged := func(base string, tag *int) ctor {
 		return func(s []byte) (Cipher, error) {
@@ -1905,7 +1905,7 @@ func TestConstructorPinnedPerSession(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestRekeyReplyClaimsUnderLock(t *testing.T) {
-	seed := []byte("test-seed-42")
+	seed := []byte("tunnel-suite-seed")
 	// A REPLY arriving with no reservation at all must die fail-closed — and
 	// with the claim now taken under the publication lock, it must also
 	// survive being hammered concurrently without double-claiming (the -race

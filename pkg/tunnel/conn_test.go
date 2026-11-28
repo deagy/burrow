@@ -3,9 +3,14 @@ package tunnel
 import (
 	"bytes"
 	"context"
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/fips140"
 	"crypto/rand"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"sync"
@@ -18,7 +23,7 @@ import (
 func newPair(t *testing.T, policy string) (*Conn, *Conn) {
 	t.Helper()
 	l, r := net.Pipe()
-	seed := []byte("test-seed-42")
+	seed := []byte("tunnel-suite-seed")
 	p := NewPolicy()
 	// One role-aware Cipher per side: otp's pads are direction-specific, so the
 	// client must use the c2s enc / s2c dec streams and the server the opposite.
@@ -84,11 +89,11 @@ func TestOTPCipher(t *testing.T) {
 	// Encrypt and Decrypt are direction-specific: a client cipher encrypts the
 	// c2s pad and decrypts the s2c pad, so its own ciphertext is decrypted by
 	// the opposite role.
-	client, err := p.MakeFor("otp", []byte("shared-secret"), true)
+	client, err := p.MakeFor("otp", []byte("shared-secret-key"), true)
 	if err != nil {
 		t.Fatalf("MakeFor client: %v", err)
 	}
-	server, err := p.MakeFor("otp", []byte("shared-secret"), false)
+	server, err := p.MakeFor("otp", []byte("shared-secret-key"), false)
 	if err != nil {
 		t.Fatalf("MakeFor server: %v", err)
 	}
@@ -136,7 +141,7 @@ func TestOTPCipher(t *testing.T) {
 
 func TestOTPFrameUniqueness(t *testing.T) {
 	l, r := net.Pipe()
-	cipher, err := NewPolicy().Make("otp", []byte("seed"))
+	cipher, err := NewPolicy().Make("otp", []byte("tunnel-unit-seed"))
 	if err != nil {
 		t.Fatalf("Make: %v", err)
 	}
@@ -220,16 +225,16 @@ func TestOTPStreamRoundTrip(t *testing.T) {
 
 func TestPolicyMake(t *testing.T) {
 	p := NewPolicy()
-	if _, err := p.Make("otp", []byte("seed")); err != nil {
+	if _, err := p.Make("otp", []byte("tunnel-unit-seed")); err != nil {
 		t.Fatalf("otp Make: %v", err)
 	}
 	if _, err := p.Make("plain", nil); err != nil {
 		t.Fatalf("plain Make: %v", err)
 	}
-	if _, err := p.Make("aesgcm", []byte("seed")); err != nil {
+	if _, err := p.Make("aesgcm", []byte("tunnel-unit-seed")); err != nil {
 		t.Fatalf("aesgcm Make: %v", err)
 	}
-	if _, err := p.Make("nope", []byte("seed")); err == nil {
+	if _, err := p.Make("nope", []byte("tunnel-unit-seed")); err == nil {
 		t.Fatalf("expected error for unknown policy")
 	}
 	if _, err := p.Make("otp", nil); err == nil {
@@ -286,7 +291,7 @@ func TestConnHandshake(t *testing.T) {
 
 func TestConnHandshakeFail(t *testing.T) {
 	l, r := net.Pipe()
-	seed := []byte("shared-secret")
+	seed := []byte("shared-secret-key")
 	p := NewPolicy()
 	cipher, err := p.Make("otp", seed)
 	if err != nil {
@@ -301,7 +306,7 @@ func TestConnHandshakeFail(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewConn: %v", err)
 	}
-	c2.SetSeed([]byte("wrong-secret"))
+	c2.SetSeed([]byte("wrong-secret-key"))
 
 	done := make(chan error, 2)
 	go func() { done <- c1.Handshake() }()
@@ -559,7 +564,7 @@ func TestAEADRoundTrip(t *testing.T) {
 // TestAEADOverhead verifies ciphertext is nonce+tag (28 bytes) longer than the
 // plaintext, is non-deterministic, and round-trips.
 func TestAEADOverhead(t *testing.T) {
-	c, err := NewPolicy().Make("aesgcm", []byte("seed"))
+	c, err := NewPolicy().Make("aesgcm", []byte("tunnel-unit-seed"))
 	if err != nil {
 		t.Fatalf("Make: %v", err)
 	}
@@ -597,12 +602,200 @@ func TestAEADOverhead(t *testing.T) {
 	}
 }
 
+// aesgcmLegacyCipher rebuilds the pre-FIPS aesgcm construction — cipher.NewGCM
+// with the caller supplying the 12-byte IV, frame written as nonce || Seal
+// output — so the tests here can hold both sides of the wire-crossing
+// guarantee on live frames instead of trusting opaque fixture bytes alone.
+// In FIPS 140-only mode cipher.NewGCM refuses to be constructed, which is
+// exactly the defect the production path no longer has; callers of this helper
+// skip under that mode.
+func aesgcmLegacyCipher(t *testing.T, seed []byte) cipher.AEAD {
+	t.Helper()
+	key, err := expand.ExpandWithInfo(seed, []byte(aeadInfo), aeadKeySize)
+	if err != nil {
+		t.Fatalf("legacy aesgcm key expand: %v", err)
+	}
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		t.Fatalf("legacy aesgcm block: %v", err)
+	}
+	aed, err := cipher.NewGCM(block)
+	if err != nil {
+		t.Fatalf("legacy aesgcm NewGCM: %v", err)
+	}
+	return aed
+}
+
+// sealAESGCMLegacy seals pt under aad with the old construction and an
+// explicit nonce, writing nonce || ctext || tag exactly as the old production
+// Encrypt did.
+func sealAESGCMLegacy(t *testing.T, seed, nonce, pt, aad []byte) []byte {
+	t.Helper()
+	aed := aesgcmLegacyCipher(t, seed)
+	buf := make([]byte, 0, aeadNonceSize+len(pt)+aeadTagSize)
+	buf = append(buf, nonce...)
+	return aed.Seal(buf, nonce, pt, aad)
+}
+
+// openAESGCMLegacy decrypts a production frame using only the old
+// construction: it splits the leading nonce and trailing tag itself.
+func openAESGCMLegacy(t *testing.T, seed, frame, aad []byte) ([]byte, error) {
+	t.Helper()
+	if len(frame) < aeadOverhead {
+		return nil, fmt.Errorf("frame too short: %d bytes", len(frame))
+	}
+	aed := aesgcmLegacyCipher(t, seed)
+	return aed.Open(nil, frame[:aeadNonceSize], frame[aeadNonceSize:], aad)
+}
+
+// TestAEADWireLayout locks the aesgcm frame structure that both constructions
+// share: ciphertext is exactly nonce || ct || tag — len == len(pt)+28 — with a
+// fresh random nonce in the leading 12 bytes of every frame, decryptable
+// end-to-end, and aad still authenticated. Because the production AEAD
+// generates the nonce internally, the byte-level lock is the fixed golden
+// vector (TestAEADLegacyGCMGoldenVector); this test locks everything the
+// randomness does not touch.
+//
+// Mutation: reverting the production constructor to cipher.NewGCM makes this
+// package fail under GODEBUG=fips140=only (make fips) — NewGCM is refused in
+// that mode; that is the named mutation for the whole aesgcm layout suite.
+func TestAEADWireLayout(t *testing.T) {
+	c, err := NewPolicy().Make("aesgcm", []byte("wire-layout-seed"))
+	if err != nil {
+		t.Fatalf("Make: %v", err)
+	}
+	pt := []byte("wire layout under test")
+	aad := []byte{0, 0, 0, 0, 0, 0, 0, byte(len(pt)), opData}
+	f1, err := c.Encrypt(pt, aad)
+	if err != nil {
+		t.Fatalf("Encrypt: %v", err)
+	}
+	f2, err := c.Encrypt(pt, aad)
+	if err != nil {
+		t.Fatalf("Encrypt: %v", err)
+	}
+	if len(f1) != len(pt)+aeadOverhead {
+		t.Fatalf("frame len = %d, want %d", len(f1), len(pt)+aeadOverhead)
+	}
+	if bytes.Equal(f1[:aeadNonceSize], f2[:aeadNonceSize]) {
+		t.Fatalf("leading 12 bytes identical across seals: %x", f1[:aeadNonceSize])
+	}
+	for i, f := range [][]byte{f1, f2} {
+		got, err := c.Decrypt(f, aad)
+		if err != nil {
+			t.Fatalf("Decrypt(frame %d): %v", i, err)
+		}
+		if !bytes.Equal(got, pt) {
+			t.Fatalf("Decrypt(frame %d) = %q, want %q", i, got, pt)
+		}
+	}
+	if _, err := c.Decrypt(f1, []byte("different aad")); err == nil {
+		t.Fatalf("Decrypt with wrong aad succeeded; aad is not authenticated")
+	}
+}
+
+// TestAEADLegacyGCMGoldenVector locks the exact wire bytes against a frame
+// produced by the old cipher.NewGCM construction over this fixed seed, nonce,
+// plaintext, and aad. The constant is generated, not hand-written, but once
+// fixed any layout change — nonce/tag order, tag length, key derivation —
+// makes Decrypt reject or misopen it. It runs under FIPS 140-only mode too,
+// where it proves the production path still opens frames an old build sealed.
+func TestAEADLegacyGCMGoldenVector(t *testing.T) {
+	seed := []byte("cross-compat-seed-32b")
+	pt := []byte("authenticated payload")
+	aad := []byte{0, 0, 0, 0, 0, 0, 0, byte(len(pt)), opData}
+	const goldenHex = "000102030405060708090a0b" +
+		"73df3bfa954375acbef1a0b88ae177af6482feb50565f2b615376912d773f80449c3bea0fd"
+	golden, err := hex.DecodeString(goldenHex)
+	if err != nil {
+		t.Fatalf("decode golden: %v", err)
+	}
+	if len(golden) != len(pt)+aeadOverhead {
+		t.Fatalf("golden len = %d, want %d", len(golden), len(pt)+aeadOverhead)
+	}
+	c, err := NewPolicy().Make("aesgcm", seed)
+	if err != nil {
+		t.Fatalf("Make: %v", err)
+	}
+	got, err := c.Decrypt(golden, aad)
+	if err != nil {
+		t.Fatalf("Decrypt(golden): %v", err)
+	}
+	if !bytes.Equal(got, pt) {
+		t.Fatalf("Decrypt(golden) = %q, want %q", got, pt)
+	}
+	if _, err := c.Decrypt(golden, []byte("different aad")); !errors.Is(err, ErrAuthFailed) {
+		t.Fatalf("Decrypt(golden, wrong aad) = %v, want ErrAuthFailed", err)
+	}
+}
+
+// TestAEADLegacyGCMCrossCompatibility proves both directions of the crossing
+// on live frames: a ciphertext sealed by the old explicit-nonce construction
+// opens under production Decrypt, and a ciphertext sealed by production
+// Encrypt opens under the old construction. It also pins that the in-test
+// legacy path reproduces the golden bytes, so the two locks cannot drift
+// apart. The old construction is unavailable in FIPS 140-only mode — that is
+// the point of the production change — so the live crossing skips there and
+// the golden vector test carries the layout proof.
+func TestAEADLegacyGCMCrossCompatibility(t *testing.T) {
+	if fips140.Enforced() {
+		t.Skip("old explicit-nonce construction is refused in fips 140-only mode; golden vector covers the layout there")
+	}
+	seed := []byte("cross-compat-seed-32b")
+	pt := []byte("authenticated payload")
+	aad := []byte{0, 0, 0, 0, 0, 0, 0, byte(len(pt)), opData}
+	nonce := []byte{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11}
+	const goldenHex = "000102030405060708090a0b" +
+		"73df3bfa954375acbef1a0b88ae177af6482feb50565f2b615376912d773f80449c3bea0fd"
+
+	// The in-test legacy path must be byte-identical to the golden constant.
+	oldFrame := sealAESGCMLegacy(t, seed, nonce, pt, aad)
+	if hex.EncodeToString(oldFrame) != goldenHex {
+		t.Fatalf("legacy seal = %x, want golden %s", oldFrame, goldenHex)
+	}
+
+	c, err := NewPolicy().Make("aesgcm", seed)
+	if err != nil {
+		t.Fatalf("Make: %v", err)
+	}
+
+	// old seal -> production open
+	got, err := c.Decrypt(oldFrame, aad)
+	if err != nil {
+		t.Fatalf("Decrypt(old seal): %v", err)
+	}
+	if !bytes.Equal(got, pt) {
+		t.Fatalf("Decrypt(old seal) = %q, want %q", got, pt)
+	}
+
+	// production seal -> old open
+	newFrame, err := c.Encrypt(pt, aad)
+	if err != nil {
+		t.Fatalf("Encrypt: %v", err)
+	}
+	got2, err := openAESGCMLegacy(t, seed, newFrame, aad)
+	if err != nil {
+		t.Fatalf("legacy Open(new seal): %v", err)
+	}
+	if !bytes.Equal(got2, pt) {
+		t.Fatalf("legacy Open(new seal) = %q, want %q", got2, pt)
+	}
+
+	// A production frame's leading nonce must still be a valid explicit IV
+	// for the old construction: corrupting it must fail authentication there.
+	tamper := bytes.Clone(newFrame)
+	tamper[0] ^= 0xFF
+	if _, err := openAESGCMLegacy(t, seed, tamper, aad); err == nil {
+		t.Fatalf("legacy Open accepted a frame with a corrupted nonce prefix")
+	}
+}
+
 // TestAEADEOF verifies CloseWrite emits a length-28 authenticated EOF frame
 // under aesgcm, and that the peer receives io.EOF after data.
 func TestAEADEOF(t *testing.T) {
 	// Raw frame shape: length = overhead, op = opEOF, ct decrypts to empty.
 	var buf bytes.Buffer
-	cipher, err := NewPolicy().Make("aesgcm", []byte("seed"))
+	cipher, err := NewPolicy().Make("aesgcm", []byte("tunnel-unit-seed"))
 	if err != nil {
 		t.Fatalf("Make: %v", err)
 	}
@@ -669,7 +862,7 @@ func TestForgedEOF(t *testing.T) {
 
 	// aesgcm: length must be 28, so a bare [0, opEOF] is a protocol violation.
 	var buf bytes.Buffer
-	cipher, err := NewPolicy().Make("aesgcm", []byte("seed"))
+	cipher, err := NewPolicy().Make("aesgcm", []byte("tunnel-unit-seed"))
 	if err != nil {
 		t.Fatalf("Make aesgcm: %v", err)
 	}
@@ -686,7 +879,7 @@ func TestForgedEOF(t *testing.T) {
 
 	// aesgcm: length 28 but an unauthenticated body fails auth.
 	var bufAuth bytes.Buffer
-	cipherAuth, err := NewPolicy().Make("aesgcm", []byte("seed"))
+	cipherAuth, err := NewPolicy().Make("aesgcm", []byte("tunnel-unit-seed"))
 	if err != nil {
 		t.Fatalf("Make aesgcm auth: %v", err)
 	}
@@ -726,7 +919,7 @@ func TestForgedEOF(t *testing.T) {
 // ciphertext length for an expanding cipher.
 func TestFrameLengthMatchesCT(t *testing.T) {
 	var buf bytes.Buffer
-	cipher, err := NewPolicy().Make("aesgcm", []byte("seed"))
+	cipher, err := NewPolicy().Make("aesgcm", []byte("tunnel-unit-seed"))
 	if err != nil {
 		t.Fatalf("Make: %v", err)
 	}
@@ -790,7 +983,7 @@ func TestCustomCipherFraming(t *testing.T) {
 // the opcode byte (or any header byte) changes the authenticated header, so
 // Decrypt fails auth rather than returning garbled plaintext.
 func TestAEADOpcodeAuth(t *testing.T) {
-	c, err := NewPolicy().Make("aesgcm", []byte("seed"))
+	c, err := NewPolicy().Make("aesgcm", []byte("tunnel-unit-seed"))
 	if err != nil {
 		t.Fatalf("Make: %v", err)
 	}
@@ -822,7 +1015,7 @@ func TestAEADOpcodeAuth(t *testing.T) {
 // TestAEADKeyDomainSeparation verifies the AES key differs from the handshake
 // MAC key, which is now derived with the tunnel:handshake:v1 domain.
 func TestAEADKeyDomainSeparation(t *testing.T) {
-	seed := []byte("seed")
+	seed := []byte("tunnel-unit-seed")
 	macKey, err := expand.ExpandWithInfo(seed, []byte(handshakeInfo), 32)
 	if err != nil {
 		t.Fatalf("mac key: %v", err)
@@ -849,11 +1042,11 @@ func TestAEADKeyDomainSeparation(t *testing.T) {
 func TestAEADShortFrame(t *testing.T) {
 	for _, length := range []uint64{0, 1, 11, 15, 27} {
 		l, r := net.Pipe()
-		cipherL, err := NewPolicy().Make("aesgcm", []byte("seed"))
+		cipherL, err := NewPolicy().Make("aesgcm", []byte("tunnel-unit-seed"))
 		if err != nil {
 			t.Fatalf("Make: %v", err)
 		}
-		cipherR, err := NewPolicy().Make("aesgcm", []byte("seed"))
+		cipherR, err := NewPolicy().Make("aesgcm", []byte("tunnel-unit-seed"))
 		if err != nil {
 			t.Fatalf("Make: %v", err)
 		}
@@ -910,11 +1103,11 @@ func writeAll(l net.Conn, p []byte) error {
 // ErrAuthFailed and never decodes to the plaintext.
 func TestAEADTamper(t *testing.T) {
 	l, r := net.Pipe()
-	cipherL, err := NewPolicy().Make("aesgcm", []byte("seed"))
+	cipherL, err := NewPolicy().Make("aesgcm", []byte("tunnel-unit-seed"))
 	if err != nil {
 		t.Fatalf("Make: %v", err)
 	}
-	cipherR, err := NewPolicy().Make("aesgcm", []byte("seed"))
+	cipherR, err := NewPolicy().Make("aesgcm", []byte("tunnel-unit-seed"))
 	if err != nil {
 		t.Fatalf("Make: %v", err)
 	}
@@ -1062,7 +1255,7 @@ func TestFrameOverheadCached(t *testing.T) {
 // binding).
 func TestAEADCrossSessionReplay(t *testing.T) {
 	pt := []byte("session A payload")
-	cA, err := NewPolicy().Make("aesgcm", []byte("seed"))
+	cA, err := NewPolicy().Make("aesgcm", []byte("tunnel-unit-seed"))
 	if err != nil {
 		t.Fatalf("Make: %v", err)
 	}
@@ -1070,7 +1263,7 @@ func TestAEADCrossSessionReplay(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Encrypt: %v", err)
 	}
-	cB, err := NewPolicy().Make("aesgcm", []byte("seed"))
+	cB, err := NewPolicy().Make("aesgcm", []byte("tunnel-unit-seed"))
 	if err != nil {
 		t.Fatalf("Make: %v", err)
 	}
@@ -1258,7 +1451,7 @@ func TestPlainHandshakeNoSeed(t *testing.T) {
 // both ends, and the client reads the server's name+mac2 before failing.
 func TestConnHandshakePolicyMismatch(t *testing.T) {
 	l, r := net.Pipe()
-	seed := []byte("same-seed")
+	seed := []byte("same-seed-value")
 	p := NewPolicy()
 	clientCipher, err := p.Make("aesgcm", seed)
 	if err != nil {
@@ -1294,7 +1487,7 @@ func TestConnHandshakePolicyMismatch(t *testing.T) {
 // handshake seed from the same seed, caches the cipher overhead, and rejects a
 // nil policy.
 func TestNewConnWithPolicy(t *testing.T) {
-	seed := []byte("policy-seed")
+	seed := []byte("policy-seed-value")
 	p := NewPolicy()
 	c, err := NewConnWithPolicy(new(bytes.Buffer), p, "aesgcm", seed, true)
 	if err != nil {
@@ -1552,7 +1745,7 @@ func TestOTPDirectionSeparation(t *testing.T) {
 // TestOTPHandshakeKeySeparation verifies the handshake MAC key is distinct from
 // both OTP direction pads and from the unseparated expand derivation.
 func TestOTPHandshakeKeySeparation(t *testing.T) {
-	seed := []byte("key-seed")
+	seed := []byte("key-seed-material")
 	macKey, err := expand.ExpandWithInfo(seed, []byte(handshakeInfo), macSize)
 	if err != nil {
 		t.Fatalf("handshake key: %v", err)
@@ -1582,11 +1775,11 @@ func TestOTPHandshakeKeySeparation(t *testing.T) {
 func TestPlainHandshakeDifferentSeeds(t *testing.T) {
 	l, r := net.Pipe()
 	p := NewPolicy()
-	c1, err := NewConnWithPolicy(l, p, "plain", []byte("seed-a"), true)
+	c1, err := NewConnWithPolicy(l, p, "plain", []byte("unit-seed-alpha"), true)
 	if err != nil {
 		t.Fatalf("NewConnWithPolicy client: %v", err)
 	}
-	c2, err := NewConnWithPolicy(r, p, "plain", []byte("seed-b"), false)
+	c2, err := NewConnWithPolicy(r, p, "plain", []byte("unit-seed-beta"), false)
 	if err != nil {
 		t.Fatalf("NewConnWithPolicy server: %v", err)
 	}
@@ -2138,7 +2331,7 @@ func TestPolicyMakeForCustomRole(t *testing.T) {
 		t.Fatalf("RegisterRole: %v", err)
 	}
 
-	c, err := p.MakeFor("otp", []byte("seed"), true)
+	c, err := p.MakeFor("otp", []byte("tunnel-unit-seed"), true)
 	if err != nil {
 		t.Fatalf("MakeFor: %v", err)
 	}
@@ -2146,7 +2339,7 @@ func TestPolicyMakeForCustomRole(t *testing.T) {
 		t.Fatalf("MakeFor custom otp name = %q, want plain", c.Name())
 	}
 
-	c2, err := p.Make("otp", []byte("seed"))
+	c2, err := p.Make("otp", []byte("tunnel-unit-seed"))
 	if err != nil {
 		t.Fatalf("Make: %v", err)
 	}
@@ -2696,7 +2889,7 @@ func TestConnHandshakeCorruptedClientField(t *testing.T) {
 	defer func() { _ = l.Close() }()
 	defer func() { _ = r.Close() }()
 
-	seed := []byte("test-seed-42")
+	seed := []byte("tunnel-suite-seed")
 	p := NewPolicy()
 	cipherL, err := p.MakeFor("plain", seed, true)
 	if err != nil {
@@ -2738,7 +2931,7 @@ func TestConnHandshakeCorruptedServerField(t *testing.T) {
 	defer func() { _ = l.Close() }()
 	defer func() { _ = r.Close() }()
 
-	seed := []byte("test-seed-42")
+	seed := []byte("tunnel-suite-seed")
 	p := NewPolicy()
 	cipherL, err := p.MakeFor("plain", seed, true)
 	if err != nil {
@@ -2780,7 +2973,7 @@ func TestConnHandshakeCorruptedClientStatus(t *testing.T) {
 	defer func() { _ = l.Close() }()
 	defer func() { _ = r.Close() }()
 
-	seed := []byte("test-seed-42")
+	seed := []byte("tunnel-suite-seed")
 	p := NewPolicy()
 	cipherL, err := p.MakeFor("plain", seed, true)
 	if err != nil {
@@ -2823,7 +3016,7 @@ func TestConnHandshakeCorruptedFinalStatus(t *testing.T) {
 	defer func() { _ = l.Close() }()
 	defer func() { _ = r.Close() }()
 
-	seed := []byte("test-seed-42")
+	seed := []byte("tunnel-suite-seed")
 	p := NewPolicy()
 	cipherL, err := p.MakeFor("plain", seed, true)
 	if err != nil {
@@ -2867,7 +3060,7 @@ func TestConnHandshakeCorruptedNameNoDeadlock(t *testing.T) {
 	defer func() { _ = l.Close() }()
 	defer func() { _ = r.Close() }()
 
-	seed := []byte("test-seed-42")
+	seed := []byte("tunnel-suite-seed")
 	p := NewPolicy()
 	cipherL, err := p.MakeFor("plain", seed, true)
 	if err != nil {
@@ -3058,7 +3251,7 @@ func TestSetSeedRace(t *testing.T) {
 	c1, c2 := newPair(t, "otp")
 	defer func() { _ = c1.Close() }()
 	defer func() { _ = c2.Close() }()
-	seed := []byte("test-seed-42")
+	seed := []byte("tunnel-suite-seed")
 
 	setDone := make(chan struct{})
 	go func() {

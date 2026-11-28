@@ -447,10 +447,10 @@ func cancellationClosesBacklog(t *testing.T, raw, pool bool) {
 		case raw:
 			err = ServeRawContext(ctx, "tcp", addrs[0], func(net.Conn) error { return nil })
 		case pool:
-			err = ServePoolContext(ctx, "tcp", addrs, "aesgcm", []byte("test-seed-42"),
+			err = ServePoolContext(ctx, "tcp", addrs, "aesgcm", []byte("tunnel-suite-seed"),
 				func(*Conn) error { return nil })
 		default:
-			err = ServeContext(ctx, "tcp", addrs[0], "aesgcm", []byte("test-seed-42"),
+			err = ServeContext(ctx, "tcp", addrs[0], "aesgcm", []byte("tunnel-suite-seed"),
 				func(*Conn) error { return nil })
 		}
 		serveErr <- err
