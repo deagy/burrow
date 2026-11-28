@@ -93,6 +93,11 @@ func runKeygen(opts *keygenOptions, stderr io.Writer) error {
 		PrivateKeyFile: opts.privateKeyFile,
 		PublicKeyFile:  opts.publicKeyFile,
 		KEM:            opts.kem,
+		// The overwrite guard above pre-checks the paths; Force carries the
+		// decision down to the publish primitive itself, so a file created
+		// between the guard and the publish is still refused atomically
+		// (link-refuse) instead of silently replaced.
+		Force: opts.force,
 	})
 	if err != nil {
 		return err

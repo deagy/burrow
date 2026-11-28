@@ -447,18 +447,22 @@ type kmeDiagnostic struct {
 	ResponseCode *int `json:"responseCode"`
 }
 
-// kmeStatusError builds the error for a non-200 KME response. The only text it
-// takes from the response is the status line Go itself rendered from the
-// numeric status code; the body is read solely to recover a recognized
-// diagnostic code:
+// kmeStatusError builds the error for a non-200 KME response. The status text
+// it carries is rendered by Go from the NUMERIC status code — the numeric code
+// is the only thing the response contributes to the line. It is deliberately
+// NOT resp.Status: that field holds the server's raw reason phrase, which a
+// malicious or badly-behaved KME fills with arbitrary bytes (control sequences
+// included), and repeating it would put KME-chosen text into a log line, the
+// terminal, and the evidence record. The body is read solely to recover a
+// recognized diagnostic code:
 //
-//	qkd: KME <status>[: response code <n>]
+//	qkd: KME <code> <canonical text>[: response code <n>]
 //
 // A body that is not JSON, is not the recognized shape, does not fit inside
 // kmeErrorBodyMax, or carries no code contributes nothing, and the error stops
 // after the status.
 func kmeStatusError(op string, resp *http.Response) error {
-	status := fmt.Sprintf("etsi: %s: qkd: KME %s", op, resp.Status)
+	status := fmt.Sprintf("etsi: %s: qkd: KME %d %s", op, resp.StatusCode, http.StatusText(resp.StatusCode))
 	if resp.Body == nil {
 		return errors.New(status)
 	}

@@ -621,8 +621,27 @@ func runTunnel(ctx context.Context, mode string, shared *tunnelFlags, ep *endpoi
 		if err != nil {
 			return err
 		}
-		if (shared.policy == "otp" || shared.policy == "aesgcm") && len(seed) == 0 {
-			return fmt.Errorf("burrow: seed required for %q policy (use --seed, --seed-file, or SEED_ENV)", shared.policy)
+		if shared.seedHex != "" {
+			// A hex seed rode in on the command line, where every local user
+			// can read it from the process table. Accepted for compatibility,
+			// but never silently.
+			_, _ = fmt.Fprint(stderr, "warning: --seed passes the seed in the process command line, where other local users can read it; prefer --seed-file or SEED_ENV\n")
+		}
+		if shared.policy == "otp" || shared.policy == "aesgcm" {
+			if len(seed) == 0 {
+				return fmt.Errorf("burrow: seed required for %q policy (use --seed, --seed-file, or SEED_ENV)", shared.policy)
+			}
+			// A recorded handshake (nonce + MAC / AEAD tag) lets an offline
+			// attacker confirm each seed guess without interacting, and the
+			// recovered legacy seed decrypts every past and future session on
+			// this path. A short operator-supplied seed is therefore brute-
+			// forceable after the fact; the floor is the full 32-byte key
+			// strength, which every non-legacy source (seed-source, the ML-KEM
+			// exchange) already delivers.
+			if len(seed) < 32 {
+				return fmt.Errorf("burrow: seed too short for %q policy (got %d bytes, need at least 32; derive a full-strength seed with \"burrow seed-source\")",
+					shared.policy, len(seed))
+			}
 		}
 	}
 

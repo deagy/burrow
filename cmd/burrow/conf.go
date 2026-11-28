@@ -16,6 +16,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/netip"
 	"os"
 	"strconv"
@@ -1116,6 +1117,58 @@ func auditConfGovernance(confPath string, root, hasHooks bool, secretPaths []str
 		gov = governanceFile{path: confPath}
 	}
 	return auditConfSnapshot(gov, err == nil, root, hasHooks, secretPaths)
+}
+
+// ErrAnchorGovernance is the terminal refusal returned by auditTrustAnchors
+// when a trust anchor a root-run flow authenticates against is writable
+// outside root. It is a sentinel so callers and tests can name the anchor
+// governance refusal apart from every other startup error, in the same style
+// as ErrConfGovernance.
+var ErrAnchorGovernance = errors.New("trust anchor writable outside root")
+
+// auditTrustAnchors extends the governance ruling from the conf to the
+// trust-anchor files the flow reads: the client key ring JSON and a pinned
+// server key. Paths arrive from conf keys or from flags alike — the audit runs
+// at the point of use on whatever path won, so neither path escapes it.
+//
+// The threat is the same one the conf ruling closes, one link over: a
+// non-root writer of the ring a root daemon loads can have a key it chose
+// authenticated at the next reload, and a non-root writer of a root client's
+// pinned server key can have that client authenticate to an impostor. So a
+// root-run flow REFUSES a loose anchor (group/other-writable, or owned by
+// neither root nor the effective user) and a REFUSED run emits no warnings,
+// matching the conf audit's shape; metadata that cannot be inspected also
+// refuses, the established fail-closed precedent. An anchor that does not
+// exist is skipped — its own reader reports the absence, exactly as the
+// conf audit skips secrets it cannot stat. An anchor with any group or other
+// bit above 0600 WARNS (it never passes silently): anchor content is public,
+// so loose reads are advisory, loose writes are not. Off root the audit is a
+// no-op: a non-privileged process grants nothing it does not already hold.
+// Empty paths (flags not set) are skipped.
+func auditTrustAnchors(root bool, paths ...string) (warnings []string, refusal error) {
+	if !root {
+		return nil, nil
+	}
+	for _, p := range paths {
+		if p == "" {
+			continue
+		}
+		f, err := inspectGovernanceFile(p)
+		if err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				continue
+			}
+			return nil, fmt.Errorf("burrow: trust anchor %s: file metadata unavailable; refusing to assume it is safe (%w)", p, ErrAnchorGovernance)
+		}
+		if f.loose {
+			return nil, fmt.Errorf("burrow: trust anchor %s: mode %04o owned by uid %d, writable outside root; refusing to authenticate against it (%w)",
+				f.path, f.mode, f.owner, ErrAnchorGovernance)
+		}
+		if f.mode&0o077 != 0 {
+			warnings = append(warnings, fmt.Sprintf("burrow: trust anchor %s: mode %04o is looser than 0600", f.path, f.mode))
+		}
+	}
+	return warnings, nil
 }
 
 // checkKnownSections reports the first section whose name is not one of

@@ -1,6 +1,7 @@
 package etsi
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/ecdsa"
@@ -796,6 +797,62 @@ func TestKMEEmptyErrorBodyStopsAtStatus(t *testing.T) {
 	}
 	if want := "etsi: fetch key: qkd: KME 503 Service Unavailable"; err.Error() != want {
 		t.Errorf("err = %q, want %q", err, want)
+	}
+}
+
+// TestKMEStatusLineIsRenderedNotServerEchoed closes the one field an
+// httptest server cannot lie about: WriteHeader always renders Go's own
+// reason phrase, so resp.Status here would be clean whatever the test asked
+// for. This server is raw TCP and writes a HOSTILE reason phrase — an ANSI
+// clear/red sequence and a BEL, the terminal-control bytes HTTP's field
+// grammar allows in the phrase — so if the error ever echoed resp.Status
+// again, the injected bytes would reach the message. The error must carry
+// Go's canonical text for the numeric code and none of the server's bytes.
+// Mutation named: reverting kmeStatusError to fmt's of resp.Status makes the
+// exact-match assertion fail with the escape bytes inside the message.
+func TestKMEStatusLineIsRenderedNotServerEchoed(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		// Drain the request headers, then answer one raw status line whose
+		// reason phrase carries control bytes.
+		br := bufio.NewReader(conn)
+		for {
+			line, rerr := br.ReadString('\n')
+			if rerr != nil || line == "\r\n" {
+				break
+			}
+		}
+		_, _ = conn.Write([]byte("HTTP/1.1 500 \x1b[31mPWNY-PHRASE\x07\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"))
+	}()
+
+	kme, err := New(Config{
+		BaseURL:      "http://" + ln.Addr().String(),
+		LocalSAE:     "local-sae-a",
+		PeerSAE:      testPeerSAE,
+		InsecureHTTP: true,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	_, err = kme.FetchKey(context.Background(), testKeyID)
+	if err == nil {
+		t.Fatal("FetchKey accepted a 500 from the raw KME")
+	}
+	if want := "etsi: fetch key: qkd: KME 500 Internal Server Error"; err.Error() != want {
+		t.Fatalf("err = %q, want exactly %q", err.Error(), want)
+	}
+	if strings.Contains(err.Error(), "PWNY-PHRASE") || strings.ContainsAny(err.Error(), "\x1b\x07") {
+		t.Errorf("error echoed the server's reason phrase: %q", err.Error())
 	}
 }
 

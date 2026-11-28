@@ -478,13 +478,20 @@ func writeEvidenceFile(path string, rec seedlayer.Record) error {
 // symlink used to let a root-run daemon append — or seed-source truncate —
 // some unrelated system file. O_NOFOLLOW fails the symlink open (ELOOP) and
 // the fstat refuses FIFOs, devices, and directories that open otherwise
-// succeeds on. The refusals carry the "burrow:" prefix already so callers
+// succeeds on. A second hard link at the path gets the same treatment as the
+// symlink: the file is aliased to another name this process never chose, and
+// writing it writes that name's content too, so the open refuses nlink > 1.
+// Truncation deliberately does NOT ride the open (no O_TRUNC): the open
+// happens, the fstat checks run, and only a file that passes every check is
+// truncated through the SAME descriptor, so an aliased or swapped target is
+// never already destroyed by the time the refusal is reached. The refusals
+// carry the "burrow:" prefix already so callers
 // propagate them unchanged; ordinary open failures keep the established
 // wrap text.
 func openEvidenceFile(path string, appendMode bool) (*os.File, error) {
-	mode := os.O_WRONLY | os.O_CREATE | os.O_TRUNC
+	mode := os.O_WRONLY | os.O_CREATE
 	if appendMode {
-		mode = os.O_WRONLY | os.O_CREATE | os.O_APPEND
+		mode |= os.O_APPEND
 	}
 	f, err := os.OpenFile(path, mode|oNoFollow, 0o600)
 	if err != nil {
@@ -507,6 +514,16 @@ func openEvidenceFile(path string, appendMode bool) (*os.File, error) {
 	if !st.Mode().IsRegular() {
 		_ = f.Close()
 		return nil, fmt.Errorf("burrow: evidence file %s is not a regular file; refusing to write through a special file", path)
+	}
+	if nlink := fileNlink(st); nlink > 1 {
+		_ = f.Close()
+		return nil, fmt.Errorf("burrow: evidence file %s has %d hard links; refusing to write through an aliased file", path, nlink)
+	}
+	if !appendMode {
+		if err := f.Truncate(0); err != nil {
+			_ = f.Close()
+			return nil, fmt.Errorf("burrow: write evidence file: %w", err)
+		}
 	}
 	return f, nil
 }

@@ -235,3 +235,110 @@ func TestWriteSecretFileMissingDir(t *testing.T) {
 		t.Fatal("expected an error writing into a missing directory")
 	}
 }
+
+// setPublishHook installs a publish-window hook for one test and restores the
+// production nil on cleanup.
+func setPublishHook(t *testing.T, hook func(tmpName, path string)) {
+	t.Helper()
+	prev := publishTestHook
+	publishTestHook = hook
+	t.Cleanup(func() { publishTestHook = prev })
+}
+
+// swapTempWithSymlink is the attacker the publish race controls defend
+// against: between the temp's close and the publish primitive, the temp name
+// is replaced by a symlink to the attacker's bystander file.
+func swapTempWithSymlink(t *testing.T, bystander string) func(tmpName, path string) {
+	t.Helper()
+	return func(tmpName, _ string) {
+		if err := os.Remove(tmpName); err != nil {
+			t.Errorf("remove temp for swap: %v", err)
+			return
+		}
+		if err := os.Symlink(bystander, tmpName); err != nil {
+			t.Errorf("plant swap symlink: %v", err)
+		}
+	}
+}
+
+// TestWriteSecretFileChmodIsFchmodBeforeClose pins, in both publish modes,
+// that the requested mode was set through the temp's own descriptor BEFORE
+// that descriptor closed: a chmod by path performed after the close follows
+// a symlink swapped onto the temp name and stamps the published mode onto
+// the bystander (a root-run chmod onto /etc/shadow in the review's example).
+// The bystander here must keep its 0600. Mutation named: reverting to
+// os.Chmod(tmpName, mode) executed after tmp.Close() turns the bystander-mode
+// assertion red in both subtests.
+func TestWriteSecretFileChmodIsFchmodBeforeClose(t *testing.T) {
+	for _, force := range []bool{true, false} {
+		name := "link"
+		if force {
+			name = "rename"
+		}
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			bystander := filepath.Join(dir, "bystander")
+			if err := os.WriteFile(bystander, []byte("shadow"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(dir, "public")
+			setPublishHook(t, swapTempWithSymlink(t, bystander))
+
+			err := writePublishedFile(path, []byte("pubkey"), 0o644, force)
+			if err == nil || !strings.Contains(err.Error(), "not the file that was written") {
+				t.Fatalf("swapped publish = %v, want the identity refusal", err)
+			}
+			assertMode(t, bystander, 0o600)
+		})
+	}
+}
+
+// TestWriteSecretFilePublishIdentityVerified pins the post-publish identity
+// check: a temp name swapped between the close and the publish primitive
+// refuses (renames or links the attacker's inode under this call's name) in
+// both modes, the bystander's bytes are never adopted, and an unswapped
+// publish of the same inode passes. Mutations named: dropping the
+// verifyPublishedIdentity calls (or inverting its predicate) turns the
+// refusal assertions red; always failing the check turns every other test in
+// this file red.
+func TestWriteSecretFilePublishIdentityVerified(t *testing.T) {
+	for _, force := range []bool{true, false} {
+		name := "link"
+		if force {
+			name = "rename"
+		}
+		t.Run("swapped "+name+" refuses", func(t *testing.T) {
+			dir := t.TempDir()
+			bystander := filepath.Join(dir, "bystander")
+			if err := os.WriteFile(bystander, []byte("attacker bytes"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(dir, "secret")
+			setPublishHook(t, swapTempWithSymlink(t, bystander))
+
+			err := writeSecretFile(path, []byte("real secret"), force)
+			if err == nil || !strings.Contains(err.Error(), "not the file that was written") {
+				t.Fatalf("swapped publish = %v, want the identity refusal naming the mismatch", err)
+			}
+			if !strings.Contains(err.Error(), path) {
+				t.Errorf("refusal does not name the path %q: %v", path, err)
+			}
+		})
+	}
+
+	t.Run("unswapped publish passes", func(t *testing.T) {
+		dir := t.TempDir()
+		path := filepath.Join(dir, "secret")
+		setPublishHook(t, nil)
+		if err := writeSecretFile(path, []byte("bytes"), true); err != nil {
+			t.Fatalf("unswapped publish refused: %v", err)
+		}
+		got, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(got) != "bytes" {
+			t.Errorf("content = %q, want %q", got, "bytes")
+		}
+	})
+}

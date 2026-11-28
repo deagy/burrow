@@ -36,10 +36,12 @@ const (
 // --public-key must name two different files. Without that guard, writing the
 // public key over the private key (the same file, or a symlink or hardlink to
 // the same inode) silently replaced the private seed with public bytes while
-// still reporting success. The public file is written first so that a failure
-// to publish it leaves the private key untouched; a failure on the private
-// write rolls the public file back — removing it when this invocation created
-// it, republishing its captured prior content otherwise.
+// still reporting success. Existing targets are refused unless cfg.Force is
+// set, refused AT THE PUBLISH (link onto an existing path fails atomically),
+// not by a check that races a later create. The public file is written first
+// so that a failure to publish it leaves the private key untouched; a failure
+// on the private write rolls the public file back — removing it when this
+// invocation created it, republishing its captured prior content otherwise.
 //
 // The private key is never logged.
 func PQCKeygen(cfg PQCConfig) (string, string, error) {
@@ -82,13 +84,13 @@ func PQCKeygen(cfg PQCConfig) (string, string, error) {
 	if err != nil {
 		return "", "", fmt.Errorf("seedlayer: pqc keygen: %w", err)
 	}
-	if err := writeSecretFile(cfg.PublicKeyFile, public, 0o644, true); err != nil {
+	if err := writeSecretFile(cfg.PublicKeyFile, public, 0o644, cfg.Force); err != nil {
 		return "", "", fmt.Errorf("seedlayer: pqc keygen write public key: %w", err)
 	}
 	// Private second: if this invocation just created the public file and the
 	// private write fails, remove it so no half-written keypair survives; if
 	// it replaced one, republish the captured bytes instead.
-	if err := writeSecretFile(cfg.PrivateKeyFile, private, 0o600, true); err != nil {
+	if err := writeSecretFile(cfg.PrivateKeyFile, private, 0o600, cfg.Force); err != nil {
 		if !hadPublic {
 			_ = os.Remove(cfg.PublicKeyFile)
 		} else if rerr := writeSecretFile(cfg.PublicKeyFile, oldPublic, 0o644, true); rerr != nil {

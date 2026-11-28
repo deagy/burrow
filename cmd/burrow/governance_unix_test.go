@@ -99,7 +99,101 @@ func TestConfGovernanceAudit(t *testing.T) {
 	})
 }
 
-// processAlive reports whether a process id still exists (signal 0 probe).
+// TestTrustAnchorGovernance exercises auditTrustAnchors — the extension of the
+// governance ruling to the key ring JSON and the pinned server key, the two
+// files that decide WHO the privileged flow authenticates against. The ruled
+// verdicts: root refuses a loose anchor (a non-root writer gets its own chosen
+// key trusted), warns any anchor looser than 0600, skips absent anchors (their
+// own reader reports the absence), and no-ops off-root. Like the conf audit,
+// the function's `root` argument gates the ruling, so the root axis is pinned
+// without needing uid 0.
+func TestTrustAnchorGovernance(t *testing.T) {
+	dir := t.TempDir()
+	writeMode := func(name string, mode os.FileMode) string {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, []byte(`{"keys":{}}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(p, mode); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	groupWritableRing := writeMode("ring.group.json", 0o664)
+	otherWritablePin := writeMode("pin.other.pub", 0o646)
+	leakyRing := writeMode("ring.leaky.json", 0o644)
+	tightPin := writeMode("pin.tight.pub", 0o600)
+
+	t.Run("group-writable ring refuses as root", func(t *testing.T) {
+		warns, refusal := auditTrustAnchors(true, groupWritableRing)
+		if refusal == nil {
+			t.Fatal("root must refuse a group-writable ring")
+		}
+		if !errors.Is(refusal, ErrAnchorGovernance) {
+			t.Errorf("refusal %v does not wrap ErrAnchorGovernance", refusal)
+		}
+		if !strings.Contains(refusal.Error(), "writable outside root; refusing to authenticate against it") {
+			t.Errorf("refusal line = %q, want the pinned governance refusal text", refusal)
+		}
+		if !strings.Contains(refusal.Error(), groupWritableRing) {
+			t.Errorf("refusal does not name the path: %v", refusal)
+		}
+		if len(warns) != 0 {
+			t.Errorf("a refusal must not also emit warnings, got %v", warns)
+		}
+	})
+
+	t.Run("other-writable pin refuses as root", func(t *testing.T) {
+		_, refusal := auditTrustAnchors(true, otherWritablePin)
+		if !errors.Is(refusal, ErrAnchorGovernance) {
+			t.Fatalf("root must refuse an other-writable pin, got %v", refusal)
+		}
+	})
+
+	t.Run("group-readable anchor warns, never passes silently", func(t *testing.T) {
+		warns, refusal := auditTrustAnchors(true, leakyRing, tightPin)
+		if refusal != nil {
+			t.Fatalf("a readable-but-not-writable anchor must only warn: %v", refusal)
+		}
+		if len(warns) != 1 || !strings.Contains(warns[0], "is looser than 0600") || !strings.Contains(warns[0], leakyRing) {
+			t.Errorf("warnings = %v, want exactly one looser-than-0600 line naming %s", warns, leakyRing)
+		}
+	})
+
+	t.Run("tight anchors are silent", func(t *testing.T) {
+		warns, refusal := auditTrustAnchors(true, tightPin)
+		if refusal != nil || len(warns) != 0 {
+			t.Errorf("tight anchor: refusal=%v warns=%v, want none", refusal, warns)
+		}
+	})
+
+	t.Run("empty and absent paths are skipped", func(t *testing.T) {
+		warns, refusal := auditTrustAnchors(true, "", filepath.Join(dir, "gone.pub"))
+		if refusal != nil || len(warns) != 0 {
+			t.Errorf("absent/empty anchors: refusal=%v warns=%v, want none (the reader reports absence)", refusal, warns)
+		}
+	})
+
+	t.Run("off-root is a no-op", func(t *testing.T) {
+		warns, refusal := auditTrustAnchors(false, groupWritableRing, otherWritablePin, leakyRing)
+		if refusal != nil || len(warns) != 0 {
+			t.Errorf("root=false must no-op: refusal=%v warns=%v", refusal, warns)
+		}
+	})
+
+	t.Run("refusal wins over queued warnings", func(t *testing.T) {
+		// The leaky anchor is audited first and only warns; the loose anchor
+		// after it refuses, and the run must surface the refusal ALONE,
+		// matching the conf audit's shape.
+		warns, refusal := auditTrustAnchors(true, leakyRing, groupWritableRing)
+		if refusal == nil {
+			t.Fatal("a loose anchor later in the list must still refuse")
+		}
+		if len(warns) != 0 {
+			t.Errorf("refusing run emitted warnings: %v", warns)
+		}
+	})
+}
 func processAlive(pid int) bool {
 	return syscall.Kill(pid, 0) == nil
 }

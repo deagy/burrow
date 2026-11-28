@@ -1568,6 +1568,56 @@ func TestEvidenceFileRefusesSymlink(t *testing.T) {
 	}
 }
 
+// TestEvidenceFileRefusesHardlink pins the aliased-file guard: a second name
+// for the evidence inode means the write also writes content somebody else
+// pointed at that inode, so both the truncate open (seed-source) and the
+// append open (daemon records) refuse nlink > 1 — and, because truncation now
+// rides the verified descriptor instead of the open, the refusal arrives with
+// the bystander's bytes intact. Mutations named: deleting the nlink check
+// makes both refusals red (the opens succeed); moving truncation back to
+// O_TRUNC on the open makes the intact-target assertion red (the truncate
+// lands before any check runs).
+func TestEvidenceFileRefusesHardlink(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "witness.log")
+	if err := os.WriteFile(target, []byte("do not truncate me\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	linked := filepath.Join(dir, "evidence.json")
+	if err := os.Link(target, linked); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, appendMode := range []bool{false, true} {
+		if _, err := openEvidenceFile(linked, appendMode); err == nil || !strings.Contains(err.Error(), "hard links; refusing to write through an aliased file") {
+			t.Errorf("open of a hardlinked evidence file (append=%v) = %v, want the aliased-file refusal", appendMode, err)
+		}
+	}
+	got, err := os.ReadFile(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "do not truncate me\n" {
+		t.Errorf("the hardlink target changed through the refused opens: %q", got)
+	}
+
+	// The checks still truncate a plain single-link file, through the fd.
+	plain := filepath.Join(dir, "plain.json")
+	if err := os.WriteFile(plain, []byte("stale record"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f, err := openEvidenceFile(plain, false)
+	if err != nil {
+		t.Fatalf("open plain file: %v", err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if raw, err := os.ReadFile(plain); err != nil || len(raw) != 0 {
+		t.Errorf("single-link truncate open left %q (err %v), want an empty file", raw, err)
+	}
+}
+
 // TestEvidenceSymlinkE2E drives the refusal through the real seed-source
 // command: the fetch succeeds, and the evidence write refuses the symlinked
 // evidence path without truncating or appending through it.

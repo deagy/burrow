@@ -173,7 +173,7 @@ func TestRunRejectsOverMaxMTU(t *testing.T) {
 		args []string
 	}{
 		{"plain", []string{"serve", "--addr", "x", "--policy", "plain", "--net", "unix", "--mtu", "16777217"}},
-		{"aesgcm", []string{"serve", "--addr", "x", "--policy", "aesgcm", "--seed", "73656564", "--net", "unix", "--mtu", "16777216"}},
+		{"aesgcm", []string{"serve", "--addr", "x", "--policy", "aesgcm", "--seed", testSeedHex, "--net", "unix", "--mtu", "16777216"}},
 	}
 	for _, tc := range cases {
 		if err := run(tc.args, strings.NewReader(""), io.Discard, io.Discard); err == nil {
@@ -251,16 +251,112 @@ func TestRunHelpText(t *testing.T) {
 
 func TestRunOTPRoundTrip(t *testing.T) {
 	payload := "otp-round-trip"
-	if got := runRoundTripPolicy(t, "otp", 0, payload, "73656564"); got != payload {
+	if got := runRoundTripPolicy(t, "otp", 0, payload, testSeedHex); got != payload {
 		t.Fatalf("otp round trip = %q, want %q", got, payload)
 	}
 }
 
 func TestRunAESGCMRoundTrip(t *testing.T) {
 	payload := "aesgcm-round-trip"
-	if got := runRoundTripPolicy(t, "aesgcm", 0, payload, "73656564"); got != payload {
+	if got := runRoundTripPolicy(t, "aesgcm", 0, payload, testSeedHex); got != payload {
 		t.Fatalf("aesgcm round trip = %q, want %q", got, payload)
 	}
+}
+
+// testSeedHex is a 32-byte seed in hex: the legacy shared seed must clear the
+// 32-byte floor that protects a recorded handshake from offline recovery.
+const testSeedHex = "7365656473656564736565647365656473656564736565647365656473656564"
+
+// TestSeedFloorRefusal pins the legacy-seed length floor for otp/aesgcm: a
+// seed under 32 bytes is refused during validation, before any bind or dial,
+// with an error that points at seed-source; exactly 32 bytes passes the floor
+// (the run then fails later, on the closed port, which is the assertion that
+// the floor did not fire); plain has no floor. Mutations named: weakening the
+// floor test to len < 16 turns the short-seed subtests red; moving it to
+// len <= 32 turns the exactly-32 subtest red; deleting it makes every
+// subtest's refusal assertion red.
+func TestSeedFloorRefusal(t *testing.T) {
+	closed := filepath.Join(t.TempDir(), "closed.sock")
+	cases := []struct {
+		name    string
+		policy  string
+		seed    string // hex; "" means SEED_ENV supplies the bytes
+		envSeed string
+		want    bool
+	}{
+		{name: "otp refuses a 2-byte hex seed", policy: "otp", seed: "abcd", want: true},
+		{name: "aesgcm refuses a 2-byte hex seed", policy: "aesgcm", seed: "abcd", want: true},
+		{name: "otp refuses a 7-byte SEED_ENV", policy: "otp", envSeed: "envseed", want: true},
+		{name: "aesgcm refuses a 31-byte seed", policy: "aesgcm", seed: strings.Repeat("ab", 31), want: true},
+		{name: "aesgcm accepts exactly 32 bytes", policy: "aesgcm", seed: strings.Repeat("ab", 32), want: false},
+		{name: "plain has no floor", policy: "plain", seed: "abcd", want: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.envSeed != "" {
+				t.Setenv("SEED_ENV", tc.envSeed)
+			}
+			args := []string{"dial", "--addr", closed, "--net", "unix", "--policy", tc.policy}
+			if tc.seed != "" {
+				args = append(args, "--seed", tc.seed)
+			}
+			var stderr bytes.Buffer
+			err := run(args, strings.NewReader(""), io.Discard, &stderr)
+			if err == nil {
+				t.Fatal("dial to a closed socket succeeded")
+			}
+			short := strings.Contains(err.Error(), "seed too short")
+			if short != tc.want {
+				t.Fatalf("err = %v, want seed-floor refusal: %v", err, tc.want)
+			}
+			if tc.want {
+				if !strings.Contains(err.Error(), "need at least 32") || !strings.Contains(err.Error(), `burrow seed-source`) {
+					t.Errorf("refusal must name the floor and point at seed-source: %v", err)
+				}
+				if !strings.Contains(err.Error(), tc.policy) {
+					t.Errorf("refusal must name the policy %q: %v", tc.policy, err)
+				}
+			}
+		})
+	}
+}
+
+// TestSeedArgvWarning pins that --seed (the argv-carried legacy seed) prints
+// exactly one stderr warning line naming the process-table exposure and the
+// preferred sources, while --seed-file and SEED_ENV pass silently. Mutations
+// named: deleting the warning makes the --seed subtest red; printing it for
+// every seed source makes the --seed-file subtest red.
+func TestSeedArgvWarning(t *testing.T) {
+	closed := filepath.Join(t.TempDir(), "closed.sock")
+	const want = "warning: --seed passes the seed in the process command line, where other local users can read it; prefer --seed-file or SEED_ENV"
+
+	t.Run("--seed warns", func(t *testing.T) {
+		var stderr bytes.Buffer
+		err := run([]string{"dial", "--addr", closed, "--net", "unix", "--policy", "aesgcm", "--seed", testSeedHex},
+			strings.NewReader(""), io.Discard, &stderr)
+		if err == nil {
+			t.Fatal("dial to a closed socket succeeded")
+		}
+		if got := strings.Count(stderr.String(), want); got != 1 {
+			t.Errorf("warning line count = %d, want exactly 1; stderr:\n%s", got, stderr.String())
+		}
+	})
+
+	t.Run("--seed-file is silent", func(t *testing.T) {
+		seedFile := filepath.Join(t.TempDir(), "seed")
+		if err := os.WriteFile(seedFile, []byte(testSeedHex), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		var stderr bytes.Buffer
+		err := run([]string{"dial", "--addr", closed, "--net", "unix", "--policy", "aesgcm", "--seed-file", seedFile},
+			strings.NewReader(""), io.Discard, &stderr)
+		if err == nil {
+			t.Fatal("dial to a closed socket succeeded")
+		}
+		if strings.Contains(stderr.String(), "process command line") {
+			t.Errorf("--seed-file must not print the argv warning: %s", stderr.String())
+		}
+	})
 }
 
 func TestExitCodeHelp(t *testing.T) {
@@ -646,7 +742,7 @@ func TestRunTCPRoundTrip(t *testing.T) {
 func TestRunSeedFileEndToEnd(t *testing.T) {
 	dir := t.TempDir()
 	seedFile := filepath.Join(dir, "seed")
-	if err := os.WriteFile(seedFile, []byte("seedbytes"), 0600); err != nil {
+	if err := os.WriteFile(seedFile, []byte(testSeedHex), 0600); err != nil {
 		t.Fatalf("write seed file: %v", err)
 	}
 	sock := filepath.Join(dir, "seed.sock")
@@ -687,7 +783,8 @@ func TestRunSeedFileEndToEnd(t *testing.T) {
 
 // TestRunSEEDENVEndToEnd verifies SEED_ENV drives both sides of a live round trip.
 func TestRunSEEDENVEndToEnd(t *testing.T) {
-	t.Setenv("SEED_ENV", "envseed")
+	// 32 bytes: the legacy-seed floor refuses shorter SEED_ENV values.
+	t.Setenv("SEED_ENV", "env-seed-round-trip-32-bytes!!!!")
 	payload := "env-seed-round-trip"
 	if got := runRoundTripPolicy(t, "otp", 0, payload, ""); got != payload {
 		t.Fatalf("SEED_ENV round trip = %q, want %q", got, payload)

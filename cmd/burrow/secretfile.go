@@ -46,6 +46,16 @@ func writeSecretFile(path string, data []byte, force bool) error {
 // The temp is named ".<base>.tmp*" so it sorts next to the target and is hidden
 // from directory listings that skip dot-files; it is removed on every failure
 // path so a failed publish leaves no partial artifact behind.
+//
+// Two controls make the publish race-safe in a directory another user can
+// write to (no sticky bit): the final mode is set with fchmod on the temp's OWN
+// descriptor before the descriptor closes — a chmod by path would follow a
+// symlink swapped onto the temp name and put the published mode on some
+// unrelated file the attacker chose — and after the publish the file at path
+// must still be the very inode that was written (st_dev+st_ino identity, the
+// same comparison the status-socket owner check makes), so a symlink or file
+// swapped in between close and publish cannot publish someone else's content
+// under this call's success return. os.SameFile is that identity check.
 func writePublishedFile(path string, data []byte, mode fs.FileMode, force bool) error {
 	dir := filepath.Dir(path)
 	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp")
@@ -70,17 +80,26 @@ func writePublishedFile(path string, data []byte, mode fs.FileMode, force bool) 
 		_ = tmp.Close()
 		return fmt.Errorf("sync %s: %w", path, err)
 	}
+	// Widen the temp to the requested mode through its own descriptor, before
+	// the fd closes and long before the file is visible at path. For secrets
+	// mode is already 0600 and this is skipped.
+	if mode != 0o600 {
+		if err := tmp.Chmod(mode); err != nil {
+			_ = tmp.Close()
+			return fmt.Errorf("set mode of %s: %w", path, err)
+		}
+	}
+	// Identity of the inode everything below must end up publishing.
+	written, err := tmp.Stat()
+	if err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("identify temporary file %s: %w", tmpName, err)
+	}
 	if err := tmp.Close(); err != nil {
 		return fmt.Errorf("close %s: %w", path, err)
 	}
-	// Widen the temp to the requested mode only now that its content is
-	// complete; this runs before the file is visible at path, so path never
-	// shows a more-permissive file with bytes still in flight. For secrets
-	// mode is already 0600 and this is skipped.
-	if mode != 0o600 {
-		if err := os.Chmod(tmpName, mode); err != nil {
-			return fmt.Errorf("set mode of %s: %w", path, err)
-		}
+	if publishTestHook != nil {
+		publishTestHook(tmpName, path)
 	}
 
 	if force {
@@ -90,7 +109,7 @@ func writePublishedFile(path string, data []byte, mode fs.FileMode, force bool) 
 			return fmt.Errorf("publish %s: %w", path, err)
 		}
 		published = true
-		return nil
+		return verifyPublishedIdentity(path, written)
 	}
 
 	// link(2) onto the target refuses an existing path atomically and, unlike
@@ -107,5 +126,28 @@ func writePublishedFile(path string, data []byte, mode fs.FileMode, force bool) 
 	if err := os.Remove(tmpName); err != nil {
 		return fmt.Errorf("remove temporary file %s: %w", tmpName, err)
 	}
+	return verifyPublishedIdentity(path, written)
+}
+
+// verifyPublishedIdentity checks that the file now living at path is the inode
+// that was written and fsynced above. A mismatch means the temp name or the
+// target was swapped between the close and the publish, so what reached path is
+// not what this call wrote — the publish REFUSES rather than report success on
+// an attacker's file.
+func verifyPublishedIdentity(path string, written os.FileInfo) error {
+	pub, err := os.Stat(path)
+	if err != nil {
+		return fmt.Errorf("publish %s: verify: %w", path, err)
+	}
+	if !os.SameFile(written, pub) {
+		return fmt.Errorf("publish %s: the published file is not the file that was written", path)
+	}
 	return nil
 }
+
+// publishTestHook, when non-nil, runs once per publish between closing the
+// temp and the publish primitive. Tests use it to stage the symlink-swap race
+// (swap the temp name behind the publish) deterministically, at the exact
+// window the fchmod and identity controls are there to close. Production
+// leaves it nil.
+var publishTestHook func(tmpName, path string)

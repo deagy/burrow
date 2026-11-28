@@ -872,11 +872,14 @@ func blockPublishTarget(t *testing.T, path string) string {
 }
 
 // runPQCKeygen drives the library keygen directly (the cmd wrapper only adds
-// flag parsing around this one call).
+// flag parsing around this one call). Force is set because the callers pin the
+// REPLACE/rollback paths: replacing an existing target requires force since the
+// publish link-refuses without it.
 func runPQCKeygen(priv, pub string) (string, string, error) {
 	return seedlayer.PQCKeygen(seedlayer.PQCConfig{
 		PrivateKeyFile: priv,
 		PublicKeyFile:  pub,
+		Force:          true,
 	})
 }
 

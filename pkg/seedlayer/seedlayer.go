@@ -124,6 +124,11 @@ type PQCConfig struct {
 	Fingerprint    string // SHA-384 hex
 	KEM            string // "ML-KEM-1024"
 	Timeout        time.Duration
+	// Force lets PQCKeygen replace existing key files. Without it the
+	// keygen publish is an atomic link-refuse: a target that exists (even one
+	// created after a caller's own existence check) is refused instead of
+	// silently replaced, so a rerun can never swap a keypair peers pin.
+	Force bool
 }
 
 // HybridConfig configures the hybrid seed source, which combines a QKD key

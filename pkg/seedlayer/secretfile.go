@@ -27,6 +27,15 @@ import (
 // hard-linked onto path, which refuses an existing path atomically and likewise
 // never follows a symlink at path. A non-nil error wraps fs.ErrExist when an
 // existing target is refused, and the temp is removed on every failure path.
+//
+// Two controls make the publish race-safe in a directory another user can
+// write to (no sticky bit): the final mode is set with fchmod on the temp's OWN
+// descriptor before that descriptor closes — a chmod by path would follow a
+// symlink swapped onto the temp name and put the published mode on some
+// unrelated file the attacker chose — and after the publish the file at path
+// must still be the very inode that was written (os.SameFile identity), so a
+// symlink or file swapped in between close and publish cannot publish someone
+// else's content under this call's success return.
 func writeSecretFile(path string, data []byte, mode fs.FileMode, force bool) error {
 	dir := filepath.Dir(path)
 	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp")
@@ -49,13 +58,23 @@ func writeSecretFile(path string, data []byte, mode fs.FileMode, force bool) err
 		_ = tmp.Close()
 		return fmt.Errorf("sync %s: %w", path, err)
 	}
+	if mode != 0o600 {
+		if err := tmp.Chmod(mode); err != nil {
+			_ = tmp.Close()
+			return fmt.Errorf("set mode of %s: %w", path, err)
+		}
+	}
+	// Identity of the inode everything below must end up publishing.
+	written, err := tmp.Stat()
+	if err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("identify temporary file %s: %w", tmpName, err)
+	}
 	if err := tmp.Close(); err != nil {
 		return fmt.Errorf("close %s: %w", path, err)
 	}
-	if mode != 0o600 {
-		if err := os.Chmod(tmpName, mode); err != nil {
-			return fmt.Errorf("set mode of %s: %w", path, err)
-		}
+	if publishTestHook != nil {
+		publishTestHook(tmpName, path)
 	}
 
 	if force {
@@ -63,7 +82,7 @@ func writeSecretFile(path string, data []byte, mode fs.FileMode, force bool) err
 			return fmt.Errorf("publish %s: %w", path, err)
 		}
 		published = true
-		return nil
+		return verifyPublishedIdentity(path, written)
 	}
 	if err := os.Link(tmpName, path); err != nil {
 		if errors.Is(err, fs.ErrExist) {
@@ -75,5 +94,28 @@ func writeSecretFile(path string, data []byte, mode fs.FileMode, force bool) err
 	if err := os.Remove(tmpName); err != nil {
 		return fmt.Errorf("remove temporary file %s: %w", tmpName, err)
 	}
+	return verifyPublishedIdentity(path, written)
+}
+
+// verifyPublishedIdentity checks that the file now living at path is the inode
+// that was written and fsynced above. A mismatch means the temp name or the
+// target was swapped between the close and the publish, so what reached path is
+// not what this call wrote — the publish REFUSES rather than report success on
+// an attacker's file.
+func verifyPublishedIdentity(path string, written os.FileInfo) error {
+	pub, err := os.Stat(path)
+	if err != nil {
+		return fmt.Errorf("publish %s: verify: %w", path, err)
+	}
+	if !os.SameFile(written, pub) {
+		return fmt.Errorf("publish %s: the published file is not the file that was written", path)
+	}
 	return nil
 }
+
+// publishTestHook, when non-nil, runs once per publish between closing the
+// temp and the publish primitive. Tests use it to stage the symlink-swap race
+// (swap the temp name behind the publish) deterministically, at the exact
+// window the fchmod and identity controls are there to close. Production
+// leaves it nil.
+var publishTestHook func(tmpName, path string)

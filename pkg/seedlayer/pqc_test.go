@@ -6,6 +6,8 @@ import (
 	"crypto/mlkem"
 	"crypto/sha512"
 	"encoding/hex"
+	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -342,6 +344,80 @@ func TestPQCKeygenRollbackOnPrivateFailure(t *testing.T) {
 	}
 	if _, statErr := os.Stat(public); !os.IsNotExist(statErr) {
 		t.Errorf("the public file created by the failed run was not rolled back: %v", statErr)
+	}
+}
+
+// TestPQCKeygenRefusesExistingWithoutForce pins that --force semantics reach
+// the publish itself: with Force unset, an existing target is refused
+// atomically at the link (wrapping fs.ErrExist and naming the path), both
+// files keep their bytes, and the same run with Force set replaces them.
+// The CLI pre-checks the paths, but the refusal must live in the publish so a
+// file created between the check and the publish is still refused. Mutations
+// named: passing literal true instead of cfg.Force to the two key publishes
+// turns the refusal assertions red; forcing only the public write leaves the
+// private-refusal subtest red.
+func TestPQCKeygenRefusesExistingWithoutForce(t *testing.T) {
+	dir := t.TempDir()
+	private := filepath.Join(dir, "server.private")
+	public := filepath.Join(dir, "server.public")
+	_, _, err := PQCKeygen(PQCConfig{PrivateKeyFile: private, PublicKeyFile: public})
+	if err != nil {
+		t.Fatalf("first PQCKeygen: %v", err)
+	}
+	beforePrivate, err := os.ReadFile(private)
+	if err != nil {
+		t.Fatal(err)
+	}
+	beforePublic, err := os.ReadFile(public)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Rerun without Force: refused at the publish, nothing moves.
+	_, _, err = PQCKeygen(PQCConfig{PrivateKeyFile: private, PublicKeyFile: public})
+	if err == nil {
+		t.Fatal("PQCKeygen replaced an existing keypair without Force")
+	}
+	if !errors.Is(err, fs.ErrExist) {
+		t.Errorf("refusal does not wrap fs.ErrExist: %v", err)
+	}
+	if !strings.Contains(err.Error(), public) {
+		t.Errorf("refusal does not name the existing public target %q: %v", public, err)
+	}
+	if got, err := os.ReadFile(private); err != nil || !bytes.Equal(got, beforePrivate) {
+		t.Errorf("the refused rerun changed the private key: %v", err)
+	}
+	if got, err := os.ReadFile(public); err != nil || !bytes.Equal(got, beforePublic) {
+		t.Errorf("the refused rerun changed the public key: %v", err)
+	}
+
+	// Only the private target exists: the public publishes fresh, then the
+	// private publish refuses and the fresh public file is rolled back.
+	privateOnly := filepath.Join(dir, "solo.private")
+	publicOnly := filepath.Join(dir, "solo.public")
+	if err := os.WriteFile(privateOnly, []byte("old private"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, _, err = PQCKeygen(PQCConfig{PrivateKeyFile: privateOnly, PublicKeyFile: publicOnly})
+	if err == nil || !errors.Is(err, fs.ErrExist) || !strings.Contains(err.Error(), privateOnly) {
+		t.Fatalf("private-target refusal = %v, want fs.ErrExist naming %q", err, privateOnly)
+	}
+	if _, err := os.Stat(publicOnly); !os.IsNotExist(err) {
+		t.Errorf("the rolled-back run left a fresh public file behind: %v", err)
+	}
+	if got, err := os.ReadFile(privateOnly); err != nil || string(got) != "old private" {
+		t.Errorf("the refused rerun changed the private target: %q (err %v)", got, err)
+	}
+
+	// Force replaces both.
+	if _, _, err := PQCKeygen(PQCConfig{PrivateKeyFile: private, PublicKeyFile: public, Force: true}); err != nil {
+		t.Fatalf("forced PQCKeygen: %v", err)
+	}
+	if got, err := os.ReadFile(public); err != nil || bytes.Equal(got, beforePublic) {
+		t.Errorf("the forced rerun did not replace the public key: %v", err)
+	}
+	if got, err := os.ReadFile(private); err != nil || bytes.Equal(got, beforePrivate) {
+		t.Errorf("the forced rerun did not replace the private key: %v", err)
 	}
 }
 

@@ -27,3 +27,16 @@ func sameFileIdentity(a, b os.FileInfo) bool {
 	bs, ok2 := b.Sys().(*syscall.Stat_t)
 	return ok1 && ok2 && as.Dev == bs.Dev && as.Ino == bs.Ino
 }
+
+// fileNlink reports the hard-link count of info's inode. A count above 1
+// means another name points at the same content, which the evidence-file
+// writer refuses to truncate or append through. info comes from an fstat on
+// unix, where the count is always present; the zero from a metadata shape
+// without Stat_t cannot occur on this platform.
+func fileNlink(info os.FileInfo) uint64 {
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		return 0
+	}
+	return uint64(st.Nlink)
+}
