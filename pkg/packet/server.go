@@ -71,6 +71,16 @@ type client struct {
 	// exit. retired latches that state for the producers.
 	admitMu sync.Mutex
 	retired atomic.Bool
+	// routeMu is the forwarding drain fence. A read pump holds its read side
+	// from the stop check through the commit (the peer queue push or the TUN
+	// write), so a forward that passed the check completes before Detach can
+	// release the address claim: Detach takes and releases the write side
+	// AFTER closing stop, which waits out every in-flight commit and then,
+	// together with the closed stop, admits no new one. No packet of this
+	// generation can therefore commit a route after its address has been
+	// reassigned to a newer generation. The lock is per-client, so the
+	// server-wide table lock is never held across stream or TUN I/O.
+	routeMu sync.RWMutex
 	// sent, recv, dropped and spoofed are the session's packet counters,
 	// read by Stats and the close line while the pumps update them. Typed
 	// atomics keep 64-bit access safe on 32-bit builds.
@@ -80,6 +90,9 @@ type client struct {
 	spoofed  atomic.Int64
 	stop     chan struct{} // closed to stop the pumps
 	detached atomic.Bool   // set once by Detach/Close
+	// active latches the first successful Activate (guarded by Server.mu):
+	// a session has exactly one pump set for its whole life.
+	active bool
 
 	// spoofLogged latches the one operator-log line per session for
 	// source-address binding: the first spoofed uplink is reported, the rest
@@ -172,11 +185,19 @@ func (ss *ServerSession) Wait() { ss.cl.pumps.Wait() }
 // revokes the old reader's routing authority closes BEFORE the table claim
 // becomes reusable, so a reader paused mid-read sees its authority revoked
 // by the time the next generation can claim the address, and the read pump
-// refuses to route anything after stop.
+// refuses to route anything after stop. A pump preempted between its stop
+// check and its commit is closed by the drain fence: Detach acquires and
+// releases routeMu after closing stop and before dropping the claims, so it
+// returns only once every forward that had passed the stop check has
+// committed, and any forward starting after the fence sees the closed stop
+// and drops. No retired-generation packet can therefore reach the TUN or a
+// peer queue after the address has been reassigned.
 func (ss *ServerSession) Detach() {
 	c := ss.cl
 	if c.detached.CompareAndSwap(false, true) {
 		close(c.stop)
+		c.routeMu.Lock()
+		c.routeMu.Unlock()
 	}
 	c.end(nil)
 	ss.srv.evict(c)
@@ -312,7 +333,10 @@ func (s *Server) Register(clientID string, ip, ip6 netip.Addr, st *Stream) (*Ser
 
 // Activate starts the session's pumps over st and logs the register event.
 // It fails, leaving the session stopped, when the server has closed or the
-// reservation was already released or detached.
+// reservation was already released or detached. It also fails when the
+// session is already active: a session runs exactly one pump set, and a
+// second activation would replace the live stream and start a competing set,
+// so the caller must Dispose of the new stream itself instead.
 func (ss *ServerSession) Activate(st *Stream) error {
 	if st == nil {
 		return errors.New("packet: stream must not be nil")
@@ -326,7 +350,11 @@ func (ss *ServerSession) Activate(st *Stream) error {
 	if s.closed.Load() {
 		return errors.New("packet: server closed")
 	}
+	if c.active {
+		return errors.New("packet: session already activated")
+	}
 	c.st = st
+	c.active = true
 	c.pumps.Add(2)
 	s.wg.Add(3)
 	go c.readPump(s)
@@ -561,7 +589,8 @@ func (s *Server) push(c *client, pkt []byte) {
 	// Once the session's writer has retired its queue (detached, evicted, or
 	// drained closed), the queue nobody drains anymore: a packet pushed now
 	// is never delivered, so it counts as dropped, not as a server-side send
-	// into a queue with no reader.
+	// into a queue with no reader. Admission is never blocked behind the
+	// retired backlog's stream writes: retirement settles those off the lock.
 	c.admitMu.Lock()
 	defer c.admitMu.Unlock()
 	if c.retired.Load() {
@@ -632,12 +661,13 @@ func (c *client) assignedFor(pkt []byte) string {
 // assigned addresses is dropped as spoofed: counted per session, logged
 // once.
 //
-// Routing authority is bounded two ways: the pump stops routing at
-// once once the session is stopped (Detach closes stop before releasing the
-// claim, so a reader paused mid-read is quiesced by the time the address is
-// reusable), and an uplink additionally re-validates that this session still
-// holds its table claim before the packet reaches the TUN — comparing the
-// packet's source to this object's own immutable address is not ownership.
+// Routing authority is bounded two ways: the stop check and the commit run
+// under the read side of the route lock (route), so Detach's fence
+// quiesces a pump that was preempted between them — a reader paused
+// mid-read or mid-commit is done routing by the time the claim is released —
+// and an uplink additionally re-validates that this session still holds its
+// table claim before the packet reaches the TUN — comparing the packet's
+// source to this object's own immutable address is not ownership.
 func (c *client) readPump(s *Server) {
 	defer s.wg.Done()
 	defer c.pumps.Done()
@@ -657,53 +687,78 @@ func (c *client) readPump(s *Server) {
 		// Stop revokes routing authority before the claim becomes
 		// reusable. The packet just consumed from the stream still gets its
 		// disposition (a drop) on the way out.
-		select {
-		case <-c.stop:
-			c.dropped.Add(1)
+		if !c.route(s, pkt) {
 			return
-		default:
-		}
-		other, isIP := s.destClient(pkt)
-		if !isIP {
-			c.dropped.Add(1)
-			continue
-		}
-		// Source-address binding: drop a packet that claims an address the
-		// session was not assigned, count it, and warn the operator exactly
-		// once per session. The counter reaches the session's close line.
-		if src, bound := c.sourceBinding(pkt); !bound {
-			c.spoofed.Add(1)
-			if !c.spoofLogged.Swap(true) && s.onSpoofed != nil {
-				s.onSpoofed(c.id, src.String(), c.assignedFor(pkt))
-			}
-			continue
-		}
-		if other != nil && other != c {
-			// Forward through the destination's bounded queue,
-			// exactly like the TUN path, instead of writing into its stream from
-			// inside this pump. A direct WritePacket takes the peer's stream
-			// lock and, with the default write timeout of 0, never returns while
-			// that peer's socket window is full — so one client that stops
-			// reading parked every peer that sends to it (and the parked victim
-			// could then itself be evicted as idle). The queue is bounded: a peer
-			// that cannot keep up loses packets (its own Dropped++) instead of
-			// stalling the sender, and its writePump stays the single writer on
-			// its stream, so the delivery still counts in its Sent.
-			s.push(other, pkt)
-			continue
-		}
-		// Own address or unroutable (either family): uplink to the TUN — but
-		// only while this session still owns its claim. A session detached and
-		// superseded by a newer generation must not keep injecting packets
-		// that carry the new generation's address onto the host network.
-		if !s.owns(c) {
-			c.dropped.Add(1)
-			continue
-		}
-		if _, err := s.tunRW.Write(pkt); err != nil {
-			c.dropped.Add(1)
 		}
 	}
+}
+
+// route commits one packet consumed from the session's stream. The stop
+// check and the commit (the peer's queue push or the TUN write) happen under
+// the read side of routeMu, which is what makes Detach's acquire/release of
+// the write side a drain fence: a forward that passed the check commits
+// before Detach proceeds, and a forward that starts after the fence sees the
+// closed stop and drops the packet instead. It returns false when the
+// session was stopped (the packet is counted as a drop and the pump exits).
+// The spoof operator callback deliberately runs only after the route lock is
+// released, so a blocked log sink can never hold the fence.
+func (c *client) route(s *Server, pkt []byte) (keepGoing bool) {
+	var spoofNote bool
+	var spoofSrc, spoofAssigned string
+	defer func() {
+		if spoofNote && s.onSpoofed != nil {
+			s.onSpoofed(c.id, spoofSrc, spoofAssigned)
+		}
+	}()
+	c.routeMu.RLock()
+	defer c.routeMu.RUnlock()
+	select {
+	case <-c.stop:
+		c.dropped.Add(1)
+		return false
+	default:
+	}
+	other, isIP := s.destClient(pkt)
+	if !isIP {
+		c.dropped.Add(1)
+		return true
+	}
+	// Source-address binding: drop a packet that claims an address the
+	// session was not assigned, count it, and warn the operator exactly
+	// once per session. The counter reaches the session's close line.
+	if src, bound := c.sourceBinding(pkt); !bound {
+		c.spoofed.Add(1)
+		if !c.spoofLogged.Swap(true) {
+			spoofSrc, spoofAssigned, spoofNote = src.String(), c.assignedFor(pkt), true
+		}
+		return true
+	}
+	if other != nil && other != c {
+		// Forward through the destination's bounded queue,
+		// exactly like the TUN path, instead of writing into its stream from
+		// inside this pump. A direct WritePacket takes the peer's stream
+		// lock and, with the default write timeout of 0, never returns while
+		// that peer's socket window is full — so one client that stops
+		// reading parked every peer that sends to it (and the parked victim
+		// could then itself be evicted as idle). The queue is bounded: a peer
+		// that cannot keep up loses packets (its own Dropped++) instead of
+		// stalling the sender, and its writePump stays the single writer on
+		// its stream, so the delivery still counts in its Sent.
+		s.push(other, pkt)
+		return true
+	}
+	// Own address or unroutable (either family): uplink to the TUN — but
+	// only while this session still owns its claim. A session detached and
+	// superseded by a newer generation must not keep injecting packets
+	// that carry the new generation's address onto the host network.
+	if !s.owns(c) {
+		c.dropped.Add(1)
+		return true
+	}
+	if _, err := s.tunRW.Write(pkt); err != nil {
+		c.dropped.Add(1)
+	}
+	return true
 }
 
 // writePump drains the client's queue to its stream (single writer per stream)
@@ -723,14 +778,14 @@ func (c *client) writePump(s *Server) {
 	for {
 		select {
 		case <-c.stop:
-			c.retire(s)
+			c.retire()
 			return
 		case pkt := <-c.queue:
 			if err := c.st.WritePacket(pkt); err != nil {
 				c.dropped.Add(1)
 				if !errors.Is(err, ErrTooLarge) && !errors.Is(err, ErrEmpty) {
 					c.end(err)
-					c.retire(s)
+					c.retire()
 					return
 				}
 			} else {
@@ -740,46 +795,56 @@ func (c *client) writePump(s *Server) {
 	}
 }
 
-// retire settles the send queue exactly once: it blocks further admissions
-// (push holds the same mutex across its admission decision and its enqueue),
-// then drains everything already queued so every accepted push ends as a send
-// or a drop — never as a packet counted into a queue nobody reads. It runs
-// from writePump's exit paths only, so once the pump has returned the
-// session's counters are final.
-func (c *client) retire(s *Server) {
+// retire settles the send queue exactly once: it latches retirement
+// (push holds the same mutex across its admission decision and its enqueue)
+// and detaches the whole finite backlog — at most the configured queue size
+// of packets — under that mutex, then releases it BEFORE touching the
+// stream. Settling the backlog off the lock is what keeps a stalled peer
+// from freezing the server: a blocking stream write must never hold the
+// admission lock, or every producer routing to this client (above all the
+// single shared TUN read goroutine) parks behind it and every client's
+// downlink stalls. Blocking admission therefore ends at the latch: every
+// push accepted before retirement is in the backlog and gets a disposition
+// in settle; every push after it sees the retired latch and counts its own
+// drop. It runs from writePump's exit paths only, so once the pump has
+// returned the session's counters are final.
+func (c *client) retire() {
 	c.admitMu.Lock()
-	defer c.admitMu.Unlock()
 	c.retired.Store(true)
-	c.drain(s)
-}
-
-// drain settles every remaining queued packet, one at a time, until the queue
-// is empty: each packet gets exactly one disposition (a delivered send or a
-// counted drop) — the close line's conservation guarantee. Once a
-// write fails terminally (not a packet-local validation drop) the downlink is
-// dead, so the rest are counted as drops without further attempts: a dead
-// peer must neither strand packets behind it nor block the pump on writes
-// nobody will ever read.
-func (c *client) drain(s *Server) {
-	dead := false
+	backlog := make([][]byte, 0, len(c.queue))
 	for {
 		select {
 		case pkt := <-c.queue:
-			if dead {
-				c.dropped.Add(1)
-				continue
-			}
-			if err := c.st.WritePacket(pkt); err != nil {
-				c.dropped.Add(1)
-				if !errors.Is(err, ErrTooLarge) && !errors.Is(err, ErrEmpty) {
-					c.end(err)
-					dead = true
-				}
-			} else {
-				c.sent.Add(1)
-			}
+			backlog = append(backlog, pkt)
 		default:
+			c.admitMu.Unlock()
+			c.settle(backlog)
 			return
+		}
+	}
+}
+
+// settle gives every packet of the retired backlog exactly one disposition
+// (a delivered send or a counted drop) — the close line's conservation
+// guarantee. Once a write fails terminally (not a packet-local validation
+// drop) the downlink is dead, so the rest are counted as drops without
+// further attempts: a dead peer must neither strand packets behind it nor
+// block the pump on writes nobody will ever read.
+func (c *client) settle(backlog [][]byte) {
+	dead := false
+	for _, pkt := range backlog {
+		if dead {
+			c.dropped.Add(1)
+			continue
+		}
+		if err := c.st.WritePacket(pkt); err != nil {
+			c.dropped.Add(1)
+			if !errors.Is(err, ErrTooLarge) && !errors.Is(err, ErrEmpty) {
+				c.end(err)
+				dead = true
+			}
+		} else {
+			c.sent.Add(1)
 		}
 	}
 }

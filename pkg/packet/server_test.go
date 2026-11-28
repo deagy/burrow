@@ -1613,3 +1613,268 @@ func TestServerCloseReturnsTunCloseError(t *testing.T) {
 		t.Fatalf("Server.Close error = %v, want it to carry the TUN close failure", err)
 	}
 }
+
+// parkingTUN is a fakeTUN whose every Write parks inside the device: the
+// attempt announces itself on parked, then the write waits for one release
+// token. It is the in-flight-TUN-commit shape the forwarding fence pins.
+type parkingTUN struct {
+	*fakeTUN
+	parked  chan struct{}
+	release chan struct{}
+}
+
+func newParkingTUN() *parkingTUN {
+	return &parkingTUN{
+		fakeTUN: newFakeTUN(),
+		parked:  make(chan struct{}, 16),
+		release: make(chan struct{}),
+	}
+}
+
+func (p *parkingTUN) Write(b []byte) (int, error) {
+	p.parked <- struct{}{}
+	<-p.release
+	return p.fakeTUN.Write(b)
+}
+
+// TestDetachFencesInFlightForward pins the forwarding drain fence: Detach
+// must not release the address claim while a forward that passed the stop
+// check has not committed. The pump is parked inside the TUN write (the
+// commit point), Detach runs concurrently, and the mutation this test names
+// is the missing routeMu acquire/release in Detach — without the fence
+// Detach returns immediately, the claim is handed to a new generation, and
+// the old generation's packet commits after the reassignment.
+func TestDetachFencesInFlightForward(t *testing.T) {
+	dev := newParkingTUN()
+	srv := NewServer(dev, ServerOptions{})
+	defer func() { _ = srv.Close() }()
+	// Free any write still parked when the test ends — registered after the
+	// Close defer so it runs first: a mutation that fails before the release
+	// token is handed out then fails fast instead of hanging the pumps and
+	// the server close.
+	defer close(dev.release)
+
+	ipA := mustIP("10.99.0.2")
+	cliA, srvA := net.Pipe()
+	defer func() { _ = cliA.Close() }()
+	a, err := srv.Register("alice", ipA, netip.Addr{}, NewStream(srvA))
+	if err != nil {
+		t.Fatalf("register alice: %v", err)
+	}
+
+	// Uplink frame (own source, unroutable dest): the commit is the TUN
+	// write, so park the pump there.
+	waitPacket(t, NewStream(cliA), mkPktSrc(ipA, mustIP("10.99.0.9")))
+	select {
+	case <-dev.parked:
+	case <-time.After(5 * time.Second):
+		t.Fatal("alice's pump never reached the TUN write")
+	}
+
+	detached := make(chan struct{})
+	go func() {
+		a.Detach()
+		close(detached)
+	}()
+	select {
+	case <-detached:
+		t.Fatal("Detach released the claim while an in-flight forward had not committed (no drain fence)")
+	case <-time.After(200 * time.Millisecond):
+	}
+
+	// The commit completes, and only then does the fence let Detach proceed.
+	dev.release <- struct{}{}
+	select {
+	case <-detached:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Detach never returned after the in-flight forward committed")
+	}
+	if got := dev.readPacket(t); !bytes.Equal(got, mkPktSrc(ipA, mustIP("10.99.0.9"))) {
+		t.Fatalf("committed packet = %v, want the pre-fence uplink", got)
+	}
+
+	// The claim became reusable only after the fence: a new generation takes
+	// the same address.
+	a2, err := srv.Reserve("alice2", ipA, netip.Addr{})
+	if err != nil {
+		t.Fatalf("re-reserve after the fenced detach: %v", err)
+	}
+	a2.Release()
+
+	// The retired generation never commits again: its next packet drops.
+	waitPacket(t, NewStream(cliA), mkPktSrc(ipA, mustIP("10.99.0.9")))
+	poll(t, func() bool { return a.Stats().Dropped >= 1 })
+	select {
+	case pkt := <-dev.toOS:
+		t.Fatalf("retired generation committed %v after the address was reassigned", pkt)
+	case <-time.After(200 * time.Millisecond):
+	}
+}
+
+// perWriteBlocker is a net.Conn wrapper that parks EVERY Write inside the
+// connection: the attempt announces itself on attempts, then the write waits
+// for one release token from the test. fail makes every later write return
+// err (sticky, like the tunnel Conn's write failures), so a test can force a
+// terminal downlink failure at the exact packet parked there.
+type perWriteBlocker struct {
+	net.Conn
+	attempts chan struct{}
+	release  chan struct{}
+	mu       sync.Mutex
+	err      error
+}
+
+func newPerWriteBlocker(c net.Conn) *perWriteBlocker {
+	// Both channels are buffered so a test that hands out more tokens than
+	// the (dead-path shortened) write sequence ever collects cannot block
+	// the test itself; ordering still comes from the attempts announcements.
+	return &perWriteBlocker{Conn: c, attempts: make(chan struct{}, 16), release: make(chan struct{}, 16)}
+}
+
+func (p *perWriteBlocker) Write(b []byte) (int, error) {
+	p.attempts <- struct{}{}
+	<-p.release
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.err != nil {
+		return 0, p.err
+	}
+	return p.Conn.Write(b)
+}
+
+func (p *perWriteBlocker) fail(err error) {
+	p.mu.Lock()
+	p.err = err
+	p.mu.Unlock()
+}
+
+// TestRetireSettlesBacklogOffAdmissionLock pins that queue retirement
+// performs no stream I/O under the admission lock: retirement latches the
+// queue and detaches the finite backlog under the lock, and the backlog's
+// (blocking) writes happen after it is released, so a producer routing to
+// the retiring client is admitted or refused immediately instead of parking
+// behind a write to a peer nobody reads. The mutation this test names is
+// holding admitMu across the backlog writes (the lock-holding drain): the
+// push below then blocks until the test frees the parked write, stalling
+// the shared TUN read goroutine and with it every client's downlink.
+func TestRetireSettlesBacklogOffAdmissionLock(t *testing.T) {
+	dev := newFakeTUN()
+	srv := NewServer(dev, ServerOptions{})
+	defer func() { _ = srv.Close() }()
+
+	ipB := mustIP("10.99.0.3")
+	cliB, srvB := net.Pipe()
+	defer func() { _ = cliB.Close() }()
+	pw := newPerWriteBlocker(srvB)
+	// Release any parked write if the test fails before handing out its
+	// tokens: a mutation must fail fast, not hang the pumps.
+	defer close(pw.release)
+	drainStream(NewStream(cliB))
+	b, err := srv.Register("bob", ipB, netip.Addr{}, NewStream(pw))
+	if err != nil {
+		t.Fatalf("register bob: %v", err)
+	}
+
+	// Three packets route onto bob's queue; the write pump takes the first
+	// and parks inside the stream write, leaving two queued.
+	for i := 0; i < 3; i++ {
+		dev.inject(mkPkt(ipB))
+	}
+	select {
+	case <-pw.attempts:
+	case <-time.After(5 * time.Second):
+		t.Fatal("bob's write pump never took the first queued packet")
+	}
+
+	// A terminal write failure on that packet forces the retirement path
+	// with two packets still queued; retirement parks on the backlog's
+	// first stream write.
+	werr := errors.New("injected terminal write failure")
+	pw.fail(werr)
+	pw.release <- struct{}{}
+	select {
+	case <-pw.attempts:
+	case <-time.After(5 * time.Second):
+		t.Fatal("retirement never attempted the first backlog packet")
+	}
+
+	// Admission while retirement is parked inside a stream write: it must
+	// be refused on the spot, not wait behind the write.
+	droppedBefore := b.Stats().Dropped
+	pushed := make(chan struct{})
+	go func() {
+		srv.push(b.cl, mkPkt(ipB))
+		close(pushed)
+	}()
+	select {
+	case <-pushed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("queue admission blocked behind a stream write issued by queue retirement (I/O under the admission lock)")
+	}
+	if got := b.Stats().Dropped; got != droppedBefore+1 {
+		t.Fatalf("dropped = %d, want the refused push to count its own drop immediately", got)
+	}
+
+	// Free the parked backlog writes (both fail on the sticky error): every
+	// push ever issued must still have reached exactly one disposition.
+	pw.release <- struct{}{}
+	pw.release <- struct{}{}
+	_ = cliB.Close()
+	b.Wait()
+	if st := b.Stats(); st.Sent+st.Dropped != 4 {
+		t.Fatalf("sent=%d dropped=%d, want 4 dispositions for the 4 pushes issued", st.Sent, st.Dropped)
+	}
+}
+
+// TestActivateTwiceRefused pins the activation state guard: Activate on an
+// already-active session errors instead of replacing the live stream and
+// starting a competing pump set. The mutation this test names is deleting
+// the active check — the second Activate then returns nil, the register
+// event fires twice, and two pump sets race over the same session.
+func TestActivateTwiceRefused(t *testing.T) {
+	dev := newFakeTUN()
+	var mu sync.Mutex
+	var events []string
+	srv := NewServer(dev, ServerOptions{Log: func(event string, kv ...any) {
+		mu.Lock()
+		events = append(events, event)
+		mu.Unlock()
+	}})
+	defer func() { _ = srv.Close() }()
+
+	ip := mustIP("10.99.0.2")
+	cli1, srv1 := net.Pipe()
+	defer func() { _ = cli1.Close() }()
+	cli2, srv2 := net.Pipe()
+	defer func() { _ = cli2.Close() }()
+
+	ss, err := srv.Reserve("alice", ip, netip.Addr{})
+	if err != nil {
+		t.Fatalf("reserve: %v", err)
+	}
+	if err := ss.Activate(NewStream(srv1)); err != nil {
+		t.Fatalf("activate: %v", err)
+	}
+	if err := ss.Activate(NewStream(srv2)); err == nil {
+		t.Fatal("second Activate on an active session returned nil; want refusal")
+	}
+
+	// The first pump set still owns the session alone: traffic forwards
+	// once and only once, and exactly one register event ever fired.
+	waitPacket(t, NewStream(cli1), mkPktSrc(ip, ip))
+	if got := dev.readPacket(t); !bytes.Equal(got, mkPktSrc(ip, ip)) {
+		t.Fatalf("uplink packet = %v, want the forwarded frame", got)
+	}
+	time.Sleep(100 * time.Millisecond)
+	mu.Lock()
+	n := 0
+	for _, e := range events {
+		if e == "register" {
+			n++
+		}
+	}
+	mu.Unlock()
+	if n != 1 {
+		t.Fatalf("register events = %d, want exactly 1 (no competing pump set)", n)
+	}
+}

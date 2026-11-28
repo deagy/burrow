@@ -154,17 +154,20 @@ func ringEvictReason(ring *auth.KeyRing, client string, authKey []byte) string {
 // already sees this hook. No reload can slip between the two observations
 // unobserved.
 //
-// The reload pass moves its decision+dispatch BEFORE the swap, which
-// reopens one interleave: a session that registers just before the pass
-// scans, then snapshots while the swap is still in flight, would read the old
-// generation and be judged retained although its (id,key) pair has just been
-// revoked. The gen check closes it: the snapshot is wrapped in a read-gen /
-// snapshot / re-read-gen loop, and a gen change means a swap landed across the
-// decision so it is re-taken against the generation the daemon actually
-// serves now. A non-empty reason means the session was evicted through the
-// same primitive the reload pass uses (reason first, then cancel, then the
-// dispatched transport release), and the session's ordinary handshake-failure
-// path writes its state=evicted close line naming the reason.
+// The two observations compose with the reload's fenced window: reloadKeyRing
+// holds evictMu from the eviction scan through the holder swap and the
+// generation bump, so a session that completes auth while the reload holds
+// the lock registers only AFTER the swap has landed — its snapshot here then
+// necessarily describes the generation the daemon serves now, and a revoked
+// (id,key) pair is refused on the spot instead of slipping between the scan
+// and the swap. The gen check is kept for the remaining interleaving: a
+// second reload landing across the snapshot itself changes the generation
+// under the loop, which re-takes the snapshot against the generation the
+// daemon actually serves. A non-empty reason means the session was evicted
+// through the same primitive the reload pass uses (reason first, then cancel,
+// then the dispatched transport release), and the session's ordinary
+// handshake-failure path writes its state=evicted close line naming the
+// reason.
 func (r *daemonRunner) recheckRingAfterRegister(id, client string, authKey []byte) string {
 	var reason string
 	for {
@@ -215,19 +218,33 @@ type pendingEviction struct {
 	reason string
 }
 
-// decideEvictions is the decision phase of the eviction pass: it scans every
-// registered session's authenticated (id, key) pair against newRing and
-// RECORDS each victim's reason, returning the victims in id order (the sort
-// fixes the dispatch order, so a multi-victim reload dispatches
-// deterministically). Recording the reasons IS the dispatch decision: the
-// reload path runs this before publishing the new ring, so the SHA the status
-// document advertises is never ahead of the revocation it implies.
-// Cancels and closes happen only in dispatchEvictions.
+// decideEvictions is the decision phase in its locked form (direct callers
+// like tests and single-pass evictors): it takes evictMu, runs the scan, and
+// releases. The reload path does NOT use it — reloadKeyRing holds evictMu
+// across the scan AND the holder swap, which is what closes the late-
+// registration window.
 func (r *daemonRunner) decideEvictions(newRing *auth.KeyRing) []pendingEviction {
 	if newRing == nil {
 		return nil
 	}
 	r.evictMu.Lock()
+	victims := r.scanEvictions(newRing)
+	r.evictMu.Unlock()
+	return victims
+}
+
+// scanEvictions is the decision phase itself: it scans every registered
+// session's authenticated (id, key) pair against newRing and RECORDS each
+// victim's reason, returning the victims in id order (the sort fixes the
+// dispatch order, so a multi-victim reload dispatches deterministically).
+// The caller must hold evictMu. Recording the reasons IS the dispatch
+// decision: the reload path runs this before publishing the new ring, so the
+// SHA the status document advertises is never ahead of the revocation it
+// implies. Cancels and closes happen only in dispatchEvictions.
+func (r *daemonRunner) scanEvictions(newRing *auth.KeyRing) []pendingEviction {
+	if newRing == nil {
+		return nil
+	}
 	var victims []pendingEviction
 	for id, e := range r.evictables {
 		if reason := ringEvictReason(newRing, e.client, e.authKey); reason != "" {
@@ -235,7 +252,6 @@ func (r *daemonRunner) decideEvictions(newRing *auth.KeyRing) []pendingEviction 
 			victims = append(victims, pendingEviction{id: id, hook: e, reason: reason})
 		}
 	}
-	r.evictMu.Unlock()
 	sort.Slice(victims, func(i, j int) bool { return victims[i].id < victims[j].id })
 	return victims
 }

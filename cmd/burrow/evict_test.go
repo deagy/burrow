@@ -603,3 +603,91 @@ func TestEvictRotationAndRecheckReasons(t *testing.T) {
 		t.Error("re-check evictions did not cancel their hooks")
 	}
 }
+
+// installReloadSwapHook wires the reload-window seam (keyring_holder.go) for
+// one test and restores the previous value on cleanup. Tests that install it
+// call reloadKeyRing directly from the test goroutine, so the hook variable
+// itself has a single accessing goroutine.
+func installReloadSwapHook(t *testing.T, hook func()) {
+	t.Helper()
+	prev := reloadSwapHook
+	reloadSwapHook = hook
+	t.Cleanup(func() { reloadSwapHook = prev })
+}
+
+// TestEvictReloadLateRegistrationEvicted is the reload-window proof on the
+// stdio plane: a session that authenticated on the previous ring completes
+// its registration exactly between the eviction scan and the holder swap.
+// The registration must park on the registry lock until the swap and the
+// generation bump have landed, so the session's own live-ring re-check
+// judges it against the ring the daemon actually serves: a removed id
+// evicts from the re-check, with the pinned reason=key removed from ring
+// value, its cancel hook fires, and its transport is released. The mutation
+// this test names is the unfenced reload order — releasing the registry lock
+// before the swap: the session then registers while the swap is still in
+// flight, snapshots the OLD ring with an unchanged generation, judges itself
+// retained, and BOTH eviction passes skip it forever (a revoked stdio
+// session that runs until it ends itself).
+func TestEvictReloadLateRegistrationEvicted(t *testing.T) {
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice") // removed by the reload
+	bob := makeTestIdentity(t, dir, "bob")     // the retained control
+	clients := filepath.Join(dir, "clients.json")
+	writeClientsFile(t, clients, alice, bob)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	r := handWiredRunner(t, ctx, clients)
+
+	// The late session: its conns-seam transport is tracked from accept, so
+	// the eviction's dispatched force-close reaches it the moment it
+	// registers and is judged.
+	lateCancel := &cancelFlag{fired: make(chan struct{})}
+	lateConn := &fastCloser{}
+	r.track("late", lateConn)
+
+	verdict := make(chan string, 1) // the late session's re-check return value
+	early := make(chan string, 1)   // ...if the hook itself already saw it
+	installReloadSwapHook(t, func() {
+		// Fire inside the scan→swap window: the session registers (or must
+		// block trying) and re-checks exactly where the race used to land.
+		go func() {
+			r.trackEvictable("late", "alice", identityPub(t, alice), lateCancel.cancel)
+			verdict <- r.recheckRingAfterRegister("late", "alice", identityPub(t, alice))
+		}()
+		select {
+		case got := <-verdict:
+			// The unfenced order: the session judged itself before the swap
+			// ever landed — against the ring it is already revoked from.
+			early <- got
+		case <-time.After(250 * time.Millisecond):
+			// The fenced order: the registration is parked until the swap
+			// and the generation bump are done, so no verdict exists yet.
+		}
+	})
+
+	// The operator drops alice; bob stays.
+	writeClientsFile(t, clients, bob)
+	r.reloadKeyRing()
+
+	// Exactly one channel carries the verdict: whichever observed it first.
+	var reason string
+	select {
+	case reason = <-verdict:
+	case reason = <-early:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the late-registering session never received its re-check verdict")
+	}
+	if reason != "key removed from ring" {
+		t.Fatalf("late-session re-check verdict = %q, want the pinned reason; %q means it escaped both the eviction scan and the swap-fenced re-check", reason, reason)
+	}
+	if got := r.evictReason("late"); got != "key removed from ring" {
+		t.Errorf("recorded close reason = %q, want the pinned eviction reason the close line names", got)
+	}
+	if !lateCancel.firedNow() {
+		t.Error("the late session's cancel hook never fired")
+	}
+	waitFor(t, time.Second, "the late session's dispatched transport close", func() bool {
+		return lateConn.count() > 0
+	})
+}

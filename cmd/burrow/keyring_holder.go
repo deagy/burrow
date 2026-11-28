@@ -127,17 +127,41 @@ func (r *daemonRunner) reloadKeyRing() {
 	// decided. With the decision recorded before the swap, the new SHA is
 	// never visible while its eviction pass is still undecided; and the swap
 	// + dispatch precede every write, so a wedged sink can delay a log line
-	// but never revocation. The gen bump rides the swap: a session's live-ring
-	// recheck (evict.go) retries when a swap lands across its snapshot, which
-	// is the window the old swap-first order used to close by itself.
-	victims := r.decideEvictions(newRing)
+	// but never revocation.
+	//
+	// The scan, the swap, and the generation bump run as ONE evictMu critical
+	// section, which is what closes the late-registration window: a session
+	// that authenticates against the previous generation while the reload
+	// holds the lock parks in trackEvictable and registers only AFTER the
+	// swap has landed, so its own live-ring re-check (evict.go) necessarily
+	// judges against the ring the daemon now serves — a revoked pair cannot
+	// register between the scan and the swap and then judge itself retained
+	// against the old one. The re-check's generation loop still guards a
+	// reload landing across the snapshot itself. Dispatch and the log line
+	// stay OUTSIDE the critical section: a backpressured victim's close and
+	// a wedged sink must never park evictMu, or they would also stall
+	// (un)registration for every other session.
+	r.evictMu.Lock()
+	victims := r.scanEvictions(newRing)
+	if reloadSwapHook != nil {
+		reloadSwapHook()
+	}
 	r.keyRing.replace(newRing, path, newSHA)
 	r.reloadGen.Add(1)
+	r.evictMu.Unlock()
 	r.dispatchEvictions(victims)
 	// The log line is pinned as sha256=%x over the raw accepted bytes; the
 	// holder's hex string is the same 64 lowercase hex characters.
 	r.logf("daemon keyring reloaded path=%s clients=%d sha256=%s\n", path, len(newRing.IDs()), newSHA)
 }
+
+// reloadSwapHook is the test seam for the reload window: when non-nil it
+// runs inside reloadKeyRing after the eviction scan and before the holder
+// swap, UNDER evictMu, so a registration attempted from the hook provably
+// lands inside that window and must block until the swap and the generation
+// bump have completed. Production leaves it nil; tests install and restore
+// it around a direct reloadKeyRing call.
+var reloadSwapHook func()
 
 // signalWatcher is the seam the daemon-mode SIGHUP wiring installs through.
 // Keeping it an interface lets a test drive the full watcher loop (install,
