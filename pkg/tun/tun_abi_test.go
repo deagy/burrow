@@ -66,6 +66,59 @@ func TestAbiTunsetiff(t *testing.T) {
 	}
 }
 
+// TestAbiTungetiff pins the TUNGETIFF request number to the kernel's per-arch
+// uapi value (verified against golang.org/x/sys/unix zerrors_linux_<arch>.go).
+// Z7 reads the interface identity back from the descriptor with this ioctl, so a
+// wrong value is an ENOTTY at open on that arch — it would turn every Open into
+// a fail-closed error on ppc64le/MIPS if the asm-generic value leaked in there.
+func TestAbiTungetiff(t *testing.T) {
+	// Oracle: kernel uapi, not the implementation under test.
+	want := map[string]uint32{
+		"386":      0x800454d2, // asm-generic _IOR('T', 210, unsigned int)
+		"amd64":    0x800454d2,
+		"arm":      0x800454d2,
+		"arm64":    0x800454d2,
+		"riscv64":  0x800454d2,
+		"s390x":    0x800454d2,
+		"loong64":  0x800454d2,
+		"ppc64":    0x400454d2, // reversed ioctl direction polarity
+		"ppc64le":  0x400454d2,
+		"mips":     0x400454d2,
+		"mipsle":   0x400454d2,
+		"mips64":   0x400454d2,
+		"mips64le": 0x400454d2,
+	}[runtime.GOARCH]
+	if want == 0 {
+		t.Skipf("no uapi oracle recorded for GOARCH=%s", runtime.GOARCH)
+	}
+	if got := uint32(TUNGETIFF); got != want {
+		t.Errorf("TUNGETIFF = %#08x on %s, kernel uapi says %#08x", got, runtime.GOARCH, want)
+	}
+
+	// Arch-independent field invariants of the _IOC encoding: request 210
+	// ('T'-typed, unsigned-int payload) sits in the same low 24 bits under both
+	// ioctl ABIs; only the direction field (bits 30-31) differs from TUNSETIFF.
+	tiff := uint32(TUNGETIFF)
+	if nr := tiff & 0xff; nr != 210 {
+		t.Errorf("TUNGETIFF nr = %d, want 210", nr)
+	}
+	if typ := (tiff >> 8) & 0xff; typ != uint32('T') {
+		t.Errorf("TUNGETIFF type = %#x, want %q", typ, 'T')
+	}
+	if sz := (tiff >> 16) & 0xfff; sz != 4 {
+		t.Errorf("TUNGETIFF size field = %d, want 4 (unsigned int)", sz)
+	}
+	if dir := (tiff >> 30) & 0x3; dir == 0 {
+		t.Errorf("TUNGETIFF direction field = 0, want a non-zero encoding (ioctl is _IOC_READ)")
+	}
+	// TUNGETIFF is the read twin of TUNSETIFF: same 'T' type and request space,
+	// distinct request numbers (202 write, 210 read), so a copy-paste that
+	// collided them is caught here.
+	if uint32(TUNGETIFF)&0xffffff == uint32(TUNSETIFF)&0xffffff {
+		t.Errorf("TUNGETIFF and TUNSETIFF share request number %#x", uint32(TUNSETIFF)&0xffffff)
+	}
+}
+
 // TestAbiNetlinkNameRequestNativeOrder pins the RTM_DELLINK-by-name
 // datagram against explicit LE and BE goldens. The builder must emit HOST
 // byte order (the netlink ABI); the historic LE-only encoding was wrong on

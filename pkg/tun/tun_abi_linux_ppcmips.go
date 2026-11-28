@@ -11,3 +11,13 @@ package tun
 // 0x800454ca in zerrors_linux_ppc64{,le}.go and all four zerrors_linux_mips*
 // files.
 const TUNSETIFF = 0x800454ca
+
+// TUNGETIFF on the powerpc and MIPS ioctl ABI: the read direction encodes at
+// the opposite polarity from asm-generic (there _IOC_READ is 1, not 2), so the
+// same _IOR('T', 210, unsigned int) request lands at
+// (1<<30)|(4<<16)|('T'<<8)|210 = 0x400454d2. Using the asm-generic value here
+// fails with ENOTTY, exactly as the historic single-constant TUNSETIFF did.
+// Kernel source of truth: arch/{powerpc,mips}/include/uapi/asm/ioctls.h with
+// their if_tun.h; mirrored by golang.org/x/sys/unix in
+// zerrors_linux_ppc64{,le}.go and all four zerrors_linux_mips* files.
+const TUNGETIFF = 0x400454d2

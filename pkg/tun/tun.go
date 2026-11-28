@@ -41,20 +41,22 @@ var ErrShortBuffer = errors.New("tun: buffer too short")
 // never race an in-flight syscall onto a recycled fd number; a blocked read
 // wakes the moment Close runs. The non-Linux stub never sets file.
 //
-// The Linux device also carries the link identity captured at open (ifindex,
-// so Close deletes the interface it opened and not a same-name replacement),
-// the stop-IO flag, and the descriptor StopIO keeps as the interface's
-// reference until Close destroys the link.
+// The Linux device also carries the link identity captured from the descriptor
+// at open (ifindex, so Close deletes by index the interface it opened and never
+// a same-name replacement), the stop-IO flag, and the descriptor StopIO keeps
+// as the interface's reference until Close destroys the link.
 type Device struct {
 	file   *os.File
 	name   string
 	closed bool
 	mu     sync.Mutex
 
-	// ifindex is the interface index of the link this device opened, or 0
-	// when the identity lookup failed. Close deletes by index when it is
-	// known; only then can a link that was deleted and recreated under the
-	// same name meanwhile survive the close of this handle.
+	// ifindex is the interface index of the link this device opened, read back
+	// from the descriptor (TUNGETIFF then SIOCGIFINDEX) at open. A live Linux
+	// device always has a positive index: open fails closed rather than return
+	// a handle with no identity. Close deletes ONLY by this index, so a link
+	// deleted and recreated (or renamed) under the same name meanwhile can
+	// never be destroyed by this handle.
 	ifindex int
 	// ioStopped marks the half-torn state between StopIO and Close: the fd
 	// the pumps block on is gone, the interface is held by keeper.

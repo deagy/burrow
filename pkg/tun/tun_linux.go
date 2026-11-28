@@ -35,9 +35,28 @@ type tunIfreq struct {
 	pad     [46 - ifnamsiz - 2 - 2]byte
 }
 
-// open creates a TUN interface named name with IFF_TUN | IFF_NO_PI. Without
-// CAP_NET_ADMIN the TUNSETIFF ioctl returns EPERM, which Open propagates so callers
-// (and tests) can skip the round trip.
+// open creates a TUN interface named name with IFF_TUN | IFF_NO_PI | IFF_TUN_EXCL
+// and binds the returned device to the link THIS open created, identified by the
+// descriptor — never by a later name lookup.
+//
+// IFF_TUN_EXCL makes the bind exclusive: TUNSETIFF CREATES the interface and
+// returns EBUSY if one of that name already exists, so this handle can never
+// attach to — and therefore never later destroy — a persistent or foreign
+// device (for example an operator's `ip tuntap add ... user svc`) that merely
+// shares the name. Without CAP_NET_ADMIN TUNSETIFF returns EPERM, which Open
+// propagates so callers (and tests) can skip the round trip.
+//
+// The link identity is taken from the descriptor. Right after the bind,
+// TUNGETIFF reads back the interface THIS fd is attached to — the kernel
+// (drivers/net/tun.c tun_get_iff) returns that link's current name and flags,
+// but NOT its index — and the descriptor-sourced name is resolved to an index
+// with SIOCGIFINDEX while this fd still exclusively holds the link. The index is
+// retained for the device's whole life and is the only thing Close deletes by.
+// If that identity cannot be established, the open fails closed: the fd is
+// closed and the error returned. A device kept with no identity could otherwise
+// only delete by name at teardown, which is the wrong-link hazard — a renamed or
+// recreated interface bearing our old name — that this whole path exists to
+// remove.
 //
 // The character device is opened O_CLOEXEC (no `ip`/hook child inherits the
 // plaintext packet device) and O_NONBLOCK, then wrapped in an *os.File so
@@ -51,29 +70,49 @@ func open(name string) (*Device, error) {
 	}
 	var req tunIfreq
 	copy(req.Name[:], name)
-	req.Flags = uint16(syscall.IFF_TUN | syscall.IFF_NO_PI)
+	req.Flags = uint16(syscall.IFF_TUN | syscall.IFF_NO_PI | syscall.IFF_TUN_EXCL)
 	if _, _, e := syscall.Syscall(
 		syscall.SYS_IOCTL, uintptr(fd), uintptr(TUNSETIFF), uintptr(unsafe.Pointer(&req)),
 	); e != 0 {
 		_ = syscall.Close(fd)
 		return nil, e
 	}
-	n := 0
-	for n < ifnamsiz && req.Name[n] != 0 {
-		n++
+	// Read back the interface this descriptor is bound to, straight from the
+	// kernel's view of THIS fd, so the identity tracks the device even if its
+	// name is not what we asked for. TUNGETIFF yields name + flags only.
+	var got tunIfreq
+	if _, _, e := syscall.Syscall(
+		syscall.SYS_IOCTL, uintptr(fd), uintptr(TUNGETIFF), uintptr(unsafe.Pointer(&got)),
+	); e != 0 {
+		_ = syscall.Close(fd)
+		return nil, fmt.Errorf("tun: read back identity of %s from its descriptor: %w", name, e)
 	}
-	openedName := string(req.Name[:n])
-	// Capture the identity of the link THIS open created while
-	// the name is still unique. The TUNSETIFF reply leaves ifindex 0 for a
-	// freshly bound tun, so the index is resolved by name with SIOCGIFINDEX.
-	// A lookup failure is not fatal: it leaves ifindex 0 and
-	// Close falls back to the historic name-bound deletion.
+	openedName := cstring(got.Name[:])
+	if openedName == "" {
+		_ = syscall.Close(fd)
+		return nil, fmt.Errorf("tun: TUNGETIFF returned no interface name for %s", name)
+	}
+	// Resolve the descriptor-sourced name to its index while this fd still
+	// exclusively owns the link (IFF_TUN_EXCL guarantees nothing else attached
+	// it). A failure here is fatal, not a fallback to idx 0.
 	idx, err := linkIndex(openedName)
 	if err != nil {
-		idx = 0
+		_ = syscall.Close(fd)
+		return nil, fmt.Errorf("tun: identify %s from its descriptor: %w", openedName, err)
 	}
 	// os.NewFile takes ownership of fd; from here Close goes through file.Close.
 	return &Device{file: os.NewFile(uintptr(fd), tunDev), name: openedName, ifindex: idx, keeper: -1}, nil
+}
+
+// cstring returns the bytes of b up to the first NUL — the interface name the
+// kernel wrote into a tun_ifreq.Name field (struct ifr_name is a NUL-terminated
+// IFNAMSIZ buffer).
+func cstring(b []byte) string {
+	n := 0
+	for n < len(b) && b[n] != 0 {
+		n++
+	}
+	return string(b[:n])
 }
 
 // fileLocked returns the live device file, or nil once Close (or StopIO) has
@@ -156,7 +195,7 @@ func (d *Device) Close() error {
 	// failure is not swallowed: it is joined with the fd-close results
 	// so every caller that closes the device learns the interface survived.
 	var errs []error
-	if dlErr := deleteLink(name, idx); dlErr != nil {
+	if dlErr := deleteLink(idx); dlErr != nil {
 		errs = append(errs, fmt.Errorf("tun: interface %s not deleted: %w", name, dlErr))
 	}
 	if f != nil {
@@ -198,7 +237,7 @@ func (d *Device) StopIO() error {
 	if kerr != nil {
 		// No reference to hold the interface: delete it here, exactly as
 		// Close would, so no interface outlives the failed StopIO.
-		dlErr := deleteLink(name, idx)
+		dlErr := deleteLink(idx)
 		if dlErr != nil {
 			dlErr = fmt.Errorf("tun: interface %s not deleted: %w", name, dlErr)
 		}
@@ -338,24 +377,27 @@ func linkIndex(name string) (int, error) {
 	return idx, nil
 }
 
-// deleteLink deletes the named interface over RTM_DELLINK. When idx is a
-// known interface index the request carries it and no name, so the kernel
-// deletes THAT link: if the original was deleted out from under this device
-// and the name reused by a different link meanwhile, the replacement survives
-// (the kernel answer of "no such device" counts as success: this device's
-// link is gone, which is the requested end state). With idx 0 the request
-// keeps the historic name lookup.
-func deleteLink(name string, idx int) error {
-	var req []byte
-	if idx != 0 {
-		req = make([]byte, nlmsgHeaderLen+ifinfoMsgLen)
-		binary.NativeEndian.PutUint32(req[0:], uint32(len(req)))
-		binary.NativeEndian.PutUint16(req[4:], rtmDelLink)
-		binary.NativeEndian.PutUint16(req[6:], nlmfRequest|nlmfAck)
-		binary.NativeEndian.PutUint32(req[nlmsgHeaderLen+ifiIndexOff:], uint32(int32(idx)))
-	} else {
-		req = buildLinkNameRequest(rtmDelLink, name)
+// deleteLink deletes THIS device's interface over RTM_DELLINK, by the ifindex
+// captured from the descriptor at open. The request carries that index and no
+// name, so the kernel deletes THAT link: if the original was deleted out from
+// under this device and its name later reused by a different link, the
+// replacement survives (the kernel answer of "no such device" counts as
+// success: this device's link is gone, which is the requested end state).
+//
+// There is no name fallback. A device whose identity was never established
+// (idx <= 0) must not be deleted by name — that is exactly the wrong-link
+// hazard a renamed or recreated interface bearing our old name would reopen —
+// so deleteLink fails closed instead, and the caller's fd close still releases
+// this process's reference without destroying an unrelated link.
+func deleteLink(idx int) error {
+	if idx <= 0 {
+		return fmt.Errorf("tun: refuse to delete by name: this device has no descriptor-derived interface index")
 	}
+	req := make([]byte, nlmsgHeaderLen+ifinfoMsgLen)
+	binary.NativeEndian.PutUint32(req[0:], uint32(len(req)))
+	binary.NativeEndian.PutUint16(req[4:], rtmDelLink)
+	binary.NativeEndian.PutUint16(req[6:], nlmfRequest|nlmfAck)
+	binary.NativeEndian.PutUint32(req[nlmsgHeaderLen+ifiIndexOff:], uint32(int32(idx)))
 	resp, err := netlinkAsk(req)
 	if err != nil {
 		return err

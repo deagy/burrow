@@ -851,6 +851,140 @@ func runNetnsIdentityScenario(t *testing.T) {
 	}
 }
 
+// TestCloseDeletesRenamedLinkNotSameNameReplacement is the fd-derived-identity
+// proof for finding L4-6. Open a device, rename ITS interface from outside, then
+// hand the now-free original name to a second device. Closing the first handle
+// must destroy the interface it actually opened — the renamed one, tracked by the
+// index captured from its descriptor — and leave the second device (which now
+// owns the original name) untouched.
+//
+// Mutation it pins: "at Close, resolve the delete target by looking up the
+// retained name NOW instead of the descriptor-derived index." After the rename
+// the retained name maps to the SECOND device, so that mutation destroys the
+// wrong link and both assertions below go red.
+func TestCloseDeletesRenamedLinkNotSameNameReplacement(t *testing.T) {
+	if os.Getenv(netnsReexecEnv) == "1" {
+		runNetnsRenameIdentityScenario(t)
+		return
+	}
+	if os.Geteuid() != 0 {
+		skipOrFatalOnRootAxis(t, "rename-identity test needs root to unshare a network namespace (it must run under sudo)")
+	}
+	if _, err := exec.LookPath("unshare"); err != nil {
+		skipOrFatalOnRootAxis(t, fmt.Sprintf("no unshare binary: %v", err))
+	}
+	cmd := exec.Command("unshare", "--net", os.Args[0],
+		"-test.run", "^"+t.Name()+"$", "-test.count", "1", "-test.timeout", "60s")
+	cmd.Env = append(os.Environ(), netnsReexecEnv+"=1")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("netns child failed: %v\n%s", err, out)
+	}
+	t.Logf("netns child passed:\n%s", out)
+}
+
+// runNetnsRenameIdentityScenario is the body of the rename proof, run inside a
+// fresh network namespace so the renamed interface and its reused name are
+// private to the child.
+func runNetnsRenameIdentityScenario(t *testing.T) {
+	const name0 = "brw-idr0" // the name both handles claim
+	const name1 = "brw-idr1" // what we rename the first device's interface to
+	d1 := openDeviceForTest(t, name0)
+	idxA, err := ipLinkIndex(t, name0)
+	if err != nil {
+		t.Fatalf("first device link missing under %s: %v", name0, err)
+	}
+
+	// Rename d1's interface out from under the handle. A freshly opened TUN is
+	// DOWN, so the rename is permitted; the ifindex is unchanged by a rename.
+	mustNetCmd(t, "link", "set", name0, "name", name1)
+	if got, err := ipLinkIndex(t, name1); err != nil || got != idxA {
+		t.Fatalf("rename did not move ifindex %d to %s: index=%d err=%v", idxA, name1, got, err)
+	}
+
+	// The original name is now free; a fresh device binds it. IFF_TUN_EXCL
+	// permits this because the renamed link no longer answers to name0.
+	d2 := openDeviceForTest(t, name0)
+	idxB, err := ipLinkIndex(t, name0)
+	if err != nil {
+		t.Fatalf("second device link missing under %s: %v", name0, err)
+	}
+	if idxB == idxA {
+		t.Fatalf("second device reused ifindex %d; test cannot tell the links apart", idxA)
+	}
+
+	// Closing the first handle must destroy the interface it opened (now
+	// name1), and leave name0 — owned by d2 — alive.
+	if err := d1.Close(); err != nil {
+		t.Fatalf("Close of the renamed-handle owner: %v", err)
+	}
+	if _, err := ipLinkIndex(t, name1); err == nil {
+		t.Errorf("the renamed interface (%s) survived Close of the handle that opened it: by-name delete was skipped", name1)
+	}
+	if got, err := ipLinkIndex(t, d2.Name()); err != nil || got != idxB {
+		t.Errorf("same-name replacement (%s) did not survive Close of the renamed handle: index=%d err=%v, want %d", d2.Name(), got, err, idxB)
+	}
+	// d2's own handle (registered cleanup) destroys its link.
+}
+
+// TestCloseWithoutIdentityDoesNotDeleteByName pins the fail-closed half of
+// finding L4-6/L4-7: a handle that has no descriptor-derived identity must
+// refuse to delete by name at teardown. A live device holds an interface whose
+// name a separately-constructed, identity-less handle shares; closing that ghost
+// must fail closed and leave the name-matching interface standing, because
+// deleting by name is exactly the wrong-link hazard Z7 removes.
+//
+// Mutation it pins: "restore the destructive name-fallback delete (when the
+// index is unknown, issue RTM_DELLINK for the handle's name)." Under that
+// mutation the ghost's Close removes the live interface by name and the
+// "still standing" assertion goes red.
+func TestCloseWithoutIdentityDoesNotDeleteByName(t *testing.T) {
+	if os.Getenv(netnsReexecEnv) == "1" {
+		runNetnsIdentitylessCloseScenario(t)
+		return
+	}
+	if os.Geteuid() != 0 {
+		skipOrFatalOnRootAxis(t, "identity-less close test needs root to unshare a network namespace (it must run under sudo)")
+	}
+	if _, err := exec.LookPath("unshare"); err != nil {
+		skipOrFatalOnRootAxis(t, fmt.Sprintf("no unshare binary: %v", err))
+	}
+	cmd := exec.Command("unshare", "--net", os.Args[0],
+		"-test.run", "^"+t.Name()+"$", "-test.count", "1", "-test.timeout", "60s")
+	cmd.Env = append(os.Environ(), netnsReexecEnv+"=1")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("netns child failed: %v\n%s", err, out)
+	}
+	t.Logf("netns child passed:\n%s", out)
+}
+
+// runNetnsIdentitylessCloseScenario is the body of the fail-closed proof.
+func runNetnsIdentitylessCloseScenario(t *testing.T) {
+	const name = "brw-idn0"
+	real := openDeviceForTest(t, name) // its fd keeps the interface alive
+	idxA, err := ipLinkIndex(t, name)
+	if err != nil {
+		t.Fatalf("live device link missing under %s: %v", name, err)
+	}
+
+	// A handle that lost its descriptor-derived identity (ifindex 0), sharing
+	// the live interface's name. No file/keeper of its own: closing it can do
+	// nothing except try to delete the link.
+	ghost := &Device{name: real.Name(), ifindex: 0, keeper: -1}
+	if err := ghost.Close(); err == nil {
+		t.Fatalf("Close of an identity-less handle reported success: expected a fail-closed refusal, not a silent delete")
+	}
+
+	// The decisive half: the name-matching interface must still be standing.
+	// deleteLink's name fallback would have removed it here.
+	if got, err := ipLinkIndex(t, name); err != nil || got != idxA {
+		t.Errorf("an identity-less Close deleted the name-matching interface %s: index=%d err=%v, want %d still present", name, got, err, idxA)
+	}
+	// The real handle still owns the interface; its registered cleanup Close
+	// destroys it.
+}
+
 func TestStopIOStopsPacketsButKeepsInterface(t *testing.T) {
 	const name = "brw-io0"
 	dev := openDeviceForTest(t, name)

@@ -9,3 +9,12 @@ package tun
 // arch/*/include/uapi/asm/if_tun.h; the same value is mirrored by
 // golang.org/x/sys/unix (zerrors_linux_<arch>.go) for every arch in this tag.
 const TUNSETIFF = 0x400454ca
+
+// TUNGETIFF reads back the current name and flags of the interface THIS file
+// descriptor is attached to: _IOR('T', 210, unsigned int). On the asm-generic
+// ioctl ABI the read direction encodes at bits 30-31 as 2, so
+// (2<<30)|(4<<16)|('T'<<8)|210 = 0x800454d2. Kernel source of truth:
+// include/uapi/linux/if_tun.h; mirrored by golang.org/x/sys/unix
+// (zerrors_linux_<arch>.go) for every arch in this tag. tun_abi_test.go pins
+// it against that uapi value per target.
+const TUNGETIFF = 0x800454d2
