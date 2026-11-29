@@ -1,5 +1,6 @@
 /burrow
 /cmd/burrow/burrow
+/dist/
 
 # IDE state (JetBrains .idea/, incl. the stale seed-expand.iml). The directory stays local
 # in the vault; without this entry a repo spin-out would commit it.

@@ -840,11 +840,11 @@ func serveDaemonAuth(ctx context.Context, addr string, pool []string, policy, ne
 	defer statusShutdown()
 
 	if len(pool) > 0 {
-		runner.logf("daemon serving pool %s [tcp] policy=%s max_clients=%d handshake=v2\n",
-			strings.Join(pool, ","), policy, maxClients)
+		runner.logf("daemon serving pool %s [tcp] policy=%s max_clients=%d handshake=v2%s\n",
+			strings.Join(pool, ","), policy, maxClients, buildStampSuffix())
 	} else {
-		runner.logf("daemon serving on %s [%s] policy=%s max_clients=%d handshake=v2\n",
-			addr, netName, policy, maxClients)
+		runner.logf("daemon serving on %s [%s] policy=%s max_clients=%d handshake=v2%s\n",
+			addr, netName, policy, maxClients, buildStampSuffix())
 	}
 
 	serve := func() error {

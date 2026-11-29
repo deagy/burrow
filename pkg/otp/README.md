@@ -1,7 +1,7 @@
 # otp
 
 A one-time-pad (OTP) transform for byte slices. Each byte is XORed with a pad
-derived from the [`expand`](../README.md) library, so a fixed seed produces a
+derived from the [`expand`](../../README.md) library, so a fixed seed produces a
 deterministic pad.
 
 ## API

@@ -1,0 +1,14 @@
+# /etc/systemd/system/burrow-vpn.service
+[Unit]
+Description=burrow VPN client
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/burrow up /etc/burrow/alice.conf
+ExecStopPost=/usr/local/bin/burrow down /etc/burrow/alice.conf
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

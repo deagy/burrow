@@ -298,7 +298,7 @@ func TestUpServerLoopback(t *testing.T) {
 		done <- upServer(ctx, strings.NewReader(""), sc, io.Discard, stderr, rec, op.open, false)
 	}()
 	waitFor(t, 5*time.Second, "the daemon serving line", func() bool {
-		return strings.Contains(stderr.String(), "daemon serving on "+addr+" [tcp] policy=aesgcm max_clients=64 handshake=v2\n")
+		return strings.Contains(stderr.String(), "daemon serving on "+addr+" [tcp] policy=aesgcm max_clients=64 handshake=v2")
 	})
 
 	// Two packet-plane clients complete the v2 handshake and consume the
@@ -383,7 +383,7 @@ func TestUpServerCapacityRefusesBeforeAssignment(t *testing.T) {
 		done <- upServer(ctx, strings.NewReader(""), sc, io.Discard, dstderr, rec, op.open, false)
 	}()
 	waitFor(t, 5*time.Second, "the serving line with the conf cap", func() bool {
-		return strings.Contains(dstderr.String(), "policy=aesgcm max_clients=1 handshake=v2\n")
+		return strings.Contains(dstderr.String(), "policy=aesgcm max_clients=1 handshake=v2")
 	})
 
 	// The admitted client still receives her record on the conf path: the gate

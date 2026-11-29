@@ -15,6 +15,10 @@
 #                 Every target seeds from its committed corpus under
 #                 testdata/fuzz/<Target>/, so runs deepen the
 #                 same corpus instead of starting cold.
+#   make build    go build with the version/commit stamp (see below) into
+#                 ./burrow. `burrow --version` and the daemon startup lines
+#                 carry exactly this stamp.
+#   make dist     the same stamped build, cross-compiled into dist/.
 #   make lint     staticcheck ./... + golangci-lint run ./...
 #                 The same command list CI runs, so the orchestrator gate and
 #                 CI cannot drift apart: the documented
@@ -36,9 +40,30 @@
 #
 # `go` / `gofmt` are assumed on PATH. Only the Cobra dependency is external.
 
-.PHONY: all test vet fmt fuzz cross lint fips
+.PHONY: all build dist test vet fmt fuzz cross lint fips
 
 all: vet test fmt
+
+# Build identity. VERSION is the git description (tag, or short commit with
+# -dirty when the tree has uncommitted changes); COMMIT is the short commit
+# sha. Both land in the binary through main.version / main.commit, so an
+# operator can answer "which build is this" from `burrow --version` or the
+# daemon startup line. A build made outside a git checkout (or a bare
+# `go build`) reports version=dev with no commit — the honest answer for a
+# build that cannot name its source. -trimpath keeps the recorded file paths
+# build-machine independent.
+VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
+COMMIT ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo)
+LDFLAGS := -X main.version=$(VERSION) -X main.commit=$(COMMIT)
+
+build:
+	go build -trimpath -ldflags "$(LDFLAGS)" -o burrow ./cmd/burrow
+
+dist:
+	mkdir -p dist
+	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "$(LDFLAGS)" -o dist/burrow-$(VERSION)-linux-amd64 ./cmd/burrow
+	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "$(LDFLAGS)" -o dist/burrow-$(VERSION)-linux-arm64 ./cmd/burrow
+	CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "$(LDFLAGS)" -o dist/burrow-$(VERSION)-windows-amd64.exe ./cmd/burrow
 
 test:
 	go test -race ./...

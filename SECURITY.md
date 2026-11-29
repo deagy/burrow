@@ -1,0 +1,72 @@
+# Security Policy
+
+## Supported versions
+
+| Version | Supported |
+|---|---|
+| Current tip of `main` (no release tags have been cut yet) | security fixes |
+| Anything older | not supported |
+
+burrow is **pre-1.0**. Two consequences are deliberate and worth reading
+before you depend on it:
+
+- Fixes land on the current tip only. There is no backport branch and no
+  maintained older release, so an older build carries known fixes you have not
+  taken.
+- Compatibility promises are scoped, not global. The wire format and the CLI
+  surface can change between tags; when they do, `CHANGELOG.md` says so and
+  says what breaks. The promises that *are* kept inside a release are the
+  pinned log-line prefixes, the exit-code contract (0 clean, 1 failure), the
+  frozen `version: 1` status document, and the fail-closed parsing rules below.
+
+## What burrow assumes and what it refuses
+
+The threat model is an on-path attacker on the transport and an untrusted peer
+identity. Within that:
+
+- **Crypto.** AES-256-GCM data plane with per-direction keys, ephemeral
+  ML-KEM-1024 key exchange, Ed25519 identities on both sides. Library packages
+  use the standard library only; `make fips` gates that the `aesgcm` policy
+  stays operable under `GODEBUG=fips140=only`.
+- **Fail closed by default.** An unknown client id, a bad signature, a tampered
+  ciphertext, a malformed field, an unexpected frame from either direction, and
+  a peer that dies without an authenticated close all end the session with a
+  non-zero exit. Conf and key-ring parsing refuse unknown keys, unknown
+  sections, and duplicate keys instead of ignoring them.
+- **Pinned server identity.** An authenticated `dial` requires a pin
+  (`--server-key`, or `[Server].ServerKey` on the conf path); the pin is the
+  trust anchor against an on-path impersonator. `--insecure-unpinned` opts out
+  and says so in the log line (`server identity=unpinned`).
+- **Trust-anchor governance.** Running as root, burrow refuses to authenticate
+  against a key ring, server identity key, or pinned server key that is writable
+  by anyone outside root, and warns when one is group- or other-readable beyond
+  `0600`. Root-run `up` likewise refuses a conf that names hooks while being
+  writable outside root.
+- **Honest exits.** A non-zero exit means the session failed for a named
+  reason; a clean end or an operator signal exits 0. `state=`/`reason=` values
+  are listed in `CHANGELOG.md` and `USAGE.md`.
+
+## Reporting a vulnerability
+
+- Non-sensitive reports: open an issue on the module repository
+  (`github.com/deagy/burrow`).
+- Something exploitable in a default deployment and not yet fixed: contact the
+  maintainer privately first (the contact on the repository profile). Include
+  the output of `burrow --version` — an unstamped build reports `version dev`,
+  which tells us you are running an unstamped build rather than a release.
+
+There is no formal disclosure embargo or bug-bounty program; expect the same
+handling as any other issue, with the fix landing on the current tip.
+
+## Out of scope
+
+- Attacks that require reading a file the operator protected as root-owned
+  `0600` (or that require writing one), including a root-compromised host.
+- Traffic analysis over the tunnel: packet sizes and timing are not padded, and
+  the packet plane does not hide which client a packet belongs to beyond the
+  tunnel boundary.
+- Side-channel resistance on general-purpose hardware; nothing here has been
+  evaluated against local cache or power measurement.
+- Replay of a *whole, fresh* session: the handshake is not a forward-secure
+  ratchet across sessions, and a long-lived server identity key is a rotation
+  responsibility of the operator (see `USAGE.md`).

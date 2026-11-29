@@ -1,0 +1,133 @@
+# Changelog
+
+What changed, written for the person operating burrow. This file starts with
+Phase Z; everything before it is in the git log and the per-phase specs in the
+source vault (`04-projects/burrow-specs/`).
+
+## Unreleased
+
+burrow is pre-1.0 (see `SECURITY.md`). The authenticated wire format changed in
+this cycle, so a build from before it does not interoperate with a build after
+it; there are no known deployed peers to migrate.
+
+### Wire change
+
+- **Per-direction aesgcm data keys.** An authenticated `aesgcm` session now
+  derives two data keys — `tunnel:aesgcm:c2s` and `tunnel:aesgcm:s2c` — instead
+  of one key for both directions, and each direction's frames are authenticated
+  under its own key. The reason is a reflection attack that the shared key
+  allowed: an on-path peer that echoes your own frame back at you produced a
+  frame that authenticated correctly under the shared key, so a reflected EOF
+  frame ended the session as a *clean, exit-0* close and a reflected ping
+  refreshed the liveness clock with traffic the peer never sent. Reflected
+  frames now fail authentication, which is the outcome the strict-EOF and
+  honest-exit rules already assumed. This is a sanctioned pre-1.0 wire break.
+
+### Added
+
+- **Build identity.** `burrow --version` prints the version and commit stamped
+  at link time (`make build` / `make dist`, or your own
+  `-ldflags "-X main.version=… -X main.commit=…"`). A build that was not
+  stamped says `version dev` and names no commit.
+- **The same stamp on the daemon's startup lines.** `daemon serving on …` and
+  `daemon serving pool …` carry ` version=… commit=…` appended at line end;
+  every byte before it is the line the docs already describe, so anything
+  matching the documented prefix keeps matching.
+- **`contrib/burrow@.service`**, the systemd unit from the
+  [Running under systemd](USAGE.md#running-under-systemd) recipe, shipped in
+  the repo and pinned to that recipe by a test.
+- **A "did you mean" hint on conf parse errors.** An unknown key that is close
+  to a real one, or that was retired, names the candidate
+  (`did you mean "Listen"?`). Strictness is unchanged: an unknown key is still
+  fatal, the hint only points at the fix.
+- `CHANGELOG.md` and `SECURITY.md`.
+
+### Changed
+
+- **One-shot `serve`/`dial` default policy is `aesgcm`** (was `otp`). The one-shot
+  stdio path with a static seed now defaults to the authenticated cipher;
+  `otp` and `plain` stay available explicitly. An explicit `--policy otp` on
+  that path prints a warning, because a static seed with `otp` means the same
+  keystream pad on every run against that seed: the seed file is single-use per
+  pad, so a pad reused across sessions is the failure the one-time pad cannot
+  survive. Derive a fresh seed per session with `burrow seed-source`.
+- **Every authenticated `dial` requires a pinned server identity**, not only a
+  `--tun` dial: pass `--server-key PATH`, or `--insecure-unpinned` to accept an
+  unauthenticated server identity on the path. The conf path always pinned
+  (`[Server].ServerKey` is required) and is unchanged.
+- **A reconnect onto a different server identity is terminal.** Within one
+  process, the first session's server identity fingerprint is the pin for the
+  rest of the process's life: an attempt that presents a different fingerprint
+  ends the client with a named error instead of reconnecting onto a different
+  server.
+- **Trust-anchor governance.** Running as root, `up`, `serve --daemon`, `dial`,
+  and the `SIGHUP` key-ring reload audit the files they authenticate against —
+  the client key ring, the server identity key, and a pinned server key — and
+  refuse to trust any of them that is writable outside root. A mode looser than
+  `0600` on an anchor that is only group/other-*readable* warns instead. A
+  reload whose ring fails the audit keeps the running ring in service.
+- **`up` keeps its routing promises across a reconnect.** Protected prefixes
+  stay blackholed for the whole gap between sessions instead of only inside a
+  session; the default-route halves `up` installs are verified to win route
+  selection after apply; the endpoint guard builds its pin in the address family
+  of the endpoint it protects; and teardown destroys only the interface this
+  process opened, never a same-named interface someone else created.
+- **End-of-session truth.** A session that ends is classified by what actually
+  happened on this side and on the wire: this side's packet device dying under
+  a live session is `state=device-failure` (not the peer's truncation), an
+  established session that broke here is `local-failure`, and a kernel that
+  gave up on the socket (timed out, no route, network unreachable, broken pipe)
+  is named as the cause of a truncated end. Status and exit codes follow the
+  table below.
+
+### Fixed
+
+- A reconnecting client no longer leaks one cancellation watcher goroutine per
+  attempt: the watcher that force-closes the transport on shutdown now retires
+  when its own session ends.
+- The daemon no longer panics when a stdio client is removed while a delivery
+  to it is in flight (a stale index in the multi-subscriber fan-out), which
+  previously took every session on the daemon down with it.
+- Every wait on the shared send path is bounded by the session context or
+  `--write-timeout`, so `--dead-timeout`, rekey, and liveness fire on schedule
+  against a stalled peer instead of parking behind an unbounded write.
+- Eviction and forwarding race windows: a session that registers during a
+  key-ring reload is judged against the ring the daemon now serves; a packet
+  never commits after its address has been reassigned; a client cannot be
+  activated twice.
+- Admission capacity is reserved before the assignment record is written, so an
+  over-capacity client leaves no assignment side effect behind.
+- Secret files are written with the mode applied before the content is visible
+  (`fchmod` before close), a publish refuses to follow a hard link, and
+  `--seed` on the command line warns that other local users can read it.
+- Reads after an EOF frame return `io.EOF` immediately and consistently, the
+  way the README already described them.
+
+## Session end vocabulary
+
+The `state=` and `reason=` values a current build emits. The full triggers and
+exit classes are in
+[Bounded reconnect](USAGE.md#bounded-reconnect) and
+[Key rotation and liveness](USAGE.md#key-rotation-and-liveness).
+
+Client-side end states (`state=`): `rekey-failed`, `liveness-timeout`,
+`truncated`, `device-failure`, `local-failure`, `rejected`, `evicted`,
+`draining`, `stopped`.
+
+The reconnect engine's `reason=` values on
+`reconnect attempt=<k>/<n> in=<delay>s reason=<state>` are exactly the
+reconnectable subset:
+
+| `reason=` | what it names |
+|---|---|
+| `rekey-failed` | the session's rekey failed; recovery is a fresh session |
+| `liveness-timeout` | no frame arrived inside `--dead-timeout` |
+| `truncated` | the peer died without an authenticated EOF frame |
+| `connect-failed` | dial, handshake, or record never came through |
+| `device-failure` | this side's packet device went away under a live session |
+| `local-failure` | an established session broke on this side, not truncated by the peer |
+| `rejected` | the server refused the auth exchange (unknown id, bad signature, admission) |
+| `evicted` | the daemon closed the session (key removed or rotated on reload) |
+
+An end the table does not name is terminal: the process exits non-zero with the
+cause, and a clean end or an operator signal exits 0.

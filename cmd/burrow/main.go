@@ -34,6 +34,38 @@ import (
 	"github.com/deagy/burrow/pkg/tunnel"
 )
 
+// version and commit are the build identity, stamped at link time:
+//
+//	go build -trimpath -ldflags "-X main.version=<v> -X main.commit=<sha>"
+//
+// `make build` and `make dist` pass both from git. An unstamped build (a bare
+// go build, or go test) keeps these zero values and reports version=dev with
+// no commit: a build that cannot name its source says so.
+var (
+	version = "dev"
+	commit  = ""
+)
+
+// versionString renders the build identity for `burrow --version`. The commit
+// half is omitted when the build did not record one.
+func versionString() string {
+	if commit == "" {
+		return version
+	}
+	return version + " (commit " + commit + ")"
+}
+
+// buildStampSuffix renders the same identity for the END of the daemon
+// startup lines. The line-end position is the contract: every prefix of the
+// pinned startup line stays byte-identical, so anything that matches the
+// documented prefix keeps matching, and the stamp is pure append.
+func buildStampSuffix() string {
+	if commit == "" {
+		return " version=" + version
+	}
+	return " version=" + version + " commit=" + commit
+}
+
 func main() {
 	err := run(os.Args[1:], os.Stdin, os.Stdout, os.Stderr)
 	if err != nil && !errors.Is(err, flag.ErrHelp) {
@@ -331,10 +363,11 @@ func newRootCommand(ctx context.Context, stdin io.Reader, stdout, stderr io.Writ
 	shared := &tunnelFlags{}
 
 	root := &cobra.Command{
-		Use:   "burrow",
-		Short: "Point-to-point encrypted stream tunnel",
-		Long:  rootLong,
-		Args:  cobra.NoArgs,
+		Use:     "burrow",
+		Short:   "Point-to-point encrypted stream tunnel",
+		Long:    rootLong,
+		Args:    cobra.NoArgs,
+		Version: versionString(),
 		// The command returns the error and lets the caller decide how to
 		// report it: main prints it once, and the test wrapper inspects it.
 		SilenceErrors: true,

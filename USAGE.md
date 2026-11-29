@@ -21,10 +21,33 @@ This guide covers the CLI end to end. For package internals, see `README.md`, `p
 From the repository root:
 
 ```bash
+make build          # stamped build -> ./burrow (version and commit from git)
+```
+
+Or with the plain toolchain:
+
+```bash
 go build -o burrow ./cmd/burrow
 ```
 
-The binary is `burrow`. `go run ./cmd/burrow` works too.
+The binary is `burrow`. `go run ./cmd/burrow` works too. `make dist`
+cross-compiles the same stamped build into `dist/`, and `make build` passes
+`-trimpath` so the recorded file paths do not depend on the build machine.
+
+`burrow --version` reports the stamp:
+
+```
+$ burrow --version
+burrow version 1a2b3c4 (commit 1a2b3c4)
+```
+
+The version is `git describe --tags --always --dirty`. The repository has no
+release tags yet, so that resolves to the short commit sha and both halves
+show the same value until the first tag is cut; a tree with uncommitted changes
+adds `-dirty`. A build made with a bare `go build` (or `go test`) carries no
+stamp at all and says `burrow version dev`. The daemon writes the same stamp at
+the end of its `daemon serving …` startup line, so a log line identifies the
+build that produced it.
 
 The library packages (`expand`, `otp`, `tunnel`, `daemon`, `seedlayer`, `etsi`, `auth`, `tun`, `packet`) are stdlib-only. The CLI uses Cobra, a deliberate CLI-only dependency exception.
 

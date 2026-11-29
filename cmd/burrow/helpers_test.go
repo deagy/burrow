@@ -41,6 +41,7 @@ const (
 	confRingPortBase         = 21700 // conf/ring/load consistency
 	gateTruthPortBase        = 21800 // gate/CI/doc truth
 	familyMatrixPortBase     = 21900 // endpoint/coverage address-family matrix suites
+	opsIdentityPortBase      = 22000 // build identity, identity pinning, anchor governance
 )
 
 // reserveCounter drives reserveAddr. One counter serves every range: the ranges

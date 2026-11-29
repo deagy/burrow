@@ -5,7 +5,7 @@ A small point-to-point stream tunnel: a `Conn` is a **framed, pluggably-encrypte
 Encryption is a `Cipher` policy, so the framing, handshake, and close semantics are
 independent of the crypto.
 
-Built on the [`expand`](../README.md) keystream. Stdlib only; the module is
+Built on the [`expand`](../../README.md) keystream. Stdlib only; the module is
 `github.com/deagy/burrow` and the package path is `github.com/deagy/burrow/pkg/tunnel`.
 
 ## Conn
