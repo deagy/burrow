@@ -712,6 +712,14 @@ func serveDaemonAuth(ctx context.Context, addr string, pool []string, policy, ne
 	if authTimeout == 0 {
 		return errors.New(authTimeoutZeroDaemonMsg)
 	}
+	// Trust-anchor governance at the point of use: the daemon authenticates
+	// every client against this ring and proves itself with this seed, so as
+	// root neither may be writable outside root (refusal), and either looser
+	// than 0600 warns. A non-root daemon leaves the audit to the owner's
+	// discretion and is silent.
+	if err := auditAnchorsForRun(stderr, clientKeyFile, serverKeyFile); err != nil {
+		return err
+	}
 	keyRing, ringSHA, err := loadKeyRingHashed(clientKeyFile)
 	if err != nil {
 		return err

@@ -38,7 +38,7 @@ it; there are no known deployed peers to migrate.
   the repo and pinned to that recipe by a test.
 - **A "did you mean" hint on conf parse errors.** An unknown key that is close
   to a real one, or that was retired, names the candidate
-  (`did you mean "Listen"?`). Strictness is unchanged: an unknown key is still
+  (`did you mean "listen"?`). Strictness is unchanged: an unknown key is still
   fatal, the hint only points at the fix.
 - `CHANGELOG.md` and `SECURITY.md`.
 

@@ -188,13 +188,117 @@ func parseINIFromBytes(path string, data []byte) ([]*iniSection, error) {
 // checkKeys reports the first key in section that is not in the known set. Keys
 // are matched case-insensitively, exactly like iniSection.get, so a conf may
 // write "endpoint" or "ENDPOINT" and still match the "Endpoint" key.
+//
+// An unknown key is fatal — burrow never ignores a key it cannot read — but a
+// refusal that is one typo away from working says so: when the unknown key
+// closely matches a real key of the same section, or is a key an older build
+// accepted and this one removed, the error names the candidate. The strictness
+// is unchanged; only the message grows a pointer at the fix.
 func checkKeys(path string, section *iniSection, known map[string]bool, sectionName string) error {
 	for _, k := range section.keys {
-		if _, ok := known[strings.ToLower(k.key)]; !ok {
-			return fmt.Errorf("conf: %s:%d: unknown key %s in [%s]", path, k.line, k.key, sectionName)
+		low := strings.ToLower(k.key)
+		if _, ok := known[low]; !ok {
+			hint := ""
+			if note := retiredKeyNote(sectionName, low); note != "" {
+				hint = " (" + note + ")"
+			} else if cand := closestKey(low, known); cand != "" {
+				hint = fmt.Sprintf(" (did you mean %q?)", cand)
+			}
+			return fmt.Errorf("conf: %s:%d: unknown key %s in [%s]%s", path, k.line, k.key, sectionName, hint)
 		}
 	}
 	return nil
+}
+
+// retiredKeys are keys older builds accepted and this one removed, keyed by
+// lowercased "[section]/key". They must NOT appear in the live known sets: a
+// retired key stays fatal, the note only tells the operator why a key they
+// wrote from older docs no longer exists.
+var retiredKeys = map[string]string{
+	"daemon/handshake": "retired: the handshake flag and this key were removed when the authenticated v2 handshake became the only one; delete the key",
+}
+
+func retiredKeyNote(sectionName, key string) string {
+	return retiredKeys[strings.ToLower(sectionName)+"/"+key]
+}
+
+// closestKey returns the known key nearest to key within a strict typo bound,
+// or "" when nothing is close enough to claim. The bound scales with length —
+// at most one edit for keys up to 4 characters, two from 5 on — so unrelated
+// short keys never get a misleading suggestion. Ties break alphabetically, so
+// the hint is deterministic.
+func closestKey(key string, known map[string]bool) string {
+	bound := 2
+	if len(key) <= 4 {
+		bound = 1
+	}
+	best, bestD := "", bound+1
+	for k := range known {
+		// The bound is the clamp: anything at or beyond it comes back as
+		// bound+1 and never wins. Ties within the bound break
+		// alphabetically, so map order cannot change the suggestion.
+		d := editDistance(key, k, bound+1)
+		if d < bestD || (d == bestD && best != "" && k < best) {
+			best, bestD = k, d
+		}
+	}
+	if bestD <= bound {
+		return best
+	}
+	return ""
+}
+
+// editDistance is a Levenshtein distance with early exit: results at or above
+// limit come back as limit, because callers only compare against a bound.
+func editDistance(a, b string, limit int) int {
+	if limit < 1 {
+		return limit
+	}
+	la, lb := len(a), len(b)
+	if abs(la-lb) >= limit {
+		return limit
+	}
+	prev := make([]int, lb+1)
+	cur := make([]int, lb+1)
+	for j := range prev {
+		prev[j] = j
+	}
+	for i := 1; i <= la; i++ {
+		cur[0] = i
+		rowMin := cur[0]
+		for j := 1; j <= lb; j++ {
+			cost := 1
+			if a[i-1] == b[j-1] {
+				cost = 0
+			}
+			m := prev[j] + 1 // deletion
+			if cur[j-1]+1 < m {
+				m = cur[j-1] + 1 // insertion
+			}
+			if prev[j-1]+cost < m {
+				m = prev[j-1] + cost // substitution (and transposition via two subs)
+			}
+			cur[j] = m
+			if m < rowMin {
+				rowMin = m
+			}
+		}
+		if rowMin >= limit {
+			return limit
+		}
+		prev, cur = cur, prev
+	}
+	if prev[lb] >= limit {
+		return limit
+	}
+	return prev[lb]
+}
+
+func abs(x int) int {
+	if x < 0 {
+		return -x
+	}
+	return x
 }
 
 // --- value parsers ----------------------------------------------------------
@@ -1178,6 +1282,30 @@ func auditTrustAnchors(root bool, paths ...string) (warnings []string, refusal e
 		}
 	}
 	return warnings, nil
+}
+
+// trustAnchorAudit is the call-site seam for auditTrustAnchors: every point
+// that uses a key for authentication — the daemon key ring (startup and
+// SIGHUP reload), a daemon's server identity seed, a dial's pinned server
+// key, a client's identity file — routes through it. Tests capture the
+// audited paths (or install a synthetic refusal) through the seam; the root
+// end-to-end refusal is pinned against the real function by BURROW_REQUIRE_ROOT.
+var trustAnchorAudit = auditTrustAnchors
+
+// auditAnchorsForRun runs the trust-anchor audit for paths and renders the
+// warnings to stderr. The refusal is returned for the caller to propagate:
+// an anchor writable outside root is never trusted, and a warning never
+// blocks. root is decided once per process at the call site (os.Geteuid).
+func auditAnchorsForRun(stderr io.Writer, paths ...string) error {
+	warns, refusal := trustAnchorAudit(os.Geteuid() == 0, paths...)
+	if refusal != nil {
+		return refusal
+	}
+	lw := &lockedWriter{w: stderr}
+	for _, w := range warns {
+		_, _ = fmt.Fprintln(lw, w)
+	}
+	return nil
 }
 
 // checkKnownSections reports the first section whose name is not one of

@@ -103,10 +103,16 @@ func dialAuth(ctx context.Context, addr string, pool []string, dialTimeout time.
 	if err := auth.ValidatePublicKey(ed25519.NewKeyFromSeed(identitySeed).Public().(ed25519.PublicKey)); err != nil {
 		return fmt.Errorf("burrow: --identity-file %s: %w", identityFile, err)
 	}
-	// The pinned server public key is optional on the flag path. It is loaded
-	// before the socket opens so a malformed pin fails like a malformed identity.
+	// The pinned server public key is required for an authenticated dial
+	// (the gate above unless --insecure-unpinned). It is loaded before the
+	// socket opens so a malformed pin fails like a malformed identity — and
+	// audited as the trust anchor it is: as root, a pin writable outside root
+	// is refused before a single byte of it authenticates anything.
 	var serverPublicKey []byte
 	if serverKeyFile != "" {
+		if err := auditAnchorsForRun(stderr, serverKeyFile); err != nil {
+			return err
+		}
 		serverPublicKey, err = loadServerPublicKey(serverKeyFile)
 		if err != nil {
 			return err

@@ -1821,7 +1821,8 @@ func TestSignalDuringBackoffExitsZero(t *testing.T) {
 	done := make(chan error, 1)
 	go func() {
 		done <- runContext(ctx, []string{"dial", "--addr", addr, "--net", "tcp",
-			"--client-id", "alice", "--identity-file", alice.seedPath, "--reconnect", "5"},
+			"--client-id", "alice", "--identity-file", alice.seedPath, "--reconnect", "5",
+			"--insecure-unpinned"},
 			blockingReader{done: make(chan struct{})}, io.Discard, stderr)
 	}()
 

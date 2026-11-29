@@ -246,7 +246,7 @@ func runUp(ctx context.Context, stdin io.Reader, path string, dryRun bool, rc re
 		if !dryRun {
 			warns, refusal := auditConfSnapshot(snap.gov, snap.govOK, os.Geteuid() == 0,
 				cc.tun.upCmd != "" || cc.tun.downCmd != "",
-				[]string{cc.auth.identityFile})
+				[]string{cc.auth.identityFile, cc.auth.serverKey})
 			if refusal != nil {
 				return refusal
 			}
@@ -1633,7 +1633,18 @@ func upServer(ctx context.Context, stdin io.Reader, sc *serverConf, stdout, stde
 	// The key ring loads before any bind or mutation: a missing or
 	// unreadable file must not leave a configured device behind. The hash is of
 	// the raw bytes that were accepted, which is what the status document
-	// reports.
+	// reports. Governance runs at this point of use: the conf-load audit
+	// covered the conf file and the server identity seed; the ring the daemon
+	// authenticates clients against is audited here, where its bytes are
+	// trusted.
+	if warns, refusal := trustAnchorAudit(os.Geteuid() == 0, sc.auth.clientKeyFile); refusal != nil {
+		return refusal
+	} else {
+		lw := &lockedWriter{w: stderr}
+		for _, w := range warns {
+			_, _ = fmt.Fprintln(lw, w)
+		}
+	}
 	keyRing, ringSHA, err := loadKeyRingHashed(sc.auth.clientKeyFile)
 	if err != nil {
 		return err

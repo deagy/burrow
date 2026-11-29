@@ -1035,7 +1035,7 @@ func TestCloseLinesCarryDuration(t *testing.T) {
 
 		cstderr := &safeBuffer{}
 		err := runContext(ctx, []string{"dial", "--addr", addr, "--net", "tcp",
-			"--client-id", "alice", "--identity-file", alice.seedPath},
+			"--client-id", "alice", "--identity-file", alice.seedPath, "--server-key", sk.pubPath},
 			strings.NewReader("up-stream"), io.Discard, cstderr)
 		if err != nil {
 			t.Fatalf("dial exit: %v", err)

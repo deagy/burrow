@@ -90,11 +90,34 @@ func (h *keyRingHolder) replace(ring *auth.KeyRing, path, sha string) {
 // their key ring (the flag path demands --client-key-file, the conf path
 // [Daemon].ClientKeyFile), so a live daemon always has a ring and a path to
 // reload from.
+// auditAnchor governs the daemon's trust anchors at a point of use: warnings
+// go to the daemon log immediately, a refusal is returned for the caller to
+// honor (the running state stays in service).
+func (r *daemonRunner) auditAnchor(paths ...string) error {
+	warns, refusal := trustAnchorAudit(os.Geteuid() == 0, paths...)
+	if refusal != nil {
+		return refusal
+	}
+	for _, w := range warns {
+		r.logf("%s\n", w)
+	}
+	return nil
+}
+
 func (r *daemonRunner) reloadKeyRing() {
 	r.reloadMu.Lock()
 	defer r.reloadMu.Unlock()
 
 	_, path, _ := r.keyRing.Snapshot()
+	// Governance runs before the bytes are trusted: a reload must not
+	// publish a ring that a non-root user could have rewritten between the
+	// startup audit and now. The refusal keeps the running ring in service —
+	// the same posture as every other reload failure — and rides the pinned
+	// reload-failure line so operators see exactly which path failed.
+	if err := r.auditAnchor(path); err != nil {
+		r.logf("daemon keyring reload failed path=%s: %v\n", path, err)
+		return
+	}
 	// Startup and reload share ONE byte-based loader. The old
 	// reload validated through a temp file in the ring directory, so a
 	// read-only ring mount (ProtectSystem=strict) made every reload — every

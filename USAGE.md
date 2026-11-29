@@ -1165,6 +1165,45 @@ material, keyID, err := kme.RequestKey(ctx)
 material, err := kme.FetchKey(ctx, keyID)
 ```
 
+## Upgrade notes
+
+What changes when you move from a pre-Phase-Z build to this one, in the order
+it can bite you:
+
+- **The authenticated wire changed; there is no compatibility shim.** An
+  authenticated `aesgcm` session now derives per-direction data keys
+  (`tunnel:aesgcm:c2s` / `tunnel:aesgcm:s2c`) instead of one key for both
+  directions, which closes a frame-reflection attack. A pre-Z peer and a
+  post-Z peer cannot run a session together at all: the proof or the first
+  frames fail authentication. Upgrade **both sides** before restarting the
+  tunnel. (`otp`, `plain`, and the one-shot stdio path are unaffected.)
+- **One-shot `serve`/`dial` now default to `aesgcm`, not `otp`.** A script that
+  relied on the old default keeps working (both paths take a seed), but it now
+  gets an AEAD session. If it genuinely needs the old behavior, pass
+  `--policy otp` explicitly — and expect the startup warning: a static seed
+  under `otp` reuses the same keystream pad on every run, so that seed file is
+  single-use per pad; derive a fresh one per session.
+- **Every authenticated `dial` now requires a pinned server identity.** A dial
+  with `--client-id`/`--identity-file` and no `--server-key` is refused with
+  `an authenticated dial requires a pinned server identity`. Fix the script by
+  pointing `--server-key` at the daemon's `server.pub`, or pass
+  `--insecure-unpinned` where you deliberately accept an unauthenticated
+  identity. The conf path already required `[Server].ServerKey` and is
+  unchanged. Related: a `--reconnect` attempt that reaches a server with a
+  different identity than the first session saw is terminal (exit 1, zero
+  attempts charged) instead of tunnelling onto the new machine.
+- **The exit-code vocabulary is what supervisors should key on.** A close
+  prints its end on the line end as ` state=<...>` (with ` reason=<...>` for
+  evictions), and the process exit follows it honestly: exit 0 exactly when
+  the session ended clean (the peer's authenticated EOF frame, an eviction
+  close, or a signal that stopped a healthy session); exit 1 naming the
+  failure for `state=rekey-failed`, `state=liveness-timeout`,
+  `state=truncated`, `state=device-failure`, a terminal config or pin error,
+  or a spent reconnect budget (which carries the last session's failure).
+  Pre-Z builds could swallow a same-instant failure under a signal and exit 0;
+  a supervisor written against the old behavior may see a non-zero exit where
+  it previously saw success — that non-zero is the bug fixed, not a new one.
+
 ## Troubleshooting
 
 | Symptom | Cause |

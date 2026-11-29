@@ -167,7 +167,7 @@ func (c *countingTransport) CloseTransport() error {
 	return nil
 }
 
-// TestTransportWatchersRetireWithSessions pins the L4-16 fix directly: a
+// TestTransportWatchersRetireWithSessions pins the watcher fix directly: a
 // reconnect loop's process context is cancelled only when the process ends, so
 // a force-close watcher that watches only ctx is one leaked goroutine per
 // attempt, unbounded by the --reconnect budget. closeTransportOnContext binds
