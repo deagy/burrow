@@ -758,7 +758,11 @@ func (g *gapGuard) endpointAddrs(ctx context.Context, host string) ([]netip.Addr
 		name = h
 	}
 	if a, err := netip.ParseAddr(name); err == nil {
-		return []netip.Addr{a}, nil
+		// An IPv4-mapped literal is an IPv4 endpoint wearing v6 syntax:
+		// unmapped, its exception is the v4 /32 the deny set's v4 halves
+		// actually swallow, never a v6 prefix that covers a slice of v6
+		// space the deny never touched.
+		return []netip.Addr{a.Unmap()}, nil
 	}
 	if g.dryRun {
 		return nil, nil
@@ -856,11 +860,17 @@ func (g *gapGuard) installGapCoverage(ctx context.Context, requested []netip.Pre
 	return nil
 }
 
-// install puts the conf's protected prefixes under coverage before the first
-// dial, pinning every covered endpoint address the deny would otherwise
-// swallow.
-func (g *gapGuard) install(ctx context.Context, allowed4, allowed6 []netip.Prefix, endpointHost string) error {
-	requested := expandGapCoverage(allowed4, allowed6)
+// install puts the conf's IPv4 protected prefixes under coverage before the
+// first dial, pinning every covered endpoint address the deny would otherwise
+// swallow. IPv6 is deliberately absent here: a v6 policy the record never
+// delivers is a refused configuration (the session checks it before any
+// command runs), so the only runs that can legitimately hold v6 deny coverage
+// are ones whose record actually delivered a v6 assignment — and that
+// coverage arrives with the session's own routes through ensureSession.
+// Keying the retained v6 deny on delivery rather than on the request keeps
+// the gap guard and the session validation stating the same family rule.
+func (g *gapGuard) install(ctx context.Context, allowed4 []netip.Prefix, endpointHost string) error {
+	requested := expandGapCoverage(allowed4)
 	if len(requested) == 0 {
 		return nil
 	}
@@ -873,17 +883,29 @@ func (g *gapGuard) install(ctx context.Context, allowed4, allowed6 []netip.Prefi
 
 // ensureSession widens coverage to the route set one session actually applied
 // — the fallback prefixes a conf with no AllowedIPs derives from the server's
-// record — and re-pins the address that session's socket carried, which covers
-// a DNS endpoint whose resolution changed between sessions. Already installed
-// coverage and pins are skipped, so the common path adds no commands.
-func (g *gapGuard) ensureSession(ctx context.Context, routes4, routes6 []netip.Prefix, endpointIP string) error {
+// record, and the IPv6 denies that follow the record's IPv6 delivery — and
+// pins the endpoint's resolved legs that the widened coverage would swallow:
+// every address the endpoint host resolves to (a dual-stack name gets its v4
+// AND its v6 leg pinned, each in its own family), plus the address this
+// session's socket actually carried, which covers a DNS endpoint whose
+// resolution changed between sessions. Already installed coverage and pins
+// are skipped, so the common path adds no commands. A resolver failure here
+// degrades to the socket-carried address alone rather than ending a healthy
+// session: previously pinned legs stay pinned, and the redial's own dial
+// resolution is the authority that fails if DNS is truly down.
+func (g *gapGuard) ensureSession(ctx context.Context, routes4, routes6 []netip.Prefix, endpointIP, endpointHost string) error {
 	requested := expandGapCoverage(routes4, routes6)
 	if len(requested) == 0 {
 		return nil
 	}
-	var addrs []netip.Addr
+	addrs, err := g.endpointAddrs(ctx, endpointHost)
+	if err != nil {
+		addrs = nil
+	}
 	if a, err := netip.ParseAddr(endpointIP); err == nil {
-		addrs = []netip.Addr{a}
+		// Unmapped, so a v4-mapped socket address is pinned as the v4 /32
+		// the v4 coverage carries, exactly like the session's own guard.
+		addrs = append(addrs, a.Unmap())
 	}
 	return g.installGapCoverage(ctx, requested, addrs)
 }
@@ -969,7 +991,7 @@ func upClient(ctx context.Context, cc *clientConf, stdout, stderr io.Writer,
 		if endpointName == "" {
 			endpointName = ep.addr
 		}
-		if err := gap.install(ctx, cc.allowedIPs, cc.allowedIPs6, endpointName); err != nil {
+		if err := gap.install(ctx, cc.allowedIPs, endpointName); err != nil {
 			return err
 		}
 	}
@@ -1116,6 +1138,16 @@ func upClientSession(loop *reconnectLoop, ctx context.Context, cc *clientConf, e
 			return out
 		}
 	}
+	// An explicit AllowedIPs6 is a v6 policy promise, and the whole v6 block
+	// — those routes included — runs only when the record carries an IPv6
+	// assignment. The same record with no v6 would therefore apply none of the
+	// promised routes in silence and leave every v6 flow on the physical
+	// default in cleartext. Fail closed on the same pre-command boundary as
+	// Address6: nothing has run yet here, so the refusal mutates nothing.
+	if cc.allowedIPs6 != nil && !rec.tun6.IsValid() {
+		out.err = fmt.Errorf("up: conf sets AllowedIPs6 but server assigned no IPv6")
+		return out
+	}
 	mtu := rec.mtu
 	maxMTU := tunnel.MaxFrame - c.Overhead() - 2 // the packet codec's 2-byte length prefix
 	if mtu > maxMTU {
@@ -1173,14 +1205,32 @@ func upClientSession(loop *reconnectLoop, ctx context.Context, cc *clientConf, e
 	// literal 0.0.0.0/0. A split default (0.0.0.0/1 plus 128.0.0.0/1, the
 	// wg-quick idiom for "everything except the LAN") covers every IPv4 address
 	// while never naming 0.0.0.0/0, so a literal-only check let the tunnel
-	// route its own uplink into itself. A DNS endpoint has no address to test
-	// containment against, so there the literal default stays the only trigger
-	// (unchanged behaviour, and unchanged refusal of a non host:port endpoint).
+	// route its own uplink into itself. The guard is then emitted per address
+	// family from the parsed socket address: the v4 guard fires exactly when
+	// the endpoint HAS an IPv4 the v4 routes would carry, so a v6 endpoint
+	// under a v4 default ships no v4 pin at all — an IPv6 address formatted
+	// "/32" is a v6 network route the kernel happily installs through the
+	// physical egress, a slice of v6 space (possibly the whole assignment)
+	// bypassing the tunnel and outranking its default. A DNS endpoint has no
+	// literal to test containment against, so there the literal default stays
+	// the only trigger and the conf host is resolved as the kernel resolves
+	// it (unchanged behaviour, and unchanged refusal of a non host:port
+	// endpoint).
 	ep4, ep6 := endpointFamilies(endpointIP)
-	needsGuard := needsDefault || routeSetCarries(routes, ep4)
+	literalEndpoint := ep4.IsValid() || ep6.IsValid()
+	needsGuard := (ep4.IsValid() && (needsDefault || routeSetCarries(routes, ep4))) ||
+		(!literalEndpoint && needsDefault)
 	if needsGuard && herr != nil {
 		out.err = fmt.Errorf("up: endpoint %q is not host:port", endpoint)
 		return out
+	}
+	// guard4 is the address the v4 guard probes and pins: the parsed,
+	// unmapped IPv4 when the endpoint is an IP literal (an IPv4-mapped v6
+	// literal is an IPv4 endpoint wearing v6 syntax and must be formatted
+	// as v4), and the conf host only where no address exists to parse.
+	guard4 := endpointIP
+	if ep4.IsValid() {
+		guard4 = ep4.String()
 	}
 
 	// Device name: the conf name in dry-run (no device opens), the opened
@@ -1194,7 +1244,7 @@ func upClientSession(loop *reconnectLoop, ctx context.Context, cc *clientConf, e
 	// placeholder stands in.
 	var egress egressRoute
 	if needsGuard {
-		host := endpointIP
+		host := guard4
 		if err := run.apply([]string{"ip", "-o", "route", "get", host}); err != nil {
 			out.err = fmt.Errorf("up: egress lookup for %s failed: %w", host, err)
 			return out
@@ -1226,8 +1276,8 @@ func upClientSession(loop *reconnectLoop, ctx context.Context, cc *clientConf, e
 		// Reproduce the kernel's next hop when the endpoint is
 		// off-link; without the via the /32 lands as on-link and the
 		// transport loses its route out of the tunnel.
-		apply := []string{"ip", "route", "add", endpointIP + "/32"}
-		undo := []string{"ip", "route", "del", endpointIP + "/32"}
+		apply := []string{"ip", "route", "add", guard4 + "/32"}
+		undo := []string{"ip", "route", "del", guard4 + "/32"}
 		if egress.via != "" {
 			apply = append(apply, "via", egress.via)
 			undo = append(undo, "via", egress.via)
@@ -1310,20 +1360,24 @@ func upClientSession(loop *reconnectLoop, ctx context.Context, cc *clientConf, e
 			// The probe is logged through the runner (and printed in dry-run);
 			// keeping it a plan step holds it just ahead of the pinned /128. The
 			// egress value itself comes from the resolver, never called in
-			// dry-run, where the placeholder stands in.
+			// dry-run, where the placeholder stands in. The pin is formatted
+			// from the parsed, unmapped IPv6 — the same rule the v4 guard
+			// follows — so the command line is canonical whatever syntax the
+			// conf used.
+			guard6 := ep6.String()
 			dst = append(dst, netcmd{
-				apply: []string{"ip", "-6", "-o", "route", "get", endpointIP},
+				apply: []string{"ip", "-6", "-o", "route", "get", guard6},
 			})
 			egress6 := egressRoute{dev: dryRunEgressPlaceholder}
 			if !dryRun {
 				var rerr error
-				egress6, rerr = resolveEgress(ctx, endpointIP)
+				egress6, rerr = resolveEgress(ctx, guard6)
 				if rerr != nil {
 					return nil, rerr
 				}
 			}
-			apply := []string{"ip", "-6", "route", "add", endpointIP + "/128"}
-			undo := []string{"ip", "-6", "route", "del", endpointIP + "/128"}
+			apply := []string{"ip", "-6", "route", "add", guard6 + "/128"}
+			undo := []string{"ip", "-6", "route", "del", guard6 + "/128"}
 			if egress6.via != "" {
 				apply = append(apply, "via", egress6.via)
 				undo = append(undo, "via", egress6.via)
@@ -1369,6 +1423,13 @@ func upClientSession(loop *reconnectLoop, ctx context.Context, cc *clientConf, e
 		}
 	}
 
+	// The endpoint host the retained coverage resolves and pins (the same
+	// derivation the pre-dial install uses).
+	endpointHost := ep.host
+	if endpointHost == "" {
+		endpointHost = ep.addr
+	}
+
 	if dryRun {
 		summary := fmt.Sprintf("up[dry-run]: tun=%s address=%s/32 mtu=%d prefix=%s routes=%s",
 			name, assigned, mtu, prefixStr, strings.Join(routeStrs, ","))
@@ -1381,6 +1442,16 @@ func upClientSession(loop *reconnectLoop, ctx context.Context, cc *clientConf, e
 		}
 		_, _ = fmt.Fprintln(stdout, summary)
 		printDryRunPlan(stdout, plan)
+		// The preview completes the picture the live path will retain: the
+		// coverage this session's record-driven routes widen. IPv6 denies
+		// appear here precisely because this session's record delivered
+		// IPv6 — the same rule that put them off the pre-dial install.
+		if gap != nil {
+			if gerr := gap.ensureSession(ctx, routes, sessionRoutes6, endpointIP, endpointHost); gerr != nil {
+				out.err = gerr
+				return out
+			}
+		}
 		return out // clean: dry-run ends 0 with its pinned lines unchanged
 	}
 
@@ -1462,7 +1533,7 @@ func upClientSession(loop *reconnectLoop, ctx context.Context, cc *clientConf, e
 	// session is covered even when conf-level coverage was empty or the DNS
 	// endpoint resolved elsewhere.
 	if gap != nil {
-		if gerr := gap.ensureSession(ctx, routes, sessionRoutes6, endpointIP); gerr != nil {
+		if gerr := gap.ensureSession(ctx, routes, sessionRoutes6, endpointIP, endpointHost); gerr != nil {
 			out.err = gerr
 			return out
 		}

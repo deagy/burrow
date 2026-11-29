@@ -352,6 +352,54 @@ func TestUpIPv6MismatchRules(t *testing.T) {
 			t.Fatalf("daemon exit: %v", err)
 		}
 	})
+	t.Run("conf AllowedIPs6 set but the record carries no v6", func(t *testing.T) {
+		// The same fail-closed boundary as Address6: an explicit v6 policy on
+		// a record with no v6 would apply none of its routes in silence and
+		// leave every v6 flow on the physical default, so the run refuses
+		// before the first command and mutates nothing.
+		dir := t.TempDir()
+		alice := makeTestIdentity(t, dir, "alice")
+		clients := filepath.Join(dir, "clients.json")
+		// v6-enabled daemon but no ring tun6_ip → record v6 off.
+		writeTunClientsDual(t, clients, []testIdentity{alice}, []string{"10.77.0.2"}, []string{""})
+		installFakeTuns(t, newFakeTun("srv0"), newFakeTun("cli0"))
+
+		daemonCtx, daemonCancel := context.WithCancel(context.Background())
+		defer daemonCancel()
+		addr := reserveAddr(t, dualStackUpPortBase)
+		sk := makeTestServerKey(t, dir)
+		sc, err := LoadServerConf(sWriteServerConf(t, dir, addr, clients, sk.seedPath, "Address6 = fd00::1/64"))
+		if err != nil {
+			t.Fatalf("load server conf: %v", err)
+		}
+		daemonDone := startConfServer(t, daemonCtx, sc, addr)
+
+		confPath := writeUpClientConf(t, dir, addr, alice.seedPath, sk.pubPath, "AllowedIPs = 10.77.0.0/24", "AllowedIPs6 = fd00::/64")
+		cc, err := LoadClientConf(confPath)
+		if err != nil {
+			t.Fatalf("load client conf: %v", err)
+		}
+
+		rec := newRecorderRunner(os.Stdout)
+		op := &tunOpener{dev: openTunFake(t, "cli0")}
+		done, cancel := runUpClientAsync(daemonCtx, cc, &safeBuffer{}, rec, op)
+		defer cancel()
+
+		err = awaitDone(t, "up client", done)
+		if err == nil || !strings.Contains(err.Error(), "up: conf sets AllowedIPs6 but server assigned no IPv6") {
+			t.Fatalf("error = %v, want the AllowedIPs6 no-IPv6 fail-closed message", err)
+		}
+		if got := op.opens.Load(); got != 0 {
+			t.Errorf("device opened %d times before the gate, want 0", got)
+		}
+		if got := rec.applyCount(); got != 0 {
+			t.Errorf("commands applied %d before the gate, want 0", got)
+		}
+		daemonCancel()
+		if err := waitDaemonExit(t, daemonDone); err != nil {
+			t.Fatalf("daemon exit: %v", err)
+		}
+	})
 }
 
 // ---------------------------------------------------------------------------
@@ -615,24 +663,20 @@ echo "2001:db8::1 dev cli0 metric 1024"
 
 // TestGapCoverageV6FamilyGuard pins the family discipline of retained coverage:
 // a v4-only protected set denies only v4 halves (no v6 blackhole that could
-// swallow a v6 path the tunnel never carried), and a conf that protects v6
-// denies the v6 halves too.
+// swallow a v6 path the tunnel never carried), and the v6 halves are denied by
+// the session whose record actually DELIVERED an IPv6 assignment — the same
+// delivery rule the session's address gate enforces — and only after that
+// session's own v6 routes are in place.
 func TestGapCoverageV6FamilyGuard(t *testing.T) {
 	dir := t.TempDir()
 	alice := makeTestIdentity(t, dir, "alice")
-	clients := filepath.Join(dir, "clients.json")
-	writeTunClientsDual(t, clients, []testIdentity{alice}, []string{"10.77.0.2"}, []string{"fd00::2"})
-	installFakeTuns(t, newFakeTun("srv0"), newFakeTun("cli0"))
-	daemonCtx, daemonCancel := context.WithCancel(context.Background())
-	defer daemonCancel()
-	addr := reserveAddr(t, dualStackUpPortBase)
 	sk := makeTestServerKey(t, dir)
-	daemonDone := startPacketDaemon(t, daemonCtx, addr, clients, []string{"--server-key-file", sk.seedPath}, &safeBuffer{})
+	installFakeTuns(t, newFakeTun("srv0"), newFakeTun("cli0"))
 
 	shim := `case "$*" in
-  *"route get 1.1.1.1"*|*"route get 200.0.0.1"*) echo "` + selectionProbe4Low + ` dev cli0 scope link" ;;
-  *"route get 2001:db8::1"*|*"route get fc00::1"*) echo "` + selectionProbe6Low + ` dev cli0 metric 1024" ;;
-  *) echo "127.0.0.1 dev eth-test scope link src 127.0.0.1" ;;
+   *"route get 1.1.1.1"*|*"route get 200.0.0.1"*) echo "` + selectionProbe4Low + ` dev cli0 scope link" ;;
+   *"route get 2001:db8::1"*|*"route get fc00::1"*) echo "` + selectionProbe6Low + ` dev cli0 metric 1024" ;;
+   *) echo "127.0.0.1 dev eth-test scope link src 127.0.0.1" ;;
 esac
 `
 	if err := os.WriteFile(filepath.Join(dir, "ip"), []byte("#!/bin/sh\n"+shim), 0o700); err != nil {
@@ -640,53 +684,93 @@ esac
 	}
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 
-	// v4-only protection: no v6 deny may appear.
-	cc, err := LoadClientConf(writeGapUpClientConf(t, dir, addr, alice.seedPath, sk.pubPath, "AllowedIPs = 0.0.0.0/0"))
-	if err != nil {
-		t.Fatalf("load v4-only gap conf: %v", err)
-	}
-	rec := newRecorderRunner(io.Discard)
-	op := &tunOpener{dev: openTunFake(t, "cli0")}
-	done, cancel := runUpClientAsync(daemonCtx, cc, &safeBuffer{}, rec, op)
-	waitFor(t, 5*time.Second, "v4-only gap session", func() bool { return rec.applyCount() >= 9 })
-	cancel()
-	if err := awaitDone(t, "up client", done); err != nil {
-		t.Fatalf("v4-only gap client exit: %v", err)
-	}
-	for _, c := range cmdLines(rec.commands()) {
-		if strings.HasPrefix(c, "ip -6 route add blackhole") || strings.HasPrefix(c, "ip -6 route del blackhole") {
-			t.Errorf("v4-only protection emitted a v6 deny: %q", c)
-		}
-	}
+	// v4-only protection, v4-only record: no v6 deny may appear.
+	t.Run("v4-only coverage denies only v4 halves", func(t *testing.T) {
+		clients := filepath.Join(dir, "v4-clients.json")
+		writeTunClients(t, clients, []testIdentity{alice}, []string{"10.77.0.2"})
+		daemonCtx, daemonCancel := context.WithCancel(context.Background())
+		defer daemonCancel()
+		addr := reserveAddr(t, familyMatrixPortBase)
+		daemonDone := startPacketDaemon(t, daemonCtx, addr, clients, []string{"--server-key-file", sk.seedPath}, &safeBuffer{})
 
-	// v6 protection alongside: the v6 halves are denied too.
-	cc6, err := LoadClientConf(writeGapUpClientConf(t, dir, addr, alice.seedPath, sk.pubPath, "AllowedIPs = 0.0.0.0/0", "AllowedIPs6 = ::/0"))
-	if err != nil {
-		t.Fatalf("load dual-stack gap conf: %v", err)
-	}
-	rec2 := newRecorderRunner(io.Discard)
-	op2 := &tunOpener{dev: openTunFake(t, "cli0")}
-	done2, cancel2 := runUpClientAsync(daemonCtx, cc6, &safeBuffer{}, rec2, op2)
-	waitFor(t, 5*time.Second, "dual-stack gap session", func() bool { return rec2.applyCount() >= 13 })
-	cancel2()
-	if err := awaitDone(t, "dual-stack gap client", done2); err != nil {
-		t.Fatalf("dual-stack gap client exit: %v", err)
-	}
-	got := cmdLines(rec2.commands())
-	for _, want := range []string{
-		"ip -6 route add blackhole ::/1 metric 9100",
-		"ip -6 route add blackhole 8000::/1 metric 9100",
-		"ip -6 route del blackhole 8000::/1 metric 9100",
-		"ip -6 route del blackhole ::/1 metric 9100",
-	} {
-		if !containsLine(got, want) {
-			t.Errorf("dual-stack gap coverage missing %q:\n%v", want, got)
+		cc, err := LoadClientConf(writeGapUpClientConf(t, dir, addr, alice.seedPath, sk.pubPath, "AllowedIPs = 0.0.0.0/0"))
+		if err != nil {
+			t.Fatalf("load v4-only gap conf: %v", err)
 		}
-	}
-	daemonCancel()
-	if err := waitDaemonExit(t, daemonDone); err != nil {
-		t.Fatalf("daemon exit: %v", err)
-	}
+		rec := newRecorderRunner(io.Discard)
+		op := &tunOpener{dev: openTunFake(t, "cli0")}
+		done, cancel := runUpClientAsync(daemonCtx, cc, &safeBuffer{}, rec, op)
+		waitFor(t, 5*time.Second, "v4-only gap session", func() bool { return rec.applyCount() >= 9 })
+		cancel()
+		if err := awaitDone(t, "up client", done); err != nil {
+			t.Fatalf("v4-only gap client exit: %v", err)
+		}
+		for _, c := range cmdLines(rec.commands()) {
+			if strings.HasPrefix(c, "ip -6 route add blackhole") || strings.HasPrefix(c, "ip -6 route del blackhole") {
+				t.Errorf("v4-only protection emitted a v6 deny: %q", c)
+			}
+		}
+		daemonCancel()
+		if err := waitDaemonExit(t, daemonDone); err != nil {
+			t.Fatalf("daemon exit: %v", err)
+		}
+	})
+
+	// The v6 halves arrive with the session the record delivered IPv6 to.
+	t.Run("a delivered IPv6 assignment denies the v6 halves after its routes", func(t *testing.T) {
+		clients := filepath.Join(dir, "dual-clients.json")
+		writeTunClientsDual(t, clients, []testIdentity{alice}, []string{"10.77.0.2"}, []string{"fd00::2"})
+		daemonCtx, daemonCancel := context.WithCancel(context.Background())
+		defer daemonCancel()
+		addr := reserveAddr(t, familyMatrixPortBase)
+		sc, err := LoadServerConf(sWriteServerConf(t, dir, addr, clients, sk.seedPath, "Address6 = fd00::1/64"))
+		if err != nil {
+			t.Fatalf("load server conf: %v", err)
+		}
+		daemonDone := startConfServer(t, daemonCtx, sc, addr)
+
+		cc6, err := LoadClientConf(writeGapUpClientConf(t, dir, addr, alice.seedPath, sk.pubPath, "AllowedIPs = 0.0.0.0/0", "AllowedIPs6 = ::/0"))
+		if err != nil {
+			t.Fatalf("load dual-stack gap conf: %v", err)
+		}
+		rec := newRecorderRunner(io.Discard)
+		op := &tunOpener{dev: openTunFake(t, "cli0")}
+		done, cancel := runUpClientAsync(daemonCtx, cc6, &safeBuffer{}, rec, op)
+		waitFor(t, 5*time.Second, "dual-stack gap session", func() bool { return rec.applyCount() >= 15 })
+		cancel()
+		if err := awaitDone(t, "dual-stack gap client", done); err != nil {
+			t.Fatalf("dual-stack gap client exit: %v", err)
+		}
+		got := cmdLines(rec.commands())
+		for _, want := range []string{
+			"ip -6 route add blackhole ::/1 metric 9100",
+			"ip -6 route add blackhole 8000::/1 metric 9100",
+			"ip -6 route del blackhole 8000::/1 metric 9100",
+			"ip -6 route del blackhole ::/1 metric 9100",
+		} {
+			if !containsLine(got, want) {
+				t.Errorf("dual-stack gap coverage missing %q:\n%v", want, got)
+			}
+		}
+		// Delivery, not request: the deny comes after the session's own v6
+		// route, never before the tunnel ever carried v6.
+		deny, half := -1, -1
+		for i, c := range got {
+			if c == "ip -6 route add blackhole ::/1 metric 9100" && deny < 0 {
+				deny = i
+			}
+			if c == "ip -6 route add 8000::/1 dev cli0" {
+				half = i
+			}
+		}
+		if deny < 0 || half < 0 || deny < half {
+			t.Errorf("v6 deny installed at %d must follow the session's v6 route at %d:\n%v", deny, half, got)
+		}
+		daemonCancel()
+		if err := waitDaemonExit(t, daemonDone); err != nil {
+			t.Fatalf("daemon exit: %v", err)
+		}
+	})
 }
 
 func TestUpIPv6DryRunClient(t *testing.T) {
