@@ -44,7 +44,7 @@ func TestReconnectRefusesChangedServerIdentity(t *testing.T) {
 	srv.start()
 
 	stdin, stdinW := io.Pipe()
-	defer stdinW.Close()
+	defer func() { _ = stdinW.Close() }()
 	stdout, stderr := &safeBuffer{}, &safeBuffer{}
 	done := make(chan error, 1)
 	go func() {

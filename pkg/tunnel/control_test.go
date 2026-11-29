@@ -113,7 +113,7 @@ func TestReflectedPingIsNotLiveness(t *testing.T) {
 	select {
 	case rerr = <-readRes:
 	case <-time.After(2 * time.Second):
-		rt.Close()
+		_ = rt.Close()
 		t.Fatal("reflected ping not rejected on arrival: Read parked waiting for data " +
 			"(the reflection opened, was answered with a pong, and fed the liveness clock)")
 	}
@@ -142,7 +142,7 @@ func TestReflectedPingIsNotLiveness(t *testing.T) {
 	if err := c1.Ping(context.Background()); err == nil {
 		t.Fatal("Ping after reflected-frame death should fail")
 	}
-	rt.Close()
+	_ = rt.Close()
 	_ = c1.Close()
 }
 

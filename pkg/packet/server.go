@@ -214,8 +214,11 @@ func (ss *ServerSession) Detach() {
 	c := ss.cl
 	if c.detached.CompareAndSwap(false, true) {
 		close(c.stop)
+		// The empty section is the fence: taking and releasing routeMu
+		// waits for every in-flight forward to commit.
 		c.routeMu.Lock()
-		c.routeMu.Unlock()
+		//lint:ignore SA2001 intentional drain fence, see Detach docs
+		c.routeMu.Unlock() //nolint:staticcheck // empty section is the drain fence
 	}
 	c.end(nil)
 	ss.srv.evict(c)

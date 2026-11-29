@@ -42,7 +42,7 @@ func runDialSilent(t *testing.T, args ...string) string {
 	if err != nil {
 		t.Fatalf("listen: %v", err)
 	}
-	defer ln.Close()
+	defer func() { _ = ln.Close() }()
 	go func() {
 		for {
 			nc, err := ln.Accept()

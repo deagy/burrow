@@ -1150,18 +1150,17 @@ func TestAEADKeyDomainSeparation(t *testing.T) {
 }
 
 // reflectorTransport models an on-path attacker with full stream visibility:
-// everything the session writes is captured (and optionally echoed straight
-// back into what the session reads), and the attacker can inject any bytes it
-// has ever observed. It mirrors the reflection scenario without the client's
-// own bytes ever reaching a genuine peer, so a session-level read of an echoed
-// frame is exactly a frame arriving from the peer direction.
+// everything the session writes is captured, and the attacker can inject any
+// bytes it has ever observed back into what the session reads. It mirrors the
+// reflection scenario without the client's own bytes ever reaching a genuine
+// peer, so a session-level read of an injected frame is exactly a frame
+// arriving from the peer direction.
 type reflectorTransport struct {
 	mu      sync.Mutex
 	cond    *sync.Cond
 	rmu     sync.Mutex   // serializes at most one concurrent reader
 	writes  bytes.Buffer // everything the session wrote (attacker's copy)
 	inbound bytes.Buffer // bytes the session will read
-	reflect bool
 	closed  bool
 }
 
@@ -1169,13 +1168,6 @@ func newReflectorTransport() *reflectorTransport {
 	rt := &reflectorTransport{}
 	rt.cond = sync.NewCond(&rt.mu)
 	return rt
-}
-
-// arm starts echoing every future write back into the read stream.
-func (rt *reflectorTransport) arm() {
-	rt.mu.Lock()
-	rt.reflect = true
-	rt.mu.Unlock()
 }
 
 // inject queues bytes for the session's next reads.
@@ -1200,10 +1192,6 @@ func (rt *reflectorTransport) Write(p []byte) (int, error) {
 		return 0, io.ErrClosedPipe
 	}
 	rt.writes.Write(p)
-	if rt.reflect {
-		rt.inbound.Write(p)
-		rt.cond.Broadcast()
-	}
 	return len(p), nil
 }
 
@@ -1272,7 +1260,7 @@ func TestAEADReflectedFramesRejected(t *testing.T) {
 		// with eofSeen still unset: an unclean end the host must report.
 		// Close the transport first: the graceful half of Close drains
 		// for the peer's EOF, and this modelled attacker never sends one.
-		rt.Close()
+		_ = rt.Close()
 		_ = c.Close()
 	})
 
@@ -1300,7 +1288,7 @@ func TestAEADReflectedFramesRejected(t *testing.T) {
 		}
 		// Close the transport first: the graceful half of Close drains
 		// for the peer's EOF, and this modelled attacker never sends one.
-		rt.Close()
+		_ = rt.Close()
 		_ = c.Close()
 	})
 }

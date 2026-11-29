@@ -822,7 +822,7 @@ func TestKMEStatusLineIsRenderedNotServerEchoed(t *testing.T) {
 		if err != nil {
 			return
 		}
-		defer conn.Close()
+		defer func() { _ = conn.Close() }()
 		// Drain the request headers, then answer one raw status line whose
 		// reason phrase carries control bytes.
 		br := bufio.NewReader(conn)

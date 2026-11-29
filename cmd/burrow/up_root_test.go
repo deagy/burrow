@@ -646,7 +646,7 @@ func TestUpRootGapCoverageAndSelection(t *testing.T) {
 	// Kill the daemon: the session ends and the loop re-dials into nothing —
 	// a long gap to observe.
 	daemonCancel()
-	_ = <-srvDone
+	<-srvDone
 
 	// (2) The gap: after the session teardown destroyed the device and its
 	// routes, the retained blackholes are what the lookup finds — the probe

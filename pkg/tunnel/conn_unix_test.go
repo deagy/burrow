@@ -2168,10 +2168,7 @@ func TestLivenessLoopTimesOutWithZeroWindowPeer(t *testing.T) {
 	var ticks int
 	var maxTick time.Duration
 	var lastErr error
-	for {
-		if time.Since(lastActivity) > dead {
-			break // the state the daemon logs as state=liveness-timeout
-		}
+	for time.Since(lastActivity) <= dead { // the state the daemon logs as state=liveness-timeout
 		if time.Since(loopStart) > dead+5*time.Second {
 			dumpStacks(t, "liveness loop never reached the dead state: a tick never returned")
 		}

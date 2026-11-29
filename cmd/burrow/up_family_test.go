@@ -25,7 +25,7 @@ import (
 // session record carries an IPv6 assignment; gap enables the reconnect budget
 // that activates the retained coverage. rewrite rewrites the daemon address
 // into the Endpoint line (a literal of another family or another syntax).
-func previewFamily(t *testing.T, listen6, daemon6, gap bool, rewrite func(addr string) string, ifaceLines ...string) (lines []string, runErr error, opens int32) {
+func previewFamily(t *testing.T, listen6, daemon6, gap bool, rewrite func(addr string) string, ifaceLines ...string) (lines []string, opens int32, runErr error) {
 	t.Helper()
 	dir := t.TempDir()
 	alice := makeTestIdentity(t, dir, "alice")
@@ -99,7 +99,7 @@ func previewFamily(t *testing.T, listen6, daemon6, gap bool, rewrite func(addr s
 			lines = append(lines, rest)
 		}
 	}
-	return lines, runErr, op.opens.Load()
+	return lines, op.opens.Load(), runErr
 }
 
 // TestUpFamilyMatrix is the family matrix: endpoint family × delivered route
@@ -119,7 +119,7 @@ func TestUpFamilyMatrix(t *testing.T) {
 		// The baseline cell. The guard and the retained coverage are v4 in
 		// both syntax and command family; no IPv6 command appears anywhere,
 		// because neither the endpoint nor the coverage has an IPv6 address.
-		got, err, opens := previewFamily(t, false, false, true, nil, "AllowedIPs = 0.0.0.0/0")
+		got, opens, err := previewFamily(t, false, false, true, nil, "AllowedIPs = 0.0.0.0/0")
 		if err != nil {
 			t.Fatalf("dry-run exit: %v", err)
 		}
@@ -153,7 +153,7 @@ func TestUpFamilyMatrix(t *testing.T) {
 		// The v6 guard fires because the endpoint IS an IPv6 the v6 routes
 		// carry; the v4 block ships no guard because the v4 routes carry no
 		// IPv4 address. Every guard command is `ip -6`.
-		got, err, _ := previewFamily(t, true, true, false, hostPort("::1"),
+		got, _, err := previewFamily(t, true, true, false, hostPort("::1"),
 			"AllowedIPs = 10.77.0.0/24", "AllowedIPs6 = ::/0")
 		if err != nil {
 			t.Fatalf("dry-run exit: %v", err)
@@ -180,7 +180,7 @@ func TestUpFamilyMatrix(t *testing.T) {
 		// the MAIN table through the physical egress — a slice of IPv6 space
 		// bypassing the tunnel and outranking its /1 halves. A v6 address has
 		// no IPv4 for the v4 routes to carry, so the v4 block ships no pin.
-		got, err, _ := previewFamily(t, true, true, false, hostPort("::1"),
+		got, _, err := previewFamily(t, true, true, false, hostPort("::1"),
 			"AllowedIPs = 0.0.0.0/0")
 		if err != nil {
 			t.Fatalf("dry-run exit: %v", err)
@@ -206,7 +206,7 @@ func TestUpFamilyMatrix(t *testing.T) {
 		// as written it would be an IPv6 /32 — the same wrong-family route the
 		// cell above catches — so the guard formats from the unmapped address
 		// and the commands are byte-identical to the plain v4 cell.
-		got, err, _ := previewFamily(t, false, false, false, func(addr string) string {
+		got, _, err := previewFamily(t, false, false, false, func(addr string) string {
 			_, port, serr := net.SplitHostPort(addr)
 			if serr != nil {
 				t.Fatalf("split daemon address %q: %v", addr, serr)
@@ -236,7 +236,7 @@ func TestUpFamilyMatrix(t *testing.T) {
 		// and leave every v6 flow on the physical default. Refused on the same
 		// pre-command boundary as Address6 — here with no gap budget, so the
 		// command list is empty and the device never opens.
-		got, err, opens := previewFamily(t, false, false, false, nil,
+		got, opens, err := previewFamily(t, false, false, false, nil,
 			"AllowedIPs = 10.77.0.0/24", "AllowedIPs6 = ::/0")
 		if err == nil || !strings.Contains(err.Error(), "up: conf sets AllowedIPs6 but server assigned no IPv6") {
 			t.Fatalf("error = %v, want the AllowedIPs6 no-IPv6 refusal", err)
@@ -255,7 +255,7 @@ func TestUpFamilyMatrix(t *testing.T) {
 		// the first dial) — a v6 deny under a v6-less run would blackhole
 		// space the tunnel never carried — and the refusal still applies no
 		// session command; the installed coverage is undone at loop end.
-		got, err, _ := previewFamily(t, false, false, true, nil,
+		got, _, err := previewFamily(t, false, false, true, nil,
 			"AllowedIPs = 10.77.0.0/24", "AllowedIPs6 = ::/0")
 		if err == nil || !strings.Contains(err.Error(), "up: conf sets AllowedIPs6 but server assigned no IPv6") {
 			t.Fatalf("error = %v, want the AllowedIPs6 no-IPv6 refusal", err)
@@ -275,7 +275,7 @@ func TestUpFamilyMatrix(t *testing.T) {
 		// session's own routes (after them, so the exception-before-deny
 		// invariant holds inside the same install), and the v6 endpoint keeps
 		// its exception at the gap metric before them.
-		got, err, _ := previewFamily(t, true, true, true, hostPort("::1"),
+		got, _, err := previewFamily(t, true, true, true, hostPort("::1"),
 			"AllowedIPs = 10.77.0.0/24", "AllowedIPs6 = ::/0")
 		if err != nil {
 			t.Fatalf("dry-run exit: %v", err)

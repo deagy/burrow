@@ -134,7 +134,7 @@ func TestDialAuthAuditsPin(t *testing.T) {
 		calls := withAuditCapture(t, nil)
 		stderr := &safeBuffer{}
 		addr := reserveAddr(t, opsIdentityPortBase)
-		runContext(context.Background(), []string{"dial", "--addr", addr, "--net", "tcp",
+		_ = runContext(context.Background(), []string{"dial", "--addr", addr, "--net", "tcp",
 			"--client-id", "alice", "--identity-file", alice.seedPath, "--insecure-unpinned"},
 			strings.NewReader(""), &safeBuffer{}, stderr)
 		if len(*calls) != 0 {

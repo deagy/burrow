@@ -175,7 +175,7 @@ func TestServerPlaneWriteDeathExitClass(t *testing.T) {
 			cancelled := make(chan struct{})
 			logged := &safeBuffer{}
 			pw := newPlaneWatch(func() { close(cancelled) }, func(format string, args ...any) {
-				fmt.Fprintf(logged, format, args...)
+				_, _ = fmt.Fprintf(logged, format, args...)
 			})
 			pw.onPlaneDeath(death)
 			pw.onPlaneDeath(death) // the same dead device seen from another session
