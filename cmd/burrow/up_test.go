@@ -409,7 +409,17 @@ func TestUpDefaultRouteGuard(t *testing.T) {
 		sk := makeTestServerKey(t, t.TempDir())
 		daemonDone := startPacketDaemon(t, daemonCtx, addr, clients, []string{"--server-key-file", sk.seedPath}, &safeBuffer{})
 
-		ipShim(`echo "127.0.0.1 dev eth-test scope link src 127.0.0.1"`)
+		// The halves' selection probes answer "dev cli0" (the tunnel won);
+		// the endpoint's egress probe answers the physical path, so the pin
+		// and the selection confirmation are pinned independently. The probe
+		// log lets the test wait out the whole selection confirmation before
+		// cancelling: cancelling mid-probe would SIGKILL it and turn a clean
+		// session end into an egress-lookup failure.
+		ipShim(`echo "$*" >> "` + dir + `/probe.log"
+case "$*" in
+  *"route get 1.1.1.1"*|*"route get 200.0.0.1"*) echo "1.1.1.1 dev cli0 scope link" ;;
+  *) echo "127.0.0.1 dev eth-test scope link src 127.0.0.1" ;;
+esac`)
 
 		confPath := writeUpClientConf(t, dir, addr, alice.seedPath, sk.pubPath, "AllowedIPs = 0.0.0.0/0,10.99.0.0/24")
 		cc, err := LoadClientConf(confPath)
@@ -421,12 +431,16 @@ func TestUpDefaultRouteGuard(t *testing.T) {
 		op := &tunOpener{dev: openTunFake(t, "cli0")}
 		stderr := &safeBuffer{}
 		done, cancel := runUpClientAsync(daemonCtx, cc, stderr, rec, op)
-		// Wait for the whole apply plan (route-get probe + five device
-		// commands) so the route-get shim process has definitely exited
-		// before the cancel: cancelling mid-exec would SIGKILL it and turn
-		// a clean session end into an egress-lookup failure.
+		// Wait for the whole apply plan (route-get probe + six device
+		// commands) and for the last selection probe to have returned, so
+		// both the egress probe and the selection confirmation are complete
+		// before the cancel.
 		waitFor(t, 5*time.Second, "the full apply plan", func() bool {
-			return rec.applyCount() >= 6
+			if rec.applyCount() < 7 {
+				return false
+			}
+			log, err := os.ReadFile(filepath.Join(dir, "probe.log"))
+			return err == nil && strings.Contains(string(log), "route get 200.0.0.1")
 		})
 		cancel()
 		if err := awaitDone(t, "up client", done); err != nil {
@@ -439,9 +453,14 @@ func TestUpDefaultRouteGuard(t *testing.T) {
 			"ip link set cli0 up mtu 1420",
 			"ip route add 10.99.0.0/24 dev cli0",
 			"ip route add 127.0.0.1/32 dev eth-test",
-			"ip route add default dev cli0",
-			// Teardown, LIFO.
-			"ip route del default dev cli0",
+			"ip route add 0.0.0.0/1 dev cli0",
+			"ip route add 128.0.0.0/1 dev cli0",
+			// Teardown, LIFO. The default landed as the two /1 halves, never
+			// a literal default (which would EEXIST against the machine's
+			// own default or lose a metric war), and the endpoint /32 sits
+			// ahead of both halves.
+			"ip route del 128.0.0.0/1 dev cli0",
+			"ip route del 0.0.0.0/1 dev cli0",
 			"ip route del 127.0.0.1/32 dev eth-test",
 			"ip route del 10.99.0.0/24 dev cli0",
 			"ip addr del 10.77.0.2/32 dev cli0",

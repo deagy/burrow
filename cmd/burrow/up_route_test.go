@@ -2,11 +2,15 @@ package main
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"io"
 	"net"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -305,5 +309,363 @@ func TestGuardPinsResolvedEndpointAddress(t *testing.T) {
 		if strings.Contains(c, "localhost") {
 			t.Errorf("conf endpoint string leaked into a route command: %q", c)
 		}
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Retained deny coverage across the reconnect gap, /1 default halves, and
+// post-apply selection verification.
+// ---------------------------------------------------------------------------
+
+// writeGapUpClientConf writes a client conf with a [Tunnel] Reconnect budget
+// (the gap coverage only exists while the loop does) plus caller [Interface]
+// lines.
+func writeGapUpClientConf(t *testing.T, dir, addr, identityFile, serverKeyPath string, ifaceLines ...string) string {
+	t.Helper()
+	p := filepath.Join(dir, fmt.Sprintf("gap-client-%d.conf", atomic.AddInt32(&upConfSeq, 1)))
+	var b strings.Builder
+	b.WriteString("[Interface]\nTun = cli0\n")
+	for _, l := range ifaceLines {
+		b.WriteString(l + "\n")
+	}
+	b.WriteString("[Tunnel]\nReconnect = 5\n")
+	b.WriteString("[Server]\n")
+	fmt.Fprintf(&b, "Endpoint = %s\nClientID = alice\nIdentityFile = %s\nServerKey = %s\n", addr, identityFile, serverKeyPath)
+	if err := os.WriteFile(p, []byte(b.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+// installGapIPShim installs an `ip` shim that logs every probe to dir/probe.log,
+// answers the selection probes as if devName owned the default, and answers
+// every other route get with egressBody (the physical path).
+func installGapIPShim(t *testing.T, dir, devName, egressBody string) {
+	t.Helper()
+	shim := `echo "$*" >> "` + dir + `/probe.log"
+case "$*" in
+  *"route get 1.1.1.1"*|*"route get 200.0.0.1"*) echo "` + selectionProbe4Low + ` dev ` + devName + ` scope link" ;;
+  *) echo "` + egressBody + `" ;;
+esac
+`
+	if err := os.WriteFile(filepath.Join(dir, "ip"), []byte("#!/bin/sh\n"+shim), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+}
+
+func probeLogHas(dir, want string) bool {
+	log, err := os.ReadFile(filepath.Join(dir, "probe.log"))
+	return err == nil && strings.Contains(string(log), want)
+}
+
+// TestGapDeniesRetainedAcrossSessionUndo pins the whole gap story in one
+// ordered command list: the deny halves and the endpoint exception are
+// installed BEFORE the first session, sit outside the per-session LIFO undo
+// (a session teardown must not clear them — that deletion-before-redial is
+// what leaked traffic through the physical default), the default lands as the
+// two /1 halves rather than a literal default, and the deny coverage is
+// removed only when the loop ends, in reverse order. It also pins the
+// destruction identity rule: teardown never deletes a link by name — the
+// interface dies through the device's own descriptor-derived identity at
+// close — and never destroys a device it does not own.
+func TestGapDeniesRetainedAcrossSessionUndo(t *testing.T) {
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	addr := reserveAddr(t, teardownRevocationPortBase)
+	sk := makeTestServerKey(t, dir)
+	installGapIPShim(t, dir, "cli0", "127.0.0.1 dev eth-test scope link src 127.0.0.1")
+
+	clients := filepath.Join(dir, "clients.json")
+	writeTunClients(t, clients, []testIdentity{alice}, []string{"10.77.0.2"})
+	cli := newFakeTun("cli0")
+	installFakeTuns(t, newFakeTun("srv0"), cli)
+	daemonCtx, daemonCancel := context.WithCancel(context.Background())
+	defer daemonCancel()
+	daemonDone := startPacketDaemon(t, daemonCtx, addr, clients, []string{"--server-key-file", sk.seedPath}, &safeBuffer{})
+
+	cc, err := LoadClientConf(writeGapUpClientConf(t, dir, addr, alice.seedPath, sk.pubPath, "AllowedIPs = 0.0.0.0/0"))
+	if err != nil {
+		t.Fatalf("load client conf: %v", err)
+	}
+	rec := newRecorderRunner(io.Discard)
+	op := &tunOpener{dev: openTunFake(t, "cli0")}
+	done, cancel := runUpClientAsync(daemonCtx, cc, &safeBuffer{}, rec, op)
+	waitFor(t, 5*time.Second, "session plus retained coverage", func() bool {
+		return rec.applyCount() >= 9 && probeLogHas(dir, "route get "+selectionProbe4High)
+	})
+	cancel()
+	if err := awaitDone(t, "up client", done); err != nil {
+		t.Fatalf("up client exit: %v", err)
+	}
+	daemonCancel()
+	if err := waitDaemonExit(t, daemonDone); err != nil {
+		t.Fatalf("daemon exit: %v", err)
+	}
+
+	host, _, _ := net.SplitHostPort(addr) // 127.0.0.1
+	want := []string{
+		// Retained coverage, installed once before the first dial: the
+		// endpoint exception first (its prefix must beat the deny from the
+		// first moment the deny exists), then the two deny halves.
+		"ip -o route get " + host,
+		"ip route add " + host + "/32 dev eth-test metric 9100",
+		"ip route add blackhole 0.0.0.0/1 metric 9100",
+		"ip route add blackhole 128.0.0.0/1 metric 9100",
+		// The session, with its own metric-0 pin and /1 halves.
+		"ip -o route get " + host,
+		"ip addr add 10.77.0.2/32 dev cli0",
+		"ip link set cli0 up mtu 1420",
+		"ip route add " + host + "/32 dev eth-test",
+		"ip route add 0.0.0.0/1 dev cli0",
+		"ip route add 128.0.0.0/1 dev cli0",
+		// Per-session teardown, LIFO — and NO deny command among it:
+		// the retained coverage survives the gap.
+		"ip route del 128.0.0.0/1 dev cli0",
+		"ip route del 0.0.0.0/1 dev cli0",
+		"ip route del " + host + "/32 dev eth-test",
+		"ip addr del 10.77.0.2/32 dev cli0",
+		"ip link set cli0 down",
+		// The loop ended: only now is the coverage removed, in reverse.
+		"ip route del blackhole 128.0.0.0/1 metric 9100",
+		"ip route del blackhole 0.0.0.0/1 metric 9100",
+		"ip route del " + host + "/32 dev eth-test metric 9100",
+	}
+	got := cmdLines(rec.commands())
+	if !equalLines(got, want) {
+		t.Errorf("gap-coverage command list:\n got %v\nwant %v", got, want)
+	}
+	for _, c := range got {
+		if strings.Contains(c, "link del") {
+			t.Errorf("teardown deleted a link by name (the wrong-device hazard): %q", c)
+		}
+		if strings.Contains(c, " add default ") || strings.Contains(c, " del default ") {
+			t.Errorf("default emitted as a literal instead of the /1 halves: %q", c)
+		}
+	}
+	// The interface died through the device object's own close (which carries
+	// the descriptor-derived identity on a real device) — not through any
+	// by-name delete in the list above.
+	if !cli.isClosed() {
+		t.Error("device was never closed: the interface outlived the session")
+	}
+}
+
+// TestSelectionNotConfirmedFailsClosed pins the honest abort: when the tunnel
+// did not win the default after apply (here the probe keeps answering the
+// physical device), the session must end non-zero naming the probe, and the
+// deferred teardown must undo everything — no half-applied state, no exit 0.
+func TestSelectionNotConfirmedFailsClosed(t *testing.T) {
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	addr := reserveAddr(t, teardownRevocationPortBase)
+	sk := makeTestServerKey(t, dir)
+	// Every probe — endpoint egress AND selection — answers dev eth-test: the
+	// guard is happy, the selection check is not.
+	installIPShim(t, dir, `echo "127.0.0.1 dev eth-test scope link src 127.0.0.1"`)
+
+	savedDeadline, savedInterval := selectionVerifyDeadline, selectionVerifyInterval
+	selectionVerifyDeadline, selectionVerifyInterval = 400*time.Millisecond, 50*time.Millisecond
+	defer func() { selectionVerifyDeadline, selectionVerifyInterval = savedDeadline, savedInterval }()
+
+	clients := filepath.Join(dir, "clients.json")
+	writeTunClients(t, clients, []testIdentity{alice}, []string{"10.77.0.2"})
+	installFakeTuns(t, newFakeTun("srv0"), newFakeTun("cli0"))
+	daemonCtx, daemonCancel := context.WithCancel(context.Background())
+	defer daemonCancel()
+	daemonDone := startPacketDaemon(t, daemonCtx, addr, clients, []string{"--server-key-file", sk.seedPath}, &safeBuffer{})
+
+	cc, err := LoadClientConf(writeUpClientConf(t, dir, addr, alice.seedPath, sk.pubPath, "AllowedIPs = 0.0.0.0/0"))
+	if err != nil {
+		t.Fatalf("load client conf: %v", err)
+	}
+	rec := newRecorderRunner(io.Discard)
+	op := &tunOpener{dev: openTunFake(t, "cli0")}
+	done, cancel := runUpClientAsync(daemonCtx, cc, &safeBuffer{}, rec, op)
+	defer cancel()
+	err = awaitDone(t, "up client", done)
+	if err == nil {
+		t.Fatal("a lost default selection must exit non-zero")
+	}
+	for _, want := range []string{"default-route selection not confirmed", "route get " + selectionProbe4Low, "want cli0"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("selection error %q missing %q", err, want)
+		}
+	}
+	daemonCancel()
+	if err := waitDaemonExit(t, daemonDone); err != nil {
+		t.Fatalf("daemon exit: %v", err)
+	}
+	// Nothing half-applied: both halves are undone through the session's LIFO
+	// teardown even though the session aborted before traffic ever ran.
+	got := cmdLines(rec.commands())
+	for _, want := range []string{"ip route del 0.0.0.0/1 dev cli0", "ip route del 128.0.0.0/1 dev cli0", "ip addr del 10.77.0.2/32 dev cli0", "ip link set cli0 down"} {
+		if !containsLine(got, want) {
+			t.Errorf("aborted session left state unapplied/undone, missing %q:\n%v", want, got)
+		}
+	}
+}
+
+// TestDefaultSelectionRetriesThenConfirms exercises the confirmation loop
+// directly: transient wrong answers are retried within the window until the
+// tunnel wins (the kernel route table can lag the install by one rtnl cycle),
+// a persistently wrong answer exhausts the window and reports the probe that
+// lost, and a resolver failure counts as a lost probe rather than a pass.
+func TestDefaultSelectionRetriesThenConfirms(t *testing.T) {
+	savedDeadline, savedInterval := selectionVerifyDeadline, selectionVerifyInterval
+	selectionVerifyDeadline, selectionVerifyInterval = 2*time.Second, 10*time.Millisecond
+	defer func() { selectionVerifyDeadline, selectionVerifyInterval = savedDeadline, savedInterval }()
+	ctx := context.Background()
+
+	calls := 0
+	flimsy := func(context.Context, string) (egressRoute, error) {
+		calls++
+		if calls <= 3 {
+			return egressRoute{dev: "wlan0"}, nil
+		}
+		return egressRoute{dev: "cli0"}, nil
+	}
+	if err := verifyDefaultSelection(ctx, flimsy, "cli0", true, false); err != nil {
+		t.Errorf("selection that wins after retries must pass, got %v", err)
+	}
+
+	losing := func(context.Context, string) (egressRoute, error) { return egressRoute{dev: "wlan0"}, nil }
+	err := verifyDefaultSelection(ctx, losing, "cli0", true, false)
+	if err == nil || !strings.Contains(err.Error(), "not confirmed") || !strings.Contains(err.Error(), selectionProbe4Low) {
+		t.Errorf("persistently wrong selection must fail naming the probe, got %v", err)
+	}
+	if strings.Contains(err.Error(), selectionProbe6Low) {
+		t.Errorf("v4-only request probed v6: %v", err)
+	}
+	if !strings.Contains(err.Error(), "200.0.0.1") && strings.Contains(err.Error(), "1.1.1.1") {
+		// Both halves probed; the reported failure names the first losing one.
+		t.Log("first losing probe reported")
+	}
+
+	broken := func(_ context.Context, host string) (egressRoute, error) {
+		return egressRoute{}, fmt.Errorf("ip route get %s: Network is unreachable", host)
+	}
+	if err := verifyDefaultSelection(ctx, broken, "cli0", false, true); err == nil {
+		t.Error("resolver failure must not pass the selection check")
+	}
+
+	// A cancel mid-check is the operator signal winning, not a failure.
+	cctx, ccancel := context.WithCancel(ctx)
+	ccancel()
+	if err := verifyDefaultSelection(cctx, losing, "cli0", true, true); err != nil {
+		t.Errorf("cancelled selection check must end as the signal wins, got %v", err)
+	}
+}
+
+// TestOpenDeviceRetriesExclusiveBusy pins the reconnect re-open window: an
+// exclusive TUN open answers EBUSY while the previous session's destroy is
+// still draining the name, so the reconnect path retries EBUSY within the
+// window and succeeds the moment the name frees. A non-reconnect run
+// (retryBusy=false) gets the historical single attempt, and a non-EBUSY
+// failure — a foreign device truly holding the name — is reported unchanged
+// without burning the window.
+func TestOpenDeviceRetriesExclusiveBusy(t *testing.T) {
+	savedDeadline, savedInterval := deviceReopenDeadline, deviceReopenInterval
+	deviceReopenDeadline, deviceReopenInterval = 2*time.Second, 5*time.Millisecond
+	defer func() { deviceReopenDeadline, deviceReopenInterval = savedDeadline, savedInterval }()
+
+	busyThenFree := func(calls *int) func(string) (tunDevice, error) {
+		return func(string) (tunDevice, error) {
+			*calls++
+			if *calls <= 2 {
+				return nil, syscall.EBUSY
+			}
+			return &fakeTun{name: "cli0"}, nil
+		}
+	}
+	calls := 0
+	dev, err := openDevice(context.Background(), busyThenFree(&calls), "cli0", true)
+	if err != nil || dev == nil {
+		t.Errorf("reconnect re-open must ride out two EBUSY answers, got dev=%v err=%v", dev, err)
+	}
+	if calls != 3 {
+		t.Errorf("retries consumed %d attempts, want 3 (two EBUSY, one success)", calls)
+	}
+
+	calls = 0
+	dev, err = openDevice(context.Background(), busyThenFree(&calls), "cli0", false)
+	if dev != nil || err == nil {
+		t.Errorf("single-attempt path must neither retry nor pretend success: dev=%v err=%v", dev, err)
+	}
+	if calls != 1 {
+		t.Errorf("single-attempt path made %d attempts, want 1", calls)
+	}
+
+	permErr := errors.New("no such device")
+	calls = 0
+	never := func(string) (tunDevice, error) { calls++; return nil, permErr }
+	if _, err := openDevice(context.Background(), never, "cli0", true); !errors.Is(err, permErr) {
+		t.Errorf("a non-EBUSY failure must surface unchanged, got %v", err)
+	}
+	if calls != 1 {
+		t.Errorf("non-EBUSY failure retried %d times, want 1", calls)
+	}
+
+	// A genuine conflict (EBUSY for the whole window) reports the busy error
+	// rather than hanging or succeeding on a device it never got.
+	still := 0
+	conflict := func(string) (tunDevice, error) { still++; return nil, syscall.EBUSY }
+	if dev, err := openDevice(context.Background(), conflict, "cli0", true); dev != nil || !errors.Is(err, syscall.EBUSY) {
+		t.Errorf("an exhausted EBUSY window must report EBUSY, got dev=%v err=%v", dev, err)
+	}
+}
+
+// TestGapGuardDryRunPreview pins the no-mutation preview: with a reconnect
+// budget, the dry-run transcript shows the retained deny coverage, the
+// endpoint exception through the placeholder egress, the /1 halves, and the
+// coverage removal at loop end — and still opens no device and applies
+// nothing.
+func TestGapGuardDryRunPreview(t *testing.T) {
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	clients := filepath.Join(dir, "clients.json")
+	writeTunClients(t, clients, []testIdentity{alice}, []string{"10.77.0.2"})
+	installFakeTuns(t, newFakeTun("srv0"), newFakeTun("cli0"))
+	daemonCtx, daemonCancel := context.WithCancel(context.Background())
+	defer daemonCancel()
+	addr := reserveAddr(t, ifaceConfigPortBase)
+	sk := makeTestServerKey(t, dir)
+	daemonDone := startPacketDaemon(t, daemonCtx, addr, clients, []string{"--server-key-file", sk.seedPath}, &safeBuffer{})
+
+	cc, err := LoadClientConf(writeGapUpClientConf(t, dir, addr, alice.seedPath, sk.pubPath, "AllowedIPs = 0.0.0.0/0"))
+	if err != nil {
+		t.Fatalf("load client conf: %v", err)
+	}
+	stdout := &safeBuffer{}
+	op := &tunOpener{dev: openTunFake(t, "cli0")}
+	cctx, cancel := context.WithTimeout(daemonCtx, 10*time.Second)
+	defer cancel()
+	if err := upClient(cctx, cc, stdout, &safeBuffer{}, newDryRunRunner(stdout), op.open, nil, true); err != nil {
+		t.Fatalf("dry-run exit: %v", err)
+	}
+	if got := op.opens.Load(); got != 0 {
+		t.Errorf("dry-run opened the device %d times, want 0", got)
+	}
+	out := stdout.String()
+	host, _, _ := net.SplitHostPort(addr)
+	for _, want := range []string{
+		"up[dry-run]: ip route add " + host + "/32 dev '<egress>' metric 9100\n",
+		"up[dry-run]: ip route add blackhole 0.0.0.0/1 metric 9100\n",
+		"up[dry-run]: ip route add blackhole 128.0.0.0/1 metric 9100\n",
+		"up[dry-run]: ip route add 0.0.0.0/1 dev cli0\n",
+		"up[dry-run]: ip route add 128.0.0.0/1 dev cli0\n",
+		"up[dry-run]: ip route del blackhole 128.0.0.0/1 metric 9100\n",
+		"up[dry-run]: ip route del " + host + "/32 dev '<egress>' metric 9100\n",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("dry-run preview missing %q:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "link del") {
+		t.Errorf("dry-run preview deletes a link by name:\n%s", out)
+	}
+	daemonCancel()
+	if err := waitDaemonExit(t, daemonDone); err != nil {
+		t.Fatalf("daemon exit: %v", err)
 	}
 }

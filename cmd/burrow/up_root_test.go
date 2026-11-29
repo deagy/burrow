@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -515,4 +516,190 @@ func writeRootClientConf(t *testing.T, dir, tunName, addr, identityFile, serverK
 		t.Fatal(err)
 	}
 	return p
+}
+
+// writeRootGapClientConf writes a root client conf with a [Tunnel] reconnect
+// budget — the retained deny coverage exists exactly while the loop does.
+func writeRootGapClientConf(t *testing.T, dir, tunName, addr, identityFile, serverKeyPath string, ifaceLines ...string) string {
+	t.Helper()
+	p := filepath.Join(dir, fmt.Sprintf("root-gap-client-%d.conf", atomic.AddInt32(&upConfSeq, 1)))
+	var b strings.Builder
+	b.WriteString("[Interface]\nTun = " + tunName + "\n")
+	for _, l := range ifaceLines {
+		b.WriteString(l + "\n")
+	}
+	b.WriteString("[Tunnel]\nReconnect = 5\n")
+	b.WriteString("[Server]\n")
+	fmt.Fprintf(&b, "Endpoint = %s\n", addr)
+	b.WriteString("ClientID = alice\n")
+	fmt.Fprintf(&b, "IdentityFile = %s\n", identityFile)
+	fmt.Fprintf(&b, "ServerKey = %s\n", serverKeyPath)
+	if err := os.WriteFile(p, []byte(b.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+// TestUpRootGapCoverageAndSelection is the root-gated proof of the two kernel
+// claims the fake-device suites can only assert command lists for:
+//
+// (1) Selection: with AllowedIPs = 0.0.0.0/0 applied as the two /1 halves, a
+// real `ip -4 route get 8.8.8.8` names the tunnel device while the session is
+// up — the halves beat the machine's own pre-existing default on prefix
+// length, on this host, in the real kernel.
+//
+// (2) The gap: when the daemon dies, the session's device (and every route on
+// it) is destroyed, and the RETAINED blackhole coverage — installed before the
+// first dial, untouched by the per-session undo — is what the route lookup
+// then finds: 8.8.8.8 resolves to a dead end instead of silently falling back
+// to the physical default, while the transport endpoint's exception route
+// keeps `ip route get <endpoint>` working so the redial can happen.
+//
+// (3) The cleanup: when the loop ends, the retained coverage is gone — no
+// blackhole halves, no metric-9100 leftovers, no interface.
+func TestUpRootGapCoverageAndSelection(t *testing.T) {
+	probe, err := tun.Open("burrow-qg-probe")
+	if err != nil {
+		skipOrFatalOnOpenFailure(t, "root probe tun.Open burrow-qg-probe", err)
+	}
+	_ = probe.Close()
+
+	const (
+		srvName = "burrow-q-gap-s"
+		cliName = "burrow-q-gap-c"
+		srvCIDR = "10.79.0.1/24"
+		cliIP   = "10.76.0.2"
+	)
+
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	clients := filepath.Join(dir, "clients.json")
+	writeTunClients(t, clients, []testIdentity{alice}, []string{cliIP})
+	sk := makeTestServerKey(t, dir)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	addr := reserveAddr(t, ifaceConfigPortBase)
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		t.Fatalf("split endpoint %q: %v", addr, err)
+	}
+
+	// Daemon on its own cancel so it can die while the client loop lives.
+	dctx, daemonCancel := context.WithCancel(ctx)
+	srvConf := writeRootServerConf(t, dir, srvName, addr, srvCIDR, clients, sk.seedPath)
+	srvOut := &safeBuffer{}
+	srvDone := make(chan error, 1)
+	go func() {
+		srvDone <- upServer(dctx, strings.NewReader(""), mustLoadServer(t, srvConf), io.Discard, srvOut, newExecRunner(srvOut), openTunDevice, false)
+	}()
+	waitFor(t, 5*time.Second, "the daemon serving line", func() bool {
+		return strings.Contains(srvOut.String(), "daemon serving on "+addr+" [tcp]")
+	})
+
+	// Client with a reconnect budget and a full default request.
+	cliConf := writeRootGapClientConf(t, dir, cliName, addr, alice.seedPath, sk.pubPath, "AllowedIPs = 0.0.0.0/0")
+	cliOut := &safeBuffer{}
+	cctx, cliCancel := context.WithCancel(ctx)
+	var cliErr atomic.Value
+	cliEnded := make(chan struct{})
+	go func() {
+		err := upClient(cctx, mustLoadClient(t, cliConf), io.Discard, cliOut, newExecRunner(cliOut), openTunDevice, nil, false)
+		cliErr.Store(&err) // pointer: a nil error would panic in atomic.Value.Store
+		close(cliEnded)
+	}()
+	defer func() {
+		cliCancel()
+		select {
+		case <-cliEnded:
+		case <-time.After(15 * time.Second):
+		}
+	}()
+
+	// (1) Session: the tunnel owns the default — one probe address in each
+	// half must resolve through the tunnel device (the selection the
+	// post-apply verification checks in production; here the root test checks
+	// the verifier itself against the real kernel).
+	for _, probeAddr := range []string{"8.8.8.8", "200.0.0.1"} {
+		getDeadline := time.Now().Add(10 * time.Second)
+		var lastOut string
+		var lastErr error
+		for time.Now().Before(getDeadline) {
+			select {
+			case <-cliEnded:
+				t.Fatalf("client exited early while waiting for route get %s via %s: %v\nlog:\n%s",
+					probeAddr, cliName, *(cliErr.Load().(*error)), cliOut.String())
+			default:
+			}
+			lastOut, lastErr = rootIP(t, "-4", "route", "get", probeAddr)
+			if lastErr == nil && strings.Contains(lastOut, "dev "+cliName) {
+				break
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		if lastErr != nil || !strings.Contains(lastOut, "dev "+cliName) {
+			t.Fatalf("route get %s never resolved via %s: last=%q err=%v\nlog:\n%s",
+				probeAddr, cliName, lastOut, lastErr, cliOut.String())
+		}
+	}
+
+	// Kill the daemon: the session ends and the loop re-dials into nothing —
+	// a long gap to observe.
+	daemonCancel()
+	_ = <-srvDone
+
+	// (2) The gap: after the session teardown destroyed the device and its
+	// routes, the retained blackholes are what the lookup finds — the probe
+	// address must NOT resolve through the tunnel device anymore, and must
+	// not silently return via the physical default either. Poll until the
+	// session routes are gone; every failure to name the device from then on
+	// is the deny holding.
+	gapDeadline := time.Now().Add(10 * time.Second)
+	sawDenied := false
+	for time.Now().Before(gapDeadline) {
+		out, err := rootIP(t, "-4", "route", "get", "8.8.8.8")
+		if err != nil || !strings.Contains(out, "dev "+cliName) {
+			// Lookup failed outright (blackhole answers the local route
+			// lookup with an error) or resolved away from the dead tunnel.
+			sawDenied = true
+			if bh, bhErr := rootIP(t, "-4", "route", "show", "type", "blackhole"); bhErr == nil &&
+				strings.Contains(bh, "0.0.0.0/1") && strings.Contains(bh, "128.0.0.0/1") &&
+				strings.Contains(bh, "metric "+gapDenyMetric) {
+				break
+			}
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if !sawDenied {
+		t.Fatalf("after the session died, route get 8.8.8.8 kept resolving through the dead tunnel (cleartext leak):\n%s", cliOut.String())
+	}
+	bh, bhErr := rootIP(t, "-4", "route", "show", "type", "blackhole")
+	if bhErr != nil || !strings.Contains(bh, "0.0.0.0/1") || !strings.Contains(bh, "128.0.0.0/1") || !strings.Contains(bh, "metric "+gapDenyMetric) {
+		t.Fatalf("retained deny coverage missing in the gap: ip route show type blackhole: %v out=%q\nclient log:\n%s", bhErr, bh, cliOut.String())
+	}
+	// The transport endpoint stays reachable through the gap — its exception
+	// route beats the deny halves — otherwise the redial could not happen.
+	if out, err := rootIP(t, "-4", "route", "get", host); err != nil {
+		t.Fatalf("endpoint %s unreachable during the gap: %v out=%q", host, err, out)
+	}
+	// The interface itself is gone by now (its destruction is what exposed
+	// the gap); the retained routes are not on it.
+	waitFor(t, 5*time.Second, "the destroyed client device", func() bool {
+		_, err := rootAddrShow(t, cliName)
+		return err != nil
+	})
+
+	// (3) End the loop: the retained coverage must leave with it.
+	cliCancel()
+	<-cliEnded
+	if leftover, err := rootIP(t, "-4", "route", "show", "type", "blackhole"); err == nil &&
+		(strings.Contains(leftover, "0.0.0.0/1") || strings.Contains(leftover, "128.0.0.0/1")) {
+		t.Errorf("blackhole coverage survived the loop end:\n%s", leftover)
+	}
+	if leftover, err := rootIP(t, "-4", "route", "show"); err == nil && strings.Contains(leftover, "metric "+gapDenyMetric) {
+		t.Errorf("metric-%s coverage survived the loop end:\n%s", gapDenyMetric, leftover)
+	}
+	if _, err := rootAddrShow(t, cliName); err == nil {
+		t.Errorf("client interface %s survived the loop end", cliName)
+	}
 }

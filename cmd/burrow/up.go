@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/deagy/burrow/pkg/auth"
@@ -44,17 +45,60 @@ const (
 	confModeServer = "server"
 )
 
-// defaultRouteCIDR is the AllowedIPs entry that emits `ip route add default`.
-// It also triggers the default-route guard (endpoint /32 via the pre-session
-// egress, then default dev tun); the guard fires for any route set that
-// would carry the endpoint into the tunnel, not only for this literal.
+// defaultRouteCIDR is the AllowedIPs entry that requests the default route,
+// emitted as the two /1 halves below. It also triggers the default-route guard
+// (endpoint /32 via the pre-session egress, then the halves); the guard fires
+// for any route set that would carry the endpoint into the tunnel, not only
+// for this literal.
 const defaultRouteCIDR = "0.0.0.0/0"
 
-// defaultRoute6CIDR is the AllowedIPs6 entry that emits `ip -6 route add
-// default`, and (like its v4 twin) one of the route sets that trigger the v6
-// guard: when the endpoint is an IPv6 literal, pin the endpoint /128 via the
-// pre-session v6 egress before the default.
+// defaultRoute6CIDR is the AllowedIPs6 entry that requests the IPv6 default
+// (emitted as the two v6 /1 halves), and (like its v4 twin) one of the route
+// sets that trigger the v6 guard: when the endpoint is an IPv6 literal, pin
+// the endpoint /128 via the pre-session v6 egress before the halves.
 const defaultRoute6CIDR = "::/0"
+
+// The default route installs as two /1 halves instead of a literal default.
+// `ip route add default` fails EEXIST against a static metric-0 default that
+// is already on the machine, and `ip -6 route add default` lands at metric
+// 1024 and loses selection to any pre-existing lower-metric v6 default — in
+// both cases the tunnel silently carries nothing. A /1 half beats every
+// narrower-than-default prefix on prefix length alone and never collides
+// with an existing default: the two halves partition the whole space.
+const (
+	defaultHalf4Low  = "0.0.0.0/1"
+	defaultHalf4High = "128.0.0.0/1"
+	defaultHalf6Low  = "::/1"
+	defaultHalf6High = "8000::/1"
+)
+
+// Selection probes: one address inside each emitted /1 half. The tunnel is
+// confirmed to carry the default only when `ip route get` names the tunnel
+// device for every probe. An operator route more specific than a half that
+// covers one of these addresses makes the check fail honestly (a reported
+// unconfirmed selection), never silently pass.
+const (
+	selectionProbe4Low  = "1.1.1.1"
+	selectionProbe4High = "200.0.0.1"
+	selectionProbe6Low  = "2001:db8::1"
+	selectionProbe6High = "fc00::1"
+)
+
+// gapDenyMetric keeps the loop-retained deny coverage from colliding with the
+// per-session route over the same prefix: same prefix at the same metric is
+// EEXIST, at different metrics they coexist. The session route (metric 0)
+// wins while the session is up; the deny is the only match once the gap
+// removes it, and the endpoint exception (a /32 or /128, so longer than every
+// deny prefix) beats the deny on prefix length regardless of metric.
+const gapDenyMetric = "9100"
+
+var (
+	// Selection confirmation is polled for this window before the session
+	// gives up: route installation is synchronous, so the window only absorbs
+	// transient rtnl contention, and a lost selection fails closed.
+	selectionVerifyDeadline = 3 * time.Second
+	selectionVerifyInterval = 200 * time.Millisecond
+)
 
 // dryRunEgressPlaceholder stands in for the egress interface in dry-run
 // output, where no command runs and the real egress is therefore unknown.
@@ -377,6 +421,7 @@ func parseEgressRoute(out string) (egressRoute, error) {
 	for _, line := range strings.Split(out, "\n") {
 		fields := strings.Fields(line)
 		r := egressRoute{}
+		table := ""
 		for i, f := range fields {
 			switch f {
 			case "dev":
@@ -387,7 +432,19 @@ func parseEgressRoute(out string) (egressRoute, error) {
 				if i+1 < len(fields) {
 					r.via = fields[i+1]
 				}
+			case "table":
+				if i+1 < len(fields) {
+					table = fields[i+1]
+				}
 			}
+		}
+		// A selection served by a policy table names a next hop the guard
+		// cannot copy into the main table: the kernel validates the gateway
+		// against the table the route is added to and rejects the pin with
+		// "Nexthop has invalid gateway". The device is still the egress the
+		// lookup chose, so keep it and drop the unusable gateway.
+		if table != "" && table != "main" {
+			r.via = ""
 		}
 		if r.dev != "" {
 			return r, nil
@@ -490,9 +547,48 @@ func applyPlan(run netconfRunner, undo *undoStack, plan []netcmd) error {
 }
 
 // linkDown is the final teardown command, run after the undo walk in both
-// flows and logged through the runner; its failure is logged and ignored.
+// flows and logged through the runner; its failure is logged and ignored. It
+// only clears the admin state of the name — destruction of the interface goes
+// through the device's own descriptor-derived identity at close (deleteLink by
+// ifindex), never a by-name `ip link del` that could kill a renamed or
+// recreated interface wearing the old name.
 func linkDown(run netconfRunner, name string) {
 	_ = run.apply([]string{"ip", "link", "set", name, "down"})
+}
+
+var (
+	// An exclusive TUN open (IFF_TUN_EXCL) answers EBUSY while the name is
+	// still held by the previous session's destroy — the kernel releases the
+	// name after RTM_DELLINK's netlink cleanup completes. Under reconnect the
+	// re-open absorbs that lag within this window; a genuine conflict (a
+	// foreign device holding the name) exhausts the window and is reported
+	// unchanged. Without a reconnect budget the single-attempt behavior is
+	// historical and stays byte-identical.
+	deviceReopenDeadline = 3 * time.Second
+	deviceReopenInterval = 100 * time.Millisecond
+)
+
+// openDevice opens the tunnel device. retryBusy bounds EBUSY retries (the
+// previous session's destroy draining) to the reconnect path only.
+func openDevice(ctx context.Context, openDev func(string) (tunDevice, error), name string, retryBusy bool) (tunDevice, error) {
+	dev, err := openDev(name)
+	if err == nil || !retryBusy || !errors.Is(err, syscall.EBUSY) {
+		return dev, err
+	}
+	deadline := time.Now().Add(deviceReopenDeadline)
+	for time.Now().Before(deadline) {
+		select {
+		case <-ctx.Done():
+			return nil, err
+		case <-time.After(deviceReopenInterval):
+		}
+		dev, retryErr := openDev(name)
+		if retryErr == nil || !errors.Is(retryErr, syscall.EBUSY) {
+			return dev, retryErr
+		}
+		err = retryErr
+	}
+	return nil, err
 }
 
 // printDryRunPlan prints the plan as up[dry-run] lines on stdout, one per
@@ -508,6 +604,289 @@ func printDryRunPlan(w io.Writer, plan []netcmd) {
 // fatal before the device opens: applying a default-route guard without
 // knowing the egress would lock the operator out.
 type egressResolver func(ctx context.Context, host string) (egressRoute, error)
+
+// verifyDefaultSelection confirms after the plan applied that the tunnel
+// actually won the default: `ip route get` must name the tunnel device for one
+// probe address in each emitted /1 half. A selection the kernel did not make
+// (a metric war the halves were supposed to end, a device that came back
+// differently than the plan named) is reported honestly — the caller aborts
+// the session, tears everything back down, and exits non-zero rather than
+// leaving the operator on a half-applied tunnel that silently carries nothing.
+func verifyDefaultSelection(ctx context.Context, resolve egressResolver, dev string, want4, want6 bool) error {
+	probes := make([]string, 0, 4)
+	if want4 {
+		probes = append(probes, selectionProbe4Low, selectionProbe4High)
+	}
+	if want6 {
+		probes = append(probes, selectionProbe6Low, selectionProbe6High)
+	}
+	deadline := time.Now().Add(selectionVerifyDeadline)
+	last := "no probe ran"
+	for {
+		// An operator cancel mid-check is the same end it wins anywhere
+		// else in the session: the check is abandoned, the deferred teardown
+		// runs, and the signal — not a selection failure — decides the exit.
+		if ctx.Err() != nil {
+			return nil
+		}
+		ok := true
+		for _, p := range probes {
+			r, err := resolve(ctx, p)
+			if err != nil {
+				ok, last = false, fmt.Sprintf("ip route get %s: %v", p, err)
+				break
+			}
+			if r.dev != dev {
+				ok, last = false, fmt.Sprintf("ip route get %s selected dev %s, want %s", p, r.dev, dev)
+				break
+			}
+		}
+		if ok {
+			return nil
+		}
+		if !time.Now().Before(deadline) {
+			return fmt.Errorf("up: default-route selection not confirmed: %s", last)
+		}
+		select {
+		case <-ctx.Done():
+		case <-time.After(selectionVerifyInterval):
+		}
+	}
+}
+
+// gapGuard retains deny-route coverage of the protected prefixes for the WHOLE
+// reconnect loop, outside the per-session LIFO undo. When a session ends, its
+// device and every route on it go with it, and until the next session's routes
+// land the physical default would carry traffic in the clear — the gap this
+// coverage exists to close. Each protected prefix gets a blackhole route at
+// gapDenyMetric (a defaults request expands to the two /1 halves), plus an
+// exception host route for the transport endpoint so the redial itself stays
+// reachable. The coverage is installed once, before the first dial, survives
+// every per-session teardown untouched, and is undone only when the loop
+// truly ends. blackhole (not prohibit) is deliberate: it silently drops
+// locally generated traffic — the semantics a dead tunnel path has — while
+// prohibit answers every lookup with an ICMP administratively-prohibited.
+type gapGuard struct {
+	run     netconfRunner
+	resolve egressResolver
+	lookup  func(context.Context, string) ([]net.IPAddr, error)
+	stack   *undoStack
+	dryRun  bool
+
+	covered []netip.Prefix // deny coverage installed so far, halves expanded
+	denied  map[string]bool
+	pinned  map[string]bool
+}
+
+func newGapGuard(run netconfRunner, resolve egressResolver, dryRun bool) *gapGuard {
+	return &gapGuard{
+		run:     run,
+		resolve: resolve,
+		lookup:  net.DefaultResolver.LookupIPAddr,
+		stack:   newUndoStack(run),
+		dryRun:  dryRun,
+		denied:  map[string]bool{},
+		pinned:  map[string]bool{},
+	}
+}
+
+// gapHalves expands a default-route request into the two /1 halves; every
+// other prefix is its own coverage.
+func gapHalves(p netip.Prefix) []netip.Prefix {
+	switch p.String() {
+	case defaultRouteCIDR:
+		return []netip.Prefix{
+			netip.MustParsePrefix(defaultHalf4Low),
+			netip.MustParsePrefix(defaultHalf4High),
+		}
+	case defaultRoute6CIDR:
+		return []netip.Prefix{
+			netip.MustParsePrefix(defaultHalf6Low),
+			netip.MustParsePrefix(defaultHalf6High),
+		}
+	}
+	return []netip.Prefix{p}
+}
+
+// expandGapCoverage maps the protected-prefix sets to deduplicated deny
+// coverage prefixes.
+func expandGapCoverage(sets ...[]netip.Prefix) []netip.Prefix {
+	seen := map[string]bool{}
+	var out []netip.Prefix
+	for _, set := range sets {
+		for _, p := range set {
+			for _, h := range gapHalves(p) {
+				if seen[h.String()] {
+					continue
+				}
+				seen[h.String()] = true
+				out = append(out, h)
+			}
+		}
+	}
+	return out
+}
+
+// gapDenyCmd is one retained deny entry: the prefix blackholed at the gap
+// metric, undone by the exact same command form.
+func gapDenyCmd(p netip.Prefix) netcmd {
+	args := []string{"ip"}
+	if p.Addr().Is6() {
+		args = append(args, "-6")
+	}
+	add := append(append([]string{}, args...), "route", "add", "blackhole", p.String(), "metric", gapDenyMetric)
+	del := append(append([]string{}, args...), "route", "del", "blackhole", p.String(), "metric", gapDenyMetric)
+	return netcmd{apply: add, undo: del}
+}
+
+// endpointAddrs returns the addresses the transport endpoint resolves to: the
+// literal itself, or, for a DNS name under coverage, every address the
+// resolver returns — the probe and dial would pick any of them, so every one
+// that the deny set covers must stay reachable. Resolution failure under
+// coverage fails closed: an endpoint the deny would swallow and that cannot
+// even be looked up cannot redial. Dry-run performs no DNS and pins literals
+// only.
+func (g *gapGuard) endpointAddrs(ctx context.Context, host string) ([]netip.Addr, error) {
+	if host == "" {
+		return nil, nil
+	}
+	// The conf names the endpoint host:port; the routes care about the host
+	// alone. A bare address parses directly, otherwise strip the port and
+	// try the host part — that is what the probe and the dial will use.
+	name := host
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		name = h
+	}
+	if a, err := netip.ParseAddr(name); err == nil {
+		return []netip.Addr{a}, nil
+	}
+	if g.dryRun {
+		return nil, nil
+	}
+	ips, err := g.lookup(ctx, host)
+	if err != nil {
+		return nil, fmt.Errorf("up: gap coverage: resolve endpoint %q: %w", host, err)
+	}
+	var out []netip.Addr
+	for _, ip := range ips {
+		if a, ok := netip.AddrFromSlice(ip.IP); ok {
+			out = append(out, a.Unmap())
+		}
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("up: gap coverage: endpoint %q resolved to no address", host)
+	}
+	return out, nil
+}
+
+// pinEndpoint reproduces the endpoint's pre-session path as an exception host
+// route at the gap metric. The probe goes through the runner (logged, printed
+// in dry-run) exactly like the per-session guard's; the egress value comes
+// from the resolver, which dry-run never calls. The metric distinguishes it
+// from the session's own endpoint /32 so the two coexist, and its host prefix
+// beats every deny prefix, so the endpoint stays reachable through the gap.
+func (g *gapGuard) pinEndpoint(ctx context.Context, addr netip.Addr) error {
+	six := addr.Is6()
+	bits := "/32"
+	probe := []string{"ip", "-o", "route", "get", addr.String()}
+	if six {
+		bits = "/128"
+		probe = []string{"ip", "-6", "-o", "route", "get", addr.String()}
+	}
+	if err := g.run.apply(probe); err != nil {
+		return fmt.Errorf("up: gap coverage: egress lookup for %s failed: %w", addr, err)
+	}
+	egress := egressRoute{dev: dryRunEgressPlaceholder}
+	if !g.dryRun {
+		var rerr error
+		egress, rerr = g.resolve(ctx, addr.String())
+		if rerr != nil {
+			return rerr
+		}
+	}
+	add := []string{"ip", "route", "add", addr.String() + bits}
+	del := []string{"ip", "route", "del", addr.String() + bits}
+	if six {
+		add = []string{"ip", "-6", "route", "add", addr.String() + bits}
+		del = []string{"ip", "-6", "route", "del", addr.String() + bits}
+	}
+	if egress.via != "" {
+		add = append(add, "via", egress.via)
+		del = append(del, "via", egress.via)
+	}
+	add = append(add, "dev", egress.dev, "metric", gapDenyMetric)
+	del = append(del, "dev", egress.dev, "metric", gapDenyMetric)
+	return applyPlan(g.run, g.stack, []netcmd{{apply: add, undo: del}})
+}
+
+// installGapCoverage installs the endpoint exceptions first, then the deny
+// entries no earlier call installed, so no moment exists in which the deny
+// covers the endpoint before its exception is in place. addrs is filtered to
+// the addresses the union of installed and requested coverage would swallow.
+func (g *gapGuard) installGapCoverage(ctx context.Context, requested []netip.Prefix, addrs []netip.Addr) error {
+	if len(requested) == 0 {
+		return nil
+	}
+	carrying := append(append([]netip.Prefix{}, g.covered...), requested...)
+	for _, a := range addrs {
+		if g.pinned[a.String()] || !routeSetCarries(carrying, a) {
+			continue
+		}
+		if err := g.pinEndpoint(ctx, a); err != nil {
+			return err
+		}
+		g.pinned[a.String()] = true
+	}
+	var cmds []netcmd
+	var added []netip.Prefix
+	for _, p := range requested {
+		if g.denied[p.String()] {
+			continue
+		}
+		cmds = append(cmds, gapDenyCmd(p))
+		added = append(added, p)
+	}
+	if err := applyPlan(g.run, g.stack, cmds); err != nil {
+		return err
+	}
+	for _, p := range added {
+		g.denied[p.String()] = true
+	}
+	g.covered = append(g.covered, added...)
+	return nil
+}
+
+// install puts the conf's protected prefixes under coverage before the first
+// dial, pinning every covered endpoint address the deny would otherwise
+// swallow.
+func (g *gapGuard) install(ctx context.Context, allowed4, allowed6 []netip.Prefix, endpointHost string) error {
+	requested := expandGapCoverage(allowed4, allowed6)
+	if len(requested) == 0 {
+		return nil
+	}
+	addrs, err := g.endpointAddrs(ctx, endpointHost)
+	if err != nil {
+		return err
+	}
+	return g.installGapCoverage(ctx, requested, addrs)
+}
+
+// ensureSession widens coverage to the route set one session actually applied
+// — the fallback prefixes a conf with no AllowedIPs derives from the server's
+// record — and re-pins the address that session's socket carried, which covers
+// a DNS endpoint whose resolution changed between sessions. Already installed
+// coverage and pins are skipped, so the common path adds no commands.
+func (g *gapGuard) ensureSession(ctx context.Context, routes4, routes6 []netip.Prefix, endpointIP string) error {
+	requested := expandGapCoverage(routes4, routes6)
+	if len(requested) == 0 {
+		return nil
+	}
+	var addrs []netip.Addr
+	if a, err := netip.ParseAddr(endpointIP); err == nil {
+		addrs = []netip.Addr{a}
+	}
+	return g.installGapCoverage(ctx, requested, addrs)
+}
 
 // upClient runs the conf-path client flow. The seams let the tests pin the
 // applied-command sequence without root: run is the netconf runner, openDev
@@ -525,7 +904,7 @@ type egressResolver func(ctx context.Context, host string) (egressRoute, error)
 // that attempt's assignment, never one kept from the previous session.
 func upClient(ctx context.Context, cc *clientConf, stdout, stderr io.Writer,
 	run netconfRunner, openDev func(string) (tunDevice, error),
-	resolveEgress egressResolver, dryRun bool) error {
+	resolveEgress egressResolver, dryRun bool) (retErr error) {
 
 	warnPolicyDowngrade(cc.shared.policy, cc.explicitPolicy, stderr)
 	rp := newReconnectPolicy(cc.shared.reconnect, stderr)
@@ -567,12 +946,40 @@ func upClient(ctx context.Context, cc *clientConf, stdout, stderr io.Writer,
 		resolveEgress = defaultEgress
 	}
 
+	// While a reconnect budget is enabled, deny coverage for the protected
+	// prefixes is retained for the WHOLE loop, outside every per-session
+	// teardown: a session end deletes the device and every route on it, and
+	// until the next session's routes land the physical default would carry
+	// traffic in the clear. The coverage is installed before the first dial
+	// (so the pre-first-session window is covered too), survives each session
+	// undo untouched, and is removed only when the loop truly ends. One-shot
+	// runs keep their historical command list untouched.
+	var gap *gapGuard
+	if rp.enabled() {
+		gap = newGapGuard(run, resolveEgress, dryRun)
+		defer func() {
+			if failed, _ := gap.stack.Undo(); failed > 0 {
+				_, _ = fmt.Fprintf(stderr, "up: gap coverage undo incomplete: %d command(s) failed\n", failed)
+				if retErr == nil {
+					retErr = fmt.Errorf("up: gap coverage undo incomplete: %d command(s) failed", failed)
+				}
+			}
+		}()
+		endpointName := ep.host
+		if endpointName == "" {
+			endpointName = ep.addr
+		}
+		if err := gap.install(ctx, cc.allowedIPs, cc.allowedIPs6, endpointName); err != nil {
+			return err
+		}
+	}
+
 	for {
 		out := upClientSession(loop, ctx, cc, ep, pool, identitySeed, serverPublicKey,
-			run, openDev, resolveEgress, dryRun, stdout, stderr)
-		retErr, retry := loop.afterSession(out)
+			run, openDev, resolveEgress, gap, dryRun, stdout, stderr)
+		endErr, retry := loop.afterSession(out)
 		if !retry {
-			return retErr
+			return endErr
 		}
 		// The loop already logged the scheduled attempt and waited out its
 		// ctx-bounded delay; this iteration runs the full fresh session.
@@ -591,7 +998,7 @@ func upClient(ctx context.Context, cc *clientConf, stdout, stderr io.Writer,
 func upClientSession(loop *reconnectLoop, ctx context.Context, cc *clientConf, ep *endpointFlags,
 	pool []string, identitySeed, serverPublicKey []byte, run netconfRunner,
 	openDev func(string) (tunDevice, error), resolveEgress egressResolver,
-	dryRun bool, stdout, stderr io.Writer) (out sessionOutcome) {
+	gap *gapGuard, dryRun bool, stdout, stderr io.Writer) (out sessionOutcome) {
 	// An operator signal outranks every other end observation:
 	// this path's process context is cancelled only by SIGINT/SIGTERM.
 	defer func() { out.signal = ctx.Err() != nil }()
@@ -849,10 +1256,12 @@ func upClientSession(loop *reconnectLoop, ctx context.Context, cc *clientConf, e
 		if needsGuard && !pinned {
 			plan = pinEndpoint(plan)
 		}
-		plan = append(plan, netcmd{
-			apply: []string{"ip", "route", "add", "default", "dev", name},
-			undo:  []string{"ip", "route", "del", "default", "dev", name},
-		})
+		for _, half := range []string{defaultHalf4Low, defaultHalf4High} {
+			plan = append(plan, netcmd{
+				apply: []string{"ip", "route", "add", half, "dev", name},
+				undo:  []string{"ip", "route", "del", half, "dev", name},
+			})
+		}
 	}
 
 	// The IPv6 block, appended after the v4 plan and run
@@ -865,6 +1274,8 @@ func upClientSession(loop *reconnectLoop, ctx context.Context, cc *clientConf, e
 	// pre-session v6 egress before the default); a v4 or name endpoint applies
 	// the v6 default unguarded (the v4 guard already keeps that path out of the
 	// tunnel — a documented limitation, not silent breakage).
+	needsDefault6 := false
+	var sessionRoutes6 []netip.Prefix
 	if rec.tun6.IsValid() {
 		routes6 := cc.allowedIPs6
 		if routes6 == nil {
@@ -882,7 +1293,7 @@ func upClientSession(loop *reconnectLoop, ctx context.Context, cc *clientConf, e
 			apply: []string{"ip", "-6", "addr", "add", tun6CIDR, "dev", name},
 			undo:  []string{"ip", "-6", "addr", "del", tun6CIDR, "dev", name},
 		})
-		needsDefault6 := false
+		sessionRoutes6 = routes6
 		for _, p := range routes6 {
 			if p.String() == defaultRoute6CIDR {
 				needsDefault6 = true
@@ -949,10 +1360,12 @@ func upClientSession(loop *reconnectLoop, ctx context.Context, cc *clientConf, e
 				}
 				plan = next
 			}
-			plan = append(plan, netcmd{
-				apply: []string{"ip", "-6", "route", "add", "default", "dev", name},
-				undo:  []string{"ip", "-6", "route", "del", "default", "dev", name},
-			})
+			for _, half := range []string{defaultHalf6Low, defaultHalf6High} {
+				plan = append(plan, netcmd{
+					apply: []string{"ip", "-6", "route", "add", half, "dev", name},
+					undo:  []string{"ip", "-6", "route", "del", half, "dev", name},
+				})
+			}
 		}
 	}
 
@@ -982,7 +1395,7 @@ func upClientSession(loop *reconnectLoop, ctx context.Context, cc *clientConf, e
 	// session's undo walk completes here, before the loop's next dial, and
 	// the next session reopens the device and reconfigures it from its own
 	// fresh record.
-	dev, err := openDev(cc.tun.name)
+	dev, err := openDevice(ctx, openDev, cc.tun.name, gap != nil)
 	if err != nil {
 		out.err = err
 		return out
@@ -1030,6 +1443,29 @@ func upClientSession(loop *reconnectLoop, ctx context.Context, cc *clientConf, e
 	if err := applyPlan(run, undoWalk, plan); err != nil {
 		out.err = err
 		return out
+	}
+
+	// The halves beat a pre-existing default on prefix length in theory; the
+	// probe confirms it in fact. A lost selection is a half-applied tunnel
+	// that silently carries nothing, so it aborts the session through the same
+	// deferred teardown — nothing is left applied, and the run ends non-zero.
+	if needsDefault || needsDefault6 {
+		if verr := verifyDefaultSelection(ctx, resolveEgress, name, needsDefault, needsDefault6); verr != nil {
+			out.err = verr
+			return out
+		}
+	}
+
+	// Retained deny coverage widens to what THIS session actually routed (the
+	// fallback prefixes a conf without AllowedIPs derives from the record) and
+	// re-pins the address this session's socket carries, so the gap after this
+	// session is covered even when conf-level coverage was empty or the DNS
+	// endpoint resolved elsewhere.
+	if gap != nil {
+		if gerr := gap.ensureSession(ctx, routes, sessionRoutes6, endpointIP); gerr != nil {
+			out.err = gerr
+			return out
+		}
 	}
 
 	// Step 7: the UpCmd hook after the device state is applied and before

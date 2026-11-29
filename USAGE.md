@@ -560,16 +560,21 @@ Client, in apply order (each command logged, each undone in reverse on later fai
 ```
 ip addr add 10.77.0.2/32 dev burrow0
 ip link set burrow0 up mtu 1420
-ip route add 0.0.0.0/0 dev burrow0            # one per AllowedIPs entry, conf order
+ip route add 10.99.0.0/24 dev burrow0         # one per AllowedIPs entry other than
+                                              # the default request, in conf order
 ip route add 203.0.113.10/32 dev eth0         # only when AllowedIPs has 0.0.0.0/0:
-ip route add default dev burrow0              # the endpoint kept reachable via the old egress
+ip route add 0.0.0.0/1 dev burrow0            # the endpoint kept reachable via the
+ip route add 128.0.0.0/1 dev burrow0          # old egress; the default request lands
+                                              # as the two /1 halves, never a literal
+                                              # default
 ip -6 addr add fd00:b0::2/128 dev burrow0     # the assigned IPv6, point-to-point /128
 ip -6 route add fd00:b0::2/64 dev burrow0     # one per AllowedIPs6 entry, conf order; with
                                               # AllowedIPs6 unset, the assigned ip6/prefix6
-ip -6 route add default dev burrow0           # only when AllowedIPs6 has ::/0
+ip -6 route add ::/1 dev burrow0              # only when AllowedIPs6 has ::/0, again
+ip -6 route add 8000::/1 dev burrow0          # as the two /1 halves
 ```
 
-The two `ip route add` lines for the endpoint and the default route are the default-route guard: when `AllowedIPs` contains `0.0.0.0/0`, burrow first pins the endpoint host's address to the interface that routes it *before* the VPN starts (resolved with `ip -o route get`; a failure aborts before the device opens), so taking over the default route cannot cut off the tunnel's own path. The guard resolves the endpoint to one address, so an `Endpoint` whose name resolves to several addresses gets the first one pinned; with `Ports`, the guard pins the address resolved from the first pool attempt. The IPv6 default route gets the same guard — probe `ip -6 -o route get <endpoint>`, then `ip -6 route add <endpoint>/128 dev <egress>` before the default — only when the endpoint is an IPv6 literal; with an IPv4 or name endpoint the v6 default is applied unguarded, because the v4 guard already keeps the tunnel's own path out of the tunnel (a documented limitation).
+The endpoint pin and the two halves are the default-route guard: when `AllowedIPs` contains `0.0.0.0/0`, burrow first pins the endpoint host's address to the interface that routes it *before* the VPN starts (resolved with `ip -o route get`; a failure aborts before the device opens), so taking over the default route cannot cut off the tunnel's own path. The default itself is installed as the two `/1` halves (`0.0.0.0/1` + `128.0.0.0/1`) instead of a literal `default`: a pre-existing default route on the machine — from your gateway, NetworkManager, or a crashed previous tunnel — loses the selection to a longer prefix no matter its metric, and a literal default would instead fight it on metrics and can silently lose. The same applies to `::/1` + `8000::/1` for IPv6, where a literal `ip -6 route add default` installs at metric 1024 and routinely loses. After the plan applies, burrow verifies the selection it claims: `ip route get` for one probe address in each half must name the tunnel device, retried briefly to let the kernel settle; a lost selection aborts the session — everything rolls back through the same teardown and the run exits non-zero — rather than leaving a half-applied tunnel that silently carries nothing. The guard resolves the endpoint to one address, so an `Endpoint` whose name resolves to several addresses gets the first one pinned; with `Ports`, the guard pins the address resolved from the first pool attempt. The IPv6 default route gets the same guard — probe `ip -6 -o route get <endpoint>`, then `ip -6 route add <endpoint>/128 dev <egress>` before the default — only when the endpoint is an IPv6 literal; with an IPv4 or name endpoint the v6 default is applied unguarded, because the v4 guard already keeps the tunnel's own path out of the tunnel (a documented limitation).
 
 Server: `ip addr add 10.77.0.1/24 dev burrow0`, then `ip addr add fd00:b0::1/64 dev burrow0` when the conf sets `Address6`, then `ip link set burrow0 up mtu 1420`. The server applies no routes; NAT and forwarding are yours (see below).
 
@@ -583,9 +588,9 @@ Teardown reverses everything — `DownCmd`, `ip route del` / `ip -6 route del` p
 up[dry-run]: tun=burrow0 address=10.77.0.2/32 mtu=1420 prefix=24 routes=0.0.0.0/0
 up[dry-run]: ip addr add 10.77.0.2/32 dev burrow0
 up[dry-run]: ip link set burrow0 up mtu 1420
-up[dry-run]: ip route add 0.0.0.0/0 dev burrow0
 up[dry-run]: ip route add 203.0.113.10/32 dev <egress>
-up[dry-run]: ip route add default dev burrow0
+up[dry-run]: ip route add 0.0.0.0/1 dev burrow0
+up[dry-run]: ip route add 128.0.0.0/1 dev burrow0
 ```
 
 The `<egress>` placeholder is the pre-session egress interface, which a dry run cannot know because no command runs. When the record carries IPv6, the summary line appends ` ip6=<assigned> prefix6=<n>` (`prefix6=none` when the server sent no prefix), and the plan continues with the v6 steps — including the `ip -6 -o route get` probe and the endpoint `/128` pin when the v6 guard applies (a v6-literal endpoint):
@@ -594,9 +599,9 @@ The `<egress>` placeholder is the pre-session egress interface, which a dry run 
 up[dry-run]: tun=burrow0 address=10.77.0.2/32 mtu=1420 prefix=24 routes=0.0.0.0/0 ip6=fd00:b0::2 prefix6=64
 up[dry-run]: ip addr add 10.77.0.2/32 dev burrow0
 up[dry-run]: ip link set burrow0 up mtu 1420
-up[dry-run]: ip route add 0.0.0.0/0 dev burrow0
 up[dry-run]: ip route add 203.0.113.10/32 dev <egress>
-up[dry-run]: ip route add default dev burrow0
+up[dry-run]: ip route add 0.0.0.0/1 dev burrow0
+up[dry-run]: ip route add 128.0.0.0/1 dev burrow0
 up[dry-run]: ip -6 addr add fd00:b0::2/128 dev burrow0
 up[dry-run]: ip -6 route add fd00:b0::2/64 dev burrow0
 ```
@@ -633,7 +638,7 @@ WantedBy=multi-user.target
 - `net.ipv4.ip_forward` / `net.ipv6.conf.all.forwarding` — the daemon enables neither.
 - NAT / masquerade / firewall rules — nothing is added to `nat` or `filter`; use `UpCmd`/`DownCmd` hooks (see [Hook recipes](#hook-recipes)).
 - DNS — no resolver configuration; routing `0.0.0.0/0` sends DNS queries into the tunnel, but what resolves them is your setup.
-- The old default route — the default-route guard adds and removes its own routes but never deletes your existing gateway route; `down`/teardown removes only what `up` added.
+- The old default route — the default-route guard adds and removes its own `/1` halves but never deletes your existing gateway route; while the tunnel is up the halves beat it on prefix length, and `down`/teardown removes only what `up` added, leaving your default exactly where it was.
 
 ### Addressing
 
@@ -754,7 +759,7 @@ reconnect exhausted attempts=<n> last=<state>
 
 `<state>` reuses the close-reason vocabulary (`rekey-failed`, `liveness-timeout`, `truncated`, `rejected`, `evicted`) plus the one new value `connect-failed` for dial-level failures; `<delay>` renders like `1s`, `0.5s`, or `30s`. The `ok` line names the attempt it satisfies and the addresses from that session's own record — the first session of a run never logs one. No reconnect line carries seed or key material.
 
-The gap on the packet plane matters: before each attempt the reconnect runs the same LIFO `netconf` teardown a normal stop runs — the interface is deleted — and the fresh session then applies addresses, MTU, and routes from **the new session's record** through the same logged `ip` runner. During the gap between sessions the TUN interface is absent and traffic blackholes, identical to a manual restart. A reassigned `tun_ip`/`tun6_ip` (after a server key-ring edit) lands correctly because the interface is rebuilt from the new record; a stale address from the dead session is never kept. On the stdio plane, stdin forwarding is suspended during the gap — the upstream pipe sees backpressure, and bytes already buffered for the dead transport are lost exactly as they are on any transport death — and stdout is not reset: the server's stream continues into the same stdout.
+The gap on the packet plane matters: before each attempt the reconnect runs the same LIFO `netconf` teardown a normal stop runs — the interface is destroyed through the device's own descriptor-derived identity (never a delete by name, which could kill a renamed or recreated interface wearing the old name) — and the fresh session then applies addresses, MTU, and routes from **the new session's record** through the same logged `ip` runner. A session's routes die with its interface, so while a reconnect budget is active burrow keeps coverage **outside** the per-session teardown: when the run starts it installs a retained `blackhole` deny route for every protected prefix (a default request expands to the two `/1` halves) at metric 9100, plus a host-route exception pinning the transport endpoint so the redial itself keeps its path. Through the gap between sessions that coverage is what the routing table holds: tunnel traffic silently dies at the deny instead of leaking through the physical default in cleartext, and the endpoint stays reachable. The coverage is widened after each session to whatever that session actually routed, survives every per-session undo, and is removed — in exact reverse order — only when the reconnect loop truly ends. With the budget off (the default) nothing changes: the gap behaves exactly as a manual restart, and the command list is byte-for-byte what it has always been. A reassigned `tun_ip`/`tun6_ip` (after a server key-ring edit) lands correctly because the interface is rebuilt from the new record; a stale address from the dead session is never kept. On the stdio plane, stdin forwarding is suspended during the gap — the upstream pipe sees backpressure, and bytes already buffered for the dead transport are lost exactly as they are on any transport death — and stdout is not reset: the server's stream continues into the same stdout.
 
 The operational upshot for systemd: `up` with a reconnect budget can start before the daemon exists — the first dial is retried like any other failure — and the teardown/rebuild between sessions logs exactly what a manual restart logs.
 

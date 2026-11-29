@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -435,8 +436,17 @@ func TestUpIPv6Guard(t *testing.T) {
 	dir := t.TempDir()
 	// The `ip` shim backs the live egress probe (defaultEgress runs `ip -o route
 	// get <host>` directly; the runner's apply only records the v6 probe step).
+	// The halves' selection probes answer "dev cli0" so the selection
+	// confirmation passes; the endpoint's v6 egress probe keeps answering the
+	// physical device, pinning the guard's /128 target independently.
 	ipShimPath := filepath.Join(dir, "ip")
-	if err := os.WriteFile(ipShimPath, []byte("#!/bin/sh\necho \"2001:db8:: dev eth6-test metric 1024\"\n"), 0o700); err != nil {
+	shim := `echo "$*" >> "` + dir + `/probe.log"
+case "$*" in
+  *"route get 2001:db8::1"*|*"route get fc00::1"*) echo "2001:db8::1 dev cli0 metric 1024" ;;
+  *) echo "2001:db8:: dev eth6-test metric 1024" ;;
+esac
+`
+	if err := os.WriteFile(ipShimPath, []byte("#!/bin/sh\n"+shim), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
@@ -469,7 +479,16 @@ func TestUpIPv6Guard(t *testing.T) {
 	done, cancel := runUpClientAsync(daemonCtx, cc, stderr, rec, op)
 	// Wait for the whole plan (the live egress probe has already returned by then:
 	// it runs synchronously at plan-build time, before the forwarder blocks).
-	waitFor(t, 5*time.Second, "the guarded v6 plan", func() bool { return rec.applyCount() >= 7 })
+	// Wait for the whole plan and the last selection probe (the live egress
+	// probe has already returned by then: it runs synchronously at plan-build
+	// time). Waiting for the probe log keeps the cancel from landing mid-probe.
+	waitFor(t, 5*time.Second, "the guarded v6 plan", func() bool {
+		if rec.applyCount() < 8 {
+			return false
+		}
+		log, err := os.ReadFile(filepath.Join(dir, "probe.log"))
+		return err == nil && strings.Contains(string(log), "route get fc00::1")
+	})
 	cancel()
 	if err := awaitDone(t, "up client", done); err != nil {
 		t.Fatalf("up client exit: %v", err)
@@ -483,9 +502,14 @@ func TestUpIPv6Guard(t *testing.T) {
 		"ip -6 addr add fd00::2/128 dev cli0",
 		"ip -6 -o route get " + host,
 		"ip -6 route add " + host + "/128 dev eth6-test",
-		"ip -6 route add default dev cli0",
-		// Teardown LIFO: default, guard, (probe has no undo), v6 addr, v4.
-		"ip -6 route del default dev cli0",
+		"ip -6 route add ::/1 dev cli0",
+		"ip -6 route add 8000::/1 dev cli0",
+		// Teardown LIFO: the halves (in reverse), guard, (probe has no
+		// undo), v6 addr, v4. The v6 default landed as the two /1 halves —
+		// a literal v6 default installs at metric 1024 and silently loses
+		// selection to any lower-metric pre-existing default.
+		"ip -6 route del 8000::/1 dev cli0",
+		"ip -6 route del ::/1 dev cli0",
 		"ip -6 route del " + host + "/128 dev eth6-test",
 		"ip -6 addr del fd00::2/128 dev cli0",
 		"ip route del 10.77.0.0/24 dev cli0",
@@ -506,6 +530,18 @@ func TestUpIPv6Guard(t *testing.T) {
 // applies the v6 default unguarded — no `ip -6 route get`, no endpoint /128.
 func TestUpIPv6V4EndpointUnguarded(t *testing.T) {
 	dir := t.TempDir()
+	// The v6 default is still selection-verified after apply: the shim answers
+	// the probes as if the tunnel won. The probes run outside the recorded
+	// plan (direct exec), so "no route get recorded" below stays true.
+	ipShimPath := filepath.Join(dir, "ip")
+	shim := `echo "$*" >> "` + dir + `/probe.log"
+echo "2001:db8::1 dev cli0 metric 1024"
+`
+	if err := os.WriteFile(ipShimPath, []byte("#!/bin/sh\n"+shim), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
 	alice := makeTestIdentity(t, dir, "alice")
 	clients := filepath.Join(dir, "clients.json")
 	writeTunClientsDual(t, clients, []testIdentity{alice}, []string{"10.77.0.2"}, []string{"fd00::2"})
@@ -532,7 +568,13 @@ func TestUpIPv6V4EndpointUnguarded(t *testing.T) {
 	op := &tunOpener{dev: openTunFake(t, "cli0")}
 	stderr := &safeBuffer{}
 	done, cancel := runUpClientAsync(daemonCtx, cc, stderr, rec, op)
-	waitFor(t, 5*time.Second, "the unguarded v6 plan", func() bool { return rec.applyCount() >= 5 })
+	waitFor(t, 5*time.Second, "the unguarded v6 plan", func() bool {
+		if rec.applyCount() < 6 {
+			return false
+		}
+		log, err := os.ReadFile(filepath.Join(dir, "probe.log"))
+		return err == nil && strings.Contains(string(log), "route get fc00::1")
+	})
 	cancel()
 	if err := awaitDone(t, "up client", done); err != nil {
 		t.Fatalf("up client exit: %v", err)
@@ -548,8 +590,10 @@ func TestUpIPv6V4EndpointUnguarded(t *testing.T) {
 		"ip link set cli0 up mtu 1420",
 		"ip route add 10.77.0.0/24 dev cli0",
 		"ip -6 addr add fd00::2/128 dev cli0",
-		"ip -6 route add default dev cli0",
-		"ip -6 route del default dev cli0",
+		"ip -6 route add ::/1 dev cli0",
+		"ip -6 route add 8000::/1 dev cli0",
+		"ip -6 route del 8000::/1 dev cli0",
+		"ip -6 route del ::/1 dev cli0",
 		"ip -6 addr del fd00::2/128 dev cli0",
 		"ip route del 10.77.0.0/24 dev cli0",
 		"ip addr del 10.77.0.2/32 dev cli0",
@@ -568,6 +612,82 @@ func TestUpIPv6V4EndpointUnguarded(t *testing.T) {
 // ---------------------------------------------------------------------------
 // Dry-run transcripts for both shapes (client + server)
 // ---------------------------------------------------------------------------
+
+// TestGapCoverageV6FamilyGuard pins the family discipline of retained coverage:
+// a v4-only protected set denies only v4 halves (no v6 blackhole that could
+// swallow a v6 path the tunnel never carried), and a conf that protects v6
+// denies the v6 halves too.
+func TestGapCoverageV6FamilyGuard(t *testing.T) {
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	clients := filepath.Join(dir, "clients.json")
+	writeTunClientsDual(t, clients, []testIdentity{alice}, []string{"10.77.0.2"}, []string{"fd00::2"})
+	installFakeTuns(t, newFakeTun("srv0"), newFakeTun("cli0"))
+	daemonCtx, daemonCancel := context.WithCancel(context.Background())
+	defer daemonCancel()
+	addr := reserveAddr(t, dualStackUpPortBase)
+	sk := makeTestServerKey(t, dir)
+	daemonDone := startPacketDaemon(t, daemonCtx, addr, clients, []string{"--server-key-file", sk.seedPath}, &safeBuffer{})
+
+	shim := `case "$*" in
+  *"route get 1.1.1.1"*|*"route get 200.0.0.1"*) echo "` + selectionProbe4Low + ` dev cli0 scope link" ;;
+  *"route get 2001:db8::1"*|*"route get fc00::1"*) echo "` + selectionProbe6Low + ` dev cli0 metric 1024" ;;
+  *) echo "127.0.0.1 dev eth-test scope link src 127.0.0.1" ;;
+esac
+`
+	if err := os.WriteFile(filepath.Join(dir, "ip"), []byte("#!/bin/sh\n"+shim), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	// v4-only protection: no v6 deny may appear.
+	cc, err := LoadClientConf(writeGapUpClientConf(t, dir, addr, alice.seedPath, sk.pubPath, "AllowedIPs = 0.0.0.0/0"))
+	if err != nil {
+		t.Fatalf("load v4-only gap conf: %v", err)
+	}
+	rec := newRecorderRunner(io.Discard)
+	op := &tunOpener{dev: openTunFake(t, "cli0")}
+	done, cancel := runUpClientAsync(daemonCtx, cc, &safeBuffer{}, rec, op)
+	waitFor(t, 5*time.Second, "v4-only gap session", func() bool { return rec.applyCount() >= 9 })
+	cancel()
+	if err := awaitDone(t, "up client", done); err != nil {
+		t.Fatalf("v4-only gap client exit: %v", err)
+	}
+	for _, c := range cmdLines(rec.commands()) {
+		if strings.HasPrefix(c, "ip -6 route add blackhole") || strings.HasPrefix(c, "ip -6 route del blackhole") {
+			t.Errorf("v4-only protection emitted a v6 deny: %q", c)
+		}
+	}
+
+	// v6 protection alongside: the v6 halves are denied too.
+	cc6, err := LoadClientConf(writeGapUpClientConf(t, dir, addr, alice.seedPath, sk.pubPath, "AllowedIPs = 0.0.0.0/0", "AllowedIPs6 = ::/0"))
+	if err != nil {
+		t.Fatalf("load dual-stack gap conf: %v", err)
+	}
+	rec2 := newRecorderRunner(io.Discard)
+	op2 := &tunOpener{dev: openTunFake(t, "cli0")}
+	done2, cancel2 := runUpClientAsync(daemonCtx, cc6, &safeBuffer{}, rec2, op2)
+	waitFor(t, 5*time.Second, "dual-stack gap session", func() bool { return rec2.applyCount() >= 13 })
+	cancel2()
+	if err := awaitDone(t, "dual-stack gap client", done2); err != nil {
+		t.Fatalf("dual-stack gap client exit: %v", err)
+	}
+	got := cmdLines(rec2.commands())
+	for _, want := range []string{
+		"ip -6 route add blackhole ::/1 metric 9100",
+		"ip -6 route add blackhole 8000::/1 metric 9100",
+		"ip -6 route del blackhole 8000::/1 metric 9100",
+		"ip -6 route del blackhole ::/1 metric 9100",
+	} {
+		if !containsLine(got, want) {
+			t.Errorf("dual-stack gap coverage missing %q:\n%v", want, got)
+		}
+	}
+	daemonCancel()
+	if err := waitDaemonExit(t, daemonDone); err != nil {
+		t.Fatalf("daemon exit: %v", err)
+	}
+}
 
 func TestUpIPv6DryRunClient(t *testing.T) {
 	dir := t.TempDir()
@@ -668,9 +788,10 @@ func TestUpIPv6DryRunGuard(t *testing.T) {
 	out := stdout.String()
 	probe := "up[dry-run]: ip -6 -o route get " + host + "\n"
 	guard := "up[dry-run]: ip -6 route add " + host + "/128 dev '<egress>'\n"
-	dflt := "up[dry-run]: ip -6 route add default dev cli0\n"
+	dflt := "up[dry-run]: ip -6 route add ::/1 dev cli0\n"
+	dflt2 := "up[dry-run]: ip -6 route add 8000::/1 dev cli0\n"
 	pi, gi, di := strings.Index(out, probe), strings.Index(out, guard), strings.Index(out, dflt)
-	if pi < 0 || gi < 0 || di < 0 {
+	if pi < 0 || gi < 0 || di < 0 || !strings.Contains(out, dflt2) {
 		t.Fatalf("dry-run guard lines missing:\n%s", out)
 	}
 	if pi >= gi || gi >= di {
