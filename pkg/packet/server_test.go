@@ -3,9 +3,11 @@ package packet
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/netip"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -14,8 +16,10 @@ import (
 	"time"
 )
 
-// fakeTUN is an in-memory io.ReadWriter used as a server/TUN endpoint. Read returns one
-// injected packet (or EOF once closed); Write records one packet for the test.
+// fakeTUN is an in-memory io.ReadWriter used as a server/TUN endpoint. Read
+// returns one injected packet, io.EOF for a nil injection (a device ending its
+// own stream), or the closed-device error once Close has run; Write records one
+// packet for the test.
 type fakeTUN struct {
 	fromOS    chan []byte // test -> server (server reads these)
 	toOS      chan []byte // server -> test (test reads these)
@@ -30,12 +34,30 @@ func newFakeTUN() *fakeTUN {
 }
 
 func (f *fakeTUN) Read(p []byte) (int, error) {
-	pkt := <-f.fromOS
+	pkt, ok := <-f.fromOS
+	if !ok {
+		// Closed by this process. The kernel-backed device answers a closed fd
+		// with an error naming os.ErrClosed and never with a clean io.EOF, and
+		// that difference is the entire content of the honest end classes: a
+		// device this process closed is teardown's own footprint, while a
+		// device that ends its stream on its own under a live session is this
+		// side's failure. A fake that answered its own Close with io.EOF lets
+		// the fixture, rather than the kernel, decide which class a session
+		// end lands in.
+		return 0, errClosedDevice
+	}
 	if pkt == nil {
+		// A nil injection is the device ending its own stream: a clean end of
+		// stream with nobody having closed it.
 		return 0, io.EOF
 	}
 	return copy(p, pkt), nil
 }
+
+// errClosedDevice is how the real device answers a Read after this process
+// closed it (pkg/tun wraps os.ErrClosed for exactly this reason). Test-side so
+// the fixture and the tests that rely on it name one shape.
+var errClosedDevice = fmt.Errorf("tun: device closed: %w", os.ErrClosed)
 
 func (f *fakeTUN) Write(p []byte) (int, error) {
 	f.toOS <- append([]byte(nil), p...)

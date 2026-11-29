@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -19,6 +20,9 @@ type errTUN struct{}
 func (errTUN) Read(p []byte) (int, error)  { return 0, io.ErrUnexpectedEOF }
 func (errTUN) Write(p []byte) (int, error) { return len(p), nil }
 
+// TestForwardClientPumpSymmetry proves both directions of the client forwarder
+// carry bytes, and that a session ended on the clean class — a cancelled
+// context — ends both pumps with nil.
 func TestForwardClientPumpSymmetry(t *testing.T) {
 	tun := newFakeTUN()
 	r, w := net.Pipe()
@@ -45,7 +49,17 @@ func TestForwardClientPumpSymmetry(t *testing.T) {
 		t.Fatalf("stream->TUN: got %q want %q", got, pkt)
 	}
 
-	// Clean EOF on both ends ends both pumps.
+	// Clean end: cancellation, the operator-stop shape. Closing the local
+	// device is NOT a clean end at this layer and cannot be used to end the
+	// session — the kernel answers a device this process closed with an error
+	// naming os.ErrClosed (see errClosedDevice), which only the CLI lifecycle
+	// classifier turns into a clean exit — and the peer's EOF frame has to be
+	// paired with a pump that observes a clean end first, which is a scheduler
+	// coin toss. Cancelling before closing makes the outcome independent of
+	// which pump sees the end first: the pumps return nil on a cancelled
+	// context whatever the device answers on the way out, because the watchdog
+	// closes both ends precisely so a pump blocked in Read can return.
+	cancel()
 	_ = peer.Close()
 	_ = tun.Close()
 	select {
@@ -55,6 +69,46 @@ func TestForwardClientPumpSymmetry(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("ForwardClient did not return after clean EOF")
+	}
+}
+
+// TestForwardClientOurDeviceCloseIsNotDeviceFailure pins the other half of the
+// local-end class, the half a fixture that lies about its own Close hides: a
+// device this process closed, with its session still live, is neither this
+// side's failure (no ErrDeviceFailure, so no non-zero device-failure exit) nor
+// a swallowed clean end — the pump returns the closed-device error unchanged so
+// the lifecycle classifier, which owns teardown attribution, can see
+// os.ErrClosed in its chain.
+func TestForwardClientOurDeviceCloseIsNotDeviceFailure(t *testing.T) {
+	tun := newFakeTUN()
+	r, w := net.Pipe()
+	defer func() { _ = w.Close() }()
+	st := NewStream(r)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- pumpTUNToStream(ctx, tun, st) }()
+
+	// Nothing here cancels: the pump is parked in Read when this process closes
+	// the device, so the error it returns is the closed-device answer itself.
+	_ = tun.Close()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("pump end on our own close = nil, want the closed-device error: " +
+				"the clean exit is the classifier's call, not the pump's")
+		}
+		if !errors.Is(err, os.ErrClosed) {
+			t.Fatalf("pump end = %v, want os.ErrClosed in its chain so the classifier can "+
+				"attribute it to our own teardown", err)
+		}
+		if errors.Is(err, ErrDeviceFailure) {
+			t.Fatalf("pump end = %v classified as a device failure: a device we closed is "+
+				"teardown's footprint, not this side losing its tunnel", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("pumpTUNToStream did not return after our own close")
 	}
 }
 
