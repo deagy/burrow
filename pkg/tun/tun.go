@@ -89,8 +89,16 @@ func validateName(name string) error {
 }
 
 // errClosed returns a consistent error for a Read/Write/Close after Close.
+//
+// It carries os.ErrClosed as its cause because "this process already closed the
+// device" is a LOCAL INTERRUPT — our own teardown — and a session classifier
+// must be able to tell it apart from a device the kernel took away. Without the
+// wrapped cause a signal that races a pump parked in Read produced an
+// unclassifiable error text and a non-zero exit for a session the operator
+// stopped on purpose. The message keeps its original leading text; the cause
+// appends at the end.
 func errClosed() error {
-	return errors.New("tun: device closed")
+	return fmt.Errorf("tun: device closed: %w", os.ErrClosed)
 }
 
 // Open creates (or reopens) a TUN interface named name using IFF_TUN | IFF_NO_PI.

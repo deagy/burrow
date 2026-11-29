@@ -467,12 +467,24 @@ const (
 // as opposed to merely stalling: the peer's close without an EOF frame
 // (io.EOF), a torn frame (io.ErrUnexpectedEOF), a reset socket
 // (syscall.ECONNRESET — how a killed peer's connection actually dies, with no
-// FIN and no EOF frame), or a closed pipe. Anything else — above all a read
-// deadline — says the stream is slow, not dead.
+// FIN and no EOF frame), a closed pipe, or a kernel-level abort of the socket —
+// ETIMEDOUT (the stack gave up retransmitting: the peer host is gone, which is
+// how a dead tunnel reads with no keepalive answer), EHOSTUNREACH and
+// ENETUNREACH (the route out is gone), and EPIPE (a write to a socket whose
+// reader is gone). Anything else — above all this process's own read deadline
+// (os.ErrDeadlineExceeded, a distinct value from ETIMEDOUT, so the liveness
+// timeout stays a stall) — says the stream is slow, not dead.
+//
+// These classes carry the cause into the recorded truncation, so the session's
+// close line says which of them happened instead of a bare "truncated".
 func terminalTransportDeath(err error) bool {
 	return errors.Is(err, io.EOF) ||
 		errors.Is(err, io.ErrUnexpectedEOF) ||
 		errors.Is(err, syscall.ECONNRESET) ||
+		errors.Is(err, syscall.ETIMEDOUT) ||
+		errors.Is(err, syscall.EHOSTUNREACH) ||
+		errors.Is(err, syscall.ENETUNREACH) ||
+		errors.Is(err, syscall.EPIPE) ||
 		errors.Is(err, io.ErrClosedPipe) ||
 		errors.Is(err, net.ErrClosed)
 }

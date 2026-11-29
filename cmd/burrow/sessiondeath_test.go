@@ -95,3 +95,69 @@ func TestPacketSessionDiesWithRealReason(t *testing.T) {
 		t.Errorf("drain line lacks the packet totals append:\n%s", stderr.String())
 	}
 }
+
+// TestPacketSessionTornPayloadIsNotClean is the end-to-end proof that a packet
+// frame torn in half cannot masquerade as a polite session end. The client
+// declares a payload of four bytes and then ends its half of the stream with an
+// authenticated EOF frame: the TRANSPORT really did end cleanly, so nothing at
+// the transport layer is wrong, and the only witness is the frame layer — a
+// length was promised and never delivered. Before that was recorded here the
+// stream ended with io.EOF at the payload read, the session's owner read io.EOF
+// as "peer closed politely" and stored no reason at all, and the daemon's raw
+// end-of-stream watcher (which fires on the same event, one layer lower) used to
+// reach Detach first — Detach ends a session with no cause, which is the same
+// clean verdict. The close line must therefore carry stream_err naming the torn
+// payload, and still not claim a transport truncation it did not see.
+func TestPacketSessionTornPayloadIsNotClean(t *testing.T) {
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	clients := filepath.Join(dir, "clients.json")
+	writeTunClients(t, clients, []testIdentity{alice}, []string{"10.77.0.2"})
+	srv := newFakeTun("srv0")
+	installFakeTuns(t, srv)
+
+	addr := planeAddr(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	stderr := &safeBuffer{}
+	done := startPacketDaemon(t, ctx, addr, clients, nil, stderr)
+
+	c, err := dialModeConn(t, ctx, addr, alice, "packet")
+	if err != nil {
+		t.Fatalf("dial packet-mode client: %v", err)
+	}
+	defer func() { _ = c.Close() }()
+	waitFor(t, 5*time.Second, "the packet session to activate", func() bool {
+		return strings.Contains(stderr.String(), "state=active")
+	})
+
+	// Promise four payload bytes, then close politely: the frame the prefix
+	// promised never arrives.
+	if _, err := c.Write([]byte{0x00, 0x04}); err != nil {
+		t.Fatalf("write length prefix: %v", err)
+	}
+	if err := c.CloseWrite(); err != nil {
+		t.Fatalf("close write half: %v", err)
+	}
+
+	waitFor(t, 5*time.Second, "the torn-frame session close line", func() bool {
+		line := packetsCloseLine(stderr.String(), 1)
+		return line != "" && strings.Contains(line, "stream_err=")
+	})
+	line := packetsCloseLine(stderr.String(), 1)
+	if !strings.Contains(line, "stream_err=packet: protocol violation: payload: unexpected EOF") {
+		t.Errorf("close line %q must name the torn payload as the session's reason", line)
+	}
+	if !strings.Contains(line, "state=stopped") {
+		t.Errorf("close line %q must keep the ordinary stop state (the transport itself ended cleanly)", line)
+	}
+	if strings.Contains(line, "state=truncated") {
+		t.Errorf("close line %q claims a transport truncation the transport did not suffer", line)
+	}
+
+	// The session bookkeeping still closes normally afterwards.
+	cancel()
+	if err := waitDaemonExit(t, done); err != nil {
+		t.Fatalf("daemon exit: %v", err)
+	}
+}

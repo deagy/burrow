@@ -66,11 +66,31 @@ func ParseIPv6Src(pkt []byte) (netip.Addr, bool) {
 	return netip.AddrFrom16(src), true
 }
 
+// ErrDeviceFailure reports that this side's own packet device stopped working
+// while the session was still live: its read reached the end of the stream, or
+// it reported an end with no packet, with nothing — no cancellation, no Close —
+// asking for it. That is the shape of a kernel that removed the interface from
+// under a running session, and it is a failure owned by THIS side: a peer's
+// clean EOF frame ends the stream half of the same forwarder with nil, so
+// treating a local end as clean would let a machine with no tunnel report a
+// healthy session and exit 0.
+var ErrDeviceFailure = errors.New("packet: local device failure")
+
+// deviceFailure wraps a device-level failure with the reason it happened, so
+// the operator reads which end died and a classifier can still match the class
+// with errors.Is.
+func deviceFailure(cause error) error {
+	return fmt.Errorf("%w: %w", ErrDeviceFailure, cause)
+}
+
 // ForwardClient runs the client side of the packet plane. It pumps in exactly
 // two directions: TUN -> stream and stream -> TUN. Whichever direction ends
 // first decides the result: the first error ends both and is returned; a clean
 // peer EOF in either direction returns nil. ctx bounds the pumps and cancellation
 // ends both cleanly.
+//
+// A local device that ends on its own is the exception to "a clean end returns
+// nil": see ErrDeviceFailure.
 //
 // Oversized packets (over the stream MTU) are counted drops, never fragmented.
 func ForwardClient(ctx context.Context, tunRW io.ReadWriter, st *Stream) error {
@@ -165,8 +185,15 @@ func ForwardClient(ctx context.Context, tunRW io.ReadWriter, st *Stream) error {
 }
 
 // pumpTUNToStream reads packets from the TUN and frames them to the stream until
-// the TUN ends or ctx is done. A clean EOF returns nil; an oversized packet is a
-// counted drop and skipped; any other I/O error is fatal.
+// the TUN ends or ctx is done. An oversized packet is a counted drop and skipped;
+// any I/O error is fatal.
+//
+// The local end of the device is where the honesty lives. An end that arrives
+// while the session is still live — a clean end of stream, or a read that
+// reports an end with no packet — is ErrDeviceFailure, because nothing on this
+// side asked the device to stop: the interface is gone. An end that arrives
+// after cancellation is this process's own teardown (the watchdog closes the
+// device precisely so a pump blocked in Read can return), so it stays clean.
 func pumpTUNToStream(ctx context.Context, tunRW io.ReadWriter, st *Stream) error {
 	buf := make([]byte, MaxPacket)
 	for {
@@ -176,14 +203,23 @@ func pumpTUNToStream(ctx context.Context, tunRW io.ReadWriter, st *Stream) error
 		default:
 		}
 		n, err := tunRW.Read(buf)
+		if ctx.Err() != nil {
+			// Cancellation ends both pumps cleanly, whatever the device answers
+			// on the way out: the watchdog closes the device precisely so a pump
+			// blocked in Read can return, and the end or error it answers with is
+			// this process's own teardown.
+			return nil
+		}
 		if err != nil {
 			if err == io.EOF {
-				return nil
+				return deviceFailure(io.EOF)
 			}
 			return err
 		}
 		if n == 0 {
-			continue
+			// A device that reports an end of stream by returning no bytes is
+			// ending itself, not being closed by us.
+			return deviceFailure(io.EOF)
 		}
 		if err := st.WritePacket(buf[:n]); err != nil {
 			if errors.Is(err, ErrTooLarge) {

@@ -58,7 +58,10 @@ func TestForwardClientPumpSymmetry(t *testing.T) {
 	}
 }
 
-func TestForwardClientEitherDirectionEOF(t *testing.T) {
+// TestForwardClientPeerEOFClean pins the clean half of the end contract: the
+// peer ending its half of the stream is a clean end, returning nil even though
+// the local device was healthy and still open when it was closed on the way out.
+func TestForwardClientPeerEOFClean(t *testing.T) {
 	tun := newFakeTUN()
 	r, w := net.Pipe()
 	st := NewStream(r)
@@ -69,19 +72,110 @@ func TestForwardClientEitherDirectionEOF(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { done <- ForwardClient(ctx, tun, st) }()
 
-	// Only the TUN side EOFs (peer keeps its end open; stream pump unblocks via
-	// closeResources closing st).
+	// Traffic proves the pumps are live; then only the peer EOFs (the TUN keeps
+	// its end open and unblocks via closeResources closing st).
 	tun.inject(mkPkt(mustIP("8.8.8.8")))
 	_ = readOne(t, peer)
-	_ = tun.Close()
+	_ = peer.Close()
 
 	select {
 	case err := <-done:
 		if err != nil {
-			t.Fatalf("expected nil on clean single-sided EOF, got %v", err)
+			t.Fatalf("expected nil on a clean peer EOF, got %v", err)
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("ForwardClient did not return")
+	}
+}
+
+// eofOnDemandTUN is a device whose Read blocks until the test closes end, then
+// reports the end of its stream — a device going away on its own, with no
+// cancellation and no Close from this process. An emptyRead variant reports the
+// same end the way a device that returns no bytes does.
+type eofOnDemandTUN struct {
+	end       chan struct{}
+	once      sync.Once
+	emptyRead bool
+}
+
+func (d *eofOnDemandTUN) Read([]byte) (int, error) {
+	<-d.end
+	if d.emptyRead {
+		return 0, nil
+	}
+	return 0, io.EOF
+}
+
+func (d *eofOnDemandTUN) Write(p []byte) (int, error) { return len(p), nil }
+
+func (d *eofOnDemandTUN) Close() error {
+	d.once.Do(func() { close(d.end) })
+	return nil
+}
+
+func (d *eofOnDemandTUN) kill() { d.once.Do(func() { close(d.end) }) }
+
+// TestForwardClientLocalDeviceEndIsFailure is the named-mutation proof for the
+// local-end class: a device that ends while its session is live is a device
+// failure — reported as one, so the exit is non-zero and the reason names this
+// side — while the same end after cancellation stays the clean teardown it was.
+func TestForwardClientLocalDeviceEndIsFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		emptyRead bool
+	}{
+		{name: "end of stream"},
+		{name: "empty read", emptyRead: true},
+	} {
+		t.Run(tc.name+" while the session is live", func(t *testing.T) {
+			tun := &eofOnDemandTUN{end: make(chan struct{}), emptyRead: tc.emptyRead}
+			r, w := net.Pipe()
+			defer func() { _ = w.Close() }()
+			st := NewStream(r)
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			done := make(chan error, 1)
+			go func() { done <- ForwardClient(ctx, tun, st) }()
+
+			tun.kill()
+			select {
+			case err := <-done:
+				if !errors.Is(err, ErrDeviceFailure) {
+					t.Fatalf("ForwardClient error = %v, want ErrDeviceFailure: a device "+
+						"that ends with its session live is this side's failure", err)
+				}
+				if err == nil {
+					t.Fatal("device end reported nil, want the failure")
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("ForwardClient did not return")
+			}
+		})
+
+		t.Run(tc.name+" after cancellation is clean", func(t *testing.T) {
+			tun := &eofOnDemandTUN{end: make(chan struct{}), emptyRead: tc.emptyRead}
+			r, w := net.Pipe()
+			defer func() { _ = w.Close() }()
+			st := NewStream(r)
+
+			ctx, cancel := context.WithCancel(context.Background())
+			done := make(chan error, 1)
+			go func() { done <- pumpTUNToStream(ctx, tun, st) }()
+
+			// Cancellation first, then the device answers the way a closed end
+			// does: the pump's end belongs to the teardown, not to the tunnel.
+			cancel()
+			tun.kill()
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Fatalf("pump end after cancellation = %v, want the clean nil", err)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("pumpTUNToStream did not return")
+			}
+		})
 	}
 }
 
@@ -226,9 +320,10 @@ func TestForwardClientMTUDrop(t *testing.T) {
 		return d == int64(m)
 	})
 
-	// Clean EOF: close the peer (so st.ReadPacket returns io.EOF) and the TUN.
+	// Clean end: the peer closes its half. The forwarder closes the TUN itself
+	// as teardown, so the device's end of stream is this process's own doing and
+	// not a failure of its own.
 	_ = peer.Close()
-	_ = tun.Close()
 	select {
 	case err := <-done:
 		if err != nil {

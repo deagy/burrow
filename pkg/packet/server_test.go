@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -1941,5 +1942,107 @@ func TestNilDeviceServerIsHonestAndPanicFree(t *testing.T) {
 	}
 	if err := srv.Close(); err != nil {
 		t.Fatalf("Close on nil-device server: %v", err)
+	}
+}
+
+// writeFailTUN is a device whose uplink dies on command: reads and writes behave
+// until failWith arms it, after which every Write returns the armed error. That
+// is the shape of a server TUN the kernel took away while sessions were still
+// routing through it — the read side never reports anything, because the daemon
+// is not reading when it happens.
+type writeFailTUN struct {
+	*fakeTUN
+	mu      sync.Mutex
+	err     error
+	failing bool
+	failed  atomic.Int64
+}
+
+func newWriteFailTUN() *writeFailTUN {
+	return &writeFailTUN{fakeTUN: newFakeTUN()}
+}
+
+func (d *writeFailTUN) failWith(err error) {
+	d.mu.Lock()
+	d.err, d.failing = err, true
+	d.mu.Unlock()
+}
+
+func (d *writeFailTUN) Write(p []byte) (int, error) {
+	d.mu.Lock()
+	fail, err := d.failing, d.err
+	d.mu.Unlock()
+	if fail {
+		d.failed.Add(1)
+		return 0, err
+	}
+	return d.fakeTUN.Write(p)
+}
+
+// TestServerDeviceWriteDeathPublishesOnce is the uplink-write half of the plane
+// death contract: a device that stops accepting writes under live sessions
+// publishes the failure once. Before this the error only moved one number —
+// every session dropped its uplink forever and the daemon kept reporting itself
+// healthy — and the naive fix (publish per failure) storms the watcher with one
+// call per packet per session.
+func TestServerDeviceWriteDeathPublishesOnce(t *testing.T) {
+	dev := newWriteFailTUN()
+	rec := newPlaneRecorder()
+	srv := NewServer(dev, ServerOptions{OnPlaneDeath: rec.onPlaneDeath})
+	defer func() { _ = srv.Close() }()
+
+	aSrv, aCli := connPair()
+	if _, err := srv.Register("a", mustIP("10.99.0.2"), netip.Addr{}, aSrv); err != nil {
+		t.Fatalf("register a: %v", err)
+	}
+	bSrv, bCli := connPair()
+	if _, err := srv.Register("b", mustIP("10.99.0.3"), netip.Addr{}, bSrv); err != nil {
+		t.Fatalf("register b: %v", err)
+	}
+
+	dev.failWith(syscall.ENODEV)
+
+	// Both sessions keep uplinking after the device is gone.
+	for i := 0; i < 3; i++ {
+		writeClient(t, aCli, mkPktSrc(mustIP("10.99.0.2"), mustIP("8.8.8.8")))
+		writeClient(t, bCli, mkPktSrc(mustIP("10.99.0.3"), mustIP("8.8.8.8")))
+	}
+	xfixWaitFor(t, "the failed uplink writes", func() bool { return dev.failed.Load() >= 3 })
+
+	if got := rec.one(t, "the dead uplink"); !errors.Is(got, syscall.ENODEV) {
+		t.Errorf("plane-death error = %v, want the device error ENODEV", got)
+	}
+	// Exactly once: the deaths after the first are the same dead device seen
+	// from another packet, and the first cause is the truth.
+	rec.quiet(t, 200*time.Millisecond)
+}
+
+// TestServerUplinkRejectIsNotPlaneDeath is the other half of that
+// classification: a device that refuses THIS frame (EMSGSIZE, EINVAL) or is
+// momentarily full (EAGAIN) loses that packet, counted, with every session still
+// routing. Publishing that as a plane death would end a healthy daemon because
+// one frame was too big for the interface.
+func TestServerUplinkRejectIsNotPlaneDeath(t *testing.T) {
+	for _, reject := range []error{syscall.EMSGSIZE, syscall.EINVAL, syscall.EAGAIN} {
+		t.Run(reject.Error(), func(t *testing.T) {
+			dev := newWriteFailTUN()
+			dev.failWith(reject)
+			rec := newPlaneRecorder()
+			srv := NewServer(dev, ServerOptions{OnPlaneDeath: rec.onPlaneDeath})
+			defer func() { _ = srv.Close() }()
+
+			aSrv, aCli := connPair()
+			sess, err := srv.Register("a", mustIP("10.99.0.2"), netip.Addr{}, aSrv)
+			if err != nil {
+				t.Fatalf("register a: %v", err)
+			}
+			for i := 0; i < 2; i++ {
+				writeClient(t, aCli, mkPktSrc(mustIP("10.99.0.2"), mustIP("8.8.8.8")))
+			}
+			xfixWaitFor(t, "both refused uplinks", func() bool { return dev.failed.Load() >= 2 })
+
+			rec.quiet(t, 100*time.Millisecond)
+			xfixWaitFor(t, "the counted drops", func() bool { return sess.Stats().Dropped >= 2 })
+		})
 	}
 }

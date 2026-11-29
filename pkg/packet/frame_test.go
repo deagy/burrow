@@ -348,3 +348,48 @@ func TestStreamCountersConcurrent(t *testing.T) {
 	_ = b.Close() // unblock the reader pump
 	done.Wait()
 }
+
+// truncatedFrameStream hands out a frame's length prefix and then ends the
+// stream: the shape of a peer that dies after promising a packet and before
+// sending any of it.
+type truncatedFrameStream struct {
+	prefix []byte
+}
+
+func (r *truncatedFrameStream) Read(p []byte) (int, error) {
+	if len(r.prefix) > 0 {
+		n := copy(p, r.prefix)
+		r.prefix = r.prefix[n:]
+		return n, nil
+	}
+	return 0, io.EOF
+}
+
+func (r *truncatedFrameStream) Write(p []byte) (int, error) { return len(p), nil }
+
+// TestReadPacketPayloadEndIsPartialFrame pins the frame layer's end-of-stream
+// truth: a stream that ends between a frame's length prefix and the last byte
+// it promised is a PARTIAL frame, so its error chain carries
+// io.ErrUnexpectedEOF and never io.EOF. io.EOF in that chain is what let a
+// session record a torn frame as a clean peer close and report no reason at all.
+func TestReadPacketPayloadEndIsPartialFrame(t *testing.T) {
+	st := NewStream(&truncatedFrameStream{prefix: []byte{0x00, 0x04}})
+	_, err := st.ReadPacket(make([]byte, 64))
+	if err == nil {
+		t.Fatal("ReadPacket on a stream that ended mid-frame = nil, want an error")
+	}
+	if !errors.Is(err, ErrProtocol) {
+		t.Errorf("error = %v, want it in the ErrProtocol family", err)
+	}
+	if !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Errorf("error = %v, want io.ErrUnexpectedEOF in its chain: a frame the "+
+			"prefix promised and the stream never delivered is torn, not ended", err)
+	}
+	if errors.Is(err, io.EOF) {
+		t.Errorf("error = %v must not read as a clean io.EOF end: the session owner "+
+			"records io.EOF as a polite peer close and loses the reason", err)
+	}
+	if want := "packet: protocol violation: payload: unexpected EOF"; err.Error() != want {
+		t.Errorf("error text = %q, want %q", err.Error(), want)
+	}
+}

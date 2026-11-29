@@ -2737,12 +2737,22 @@ func newFakeTun(name string) *fakeTun {
 
 func (f *fakeTun) Name() string { return f.name }
 
+// Read answers a closed device the way the kernel-backed device does: with an
+// error naming os.ErrClosed, not a clean io.EOF. The distinction is the whole
+// content of the honest end-of-session classification — a device this process
+// already closed is teardown's own footprint (exit 0), while a device that ends
+// its stream on its own is this side's failure (non-zero) — and a fake that
+// answered io.EOF after Close would let a fixture, not the kernel's behavior,
+// decide which class a session end landed in. (The reconnect-loop tests reuse
+// one named fake across attempts, so a second session reads a device the first
+// session's teardown closed, exactly the shape the real device answers with
+// os.ErrClosed.)
 func (f *fakeTun) Read(p []byte) (int, error) {
 	select {
 	case pkt := <-f.in:
 		return copy(p, pkt), nil
 	case <-f.closed:
-		return 0, io.EOF
+		return 0, fmt.Errorf("tun: device closed: %w", os.ErrClosed)
 	}
 }
 

@@ -431,9 +431,15 @@ func TestReconnectLinesCarryNoKeyMaterial(t *testing.T) {
 }
 
 // TestReconnectStatesVocabulary pins the pinned reason vocabulary: the existing
-// client-side states plus the one new value, connect-failed.
+// client-side states plus the values the engine names itself — connect-failed
+// for dial-level failures, device-failure for this side's packet device dying
+// under a live session, and local-failure for an established session that broke
+// here rather than being truncated by the peer. The two local values exist so an
+// operator is never sent to diagnose the server for a failure of their own
+// machine's device or stdout.
 func TestReconnectStatesVocabulary(t *testing.T) {
-	want := []string{"rekey-failed", "liveness-timeout", "truncated", "connect-failed", "rejected", "evicted"}
+	want := []string{"rekey-failed", "liveness-timeout", "truncated", "connect-failed",
+		"device-failure", "local-failure", "rejected", "evicted"}
 	if got := strings.Join(reconnectStates, ","); got != strings.Join(want, ",") {
 		t.Errorf("reconnect states = %s, want %s", got, strings.Join(want, ","))
 	}

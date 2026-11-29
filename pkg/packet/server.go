@@ -5,8 +5,10 @@ import (
 	"fmt"
 	"io"
 	"net/netip"
+	"os"
 	"sync"
 	"sync/atomic"
+	"syscall"
 )
 
 // Stats is a per-session packet count. Sent and Recv are framed packets written
@@ -234,8 +236,14 @@ type Server struct {
 	log          func(event string, kv ...any)
 	onPlaneDeath func(err error)
 	onSpoofed    func(clientID, src, assigned string)
-	wg           sync.WaitGroup
-	closed       atomic.Bool
+	// planeOnce makes the plane-death report a once-per-server event: the shared
+	// device can fail in several goroutines at once (the read goroutine and every
+	// session's uplink write), and the first cause is the truth. The daemon's
+	// watcher has its own first-wins guard; this one keeps the callback storm
+	// inside the library instead of relying on the consumer to absorb it.
+	planeOnce sync.Once
+	wg        sync.WaitGroup
+	closed    atomic.Bool
 	// tunRecv, tunSent, tunDropped are server-wide counters for the shared TUN
 	// read goroutine (drops with no owning client). Typed atomics keep 64-bit
 	// access safe on 32-bit builds.
@@ -586,9 +594,7 @@ func (s *Server) readTUN() {
 			err = io.EOF
 		}
 		if err != nil {
-			if !s.closed.Load() && s.onPlaneDeath != nil {
-				s.onPlaneDeath(err)
-			}
+			s.reportPlaneDeath(err)
 			return
 		}
 		s.tunRecv.Add(1)
@@ -601,6 +607,42 @@ func (s *Server) readTUN() {
 		}
 		s.push(owner, pkt)
 	}
+}
+
+// reportPlaneDeath publishes a shared-device failure through OnPlaneDeath,
+// once per Server, and only while the server is running: an error that follows
+// Close is this package's own teardown and stays silent. Every goroutine that
+// touches the device on behalf of a running daemon reports through here — the
+// read goroutine and each session's uplink write — so the consumer sees one
+// cause instead of a burst of the same failure.
+func (s *Server) reportPlaneDeath(err error) {
+	if err == nil || s.closed.Load() || s.onPlaneDeath == nil {
+		return
+	}
+	s.planeOnce.Do(func() { s.onPlaneDeath(err) })
+}
+
+// deviceWriteDeath reports whether a failed write to the shared server device
+// means the device itself stopped working, as opposed to the device refusing
+// this one frame. A frame the device rejects on size or shape (EMSGSIZE,
+// EINVAL), or a queue that is momentarily full (EAGAIN), is a counted drop of
+// that packet — the uplink still works for every other packet, and the session
+// keeps its routing. Anything else is the plane dying under a running daemon:
+// the interface is gone (ENODEV, ENETDOWN), it stopped accepting traffic
+// (ENETUNREACH, EHOSTUNREACH), the descriptor is no longer usable (EBADFD), or
+// the kernel could not service the write at all (EIO). A write error is never a
+// clean end: silently counting the drop and continuing is how a dead server
+// device reads as a busy one.
+func deviceWriteDeath(err error) bool {
+	if errors.Is(err, os.ErrClosed) || errors.Is(err, io.ErrClosedPipe) {
+		// The device was closed underneath a running daemon. That is a death
+		// unless Close already ran, which reportPlaneDeath checks; naming it
+		// here keeps the classification total — every write error gets a verdict.
+		return true
+	}
+	return !errors.Is(err, syscall.EMSGSIZE) &&
+		!errors.Is(err, syscall.EINVAL) &&
+		!errors.Is(err, syscall.EAGAIN)
 }
 
 // push enqueues pkt for c without blocking; a full queue counts as a drop for c.
@@ -796,6 +838,14 @@ func (c *client) route(s *Server, pkt []byte) (keepGoing bool) {
 	}
 	if _, err := s.tunRW.Write(pkt); err != nil {
 		c.dropped.Add(1)
+		if deviceWriteDeath(err) {
+			// The shared uplink died while this session was routing through it.
+			// The failure belongs to the plane, not to this packet: it is
+			// published once so the daemon ends the run with a real cause,
+			// instead of every session quietly dropping its uplink forever and
+			// the operator reading a healthy daemon that simply forwards nothing.
+			s.reportPlaneDeath(err)
+		}
 	}
 	return true
 }

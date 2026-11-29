@@ -44,6 +44,12 @@ const (
 	serveReturnWait = 5 * time.Second
 	// drainPoll is the interval between two drain observations.
 	drainPoll = 5 * time.Millisecond
+	// endReasonGrace bounds how long the packet-session handler waits, after the
+	// raw stream end wakes it, for the packet pump to record the session's own end
+	// reason. A healthy pump records within a scheduler hop; the bound only
+	// elapses for a pump parked routing one last packet, and then the handler
+	// proceeds exactly as it did before the wait existed.
+	endReasonGrace = 200 * time.Millisecond
 )
 
 // errDaemonStopping is returned by a session handler that is refused because
@@ -1114,6 +1120,19 @@ func (r *daemonRunner) handlerAuth(nc net.Conn) error {
 		// detach and log the counters.
 		select {
 		case <-ew.done:
+			// The raw read ending and the session recording why it ended are the
+			// same event observed at two layers, and this handler can win the
+			// race. Detach ends the session, and an end recorded without a cause
+			// is a CLEAN end — so a stream that died mid-frame would reach its
+			// close line as an unremarkable stop. The decoded session owns the
+			// end reason, so the raw end does not get to close the book first:
+			// wait for the pump to record the truth. The wait is bounded because
+			// a pump parked routing one last packet (a device write that will not
+			// return) must not hold the session open past its own end.
+			select {
+			case <-ss.Done():
+			case <-time.After(endReasonGrace):
+			}
 		case <-ss.Done():
 		case <-sctx.Done():
 		}

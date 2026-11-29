@@ -55,9 +55,11 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/deagy/burrow/pkg/auth"
+	"github.com/deagy/burrow/pkg/packet"
 	"github.com/deagy/burrow/pkg/tunnel"
 )
 
@@ -91,13 +93,18 @@ const (
 )
 
 // reconnectStates are the reason values the pinned lines accept: the existing
-// client-side state vocabulary, plus connect-failed for dial-level failures
-// (the pinned line set). Exported as a table so a test can pin the whole set.
+// client-side state vocabulary, plus the values the engine itself names —
+// connect-failed for dial-level failures, device-failure for this side's packet
+// device dying under a live session, and local-failure for an established
+// session that broke here rather than being truncated by the peer (the pinned
+// line set). Exported as a table so a test can pin the whole set.
 var reconnectStates = []string{
 	"rekey-failed",
 	"liveness-timeout",
 	"truncated",
 	"connect-failed",
+	"device-failure",
+	"local-failure",
 	"rejected",
 	"evicted",
 }
@@ -499,10 +506,30 @@ func reconnectEnd(o sessionOutcome) (state string, retry bool) {
 	if o.stage == stageDial || o.stage == stageRecord {
 		return "connect-failed", true
 	}
-	// Anything else is an established session that ended on a live transport
-	// error the classifier reported (a stream protocol failure, a failed write):
-	// the transport-error row.
-	return "truncated", true
+	// Row: this side's own packet device died while the session lived (its read
+	// ended on its own, or the kernel took the interface away). It is not the
+	// peer's doing, so calling it truncated pointed the operator at the wrong
+	// machine; it is reconnectable because the interface a different process
+	// owns can come back between attempts, and each attempt opens its own device.
+	if errors.Is(o.err, packet.ErrDeviceFailure) {
+		return "device-failure", true
+	}
+	// Row: a local end this process cannot repair by reconnecting. EPIPE is the
+	// shape of it — burrow was piped into a consumer that exited — so its stdout
+	// is dead for the rest of the process's life. Retrying would burn the whole
+	// budget to fail the same way, and every attempt would say "truncated" about
+	// a failure that has nothing to do with the server. Terminal, carrying the
+	// whole message that names which end failed.
+	if errors.Is(o.err, syscall.EPIPE) {
+		return "", false
+	}
+	// Row: an established session that broke on this side without the transport
+	// being truncated — the frame stream desynchronized, a downlink write that
+	// failed for a reason other than the transport dying. The session is over,
+	// but nothing about the local ends or the server says a fresh session fails
+	// the same way, so it reconnects. It is NOT truncated: naming it that told
+	// the operator the server died when the stream broke here.
+	return "local-failure", true
 }
 
 // reconnectWait waits for d with the caller's context as its bound: a signal

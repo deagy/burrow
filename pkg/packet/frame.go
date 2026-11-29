@@ -133,8 +133,11 @@ func (s *Stream) WritePacket(pkt []byte) error {
 }
 
 // ReadPacket reads one framed packet into buf, returning at most len(buf) bytes.
-// It returns io.EOF when the peer ends the stream cleanly, ErrProtocol on a
-// zero-length declared frame or a short read, and I/O errors otherwise.
+// It returns io.EOF when the peer ends the stream cleanly — at a frame boundary,
+// with nothing promised — ErrProtocol on a zero-length declared frame or a
+// partial frame, and I/O errors otherwise. A stream that ends between a frame's
+// length prefix and its last byte is a partial frame, not a clean end: the
+// error's chain carries io.ErrUnexpectedEOF, never io.EOF.
 func (s *Stream) ReadPacket(buf []byte) ([]byte, error) {
 	var prefix [framePrefixLen]byte
 	if _, err := io.ReadFull(s.rw, prefix[:]); err != nil {
@@ -155,6 +158,16 @@ func (s *Stream) ReadPacket(buf []byte) ([]byte, error) {
 	}
 	payload := make([]byte, length)
 	if _, err := io.ReadFull(s.rw, payload); err != nil {
+		// The prefix already declared this frame's length, so a stream that
+		// ends exactly here did not end cleanly: it ended mid-frame, with bytes
+		// of a promised packet missing. io.EOF at this point therefore becomes
+		// io.ErrUnexpectedEOF — the one truth a session owner can act on. Left
+		// as io.EOF it rode the error chain into the session's end record,
+		// which reads io.EOF as "peer closed politely", and a truncated frame
+		// was reported as a clean session end with no reason at all.
+		if err == io.EOF {
+			err = io.ErrUnexpectedEOF
+		}
 		return nil, fmt.Errorf("%w: payload: %w", ErrProtocol, err)
 	}
 	n := copy(buf, payload)

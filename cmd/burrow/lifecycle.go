@@ -169,12 +169,14 @@ func (l *clientLifecycle) Reason() string {
 }
 
 // clientSessionEnd classifies a client packet-plane session end into the
-// three documented classes (see USAGE "Key rotation and liveness"):
+// four documented classes (see USAGE "Key rotation and liveness"):
 //
 //	lifecycle-cancelled (rekey failure, liveness timeout) ⇒ error naming the
 //	    recorded reason, so Restart=on-failure-style units react;
 //	transport truncation (peer died without an authenticated EOF frame) ⇒
 //	    error with state=truncated, logging its own client line;
+//	    local device failure (this side's TUN ended while the session lived) ⇒
+//	    error with state=device-failure, logging its own client line;
 //	clean (EOF frame, or our own transport teardown) ⇒ nil.
 //
 // The reason wins because a lifecycle death closes the Conn itself and its
@@ -220,6 +222,18 @@ func clientSessionEnd(clientID string, reason string, ctxErr, ferr error, stderr
 			_, _ = fmt.Fprintf(stderr, "client=%s state=truncated\n", clientID)
 		}
 		return fmt.Errorf("burrow: session ended state=truncated: %w", ferr)
+	}
+	// A local packet device that ended while its session was still live is this
+	// side's failure — the interface was removed, drained, or killed under a
+	// running tunnel. It is neither a truncation (the peer had nothing to say)
+	// nor teardown (nothing here closed the device), so it gets its own state:
+	// the operator reading the log sees which side died, and a supervisor still
+	// sees a non-zero exit for a client whose tunnel vanished.
+	if errors.Is(ferr, packet.ErrDeviceFailure) {
+		if clientID != "" {
+			_, _ = fmt.Fprintf(stderr, "client=%s state=device-failure\n", clientID)
+		}
+		return fmt.Errorf("burrow: session ended state=device-failure: %w", ferr)
 	}
 	if !namesTeardown(ferr, ctxErr) {
 		return ferr
