@@ -70,12 +70,16 @@ var ErrServePolicyRefused = errors.New("tunnel: serve policy refused")
 // serve-loop listener accepts many sessions, so this is not a caller mistake
 // the library can pass through: the config itself is refused. The single
 // session helpers (Listen/Dial and their Context variants) serve exactly one
-// session per seed and stay allowed. The refusal resolves the REGISTRY (an
-// alias registered onto the otp constructor is refused too); an unknown policy
-// name is left to fail later with its own error.
+// session per seed and stay allowed. Passing an EMPTY seed is not a way to
+// smuggle otp back onto the shared listener: no serve path invents a seed,
+// the otp constructor rejects an empty one, and every accepted session would
+// fail at construction — which is why the refusal message points at another
+// policy or the single-session helpers instead. The refusal resolves the
+// REGISTRY (an alias registered onto the otp constructor is refused too); an
+// unknown policy name is left to fail later with its own error.
 func refuseFixedSeedOTP(endpoint, policyName string, seed []byte) error {
 	if len(seed) == 0 {
-		return nil // fresh seed per session: unique pads
+		return nil // no fixed seed to reuse; per-policy seed rules decide the config
 	}
 	// Resolve through the same lookup MakeFor uses, so a role-only registration
 	// (or an alias onto the otp constructor) is refused as well.
@@ -87,7 +91,7 @@ func refuseFixedSeedOTP(endpoint, policyName string, seed []byte) error {
 	if err != nil || cipher.Name() != "otp" {
 		return nil
 	}
-	return fmt.Errorf("%w: refusing policy %q with a fixed seed on shared listener %s: every session expands the same otp pads from offset zero (keystream reuse across sessions); pass no seed (fresh per session) or another policy",
+	return fmt.Errorf("%w: refusing policy %q with a fixed seed on shared listener %s: every session expands the same otp pads from offset zero (keystream reuse across sessions); use another policy on the shared listener, or drive the sessions through the single-session helpers (Listen/ListenContext/Dial), one seed per session",
 		ErrServePolicyRefused, policyName, endpoint)
 }
 

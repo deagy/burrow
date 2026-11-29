@@ -89,6 +89,15 @@ func (s *Stream) Stats() (sent, recv, dropped int64) {
 
 // Close closes the stream's underlying writer if it is an io.Closer, unblocking
 // any pending ReadPacket. It is a no-op when rw is not a Closer.
+//
+// Interruptibility requirement: the server's teardown (Server.Close,
+// ServerSession.Detach) unblocks a session's pumps by closing their stream and
+// then JOINS them. If rw is not an io.Closer — and its reads are not otherwise
+// interruptible (a deadline, an external close) — a pump parked in ReadPacket
+// never returns and the join blocks forever, taking Server.Close with it. A
+// transport handed to a long-lived Server must therefore be an io.Closer; the
+// CLI's own pipes are (the TUN device and net.Conn both close their blocked
+// reads).
 func (s *Stream) Close() error {
 	if c, ok := s.rw.(io.Closer); ok {
 		return c.Close()

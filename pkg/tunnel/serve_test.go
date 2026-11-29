@@ -1,6 +1,7 @@
 package tunnel
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -858,5 +859,34 @@ func TestAcceptTemporaryClassification(t *testing.T) {
 		if acceptTemporary(err) {
 			t.Errorf("acceptTemporary(%v) = true, want false", err)
 		}
+	}
+}
+
+// TestRefuseFixedSeedOTPAdviceNamesWorkableRemedies pins the refusal's remedy
+// text to remedies the serve API can actually execute. "pass no seed (fresh
+// per session)" was the original advice, but no serve path invents a seed and
+// the otp constructor rejects an empty one — every session so configured
+// fails at construction — so the advice is refused here: the message must
+// name another policy or the single-session helpers, and must NOT promise a
+// per-session fresh seed through an empty seed argument. Reverting the advice
+// text reddens this test on the "pass no seed" and remedy clauses.
+func TestRefuseFixedSeedOTPAdviceNamesWorkableRemedies(t *testing.T) {
+	err := ServeContext(context.Background(), "tcp", "127.0.0.1:0", "otp",
+		bytes.Repeat([]byte("k"), 32), func(*Conn) error { return nil })
+	if !errors.Is(err, ErrServePolicyRefused) {
+		t.Fatalf("ServeContext(otp, fixed seed) = %v, want ErrServePolicyRefused", err)
+	}
+	msg := err.Error()
+	for _, want := range []string{
+		"keystream reuse across sessions", // pinned since the refusal landed
+		"another policy",
+		"single-session helpers",
+	} {
+		if !strings.Contains(msg, want) {
+			t.Fatalf("refusal advice %q missing %q", msg, want)
+		}
+	}
+	if strings.Contains(msg, "pass no seed") {
+		t.Fatalf("refusal advice still offers the unworkable empty-seed remedy: %q", msg)
 	}
 }

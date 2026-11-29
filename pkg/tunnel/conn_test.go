@@ -3912,3 +3912,66 @@ func TestCloseReturnsFirstClosePathError(t *testing.T) {
 		}
 	})
 }
+
+// TestSecondReadAfterEOFDoesNotBlock pins the io.Reader contract against the
+// post-EOF lock hold: after the peer's EOF frame, the control pump reads (and
+// therefore holds readMu) for the whole life of the half-closed session, while
+// the contract promises every later Read repeats io.EOF. The end decision is
+// published atomically and checked BEFORE readMu is taken, so a second Read
+// returns the sticky verdict immediately. Reverting that check to a
+// post-lock-look at eofSeen hangs this test at its bound with the pump named
+// in the stack dump.
+func TestSecondReadAfterEOFDoesNotBlock(t *testing.T) {
+	c1, c2 := newPair(t, "aesgcm")
+	defer func() { _ = c1.CloseTransport() }()
+	defer func() { _ = c2.CloseTransport() }()
+	handshake(t, c1, c2)
+
+	// A bare EOF control frame — NOT CloseWrite — ends the stream: the
+	// transport stays fully open, so the control pump starts and parks on
+	// the transport read holding readMu for good (a CloseWrite would also
+	// half-close the pipe, wake the pump with a transport EOF, and free the
+	// lock, letting a mutated post-lock-only check squeak through). The
+	// write is concurrent because the synchronous pipe hands the frame to
+	// the first Read below.
+	frameErr := make(chan error, 1)
+	go func() { frameErr <- c2.sendEmptyControl(context.Background(), opEOF) }()
+	if _, err := c1.Read(make([]byte, 16)); err != io.EOF {
+		t.Fatalf("first Read after EOF = %v, want io.EOF", err)
+	}
+	if err := <-frameErr; err != nil {
+		t.Fatalf("peer EOF frame: %v", err)
+	}
+	// Prove the pump owns readMu: on the synchronous pipe a DATA frame can
+	// only complete once the pump — parked in readFrameOnce, holding readMu
+	// — consumes it (post-EOF DATA is dropped by the pump, not buffered).
+	// Without this witness the second Read could win the lock before the
+	// pump ever starts and mask the very hang this test exists to catch.
+	consumed := make(chan error, 1)
+	go func() {
+		_, err := c2.Write([]byte("post-EOF"))
+		consumed <- err
+	}()
+	select {
+	case err := <-consumed:
+		if err != nil {
+			t.Fatalf("post-EOF DATA write: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		dumpStacks(t, "control pump never entered readFrameOnce to consume the witness frame")
+	}
+	// The control pump is now parked on the transport holding readMu.
+	done := make(chan error, 1)
+	go func() {
+		_, err := c1.Read(make([]byte, 16))
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err != io.EOF {
+			t.Fatalf("second Read after EOF = %v, want sticky io.EOF", err)
+		}
+	case <-time.After(2 * time.Second):
+		dumpStacks(t, "second Read after EOF blocked behind the control pump's readMu hold")
+	}
+}

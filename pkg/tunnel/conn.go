@@ -12,6 +12,7 @@ import (
 	"net"
 	"os"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -150,12 +151,27 @@ type Conn struct {
 	// repeated Read keeps returning io.EOF (per the io.Reader contract). Once
 	// it is set, the control pump (see startControlPump) takes over frame
 	// reads so keepalive and rekey keep working on a half-closed stream.
-	eofSeen bool
+	//
+	// It is published ATOMICALLY and with a strict invariant: the publishing
+	// Read holds readMu with c.buf empty (Read only reaches readFrame once the
+	// buffer is drained), and after the EOF frame nothing ever appends user
+	// plaintext again — the pump DROPS post-EOF DATA instead. So a later Read
+	// may answer io.EOF from this flag BEFORE taking readMu, which is what
+	// keeps a second Read from waiting behind the pump's life-long readMu
+	// hold. All writes still happen under readMu; the atomic is for lock-free
+	// visibility, not for a second writer.
+	eofSeen atomic.Bool
 	// streamEnd is the sticky end error set when the transport ended without
 	// an authenticated EOF frame (ErrTruncated, possibly joined with
 	// io.ErrUnexpectedEOF so io.ReadFull callers keep their partial-read
 	// classification). Read keeps returning it after the first sighting.
-	streamEnd error
+	// Published with a first-wins CAS so the classification of a racing
+	// death and teardown is decided exactly once, and Read may repeat the
+	// decision before taking readMu — which is safe for the same reason as
+	// eofSeen: every publish site runs either on a Read that had already
+	// drained c.buf, or on the post-EOF pump, after which c.buf is no
+	// longer user-visible. No decision ever strands buffered plaintext.
+	streamEnd atomic.Pointer[error]
 	// pumpStarted guards the once-only control pump (guarded by readMu, the
 	// only lock held when it is checked and set).
 	pumpStarted bool
@@ -505,7 +521,7 @@ func (c *Conn) noteReadFailure(err error, stage string, n, want int) error {
 	// Close on its pre-classification path — kill() here would make our own
 	// teardown report ErrTransportClosed as the session's close error, and the
 	// pinned close lines would grow an err= field they never had.
-	if c.eofSeen {
+	if c.eofSeen.Load() {
 		return err
 	}
 	if !terminalTransportDeath(err) && n == 0 && stage == frameStageHeader {
@@ -528,9 +544,8 @@ func (c *Conn) noteReadFailure(err error, stage string, n, want int) error {
 				fmt.Errorf("partial %s: %d of %d bytes consumed before the transport failed", stage, n, want))
 		}
 	}
-	if c.streamEnd == nil {
-		c.streamEnd = joined
-	}
+	end := joined
+	c.streamEnd.CompareAndSwap(nil, &end) // first-wins: the first classification is the verdict
 	// kill returns the error it published (the same value the caller already
 	// holds as joined); the return is informational, never a new failure.
 	_ = c.kill(joined)
@@ -670,15 +685,27 @@ func (c *Conn) Read(p []byte) (int, error) {
 	// only reach the wire after the handshake has released them — no frame
 	// ever interleaves with the handshake's fields.
 	c.handshakeAdmit()
+	// End-of-stream fast path: both end decisions are published atomically,
+	// so a repeated Read returns the sticky verdict WITHOUT waiting behind
+	// readMu — which the post-EOF control pump holds for the whole life of
+	// the half-closed session. Without this, a second Read after EOF blocks
+	// forever while promising io.EOF. Skipping markUserTraffic here is
+	// deliberate: an end-of-stream poll is not traffic.
+	if c.eofSeen.Load() {
+		return 0, io.EOF // sticky: repeated Reads keep returning EOF
+	}
+	if se := c.streamEnd.Load(); se != nil {
+		return 0, *se // sticky: the first classification is the last verdict
+	}
 	c.readMu.Lock()
 	defer c.readMu.Unlock()
 	c.markUserTraffic()
 	if len(c.buf) == 0 {
-		if c.eofSeen {
+		if c.eofSeen.Load() {
 			return 0, io.EOF // sticky: repeated Reads keep returning EOF
 		}
-		if c.streamEnd != nil {
-			return 0, c.streamEnd // sticky: transport ended with no EOF frame
+		if se := c.streamEnd.Load(); se != nil {
+			return 0, *se // sticky: transport ended with no EOF frame
 		}
 		if err := c.fatal(); err != nil {
 			return 0, err
@@ -687,7 +714,7 @@ func (c *Conn) Read(p []byte) (int, error) {
 			return 0, ErrTransportClosed
 		}
 		if _, err := c.readFrame(); err != nil {
-			if c.eofSeen {
+			if c.eofSeen.Load() {
 				// The DATA stream ends here, but the transport does not:
 				// hand the frame reader to the control pump so pongs and
 				// rekey frames keep being dispatched while the peer (or our
@@ -704,8 +731,8 @@ func (c *Conn) Read(p []byte) (int, error) {
 			// both this Read and the control pump return the same truth.
 			// Anything still unclassified here is a live-session error: a
 			// protocol kill's fatal, or a transport-state race.
-			if c.streamEnd != nil {
-				return 0, c.streamEnd
+			if se := c.streamEnd.Load(); se != nil {
+				return 0, *se
 			}
 			if ferr := c.fatal(); ferr != nil {
 				return 0, ferr
@@ -760,7 +787,7 @@ func (c *Conn) controlPump() {
 			// channel alive for the frames that follow it.
 			c.buf = nil
 			continue
-		case c.streamEnd == nil && !c.isClosed() && errors.Is(err, os.ErrDeadlineExceeded):
+		case c.streamEnd.Load() == nil && !c.isClosed() && errors.Is(err, os.ErrDeadlineExceeded):
 			// A header deadline, consumed nothing, nothing terminal recorded:
 			// a timer, not an error. Retry the read.
 			continue
@@ -866,7 +893,11 @@ func (c *Conn) readFrameOnce() (int, error) {
 		if len(pt) != 0 {
 			return 0, fmt.Errorf("%w: EOF frame carried %d plaintext bytes", ErrProtocol, len(pt))
 		}
-		c.eofSeen = true
+		// Publishing EOF is the atomic sticky decision (see the field
+		// invariant): this call only ever runs with c.buf empty, and the
+		// pump drops all post-EOF DATA, so no buffered plaintext can be
+		// stranded behind the verdict a lock-free Read takes from it.
+		c.eofSeen.Store(true)
 		return 0, io.EOF
 	case opData:
 		ct, err := readBody()
@@ -1165,11 +1196,17 @@ func (c *Conn) writeControlEOF(bound time.Duration) error {
 	return c.closeErr
 }
 
-// errCloseGraceTimeout reports that the graceful half of Close (the EOF frame
+// ErrCloseGraceTimeout reports that the graceful half of Close (the EOF frame
 // and the wait for admission and the send slot) outlived closeGraceTimeout, so
 // Close ran the physical close anyway. It is returned ONLY when the graceful
-// half is abandoned; a Close that completes normally never sees it.
-var errCloseGraceTimeout = errors.New("tunnel: graceful close timed out; transport physically closed")
+// half is abandoned; a Close that completes normally never sees it. It is
+// exported because abandoning the graceful half is an outcome a caller must be
+// able to branch on (the transport died carrying an unflushed EOF frame):
+// Close's contract promises the first close-path error, and a caller across
+// the package boundary cannot errors.Is an unexported sentinel, so keeping it
+// private would make the promise uncitable. The message text is unchanged from
+// when the sentinel was private.
+var ErrCloseGraceTimeout = errors.New("tunnel: graceful close timed out; transport physically closed")
 
 // Close sends a best-effort EOF frame, then closes the underlying connection.
 // It returns the FIRST close-path error it sees: a classified CloseWrite error
@@ -1255,10 +1292,10 @@ func (c *Conn) gracefulClose() error {
 		// the first-wins slot, and every later Close repeats the same end.
 		c.closeMu.Lock()
 		if c.closeResult == nil {
-			c.closeResult = errCloseGraceTimeout
+			c.closeResult = ErrCloseGraceTimeout
 		}
 		c.closeMu.Unlock()
-		return errCloseGraceTimeout
+		return ErrCloseGraceTimeout
 	}
 }
 
@@ -1366,9 +1403,8 @@ func (c *Conn) boundedDrain(n int64) error {
 // terminal transport death; callers hold readMu.
 func (c *Conn) drainFailure(classErr, drainErr error) error {
 	terminal := errors.Join(classErr, drainErr, ErrTruncated)
-	if c.streamEnd == nil {
-		c.streamEnd = terminal
-	}
+	end := terminal
+	c.streamEnd.CompareAndSwap(nil, &end) // first-wins sticky classification
 	// kill publishes the fatal and closes the transport (which wakes parked
 	// control ops); it returns the same classification this call reports.
 	_ = c.kill(terminal)

@@ -16,12 +16,16 @@ of the next frame; its write side (`Write`) implements `io.Writer` and emits one
 frame per call.
 
 - **Concurrency and the lock model.** There is exactly **one lock order for every
-  acquirer: `handshakeMu → readMu → writeMu`** (this supersedes the
+  acquirer: `handshakeMu → readMu → send slot`** (this supersedes the
   direction-first order recorded earlier as a deviation, whose inversion could
-  permanently wedge a `Read` against a `Handshake`). `Handshake` takes all three in that
+  permanently wedge a `Read` against a `Handshake`, and the `writeMu` mutex this
+  slot replaced, whose unselectable `Lock` let one parked writer wedge every
+  bounded sender behind it). `Handshake` takes all three in that
   order and holds both direction locks across the exchange, so no frame can interleave
   with the name/nonce/MAC fields. `Read`/`readFrame` guard on `readMu`; `Write`/`Close*`
-  guard on `writeMu`; each does its brief `handshakeMu` admission handoff strictly
+  take the one-slot `sendSlot` semaphore — ownership a sender acquires with a
+  wait that is selectable on its context and deadline and releases at the frame
+  boundary; each does its brief `handshakeMu` admission handoff strictly
   *before* taking its direction lock, so no operation ever holds a direction lock while
   waiting for `handshakeMu`. A frame that passes admission can reach the wire only after
   a concurrent handshake releases the direction locks; a handshake may queue behind an
@@ -200,12 +204,12 @@ possession of the **new** key inside the payload that was sealed under the **old
 The `Conn` keeps `sendCipher` and `recvCipher` apart, and **every key switch happens at a
 frame boundary**, performed only by the goroutine that owns that direction:
 
-- the initiator (`Rekey`) holds `writeMu` for the `INIT` write, releases it
+- the initiator (`Rekey`) takes the send slot for the `INIT` write, releases it
   across the `REPLY` wait (the peer answers from its reader, whose `REPLY` write
-  needs `writeMu` too), and re-acquires it for `CONFIRM`, switching `sendCipher`
+  needs the send slot too), and re-acquires it for `CONFIRM`, switching `sendCipher`
   after `CONFIRM`;
 - the responder writes `REPLY` and switches its `sendCipher` inside its reader goroutine,
-  under `writeMu`;
+  via a one-shot writer that takes the send slot;
 - each side switches `recvCipher` in its reader, when it dispatches the peer's switch frame
   (initiator at `REPLY`, responder at `CONFIRM`).
 
@@ -237,8 +241,9 @@ nonce.
 ### Ping, pong, and the post-EOF control pump
 
 `Ping(ctx)` writes a `0x04`; the peer's reader answers `0x05` **without parking the
-reader**. `answerPing` hands the write to a one-shot goroutine that takes `writeMu` only
-when it is immediately available (`TryLock`): a reader blocked on a transport write stops
+reader**. `answerPing` hands the write to a one-shot goroutine that takes the send slot only
+when it is immediately available (a non-blocking acquire, the semaphore's answer to a
+`TryLock`): a reader blocked on a transport write stops
 draining the peer, and on a synchronous or buffer-full transport that parks the exchange
 outright (the original rekey implementation hit exactly this deadlock between a crossing `REPLY` and pong). While the
 initiator's own rekey window briefly freezes the send path the pong is **dropped** instead;
@@ -357,7 +362,11 @@ application-data frame under the new keys as the liveness signal.
 - **Sticky EOF.** `Read` sets `eofSeen` when it sees an `EOF` frame; a subsequent `Read`
   returns `io.EOF` again, honoring the `io.Reader` contract. That same `Read` also hands
   frame reading to the post-EOF [control pump](#ping-pong-and-the-post-eof-control-pump), so
-  keepalive and rekey keep working on the half-closed stream.
+  keepalive and rekey keep working on the half-closed stream. Because the pump holds `readMu`
+  for its whole life, `eofSeen` (and the sticky truncation `streamEnd`) are published
+  atomically and checked *before* `readMu` is acquired, so a repeated `Read` returns the
+  sticky verdict instead of blocking behind the pump: a second `Read`
+  after EOF used to park forever while the contract promised `io.EOF`).
 - **Direct raw writes.** `writeControlEOF` flushes the shared `bufio.Writer` first, then
   writes directly to `raw`. If `raw` is itself an independent buffered writer, that buffer
   must be flushed separately; the `Conn` does not manage it.
@@ -550,6 +559,7 @@ var ErrFrameTooShort  = errors.New("tunnel: aesgcm ciphertext too short")
 var ErrWriteAfterEOF  = errors.New("tunnel: write after EOF")
 var ErrTransportClosed = errors.New("tunnel: transport closed")
 var ErrTruncated = errors.New("tunnel: stream truncated: transport ended without EOF frame")
+var ErrCloseGraceTimeout = errors.New("tunnel: graceful close timed out; transport physically closed")
 ```
 
 ### Rekey and keepalive signatures

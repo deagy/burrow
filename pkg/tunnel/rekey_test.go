@@ -1919,3 +1919,106 @@ func TestRekeyUsesPinnedRegistryKey(t *testing.T) {
 		t.Fatalf("constructor calls after rekey = %d, want 6 (two constructions + four rebuilds, all through the pinned key)", got)
 	}
 }
+
+// TestRekeyAbandonedInitErasesStagedSecrets pins the zeroize discipline on the
+// INIT send-path abandonment. When INIT never reaches the wire, abandonInit()
+// marks the exchange done — which makes THIS goroutine the eraser, since the
+// kill path deliberately leaves a done exchange alone — so it must erase both
+// the staged st copies and its own kemPub/nonceI locals. Before the fix the
+// abandonment path returned through abandon() alone and left the staged seed
+// bytes readable. The mutation-named red run removes the erase calls: the
+// staged kemPub slice stays non-nil and non-zero and this test fails.
+func TestRekeyAbandonedInitErasesStagedSecrets(t *testing.T) {
+	c1, c2 := newPair(t, "aesgcm")
+	defer func() { _ = c1.CloseTransport() }()
+	defer func() { _ = c2.CloseTransport() }()
+	handshake(t, c1, c2)
+
+	// Park the send path so the Rekey INIT reservation/staging happens but
+	// the INIT write never acquires the slot, then times out on its ctx.
+	parked := make(chan error, 1)
+	go func() {
+		_, err := c1.Write([]byte("parked, holding the send path"))
+		parked <- err
+	}()
+	waitSendSlotHeld(t, c1, "parked Write")
+
+	// Snapshot the staged INIT material the instant it is published (the
+	// rekeyMu critical section that sets ready also exposes c.rekeyCtx).
+	// The capture keeps the ORIGINAL slice headers so the erase can be
+	// observed in place after the eraser nils the fields, plus a byte copy
+	// proving the material was live when captured.
+	type staged struct {
+		st      *rekeySt
+		kemPub  []byte // original header, for observing the in-place erase
+		nonceI  []byte // original header
+		pubLive []byte // private copy: proves the bytes were non-zero at publish
+	}
+	got := make(chan staged, 1)
+	watchStop := make(chan struct{})
+	go func() {
+		for {
+			select {
+			case <-watchStop:
+				return
+			default:
+			}
+			c1.rekeyMu.Lock()
+			st := c1.rekeyCtx
+			if st != nil && st.ready {
+				s := staged{st: st, kemPub: st.kemPub, nonceI: st.nonceI,
+					pubLive: append([]byte(nil), st.kemPub...)}
+				c1.rekeyMu.Unlock()
+				got <- s
+				return
+			}
+			c1.rekeyMu.Unlock()
+			time.Sleep(time.Millisecond)
+		}
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	err := c1.Rekey(ctx)
+	close(watchStop)
+	if err == nil {
+		t.Fatal("Rekey behind a parked send path returned nil, want a bounded error")
+	}
+
+	var s staged
+	select {
+	case s = <-got:
+	case <-time.After(2 * time.Second):
+		t.Fatal("staged INIT material never became observable")
+	}
+	if allZero(s.pubLive) {
+		t.Fatalf("INIT material was captured already-zeroed (%x); the eraser beat the snapshot", s.pubLive)
+	}
+	// The abandoned exchange put no byte on the wire and marked itself done,
+	// so no other path owes the erase — these bytes must be zero IN PLACE.
+	if !allZero(s.kemPub) || !allZero(s.nonceI) {
+		t.Fatalf("abandoned INIT left staged material readable: kemPub=%x nonceI=%x", s.kemPub, s.nonceI)
+	}
+	// And the reservation's fields must be cleared too, so nothing on the
+	// Conn still names the erased material.
+	if s.st.kemPub != nil || s.st.nonceI != nil || s.st.dk != nil {
+		t.Fatalf("abandoned INIT left published fields naming the staged material: kemPub=%v nonceI=%v dk=%v",
+			s.st.kemPub != nil, s.st.nonceI != nil, s.st.dk != nil)
+	}
+	// The abandonment left the session alive: the reservation slot is free.
+	c1.rekeyMu.Lock()
+	reservationGone := c1.rekeyCtx == nil && c1.rekeyState == rekeyStateIdle
+	c1.rekeyMu.Unlock()
+	if !reservationGone {
+		t.Fatal("abandoned INIT left a reservation behind (ctx or state busy)")
+	}
+}
+
+func allZero(b []byte) bool {
+	for _, v := range b {
+		if v != 0 {
+			return false
+		}
+	}
+	return true
+}

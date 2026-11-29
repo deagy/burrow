@@ -430,6 +430,19 @@ seed corpus of 396 files (pinned by TestFuzzSurface), and that test re-counts
 the Makefile, the tree and `testdata/fuzz/` on every run, failing if any of
 them — or this file, or README.md — disagrees.
 
+**What the platform matrix actually proves.** Behavior is *tested* on exactly
+one platform: linux/amd64 (ubuntu-latest). That single runner executes the
+race suite, the fuzz targets, and the rooted trio (`cmd/burrow`, `pkg/tun`,
+`pkg/packet` under sudo with `BURROW_REQUIRE_ROOT=1`, which turns
+non-execution red). Every other platform entry proves *compilation and vet
+only*: `make cross` builds windows/386, windows/amd64, and windows/arm64 (vet
+runs on the first two) and builds — never tests — linux/ppc64le, s390x, arm,
+and 386. `pkg/tun` is linux-only by build tags, and the TUN ABI fixture
+(`pkg/tun/tun_abi_test.go`) pins the per-target `TUNSETIFF` constant and
+netlink byte order statically on the native runner rather than executing on
+each target. Read "portability matrix" as "the code compiles and vets
+everywhere, the semantics are proven on linux/amd64."
+
 ### Makefile targets
 
 | Target | Command(s) |
@@ -793,9 +806,20 @@ order. Current state:
 - **Opcode in the clear for plain/otp.** An on-path attacker can flip `opData`↔`opEOF`
   under `plain`/`otp`; the data itself is not authenticated. Under `aesgcm` the header
   and the EOF frame are authenticated, so a forged EOF is rejected.
-- **Single framed connection per `Conn`.** `Read` and `Write` run concurrently under
-  separate mutexes, but `Handshake` serializes against data operations; callers should
-  handshake before starting data.
+- **Single framed connection per `Conn`.** `Read` and `Write` run concurrently
+  under separate direction guards (`readMu` for the read side, the one-slot
+  send slot for the write side), but `Handshake` serializes against data
+  operations; callers should handshake before starting data.
+- **The client ID travels in cleartext at authentication.** The CLI's
+  authentication transcript presents the client identity before the session's
+  cipher is in force, so an on-path observer learns which client is
+  connecting (identity disclosure, and the ID-enumeration timing behaviour
+  unchanged since it was first recorded). The wire format is frozen for
+  compatibility, so this is accepted risk, not a defect: the ID is not a
+  secret — authentication rests on the ring signature, and no forged ID
+  authenticates without the key. Privacy against a path observer is the
+  deployment's job (run the control channel where the identities are already
+  visible, or front it with transport you control).
 - **Port hopping is obscurity, not secrecy.** A pool defeats a sniffer watching one port
   only; an attacker watching every member still sees the session, and bound listeners are
   discoverable. One pool invocation serves one session in one-shot mode — daemon mode

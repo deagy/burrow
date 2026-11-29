@@ -275,11 +275,15 @@ func (c *Conn) countFrameOpened() {
 // once FramesSinceKey — the summed view across both
 // directions — passes frames, the Conn delivers the registered rekey-ask
 // callback exactly once per key window, from whichever goroutine crossed the
-// line but never under a Conn lock. This is the same signal a peer's 0x03 ask
-// delivers, so a CLI that only ever rotated on asks or on its keepalive tick
-// now also rotates on volume with keepalive switched off entirely. Zero (the
-// default) keeps the check caller-side, exactly like before: the stock daemon
-// configures nothing and behaves unchanged.
+// line. Delivery never holds statsMu or rekeyMu, but it CAN run while the
+// crossing goroutine still owns its direction path: inside Write that is the
+// send slot, inside Read or the control pump that is readMu. The callback
+// therefore must not block and must not call back into the Conn's I/O paths —
+// the same contract the 0x03 ask has always carried. This is the same signal a
+// peer's 0x03 ask delivers, so a CLI that only ever rotated on asks or on its
+// keepalive tick now also rotates on volume with keepalive switched off
+// entirely. Zero (the default) keeps the check caller-side, exactly like
+// before: the stock daemon configures nothing and behaves unchanged.
 func (c *Conn) SetVolumeRekeyLimit(frames uint64) {
 	c.statsMu.Lock()
 	defer c.statsMu.Unlock()
@@ -312,8 +316,10 @@ func (c *Conn) volumeCrossedLocked() bool {
 }
 
 // deliverVolumeRekeyAsk hands the volume due to the rekey-ask callback. It
-// runs on the crossing goroutine with no Conn lock held — the same contract
-// the 0x03 dispatch documents for SetOnRekeyAsk (the CLI turns it into a
+// runs on the crossing goroutine holding neither statsMu nor rekeyMu, though
+// that goroutine may still own its direction path (send slot inside a seal,
+// readMu inside an open) — the same contract the 0x03 dispatch documents for
+// SetOnRekeyAsk (the CLI turns it into a
 // non-blocking "rekey now" signal; it must not block).
 func (c *Conn) deliverVolumeRekeyAsk() {
 	c.rekeyMu.Lock()
@@ -449,9 +455,11 @@ func (c *Conn) SetRekeyBinder(b []byte) error {
 	return nil
 }
 
-// SetOnRekeyAsk registers fn, invoked on the reader goroutine when a 0x03
-// rekey-ask arrives. fn must not block: the CLI turns it into a non-blocking
-// "rekey now" signal. Passing nil clears it.
+// SetOnRekeyAsk registers fn, invoked when a 0x03 rekey-ask arrives (reader
+// goroutine) or when the Conn's own volume limit crosses (the sealing or
+// opening goroutine that crossed; see SetVolumeRekeyLimit). fn must not block:
+// the CLI turns it into a non-blocking "rekey now" signal. Passing nil clears
+// it.
 func (c *Conn) SetOnRekeyAsk(fn func()) {
 	c.rekeyMu.Lock()
 	c.onRekeyAsk = fn
@@ -686,13 +694,27 @@ func (c *Conn) Rekey(ctx context.Context) error {
 	// the slot carries the tighter of the exchange ctx and the session's
 	// write deadline; a wait that runs out has put no byte of the exchange on
 	// the wire, so the exchange is abandoned and the session stays alive.
+	// Abandonment marks st done, so from this point the kill path considers
+	// the exchange claimed: the erase of everything staged is OURS here,
+	// exactly as it is on every post-claim failure below.
+	abandonInit := func(err error) error {
+		e := abandon(err)
+		// The field clears ride rekeyMu — the same lock every reader of a
+		// staged exchange uses — so an observer can never catch a half
+		// erased reservation; the local slices have no other reader at all.
+		c.rekeyMu.Lock()
+		zeroizeRekeySt(st)
+		c.rekeyMu.Unlock()
+		zeroize(kemPub, nonceI)
+		return e
+	}
 	c.handshakeAdmit()
 	initWait, _ := c.controlSendBounds(ctx)
 	if !c.acquireSendSlot(ctx, initWait) {
 		if err := ctx.Err(); err != nil {
-			return abandon(fmt.Errorf("tunnel: rekey INIT send path: %w", err))
+			return abandonInit(fmt.Errorf("tunnel: rekey INIT send path: %w", err))
 		}
-		return abandon(fmt.Errorf("tunnel: rekey INIT send path: %w", sendPathBusy()))
+		return abandonInit(fmt.Errorf("tunnel: rekey INIT send path: %w", sendPathBusy()))
 	}
 
 	initMsg := make([]byte, 0, rekeyMsgInitSize)
@@ -783,9 +805,16 @@ func (c *Conn) Rekey(ctx context.Context) error {
 	}
 	defer c.releaseSendSlot()
 	if err := c.fatal(); err != nil {
+		// The claim taken above makes this goroutine the eraser: the kill
+		// that published the fatal deliberately left the claimed exchange's
+		// material alone, so erase it before leaving.
+		zeroize(kemPub, nonceI)
+		zeroizeRekeySt(st)
 		return err
 	}
 	if c.isClosed() {
+		zeroize(kemPub, nonceI)
+		zeroizeRekeySt(st)
 		return ErrTransportClosed
 	}
 
@@ -919,14 +948,17 @@ func (c *Conn) handleRekeyInit(pt []byte) error {
 	}
 	sharedSecret, kemCT := ek.Encapsulate()
 	if len(sharedSecret) != rekeySeedSize || len(kemCT) != kem1024CiphertextSize {
+		zeroize(sharedSecret)
 		return c.kill(fmt.Errorf("%w: rekey encapsulation sizes %d/%d",
 			ErrProtocol, len(sharedSecret), len(kemCT)))
 	}
 	nonceR := make([]byte, rekeyNonceSize)
 	if _, err := rand.Read(nonceR); err != nil {
+		zeroize(sharedSecret, nonceR)
 		return c.kill(fmt.Errorf("tunnel: rekey nonce: %w", err))
 	}
 	newSeed, err := deriveRekeySeed(sharedSecret, nonceI, nonceR, epoch+1, binder)
+	zeroize(sharedSecret) // the HKDF input has served its purpose either way
 	if err != nil {
 		return c.kill(err)
 	}

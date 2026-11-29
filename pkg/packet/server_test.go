@@ -1878,3 +1878,68 @@ func TestActivateTwiceRefused(t *testing.T) {
 		t.Fatalf("register events = %d, want exactly 1 (no competing pump set)", n)
 	}
 }
+
+// TestReserveRejectsWrongFamilyAddresses pins the family guards on the two
+// routing tables: ip keys the v4 table and must be IPv4; ip6 keys the v6
+// table and must be a true IPv6 — IPv4-mapped syntax is rejected so no
+// v4-shaped key ever hides behind the v6 table's family-specific guards.
+// A wrong-family claim would route packets to source-binding that never
+// matches their family and silently drops them for the session's lifetime.
+// Deleting the family checks reddens this test on the wrong-family cases.
+func TestReserveRejectsWrongFamilyAddresses(t *testing.T) {
+	srv := NewServer(newFakeTUN(), ServerOptions{})
+	defer func() { _ = srv.Close() }()
+
+	if _, err := srv.Reserve("v6-in-v4-slot", netip.MustParseAddr("fd00::5"), netip.Addr{}); err == nil ||
+		!strings.Contains(err.Error(), "not IPv4") {
+		t.Fatalf("Reserve with an IPv6 ip: got %v, want a not-IPv4 rejection", err)
+	}
+	if _, err := srv.Reserve("v4-in-v6-slot", netip.MustParseAddr("10.99.7.1"),
+		netip.MustParseAddr("10.99.7.2")); err == nil ||
+		!strings.Contains(err.Error(), "not an IPv6") {
+		t.Fatalf("Reserve with an IPv4 ip6: got %v, want a not-IPv6 rejection", err)
+	}
+	if _, err := srv.Reserve("mapped-in-v6-slot", netip.MustParseAddr("10.99.7.3"),
+		netip.MustParseAddr("::ffff:10.99.7.4")); err == nil ||
+		!strings.Contains(err.Error(), "not an IPv6") {
+		t.Fatalf("Reserve with an IPv4-mapped ip6: got %v, want a not-IPv6 rejection", err)
+	}
+	// A rejected claim must not touch the tables: these addresses stay free.
+	if _, err := srv.Reserve("clean", netip.MustParseAddr("10.99.7.1"),
+		netip.MustParseAddr("fd00::99")); err != nil {
+		t.Fatalf("Reserve after rejections: %v", err)
+	}
+}
+
+// TestNilDeviceServerIsHonestAndPanicFree pins the control-plane-only
+// contract of NewServer(nil, ...): every map, queue size, and callback is
+// initialized, Reserve/Activate behave normally, uplink-routed packets are
+// dropped and counted (there is no device to write to), and Close completes.
+// Before the fix the nil-device server carried a nil all map, Reserve
+// panicked on the first claim, and queueSize stayed 0.
+func TestNilDeviceServerIsHonestAndPanicFree(t *testing.T) {
+	srv := NewServer(nil, ServerOptions{})
+
+	ip := netip.MustParseAddr("10.99.8.2")
+	ss, err := srv.Reserve("alice", ip, netip.Addr{})
+	if err != nil {
+		t.Fatalf("Reserve on nil-device server: %v", err)
+	}
+	cli, srvEnd := net.Pipe()
+	defer func() { _ = cli.Close() }()
+	if err := ss.Activate(NewStream(srvEnd)); err != nil {
+		t.Fatalf("Activate on nil-device server: %v", err)
+	}
+	go func() { _ = NewStream(cli).WritePacket(mkPktSrc(ip, ip)) }() // own address ⇒ uplink
+
+	deadline := time.Now().Add(5 * time.Second)
+	for ss.Stats().Dropped == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("uplink packet on a nil-device server was neither dropped nor delivered")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if err := srv.Close(); err != nil {
+		t.Fatalf("Close on nil-device server: %v", err)
+	}
+}

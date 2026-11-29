@@ -23,18 +23,33 @@ type Stats struct {
 }
 
 // ServerOptions configures a Server.
+//
+// Callback re-entrancy (all three callbacks): they run on server goroutines —
+// Log on the goroutine that observed the event, sometimes while the server's
+// own lock is held (the register event runs inside Activate's critical
+// section); OnPlaneDeath on the shared TUN read goroutine, which Close joins;
+// OnSpoofed on the session's read pump, which Close and Detach join. A
+// callback must therefore never call Close, Detach, or Release (directly or
+// indirectly): Close from OnPlaneDeath deadlocks against the read goroutine
+// it joins, and Close from OnSpoofed deadlocks against the pump it joins.
+// Report the event and return; take teardown actions on another goroutine.
 type ServerOptions struct {
 	// QueueSize is the per-client send queue in packets; default defaultQueueSize
 	// when zero or negative.
 	QueueSize int
 	// Log, when non-nil, is called for notable events (drops, register, detach).
+	// It may be called while a server lock is held (see the type-level
+	// re-entrancy note): keep it non-blocking, and never tear the server down
+	// from inside it.
 	Log func(event string, kv ...any)
 	// OnPlaneDeath, when non-nil, is called when the shared server TUN read
 	// loop ends on an error that is NOT the server's own teardown: the data
 	// plane is dead while the process still believes it is up, and only the
 	// caller can decide what that means (the daemon takes itself down with a
 	// non-zero exit). It is never called after Close, and never
-	// called twice.
+	// called twice. It runs on the TUN read goroutine that Close joins, so it
+	// must not call Close itself — the daemon's own reaction is a context
+	// cancellation, not a synchronous Close.
 	OnPlaneDeath func(err error)
 	// OnSpoofed, when non-nil, is called at most once per session the first
 	// time that session sends an uplink packet whose source address is not
@@ -42,7 +57,8 @@ type ServerOptions struct {
 	// the packet's claimed source, and the session's assigned address for
 	// that packet's family ("none" when the session has no address in that
 	// family). It is a notification for the operator log; the drop itself
-	// happens regardless.
+	// happens regardless. It runs on the session's read pump, so the same
+	// no-teardown-from-callback rule applies.
 	OnSpoofed func(clientID, src, assigned string)
 }
 
@@ -230,13 +246,15 @@ type Server struct {
 
 // NewServer creates a Server over the shared TUN rw. opts.QueueSize defaults to
 // defaultQueueSize when <= 0. It starts the single TUN read goroutine.
+//
+// A nil rw makes a control-plane-only server: every table, queue, callback,
+// and counter is initialized exactly as with a device, but no TUN read
+// goroutine runs, Close never closes a device, and uplink-routed packets
+// (own-address or unroutable destinations, which would be written to the TUN)
+// are dropped and counted in the owning session's Dropped instead. Nothing
+// panics on a nil device — Reserve, Register, Activate, Detach, Close, and
+// every counter behave normally.
 func NewServer(tunRW io.ReadWriter, opts ServerOptions) *Server {
-	if tunRW == nil {
-		return &Server{
-			table:  make(map[netip.Addr]*client),
-			table6: make(map[netip.Addr]*client),
-		}
-	}
 	s := &Server{
 		table:        make(map[netip.Addr]*client),
 		table6:       make(map[netip.Addr]*client),
@@ -249,6 +267,9 @@ func NewServer(tunRW io.ReadWriter, opts ServerOptions) *Server {
 	}
 	if s.queueSize <= 0 {
 		s.queueSize = defaultQueueSize
+	}
+	if tunRW == nil {
+		return s // control-plane only: no readTUN goroutine owns a device
 	}
 	s.wg.Add(1)
 	go s.readTUN()
@@ -266,8 +287,10 @@ func (s *Server) Stats() Stats {
 }
 
 // Reserve claims the addresses of one authenticated client in the routing
-// tables without starting any traffic: it validates ip (required, valid) and
-// the optional ip6 (zero Addr = no IPv6 assignment), checks the tables, and
+// tables without starting any traffic: it validates ip (required, valid, and
+// IPv4 — it keys the v4 table) and the optional ip6 (zero Addr = no IPv6
+// assignment; otherwise a true IPv6, with IPv4-mapped syntax rejected so no
+// v4-shaped key ever hides in the v6 table), checks the tables, and
 // on success the client's addresses are no longer registrable by anyone else.
 // Nothing flows until the session is Activated, and a reservation that
 // admission rejects is undone with Release — the reserve → decide → activate
@@ -275,7 +298,8 @@ func (s *Server) Stats() Stats {
 // admission decisions (registry cap, duplicate IP, stopping, eviction
 // re-check) all land before a single packet is forwarded. It returns
 // ErrDuplicate naming the colliding address when either address is already
-// active in its own family table, and an error when the server is closed.
+// active in its own family table, an error naming the offending address when
+// either family is wrong, and an error when the server is closed.
 func (s *Server) Reserve(clientID string, ip, ip6 netip.Addr) (*ServerSession, error) {
 	// The zero Addr is the only invalid Addr, so has6 is false exactly when the
 	// caller passed no IPv6 assignment for this client.
@@ -284,6 +308,15 @@ func (s *Server) Reserve(clientID string, ip, ip6 netip.Addr) (*ServerSession, e
 	defer s.mu.Unlock()
 	if !ip.IsValid() {
 		return nil, fmt.Errorf("packet: invalid ip %v", ip)
+	}
+	// Each address must belong to the family of the table it keys: a wrong-
+	// family claim would route packets to a guard that never matches their
+	// source family, dropping them silently for the client's whole session.
+	if !ip.Is4() {
+		return nil, fmt.Errorf("packet: ip %v is not IPv4", ip)
+	}
+	if has6 && (!ip6.Is6() || ip6.Is4In6()) {
+		return nil, fmt.Errorf("packet: ip6 %v is not an IPv6 address", ip6)
 	}
 	if s.closed.Load() {
 		return nil, errors.New("packet: server closed")
@@ -752,6 +785,12 @@ func (c *client) route(s *Server, pkt []byte) (keepGoing bool) {
 	// superseded by a newer generation must not keep injecting packets
 	// that carry the new generation's address onto the host network.
 	if !s.owns(c) {
+		c.dropped.Add(1)
+		return true
+	}
+	if s.tunRW == nil {
+		// Control-plane-only server (NewServer with a nil device): there is
+		// no uplink to write to, so the packet dies here, counted.
 		c.dropped.Add(1)
 		return true
 	}

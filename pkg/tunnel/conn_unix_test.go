@@ -1181,8 +1181,8 @@ func TestCloseBoundedIndependently(t *testing.T) {
 		if elapsed := time.Since(startB); elapsed > closeGraceTimeout+500*time.Millisecond {
 			t.Fatalf("Close took %s, want <= %s+slack", elapsed, closeGraceTimeout)
 		}
-		if !errors.Is(err, errCloseGraceTimeout) {
-			t.Fatalf("abandoned graceful close returned %v, want errCloseGraceTimeout", err)
+		if !errors.Is(err, ErrCloseGraceTimeout) {
+			t.Fatalf("abandoned graceful close returned %v, want ErrCloseGraceTimeout", err)
 		}
 	case <-time.After(closeGraceTimeout + 2*time.Second):
 		dumpStacks(t, "Close outlived its independent bound")
