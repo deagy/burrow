@@ -1125,8 +1125,8 @@ func TestRekeyFailureIsTerminal(t *testing.T) {
 	if code := exitCode(exit); code == 0 {
 		t.Fatalf("exitCode(%v) = 0, want 1", exit)
 	}
-	if !strings.Contains(errString(exit), "session ended by client lifecycle: rekey-failed") {
-		t.Errorf("dial exit = %v, want it to name the rekey-failed reason", exit)
+	if got := errString(exit); got != "burrow: session ended by client lifecycle: rekey-failed" {
+		t.Errorf("dial exit = %q, want exactly the rekey-failed lifecycle text", got)
 	}
 	log := stderr.String()
 	// The pinned line, exactly once: one failed exchange and no retry, fail

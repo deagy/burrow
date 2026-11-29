@@ -582,6 +582,26 @@ func (c *Conn) LastActivity() time.Time {
 
 // --- initiator ---
 
+// The two pre-send state rejects Rekey returns before anything reaches the
+// wire. They are sentinels, not message text, because a caller must be able
+// to tell "retry in place, the session is untouched" from "the session is
+// dead" without string-matching: the CLI's rekey loop treats exactly these two
+// as soft (the exchange simply belonged to someone else, or was attempted too
+// early) and every other Rekey error as terminal. Their message text is a
+// pinned contract — a consumer-side test locks each string byte-for-byte — so
+// a reword is a deliberate, tested change, never an accident that silently
+// flips a soft reject into a session death.
+var (
+	// ErrRekeyBeforeHandshake reports Rekey called on a Conn whose handshake
+	// has not completed: there is no session key to rotate yet.
+	ErrRekeyBeforeHandshake = errors.New("tunnel: rekey requires a completed handshake")
+
+	// ErrRekeyInProgress reports Rekey called while another exchange on this
+	// Conn holds the one rekey slot. The slot owner's exchange continues
+	// untouched; this caller simply lost the race.
+	ErrRekeyInProgress = errors.New("tunnel: rekey already in progress")
+)
+
 // Rekey runs the full INIT -> REPLY -> CONFIRM exchange and rotates the
 // session keys without reconnecting. It seals INIT under the send slot, releases
 // the send path while waiting for REPLY (the peer's reader must stay free
@@ -603,11 +623,11 @@ func (c *Conn) Rekey(ctx context.Context) error {
 	c.rekeyMu.Lock()
 	if !c.handshakeDone {
 		c.rekeyMu.Unlock()
-		return errors.New("tunnel: rekey requires a completed handshake")
+		return ErrRekeyBeforeHandshake
 	}
 	if c.rekeyState != rekeyStateIdle {
 		c.rekeyMu.Unlock()
-		return errors.New("tunnel: rekey already in progress")
+		return ErrRekeyInProgress
 	}
 	// Reserve the exchange and its epoch in ONE critical section, before any
 	// key generation. Reading c.rekeyEpoch and reserving the state

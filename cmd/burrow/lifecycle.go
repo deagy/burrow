@@ -15,7 +15,6 @@ import (
 	"io"
 	"net"
 	"os"
-	"strings"
 	"sync"
 	"time"
 
@@ -111,14 +110,15 @@ func idleAge(c *tunnel.Conn, sessionStart time.Time) time.Duration {
 }
 
 // softRekeyErr classifies the Rekey errors that do not kill the session:
-// the two pre-send state rejects, and a context cancel that ends the loop
+// the two pre-send state rejects (identified by the tunnel's exported
+// sentinels, never by message text — the strings are a log contract, not the
+// contract this classifier binds to), and a context cancel that ends the loop
 // anyway. A 10s REPLY-wait deadline or any transport failure is terminal.
 func softRekeyErr(err error) bool {
 	if err == nil {
 		return true
 	}
-	msg := err.Error()
-	if strings.Contains(msg, "requires a completed handshake") || strings.Contains(msg, "already in progress") {
+	if errors.Is(err, tunnel.ErrRekeyBeforeHandshake) || errors.Is(err, tunnel.ErrRekeyInProgress) {
 		return true
 	}
 	return errors.Is(err, context.Canceled)

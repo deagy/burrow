@@ -1333,9 +1333,9 @@ func serveFakeInitiator(rw net.Conn, seed []byte, opts fakeOpts) error {
 
 // TestRekeyRacingInitiators pins that two Rekey calls racing on one
 // Conn must never corrupt the epoch or kill the session. The loser takes the
-// soft "already in progress" reject (cmd/burrow's softRekeyErr matches that
-// substring and keeps the session alive), no error in the race may be
-// protocol-fatal, and the epoch must equal the number of completed exchanges.
+// soft ErrRekeyInProgress reject (cmd/burrow's softRekeyErr classifies that
+// sentinel as survivable), no error in the race may be protocol-fatal, and the
+// epoch must equal the number of completed exchanges.
 // Before the reservation fix a call could read c.rekeyEpoch before a
 // completing exchange published it, then send INIT at the stale epoch — the
 // peer answered that with a protocol kill, turning a benign local race into a
@@ -1370,9 +1370,9 @@ func TestRekeyRacingInitiators(t *testing.T) {
 			switch {
 			case err == nil:
 				wins++
-			case strings.Contains(err.Error(), "already in progress"):
+			case errors.Is(err, ErrRekeyInProgress):
 				// Soft reject: the exchange belongs to the other caller, and
-				// the session is untouched. Same substring cmd/burrow's
+				// the session is untouched. Same sentinel cmd/burrow's
 				// softRekeyErr classifies as survivable.
 			default:
 				t.Fatalf("round %d: Rekey = %v, want success or the soft in-progress reject", i, err)

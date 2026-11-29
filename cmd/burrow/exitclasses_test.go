@@ -9,6 +9,7 @@ import (
 	"net/netip"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -25,12 +26,25 @@ import (
 // state=truncated.
 
 // TestClientSessionEndClasses is the end-class table: every end class maps to its
-// documented exit outcome (nil error ⇒ exit 0; non-nil ⇒ non-zero).
+// documented exit outcome (nil error ⇒ exit 0; non-nil ⇒ non-zero, compared
+// against the exact full text — a reason or state token that grows a suffix
+// reddens its own row).
 func TestClientSessionEndClasses(t *testing.T) {
 	canceledCtx := context.Canceled
 	// truncated is exactly the chain ReadPacket produces once frame.go rides
 	// the cause: ErrProtocol wrapping tunnel.ErrTruncated.
 	truncated := errors.Join(packet.ErrProtocol, tunnel.ErrTruncated)
+	// exitLifecycle and exitState spell the classifier's two composed exit
+	// texts. Every non-nil row below compares the WHOLE string: the reason
+	// and state tokens are pinned at their boundaries, so a padded token
+	// ("rekey-failed-mut") reddens its own row instead of shipping under a
+	// substring match.
+	exitLifecycle := func(reason string) string {
+		return "burrow: session ended by client lifecycle: " + reason
+	}
+	exitState := func(state string, ferr error) string {
+		return "burrow: session ended state=" + state + ": " + ferr.Error()
+	}
 	transportClosed := errors.Join(packet.ErrProtocol, tunnel.ErrTransportClosed)
 	// packetTeardown is the exact two-component shape ForwardClient returns
 	// when a cancel's teardown closes the transport underneath the pumps: the
@@ -48,21 +62,21 @@ func TestClientSessionEndClasses(t *testing.T) {
 	stdoutWrite := errors.New("write stdout: broken pipe")
 
 	for _, tc := range []struct {
-		name     string
-		reason   string
-		ctxErr   error
-		ferr     error
-		wantNil  bool
-		contains string
+		name    string
+		reason  string
+		ctxErr  error
+		ferr    error
+		wantNil bool
+		want    string // exact full text of the exit error
 	}{
 		{name: "clean peer EOF frame", wantNil: true},
 		{name: "user cancel during transport teardown", ctxErr: canceledCtx, ferr: transportClosed, wantNil: true},
-		{name: "lifecycle liveness-timeout", reason: "liveness-timeout", ctxErr: canceledCtx, ferr: transportClosed, contains: "liveness-timeout"},
-		{name: "lifecycle rekey-failed", reason: "rekey-failed", ctxErr: canceledCtx, ferr: transportClosed, contains: "rekey-failed"},
-		{name: "transport truncation", ferr: truncated, contains: "state=truncated"},
-		{name: "truncation racing a cancel", ferr: truncated, ctxErr: canceledCtx, contains: "state=truncated"},
-		{name: "lifecycle reason outranks a racing truncation", reason: "rekey-failed", ferr: truncated, contains: "rekey-failed"},
-		{name: "unclassified forwarder error", ferr: packet.ErrProtocol, contains: "protocol violation"},
+		{name: "lifecycle liveness-timeout", reason: "liveness-timeout", ctxErr: canceledCtx, ferr: transportClosed, want: exitLifecycle("liveness-timeout")},
+		{name: "lifecycle rekey-failed", reason: "rekey-failed", ctxErr: canceledCtx, ferr: transportClosed, want: exitLifecycle("rekey-failed")},
+		{name: "transport truncation", ferr: truncated, want: exitState("truncated", truncated)},
+		{name: "truncation racing a cancel", ferr: truncated, ctxErr: canceledCtx, want: exitState("truncated", truncated)},
+		{name: "lifecycle reason outranks a racing truncation", reason: "rekey-failed", ferr: truncated, want: exitLifecycle("rekey-failed")},
+		{name: "unclassified forwarder error", ferr: packet.ErrProtocol, want: packet.ErrProtocol.Error()},
 		// The teardown races the classification, so the ctx.Err() sample
 		// taken there can still read nil even though the cancel caused the
 		// close. The self-caused end must classify clean either way — this is
@@ -77,12 +91,12 @@ func TestClientSessionEndClasses(t *testing.T) {
 		// Before the fix, any ctxErr at all, or one ErrTransportClosed member
 		// anywhere in the join, erased the independent failure and the process
 		// exited 0 on a real failure.
-		{name: "published local input failure with a later cancel", ctxErr: canceledCtx, ferr: localInput, contains: "input/output error"},
-		{name: "published failure joined with our own close, cancelled", ctxErr: canceledCtx, ferr: errors.Join(localInput, transportClosed), contains: "input/output error"},
-		{name: "published failure joined with our own close, not cancelled", ferr: errors.Join(localInput, transportClosed), contains: "input/output error"},
-		{name: "published stdout failure joined with a packet teardown", ctxErr: canceledCtx, ferr: errors.Join(stdoutWrite, packetTeardown), contains: "broken pipe"},
-		{name: "published failure joined with a locally closed end", ctxErr: canceledCtx, ferr: errors.Join(stdoutWrite, io.ErrClosedPipe), contains: "broken pipe"},
-		{name: "published failure beside a truncation and our own close", ctxErr: canceledCtx, ferr: errors.Join(stdoutWrite, transportClosed, truncated), contains: "broken pipe"},
+		{name: "published local input failure with a later cancel", ctxErr: canceledCtx, ferr: localInput, want: localInput.Error()},
+		{name: "published failure joined with our own close, cancelled", ctxErr: canceledCtx, ferr: errors.Join(localInput, transportClosed), want: localInput.Error()},
+		{name: "published failure joined with our own close, not cancelled", ferr: errors.Join(localInput, transportClosed), want: localInput.Error()},
+		{name: "published stdout failure joined with a packet teardown", ctxErr: canceledCtx, ferr: errors.Join(stdoutWrite, packetTeardown), want: stdoutWrite.Error()},
+		{name: "published failure joined with a locally closed end", ctxErr: canceledCtx, ferr: errors.Join(stdoutWrite, io.ErrClosedPipe), want: stdoutWrite.Error()},
+		{name: "published failure beside a truncation and our own close", ctxErr: canceledCtx, ferr: errors.Join(stdoutWrite, transportClosed, truncated), want: exitState("truncated", errors.Join(stdoutWrite, transportClosed, truncated))},
 		// What cancellation DOES suppress: a pump whose outcome is the signal it
 		// was waiting on, and a pump that hit an end this process had already
 		// closed. Both are teardown's own footprint, not an independent failure.
@@ -103,19 +117,247 @@ func TestClientSessionEndClasses(t *testing.T) {
 				return
 			}
 			if err == nil {
-				t.Fatalf("exit error = nil, want non-zero naming %q", tc.contains)
+				t.Fatalf("exit error = nil, want exactly %q", tc.want)
 			}
-			if !strings.Contains(err.Error(), tc.contains) {
-				t.Errorf("exit error = %v, want it to name %q", err, tc.contains)
+			if got := err.Error(); got != tc.want {
+				t.Errorf("exit error = %q, want exactly %q", got, tc.want)
 			}
 		})
 	}
 
-	// The truncation class logs its own state line, from the pinned field vocabulary.
+	// The truncation class logs its own state line, from the pinned field
+	// vocabulary, and it is the only line this end writes.
 	stderr := &safeBuffer{}
 	_ = clientSessionEnd("alice", "", nil, truncated, stderr)
-	if !strings.Contains(stderr.String(), "client=alice state=truncated\n") {
-		t.Errorf("truncation state line missing:\n%s", stderr.String())
+	if got := stderr.String(); got != "client=alice state=truncated\n" {
+		t.Errorf("truncation state lines = %q, want exactly %q", got, "client=alice state=truncated\n")
+	}
+}
+
+// --- rekey soft/terminal classification -------------------------------------
+
+// byteQueue is one direction of a buffered in-memory duplex transport. Writes
+// complete into the buffer instead of blocking, so a rekey exchange the peer
+// never answers is *observable* — the bytes are provably on the wire, which is
+// the observation gate the slot-contended classification test needs (over an
+// unbuffered pipe a parked write is invisible until someone reads it, and the
+// reader would then answer it).
+type byteQueue struct {
+	mu     sync.Mutex
+	cond   *sync.Cond
+	buf    []byte
+	closed bool
+}
+
+func newByteQueue() *byteQueue {
+	q := &byteQueue{}
+	q.cond = sync.NewCond(&q.mu)
+	return q
+}
+
+func (q *byteQueue) Write(p []byte) (int, error) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.closed {
+		return 0, io.ErrClosedPipe
+	}
+	q.buf = append(q.buf, p...)
+	q.cond.Broadcast()
+	return len(p), nil
+}
+
+func (q *byteQueue) Read(p []byte) (int, error) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	for len(q.buf) == 0 && !q.closed {
+		q.cond.Wait()
+	}
+	if len(q.buf) == 0 {
+		return 0, io.EOF
+	}
+	n := copy(p, q.buf)
+	q.buf = q.buf[n:]
+	return n, nil
+}
+
+func (q *byteQueue) len() int {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return len(q.buf)
+}
+
+func (q *byteQueue) close() {
+	q.mu.Lock()
+	q.closed = true
+	q.cond.Broadcast()
+	q.mu.Unlock()
+}
+
+// duplex wires two queues into one io.ReadWriter.
+type duplex struct{ in, out *byteQueue }
+
+func (d *duplex) Read(p []byte) (int, error)  { return d.in.Read(p) }
+func (d *duplex) Write(p []byte) (int, error) { return d.out.Write(p) }
+
+// newHandshakedPipePair builds a live plain-policy Conn pair over buffered
+// transports. The responder handshakes and then reads nothing at all, so the
+// initiator's next exchange parks with its bytes on the wire; toPeer exposes
+// those bytes as the observation gate.
+func newHandshakedPipePair(t *testing.T) (initiator, responder *tunnel.Conn, toPeer *byteQueue) {
+	t.Helper()
+	a2b, b2a := newByteQueue(), newByteQueue()
+	ia := &duplex{in: b2a, out: a2b}
+	ib := &duplex{in: a2b, out: b2a}
+	ic, err := tunnel.NewConnWithPolicy(ia, tunnel.NewPolicy(), "plain", nil, true)
+	if err != nil {
+		t.Fatalf("initiator conn: %v", err)
+	}
+	rc, err := tunnel.NewConnWithPolicy(ib, tunnel.NewPolicy(), "plain", nil, false)
+	if err != nil {
+		t.Fatalf("responder conn: %v", err)
+	}
+	t.Cleanup(func() { a2b.close(); b2a.close() })
+	done := make(chan error, 1)
+	go func() { done <- rc.Handshake() }()
+	if err := ic.Handshake(); err != nil {
+		t.Fatalf("initiator handshake: %v", err)
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("responder handshake: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("responder handshake never completed")
+	}
+	return ic, rc, a2b
+}
+
+// newPlainTunnelPair builds a bare tunnel Conn pair over an unbuffered pipe,
+// initiator first. No handshake, no auth: exactly the pre-session shape the
+// rekey classifier's rejects are produced by.
+func newPlainTunnelPair(t *testing.T) (initiator, responder *tunnel.Conn) {
+	t.Helper()
+	ia, ib := net.Pipe()
+	ic, err := tunnel.NewConnWithPolicy(ia, tunnel.NewPolicy(), "plain", nil, true)
+	if err != nil {
+		t.Fatalf("initiator conn: %v", err)
+	}
+	rc, err := tunnel.NewConnWithPolicy(ib, tunnel.NewPolicy(), "plain", nil, false)
+	if err != nil {
+		_ = ia.Close()
+		t.Fatalf("responder conn: %v", err)
+	}
+	t.Cleanup(func() { _ = ia.Close(); _ = ib.Close() })
+	return ic, rc
+}
+
+// TestSoftRekeyErrAcceptsTheTunnelsOwnRejects is the bridge across the package
+// boundary that the soft/terminal rekey decision spans: the errors it
+// classifies are produced inside the tunnel package, so hand-built strings
+// would let producer and consumer drift apart with both suites green (a
+// reworded pre-handshake reject once shipped as session death + exit-code
+// change under a green suite). Every error here is the real error a real Conn
+// returned to the real caller path, classified as the lifecycle loop
+// classifies it.
+func TestSoftRekeyErrAcceptsTheTunnelsOwnRejects(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	t.Run("pre-handshake reject is soft", func(t *testing.T) {
+		c, _ := newPlainTunnelPair(t)
+		err := c.Rekey(ctx) // the real production error, not a stand-in
+		if err == nil {
+			t.Fatal("Rekey before the handshake succeeded, want the pre-handshake reject")
+		}
+		if !errors.Is(err, tunnel.ErrRekeyBeforeHandshake) {
+			t.Fatalf("Rekey = %v, want tunnel.ErrRekeyBeforeHandshake in its chain", err)
+		}
+		if !softRekeyErr(err) {
+			t.Errorf("softRekeyErr(%v) = false, want true: a rekey tick that fired before the handshake completed would kill the session", err)
+		}
+	})
+
+	t.Run("slot-contended reject is soft", func(t *testing.T) {
+		c, _, toPeer := newHandshakedPipePair(t)
+		baseline := toPeer.len()
+		// Park one real exchange: the responder reads nothing after its
+		// handshake, so the exchange sits in its REPLY wait holding the slot.
+		pctx, pcancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer pcancel()
+		parked := make(chan error, 1)
+		go func() { parked <- c.Rekey(pctx) }()
+		// Observation gate: the parked exchange's INIT is provably on the
+		// wire before the second caller asks — bytes on the wire mean the
+		// reservation was taken, because INIT is sealed only after it, and
+		// the slot cannot have been released either: that needs a REPLY, and
+		// this responder never reads.
+		deadline := time.Now().Add(5 * time.Second)
+		for toPeer.len() == baseline {
+			if time.Now().After(deadline) {
+				t.Fatal("the parked exchange's INIT never reached the wire")
+			}
+			time.Sleep(time.Millisecond)
+		}
+		err := c.Rekey(ctx) // second caller: the slot is provably held
+		if !errors.Is(err, tunnel.ErrRekeyInProgress) {
+			t.Fatalf("contended Rekey = %v, want tunnel.ErrRekeyInProgress in its chain", err)
+		}
+		if !softRekeyErr(err) {
+			t.Errorf("softRekeyErr(%v) = false, want true: losing the rekey race must not kill the session", err)
+		}
+		pcancel()
+		<-parked // the parked exchange retires with its ctx deadline
+	})
+
+	t.Run("transport death stays terminal", func(t *testing.T) {
+		c, _ := newPlainTunnelPair(t)
+		if err := c.CloseTransport(); err != nil {
+			t.Fatalf("close transport: %v", err)
+		}
+		err := c.Rekey(ctx)
+		if err == nil || !errors.Is(err, tunnel.ErrTransportClosed) {
+			t.Fatalf("Rekey on a closed transport = %v, want tunnel.ErrTransportClosed", err)
+		}
+		if softRekeyErr(err) {
+			t.Errorf("softRekeyErr(%v) = true, want false: a dead transport is session death", err)
+		}
+	})
+
+	// The classifier's own boundary, pinned at both ends: nil and a
+	// cancellation retire the loop cleanly, a deadline is terminal.
+	if !softRekeyErr(nil) || !softRekeyErr(context.Canceled) {
+		t.Error("nil and context.Canceled must classify soft")
+	}
+	if softRekeyErr(context.DeadlineExceeded) {
+		t.Error("a REPLY-wait deadline must classify terminal")
+	}
+}
+
+// TestRekeySoftRejectMessagesArePinned locks the exact text the two soft
+// rekey rejects carry. The classifier binds to the sentinels, not the text —
+// which is exactly why the text needs its own pin: it is what operators read
+// in `state=rekey-failed err=…` lines and what any log-pinning test on a
+// reworded message would have matched. A reword must fail HERE first, as a
+// deliberate change, and it leaves the bridge test green by design.
+func TestRekeySoftRejectMessagesArePinned(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		got, want string
+	}{
+		{"pre-handshake", tunnel.ErrRekeyBeforeHandshake.Error(), "tunnel: rekey requires a completed handshake"},
+		{"slot-contended", tunnel.ErrRekeyInProgress.Error(), "tunnel: rekey already in progress"},
+	} {
+		if tc.got != tc.want {
+			t.Errorf("%s reject message = %q, want exactly %q", tc.name, tc.got, tc.want)
+		}
+	}
+	// And what the CLI actually receives is that text whole: an unhandled
+	// wrapper around the sentinel would change the operator-visible line
+	// while errors.Is still matches.
+	c, _ := newPlainTunnelPair(t)
+	if got := c.Rekey(context.Background()).Error(); got != "tunnel: rekey requires a completed handshake" {
+		t.Errorf("the real pre-handshake Rekey error = %q, want the pinned text whole", got)
 	}
 }
 
@@ -197,18 +439,25 @@ func exitClassServer(t *testing.T, ctx context.Context, addr, clientsPath string
 }
 
 // TestUpClientExitClasses drives the conf-path up client through each end
-// class and asserts the exit outcome and its log vocabulary.
+// class and asserts the exit outcome and its log vocabulary. The expectations
+// are exact: wantExit is the whole exit-error string, wantExitPrefix is the
+// classifier's own wording up to its terminating colon-space (the cause tail
+// behind it is the real end chain, not this contract's text), and wantLine is
+// a whole log line. A state or reason token that grows a suffix reddens the
+// row — the substring form did not.
 func TestUpClientExitClasses(t *testing.T) {
 	for _, tc := range []struct {
-		name     string
-		end      string // "eof" | "truncate" | "" (keep silent)
-		cancel   bool
-		wantNil  bool
-		contains string // in client stderr or exit error
+		name           string
+		end            string // "eof" | "truncate" | "" (keep silent)
+		cancel         bool
+		wantNil        bool
+		wantExit       string // exact full exit error
+		wantExitPrefix string // exact classifier wording, terminator included
+		wantLine       string // exact log line
 	}{
 		{name: "clean", end: "eof", wantNil: true},
-		{name: "truncated", end: "truncate", contains: "state=truncated"},
-		{name: "liveness-timeout", contains: "state=liveness-timeout"},
+		{name: "truncated", end: "truncate", wantExitPrefix: "burrow: session ended state=truncated: ", wantLine: "client=alice state=truncated"},
+		{name: "liveness-timeout", wantExit: "burrow: session ended by client lifecycle: liveness-timeout", wantLine: "client=alice state=liveness-timeout"},
 		{name: "signal stop", cancel: true, wantNil: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -264,10 +513,16 @@ func TestUpClientExitClasses(t *testing.T) {
 				return
 			}
 			if exit == nil {
-				t.Fatalf("exit = 0, want non-zero naming %q\n%s", tc.contains, stderr.String())
+				t.Fatalf("exit = 0, want non-zero %q\n%s", tc.wantExit+tc.wantExitPrefix, stderr.String())
 			}
-			if !strings.Contains(combined, tc.contains) {
-				t.Errorf("exit=%v log=%q, want %q", exit, combined, tc.contains)
+			if tc.wantExit != "" && errString(exit) != tc.wantExit {
+				t.Errorf("exit error = %q, want exactly %q", errString(exit), tc.wantExit)
+			}
+			if tc.wantExitPrefix != "" && !strings.HasPrefix(errString(exit), tc.wantExitPrefix) {
+				t.Errorf("exit error = %q, want the exact class wording %q", errString(exit), tc.wantExitPrefix)
+			}
+			if tc.wantLine != "" && !hasExactLine(combined, tc.wantLine) {
+				t.Errorf("no log line equals %q:\n%s", tc.wantLine, combined)
 			}
 		})
 	}
@@ -278,6 +533,17 @@ func errString(err error) string {
 		return ""
 	}
 	return err.Error()
+}
+
+// hasExactLine reports whether log carries a line equal to want — whole-line
+// matching, so a state token padded on either side does not satisfy it.
+func hasExactLine(log, want string) bool {
+	for _, line := range strings.Split(log, "\n") {
+		if line == want {
+			return true
+		}
+	}
+	return false
 }
 
 // This section is the exit-code contract for the one-shot stdio
@@ -349,17 +615,22 @@ func stdioExitServer(t *testing.T, ctx context.Context, addr, clientsPath string
 }
 
 // TestStdioDialExitClasses drives the authenticated stdio `dial` through each
-// end class and asserts its exit outcome and log vocabulary.
+// end class and asserts its exit outcome and log vocabulary. Expectations are
+// exact (whole exit string where the classifier composes it whole, the exact
+// class wording plus the exact state line where the cause tail rides behind
+// it).
 func TestStdioDialExitClasses(t *testing.T) {
 	for _, tc := range []struct {
-		name       string
-		end        string // "eof" | "truncate" | "" (keep the peer silent)
-		lifecycle  bool   // drive a real liveness timeout instead of a signal
-		observeEnd bool   // gate on the reported end instead of sleeping
-		wantNil    bool
-		contains   string // required substring of the exit error
+		name           string
+		end            string // "eof" | "truncate" | "" (keep the peer silent)
+		lifecycle      bool   // drive a real liveness timeout instead of a signal
+		observeEnd     bool   // gate on the reported end instead of sleeping
+		wantNil        bool
+		wantExit       string // exact full exit error
+		wantExitPrefix string // exact classifier wording, terminator included
+		wantLine       string // exact log line
 	}{
-		{name: "truncated then signal stop", end: "truncate", contains: "state=truncated"},
+		{name: "truncated then signal stop", end: "truncate", wantExitPrefix: "burrow: session ended state=truncated: ", wantLine: "client=alice state=truncated"},
 		// The sleep above is a mitigation, not a
 		// gate — "the truncation already happened" rests on a timer. This
 		// subtest removes every timing assumption: the peer transport dies
@@ -368,10 +639,10 @@ func TestStdioDialExitClasses(t *testing.T) {
 		// the pinned classifier (an end that happened wins over
 		// the local retirement) must name state=truncated. Exit 0 here can
 		// only mean the classifier lost, never that the timer lost.
-		{name: "truncated, local input ends (no signal)", end: "truncate", observeEnd: true, contains: "state=truncated"},
+		{name: "truncated, local input ends (no signal)", end: "truncate", observeEnd: true, wantExitPrefix: "burrow: session ended state=truncated: ", wantLine: "client=alice state=truncated"},
 		{name: "clean peer EOF frame", end: "eof", wantNil: true},
 		{name: "clean signal stop", wantNil: true},
-		{name: "liveness timeout", lifecycle: true, contains: "session ended by client lifecycle: liveness-timeout"},
+		{name: "liveness timeout", lifecycle: true, wantExit: "burrow: session ended by client lifecycle: liveness-timeout", wantLine: "client=alice state=liveness-timeout"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
@@ -459,20 +730,23 @@ func TestStdioDialExitClasses(t *testing.T) {
 				return
 			}
 			if exit == nil {
-				t.Fatalf("dial exit = 0, want non-zero naming %q\n%s", tc.contains, stderr.String())
+				t.Fatalf("dial exit = 0, want non-zero %q\n%s", tc.wantExit+tc.wantExitPrefix, stderr.String())
 			}
 			if exitCode(exit) == 0 {
 				t.Fatalf("exitCode(%v) = 0, want non-zero", exit)
 			}
-			if !strings.Contains(errString(exit), tc.contains) {
-				t.Errorf("dial exit = %v, want it to name %q", exit, tc.contains)
+			if tc.wantExit != "" && errString(exit) != tc.wantExit {
+				t.Errorf("dial exit = %q, want exactly %q", errString(exit), tc.wantExit)
+			}
+			if tc.wantExitPrefix != "" && !strings.HasPrefix(errString(exit), tc.wantExitPrefix) {
+				t.Errorf("dial exit = %q, want the exact class wording %q", errString(exit), tc.wantExitPrefix)
+			}
+			if tc.wantLine != "" && !hasExactLine(stderr.String(), tc.wantLine) {
+				t.Errorf("no log line equals %q:\n%s", tc.wantLine, stderr.String())
 			}
 			if tc.end == "truncate" {
 				// The truncation class carries its own state line (the field
 				// vocabulary), naming the authenticated identity.
-				if !strings.Contains(stderr.String(), "client=alice state=truncated\n") {
-					t.Errorf("truncation state line missing:\n%s", stderr.String())
-				}
 				if !errors.Is(exit, tunnel.ErrTruncated) {
 					t.Errorf("dial exit = %v, want it to wrap tunnel.ErrTruncated", exit)
 				}
@@ -483,19 +757,31 @@ func TestStdioDialExitClasses(t *testing.T) {
 
 // TestStdioServeTruncationSurvivesCancel covers the other one-shot side named
 // here: a legacy (shared-seed, unauthenticated) `serve` whose peer's raw
-// transport dies exits non-zero for the cancel. With no client identity the
-// session carries no standalone `client=` state line — its exit error is the
-// report.
+// transport dies after its own side of the session has verifiably ended exits
+// non-zero for the truncation. With no client identity the session carries no
+// standalone `client=` state line — its exit error is the report.
+//
+// The sequencing that used to rest on two sleeps is now gated on
+// observations. The local input is a controllable pipe: closing it makes the
+// serve side's forwarder half-close the tunnel, and the EOF frame that
+// half-close sends surfaces at the test's own peer reader — proof, not a
+// timer, that the serve side finished its handshake and is inside the copy
+// loop. Only then is the raw transport killed: the copy loop is provably
+// parked on a read when the FIN lands, so the end it records is the
+// truncation. No signal is involved; by the time the session can retire at
+// all, both facts are certain, and a clean exit can only mean the classifier
+// lost, never that a timer lost.
 func TestStdioServeTruncationSurvivesCancel(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	addr := reserveAddr(t, handshakeStdioPortBase)
 
+	stdinPipe, stdinWrite := io.Pipe()
 	stderr := &safeBuffer{}
 	done := make(chan error, 1)
 	go func() {
 		done <- runContext(ctx, []string{"serve", "--addr", addr, "--net", "tcp", "--policy", "plain"},
-			daemonStdin(ctx), io.Discard, stderr)
+			stdinPipe, io.Discard, stderr)
 	}()
 
 	// The peer handshakes over a raw connection the test can kill outright,
@@ -525,15 +811,30 @@ func TestStdioServeTruncationSurvivesCancel(t *testing.T) {
 	waitFor(t, 5*time.Second, "the serving line", func() bool {
 		return strings.Contains(stderr.String(), "serving on "+addr+" [tcp] policy=plain\n")
 	})
-	// Let the serve side finish its own handshake and settle into the copy
-	// loop before its transport dies.
-	time.Sleep(200 * time.Millisecond)
+
+	// End the local input, then gate on its consequence: the forwarder's
+	// half-close puts an EOF frame on the wire, and the peer reader sees it
+	// as io.EOF. That byte-level observation is what the 200 ms settle sleep
+	// only hoped for.
+	if err := stdinWrite.Close(); err != nil {
+		t.Fatalf("end the local input: %v", err)
+	}
+	if err := nc.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatalf("set peer read deadline: %v", err)
+	}
+	buf := make([]byte, 1)
+	if _, err := c.Read(buf); err != io.EOF {
+		t.Fatalf("peer read after the local input ended = %v, want io.EOF from the half-close frame", err)
+	}
+	if err := nc.SetReadDeadline(time.Time{}); err != nil {
+		t.Fatalf("clear peer read deadline: %v", err)
+	}
+
+	// Now the copy loop is provably parked on the read direction; killing the
+	// transport under it ends the session mid-frame.
 	if err := nc.Close(); err != nil {
 		t.Fatalf("kill the peer transport: %v", err)
 	}
-	// Let the serve side observe the truncation before the signal lands.
-	time.Sleep(300 * time.Millisecond)
-	cancel()
 
 	var exit error
 	select {
@@ -543,6 +844,9 @@ func TestStdioServeTruncationSurvivesCancel(t *testing.T) {
 	}
 	if exit == nil {
 		t.Fatalf("serve exit = 0, want non-zero naming state=truncated\n%s", stderr.String())
+	}
+	if got := errString(exit); !strings.HasPrefix(got, "burrow: session ended state=truncated: ") {
+		t.Errorf("serve exit = %q, want the exact truncation class wording", got)
 	}
 	if !errors.Is(exit, tunnel.ErrTruncated) {
 		t.Errorf("serve exit = %v, want it to wrap tunnel.ErrTruncated", exit)
@@ -611,8 +915,8 @@ func TestStdioDialLifecycleFailureAfterPeerHalfClose(t *testing.T) {
 	if code := exitCode(exit); code == 0 {
 		t.Fatalf("exitCode(%v) = 0, want 1", exit)
 	}
-	if !strings.Contains(errString(exit), "session ended by client lifecycle: liveness-timeout") {
-		t.Errorf("dial exit = %v, want it to name the lifecycle reason it logged", exit)
+	if got := errString(exit); got != "burrow: session ended by client lifecycle: liveness-timeout" {
+		t.Errorf("dial exit = %q, want exactly the liveness-timeout lifecycle text", got)
 	}
 	// The half-close itself was clean, so the truthful end is the lifecycle
 	// failure alone: no truncation line, and no other state reported.

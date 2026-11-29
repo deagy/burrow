@@ -575,8 +575,8 @@ func TestCompletionReadsLifecycleReasonAfterTheWait(t *testing.T) {
 	if err == nil {
 		t.Fatalf("completion = nil, want the reason recorded during the wait to decide the exit")
 	}
-	if !strings.Contains(err.Error(), "session ended by client lifecycle: liveness-timeout") {
-		t.Errorf("completion error = %v, want it to name the late-recorded lifecycle reason", err)
+	if got := err.Error(); got != "burrow: session ended by client lifecycle: liveness-timeout" {
+		t.Errorf("completion error = %q, want exactly the liveness-timeout lifecycle text", got)
 	}
 	close(done)
 }
@@ -653,8 +653,8 @@ func TestCompletionTruncationSurvivesCancellation(t *testing.T) {
 		done := make(chan struct{})
 		var forwardErr error
 		err := completion(ctx, done, &forwardErr, tunnel.ErrTransportClosed, "alice", func() string { return "liveness-timeout" }, &safeBuffer{})
-		if !strings.Contains(errString(err), "session ended by client lifecycle: liveness-timeout") {
-			t.Fatalf("completion = %v, want the lifecycle reason", err)
+		if got := errString(err); got != "burrow: session ended by client lifecycle: liveness-timeout" {
+			t.Fatalf("completion = %q, want exactly the liveness-timeout lifecycle text", got)
 		}
 		close(done)
 	})
@@ -3664,8 +3664,8 @@ func TestDeadTunnelDetection(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatalf("client never exited a dead tunnel; log:\n%s", cliLog.String())
 	}
-	if !strings.Contains(cliLog.String(), "client=alice state=liveness-timeout") {
-		t.Errorf("client must log state=liveness-timeout (exit err=%v):\n%s", derr, cliLog.String())
+	if !hasExactLine(cliLog.String(), "client=alice state=liveness-timeout") {
+		t.Errorf("client must log exactly the line %q (exit err=%v):\n%s", "client=alice state=liveness-timeout", derr, cliLog.String())
 	}
 }
 
