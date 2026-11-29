@@ -65,8 +65,16 @@ dist:
 	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "$(LDFLAGS)" -o dist/burrow-$(VERSION)-linux-arm64 ./cmd/burrow
 	CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "$(LDFLAGS)" -o dist/burrow-$(VERSION)-windows-amd64.exe ./cmd/burrow
 
-test:
+test: traceability
 	go test -race ./...
+
+# traceability re-resolves every file and test citation in the review matrix
+# against the live tree, so the evidence links cannot rot silently. The matrix
+# itself lives in the adjacent spec vault, which the published module mirror
+# does not carry; there the check skips with an explicit line instead of
+# pretending it ran.
+traceability:
+	@if [ -f ../burrow-specs/TRACEABILITY.md ]; then ./scripts/traceability-check.sh; else echo "traceability-check: skipped (no adjacent burrow-specs vault)"; fi
 
 vet:
 	go vet ./...
@@ -103,7 +111,7 @@ fuzz:
 # GOOS=windows GOARCH=arm does not exist as a Go platform (Windows on 32-bit
 # ARM was never a supported port), so the arm column here is windows/arm64
 # plus the Linux arm build that the 32-bit alignment work covers.
-cross:
+cross: traceability
 	GOOS=windows GOARCH=386 go build ./...
 	GOOS=windows GOARCH=386 go vet ./...
 	GOOS=windows GOARCH=amd64 go build ./...
