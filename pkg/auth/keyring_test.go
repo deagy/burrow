@@ -80,6 +80,76 @@ func TestKeyRingTun6Parse(t *testing.T) {
 	}
 }
 
+// TestKeyRingTunIPParse pins the same strictness on tun_ip: canonical IPv4 in
+// the dotted-quad form, and an address a client can actually be routed to. Each
+// refused class has its own message, so an operator editing a ring learns which
+// assumption broke; dropping any one predicate re-admits exactly its class,
+// which is the mutation this table turns red on.
+func TestKeyRingTunIPParse(t *testing.T) {
+	valid := []string{
+		"10.77.0.2",
+		"192.168.1.10",
+		"203.0.113.7",
+	}
+	for _, s := range valid {
+		got, err := parseTunIP(s)
+		if err != nil {
+			t.Errorf("parseTunIP(%q): unexpected error %v", s, err)
+			continue
+		}
+		if want := netip.MustParseAddr(s); got.Compare(want) != 0 {
+			t.Errorf("parseTunIP(%q) = %v, want %v", s, got, want)
+		}
+	}
+
+	invalid := []struct{ in, want string }{
+		{"", `tun_ip "" is not a valid address`},
+		{"10.77.0", `tun_ip "10.77.0" is not a valid address`},
+		{"010.77.0.2", `tun_ip "010.77.0.2" is not a valid address`},
+		{"2001:db8::1", `tun_ip "2001:db8::1" is not an IPv4 address`},
+		{"::ffff:10.0.0.1", `tun_ip "::ffff:10.0.0.1" is not in canonical dotted-quad form`},
+		{"0.0.0.0", `tun_ip "0.0.0.0" is the unspecified address`},
+		{"127.0.0.1", `tun_ip "127.0.0.1" is a loopback address`},
+		{"127.5.6.7", `tun_ip "127.5.6.7" is a loopback address`},
+		{"169.254.1.1", `tun_ip "169.254.1.1" is a link-local address`},
+		{"224.0.0.5", `tun_ip "224.0.0.5" is a multicast address`},
+		{"255.255.255.255", `tun_ip "255.255.255.255" is the broadcast address`},
+	}
+	for _, c := range invalid {
+		got, err := parseTunIP(c.in)
+		if err == nil {
+			t.Errorf("parseTunIP(%q) = %v, want error %q", c.in, got, c.want)
+			continue
+		}
+		// The parse-failure class wraps the netip error, so its message carries
+		// the ParseAddr detail after a colon; every other class is exact.
+		if strings.Contains(c.want, "is not a valid address") {
+			if !strings.HasPrefix(err.Error(), c.want+": ") {
+				t.Errorf("parseTunIP(%q) error = %q, want prefix %q", c.in, err, c.want)
+			}
+		} else if err.Error() != c.want {
+			t.Errorf("parseTunIP(%q) error = %q, want %q", c.in, err, c.want)
+		}
+		if got.IsValid() {
+			t.Errorf("parseTunIP(%q) returned %v alongside an error, want zero Addr", c.in, got)
+		}
+	}
+
+	// The same refusal through the file entry point, with the ring-level
+	// wrapper intact: whatever path loads a ring refuses it whole.
+	dir := t.TempDir()
+	path := filepath.Join(dir, "clients.json")
+	body := `{"clients":[{"id":"alice","public_key":"` + keyRingPubHex(0xAA) + `","tun_ip":"127.0.0.1"}]}`
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatalf("write ring: %v", err)
+	}
+	if _, err := LoadKeyRing(path); err == nil {
+		t.Fatal("LoadKeyRing accepted a loopback tun_ip")
+	} else if !strings.Contains(err.Error(), `key ring "alice": tun_ip "127.0.0.1" is a loopback address`) {
+		t.Errorf("LoadKeyRing err = %v, want the entry-wrapped loopback refusal", err)
+	}
+}
+
 // TestKeyRingTun6 pins tun6_ip at the ring level: it is optional and
 // round-trips next to tun_ip, a v6-only entry is valid, uniqueness for tun6_ip
 // uses a map separate from tun_ip, and the LoadKeyRing error format is

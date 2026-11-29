@@ -369,13 +369,24 @@ func (s *stdinHubSub) Read(p []byte) (int, error) {
 type daemonRunner struct {
 	registry *daemon.Registry
 	// maxClients mirrors the registry's session cap (0 = unlimited) so the
-	// packet admission path can refuse a full daemon BEFORE writing the
-	// client's assignment record: an over-capacity client gets no
-	// assignment at all). The registry's Add stays the authoritative
-	// admission decision; this is the pre-record pre-check. The conf-path
-	// constructor in up.go leaves it 0 (pre-check off) — the registry still
-	// enforces the cap there.
+	// packet admission path can reserve a slot BEFORE writing the client's
+	// assignment record: an over-capacity client gets no assignment at all.
+	// Both daemon paths set it — the flag path from --max-clients, the conf
+	// path from [Daemon].MaxClients — because the record is the client's
+	// signal to configure its device: writing it to a client the registry then
+	// refuses leaves that client holding addresses, routes and hooks for a
+	// session that never forwards a packet. The registry's Add stays the
+	// authoritative admission decision; the reservation is what makes the
+	// pre-record answer and the post-record decision agree instead of racing.
 	maxClients int
+
+	// deviceAddr and deviceAddr6 are the addresses the daemon's own TUN device
+	// answers to: the conf path's [Interface].Address and [Interface].Address6
+	// hosts. The flag path leaves them zero because it does not own the device
+	// network, and a zero address collides with nothing. They are what the
+	// assignment gate refuses a client assignment against.
+	deviceAddr  netip.Addr
+	deviceAddr6 netip.Addr
 
 	mu sync.Mutex
 	// conns tracks the closable transport of every session. v1 sessions track a
@@ -391,8 +402,17 @@ type daemonRunner struct {
 	// Entries live exactly as long as a tracked conn: set after Handshake
 	// succeeds, cleared with the conn in untrack.
 	handshakes map[string]struct{}
-	inflight   int
-	stopping   bool
+	// reservations holds one entry per authenticated packet session that has a
+	// reserved admission slot but is not in the registry yet — the window
+	// between the slot being taken and the assignment record being written,
+	// plus the rest of the admission decisions. Without it the pre-record
+	// answer was a read of the live count and two clients that both read "one
+	// slot left" could both be handed a record. Entries live exactly as long
+	// as that window: taken in openPacketSession, dropped by releaseClientSlot
+	// when the session reaches the registry or its handler returns.
+	reservations map[string]struct{}
+	inflight     int
+	stopping     bool
 
 	policy       string
 	mtu          int
@@ -742,13 +762,23 @@ func serveDaemonAuth(ctx context.Context, addr string, pool []string, policy, ne
 	var pw *planeWatch
 	if packetMode {
 		// The assignment record carries the MTU in a
-		// 16-bit field, so packet mode refuses an MTU outside 1..65535 here,
-		// before the device binds: a flag-path server at 65536 used to
-		// advertise 0 (every client rejects) and at 66956 to advertise 1420
-		// while the local stream cap was 65535. The per-session transport-cap
-		// check below still bounds MTU against MaxFrame and overhead.
-		if mtu < 1 || mtu > 65535 {
-			return fmt.Errorf("burrow: --mtu %d out of 1..65535 for --tun (the netinfo MTU field is 16-bit)", mtu)
+		// 16-bit field, so packet mode refuses an unusable MTU here, before the
+		// device binds: a flag-path server at 65536 used to advertise 0 (every
+		// client rejects) and at 66956 to advertise 1420 while the local stream
+		// cap was 65535. The decision is the shared device-MTU gate (see
+		// assignment.go); the wording stays the flag path's own because it names
+		// the flag the operator typed. The per-session transport-cap check below
+		// still bounds MTU against MaxFrame and overhead.
+		if err := validateDeviceMTU(mtu, false); err != nil {
+			if errors.Is(err, errMTURange) {
+				return fmt.Errorf("burrow: --mtu %d out of 1..65535 for --tun (the netinfo MTU field is 16-bit)", mtu)
+			}
+			return fmt.Errorf("burrow: --mtu %d is unusable for --tun: %w", mtu, err)
+		}
+		// The same gate every daemon path and every key-ring reload runs: every
+		// pinned assignment must be deliverable before the device opens.
+		if err := runner.checkAssignments(keyRing); err != nil {
+			return err
 		}
 		// Steps 2-4: open the device, run --up-cmd, build the packet server.
 		dev, err := openTunDevice(tf.name)
@@ -959,6 +989,9 @@ func (r *daemonRunner) handlerAuth(nc net.Conn) error {
 		State:      daemon.StateActive,
 	}
 	if err := r.admitSession(session); err != nil {
+		// The reserved admission slot goes back to the daemon: this session is
+		// not in the registry, so it never occupies the capacity it asked for.
+		r.releaseClientSlot(id)
 		if ss != nil {
 			// Admission failed: give up the address claim. No pumps ever
 			// ran, so there is nothing to drain — Release, not Detach.
@@ -975,6 +1008,11 @@ func (r *daemonRunner) handlerAuth(nc net.Conn) error {
 	// the deferred call) frees the budget for the next flood arrival the moment
 	// a handshake graduates to an active session.
 	releaseHandshake()
+	// Same hand-over for the admission slot: the session is in the registry, so
+	// the slot it reserved before its assignment record was written is now the
+	// slot it actually occupies. Releasing it here is what keeps the reserved
+	// count and the live count from double-counting one session.
+	r.releaseClientSlot(id)
 
 	// Record the admitted v2 session. The record carries provenance only and
 	// never the derived seed.
@@ -1164,6 +1202,11 @@ func (r *daemonRunner) handlerAuth(nc net.Conn) error {
 // authenticated against, not whatever the holder holds now.
 func (r *daemonRunner) openPacketSession(c *tunnel.Conn, id, remote, clientID string, binder []byte, ring *auth.KeyRing) (*packet.ServerSession, *packet.Stream, *endRW, error) {
 	fail := func(err error, extra string) (*packet.ServerSession, *packet.Stream, *endRW, error) {
+		// Every exit from here is a session that never reaches the registry, so
+		// the admission slot it reserved (if it got that far) goes back to the
+		// daemon. Idempotent: the pre-reservation failures below release
+		// nothing.
+		r.releaseClientSlot(id)
 		err = errors.Join(err, c.Close()) // a failed close is logged, not dropped
 		r.untrack(id)
 		// A session rejected before admission because an
@@ -1214,14 +1257,17 @@ func (r *daemonRunner) openPacketSession(c *tunnel.Conn, id, remote, clientID st
 		}
 	}
 
-	// The capacity decision lands BEFORE the assignment
-	// record is written — an over-capacity client gets no assignment and its
-	// session never reaches the plane. This probe mirrors the registry's own
-	// gate (both read the live-session count against the same cap); the
-	// registry's Add below stays the authoritative admission decision, so a
-	// probe that passes and then loses the race still ends with no packet
-	// delivery — the activation, not the record, is what opens the plane.
-	if r.maxClients > 0 && r.registry.Count() >= r.maxClients {
+	// The admission slot is reserved BEFORE the assignment record is written
+	// and held until this session reaches the registry — an over-capacity
+	// client gets no assignment and its session never reaches the plane. This
+	// is a reservation, not a read of the live count: two clients that both
+	// see "one slot left" used to both be handed a record and only then learn
+	// that the registry admits one of them, and the loser had already been
+	// told which address to configure. The registry's Add below stays the
+	// authoritative admission decision; the release is deferred by handlerAuth
+	// so every path after the reservation — a failed record write, a duplicate
+	// IP, a refused admission, the evidence write — gives the slot back.
+	if !r.reserveClientSlot(id) {
 		return fail(fmt.Errorf("%w (%d)", daemon.ErrMaxClients, r.maxClients), "")
 	}
 	// A stopping daemon refuses new packet sessions here too —
@@ -1250,6 +1296,9 @@ func (r *daemonRunner) openPacketSession(c *tunnel.Conn, id, remote, clientID st
 			tun6 = a
 			prefix6 = r.prefix6
 		}
+	}
+	if err := validateClientAssignment(clientID, tunIP, tun6, r.deviceAddr, r.deviceAddr6); err != nil {
+		return fail(err, "")
 	}
 	if err := writeNetinfoRecord(c, tunIP, tun6, r.prefix, prefix6, r.mtu); err != nil {
 		return fail(fmt.Errorf("netinfo record: %w", err), "")
@@ -1521,6 +1570,36 @@ func (r *daemonRunner) admitSession(s *daemon.Session) error {
 		s.State = daemon.StateActive
 	}
 	return r.registry.Add(s)
+}
+
+// reserveClientSlot takes one of maxClients admission slots for a session that
+// has authenticated but is not in the registry yet, so the count the cap is
+// judged against includes every session already promised a record. It reports
+// false when the daemon is at capacity, counting live sessions AND outstanding
+// reservations. An unlimited daemon (maxClients 0) still records the
+// reservation so releaseClientSlot stays symmetric.
+func (r *daemonRunner) reserveClientSlot(id string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.maxClients > 0 && r.registry.Count()+len(r.reservations) >= r.maxClients {
+		return false
+	}
+	if r.reservations == nil {
+		r.reservations = make(map[string]struct{})
+	}
+	r.reservations[id] = struct{}{}
+	return true
+}
+
+// releaseClientSlot gives back the reservation id holds, if any. It is
+// idempotent (a session that never reserved, or already released, is a no-op)
+// so a handler can defer it once and cover every exit path. Once the session is
+// in the registry the slot it reserved is the slot it occupies, and releasing
+// the reservation is exactly the hand-over from "promised" to "live".
+func (r *daemonRunner) releaseClientSlot(id string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	delete(r.reservations, id)
 }
 
 // stoppingNow reports whether the daemon has begun its shutdown (stopAccepting

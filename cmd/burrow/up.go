@@ -1155,6 +1155,18 @@ func upClientSession(loop *reconnectLoop, ctx context.Context, cc *clientConf, e
 			mtu, maxMTU, cc.shared.policy, tunnel.MaxFrame, c.Overhead())
 		return out
 	}
+	// The record's MTU is the MTU this client is about to put on its own
+	// device, so the floors the server applies to its device apply here too,
+	// and they land before the first command runs: an IPv6 assignment on a
+	// device whose MTU is under the IPv6 minimum loses that address in the
+	// kernel (the client would report a v6 address it does not have), and an
+	// MTU under the IPv4 link minimum is not a link MTU at all. Refusing here
+	// means the client exits non-zero with the cause instead of quietly coming
+	// up with half the assignment applied.
+	if err := validateDeviceMTU(rec.mtu, rec.tun6.IsValid()); err != nil {
+		out.err = fmt.Errorf("up: server-assigned device MTU is unusable: %w", err)
+		return out
+	}
 	routes := cc.allowedIPs
 	if routes == nil {
 		bits := 32
@@ -1628,6 +1640,17 @@ func upServer(ctx context.Context, stdin io.Reader, sc *serverConf, stdout, stde
 	if err := requireRingTunIPs(keyRing, "up"); err != nil {
 		return err
 	}
+	// The same pre-device gate the flag-path daemon and every key-ring reload
+	// runs, before the dry-run preview and before the device is opened: the
+	// device MTU must be usable with the families the device configures, and
+	// every client's pinned assignment must be deliverable through a device
+	// that owns the conf [Interface].Address and [Interface].Address6 hosts.
+	// A daemon that started anyway would advertise an MTU the kernel refuses
+	// (or an IPv6 address it silently loses) and hand one client a record whose
+	// address is the device's own.
+	if err := checkAssignments(keyRing, sc.mtu, sc.address6Set, sc.address.Addr(), sc.address6.Addr()); err != nil {
+		return err
+	}
 
 	// The server identity seed loads before any bind or mutation, like the key
 	// ring: a missing or malformed [Daemon].ServerKeyFile must not leave a
@@ -1723,6 +1746,9 @@ func upServer(ctx context.Context, stdin io.Reader, sc *serverConf, stdout, stde
 	}
 	runner := &daemonRunner{
 		registry:      daemon.NewRegistry(sc.daemon.maxClients),
+		maxClients:    sc.daemon.maxClients,
+		deviceAddr:    sc.address.Addr(),
+		deviceAddr6:   sc.address6.Addr(),
 		conns:         make(map[string]io.Closer),
 		policy:        sc.shared.policy,
 		mtu:           sc.mtu,

@@ -1736,3 +1736,80 @@ func TestNoFollowConstIsPortable(t *testing.T) {
 		t.Errorf("oNoFollow = %v, want syscall.O_NOFOLLOW on unix", oNoFollow)
 	}
 }
+
+// TestUpServerReloadRefusesConflictingAssignment pins the same gate on the
+// reload path: a SIGHUP that brings in a ring whose entry collides with the
+// device's own address is refused, keeps the running ring in service (same
+// reported hash, same authenticated client), and the corrected ring reloads
+// normally afterwards — so the refusal is the conflict, not a stuck gate.
+//
+// Removing the reload call to the shared gate is the mutation this turns red
+// on: the daemon would publish the generation and hand the colliding client an
+// assignment that loops back to the device itself.
+func TestUpServerReloadRefusesConflictingAssignment(t *testing.T) {
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	bob := makeTestIdentity(t, dir, "bob")
+	clients := filepath.Join(dir, "clients.json")
+	writeTunClients(t, clients, []testIdentity{alice}, []string{"10.77.0.2"})
+
+	fw := useFakeSignalWatcher(t)
+	installFakeTuns(t, newFakeTun("srv0"))
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	addr := reserveAddr(t, ifaceConfigPortBase)
+	sock := statusSocketPath(t, "reload.sock")
+	sk := makeTestServerKey(t, dir)
+	confPath := writeUpServerConf(t, dir, addr, clients, sk.seedPath, "StatusSocket = "+sock)
+	sc, err := LoadServerConf(confPath)
+	if err != nil {
+		t.Fatalf("load server conf: %v", err)
+	}
+	op := &tunOpener{dev: newFakeTun("srv0")}
+	dstderr := &safeBuffer{}
+	done := make(chan error, 1)
+	go func() {
+		done <- upServer(ctx, strings.NewReader(""), sc, io.Discard, dstderr, newRecorderRunner(io.Discard), op.open, false)
+	}()
+	waitFor(t, 5*time.Second, "the daemon serving line", func() bool {
+		return strings.Contains(dstderr.String(), "daemon serving on "+addr)
+	})
+	shaBefore := parseStatusDocument(t, dialStatusDocument(t, sock)).KeyRing.SHA256
+
+	// A ring whose new entry is the daemon's own device address.
+	writeTunClients(t, clients, []testIdentity{alice, bob}, []string{"10.77.0.2", "10.77.0.1"})
+	fw.fire(t)
+	waitFor(t, 5*time.Second, "the reload refusal", func() bool {
+		for _, line := range strings.Split(dstderr.String(), "\n") {
+			if strings.HasPrefix(line, "daemon keyring reload failed path="+clients) &&
+				strings.Contains(line, "own device address") {
+				return true
+			}
+		}
+		return false
+	})
+	// The refused generation never published: the document still reports the
+	// accepted bytes, and the client they pin still authenticates.
+	snap := parseStatusDocument(t, dialStatusDocument(t, sock))
+	if snap.KeyRing == nil || snap.KeyRing.SHA256 != shaBefore {
+		t.Fatalf("status keyring after the refused reload = %+v, want hash %s", snap.KeyRing, shaBefore)
+	}
+	ca, err := dialModeConn(t, ctx, addr, alice, "packet")
+	if err != nil {
+		t.Fatalf("alice dial after the refused reload: %v", err)
+	}
+	_ = ca.Close()
+
+	// The corrected ring reloads: the gate refused the conflict, not reloads.
+	writeTunClients(t, clients, []testIdentity{alice, bob}, []string{"10.77.0.2", "10.77.0.3"})
+	fw.fire(t)
+	waitFor(t, 5*time.Second, "the corrected ring to be in service", func() bool {
+		s := parseStatusDocument(t, dialStatusDocument(t, sock))
+		return s.KeyRing != nil && s.KeyRing.Clients == 2 && s.KeyRing.SHA256 != shaBefore
+	})
+
+	cancel()
+	if err := awaitDone(t, "up server", done); err != nil {
+		t.Fatalf("up server exit: %v", err)
+	}
+}

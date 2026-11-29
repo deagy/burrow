@@ -7,13 +7,18 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/deagy/burrow/pkg/auth"
+	"github.com/deagy/burrow/pkg/tunnel"
 )
 
 // up_test.go pins the conf-path flows: the exact applied-command
@@ -336,6 +341,396 @@ func TestUpServerLoopback(t *testing.T) {
 		t.Error("device must be closed after teardown")
 	}
 }
+
+// TestUpServerCapacityRefusesBeforeAssignment pins the capacity gate on the
+// conf path: a daemon started from a conf with [Daemon].MaxClients honours that
+// cap BEFORE it writes a client's assignment record, so the over-capacity
+// client ends on "server closed before assignment" and the `up` client paired
+// with it applies nothing at all — no address, no route, no link, no device
+// open — while the admitted client keeps her session and the status document
+// reports exactly the session that was admitted.
+//
+// The runner the conf constructor builds used to leave maxClients unset, so the
+// pre-record gate was skipped and only the registry refused the client
+// afterwards: dropping the maxClients field from that constructor is the
+// mutation this test turns red on, and so is moving the reservation back to a
+// read of the live session count (which two simultaneous arrivals both pass).
+func TestUpServerCapacityRefusesBeforeAssignment(t *testing.T) {
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	bob := makeTestIdentity(t, dir, "bob")
+	clients := filepath.Join(dir, "clients.json")
+	writeTunClients(t, clients, []testIdentity{alice, bob}, []string{"10.77.0.2", "10.77.0.3"})
+
+	installFakeTuns(t, newFakeTun("srv0"), newFakeTun("cli0"))
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	addr := reserveAddr(t, ifaceConfigPortBase)
+	sock := statusSocketPath(t, "capacity.sock")
+	sk := makeTestServerKey(t, dir)
+	confPath := writeUpServerConf(t, dir, addr, clients, sk.seedPath,
+		"MaxClients = 1", "StatusSocket = "+sock)
+	sc, err := LoadServerConf(confPath)
+	if err != nil {
+		t.Fatalf("load server conf: %v", err)
+	}
+
+	rec := newRecorderRunner(io.Discard)
+	op := &tunOpener{dev: newFakeTun("srv0")}
+	dstderr := &safeBuffer{}
+	done := make(chan error, 1)
+	go func() {
+		done <- upServer(ctx, strings.NewReader(""), sc, io.Discard, dstderr, rec, op.open, false)
+	}()
+	waitFor(t, 5*time.Second, "the serving line with the conf cap", func() bool {
+		return strings.Contains(dstderr.String(), "policy=aesgcm max_clients=1 handshake=v2\n")
+	})
+
+	// The admitted client still receives her record on the conf path: the gate
+	// refuses the surplus, not everyone.
+	ca, err := dialModeConn(t, ctx, addr, alice, "packet")
+	if err != nil {
+		t.Fatalf("dial alice: %v", err)
+	}
+	defer func() { _ = ca.Close() }()
+	if _, err := decodeNetinfo(ca); err != nil {
+		t.Fatalf("alice's record: %v (the cap gate must not refuse the admitted client)", err)
+	}
+	waitFor(t, 5*time.Second, "alice active", func() bool {
+		return strings.Contains(dstderr.String(), "client=alice") &&
+			strings.Contains(dstderr.String(), "state=active")
+	})
+
+	// The over-capacity client gets no record at all: the first read of the
+	// session ends on the closed connection.
+	cb, err := dialModeConn(t, ctx, addr, bob, "packet")
+	if err != nil {
+		t.Fatalf("dial bob: %v", err)
+	}
+	defer func() { _ = cb.Close() }()
+	if _, err := decodeNetinfo(cb); err == nil {
+		t.Fatal("over-capacity client received an assignment record on the conf path")
+	} else if !strings.Contains(err.Error(), "server closed before assignment") {
+		t.Fatalf("over-capacity decode err = %v, want %q", err, "netinfo: server closed before assignment")
+	}
+	waitFor(t, 5*time.Second, "the cap rejection", func() bool {
+		return strings.Contains(dstderr.String(), "client=bob") &&
+			strings.Contains(dstderr.String(), "state=rejected") &&
+			strings.Contains(dstderr.String(), "client cap reached")
+	})
+	for _, line := range strings.Split(dstderr.String(), "\n") {
+		if strings.Contains(line, "client=bob") && strings.Contains(line, "state=active") {
+			t.Errorf("the over-capacity client reached active:\n%s", dstderr.String())
+		}
+	}
+
+	// The truth the operator can query: the document reports the one session
+	// that was admitted, not the one that was refused.
+	snap := parseStatusDocument(t, dialStatusDocument(t, sock))
+	if len(snap.Sessions) != 1 || snap.Sessions[0].Client != "alice" {
+		t.Errorf("status sessions after the refusal = %+v, want exactly alice", snap.Sessions)
+	}
+
+	// The conf client form of the same client: it dials, reads, and refuses to
+	// configure anything. A record-stage refusal is a connect-class failure, so
+	// it keeps its reconnect policy and never reaches the apply plan — the
+	// device must not even be opened.
+	bobConf := filepath.Join(dir, "bob-client.conf")
+	if err := os.WriteFile(bobConf, []byte(fmt.Sprintf(
+		"[Interface]\nTun = cli0\n[Server]\nEndpoint = %s\nClientID = bob\nIdentityFile = %s\nServerKey = %s\n",
+		addr, bob.seedPath, sk.pubPath)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cc, err := LoadClientConf(bobConf)
+	if err != nil {
+		t.Fatalf("load bob client conf: %v", err)
+	}
+	brec := newRecorderRunner(io.Discard)
+	bop := &tunOpener{dev: openTunFake(t, "cli0")}
+	bsb := &safeBuffer{}
+	bdone, bcancel := runUpClientAsync(ctx, cc, bsb, brec, bop)
+	defer bcancel()
+	// The refusal is the same gate the raw dial met: the daemon turns the
+	// conf client away for the same reason, and the client never prints an
+	// assignment line because it never received one.
+	waitFor(t, 10*time.Second, "bob's conf client refused by the same gate", func() bool {
+		n := 0
+		for _, line := range strings.Split(dstderr.String(), "\n") {
+			if strings.Contains(line, "client=bob") && strings.Contains(line, "client cap reached") {
+				n++
+			}
+		}
+		return n >= 2
+	})
+	if strings.Contains(bsb.String(), "netinfo client=bob") {
+		t.Errorf("refused conf client logged an assignment line:\n%s", bsb.String())
+	}
+	if n := brec.applyCount(); n != 0 {
+		t.Errorf("refused conf client applied %d commands, want 0 (an assignment it does not get to use)", n)
+	}
+	if n := bop.opens.Load(); n != 0 {
+		t.Errorf("refused conf client opened the device %d times, want 0", n)
+	}
+	bcancel()
+	// Honest exit: the refused client ends non-zero naming the missing
+	// assignment, rather than reporting a session it never had.
+	if err := awaitDone(t, "refused up client", bdone); err == nil {
+		t.Fatal("refused up client exited cleanly, want the missing-assignment failure")
+	} else if !strings.Contains(err.Error(), "server closed before assignment") {
+		t.Errorf("refused up client exit = %v, want the missing-assignment cause", err)
+	}
+
+	// The refusal never cost the admitted client her session or the daemon its
+	// cap accounting: after alice leaves, the slot is free again.
+	_ = ca.Close()
+	_ = cb.Close()
+	waitFor(t, 5*time.Second, "the document to drop both rows", func() bool {
+		return len(parseStatusDocument(t, dialStatusDocument(t, sock)).Sessions) == 0
+	})
+	c2, err := dialModeConn(t, ctx, addr, bob, "packet")
+	if err != nil {
+		t.Fatalf("dial bob after alice left: %v", err)
+	}
+	defer func() { _ = c2.Close() }()
+	if nr, err := decodeNetinfo(c2); err != nil {
+		t.Fatalf("bob's record once a slot freed: %v (a leaked reservation keeps the cap full)", err)
+	} else if nr.tunIP.String() != "10.77.0.3" {
+		t.Errorf("bob record ip = %s, want 10.77.0.3", nr.tunIP)
+	}
+
+	cancel()
+	if err := awaitDone(t, "up server", done); err != nil {
+		t.Fatalf("up server exit: %v", err)
+	}
+}
+
+// TestUpServerRefusesUndeliverableAssignment pins the conf path's pre-device
+// gate: a ring whose entry cannot be delivered through the daemon's own device
+// stops the daemon before it binds, applies no command, and never opens the
+// device. The two shapes are the two halves of the gate — an address the device
+// itself answers to, which only the conf path can see, and an address no host
+// can be routed to, which the key-ring load refuses first.
+func TestUpServerRefusesUndeliverableAssignment(t *testing.T) {
+	cases := []struct {
+		name    string
+		tunIP   string
+		wantErr string
+	}{
+		{
+			name:    "entry is the daemon's own device address",
+			tunIP:   "10.77.0.1",
+			wantErr: "own device address",
+		},
+		{
+			name:    "entry is a loopback address",
+			tunIP:   "127.0.0.1",
+			wantErr: `tun_ip "127.0.0.1" is a loopback address`,
+		},
+		{
+			name:    "entry is the broadcast address",
+			tunIP:   "255.255.255.255",
+			wantErr: `is the broadcast address`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			alice := makeTestIdentity(t, dir, "alice")
+			clients := filepath.Join(dir, "clients.json")
+			writeTunClients(t, clients, []testIdentity{alice}, []string{tc.tunIP})
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			addr := reserveAddr(t, ifaceConfigPortBase)
+			sk := makeTestServerKey(t, dir)
+			confPath := writeUpServerConf(t, dir, addr, clients, sk.seedPath)
+			sc, err := LoadServerConf(confPath)
+			if err != nil {
+				t.Fatalf("load server conf: %v", err)
+			}
+			rec := newRecorderRunner(io.Discard)
+			op := &tunOpener{dev: newFakeTun("srv0")}
+			// The gate is pre-device: upServer returns the cause before it opens
+			// anything. It runs on a goroutine so a daemon that skipped the gate
+			// reports a bounded refusal instead of sitting in its accept loop
+			// until the package timeout (and the fake device keeps such a run
+			// in-process instead of touching a real TUN).
+			installFakeTuns(t, newFakeTun("srv0"))
+			srvDone := make(chan error, 1)
+			go func() {
+				srvDone <- upServer(ctx, strings.NewReader(""), sc, io.Discard, &safeBuffer{}, rec, op.open, false)
+			}()
+			var srvErr error
+			select {
+			case srvErr = <-srvDone:
+			case <-time.After(5 * time.Second):
+				cancel()
+				select {
+				case srvErr = <-srvDone:
+				case <-time.After(5 * time.Second):
+					t.Fatal("upServer kept serving with an undeliverable assignment: the pre-device gate never ran")
+				}
+			}
+			if srvErr == nil {
+				t.Fatal("upServer started with an undeliverable assignment, want a refusal")
+			}
+			if !strings.Contains(srvErr.Error(), tc.wantErr) {
+				t.Errorf("upServer err = %v, want it to name %q", srvErr, tc.wantErr)
+			}
+			if n := rec.applyCount(); n != 0 {
+				t.Errorf("refused daemon applied %d commands, want 0", n)
+			}
+			if n := op.opens.Load(); n != 0 {
+				t.Errorf("refused daemon opened the device %d times, want 0", n)
+			}
+		})
+	}
+}
+
+// startRecordServer authenticates v2 packet clients against the ring at
+// clientsPath, writes one crafted assignment record, and holds the session
+// open. It is the shape no current server produces on its own: the record the
+// client must judge for itself, including an assignment whose MTU cannot carry
+// the IPv6 address it also carries.
+func startRecordServer(t *testing.T, ctx context.Context, addr, clientsPath string, sk testServerKey, send netinfoRecord) {
+	t.Helper()
+	keyRing, err := auth.LoadKeyRing(clientsPath)
+	if err != nil {
+		t.Fatalf("load key ring: %v", err)
+	}
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	go func() {
+		<-ctx.Done()
+		_ = ln.Close()
+	}()
+	go func() {
+		for {
+			nc, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer func() { _ = nc.Close() }()
+				sess, err := auth.ServerEstablish(ctx, nc, auth.ServerConfig{
+					KeyRing: keyRing, Timeout: 5 * time.Second, Plane: "packet", ServerPrivateKeySeed: sk.seed,
+				})
+				if err != nil {
+					return
+				}
+				c, err := tunnel.NewConnWithPolicy(nc, tunnel.NewPolicy(), "aesgcm", sess.Seed, false)
+				auth.Zeroize(sess)
+				if err != nil {
+					return
+				}
+				if err := c.Handshake(); err != nil {
+					return
+				}
+				c.SetSeed(nil)
+				if err := writeNetinfoRecord(c, send.tunIP, send.tun6, send.prefix, send.prefix6, send.mtu); err != nil {
+					return
+				}
+				<-ctx.Done()
+				_ = c.Close()
+			}()
+		}
+	}()
+}
+
+// TestUpClientRefusesAssignmentBelowIPv6Minimum pins the client half of the
+// MTU gate: a record that assigns an IPv6 address on a device MTU under the
+// IPv6 minimum is refused before a single command runs, because the kernel
+// removes the v6 address rather than keep it on such a link — the client would
+// otherwise report an address it does not have. The same record at the minimum
+// applies normally.
+func TestUpClientRefusesAssignmentBelowIPv6Minimum(t *testing.T) {
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	clients := filepath.Join(dir, "clients.json")
+	writeTunClients(t, clients, []testIdentity{alice}, []string{"10.77.0.2"})
+	sk := makeTestServerKey(t, dir)
+
+	cases := []struct {
+		name    string
+		mtu     int
+		wantErr string // "" = accepted, assert on the applied MTU instead
+	}{
+		{name: "v6 assignment under the ipv6 minimum", mtu: 1279, wantErr: "1280"},
+		{name: "v6 assignment below the link minimum", mtu: 40, wantErr: "minimum IPv4 link MTU"},
+		{name: "v6 assignment at the ipv6 minimum", mtu: 1280},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			installFakeTuns(t, newFakeTun("cli0"))
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			addr := reserveAddr(t, ifaceConfigPortBase)
+			startRecordServer(t, ctx, addr, clients, sk, netinfoRecord{
+				version: netinfoVersion,
+				tunIP:   netip.MustParseAddr("10.77.0.2"),
+				prefix:  24,
+				mtu:     tc.mtu,
+				tun6:    netip.MustParseAddr("fd00:b0::2"),
+				prefix6: 64,
+			})
+
+			confPath := writeUpClientConf(t, dir, addr, alice.seedPath, sk.pubPath)
+			cc, err := LoadClientConf(confPath)
+			if err != nil {
+				t.Fatalf("load client conf: %v", err)
+			}
+			rec := newRecorderRunner(io.Discard)
+			op := &tunOpener{dev: openTunFake(t, "cli0")}
+			done, ccancel := runUpClientAsync(ctx, cc, &safeBuffer{}, rec, op)
+			defer ccancel()
+			if tc.wantErr == "" {
+				waitFor(t, 5*time.Second, "the client's setup commands", func() bool {
+					return rec.applyCount() >= 3
+				})
+				ccancel()
+			}
+
+			err = awaitDone(t, "up client", done)
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("up client exit = %v, want the assignment applied at MTU %d", err, tc.mtu)
+				}
+				got := cmdLines(rec.commands())
+				if !containsLine(got, "ip link set cli0 up mtu "+strconv.Itoa(tc.mtu)) {
+					t.Errorf("applied commands %v, want the device brought up at mtu %d", got, tc.mtu)
+				}
+				var sawV6 bool
+				for _, l := range got {
+					if strings.Contains(l, "fd00:b0::2") {
+						sawV6 = true
+					}
+				}
+				if !sawV6 {
+					t.Errorf("applied commands %v, want the assigned IPv6 address configured", got)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatalf("up client accepted an assignment at MTU %d, want the refusal naming %q", tc.mtu, tc.wantErr)
+			}
+			if !strings.Contains(err.Error(), tc.wantErr) {
+				t.Errorf("up client err = %v, want it to name %q", err, tc.wantErr)
+			}
+			// Pre-command refusal: nothing was configured, so there is
+			// nothing to undo.
+			if n := rec.applyCount(); n != 0 {
+				t.Errorf("refused client applied %d commands, want 0", n)
+			}
+			if n := op.opens.Load(); n != 0 {
+				t.Errorf("refused client opened the device %d times, want 0", n)
+			}
+		})
+	}
+}
+
+// containsLine lives in up_route_test.go (the shared recorder assertion helper).
 
 func TestUpServerSendsPrefix(t *testing.T) {
 	dir := t.TempDir()

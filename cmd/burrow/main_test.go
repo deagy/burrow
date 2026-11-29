@@ -4543,6 +4543,58 @@ func TestPacketDaemonAdvertisesMTU65535(t *testing.T) {
 	}
 }
 
+// TestPacketDaemonRefusesMTUBelowLinkMinimum pins the floor of the same range on
+// the flag path: an MTU inside the 16-bit field but under the minimum IPv4 link
+// MTU is refused before the device binds, with the cause in the exit error,
+// while the minimum itself starts and advertises exactly that value. Accepting
+// 1 is the mutation that turns this red: the daemon comes up, every peer
+// fragments or drops, and nothing says why.
+func TestPacketDaemonRefusesMTUBelowLinkMinimum(t *testing.T) {
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	clients := filepath.Join(dir, "clients.json")
+	writeTunClients(t, clients, []testIdentity{alice}, []string{"10.77.0.2"})
+	sk := makeTestServerKey(t, dir)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	for _, mtu := range []string{"1", "67"} {
+		addr := reserveAddr(t, packetAdmissionPortBase)
+		installFakeTuns(t, newFakeTun("srv0"))
+		done := startPacketDaemon(t, ctx, addr, clients,
+			[]string{"--server-key-file", sk.seedPath, "--mtu", mtu}, &safeBuffer{})
+		err := waitDaemonExit(t, done)
+		if err == nil {
+			t.Fatalf("the packet daemon started with --mtu %s, want a startup refusal", mtu)
+		}
+		if !strings.Contains(err.Error(), "minimum IPv4 link MTU") {
+			t.Fatalf("--mtu %s exit err = %v, want the link-MTU floor refusal", mtu, err)
+		}
+	}
+
+	// The accepted edge: the floor itself starts and is advertised verbatim.
+	installFakeTuns(t, newFakeTun("srv0"))
+	addr := reserveAddr(t, packetAdmissionPortBase)
+	done := startPacketDaemon(t, ctx, addr, clients,
+		[]string{"--server-key-file", sk.seedPath, "--mtu", "68"}, &safeBuffer{})
+	c, err := dialModeConn(t, ctx, addr, alice, "packet")
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer func() { _ = c.Close() }()
+	rec, err := decodeNetinfo(c)
+	if err != nil {
+		t.Fatalf("decode record: %v", err)
+	}
+	if rec.mtu != 68 {
+		t.Errorf("advertised mtu = %d, want 68", rec.mtu)
+	}
+	cancel()
+	if err := waitDaemonExit(t, done); err != nil {
+		t.Fatalf("daemon exit: %v", err)
+	}
+}
+
 // Holds the source-binding end to end: a dialing packet client whose uplink
 // frames carry a source address other than its assigned one is dropped by the
 // daemon, counted per session, warned exactly once on the daemon log, and

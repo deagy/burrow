@@ -116,6 +116,18 @@ func (r *daemonRunner) reloadKeyRing() {
 			r.logf("daemon keyring reload failed path=%s: %v\n", path, err)
 			return
 		}
+		// A reload publishes a new assignment generation, so it runs the same
+		// pre-device gate the daemon ran before it first served: every entry's
+		// addresses must be deliverable and none may be an address the daemon's
+		// own device answers to. Without it a startup that passed the gate
+		// could be followed by a reload that hands out the device's own address
+		// or a loopback assignment, and every session against that entry would
+		// configure itself into a black hole. A refusal keeps the running ring
+		// in service, exactly like the completeness check above.
+		if err := r.checkAssignments(newRing); err != nil {
+			r.logf("daemon keyring reload failed path=%s: %v\n", path, err)
+			return
+		}
 	}
 	// No sink I/O between a security decision and its enforcement.
 	// The order is: judge (record every victim's reason — the dispatch

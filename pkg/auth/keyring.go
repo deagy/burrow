@@ -88,11 +88,12 @@ func NewKeyRing(entries []Entry) (*KeyRing, error) {
 //
 //	{"clients":[{"id":"alice","public_key":"<64 hex chars>","tun_ip":"10.77.0.2","tun6_ip":"fd00::2"}]}
 //
-// tun_ip is optional; when present it must be a canonical IPv4 address, and two
-// entries may not share one. tun6_ip is optional too, with the same strictness
-// for IPv6 (canonical, true IPv6, not unspecified, loopback, link-local, or
-// multicast), and its own uniqueness check: an IPv4 and an IPv6 address never
-// collide with each other.
+// tun_ip is optional; when present it must be a canonical IPv4 address that is
+// deliverable to a client (not unspecified, loopback, link-local, multicast, or
+// broadcast), and two entries may not share one. tun6_ip is optional too, with
+// the same strictness for IPv6 (canonical, true IPv6, not unspecified, loopback,
+// link-local, or multicast), and its own uniqueness check: an IPv4 and an IPv6
+// address never collide with each other.
 func LoadKeyRing(path string) (*KeyRing, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -296,7 +297,15 @@ func skipRingValue(dec *json.Decoder) error {
 	return nil
 }
 
-// parseTunIP parses a tun_ip string as a canonical IPv4 address.
+// parseTunIP parses a tun_ip string as a canonical IPv4 address. The address
+// must also be deliverable to a client through a tunnel device: the unspecified
+// address is not a host, the loopback range belongs to the host that owns it,
+// link-local addresses are scoped to a link the peer is not on, and multicast
+// and the limited broadcast address are group addresses rather than a
+// destination. Refusing them here is the load-stage half of the assignment
+// gate (the daemon re-checks the same properties at the assignment site, see
+// cmd/burrow/assignment.go), so a ring cannot be accepted at startup and then
+// hand a client an address it cannot be routed to.
 func parseTunIP(s string) (netip.Addr, error) {
 	a, err := netip.ParseAddr(s)
 	if err != nil {
@@ -305,6 +314,21 @@ func parseTunIP(s string) (netip.Addr, error) {
 	a4 := a.Unmap()
 	if !a4.Is4() {
 		return netip.Addr{}, fmt.Errorf("tun_ip %q is not an IPv4 address", s)
+	}
+	if a4.IsUnspecified() {
+		return netip.Addr{}, fmt.Errorf("tun_ip %q is the unspecified address", s)
+	}
+	if a4.IsLoopback() {
+		return netip.Addr{}, fmt.Errorf("tun_ip %q is a loopback address", s)
+	}
+	if a4.IsLinkLocalUnicast() {
+		return netip.Addr{}, fmt.Errorf("tun_ip %q is a link-local address", s)
+	}
+	if a4.IsMulticast() {
+		return netip.Addr{}, fmt.Errorf("tun_ip %q is a multicast address", s)
+	}
+	if a4.Compare(netip.AddrFrom4([4]byte{255, 255, 255, 255})) == 0 {
+		return netip.Addr{}, fmt.Errorf("tun_ip %q is the broadcast address", s)
 	}
 	if a4.String() != s {
 		return netip.Addr{}, fmt.Errorf("tun_ip %q is not in canonical dotted-quad form", s)

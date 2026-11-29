@@ -926,6 +926,15 @@ func serverConfFromSections(path string, sections []*iniSection) (*serverConf, e
 		if n == 0 {
 			return nil, fmt.Errorf("conf: %s:%d: MTU must be positive with --tun, got 0", path, k.line)
 		}
+		// The same device-MTU gate the flag path and the key-ring reload run
+		// (see assignment.go): the value is applied to the device AND
+		// advertised to every client, so it must fit the record's 16-bit field,
+		// clear the minimum IPv4 link MTU, and — when [Interface].Address6 asks
+		// for an IPv6 address on the device — clear the 1280-byte IPv6 minimum
+		// the kernel requires to keep that address.
+		if err := validateDeviceMTU(n, sc.address6Set); err != nil {
+			return nil, fmt.Errorf("conf: %s:%d: MTU: %w", path, k.line, err)
+		}
 		sc.shared.mtu = n
 		sc.shared.mtuSet = true
 		sc.mtu = n

@@ -468,6 +468,50 @@ func TestConfValidation(t *testing.T) {
 			load: serverLoad, wantErr: true, errSubstr: "must be positive with --tun, got 0",
 		},
 		{
+			// The device MTU is applied to the TUN and advertised in every
+			// client's assignment record, so the load refuses what the kernel
+			// or the record cannot carry, instead of a daemon that comes up
+			// half-configured.
+			name: "server mtu under link minimum refused",
+			conf: "[Daemon]\nListen = b:5000\nClientKeyFile = c\nServerKeyFile = c\n[Interface]\nTun = t\nAddress = 10.77.0.1/24\nMTU = 67\n",
+			load: serverLoad, wantErr: true, errSubstr: "minimum IPv4 link MTU",
+		},
+		{
+			name: "server mtu link minimum accepted",
+			conf: "[Daemon]\nListen = b:5000\nClientKeyFile = c\nServerKeyFile = c\n[Interface]\nTun = t\nAddress = 10.77.0.1/24\nMTU = 68\n",
+			load: serverLoad, wantErr: false,
+		},
+		{
+			name: "server mtu above record field refused",
+			conf: "[Daemon]\nListen = b:5000\nClientKeyFile = c\nServerKeyFile = c\n[Interface]\nTun = t\nAddress = 10.77.0.1/24\nMTU = 65536\n",
+			load: serverLoad, wantErr: true, errSubstr: "16-bit",
+		},
+		{
+			name: "server mtu record maximum accepted",
+			conf: "[Daemon]\nListen = b:5000\nClientKeyFile = c\nServerKeyFile = c\n[Interface]\nTun = t\nAddress = 10.77.0.1/24\nMTU = 65535\n",
+			load: serverLoad, wantErr: false,
+		},
+		{
+			// The kernel removes an IPv6 address from a device whose MTU is
+			// under the IPv6 minimum, so a v6 daemon below the floor would
+			// advertise prefix6 from a device that has no v6 address.
+			name: "server mtu under ipv6 minimum with address6 refused",
+			conf: "[Daemon]\nListen = b:5000\nClientKeyFile = c\nServerKeyFile = c\n[Interface]\nTun = t\nAddress = 10.77.0.1/24\nAddress6 = fd00:b0::1/64\nMTU = 1200\n",
+			load: serverLoad, wantErr: true, errSubstr: "1280",
+		},
+		{
+			name: "server mtu ipv6 minimum with address6 accepted",
+			conf: "[Daemon]\nListen = b:5000\nClientKeyFile = c\nServerKeyFile = c\n[Interface]\nTun = t\nAddress = 10.77.0.1/24\nAddress6 = fd00:b0::1/64\nMTU = 1280\n",
+			load: serverLoad, wantErr: false,
+		},
+		{
+			// The floor only applies when the device actually configures IPv6:
+			// the same MTU with no Address6 stays legal.
+			name: "server mtu under ipv6 minimum without address6 accepted",
+			conf: "[Daemon]\nListen = b:5000\nClientKeyFile = c\nServerKeyFile = c\n[Interface]\nTun = t\nAddress = 10.77.0.1/24\nMTU = 1200\n",
+			load: serverLoad, wantErr: false,
+		},
+		{
 			name: "client bad tun charset",
 			conf: "[Server]\nEndpoint = a:5000\nClientID = alice\nIdentityFile = k\n[Interface]\nTun = bad tun!\n",
 			load: clientLoad, wantErr: true, errSubstr: "must be 1..15 bytes",
