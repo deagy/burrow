@@ -815,10 +815,22 @@ func TestRunCloseWriteError(t *testing.T) {
 }
 
 // freeTCPPorts returns n free 127.0.0.1 ports as strings.
+//
+// All n listeners are held open until every port is known, then closed
+// together: closing each probe before allocating the next lets the kernel
+// hand back the just-freed port, and the caller's pool then trips its own
+// duplicate-port validation (observed under load as "duplicate pool port").
 func freeTCPPorts(t *testing.T, n int) []string {
 	t.Helper()
+	listeners := make([]net.Listener, 0, n)
+	defer func() {
+		for _, ln := range listeners {
+			_ = ln.Close()
+		}
+	}()
+	seen := make(map[string]bool, n)
 	ports := make([]string, 0, n)
-	for i := 0; i < n; i++ {
+	for len(ports) < n {
 		ln, err := net.Listen("tcp", "127.0.0.1:0")
 		if err != nil {
 			t.Fatalf("find free TCP port: %v", err)
@@ -828,7 +840,14 @@ func freeTCPPorts(t *testing.T, n int) []string {
 			_ = ln.Close()
 			t.Fatalf("split free TCP address: %v", err)
 		}
-		_ = ln.Close()
+		if seen[port] {
+			// Cannot recur while the probes are held open; refuse loudly
+			// rather than hand back a duplicate pool member.
+			_ = ln.Close()
+			t.Fatalf("free port probe returned duplicate port %s", port)
+		}
+		seen[port] = true
+		listeners = append(listeners, ln)
 		ports = append(ports, port)
 	}
 	return ports
