@@ -145,14 +145,20 @@ func TestForwardClientPeerEOFClean(t *testing.T) {
 // eofOnDemandTUN is a device whose Read blocks until the test closes end, then
 // reports the end of its stream — a device going away on its own, with no
 // cancellation and no Close from this process. An emptyRead variant reports the
-// same end the way a device that returns no bytes does.
+// same end the way a device that returns no bytes does. entered closes on the
+// first Read so a test can be sure the pump is parked inside the device before
+// it ends it: without that, a cancellation test can pass by the pump never
+// having reached the Read whose answer it is meant to classify.
 type eofOnDemandTUN struct {
 	end       chan struct{}
+	entered   chan struct{}
 	once      sync.Once
+	enterOnce sync.Once
 	emptyRead bool
 }
 
 func (d *eofOnDemandTUN) Read([]byte) (int, error) {
+	d.enterOnce.Do(func() { close(d.entered) })
 	<-d.end
 	if d.emptyRead {
 		return 0, nil
@@ -182,7 +188,7 @@ func TestForwardClientLocalDeviceEndIsFailure(t *testing.T) {
 		{name: "empty read", emptyRead: true},
 	} {
 		t.Run(tc.name+" while the session is live", func(t *testing.T) {
-			tun := &eofOnDemandTUN{end: make(chan struct{}), emptyRead: tc.emptyRead}
+			tun := &eofOnDemandTUN{end: make(chan struct{}), entered: make(chan struct{}), emptyRead: tc.emptyRead}
 			r, w := net.Pipe()
 			defer func() { _ = w.Close() }()
 			st := NewStream(r)
@@ -208,7 +214,7 @@ func TestForwardClientLocalDeviceEndIsFailure(t *testing.T) {
 		})
 
 		t.Run(tc.name+" after cancellation is clean", func(t *testing.T) {
-			tun := &eofOnDemandTUN{end: make(chan struct{}), emptyRead: tc.emptyRead}
+			tun := &eofOnDemandTUN{end: make(chan struct{}), entered: make(chan struct{}), emptyRead: tc.emptyRead}
 			r, w := net.Pipe()
 			defer func() { _ = w.Close() }()
 			st := NewStream(r)
@@ -217,8 +223,16 @@ func TestForwardClientLocalDeviceEndIsFailure(t *testing.T) {
 			done := make(chan error, 1)
 			go func() { done <- pumpTUNToStream(ctx, tun, st) }()
 
-			// Cancellation first, then the device answers the way a closed end
-			// does: the pump's end belongs to the teardown, not to the tunnel.
+			// Park the pump inside the device first, then cancel, then let the
+			// device answer the way a closed end does. The order is the point: the
+			// pump's end belongs to the teardown, so it must classify the answer as
+			// clean — and the pump has to be past its top-of-loop context check for
+			// the answer to be the thing under test.
+			select {
+			case <-tun.entered:
+			case <-time.After(2 * time.Second):
+				t.Fatal("pump never entered the device")
+			}
 			cancel()
 			tun.kill()
 			select {
