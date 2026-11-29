@@ -4,14 +4,18 @@
 // carries everything Decrypt needs (for "aesgcm", its per-frame nonce and tag),
 // so framing sizes reads on len(ct), not len(pt). The standard policies are
 // "plain" (identity), "otp" (a continuous one-time-pad keystream derived from
-// expand.Keystream), and "aesgcm" (AES-256-GCM with a random per-frame nonce).
+// expand.Keystream), and "aesgcm" (AES-256-GCM with a random per-frame nonce
+// and per-direction keys).
 //
 // The DATA/EOF opcode lives in the clear (one byte after the length prefix), so
 // an on-path attacker can flip it: a DATA→EOF flip ends the stream early, and a
 // full header rewrite with the body dropped converts a detected truncation into
 // a clean io.EOF that io.Copy reports as success. Under aesgcm the 9-byte header
 // is authenticated as GCM additional data, and the EOF frame carries an
-// authenticated empty plaintext, so a forged EOF is rejected.
+// authenticated empty plaintext, so a forged EOF is rejected. The aesgcm data
+// keys are per-direction, so a frame reflected back at the side that sent it —
+// byte-identical to traffic the peer really authenticated — is rejected there
+// too.
 package tunnel
 
 import (
@@ -70,9 +74,11 @@ func NewPolicy() *Policy {
 	_ = p.Register("plain", NewPlain)
 	_ = p.Register("otp", NewOTP)
 	_ = p.Register("aesgcm", NewAESGCM)
-	// "otp" also has a role-aware constructor so MakeFor can select the
-	// client/server pad direction; Make still uses the one-argument fallback.
+	// "otp" and "aesgcm" also have role-aware constructors so MakeFor can
+	// select the client/server pad or key direction; Make still uses the
+	// one-argument fallback (client role) for both.
 	_ = p.RegisterRole("otp", NewOTPWithRole)
+	_ = p.RegisterRole("aesgcm", NewAESGCMWithRole)
 	return p
 }
 
@@ -127,8 +133,9 @@ func (p *Policy) Make(name string, seed []byte) (Cipher, error) {
 }
 
 // MakeFor builds the session cipher for name from seed with an explicit role.
-// For "otp" the pad directions depend on the role, so it calls
-// NewOTPWithRole(seed, isClient); every other policy delegates to Make.
+// For "otp" the pad directions and for "aesgcm" the key directions depend on
+// the role, so it calls NewOTPWithRole/NewAESGCMWithRole(seed, isClient);
+// every other policy delegates to Make.
 func (p *Policy) MakeFor(name string, seed []byte, isClient bool) (Cipher, error) {
 	p.mu.RLock()
 	role := p.roleCtors[name]

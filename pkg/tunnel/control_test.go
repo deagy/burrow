@@ -75,6 +75,76 @@ func TestPingAfterClose(t *testing.T) {
 	_ = c2
 }
 
+// TestReflectedPingIsNotLiveness is the keepalive cell of the reflection
+// matrix: an in-path attacker copies the client's OWN ping frame back at it as
+// if the server had sent it. Under one shared aesgcm data key the reflection
+// opened, the client answered the attacker's copy with a real pong, and the
+// session kept counting bytes from an echo as peer liveness — faked liveness
+// against a dead tunnel. With per-direction keys the reflected ping fails
+// authentication on arrival: the frame kills the session, no pong is ever put
+// on the wire, and the dead session can never count as live again.
+//
+// Mutation: restoring a single role-neutral aesgcm key makes the reflected
+// ping open and be answered with a pong; the honest Read then parks waiting
+// for data while the echo keeps the liveness clock warm, and the watchdog
+// above reports the parked Read (seen red).
+func TestReflectedPingIsNotLiveness(t *testing.T) {
+	seed := []byte("tunnel-suite-seed")
+	p := NewPolicy()
+	cl, err := p.MakeFor("aesgcm", seed, true)
+	if err != nil {
+		t.Fatalf("MakeFor client: %v", err)
+	}
+	rt := newReflectorTransport()
+	rt.inject(sealWireFrame(t, cl, opPing, nil))
+	c1, err := NewConn(rt, cl, true)
+	if err != nil {
+		t.Fatalf("NewConn: %v", err)
+	}
+
+	buf := make([]byte, 16)
+	// Watchdog the Read: a session fooled by the reflection parks here
+	// waiting for data while its liveness clock is fed by the echo, so a
+	// parked Read IS the failure — it must return with an auth failure.
+	readRes := make(chan error, 1)
+	go func() { _, err := c1.Read(buf); readRes <- err }()
+	var rerr error
+	select {
+	case rerr = <-readRes:
+	case <-time.After(2 * time.Second):
+		rt.Close()
+		t.Fatal("reflected ping not rejected on arrival: Read parked waiting for data " +
+			"(the reflection opened, was answered with a pong, and fed the liveness clock)")
+	}
+	if rerr == nil {
+		t.Fatal("reflected ping consumed as an authenticated keepalive")
+	}
+	if !errors.Is(rerr, ErrAuthFailed) {
+		t.Fatalf("reflected ping err = %v, want ErrAuthFailed", rerr)
+	}
+	// No pong reply: answering the reflection is what turned the echo into a
+	// self-sustaining fake keepalive loop.
+	if got := rt.written(); len(got) != 0 {
+		t.Fatalf("answered the reflection with %d outbound bytes (pong), want none", len(got))
+	}
+	// Liveness truth: the session is dead, not live-with-a-quiet-peer. The
+	// CLI's dead-tunnel clock rides LastActivity plus the session's own error
+	// state; a killed session reports its death to every later control op
+	// instead of letting the clock keep clearing against echoes.
+	ferr := c1.fatal()
+	if ferr == nil {
+		t.Fatal("reflected ping left the session alive")
+	}
+	if !errors.Is(ferr, ErrAuthFailed) {
+		t.Fatalf("fatal = %v, want ErrAuthFailed", ferr)
+	}
+	if err := c1.Ping(context.Background()); err == nil {
+		t.Fatal("Ping after reflected-frame death should fail")
+	}
+	rt.Close()
+	_ = c1.Close()
+}
+
 // --- rekey-ask: 0x03 triggers the registered callback -------------------------
 
 func TestRekeyAskCallback(t *testing.T) {

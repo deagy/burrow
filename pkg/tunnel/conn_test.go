@@ -25,9 +25,9 @@ func newPair(t *testing.T, policy string) (*Conn, *Conn) {
 	l, r := net.Pipe()
 	seed := []byte("tunnel-suite-seed")
 	p := NewPolicy()
-	// One role-aware Cipher per side: otp's pads are direction-specific, so the
-	// client must use the c2s enc / s2c dec streams and the server the opposite.
-	// plain/aesgcm are role-neutral.
+	// One role-aware Cipher per side: otp's pads and aesgcm's data keys are
+	// direction-specific, so the client must use the c2s enc / s2c dec streams
+	// and the server the opposite. plain is the only role-neutral policy.
 	cipherL, err := p.MakeFor(policy, seed, true)
 	if err != nil {
 		t.Fatalf("Make client: %v", err)
@@ -564,9 +564,17 @@ func TestAEADRoundTrip(t *testing.T) {
 // TestAEADOverhead verifies ciphertext is nonce+tag (28 bytes) longer than the
 // plaintext, is non-deterministic, and round-trips.
 func TestAEADOverhead(t *testing.T) {
-	c, err := NewPolicy().Make("aesgcm", []byte("tunnel-unit-seed"))
+	p := NewPolicy()
+	c, err := p.Make("aesgcm", []byte("tunnel-unit-seed"))
 	if err != nil {
 		t.Fatalf("Make: %v", err)
+	}
+	// The cipher seals with the outgoing-direction key and opens with the
+	// incoming-direction key, so the opener for a client-sealed frame is a
+	// server-role instance on the same seed.
+	rx, err := p.MakeFor("aesgcm", []byte("tunnel-unit-seed"), false)
+	if err != nil {
+		t.Fatalf("MakeFor server: %v", err)
 	}
 	pt := []byte("hello world")
 	ct1, err := c.Encrypt(pt, nil)
@@ -590,7 +598,7 @@ func TestAEADOverhead(t *testing.T) {
 	if len(empty) != aeadOverhead {
 		t.Fatalf("empty Encrypt len = %d, want %d", len(empty), aeadOverhead)
 	}
-	got, err := c.Decrypt(ct1, nil)
+	got, err := rx.Decrypt(ct1, nil)
 	if err != nil {
 		t.Fatalf("Decrypt: %v", err)
 	}
@@ -604,14 +612,14 @@ func TestAEADOverhead(t *testing.T) {
 
 // aesgcmLegacyCipher rebuilds the pre-FIPS aesgcm construction — cipher.NewGCM
 // with the caller supplying the 12-byte IV, frame written as nonce || Seal
-// output — so the tests here can hold both sides of the wire-crossing
-// guarantee on live frames instead of trusting opaque fixture bytes alone.
-// In FIPS 140-only mode cipher.NewGCM refuses to be constructed, which is
-// exactly the defect the production path no longer has; callers of this helper
-// skip under that mode.
-func aesgcmLegacyCipher(t *testing.T, seed []byte) cipher.AEAD {
+// output — under the given key-derivation label, so the tests here can hold
+// both sides of the wire-crossing guarantee on live frames instead of trusting
+// opaque fixture bytes alone. In FIPS 140-only mode cipher.NewGCM refuses to be
+// constructed, which is exactly the defect the production path no longer has;
+// callers of this helper skip under that mode.
+func aesgcmLegacyCipher(t *testing.T, seed, info []byte) cipher.AEAD {
 	t.Helper()
-	key, err := expand.ExpandWithInfo(seed, []byte(aeadInfo), aeadKeySize)
+	key, err := expand.ExpandWithInfo(seed, info, aeadKeySize)
 	if err != nil {
 		t.Fatalf("legacy aesgcm key expand: %v", err)
 	}
@@ -627,24 +635,25 @@ func aesgcmLegacyCipher(t *testing.T, seed []byte) cipher.AEAD {
 }
 
 // sealAESGCMLegacy seals pt under aad with the old construction and an
-// explicit nonce, writing nonce || ctext || tag exactly as the old production
-// Encrypt did.
-func sealAESGCMLegacy(t *testing.T, seed, nonce, pt, aad []byte) []byte {
+// explicit nonce under the given derivation label, writing nonce || ctext ||
+// tag exactly as the old production Encrypt did.
+func sealAESGCMLegacy(t *testing.T, seed, info, nonce, pt, aad []byte) []byte {
 	t.Helper()
-	aed := aesgcmLegacyCipher(t, seed)
+	aed := aesgcmLegacyCipher(t, seed, info)
 	buf := make([]byte, 0, aeadNonceSize+len(pt)+aeadTagSize)
 	buf = append(buf, nonce...)
 	return aed.Seal(buf, nonce, pt, aad)
 }
 
 // openAESGCMLegacy decrypts a production frame using only the old
-// construction: it splits the leading nonce and trailing tag itself.
-func openAESGCMLegacy(t *testing.T, seed, frame, aad []byte) ([]byte, error) {
+// construction under the given derivation label: it splits the leading nonce
+// and trailing tag itself.
+func openAESGCMLegacy(t *testing.T, seed, info, frame, aad []byte) ([]byte, error) {
 	t.Helper()
 	if len(frame) < aeadOverhead {
 		return nil, fmt.Errorf("frame too short: %d bytes", len(frame))
 	}
-	aed := aesgcmLegacyCipher(t, seed)
+	aed := aesgcmLegacyCipher(t, seed, info)
 	return aed.Open(nil, frame[:aeadNonceSize], frame[aeadNonceSize:], aad)
 }
 
@@ -660,9 +669,15 @@ func openAESGCMLegacy(t *testing.T, seed, frame, aad []byte) ([]byte, error) {
 // package fail under GODEBUG=fips140=only (make fips) — NewGCM is refused in
 // that mode; that is the named mutation for the whole aesgcm layout suite.
 func TestAEADWireLayout(t *testing.T) {
-	c, err := NewPolicy().Make("aesgcm", []byte("wire-layout-seed"))
+	p := NewPolicy()
+	c, err := p.Make("aesgcm", []byte("wire-layout-seed"))
 	if err != nil {
 		t.Fatalf("Make: %v", err)
+	}
+	// Receiver-side opener for the c2s frames sealed above.
+	rx, err := p.MakeFor("aesgcm", []byte("wire-layout-seed"), false)
+	if err != nil {
+		t.Fatalf("MakeFor server: %v", err)
 	}
 	pt := []byte("wire layout under test")
 	aad := []byte{0, 0, 0, 0, 0, 0, 0, byte(len(pt)), opData}
@@ -681,7 +696,7 @@ func TestAEADWireLayout(t *testing.T) {
 		t.Fatalf("leading 12 bytes identical across seals: %x", f1[:aeadNonceSize])
 	}
 	for i, f := range [][]byte{f1, f2} {
-		got, err := c.Decrypt(f, aad)
+		got, err := rx.Decrypt(f, aad)
 		if err != nil {
 			t.Fatalf("Decrypt(frame %d): %v", i, err)
 		}
@@ -689,23 +704,27 @@ func TestAEADWireLayout(t *testing.T) {
 			t.Fatalf("Decrypt(frame %d) = %q, want %q", i, got, pt)
 		}
 	}
-	if _, err := c.Decrypt(f1, []byte("different aad")); err == nil {
+	if _, err := rx.Decrypt(f1, []byte("different aad")); err == nil {
 		t.Fatalf("Decrypt with wrong aad succeeded; aad is not authenticated")
 	}
 }
 
 // TestAEADLegacyGCMGoldenVector locks the exact wire bytes against a frame
 // produced by the old cipher.NewGCM construction over this fixed seed, nonce,
-// plaintext, and aad. The constant is generated, not hand-written, but once
-// fixed any layout change — nonce/tag order, tag length, key derivation —
-// makes Decrypt reject or misopen it. It runs under FIPS 140-only mode too,
-// where it proves the production path still opens frames an old build sealed.
+// plaintext, and aad, keyed under the c2s derivation label — the key the
+// client seals its outgoing direction with and the server opens it with. The
+// constant is generated, not hand-written, but once fixed any layout change —
+// nonce/tag order, tag length, key derivation — makes Decrypt reject or misopen
+// it. The opposite-direction key must reject the same frame: the payload
+// direction is part of the key, not just of the header. It runs under FIPS
+// 140-only mode too, where it proves an old build's frame still opens and the
+// direction split still holds.
 func TestAEADLegacyGCMGoldenVector(t *testing.T) {
 	seed := []byte("cross-compat-seed-32b")
 	pt := []byte("authenticated payload")
 	aad := []byte{0, 0, 0, 0, 0, 0, 0, byte(len(pt)), opData}
 	const goldenHex = "000102030405060708090a0b" +
-		"73df3bfa954375acbef1a0b88ae177af6482feb50565f2b615376912d773f80449c3bea0fd"
+		"cb5984f91d447c0bbd44597e0a6d927805e3027f480263ce5d0d97b7aba6aa7bd4eb5d1606"
 	golden, err := hex.DecodeString(goldenHex)
 	if err != nil {
 		t.Fatalf("decode golden: %v", err)
@@ -713,30 +732,43 @@ func TestAEADLegacyGCMGoldenVector(t *testing.T) {
 	if len(golden) != len(pt)+aeadOverhead {
 		t.Fatalf("golden len = %d, want %d", len(golden), len(pt)+aeadOverhead)
 	}
-	c, err := NewPolicy().Make("aesgcm", seed)
+	// The c2s stream ends at the server: a server-role instance holds the
+	// matching receive key.
+	server, err := NewPolicy().MakeFor("aesgcm", seed, false)
 	if err != nil {
-		t.Fatalf("Make: %v", err)
+		t.Fatalf("MakeFor server: %v", err)
 	}
-	got, err := c.Decrypt(golden, aad)
+	got, err := server.Decrypt(golden, aad)
 	if err != nil {
 		t.Fatalf("Decrypt(golden): %v", err)
 	}
 	if !bytes.Equal(got, pt) {
 		t.Fatalf("Decrypt(golden) = %q, want %q", got, pt)
 	}
-	if _, err := c.Decrypt(golden, []byte("different aad")); !errors.Is(err, ErrAuthFailed) {
+	if _, err := server.Decrypt(golden, []byte("different aad")); !errors.Is(err, ErrAuthFailed) {
 		t.Fatalf("Decrypt(golden, wrong aad) = %v, want ErrAuthFailed", err)
+	}
+	// The opposite-direction key must not open a c2s-keyed frame either:
+	// this is the direction lock at the byte level.
+	client, err := NewPolicy().MakeFor("aesgcm", seed, true)
+	if err != nil {
+		t.Fatalf("MakeFor client: %v", err)
+	}
+	if _, err := client.Decrypt(golden, aad); !errors.Is(err, ErrAuthFailed) {
+		t.Fatalf("client Decrypt(golden) = %v, want ErrAuthFailed", err)
 	}
 }
 
 // TestAEADLegacyGCMCrossCompatibility proves both directions of the crossing
-// on live frames: a ciphertext sealed by the old explicit-nonce construction
-// opens under production Decrypt, and a ciphertext sealed by production
-// Encrypt opens under the old construction. It also pins that the in-test
-// legacy path reproduces the golden bytes, so the two locks cannot drift
-// apart. The old construction is unavailable in FIPS 140-only mode — that is
-// the point of the production change — so the live crossing skips there and
-// the golden vector test carries the layout proof.
+// on live frames, under each direction's own key: a ciphertext sealed by the
+// old explicit-nonce construction opens under production Decrypt, and a
+// ciphertext sealed by production Encrypt opens under the old construction. It
+// also pins that the in-test legacy path reproduces the golden bytes for BOTH
+// directions, so the two locks cannot drift apart, and that the two goldens
+// differ — the same seed seals different bytes per direction. The old
+// construction is unavailable in FIPS 140-only mode — that is the point of the
+// production change — so the live crossing skips there and the golden vector
+// test carries the layout proof.
 func TestAEADLegacyGCMCrossCompatibility(t *testing.T) {
 	if fips140.Enforced() {
 		t.Skip("old explicit-nonce construction is refused in fips 140-only mode; golden vector covers the layout there")
@@ -745,47 +777,73 @@ func TestAEADLegacyGCMCrossCompatibility(t *testing.T) {
 	pt := []byte("authenticated payload")
 	aad := []byte{0, 0, 0, 0, 0, 0, 0, byte(len(pt)), opData}
 	nonce := []byte{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11}
-	const goldenHex = "000102030405060708090a0b" +
-		"73df3bfa954375acbef1a0b88ae177af6482feb50565f2b615376912d773f80449c3bea0fd"
+	const c2sGoldenHex = "000102030405060708090a0b" +
+		"cb5984f91d447c0bbd44597e0a6d927805e3027f480263ce5d0d97b7aba6aa7bd4eb5d1606"
+	const s2cGoldenHex = "000102030405060708090a0b" +
+		"5b0a7ffcfc769baf53a3cef6ad3e1575b18feb03d9d0259fb2950a6b0bd7b04cc5b14962aa"
 
-	// The in-test legacy path must be byte-identical to the golden constant.
-	oldFrame := sealAESGCMLegacy(t, seed, nonce, pt, aad)
-	if hex.EncodeToString(oldFrame) != goldenHex {
-		t.Fatalf("legacy seal = %x, want golden %s", oldFrame, goldenHex)
+	// The in-test legacy path must be byte-identical to the golden constants,
+	// one per direction label, and the two must differ.
+	oldC2S := sealAESGCMLegacy(t, seed, []byte(aeadC2SInfo), nonce, pt, aad)
+	if hex.EncodeToString(oldC2S) != c2sGoldenHex {
+		t.Fatalf("legacy c2s seal = %x, want golden %s", oldC2S, c2sGoldenHex)
+	}
+	oldS2C := sealAESGCMLegacy(t, seed, []byte(aeadS2CInfo), nonce, pt, aad)
+	if hex.EncodeToString(oldS2C) != s2cGoldenHex {
+		t.Fatalf("legacy s2c seal = %x, want golden %s", oldS2C, s2cGoldenHex)
+	}
+	if bytes.Equal(oldC2S, oldS2C) {
+		t.Fatalf("c2s and s2c frames identical: directions share one key")
 	}
 
-	c, err := NewPolicy().Make("aesgcm", seed)
+	client, err := NewPolicy().MakeFor("aesgcm", seed, true)
 	if err != nil {
-		t.Fatalf("Make: %v", err)
+		t.Fatalf("MakeFor client: %v", err)
+	}
+	server, err := NewPolicy().MakeFor("aesgcm", seed, false)
+	if err != nil {
+		t.Fatalf("MakeFor server: %v", err)
 	}
 
-	// old seal -> production open
-	got, err := c.Decrypt(oldFrame, aad)
+	// old c2s seal -> server-role production open: the server is the receiver
+	// of the c2s stream, so its incoming-direction key is c2s.
+	got, err := server.Decrypt(oldC2S, aad)
 	if err != nil {
-		t.Fatalf("Decrypt(old seal): %v", err)
+		t.Fatalf("Decrypt(old c2s seal): %v", err)
 	}
 	if !bytes.Equal(got, pt) {
-		t.Fatalf("Decrypt(old seal) = %q, want %q", got, pt)
+		t.Fatalf("Decrypt(old c2s seal) = %q, want %q", got, pt)
 	}
 
-	// production seal -> old open
-	newFrame, err := c.Encrypt(pt, aad)
+	// production seal -> old open, under the matching direction key.
+	newFrame, err := client.Encrypt(pt, aad)
 	if err != nil {
 		t.Fatalf("Encrypt: %v", err)
 	}
-	got2, err := openAESGCMLegacy(t, seed, newFrame, aad)
+	got2, err := openAESGCMLegacy(t, seed, []byte(aeadC2SInfo), newFrame, aad)
 	if err != nil {
-		t.Fatalf("legacy Open(new seal): %v", err)
+		t.Fatalf("legacy Open(new c2s seal): %v", err)
 	}
 	if !bytes.Equal(got2, pt) {
-		t.Fatalf("legacy Open(new seal) = %q, want %q", got2, pt)
+		t.Fatalf("legacy Open(new c2s seal) = %q, want %q", got2, pt)
+	}
+	oldFrame, err := server.Encrypt(pt, aad)
+	if err != nil {
+		t.Fatalf("server Encrypt: %v", err)
+	}
+	got3, err := openAESGCMLegacy(t, seed, []byte(aeadS2CInfo), oldFrame, aad)
+	if err != nil {
+		t.Fatalf("legacy Open(new s2c seal): %v", err)
+	}
+	if !bytes.Equal(got3, pt) {
+		t.Fatalf("legacy Open(new s2c seal) = %q, want %q", got3, pt)
 	}
 
 	// A production frame's leading nonce must still be a valid explicit IV
 	// for the old construction: corrupting it must fail authentication there.
 	tamper := bytes.Clone(newFrame)
 	tamper[0] ^= 0xFF
-	if _, err := openAESGCMLegacy(t, seed, tamper, aad); err == nil {
+	if _, err := openAESGCMLegacy(t, seed, []byte(aeadC2SInfo), tamper, aad); err == nil {
 		t.Fatalf("legacy Open accepted a frame with a corrupted nonce prefix")
 	}
 }
@@ -793,13 +851,18 @@ func TestAEADLegacyGCMCrossCompatibility(t *testing.T) {
 // TestAEADEOF verifies CloseWrite emits a length-28 authenticated EOF frame
 // under aesgcm, and that the peer receives io.EOF after data.
 func TestAEADEOF(t *testing.T) {
-	// Raw frame shape: length = overhead, op = opEOF, ct decrypts to empty.
+	// Raw frame shape: length = overhead, op = opEOF, ct decrypts to empty
+	// under the receiving side's (server-role) key.
 	var buf bytes.Buffer
-	cipher, err := NewPolicy().Make("aesgcm", []byte("tunnel-unit-seed"))
+	cl, err := NewPolicy().Make("aesgcm", []byte("tunnel-unit-seed"))
 	if err != nil {
 		t.Fatalf("Make: %v", err)
 	}
-	c, err := NewConn(&buf, cipher, true)
+	rx, err := NewPolicy().MakeFor("aesgcm", []byte("tunnel-unit-seed"), false)
+	if err != nil {
+		t.Fatalf("MakeFor server: %v", err)
+	}
+	c, err := NewConn(&buf, cl, true)
 	if err != nil {
 		t.Fatalf("NewConn: %v", err)
 	}
@@ -817,7 +880,7 @@ func TestAEADEOF(t *testing.T) {
 	if raw[8] != opEOF {
 		t.Fatalf("EOF opcode = 0x%02x, want 0x%02x", raw[8], opEOF)
 	}
-	pt, err := cipher.Decrypt(raw[9:], raw[:9])
+	pt, err := rx.Decrypt(raw[9:], raw[:9])
 	if err != nil {
 		t.Fatalf("EOF decrypt: %v", err)
 	}
@@ -983,9 +1046,16 @@ func TestCustomCipherFraming(t *testing.T) {
 // the opcode byte (or any header byte) changes the authenticated header, so
 // Decrypt fails auth rather than returning garbled plaintext.
 func TestAEADOpcodeAuth(t *testing.T) {
-	c, err := NewPolicy().Make("aesgcm", []byte("tunnel-unit-seed"))
+	p := NewPolicy()
+	c, err := p.Make("aesgcm", []byte("tunnel-unit-seed"))
 	if err != nil {
 		t.Fatalf("Make: %v", err)
+	}
+	// Open on the receiving side's key: a wrong-direction open would fail for
+	// the wrong reason and vacuate the AAD checks below.
+	rx, err := p.MakeFor("aesgcm", []byte("tunnel-unit-seed"), false)
+	if err != nil {
+		t.Fatalf("MakeFor server: %v", err)
 	}
 	pt := []byte("hello tunnel")
 	var hdr [9]byte
@@ -996,45 +1066,365 @@ func TestAEADOpcodeAuth(t *testing.T) {
 		t.Fatalf("Encrypt: %v", err)
 	}
 	// Sanity: the original header decrypts cleanly.
-	if _, err := c.Decrypt(ct, hdr[:]); err != nil {
+	if _, err := rx.Decrypt(ct, hdr[:]); err != nil {
 		t.Fatalf("Decrypt with original header: %v", err)
 	}
 	// Flip the opcode byte: the header is the AAD, so the tag no longer matches.
 	hdr[8] = opEOF
-	if _, err := c.Decrypt(ct, hdr[:]); !errors.Is(err, ErrAuthFailed) {
+	if _, err := rx.Decrypt(ct, hdr[:]); !errors.Is(err, ErrAuthFailed) {
 		t.Fatalf("opcode flip: err = %v, want ErrAuthFailed", err)
 	}
 	// Any header byte change fails auth, not just the opcode.
 	hdr[8] = opData
 	hdr[0] ^= 0xFF
-	if _, err := c.Decrypt(ct, hdr[:]); !errors.Is(err, ErrAuthFailed) {
+	if _, err := rx.Decrypt(ct, hdr[:]); !errors.Is(err, ErrAuthFailed) {
 		t.Fatalf("length flip: err = %v, want ErrAuthFailed", err)
 	}
 }
 
-// TestAEADKeyDomainSeparation verifies the AES key differs from the handshake
-// MAC key, which is now derived with the tunnel:handshake:v1 domain.
+// TestAEADKeyDomainSeparation verifies the per-direction AES keys differ from
+// each other and from the handshake MAC key, which is derived with the
+// tunnel:handshake:v1 domain.
 func TestAEADKeyDomainSeparation(t *testing.T) {
 	seed := []byte("tunnel-unit-seed")
 	macKey, err := expand.ExpandWithInfo(seed, []byte(handshakeInfo), 32)
 	if err != nil {
 		t.Fatalf("mac key: %v", err)
 	}
-	aeadKey, err := expand.ExpandWithInfo(seed, []byte(aeadInfo), 32)
+	c2sKey, err := expand.ExpandWithInfo(seed, []byte(aeadC2SInfo), 32)
 	if err != nil {
-		t.Fatalf("aead key: %v", err)
+		t.Fatalf("c2s key: %v", err)
 	}
-	if bytes.Equal(macKey, aeadKey) {
+	s2cKey, err := expand.ExpandWithInfo(seed, []byte(aeadS2CInfo), 32)
+	if err != nil {
+		t.Fatalf("s2c key: %v", err)
+	}
+	if bytes.Equal(c2sKey, s2cKey) {
+		t.Fatalf("c2s and s2c keys are identical for the same seed")
+	}
+	if bytes.Equal(macKey, c2sKey) || bytes.Equal(macKey, s2cKey) {
 		t.Fatalf("aesgcm key not domain-separated from handshake MAC key")
 	}
-	// The old unseparated derivation must differ from both.
+	// The old unseparated derivation must differ from all of them.
 	naive, err := expand.Expand(seed, 32)
 	if err != nil {
 		t.Fatalf("naive key: %v", err)
 	}
-	if bytes.Equal(naive, macKey) || bytes.Equal(naive, aeadKey) {
+	if bytes.Equal(naive, macKey) || bytes.Equal(naive, c2sKey) || bytes.Equal(naive, s2cKey) {
 		t.Fatalf("unseparated expand key equals a domain-separated key")
 	}
+	// The same distinctness must hold where it matters — through the policy:
+	// a frame sealed in one direction fails to open in the other, in both
+	// directions, for the same seed.
+	p := NewPolicy()
+	client, err := p.MakeFor("aesgcm", seed, true)
+	if err != nil {
+		t.Fatalf("MakeFor client: %v", err)
+	}
+	server, err := p.MakeFor("aesgcm", seed, false)
+	if err != nil {
+		t.Fatalf("MakeFor server: %v", err)
+	}
+	var aad [9]byte
+	aad[8] = opData
+	fromClient, err := client.Encrypt([]byte("direction probe"), aad[:])
+	if err != nil {
+		t.Fatalf("client Encrypt: %v", err)
+	}
+	if _, err := client.Decrypt(fromClient, aad[:]); !errors.Is(err, ErrAuthFailed) {
+		t.Fatalf("client opened its own direction's frame: %v", err)
+	}
+	if _, err := server.Decrypt(fromClient, aad[:]); err != nil {
+		t.Fatalf("server Decrypt(client frame): %v", err)
+	}
+	fromServer, err := server.Encrypt([]byte("direction probe"), aad[:])
+	if err != nil {
+		t.Fatalf("server Encrypt: %v", err)
+	}
+	if _, err := client.Decrypt(fromServer, aad[:]); err != nil {
+		t.Fatalf("client Decrypt(server frame): %v", err)
+	}
+	if _, err := server.Decrypt(fromServer, aad[:]); !errors.Is(err, ErrAuthFailed) {
+		t.Fatalf("server opened its own direction's frame: %v", err)
+	}
+}
+
+// reflectorTransport models an on-path attacker with full stream visibility:
+// everything the session writes is captured (and optionally echoed straight
+// back into what the session reads), and the attacker can inject any bytes it
+// has ever observed. It mirrors the reflection scenario without the client's
+// own bytes ever reaching a genuine peer, so a session-level read of an echoed
+// frame is exactly a frame arriving from the peer direction.
+type reflectorTransport struct {
+	mu      sync.Mutex
+	cond    *sync.Cond
+	rmu     sync.Mutex   // serializes at most one concurrent reader
+	writes  bytes.Buffer // everything the session wrote (attacker's copy)
+	inbound bytes.Buffer // bytes the session will read
+	reflect bool
+	closed  bool
+}
+
+func newReflectorTransport() *reflectorTransport {
+	rt := &reflectorTransport{}
+	rt.cond = sync.NewCond(&rt.mu)
+	return rt
+}
+
+// arm starts echoing every future write back into the read stream.
+func (rt *reflectorTransport) arm() {
+	rt.mu.Lock()
+	rt.reflect = true
+	rt.mu.Unlock()
+}
+
+// inject queues bytes for the session's next reads.
+func (rt *reflectorTransport) inject(p []byte) {
+	rt.mu.Lock()
+	rt.inbound.Write(p)
+	rt.cond.Broadcast()
+	rt.mu.Unlock()
+}
+
+// written returns everything the session has written so far.
+func (rt *reflectorTransport) written() []byte {
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	return append([]byte(nil), rt.writes.Bytes()...)
+}
+
+func (rt *reflectorTransport) Write(p []byte) (int, error) {
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	if rt.closed {
+		return 0, io.ErrClosedPipe
+	}
+	rt.writes.Write(p)
+	if rt.reflect {
+		rt.inbound.Write(p)
+		rt.cond.Broadcast()
+	}
+	return len(p), nil
+}
+
+func (rt *reflectorTransport) Read(p []byte) (int, error) {
+	rt.rmu.Lock()
+	defer rt.rmu.Unlock()
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	for rt.inbound.Len() == 0 && !rt.closed {
+		rt.cond.Wait()
+	}
+	if rt.inbound.Len() == 0 {
+		return 0, io.EOF
+	}
+	return rt.inbound.Read(p)
+}
+
+func (rt *reflectorTransport) Close() error {
+	rt.mu.Lock()
+	rt.closed = true
+	rt.cond.Broadcast()
+	rt.mu.Unlock()
+	return nil
+}
+
+// TestAEADReflectedFramesRejected is the reflection matrix: an in-path
+// attacker copies the client's OWN EOF and DATA frames back at it, as if they
+// had arrived from the server direction. Under one shared data key these
+// frames authenticated — a reflected EOF ended the stream "cleanly" (the
+// strict-EOF rule silently satisfied by the attacker's own copy, the honest
+// exit code lost) and a reflected DATA frame read back as peer payload. With
+// per-direction keys every reflected frame fails authentication: Read keeps
+// returning a non-nil error instead of io.EOF or reflected plaintext.
+//
+// Mutation: restoring a single role-neutral aesgcm key makes the reflected
+// frames open — the EOF sub-test ends with a clean io.EOF and the DATA
+// sub-test decodes the attacker's replayed payload, failing both (seen red).
+func TestAEADReflectedFramesRejected(t *testing.T) {
+	seed := []byte("tunnel-suite-seed")
+	p := NewPolicy()
+
+	t.Run("reflected EOF", func(t *testing.T) {
+		cl, err := p.MakeFor("aesgcm", seed, true)
+		if err != nil {
+			t.Fatalf("MakeFor client: %v", err)
+		}
+		rt := newReflectorTransport()
+		rt.inject(reflectFrameEOF(t, cl))
+		c, err := NewConn(rt, cl, true)
+		if err != nil {
+			t.Fatalf("NewConn: %v", err)
+		}
+		_, err = c.Read(make([]byte, 16))
+		if err == nil {
+			t.Fatal("reflected EOF read cleanly")
+		}
+		if err == io.EOF {
+			t.Fatal("reflected EOF accepted as an authenticated stream end (exit-0 class)")
+		}
+		if !errors.Is(err, ErrAuthFailed) {
+			t.Fatalf("reflected EOF err = %v, want ErrAuthFailed", err)
+		}
+		// Strict-EOF consequence: io.EOF is reserved for an AUTHENTICATED EOF
+		// frame, so the reflection can never present the session a clean Done.
+		// The read ends in a non-nil authentication error — the exit-1 class —
+		// with eofSeen still unset: an unclean end the host must report.
+		// Close the transport first: the graceful half of Close drains
+		// for the peer's EOF, and this modelled attacker never sends one.
+		rt.Close()
+		_ = c.Close()
+	})
+
+	t.Run("reflected DATA", func(t *testing.T) {
+		cl, err := p.MakeFor("aesgcm", seed, true)
+		if err != nil {
+			t.Fatalf("MakeFor client: %v", err)
+		}
+		rt := newReflectorTransport()
+		rt.inject(reflectFrameData(t, cl, []byte("echo of my own write")))
+		c, err := NewConn(rt, cl, true)
+		if err != nil {
+			t.Fatalf("NewConn: %v", err)
+		}
+		buf := make([]byte, 64)
+		n, err := c.Read(buf)
+		if err == nil {
+			t.Fatalf("reflected DATA opened as peer payload: %q", buf[:n])
+		}
+		if !errors.Is(err, ErrAuthFailed) {
+			t.Fatalf("reflected DATA err = %v, want ErrAuthFailed", err)
+		}
+		if n != 0 {
+			t.Fatalf("reflected DATA leaked %d plaintext bytes", n)
+		}
+		// Close the transport first: the graceful half of Close drains
+		// for the peer's EOF, and this modelled attacker never sends one.
+		rt.Close()
+		_ = c.Close()
+	})
+}
+
+// reflectFrameEOF builds the exact 9+28-byte EOF frame a client-role session
+// puts on the wire for CloseWrite: authenticated empty plaintext under the
+// outgoing (c2s) direction key.
+func reflectFrameEOF(t *testing.T, cl Cipher) []byte {
+	t.Helper()
+	return sealWireFrame(t, cl, opEOF, nil)
+}
+
+// reflectFrameData builds the exact frame a client-role session writes for
+// pt on the DATA path.
+func reflectFrameData(t *testing.T, cl Cipher, pt []byte) []byte {
+	t.Helper()
+	return sealWireFrame(t, cl, opData, pt)
+}
+
+func sealWireFrame(t *testing.T, cl Cipher, op byte, pt []byte) []byte {
+	t.Helper()
+	// Exactly what Conn puts on the wire: the 9-byte header (ciphertext
+	// length = len(pt)+overhead, opcode) as the AEAD additional data, then
+	// the ciphertext sealed under the instance's outgoing-direction key.
+	var hdr [9]byte
+	binary.BigEndian.PutUint64(hdr[:8], uint64(len(pt)+aeadOverhead))
+	hdr[8] = op
+	ct, err := cl.Encrypt(pt, hdr[:])
+	if err != nil {
+		t.Fatalf("seal wire frame: %v", err)
+	}
+	return append(append([]byte(nil), hdr[:]...), ct...)
+}
+
+// TestAEADBidiInteropRoundTripsAcrossRekey proves a real client<->server pair
+// still works in BOTH directions after the per-direction key derivation, and
+// again after a rekey: each side's writes open only under the peer's matching
+// incoming-direction key, and a rekey rotates BOTH of a side's keys to the new
+// epoch's pair, so traffic keeps flowing on both streams. Under a wrong
+// mapping (both sides sealing one direction, or only one key rotating) the
+// round trips stop arriving.
+func TestAEADBidiInteropRoundTripsAcrossRekey(t *testing.T) {
+	c1, c2 := newPair(t, "aesgcm")
+	handshake(t, c1, c2)
+
+	// Rekey needs live readers on both sides: the client's dispatches REPLY,
+	// the server's dispatches INIT and CONFIRM. The helper returns when the
+	// exchange's control frames are done, leaving both streams at a frame
+	// boundary for the explicit round trips below.
+	c2done := make(chan error, 1)
+	// The server dispatches exactly the two exchange frames it receives:
+	// INIT (which produces the REPLY) and CONFIRM (which adopts the keys).
+	go readControlFrames(t, c2, 2, c2done)
+	c1done := make(chan error, 1)
+	// The client reader consumes exactly the REPLY; the REPLY dispatch runs
+	// inside readFrame, so one frame is the whole inbound half.
+	go readControlFrames(t, c1, 1, c1done)
+	if err := c1.Rekey(context.Background()); err != nil {
+		t.Fatalf("Rekey: %v", err)
+	}
+	if err := <-c1done; err != nil {
+		t.Fatalf("client control reader: %v", err)
+	}
+	if err := <-c2done; err != nil {
+		t.Fatalf("server control reader: %v", err)
+	}
+	if c1.KeyEpoch() != 1 {
+		t.Fatalf("client epoch = %d, want 1", c1.KeyEpoch())
+	}
+	if c2.KeyEpoch() != 1 {
+		t.Fatalf("server epoch = %d, want 1", c2.KeyEpoch())
+	}
+
+	// Both directions after the rekey, byte-exact, twice over: the adopted
+	// epoch must be reusable, not one-shot. net.Pipe is synchronous, so each
+	// leg writes from a goroutine while the peer reads.
+	for _, round := range []string{"first", "second"} {
+		want1 := "post-rekey client to server " + round
+		w1 := make(chan error, 1)
+		go func() { _, err := c1.Write([]byte(want1)); w1 <- err }()
+		buf := make([]byte, len(want1))
+		if _, err := io.ReadFull(c2, buf); err != nil {
+			t.Fatalf("%s server Read: %v", round, err)
+		}
+		if err := <-w1; err != nil {
+			t.Fatalf("%s client Write: %v", round, err)
+		}
+		if string(buf) != want1 {
+			t.Fatalf("%s: server received %q, want %q", round, buf, want1)
+		}
+		want2 := "post-rekey server to client " + round
+		w2 := make(chan error, 1)
+		go func() { _, err := c2.Write([]byte(want2)); w2 <- err }()
+		buf = make([]byte, len(want2))
+		if _, err := io.ReadFull(c1, buf); err != nil {
+			t.Fatalf("%s client Read: %v", round, err)
+		}
+		if err := <-w2; err != nil {
+			t.Fatalf("%s server Write: %v", round, err)
+		}
+		if string(buf) != want2 {
+			t.Fatalf("%s: client received %q, want %q", round, buf, want2)
+		}
+	}
+	_ = c1.Close()
+	_ = c2.Close()
+}
+
+// readControlFrames reads and dispatches exactly n frames on c, requiring each
+// to be a control frame (the rekey exchange carries no user data), then
+// reports the first error. readFrame is unsuitable here because it parks until
+// user data or a stream end; readFrameOnce returns after each control frame.
+func readControlFrames(t *testing.T, c *Conn, n int, done chan<- error) {
+	t.Helper()
+	c.readMu.Lock()
+	defer c.readMu.Unlock()
+	for i := 0; i < n; i++ {
+		_, err := c.readFrameOnce()
+		if err != nil && !errors.Is(err, errControlConsumed) {
+			done <- err
+			return
+		}
+	}
+	done <- nil
 }
 
 // TestAEADShortFrame verifies short frames error instead of panicking (GCM.Open
@@ -1250,9 +1640,9 @@ func TestFrameOverheadCached(t *testing.T) {
 }
 
 // TestAEADCrossSessionReplay pins the documented one-key-per-seed behavior: a
-// frame encrypted under one aesgcm instance decrypts under a fresh instance on
-// the same seed, because the key is a pure function of the seed (no session
-// binding).
+// frame encrypted under one aesgcm instance decrypts under a fresh opposite-role
+// instance on the same seed, because each direction key is a pure function of
+// the seed (no session binding).
 func TestAEADCrossSessionReplay(t *testing.T) {
 	pt := []byte("session A payload")
 	cA, err := NewPolicy().Make("aesgcm", []byte("tunnel-unit-seed"))
@@ -1263,9 +1653,9 @@ func TestAEADCrossSessionReplay(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Encrypt: %v", err)
 	}
-	cB, err := NewPolicy().Make("aesgcm", []byte("tunnel-unit-seed"))
+	cB, err := NewPolicy().MakeFor("aesgcm", []byte("tunnel-unit-seed"), false)
 	if err != nil {
-		t.Fatalf("Make: %v", err)
+		t.Fatalf("MakeFor: %v", err)
 	}
 	got, err := cB.Decrypt(ct, nil)
 	if err != nil {
@@ -1505,17 +1895,17 @@ func TestNewConnWithPolicy(t *testing.T) {
 	if !bytes.Equal(c.seed, seed) {
 		t.Fatalf("handshake seed = %q, want %q", c.seed, seed)
 	}
-	// The cipher must be derived from the same seed: a fresh cipher with that
-	// seed decrypts what this Conn's session cipher encrypts. At construction
-	// the session cipher is the epoch-0 receive cipher; the Conn keeps no
-	// separate epoch-0 reference.
+	// The cipher must be derived from the same seed: a fresh peer-role cipher
+	// with that seed decrypts what this Conn's session cipher encrypts. At
+	// construction the session cipher is the epoch-0 receive cipher; the Conn
+	// keeps no separate epoch-0 reference.
 	ct, err := c.recvCipher.Encrypt([]byte("seed-coupling"), nil)
 	if err != nil {
 		t.Fatalf("Encrypt: %v", err)
 	}
-	fresh, err := p.Make("aesgcm", seed)
+	fresh, err := p.MakeFor("aesgcm", seed, false)
 	if err != nil {
-		t.Fatalf("Make fresh: %v", err)
+		t.Fatalf("MakeFor fresh: %v", err)
 	}
 	pt, err := fresh.Decrypt(ct, nil)
 	if err != nil {

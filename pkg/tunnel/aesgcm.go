@@ -13,11 +13,18 @@ const (
 	aeadNonceSize = 12 // cipher.AEAD.NonceSize() for GCM
 	aeadKeySize   = 32
 	aeadTagSize   = 16 // GCM authentication tag size
-	// aeadInfo domain-separates the AEAD key from the handshake MAC key, which
-	// is derived as expand.ExpandWithInfo(seed, "tunnel:handshake:v1", 32)
-	// (conn.go handshakeInfo/macSize). Without this a naive aesgcm key would be
-	// byte-identical to the MAC key.
-	aeadInfo = "tunnel:aesgcm:v1"
+	// aeadC2SInfo domain-separates the initiator->responder AEAD key from the
+	// handshake MAC key (expand.ExpandWithInfo(seed, "tunnel:handshake:v1", 32),
+	// conn.go handshakeInfo/macSize) and from the reverse-direction key. A
+	// single role-neutral key let an on-path attacker hand a side its OWN frame
+	// back: it opened under the shared key, so a reflected EOF frame was
+	// accepted as an authenticated stream end and a reflected ping kept the
+	// liveness clock warm. Separate per-direction keys make reflection fail
+	// authentication outright. The labels mirror the otp policy's direction
+	// labels exactly.
+	aeadC2SInfo = "tunnel:aesgcm:c2s"
+	// aeadS2CInfo domain-separates the responder->initiator AEAD key.
+	aeadS2CInfo = "tunnel:aesgcm:s2c"
 )
 
 // aeadOverhead = nonce (12) + tag (16) = 28, the exact overhead the
@@ -36,25 +43,63 @@ var (
 // still written at the frame front, so the wire format — nonce || ct || tag —
 // is byte-identical to the explicit-nonce construction this policy used before,
 // but sealing no longer passes a caller-chosen IV, which FIPS 140-only mode
-// forbids for GCM. It is stateless (the AEAD's nonce source is goroutine-safe),
-// so a single instance can back both ends of a Conn pair. Unlike otp, aesgcm
-// does not need role-aware pads; plain and aesgcm are role-neutral, while otp
-// is direction-specific.
-type aesGCMCipher struct{ aed cipher.AEAD }
+// forbids for GCM. The data keys are per-direction (aeadC2SInfo/aeadS2CInfo):
+// Encrypt seals under the instance's outgoing-direction key and Decrypt opens
+// under the incoming-direction key, exactly like the otp policy's pads, so a
+// frame an on-path attacker reflects back at its own sender fails
+// authentication instead of replaying as authenticated traffic. The AEAD itself
+// is stateless (its nonce source is goroutine-safe), so unlike otp one instance
+// may still back both ends of a Conn pair; each Conn owns its own instance with
+// its own role. plain is the only role-neutral policy.
+type aesGCMCipher struct {
+	enc cipher.AEAD // seals this side's outgoing frames
+	dec cipher.AEAD // opens the peer's incoming frames
+}
 
-// NewAESGCM builds an AES-256-GCM cipher from a non-empty seed.
-//
-// The AES key is a pure function of the seed, so every session on a seed shares
-// one key — a frame captured in one session replays (decrypts cleanly) in
-// another session on the same seed. This is not forward secrecy (the key never
-// depends on a per-connection value); per-frame randomness is inside ct, so the
-// only nonce-reuse bound is ~2^32 frames/key (~64 PiB at 16 MiB frames). A
-// per-connection rekey is a deliberate design decision.
+// NewAESGCM constructs the aesgcm policy with the client role, sealing the c2s
+// direction and opening the s2c direction.
 func NewAESGCM(seed []byte) (Cipher, error) {
+	return NewAESGCMWithRole(seed, true)
+}
+
+// NewAESGCMWithRole constructs the aesgcm policy for one side of a pair. The
+// client's Encrypt uses the c2s key and Decrypt the s2c key; the server's
+// Encrypt uses the s2c key and Decrypt the c2s key. Both sides derive the same
+// key pair from the same seed, so a frame travels only in the direction its
+// key was derived for.
+//
+// Each key is a pure function of the seed, so every session on a seed shares
+// the same key pair — a frame captured in one session still replays (decrypts
+// cleanly) in another session on the same seed, within its own direction. This
+// is not forward secrecy (the keys never depend on a per-connection value);
+// per-frame randomness is inside ct, so the only nonce-reuse bound is ~2^32
+// frames/key (~64 PiB at 16 MiB frames). A per-connection rekey is a deliberate
+// design decision.
+func NewAESGCMWithRole(seed []byte, isClient bool) (Cipher, error) {
 	if len(seed) == 0 {
 		return nil, fmt.Errorf("tunnel: aesgcm seed must not be empty")
 	}
-	key, err := expand.ExpandWithInfo(seed, []byte(aeadInfo), aeadKeySize)
+	encInfo := aeadC2SInfo
+	decInfo := aeadS2CInfo
+	if !isClient {
+		encInfo = aeadS2CInfo
+		decInfo = aeadC2SInfo
+	}
+	enc, err := newAeadFromInfo(seed, encInfo)
+	if err != nil {
+		return nil, err
+	}
+	dec, err := newAeadFromInfo(seed, decInfo)
+	if err != nil {
+		return nil, err
+	}
+	return &aesGCMCipher{enc: enc, dec: dec}, nil
+}
+
+// newAeadFromInfo derives one direction's AES-256 key from the seed under the
+// given domain label and builds the random-nonce AEAD around it.
+func newAeadFromInfo(seed []byte, info string) (cipher.AEAD, error) {
+	key, err := expand.ExpandWithInfo(seed, []byte(info), aeadKeySize)
 	if err != nil {
 		return nil, err
 	}
@@ -67,22 +112,19 @@ func NewAESGCM(seed []byte) (Cipher, error) {
 	// allowed in FIPS 140-only mode"), and under fips140=on every explicit-IV
 	// Seal would be a non-approved service. This constructor generates the
 	// nonce internally and prepends it, keeping the wire format unchanged.
-	aed, err := cipher.NewGCMWithRandomNonce(block)
-	if err != nil {
-		return nil, err
-	}
-	return &aesGCMCipher{aed: aed}, nil
+	return cipher.NewGCMWithRandomNonce(block)
 }
 
 func (c *aesGCMCipher) Name() string { return "aesgcm" }
 
-// Encrypt emits nonce || ctext || tag, sealing pt under aad. The AEAD draws
-// the random nonce itself and prepends it to the seal output, so the nonce
-// stays at the front for Decrypt to recover and aad (the 9-byte frame header)
-// is authenticated. The nonce argument must be nil for this AEAD.
+// Encrypt emits nonce || ctext || tag, sealing pt under aad with the outgoing
+// direction's key. The AEAD draws the random nonce itself and prepends it to
+// the seal output, so the nonce stays at the front for Decrypt to recover and
+// aad (the 9-byte frame header) is authenticated. The nonce argument must be
+// nil for this AEAD.
 func (c *aesGCMCipher) Encrypt(pt, aad []byte) ([]byte, error) {
 	buf := make([]byte, 0, aeadOverhead+len(pt))
-	return c.aed.Seal(buf, nil, pt, aad), nil
+	return c.enc.Seal(buf, nil, pt, aad), nil
 }
 
 // Decrypt recovers the nonce (first aeadNonceSize bytes) and tag (last 16)
@@ -90,12 +132,14 @@ func (c *aesGCMCipher) Encrypt(pt, aad []byte) ([]byte, error) {
 // take the nonce from the ciphertext front. The length guard prevents
 // cipher.AEAD.Open from rejecting (or panicking over) a frame that cannot hold
 // nonce+tag. The aad (frame header) is authenticated, so flipping the opcode
-// byte fails Open.
+// byte fails Open, and the incoming-direction key means a frame sealed in the
+// other direction — including one reflected back at its own sender — fails Open
+// too.
 func (c *aesGCMCipher) Decrypt(ct, aad []byte) ([]byte, error) {
 	if len(ct) < aeadOverhead {
 		return nil, fmt.Errorf("%w: %d bytes, want >= %d", ErrFrameTooShort, len(ct), aeadOverhead)
 	}
-	pt, err := c.aed.Open(nil, nil, ct, aad)
+	pt, err := c.dec.Open(nil, nil, ct, aad)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrAuthFailed, err)
 	}

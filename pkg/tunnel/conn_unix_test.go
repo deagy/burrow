@@ -778,8 +778,10 @@ func admissionReadRound(t *testing.T) {
 	go func() { hsDone <- c1.Handshake() }()
 	waitHoldingHandshakeMu(t, c1)
 
-	// Release opA with one complete DATA frame under the session keys.
-	frame, err := craftControlFrame(opData, []byte("lock-order"), seed)
+	// Release opA with one complete DATA frame under the session keys. The
+	// raw far end answers as the session's server half, so its frames carry
+	// the responder's send key.
+	frame, err := craftControlFrameRole(opData, []byte("lock-order"), seed, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -804,7 +806,7 @@ func admissionReadRound(t *testing.T) {
 	if dlErr := l.SetWriteDeadline(time.Now().Add(rawPeerWait)); dlErr != nil {
 		t.Fatal(dlErr)
 	}
-	frame2, err := craftControlFrame(opData, []byte("after"), seed)
+	frame2, err := craftControlFrameRole(opData, []byte("after"), seed, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -888,7 +890,7 @@ func admissionWriteRound(t *testing.T) {
 
 	// Release opA: with the inversion, Handshake then reaches writeMu and
 	// finds it held by W, which waits on handshakeMu — cycle closed.
-	frame, err := craftControlFrame(opData, []byte("release"), seed)
+	frame, err := craftControlFrameRole(opData, []byte("release"), seed, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1420,7 +1422,7 @@ func TestControlAdmitsBeforeWriteMu(t *testing.T) {
 
 	// Release opA: with the inversion, Handshake then reaches writeMu and
 	// finds it held by Ping, which waits on handshakeMu — cycle closed.
-	frame, err := craftControlFrame(opData, []byte("release"), seed)
+	frame, err := craftControlFrameRole(opData, []byte("release"), seed, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1841,9 +1843,9 @@ func (c *taggedCipher) Name() string { return "pintag" }
 func TestConstructorPinnedPerSession(t *testing.T) {
 	seed := []byte("tunnel-suite-seed")
 	gen1, gen2 := 1, 2
-	tagged := func(base string, tag *int) ctor {
-		return func(s []byte) (Cipher, error) {
-			c, err := NewPolicy().MakeFor(base, s, true)
+	tagged := func(base string, tag *int) roleCtor {
+		return func(s []byte, isClient bool) (Cipher, error) {
+			c, err := NewPolicy().MakeFor(base, s, isClient)
 			if err != nil {
 				return nil, err
 			}
@@ -1851,7 +1853,7 @@ func TestConstructorPinnedPerSession(t *testing.T) {
 		}
 	}
 	p := NewPolicy()
-	if err := p.Register("pintag", tagged("aesgcm", &gen1)); err != nil {
+	if err := p.RegisterRole("pintag", tagged("aesgcm", &gen1)); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1873,7 +1875,7 @@ func TestConstructorPinnedPerSession(t *testing.T) {
 	// constructor under the SAME name after the session exists. The earlier
 	// name pinning still re-consulted the registry, so the next epoch would be
 	// built by gen2 mid-session.
-	if err := p.Register("pintag", tagged("aesgcm", &gen2)); err != nil {
+	if err := p.RegisterRole("pintag", tagged("aesgcm", &gen2)); err != nil {
 		t.Fatal(err)
 	}
 

@@ -315,11 +315,11 @@ func craftRekeyInit(epoch uint32, seed []byte) ([]byte, *mlkem.DecapsulationKey1
 	return append(hdr[:], ct...), dk, pt, nil
 }
 
-// craftControlFrame seals an arbitrary payload under the initiator-role
-// aesgcm cipher with the given opcode.
-func craftControlFrame(op byte, payload, seed []byte) ([]byte, error) {
+// craftControlFrameRole seals an arbitrary payload under the aesgcm cipher of
+// the chosen side (initiator or responder) with the given opcode.
+func craftControlFrameRole(op byte, payload, seed []byte, isClient bool) ([]byte, error) {
 	p := NewPolicy()
-	cipher, err := p.MakeFor("aesgcm", seed, true)
+	cipher, err := p.MakeFor("aesgcm", seed, isClient)
 	if err != nil {
 		return nil, err
 	}
@@ -332,6 +332,12 @@ func craftControlFrame(op byte, payload, seed []byte) ([]byte, error) {
 		return nil, err
 	}
 	return append(hdr[:], ct...), nil
+}
+
+// craftControlFrame seals an arbitrary payload under the initiator-role
+// aesgcm cipher with the given opcode.
+func craftControlFrame(op byte, payload, seed []byte) ([]byte, error) {
+	return craftControlFrameRole(op, payload, seed, true)
 }
 
 // --- Rekey rotates keys mid-session --------------------------------
@@ -583,8 +589,9 @@ func TestRekeySequence(t *testing.T) {
 
 	// REPLY is c2's FIRST outgoing frame, sealed BEFORE the send switch
 	// (handleRekeyInit writes REPLY, then adopts sendNew): it bridges the key
-	// change and must open under the OLD server cipher, carrying subtype
-	// REPLY with the pre-switch epoch.
+	// change and must open under the epoch-0 key its receiver still holds —
+	// the client's recv key (s2c stream) — carrying subtype REPLY with the
+	// pre-switch epoch.
 	f, err = scSink.Next(5 * time.Second)
 	if err != nil {
 		t.Fatal(err)
@@ -592,9 +599,9 @@ func TestRekeySequence(t *testing.T) {
 	if f.op() != opRekey {
 		t.Fatalf("server first frame op = 0x%02x, want opRekey (REPLY)", f.op())
 	}
-	replyPT, err := f.open(cipherR)
+	replyPT, err := f.open(cipherL)
 	if err != nil {
-		t.Fatalf("REPLY did not open under the old server key (bridging): %v", err)
+		t.Fatalf("REPLY did not open under the old peer recv key (bridging): %v", err)
 	}
 	if len(replyPT) != rekeyMsgReplySize || replyPT[0] != rekeySubReply {
 		t.Fatalf("REPLY payload malformed: len=%d sub=%d", len(replyPT), replyPT[0])
@@ -872,8 +879,9 @@ func TestRekeyWrongProofI(t *testing.T) {
 // return means the real Conn closed it, which is the fail-closed outcome.
 func driveFakeRekeyInitiator(rw net.Conn, seed []byte, flipProofI bool) error {
 	p := NewPolicy()
-	// aesgcm is role-neutral (MakeFor delegates to Make), so one cipher
-	// object seals the fake's frames and opens the server's replies.
+	// The fake plays the client role on the wire, so the client-role cipher
+	// seals its frames on the c2s stream and opens the server's replies on
+	// the s2c stream.
 	cipher, err := p.MakeFor("aesgcm", seed, true)
 	if err != nil {
 		return err
@@ -1220,9 +1228,10 @@ type fakeOpts struct {
 // the proof and binder failures. It returns the terminal error (nil on success).
 func serveFakeInitiator(rw net.Conn, seed []byte, opts fakeOpts) error {
 	p := NewPolicy()
-	// aesgcm is role-neutral (MakeFor delegates to Make), and the fake plays
-	// the responder half of the exchange against a real initiator Conn: one
-	// cipher object opens INIT and seals REPLY on the server->client stream.
+	// The real Conn here is the exchange initiator but the SERVER half of the
+	// session, so its INIT and CONFIRM arrive on the s2c stream and its REPLY
+	// is expected on the c2s stream: the client-role cipher seals REPLY with
+	// the c2s key and opens the server's frames with the s2c key.
 	cliCipher, err := p.MakeFor("aesgcm", seed, true)
 	if err != nil {
 		return err
@@ -1783,8 +1792,8 @@ func TestRekeyUsesPinnedRegistryKey(t *testing.T) {
 	seed := []byte("tunnel-suite-seed")
 	p := NewPolicy()
 	var built atomic.Int64
-	if err := p.Register("quantum", func(sd []byte) (Cipher, error) {
-		c, err := NewAESGCM(sd)
+	if err := p.RegisterRole("quantum", func(sd []byte, isClient bool) (Cipher, error) {
+		c, err := NewAESGCMWithRole(sd, isClient)
 		if err != nil {
 			return nil, err
 		}
