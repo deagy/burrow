@@ -254,7 +254,8 @@ verbatim).
   authenticated handshake exists and the mode is inferred from the auth flags.
 - Server-identity flags: `serve` gains `--server-key-file` (required on the
   authenticated daemon, validated before bind); `dial` gains `--server-key`
-  (optional pinned server public key, refused on an unauthenticated `dial`). The daemon logs
+  (required for an authenticated `dial`, stdio or `--tun`; `--insecure-unpinned`
+  opts out; refused on an unauthenticated `dial`). The daemon logs
   `daemon server-key fingerprint=<hex>` once after load; each authenticated client session logs
   `server identity=verified|unpinned fingerprint=<hex>`. The conf path requires
   `[Server].ServerKey` and `[Daemon].ServerKeyFile`. No key material appears in any log.

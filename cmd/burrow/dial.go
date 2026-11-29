@@ -80,13 +80,14 @@ func dialAuth(ctx context.Context, addr string, pool []string, dialTimeout time.
 	packetMode := tf != nil && tf.name != ""
 	rp := newReconnectPolicy(reconnect, stderr)
 	loop := newReconnectLoop(ctx, rp, clientID, stderr)
-	// An authenticated --tun client lets the server assign its addresses
-	// and carries all of its traffic, so an unpinned --tun dial is refused:
-	// anyone on the path could pose as the server. --insecure-unpinned restores
-	// the old behavior (one unpinned identity line). The stdio dial path
-	// (no --tun) is unchanged and stays unpinned when no pin is given.
-	if packetMode && serverKeyFile == "" && !insecureUnpinned {
-		return fmt.Errorf("burrow: --tun requires a pinned server identity: pass --server-key PATH, or --insecure-unpinned to dial without a pin")
+	// An authenticated dial verifies the server's identity but, without a pin,
+	// verifies it against nothing: anyone on the path can pose as the server,
+	// and on the packet plane that stranger assigns the client's addresses and
+	// carries all of its traffic. So every authenticated dial — stdio or
+	// --tun — requires a pin. --insecure-unpinned restores the old behavior
+	// (one unpinned identity line) for an operator who means it.
+	if serverKeyFile == "" && !insecureUnpinned {
+		return fmt.Errorf("burrow: an authenticated dial requires a pinned server identity: pass --server-key PATH, or --insecure-unpinned to dial without a pin")
 	}
 	identitySeed, err := os.ReadFile(identityFile)
 	if err != nil {
@@ -121,8 +122,16 @@ func dialAuth(ctx context.Context, addr string, pool []string, dialTimeout time.
 		defer relay.Close()
 	}
 
+	// The identity the FIRST session verifies is the pin for every later
+	// attempt of this process: an attempt that presents a different server
+	// identity ends the client instead of tunnelling onto a different machine.
+	// With --server-key the proof cannot mismatch without failing auth outright,
+	// so this is the trust-on-first-use rule for --insecure-unpinned, where the
+	// process otherwise has nothing tying attempt N+1 to attempt 1.
+	var seenFingerprint string
+
 	for {
-		out := dialAuthSession(loop, relay, packetMode, identitySeed, serverPublicKey,
+		out := dialAuthSession(loop, relay, packetMode, identitySeed, serverPublicKey, &seenFingerprint,
 			ctx, addr, pool, dialTimeout, policy, netName, mtu, readTimeout, writeTimeout,
 			clientID, authTimeout, tf, lf, stdin, stdout, stderr)
 		retErr, retry := loop.afterSession(out)
@@ -142,7 +151,7 @@ func dialAuth(ctx context.Context, addr string, pool []string, dialTimeout time.
 // stage as the steps run (rather than deriving it from error text), so no
 // message here is re-worded and every pre-existing exit and line survives.
 func dialAuthSession(loop *reconnectLoop, relay *stdioRelay, packetMode bool,
-	identitySeed, serverPublicKey []byte, ctx context.Context,
+	identitySeed, serverPublicKey []byte, seenFingerprint *string, ctx context.Context,
 	addr string, pool []string, dialTimeout time.Duration,
 	policy, netName string, mtu int, readTimeout, writeTimeout time.Duration,
 	clientID string, authTimeout time.Duration, tf *tunFlags, lf *lifecycleFlags,
@@ -212,6 +221,24 @@ func dialAuthSession(loop *reconnectLoop, relay *stdioRelay, packetMode bool,
 	// key or seed is ever logged.
 	clientIdentityLog(stderr, sess)
 
+	// The session's identity is now this process's pin as well. A later attempt
+	// that presents a different server is refused here, before the tunnel
+	// handshake, as a local (terminal) end: the operator's config did not
+	// change between attempts, so a new identity means the endpoint is not the
+	// machine the first session talked to, and reconnecting onto it would send
+	// the client's whole traffic to a stranger.
+	if seenFingerprint != nil {
+		if *seenFingerprint != "" && sess.ServerIdentityFingerprint != *seenFingerprint {
+			first := *seenFingerprint
+			_ = nc.Close()
+			out.stage = stageLocal
+			out.err = fmt.Errorf("burrow: server identity changed between sessions: first session saw %s, this attempt presented %s",
+				first, sess.ServerIdentityFingerprint)
+			return out
+		}
+		*seenFingerprint = sess.ServerIdentityFingerprint
+	}
+
 	out.stage = stageDial
 	c, err := tunnel.NewConnWithPolicy(nc, tunnel.NewPolicy(), policy, sess.Seed, true)
 	auth.Zeroize(sess)
@@ -239,11 +266,12 @@ func dialAuthSession(loop *reconnectLoop, relay *stdioRelay, packetMode bool,
 	}
 
 	// Start the cancellation path before Handshake so a signal can force-close
-	// the transport and unblock a stuck handshake.
-	go func() {
-		<-ctx.Done()
-		_ = c.CloseTransport()
-	}()
+	// the transport and unblock a stuck handshake. stop is deferred alongside
+	// the session's own teardown: the watcher then lives exactly as long as the
+	// session that owns the transport, instead of parking on a process context
+	// that a reconnect loop never cancels until the process itself ends.
+	stopCancel := closeTransportOnContext(ctx, c)
+	defer stopCancel()
 
 	if len(pool) > 0 {
 		selected := ""
@@ -404,11 +432,12 @@ func dial(ctx context.Context, addr string, pool []string, dialTimeout time.Dura
 	c.SetWriteTimeout(writeTimeout)
 
 	// Start the cancellation path before Handshake so a signal can force-close
-	// the transport and unblock a stuck handshake.
-	go func() {
-		<-ctx.Done()
-		_ = c.CloseTransport()
-	}()
+	// the transport and unblock a stuck handshake. stop is deferred alongside
+	// the session's own teardown: the watcher then lives exactly as long as the
+	// session that owns the transport, instead of parking on a process context
+	// that a reconnect loop never cancels until the process itself ends.
+	stopCancel := closeTransportOnContext(ctx, c)
+	defer stopCancel()
 
 	if len(pool) > 0 {
 		selected := ""

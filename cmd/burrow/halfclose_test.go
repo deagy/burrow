@@ -75,7 +75,7 @@ func TestHalfClosedStdioTransfer(t *testing.T) {
 	cstdout := &safeBuffer{}
 	args := []string{
 		"dial", "--addr", addr,
-		"--client-id", alice.id, "--identity-file", alice.seedPath,
+		"--client-id", alice.id, "--identity-file", alice.seedPath, "--insecure-unpinned",
 		"--mtu", "4096", "--rekey", "0", "--keepalive", "30ms", "--dead-timeout", "90ms",
 	}
 	clientDone := make(chan error, 1)

@@ -2423,7 +2423,7 @@ func TestDialAuthRoundTrip(t *testing.T) {
 	go func() {
 		dialDone <- runContext(ctx, []string{
 			"dial", "--addr", addr,
-			"--client-id", alice.id, "--identity-file", alice.seedPath,
+			"--client-id", alice.id, "--identity-file", alice.seedPath, "--insecure-unpinned",
 		}, strings.NewReader(payload), stdout, stderr)
 	}()
 
@@ -3395,7 +3395,7 @@ func runDialV2(ctx context.Context, addr string, id testIdentity, extra []string
 	done := make(chan error, 1)
 	args := append([]string{
 		"dial", "--addr", addr,
-		"--client-id", id.id, "--identity-file", id.seedPath,
+		"--client-id", id.id, "--identity-file", id.seedPath, "--insecure-unpinned",
 	}, extra...)
 	go func() {
 		done <- runContext(ctx, args, blockingReader{done: make(chan struct{})}, io.Discard, stderr)
@@ -4292,7 +4292,7 @@ func TestDialAuthCancellation(t *testing.T) {
 	start := time.Now()
 	done := make(chan sessionOutcome, 1)
 	go func() {
-		done <- dialAuthSession(loop, nil, false, alice.seed, nil, ctx, addr, nil,
+		done <- dialAuthSession(loop, nil, false, alice.seed, nil, nil, ctx, addr, nil,
 			5*time.Second, "aesgcm", "tcp", 1400, 0, 0, "alice", 0,
 			&tunFlags{}, &lifecycleFlags{}, strings.NewReader(""), io.Discard, io.Discard)
 	}()

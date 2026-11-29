@@ -56,3 +56,53 @@ func interruptOnContext(ctx context.Context, c net.Conn) (stop func()) {
 		}
 	}
 }
+
+// transportCloser is the force-close half of a session transport
+// (*tunnel.Conn.CloseTransport): it releases every pump and a handshake parked
+// on the stream without waiting for the peer.
+type transportCloser interface {
+	CloseTransport() error
+}
+
+// closeTransportOnContext binds ctx's cancellation to one session's transport:
+// when ctx is cancelled the transport is force-closed, which releases a
+// handshake or a pump blocked on it, so a signal ends the session promptly.
+//
+// The returned stop retires the watcher, and every caller that starts one per
+// session defers it. That is the point of the function: a bare
+// `go func() { <-ctx.Done(); close() }()` stays parked for the life of the
+// process, because a reconnect loop's process context is cancelled only when
+// the process ends — so each attempt leaked one goroutine, unbounded by the
+// attempt budget. Binding the watcher to the session that owns the transport
+// makes its lifetime the session's. If ctx is already cancelled the transport
+// is closed before returning.
+func closeTransportOnContext(ctx context.Context, c transportCloser) (stop func()) {
+	select {
+	case <-ctx.Done():
+		_ = c.CloseTransport()
+		return func() {}
+	default:
+	}
+	done := make(chan struct{})
+	go func() {
+		select {
+		case <-ctx.Done():
+			// Give stop a chance to win first: once the session has ended, its
+			// transport is already closed by the session's own teardown, and a
+			// late force-close is at best redundant.
+			select {
+			case <-done:
+			default:
+				_ = c.CloseTransport()
+			}
+		case <-done:
+		}
+	}()
+	var once bool
+	return func() {
+		if !once {
+			once = true
+			close(done)
+		}
+	}
+}

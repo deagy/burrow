@@ -658,7 +658,7 @@ func TestStdioDialExitClasses(t *testing.T) {
 			stdioExitServer(t, ctx, addr, clients, sk, endCmd)
 
 			args := []string{"dial", "--addr", addr, "--net", "tcp",
-				"--client-id", "alice", "--identity-file", alice.seedPath}
+				"--client-id", "alice", "--identity-file", alice.seedPath, "--insecure-unpinned"}
 			if tc.lifecycle {
 				// The peer answers nothing, so the liveness clock — not the
 				// signal — ends the session.
@@ -883,7 +883,7 @@ func TestStdioDialLifecycleFailureAfterPeerHalfClose(t *testing.T) {
 	stdioExitServer(t, ctx, addr, clients, sk, endCmd)
 
 	args := []string{"dial", "--addr", addr, "--net", "tcp",
-		"--client-id", "alice", "--identity-file", alice.seedPath,
+		"--client-id", "alice", "--identity-file", alice.seedPath, "--insecure-unpinned",
 		"--keepalive", "60ms", "--dead-timeout", "500ms"}
 	stderr := &safeBuffer{}
 	done := make(chan error, 1)

@@ -1071,11 +1071,12 @@ func upClientSession(loop *reconnectLoop, ctx context.Context, cc *clientConf, e
 	c.SetWriteTimeout(cc.shared.writeTimeout)
 
 	// Start the cancellation path before Handshake so a signal can
-	// force-close the transport and unblock a stuck handshake.
-	go func() {
-		<-ctx.Done()
-		_ = c.CloseTransport()
-	}()
+	// force-close the transport and unblock a stuck handshake. stop is deferred
+	// with this session's own teardown so the watcher ends with the session:
+	// a reconnect loop's process context is not cancelled between attempts, so
+	// a watcher that only watches ctx leaks one goroutine per attempt.
+	stopCancel := closeTransportOnContext(ctx, c)
+	defer stopCancel()
 
 	if len(pool) > 0 {
 		selected := ""

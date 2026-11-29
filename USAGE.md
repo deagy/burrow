@@ -112,7 +112,7 @@ Both sides need the same policy and the same seed. `serve` listens, `dial` conne
 | `otp` | XOR with a continuous role-aware pad | 0 | yes |
 | `aesgcm` | AES-256-GCM, random 12-byte nonce per frame | 28 | yes |
 
-`--policy` selects the cipher; the default is `otp`. `aesgcm` is the only CNSA 2.0 profile. `otp` and `plain` are not. The opcode byte is authenticated under `aesgcm`; under `plain` and `otp` it is cleartext.
+`--policy` selects the cipher; the default is `aesgcm`, on the one-shot stdio path as well as on authenticated sessions. `aesgcm` is the only CNSA 2.0 profile. `otp` and `plain` are not. The opcode byte is authenticated under `aesgcm`; under `plain` and `otp` it is cleartext. On the one-shot path an explicit `--policy otp` warns at startup: a static seed means the same keystream pad on every run against that seed, so the seed file is single-use per pad — derive a fresh seed per session with `burrow seed-source`.
 
 `--mtu N` caps plaintext per frame. `0` means no explicit cap (`io.Copy` chunking). A positive value is validated against `MaxFrame` minus the cipher overhead.
 
@@ -225,8 +225,8 @@ The two planes differ in what they authenticate, and there is no middle ground. 
 | `--server-key-file PATH` | — | 32-byte Ed25519 server identity seed; required for `serve --daemon` |
 | `--client-id ID` | — | client identity; required for an authenticated `dial` |
 | `--identity-file PATH` | — | 32-byte Ed25519 private seed; required for an authenticated `dial` |
-| `--server-key PATH` | — | pinned server identity public key; optional for an authenticated `dial`, required by an authenticated `dial --tun` (or pass `--insecure-unpinned`) |
-| `--insecure-unpinned` | off | allow an authenticated `--tun` dial without `--server-key`, trusting an unauthenticated server identity on the path |
+| `--server-key PATH` | — | pinned server identity public key; required for an authenticated `dial`, stdio or `--tun` (or pass `--insecure-unpinned`) |
+| `--insecure-unpinned` | off | allow an authenticated dial without `--server-key`, trusting an unauthenticated server identity on the path |
 | `--reconnect N` | `0` | after a failure end, establish up to N fresh sessions with 1s..30s jittered backoff; `0` ends the process on the first failure. Flag path: `dial` (authenticated) only; the conf path is `up` ([Bounded reconnect](#bounded-reconnect)) |
 
 Rules (each is a validator in `runTunnel`, run before any network I/O). The quoted text below is the validator's message; these errors carry the `burrow: ` prefix inside themselves, so the terminal line reads `burrow: burrow: <message>`:
@@ -282,8 +282,9 @@ The daemon supplies the seed on every authenticated path: `serve --daemon` requi
 Pin semantics on the client:
 
 - **Pinned** (`dial --server-key /etc/burrow/server.pub`, or `ServerKey` in the conf — required there, so the conf path is always pinned): the presented key must equal the pinned key and the signature must verify against it. A different key with a valid signature is still a mismatch: the client exits with `auth: server identity mismatch: pinned <fp>, presented <fp>` before the tunnel handshake. Every session logs `server identity=verified fingerprint=<hex>`. There is no TOFU and no known-hosts file.
-- **Unpinned** (`dial` without `--server-key`): the client only checks that the signature is valid for the key *presented* — self-consistency. A MITM with its own identity key terminates the session and the client cannot tell. Each session logs `server identity=unpinned fingerprint=<hex>` so an operator can notice; that log line is the whole detection affordance, not an authentication guarantee.
-- **Pinned where it matters most** (`dial --tun`): a packet-plane client lets the server assign its addresses and carries all of its traffic, so an unpinned `--tun` dial is refused at dial time — `burrow: --tun requires a pinned server identity: pass --server-key PATH, or --insecure-unpinned to dial without a pin`. The stdio dial path stays unpinned-when-unpinned exactly as before; `--insecure-unpinned` restores the old behavior for a `--tun` dial knowingly.
+- **Unpinned** (`dial --insecure-unpinned`): the client only checks that the signature is valid for the key *presented* — self-consistency. A MITM with its own identity key terminates the session and the client cannot tell. Each session logs `server identity=unpinned fingerprint=<hex>` so an operator can notice; that log line is the whole detection affordance, not an authentication guarantee.
+- **Required for every authenticated dial**: an unpinned authenticated dial — stdio or `--tun` — is refused at dial time — `burrow: an authenticated dial requires a pinned server identity: pass --server-key PATH, or --insecure-unpinned to dial without a pin`. The packet plane was the original reason (a stranger assigns the client's addresses and carries all of its traffic), but an unpinned stdio session is just as exposed: every byte goes to whoever answered. `--insecure-unpinned` opts out knowingly.
+- **Reconnect keeps the first pin**: within one client process the first session's server fingerprint is the pin for every later attempt. A reconnect attempt that presents a different fingerprint ends the client with `burrow: server identity changed between sessions: first session saw <fp>, this attempt presented <fp>` (exit 1) instead of tunnelling onto a different machine. With `--server-key` this can only fire on a key-file swap mid-run; with `--insecure-unpinned` it is the trust-on-first-use bound that pins an otherwise unpinned process.
 
 To check a fingerprint out of band, compare the daemon's startup line `daemon server-key fingerprint=<hex>` with the pin file on the client — `sha384sum /etc/burrow/server.pub` prints the same hex, because the fingerprint is the SHA-384 of the raw 32-byte public key. A mismatch means the client pins a different key than the daemon serves.
 
@@ -352,7 +353,7 @@ Create each client identity with `burrow identity-keygen` as in [Client identity
 Rules:
 
 - `serve --tun` requires `--daemon`, `--client-key-file`, and `--server-key-file`.
-- `dial --tun` requires a pinned server identity: `--server-key` (or `ServerKey` on the conf path, which is required there), or `--insecure-unpinned` to opt out (see [Server identity](#server-identity)).
+- Every authenticated `dial` requires a pinned server identity, stdio or `--tun`: `--server-key` (or `ServerKey` on the conf path, which is required there), or `--insecure-unpinned` to opt out (see [Server identity](#server-identity)).
 - `--up-cmd`, `--down-cmd`, and `--tun-queue` without `--tun` are errors. An empty hook string counts as unset.
 - A server started with `--tun` accepts only packet-mode clients. A server started without `--tun` accepts only stdio clients. A mismatch is rejected and the daemon keeps serving.
 - `--mtu` is validated against `MaxFrame` minus the cipher overhead minus 2 (the packet length prefix) once the session cipher exists.
@@ -1195,7 +1196,8 @@ material, err := kme.FetchKey(ctx, keyID)
 | `status: daemon sent an unreadable document` / `status: daemon response too large` | something other than a burrow daemon answered that path (a stray `socat`/`nc` listener, a recycled socket), or the answer passed the 4 MiB read cap |
 | `status socket path exists and is not a socket: <path>` at daemon startup | the configured path is an object burrow does not own — a regular file, a directory, a FIFO. Unlike a stale *socket* file it is never removed automatically. Clear the path, or point `--status-socket`/`[Daemon].StatusSocket` at another one |
 | `burrow: --daemon requires --auth-timeout > 0: a zero timeout removes the only bound on pre-auth handshakes (stdio serve/dial still allow 0)` | a daemon with no pre-auth timer lets a handshake flood sit forever. Give `--auth-timeout` a positive duration (the default is 10 s); `0` remains valid on the one-shot stdio paths |
-| `burrow: --tun requires a pinned server identity: pass --server-key PATH, or --insecure-unpinned to dial without a pin` | a `--tun` dial without a pin lets anyone on the path assign your addresses and see all your traffic. Point `--server-key` at the daemon's `server.pub`, or pass `--insecure-unpinned` deliberately |
+| `burrow: an authenticated dial requires a pinned server identity: pass --server-key PATH, or --insecure-unpinned to dial without a pin` | an unpinned authenticated dial lets anyone on the path pose as the server — assign your addresses, see all your traffic. Point `--server-key` at the daemon's `server.pub`, or pass `--insecure-unpinned` deliberately |
+| `burrow: server identity changed between sessions: first session saw <fp>, this attempt presented <fp>` | a reconnect attempt reached a server with a different identity than the one the first session verified (key swapped on the endpoint, or an attacker on an `--insecure-unpinned` path). The client refuses to reconnect onto it; verify the endpoint's current fingerprint out of band, then restart |
 | `burrow: conf ...: mode ... owned by uid ..., writable outside root; refusing to run root hooks` | running as root, you are about to run `UpCmd`/`DownCmd` from a conf someone other than root could rewrite. Chown the conf to root and drop group/other write bits (or move the hooks), see [Running as root](#running-as-root-conf-and-secret-governance) |
 | `burrow: --reconnect requires an authenticated session` | `--reconnect` on a one-shot stdio `dial` (no `--client-id`/`--identity-file`): there is no authenticated session to reconnect. Add the auth flags or drop the flag — the legacy stdio path never reconnects |
 | `burrow: --reconnect requires a client role (dial with auth, or up with a [Server] conf)` | `--reconnect` given to `up` with a `[Daemon]` conf: the listening side is reconnected to, it never reconnects. Drop the flag; a `[Tunnel] Reconnect` key in a `[Daemon]` conf is refused for the same reason — `conf: ...: [Tunnel] Reconnect is a client key; the listening side never reconnects` |

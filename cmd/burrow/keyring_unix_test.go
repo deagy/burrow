@@ -113,7 +113,7 @@ func TestKeyRingReloadEvictsClientProcess(t *testing.T) {
 	go func() {
 		clientDone <- runContext(dialCtx,
 			[]string{"dial", "--addr", addr, "--net", "tcp",
-				"--client-id", "alice", "--identity-file", alice.seedPath},
+				"--client-id", "alice", "--identity-file", alice.seedPath, "--insecure-unpinned"},
 			daemonStdin(dialCtx), cstdout, cstderr)
 	}()
 	waitFor(t, 5*time.Second, "the dial line", func() bool {

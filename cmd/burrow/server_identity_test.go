@@ -217,7 +217,7 @@ func TestServerIdentityUnpinned(t *testing.T) {
 	cdone := make(chan error, 1)
 	go func() {
 		cdone <- runContext(ctx, []string{"dial", "--addr", addr, "--net", "tcp",
-			"--client-id", "alice", "--identity-file", alice.seedPath},
+			"--client-id", "alice", "--identity-file", alice.seedPath, "--insecure-unpinned"},
 			strings.NewReader("never-read"), io.Discard, cstderr)
 	}()
 	waitFor(t, 5*time.Second, "the unpinned identity line", func() bool {
@@ -323,7 +323,7 @@ func TestServerIdentityUnpinnedAcceptsAttacker(t *testing.T) {
 	cdone := make(chan error, 1)
 	go func() {
 		cdone <- runContext(ctx, []string{"dial", "--addr", addr, "--net", "tcp",
-			"--client-id", "alice", "--identity-file", alice.seedPath},
+			"--client-id", "alice", "--identity-file", alice.seedPath, "--insecure-unpinned"},
 			strings.NewReader("never-read"), io.Discard, cstderr)
 	}()
 	waitFor(t, 5*time.Second, "the unpinned attacker identity line", func() bool {

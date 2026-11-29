@@ -9,10 +9,10 @@ import (
 	"time"
 )
 
-// dial_pin_test.go pins the server-identity pin requirement: an authenticated --tun dial without a server
-// identity pin is refused with a named error and a hint, --insecure-unpinned
-// restores the prior unpinned behavior (byte-identical identity line), and the
-// stdio dial path (with or without --tun absent) is unchanged.
+// dial_pin_test.go pins the server-identity pin requirement: every authenticated
+// dial — stdio or --tun — without a server identity pin is refused with a named
+// error and a hint, and --insecure-unpinned restores the prior unpinned
+// behavior (byte-identical identity line).
 
 // TestDialTunRequiresPin pins the refusal: --tun with no --server-key fails
 // before any connection, naming the flag, the missing pin, and the opt-out.
@@ -28,7 +28,7 @@ func TestDialTunRequiresPin(t *testing.T) {
 		t.Fatal("an unpinned --tun dial was accepted")
 	}
 	msg := err.Error()
-	for _, want := range []string{"--tun requires a pinned server identity", "--server-key", "--insecure-unpinned"} {
+	for _, want := range []string{"an authenticated dial requires a pinned server identity", "--server-key", "--insecure-unpinned"} {
 		if !strings.Contains(msg, want) {
 			t.Errorf("refusal missing %q: %v", want, err)
 		}
@@ -81,10 +81,10 @@ func TestDialTunPinnedProceeds(t *testing.T) {
 	}
 }
 
-// TestStdioDialUnpinnedUnchanged pins that the stdio authenticated dial (no
-// --tun) is unaffected: it proceeds to connect unpinned exactly as
-// before.
-func TestStdioDialUnpinnedUnchanged(t *testing.T) {
+// TestStdioDialRequiresPin pins that the pin requirement covers the stdio
+// authenticated dial too: no --server-key and no --insecure-unpinned is refused
+// before any connection, with the same named error as the --tun shape.
+func TestStdioDialRequiresPin(t *testing.T) {
 	dir := t.TempDir()
 	alice := makeTestIdentity(t, dir, "alice")
 	addr := reserveAddr(t, teardownRevocationPortBase)
@@ -93,13 +93,50 @@ func TestStdioDialUnpinnedUnchanged(t *testing.T) {
 		"--client-id", "alice", "--identity-file", alice.seedPath},
 		strings.NewReader(""), &safeBuffer{}, &safeBuffer{})
 	if err == nil {
-		t.Fatal("expected the dial to fail at the dead socket")
+		t.Fatal("an unpinned stdio dial was accepted")
 	}
-	if strings.Contains(err.Error(), "pinned server identity") {
-		t.Errorf("the stdio dial was newly refused by the pin requirement: %v", err)
+	msg := err.Error()
+	for _, want := range []string{"an authenticated dial requires a pinned server identity", "--server-key", "--insecure-unpinned"} {
+		if !strings.Contains(msg, want) {
+			t.Errorf("refusal missing %q: %v", want, err)
+		}
 	}
-	if !strings.Contains(err.Error(), "connection refused") {
-		t.Errorf("dial did not reach the connect stage as expected: %v", err)
+	if strings.Contains(msg, "connection refused") {
+		t.Errorf("the refusal happened after connecting, not before: %v", err)
+	}
+}
+
+// TestStdioDialUnpinnedProceeds pins the two ways a stdio authenticated dial
+// still proceeds unpinned-or-pinned past the gate: --insecure-unpinned and a
+// real --server-key both reach the (dead) socket instead of the pin check.
+func TestStdioDialUnpinnedProceeds(t *testing.T) {
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	sk := makeTestServerKey(t, dir)
+
+	for _, tc := range []struct {
+		name string
+		args []string
+	}{
+		{"insecure-unpinned", []string{"--insecure-unpinned"}},
+		{"pinned", []string{"--server-key", sk.pubPath}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			addr := reserveAddr(t, teardownRevocationPortBase)
+			args := append([]string{"dial", "--addr", addr, "--net", "tcp",
+				"--client-id", "alice", "--identity-file", alice.seedPath}, tc.args...)
+			err := runContext(context.Background(), args,
+				strings.NewReader(""), &safeBuffer{}, &safeBuffer{})
+			if err == nil {
+				t.Fatal("expected the dial to fail at the dead socket")
+			}
+			if strings.Contains(err.Error(), "pinned server identity") {
+				t.Errorf("%s was not honored: %v", tc.name, err)
+			}
+			if !strings.Contains(err.Error(), "connection refused") {
+				t.Errorf("dial did not reach the connect stage as expected: %v", err)
+			}
+		})
 	}
 }
 

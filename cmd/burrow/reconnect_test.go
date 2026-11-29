@@ -806,7 +806,7 @@ func TestReconnectCLI(t *testing.T) {
 		{
 			name: "authenticated dial inside the bound is accepted",
 			args: []string{"dial", "--addr", "127.0.0.1:1", "--dial-timeout", "1s",
-				"--client-id", "alice", "--identity-file", identity, "--reconnect", "5"},
+				"--client-id", "alice", "--identity-file", identity, "--reconnect", "5", "--insecure-unpinned"},
 			accepted:   true,
 			reconnects: true,
 			// The run gets all the way to the socket and fails there, which is
@@ -1090,7 +1090,7 @@ func TestRekeyFailureIsTerminal(t *testing.T) {
 	rekeyFatalPeer(t, ctx, addr, clients, sk, endCmd, &rekeyFrames)
 
 	args := []string{"dial", "--addr", addr, "--net", "tcp",
-		"--client-id", "alice", "--identity-file", alice.seedPath,
+		"--client-id", "alice", "--identity-file", alice.seedPath, "--insecure-unpinned",
 		// Rekey fast; keep the liveness bound far outside the test window so the
 		// rekey failure is the only cause that can end this session.
 		"--rekey", "50ms", "--keepalive", "100ms", "--dead-timeout", "30s"}
@@ -1183,6 +1183,13 @@ type respawnServer struct {
 	readUp     bool   // stdio: drain and record each session's up-direction bytes
 	countRekey bool   // stdio: raw-drain and count REKEY frames instead
 
+	// switchAt/sk2 let one server present a DIFFERENT identity from session
+	// switchAt onward, so a reconnect test can reach the same address and meet
+	// a different server identity. Chosen by the atomic session index, so
+	// there is no data race on the swap.
+	switchAt int // 0: never switch
+	sk2      testServerKey
+
 	sessions atomic.Int64 // accepted and established session indexes
 	ready    atomic.Int64 // sessions whose handshake (and record) is done
 	consumed atomic.Int64 // test-side: sessions already commanded to die
@@ -1232,8 +1239,12 @@ func (s *respawnServer) session(nc net.Conn) {
 		_ = nc.Close()
 		return
 	}
+	sk := s.sk
+	if s.switchAt > 0 && n >= s.switchAt && len(s.sk2.seed) == ed25519.SeedSize {
+		sk = s.sk2
+	}
 	sess, err := auth.ServerEstablish(s.ctx, nc, auth.ServerConfig{
-		KeyRing: keyRing, Timeout: 5 * time.Second, ServerPrivateKeySeed: s.sk.seed, Plane: s.plane,
+		KeyRing: keyRing, Timeout: 5 * time.Second, ServerPrivateKeySeed: sk.seed, Plane: s.plane,
 	})
 	if err != nil {
 		_ = nc.Close() // the admission refusal the "rejected" trigger row reads
@@ -1395,7 +1406,7 @@ func TestStdioTruncateReconnectThenCleanEOF(t *testing.T) {
 	done := make(chan error, 1)
 	go func() {
 		done <- runContext(ctx, []string{"dial", "--addr", addr, "--net", "tcp",
-			"--client-id", "alice", "--identity-file", alice.seedPath,
+			"--client-id", "alice", "--identity-file", alice.seedPath, "--insecure-unpinned",
 			"--keepalive", "60ms", "--dead-timeout", "30s", "--reconnect", "3"},
 			stdin, stdout, stderr)
 	}()
@@ -1495,7 +1506,7 @@ func TestRekeyFailureReconnects(t *testing.T) {
 	done := make(chan error, 1)
 	go func() {
 		done <- runContext(ctx, []string{"dial", "--addr", addr, "--net", "tcp",
-			"--client-id", "alice", "--identity-file", alice.seedPath,
+			"--client-id", "alice", "--identity-file", alice.seedPath, "--insecure-unpinned",
 			// Rekey fast; the liveness bound is outside the test window so the
 			// rekey failure is the only cause that can end a session.
 			"--rekey", "50ms", "--keepalive", "100ms", "--dead-timeout", "30s", "--reconnect", "3"},
@@ -1602,7 +1613,7 @@ func TestAuthRefusalIsLoggedAndRetried(t *testing.T) {
 
 	stderr := &safeBuffer{}
 	err := runContext(ctx, []string{"dial", "--addr", addr, "--net", "tcp",
-		"--client-id", "bob", "--identity-file", alice.seedPath, "--reconnect", "2"},
+		"--client-id", "bob", "--identity-file", alice.seedPath, "--reconnect", "2", "--insecure-unpinned"},
 		blockingReader{done: make(chan struct{})}, io.Discard, stderr)
 	if err == nil || exitCode(err) != 1 {
 		t.Fatalf("exit = %v, want non-zero (exit 1) after exhausting refusals\n%s", err, stderr.String())
@@ -1694,7 +1705,7 @@ func TestFirstDialFailureIsRetried(t *testing.T) {
 	done := make(chan error, 1)
 	go func() {
 		done <- runContext(ctx, []string{"dial", "--addr", addr, "--net", "tcp",
-			"--client-id", "alice", "--identity-file", alice.seedPath, "--reconnect", "6"},
+			"--client-id", "alice", "--identity-file", alice.seedPath, "--reconnect", "6", "--insecure-unpinned"},
 			blockingReader{done: make(chan struct{})}, io.Discard, stderr)
 	}()
 
@@ -1765,7 +1776,7 @@ func TestExhaustionPinsLastFailure(t *testing.T) {
 
 	stderr := &safeBuffer{}
 	err := runContext(ctx, []string{"dial", "--addr", addr, "--net", "tcp",
-		"--client-id", "alice", "--identity-file", alice.seedPath,
+		"--client-id", "alice", "--identity-file", alice.seedPath, "--insecure-unpinned",
 		"--keepalive", "60ms", "--dead-timeout", "30s", "--reconnect", "2"},
 		blockingReader{done: make(chan struct{})}, io.Discard, stderr)
 	if err == nil || exitCode(err) != 1 {

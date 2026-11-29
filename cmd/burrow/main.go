@@ -289,12 +289,13 @@ type authFlags struct {
 	// required with --daemon).
 	serverKeyFile string
 	// serverKey is the dial side's pinned server identity public key path
-	// (--server-key, optional on the flag path).
+	// (--server-key, required for an authenticated dial unless
+	// --insecure-unpinned is set).
 	serverKey string
-	// insecureUnpinned opts an authenticated --tun dial out of the pin
-	// requirement (--insecure-unpinned). Without it, --tun without --server-key
-	// is refused; with it the dial runs unpinned exactly as it did before the
-	// pin existed.
+	// insecureUnpinned opts an authenticated dial out of the pin requirement
+	// (--insecure-unpinned). Without it, an authenticated dial without
+	// --server-key is refused; with it the dial runs unpinned exactly as it did
+	// before the pin was required.
 	insecureUnpinned bool
 }
 
@@ -335,11 +336,14 @@ PQC half of the seed source needs.
 With --daemon, serve authenticates every client with an Ed25519 identity and
 derives a fresh per-session seed from an ML-KEM-1024 exchange. A daemon requires
 --client-key-file and --server-key-file; a dial that authenticates passes
---client-id and --identity-file. Authenticated sessions default to the aesgcm
-policy, and otp/plain need --experimental. A legacy seed (--seed, --seed-file,
-or SEED_ENV) is rejected with authenticated sessions because the session seed
-comes from the exchange. Without --daemon, serve and dial stay one-shot stdio
-tunnels built from the shared legacy seed.
+--client-id and --identity-file, and must pin the server identity with
+--server-key (or say --insecure-unpinned to accept an unauthenticated identity).
+Sessions default to the aesgcm policy, and otp/plain need --experimental. A
+legacy seed (--seed, --seed-file, or SEED_ENV) is rejected with authenticated
+sessions because the session seed comes from the exchange. Without --daemon,
+serve and dial stay one-shot stdio tunnels built from the shared legacy seed;
+their default policy is aesgcm, and an explicit otp warns that the seed file is
+single-use per pad.
 
 Examples:
   burrow serve --addr 127.0.0.1:9000 --policy aesgcm --seed-file seed.bin
@@ -348,7 +352,7 @@ Examples:
   burrow serve --daemon --addr 127.0.0.1:9000 --max-clients 32 --shutdown-timeout 30s --client-key-file clients.json --server-key-file server.key
   burrow serve --daemon --addr 127.0.0.1:9000 --client-key-file clients.json --server-key-file server.key --status-socket /run/burrow.sock
   burrow status /run/burrow.sock
-  burrow dial --addr 127.0.0.1:9000 --client-id alice --identity-file alice.key
+  burrow dial --addr 127.0.0.1:9000 --client-id alice --identity-file alice.key --server-key server.pub
   burrow seed-source --source hybrid --out seed.bin --evidence-file evidence.json
   burrow keygen --private-key-file server.private --public-key-file server.public
   burrow identity-keygen --id alice --out alice.key --public-key-file alice.pub
@@ -388,7 +392,7 @@ func newRootCommand(ctx context.Context, stdin io.Reader, stdout, stderr io.Writ
 	root.CompletionOptions.DisableDefaultCmd = true
 
 	fl := root.PersistentFlags()
-	fl.StringVar(&shared.policy, "policy", "otp", "encryption policy: plain, otp, or aesgcm")
+	fl.StringVar(&shared.policy, "policy", "aesgcm", "encryption policy: plain, otp, or aesgcm")
 	fl.StringVar(&shared.seedHex, "seed", "", "hex-encoded shared seed (legacy; prefer --seed-file or SEED_ENV)")
 	fl.StringVar(&shared.seedFile, "seed-file", "", "path to a file holding the raw shared seed (overrides --seed)")
 	fl.IntVar(&shared.mtu, "mtu", 0, "per-frame plaintext cap in bytes (0 = no explicit cap; io.Copy chunking)")
@@ -490,7 +494,12 @@ itself is not, so the timeout cannot tear down a live tunnel.
 An authenticated dial runs the identity exchange before the tunnel handshake.
 --client-id names the identity and --identity-file holds a 32-byte Ed25519
 private seed; giving either makes the dial authenticated and requires both.
-Legacy seed flags are rejected with an authenticated dial.`,
+An authenticated dial also pins the server identity: --server-key names the
+pinned public key, and a dial without it is refused unless --insecure-unpinned
+declares the path trusted. Within one process the first session's server
+identity fingerprint is the pin for every later attempt, so a reconnect that
+presents a different server ends the client instead of tunnelling onto a
+different machine. Legacy seed flags are rejected with an authenticated dial.`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			shared.policySet = cmd.Root().PersistentFlags().Changed("policy")
@@ -512,8 +521,8 @@ Legacy seed flags are rejected with an authenticated dial.`,
 	fl.StringVar(&ep.host, "host", "127.0.0.1", "host for the port pool")
 	fl.StringVar(&af.clientID, "client-id", "", "client identity for an authenticated dial (1..64 bytes; requires --identity-file)")
 	fl.StringVar(&af.identityFile, "identity-file", "", "path to a 32-byte Ed25519 private seed for an authenticated dial (requires --client-id)")
-	fl.StringVar(&af.serverKey, "server-key", "", "path to the pinned server identity public key (required with --tun; otherwise optional, and without it the session logs the fingerprint unpinned)")
-	fl.BoolVar(&af.insecureUnpinned, "insecure-unpinned", false, "allow an authenticated --tun dial without --server-key, trusting an unauthenticated server identity on the path")
+	fl.StringVar(&af.serverKey, "server-key", "", "path to the pinned server identity public key (required for an authenticated dial unless --insecure-unpinned; without a pin the session logs the fingerprint unpinned)")
+	fl.BoolVar(&af.insecureUnpinned, "insecure-unpinned", false, "allow an authenticated dial without --server-key, trusting an unauthenticated server identity on the path")
 	fl.StringVar(&tf.name, "tun", "", "client TUN device name; enables the packet plane (authenticated dial)")
 	fl.StringVar(&tf.upCmd, "up-cmd", "", "shell command run after the TUN opens and before traffic (needs --tun)")
 	fl.StringVar(&tf.downCmd, "down-cmd", "", "shell command run before the TUN closes (needs --tun)")
@@ -675,6 +684,14 @@ func runTunnel(ctx context.Context, mode string, shared *tunnelFlags, ep *endpoi
 				return fmt.Errorf("burrow: seed too short for %q policy (got %d bytes, need at least 32; derive a full-strength seed with \"burrow seed-source\")",
 					shared.policy, len(seed))
 			}
+		}
+		if shared.policySet && shared.policy == "otp" {
+			// A static seed with otp replays the SAME keystream pad on every run
+			// against that seed. The pad is one-time, so the seed file is
+			// single-use per pad: two sessions on one pad are two-time-pad on the
+			// same key material. The one-shot default moved to aesgcm for exactly
+			// this reason, so an explicit otp says out loud what it costs.
+			_, _ = fmt.Fprint(stderr, "warning: policy \"otp\" reuses the same keystream pad on every run against this seed; the seed file is single-use per pad: derive a fresh seed for each session (\"burrow seed-source\")\n")
 		}
 	}
 
