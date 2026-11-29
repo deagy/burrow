@@ -35,7 +35,7 @@ import (
 // existed, the 200 ms closeWriteTimeout only reached the EOF-frame write inside
 // writeControlEOF, and the parked Write held writeMu forever — so Close never
 // reached CloseTransport and the socket never died. Installing the write
-// deadline on the socket before waiting on writeMu, so the in-flight writer is
+// deadline on the socket before waiting on the send slot, so the in-flight writer is
 // released when the deadline expires and Close always proceeds to close the
 // transport.
 func TestCloseBoundedWithParkedWriter(t *testing.T) {
@@ -135,8 +135,8 @@ func TestCloseBoundedWithParkedWriter(t *testing.T) {
 	// window fills and a Write blocks inside the deadline-less socket write.
 	// With both buffers capped the ~tens-of-KB window fills INSIDE the
 	// first frame's socket write rather than mid-loop — the parked state is
-	// the same scenario the bounded close covers (writeMu held by a deadline-less parked
-	// Write; Close arms the socket deadline before waiting on writeMu), so
+	// the same scenario the bounded close covers (the send slot held by a deadline-less parked
+	// Write; Close arms the socket deadline before waiting on the send slot), so
 	// the park/elapsed/writeDone assertions exercise exactly the same path.
 	// The peer never reads, so the parked Write stays parked until the
 	// deadline releases it.
@@ -922,7 +922,7 @@ func admissionWriteRound(t *testing.T) {
 	}
 
 	// The responder went silent, so the test owns the pipe now: drain W's
-	// frame, which only goes out after the handshake released writeMu.
+	// frame, which only goes out after the handshake released the send slot.
 	go func() {
 		buf := make([]byte, 128)
 		for {
@@ -953,13 +953,6 @@ func waitHoldingHandshakeMu(t *testing.T, c *Conn) {
 		}
 		time.Sleep(time.Millisecond)
 	}
-}
-
-func dumpStacks(t *testing.T, msg string) {
-	t.Helper()
-	buf := make([]byte, 1<<20)
-	n := runtime.Stack(buf, true)
-	t.Fatalf("%s\n%s", msg, buf[:n])
 }
 
 // Tunnel-core hardening pins.
@@ -1038,19 +1031,6 @@ func sealRawFrame(op byte, body []byte) []byte {
 	return append(hdr[:], body...)
 }
 
-// waitLocked observes (with a bound, by sampling) that mu is held.
-func waitLocked(t *testing.T, mu *sync.Mutex, what string) {
-	t.Helper()
-	deadline := time.Now().Add(rawPeerWait)
-	for mu.TryLock() {
-		mu.Unlock()
-		if time.Now().After(deadline) {
-			dumpStacks(t, "nobody holds "+what)
-		}
-		time.Sleep(time.Millisecond)
-	}
-}
-
 // noDeadlinePipe forwards Read/Write/Close only: the Conn sees an
 // io.ReadWriter + io.Closer but NOT a net.Conn, so no socket deadline can
 // ever be installed on it (c.nc == nil). This is the transport class the
@@ -1095,13 +1075,43 @@ func wrappedPair(t *testing.T) (*Conn, *Conn) {
 // Close is bounded independently of the mutable write deadline
 // ---------------------------------------------------------------------------
 
+// wrappedPairUnhandshaken is wrappedPair without the handshake, for tests
+// that need a Conn parked INSIDE the handshake itself.
+func wrappedPairUnhandshaken(t *testing.T) (*Conn, *Conn) {
+	t.Helper()
+	l, r := net.Pipe()
+	seed := []byte("tunnel-suite-seed")
+	p := NewPolicy()
+	cl, err := p.MakeFor("aesgcm", seed, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cr, err := p.MakeFor("aesgcm", seed, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c1, err := NewConn(&noDeadlinePipe{ReadWriter: l, c: l}, cl, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c1.SetSeed(seed)
+	c2, err := NewConn(&noDeadlinePipe{ReadWriter: r, c: r}, cr, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c2.SetSeed(seed)
+	return c1, c2
+}
+
 func TestCloseBoundedIndependently(t *testing.T) {
-	// A transport whose writes CANNOT be deadline-broken: the wrapped pipe
-	// hides net.Conn from the Conn (c.nc == nil), so the socket write
-	// deadline has no purchase — exactly the case the independent close
-	// watchdog exists for. A writer parked inside the synchronous pipe
-	// holds writeMu; Close must still finish on its own clock and physically
-	// close.
+	// Phase A — a writer parked on a transport whose writes CANNOT be
+	// deadline-broken: the wrapped pipe hides net.Conn from the Conn
+	// (c.nc == nil), so the socket write deadline has no purchase. The
+	// send-slot wait inside the graceful close is selectable on its own
+	// clock, so CloseWrite gives up at closeWriteTimeout even though the
+	// parked writer holds the send path forever; Close then classifies the
+	// busy send path as a deadline, physically closes, and the physical
+	// close releases the parked writer.
 	c1, c2 := wrappedPair(t)
 	// A long mutable write deadline must not stretch the close bound.
 	c1.SetWriteTimeout(30 * time.Second)
@@ -1111,7 +1121,7 @@ func TestCloseBoundedIndependently(t *testing.T) {
 		_, err := c1.Write(bytes.Repeat([]byte("x"), 1<<20)) // nobody reads: parks
 		parked <- err
 	}()
-	waitLocked(t, &c1.writeMu, "Write")
+	waitSendSlotHeld(t, c1, "Write")
 
 	done := make(chan error, 1)
 	start := time.Now()
@@ -1119,14 +1129,14 @@ func TestCloseBoundedIndependently(t *testing.T) {
 
 	select {
 	case err := <-done:
-		if elapsed := time.Since(start); elapsed > closeGraceTimeout+500*time.Millisecond {
-			t.Fatalf("Close took %s, want <= %s+slack", elapsed, closeGraceTimeout)
+		if elapsed := time.Since(start); elapsed > closeWriteTimeout+time.Second {
+			t.Fatalf("Close took %s, want <= %s+slack behind a parked writer", elapsed, closeWriteTimeout)
 		}
-		if !errors.Is(err, errCloseGraceTimeout) {
-			t.Fatalf("abandoned graceful close returned %v, want errCloseGraceTimeout", err)
+		if !errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Fatalf("close behind parked writer returned %v, want the deadline-exceeded class", err)
 		}
-	case <-time.After(closeGraceTimeout + 2*time.Second):
-		dumpStacks(t, "Close outlived its independent bound")
+	case <-time.After(closeWriteTimeout + 3*time.Second):
+		dumpStacks(t, "Close outlived its own bound behind a parked writer")
 	}
 
 	// The physical close is the fallback that provably releases everything.
@@ -1151,6 +1161,41 @@ func TestCloseBoundedIndependently(t *testing.T) {
 	// The peer half is untouched by this test's assertions beyond the socket
 	// dying: pump it so nothing leaks a parked pipe write into -race teardown.
 	_ = c2.CloseTransport()
+
+	// Phase B — the case the independent watchdog still exists for: a
+	// Handshake parked on a deadline-blind READ holds handshakeMu, and the
+	// graceful close parks on its admission handoff before the send slot
+	// wait can even begin. Nothing on the send path can free it, so only
+	// closeGraceTimeout releases Close — via CloseTransport.
+	h1, h2 := wrappedPairUnhandshaken(t)
+	hs := make(chan error, 1)
+	go func() { hs <- h1.Handshake() }()
+	waitSendSlotHeld(t, h1, "Handshake")
+
+	doneB := make(chan error, 1)
+	startB := time.Now()
+	go func() { doneB <- h1.Close() }()
+
+	select {
+	case err := <-doneB:
+		if elapsed := time.Since(startB); elapsed > closeGraceTimeout+500*time.Millisecond {
+			t.Fatalf("Close took %s, want <= %s+slack", elapsed, closeGraceTimeout)
+		}
+		if !errors.Is(err, errCloseGraceTimeout) {
+			t.Fatalf("abandoned graceful close returned %v, want errCloseGraceTimeout", err)
+		}
+	case <-time.After(closeGraceTimeout + 2*time.Second):
+		dumpStacks(t, "Close outlived its independent bound")
+	}
+	select {
+	case err := <-hs:
+		if err == nil {
+			t.Fatal("Handshake returned nil after the transport was force-closed")
+		}
+	case <-time.After(rawPeerWait):
+		dumpStacks(t, "force-close did not release the parked handshake")
+	}
+	_ = h2.CloseTransport()
 }
 
 // ---------------------------------------------------------------------------
@@ -1372,7 +1417,7 @@ func TestProtocolDrainFailureIsTerminal(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// Every control writer admits BEFORE taking writeMu
+// Every control writer admits BEFORE taking the send slot
 // ---------------------------------------------------------------------------
 
 // TestControlAdmitsBeforeWriteMu reproduces the admission deadlock with the
@@ -1964,4 +2009,324 @@ func TestRekeyCommitSoak(t *testing.T) {
 	if ep := c2.KeyEpoch(); ep != completed {
 		t.Fatalf("peer epoch = %d, want %d", ep, completed)
 	}
+}
+
+// cappedTCPConnPair dials a real TCP pair with socket buffers capped the
+// suite's zero-window way: the listener caps SO_RCVBUF before bind so the
+// accepted socket inherits a small receive buffer (setting it after accept
+// does not shrink the buffer already allocated), and the dialed side caps
+// both of its buffers before the caller starts writing. A non-reading peer
+// then closes its window inside a single big frame instead of behind
+// megabytes of autotuned backlog. Setters are best-effort (the kernel
+// doubles and clamps); the effective sizes are logged for CI triage.
+func cappedTCPConnPair(t *testing.T) (client, peer net.Conn) {
+	t.Helper()
+	lc := net.ListenConfig{}
+	var lctrlErr error
+	lc.Control = func(_, _ string, c syscall.RawConn) error {
+		_ = c.Control(func(fd uintptr) {
+			lctrlErr = syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_RCVBUF, 8192)
+		})
+		return nil
+	}
+	addr := serveFreeAddress(t)
+	ln, err := lc.Listen(context.Background(), "tcp", addr)
+	if err != nil {
+		t.Fatalf("listen %s: %v", addr, err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+
+	acc := make(chan error, 1)
+	var pc net.Conn
+	go func() {
+		var aerr error
+		pc, aerr = ln.Accept()
+		acc <- aerr
+	}()
+	cl, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatalf("dial own listener: %v", err)
+	}
+	if err := <-acc; err != nil {
+		_ = cl.Close()
+		t.Fatalf("accept: %v", err)
+	}
+	if tc, ok := cl.(*net.TCPConn); ok {
+		_ = tc.SetWriteBuffer(8192)
+		_ = tc.SetReadBuffer(8192)
+	}
+	t.Cleanup(func() { _ = cl.Close() })
+	t.Cleanup(func() { _ = pc.Close() })
+
+	sockBufs := func(c net.Conn) (rcv, snd int) {
+		rcv, snd = -1, -1
+		tc, ok := c.(*net.TCPConn)
+		if !ok {
+			return
+		}
+		if raw, err := tc.SyscallConn(); err == nil {
+			_ = raw.Control(func(fd uintptr) {
+				if v, err := syscall.GetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_RCVBUF); err == nil {
+					rcv = v
+				}
+				if v, err := syscall.GetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_SNDBUF); err == nil {
+					snd = v
+				}
+			})
+		}
+		return
+	}
+	peerRcv, _ := sockBufs(pc)
+	clientRcv, clientSnd := sockBufs(cl)
+	t.Logf("socket buffers (effective, kernel-doubled, best-effort): peer rcvbuf=%d | client rcvbuf=%d sndbuf=%d | listener setsockopt err=%v",
+		peerRcv, clientRcv, clientSnd, lctrlErr)
+	return cl, pc
+}
+
+// parkZeroWindowWriter starts a goroutine writing 256 KiB frames until the
+// zero-window peer stops absorbing them, and proves the park happened: the
+// goroutine has not returned and the Conn's send slot is held. The caller
+// owns the returned channels.
+func parkZeroWindowWriter(t *testing.T, c *Conn) chan error {
+	t.Helper()
+	frame := make([]byte, 256<<10) // 256 KiB, well under maxFrame
+	writeDone := make(chan error, 1)
+	go func() {
+		for {
+			if _, err := c.Write(frame); err != nil {
+				writeDone <- err
+				return
+			}
+		}
+	}()
+	select {
+	case werr := <-writeDone:
+		t.Fatalf("writer finished before parking (err=%v): window did not fill", werr)
+	case <-time.After(300 * time.Millisecond):
+	}
+	waitSendSlotHeld(t, c, "zero-window Write")
+	return writeDone
+}
+
+// TestLivenessLoopTimesOutWithZeroWindowPeer is a red→green proof of the
+// bounded send path on a stalled peer with default timeouts. Over a real TCP
+// pair with both sockets' buffers capped, one data Write parks inside the
+// deadline-less socket write and holds the send path forever — the default
+// --write-timeout 0 state. The test then mirrors the CLI keepalive tick: Ping
+// with a tick deadline, then the liveness decision from last-received
+// activity. The loop must reach the state the daemon logs as
+// state=liveness-timeout within the dead timeout plus margin — every tick
+// returning inside its own deadline with the tick's context error — because
+// that is exactly what makes the dead check reachable. The exit class is the
+// existing one; this test pins only that the loop reaches it.
+//
+// Mutation: reverting the send-slot acquisition to a plain mutex Lock (the
+// pre-semaphore code) deadlocks this test — Ping joins the parked writer on
+// the mutex, the loop never ticks again, and the bounded -timeout is the only
+// thing that ends the run.
+func TestLivenessLoopTimesOutWithZeroWindowPeer(t *testing.T) {
+	client, peer := cappedTCPConnPair(t)
+
+	seed := []byte("tunnel-suite-seed")
+	p := NewPolicy()
+	cl, err := p.MakeFor("aesgcm", seed, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cr, err := p.MakeFor("aesgcm", seed, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c1, err := NewConn(client, cl, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c1.SetSeed(seed)
+	c2, err := NewConn(peer, cr, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c2.SetSeed(seed)
+	// The handshake runs while the capped sockets still have room — its
+	// exchange is a few hundred bytes per direction, far under the cap, so
+	// it completes without a reader. After it, c2 NEVER reads: that turns
+	// the peer into the zero window.
+	handshake(t, c1, c2)
+	defer func() { _ = c2.CloseTransport() }()
+
+	writeDone := parkZeroWindowWriter(t, c1)
+
+	// The keepalive tick + liveness decision, same order and same clock the
+	// daemon's loop uses.
+	const (
+		dead      = time.Second
+		tick      = 200 * time.Millisecond
+		tickSlack = time.Second
+	)
+	lastActivity := time.Now()
+	loopStart := time.Now()
+	var ticks int
+	var maxTick time.Duration
+	var lastErr error
+	for {
+		if time.Since(lastActivity) > dead {
+			break // the state the daemon logs as state=liveness-timeout
+		}
+		if time.Since(loopStart) > dead+5*time.Second {
+			dumpStacks(t, "liveness loop never reached the dead state: a tick never returned")
+		}
+		tctx, tcancel := context.WithTimeout(context.Background(), tick)
+		tStart := time.Now()
+		err := c1.Ping(tctx)
+		tcancel()
+		if el := time.Since(tStart); el > maxTick {
+			maxTick = el
+		}
+		ticks++
+		if err != nil {
+			lastErr = err
+		} else {
+			lastActivity = time.Now()
+		}
+	}
+	reached := time.Since(loopStart)
+	if ticks < 3 {
+		t.Fatalf("liveness loop ticked only %d times before declaring death: a tick must have wedged", ticks)
+	}
+	if !errors.Is(lastErr, context.DeadlineExceeded) {
+		t.Fatalf("last keepalive tick error = %v, want the tick's deadline error", lastErr)
+	}
+	if maxTick > tick+tickSlack {
+		t.Fatalf("a Ping tick took %s, want <= %s (tick bound + slack)", maxTick, tick+tickSlack)
+	}
+	if reached < dead {
+		t.Fatalf("dead state reached after %s, want >= %s (no frame was received)", reached, dead)
+	}
+	if reached > dead+3*time.Second {
+		t.Fatalf("dead state reached after %s, want <= %s + margin", reached, dead)
+	}
+	// The parked writer is untouched by the failed ticks.
+	select {
+	case werr := <-writeDone:
+		t.Fatalf("parked writer finished during the liveness loop (err=%v)", werr)
+	default:
+	}
+
+	// And Close still provably kills the session behind the parked writer:
+	// bounded, writer released by the physical close.
+	closeStart := time.Now()
+	_ = c1.Close()
+	if el := time.Since(closeStart); el > closeWriteTimeout*4+time.Second {
+		t.Fatalf("Close behind parked writer took %s, want <= %s", el, closeWriteTimeout*4+time.Second)
+	}
+	select {
+	case <-writeDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("parked writer not released after Close")
+	}
+}
+
+// TestCloseWriteBoundedBehindParkedWriter is a red→green proof for the two
+// deadline findings on the standalone EOF path.
+//
+// Phase A pins the bound: with default timeouts and a parked writer holding
+// the send path on a zero-window peer, a standalone CloseWrite must return
+// inside closeWriteTimeout with the deadline-exceeded class — never after a
+// hard 200 ms EOF arm that never runs, never forever. Under the pre-semaphore
+// mutex CloseWrite parked on the mutex behind the deadline-less writer and
+// this phase only ended on the -timeout panic.
+//
+// Phase B pins the ownership of the bound: once a write deadline is
+// configured it governs — CloseWrite waits and writes on the session's
+// deadline, NOT the internal closeWriteTimeout fallback, so a caller with a
+// slow-but-live peer gets its full deadline for the EOF frame.
+func TestCloseWriteBoundedBehindParkedWriter(t *testing.T) {
+	// Phase A — default timeouts: bounded by the closeWriteTimeout fallback.
+	client, peer := cappedTCPConnPair(t)
+	_ = peer // zero-window: never read
+	plain, err := NewPolicy().Make("plain", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c1, err := NewConn(client, plain, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeDone := parkZeroWindowWriter(t, c1)
+
+	cwDone := make(chan error, 1)
+	start := time.Now()
+	go func() { cwDone <- c1.CloseWrite() }()
+	select {
+	case err := <-cwDone:
+		elapsed := time.Since(start)
+		if elapsed < 50*time.Millisecond {
+			t.Fatalf("CloseWrite returned after %s: it did not wait on the send path at all", elapsed)
+		}
+		if elapsed > closeWriteTimeout*4+time.Second {
+			t.Fatalf("CloseWrite behind parked writer took %s, want <= %s", elapsed, closeWriteTimeout*4+time.Second)
+		}
+		if !errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Fatalf("CloseWrite behind parked writer = %v, want the deadline-exceeded class", err)
+		}
+	case <-time.After(closeWriteTimeout*4 + 2*time.Second):
+		dumpStacks(t, "CloseWrite never returned behind a parked writer")
+	}
+	// Standalone CloseWrite is bounded, not fatal: the transport is untouched
+	// and the writer is still parked.
+	select {
+	case werr := <-writeDone:
+		t.Fatalf("CloseWrite disturbed the parked writer (err=%v)", werr)
+	case <-time.After(300 * time.Millisecond):
+	}
+	_ = c1.CloseTransport()
+	select {
+	case <-writeDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("CloseTransport did not release the parked writer")
+	}
+
+	// Phase B — configured write deadline governs.
+	client2, peer2 := cappedTCPConnPair(t)
+	_ = peer2
+	c2, err := NewConn(client2, plain, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const wd = 1 * time.Second
+	c2.SetWriteTimeout(wd)
+	// A single big frame parks inside the write-deadline-bounded socket
+	// write; when the deadline breaks it, the writer exits and frees the
+	// send path, and CloseWrite's EOF flush then meets the full window of
+	// bytes the stalled peer will not absorb.
+	frame := make([]byte, 256<<10)
+	wDone := make(chan error, 1)
+	go func() {
+		_, err := c2.Write(frame)
+		wDone <- err
+	}()
+	waitSendSlotHeld(t, c2, "deadline-bounded Write")
+	time.Sleep(200 * time.Millisecond) // firmly inside the parked window
+
+	cwStart := time.Now()
+	err = c2.CloseWrite()
+	elapsed := time.Since(cwStart)
+	if !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("CloseWrite with write deadline = %v, want the deadline-exceeded class", err)
+	}
+	if elapsed < wd-300*time.Millisecond {
+		t.Fatalf("CloseWrite returned after %s with a %s write deadline: the internal close fallback cut the caller's deadline (phase B point)", elapsed, wd)
+	}
+	if elapsed > 2*wd+2*time.Second {
+		t.Fatalf("CloseWrite with write deadline took %s, want <= %s + margin", elapsed, 2*wd)
+	}
+	select {
+	case err := <-wDone:
+		if err == nil {
+			t.Fatal("zero-window Write returned nil; window never filled")
+		}
+	case <-time.After(2*wd + 2*time.Second):
+		dumpStacks(t, "write-deadline-bounded Write never released the send path")
+	}
+	_ = c2.CloseTransport()
 }

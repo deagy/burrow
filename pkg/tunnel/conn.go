@@ -2,6 +2,7 @@ package tunnel
 
 import (
 	"bufio"
+	"context"
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
@@ -68,27 +69,37 @@ const (
 	handshakeFail byte = 0x01
 )
 
-// closeWriteTimeout bounds the EOF-frame write so Close can't hang on a full
-// synchronous pipe (net.Pipe has no half-close). It only applies when the
-// underlying conn is a net.Conn.
+// closeWriteTimeout is the fallback bound on the EOF-frame half of the send
+// path when no write deadline is configured: standalone CloseWrite uses it
+// only while writeTimeout is unset, and Close's graceful half always uses it.
+// It bounds both the wait for the send slot and the EOF-frame write itself.
 const closeWriteTimeout = 200 * time.Millisecond
 
 // closeGraceTimeout bounds the WHOLE graceful half of Close — the EOF-frame
-// write and the wait for admission and writeMu — with an independent timer.
-// closeWriteTimeout only reaches the EOF-frame
-// syscall once writeMu is held and the transport has deadline support: a
-// writer already holding writeMu can overwrite the socket write deadline with
-// its own (possibly far longer) write timeout, and a Handshake parked on a
-// read ignores write deadlines entirely, so Close could otherwise wait on
-// state it does not control. When this timer fires, Close runs the physical
-// close anyway: the socket close releases every parked writer, reader, and
-// handshake, which is the guarantee Close exists to provide.
+// write and the wait for admission and the send slot — with an independent
+// timer. The socket deadline only reaches writers on transports with deadline
+// support: a writer holding the send slot can overwrite the socket write
+// deadline with its own (possibly far longer) write timeout before this one
+// lands, and a Handshake parked on a read ignores write deadlines entirely, so
+// Close could otherwise wait on state it does not control even though the
+// send-slot wait itself is selectable. When this timer fires, Close runs the
+// physical close anyway: the socket close releases every parked writer,
+// reader, and handshake, which is the guarantee Close exists to provide.
 const closeGraceTimeout = 2 * time.Second
 
 const (
 	// defaultHandshakeTimeout bounds Handshake on a net.Conn so a stuck peer
 	// cannot block the caller forever.
 	defaultHandshakeTimeout = 10 * time.Second
+	// defaultControlTimeout bounds a keepalive/rekey-ask control write when
+	// the caller supplied neither a ctx deadline nor a write deadline — the
+	// same reason Handshake has one. Without it, Ping with a session ctx that
+	// has no deadline would wait forever behind a parked writer on a stalled
+	// peer, and a CLI whose keepalive tick never returns never reaches its
+	// liveness check at all. It stays well under any dead-timeout the
+	// keepalive loop derives, so a dropped ping costs one keepalive round,
+	// not the session.
+	defaultControlTimeout = 10 * time.Second
 	// defaultDrainTimeout bounds oversized/malformed body drains on a net.Conn.
 	defaultDrainTimeout = 2 * time.Second
 	// handshakeInfo domain-separates the handshake MAC key from the data keys.
@@ -98,31 +109,32 @@ const (
 // Conn is an encrypted, framed connection over any io.ReadWriter.
 type Conn struct {
 	// handshakeMu serializes Handshake against data reads/writes. One order
-	// rules every lock on this Conn: handshakeMu, then readMu, then writeMu.
-	// Handshake takes all three in that order and holds the direction mutexes
-	// across the exchange, so no frame can interleave with the handshake's
-	// name/nonce/MAC fields. Read, Write, and CloseWrite acquire handshakeMu
-	// only briefly and ALWAYS BEFORE their direction mutex, so a data
-	// operation never holds a direction mutex while waiting for handshakeMu —
-	// the inversion that used to sit here (direction first, handshakeMu
-	// second) put a Read holding readMu against a Handshake holding
-	// handshakeMu, and that cycle is a permanent deadlock. Because
+	// rules every lock on this Conn: handshakeMu, then readMu, then the send
+	// slot. Handshake takes all three in that order and holds the direction
+	// locks across the exchange, so no frame can interleave with the
+	// handshake's name/nonce/MAC fields. Read, Write, and CloseWrite acquire
+	// handshakeMu only briefly and ALWAYS BEFORE their direction lock, so a
+	// data operation never holds a direction lock while waiting for
+	// handshakeMu — the inversion that used to sit here (direction first,
+	// handshakeMu second) put a Read holding readMu against a Handshake
+	// holding handshakeMu, and that cycle is a permanent deadlock. Because
 	// the brief handoff never happens under a direction lock, every
 	// handshakeMu wait stays bounded even when a send parks on a synchronous
 	// transport.
 	handshakeMu sync.Mutex
-	// readMu guards Read/readFrame; writeMu guards Write/Close. Splitting them
-	// lets Read and Write on the same Conn proceed concurrently: bufio.ReadWriter
-	// already gives its Reader and Writer independent internal mutexes, so a Read
-	// blocking on the synchronous pipe does not starve a concurrent Write.
+	// readMu guards Read/readFrame; sendSlot guards the send path. Splitting
+	// them lets Read and Write on the same Conn proceed concurrently:
+	// bufio.ReadWriter already gives its Reader and Writer independent
+	// internal mutexes, so a Read blocking on the synchronous pipe does not
+	// starve a concurrent Write.
 	readMu           sync.Mutex
-	writeMu          sync.Mutex
-	closeMu          sync.Mutex   // guards the physical-close state only
-	configMu         sync.RWMutex // guards seed and timeout configuration
+	sendSlot         chan struct{} // one-slot semaphore: token present while a sender holds the send path
+	closeMu          sync.Mutex    // guards the physical-close state only
+	configMu         sync.RWMutex  // guards seed and timeout configuration
 	raw              io.ReadWriter
 	rw               *bufio.ReadWriter
 	cipherName       string // handshake identity, captured at construction; never changes across rekeys and no cipher object is retained for it
-	sendCipher       Cipher // seals frames; read/mutated only by the goroutine holding writeMu
+	sendCipher       Cipher // seals frames; read/mutated only by the goroutine holding the send slot
 	recvCipher       Cipher // opens frames; read/mutated only by the reader goroutine under readMu
 	maxFrame         int
 	isClient         bool
@@ -157,7 +169,7 @@ type Conn struct {
 	// closed guards the physical close so a second Close() or CloseTransport()
 	// is a no-op and returns nil even over real TCP (where net.Conn.Close()
 	// returns a non-ErrClosedPipe error on a double close). It is guarded by
-	// closeMu, not writeMu, so CloseTransport can unblock Handshake.
+	// closeMu, not the send slot, so CloseTransport can unblock Handshake.
 	closed bool
 	// closeResult remembers the first error any Close() path produced,
 	// guarded by closeMu, so repeated
@@ -198,7 +210,7 @@ type Conn struct {
 
 	// rekeyMu guards the rekey state machine and the exported lifecycle
 	// accessors. It never serializes frame I/O; the cipher switch points
-	// happen under writeMu (send) or in the reader goroutine (recv).
+	// happen under the send slot (send) or in the reader goroutine (recv).
 	rekeyMu        sync.Mutex
 	rekeyState     int
 	rekeyEpoch     uint32
@@ -292,6 +304,7 @@ func NewConn(rw io.ReadWriter, cipher Cipher, isClient bool) (*Conn, error) {
 		drainTimeout:     defaultDrainTimeout,
 		transportDone:    make(chan struct{}),
 		closeCompleted:   make(chan struct{}),
+		sendSlot:         make(chan struct{}, 1),
 	}
 	// Capture the underlying conn (if any) so CloseWrite can bound the EOF-write
 	// deadline, and cache the cipher's overhead for the maxFrame→plaintext budget.
@@ -563,16 +576,81 @@ func NewConnWithPolicy(rw io.ReadWriter, policy *Policy, name string, seed []byt
 // handshakeMu with nothing done in between. The empty critical section IS the
 // handoff — it waits out any in-flight handshake state change so admission is
 // decided before the caller takes its direction lock (single order:
-// handshakeMu → readMu → writeMu). Every acquirer of a direction lock in the
+// handshakeMu → readMu → send slot). Every acquirer of a direction lock in the
 // package calls this BEFORE taking it: Read, Write, CloseWrite, the control
 // writer sendEmptyControl, the rekey write sites, and the responder's REPLY
 // writer. The last control-path exceptions are closed:
-// Ping/RekeyAsk and the rekey writes once took writeMu first and ran the handoff
+// Ping/RekeyAsk and the rekey writes once took the send path first and ran the handoff
 // inside it, which inverts the order against a Handshake holding handshakeMu
-// and waiting for writeMu — a mutex cycle a socket close cannot break.
+// and waiting for the send slot — a mutex cycle a socket close cannot break.
 func (c *Conn) handshakeAdmit() {
 	c.handshakeMu.Lock()
 	defer c.handshakeMu.Unlock()
+}
+
+// slotToken is the single value that circulates through sendSlot. The slot
+// holds it while a sender owns the send path; releasing returns it.
+var slotToken = struct{}{}
+
+// acquireSendSlot takes the send slot — the last step of the Conn's single
+// lock order (handshakeMu → readMu → send slot) — and reports whether the
+// caller now owns the send path. Unlike the mutex it replaces, the wait is
+// selectable: it ends when the slot frees, when ctx is done, or when wait
+// elapses (wait <= 0 disables the time bound). Callers that own the slot must
+// release it on every exit path. A caller that selects the slot at the same
+// instant its ctx ends may own it with ctx already done; that is just an
+// acquisition that raced cancellation, and the caller's socket deadline (if
+// any) still bounds the write.
+func (c *Conn) acquireSendSlot(ctx context.Context, wait time.Duration) bool {
+	var timeout <-chan time.Time
+	if wait > 0 {
+		t := time.NewTimer(wait)
+		defer t.Stop()
+		timeout = t.C
+	}
+	select {
+	case c.sendSlot <- slotToken:
+		return true
+	case <-ctx.Done():
+		return false
+	case <-timeout:
+		return false
+	}
+}
+
+// releaseSendSlot returns the slot token. Call only after a successful
+// acquireSendSlot (or the non-blocking send in answerPing).
+func (c *Conn) releaseSendSlot() { <-c.sendSlot }
+
+// sendPathBusy classifies a send-path wait that ran out of its bound while
+// another writer held the slot. It reports the same deadline-exceeded class a
+// socket write returns when it expires against the write deadline, so callers
+// (and the CLI's exit classification) already know this error: bounded means
+// bounded, whichever side of the send path timed out.
+func sendPathBusy() error {
+	return fmt.Errorf("tunnel: send path still busy at deadline: %w", os.ErrDeadlineExceeded)
+}
+
+// controlSendBounds returns the timer bound for the send-slot acquire and the
+// effective cap for the control write itself. When the caller's ctx deadline
+// is the tightest constraint the acquire timer stays OFF (0) and ctx.Done()
+// alone ends the wait: an equal ctx and timer would expire in the same
+// instant and select would choose arbitrarily which deadline error to
+// report. With no ctx deadline the configured write deadline governs, and
+// with neither, defaultControlTimeout bounds the op so the caller's liveness
+// check always becomes reachable.
+func (c *Conn) controlSendBounds(ctx context.Context) (slotWait, writeBound time.Duration) {
+	wt := c.writeTimeoutValue()
+	if d, ok := ctx.Deadline(); ok {
+		if until := time.Until(d); wt <= 0 || until <= wt {
+			return 0, until
+		}
+		return wt, wt
+	}
+	if wt > 0 {
+		return wt, wt
+	}
+	return defaultControlTimeout, defaultControlTimeout
 }
 
 // Read implements io.Reader: it returns the plaintext of the next data frame.
@@ -584,7 +662,7 @@ func (c *Conn) handshakeAdmit() {
 // frames until the transport closes, so a half-closed session stays alive.
 func (c *Conn) Read(p []byte) (int, error) {
 	// Admission happens BEFORE the direction mutex, in the Conn's single lock
-	// order (handshakeMu → readMu → writeMu): a data op never holds a
+	// order (handshakeMu → readMu → send slot): a data op never holds a
 	// direction lock while waiting for handshakeMu, so a handshake queued
 	// behind an in-flight frame and a frame queued behind a handshake cannot
 	// deadlock against each other. The exchange still holds both
@@ -859,34 +937,55 @@ func (c *Conn) readFrameOnce() (int, error) {
 }
 
 // answerPing schedules a pong for a received ping WITHOUT parking the reader:
-// the write runs on a one-shot goroutine that takes writeMu only when it is
-// immediately available (TryLock). A reader that blocks on a transport write
-// stops draining the peer, and on a synchronous (or buffer-full) transport
-// that parks the exchange outright: the peer's own inline control writer —
-// its REPLY mid-rekey, or its pong under a crossing ping storm — is waiting
-// for THIS reader to read — that cross-write deadlock is real.
+// the write runs on a one-shot goroutine that takes the send slot only when it
+// is immediately available (non-blocking send). A reader that blocks on a
+// transport write stops draining the peer, and on a synchronous (or
+// buffer-full) transport that parks the exchange outright: the peer's own
+// inline control writer — its REPLY mid-rekey, or its pong under a crossing
+// ping storm — is waiting for THIS reader to read — that cross-write deadlock
+// is real.
 // During the initiator's own rekey exchange the send path is briefly frozen
 // and the pong is dropped instead; a dropped pong costs at most one keepalive
-// round, and the CLI dead-tunnel detection has slack for it.
+// round, and the CLI dead-tunnel detection has slack for it. The pong write
+// itself is bounded by the configured write deadline (defaultControlTimeout
+// when unset) so a parked pong can neither wedge forever nor hold the send
+// slot past its bound.
 func (c *Conn) answerPing() {
 	go func() {
-		if !c.writeMu.TryLock() {
+		select {
+		case c.sendSlot <- slotToken:
+		default:
 			return
 		}
-		defer c.writeMu.Unlock()
-		_ = c.writeControl(opPong, nil)
+		defer c.releaseSendSlot()
+		bound := c.writeTimeoutValue()
+		if bound <= 0 {
+			bound = defaultControlTimeout
+		}
+		var deadline time.Time
+		if c.nc != nil {
+			deadline = time.Now().Add(bound)
+		}
+		_ = c.writeControlAt(deadline, opPong, nil)
 	}()
 }
 
 // Write implements io.Writer: it encrypts p and writes one frame.
 func (c *Conn) Write(p []byte) (int, error) {
 	// Same single lock order as Read: handshakeMu first (brief handoff), then
-	// writeMu. A writer queued behind a long send therefore never holds
-	// handshakeMu while waiting for writeMu, which is what used to deadlock it
-	// against an in-flight Handshake.
+	// the send slot. A writer queued behind a long send therefore never holds
+	// handshakeMu while waiting for the send slot, which is what used to
+	// deadlock it against an in-flight Handshake. The slot wait carries the
+	// configured write deadline — unbounded when writeTimeout is 0, the same
+	// deadline-less semantics the socket write itself has — and a wait that
+	// runs out returns the same deadline-exceeded class the socket write
+	// would have reported.
+	writeTimeout := c.writeTimeoutValue()
 	c.handshakeAdmit()
-	c.writeMu.Lock()
-	defer c.writeMu.Unlock()
+	if !c.acquireSendSlot(context.Background(), writeTimeout) {
+		return 0, sendPathBusy()
+	}
+	defer c.releaseSendSlot()
 	c.markUserTraffic()
 	if err := c.fatal(); err != nil {
 		return 0, err
@@ -916,7 +1015,6 @@ func (c *Conn) Write(p []byte) (int, error) {
 	if len(ct) != hdrLen {
 		return 0, fmt.Errorf("%w: ciphertext %d bytes, want %d", ErrCipherFraming, len(ct), hdrLen)
 	}
-	writeTimeout := c.writeTimeoutValue()
 	if c.nc != nil && writeTimeout > 0 {
 		_ = c.nc.SetWriteDeadline(time.Now().Add(writeTimeout))
 		defer func() { _ = c.nc.SetWriteDeadline(time.Time{}) }()
@@ -936,12 +1034,32 @@ func (c *Conn) Write(p []byte) (int, error) {
 
 // CloseWrite signals end-of-stream to the peer (tunnel-layer EOF) without
 // closing the transport, so this side can keep reading. It is idempotent.
+// Standalone CloseWrite follows data-write deadline semantics: the configured
+// write deadline bounds both the wait for the send slot and the EOF-frame
+// write; closeWriteTimeout is the fallback only while no write deadline is
+// set (Close's graceful half always uses closeWriteTimeout).
 func (c *Conn) CloseWrite() error {
-	// Handshake admission before the direction lock, as in Read and Write
-	// (single order handshakeMu → writeMu).
+	bound := c.writeTimeoutValue()
+	if bound <= 0 {
+		bound = closeWriteTimeout
+	}
+	return c.closeWriteWithin(bound)
+}
+
+// closeWriteWithin is CloseWrite with the bound passed in, so Close's
+// graceful half keeps its own tighter 200 ms while a standalone CloseWrite
+// honors the session's write deadline.
+func (c *Conn) closeWriteWithin(bound time.Duration) error {
+	// Handshake admission before the send slot, as in Read and Write
+	// (single order handshakeMu → send slot). A queue behind a parked
+	// writer is bounded by bound: the wait either ends with ownership of
+	// the send path or with the same deadline-exceeded class the EOF write
+	// itself would return.
 	c.handshakeAdmit()
-	c.writeMu.Lock()
-	defer c.writeMu.Unlock()
+	if !c.acquireSendSlot(context.Background(), bound) {
+		return sendPathBusy()
+	}
+	defer c.releaseSendSlot()
 	if c.isClosed() {
 		if c.closeSent && c.closeErr == nil {
 			return nil
@@ -951,7 +1069,7 @@ func (c *Conn) CloseWrite() error {
 	if c.closeSent {
 		return c.closeErr
 	}
-	if err := c.writeControlEOF(); err != nil {
+	if err := c.writeControlEOF(bound); err != nil {
 		return c.transportState(err)
 	}
 	c.closeSent = true
@@ -963,10 +1081,12 @@ func (c *Conn) CloseWrite() error {
 // cipher.Overhead(), op = opEOF) followed by the ciphertext of empty plaintext.
 // For plain/otp the overhead is 0, so the frame is the existing 9-byte
 // [0][0x01]; for aesgcm it is 28 bytes and the header is authenticated as AAD.
-// When the underlying conn is a net.Conn, the write is bounded by
-// closeWriteTimeout so a Close with a vanished reader can't hang on a full
-// synchronous pipe.
-func (c *Conn) writeControlEOF() error {
+// When the underlying conn is a net.Conn, the write is bounded by bound — the
+// caller's effective write deadline (the session's writeTimeout for a
+// standalone CloseWrite, closeWriteTimeout inside Close's graceful half) — so
+// a Close with a vanished reader can't hang on a full synchronous pipe and a
+// user-configured deadline is honored instead of a hard-coded one.
+func (c *Conn) writeControlEOF(bound time.Duration) error {
 	length := c.frameOverhead
 	var hdr [9]byte
 	binary.BigEndian.PutUint64(hdr[:8], uint64(length))
@@ -980,8 +1100,8 @@ func (c *Conn) writeControlEOF() error {
 		return fmt.Errorf("%w: EOF ciphertext %d bytes, want %d", ErrCipherFraming, len(ct), length)
 	}
 
-	if c.nc != nil {
-		_ = c.nc.SetWriteDeadline(time.Now().Add(closeWriteTimeout))
+	if c.nc != nil && bound > 0 {
+		_ = c.nc.SetWriteDeadline(time.Now().Add(bound))
 	}
 	// Clear the deadline on every exit path so a later Write isn't stuck under
 	// it (CloseWrite doesn't close, so it can outlive the EOF frame).
@@ -1046,9 +1166,9 @@ func (c *Conn) writeControlEOF() error {
 }
 
 // errCloseGraceTimeout reports that the graceful half of Close (the EOF frame
-// and the wait for admission/writeMu) outlived closeGraceTimeout, so Close ran
-// the physical close anyway. It is returned ONLY when the graceful half is
-// abandoned; a Close that completes normally never sees it.
+// and the wait for admission and the send slot) outlived closeGraceTimeout, so
+// Close ran the physical close anyway. It is returned ONLY when the graceful
+// half is abandoned; a Close that completes normally never sees it.
 var errCloseGraceTimeout = errors.New("tunnel: graceful close timed out; transport physically closed")
 
 // Close sends a best-effort EOF frame, then closes the underlying connection.
@@ -1060,34 +1180,30 @@ var errCloseGraceTimeout = errors.New("tunnel: graceful close timed out; transpo
 // yields a non-ErrClosedPipe error on a double close.
 //
 // The graceful half is bounded by an independent watchdog.
-// The socket write deadline, armed here before the
-// writeMu wait, still does the fast work — but the deadline is a per-socket
-// slot every writer races for: a writer already holding writeMu can install
-// its own (much longer) write timeout after this line, and a Handshake parked
-// on a read ignores write deadlines entirely, so CloseWrite — and with it
-// Close, and with it a daemon's key eviction — could still outlive the bound
-// it armed, or wait forever on a transport with no deadline support at all
-// (net.Pipe). gracefulClose therefore waits at most closeGraceTimeout and then
-// proceeds to CloseTransport regardless: the physical close is the fallback
-// that provably releases every parked writer, reader, and handshake.
+// The socket write deadline, armed here before the send-slot wait, still does
+// the fast work of releasing a writer parked on the socket so the slot frees
+// within the bound — but the send slot's wait is itself selectable with
+// closeWriteTimeout, so Close no longer waits on state it does not control;
+// what remains for the watchdog is the transport with no deadline support at
+// all (net.Pipe) and a Handshake parked on a read, which ignores write
+// deadlines entirely. gracefulClose therefore waits at most closeGraceTimeout
+// and then proceeds to CloseTransport regardless: the physical close is the
+// fallback that provably releases every parked writer, reader, and handshake.
 func (c *Conn) Close() error {
-	// Bound the ENTIRE close attempt, including the wait
-	// to acquire writeMu. CloseWrite takes writeMu before any deadline exists,
-	// and the default --write-timeout 0 leaves a data Write parked on a
-	// deadline-less socket write, so CloseWrite — and therefore Close, and
-	// therefore a daemon's key eviction — could block forever on one stalled
-	// peer. Installing the write deadline on the socket BEFORE we wait on
-	// writeMu bounds the queue-wait too: the deadline lives on the socket, not
-	// the lock, so an in-flight writer parked on the transport is released the
-	// moment it expires and CloseWrite can then run. Once it returns — EOF
-	// written, or failed on the deadline — Close falls through to CloseTransport,
-	// so the socket always dies and the peer sees EOF/reset. The existing
-	// closeWriteTimeout only reached the EOF-frame write; this lifts the same
-	// bound up to the queue-wait. First-error classification is unchanged (a
-	// deadline-induced EOF-write failure still classifies through transportState
-	// exactly like today's writeControlEOF failures). It is a no-op when there is
-	// no net.Conn (net.Pipe has no deadline) — the same limitation the EOF-frame
-	// bound already has; a net.Pipe Close still relies on CloseTransport.
+	// Bound the whole close attempt. The send-slot wait inside CloseWrite is
+	// already capped at closeWriteTimeout, and the default --write-timeout 0
+	// can leave a data Write parked on a deadline-less socket write holding
+	// the slot; installing the write deadline on the socket BEFORE the wait
+	// releases that parked writer the moment it expires, so the EOF frame can
+	// still be written best-effort within the same bound. Once CloseWrite
+	// returns — EOF written, or failed on the deadline — Close falls through
+	// to CloseTransport, so the socket always dies and the peer sees
+	// EOF/reset. First-error classification is unchanged (a deadline-induced
+	// EOF-write failure still classifies through transportState exactly like
+	// today's writeControlEOF failures). It is a no-op when there is no
+	// net.Conn (net.Pipe has no deadline) — the same limitation the EOF-frame
+	// bound already has; a net.Pipe Close still relies on CloseTransport and
+	// the closeGraceTimeout watchdog.
 	if c.nc != nil {
 		_ = c.nc.SetWriteDeadline(time.Now().Add(closeWriteTimeout))
 	}
@@ -1116,7 +1232,7 @@ func (c *Conn) Close() error {
 func (c *Conn) gracefulClose() error {
 	done := make(chan error, 1)
 	go func() {
-		err := c.CloseWrite()
+		err := c.closeWriteWithin(closeWriteTimeout)
 		c.closeMu.Lock()
 		if c.closeResult == nil {
 			c.closeResult = err

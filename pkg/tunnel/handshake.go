@@ -27,14 +27,16 @@ import (
 // actually installed, returning ErrHandshake on a policy mismatch.
 func (c *Conn) Handshake() error {
 	// Serialize the exchange against Read/Write/CloseWrite. Both direction
-	// mutexes are held while the handshake reads and writes, so a concurrent
-	// frame cannot interleave with the name/nonce/MAC fields.
+	// locks and the send slot are held while the handshake reads and writes,
+	// so a concurrent frame cannot interleave with the name/nonce/MAC fields.
+	// The slot wait is plain ownership here (no deadline): the exchange's own
+	// I/O is bounded by the handshake timeout, as it was under the mutex.
 	c.handshakeMu.Lock()
 	defer c.handshakeMu.Unlock()
 	c.readMu.Lock()
 	defer c.readMu.Unlock()
-	c.writeMu.Lock()
-	defer c.writeMu.Unlock()
+	c.sendSlot <- slotToken
+	defer c.releaseSendSlot()
 
 	// A repeat Handshake on a session whose handshake already completed is a
 	// DEFINED no-op. The keys exist; running the

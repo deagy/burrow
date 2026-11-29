@@ -12,27 +12,27 @@ package tunnel
 // derivation mismatch fails closed at a known point instead of silently
 // desynchronizing the stream. The cipher state is split (sendCipher /
 // recvCipher) and every switch happens at a frame boundary, performed by the
-// goroutine that owns that direction: the initiator takes writeMu for the
-// INIT write, releases it across the REPLY wait (the peer answers from its
-// reader, whose REPLY write needs writeMu too — holding it through the wait
-// deadlocks the exchange on a synchronous transport), and re-acquires it for
-// CONFIRM, switching send after CONFIRM; the responder writes REPLY
-// and switches send inside its reader goroutine under writeMu; each side
+// goroutine that owns that direction: the initiator takes the send slot for
+// the INIT write, releases it across the REPLY wait (the peer answers from
+// its reader, whose REPLY write needs the send slot too — holding it through
+// the wait deadlocks the exchange on a synchronous transport), and re-acquires
+// it for CONFIRM, switching send after CONFIRM; the responder writes REPLY
+// and switches send inside its reader goroutine under the send slot; each side
 // switches recv in its reader when it dispatches the peer's switch frame
 // (initiator: REPLY; responder: CONFIRM). Wire order per direction is
 // therefore [old frames][rekey frames][new frames] with no interleaving.
 //
 // Lock model. The package enforces ONE order for every
-// acquirer — handshakeMu → readMu → writeMu — and Read/Write/CloseWrite do
+// acquirer — handshakeMu → readMu → send slot — and Read/Write/CloseWrite do
 // their brief handshakeMu admission handoff strictly before taking their
 // direction lock, so no data operation ever holds a direction lock while
 // waiting for handshakeMu. The handoff is the handshakeAdmit helper in
 // conn.go: acquire and release handshakeMu with nothing between, waiting out
 // any in-flight admission change. The rekey write sites run the same handoff
-// inside writeMu (the INIT/CONFIRM writes must be frame-atomic); that is safe
-// against the handshake's own order because Rekey refuses to start before the
-// handshake completed, so the only handshakeMu holder never contends for
-// writeMu against an exchange. Epoch publication
+// strictly before taking the send slot (the INIT/CONFIRM writes must be
+// frame-atomic); that is safe against the handshake's own order because Rekey
+// refuses to start before the handshake completed, so the only handshakeMu
+// holder never contends for the send slot against an exchange. Epoch publication
 // and the per-direction key-window reset ride the SAME rekeyMu critical
 // section, reset first: an observer that acquires rekeyMu and sees the
 // new KeyEpoch necessarily sees the fresh counters too. statsMu is a leaf —
@@ -351,12 +351,12 @@ func (c *Conn) resetRecvKeyStats() {
 	c.statsMu.Unlock()
 }
 
-// --- control frame writer (caller must hold writeMu) ---
+// --- control frame writer (caller must hold the send slot) ---
 
 // writeControl seals payload (nil for the empty-payload controls) with the
-// current sendCipher and writes one frame. It must be called with writeMu
-// held so control frames interleave with data frames only at frame
-// boundaries, in the order their writers hold the lock.
+// current sendCipher and writes one frame. It must be called with the send
+// slot held so control frames interleave with data frames only at frame
+// boundaries, in the order their writers own the send path.
 func (c *Conn) writeControl(op byte, payload []byte) error {
 	length := len(payload) + c.frameOverhead
 	if length > c.maxFrame {
@@ -385,7 +385,7 @@ func (c *Conn) writeControl(op byte, payload []byte) error {
 	return nil
 }
 
-// writeControlAt writes one control frame (the caller holds writeMu), arming
+// writeControlAt writes one control frame (the caller holds the send slot), arming
 // deadline on the transport when it is a net.Conn and deadline is non-zero,
 // and always clearing it before returning. Callers whose context can cancel
 // must bound the transport write too: a blocked Write cannot be interrupted
@@ -465,8 +465,11 @@ func (c *Conn) RekeyAsk() error {
 }
 
 // Ping sends a 0x04 keepalive probe; the peer's reader answers pong inline.
-// ctx bounds the write on a net.Conn via its deadline and is checked before
-// sending; it cannot interrupt a blocking write on a plain io.ReadWriter.
+// ctx bounds the send — both the wait for the send path and the write on a
+// net.Conn via its deadline — and is checked before sending; with no ctx
+// deadline the write deadline applies, and with neither, defaultControlTimeout
+// keeps the probe bounded so the caller's liveness check is always reachable.
+// It cannot interrupt a blocking write on a plain io.ReadWriter.
 func (c *Conn) Ping(ctx context.Context) error {
 	return c.sendEmptyControl(ctx, opPing)
 }
@@ -478,27 +481,39 @@ func (c *Conn) sendEmptyControl(ctx context.Context, op byte) error {
 	if err := c.fatal(); err != nil {
 		return err
 	}
-	// Admission BEFORE writeMu, the single order
-	// handshakeMu → readMu → writeMu that Read, Write, and CloseWrite already
-	// obey: Ping and RekeyAsk used to take writeMu first and only then wait for
-	// handshakeMu, while Handshake takes handshakeMu and then writeMu — the
-	// classic inversion, and a permanent mutex cycle a socket close cannot
-	// break. Taking the handoff first also means a control op never holds
-	// writeMu while waiting behind a handshake.
+	// Admission BEFORE the send slot, the single order
+	// handshakeMu → readMu → send slot that Read, Write, and CloseWrite
+	// already obey: Ping and RekeyAsk used to take the send path first and
+	// only then wait for handshakeMu, while Handshake takes handshakeMu and
+	// then the send slot — the classic inversion, and a permanent mutex cycle
+	// a socket close cannot break. Taking the handoff first also means a
+	// control op never holds the send slot while waiting behind a handshake.
+	// The slot wait and the frame write carry the op's effective bound
+	// (ctx deadline, configured write deadline, or defaultControlTimeout),
+	// so a control op queued behind a parked writer returns inside its own
+	// bound — the keepalive loop reaches its liveness check even when the
+	// send path is stuck — and reports ctx's error or the same
+	// deadline-exceeded class a timed-out socket write returns.
 	c.handshakeAdmit()
-	c.writeMu.Lock()
-	defer c.writeMu.Unlock()
+	slotWait, bound := c.controlSendBounds(ctx)
+	if !c.acquireSendSlot(ctx, slotWait) {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return sendPathBusy()
+	}
+	defer c.releaseSendSlot()
 	if err := c.fatal(); err != nil {
 		return err
 	}
 	if c.isClosed() {
 		return ErrTransportClosed
 	}
-	if d, ok := ctx.Deadline(); ok && c.nc != nil {
-		_ = c.nc.SetWriteDeadline(d)
-		defer func() { _ = c.nc.SetWriteDeadline(time.Time{}) }()
+	wdeadline := ctxDeadline(ctx)
+	if wdeadline.IsZero() {
+		wdeadline = time.Now().Add(bound)
 	}
-	return c.writeControl(op, nil)
+	return c.writeControlAt(wdeadline, op, nil)
 }
 
 // KeyEpoch reports the current rekey epoch: 0 until the first completed
@@ -560,9 +575,9 @@ func (c *Conn) LastActivity() time.Time {
 // --- initiator ---
 
 // Rekey runs the full INIT -> REPLY -> CONFIRM exchange and rotates the
-// session keys without reconnecting. It seals INIT under writeMu, releases
+// session keys without reconnecting. It seals INIT under the send slot, releases
 // the send path while waiting for REPLY (the peer's reader must stay free
-// to write), then reacquires writeMu for CONFIRM, adopts the send switch,
+// to write), then reacquires the send slot for CONFIRM, adopts the send switch,
 // and returns once CONFIRM is written and both ciphers are staged; the
 // receive switch already happened in the reader when it dispatched REPLY.
 // Any failure is fatal to the session (fail closed). Only
@@ -666,10 +681,19 @@ func (c *Conn) Rekey(ctx context.Context) error {
 	c.rekeyMu.Unlock()
 
 	// INIT is written under the single lock order: admission handoff first,
-	// then writeMu (the rekey exchange holds writeMu
-	// across the frame write only, never handshakeMu while waiting for it).
+	// then the send slot (the rekey exchange holds the send slot across the
+	// frame write only, never handshakeMu while waiting for it). The wait for
+	// the slot carries the tighter of the exchange ctx and the session's
+	// write deadline; a wait that runs out has put no byte of the exchange on
+	// the wire, so the exchange is abandoned and the session stays alive.
 	c.handshakeAdmit()
-	c.writeMu.Lock()
+	initWait, _ := c.controlSendBounds(ctx)
+	if !c.acquireSendSlot(ctx, initWait) {
+		if err := ctx.Err(); err != nil {
+			return abandon(fmt.Errorf("tunnel: rekey INIT send path: %w", err))
+		}
+		return abandon(fmt.Errorf("tunnel: rekey INIT send path: %w", sendPathBusy()))
+	}
 
 	initMsg := make([]byte, 0, rekeyMsgInitSize)
 	initMsg = append(initMsg, rekeySubInit)
@@ -679,22 +703,22 @@ func (c *Conn) Rekey(ctx context.Context) error {
 	initMsg = append(initMsg, kemPub...)
 	initMsg = append(initMsg, nonceI...)
 	if err := c.writeControlAt(ctxDeadline(ctx), opRekey, initMsg); err != nil {
-		c.writeMu.Unlock()
+		c.releaseSendSlot()
 		return c.kill(fmt.Errorf("tunnel: rekey INIT write: %w", err))
 	}
-	c.writeMu.Unlock()
+	c.releaseSendSlot()
 
 	// The reader goroutine opens, verifies, and dispatches REPLY: it derives
 	// the new seed, builds and installs the new recvCipher, and hands the
-	// derivation result back through st before signaling here. writeMu is
+	// derivation result back through st before signaling here. The send slot is
 	// NOT held across this wait: the peer answers our INIT from its reader
 	// goroutine, which hands its REPLY write to a one-shot writer that must
-	// be able to take its own writeMu while ours waits — and on a
+	// be able to take its own send slot while ours waits — and on a
 	// synchronous transport (or in a single-reader CLI process) a reader
 	// that cannot write because a data writer holds the send path would
 	// deadlock the exchange outright. Frames from other writers may
 	// interleave between INIT and CONFIRM; both sides' cipher switches
-	// happen under writeMu strictly at frame boundaries, and INIT and
+	// happen under the send slot strictly at frame boundaries, and INIT and
 	// REPLY/CONFIRM bridge the change (REPLY seals under the peer's old
 	// key, CONFIRM is the initiator's last old-key frame), so interleaved
 	// data always opens under the key the receiver still holds.
@@ -739,10 +763,25 @@ func (c *Conn) Rekey(ctx context.Context) error {
 	}
 
 	// Reacquire the send path for CONFIRM and the send switch. If the
-	// session died while we waited, report the sticky fatal error.
+	// session died while we waited, report the sticky fatal error. The wait
+	// is bounded by the tighter of the exchange ctx and the session's write
+	// deadline, like INIT.
 	c.handshakeAdmit()
-	c.writeMu.Lock()
-	defer c.writeMu.Unlock()
+	confirmWait, _ := c.controlSendBounds(ctx)
+	if !c.acquireSendSlot(ctx, confirmWait) {
+		// The REPLY was already adopted and this goroutine holds the claim
+		// on the staged material: a send path that will not free inside the
+		// exchange's bound leaves the send key unswitched mid-exchange, so
+		// fail closed — erase the material, then kill, exactly like a failed
+		// CONFIRM write.
+		zeroize(kemPub, nonceI)
+		zeroizeRekeySt(st)
+		if err := ctx.Err(); err != nil {
+			return c.kill(fmt.Errorf("tunnel: rekey CONFIRM send path: %w", err))
+		}
+		return c.kill(fmt.Errorf("tunnel: rekey CONFIRM send path: %w", sendPathBusy()))
+	}
+	defer c.releaseSendSlot()
 	if err := c.fatal(); err != nil {
 		return err
 	}
@@ -947,8 +986,8 @@ func (c *Conn) handleRekeyInit(pt []byte) error {
 	// peer's own inline control writes (a pong under a crossing ping, or its
 	// REPLY under a simultaneous rekey) need this reader to keep flowing —
 	// on a synchronous or buffer-full transport the two parked readers
-	// deadlock the session outright. The one-shot writer below holds writeMu
-	// across the frame write and the send switch, so every frame that wins
+	// deadlock the session outright. The one-shot writer below holds the send
+	// slot across the frame write and the cipher switch, so every frame that wins
 	// the send path before it seals under the old key and every frame after
 	// it seals under the new one — exactly the bridge the synchronous write
 	// guaranteed. Wire causality keeps the CONFIRM race out of the ordering:
@@ -972,8 +1011,8 @@ func (c *Conn) handleRekeyInit(pt []byte) error {
 	// peer's own inline control writes (a pong under a crossing ping, or its
 	// REPLY under a simultaneous rekey) need this reader to keep flowing —
 	// on a synchronous or buffer-full transport the two parked readers
-	// deadlock the session outright. The one-shot writer below holds writeMu
-	// across the frame write and the send switch, so every frame that wins
+	// deadlock the session outright. The one-shot writer below holds the send
+	// slot across the frame write and the cipher switch, so every frame that wins
 	// the send path before it seals under the old key and every frame after
 	// it seals under the new one — exactly the bridge the synchronous write
 	// guaranteed. Wire causality keeps the CONFIRM race out of the ordering:
@@ -982,18 +1021,34 @@ func (c *Conn) handleRekeyInit(pt []byte) error {
 	// the AwaitConfirm handoff above before it reads its next frame.
 	go func() {
 		// The same single order as every other writer: hand off on
-		// handshakeMu before taking writeMu.
+		// handshakeMu before taking the send slot. The wait for the slot and
+		// the REPLY write itself apply the session's write deadline
+		// (writeTimeoutValue): an unbounded REPLY write would park this
+		// goroutine past the whole exchange window on a stalled peer, with
+		// the send key switched but REPLY never on the wire. When no write
+		// deadline is configured the wait stays deadline-less, exactly like a
+		// data write, and the liveness-driven Close releases it.
 		c.handshakeAdmit()
-		c.writeMu.Lock()
-		werr := c.writeControl(opRekey, replyMsg)
-		if werr == nil {
-			c.sendCipher = sendNew
-			// The responder's send window starts at ITS switch, inside this
-			// writeMu window, so every frame sealed after the REPLY is billed
-			// to the new key while CONFIRM is still in flight.
-			c.resetSendKeyStats()
+		replyWait := c.writeTimeoutValue()
+		var werr error
+		if !c.acquireSendSlot(context.Background(), replyWait) {
+			werr = sendPathBusy()
+		} else {
+			var rd time.Time
+			if c.nc != nil && replyWait > 0 {
+				rd = time.Now().Add(replyWait)
+			}
+			werr = c.writeControlAt(rd, opRekey, replyMsg)
+			if werr == nil {
+				c.sendCipher = sendNew
+				// The responder's send window starts at ITS switch, inside
+				// this send-slot window, so every frame sealed after the
+				// REPLY is billed to the new key while CONFIRM is still in
+				// flight.
+				c.resetSendKeyStats()
+			}
+			c.releaseSendSlot()
 		}
-		c.writeMu.Unlock()
 		if werr == nil {
 			return
 		}

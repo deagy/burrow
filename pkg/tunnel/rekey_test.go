@@ -371,13 +371,13 @@ func TestRekeyRoundTrip(t *testing.T) {
 			pumpReads(c1, make(chan pumpResult, 1))
 			// The server must also read during the exchange: it dispatches
 			// INIT inline, and the "after" frame below queues behind
-			// Rekey's writeMu window, so its delivery needs a live reader
+			// Rekey's send-slot window, so its delivery needs a live reader
 			// on c2 while the test goroutine waits for Rekey to return.
 			afterRead := make(chan pumpResult, 1)
 			pumpReads(c2, afterRead)
 			rekeyDone := make(chan error, 1)
 			go func() { rekeyDone <- c1.Rekey(context.Background()) }()
-			// "after" queues behind Rekey's writeMu window, so it seals
+			// "after" queues behind Rekey's send-slot window, so it seals
 			// strictly after CONFIRM: the first new-key frame.
 			afterWrite := make(chan error, 1)
 			go func() {
@@ -395,7 +395,7 @@ func TestRekeyRoundTrip(t *testing.T) {
 			// Join the writer before our own CloseWrite. The frame was still
 			// queued behind Rekey's send window (the ordering this test
 			// pins), but under load the goroutine can be scheduled so late
-			// that CloseWrite reaches writeMu first, and the write then
+			// that CloseWrite reaches the send slot first, and the write then
 			// legitimately fails as "write after EOF": a sequencing race in
 			// the test, never a session behavior.
 			select {
@@ -684,7 +684,7 @@ func repeatedRekeyByteExact(t *testing.T, policy string) {
 	want := append([]byte(nil), payload...)
 
 	// Interleave: data, rekey, data, rekey, data, rekey, data. Writes
-	// serialize with Rekey on the client's writeMu, so the wire order is
+	// serialize with Rekey on the client's send slot, so the wire order is
 	// exactly this order; echoes flow through the pumps in stream order.
 	for i := 0; i < 4; i++ {
 		chunk := payload[i*1250 : (i+1)*1250]
@@ -1619,7 +1619,7 @@ func TestRekeyFrameCountsSurviveDirectionSwitches(t *testing.T) {
 		t.Fatal("fake initiator never read REPLY")
 	}
 
-	// The REPLY writer goroutine holds writeMu across the frame write AND the
+	// The REPLY writer goroutine holds the send slot across the frame write AND the
 	// send switch, so this Write queues behind the switch: the gap frame is
 	// provably the first frame sealed under the new key.
 	if _, err := c2.Write([]byte("gap-frame")); err != nil {
@@ -1871,7 +1871,7 @@ func TestRekeyUsesPinnedRegistryKey(t *testing.T) {
 	}
 
 	// Join the responder's one-shot REPLY writer before touching its send
-	// cipher. That writer performs the send switch INSIDE writeMu and AFTER
+	// cipher. That writer performs the send switch INSIDE the send slot and AFTER
 	// the REPLY flush, on its own goroutine: wire causality orders the
 	// switch before CONFIRM on the wire, but the CONFIRM path that publishes
 	// the epoch runs on the reader goroutine and never waits for it, so the
@@ -1888,12 +1888,13 @@ func TestRekeyUsesPinnedRegistryKey(t *testing.T) {
 		time.Sleep(5 * time.Millisecond)
 	}
 
-	// Read the server's send cipher under writeMu: the production invariant
-	// is that sendCipher is only ever touched while writeMu is held, and a
-	// test reading it must honour the same discipline.
-	c2.writeMu.Lock()
+	// Read the server's send cipher while holding its send slot: the
+	// production invariant is that sendCipher is only ever touched while the
+	// send slot is held, and a test reading it must honour the same
+	// discipline.
+	c2.sendSlot <- slotToken
 	serverSend := c2.sendCipher
-	c2.writeMu.Unlock()
+	c2.releaseSendSlot()
 
 	// Every cipher that survived the rekey must still be the pinned custom
 	// constructor's product. Resolving the policy by cipher.Name() builds a

@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"os"
 	"testing"
 	"time"
 )
@@ -401,7 +402,7 @@ func TestFatalIsSticky(t *testing.T) {
 
 func TestPingDuringRekeyNoDeadlock(t *testing.T) {
 	// Both ends ping while the client rekeys: the reader-side inline pong
-	// must never deadlock the exchange (it is dropped while writeMu is
+	// must never deadlock the exchange (it is dropped while the send slot is
 	// frozen, per answerPing's TryLock).
 	c1, c2 := newPair(t, "aesgcm")
 	handshake(t, c1, c2)
@@ -538,5 +539,105 @@ func TestEOFRekeyOrdering(t *testing.T) {
 	}
 	if !bytes.Equal(res.buf, []byte("last")) {
 		t.Fatalf("server read %q, want last", res.buf)
+	}
+}
+
+// TestControlOpsReturnWhileSendPathParked is a red→green proof that a control
+// op never waits unbounded on a send path held by a parked writer. Over the
+// synchronous net.Pipe (no socket deadlines) a Write nobody reads holds the
+// send path forever; Ping, RekeyAsk, and Rekey's INIT must each return inside
+// their own bound — Ping by its tick context, RekeyAsk and INIT by the
+// configured write deadline — with the deadline-class errors the operations
+// already report, and an abandoned INIT must leave the session as alive as it
+// was: once the parked write drains, Ping and a full rekey exchange succeed on
+// the same Conn. Under the pre-semaphore send-path mutex these calls parked on
+// the mutex forever and this test only ended on the -timeout panic.
+func TestControlOpsReturnWhileSendPathParked(t *testing.T) {
+	c1, c2 := newPair(t, "aesgcm")
+	defer func() { _ = c1.CloseTransport() }()
+	defer func() { _ = c2.CloseTransport() }()
+	handshake(t, c1, c2) // completes synchronously before any pump starts
+
+	parked := make(chan error, 1)
+	go func() {
+		_, err := c1.Write([]byte("parked until someone reads"))
+		parked <- err
+	}()
+	waitSendSlotHeld(t, c1, "parked Write")
+
+	// Ping with a keepalive-tick deadline: it returns with the tick's own
+	// context error instead of joining the parked writer.
+	start := time.Now()
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	err := c1.Ping(ctx)
+	cancel()
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("Ping behind parked writer took %s, want its tick bound", elapsed)
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Ping behind parked writer = %v, want the tick deadline error", err)
+	}
+
+	// With a write deadline configured, RekeyAsk and the Rekey INIT wait for
+	// the busy send path only as long as that deadline, and report the same
+	// deadline-exceeded class a timed-out socket write returns.
+	c1.SetWriteTimeout(300 * time.Millisecond)
+	start = time.Now()
+	err = c1.RekeyAsk()
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("RekeyAsk behind parked writer took %s, want the write-deadline bound", elapsed)
+	}
+	if !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("RekeyAsk behind parked writer = %v, want the deadline-exceeded class", err)
+	}
+
+	rctx, rcancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer rcancel()
+	start = time.Now()
+	err = c1.Rekey(rctx)
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("Rekey behind parked writer took %s, want the write-deadline bound on INIT", elapsed)
+	}
+	if !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("Rekey behind parked writer = %v, want the deadline-exceeded class", err)
+	}
+	if c1.KeyEpoch() != 0 {
+		t.Fatalf("abandoned rekey moved the epoch to %d", c1.KeyEpoch())
+	}
+
+	// Release the parked write: with c2 reading, the frame drains and the
+	// send path frees itself.
+	c2Out := make(chan pumpResult, 1)
+	pumpReads(c2, c2Out)
+	select {
+	case err := <-parked:
+		if err != nil {
+			t.Fatalf("parked Write: %v", err)
+		}
+	case <-time.After(rawPeerWait):
+		t.Fatal("release pump did not drain the parked Write")
+	}
+
+	// The abandoned INIT left no trace: Ping succeeds on the same Conn...
+	c1.SetWriteTimeout(-time.Second) // back to deadline-less data writes
+	pctx, pcap := context.WithTimeout(context.Background(), 3*time.Second)
+	defer pcap()
+	if err := c1.Ping(pctx); err != nil {
+		t.Fatalf("Ping after release: %v", err)
+	}
+	// ...and a full rekey exchange completes end to end.
+	c1Out := make(chan pumpResult, 1)
+	pumpReads(c1, c1Out)
+	rctx2, rcancel2 := context.WithTimeout(context.Background(), 15*time.Second)
+	defer rcancel2()
+	if err := c1.Rekey(rctx2); err != nil {
+		t.Fatalf("Rekey after release: %v", err)
+	}
+	deadline := time.Now().Add(rawPeerWait)
+	for c1.KeyEpoch() != 1 || c2.KeyEpoch() != 1 {
+		if time.Now().After(deadline) {
+			t.Fatalf("epochs after rekey = %d/%d, want 1/1", c1.KeyEpoch(), c2.KeyEpoch())
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 }

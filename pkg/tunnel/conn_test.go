@@ -403,7 +403,7 @@ func TestReceiverOversizedFrame(t *testing.T) {
 
 // TestConnConcurrentReadWrite exercises the Conn mutexes under concurrency. It
 // runs concurrent Writes and concurrent Reads on a single Conn each; those paths
-// serialize on writeMu and readMu respectively and must not race under -race.
+// serialize on the send slot and readMu respectively and must not race under -race.
 // The two directions are tested separately so the synchronous net.Pipe can't
 // deadlock the single direction mutex (a Read blocking on the pipe while holding
 // readMu would starve another Read).
@@ -483,7 +483,7 @@ func TestConnConcurrentReadWriteFullDuplex(t *testing.T) {
 	pt := []byte("concurrent tunnel traffic")
 	done := make(chan error, 3)
 
-	// c1 writes pt (uses writeMu).
+	// c1 writes pt (uses the send slot).
 	go func() { _, err := c1.Write(pt); done <- err }()
 
 	// c1 reads the echo concurrently (uses readMu).
@@ -866,7 +866,7 @@ func TestAEADEOF(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewConn: %v", err)
 	}
-	if err := c.writeControlEOF(); err != nil {
+	if err := c.writeControlEOF(closeWriteTimeout); err != nil {
 		t.Fatalf("writeControlEOF: %v", err)
 	}
 	raw := buf.Bytes()

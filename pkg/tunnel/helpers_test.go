@@ -7,6 +7,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -302,4 +303,27 @@ func leaseOf(addr string) (portLease, bool) {
 	defer portLeaseMu.Unlock()
 	lease, ok := portLeases[addr]
 	return lease, ok
+}
+
+// dumpStacks fails the test with every goroutine's stack, so a bounded wait
+// that fired names the goroutine that stalled instead of just the bound.
+func dumpStacks(t *testing.T, msg string) {
+	t.Helper()
+	buf := make([]byte, 1<<20)
+	n := runtime.Stack(buf, true)
+	t.Fatalf("%s\n%s", msg, buf[:n])
+}
+
+// waitSendSlotHeld blocks until a goroutine provably owns c's send slot: the
+// slot token is observable in the channel exactly while a sender holds the
+// send path.
+func waitSendSlotHeld(t *testing.T, c *Conn, what string) {
+	t.Helper()
+	deadline := time.Now().Add(rawPeerWait)
+	for len(c.sendSlot) == 0 {
+		if time.Now().After(deadline) {
+			dumpStacks(t, "nobody holds the send slot for "+what)
+		}
+		time.Sleep(time.Millisecond)
+	}
 }
