@@ -1011,7 +1011,13 @@ func (r *daemonRunner) handlerAuth(nc net.Conn) error {
 			// ran, so there is nothing to drain — Release, not Detach.
 			ss.Release()
 		}
-		err = errors.Join(err, c.Close()) // a failed close is logged, not dropped
+		// A transient post-record refusal closes the transport RAW (no
+		// authenticated EOF frame). The client already holds its assignment
+		// record, so an authenticated EOF is read as a server-instructed clean
+		// end — exit 0, terminal — and a reconnecting client stays down with a
+		// slot that will free itself seconds later. Without the EOF frame the
+		// same end is a truncated stream, which the trigger table retries.
+		err = errors.Join(err, c.CloseTransport()) // a failed close is logged, not dropped
 		r.untrack(id)
 		r.logf("session=%s client=%s remote=%s policy=%s auth=mlkem-1024 fingerprint=%s state=rejected err=%v\n",
 			id, sess.ClientID, remote, r.policy, sess.ServerKeyFingerprint, err)
@@ -1047,9 +1053,13 @@ func (r *daemonRunner) handlerAuth(nc net.Conn) error {
 			// the pumps never started.
 			ss.Release()
 		}
-		// Fold the Close outcome into the logged error: a clean close
-		// changes nothing; a failed one stops vanishing.
-		err = errors.Join(err, c.Close())
+		// Fold the CloseTransport outcome into the logged error: a clean close
+		// changes nothing; a failed one stops vanishing. The transport dies
+		// RAW — no authenticated EOF frame — because an evidence-write failure
+		// (a full disk, a read-only path) is transient and the client that
+		// already holds its record must see a truncation and retry, not a
+		// server-instructed clean end it would exit 0 on.
+		err = errors.Join(err, c.CloseTransport())
 		r.untrack(id)
 		r.logf("session=%s client=%s policy=%s auth=mlkem-1024 fingerprint=%s state=stopped err=%v\n",
 			id, sess.ClientID, r.policy, sess.ServerKeyFingerprint, err)
@@ -1083,7 +1093,11 @@ func (r *daemonRunner) handlerAuth(nc net.Conn) error {
 		if aerr := ss.Activate(stream); aerr != nil {
 			r.registry.Remove(id)
 			ss.Release()
-			aerr = errors.Join(aerr, c.Close()) // a failed close is logged, not dropped
+			// Raw close, as for the evidence failure above: an Activate
+			// failure (the plane closed under the session) is transient and
+			// post-record, so the client must see a truncation and retry
+			// rather than an authenticated EOF it would exit 0 on.
+			aerr = errors.Join(aerr, c.CloseTransport()) // a failed close is logged, not dropped
 			r.untrack(id)
 			r.logf("session=%s client=%s policy=%s auth=mlkem-1024 fingerprint=%s state=stopped err=%v\n",
 				id, sess.ClientID, r.policy, sess.ServerKeyFingerprint, aerr)
@@ -1222,8 +1236,11 @@ func (r *daemonRunner) handlerAuth(nc net.Conn) error {
 // forwards a packet and an over-capacity client never even receives its
 // assignment record (the reserve → decide → activate order).
 // A duplicate IP is rejected by Reserve, before the --max-clients slot is
-// taken, so a rejected session never consumes a slot. A non-nil binder is the
-// v2 rekey binder, set right after the handshake and before any user traffic.
+// taken AND before the assignment record is written, so a rejected session
+// never consumes a slot and never learns an address it will not get. Every
+// refusal raised here therefore reaches the client as a close with no record
+// behind it. A non-nil binder is the v2 rekey binder, set right after the
+// handshake and before any user traffic.
 // The ring is the session's key-ring snapshot, threaded in from handlerAuth so
 // the tun_ip/tun6_ip lookups read the same generation the session
 // authenticated against, not whatever the holder holds now.
@@ -1327,17 +1344,17 @@ func (r *daemonRunner) openPacketSession(c *tunnel.Conn, id, remote, clientID st
 	if err := validateClientAssignment(clientID, tunIP, tun6, r.deviceAddr, r.deviceAddr6); err != nil {
 		return fail(err, "")
 	}
-	if err := writeNetinfoRecord(c, tunIP, tun6, r.prefix, prefix6, r.mtu); err != nil {
-		return fail(fmt.Errorf("netinfo record: %w", err), "")
-	}
-
-	ew := newEndRW(c)
-	stream := packet.NewStream(ew)
-	stream.SetMTU(r.mtu)
-	// Claim the addresses without activating: the duplicate-IP decision
-	// lives here (the pinned shape: the client has received the record by
-	// now, and its dial sees the close after it). The caller Activates once
-	// admission completes.
+	// Claim the addresses BEFORE the assignment record is written, so the
+	// duplicate-IP decision is taken while the client still has nothing: the
+	// refusal reaches it as a close before any record, which the client's own
+	// classifier reads as a failed connection (stageRecord → connect-failed)
+	// and a reconnecting client charges the attempt and retries. Written after
+	// the record, the same refusal arrived as a clean authenticated EOF on a
+	// client that had already been told its address, which the trigger table
+	// reads as a server-instructed clean end: exit 0, no retry, offline until
+	// the stale session dies on its own. The claim is given back on every path
+	// that does not reach the caller (the Z9 rule: a refusal leaves no
+	// assignment side effect). The caller Activates once admission completes.
 	ss, err := r.packetSrv.Reserve(clientID, tunIP, tun6)
 	if err != nil {
 		if errors.Is(err, packet.ErrDuplicate) {
@@ -1345,6 +1362,17 @@ func (r *daemonRunner) openPacketSession(c *tunnel.Conn, id, remote, clientID st
 		}
 		return fail(err, "")
 	}
+	if err := writeNetinfoRecord(c, tunIP, tun6, r.prefix, prefix6, r.mtu); err != nil {
+		// The record never reached the client, so the claim it was written for
+		// is given back before the close: no pumps ever ran — Release, not
+		// Detach.
+		ss.Release()
+		return fail(fmt.Errorf("netinfo record: %w", err), "")
+	}
+
+	ew := newEndRW(c)
+	stream := packet.NewStream(ew)
+	stream.SetMTU(r.mtu)
 	return ss, stream, ew, nil
 }
 
