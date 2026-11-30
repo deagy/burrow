@@ -634,26 +634,32 @@ For a server conf the summary shows the v4 address only, and `Address6` appears 
 
 ### Running under systemd
 
-`up` stays in the foreground, so a unit is a plain `Type=exec` service. For recovery you have two mechanisms: `Restart=always` lets systemd restart the process — the supervision [Key rotation and liveness](#key-rotation-and-liveness) relies on when no reconnect budget is set — or the client recovers inside the process with a bounded budget, `up --reconnect <n>` or `[Tunnel] Reconnect` ([Bounded reconnect](#bounded-reconnect)). Either way the exit classes hold: a rekey failure, dead-tunnel detection, or a truncated transport — a peer that died without a clean close, logged as `state=truncated` — ends the client with a non-zero exit; a clean session end exits 0 and systemd leaves it down:
+`up` stays in the foreground, so a unit is a plain `Type=exec` service. For recovery you have two mechanisms: `Restart=on-failure` lets systemd restart the process — the supervision [Key rotation and liveness](#key-rotation-and-liveness) relies on when no reconnect budget is set — or the client recovers inside the process with a bounded budget, `up --reconnect <n>` or `[Tunnel] Reconnect` ([Bounded reconnect](#bounded-reconnect)). Either way the exit classes hold: a rekey failure, dead-tunnel detection, or a truncated transport — a peer that died without a clean close, logged as `state=truncated` — ends the client with a non-zero exit; a clean session end exits 0 and systemd leaves it down:
 
 ```ini
-# /etc/systemd/system/burrow-vpn.service
+# /etc/systemd/system/burrow@.service
 [Unit]
 Description=burrow VPN client
 After=network-online.target
 Wants=network-online.target
 
 [Service]
-ExecStart=/usr/local/bin/burrow up /etc/burrow/alice.conf
-ExecStopPost=/usr/local/bin/burrow down /etc/burrow/alice.conf
-Restart=always
+Type=exec
+ExecStart=/usr/local/bin/burrow up /etc/burrow/%i.conf
+ExecStopPost=/usr/local/bin/burrow down /etc/burrow/%i.conf
+Restart=on-failure
 RestartSec=5
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW
+DeviceAllow=/dev/net/tun rw
+ProtectSystem=strict
+ReadWritePaths=/run/burrow.sock /run/burrow.sock.lock
 
 [Install]
 WantedBy=multi-user.target
 ```
 
-`ExecStopPost` covers the `kill -9` case; on a normal stop the interface is already gone and `down` exits 0. The server unit is the same shape with `ExecStart=/usr/local/bin/burrow up /etc/burrow/server.conf`. With a reconnect budget in place — `ExecStart=/usr/local/bin/burrow up --reconnect 100 /etc/burrow/alice.conf`, or `Reconnect` in the conf — ordinary failures never reach systemd at all, and because the first dial is retried like any other failure, `up` can start before the daemon exists and simply connects when the daemon comes up; `Restart=always` then remains only as the outer net for budget exhaustion.
+`ExecStopPost` covers the `kill -9` case; on a normal stop the interface is already gone and `down` exits 0. The server unit is the same shape with `ExecStart=/usr/local/bin/burrow up /etc/burrow/server.conf` (a `burrow@server` template instance). With a reconnect budget in place — `ExecStart=/usr/local/bin/burrow up --reconnect 100 /etc/burrow/alice.conf`, or `Reconnect` in the conf — ordinary failures never reach systemd at all, and because the first dial is retried like any other failure, `up` can start before the daemon exists and simply connects when the daemon comes up; `Restart=on-failure` then remains only as the outer net for budget exhaustion. The unit is hardened: it carries no capabilities beyond `CAP_NET_ADMIN` and `CAP_NET_RAW`, forbids privilege escalation (`NoNewPrivileges=yes`), grants access only to `/dev/net/tun`, and makes the filesystem read-only except the status-socket state paths (`ReadWritePaths`), so a compromised client cannot write the conf, the binary, or the key ring.
 
 ### What up does NOT touch
 

@@ -51,11 +51,20 @@ func TestContribUnitMatchesUsageRecipe(t *testing.T) {
 	}
 
 	// The verbatim unit is also a unit: the three sections the recipe
-	// documents are present, and the ExecStart runs `up` (the foreground
-	// command the section describes) with ExecStopPost covering the kill case.
+	// documents are present, the ExecStart runs `up` (the foreground
+	// command the section describes) with ExecStopPost covering the kill case,
+	// and the restart policy matches the documented exit contract — on-failure,
+	// never always — so a clean session end (exit 0) is not restarted.
+	// AC-AA-F2: mutation — restore "Restart=always" and this reddens.
 	for _, want := range []string{"[Unit]", "[Service]", "[Install]",
 		"ExecStart=/usr/local/bin/burrow up ", "ExecStopPost=/usr/local/bin/burrow down ",
-		"Restart=always"} {
+		"Restart=on-failure",
+		"Type=exec", "%i.conf",
+		"NoNewPrivileges=yes",
+		"CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW",
+		"DeviceAllow=/dev/net/tun rw",
+		"ProtectSystem=strict",
+		"ReadWritePaths="} {
 		if !strings.Contains(string(unit), want) {
 			t.Errorf("contrib unit is missing %q:\n%s", want, unit)
 		}

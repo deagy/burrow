@@ -1,14 +1,20 @@
-# /etc/systemd/system/burrow-vpn.service
+# /etc/systemd/system/burrow@.service
 [Unit]
 Description=burrow VPN client
 After=network-online.target
 Wants=network-online.target
 
 [Service]
-ExecStart=/usr/local/bin/burrow up /etc/burrow/alice.conf
-ExecStopPost=/usr/local/bin/burrow down /etc/burrow/alice.conf
-Restart=always
+Type=exec
+ExecStart=/usr/local/bin/burrow up /etc/burrow/%i.conf
+ExecStopPost=/usr/local/bin/burrow down /etc/burrow/%i.conf
+Restart=on-failure
 RestartSec=5
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW
+DeviceAllow=/dev/net/tun rw
+ProtectSystem=strict
+ReadWritePaths=/run/burrow.sock /run/burrow.sock.lock
 
 [Install]
 WantedBy=multi-user.target
