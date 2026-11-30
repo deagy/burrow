@@ -62,7 +62,7 @@ var reserveCounter = int32(os.Getpid() % 100)
 // reserveAddr reserves a free 127.0.0.1 address in the 100-port range that starts
 // at base. Every group keeps its own base so the suites stay separable in
 // `ss`/`netstat` output and cannot collide with each other (tunnel uses
-// 20000-20099; the suite ranges here use 20100-20799), and each call site
+// 20000-20099; the suite ranges here use 20100-22099), and each call site
 // passes the base its group has always used.
 //
 // The probe listener is closed before the address is handed back, then the call
