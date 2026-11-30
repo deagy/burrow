@@ -24,6 +24,10 @@ const TUNGETIFF = 0x400454d2
 
 // Compile-time value asserts: make cross's go build proves the per-arch ioctl
 // values against the kernel uapi constants, so a flipped constant fails the
-// build, not just a runtime test on the native runner.
-const _ = uintptr(TUNSETIFF) == 0x800454ca
-const _ = uintptr(TUNGETIFF) == 0x400454d2
+// build, not just a runtime test on the native runner. uint(a-b) and uint(b-a)
+// each overflow (a compile error) when a != b, in either direction; both are
+// zero when the constant matches the pinned uapi value.
+const _ = uint(TUNSETIFF - 0x800454ca)
+const _ = uint(0x800454ca - TUNSETIFF)
+const _ = uint(TUNGETIFF - 0x400454d2)
+const _ = uint(0x400454d2 - TUNGETIFF)
