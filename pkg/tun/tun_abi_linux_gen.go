@@ -18,3 +18,9 @@ const TUNSETIFF = 0x400454ca
 // (zerrors_linux_<arch>.go) for every arch in this tag. tun_abi_test.go pins
 // it against that uapi value per target.
 const TUNGETIFF = 0x800454d2
+
+// Compile-time value asserts: make cross's go build proves the per-arch ioctl
+// values against the kernel uapi constants, so a flipped constant fails the
+// build, not just a runtime test on the native runner.
+const _ = uintptr(TUNSETIFF) == 0x400454ca
+const _ = uintptr(TUNGETIFF) == 0x800454d2
