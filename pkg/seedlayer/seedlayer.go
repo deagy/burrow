@@ -50,7 +50,7 @@ const SeedLen = 32
 
 // Hash names selecting the HKDF hash used for seed derivation.
 const (
-	// HashSHA384 is the default and the CNSA-profile hash.
+	// HashSHA384 is the default and the CNSA-profile hash (partial: HMAC-SHA256 KDF/MAC, Ed25519).
 	HashSHA384 = "sha384"
 	// HashSHA512 selects SHA-512 instead of SHA-384.
 	HashSHA512 = "sha512"
@@ -135,7 +135,7 @@ type PQCConfig struct {
 // with an ML-KEM-1024 shared secret.
 //
 // Hash selects the HKDF hash: "sha384" (the default and the CNSA-profile
-// hash) or "sha512". Info overrides the HKDF domain-separation label; when it
+// hash, partial: HMAC-SHA256 KDF/MAC, Ed25519) or "sha512". Info overrides the HKDF domain-separation label; when it
 // is empty the package default is used.
 type HybridConfig struct {
 	QKD  QKDConfig

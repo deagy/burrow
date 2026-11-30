@@ -546,11 +546,13 @@ func newSessionID() string {
 // the seed is meant for.
 //
 // Only the aesgcm policy is the CNSA profile; otp is explicitly non-CNSA, and
-// plain carries no protection at all.
+// plain carries no protection at all. The ruled wording is the PRD's own
+// qualification: CNSA 2.0 key-establishment/symmetric, partial — HMAC-SHA256
+// KDF/MAC and Ed25519 signatures are outside the CNSA 2.0 claim.
 func complianceProfile(policy string) string {
 	switch policy {
 	case "aesgcm":
-		return "CNSA 2.0"
+		return "CNSA 2.0 key-establishment/symmetric (partial: HMAC-SHA256 KDF/MAC, Ed25519)"
 	case "otp":
 		return "non-CNSA"
 	default:

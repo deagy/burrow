@@ -112,7 +112,7 @@ Both sides need the same policy and the same seed. `serve` listens, `dial` conne
 | `otp` | XOR with a continuous role-aware pad | 0 | yes |
 | `aesgcm` | AES-256-GCM, random 12-byte nonce per frame | 28 | yes |
 
-`--policy` selects the cipher; the default is `aesgcm`, on the one-shot stdio path as well as on authenticated sessions. `aesgcm` is the only CNSA 2.0 profile. `otp` and `plain` are not. The opcode byte is authenticated under `aesgcm`; under `plain` and `otp` it is cleartext. On the one-shot path an explicit `--policy otp` warns at startup: a static seed means the same keystream pad on every run against that seed, so the seed file is single-use per pad — derive a fresh seed per session with `burrow seed-source`.
+`--policy` selects the cipher; the default is `aesgcm`, on the one-shot stdio path as well as on authenticated sessions. `aesgcm` is the only CNSA 2.0 profile, and a partial one: it is the CNSA 2.0 key-establishment/symmetric profile only — the HMAC-SHA256 KDF/MAC and the Ed25519 identities are outside the CNSA 2.0 claim. `otp` and `plain` are not CNSA 2.0 at all. The opcode byte is authenticated under `aesgcm`; under `plain` and `otp` it is cleartext. On the one-shot path an explicit `--policy otp` warns at startup: a static seed means the same keystream pad on every run against that seed, so the seed file is single-use per pad — derive a fresh seed per session with `burrow seed-source`.
 
 `--mtu N` caps plaintext per frame. `0` means no explicit cap (`io.Copy` chunking). A positive value is validated against `MaxFrame` minus the cipher overhead.
 
@@ -1088,12 +1088,12 @@ Both halves are required. A missing QKD or PQC half is an error; the source neve
   "key_fingerprint": "d0dc7aa8b6c94f1a2b3c4d5e6f708192a3b4c5d6e7f80912a3b4c5d6e7f80912",
   "consumed": true,
   "fallback_used": false,
-  "compliance_profile": "CNSA 2.0",
+  "compliance_profile": "CNSA 2.0 key-establishment/symmetric (partial: HMAC-SHA256 KDF/MAC, Ed25519)",
   "timestamp": "2026-11-16T22:00:00Z"
 }
 ```
 
-The record never carries seed material. `compliance_profile` is `CNSA 2.0` for `aesgcm`, `non-CNSA` for `otp`, and `none` for `plain`.
+The record never carries seed material. `compliance_profile` is `CNSA 2.0 key-establishment/symmetric (partial: HMAC-SHA256 KDF/MAC, Ed25519)` for `aesgcm`, `non-CNSA` for `otp`, and `none` for `plain`. The `aesgcm` value is deliberately qualified: the key establishment (ML-KEM-1024) and the symmetric cipher (AES-256-GCM) are CNSA 2.0, but the HMAC-SHA256 KDF/MAC and the Ed25519 identities are not, so the record never claims full CNSA 2.0.
 
 ## Timeouts
 
@@ -1108,7 +1108,7 @@ Zero disables a timeout. `--dial-timeout` bounds the pool attempt, not the sessi
 
 ## Security notes
 
-- `aesgcm` is the CNSA 2.0 profile. `otp` and `plain` are not.
+- `aesgcm` is the CNSA 2.0 key-establishment/symmetric profile, partial: the HMAC-SHA256 KDF/MAC and Ed25519 identities are outside the CNSA 2.0 claim. `otp` and `plain` are not CNSA 2.0.
 - A port pool defeats a one-port sniffer only. It is obscurity, not secrecy.
 - A live `Conn` never hops ports mid-session.
 - QKD keys are one per session and zeroized after the seed is derived.
