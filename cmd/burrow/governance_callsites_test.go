@@ -9,6 +9,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -31,20 +33,47 @@ import (
 // entry per audited path, in call order.
 func withAuditCapture(t *testing.T, refusal error) *[]string {
 	t.Helper()
+	var mu sync.Mutex
 	var calls []string
 	old := trustAnchorAudit
 	trustAnchorAudit = func(_ bool, paths ...string) ([]string, error) {
+		mu.Lock()
 		for _, p := range paths {
 			if p != "" {
 				calls = append(calls, p)
 			}
 		}
+		mu.Unlock()
 		if refusal != nil {
 			return nil, refusal
 		}
 		return nil, nil
 	}
 	t.Cleanup(func() { trustAnchorAudit = old })
+	return &calls
+}
+
+// withPrivateSeedCapture installs a recording privateSeedAudit for one test
+// and restores the real one afterwards. Same shape as withAuditCapture.
+func withPrivateSeedCapture(t *testing.T, refusal error) *[]string {
+	t.Helper()
+	var mu sync.Mutex
+	var calls []string
+	old := privateSeedAudit
+	privateSeedAudit = func(_ bool, paths ...string) ([]string, error) {
+		mu.Lock()
+		for _, p := range paths {
+			if p != "" {
+				calls = append(calls, p)
+			}
+		}
+		mu.Unlock()
+		if refusal != nil {
+			return nil, refusal
+		}
+		return nil, nil
+	}
+	t.Cleanup(func() { privateSeedAudit = old })
 	return &calls
 }
 
@@ -67,6 +96,7 @@ func TestServeDaemonAuditsRingAndServerKey(t *testing.T) {
 	writeClientsFile(t, clients, alice)
 	sk := makeTestServerKey(t, dir)
 	calls := withAuditCapture(t, nil)
+	seedCalls := withPrivateSeedCapture(t, nil)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -81,8 +111,11 @@ func TestServeDaemonAuditsRingAndServerKey(t *testing.T) {
 	if err := waitDaemonExit(t, done); err != nil {
 		t.Fatalf("daemon exit: %v", err)
 	}
-	if strings.Join(*calls, ",") != clients+","+sk.seedPath {
-		t.Errorf("audited paths = %v, want [%s %s]", *calls, clients, sk.seedPath)
+	if strings.Join(*calls, ",") != clients {
+		t.Errorf("audited paths = %v, want [%s]", *calls, clients)
+	}
+	if strings.Join(*seedCalls, ",") != sk.seedPath {
+		t.Errorf("private-seed audited paths = %v, want [%s]", *seedCalls, sk.seedPath)
 	}
 }
 
@@ -94,6 +127,7 @@ func TestServeDaemonRefusesLooseAnchor(t *testing.T) {
 	sk := makeTestServerKey(t, dir)
 	refusal := errors.New("burrow: trust anchor " + clients + ": mode 0666 owned by uid 0, writable outside root; refusing to authenticate against it")
 	withAuditCapture(t, refusal)
+	withPrivateSeedCapture(t, nil)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -321,4 +355,191 @@ func TestRootDaemonAuditEndToEnd(t *testing.T) {
 			t.Fatalf("daemon exit: %v", err)
 		}
 	})
+}
+
+// TestUpClientAuditsPinAndIdentity mirrors TestDialAuthAuditsPin for the
+// conf-path up client: the pinned server key is audited as a public anchor
+// and the client identity file as a private seed, both before anything dials.
+func TestUpClientAuditsPinAndIdentity(t *testing.T) {
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	sk := makeTestServerKey(t, dir)
+	addr := reserveAddr(t, opsIdentityPortBase) // dead: the client fails after the audit
+	confPath := writeUpClientConf(t, dir, addr, alice.seedPath, sk.pubPath, "Address = 10.77.0.2")
+
+	calls := withAuditCapture(t, nil)
+	seedCalls := withPrivateSeedCapture(t, nil)
+	stderr := &safeBuffer{}
+	_ = runUp(context.Background(), strings.NewReader(""), confPath, false, reconnectFlag{}, io.Discard, stderr)
+	if strings.Join(*calls, ",") != sk.pubPath {
+		t.Errorf("audited paths = %v, want [%s]", *calls, sk.pubPath)
+	}
+	if strings.Join(*seedCalls, ",") != alice.seedPath {
+		t.Errorf("private-seed audited paths = %v, want [%s]", *seedCalls, alice.seedPath)
+	}
+}
+
+// TestUpServerAuditsServerKeyFile mirrors TestDialAuthAuditsPin for the
+// conf-path up server: the server identity seed is audited as a private seed
+// before anything binds.
+func TestUpServerAuditsServerKeyFile(t *testing.T) {
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	clients := filepath.Join(dir, "clients.json")
+	writeTunClients(t, clients, []testIdentity{alice}, []string{"10.77.0.2"})
+	sk := makeTestServerKey(t, dir)
+	addr := reserveAddr(t, opsIdentityPortBase)
+	confPath := writeUpServerConf(t, dir, addr, clients, sk.seedPath)
+
+	seedCalls := withPrivateSeedCapture(t, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	stderr := &safeBuffer{}
+	done := make(chan error, 1)
+	go func() {
+		done <- runUp(ctx, strings.NewReader(""), confPath, false, reconnectFlag{}, io.Discard, stderr)
+	}()
+	// The audit runs before the TUN opens; the run then fails at the device
+	// open (no real TUN in the test), which is fine — the audited paths are
+	// what this test pins. Wait for the run to return, then assert.
+	_ = waitDaemonExit(t, done)
+	if strings.Join(*seedCalls, ",") != sk.seedPath {
+		t.Errorf("private-seed audited paths = %v, want [%s]", *seedCalls, sk.seedPath)
+	}
+}
+
+// TestUpClientRefusesLoosePin is the root end-to-end proof: a root-run up
+// client whose pinned server key is writable outside root is refused before
+// anything dials.
+func TestUpClientRefusesLoosePin(t *testing.T) {
+	requireRootAxis(t)
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	sk := makeTestServerKey(t, dir)
+	if err := os.Chmod(sk.pubPath, 0o666); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(sk.pubPath, 0o600) })
+	addr := reserveAddr(t, opsIdentityPortBase)
+	confPath := writeUpClientConf(t, dir, addr, alice.seedPath, sk.pubPath, "Address = 10.77.0.2")
+
+	stderr := &safeBuffer{}
+	err := runUp(context.Background(), strings.NewReader(""), confPath, false, reconnectFlag{}, io.Discard, stderr)
+	if err == nil || !strings.Contains(err.Error(), "writable outside root; refusing to authenticate against it") {
+		t.Fatalf("runUp err = %v, want the governance refusal", err)
+	}
+}
+
+// TestUpServerRefusesLooseServerKeyFile is the root end-to-end proof: a
+// root-run up server whose server identity seed is writable outside root is
+// refused before anything binds.
+func TestUpServerRefusesLooseServerKeyFile(t *testing.T) {
+	requireRootAxis(t)
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	clients := filepath.Join(dir, "clients.json")
+	writeTunClients(t, clients, []testIdentity{alice}, []string{"10.77.0.2"})
+	sk := makeTestServerKey(t, dir)
+	if err := os.Chmod(sk.seedPath, 0o666); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(sk.seedPath, 0o600) })
+	addr := reserveAddr(t, opsIdentityPortBase)
+	confPath := writeUpServerConf(t, dir, addr, clients, sk.seedPath)
+
+	stderr := &safeBuffer{}
+	err := runUp(context.Background(), strings.NewReader(""), confPath, false, reconnectFlag{}, io.Discard, stderr)
+	if err == nil || !strings.Contains(err.Error(), "writable outside root; refusing to use it") {
+		t.Fatalf("runUp err = %v, want the private-seed refusal", err)
+	}
+}
+
+// TestUpClientRefusesReadablePrivateSeed is the root end-to-end proof: a
+// root-run up client whose identity file is group/other-readable is refused
+// (the private-seed class, distinct from the public-anchor warn rule).
+func TestUpClientRefusesReadablePrivateSeed(t *testing.T) {
+	requireRootAxis(t)
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	sk := makeTestServerKey(t, dir)
+	if err := os.Chmod(alice.seedPath, 0o640); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(alice.seedPath, 0o600) })
+	addr := reserveAddr(t, opsIdentityPortBase)
+	confPath := writeUpClientConf(t, dir, addr, alice.seedPath, sk.pubPath, "Address = 10.77.0.2")
+
+	stderr := &safeBuffer{}
+	err := runUp(context.Background(), strings.NewReader(""), confPath, false, reconnectFlag{}, io.Discard, stderr)
+	if err == nil || !strings.Contains(err.Error(), "readable by group or other; refusing to use it") {
+		t.Fatalf("runUp err = %v, want the private-seed refusal", err)
+	}
+}
+
+// TestUpServerRefusesReadablePrivateSeed is the root end-to-end proof: a
+// root-run up server whose server identity seed is group/other-readable is
+// refused.
+func TestUpServerRefusesReadablePrivateSeed(t *testing.T) {
+	requireRootAxis(t)
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	clients := filepath.Join(dir, "clients.json")
+	writeTunClients(t, clients, []testIdentity{alice}, []string{"10.77.0.2"})
+	sk := makeTestServerKey(t, dir)
+	if err := os.Chmod(sk.seedPath, 0o640); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(sk.seedPath, 0o600) })
+	addr := reserveAddr(t, opsIdentityPortBase)
+	confPath := writeUpServerConf(t, dir, addr, clients, sk.seedPath)
+
+	stderr := &safeBuffer{}
+	err := runUp(context.Background(), strings.NewReader(""), confPath, false, reconnectFlag{}, io.Discard, stderr)
+	if err == nil || !strings.Contains(err.Error(), "readable by group or other; refusing to use it") {
+		t.Fatalf("runUp err = %v, want the private-seed refusal", err)
+	}
+}
+
+// TestAnchorSymlinkRefused pins the O_NOFOLLOW refusal: an anchor planted as
+// a symlink is refused by the audit, never followed.
+func TestAnchorSymlinkRefused(t *testing.T) {
+	dir := t.TempDir()
+	real := filepath.Join(dir, "real.pub")
+	if err := os.WriteFile(real, []byte("public-key-bytes"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "link.pub")
+	if err := os.Symlink(real, link); err != nil {
+		t.Fatal(err)
+	}
+	if _, refusal := auditTrustAnchors(true, link); refusal == nil {
+		t.Errorf("auditTrustAnchors followed a symlink anchor; want a refusal")
+	}
+	if _, refusal := auditPrivateSeeds(true, link); refusal == nil {
+		t.Errorf("auditPrivateSeeds followed a symlink anchor; want a refusal")
+	}
+}
+
+// TestEvidenceFIFODoesNotWedge pins the O_NONBLOCK fix: a FIFO at the
+// evidence path cannot wedge the open — the open returns promptly and the
+// regular-file check refuses it.
+func TestEvidenceFIFODoesNotWedge(t *testing.T) {
+	dir := t.TempDir()
+	fifo := filepath.Join(dir, "evidence.json")
+	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := openEvidenceFile(fifo, true)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Errorf("openEvidenceFile on a FIFO returned nil; want a refusal")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatalf("openEvidenceFile wedged on a FIFO")
+	}
 }

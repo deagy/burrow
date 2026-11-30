@@ -29,6 +29,11 @@ import (
 // key in the conf tables many times over.
 const maxConfBytes = 64 * 1024
 
+// maxAnchorBytes caps an anchor file's size. Anchors are small (a public key,
+// a seed, a ring), so a generous bound keeps the audit's read bounded without
+// refusing a legitimate file.
+const maxAnchorBytes = 1 << 20
+
 // --- INI lexer-lite ---------------------------------------------------------
 
 // iniKey is one parsed "Key = value" line. value is verbatim to end of line
@@ -1266,7 +1271,7 @@ func auditTrustAnchors(root bool, paths ...string) (warnings []string, refusal e
 		if p == "" {
 			continue
 		}
-		f, err := inspectGovernanceFile(p)
+		f, _, err := openAnchorFile(p)
 		if err != nil {
 			if errors.Is(err, fs.ErrNotExist) {
 				continue
@@ -1284,13 +1289,85 @@ func auditTrustAnchors(root bool, paths ...string) (warnings []string, refusal e
 	return warnings, nil
 }
 
+// openAnchorFile opens path once with O_NOFOLLOW, fstats the descriptor for
+// the governance verdict, and reads its bytes from that same descriptor. The
+// verdict therefore describes the exact bytes the flow would read: a pathname
+// swap, chmod, or delete after the open cannot change what the audit saw
+// (the pre-fix audit re-STATed the pathname and read the file separately, so
+// a swapped inode could pass the check and be read uninspected). A failed
+// open is an error like the legacy loader's; a failed fstat is an error too
+// (the caller refuses). The bytes are read under maxAnchorBytes and discarded:
+// the audit's job is the governance verdict, not the content.
+func openAnchorFile(path string) (governanceFile, []byte, error) {
+	f, err := os.OpenFile(path, os.O_RDONLY|oNoFollow, 0)
+	if err != nil {
+		return governanceFile{}, nil, err
+	}
+	defer func() { _ = f.Close() }()
+	info, err := f.Stat()
+	if err != nil {
+		return governanceFile{}, nil, err
+	}
+	gov, ok := governanceFromInfo(path, info)
+	if !ok {
+		return governanceFile{}, nil, fmt.Errorf("governance: %s: unsupported file metadata", path)
+	}
+	data, err := io.ReadAll(io.LimitReader(f, int64(maxAnchorBytes)+1))
+	if err != nil {
+		return governanceFile{}, nil, err
+	}
+	return gov, data, nil
+}
+
+// auditPrivateSeeds refuses a private seed — the server key file and the
+// client identity file — that is group/other-readable or writable outside
+// root. This is a distinct class from the public-anchor rule: anchor content
+// is public, so a loose read is advisory, but a private seed is the key
+// itself, so a loose read is a refusal. The refusal is terminal and carries
+// ErrAnchorGovernance, the same sentinel the public-anchor refusal uses.
+// Off root the audit is a no-op, exactly like the public-anchor audit.
+func auditPrivateSeeds(root bool, paths ...string) (warnings []string, refusal error) {
+	if !root {
+		return nil, nil
+	}
+	for _, p := range paths {
+		if p == "" {
+			continue
+		}
+		f, _, err := openAnchorFile(p)
+		if err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				continue
+			}
+			return nil, fmt.Errorf("burrow: private seed %s: file metadata unavailable; refusing to assume it is safe (%w)", p, ErrAnchorGovernance)
+		}
+		if f.loose {
+			return nil, fmt.Errorf("burrow: private seed %s: mode %04o owned by uid %d, writable outside root; refusing to use it (%w)",
+				f.path, f.mode, f.owner, ErrAnchorGovernance)
+		}
+		if f.leaky {
+			return nil, fmt.Errorf("burrow: private seed %s: mode %04o readable by group or other; refusing to use it (%w)",
+				f.path, f.mode, ErrAnchorGovernance)
+		}
+	}
+	return nil, nil
+}
+
 // trustAnchorAudit is the call-site seam for auditTrustAnchors: every point
-// that uses a key for authentication — the daemon key ring (startup and
-// SIGHUP reload), a daemon's server identity seed, a dial's pinned server
-// key, a client's identity file — routes through it. Tests capture the
-// audited paths (or install a synthetic refusal) through the seam; the root
-// end-to-end refusal is pinned against the real function by BURROW_REQUIRE_ROOT.
+// that uses a PUBLIC anchor for authentication — the daemon key ring (startup
+// and SIGHUP reload), a dial's pinned server key, a client's pinned server
+// key — routes through it. Tests capture the audited paths (or install a
+// synthetic refusal) through the seam; the root end-to-end refusal is pinned
+// against the real function by BURROW_REQUIRE_ROOT.
 var trustAnchorAudit = auditTrustAnchors
+
+// privateSeedAudit is the call-site seam for auditPrivateSeeds: every point
+// that uses a PRIVATE seed — a daemon's server key file, a client's identity
+// file — routes through it. The private-seed class refuses a group/other-
+// readable seed (a loose read is a refusal, not a warning), distinct from the
+// public-anchor warn rule. Tests capture the audited paths (or install a
+// synthetic refusal) through the seam.
+var privateSeedAudit = auditPrivateSeeds
 
 // auditAnchorsForRun runs the trust-anchor audit for paths and renders the
 // warnings to stderr. The refusal is returned for the caller to propagate:

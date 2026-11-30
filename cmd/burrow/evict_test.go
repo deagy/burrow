@@ -27,6 +27,7 @@ import (
 	"encoding/hex"
 	"io"
 	"net"
+	"net/netip"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -690,4 +691,64 @@ func TestEvictReloadLateRegistrationEvicted(t *testing.T) {
 	waitFor(t, time.Second, "the late session's dispatched transport close", func() bool {
 		return lateConn.count() > 0
 	})
+}
+
+// TestEvictAssignmentChange is the D4 proof: a retained client whose tun_ip
+// moved in the new ring generation is evicted with the pinned reason
+// "assignment changed", while a retained client with the same key and the
+// same address is untouched. The captured addresses come from the ring
+// snapshot the session used (setAssignments), not from the live ring.
+func TestEvictAssignmentChange(t *testing.T) {
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	bob := makeTestIdentity(t, dir, "bob")
+
+	v1 := filepath.Join(dir, "ring-v1.json")
+	writeTunClients(t, v1, []testIdentity{alice, bob}, []string{"10.77.0.2", "10.77.0.3"})
+	v2 := filepath.Join(dir, "ring-v2.json")
+	// alice's address moved; bob's did not.
+	writeTunClients(t, v2, []testIdentity{alice, bob}, []string{"10.77.0.5", "10.77.0.3"})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	r := handWiredRunner(t, ctx, v1)
+
+	a := &cancelFlag{fired: make(chan struct{})}
+	b := &cancelFlag{fired: make(chan struct{})}
+	r.trackEvictable("sa", "alice", identityPub(t, alice), a.cancel)
+	r.trackEvictable("sb", "bob", identityPub(t, bob), b.cancel)
+	// Capture the assignments the way openPacketSession does.
+	r.evictMu.Lock()
+	r.evictables["sa"].setAssignments(netip.MustParseAddr("10.77.0.2"), netip.Addr{})
+	r.evictables["sb"].setAssignments(netip.MustParseAddr("10.77.0.3"), netip.Addr{})
+	r.evictMu.Unlock()
+
+	newRing, err := auth.LoadKeyRing(v2)
+	if err != nil {
+		t.Fatalf("load ring v2: %v", err)
+	}
+	r.evictRemovedClients(newRing)
+
+	if got := r.evictReason("sa"); got != "assignment changed" {
+		t.Errorf("moved session reason = %q, want %q", got, "assignment changed")
+	}
+	if got := r.evictReason("sb"); got != "" {
+		t.Errorf("retained session reason = %q, want empty", got)
+	}
+	if !a.firedNow() {
+		t.Error("moved session's hook was not cancelled")
+	}
+	if b.firedNow() {
+		t.Error("retained session's hook was cancelled")
+	}
+}
+
+// TestEvictReasonVocabulary pins the eviction reason vocabulary: the three
+// sanctioned reasons, byte-frozen.
+func TestEvictReasonVocabulary(t *testing.T) {
+	want := []string{"key removed from ring", "key rotated", "assignment changed"}
+	got := []string{evictCloseReason, evictCloseReasonRotated, evictCloseReasonAssignment}
+	if strings.Join(got, "|") != strings.Join(want, "|") {
+		t.Errorf("eviction reason vocabulary = %v, want %v", got, want)
+	}
 }

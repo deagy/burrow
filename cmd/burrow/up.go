@@ -254,6 +254,20 @@ func runUp(ctx context.Context, stdin io.Reader, path string, dryRun bool, rc re
 			for _, w := range warns {
 				_, _ = fmt.Fprintln(lw, w)
 			}
+			// Trust-anchor audit at the point of use: the pinned server key is
+			// a public anchor (writable outside root refuses, loose read warns),
+			// and the client identity file is a private seed (group/other-
+			// readable refuses). Both run before anything dials.
+			if warns, refusal := trustAnchorAudit(os.Geteuid() == 0, cc.auth.serverKey); refusal != nil {
+				return refusal
+			} else {
+				for _, w := range warns {
+					_, _ = fmt.Fprintln(lw, w)
+				}
+			}
+			if _, refusal := privateSeedAudit(os.Geteuid() == 0, cc.auth.identityFile); refusal != nil {
+				return refusal
+			}
 		}
 		return upClient(ctx, cc, stdout, stderr, run, openTunDevice, nil, dryRun)
 	case confModeServer:
@@ -278,6 +292,12 @@ func runUp(ctx context.Context, stdin io.Reader, path string, dryRun bool, rc re
 			lw := &lockedWriter{w: stderr}
 			for _, w := range warns {
 				_, _ = fmt.Fprintln(lw, w)
+			}
+			// Trust-anchor audit at the point of use: the server identity seed
+			// is a private seed (group/other-readable refuses). The ring is
+			// audited where upServer trusts its bytes.
+			if _, refusal := privateSeedAudit(os.Geteuid() == 0, sc.auth.serverKeyFile); refusal != nil {
+				return refusal
 			}
 		}
 		return upServer(ctx, stdin, sc, stdout, stderr, run, openTunDevice, dryRun)

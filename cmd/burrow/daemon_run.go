@@ -21,6 +21,7 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -713,12 +714,15 @@ func serveDaemonAuth(ctx context.Context, addr string, pool []string, policy, ne
 		return errors.New(authTimeoutZeroDaemonMsg)
 	}
 	// Trust-anchor governance at the point of use: the daemon authenticates
-	// every client against this ring and proves itself with this seed, so as
-	// root neither may be writable outside root (refusal), and either looser
-	// than 0600 warns. A non-root daemon leaves the audit to the owner's
-	// discretion and is silent.
-	if err := auditAnchorsForRun(stderr, clientKeyFile, serverKeyFile); err != nil {
+	// every client against this ring (a public anchor: writable outside root
+	// refuses, loose read warns) and proves itself with this seed (a private
+	// seed: group/other-readable refuses). A non-root daemon leaves the audit
+	// to the owner's discretion and is silent.
+	if err := auditAnchorsForRun(stderr, clientKeyFile); err != nil {
 		return err
+	}
+	if _, refusal := privateSeedAudit(os.Geteuid() == 0, serverKeyFile); refusal != nil {
+		return refusal
 	}
 	keyRing, ringSHA, err := loadKeyRingHashed(clientKeyFile)
 	if err != nil {
@@ -1324,6 +1328,14 @@ func (r *daemonRunner) openPacketSession(c *tunnel.Conn, id, remote, clientID st
 			prefix6 = r.prefix6
 		}
 	}
+	// Capture the session's assigned v4/v6 addresses on the eviction hook,
+	// from the same ring snapshot the lookups above used: the reload diff
+	// judges a retained session on its assignments, not just its key.
+	r.evictMu.Lock()
+	if e := r.evictables[id]; e != nil {
+		e.setAssignments(tunIP, tun6)
+	}
+	r.evictMu.Unlock()
 	if err := validateClientAssignment(clientID, tunIP, tun6, r.deviceAddr, r.deviceAddr6); err != nil {
 		return fail(err, "")
 	}
