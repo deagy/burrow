@@ -39,6 +39,17 @@ var (
 	// frame: the DATA stream stopped early and the tail is unverifiable.
 	// io.EOF from Read therefore means "authenticated end of stream" only.
 	ErrTruncated = errors.New("tunnel: stream truncated: transport ended without EOF frame")
+	// ErrKeyExhausted is returned (and kills the session) when the current
+	// key has already sealed its hard per-key budget of frames. The budget
+	// exists so a session that never rekeys cannot run past the point where
+	// the random-nonce collision risk and the per-key usage bound stop being
+	// theoretical: sealing is fail-closed, no frame goes out over the cap.
+	// The counter is per key window per direction and resets at the send
+	// switch. Honest scope note: on the legacy static-seed path (no rekey)
+	// every session on the seed shares one key, so this counter bounds only
+	// one connection's slice of the key's life; the cross-session budget is
+	// the ~2^32 random-nonce birthday bound documented on the aesgcm policy.
+	ErrKeyExhausted = errors.New("tunnel: key seal budget exhausted")
 )
 
 const (
@@ -103,6 +114,13 @@ const (
 	defaultControlTimeout = 10 * time.Second
 	// defaultDrainTimeout bounds oversized/malformed body drains on a net.Conn.
 	defaultDrainTimeout = 2 * time.Second
+	// defaultSealCap is the hard per-key seal budget: 2^31 frames sealed
+	// under one key in one direction, after which sealing fails closed with
+	// ErrKeyExhausted and the session dies. It sits a full factor of two
+	// under the ~2^32 random-nonce bound the aesgcm policy documents, so a
+	// session that never rekeys dies naming its exhaustion instead of
+	// silently trading collision risk for uptime.
+	defaultSealCap = uint64(1) << 31
 	// handshakeInfo domain-separates the handshake MAC key from the data keys.
 	handshakeInfo = "tunnel:handshake:v1"
 )
@@ -223,6 +241,10 @@ type Conn struct {
 	framesOpenedSinceKey uint64
 	lastRecv             time.Time
 	lastKeyChange        time.Time
+	// sealCap is the hard per-key seal budget checked before every seal
+	// (defaultSealCap unless a test injects a smaller one). Guarded by
+	// statsMu like the counter it bounds.
+	sealCap uint64
 
 	// rekeyMu guards the rekey state machine and the exported lifecycle
 	// accessors. It never serializes frame I/O; the cipher switch points
@@ -318,6 +340,7 @@ func NewConn(rw io.ReadWriter, cipher Cipher, isClient bool) (*Conn, error) {
 		closer:           closer,
 		handshakeTimeout: defaultHandshakeTimeout,
 		drainTimeout:     defaultDrainTimeout,
+		sealCap:          defaultSealCap,
 		transportDone:    make(chan struct{}),
 		closeCompleted:   make(chan struct{}),
 		sendSlot:         make(chan struct{}, 1),
@@ -680,6 +703,85 @@ func (c *Conn) controlSendBounds(ctx context.Context) (slotWait, writeBound time
 	return defaultControlTimeout, defaultControlTimeout
 }
 
+// seqBinder is implemented by policies that authenticate an implicit
+// per-direction frame sequence number in the AEAD additional data (aesgcm).
+// Conn drives the send side as seal-then-commit — the sequence number is
+// consumed only when the frame has fully reached the socket, so a write that
+// emitted nothing burns nothing and its retry seals at the same position —
+// and the receive side as open-then-advance: the window moves only on a
+// successful open. Ciphers without sequence binding (plain, otp, and any
+// third-party Cipher) keep the raw Encrypt/Decrypt path unchanged.
+type seqBinder interface {
+	// sealSeq seals pt under hdr||seqBE64 with the next send sequence and
+	// returns it uncommitted.
+	sealSeq(pt, hdr []byte) (ct []byte, seq uint64)
+	// commitSeq consumes seq after its frame reached the socket.
+	commitSeq(seq uint64)
+	// openSeq opens ct at the next receive sequence, advancing on success.
+	openSeq(ct, hdr []byte) ([]byte, error)
+}
+
+// sealFrame seals pt under the frame header with the send cipher, binding the
+// implicit sequence number when the policy supports it. The returned commit
+// advances the sequence and must be called exactly once, after the assembled
+// frame has fully reached the socket.
+func sealFrame(sc Cipher, pt, hdr []byte) (ct []byte, commit func(), err error) {
+	if sb, ok := sc.(seqBinder); ok {
+		var seq uint64
+		ct, seq = sb.sealSeq(pt, hdr)
+		return ct, func() { sb.commitSeq(seq) }, nil
+	}
+	ct, err = sc.Encrypt(pt, hdr)
+	if err != nil {
+		return nil, nil, err
+	}
+	return ct, func() {}, nil
+}
+
+// openFrame opens one frame body with the receive cipher, checking the
+// implicit sequence position when the policy binds one.
+func openFrame(sc Cipher, ct, hdr []byte) ([]byte, error) {
+	if sb, ok := sc.(seqBinder); ok {
+		return sb.openSeq(ct, hdr)
+	}
+	return sc.Decrypt(ct, hdr)
+}
+
+// checkSealBudget is the fail-closed per-key seal cap: once the current key
+// window has sealed sealCap frames, no further frame is emitted at all — the
+// session dies naming ErrKeyExhausted instead of sealing past its budget.
+// Callers hold the send slot and call it BEFORE sealing.
+func (c *Conn) checkSealBudget() error {
+	c.statsMu.Lock()
+	used, limit := c.framesSealedSinceKey, c.sealCap
+	c.statsMu.Unlock()
+	if limit == 0 || used < limit {
+		return nil
+	}
+	return c.kill(fmt.Errorf("%w: %d frames sealed under this key (cap %d)", ErrKeyExhausted, used, limit))
+}
+
+// authDeath ends the session on an AEAD open failure. A frame that does not
+// open at the expected sequence position under the current key means the
+// stream is desynchronized beyond recovery, so the death is fail-closed (kill)
+// and the frame is never skipped: there is no continue-after-auth-failure.
+// An EOF frame that fails to open is additionally a truncation — the
+// authenticated end of stream the strict-EOF contract reserves io.EOF for did
+// NOT arrive at this position (the drop-tail attack: the attacker deletes the
+// last data frames and forwards the genuine EOF, which then opens at a
+// sequence position that is not its own). ErrTruncated rides with the auth
+// failure and is published as the sticky stream end, so Read and every later
+// read report the exit-1 truncation class instead of a clean io.EOF.
+func (c *Conn) authDeath(err error, eofPosition bool) error {
+	if !eofPosition {
+		return c.kill(err)
+	}
+	joined := errors.Join(ErrTruncated, err)
+	end := joined
+	c.streamEnd.CompareAndSwap(nil, &end) // first-wins sticky classification
+	return c.kill(joined)
+}
+
 // Read implements io.Reader: it returns the plaintext of the next data frame.
 // Control frames (rekey, rekey-ask, ping, pong) are dispatched internally and
 // never surface to the caller, so a Read either returns user bytes, io.EOF, or
@@ -897,9 +999,12 @@ func (c *Conn) readFrameOnce() (int, error) {
 		if err != nil {
 			return 0, err
 		}
-		pt, err := c.recvCipher.Decrypt(ct, hdr[:])
+		pt, err := openFrame(c.recvCipher, ct, hdr[:])
 		if err != nil {
-			return 0, err
+			// An EOF frame that does not open at this sequence position is a
+			// truncation, not a skippable frame: the authenticated stream end
+			// never arrived here (see authDeath).
+			return 0, c.authDeath(err, true)
 		}
 		c.countFrameOpened()
 		if len(pt) != 0 {
@@ -916,9 +1021,12 @@ func (c *Conn) readFrameOnce() (int, error) {
 		if err != nil {
 			return 0, err
 		}
-		pt, err := c.recvCipher.Decrypt(ct, hdr[:])
+		pt, err := openFrame(c.recvCipher, ct, hdr[:])
 		if err != nil {
-			return 0, err
+			// A DATA frame that fails to open (tampered body, wrong sequence
+			// position, replay) kills the session: skipping it would silently
+			// corrupt the byte stream the next frames continue.
+			return 0, c.authDeath(err, false)
 		}
 		c.countFrameOpened()
 		c.buf = pt
@@ -928,7 +1036,7 @@ func (c *Conn) readFrameOnce() (int, error) {
 		if err != nil {
 			return 0, err
 		}
-		pt, err := c.recvCipher.Decrypt(ct, hdr[:])
+		pt, err := openFrame(c.recvCipher, ct, hdr[:])
 		if err != nil {
 			// A rekey frame that does not open under the current key is a
 			// protocol failure the peer cannot recover from either: die.
@@ -950,7 +1058,7 @@ func (c *Conn) readFrameOnce() (int, error) {
 		if err != nil {
 			return 0, err
 		}
-		pt, err := c.recvCipher.Decrypt(ct, hdr[:])
+		pt, err := openFrame(c.recvCipher, ct, hdr[:])
 		if err != nil {
 			return 0, c.kill(err)
 		}
@@ -1039,11 +1147,17 @@ func (c *Conn) Write(p []byte) (int, error) {
 	if c.closeSent {
 		return 0, ErrWriteAfterEOF
 	}
-	// The header is the GCM AAD for aesgcm: its length field is the actual
-	// ciphertext length, len(p) + the cached frameOverhead. plain/otp report 0
-	// overhead, so this is uniform across policies. Reject a cipher whose
-	// ciphertext length disagrees before writing, rather than desynchronizing
-	// the receiver.
+	// The header plus the implicit per-direction sequence number is the GCM
+	// AAD for aesgcm (see seqBinder/openFrame): the header's length field is
+	// the actual ciphertext length, len(p) + the cached frameOverhead, and the
+	// sequence position is bound inside the seal so a dropped, reordered, or
+	// same-direction-replayed frame fails authentication. plain/otp report 0
+	// overhead and no sequence binding, so this is uniform across policies.
+	// Reject a cipher whose ciphertext length disagrees before writing, rather
+	// than desynchronizing the receiver.
+	if err := c.checkSealBudget(); err != nil {
+		return 0, err
+	}
 	hdrLen := len(p) + c.frameOverhead
 	if hdrLen > c.maxFrame {
 		return 0, ErrFrameTooLarge
@@ -1051,7 +1165,7 @@ func (c *Conn) Write(p []byte) (int, error) {
 	var hdr [9]byte
 	binary.BigEndian.PutUint64(hdr[:8], uint64(hdrLen))
 	hdr[8] = opData
-	ct, err := c.sendCipher.Encrypt(p, hdr[:])
+	ct, commit, err := sealFrame(c.sendCipher, p, hdr[:])
 	if err != nil {
 		return 0, err
 	}
@@ -1062,17 +1176,54 @@ func (c *Conn) Write(p []byte) (int, error) {
 		_ = c.nc.SetWriteDeadline(time.Now().Add(writeTimeout))
 		defer func() { _ = c.nc.SetWriteDeadline(time.Time{}) }()
 	}
-	if _, err := c.rw.Write(hdr[:]); err != nil {
-		return 0, c.transportState(err)
+	frame := make([]byte, 0, len(hdr)+len(ct))
+	frame = append(frame, hdr[:]...)
+	frame = append(frame, ct...)
+	if err := c.writeRawFrame(frame, commit); err != nil {
+		return 0, err
 	}
-	if _, err := c.rw.Write(ct); err != nil {
-		return 0, c.transportState(err)
-	}
-	if err := c.rw.Flush(); err != nil {
-		return 0, c.transportState(err)
-	}
-	c.countFrameSealed()
 	return len(p), nil
+}
+
+// writeRawFrame writes one assembled frame (header || ciphertext) straight to
+// the raw transport — never the shared bufio.Writer, whose error is sticky: a
+// single socket timeout used to poison every later Write/Flush/Ping/Rekey for
+// the life of the Conn while the session stayed "alive" with a dead send
+// direction (and the eventual Close could no longer emit the EOF frame, so the
+// peer classified the session truncated). The rules are the read side's
+// honesty applied to the send path:
+//
+//   - n == len(frame): the frame is fully on the wire. commit() consumes the
+//     sequence number, the frame is counted, and any accompanying writer
+//     error is reported with the session intact.
+//   - 0 < n < len(frame): the stream is desynchronized forever — the frame
+//     cannot be re-sent without duplicating its header — so the session dies
+//     classified, naming the partial write with n/len.
+//   - n == 0: nothing was emitted, so nothing is committed or counted: the
+//     error (a timeout, a full send queue) returns with the session intact and
+//     the write retryable at the same sequence position.
+//
+// Callers hold the send slot; the deadline (if any) is already armed.
+func (c *Conn) writeRawFrame(frame []byte, commit func()) error {
+	n, werr := c.raw.Write(frame)
+	if n == len(frame) {
+		commit()
+		c.countFrameSealed()
+		if werr != nil {
+			return c.transportState(werr)
+		}
+		return nil
+	}
+	if n > 0 {
+		if werr == nil {
+			werr = io.ErrShortWrite
+		}
+		return c.kill(fmt.Errorf("tunnel: partial %d/%d frame write: %w", n, len(frame), werr))
+	}
+	if werr != nil {
+		return c.transportState(werr)
+	}
+	return fmt.Errorf("tunnel: %w: frame wrote 0/%d bytes", io.ErrShortWrite, len(frame))
 }
 
 // CloseWrite signals end-of-stream to the peer (tunnel-layer EOF) without
@@ -1135,7 +1286,10 @@ func (c *Conn) writeControlEOF(bound time.Duration) error {
 	binary.BigEndian.PutUint64(hdr[:8], uint64(length))
 	hdr[8] = opEOF
 
-	ct, err := c.sendCipher.Encrypt(nil, hdr[:])
+	if err := c.checkSealBudget(); err != nil {
+		return err
+	}
+	ct, commit, err := sealFrame(c.sendCipher, nil, hdr[:])
 	if err != nil {
 		return err
 	}
@@ -1152,38 +1306,29 @@ func (c *Conn) writeControlEOF(bound time.Duration) error {
 		defer func() { _ = c.nc.SetWriteDeadline(time.Time{}) }()
 	}
 
-	// Flush any pending data frame before the EOF frame. writeControlEOF writes
-	// to raw (not the shared bufio.Writer) to avoid a sticky buffered error, so
-	// pending bytes must be drained first to keep EOF after data. The deadline
-	// is set before the flush so a synchronous pipe with no reader is bounded.
-	if err := c.rw.Flush(); err != nil {
-		// The buffered writer's error is sticky, so retrying CloseWrite would hit
-		// the same failure without emitting a frame. Mark the EOF attempt as
-		// fatal and return the stored error; the caller must CloseTransport and
-		// reconnect.
-		c.closeSent = true
-		c.closeErr = err
-		return err
-	}
-
-	// Build the whole frame (header + ciphertext) and write it in one call.
-	// For plain/otp the ciphertext is empty, so this is just the 9-byte header.
+	// Build the whole frame (header + ciphertext) and write it in one call,
+	// straight to raw: the data/control send path no longer buffers either, so
+	// there are no pending buffered bytes to drain and no sticky buffered
+	// error to inherit. For plain/otp the ciphertext is empty, so this is just
+	// the 9-byte header.
 	frame := make([]byte, 0, len(hdr)+len(ct))
 	frame = append(frame, hdr[:]...)
 	frame = append(frame, ct...)
 
 	n, werr := c.raw.Write(frame)
 	if n > 0 {
-		// The EOF frame consumed a nonce under the live key, so it belongs to
-		// the current key window (the EOF path used to bypass the seal
-		// counter entirely). It is counted here — the only place the frame is
-		// emitted — and CloseWrite's closeSent guard means the frame, and its
-		// count, exist exactly once per session.
+		// The EOF frame consumed a sequence position and a nonce under the
+		// live key, so it belongs to the current key window (the EOF path used
+		// to bypass the seal counter entirely). It is counted here — the only
+		// place the frame is emitted — and CloseWrite's closeSent guard means
+		// the frame, and its count, exist exactly once per session.
 		c.countFrameSealed()
 	}
 	if n == len(frame) {
-		// The full frame was emitted (even if the writer also reported an error),
-		// so the stream is at the frame boundary and retrying would duplicate it.
+		// The full frame was emitted (even if the writer also reported an
+		// error), so the stream is at the frame boundary and retrying would
+		// duplicate it; the sequence position is consumed with it.
+		commit()
 		c.closeSent = true
 		c.closeErr = werr
 		return werr
