@@ -50,7 +50,7 @@ down. The `serve`/`dial` flag path stays hands-off. See "Automated VPN: up and d
 `burrow serve --daemon --server-key-file /etc/burrow/server.key` uses it:
 the daemon signs each v2 session's transcript with its long-lived Ed25519 key,
 and a client that pins the public key — `burrow dial ... --server-key
-/etc/burrow/server.pub`, or `ServerKey` in the conf — verifies that proof before the
+/etc/burrow/server.key.pub`, or `ServerKey` in the conf — verifies that proof before the
 tunnel handshake and fails closed with `auth: server identity mismatch` on the wrong
 server. See the "Server identity" section of `USAGE.md`.
 
