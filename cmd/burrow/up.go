@@ -152,11 +152,14 @@ func newDownCommand(stderr io.Writer) *cobra.Command {
 	return &cobra.Command{
 		Use:   "down CONF",
 		Short: "Tear down the interface of a burrow conf",
-		Long: `down reads the conf file and runs exactly one command: ip link set <tun> down,
-where <tun> is the conf's [Interface].Tun. It is idempotent by construction: a
+		Long: `down reads the conf file and runs ip link set <tun> down (where <tun> is the
+conf's [Interface].Tun), then deletes the non-TUN routes the conf's up can
+install: the per-session endpoint pin and the retained gap exception and
+blackhole halves at the gap metric. It is idempotent by construction: a
 missing interface (burrow owns the TUN fd, and closing it destroyed the device
-with its addresses and routes when the process ended) logs a notice and still
-exits 0. down runs no other commands and never contacts the daemon.`,
+with its addresses and routes when the process ended) or an absent route logs
+a notice and still exits 0. down runs no other commands and never contacts
+the daemon.`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return runDown(args[0], stderr, newExecRunner(stderr))
