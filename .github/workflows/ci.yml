@@ -100,6 +100,31 @@ jobs:
       - name: go test -race
         run: go test -race -timeout 900s ./...
 
+      - name: make fips
+        # The aesgcm policy must stay operable in FIPS 140-only mode: this
+        # step runs the tunnel/auth/expand suites under GODEBUG=fips140=only,
+        # so a revert to cipher.NewGCM (refused in that mode) fails here, not
+        # just a compliance review.
+        run: make fips
+
+      - name: end-shape lane (-count=20)
+        # Project law: end-shape reclassifications gate at -count>=20 — a
+        # wrong end-shape classification passed at -count=1, so the end-shape
+        # suites run here at -count=20. The -run set is bounded to the
+        # ordering-sensitive end-shape tests; the guard below fails the step
+        # if any expected test name does not appear in the output, so a
+        # renamed or dropped suite cannot vacuously pass.
+        run: |
+          set -euo pipefail
+          out="$(go test -race -count=20 -v -run 'TestClientSessionEndClasses|TestSessionEndClassificationMatrix|TestRekeySuccessRequiresCommit|TestStdioDialExitClasses' ./cmd/burrow/ ./pkg/tunnel/ 2>&1)"
+          echo "$out"
+          for t in TestClientSessionEndClasses TestSessionEndClassificationMatrix TestRekeySuccessRequiresCommit TestStdioDialExitClasses; do
+            if ! grep -q "=== RUN.*$t" <<<"$out"; then
+              echo "end-shape guard: $t did not run (pattern mismatch or renamed suite)" >&2
+              exit 1
+            fi
+          done
+
       - name: make fuzz
         # `make fuzz` is invoked verbatim so CI tracks the Makefile, not a copy
         # of its command list. The fuzz target set is pinned against the docs

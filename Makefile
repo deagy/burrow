@@ -25,7 +25,7 @@
 #                 "staticcheck + golangci clean" half of the gate once existed only
 #                 as a manual act, ran nowhere automatically, and was already
 #                 false at HEAD.
-#   make fips     GODEBUG=fips140=only go test -race ./pkg/tunnel/
+#   make fips     GODEBUG=fips140=only go test -race ./pkg/tunnel/ ./pkg/auth/ ./pkg/expand/
 #                 The aesgcm policy must stay operable in FIPS 140-only mode:
 #                 this target is the gate that keeps the arbitrary-IV GCM
 #                 construction (cipher.NewGCM, refused in that mode) from
@@ -91,12 +91,16 @@ fmt:
 	gofmt -l .
 	gofmt -w .
 
-# fips runs the tunnel suite in FIPS 140-only mode, the strictest posture the
-# Go module supports. The data cipher is the production control under test:
-# cipher.NewGCM (explicit caller-supplied IV) is refused outright in this
-# mode, so a revert fails the aesgcm suites here, not just a compliance check.
+# fips runs the tunnel, auth and expand suites in FIPS 140-only mode, the
+# strictest posture the Go module supports. The data cipher is the production
+# control under test: cipher.NewGCM (explicit caller-supplied IV) is refused
+# outright in this mode, so a revert fails the aesgcm suites here, not just a
+# compliance check. auth and expand are fips-neutral today (Ed25519/HKDF/HMAC
+# are all FIPS-approved), but running them here locks the posture: a future
+# non-approved primitive in either package fails this gate, not just a
+# compliance review.
 fips:
-	GODEBUG=fips140=only go test -race ./pkg/tunnel/
+	GODEBUG=fips140=only go test -race ./pkg/tunnel/ ./pkg/auth/ ./pkg/expand/
 
 fuzz:
 	go test -fuzz=FuzzExpand -fuzztime=10s ./pkg/expand

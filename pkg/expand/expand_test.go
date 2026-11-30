@@ -11,6 +11,25 @@ import (
 	"testing"
 )
 
+// fipsTestSeed is a seed long enough to be a valid HMAC key under FIPS 140-only
+// mode (the module's 112-bit minimum), so the behavioral tests below run in both
+// modes and actually exercise the production keystream under fips140=only rather
+// than being skipped. The published golden vectors are defined for the historical
+// 4-byte "seed" and are skipped under fips-only mode, where the production guard
+// (checkSeed) correctly refuses that seed.
+const fipsTestSeed = "burrow-expand-fips-test-seed"
+
+// skipIfFIPSOnly skips a test whose fixture is a seed too short to be a valid
+// HMAC key under FIPS 140-only mode. The production guard refuses such a seed by
+// design, so these fixtures assert non-fips behavior only; running them under
+// fips140=only would test the guard's refusal, not the expansion they pin.
+func skipIfFIPSOnly(t *testing.T, why string) {
+	t.Helper()
+	if fips140.Enforced() {
+		t.Skip("short-seed fixture, invalid under FIPS 140-only mode: " + why)
+	}
+}
+
 func TestDeterministic(t *testing.T) {
 	seed := []byte("correct horse battery staple")
 	a, err := Expand(seed, 100)
@@ -27,6 +46,7 @@ func TestDeterministic(t *testing.T) {
 }
 
 func TestGolden(t *testing.T) {
+	skipIfFIPSOnly(t, "golden vectors are defined for the 4-byte \"seed\"")
 	got, err := Expand([]byte("seed"), 32)
 	if err != nil {
 		t.Fatalf("Expand: %v", err)
@@ -54,7 +74,7 @@ func TestGolden(t *testing.T) {
 }
 
 func TestLengthZero(t *testing.T) {
-	got, err := Expand([]byte("seed"), 0)
+	got, err := Expand([]byte(fipsTestSeed), 0)
 	if err != nil {
 		t.Fatalf("Expand len 0: %v", err)
 	}
@@ -68,7 +88,7 @@ func TestLengthZero(t *testing.T) {
 
 func TestLengthExact(t *testing.T) {
 	for _, n := range []int{1, 32, 33, 64, 100, 1000} {
-		got, err := Expand([]byte("seed"), n)
+		got, err := Expand([]byte(fipsTestSeed), n)
 		if err != nil {
 			t.Fatalf("Expand(%d): %v", n, err)
 		}
@@ -114,7 +134,7 @@ func TestExpandIntoErrors(t *testing.T) {
 // TestExpandIntoWriterError verifies a failing writer short-circuits ExpandInto.
 func TestExpandIntoWriterError(t *testing.T) {
 	want := errors.New("boom")
-	if err := ExpandInto(failWriter{err: want}, []byte("seed"), BlockSize*2); err == nil {
+	if err := ExpandInto(failWriter{err: want}, []byte(fipsTestSeed), BlockSize*2); err == nil {
 		t.Fatalf("ExpandInto: want writer error, got nil")
 	}
 }
@@ -130,7 +150,7 @@ type shortWriter struct{}
 func (w shortWriter) Write(p []byte) (int, error) { return len(p) - 1, nil }
 
 func TestExpandIntoShortWrite(t *testing.T) {
-	if err := ExpandInto(shortWriter{}, []byte("seed"), 1); !errors.Is(err, io.ErrShortWrite) {
+	if err := ExpandInto(shortWriter{}, []byte(fipsTestSeed), 1); !errors.Is(err, io.ErrShortWrite) {
 		t.Fatalf("ExpandInto = %v, want io.ErrShortWrite", err)
 	}
 }
@@ -142,15 +162,15 @@ func TestExpandIntoNilWriter(t *testing.T) {
 }
 
 func TestDifferentSeedsDiffer(t *testing.T) {
-	a, _ := Expand([]byte("seed-a"), 32)
-	b, _ := Expand([]byte("seed-b"), 32)
+	a, _ := Expand([]byte("burrow-expand-fips-test-seed-a"), 32)
+	b, _ := Expand([]byte("burrow-expand-fips-test-seed-b"), 32)
 	if bytes.Equal(a, b) {
 		t.Fatalf("different seeds produced identical output")
 	}
 }
 
 func TestExpandString(t *testing.T) {
-	s, err := ExpandString([]byte("seed"), 40)
+	s, err := ExpandString([]byte(fipsTestSeed), 40)
 	if err != nil {
 		t.Fatalf("ExpandString: %v", err)
 	}
@@ -163,17 +183,17 @@ func TestExpandString(t *testing.T) {
 }
 
 func TestInfoSeparation(t *testing.T) {
-	a, _ := ExpandWithInfo([]byte("seed"), []byte("encryption"), 32)
-	b, _ := ExpandWithInfo([]byte("seed"), []byte("auth"), 32)
+	a, _ := ExpandWithInfo([]byte(fipsTestSeed), []byte("encryption"), 32)
+	b, _ := ExpandWithInfo([]byte(fipsTestSeed), []byte("auth"), 32)
 	if bytes.Equal(a, b) {
 		t.Fatalf("different info produced identical output")
 	}
-	c, _ := ExpandWithInfo([]byte("seed"), []byte("encryption"), 32)
+	c, _ := ExpandWithInfo([]byte(fipsTestSeed), []byte("encryption"), 32)
 	if !bytes.Equal(a, c) {
 		t.Fatalf("same info not stable across calls")
 	}
 	// info-separation must not equal the un-infoed output.
-	d, _ := Expand([]byte("seed"), 32)
+	d, _ := Expand([]byte(fipsTestSeed), 32)
 	if bytes.Equal(a, d) {
 		t.Fatalf("ExpandWithInfo output collided with Expand output")
 	}
@@ -192,6 +212,7 @@ func TestErrors(t *testing.T) {
 }
 
 func TestStressUniform(t *testing.T) {
+	skipIfFIPSOnly(t, "single-byte seeds are below the FIPS HMAC key floor")
 	// A 256-seed sweep: each single-byte seed must yield distinct first bytes,
 	// and the same seed must be stable.
 	for i := 0; i < 256; i++ {
@@ -218,7 +239,7 @@ func TestStressUniform(t *testing.T) {
 // TestKeystreamCopiesSeed verifies the keystream owns its seed and info slices,
 // so a caller mutating them after construction does not change later output.
 func TestKeystreamCopiesSeed(t *testing.T) {
-	seed := []byte("seed")
+	seed := []byte(fipsTestSeed)
 	info := []byte("info")
 	origSeed := append([]byte(nil), seed...)
 	origInfo := append([]byte(nil), info...)
@@ -246,12 +267,12 @@ func TestKeystreamCopiesSeed(t *testing.T) {
 // ExampleExpand demonstrates deterministic expansion: the same seed and
 // length always produce the same bytes.
 func ExampleExpand() {
-	b, err := Expand([]byte("seed"), 32)
+	b, err := Expand([]byte(fipsTestSeed), 32)
 	if err != nil {
 		return
 	}
 	fmt.Println(hex.EncodeToString(b))
-	// Output: 07d111e857fcf9f835fb3d65161e2d310f540e641e6081ebb8e8513f3ec8e5f0
+	// Output: bce15ac2ec22140439da0b6cb0941a4fee7583a1fc563fcbc3a164f0a7cbc423
 }
 
 func hexEncode(b []byte) string {
@@ -278,7 +299,7 @@ func TestZeroValueKeystreamIsRefused(t *testing.T) {
 		t.Errorf("nil receiver Next error = %v, want ErrZeroKeystream", err)
 	}
 	// A keystream that was created does expand.
-	live, err := NewKeystream([]byte("seed"))
+	live, err := NewKeystream([]byte(fipsTestSeed))
 	if err != nil {
 		t.Fatalf("NewKeystream: %v", err)
 	}
@@ -301,9 +322,13 @@ func TestShortSeedIsRejectedOnlyWhereItIsFatal(t *testing.T) {
 	comfortable := bytes.Repeat([]byte{0x02}, 32)
 
 	// Outside FIPS 140-only mode, nothing about the existing behavior changes:
-	// the real seams, untouched.
-	if _, err := NewKeystream(short); err != nil {
-		t.Errorf("a 13-byte seed outside fips-only mode: %v", err)
+	// the real seams, untouched. Under real fips140=only the same short seed is
+	// refused by the production guard, so this "outside" assertion only holds
+	// when the process is not in fips-only mode.
+	if !fips140.Enforced() {
+		if _, err := NewKeystream(short); err != nil {
+			t.Errorf("a 13-byte seed outside fips-only mode: %v", err)
+		}
 	}
 
 	withFIPSOnly(t, fipsHMACRule(14), func() {
@@ -400,9 +425,9 @@ func TestHmacKeyUsableMatchesTheRealModule(t *testing.T) {
 // Grid reused across the determinism assertions below.
 var (
 	determinismSeeds = [][]byte{
-		[]byte("seed"),
-		[]byte("seed-a"),
-		[]byte("seed-b"),
+		[]byte("burrow-expand-fips-test-seed"),
+		[]byte("burrow-expand-fips-test-seed-a"),
+		[]byte("burrow-expand-fips-test-seed-b"),
 		[]byte("multi-byte-seed-0123456789abcdef"),
 	}
 	determinismInfos = []string{"", "encryption", "auth"}
@@ -413,6 +438,7 @@ var (
 // cross-version determinism contract is explicit: for the given seed (and info)
 // the output must be exactly these bytes on any machine or Go version.
 func TestDeterminismGoldenVectors(t *testing.T) {
+	skipIfFIPSOnly(t, "golden vectors are defined for the 4-byte \"seed\"")
 	got, err := Expand([]byte("seed"), 32)
 	if err != nil {
 		t.Fatalf("Expand: %v", err)
