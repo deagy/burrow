@@ -336,6 +336,9 @@ func startClientLifecycle(ctx context.Context, cancel context.CancelFunc, c *tun
 		default:
 		}
 	})
+	// Rotate on volume too, with keepalive off as well (R2-9): the Conn
+	// asks on its own; the keepalive tick stays unchanged for the active case.
+	c.SetVolumeRekeyLimit(rekeyFrameLimit)
 
 	// Liveness is checked at least as often as it is refreshed: on every
 	// keepalive tick when pings run, otherwise on a dead/3 tick.
