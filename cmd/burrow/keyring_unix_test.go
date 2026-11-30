@@ -1198,8 +1198,15 @@ func TestSIGHUPRegistrationSites(t *testing.T) {
 		}
 		t.Errorf("startDaemonServices call sites = [%s], want exactly the two daemon paths", strings.Join(gotLines, " "))
 	}
-	if len(sighupFiles) != 1 || sighupFiles[0] != "keyring_holder.go" {
-		t.Errorf("syscall.SIGHUP appears in %v, want only keyring_holder.go", sighupFiles)
+	// Ruling D3 (track AA-A): SIGHUP has exactly three sanctioned uses —
+	// the daemon reload (keyring_holder.go), the client cancel-set helper in
+	// main.go (the only non-daemon file that names the signal), and nothing
+	// else. Any other file taking SIGHUP off its default (terminate)
+	// disposition is a scope bug: the daemon must keep SIGHUP=reload.
+	if len(sighupFiles) != 2 ||
+		(sighupFiles[0] != "keyring_holder.go" && sighupFiles[1] != "keyring_holder.go") ||
+		(sighupFiles[0] != "main.go" && sighupFiles[1] != "main.go") {
+		t.Errorf("syscall.SIGHUP appears in %v, want keyring_holder.go (daemon reload) and main.go (client cancel-set helper)", sighupFiles)
 	}
 }
 

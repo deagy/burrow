@@ -847,7 +847,7 @@ esac`)
 			"ip addr add 10.77.0.2/32 dev cli0",
 			"ip link set cli0 up mtu 1420",
 			"ip route add 10.99.0.0/24 dev cli0",
-			"ip route add 127.0.0.1/32 dev eth-test",
+			"ip route replace 127.0.0.1/32 dev eth-test",
 			"ip route add 0.0.0.0/1 dev cli0",
 			"ip route add 128.0.0.0/1 dev cli0",
 			// Teardown, LIFO. The default landed as the two /1 halves, never
@@ -980,12 +980,18 @@ func TestDownIdempotent(t *testing.T) {
 	sk := makeTestServerKey(t, dir)
 	confPath := writeUpClientConf(t, dir, "127.0.0.1:20399", alice.seedPath, sk.pubPath)
 
-	t.Run("success runs exactly one command", func(t *testing.T) {
+	t.Run("success runs the link down and the conf's route deletions", func(t *testing.T) {
 		rec := newRecorderRunner(io.Discard)
 		if err := runDown(confPath, io.Discard, rec); err != nil {
 			t.Fatalf("down exit: %v", err)
 		}
-		want := []string{"ip link set cli0 down"}
+		// The client conf names an endpoint; the per-session pin and the
+		// metric-9100 exception are derivable from it, so down deletes both.
+		want := []string{
+			"ip link set cli0 down",
+			"ip route del 127.0.0.1/32",
+			"ip route del 127.0.0.1/32 metric 9100",
+		}
 		if got := cmdLines(rec.commands()); !equalLines(got, want) {
 			t.Errorf("applied commands:\n got %v\nwant %v", got, want)
 		}
@@ -1001,7 +1007,11 @@ func TestDownIdempotent(t *testing.T) {
 		if !strings.Contains(stderr.String(), "down: interface cli0 not present\n") {
 			t.Errorf("stderr = %q, want the not-present notice", stderr.String())
 		}
-		want := []string{"ip link set cli0 down"}
+		want := []string{
+			"ip link set cli0 down",
+			"ip route del 127.0.0.1/32",
+			"ip route del 127.0.0.1/32 metric 9100",
+		}
 		if got := cmdLines(rec.commands()); !equalLines(got, want) {
 			t.Errorf("applied commands:\n got %v\nwant %v", got, want)
 		}
@@ -1010,14 +1020,15 @@ func TestDownIdempotent(t *testing.T) {
 	t.Run("runs twice against the never-created device", func(t *testing.T) {
 		rec := newRecorderRunner(io.Discard)
 		rec.queueErr(0, errors.New("netconf: ip exit=1: Cannot find device \"cli0\""))
-		rec.queueErr(1, errors.New("netconf: ip exit=1: Cannot find device \"cli0\""))
+		rec.queueErr(3, errors.New("netconf: ip exit=1: Cannot find device \"cli0\""))
 		for i := 0; i < 2; i++ {
 			if err := runDown(confPath, io.Discard, rec); err != nil {
 				t.Fatalf("second down must also exit 0, got %v", err)
 			}
 		}
-		if got := rec.applyCount(); got != 2 {
-			t.Errorf("commands applied %d, want 2 (one per down)", got)
+		// Three applies per down: link down + the two endpoint-pin deletions.
+		if got := rec.applyCount(); got != 6 {
+			t.Errorf("commands applied %d, want 6 (three per down)", got)
 		}
 	})
 }

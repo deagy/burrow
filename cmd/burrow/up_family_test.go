@@ -129,14 +129,14 @@ func TestUpFamilyMatrix(t *testing.T) {
 		want := []string{
 			// Retained coverage (pre-dial): exception first, then the denies.
 			"ip -o route get 127.0.0.1",
-			"ip route add 127.0.0.1/32 dev '<egress>' metric 9100",
-			"ip route add blackhole 0.0.0.0/1 metric 9100",
-			"ip route add blackhole 128.0.0.0/1 metric 9100",
+			"ip route replace 127.0.0.1/32 dev '<egress>' metric 9100",
+			"ip route replace blackhole 0.0.0.0/1 metric 9100",
+			"ip route replace blackhole 128.0.0.0/1 metric 9100",
 			// The session: probe, plan, pin ahead of the halves.
 			"ip -o route get 127.0.0.1",
 			"ip addr add 10.77.0.2/32 dev cli0",
 			"ip link set cli0 up mtu 1420",
-			"ip route add 127.0.0.1/32 dev '<egress>'",
+			"ip route replace 127.0.0.1/32 dev '<egress>'",
 			"ip route add 0.0.0.0/1 dev cli0",
 			"ip route add 128.0.0.0/1 dev cli0",
 			// Loop end: retained coverage undone in reverse.
@@ -164,7 +164,7 @@ func TestUpFamilyMatrix(t *testing.T) {
 			"ip route add 10.77.0.0/24 dev cli0",
 			"ip -6 addr add fd00::2/128 dev cli0",
 			"ip -6 -o route get ::1",
-			"ip -6 route add ::1/128 dev '<egress>'",
+			"ip -6 route replace ::1/128 dev '<egress>'",
 			"ip -6 route add ::/1 dev cli0",
 			"ip -6 route add 8000::/1 dev cli0",
 		}
@@ -220,7 +220,7 @@ func TestUpFamilyMatrix(t *testing.T) {
 			"ip -o route get 127.0.0.1",
 			"ip addr add 10.77.0.2/32 dev cli0",
 			"ip link set cli0 up mtu 1420",
-			"ip route add 127.0.0.1/32 dev '<egress>'",
+			"ip route replace 127.0.0.1/32 dev '<egress>'",
 			"ip route add 0.0.0.0/1 dev cli0",
 			"ip route add 128.0.0.0/1 dev cli0",
 		}
@@ -261,7 +261,7 @@ func TestUpFamilyMatrix(t *testing.T) {
 			t.Fatalf("error = %v, want the AllowedIPs6 no-IPv6 refusal", err)
 		}
 		want := []string{
-			"ip route add blackhole 10.77.0.0/24 metric 9100",
+			"ip route replace blackhole 10.77.0.0/24 metric 9100",
 			"ip route del blackhole 10.77.0.0/24 metric 9100",
 		}
 		if !equalLines(got, want) {
@@ -282,22 +282,22 @@ func TestUpFamilyMatrix(t *testing.T) {
 		}
 		want := []string{
 			// Pre-dial install: the IPv4 policy only.
-			"ip route add blackhole 10.77.0.0/24 metric 9100",
+			"ip route replace blackhole 10.77.0.0/24 metric 9100",
 			// The session (v6 endpoint guard pins the /128 before the halves).
 			"ip addr add 10.77.0.2/32 dev cli0",
 			"ip link set cli0 up mtu 1420",
 			"ip route add 10.77.0.0/24 dev cli0",
 			"ip -6 addr add fd00::2/128 dev cli0",
 			"ip -6 -o route get ::1",
-			"ip -6 route add ::1/128 dev '<egress>'",
+			"ip -6 route replace ::1/128 dev '<egress>'",
 			"ip -6 route add ::/1 dev cli0",
 			"ip -6 route add 8000::/1 dev cli0",
 			// Widened coverage from the delivered record: exception, then the
 			// v6 denies.
 			"ip -6 -o route get ::1",
-			"ip -6 route add ::1/128 dev '<egress>' metric 9100",
-			"ip -6 route add blackhole ::/1 metric 9100",
-			"ip -6 route add blackhole 8000::/1 metric 9100",
+			"ip -6 route replace ::1/128 dev '<egress>' metric 9100",
+			"ip -6 route replace blackhole ::/1 metric 9100",
+			"ip -6 route replace blackhole 8000::/1 metric 9100",
 			// Loop end, reverse order.
 			"ip -6 route del blackhole 8000::/1 metric 9100",
 			"ip -6 route del blackhole ::/1 metric 9100",
@@ -341,9 +341,9 @@ func TestGapCoveragePinsEachResolvedFamilyLeg(t *testing.T) {
 	}
 	want := []string{
 		"ip -o route get 203.0.113.7",
-		"ip route add 203.0.113.7/32 dev eth-test metric 9100",
-		"ip route add blackhole 0.0.0.0/1 metric 9100",
-		"ip route add blackhole 128.0.0.0/1 metric 9100",
+		"ip route replace 203.0.113.7/32 dev eth-test metric 9100",
+		"ip route replace blackhole 0.0.0.0/1 metric 9100",
+		"ip route replace blackhole 128.0.0.0/1 metric 9100",
 	}
 	if got := cmdLines(rec.commands()); !equalLines(got, want) {
 		t.Fatalf("install over a dual-stack name:\n got %q\nwant %q", got, want)
@@ -355,9 +355,9 @@ func TestGapCoveragePinsEachResolvedFamilyLeg(t *testing.T) {
 		// The v6 leg, now that IPv6 coverage exists, pinned in its own
 		// family; the already-pinned v4 leg adds nothing.
 		"ip -6 -o route get 2001:db8::7",
-		"ip -6 route add 2001:db8::7/128 dev eth-test metric 9100",
-		"ip -6 route add blackhole ::/1 metric 9100",
-		"ip -6 route add blackhole 8000::/1 metric 9100",
+		"ip -6 route replace 2001:db8::7/128 dev eth-test metric 9100",
+		"ip -6 route replace blackhole ::/1 metric 9100",
+		"ip -6 route replace blackhole 8000::/1 metric 9100",
 	}
 	if got := cmdLines(rec.commands())[len(want):]; !equalLines(got, want2) {
 		t.Errorf("session widening over a dual-stack name:\n got %q\nwant %q", got, want2)
@@ -380,9 +380,9 @@ func TestGapCoverageUnmapsV4MappedEndpoint(t *testing.T) {
 	}
 	want := []string{
 		"ip -o route get 203.0.113.7",
-		"ip route add 203.0.113.7/32 dev eth-test metric 9100",
-		"ip route add blackhole 0.0.0.0/1 metric 9100",
-		"ip route add blackhole 128.0.0.0/1 metric 9100",
+		"ip route replace 203.0.113.7/32 dev eth-test metric 9100",
+		"ip route replace blackhole 0.0.0.0/1 metric 9100",
+		"ip route replace blackhole 128.0.0.0/1 metric 9100",
 	}
 	if got := cmdLines(rec.commands()); !equalLines(got, want) {
 		t.Errorf("v4-mapped endpoint coverage:\n got %q\nwant %q", got, want)

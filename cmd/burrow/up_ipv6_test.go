@@ -549,7 +549,7 @@ esac
 		"ip route add 10.77.0.0/24 dev cli0",
 		"ip -6 addr add fd00::2/128 dev cli0",
 		"ip -6 -o route get " + host,
-		"ip -6 route add " + host + "/128 dev eth6-test",
+		"ip -6 route replace " + host + "/128 dev eth6-test",
 		"ip -6 route add ::/1 dev cli0",
 		"ip -6 route add 8000::/1 dev cli0",
 		// Teardown LIFO: the halves (in reverse), guard, (probe has no
@@ -706,7 +706,7 @@ esac
 			t.Fatalf("v4-only gap client exit: %v", err)
 		}
 		for _, c := range cmdLines(rec.commands()) {
-			if strings.HasPrefix(c, "ip -6 route add blackhole") || strings.HasPrefix(c, "ip -6 route del blackhole") {
+			if strings.HasPrefix(c, "ip -6 route replace blackhole") || strings.HasPrefix(c, "ip -6 route del blackhole") {
 				t.Errorf("v4-only protection emitted a v6 deny: %q", c)
 			}
 		}
@@ -743,8 +743,8 @@ esac
 		}
 		got := cmdLines(rec.commands())
 		for _, want := range []string{
-			"ip -6 route add blackhole ::/1 metric 9100",
-			"ip -6 route add blackhole 8000::/1 metric 9100",
+			"ip -6 route replace blackhole ::/1 metric 9100",
+			"ip -6 route replace blackhole 8000::/1 metric 9100",
 			"ip -6 route del blackhole 8000::/1 metric 9100",
 			"ip -6 route del blackhole ::/1 metric 9100",
 		} {
@@ -756,7 +756,7 @@ esac
 		// route, never before the tunnel ever carried v6.
 		deny, half := -1, -1
 		for i, c := range got {
-			if c == "ip -6 route add blackhole ::/1 metric 9100" && deny < 0 {
+			if c == "ip -6 route replace blackhole ::/1 metric 9100" && deny < 0 {
 				deny = i
 			}
 			if c == "ip -6 route add 8000::/1 dev cli0" {
@@ -871,7 +871,7 @@ func TestUpIPv6DryRunGuard(t *testing.T) {
 	host, _, _ := net.SplitHostPort(addr)
 	out := stdout.String()
 	probe := "up[dry-run]: ip -6 -o route get " + host + "\n"
-	guard := "up[dry-run]: ip -6 route add " + host + "/128 dev '<egress>'\n"
+	guard := "up[dry-run]: ip -6 route replace " + host + "/128 dev '<egress>'\n"
 	dflt := "up[dry-run]: ip -6 route add ::/1 dev cli0\n"
 	dflt2 := "up[dry-run]: ip -6 route add 8000::/1 dev cli0\n"
 	pi, gi, di := strings.Index(out, probe), strings.Index(out, guard), strings.Index(out, dflt)

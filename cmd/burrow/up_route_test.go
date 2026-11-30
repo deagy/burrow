@@ -144,7 +144,7 @@ func TestGuardPinsBeforeSplitDefault(t *testing.T) {
 		"ip -o route get " + host,
 		"ip addr add 10.77.0.2/32 dev cli0",
 		"ip link set cli0 up mtu 1420",
-		"ip route add " + host + "/32 dev eth-test",
+		"ip route replace " + host + "/32 dev eth-test",
 		"ip route add 0.0.0.0/1 dev cli0",
 		"ip route add 128.0.0.0/1 dev cli0",
 		// Teardown LIFO.
@@ -182,7 +182,7 @@ func TestGuardPinsBeforeCarryingSupernet(t *testing.T) {
 		"ip -o route get " + host,
 		"ip addr add 10.77.0.2/32 dev cli0",
 		"ip link set cli0 up mtu 1420",
-		"ip route add " + host + "/32 dev eth-test",
+		"ip route replace " + host + "/32 dev eth-test",
 		"ip route add 127.0.0.0/8 dev cli0",
 		"ip route add 8.8.8.8/32 dev cli0",
 		"ip route del 8.8.8.8/32 dev cli0",
@@ -263,14 +263,14 @@ func TestGuardPinCarriesNextHop(t *testing.T) {
 	got := runClientWithEgressProbe(t, cc, addr, alice, sk,
 		`echo "127.0.0.1 via 10.99.0.1 dev eth-test proto kernel scope link src 10.99.0.2"`)
 	host, _, _ := net.SplitHostPort(addr)
-	if !containsLine(got, "ip route add "+host+"/32 via 10.99.0.1 dev eth-test") {
+	if !containsLine(got, "ip route replace "+host+"/32 via 10.99.0.1 dev eth-test") {
 		t.Errorf("endpoint /32 lost the next hop (add):\n%v", got)
 	}
 	if !containsLine(got, "ip route del "+host+"/32 via 10.99.0.1 dev eth-test") {
 		t.Errorf("endpoint /32 lost the next hop (del):\n%v", got)
 	}
 	for _, c := range got {
-		if strings.HasPrefix(c, "ip route add "+host+"/32 dev") {
+		if strings.HasPrefix(c, "ip route replace "+host+"/32 dev") {
 			t.Errorf("via-less on-link pin emitted for an off-link endpoint: %q", c)
 		}
 	}
@@ -302,7 +302,7 @@ func TestGuardPinsResolvedEndpointAddress(t *testing.T) {
 	if !containsLine(got, "ip -o route get 127.0.0.1") {
 		t.Errorf("egress probe did not name the resolved endpoint address:\n%v", got)
 	}
-	if !containsLine(got, "ip route add 127.0.0.1/32 dev eth-test") {
+	if !containsLine(got, "ip route replace 127.0.0.1/32 dev eth-test") {
 		t.Errorf("guard did not pin the resolved endpoint address:\n%v", got)
 	}
 	for _, c := range got {
@@ -409,14 +409,14 @@ func TestGapDeniesRetainedAcrossSessionUndo(t *testing.T) {
 		// endpoint exception first (its prefix must beat the deny from the
 		// first moment the deny exists), then the two deny halves.
 		"ip -o route get " + host,
-		"ip route add " + host + "/32 dev eth-test metric 9100",
-		"ip route add blackhole 0.0.0.0/1 metric 9100",
-		"ip route add blackhole 128.0.0.0/1 metric 9100",
+		"ip route replace " + host + "/32 dev eth-test metric 9100",
+		"ip route replace blackhole 0.0.0.0/1 metric 9100",
+		"ip route replace blackhole 128.0.0.0/1 metric 9100",
 		// The session, with its own metric-0 pin and /1 halves.
 		"ip -o route get " + host,
 		"ip addr add 10.77.0.2/32 dev cli0",
 		"ip link set cli0 up mtu 1420",
-		"ip route add " + host + "/32 dev eth-test",
+		"ip route replace " + host + "/32 dev eth-test",
 		"ip route add 0.0.0.0/1 dev cli0",
 		"ip route add 128.0.0.0/1 dev cli0",
 		// Per-session teardown, LIFO — and NO deny command among it:
@@ -649,9 +649,9 @@ func TestGapGuardDryRunPreview(t *testing.T) {
 	out := stdout.String()
 	host, _, _ := net.SplitHostPort(addr)
 	for _, want := range []string{
-		"up[dry-run]: ip route add " + host + "/32 dev '<egress>' metric 9100\n",
-		"up[dry-run]: ip route add blackhole 0.0.0.0/1 metric 9100\n",
-		"up[dry-run]: ip route add blackhole 128.0.0.0/1 metric 9100\n",
+		"up[dry-run]: ip route replace " + host + "/32 dev '<egress>' metric 9100\n",
+		"up[dry-run]: ip route replace blackhole 0.0.0.0/1 metric 9100\n",
+		"up[dry-run]: ip route replace blackhole 128.0.0.0/1 metric 9100\n",
 		"up[dry-run]: ip route add 0.0.0.0/1 dev cli0\n",
 		"up[dry-run]: ip route add 128.0.0.0/1 dev cli0\n",
 		"up[dry-run]: ip route del blackhole 128.0.0.0/1 metric 9100\n",
