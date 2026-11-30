@@ -734,7 +734,7 @@ func gapDenyCmd(p netip.Prefix) netcmd {
 	if p.Addr().Is6() {
 		args = append(args, "-6")
 	}
-	add := append(append([]string{}, args...), "route", "add", "blackhole", p.String(), "metric", gapDenyMetric)
+	add := append(append([]string{}, args...), "route", "replace", "blackhole", p.String(), "metric", gapDenyMetric)
 	del := append(append([]string{}, args...), "route", "del", "blackhole", p.String(), "metric", gapDenyMetric)
 	return netcmd{apply: add, undo: del}
 }
@@ -808,10 +808,10 @@ func (g *gapGuard) pinEndpoint(ctx context.Context, addr netip.Addr) error {
 			return rerr
 		}
 	}
-	add := []string{"ip", "route", "add", addr.String() + bits}
+	add := []string{"ip", "route", "replace", addr.String() + bits}
 	del := []string{"ip", "route", "del", addr.String() + bits}
 	if six {
-		add = []string{"ip", "-6", "route", "add", addr.String() + bits}
+		add = []string{"ip", "-6", "route", "replace", addr.String() + bits}
 		del = []string{"ip", "-6", "route", "del", addr.String() + bits}
 	}
 	if egress.via != "" {
@@ -1289,7 +1289,7 @@ func upClientSession(loop *reconnectLoop, ctx context.Context, cc *clientConf, e
 		// Reproduce the kernel's next hop when the endpoint is
 		// off-link; without the via the /32 lands as on-link and the
 		// transport loses its route out of the tunnel.
-		apply := []string{"ip", "route", "add", guard4 + "/32"}
+		apply := []string{"ip", "route", "replace", guard4 + "/32"}
 		undo := []string{"ip", "route", "del", guard4 + "/32"}
 		if egress.via != "" {
 			apply = append(apply, "via", egress.via)
@@ -1389,7 +1389,7 @@ func upClientSession(loop *reconnectLoop, ctx context.Context, cc *clientConf, e
 					return nil, rerr
 				}
 			}
-			apply := []string{"ip", "-6", "route", "add", guard6 + "/128"}
+			apply := []string{"ip", "-6", "route", "replace", guard6 + "/128"}
 			undo := []string{"ip", "-6", "route", "del", guard6 + "/128"}
 			if egress6.via != "" {
 				apply = append(apply, "via", egress6.via)
