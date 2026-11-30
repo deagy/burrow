@@ -738,6 +738,15 @@ func runTunnel(ctx context.Context, mode string, shared *tunnelFlags, ep *endpoi
 		return err
 	}
 
+	// The policy set must hold before anything opens: a value outside
+	// plain|otp|aesgcm is a hard error, never a silent downgrade. The same
+	// check runs at conf load (checkPolicyValid) so the conf path fails at
+	// load time, before the flow opens anything; the flag path needs this
+	// guard because flags bypass conf loading entirely.
+	if !validPolicyName(shared.policy) {
+		return fmt.Errorf("burrow: --policy %q is not one of plain|otp|aesgcm", shared.policy)
+	}
+
 	var seed []byte
 	if auth {
 		// The session seed comes from the ML-KEM exchange, so a legacy seed

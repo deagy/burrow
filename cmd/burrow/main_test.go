@@ -4774,3 +4774,49 @@ func TestPacketUplinkSourceBinding(t *testing.T) {
 		t.Fatalf("daemon exit: %v", err)
 	}
 }
+
+// TestRunTunnelRejectsOutOfSetPolicyPreListen pins the flag-path policy check:
+// an out-of-set policy value (plain|otp|aesgcm only) is refused before any
+// socket opens. Mutation: remove the validPolicyName guard in runTunnel and
+// this reddens. Includes the AESGCM case variant and the aesgmc typo.
+func TestRunTunnelRejectsOutOfSetPolicyPreListen(t *testing.T) {
+	for _, p := range []string{"AESGCM", "aesgmc", "aes", ""} {
+		stderr := &safeBuffer{}
+		err := runContext(context.Background(), []string{"serve", "--addr", "127.0.0.1:1", "--policy", p, "--net", "tcp"},
+			strings.NewReader(""), &safeBuffer{}, stderr)
+		if err == nil {
+			t.Errorf("serve accepted policy %q; want a refusal", p)
+			continue
+		}
+		if !strings.Contains(err.Error(), "plain|otp|aesgcm") {
+			t.Errorf("error = %v, want a refusal naming plain|otp|aesgcm", err)
+		}
+	}
+}
+
+// TestConfLoadRejectsOutOfSetPolicy pins the conf-path reject at load time,
+// both [Server].Policy and [Daemon].Policy. Mutation: remove the checkPolicyValid
+// call in conf.go and this reddens.
+func TestConfLoadRejectsOutOfSetPolicy(t *testing.T) {
+	dir := t.TempDir()
+
+	// Client conf
+	clientConf := filepath.Join(dir, "client.conf")
+	clientBody := "[Interface]\nTun = srv0\nAddress = 10.77.0.2/24\n[Server]\nEndpoint = 127.0.0.1:9000\nPolicy = AESGCM\nClientID = alice\nIdentityFile = /tmp/nope\nServerKey = /tmp/nope\n"
+	if err := os.WriteFile(clientConf, []byte(clientBody), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadClientConf(clientConf); err == nil || !strings.Contains(err.Error(), "plain|otp|aesgcm") {
+		t.Errorf("client conf with AESGCM policy: err = %v, want a plain|otp|aesgcm refusal", err)
+	}
+
+	// Daemon conf
+	daemonConf := filepath.Join(dir, "daemon.conf")
+	daemonBody := "[Interface]\nTun = srv0\nAddress = 10.77.0.1/24\n[Daemon]\nListen = 127.0.0.1:9001\nPolicy = aesgmc\nClientKeyFile = /tmp/nope\nServerKeyFile = /tmp/nope\n"
+	if err := os.WriteFile(daemonConf, []byte(daemonBody), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadServerConf(daemonConf); err == nil || !strings.Contains(err.Error(), "plain|otp|aesgcm") {
+		t.Errorf("daemon conf with aesgmc policy: err = %v, want a plain|otp|aesgcm refusal", err)
+	}
+}
