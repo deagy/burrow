@@ -1806,11 +1806,11 @@ func upServer(ctx context.Context, stdin io.Reader, sc *serverConf, stdout, stde
 	defer statusShutdown()
 
 	if len(pool) > 0 {
-		runner.logf("daemon serving pool %s [tcp] policy=%s max_clients=%d handshake=v2\n",
-			strings.Join(pool, ","), sc.shared.policy, sc.daemon.maxClients)
+		runner.logf("daemon serving pool %s [tcp] policy=%s max_clients=%d handshake=v2%s\n",
+			strings.Join(pool, ","), sc.shared.policy, sc.daemon.maxClients, buildStampSuffix())
 	} else {
-		runner.logf("daemon serving on %s [%s] policy=%s max_clients=%d handshake=v2\n",
-			ep.addr, sc.shared.net, sc.shared.policy, sc.daemon.maxClients)
+		runner.logf("daemon serving on %s [%s] policy=%s max_clients=%d handshake=v2%s\n",
+			ep.addr, sc.shared.net, sc.shared.policy, sc.daemon.maxClients, buildStampSuffix())
 	}
 
 	// The serve loop, drain, and shutdown-timeout handling are the shared

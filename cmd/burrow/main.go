@@ -26,6 +26,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -367,16 +368,29 @@ func newRootCommand(ctx context.Context, stdin io.Reader, stdout, stderr io.Writ
 	shared := &tunnelFlags{}
 
 	root := &cobra.Command{
-		Use:     "burrow",
-		Short:   "Point-to-point encrypted stream tunnel",
-		Long:    rootLong,
-		Args:    cobra.NoArgs,
-		Version: versionString(),
+		Use:   "burrow",
+		Short: "Point-to-point encrypted stream tunnel",
+		Long:  rootLong,
+		// --version is handled in RunE and short-circuits argument checking,
+		// matching the prior cobra-managed behavior where the version flag is
+		// honored before args are validated.
+		Args: func(cmd *cobra.Command, args []string) error {
+			if v, _ := cmd.Flags().GetBool("version"); v {
+				return nil
+			}
+			return cobra.NoArgs(cmd, args)
+		},
 		// The command returns the error and lets the caller decide how to
 		// report it: main prints it once, and the test wrapper inspects it.
 		SilenceErrors: true,
 		SilenceUsage:  true,
 		RunE: func(cmd *cobra.Command, args []string) error {
+			// --version prints to stdout, never stderr: SECURITY.md asks
+			// reporters for this output, and a redirect must capture it.
+			if v, _ := cmd.Flags().GetBool("version"); v {
+				_, err := fmt.Fprintf(stdout, "burrow version %s\n", versionString())
+				return err
+			}
 			return fmt.Errorf("usage: burrow <serve|dial|up|down|status|seed-source|keygen|identity-keygen|server-keygen> " +
 				"(--addr ADDR | --ports P1,P2,... --host HOST) --policy " +
 				"[--seed HEX | --seed-file PATH | SEED_ENV] [--mtu N] [--net tcp|unix] " +
@@ -384,6 +398,9 @@ func newRootCommand(ctx context.Context, stdin io.Reader, stdout, stderr io.Writ
 				"[--experimental] [--auth-timeout D]")
 		},
 	}
+	// The root persistent flags are registered below; --version is a local
+	// root flag (not persistent) so subcommands keep rejecting it as unknown.
+	root.Flags().Bool("version", false, "version for burrow")
 	root.SetOut(stderr)
 	root.SetErr(stderr)
 	// The default completion command would add a tenth subcommand to the
@@ -415,7 +432,84 @@ func newRootCommand(ctx context.Context, stdin io.Reader, stdout, stderr io.Writ
 		newIdentityKeygenCommand(stderr),
 		newServerKeygenCommand(stderr),
 	)
+
+	// The conf-driven and non-tunnel commands must not silently accept the
+	// root persistent tunnel flags: up/down read a conf file, status reads a
+	// socket, and the keygens write a key file — none of them honor --policy,
+	// --seed, --mtu, or the rest, so a handed flag would be silently ignored
+	// and misleading. Reject them instead. serve/dial/seed-source keep their
+	// flags (they actually use them).
+	for _, c := range root.Commands() {
+		switch c.Name() {
+		case "up", "down":
+			name := c.Name()
+			c.PersistentPreRunE = func(cmd *cobra.Command, args []string) error {
+				return rejectRootPersistentFlags(cmd, name, true)
+			}
+		case "status", "identity-keygen", "server-keygen", "keygen":
+			name := c.Name()
+			c.PersistentPreRunE = func(cmd *cobra.Command, args []string) error {
+				return rejectRootPersistentFlags(cmd, name, false)
+			}
+		}
+	}
 	return root
+}
+
+// rootPersistentFlagNames are the root persistent tunnel flags, in registration
+// order. They are registered on the root command, so every subcommand accepts
+// them; on up, down, status and the keygens they are inert.
+var rootPersistentFlagNames = []string{
+	"policy", "seed", "seed-file", "mtu", "net", "read-timeout", "write-timeout",
+	"dial-timeout", "evidence-file", "experimental", "auth-timeout",
+}
+
+// rootPersistentFlagConf maps a root persistent flag to the conf key that
+// carries the same setting on the conf-driven commands (up/down). Flags with
+// no conf equivalent map to "".
+var rootPersistentFlagConf = map[string]string{
+	"policy":        "[Server].Policy or [Daemon].Policy",
+	"mtu":           "[Interface].MTU",
+	"write-timeout": "[Tunnel].WriteTimeout",
+}
+
+// rejectRootPersistentFlags refuses a command that was handed a root persistent
+// flag it silently ignores. The error names each offending flag and, for the
+// conf-driven commands (up/down), the conf key that replaces it. For status and
+// the keygens the flags have no conf equivalent and are simply not used.
+// AC-AA-F3: mutation — remove the gate wiring above and this never fires.
+func rejectRootPersistentFlags(cmd *cobra.Command, name string, confDriven bool) error {
+	var set []string
+	for _, flag := range rootPersistentFlagNames {
+		if cmd.Flags().Changed(flag) {
+			set = append(set, flag)
+		}
+	}
+	if len(set) == 0 {
+		return nil
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "burrow: %s does not honor the global tunnel flag(s)", name)
+	for i, flag := range set {
+		if i > 0 {
+			b.WriteString(", ")
+		}
+		if confDriven {
+			if confKey, ok := rootPersistentFlagConf[flag]; ok && confKey != "" {
+				fmt.Fprintf(&b, " --%s (set %s in the conf file)", flag, confKey)
+			} else {
+				fmt.Fprintf(&b, " --%s (no conf equivalent)", flag)
+			}
+		} else {
+			fmt.Fprintf(&b, " --%s", flag)
+		}
+	}
+	if confDriven {
+		b.WriteString("; set them in the conf file instead")
+	} else {
+		b.WriteString("; this command takes no tunnel configuration")
+	}
+	return errors.New(b.String())
 }
 
 // newServeCommand builds the listening side of the tunnel.
