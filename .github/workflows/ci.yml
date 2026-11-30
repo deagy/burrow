@@ -116,10 +116,16 @@ jobs:
         # renamed or dropped suite cannot vacuously pass.
         run: |
           set -euo pipefail
-          out="$(go test -race -count=20 -v -run 'TestClientSessionEndClasses|TestSessionEndClassificationMatrix|TestRekeySuccessRequiresCommit|TestStdioDialExitClasses' ./cmd/burrow/ ./pkg/tunnel/ 2>&1)"
+          # Anchor the pattern to full test names so a renamed suite (even to a
+          # superset of the pattern) cannot match and vacuously pass.
+          run_pattern='^(TestClientSessionEndClasses|TestSessionEndClassificationMatrix|TestRekeySuccessRequiresCommit|TestStdioDialExitClasses)$'
+          out="$(go test -race -count=20 -v -run "$run_pattern" ./cmd/burrow/ ./pkg/tunnel/ 2>&1)"
           echo "$out"
+          # Guard: every expected test must have started, matched as an exact
+          # token, in the verbose output. A missing or renamed name exits
+          # non-zero instead of silently passing.
           for t in TestClientSessionEndClasses TestSessionEndClassificationMatrix TestRekeySuccessRequiresCommit TestStdioDialExitClasses; do
-            if ! grep -q "=== RUN.*$t" <<<"$out"; then
+            if ! grep -Eq "^=== RUN[[:space:]]+$t([[:space:]]|$)" <<<"$out"; then
               echo "end-shape guard: $t did not run (pattern mismatch or renamed suite)" >&2
               exit 1
             fi
