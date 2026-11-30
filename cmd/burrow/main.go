@@ -508,7 +508,16 @@ different machine. Legacy seed flags are rejected with an authenticated dial.`,
 			lf.keepaliveSet = cmd.Flags().Changed("keepalive")
 			lf.deadSet = cmd.Flags().Changed("dead-timeout")
 			shared.reconnectSet = cmd.Flags().Changed("reconnect")
-			return runTunnel(ctx, "dial", shared, ep, nil, af, tf, lf, stdin, stdout, stderr)
+			// SIGHUP joins the cancel set only for the client TUN path: the
+			// flag-path dial holds a device and applies no routes, so its
+			// teardown is the device itself plus its hooks.
+			runCtx := ctx
+			if tf.name != "" {
+				var stop context.CancelFunc
+				runCtx, stop = withClientSIGHUP(ctx)
+				defer stop()
+			}
+			return runTunnel(runCtx, "dial", shared, ep, nil, af, tf, lf, stdin, stdout, stderr)
 		},
 	}
 	fl := cmd.Flags()
@@ -530,9 +539,26 @@ different machine. Legacy seed flags are rejected with an authenticated dial.`,
 }
 
 func run(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
+	// Ignore SIGPIPE process-wide, once: a dead stdout/stderr pipe must
+	// surface as an EPIPE error the exit classifier can name (USAGE:777),
+	// not as a process kill that strands the non-TUN routes mid-teardown
+	// (R4-5). The error returns instead of terminating; every exit path is
+	// unchanged.
+	signal.Ignore(syscall.SIGPIPE)
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 	return runContext(ctx, args, stdin, stdout, stderr)
+}
+
+// withClientSIGHUP returns a context cancelled by SIGHUP in addition to the
+// parent's cancellation. It is the client-TUN cancel set (D3/R4-5): a dropped
+// terminal or SSH session must run the same drain-and-teardown a SIGINT does,
+// instead of taking Go's default SIGHUP disposition and dying without defers
+// — which strands the non-TUN routes the client applied. Daemon-mode callers
+// must NOT wrap with it: there, SIGHUP is the key-ring reload — see the
+// daemon-mode-only wiring in keyring_holder.go.
+func withClientSIGHUP(ctx context.Context) (context.Context, context.CancelFunc) {
+	return signal.NotifyContext(ctx, syscall.SIGHUP)
 }
 
 // runContext builds the Cobra tree and executes it with args.
