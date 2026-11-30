@@ -1,4 +1,4 @@
-#!/usr/bin/env bash
+#!/usr/bin/env python3
 # traceability-check.sh — refuses stale citations in TRACEABILITY.md.
 #
 # The matrix cites module file paths and test function names in backticks.
@@ -9,45 +9,89 @@
 # Citations beginning with 04-projects/ resolve against the vault root;
 # everything else resolves against the burrow module root (the directory
 # above scripts/).
-set -euo pipefail
+#
+# Scope honesty: this is a grep-level existence check, not a semantic proof.
+# It proves that a cited file exists and that a cited test function exists in
+# the package directory of the row's implemented-in file. It does NOT prove
+# that a test asserts what the row claims — that is a human review, not a
+# grep. Rows tagged #manual are honestly unverified by this gate.
+import os, re, sys
 
-script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-module_dir=$(dirname "$script_dir")
-vault_root=$(cd "$module_dir/../.." && pwd)
-spec="$vault_root/04-projects/burrow-specs/TRACEABILITY.md"
+script_dir = os.path.dirname(os.path.abspath(__file__))
+module_dir = os.path.dirname(script_dir)
+vault_root = os.path.dirname(os.path.dirname(module_dir))
+spec = os.path.join(vault_root, "04-projects", "burrow-specs", "TRACEABILITY.md")
 
-if [ ! -f "$spec" ]; then
-	echo "traceability-check: missing $spec" >&2
-	exit 1
-fi
+print("traceability-check: grep-level existence check — proves cited files exist and cited tests exist in the cited package; does NOT prove a test asserts its row's claim (human review). Rows tagged #manual are unverified by this gate.")
 
-stale=0
+if not os.path.isfile(spec):
+    print(f"traceability-check: missing {spec}", file=sys.stderr)
+    sys.exit(1)
+
+text = open(spec).read()
+stale = 0
 
 # File citations: backticked spans shaped like a repo file path.
-while IFS= read -r p; do
-	case "$p" in
-	04-projects/*) target="$vault_root/$p" ;;
-	*) target="$module_dir/$p" ;;
-	esac
-	if [ ! -e "$target" ]; then
-		echo "stale path citation: $p" >&2
-		stale=1
-	fi
-done < <(grep -oE '`[^`]+`' "$spec" | tr -d '`' | sort -u |
-	grep -E '^([A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+\.(go|sh|md)$|^Makefile$' || true)
+path_re = re.compile(r"^([A-Za-z0-9_.-]+/)*[A-Za-z0-9_.@-]+\.(?:go|sh|md|service|yml|yaml)$|^Makefile$")
+for p in sorted(set(re.findall(r"`([^`]+)`", text))):
+    if not path_re.match(p):
+        continue
+    target = os.path.join(vault_root, p) if p.startswith("04-projects/") else os.path.join(module_dir, p)
+    if not os.path.exists(target):
+        print(f"stale path citation: {p}", file=sys.stderr)
+        stale = 1
 
-# Test citations: backticked spans named like a Go test, each of which must
-# exist as a func in some *_test.go in the module.
-while IFS= read -r f; do
-	if ! grep -rqE "^func $f\(" --include='*_test.go' --exclude-dir=.git "$module_dir"; then
-		echo "stale test citation: $f" >&2
-		stale=1
-	fi
-done < <(grep -oE '`[^`]+`' "$spec" | tr -d '`' | sort -u |
-	grep -E '^(Test|Fuzz)[A-Za-z0-9_]+$' || true)
+# Test citations: per row, the named tests must exist in the package directory
+# of the row's implemented-in file (or, for rows with no implemented-in,
+# anywhere in the module).
+for line in text.splitlines():
+    if not line.startswith("|"):
+        continue
+    tests = sorted(set(re.findall(r"`((?:Test|Fuzz)[A-Za-z0-9_]+)`", line)))
+    if not tests:
+        continue
+    m = re.search(r"_implemented in:\s*(.*?)_\s*\|", line)
+    impl = []
+    if m:
+        impl = re.findall(r"`([^`]+)`", m.group(1))
+    impl = [f for f in impl if not f.startswith("04-projects/")]
+    for t in tests:
+        found = False
+        if impl:
+            for f in impl:
+                pkgdir = os.path.join(module_dir, os.path.dirname(f))
+                if os.path.isdir(pkgdir):
+                    for fname in os.listdir(pkgdir):
+                        if fname.endswith("_test.go"):
+                            src = open(os.path.join(pkgdir, fname)).read()
+                            if re.search(rf"^func {re.escape(t)}\(", src, re.M):
+                                found = True
+                                break
+                    if found:
+                        break
+            if not found:
+                print(f"stale test citation: {t} (not in the package of any implemented-in file in the row)", file=sys.stderr)
+                stale = 1
+        else:
+            found = False
+            for root, dirs, files in os.walk(module_dir):
+                if ".git" in root:
+                    continue
+                for fname in files:
+                    if fname.endswith("_test.go"):
+                        src = open(os.path.join(root, fname)).read()
+                        if re.search(rf"^func {re.escape(t)}\(", src, re.M):
+                            found = True
+                            break
+                    if found:
+                        break
+                if found:
+                    break
+            if not found:
+                print(f"stale test citation: {t}", file=sys.stderr)
+                stale = 1
 
-if [ "$stale" -ne 0 ]; then
-	echo "traceability-check: FAIL (stale citations listed above)" >&2
-	exit 1
-fi
-echo "traceability-check: OK"
+if stale:
+    print("traceability-check: FAIL (stale citations listed above)", file=sys.stderr)
+    sys.exit(1)
+print("traceability-check: OK")
