@@ -1263,3 +1263,49 @@ func TestStatusSocketRefusesNonSocket(t *testing.T) {
 		shutdown()
 	})
 }
+
+// TestStatusVersionMismatchRefusedTableMode pins the table-mode version gate:
+// a version != 1 document is refused with the documented unreadable-document
+// wording. The --json form passes bytes verbatim (a script can still read
+// the bytes), so this only gates table mode. Mutation: remove the
+// snap.Version != statusVersion check in the RunE and this reddens.
+func TestStatusVersionMismatchRefusedTableMode(t *testing.T) {
+	sock := statusSocketPath(t, "status.sock")
+	serveStatusForTest(t, sock, func() statusSnapshot {
+		snap := cannedStatusSnapshot()
+		snap.Version = 2
+		return snap
+	})
+
+	var stdout, stderr bytes.Buffer
+	if err := runContext(context.Background(), []string{"status", sock}, strings.NewReader(""), &stdout, &stderr); err == nil {
+		t.Fatal("status table mode accepted a version 2 document; want a refusal")
+	} else {
+		err := err
+		if !strings.Contains(err.Error(), "unreadable document") {
+			t.Errorf("error = %v, want unreadable-document wording", err)
+		}
+		if !strings.Contains(err.Error(), "version 2") {
+			t.Errorf("error = %v, want the version named", err)
+		}
+	}
+}
+
+// TestStatusVersionMismatchJSONVerbatim pins the --json exception: the bytes
+// pass through verbatim regardless of version (scripts handle the gate).
+func TestStatusVersionMismatchJSONVerbatim(t *testing.T) {
+	sock := statusSocketPath(t, "status.sock")
+	serveStatusForTest(t, sock, func() statusSnapshot {
+		snap := cannedStatusSnapshot()
+		snap.Version = 9
+		return snap
+	})
+
+	var stdout bytes.Buffer
+	if err := runContext(context.Background(), []string{"status", sock, "--json"}, strings.NewReader(""), &stdout, &bytes.Buffer{}); err != nil {
+		t.Fatalf("status --json: %v", err)
+	}
+	if parseStatusDocument(t, stdout.Bytes()).Version != 9 {
+		t.Error("--json output was not the verbatim bytes (version 9)")
+	}
+}
