@@ -11,3 +11,8 @@ import "syscall"
 // the fstat regular-file check in openEvidenceFile still bounds what the
 // open may touch.
 const oNoFollow = syscall.O_NOFOLLOW
+
+// oNonblock is the open flag that makes a blocking-open of a FIFO fail
+// (EAGAIN) instead of parking the process; the fstat S_ISREG check in
+// openAnchorFile is what actually refuses non-regular anchors.
+const oNonblock = syscall.O_NONBLOCK

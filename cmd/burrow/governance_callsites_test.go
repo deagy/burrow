@@ -35,8 +35,8 @@ func withAuditCapture(t *testing.T, refusal error) *[]string {
 	t.Helper()
 	var mu sync.Mutex
 	var calls []string
-	old := trustAnchorAudit
-	trustAnchorAudit = func(_ bool, paths ...string) ([]string, error) {
+	old := trustAnchorAuditBytes
+	trustAnchorAuditBytes = func(_ bool, paths ...string) ([]string, error, map[string][]byte) {
 		mu.Lock()
 		for _, p := range paths {
 			if p != "" {
@@ -45,11 +45,12 @@ func withAuditCapture(t *testing.T, refusal error) *[]string {
 		}
 		mu.Unlock()
 		if refusal != nil {
-			return nil, refusal
+			return nil, refusal, nil
 		}
-		return nil, nil
+		warns, realRefusal, audited := auditTrustAnchorsBytes(true, paths...)
+		return warns, realRefusal, audited
 	}
-	t.Cleanup(func() { trustAnchorAudit = old })
+	t.Cleanup(func() { trustAnchorAuditBytes = old })
 	return &calls
 }
 
@@ -59,8 +60,8 @@ func withPrivateSeedCapture(t *testing.T, refusal error) *[]string {
 	t.Helper()
 	var mu sync.Mutex
 	var calls []string
-	old := privateSeedAudit
-	privateSeedAudit = func(_ bool, paths ...string) ([]string, error) {
+	old := privateSeedAuditBytes
+	privateSeedAuditBytes = func(_ bool, paths ...string) ([]string, error, map[string][]byte) {
 		mu.Lock()
 		for _, p := range paths {
 			if p != "" {
@@ -69,11 +70,12 @@ func withPrivateSeedCapture(t *testing.T, refusal error) *[]string {
 		}
 		mu.Unlock()
 		if refusal != nil {
-			return nil, refusal
+			return nil, refusal, nil
 		}
-		return nil, nil
+		warns, realRefusal, audited := auditPrivateSeedsBytes(true, paths...)
+		return warns, realRefusal, audited
 	}
-	t.Cleanup(func() { privateSeedAudit = old })
+	t.Cleanup(func() { privateSeedAuditBytes = old })
 	return &calls
 }
 

@@ -14,7 +14,8 @@ NoNewPrivileges=yes
 CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW
 DeviceAllow=/dev/net/tun rw
 ProtectSystem=strict
-ReadWritePaths=/run/burrow.sock /run/burrow.sock.lock
+RuntimeDirectory=burrow
+RuntimeDirectoryMode=0700
 
 [Install]
 WantedBy=multi-user.target

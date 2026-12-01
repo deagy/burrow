@@ -155,6 +155,13 @@ func loadServerKeySeed(path string) (seed []byte, pub []byte, err error) {
 	if err != nil {
 		return nil, nil, fmt.Errorf("server key file %s: %w", path, err)
 	}
+	return loadServerKeySeedBytes(path, seed)
+}
+
+// loadServerKeySeedBytes derives the public key from exactly the audited seed
+// bytes the daemon read, so the fingerprint it logs describes the bytes it
+// will actually authenticate with.
+func loadServerKeySeedBytes(path string, seed []byte) (seedOut []byte, pub []byte, err error) {
 	if len(seed) != ed25519.SeedSize {
 		return nil, nil, fmt.Errorf("server key file %s: expected %d bytes, got %d", path, ed25519.SeedSize, len(seed))
 	}
@@ -177,6 +184,12 @@ func loadServerPublicKey(path string) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("server public key file %s: %w", path, err)
 	}
+	return loadServerPublicKeyBytes(path, pub)
+}
+
+// loadServerPublicKeyBytes validates exactly the audited pinned bytes and
+// returns them, so the pin consumed names the bytes governed.
+func loadServerPublicKeyBytes(path string, pub []byte) ([]byte, error) {
 	if len(pub) != ed25519.PublicKeySize {
 		return nil, fmt.Errorf("server public key file %s: expected %d bytes, got %d", path, ed25519.PublicKeySize, len(pub))
 	}

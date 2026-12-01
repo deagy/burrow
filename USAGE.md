@@ -547,10 +547,12 @@ ClientKeyFile = /etc/burrow/clients.json
 # Server identity seed (burrow server-keygen); required. Its fingerprint is
 # logged at startup as daemon server-key fingerprint=<hex>.
 ServerKeyFile = /etc/burrow/server.key
-# Control socket that answers `burrow status /run/burrow.sock`. Optional;
+# Control socket that answers `burrow status /run/burrow/burrow.sock`. Optional;
 # absent = no socket. It is a path, not an ip command, so it never appears in
 # up --dry-run output. Edits to ClientKeyFile take effect via SIGHUP.
-StatusSocket = /run/burrow.sock
+# Under the shipped unit, use /run/burrow/burrow.sock — the `RuntimeDirectory`
+# (mode 0700) that the unit creates.
+StatusSocket = /run/burrow/burrow.sock
 # Policy = aesgcm
 # TunQueue = 256
 # MaxClients = 64
@@ -653,13 +655,14 @@ NoNewPrivileges=yes
 CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW
 DeviceAllow=/dev/net/tun rw
 ProtectSystem=strict
-ReadWritePaths=/run/burrow.sock /run/burrow.sock.lock
+RuntimeDirectory=burrow
+RuntimeDirectoryMode=0700
 
 [Install]
 WantedBy=multi-user.target
 ```
 
-`ExecStopPost` covers the `kill -9` case: the process is dead, but the non-TUN routes it installed (the endpoint pin, and the retained gap coverage for a reconnect-budget client) are still in the routing table — `down` deletes them, and a subsequent `up` finds a clean host. On a normal stop the interface is already gone and `down` exits 0. The server unit is the same shape with `ExecStart=/usr/local/bin/burrow up /etc/burrow/server.conf` (a `burrow@server` template instance). With a reconnect budget in place — `ExecStart=/usr/local/bin/burrow up --reconnect 100 /etc/burrow/alice.conf`, or `Reconnect` in the conf — ordinary failures never reach systemd at all, and because the first dial is retried like any other failure, `up` can start before the daemon exists and simply connects when the daemon comes up; `Restart=on-failure` then remains only as the outer net for budget exhaustion. The unit is hardened: it carries no capabilities beyond `CAP_NET_ADMIN` and `CAP_NET_RAW`, forbids privilege escalation (`NoNewPrivileges=yes`), grants access only to `/dev/net/tun`, and makes the filesystem read-only except the status-socket state paths (`ReadWritePaths`), so a compromised client cannot write the conf, the binary, or the key ring.
+`ExecStopPost` covers the `kill -9` case: the process is dead, but the non-TUN routes it installed (the endpoint pin, and the retained gap coverage for a reconnect-budget client) are still in the routing table — `down` deletes them, and a subsequent `up` finds a clean host. On a normal stop the interface is already gone and `down` exits 0. The server unit is the same shape with `ExecStart=/usr/local/bin/burrow up /etc/burrow/server.conf` (a `burrow@server` template instance). With a reconnect budget in place — `ExecStart=/usr/local/bin/burrow up --reconnect 100 /etc/burrow/alice.conf`, or `Reconnect` in the conf — ordinary failures never reach systemd at all, and because the first dial is retried like any other failure, `up` can start before the daemon exists and simply connects when the daemon comes up; `Restart=on-failure` then remains only as the outer net for budget exhaustion. The unit is hardened: it carries no capabilities beyond `CAP_NET_ADMIN` and `CAP_NET_RAW`, forbids privilege escalation (`NoNewPrivileges=yes`), grants access only to `/dev/net/tun`, and makes the filesystem read-only except the runtime directory (`RuntimeDirectory=burrow`, mode 0700) that holds the status socket and its lock, so a compromised client cannot write the conf, the binary, or the key ring. The shipped unit's status socket is `/run/burrow/burrow.sock` (see `[Daemon].StatusSocket`).
 
 ### What up does NOT touch
 
