@@ -830,12 +830,28 @@ type gapGuard struct {
 	run     netconfRunner
 	resolve egressResolver
 	lookup  func(context.Context, string) ([]net.IPAddr, error)
-	stack   *undoStack
-	dryRun  bool
+	// show runs a read-only iproute2 command and returns its stdout. It is the
+	// kernel-truth seam the pre-redial re-pin reads: the runner's apply exposes
+	// no output, and inside the gap `ip route get` is answered by the guard's
+	// own blackhole, so the tables have to be read directly.
+	show   func(context.Context, []string) (string, error)
+	stack  *undoStack
+	dryRun bool
 
 	covered []netip.Prefix // deny coverage installed so far, halves expanded
 	denied  map[string]bool
-	pinned  map[string]bool
+	// pinned records the endpoint exceptions this guard has installed an undo
+	// entry for, and pinnedAddrs is the same set in install order for the
+	// pre-redial walk. The map is NOT the reachability answer — the kernel is
+	// (exceptionHeld): an uplink change flushes the exception and the route
+	// bookkeeping of a process that never noticed would keep claiming it.
+	pinnedAddrs []netip.Addr
+	pinned      map[string]bool
+	// lastGood is the address the most recent session's socket actually
+	// carried (or, before any session, the address install resolved): the one
+	// address the exception set definitely covers. The gap dials it instead of
+	// re-resolving, because the gap's own deny swallows the resolver.
+	lastGood netip.Addr
 }
 
 func newGapGuard(run netconfRunner, resolve egressResolver, dryRun bool) *gapGuard {
@@ -843,6 +859,7 @@ func newGapGuard(run netconfRunner, resolve egressResolver, dryRun bool) *gapGua
 		run:     run,
 		resolve: resolve,
 		lookup:  net.DefaultResolver.LookupIPAddr,
+		show:    defaultRouteShow,
 		stack:   newUndoStack(run),
 		dryRun:  dryRun,
 		denied:  map[string]bool{},
@@ -927,7 +944,12 @@ func (g *gapGuard) endpointAddrs(ctx context.Context, host string) ([]netip.Addr
 	if g.dryRun {
 		return nil, nil
 	}
-	ips, err := g.lookup(ctx, host)
+	// The resolver takes the host alone: LookupIPAddr("vpn.example.com:443")
+	// answers "no such host" for every DNS endpoint, so passing the conf's
+	// host:port form made a hostname Endpoint plus any gap coverage refuse to
+	// start at all. The error text keeps naming the original endpoint form,
+	// which is what the operator wrote in the conf.
+	ips, err := g.lookup(ctx, name)
 	if err != nil {
 		return nil, fmt.Errorf("up: gap coverage: resolve endpoint %q: %w", host, err)
 	}
@@ -943,6 +965,30 @@ func (g *gapGuard) endpointAddrs(ctx context.Context, host string) ([]netip.Addr
 	return out, nil
 }
 
+// endpointException builds the gap exception route for addr through egress: a
+// host route at the gap metric carrying the kernel's next hop when the endpoint
+// is off-link (without the via the /32 lands as on-link and the transport loses
+// its gateway). The apply is always replace-form: a stale exception from a
+// hard-killed predecessor holds the (prefix, metric) slot, where add dies on
+// EEXIST.
+func endpointException(addr netip.Addr, egress egressRoute) (apply, undo []string) {
+	bits := "/32"
+	apply = []string{"ip", "route", "replace", addr.String() + bits}
+	undo = []string{"ip", "route", "del", addr.String() + bits}
+	if addr.Is6() {
+		bits = "/128"
+		apply = []string{"ip", "-6", "route", "replace", addr.String() + bits}
+		undo = []string{"ip", "-6", "route", "del", addr.String() + bits}
+	}
+	if egress.via != "" {
+		apply = append(apply, "via", egress.via)
+		undo = append(undo, "via", egress.via)
+	}
+	apply = append(apply, "dev", egress.dev, "metric", gapDenyMetric)
+	undo = append(undo, "dev", egress.dev, "metric", gapDenyMetric)
+	return apply, undo
+}
+
 // pinEndpoint reproduces the endpoint's pre-session path as an exception host
 // route at the gap metric. The probe goes through the runner (logged, printed
 // in dry-run) exactly like the per-session guard's; the egress value comes
@@ -950,11 +996,8 @@ func (g *gapGuard) endpointAddrs(ctx context.Context, host string) ([]netip.Addr
 // from the session's own endpoint /32 so the two coexist, and its host prefix
 // beats every deny prefix, so the endpoint stays reachable through the gap.
 func (g *gapGuard) pinEndpoint(ctx context.Context, addr netip.Addr) error {
-	six := addr.Is6()
-	bits := "/32"
 	probe := []string{"ip", "-o", "route", "get", addr.String()}
-	if six {
-		bits = "/128"
+	if addr.Is6() {
 		probe = []string{"ip", "-6", "-o", "route", "get", addr.String()}
 	}
 	if err := g.run.apply(probe); err != nil {
@@ -968,19 +1011,191 @@ func (g *gapGuard) pinEndpoint(ctx context.Context, addr netip.Addr) error {
 			return rerr
 		}
 	}
-	add := []string{"ip", "route", "replace", addr.String() + bits}
-	del := []string{"ip", "route", "del", addr.String() + bits}
-	if six {
-		add = []string{"ip", "-6", "route", "replace", addr.String() + bits}
-		del = []string{"ip", "-6", "route", "del", addr.String() + bits}
+	// replace, never add: after a hard kill the predecessor process's
+	// exception can still hold the (prefix, metric) slot, where a fresh add
+	// dies on EEXIST. Re-pinning an address this guard already owns pushes no
+	// second undo entry because the kernel holds one route per
+	// (prefix, metric) and the first entry's delete still removes it.
+	undo := g.stack
+	if g.pinned[addr.String()] {
+		undo = nil
 	}
-	if egress.via != "" {
-		add = append(add, "via", egress.via)
-		del = append(del, "via", egress.via)
+	add, del := endpointException(addr, egress)
+	return applyPlan(g.run, undo, []netcmd{{apply: add, undo: del}})
+}
+
+// defaultRouteShow is the production kernel-read seam: it runs a read-only
+// iproute2 command and returns its output. Unlike the flows' mutating commands
+// it is not logged through the runner — it changes nothing.
+func defaultRouteShow(ctx context.Context, argv []string) (string, error) {
+	path, err := exec.LookPath(argv[0])
+	if err != nil {
+		return "", errors.New(`up: "ip" not found on PATH`)
 	}
-	add = append(add, "dev", egress.dev, "metric", gapDenyMetric)
-	del = append(del, "dev", egress.dev, "metric", gapDenyMetric)
-	return applyPlan(g.run, g.stack, []netcmd{{apply: add, undo: del}})
+	cctx, cancel := context.WithTimeout(ctx, commandTimeout)
+	defer cancel()
+	c := exec.CommandContext(cctx, path, argv[1:]...)
+	c.Env = os.Environ()
+	var out combinedBuffer
+	c.Stdout = &out
+	c.Stderr = &out
+	if err := c.Run(); err != nil {
+		return "", fmt.Errorf("%s: %w", shlexJoin(argv), err)
+	}
+	return string(out.bytes()), nil
+}
+
+// parseMainDefault extracts the physical egress (next hop and device) from the
+// main table's default-route line: `ip -o route show table main default`.
+// Inside the gap this is the only way to ask the question — `ip route get` is
+// answered by the guard's own metric-9100 blackhole, which is exactly what
+// makes the endpoint look unreachable.
+func parseMainDefault(out string) (egressRoute, error) {
+	for _, line := range strings.Split(out, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) == 0 || fields[0] != "default" {
+			continue
+		}
+		r := egressRoute{}
+		for i, f := range fields {
+			switch f {
+			case "dev":
+				if i+1 < len(fields) {
+					r.dev = fields[i+1]
+				}
+			case "via":
+				if i+1 < len(fields) {
+					r.via = fields[i+1]
+				}
+			}
+		}
+		if r.dev != "" {
+			return r, nil
+		}
+	}
+	return egressRoute{}, errors.New("no default route with a dev field in table main")
+}
+
+// kernelException reads the kernel's gap exception for addr: whether a host
+// route at the gap metric exists and the egress it points at. The exact-prefix
+// filter keeps a covering supernet out of the answer.
+func (g *gapGuard) kernelException(ctx context.Context, addr netip.Addr) (egressRoute, bool, error) {
+	argv := []string{"ip", "-o", "route", "show", "exact", addr.String() + "/32"}
+	if addr.Is6() {
+		argv = []string{"ip", "-6", "-o", "route", "show", "exact", addr.String() + "/128"}
+	}
+	out, err := g.show(ctx, argv)
+	if err != nil {
+		return egressRoute{}, false, err
+	}
+	for _, line := range strings.Split(out, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) == 0 {
+			continue
+		}
+		r := egressRoute{}
+		metric := ""
+		for i, f := range fields {
+			switch f {
+			case "dev":
+				if i+1 < len(fields) {
+					r.dev = fields[i+1]
+				}
+			case "via":
+				if i+1 < len(fields) {
+					r.via = fields[i+1]
+				}
+			case "metric":
+				if i+1 < len(fields) {
+					metric = fields[i+1]
+				}
+			}
+		}
+		if metric == gapDenyMetric && r.dev != "" {
+			return r, true, nil
+		}
+	}
+	return egressRoute{}, false, nil
+}
+
+// exceptionHeld is the kernel's answer to "does this endpoint still have its
+// gap exception". The kernel is the authority, not the process's own book: a
+// DHCP change or a link bounce flushes every route through the old egress and
+// leaves the in-memory record claiming a route that no longer exists. Where no
+// kernel read is possible (dry-run, no iproute2, a read that failed) the
+// record stands in, which is the pre-existing behaviour.
+func (g *gapGuard) exceptionHeld(ctx context.Context, addr netip.Addr) bool {
+	if g.dryRun || g.show == nil {
+		return g.pinned[addr.String()]
+	}
+	_, held, err := g.kernelException(ctx, addr)
+	if err != nil {
+		return g.pinned[addr.String()]
+	}
+	return held
+}
+
+// repinEndpoints re-derives the endpoint exceptions from kernel truth before a
+// redial. An uplink change (roaming, a renewed lease, a link bounce) makes the
+// kernel flush every route through the old egress — the metric-9100 exception
+// included, while the device-less blackhole halves survive — so without this
+// walk each redial is swallowed by the guard's own blackhole for the whole
+// reconnect budget. The egress is read from the main table's default (a route
+// get would return the blackhole) and the exception is replaced when it is
+// missing or points at a stale egress.
+func (g *gapGuard) repinEndpoints(ctx context.Context) error {
+	if g == nil || g.dryRun || len(g.pinnedAddrs) == 0 || g.show == nil {
+		return nil
+	}
+	var errs []error
+	for _, a := range g.pinnedAddrs {
+		argv := []string{"ip", "-o", "route", "show", "table", "main", "default"}
+		if a.Is6() {
+			argv = []string{"ip", "-6", "-o", "route", "show", "table", "main", "default"}
+		}
+		out, err := g.show(ctx, argv)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("up: gap coverage: main-table default lookup: %w", err))
+			continue
+		}
+		want, perr := parseMainDefault(out)
+		if perr != nil {
+			errs = append(errs, fmt.Errorf("up: gap coverage: %w", perr))
+			continue
+		}
+		have, held, kerr := g.kernelException(ctx, a)
+		if kerr != nil {
+			errs = append(errs, fmt.Errorf("up: gap coverage: exception lookup for %s: %w", a, kerr))
+			continue
+		}
+		if held && have == want {
+			continue // the kernel already holds exactly the exception the redial needs
+		}
+		apply, _ := endpointException(a, want)
+		if err := g.run.apply(apply); err != nil {
+			errs = append(errs, fmt.Errorf("up: %s: %w", shlexJoin(apply), err))
+			continue
+		}
+		g.pinned[a.String()] = true
+	}
+	return errors.Join(errs...)
+}
+
+// dialAddr is the address one attempt should dial: the conf endpoint while no
+// gap coverage exists or nothing is known good, otherwise the last-known-good
+// address carrying the conf's port. During the gap the deny halves swallow the
+// resolver's own query, so a fresh resolution fails the attempt for a reason
+// the coverage itself created; the last-known-good address is by construction
+// the one the exception set keeps reachable.
+func (g *gapGuard) dialAddr(addr string) string {
+	if g == nil || !g.lastGood.IsValid() {
+		return addr
+	}
+	_, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return addr
+	}
+	return net.JoinHostPort(g.lastGood.String(), port)
 }
 
 // installGapCoverage installs the endpoint exceptions first, then the deny
@@ -992,14 +1207,33 @@ func (g *gapGuard) installGapCoverage(ctx context.Context, requested []netip.Pre
 		return nil
 	}
 	carrying := append(append([]netip.Prefix{}, g.covered...), requested...)
+	// Deduplicate: the resolved set and the socket-carried address often carry
+	// the same host (a literal conf, or the address install just resolved),
+	// and each would otherwise pin and probe twice.
+	seen := map[string]bool{}
 	for _, a := range addrs {
-		if g.pinned[a.String()] || !routeSetCarries(carrying, a) {
+		if seen[a.String()] {
+			continue
+		}
+		seen[a.String()] = true
+		// The kernel answers whether the exception exists, not the process's
+		// own record: a redial after an uplink change must re-pin an address
+		// this guard installed hours ago and the kernel has since flushed.
+		if !routeSetCarries(carrying, a) || g.exceptionHeld(ctx, a) {
 			continue
 		}
 		if err := g.pinEndpoint(ctx, a); err != nil {
 			return err
 		}
+		if !g.pinned[a.String()] {
+			g.pinnedAddrs = append(g.pinnedAddrs, a)
+		}
 		g.pinned[a.String()] = true
+		// The address install resolved and just exception-pinned is the one the
+		// gap can dial without asking a resolver the gap itself blackholed.
+		if !g.lastGood.IsValid() {
+			g.lastGood = a
+		}
 	}
 	var cmds []netcmd
 	var added []netip.Prefix
@@ -1063,9 +1297,13 @@ func (g *gapGuard) ensureSession(ctx context.Context, routes4, routes6 []netip.P
 		addrs = nil
 	}
 	if a, err := netip.ParseAddr(endpointIP); err == nil {
+		a = a.Unmap()
 		// Unmapped, so a v4-mapped socket address is pinned as the v4 /32
 		// the v4 coverage carries, exactly like the session's own guard.
-		addrs = append(addrs, a.Unmap())
+		addrs = append(addrs, a)
+		// The address this session actually dialled is the last-known-good one
+		// the gap dials from: it is the one the exception set definitely holds.
+		g.lastGood = a
 	}
 	return g.installGapCoverage(ctx, requested, addrs)
 }
@@ -1156,9 +1394,23 @@ func upClient(ctx context.Context, cc *clientConf, stdout, stderr io.Writer,
 		}
 	}
 
+	attempt := 0
 	for {
+		// Before every redial (never the first session): re-derive the
+		// endpoint exception from the kernel and replace it when missing or
+		// stale. An uplink change flushes the route and the in-memory record
+		// would keep claiming it — every redial would then be swallowed by
+		// the gap's own blackhole until the budget ran out. A re-pin failure
+		// is logged and does not stop the dial: the dial itself is the honest
+		// failure signal and the attempt carries it.
+		if attempt > 0 && gap != nil {
+			if err := gap.repinEndpoints(ctx); err != nil {
+				_, _ = fmt.Fprintf(stderr, "up: gap coverage: redial re-pin: %v\n", err)
+			}
+		}
 		out := upClientSession(loop, ctx, cc, ep, pool, identitySeed, serverPublicKey,
 			run, openDev, resolveEgress, gap, dryRun, stdout, stderr)
+		attempt++
 		endErr, retry := loop.afterSession(out)
 		if !retry {
 			return endErr
@@ -1187,9 +1439,13 @@ func upClientSession(loop *reconnectLoop, ctx context.Context, cc *clientConf, e
 
 	// Step 2: dial and run the v2 handshake with plane=packet. The session
 	// keeps the caller's context; only a pool attempt is bounded by the dial
-	// timeout, exactly like the flag path.
+	// timeout, exactly like the flag path. The conf's endpoint string is
+	// replaced by the last-known-good address while the gap coverage is
+	// retained: during the gap the retained deny swallows the resolver's own
+	// query, and these are the one addresses the guard's exceptions keep
+	// reachable.
 	out.stage = stageDial
-	nc, err := dialUpConn(ctx, cc.shared.net, ep.addr, cc.shared.dialTimeout, pool)
+	nc, err := dialUpConn(ctx, cc.shared.net, gap.dialAddr(ep.addr), cc.shared.dialTimeout, pool)
 	if err != nil {
 		out.err = err
 		return out
