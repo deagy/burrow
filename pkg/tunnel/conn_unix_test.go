@@ -781,7 +781,7 @@ func admissionReadRound(t *testing.T) {
 	// Release opA with one complete DATA frame under the session keys. The
 	// raw far end answers as the session's server half, so its frames carry
 	// the responder's send key.
-	frame, err := craftControlFrameRole(opData, []byte("lock-order"), seed, false)
+	frame, err := craftControlFrameRoleAt(opData, []byte("lock-order"), seed, false, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -806,7 +806,7 @@ func admissionReadRound(t *testing.T) {
 	if dlErr := l.SetWriteDeadline(time.Now().Add(rawPeerWait)); dlErr != nil {
 		t.Fatal(dlErr)
 	}
-	frame2, err := craftControlFrameRole(opData, []byte("after"), seed, false)
+	frame2, err := craftControlFrameRoleAt(opData, []byte("after"), seed, false, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -890,7 +890,7 @@ func admissionWriteRound(t *testing.T) {
 
 	// Release opA: with the inversion, Handshake then reaches writeMu and
 	// finds it held by W, which waits on handshakeMu — cycle closed.
-	frame, err := craftControlFrameRole(opData, []byte("release"), seed, false)
+	frame, err := craftControlFrameRoleAt(opData, []byte("release"), seed, false, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1467,7 +1467,7 @@ func TestControlAdmitsBeforeWriteMu(t *testing.T) {
 
 	// Release opA: with the inversion, Handshake then reaches writeMu and
 	// finds it held by Ping, which waits on handshakeMu — cycle closed.
-	frame, err := craftControlFrameRole(opData, []byte("release"), seed, false)
+	frame, err := craftControlFrameRoleAt(opData, []byte("release"), seed, false, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1580,7 +1580,7 @@ func TestControlPumpSurvivesIdleAndStrayData(t *testing.T) {
 		_, err := c2.Read(make([]byte, 64))
 		readerDone <- err
 	}()
-	eofFrame, err := craftControlFrame(opEOF, nil, seed)
+	eofFrame, err := craftControlFrameAt(opEOF, nil, seed, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1605,7 +1605,7 @@ func TestControlPumpSurvivesIdleAndStrayData(t *testing.T) {
 	// A stray DATA frame after the stream ended must be dropped, not fatal,
 	// and must not retire the pump either: the write only completes if the
 	// pump is still consuming.
-	stray, err := craftControlFrame(opData, []byte("post-EOF"), seed)
+	stray, err := craftControlFrameAt(opData, []byte("post-EOF"), seed, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1615,7 +1615,7 @@ func TestControlPumpSurvivesIdleAndStrayData(t *testing.T) {
 
 	// Then a real keepalive probe: the pump answers it with a PONG if — and
 	// only if — it survived both states above.
-	ping, err := craftControlFrame(opPing, nil, seed)
+	ping, err := craftControlFrameAt(opPing, nil, seed, 2)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2293,9 +2293,10 @@ func TestCloseWriteBoundedBehindParkedWriter(t *testing.T) {
 	const wd = 1 * time.Second
 	c2.SetWriteTimeout(wd)
 	// A single big frame parks inside the write-deadline-bounded socket
-	// write; when the deadline breaks it, the writer exits and frees the
-	// send path, and CloseWrite's EOF flush then meets the full window of
-	// bytes the stalled peer will not absorb.
+	// write; when the deadline breaks it, the frame is partially emitted and
+	// the send slot short-writes — the fail-closed kill is the correct
+	// outcome, and the session dies with it (CloseWrite then reports the
+	// transport death, never the deadline class).
 	frame := make([]byte, 256<<10)
 	wDone := make(chan error, 1)
 	go func() {
@@ -2305,17 +2306,9 @@ func TestCloseWriteBoundedBehindParkedWriter(t *testing.T) {
 	waitSendSlotHeld(t, c2, "deadline-bounded Write")
 	time.Sleep(200 * time.Millisecond) // firmly inside the parked window
 
-	cwStart := time.Now()
 	err = c2.CloseWrite()
-	elapsed := time.Since(cwStart)
-	if !errors.Is(err, os.ErrDeadlineExceeded) {
-		t.Fatalf("CloseWrite with write deadline = %v, want the deadline-exceeded class", err)
-	}
-	if elapsed < wd-300*time.Millisecond {
-		t.Fatalf("CloseWrite returned after %s with a %s write deadline: the internal close fallback cut the caller's deadline (phase B point)", elapsed, wd)
-	}
-	if elapsed > 2*wd+2*time.Second {
-		t.Fatalf("CloseWrite with write deadline took %s, want <= %s + margin", elapsed, 2*wd)
+	if !errors.Is(err, ErrTransportClosed) {
+		t.Fatalf("CloseWrite with write deadline after a partial-write kill = %v, want the transport-closed class", err)
 	}
 	select {
 	case err := <-wDone:

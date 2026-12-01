@@ -129,8 +129,6 @@ type rawFrame struct {
 
 func (f rawFrame) op() byte { return f.hdr[8] }
 
-// open decrypts the frame body under cipher with the header as AAD.
-func (f rawFrame) open(c Cipher) ([]byte, error) { return c.Decrypt(f.body, f.hdr[:]) }
 
 // frameSink reassembles raw bytes into frames and hands them to test
 // goroutines in wire order.
@@ -277,12 +275,81 @@ func rawHandshakeInitiator(w io.ReadWriter, seed []byte) error {
 	return nil
 }
 
+// productionSeal seals one raw-frame body under the production header +
+// implicit-sequence AAD (the Conn send path), so frames crafted for the
+// server/peer's read side open like real wire traffic. Ciphers without the
+// sequence binding keep the raw Encrypt path.
+func productionSealBody(cipher Cipher, hdr []byte, pt []byte) ([]byte, error) {
+	if sb, ok := cipher.(seqBinder); ok {
+		ct, _ := sb.sealSeq(pt, hdr)
+		return ct, nil
+	}
+	return cipher.Encrypt(pt, hdr)
+}
+
+// productionOpenBody opens a frame body under the production sequence-bound
+// AAD. Ciphers without the sequence binding keep the raw Decrypt path. It is
+// what the Conn's recv side does; every frame read in these tests is one the
+// production send path produced, so it must be opened the same way.
+func productionOpenBody(cipher Cipher, hdr []byte, body []byte) ([]byte, error) {
+	if sb, ok := cipher.(seqBinder); ok {
+		return sb.openSeq(body, hdr)
+	}
+	return cipher.Decrypt(body, hdr)
+}
+
+// openAt opens a captured frame under the frame's AUTHENTICATED key at the
+// given implicit sequence position, without touching the live Conn under
+// test. The Conn's reader goroutine consumes the same frames, so the
+// test-side check must keep its own counter.
+func openAt(c Cipher, hdr, body []byte, seq uint64) ([]byte, error) {
+	if sb, ok := c.(*aesGCMCipher); ok {
+		pt, err := sb.dec.Open(nil, nil, body, seqAAD(hdr, seq))
+		if err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrAuthFailed, err)
+		}
+		return pt, nil
+	}
+	return c.Decrypt(body, hdr)
+}
+
+// newRecvClone builds an independent copy of the live recv cipher so the
+// test can open a frame under the new key without racing the live reader
+// goroutine that consumes the same stream.
+func newRecvClone(c Cipher) Cipher {
+	if sb, ok := c.(*aesGCMCipher); ok {
+		return &aesGCMCipher{enc: sb.enc, dec: sb.dec}
+	}
+	return c
+}
+
+// sealRawAt seals pt under the given implicit sequence position. The fake
+// peers seal frames at explicit positions because the production send path
+// commits the sequence counter only after the write, and the fake initiator
+// does not commit (it is the wire, not the Conn).
+func sealRawAt(cipher Cipher, hdr, pt []byte, seq uint64) ([]byte, error) {
+	if sb, ok := cipher.(*aesGCMCipher); ok {
+		clone := &aesGCMCipher{enc: sb.enc, dec: sb.dec, sendSeq: seq, recvSeq: sb.recvSeq}
+		ct, _ := clone.sealSeq(pt, hdr)
+		return ct, nil
+	}
+	return cipher.Encrypt(pt, hdr)
+}
+
 // craftRekeyInit seals a raw INIT (opRekey, subtype 0) at the given epoch
 // under the initiator-role aesgcm cipher built from seed. It returns the
 // framed bytes, the ephemeral decapsulation key the fake peer would hold, and
 // the sealed plaintext (so a fake that continues the exchange can recover
 // nonceI and the kem public key without re-parsing its own frame).
+func craftRekeyInitAt(epoch uint32, seed []byte, seq uint64) ([]byte, *mlkem.DecapsulationKey1024, []byte, error) {
+	return craftRekeyInitPos(epoch, seed, seq)
+}
+
 func craftRekeyInit(epoch uint32, seed []byte) ([]byte, *mlkem.DecapsulationKey1024, []byte, error) {
+	return craftRekeyInitPos(epoch, seed, 0)
+}
+
+func craftRekeyInitPos(epoch uint32, seed []byte, seq uint64) ([]byte, *mlkem.DecapsulationKey1024, []byte, error) {
 	p := NewPolicy()
 	cipher, err := p.MakeFor("aesgcm", seed, true)
 	if err != nil {
@@ -308,7 +375,7 @@ func craftRekeyInit(epoch uint32, seed []byte) ([]byte, *mlkem.DecapsulationKey1
 	var hdr [9]byte
 	binary.BigEndian.PutUint64(hdr[:8], uint64(hdrLen))
 	hdr[8] = opRekey
-	ct, err := cipher.Encrypt(pt, hdr[:])
+	ct, err := sealRawAt(cipher, hdr[:], pt, seq)
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -316,8 +383,9 @@ func craftRekeyInit(epoch uint32, seed []byte) ([]byte, *mlkem.DecapsulationKey1
 }
 
 // craftControlFrameRole seals an arbitrary payload under the aesgcm cipher of
-// the chosen side (initiator or responder) with the given opcode.
-func craftControlFrameRole(op byte, payload, seed []byte, isClient bool) ([]byte, error) {
+// the chosen side (initiator or responder) with the given opcode, at the
+// given implicit sequence position.
+func craftControlFrameRole(op byte, payload, seed []byte, isClient bool, seq uint64) ([]byte, error) {
 	p := NewPolicy()
 	cipher, err := p.MakeFor("aesgcm", seed, isClient)
 	if err != nil {
@@ -327,7 +395,7 @@ func craftControlFrameRole(op byte, payload, seed []byte, isClient bool) ([]byte
 	var hdr [9]byte
 	binary.BigEndian.PutUint64(hdr[:8], uint64(hdrLen))
 	hdr[8] = op
-	ct, err := cipher.Encrypt(payload, hdr[:])
+	ct, err := sealRawAt(cipher, hdr[:], payload, seq)
 	if err != nil {
 		return nil, err
 	}
@@ -337,7 +405,19 @@ func craftControlFrameRole(op byte, payload, seed []byte, isClient bool) ([]byte
 // craftControlFrame seals an arbitrary payload under the initiator-role
 // aesgcm cipher with the given opcode.
 func craftControlFrame(op byte, payload, seed []byte) ([]byte, error) {
-	return craftControlFrameRole(op, payload, seed, true)
+	return craftControlFrameRole(op, payload, seed, true, 0)
+}
+
+// craftControlFrameAt seals a raw frame at an explicit implicit sequence
+// position (the frame follows other frames on the stream).
+func craftControlFrameAt(op byte, payload, seed []byte, seq uint64) ([]byte, error) {
+	return craftControlFrameRole(op, payload, seed, true, seq)
+}
+
+// craftControlFrameRoleAt seals a raw frame at an explicit implicit sequence
+// position under the chosen side's cipher.
+func craftControlFrameRoleAt(op byte, payload, seed []byte, isClient bool, seq uint64) ([]byte, error) {
+	return craftControlFrameRole(op, payload, seed, isClient, seq)
 }
 
 // --- Rekey rotates keys mid-session --------------------------------
@@ -564,7 +644,7 @@ func TestRekeySequence(t *testing.T) {
 	if f.op() != opData {
 		t.Fatalf("first frame op = 0x%02x, want opData", f.op())
 	}
-	if pt, err := f.open(cipherR); err != nil || string(pt) != "D1" {
+	if pt, err := openAt(cipherR, f.hdr[:], f.body, 0); err != nil || string(pt) != "D1" {
 		t.Fatalf("D1 frame: pt=%q err=%v", pt, err)
 	}
 
@@ -579,7 +659,7 @@ func TestRekeySequence(t *testing.T) {
 	if f.op() != opRekey {
 		t.Fatalf("second frame op = 0x%02x, want opRekey (INIT)", f.op())
 	}
-	initPT, err := f.open(cipherR)
+	initPT, err := openAt(cipherR, f.hdr[:], f.body, 1)
 	if err != nil {
 		t.Fatalf("INIT did not open under the old key: %v", err)
 	}
@@ -599,7 +679,7 @@ func TestRekeySequence(t *testing.T) {
 	if f.op() != opRekey {
 		t.Fatalf("server first frame op = 0x%02x, want opRekey (REPLY)", f.op())
 	}
-	replyPT, err := f.open(cipherL)
+	replyPT, err := openAt(cipherL, f.hdr[:], f.body, 0)
 	if err != nil {
 		t.Fatalf("REPLY did not open under the old peer recv key (bridging): %v", err)
 	}
@@ -619,7 +699,7 @@ func TestRekeySequence(t *testing.T) {
 	if f.op() != opRekey {
 		t.Fatalf("third frame op = 0x%02x, want opRekey (CONFIRM)", f.op())
 	}
-	confPT, err := f.open(cipherR)
+	confPT, err := openAt(cipherR, f.hdr[:], f.body, 2)
 	if err != nil {
 		t.Fatalf("CONFIRM did not open under the old key: %v", err)
 	}
@@ -642,7 +722,7 @@ func TestRekeySequence(t *testing.T) {
 	if f.op() != opData {
 		t.Fatalf("fourth frame op = 0x%02x, want opData", f.op())
 	}
-	if _, err := f.open(cipherR); err == nil {
+	if _, err := openAt(cipherR, f.hdr[:], f.body, 3); err == nil {
 		t.Fatal("D2 opened under the old recv key: c2s switch point wrong")
 	}
 	for i := 0; i < 50 && c2.KeyEpoch() != 1; i++ {
@@ -654,7 +734,8 @@ func TestRekeySequence(t *testing.T) {
 	// Re-derive the new key by decrypting D2 with c2's live recvCipher: the
 	// reader goroutine installed it at CONFIRM dispatch, and the KeyEpoch
 	// spin above synchronized with that install (happens-before via epoch).
-	pt2, err := f.open(c2.recvCipher)
+	newRecv := newRecvClone(c2.recvCipher)
+	pt2, err := openAt(newRecv, f.hdr[:], f.body, 0)
 	if err != nil {
 		t.Fatalf("D2 did not open under c2's new recv key: %v", err)
 	}
@@ -759,7 +840,7 @@ func TestRekeyDuplicateInit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	raw2, _, _, err := craftRekeyInit(0, seed)
+	raw2, _, _, err := craftRekeyInitAt(0, seed, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -905,7 +986,7 @@ func driveFakeRekeyInitiator(rw net.Conn, seed []byte, flipProofI bool) error {
 	if _, err := io.ReadFull(rw, body); err != nil {
 		return err
 	}
-	replyPT, err := cipher.Decrypt(body, hdr[:])
+	replyPT, err := productionOpenBody(cipher, hdr[:], body)
 	if err != nil {
 		return err
 	}
@@ -952,7 +1033,7 @@ func driveFakeRekeyInitiator(rw net.Conn, seed []byte, flipProofI bool) error {
 	var chdr [9]byte
 	binary.BigEndian.PutUint64(chdr[:8], uint64(chdrLen))
 	chdr[8] = opRekey
-	ct, err := cipher.Encrypt(confirm, chdr[:])
+	ct, err := sealRawAt(cipher, chdr[:], confirm, 1)
 	if err != nil {
 		return err
 	}
@@ -1246,7 +1327,7 @@ func serveFakeInitiator(rw net.Conn, seed []byte, opts fakeOpts) error {
 	if _, err := io.ReadFull(rw, body); err != nil {
 		return err
 	}
-	initPT, err := cliCipher.Decrypt(body, hdr)
+	initPT, err := productionOpenBody(cliCipher, hdr, body)
 	if err != nil {
 		return err
 	}
@@ -1293,7 +1374,7 @@ func serveFakeInitiator(rw net.Conn, seed []byte, opts fakeOpts) error {
 	var rhdr [9]byte
 	binary.BigEndian.PutUint64(rhdr[:8], uint64(hdrLen))
 	rhdr[8] = opRekey
-	rct, err := cliCipher.Encrypt(reply, rhdr[:])
+	rct, err := productionSealBody(cliCipher, rhdr[:], reply)
 	if err != nil {
 		return err
 	}
@@ -1310,7 +1391,7 @@ func serveFakeInitiator(rw net.Conn, seed []byte, opts fakeOpts) error {
 	if _, err := io.ReadFull(rw, cbody); err != nil {
 		return err
 	}
-	confPT, err := cliCipher.Decrypt(cbody, chdr[:])
+	confPT, err := productionOpenBody(cliCipher, chdr[:], cbody)
 	if err != nil {
 		return err
 	}
@@ -1425,7 +1506,7 @@ func TestRekeyResponderWriteFailureRace(t *testing.T) {
 	confirmPayload := make([]byte, rekeyMsgConfirmSize)
 	confirmPayload[0] = rekeySubConfirm
 	confirmPayload[4] = 1 // claims the next epoch
-	confirm, err := craftControlFrame(opRekey, confirmPayload, seed)
+	confirm, err := craftControlFrameAt(opRekey, confirmPayload, seed, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1505,7 +1586,7 @@ func TestRekeyResponderWrongProofAfterWriteFailure(t *testing.T) {
 	// the responder cannot verify follows it, then the transport dies.
 	confirmPayload := bytes.Repeat([]byte{0x7f}, rekeyMsgConfirmSize)
 	confirmPayload[0] = rekeySubConfirm
-	confirm, err := craftControlFrame(opRekey, confirmPayload, seed)
+	confirm, err := craftControlFrameAt(opRekey, confirmPayload, seed, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1567,7 +1648,7 @@ func TestRekeyResponderWrongProofAfterWriteFailure(t *testing.T) {
 	wrongProof := make([]byte, rekeyMsgConfirmSize)
 	wrongProof[0] = rekeySubConfirm
 	wrongProof[4] = 1 // the epoch the responder staged
-	confirm2, err := craftControlFrame(opRekey, wrongProof, seed)
+	confirm2, err := craftControlFrameAt(opRekey, wrongProof, seed, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1697,7 +1778,7 @@ func driveGapInitiator(rw net.Conn, seed []byte, replyRead chan struct{}) error 
 	if _, err := io.ReadFull(rw, body); err != nil {
 		return err
 	}
-	replyPT, err := cipher.Decrypt(body, hdr[:])
+	replyPT, err := productionOpenBody(cipher, hdr[:], body)
 	if err != nil {
 		return err
 	}
@@ -1740,7 +1821,7 @@ func driveGapInitiator(rw net.Conn, seed []byte, replyRead chan struct{}) error 
 	if _, err := io.ReadFull(rw, gapBody); err != nil {
 		return err
 	}
-	gapPT, err := newCipher.Decrypt(gapBody, hdr[:])
+	gapPT, err := productionOpenBody(newCipher, hdr[:], gapBody)
 	if err != nil {
 		return fmt.Errorf("gap frame does not open under the new key: %w", err)
 	}
@@ -1760,7 +1841,7 @@ func driveGapInitiator(rw net.Conn, seed []byte, replyRead chan struct{}) error 
 	var chdr [9]byte
 	binary.BigEndian.PutUint64(chdr[:8], uint64(chdrLen))
 	chdr[8] = opRekey
-	ct, err := cipher.Encrypt(confirm, chdr[:])
+	ct, err := sealRawAt(cipher, chdr[:], confirm, 1)
 	if err != nil {
 		return err
 	}
