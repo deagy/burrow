@@ -757,6 +757,42 @@ func TestAEADLegacyGCMGoldenVector(t *testing.T) {
 	if _, err := client.Decrypt(golden, aad); !errors.Is(err, ErrAuthFailed) {
 		t.Fatalf("client Decrypt(golden) = %v, want ErrAuthFailed", err)
 	}
+	// The production path (sealSeq/openSeq, the AAD it now seals with) must
+	// fail closed on the legacy frame: it was sealed without the implicit
+	// sequence number in the AAD, so a strict receiver must not open it. The
+	// same receiver opens a frame sealed by the production path at position 0.
+	t.Run("production path opens production frame and rejects legacy", func(t *testing.T) {
+		sc, err := NewPolicy().MakeFor("aesgcm", seed, true)
+		if err != nil {
+			t.Fatalf("MakeFor client: %v", err)
+		}
+		var hdr [9]byte
+		binary.BigEndian.PutUint64(hdr[:8], uint64(len(pt)+aeadOverhead))
+		hdr[8] = opData
+		ct, gotSeq := sc.(seqBinder).sealSeq(pt, hdr[:])
+		if gotSeq != 0 {
+			t.Fatalf("sealSeq returned seq %d, want 0", gotSeq)
+		}
+		if len(ct) != len(pt)+aeadOverhead {
+			t.Fatalf("production ct = %d bytes, want %d", len(ct), len(pt)+aeadOverhead)
+		}
+		// The production frame opens under the receiver side (the server-role
+		// instance holds the matching receive key for the client's c2s seal).
+		rx, err := NewPolicy().MakeFor("aesgcm", seed, false)
+		if err != nil {
+			t.Fatalf("MakeFor server: %v", err)
+		}
+		got, err := rx.(seqBinder).openSeq(ct, hdr[:])
+		if err != nil {
+			t.Fatalf("openSeq(production frame) = %v, want nil", err)
+		}
+		if !bytes.Equal(got, pt) {
+			t.Fatalf("openSeq(production frame) = %q, want %q", got, pt)
+		}
+		if _, err := rx.(seqBinder).openSeq(golden, aad); err == nil {
+			t.Fatal("openSeq(legacy golden frame) opened cleanly — the legacy frame must not open under the sequence-bound AAD")
+		}
+	})
 }
 
 // TestAEADLegacyGCMCrossCompatibility proves both directions of the crossing
@@ -880,7 +916,7 @@ func TestAEADEOF(t *testing.T) {
 	if raw[8] != opEOF {
 		t.Fatalf("EOF opcode = 0x%02x, want 0x%02x", raw[8], opEOF)
 	}
-	pt, err := rx.Decrypt(raw[9:], raw[:9])
+	pt, err := rx.(seqBinder).openSeq(raw[9:], raw[:9])
 	if err != nil {
 		t.Fatalf("EOF decrypt: %v", err)
 	}
@@ -2551,6 +2587,9 @@ func TestCloseWriteRetryAfterZeroWrite(t *testing.T) {
 // TestEOFFlushesPendingData verifies writeControlEOF flushes pending buffered
 // data before writing the EOF frame directly to raw.
 func TestEOFFlushesPendingData(t *testing.T) {
+	// Data writes no longer buffer in the shared bufio.Writer, so no data can
+	// be pending at EOF time; the EOF frame is the only thing emitted and the
+	// stream ends exactly when it reaches the raw transport.
 	var buf bytes.Buffer
 	cipher, err := NewPolicy().Make("plain", nil)
 	if err != nil {
@@ -2560,24 +2599,18 @@ func TestEOFFlushesPendingData(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewConn: %v", err)
 	}
-	if _, err := c.rw.Write([]byte("pending")); err != nil {
-		t.Fatalf("buffer pending data: %v", err)
-	}
 	if err := c.CloseWrite(); err != nil {
 		t.Fatalf("CloseWrite: %v", err)
 	}
 	raw := buf.Bytes()
-	if len(raw) != 16 {
-		t.Fatalf("raw length = %d, want 16 (7 pending + 9 EOF)", len(raw))
+	if len(raw) != 9 {
+		t.Fatalf("raw length = %d, want 9 (plain EOF frame, no body)", len(raw))
 	}
-	if string(raw[:7]) != "pending" {
-		t.Fatalf("pending data not flushed before EOF: %q", raw[:7])
+	if binary.BigEndian.Uint64(raw[:8]) != 0 {
+		t.Fatalf("EOF length = %d, want 0", binary.BigEndian.Uint64(raw[:8]))
 	}
-	if binary.BigEndian.Uint64(raw[7:15]) != 0 {
-		t.Fatalf("EOF length = %d, want 0", binary.BigEndian.Uint64(raw[7:15]))
-	}
-	if raw[15] != opEOF {
-		t.Fatalf("opcode = 0x%02x, want opEOF", raw[15])
+	if raw[8] != opEOF {
+		t.Fatalf("opcode = 0x%02x, want opEOF", raw[8])
 	}
 }
 
@@ -3656,8 +3689,10 @@ type failingRW struct{ err error }
 func (f failingRW) Read(p []byte) (int, error)  { return 0, io.EOF }
 func (f failingRW) Write(p []byte) (int, error) { return 0, f.err }
 
-// TestCloseWriteFlushFailure verifies a buffered flush failure marks the EOF
-// attempt as fatal and retries return the stored error without writing more.
+// TestCloseWriteFlushFailure verifies a raw EOF-frame write failure leaves
+// the EOF attempt unconsumed, so the CloseWrite retry actually re-attempts
+// the frame (never a replay of a half-written header) and reports the same
+// error both times.
 func TestCloseWriteFlushFailure(t *testing.T) {
 	wantErr := errors.New("flush failed")
 	cipher, err := NewPolicy().Make("plain", nil)
@@ -3668,19 +3703,14 @@ func TestCloseWriteFlushFailure(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewConn: %v", err)
 	}
-
-	// Buffer pending bytes; CloseWrite's Flush will call the failing raw writer.
-	if _, err := c.rw.Write([]byte("pending")); err != nil {
-		t.Fatalf("buffer pending: %v", err)
-	}
 	if err := c.CloseWrite(); !errors.Is(err, wantErr) {
 		t.Fatalf("first CloseWrite = %v, want %v", err, wantErr)
 	}
-	if !c.closeSent {
-		t.Fatalf("closeSent = false after flush failure, want true")
+	if c.closeSent {
+		t.Fatalf("closeSent = true after an EOF write that emitted nothing, want false")
 	}
 	if err := c.CloseWrite(); !errors.Is(err, wantErr) {
-		t.Fatalf("retry CloseWrite = %v, want stored error %v", err, wantErr)
+		t.Fatalf("retry CloseWrite = %v, want the same error %v", err, wantErr)
 	}
 }
 

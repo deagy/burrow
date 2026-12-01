@@ -368,27 +368,25 @@ func (c *Conn) writeControl(op byte, payload []byte) error {
 	if length > c.maxFrame {
 		return ErrFrameTooLarge
 	}
+	if err := c.checkSealBudget(); err != nil {
+		return err
+	}
 	var hdr [9]byte
 	binary.BigEndian.PutUint64(hdr[:8], uint64(length))
 	hdr[8] = op
-	ct, err := c.sendCipher.Encrypt(payload, hdr[:])
+	ct, commit, err := sealFrame(c.sendCipher, payload, hdr[:])
 	if err != nil {
 		return err
 	}
 	if len(ct) != length {
 		return fmt.Errorf("%w: control frame ciphertext %d bytes, want %d", ErrCipherFraming, len(ct), length)
 	}
-	if _, err := c.rw.Write(hdr[:]); err != nil {
-		return c.transportState(err)
-	}
-	if _, err := c.rw.Write(ct); err != nil {
-		return c.transportState(err)
-	}
-	if err := c.rw.Flush(); err != nil {
-		return c.transportState(err)
-	}
-	c.countFrameSealed()
-	return nil
+	// One buffer straight to raw: never the shared bufio.Writer, whose
+	// sticky error would doom the session after a single timeout.
+	frame := make([]byte, 0, len(hdr)+len(ct))
+	frame = append(frame, hdr[:]...)
+	frame = append(frame, ct...)
+	return c.writeRawFrame(frame, commit)
 }
 
 // writeControlAt writes one control frame (the caller holds the send slot), arming
@@ -405,6 +403,20 @@ func (c *Conn) writeControlAt(deadline time.Time, op byte, payload []byte) error
 		return err
 	}
 	return c.writeControl(op, payload)
+}
+
+// controlWriteDeadline returns the socket write deadline for a control write:
+// the ctx deadline when it exists, otherwise now plus the effective write
+// bound from controlSendBounds (zero for a transport without deadlines, so
+// the write stays as long as the caller's ctx allows).
+func (c *Conn) controlWriteDeadline(ctx context.Context, writeBound time.Duration) time.Time {
+	if d := ctxDeadline(ctx); !d.IsZero() {
+		return d
+	}
+	if c.nc == nil || writeBound <= 0 {
+		return time.Time{}
+	}
+	return time.Now().Add(writeBound)
 }
 
 // ctxDeadline returns ctx's deadline, or the zero time when ctx has none.
@@ -517,11 +529,7 @@ func (c *Conn) sendEmptyControl(ctx context.Context, op byte) error {
 	if c.isClosed() {
 		return ErrTransportClosed
 	}
-	wdeadline := ctxDeadline(ctx)
-	if wdeadline.IsZero() {
-		wdeadline = time.Now().Add(bound)
-	}
-	return c.writeControlAt(wdeadline, op, nil)
+	return c.writeControlAt(c.controlWriteDeadline(ctx, bound), op, nil)
 }
 
 // KeyEpoch reports the current rekey epoch: 0 until the first completed
@@ -729,7 +737,7 @@ func (c *Conn) Rekey(ctx context.Context) error {
 		return e
 	}
 	c.handshakeAdmit()
-	initWait, _ := c.controlSendBounds(ctx)
+	initWait, initBound := c.controlSendBounds(ctx)
 	if !c.acquireSendSlot(ctx, initWait) {
 		if err := ctx.Err(); err != nil {
 			return abandonInit(fmt.Errorf("tunnel: rekey INIT send path: %w", err))
@@ -744,7 +752,7 @@ func (c *Conn) Rekey(ctx context.Context) error {
 	initMsg = append(initMsg, eb[:]...)
 	initMsg = append(initMsg, kemPub...)
 	initMsg = append(initMsg, nonceI...)
-	if err := c.writeControlAt(ctxDeadline(ctx), opRekey, initMsg); err != nil {
+	if err := c.writeControlAt(c.controlWriteDeadline(ctx, initBound), opRekey, initMsg); err != nil {
 		c.releaseSendSlot()
 		return c.kill(fmt.Errorf("tunnel: rekey INIT write: %w", err))
 	}
@@ -809,7 +817,7 @@ func (c *Conn) Rekey(ctx context.Context) error {
 	// is bounded by the tighter of the exchange ctx and the session's write
 	// deadline, like INIT.
 	c.handshakeAdmit()
-	confirmWait, _ := c.controlSendBounds(ctx)
+	confirmWait, confirmBound := c.controlSendBounds(ctx)
 	if !c.acquireSendSlot(ctx, confirmWait) {
 		// The REPLY was already adopted and this goroutine holds the claim
 		// on the staged material: a send path that will not free inside the
@@ -866,7 +874,7 @@ func (c *Conn) Rekey(ctx context.Context) error {
 	binary.BigEndian.PutUint32(neb[:], newEpoch)
 	confirmMsg = append(confirmMsg, neb[:]...)
 	confirmMsg = append(confirmMsg, proofI...)
-	if err := c.writeControlAt(ctxDeadline(ctx), opRekey, confirmMsg); err != nil {
+	if err := c.writeControlAt(c.controlWriteDeadline(ctx, confirmBound), opRekey, confirmMsg); err != nil {
 		zeroize(proofKey, kemPub, nonceI)
 		zeroizeRekeySt(st)
 		return c.kill(fmt.Errorf("tunnel: rekey CONFIRM write: %w", err))
