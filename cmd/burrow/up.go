@@ -852,10 +852,13 @@ type gapGuard struct {
 	// address the exception set definitely covers. The gap dials it instead of
 	// re-resolving, because the gap's own deny swallows the resolver.
 	lastGood netip.Addr
+	// stderr is the operator-facing writer the adoption/replacement lines go
+	// to; nil keeps install silent.
+	stderr io.Writer
 }
 
 func newGapGuard(run netconfRunner, resolve egressResolver, dryRun bool) *gapGuard {
-	return &gapGuard{
+	g := &gapGuard{
 		run:     run,
 		resolve: resolve,
 		lookup:  net.DefaultResolver.LookupIPAddr,
@@ -865,6 +868,34 @@ func newGapGuard(run netconfRunner, resolve egressResolver, dryRun bool) *gapGua
 		denied:  map[string]bool{},
 		pinned:  map[string]bool{},
 	}
+	// The retained walk's commands are all gap-coverage route dels (exception
+	// and blackhole halves): a missing route is the achieved state, so the
+	// walk treats ESRCH as benign (C1).
+	g.stack.SetMissingRouteTolerant()
+	return g
+}
+
+// SetStderr names the writer the adoption/replacement lines go to.
+func (g *gapGuard) SetStderr(w io.Writer) {
+	g.stderr = w
+}
+
+// logGapLine writes one gap-coverage diagnostic line to the configured writer.
+func (g *gapGuard) logGapLine(format string, args ...any) {
+	if g.stderr == nil {
+		return
+	}
+	_, _ = fmt.Fprintf(g.stderr, format+"\n", args...)
+}
+
+// containsAddr reports whether the slice holds addr.
+func containsAddr(addrs []netip.Addr, addr netip.Addr) bool {
+	for _, a := range addrs {
+		if a == addr {
+			return true
+		}
+	}
+	return false
 }
 
 // gapHalves expands a default-route request into the two /1 halves; every
@@ -971,21 +1002,27 @@ func (g *gapGuard) endpointAddrs(ctx context.Context, host string) ([]netip.Addr
 // its gateway). The apply is always replace-form: a stale exception from a
 // hard-killed predecessor holds the (prefix, metric) slot, where add dies on
 // EEXIST.
+//
+// The undo is deliberately the bare form — prefix and priority only, no
+// via/dev: the kernel matches a route delete on prefix and priority alone,
+// whatever shape the route carries, and the re-pin may replace the route with
+// a different gateway or device before teardown. The invariant is that the
+// retained walk's undo entry is therefore always shape-independent of the
+// live exception (install-time, re-pinned, or adopted), which is what makes
+// the bare form safe to record once and unconditionally replay.
 func endpointException(addr netip.Addr, egress egressRoute) (apply, undo []string) {
 	bits := "/32"
 	apply = []string{"ip", "route", "replace", addr.String() + bits}
-	undo = []string{"ip", "route", "del", addr.String() + bits}
+	undo = []string{"ip", "route", "del", addr.String() + bits, "metric", gapDenyMetric}
 	if addr.Is6() {
 		bits = "/128"
 		apply = []string{"ip", "-6", "route", "replace", addr.String() + bits}
-		undo = []string{"ip", "-6", "route", "del", addr.String() + bits}
+		undo = []string{"ip", "-6", "route", "del", addr.String() + bits, "metric", gapDenyMetric}
 	}
 	if egress.via != "" {
 		apply = append(apply, "via", egress.via)
-		undo = append(undo, "via", egress.via)
 	}
 	apply = append(apply, "dev", egress.dev, "metric", gapDenyMetric)
-	undo = append(undo, "dev", egress.dev, "metric", gapDenyMetric)
 	return apply, undo
 }
 
@@ -1076,6 +1113,30 @@ func parseMainDefault(out string) (egressRoute, error) {
 	return egressRoute{}, errors.New("no default route with a dev field in table main")
 }
 
+// wantEgress reads the main table's default and returns the egress the
+// exception must point at for addr — the same question repinEndpoints asks,
+// so install and re-pin validate a pre-existing exception against exactly the
+// same answer. A dry-run or an unreadable table is not an error here: the
+// caller falls back to the in-memory record.
+func (g *gapGuard) wantEgress(ctx context.Context, a netip.Addr) (egressRoute, error) {
+	if g.dryRun || g.show == nil {
+		return egressRoute{}, errors.New("dry-run or no kernel read")
+	}
+	argv := []string{"ip", "-o", "route", "show", "table", "main", "default"}
+	if a.Is6() {
+		argv = []string{"ip", "-6", "-o", "route", "show", "table", "main", "default"}
+	}
+	out, err := g.show(ctx, argv)
+	if err != nil {
+		return egressRoute{}, fmt.Errorf("up: gap coverage: main-table default lookup: %w", err)
+	}
+	want, err := parseMainDefault(out)
+	if err != nil {
+		return egressRoute{}, fmt.Errorf("up: gap coverage: %w", err)
+	}
+	return want, nil
+}
+
 // kernelException reads the kernel's gap exception for addr: whether a host
 // route at the gap metric exists and the egress it points at. The exact-prefix
 // filter keeps a covering supernet out of the answer.
@@ -1149,18 +1210,9 @@ func (g *gapGuard) repinEndpoints(ctx context.Context) error {
 	}
 	var errs []error
 	for _, a := range g.pinnedAddrs {
-		argv := []string{"ip", "-o", "route", "show", "table", "main", "default"}
-		if a.Is6() {
-			argv = []string{"ip", "-6", "-o", "route", "show", "table", "main", "default"}
-		}
-		out, err := g.show(ctx, argv)
+		want, err := g.wantEgress(ctx, a)
 		if err != nil {
-			errs = append(errs, fmt.Errorf("up: gap coverage: main-table default lookup: %w", err))
-			continue
-		}
-		want, perr := parseMainDefault(out)
-		if perr != nil {
-			errs = append(errs, fmt.Errorf("up: gap coverage: %w", perr))
+			errs = append(errs, err)
 			continue
 		}
 		have, held, kerr := g.kernelException(ctx, a)
@@ -1219,7 +1271,51 @@ func (g *gapGuard) installGapCoverage(ctx context.Context, requested []netip.Pre
 		// The kernel answers whether the exception exists, not the process's
 		// own record: a redial after an uplink change must re-pin an address
 		// this guard installed hours ago and the kernel has since flushed.
-		if !routeSetCarries(carrying, a) || g.exceptionHeld(ctx, a) {
+		if !routeSetCarries(carrying, a) {
+			continue
+		}
+		// A pre-existing exception (a hard-killed predecessor, or a stale
+		// route flushed in place) is not adopted on existence alone: it is
+		// validated against the current egress — the same question the re-pin
+		// asks — and only then adopted. Adopting a stale route, with no undo
+		// entry for it, leaves the first dial on a dead uplink and strands the
+		// route after a clean exit.
+		want, wantErr := g.wantEgress(ctx, a)
+		if wantErr == nil {
+			have, held, kerr := g.kernelException(ctx, a)
+			if kerr == nil && held && have == want && !g.pinned[a.String()] {
+				// Adopt: the route is already exactly what this egress needs,
+				// but the process will rely on it — push its undo.
+				g.logGapLine("up: gap coverage: adopting pre-existing exception for %s via %s dev %s", a.String(), have.via, have.dev)
+				_, del := endpointException(a, have)
+				g.stack.Push(del)
+				g.pinned[a.String()] = true
+				g.pinnedAddrs = append(g.pinnedAddrs, a)
+				if !g.lastGood.IsValid() {
+					g.lastGood = a
+				}
+				continue
+			}
+			if kerr == nil && held && !g.pinned[a.String()] {
+				// The exception exists but is stale: replace it.
+				apply, _ := endpointException(a, want)
+				if err := g.run.apply(apply); err != nil {
+					return fmt.Errorf("up: %s: %w", shlexJoin(apply), err)
+				}
+				g.logGapLine("up: gap coverage: replacing stale exception for %s (was via %s dev %s)", a.String(), have.via, have.dev)
+				_, del := endpointException(a, want)
+				g.stack.Push(del)
+				g.pinned[a.String()] = true
+				g.pinnedAddrs = append(g.pinnedAddrs, a)
+				if !g.lastGood.IsValid() {
+					g.lastGood = a
+				}
+				continue
+			}
+		}
+		if g.exceptionHeld(ctx, a) {
+			// No kernel answer to compare (dry-run, no iproute2, an unreadable
+			// main table): the in-memory record stands, as before.
 			continue
 		}
 		if err := g.pinEndpoint(ctx, a); err != nil {
@@ -1377,6 +1473,7 @@ func upClient(ctx context.Context, cc *clientConf, stdout, stderr io.Writer,
 	var gap *gapGuard
 	if rp.enabled() {
 		gap = newGapGuard(run, resolveEgress, dryRun)
+		gap.SetStderr(stderr)
 		defer func() {
 			if failed, _ := gap.stack.Undo(); failed > 0 {
 				_, _ = fmt.Fprintf(stderr, "up: gap coverage undo incomplete: %d command(s) failed\n", failed)
@@ -1909,6 +2006,13 @@ func upClientSession(loop *reconnectLoop, ctx context.Context, cc *clientConf, e
 	// operator's script had never brought up.
 	setupDone := false
 	undoWalk := newUndoStack(run)
+	// The endpoint pin is a route on the physical egress: if an uplink change
+	// (or an external down) flushes it before teardown, ESRCH on its delete is
+	// the achieved state, not a failure. Only the physical-egress pin is
+	// exempt — live-TUN addr/route ops and link ops still count.
+	if needsGuard {
+		undoWalk.SetPhysicalEgress(egress.dev)
+	}
 	var lc *clientLifecycle
 	var cancelSession context.CancelFunc
 	defer func() {

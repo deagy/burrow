@@ -448,7 +448,7 @@ func TestGapDeniesRetainedAcrossSessionUndo(t *testing.T) {
 		// The loop ended: only now is the coverage removed, in reverse.
 		"ip route del blackhole 128.0.0.0/1 metric 9100",
 		"ip route del blackhole 0.0.0.0/1 metric 9100",
-		"ip route del " + host + "/32 dev eth-test metric 9100",
+		"ip route del " + host + "/32 metric 9100",
 	}
 	got := cmdLines(rec.commands())
 	if !equalLines(got, want) {
@@ -674,7 +674,7 @@ func TestGapGuardDryRunPreview(t *testing.T) {
 		"up[dry-run]: ip route add 0.0.0.0/1 dev cli0\n",
 		"up[dry-run]: ip route add 128.0.0.0/1 dev cli0\n",
 		"up[dry-run]: ip route del blackhole 128.0.0.0/1 metric 9100\n",
-		"up[dry-run]: ip route del " + host + "/32 dev '<egress>' metric 9100\n",
+		"up[dry-run]: ip route del " + host + "/32 metric 9100\n",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("dry-run preview missing %q:\n%s", want, out)
