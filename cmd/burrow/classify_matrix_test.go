@@ -231,15 +231,15 @@ func TestServerPlaneWriteDeathExitClass(t *testing.T) {
 // skipOrFatalOnOpenFailure, which skips on EPERM/EACCES/ENOENT and fails when
 // the process is root and the device was still refused.
 func TestRootedIPLinkDelUnderForwardClient(t *testing.T) {
-	probe, err := tun.Open("burrow-aa-probe")
+	probe, err := tun.Open("burrow-probe0")
 	if err != nil {
-		skipOrFatalOnOpenFailure(t, "root probe tun.Open burrow-aa-probe", err)
+		skipOrFatalOnOpenFailure(t, "root probe tun.Open burrow-probe0", err)
 	}
 	_ = probe.Close()
 
-	dev, err := tun.Open("burrow-aa-del")
+	dev, err := tun.Open("burrow-deld0")
 	if err != nil {
-		skipOrFatalOnOpenFailure(t, "tun.Open burrow-aa-del", err)
+		skipOrFatalOnOpenFailure(t, "tun.Open burrow-deld0", err)
 	}
 	defer func() { _ = dev.Close() }()
 
@@ -253,12 +253,12 @@ func TestRootedIPLinkDelUnderForwardClient(t *testing.T) {
 	go func() { done <- packet.ForwardClient(ctx, dev, st) }()
 
 	// Delete the link under the running forwarder.
-	cmd := exec.Command("ip", "link", "del", "burrow-aa-del")
+	cmd := exec.Command("ip", "link", "del", "burrow-deld0")
 	var out, errb strings.Builder
 	cmd.Stdout = &out
 	cmd.Stderr = &errb
 	if err := cmd.Run(); err != nil {
-		t.Fatalf("ip link del burrow-aa-del: %v\n%s", err, errb.String())
+		t.Fatalf("ip link del burrow-deld0: %v\n%s", err, errb.String())
 	}
 
 	select {
