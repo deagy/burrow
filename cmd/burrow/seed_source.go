@@ -478,7 +478,10 @@ func writeEvidenceFile(path string, rec seedlayer.Record) error {
 // symlink used to let a root-run daemon append — or seed-source truncate —
 // some unrelated system file. O_NOFOLLOW fails the symlink open (ELOOP) and
 // the fstat refuses FIFOs, devices, and directories that open otherwise
-// succeeds on. A second hard link at the path gets the same treatment as the
+// succeeds on. O_NONBLOCK is set so a planted FIFO at the path cannot wedge
+// the open: without it, opening a FIFO with no reader blocks before the
+// regular-file check runs, and the block lands under the admission mutex on
+// the session path. A second hard link at the path gets the same treatment as the
 // symlink: the file is aliased to another name this process never chose, and
 // writing it writes that name's content too, so the open refuses nlink > 1.
 // Truncation deliberately does NOT ride the open (no O_TRUNC): the open
@@ -489,7 +492,7 @@ func writeEvidenceFile(path string, rec seedlayer.Record) error {
 // propagate them unchanged; ordinary open failures keep the established
 // wrap text.
 func openEvidenceFile(path string, appendMode bool) (*os.File, error) {
-	mode := os.O_WRONLY | os.O_CREATE
+	mode := os.O_WRONLY | os.O_CREATE | syscall.O_NONBLOCK
 	if appendMode {
 		mode |= os.O_APPEND
 	}

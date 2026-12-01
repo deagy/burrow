@@ -299,14 +299,13 @@ var ErrStatusSocketNotSocket = errors.New("status socket path exists and is not 
 //
 // Ownership: every removal of the path is ownership-aware and
 // serialized. Socket inodes cannot be open(2)ed (ENXIO), so ownership is
-// tokened in the abstract unix namespace: serveStatusSocket binds the
-// abstract name statusTokenName(path) before it touches the filesystem path
-// and holds that bind for its whole life. A startup that finds the token
-// taken refuses with a distinct error instead of deleting a socket another
-// owner is mid-lifecycle over, and a shutdown removes the path only while
-// the path still names its own socket. A live daemon's socket therefore
-// survives a concurrent, overlapping start or stop, even when the dial probe
-// failed to see the listener.
+// tokened by an flock on a root-owned 0600 lock file adjacent to the socket
+// path: serveStatusSocket opens the lock file and holds the flock for its
+// whole life. A startup that finds the lock held refuses with a distinct
+// error instead of deleting a socket another owner is mid-lifecycle over,
+// and a shutdown removes the path only while the path still names its own
+// socket. A live daemon's socket therefore survives a concurrent, overlapping
+// start or stop, even when the dial probe failed to see the listener.
 func serveStatusSocket(ctx context.Context, path string, snapshot func() statusSnapshot, logf func(string, ...any)) (func(), error) {
 	_ = logf // the socket logs nothing: a status client is not a daemon event
 
@@ -337,29 +336,26 @@ func serveStatusSocket(ctx context.Context, path string, snapshot func() statusS
 		stale = true
 	}
 
-	// Claim ownership BEFORE the path is touched. The abstract bind is
-	// atomic: exactly one startup at a time can hold it, and it is held from
-	// here to the end of cleanup, so no other burrow owner can bind,
-	// unbind, or reclaim this path while we do.
-	token, terr := net.ListenUnix("unix", &net.UnixAddr{Name: statusTokenName(path), Net: "unix"})
-	if terr != nil {
-		if errors.Is(terr, syscall.EADDRINUSE) {
-			return nil, fmt.Errorf("status socket %q is held by another status-socket owner: %w", path, terr)
-		}
-		return nil, fmt.Errorf("status socket %q: %w", path, terr)
+	// Claim ownership BEFORE the path is touched. The flock is atomic:
+	// exactly one startup at a time can hold it, and it is held from here to
+	// the end of cleanup, so no other burrow owner can bind, unbind, or
+	// reclaim this path while we do.
+	lock, lerr := acquireStatusLock(path)
+	if lerr != nil {
+		return nil, lerr
 	}
 	if stale {
 		// A stale socket file from a daemon that is no longer listening — and
-		// no owner holds the token, so this file is truly orphaned.
+		// no owner holds the lock, so this file is truly orphaned.
 		if err := os.Remove(path); err != nil {
-			_ = token.Close()
+			_ = lock.Close()
 			return nil, fmt.Errorf("status socket %q: %w", path, err)
 		}
 	}
 
 	ln, err := net.Listen("unix", path)
 	if err != nil {
-		_ = token.Close()
+		_ = lock.Close()
 		return nil, fmt.Errorf("status socket %q: %w", path, err)
 	}
 	// The default-mode window between bind and chmod is a known risk;
@@ -367,7 +363,7 @@ func serveStatusSocket(ctx context.Context, path string, snapshot func() statusS
 	if err := os.Chmod(path, 0o600); err != nil {
 		_ = ln.Close()
 		_ = os.Remove(path)
-		_ = token.Close()
+		_ = lock.Close()
 		return nil, fmt.Errorf("status socket %q: %w", path, err)
 	}
 	// Go's own unlink-on-close is turned off: the single ownership-aware
@@ -375,14 +371,14 @@ func serveStatusSocket(ctx context.Context, path string, snapshot func() statusS
 	if ul, ok := ln.(*net.UnixListener); ok {
 		ul.SetUnlinkOnClose(false)
 	}
-	// owner is the identity of the socket this serve bound. The token makes
+	// owner is the identity of the socket this serve bound. The lock makes
 	// it impossible for another burrow owner to rebind the path meanwhile,
 	// so a lstat now captures exactly our inode for the cleanup compare.
 	owner, oerr := os.Lstat(path)
 	if oerr != nil {
 		_ = ln.Close()
 		_ = os.Remove(path)
-		_ = token.Close()
+		_ = lock.Close()
 		return nil, fmt.Errorf("status socket %q: %w", path, oerr)
 	}
 
@@ -422,19 +418,40 @@ func serveStatusSocket(ctx context.Context, path string, snapshot func() statusS
 		// while it still names THIS socket. Anything already replaced by
 		// someone outside this protocol is left alone.
 		removeSocketPathIfOurs(path, owner)
-		_ = token.Close() // releases ownership for the next claimant
+		_ = lock.Close() // releases ownership for the next claimant
 	}, nil
 }
 
-// statusTokenName is the abstract-namespace ownership token for a status
-// socket path: "\x00" + a fixed prefix + the path's SHA-256 (truncated).
-// Abstract addresses are kernel-managed, vanish with the owning process
-// (crash-safe), never collide with a filesystem path, and are scoped to the
-// path's full string, so daemons with different configured sockets never
-// contend. The leading NUL is what makes it abstract.
-func statusTokenName(path string) string {
-	sum := sha256.Sum256([]byte(path))
-	return "\x00burrow-status-" + hex.EncodeToString(sum[:])[:16]
+// statusLockPath is the lock file adjacent to the socket path: the same
+// directory, the socket's name plus a ".lock" suffix. The lock file is
+// root-owned 0600 and is never removed by the daemon — it is a stable
+// identity the flock rides on, not a socket.
+func statusLockPath(path string) string {
+	return path + ".lock"
+}
+
+// acquireStatusLock opens the lock file adjacent to path with O_NOFOLLOW,
+// fchmod's it 0600, and flock's it LOCK_EX|LOCK_NB. The returned file is held
+// for the daemon's whole life; closing it releases the lock. A held lock
+// refuses with the pinned "held by another status-socket owner" error.
+func acquireStatusLock(path string) (*os.File, error) {
+	lockPath := statusLockPath(path)
+	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR|oNoFollow, 0o600)
+	if err != nil {
+		return nil, fmt.Errorf("status socket %q: %w", path, err)
+	}
+	if err := f.Chmod(0o600); err != nil {
+		_ = f.Close()
+		return nil, fmt.Errorf("status socket %q: %w", path, err)
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		_ = f.Close()
+		if errors.Is(err, syscall.EWOULDBLOCK) {
+			return nil, fmt.Errorf("status socket %q is held by another status-socket owner: %w", path, err)
+		}
+		return nil, fmt.Errorf("status socket %q: %w", path, err)
+	}
+	return f, nil
 }
 
 // removeSocketPathIfOurs removes path only when it still names the same

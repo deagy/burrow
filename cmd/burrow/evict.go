@@ -13,6 +13,7 @@ package main
 
 import (
 	"bytes"
+	"net/netip"
 	"sort"
 	"strings"
 	"sync"
@@ -45,9 +46,10 @@ func flatErr(err error) string {
 // close-line shape is identical to the removal line's, only the reason value
 // differs, so operators and tests can tell the two gestures apart.
 const (
-	evictCloseState         = "evicted"
-	evictCloseReason        = "key removed from ring"
-	evictCloseReasonRotated = "key rotated"
+	evictCloseState            = "evicted"
+	evictCloseReason           = "key removed from ring"
+	evictCloseReasonRotated    = "key rotated"
+	evictCloseReasonAssignment = "assignment changed"
 )
 
 // evictableSession is one registered session's eviction hook: the client it
@@ -64,6 +66,27 @@ type evictableSession struct {
 
 	mu     sync.Mutex
 	reason string
+	// tunIP and tun6 are the session's assigned v4/v6 addresses, captured from
+	// the ring snapshot openPacketSession used. They are zero for a session
+	// that never reached the packet plane (stdio), which is how the
+	// assignment-change check distinguishes a packet session from a stdio one.
+	tunIP netip.Addr
+	tun6  netip.Addr
+}
+
+// setAssignments records the session's assigned v4/v6 addresses. Called once
+// by openPacketSession after the ring lookups, before the session is admitted.
+func (e *evictableSession) setAssignments(tunIP, tun6 netip.Addr) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.tunIP, e.tun6 = tunIP, tun6
+}
+
+// assignments returns the captured v4/v6 addresses.
+func (e *evictableSession) assignments() (netip.Addr, netip.Addr) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.tunIP, e.tun6
 }
 
 func (e *evictableSession) setReason(reason string) {
@@ -128,21 +151,36 @@ func (r *daemonRunner) evictReason(id string) string {
 // authenticated (client, authKey) pair deserves under the given ring
 // generation, or "" when the session is retained unchanged: the id
 // vanished ⇒ evictCloseReason; the same id under a different public key ⇒
-// evictCloseReasonRotated; retained with the same key ⇒ "". A nil ring (a
-// hand-built runner with no holder) retains everything, and a hook with no
-// captured authKey matches any key — the key comparison only fires when both
-// sides hold bytes, so no daemon path (where the ring is a hard requirement)
-// ever false-evicts on an unset key.
-func ringEvictReason(ring *auth.KeyRing, client string, authKey []byte) string {
+// evictCloseReasonRotated; the same id and key with a moved tun_ip/tun6_ip ⇒
+// evictCloseReasonAssignment; retained with the same key and addresses ⇒ "".
+// A nil ring (a hand-built runner with no holder) retains everything, and a
+// hook with no captured authKey matches any key — the key comparison only
+// fires when both sides hold bytes, so no daemon path (where the ring is a
+// hard requirement) ever false-evicts on an unset key. The captured addresses
+// are the session's own assignments; a session that never reached the packet
+// plane captured none and is never judged on assignments.
+func ringEvictReason(ring *auth.KeyRing, client string, authKey []byte, tunIP, tun6 netip.Addr) string {
 	key, ok := ring.Lookup(client)
 	switch {
 	case !ok:
 		return evictCloseReason
 	case len(authKey) > 0 && !bytes.Equal(key, authKey):
 		return evictCloseReasonRotated
-	default:
-		return ""
 	}
+	// Assignment change: the retained id's pinned addresses moved. Only a
+	// packet session (captured non-zero addresses) is judged — a stdio
+	// session has no assignment to change.
+	if tunIP.IsValid() {
+		if a, ok := ring.TunIP(client); !ok || a != tunIP {
+			return evictCloseReasonAssignment
+		}
+	}
+	if tun6.IsValid() {
+		if a, ok := ring.Tun6IP(client); !ok || a != tun6 {
+			return evictCloseReasonAssignment
+		}
+	}
+	return ""
 }
 
 // recheckRingAfterRegister is the admission-window closure: every session
@@ -169,11 +207,17 @@ func ringEvictReason(ring *auth.KeyRing, client string, authKey []byte) string {
 // handshake-failure path writes its state=evicted close line naming the
 // reason.
 func (r *daemonRunner) recheckRingAfterRegister(id, client string, authKey []byte) string {
+	var tunIP, tun6 netip.Addr
+	r.evictMu.Lock()
+	if e := r.evictables[id]; e != nil {
+		tunIP, tun6 = e.assignments()
+	}
+	r.evictMu.Unlock()
 	var reason string
 	for {
 		gen := r.reloadGen.Load()
 		live, _, _ := r.keyRing.Snapshot()
-		reason = ringEvictReason(live, client, authKey)
+		reason = ringEvictReason(live, client, authKey, tunIP, tun6)
 		if r.reloadGen.Load() == gen {
 			break
 		}
@@ -247,7 +291,8 @@ func (r *daemonRunner) scanEvictions(newRing *auth.KeyRing) []pendingEviction {
 	}
 	var victims []pendingEviction
 	for id, e := range r.evictables {
-		if reason := ringEvictReason(newRing, e.client, e.authKey); reason != "" {
+		tunIP, tun6 := e.assignments()
+		if reason := ringEvictReason(newRing, e.client, e.authKey, tunIP, tun6); reason != "" {
 			e.setReason(reason)
 			victims = append(victims, pendingEviction{id: id, hook: e, reason: reason})
 		}
