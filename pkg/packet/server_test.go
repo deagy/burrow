@@ -1935,6 +1935,11 @@ func TestReserveRejectsWrongFamilyAddresses(t *testing.T) {
 		!strings.Contains(err.Error(), "not an IPv6") {
 		t.Fatalf("Reserve with an IPv4-mapped ip6: got %v, want a not-IPv6 rejection", err)
 	}
+	if _, err := srv.Reserve("zone-in-v6-slot", netip.MustParseAddr("10.99.7.5"),
+		netip.MustParseAddr("fd00::8%eth0")); err == nil ||
+		!strings.Contains(err.Error(), "zone-scoped") {
+		t.Fatalf("Reserve with a zone-scoped ip6: got %v, want a zone-scoped rejection", err)
+	}
 	// A rejected claim must not touch the tables: these addresses stay free.
 	if _, err := srv.Reserve("clean", netip.MustParseAddr("10.99.7.1"),
 		netip.MustParseAddr("fd00::99")); err != nil {

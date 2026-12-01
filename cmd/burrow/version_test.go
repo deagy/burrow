@@ -197,6 +197,20 @@ func TestFlagGateRejectsRootPersistentFlagsOnConfDrivenCommands(t *testing.T) {
 	if !strings.Contains(err.Error(), "conf file") {
 		t.Fatalf("error = %q, want a pointer to the conf equivalent", err.Error())
 	}
+
+	// The `down` twin: the same gate fires on the teardown command, naming
+	// the flag and pointing at the conf equivalent.
+	err = runContext(context.Background(), []string{"down", "--evidence-file", "/tmp/nope.ev", "conf.txt"},
+		strings.NewReader(""), &safeBuffer{}, &safeBuffer{})
+	if err == nil {
+		t.Fatal("down accepted --evidence-file; want a refusal")
+	}
+	if !strings.Contains(err.Error(), "--evidence-file") {
+		t.Fatalf("error = %q, want a message naming --evidence-file", err.Error())
+	}
+	if !strings.Contains(err.Error(), "conf file") {
+		t.Fatalf("error = %q, want a pointer to the conf equivalent", err.Error())
+	}
 }
 
 // TestFlagGateRejectsRootPersistentFlagsOnNonTunnelCommands pins the gate on

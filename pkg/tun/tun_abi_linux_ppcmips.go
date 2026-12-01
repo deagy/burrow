@@ -2,6 +2,8 @@
 
 package tun
 
+import "syscall"
+
 // TUNSETIFF on the powerpc and MIPS ioctl ABI: those arches encode the ioctl
 // direction with the opposite bit polarity from asm-generic, so the same
 // _IOW('T', 202, int) request number lands as 0x800454ca. Using the
@@ -12,9 +14,10 @@ package tun
 // files.
 const TUNSETIFF = 0x800454ca
 
-// TUNGETIFF on the powerpc and MIPS ioctl ABI: the read direction encodes at
-// the opposite polarity from asm-generic (there _IOC_READ is 1, not 2), so the
-// same _IOR('T', 210, unsigned int) request lands at
+// TUNGETIFF on the powerpc and MIPS ioctl ABI: the direction bits at 30-31
+// carry the opposite polarity from asm-generic (the _IOC_READ direction lands
+// at bit 30 value 1, not 2), so the same _IOR('T', 210, unsigned int) request
+// lands at
 // (1<<30)|(4<<16)|('T'<<8)|210 = 0x400454d2. Using the asm-generic value here
 // fails with ENOTTY, exactly as the historic single-constant TUNSETIFF did.
 // Kernel source of truth: arch/{powerpc,mips}/include/uapi/asm/ioctls.h with
@@ -23,11 +26,11 @@ const TUNSETIFF = 0x800454ca
 const TUNGETIFF = 0x400454d2
 
 // Compile-time value asserts: make cross's go build proves the per-arch ioctl
-// values against the kernel uapi constants, so a flipped constant fails the
+// values against the stdlib syscall oracle, so a flipped constant fails the
 // build, not just a runtime test on the native runner. uint(a-b) and uint(b-a)
 // each overflow (a compile error) when a != b, in either direction; both are
-// zero when the constant matches the pinned uapi value.
-const _ = uint(TUNSETIFF - 0x800454ca)
-const _ = uint(0x800454ca - TUNSETIFF)
-const _ = uint(TUNGETIFF - 0x400454d2)
-const _ = uint(0x400454d2 - TUNGETIFF)
+// zero when the constant matches the pinned value.
+const _ = uint(TUNSETIFF - syscall.TUNSETIFF)
+const _ = uint(syscall.TUNSETIFF - TUNSETIFF)
+const _ = uint(TUNGETIFF - syscall.TUNGETIFF)
+const _ = uint(syscall.TUNGETIFF - TUNGETIFF)
