@@ -717,10 +717,13 @@ func TestUpRootGapCoverageAndSelection(t *testing.T) {
 // The two phases:
 //
 // (1) Start the daemon in-process, run the client as a real subprocess, wait
-//     for the tunnel to own the default, then SIGKILL the client.
+//
+//	for the tunnel to own the default, then SIGKILL the client.
+//
 // (2) Assert the endpoint pin survives the kill-9, then run `burrow down`
-//     and the pin is gone, then a second `up` must install and use the
-//     tunnel — the convergence.
+//
+//	and the pin is gone, then a second `up` must install and use the
+//	tunnel — the convergence.
 func TestUpRootKill9DownUpConverges(t *testing.T) {
 	requireRootAxis(t)
 	probe, err := tun.Open("burrow-q-conv-probe")
