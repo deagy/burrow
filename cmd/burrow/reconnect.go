@@ -53,7 +53,6 @@ import (
 	"math/big"
 	"net/netip"
 	"strconv"
-	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -409,21 +408,6 @@ type sessionOutcome struct {
 	stage sessionStage
 }
 
-// authProofRefusalMsg is the protocol-pinned proof-failure message that means
-// the server never answered the proof at all. ServerEstablish writes the 96-byte
-// proof only after the client's identity verifies, so an unknown client, a bad
-// signature, and an admission refusal all reach the client exactly this way:
-// the connection closes with zero proof bytes. Every OTHER ErrServerIdentity is
-// a real proof failure — pinned mismatch, rejected key, bad signature — and
-// stays terminal, because a pin mismatch is revocation truth, not a
-// blip.
-const authProofRefusalMsg = "server closed before identity proof"
-
-// authProofTruncatedMsg is the sibling shape: partial proof bytes, then the
-// transport went. That is the exchange dying mid-flight, so it is a
-// connect-failure rather than a refusal.
-const authProofTruncatedMsg = "server identity proof truncated"
-
 // isReconnectState reports whether a recorded lifecycle reason is a state the
 // pinned vocabulary accepts. The check is what keeps an unknown future reason
 // terminal instead of silently inventing a reason= value the log contract does
@@ -472,13 +456,13 @@ func reconnectEnd(o sessionOutcome) (state string, retry bool) {
 	// Row: pinned server identity mismatch ⇒ terminal, fail closed.
 	// Row: auth rejected by the server ⇒ burns an attempt, logs the refusal.
 	// Both ride the ErrServerIdentity sentinel (auth's proof errors are one
-	// family), so the protocol-pinned message text is what separates them.
+	// family); the two transient shapes are separated by their own sentinels,
+	// not by prose, so a wording change cannot silently reclassify them.
 	if errors.Is(o.err, auth.ErrServerIdentity) {
-		msg := o.err.Error()
 		switch {
-		case strings.Contains(msg, authProofRefusalMsg):
+		case errors.Is(o.err, auth.ErrProofRefused):
 			return "rejected", true
-		case strings.Contains(msg, authProofTruncatedMsg):
+		case errors.Is(o.err, auth.ErrProofTruncated):
 			return "connect-failed", true
 		default:
 			return "", false
@@ -667,12 +651,13 @@ type stdioRelay struct {
 	stderr   io.Writer
 	clientID string
 
-	mu     sync.Mutex
-	cond   *sync.Cond
-	w      *io.PipeWriter // the attached session's write end; nil between sessions
-	queued [][]byte       // chunks read but not yet delivered, in order
-	eof    bool           // stdin reached end of stream
-	closed bool           // relay stopped (process end)
+	mu      sync.Mutex
+	cond    *sync.Cond
+	w       *io.PipeWriter // the attached session's write end; nil between sessions
+	queued  [][]byte       // chunks read but not yet delivered, in order
+	eof     bool           // stdin reached end of stream
+	readErr error          // sticky first-wins non-EOF stdin read error
+	closed  bool           // relay stopped (process end)
 }
 
 func newStdioRelay(stdin io.Reader, stderr io.Writer, clientID string) *stdioRelay {
@@ -689,7 +674,11 @@ func (r *stdioRelay) attach(w *io.PipeWriter) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.closed {
-		_ = w.Close()
+		if r.readErr != nil {
+			_ = w.CloseWithError(r.readErr)
+		} else {
+			_ = w.Close()
+		}
 		return
 	}
 	r.w = w
@@ -706,8 +695,13 @@ func (r *stdioRelay) detach(w *io.PipeWriter) {
 	if r.w == w {
 		r.w = nil
 	}
+	readErr := r.readErr
 	r.mu.Unlock()
-	_ = w.Close()
+	if readErr != nil {
+		_ = w.CloseWithError(readErr)
+	} else {
+		_ = w.Close()
+	}
 }
 
 // Close stops the relay. Anything still queued can never be delivered again —
@@ -721,7 +715,11 @@ func (r *stdioRelay) Close() {
 	}
 	r.closed = true
 	if r.w != nil {
-		_ = r.w.Close()
+		if r.readErr != nil {
+			_ = r.w.CloseWithError(r.readErr)
+		} else {
+			_ = r.w.Close()
+		}
 		r.w = nil
 	}
 	r.cond.Broadcast()
@@ -760,10 +758,15 @@ func (r *stdioRelay) loop() {
 				// stdin already drained: end this session's stream exactly
 				// where a direct read would return io.EOF, so its forwarder
 				// half-closes and the session classifies clean rather than
-				// hanging.
+				// hanging. A sticky read error rides the pipe instead of a
+				// polite EOF, so the session names the stdin fault.
 				r.w = nil
 				r.mu.Unlock()
-				_ = w.Close()
+				if r.readErr != nil {
+					_ = w.CloseWithError(r.readErr)
+				} else {
+					_ = w.Close()
+				}
 				continue
 			}
 			// Only read stdin while a session stands ready to receive.
@@ -775,11 +778,21 @@ func (r *stdioRelay) loop() {
 			}
 			if err != nil {
 				r.eof = true
+				// A non-EOF read failure is sticky and first-wins: the session
+				// must see the real fault, not a polite EOF, so the exit class
+				// names the stdin failure exactly as the engine-off path does.
+				if err != io.EOF && r.readErr == nil {
+					r.readErr = err
+				}
 			}
 			if len(r.queued) == 0 && r.eof && r.w == w {
 				r.w = nil
 				r.mu.Unlock()
-				_ = w.Close()
+				if r.readErr != nil {
+					_ = w.CloseWithError(r.readErr)
+				} else {
+					_ = w.Close()
+				}
 				continue
 			}
 			r.mu.Unlock()

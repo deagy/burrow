@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -16,6 +17,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -1182,6 +1184,12 @@ type respawnServer struct {
 	marker     string // stdio: prefix for one unique stdout line per session
 	readUp     bool   // stdio: drain and record each session's up-direction bytes
 	countRekey bool   // stdio: raw-drain and count REKEY frames instead
+	// closeOnUpEnd (stdio, with readUp): tear the session down the moment its
+	// up-direction stream ends — the client half-closed (EOF frame) or the
+	// transport died. This is what a real peer does on a half-close, and it is
+	// what lets a stdin-fault test observe the forwarder's published error as
+	// the session's dominant cause instead of a later liveness-timeout.
+	closeOnUpEnd bool
 
 	// switchAt/sk2 let one server present a DIFFERENT identity from session
 	// switchAt onward, so a reconnect test can reach the same address and meet
@@ -1300,9 +1308,20 @@ func (s *respawnServer) session(nc net.Conn) {
 				s.mu.Unlock()
 				if rerr == io.EOF {
 					s.upEOF.Add(1)
+					if s.closeOnUpEnd {
+						// The client half-closed: a real peer ends the session
+						// here, so the client's down pump sees the close and
+						// completion runs on the forwarder's published error.
+						_ = c.Close()
+						_ = nc.Close()
+					}
 					return
 				}
 				if rerr != nil {
+					if s.closeOnUpEnd {
+						_ = c.Close()
+						_ = nc.Close()
+					}
 					return
 				}
 			}
@@ -2052,4 +2071,93 @@ func indexLine(lines []string, want string) int {
 		}
 	}
 	return -1
+}
+
+// TestStdioRelayReadErrorExitsNonZero pins the R5-1 fix: a non-EOF stdin read
+// error under --reconnect must exit non-zero naming the stdin fault, matching
+// the engine-off path. The relay records the error sticky and first-wins, and
+// closes the pipe with CloseWithError so the session's forwarder sees the real
+// fault instead of a polite EOF.
+//
+// Mutation: drop the readErr sticky (record only eof) → the pipe closes with a
+// plain Close, the forwarder sees io.EOF, the session classifies clean, and
+// the exit is 0 — this test goes red.
+func TestStdioRelayReadErrorExitsNonZero(t *testing.T) {
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	clients := filepath.Join(dir, "clients.json")
+	writeClientsFile(t, clients, alice)
+	sk := makeTestServerKey(t, dir)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	addr := reserveAddr(t, exitHonestyPortBase)
+	srv := newRespawnServer(t, ctx, &respawnServer{
+		t: t, ctx: ctx, addr: addr, ring: clients, sk: sk, end: make(chan string, 1),
+		readUp: true, closeOnUpEnd: true,
+	})
+	srv.start()
+
+	stderr := &safeBuffer{}
+	err := runContext(ctx, []string{"dial", "--addr", addr, "--net", "tcp",
+		"--client-id", "alice", "--identity-file", alice.seedPath, "--reconnect", "2", "--insecure-unpinned"},
+		errReader{err: syscall.EIO}, io.Discard, stderr)
+	if err == nil || exitCode(err) == 0 {
+		t.Fatalf("exit = %v, want non-zero naming the stdin fault\n%s", err, stderr.String())
+	}
+	// The exit must name the stdin fault itself, not a downstream symptom: the
+	// error chain carries the real errno (EIO renders as "input/output error").
+	if !errors.Is(err, syscall.EIO) {
+		t.Errorf("exit = %v, want it to name the stdin fault (EIO)\n%s", err, stderr.String())
+	}
+}
+
+// TestTriggerTableKeysOnSentinels pins the R5-3 fix: the trigger table branches
+// on errors.Is against the exported auth sentinels, not on prose. The consumer
+// rows must stay green when the refusal prose is reworded — the sentinels are
+// the contract, the message text is not.
+//
+// Mutation: swap errors.Is for strings.Contains of the old prose → the rows
+// go red when the prose is reworded.
+// rewordedProofError is a test stand-in for the production proofError (auth):
+// its message is a REWORDED string that contains none of the pinned prose,
+// while errors.Is still finds the joined sentinels via Unwrap — exactly the
+// shape a wording change leaves behind. It is what makes the sentinel pin a
+// real contract rather than a prose coincidence.
+type rewordedProofError struct {
+	msg       string
+	sentinels []error
+}
+
+func (e rewordedProofError) Error() string { return e.msg }
+func (e rewordedProofError) Unwrap() []error {
+	return e.sentinels
+}
+
+func TestTriggerTableKeysOnSentinels(t *testing.T) {
+	// Each error Is ErrServerIdentity (so the trigger table enters the proof
+	// branch) AND the specific transient sentinel, but carries a REWORDED
+	// message. A strings.Contains match on the old prose would miss all three.
+	refused := rewordedProofError{"reworded refusal prose that pins no pinned words", []error{auth.ErrServerIdentity, auth.ErrProofRefused}}
+	truncated := rewordedProofError{"reworded truncated prose that pins no pinned words", []error{auth.ErrServerIdentity, auth.ErrProofTruncated}}
+	// The pin-mismatch shape: ErrServerIdentity with no transient sentinel joined.
+	mismatch := rewordedProofError{"reworded mismatch prose that pins no pinned words", []error{auth.ErrServerIdentity}}
+
+	for _, tc := range []struct {
+		name      string
+		err       error
+		wantState string
+		wantRetry bool
+	}{
+		{"refusal", refused, "rejected", true},
+		{"truncated", truncated, "connect-failed", true},
+		{"mismatch", mismatch, "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			state, retry := reconnectEnd(sessionOutcome{err: tc.err, stage: stageAuth})
+			if state != tc.wantState || retry != tc.wantRetry {
+				t.Errorf("reconnectEnd = (%q, %v), want (%q, %v)", state, retry, tc.wantState, tc.wantRetry)
+			}
+		})
+	}
 }
