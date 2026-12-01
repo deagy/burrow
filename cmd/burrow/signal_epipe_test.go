@@ -1,3 +1,5 @@
+//go:build unix
+
 package main
 
 // signal_epipe_test.go is the SIGPIPE/exit-contract pin (AA-A step 3): the

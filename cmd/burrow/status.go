@@ -444,9 +444,9 @@ func acquireStatusLock(path string) (*os.File, error) {
 		_ = f.Close()
 		return nil, fmt.Errorf("status socket %q: %w", path, err)
 	}
-	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+	if err := tryFlockExclusive(f); err != nil {
 		_ = f.Close()
-		if errors.Is(err, syscall.EWOULDBLOCK) {
+		if errors.Is(err, errFlockHeld) {
 			return nil, fmt.Errorf("status socket %q is held by another status-socket owner: %w", path, err)
 		}
 		return nil, fmt.Errorf("status socket %q: %w", path, err)

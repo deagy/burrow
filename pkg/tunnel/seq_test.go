@@ -142,7 +142,7 @@ func TestDropTailBeforeEOF_ErrTruncated(t *testing.T) {
 // raw Decrypt AAD) makes the replay open at position 1 and the session stay
 // alive, answering with a pong and refreshing liveness.
 func TestSameDirectionPingReplayKills(t *testing.T) {
-	seed := []byte("replay-seed")
+	seed := []byte("replay-seed-value")
 	genuinePing := seqSealedFrame(t, seed, opPing, nil, 0)
 
 	rt := &injectedFrameTransport{}
@@ -197,7 +197,7 @@ func TestSameDirectionPingReplayKills(t *testing.T) {
 // the session keeps flowing, delivering the attacker's reordering as
 // authenticated data.
 func TestSwappedDataFramesKill(t *testing.T) {
-	seed := []byte("swap-seed")
+	seed := []byte("swap-seed-value")
 	frame1 := seqSealedFrame(t, seed, opData, []byte("second"), 1)
 	rt := &injectedFrameTransport{}
 	rt.inject(frame1) // delivered at position 0, sealed at position 1

@@ -6,6 +6,8 @@ import (
 	"io/fs"
 	"net"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -155,6 +157,19 @@ func TestTunGateActions(t *testing.T) {
 	}
 }
 
+// buildBurrowBinary compiles the package's binary into a temp dir for
+// subprocess tests (exit classes, signal contracts, root convergence).
+func buildBurrowBinary(t *testing.T) string {
+	t.Helper()
+	out := filepath.Join(t.TempDir(), "burrow")
+	cmd := exec.Command("go", "build", "-o", out, ".")
+	cmd.Stderr = os.Stderr
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("build burrow binary: %v", err)
+	}
+	return out
+}
+
 // rootAxisEnv is the root-axis switch (ruled 2026-11-19): with
 // BURROW_REQUIRE_ROOT=1 every skip in the root-requiring axis becomes a
 // failure, so a CI runner on which the rooted suite silently never ran (no
@@ -204,6 +219,18 @@ func TestRootAxisActions(t *testing.T) {
 				t.Errorf("rootAxisAction(%v, root=%v, requireRoot=%v) = %q, want %q", tc.err, tc.root, tc.requireRoot, got, tc.want)
 			}
 		})
+	}
+}
+
+// requireRootAxis gates the end-to-end root audit tests: root runs them,
+// non-root skips, and a required-but-unavailable root axis fails.
+func requireRootAxis(t *testing.T) {
+	t.Helper()
+	if os.Geteuid() != 0 {
+		if requireRootRequested() {
+			t.Fatalf("%s=1 but this process is not root; the root audit axis must run", rootAxisEnv)
+		}
+		t.Skip("root axis: not running as root")
 	}
 }
 

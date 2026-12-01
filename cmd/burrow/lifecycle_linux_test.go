@@ -588,16 +588,3 @@ func TestStdioStatusRowReportsRealRekeys(t *testing.T) {
 		t.Fatalf("daemon exit: %v", err)
 	}
 }
-
-// buildBurrowBinary compiles the daemon under test for the real-process
-// signal tests. go build's cache keeps the per-test cost small.
-func buildBurrowBinary(t *testing.T) string {
-	t.Helper()
-	out := filepath.Join(t.TempDir(), "burrow")
-	cmd := exec.Command("go", "build", "-o", out, ".")
-	cmd.Stderr = os.Stderr
-	if err := cmd.Run(); err != nil {
-		t.Fatalf("build burrow binary: %v", err)
-	}
-	return out
-}

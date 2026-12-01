@@ -77,18 +77,6 @@ func withPrivateSeedCapture(t *testing.T, refusal error) *[]string {
 	return &calls
 }
 
-// requireRootAxis gates the end-to-end root audit tests: root runs them,
-// non-root skips, and a required-but-unavailable root axis fails.
-func requireRootAxis(t *testing.T) {
-	t.Helper()
-	if os.Geteuid() != 0 {
-		if requireRootRequested() {
-			t.Fatalf("%s=1 but this process is not root; the root audit axis must run", rootAxisEnv)
-		}
-		t.Skip("root axis: not running as root")
-	}
-}
-
 func TestServeDaemonAuditsRingAndServerKey(t *testing.T) {
 	dir := t.TempDir()
 	alice := makeTestIdentity(t, dir, "alice")
