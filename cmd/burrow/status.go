@@ -516,7 +516,7 @@ open the socket sees client ids, remote addresses, and counters.`,
 			// whose version is anything else is refused with the same
 			// unreadable-document wording: --json passes the bytes through
 			// verbatim for scripts, but the table cannot render a schema it
-			// does not pin. AC-AA-F5: mutation — drop this check and the
+			// does not pin. Mutation: drop this check and the
 			// table renders a v2 doc as if it were v1.
 			if snap.Version != statusVersion {
 				return fmt.Errorf("status: daemon sent an unreadable document: version %d (expected %d)", snap.Version, statusVersion)

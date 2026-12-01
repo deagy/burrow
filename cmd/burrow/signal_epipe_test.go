@@ -2,7 +2,7 @@
 
 package main
 
-// signal_epipe_test.go is the SIGPIPE/exit-contract pin (AA-A step 3): the
+// signal_epipe_test.go is the SIGPIPE/exit-contract pin: the
 // one thing a process-wide ignored SIGPIPE protects is the exit classifier —
 // a broken stdout pipe must surface as a named error (exit 1), never as a
 // process death of the exiting kind, because the exit classifier needs the

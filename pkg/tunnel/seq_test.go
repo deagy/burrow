@@ -98,7 +98,7 @@ func mustServerRoleCipher(t *testing.T, seed []byte) Cipher {
 	return sc
 }
 
-// --- AC-AA-D1: drop-tail attack: forwarded EOF becomes ErrTruncated ---
+// --- drop-tail attack: forwarded EOF becomes ErrTruncated ---
 
 // TestDropTailBeforeEOF_ErrTruncated
 // Mutation demonstrated red: deleting the eofPosition branch in
@@ -135,7 +135,7 @@ func TestDropTailBeforeEOF_ErrTruncated(t *testing.T) {
 	}
 }
 
-// --- AC-AA-D1: same-direction replayed frame kills the session ---
+// --- same-direction replayed frame kills the session ---
 
 // TestSameDirectionPingReplayKills
 // Mutation demonstrated red: removing the seq binding (openSeq using the
@@ -189,7 +189,7 @@ func TestSameDirectionPingReplayKills(t *testing.T) {
 	}
 }
 
-// --- AC-AA-D1: attacker swaps two data frames ---
+// --- attacker swaps two data frames ---
 
 // TestSwappedDataFramesKill
 // Mutation demonstrated red: removing the seq binding (reverting openSeq to
@@ -219,7 +219,7 @@ func TestSwappedDataFramesKill(t *testing.T) {
 	}
 }
 
-// --- AC-AA-D2: hard per-key seal cap fails closed ---
+// --- hard per-key seal cap fails closed ---
 
 // TestSealCapKillsSession
 // Mutation demonstrated red: deleting the checkSealBudget call in Write (and
@@ -249,7 +249,7 @@ func TestSealCapKillsSession(t *testing.T) {
 	}
 }
 
-// --- AC-AA-D2: a failed write burns no sequence number ---
+// --- a failed write burns no sequence number ---
 
 // TestFailedWriteBurnsNoSeq
 // Mutation demonstrated red: committing the sequence before the full-write
@@ -302,11 +302,11 @@ func TestFailedWriteBurnsNoSeq(t *testing.T) {
 	}
 }
 
-// --- AC-AA-D3: keepalive-0 client rekeys on volume ---
+// --- keepalive-0 client rekeys on volume ---
 
 // TestKeepaliveZeroClientRekeysOnVolume
 // Mutation demonstrated red: removing the SetVolumeRekeyLimit call from
-// startClientLifecycle (the R2-9 wiring) or the SetVolumeRekeyLimit hook in
+// startClientLifecycle or the SetVolumeRekeyLimit hook in
 // the production Conn makes the ask never fire with keepalive off.
 func TestKeepaliveZeroClientRekeysOnVolume(t *testing.T) {
 	c1, c2 := newPair(t, "aesgcm")
@@ -379,8 +379,8 @@ func (t *failOnceTransport) Close() error {
 	return nil
 }
 
-// --- AC-AA-D2: send path does not stay sticky half-dead after a control
-// write timeout (R2-1 rules: n==0 -> error, session intact) ---
+// --- send path does not stay sticky half-dead after a control
+// write timeout (n==0 -> error, session intact) ---
 
 // TestControlWriteTimeoutThenWindowReopens
 // Mutation demonstrated red: keeping the write on the shared bufio.Writer
@@ -407,7 +407,7 @@ func TestControlWriteTimeoutThenWindowReopens(t *testing.T) {
 		}
 	}
 	if c.fatal() != nil {
-		t.Fatalf("control-write timeout killed the session (%v); the session must stay alive on a timed-out write (R2-1)", c.fatal())
+		t.Fatalf("control-write timeout killed the session (%v); the session must stay alive on a timed-out write (n==0 -> error, session intact)", c.fatal())
 	}
 	if c.isClosed() {
 		t.Fatal("session closed on a control-write timeout")

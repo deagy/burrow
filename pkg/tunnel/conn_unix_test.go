@@ -1104,7 +1104,7 @@ func wrappedPairUnhandshaken(t *testing.T) (*Conn, *Conn) {
 }
 
 func TestCloseBoundedIndependently(t *testing.T) {
-	// Phase A — a writer parked on a transport whose writes CANNOT be
+	// Case A — a writer parked on a transport whose writes CANNOT be
 	// deadline-broken: the wrapped pipe hides net.Conn from the Conn
 	// (c.nc == nil), so the socket write deadline has no purchase. The
 	// send-slot wait inside the graceful close is selectable on its own
@@ -1162,7 +1162,7 @@ func TestCloseBoundedIndependently(t *testing.T) {
 	// dying: pump it so nothing leaks a parked pipe write into -race teardown.
 	_ = c2.CloseTransport()
 
-	// Phase B — the case the independent watchdog still exists for: a
+	// Case B — the case the independent watchdog still exists for: a
 	// Handshake parked on a deadline-blind READ holds handshakeMu, and the
 	// graceful close parks on its admission handoff before the send slot
 	// wait can even begin. Nothing on the send path can free it, so only
@@ -2226,19 +2226,19 @@ func TestLivenessLoopTimesOutWithZeroWindowPeer(t *testing.T) {
 // TestCloseWriteBoundedBehindParkedWriter is a red→green proof for the two
 // deadline findings on the standalone EOF path.
 //
-// Phase A pins the bound: with default timeouts and a parked writer holding
+// Case A pins the bound: with default timeouts and a parked writer holding
 // the send path on a zero-window peer, a standalone CloseWrite must return
 // inside closeWriteTimeout with the deadline-exceeded class — never after a
 // hard 200 ms EOF arm that never runs, never forever. Under the pre-semaphore
 // mutex CloseWrite parked on the mutex behind the deadline-less writer and
 // this phase only ended on the -timeout panic.
 //
-// Phase B pins the ownership of the bound: once a write deadline is
+// Case B pins the ownership of the bound: once a write deadline is
 // configured it governs — CloseWrite waits and writes on the session's
 // deadline, NOT the internal closeWriteTimeout fallback, so a caller with a
 // slow-but-live peer gets its full deadline for the EOF frame.
 func TestCloseWriteBoundedBehindParkedWriter(t *testing.T) {
-	// Phase A — default timeouts: bounded by the closeWriteTimeout fallback.
+	// Case A — default timeouts: bounded by the closeWriteTimeout fallback.
 	client, peer := cappedTCPConnPair(t)
 	_ = peer // zero-window: never read
 	plain, err := NewPolicy().Make("plain", nil)
@@ -2283,7 +2283,7 @@ func TestCloseWriteBoundedBehindParkedWriter(t *testing.T) {
 		t.Fatal("CloseTransport did not release the parked writer")
 	}
 
-	// Phase B — configured write deadline governs.
+	// Case B — configured write deadline governs.
 	client2, peer2 := cappedTCPConnPair(t)
 	_ = peer2
 	c2, err := NewConn(client2, plain, true)

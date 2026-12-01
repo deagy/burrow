@@ -706,8 +706,8 @@ func TestUpRootGapCoverageAndSelection(t *testing.T) {
 	}
 }
 
-// TestUpRootKill9DownUpConverges is the kill-9 convergence proof (AA-A
-// step 2, D3): a hard-killed client strands the non-TUN routes it installed
+// TestUpRootKill9DownUpConverges is the kill-9 convergence proof (down-cleanup
+// step 2, the SIGHUP cancel-set ruling): a hard-killed client strands the non-TUN routes it installed
 // (the per-session endpoint pin on the physical egress survives the device
 // death untouched), `burrow down` deletes them, and the second `up` then
 // converges against a clean host. The client is run as a real subprocess so

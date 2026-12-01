@@ -68,7 +68,7 @@ func TestAbiTunsetiff(t *testing.T) {
 
 // TestAbiTungetiff pins the TUNGETIFF request number to the kernel's per-arch
 // uapi value (verified against golang.org/x/sys/unix zerrors_linux_<arch>.go).
-// Z7 reads the interface identity back from the descriptor with this ioctl, so a
+// The fd-derived identity read-back uses this ioctl, so a
 // wrong value is an ENOTTY at open on that arch — it would turn every Open into
 // a fail-closed error on ppc64le/MIPS if the asm-generic value leaked in there.
 func TestAbiTungetiff(t *testing.T) {

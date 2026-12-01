@@ -1198,7 +1198,7 @@ func TestSIGHUPRegistrationSites(t *testing.T) {
 		}
 		t.Errorf("startDaemonServices call sites = [%s], want exactly the two daemon paths", strings.Join(gotLines, " "))
 	}
-	// Ruling D3 (track AA-A): SIGHUP has exactly three sanctioned uses —
+	// Ruling: SIGHUP has exactly three sanctioned uses —
 	// the daemon reload (keyring_holder.go), the client cancel-set helper in
 	// main.go (the only non-daemon file that names the signal), and nothing
 	// else. Any other file taking SIGHUP off its default (terminate)

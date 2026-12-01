@@ -633,7 +633,7 @@ func TestRekeySequence(t *testing.T) {
 	pumpReads(c2, make(chan pumpResult, 1))
 
 	// Old-key data frame first.
-	if _, err := c1.Write([]byte("D1")); err != nil {
+	if _, err := c1.Write([]byte("DT1")); err != nil {
 		t.Fatal(err)
 	}
 	f, err := csSink.Next(5 * time.Second)
@@ -643,8 +643,8 @@ func TestRekeySequence(t *testing.T) {
 	if f.op() != opData {
 		t.Fatalf("first frame op = 0x%02x, want opData", f.op())
 	}
-	if pt, err := openAt(cipherR, f.hdr[:], f.body, 0); err != nil || string(pt) != "D1" {
-		t.Fatalf("D1 frame: pt=%q err=%v", pt, err)
+	if pt, err := openAt(cipherR, f.hdr[:], f.body, 0); err != nil || string(pt) != "DT1" {
+		t.Fatalf("DT1 frame: pt=%q err=%v", pt, err)
 	}
 
 	rekeyErr := make(chan error, 1)
@@ -690,7 +690,7 @@ func TestRekeySequence(t *testing.T) {
 	}
 
 	// CONFIRM arrives on the incoming stream as c1's LAST old-key frame
-	// (k+1 position: bridging frame), right after INIT, before D2.
+	// (k+1 position: bridging frame), right after INIT, before DT2.
 	f, err = csSink.Next(5 * time.Second)
 	if err != nil {
 		t.Fatal(err)
@@ -709,9 +709,9 @@ func TestRekeySequence(t *testing.T) {
 		t.Fatalf("Rekey: %v", err)
 	}
 
-	// D2 is the first frame on the NEW c2s key: old key must fail, new key
+	// DT2 is the first frame on the NEW c2s key: old key must fail, new key
 	// must succeed once the server reader adopted CONFIRM.
-	if _, err := c1.Write([]byte("D2")); err != nil {
+	if _, err := c1.Write([]byte("DT2")); err != nil {
 		t.Fatal(err)
 	}
 	f, err = csSink.Next(5 * time.Second)
@@ -722,7 +722,7 @@ func TestRekeySequence(t *testing.T) {
 		t.Fatalf("fourth frame op = 0x%02x, want opData", f.op())
 	}
 	if _, err := openAt(cipherR, f.hdr[:], f.body, 3); err == nil {
-		t.Fatal("D2 opened under the old recv key: c2s switch point wrong")
+		t.Fatal("DT2 opened under the old recv key: c2s switch point wrong")
 	}
 	for i := 0; i < 50 && c2.KeyEpoch() != 1; i++ {
 		time.Sleep(10 * time.Millisecond)
@@ -730,16 +730,16 @@ func TestRekeySequence(t *testing.T) {
 	if c2.KeyEpoch() != 1 {
 		t.Fatal("server never adopted CONFIRM")
 	}
-	// Re-derive the new key by decrypting D2 with c2's live recvCipher: the
+	// Re-derive the new key by decrypting DT2 with c2's live recvCipher: the
 	// reader goroutine installed it at CONFIRM dispatch, and the KeyEpoch
 	// spin above synchronized with that install (happens-before via epoch).
 	newRecv := newRecvClone(c2.recvCipher)
 	pt2, err := openAt(newRecv, f.hdr[:], f.body, 0)
 	if err != nil {
-		t.Fatalf("D2 did not open under c2's new recv key: %v", err)
+		t.Fatalf("DT2 did not open under c2's new recv key: %v", err)
 	}
-	if string(pt2) != "D2" {
-		t.Fatalf("D2 plaintext %q, want D2", pt2)
+	if string(pt2) != "DT2" {
+		t.Fatalf("DT2 plaintext %q, want DT2", pt2)
 	}
 }
 

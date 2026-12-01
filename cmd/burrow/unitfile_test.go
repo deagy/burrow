@@ -55,7 +55,7 @@ func TestContribUnitMatchesUsageRecipe(t *testing.T) {
 	// command the section describes) with ExecStopPost covering the kill case,
 	// and the restart policy matches the documented exit contract — on-failure,
 	// never always — so a clean session end (exit 0) is not restarted.
-	// AC-AA-F2: mutation — restore "Restart=always" and this reddens.
+	// Mutation: restore "Restart=always" and this reddens.
 	for _, want := range []string{"[Unit]", "[Service]", "[Install]",
 		"ExecStart=/usr/local/bin/burrow up ", "ExecStopPost=/usr/local/bin/burrow down ",
 		"Restart=on-failure",
