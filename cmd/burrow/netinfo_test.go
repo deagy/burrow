@@ -347,12 +347,15 @@ func TestNetinfoRejectPaths(t *testing.T) {
 		}
 	})
 
-	t.Run("duplicate-ip rejection closes after the record", func(t *testing.T) {
-		// The daemon writes the record pre-Register, so the duplicate client
-		// receives the record and then a clean EOF: the dial exits without
-		// error while the daemon logs the rejection. (The "pre-record"
-		// parenthetical describes the EOF case; the shipped wiring places the
-		// record before Register, so the duplicate path lands after it.)
+	t.Run("duplicate-ip rejection closes before the record", func(t *testing.T) {
+		// The duplicate path is an adjudication BEFORE the record: Reserve
+		// refuses the second client, so it never receives one. The client
+		// exits with "server closed before assignment" (stageRecord: the
+		// reconnect classifier treats it as a connect-failed retry), the
+		// daemon logs the rejection, and the identity line — sent before
+		// the duplicate refusal — still lands on the client's stderr. This
+		// test fails (at close-time assertion) if the record is written
+		// before the duplicate check: the client would then exit clean.
 		dir := t.TempDir()
 		alice := makeTestIdentity(t, dir, "alice")
 		clients := filepath.Join(dir, "clients.json")
@@ -382,14 +385,14 @@ func TestNetinfoRejectPaths(t *testing.T) {
 		err = runContext(ctx, []string{"dial", "--addr", addr, "--net", "tcp",
 			"--client-id", "alice", "--identity-file", alice.seedPath, "--tun", "cli0", "--server-key", sk.pubPath},
 			strings.NewReader("never-read"), io.Discard, cstderr)
-		if err != nil {
-			t.Fatalf("duplicate dial err = %v, want a clean EOF exit after the record", err)
+		if err == nil {
+			t.Fatal("err = nil, want the closed-before-assignment error after the duplicate refusal")
+		}
+		if !strings.Contains(err.Error(), "server closed before assignment") {
+			t.Fatalf("err = %v, want it to contain %q", err, "server closed before assignment")
 		}
 		if fp := "server identity=verified fingerprint=" + sk.fingerprint + "\n"; !strings.Contains(cstderr.String(), fp) {
 			t.Fatalf("duplicate client stderr missing the pinned identity line %q:\n%s", fp, cstderr.String())
-		}
-		if !strings.Contains(cstderr.String(), "netinfo client=alice ip=10.77.0.2 prefix=none mtu=1420 ip6=none prefix6=none") {
-			t.Fatalf("duplicate client stderr = %q, want the netinfo line", cstderr.String())
 		}
 		waitFor(t, 5*time.Second, "the duplicate rejection", func() bool {
 			return strings.Contains(stderr.String(), "state=rejected reason=duplicate-ip")

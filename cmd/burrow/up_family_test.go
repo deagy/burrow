@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"context"
 	"io"
 	"net"
@@ -312,14 +313,59 @@ func TestUpFamilyMatrix(t *testing.T) {
 
 // newTestGap builds a retained-coverage guard on a recorder with a fixed
 // egress answer, so the emitted command family and formatting are observed
-// without a daemon or a device.
+// without a daemon or a device. The show seam is stubbed to emulate the kernel
+// holding exactly the exceptions the guard has applied through the recorder:
+// the read-only kernel truth the pre-redial re-pin consults, so the decision
+// logic under test runs while nothing touches a real routing table. A command
+// that the recorder has not applied reads as "no exception".
 func newTestGap(t *testing.T) (*gapGuard, *recorderRunner) {
 	t.Helper()
 	rec := newRecorderRunner(io.Discard)
 	resolve := func(context.Context, string) (egressRoute, error) {
 		return egressRoute{dev: "eth-test"}, nil
 	}
-	return newGapGuard(rec, resolve, false), rec
+	g := newGapGuard(rec, resolve, false)
+	g.show = func(_ context.Context, argv []string) (string, error) {
+		// The main-table default is a canned physical route: no real kernel.
+		joined := strings.Join(argv, " ")
+		if strings.Contains(joined, "show table main default") {
+			return "default dev eth-test metric 100\n", nil
+		}
+		// An exact-prefix show reads as held iff the recorder applied a
+		// metric-9100 exception for that prefix.
+		prefix := ""
+		for i, f := range argv {
+			if f == "exact" && i+1 < len(argv) {
+				prefix = argv[i+1]
+			}
+		}
+		if prefix == "" {
+			return "", nil
+		}
+		for _, c := range rec.commands() {
+			hasPrefix, hasMetric9100 := false, false
+			for _, tok := range c {
+				if tok == prefix {
+					hasPrefix = true
+				}
+				if tok == "9100" {
+					hasMetric9100 = true
+				}
+			}
+			if !hasPrefix || !hasMetric9100 {
+				continue
+			}
+			dev := "eth-test"
+			for i, tok := range c {
+				if tok == "dev" && i+1 < len(c) {
+					dev = c[i+1]
+				}
+			}
+			return fmt.Sprintf("%s dev %s metric 9100\n", prefix, dev), nil
+		}
+		return "", nil
+	}
+	return g, rec
 }
 
 func TestGapCoveragePinsEachResolvedFamilyLeg(t *testing.T) {

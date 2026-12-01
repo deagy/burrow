@@ -339,12 +339,22 @@ func writeGapUpClientConf(t *testing.T, dir, addr, identityFile, serverKeyPath s
 
 // installGapIPShim installs an `ip` shim that logs every probe to dir/probe.log,
 // answers the selection probes as if devName owned the default, and answers
-// every other route get with egressBody (the physical path).
+// every other route get with egressBody (the physical path). Slowly faithful on
+// the gap exception: a `route show exact` for an address whose add/replace was
+// logged echoes the metric-9100 exception back, so the kernel-truth seam the
+// redial re-pin reads behaves like a real kernel holding exactly what the
+// guard applied.
 func installGapIPShim(t *testing.T, dir, devName, egressBody string) {
 	t.Helper()
 	shim := `echo "$*" >> "` + dir + `/probe.log"
 case "$*" in
   *"route get 1.1.1.1"*|*"route get 200.0.0.1"*) echo "` + selectionProbe4Low + ` dev ` + devName + ` scope link" ;;
+  *" route show exact "*)
+    prefix=$(echo "$*" | sed -n 's/.*exact \([^ ]*\).*/\1/p')
+    if grep -qs "route add $prefix " "` + dir + `/probe.log" || grep -qs "route replace $prefix " "` + dir + `/probe.log"; then
+      echo "$prefix dev eth-test metric 9100"
+    fi
+    ;;
   *) echo "` + egressBody + `" ;;
 esac
 `
@@ -388,7 +398,16 @@ func TestGapDeniesRetainedAcrossSessionUndo(t *testing.T) {
 	if err != nil {
 		t.Fatalf("load client conf: %v", err)
 	}
-	rec := newRecorderRunner(io.Discard)
+	// The runner's command log goes into the same probe.log the shim reads:
+	// the shim emulates the kernel, and the kernel holds exactly what this
+	// guard applied — so the shim's "route show exact" grep is answered from
+	// the same record the process keeps.
+	probeFile, err := os.OpenFile(filepath.Join(dir, "probe.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { probeFile.Close() })
+	rec := newRecorderRunner(probeFile)
 	op := &tunOpener{dev: openTunFake(t, "cli0")}
 	done, cancel := runUpClientAsync(daemonCtx, cc, &safeBuffer{}, rec, op)
 	waitFor(t, 5*time.Second, "session plus retained coverage", func() bool {
