@@ -2161,3 +2161,32 @@ func TestTriggerTableKeysOnSentinels(t *testing.T) {
 		})
 	}
 }
+
+// TestAfterSessionSignalOvershadowsAttemptError pins the signal row's exit
+// shape at the loop: a cancelled context mid-attempt leaves a failed command
+// as the session's error (a canceled `ip route get` re-pinning the endpoint is
+// the observed shape), and the signal still outranks that failure — exit 0.
+// Without the engine the session's own error still stands.
+func TestAfterSessionSignalOvershadowsAttemptError(t *testing.T) {
+	attemptErr := errors.New("up: egress lookup for 127.0.0.1 failed: ip route get: context canceled")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	enabled := newReconnectLoop(ctx, newReconnectPolicy(3, io.Discard), "alice", io.Discard)
+	err, retry := enabled.afterSession(sessionOutcome{err: attemptErr, signal: true, stage: stageDial})
+	if retry {
+		t.Errorf("reconnect retried after a signal: err=%v", err)
+	}
+	if err != nil {
+		t.Errorf("afterSession err = %v, want nil (the signal outranks the failure)", err)
+	}
+
+	disabled := newReconnectLoop(ctx, newReconnectPolicy(0, io.Discard), "alice", io.Discard)
+	err, retry = disabled.afterSession(sessionOutcome{err: attemptErr, signal: true, stage: stageDial})
+	if retry {
+		t.Errorf("engine-off run retried: err=%v", err)
+	}
+	if err != attemptErr {
+		t.Errorf("engine-off afterSession err = %v, want the session's own error", err)
+	}
+}

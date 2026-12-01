@@ -599,6 +599,16 @@ func (l *reconnectLoop) afterSession(o sessionOutcome) (retErr error, retry bool
 	// With the engine off — the default — nothing below runs: one session, its
 	// own error, no new line. This is the no-engine-by-default hinge.
 	if !reconnectable || !l.rp.enabled() {
+		// The signal row of the engine contract, applied where it was only
+		// documented before: with the engine on, a signal stops the process
+		// with exit 0 even when the cancellation interrupted a redial attempt
+		// mid-flight and left a failed command (a canceled `ip route get`
+		// re-pinning the endpoint is the observed shape) as this end's error.
+		// A signal outranks a failure recorded in the same end. Without the
+		// engine the session's own error still stands, unchanged.
+		if o.signal && l.rp.enabled() {
+			return nil, false
+		}
 		return o.err, false
 	}
 
