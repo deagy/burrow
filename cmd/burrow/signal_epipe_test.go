@@ -87,5 +87,4 @@ func TestSIGPIPEIgnoredExitOne(t *testing.T) {
 	if got := childErr.String(); !strings.Contains(got, "broken pipe") {
 		t.Errorf("status child stderr = %q, want a broken pipe message", got)
 	}
-	_ = daemonErr // the daemon is expected to keep serving until we kill it
 }
