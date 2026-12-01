@@ -406,7 +406,7 @@ func TestGapDeniesRetainedAcrossSessionUndo(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { probeFile.Close() })
+	t.Cleanup(func() { _ = probeFile.Close() })
 	rec := newRecorderRunner(probeFile)
 	op := &tunOpener{dev: openTunFake(t, "cli0")}
 	done, cancel := runUpClientAsync(daemonCtx, cc, &safeBuffer{}, rec, op)
