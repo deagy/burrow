@@ -10,6 +10,31 @@ burrow is pre-1.0 (see `SECURITY.md`). The authenticated wire format changed in
 this cycle, so a build from before it does not interoperate with a build after
 it; there are no known deployed peers to migrate.
 
+### Phase AA
+
+- **Compliance claim qualified.** The `CNSA 2.0` marker in the evidence record
+  now names the half it actually covers: key-establishment/symmetric only
+  (HMAC-SHA256 KDF/MAC, Ed25519), explicitly partial.
+- **Systemd unit hardened.** `contrib/burrow@.service` now carries `Type=exec`,
+  `NoNewPrivileges=yes`, `CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW`,
+  `DeviceAllow=/dev/net/tun rw`, `ProtectSystem=strict` + `ReadWritePaths`, and
+  `Restart=on-failure` (was `always`); `ExecStart`/`ExecStopPost` use the
+  `%i.conf` template instance.
+- **Inert flags refused.** `up`, `down`, `status`, `identity-keygen`,
+  `server-keygen`, and `keygen` reject root persistent tunnel flags they silently
+  ignored (`--evidence-file`, `--policy`, `--seed-file`, …); the error names
+  each flag and points to the conf equivalent where one exists.
+- **Build stamp on the up-path serving lines.** `daemon serving on|pool …`
+  lines now carry ` version=… commit=…` appended at line end, same as the
+  flag-path serving lines.
+- **`--version` prints to stdout.** It no longer writes to stderr; a redirect
+  captures the line.
+- **Out-of-set policy rejected.** A policy value outside `plain|otp|aesgcm` is
+  refused both at conf load (`[Server].Policy`/`[Daemon].Policy`, with line
+  number) and in `runTunnel` before any network I/O.
+- **Status table mode refuses version != 1 documents** with the documented
+  unreadable-document wording; `--json` still passes bytes through verbatim.
+
 ### Wire change
 
 - **Per-direction aesgcm data keys.** An authenticated `aesgcm` session now

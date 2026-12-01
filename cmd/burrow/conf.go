@@ -44,6 +44,29 @@ type iniKey struct {
 	line  int
 }
 
+// validPolicyName reports whether name is an authorized policy value. Unknown
+// values are rejected at load time, not silently accepted — a typo like
+// "aesgmc" or a case variant like "AESGCM" would otherwise load as a policy
+// name the daemon cannot honor. AC-AA-F4: mutation — drop this call and the
+// tests redden.
+func validPolicyName(name string) bool {
+	switch name {
+	case "plain", "otp", "aesgcm":
+		return true
+	}
+	return false
+}
+
+// checkPolicyValid validates a [Server]/[Daemon] Policy key. pk.line is the
+// source line the key was declared on. Returns a conf-error if the value is
+// outside plain|otp|aesgcm.
+func checkPolicyValid(path string, pk iniKey, section string) error {
+	if !validPolicyName(pk.value) {
+		return fmt.Errorf("conf: %s:%d: [%s].Policy %q is not one of plain|otp|aesgcm", path, pk.line, section, pk.value)
+	}
+	return nil
+}
+
 // iniSection is one [Section] header with its ordered keys.
 type iniSection struct {
 	name  string
@@ -678,8 +701,12 @@ func clientConfFromSections(path string, sections []*iniSection) (*clientConf, e
 		}
 	}
 
-	// Server.Policy (default aesgcm).
+	// Server.Policy (default aesgcm). Validated before it is loaded: an
+	// out-of-set value is a hard conf error, not a silent policy downgrade.
 	if pk, ok := server.get("Policy"); ok {
+		if err := checkPolicyValid(path, pk, "Server"); err != nil {
+			return nil, err
+		}
 		cc.shared.policy = pk.value
 		cc.shared.policySet = true
 		cc.explicitPolicy = true
@@ -888,8 +915,12 @@ func serverConfFromSections(path string, sections []*iniSection) (*serverConf, e
 		}
 	}
 
-	// Daemon.Policy (default aesgcm).
+	// Daemon.Policy (default aesgcm). Validated before it is loaded: an
+	// out-of-set value is a hard conf error, not a silent policy downgrade.
 	if pk, ok := daemon.get("Policy"); ok {
+		if err := checkPolicyValid(path, pk, "Daemon"); err != nil {
+			return nil, err
+		}
 		sc.shared.policy = pk.value
 		sc.shared.policySet = true
 		sc.explicitPolicy = true

@@ -42,6 +42,10 @@ identity. Within that:
   by anyone outside root, and warns when one is group- or other-readable beyond
   `0600`. Root-run `up` likewise refuses a conf that names hooks while being
   writable outside root.
+- **Private-seed governance.** A private seed — the server key file and the
+  client identity file — is refused when it is group/other-readable or writable
+  outside root; this is a distinct class from the public-anchor warn rule,
+  because the seed is the key itself, not public material.
 - **Honest exits.** A non-zero exit means the session failed for a named
   reason; a clean end or an operator signal exits 0. `state=`/`reason=` values
   are listed in `CHANGELOG.md` and `USAGE.md`.

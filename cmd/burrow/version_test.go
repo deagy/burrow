@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"io"
 	"net"
 	"path/filepath"
 	"strings"
@@ -26,16 +27,21 @@ func withStamp(t *testing.T, v, c string) {
 }
 
 // TestVersionFlagPrintsStamp pins the whole --version line, commit included.
+// --version goes to stdout, never stderr: a redirect must capture it.
 func TestVersionFlagPrintsStamp(t *testing.T) {
 	withStamp(t, "9.9.9-test", "deadbee")
 
+	stdout := &safeBuffer{}
 	stderr := &safeBuffer{}
 	if err := runContext(context.Background(), []string{"--version"},
-		strings.NewReader(""), &safeBuffer{}, stderr); err != nil {
+		strings.NewReader(""), stdout, stderr); err != nil {
 		t.Fatalf("--version returned %v, want success", err)
 	}
-	if got, want := stderr.String(), "burrow version 9.9.9-test (commit deadbee)\n"; got != want {
-		t.Fatalf("--version output = %q, want %q", got, want)
+	if got, want := stdout.String(), "burrow version 9.9.9-test (commit deadbee)\n"; got != want {
+		t.Fatalf("--version stdout = %q, want %q", got, want)
+	}
+	if got := stderr.String(); got != "" {
+		t.Fatalf("--version wrote to stderr: %q", got)
 	}
 }
 
@@ -44,13 +50,17 @@ func TestVersionFlagPrintsStamp(t *testing.T) {
 func TestVersionFlagOmitsAbsentCommit(t *testing.T) {
 	withStamp(t, "9.9.9-test", "")
 
+	stdout := &safeBuffer{}
 	stderr := &safeBuffer{}
 	if err := runContext(context.Background(), []string{"--version"},
-		strings.NewReader(""), &safeBuffer{}, stderr); err != nil {
+		strings.NewReader(""), stdout, stderr); err != nil {
 		t.Fatalf("--version returned %v, want success", err)
 	}
-	if got, want := stderr.String(), "burrow version 9.9.9-test\n"; got != want {
-		t.Fatalf("--version output = %q, want %q", got, want)
+	if got, want := stdout.String(), "burrow version 9.9.9-test\n"; got != want {
+		t.Fatalf("--version stdout = %q, want %q", got, want)
+	}
+	if got := stderr.String(); got != "" {
+		t.Fatalf("--version wrote to stderr: %q", got)
 	}
 }
 
@@ -127,4 +137,85 @@ func assertLineEndsWith(t *testing.T, out, want string) {
 		}
 	}
 	t.Fatalf("no line equal to %q in output:\n%s", want, out)
+}
+
+// TestUpServingLineCarriesStampAtLineEnd pins the conf-path (upServer) serving
+// line carrying the stamp appended at line END — the flag path is covered by
+// TestDaemonServingLinesCarryStampAtLineEnd. Mutation: remove buildStampSuffix()
+// from the upServer logf in up.go and this reddens.
+func TestUpServingLineCarriesStampAtLineEnd(t *testing.T) {
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	clients := filepath.Join(dir, "clients.json")
+	writeTunClients(t, clients, []testIdentity{alice}, []string{"10.77.0.2"})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	addr := reserveAddr(t, ifaceConfigPortBase)
+	sk := makeTestServerKey(t, dir)
+	confPath := writeUpServerConf(t, dir, addr, clients, sk.seedPath)
+	sc, err := LoadServerConf(confPath)
+	if err != nil {
+		t.Fatalf("load server conf: %v", err)
+	}
+
+	withStamp(t, "9.9.9-test", "deadbee")
+
+	rec := newRecorderRunner(io.Discard)
+	op := &tunOpener{dev: newFakeTun("srv0")}
+	stderr := &safeBuffer{}
+	done := make(chan error, 1)
+	go func() {
+		done <- upServer(ctx, strings.NewReader(""), sc, io.Discard, stderr, rec, op.open, false)
+	}()
+	waitFor(t, 5*time.Second, "the daemon serving line", func() bool {
+		return strings.Contains(stderr.String(), "daemon serving on")
+	})
+	cancel()
+	if err := waitDaemonExit(t, done); err != nil {
+		t.Fatalf("upServer exit: %v", err)
+	}
+	want := "daemon serving on " + addr + " [tcp] policy=aesgcm max_clients=64 handshake=v2" + " version=9.9.9-test commit=deadbee"
+	assertLineEndsWith(t, stderr.String(), want)
+}
+
+// TestFlagGateRejectsRootPersistentFlagsOnConfDrivenCommands pins the
+// PersistentPreRunE gate: up/down must refuse root persistent tunnel flags.
+// Mutation: remove the PersistentPreRunE wiring in newRootCommand and this
+// reddens (the command would reach its post-preRun path instead of erroring).
+func TestFlagGateRejectsRootPersistentFlagsOnConfDrivenCommands(t *testing.T) {
+	// up accepts --evidence-file (a root persistent flag); the gate must
+	// refuse it before any conf is read.
+	err := runContext(context.Background(), []string{"up", "--evidence-file", "/tmp/nope.ev", "conf.txt"},
+		strings.NewReader(""), &safeBuffer{}, &safeBuffer{})
+	if err == nil {
+		t.Fatal("up accepted --evidence-file; want a refusal")
+	}
+	if !strings.Contains(err.Error(), "--evidence-file") {
+		t.Fatalf("error = %q, want a message naming --evidence-file", err.Error())
+	}
+	if !strings.Contains(err.Error(), "conf file") {
+		t.Fatalf("error = %q, want a pointer to the conf equivalent", err.Error())
+	}
+}
+
+// TestFlagGateRejectsRootPersistentFlagsOnNonTunnelCommands pins the gate on
+// status/keygen/server-keygen/identity-keygen. Mutation: remove the gate and
+// these commands would proceed with inert flags.
+func TestFlagGateRejectsRootPersistentFlagsOnNonTunnelCommands(t *testing.T) {
+	for _, cmd := range []string{"status", "identity-keygen", "server-keygen", "keygen"} {
+		args := []string{cmd, "--policy", "aesgcm", "--seed-file", "/tmp/nope"}
+		if cmd == "status" {
+			args = append(args, "/tmp/status.sock")
+		}
+		err := runContext(context.Background(), args,
+			strings.NewReader(""), &safeBuffer{}, &safeBuffer{})
+		if err == nil {
+			t.Errorf("%s accepted inert root flags; want a refusal", cmd)
+			continue
+		}
+		if !strings.Contains(err.Error(), "--policy") || !strings.Contains(err.Error(), "--seed-file") {
+			t.Errorf("%s error = %q, want a message naming both flags", cmd, err.Error())
+		}
+	}
 }

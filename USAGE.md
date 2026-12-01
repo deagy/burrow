@@ -12,7 +12,7 @@ tags: ["#burrow", "#usage", "#cli", "#qkd", "#pqc", "#tunnel"]
 burrow is a Go module with two halves:
 
 - A **library**: deterministic seed expansion (`expand`), a one-time-pad transform (`otp`), a framed encrypted tunnel (`tunnel`), optional seed sources (`seedlayer`), an ETSI GS QKD 014 client (`etsi`), client authentication and server identity (`auth`), a Linux TUN device (`tun`), and an IPv4 packet framing and forwarding engine (`packet`).
-- A **CLI**: `tunnel`, a Cobra command that forwards stdio through an encrypted point-to-point connection and derives its seed from a file, a QKD key, an ML-KEM-1024 shared secret, or a hybrid of both. With `--tun` it also carries IPv4 packets from a Linux TUN device (see [VPN / packet plane](#vpn--packet-plane)).
+- A **CLI**: `burrow`, a Cobra command that forwards stdio through an encrypted point-to-point connection and derives its seed from a file, a QKD key, an ML-KEM-1024 shared secret, or a hybrid of both. With `--tun` it also carries IPv4 packets from a Linux TUN device (see [VPN / packet plane](#vpn--packet-plane)).
 
 This guide covers the CLI end to end. For package internals, see `README.md`, `pkg/tunnel/README.md`, and `PROJECT-OVERVIEW.md`.
 
@@ -112,7 +112,7 @@ Both sides need the same policy and the same seed. `serve` listens, `dial` conne
 | `otp` | XOR with a continuous role-aware pad | 0 | yes |
 | `aesgcm` | AES-256-GCM, random 12-byte nonce per frame | 28 | yes |
 
-`--policy` selects the cipher; the default is `aesgcm`, on the one-shot stdio path as well as on authenticated sessions. `aesgcm` is the only CNSA 2.0 profile. `otp` and `plain` are not. The opcode byte is authenticated under `aesgcm`; under `plain` and `otp` it is cleartext. On the one-shot path an explicit `--policy otp` warns at startup: a static seed means the same keystream pad on every run against that seed, so the seed file is single-use per pad — derive a fresh seed per session with `burrow seed-source`.
+`--policy` selects the cipher; the default is `aesgcm`, on the one-shot stdio path as well as on authenticated sessions. `aesgcm` is the only CNSA 2.0 profile, and a partial one: it is the CNSA 2.0 key-establishment/symmetric profile only — the HMAC-SHA256 KDF/MAC and the Ed25519 identities are outside the CNSA 2.0 claim. `otp` and `plain` are not CNSA 2.0 at all. The opcode byte is authenticated under `aesgcm`; under `plain` and `otp` it is cleartext. On the one-shot path an explicit `--policy otp` warns at startup: a static seed means the same keystream pad on every run against that seed, so the seed file is single-use per pad — derive a fresh seed per session with `burrow seed-source`.
 
 `--mtu N` caps plaintext per frame. `0` means no explicit cap (`io.Copy` chunking). A positive value is validated against `MaxFrame` minus the cipher overhead.
 
@@ -275,18 +275,18 @@ Create the server identity once on the daemon host (the command is offline):
 burrow server-keygen --out /etc/burrow/server.key
 ```
 
-`--out` holds the 32-byte Ed25519 private seed (mode 0600, never printed). The public key is written next to it as `/etc/burrow/server.pub` (raw 32 bytes, mode 0644; override the path with `--public-key-file`). The SHA-384 fingerprint is printed to stderr as `server-key fingerprint=<hex>`; existing files are refused without `--force`.
+`--out` holds the 32-byte Ed25519 private seed (mode 0600, never printed). The public key is written next to it as `/etc/burrow/server.key.pub` (raw 32 bytes, mode 0644; override the path with `--public-key-file`). The SHA-384 fingerprint is printed to stderr as `server-key fingerprint=<hex>`; existing files are refused without `--force`.
 
 The daemon supplies the seed on every authenticated path: `serve --daemon` requires `--server-key-file /etc/burrow/server.key`, and `[Daemon].ServerKeyFile` is a required conf key. At startup the daemon logs `daemon server-key fingerprint=<hex>` once.
 
 Pin semantics on the client:
 
-- **Pinned** (`dial --server-key /etc/burrow/server.pub`, or `ServerKey` in the conf — required there, so the conf path is always pinned): the presented key must equal the pinned key and the signature must verify against it. A different key with a valid signature is still a mismatch: the client exits with `auth: server identity mismatch: pinned <fp>, presented <fp>` before the tunnel handshake. Every session logs `server identity=verified fingerprint=<hex>`. There is no TOFU and no known-hosts file.
+- **Pinned** (`dial --server-key /etc/burrow/server.key.pub`, or `ServerKey` in the conf — required there, so the conf path is always pinned): the presented key must equal the pinned key and the signature must verify against it. A different key with a valid signature is still a mismatch: the client exits with `auth: server identity mismatch: pinned <fp>, presented <fp>` before the tunnel handshake. Every session logs `server identity=verified fingerprint=<hex>`. There is no TOFU and no known-hosts file.
 - **Unpinned** (`dial --insecure-unpinned`): the client only checks that the signature is valid for the key *presented* — self-consistency. A MITM with its own identity key terminates the session and the client cannot tell. Each session logs `server identity=unpinned fingerprint=<hex>` so an operator can notice; that log line is the whole detection affordance, not an authentication guarantee.
 - **Required for every authenticated dial**: an unpinned authenticated dial — stdio or `--tun` — is refused at dial time — `burrow: an authenticated dial requires a pinned server identity: pass --server-key PATH, or --insecure-unpinned to dial without a pin`. The packet plane was the original reason (a stranger assigns the client's addresses and carries all of its traffic), but an unpinned stdio session is just as exposed: every byte goes to whoever answered. `--insecure-unpinned` opts out knowingly.
-- **Reconnect keeps the first pin**: within one client process the first session's server fingerprint is the pin for every later attempt. A reconnect attempt that presents a different fingerprint ends the client with `burrow: server identity changed between sessions: first session saw <fp>, this attempt presented <fp>` (exit 1) instead of tunnelling onto a different machine. With `--server-key` this can only fire on a key-file swap mid-run; with `--insecure-unpinned` it is the trust-on-first-use bound that pins an otherwise unpinned process.
+- **Reconnect keeps the first pin**: within one client process the first session's server fingerprint is the pin for every later attempt. A reconnect attempt that presents a different fingerprint ends the client with `burrow: server identity changed between sessions: first session saw <fp>, this attempt presented <fp>` (exit 1) instead of tunnelling onto a different machine. With `--server-key` the pin file is loaded once at the first session, so a pin-file swap mid-run cannot fire this check — it only fires when a reconnect attempt presents a different server fingerprint than the first session did. With `--insecure-unpinned` it is the trust-on-first-use bound that pins an otherwise unpinned process.
 
-To check a fingerprint out of band, compare the daemon's startup line `daemon server-key fingerprint=<hex>` with the pin file on the client — `sha384sum /etc/burrow/server.pub` prints the same hex, because the fingerprint is the SHA-384 of the raw 32-byte public key. A mismatch means the client pins a different key than the daemon serves.
+To check a fingerprint out of band, compare the daemon's startup line `daemon server-key fingerprint=<hex>` with the pin file on the client — `sha384sum /etc/burrow/server.key.pub` prints the same hex, because the fingerprint is the SHA-384 of the raw 32-byte public key. A mismatch means the client pins a different key than the daemon serves.
 
 Failed proofs fail closed with no session and no tunnel handshake: `auth: server closed before identity proof` (a daemon that predates server identity, or the client itself was rejected), `auth: server identity proof truncated (got <n> of 96 bytes)`, `auth: server identity signature invalid`.
 
@@ -294,7 +294,7 @@ Rotation is manual: generate a new pair with `server-keygen`, redeploy the daemo
 
 ### End-to-end example
 
-First create the server identity on the daemon host (once) and copy `/etc/burrow/server.pub` to the client:
+First create the server identity on the daemon host (once) and copy `/etc/burrow/server.key.pub` to the client:
 
 ```bash
 burrow server-keygen --out /etc/burrow/server.key
@@ -313,7 +313,7 @@ Client:
 ```bash
 ./burrow dial \
   --addr 127.0.0.1:9000 --policy aesgcm --client-id alice --identity-file alice.key \
-  --server-key /etc/burrow/server.pub
+  --server-key /etc/burrow/server.key.pub
 ```
 
 An unknown client ID, a bad signature, a tampered ciphertext, or a malformed field fails closed. The daemon keeps serving, and a rejected client does not consume a `--max-clients` slot. Session logs carry the session ID, client ID, method `mlkem-1024`, and the SHA-384 fingerprint of the ephemeral server key, plus one `server identity=...` line per session; they never carry the seed. The per-session evidence record adds `client_id`.
@@ -377,7 +377,7 @@ The server opens `burrow0`, binds the listener, and accepts clients. Configure `
 sudo ./burrow dial \
   --addr 203.0.113.10:9000 --policy aesgcm \
   --client-id alice --identity-file alice.key \
-  --server-key /etc/burrow/server.pub \
+  --server-key /etc/burrow/server.key.pub \
   --tun burrow0
 ```
 
@@ -456,7 +456,7 @@ Client:
 sudo ./burrow dial \
   --addr 203.0.113.10:9000 --policy aesgcm \
   --client-id alice --identity-file alice.key \
-  --server-key /etc/burrow/server.pub \
+  --server-key /etc/burrow/server.key.pub \
   --tun burrow0 \
   --up-cmd 'ip addr add 10.77.0.2/32 dev "$BURROW_TUN_NAME" && ip link set "$BURROW_TUN_NAME" up mtu 1420 && ip route add 10.77.0.1/32 dev "$BURROW_TUN_NAME"'
 ```
@@ -510,7 +510,7 @@ ClientID = alice
 IdentityFile = /etc/burrow/alice.key
 # Pinned server identity public key (from burrow server-keygen on the daemon);
 # required. A session whose server proof does not match this key fails closed.
-ServerKey = /etc/burrow/server.pub
+ServerKey = /etc/burrow/server.key.pub
 # Policy defaults to aesgcm; otp/plain warn at startup.
 # Lifecycle defaults match the dial flags.
 # Rekey = 15m
@@ -634,26 +634,32 @@ For a server conf the summary shows the v4 address only, and `Address6` appears 
 
 ### Running under systemd
 
-`up` stays in the foreground, so a unit is a plain `Type=exec` service. For recovery you have two mechanisms: `Restart=always` lets systemd restart the process — the supervision [Key rotation and liveness](#key-rotation-and-liveness) relies on when no reconnect budget is set — or the client recovers inside the process with a bounded budget, `up --reconnect <n>` or `[Tunnel] Reconnect` ([Bounded reconnect](#bounded-reconnect)). Either way the exit classes hold: a rekey failure, dead-tunnel detection, or a truncated transport — a peer that died without a clean close, logged as `state=truncated` — ends the client with a non-zero exit; a clean session end exits 0 and systemd leaves it down:
+`up` stays in the foreground, so a unit is a plain `Type=exec` service. For recovery you have two mechanisms: `Restart=on-failure` lets systemd restart the process — the supervision [Key rotation and liveness](#key-rotation-and-liveness) relies on when no reconnect budget is set — or the client recovers inside the process with a bounded budget, `up --reconnect <n>` or `[Tunnel] Reconnect` ([Bounded reconnect](#bounded-reconnect)). Either way the exit classes hold: a rekey failure, dead-tunnel detection, or a truncated transport — a peer that died without a clean close, logged as `state=truncated` — ends the client with a non-zero exit; a clean session end exits 0 and systemd leaves it down:
 
 ```ini
-# /etc/systemd/system/burrow-vpn.service
+# /etc/systemd/system/burrow@.service
 [Unit]
 Description=burrow VPN client
 After=network-online.target
 Wants=network-online.target
 
 [Service]
-ExecStart=/usr/local/bin/burrow up /etc/burrow/alice.conf
-ExecStopPost=/usr/local/bin/burrow down /etc/burrow/alice.conf
-Restart=always
+Type=exec
+ExecStart=/usr/local/bin/burrow up /etc/burrow/%i.conf
+ExecStopPost=/usr/local/bin/burrow down /etc/burrow/%i.conf
+Restart=on-failure
 RestartSec=5
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW
+DeviceAllow=/dev/net/tun rw
+ProtectSystem=strict
+ReadWritePaths=/run/burrow.sock /run/burrow.sock.lock
 
 [Install]
 WantedBy=multi-user.target
 ```
 
-`ExecStopPost` covers the `kill -9` case; on a normal stop the interface is already gone and `down` exits 0. The server unit is the same shape with `ExecStart=/usr/local/bin/burrow up /etc/burrow/server.conf`. With a reconnect budget in place — `ExecStart=/usr/local/bin/burrow up --reconnect 100 /etc/burrow/alice.conf`, or `Reconnect` in the conf — ordinary failures never reach systemd at all, and because the first dial is retried like any other failure, `up` can start before the daemon exists and simply connects when the daemon comes up; `Restart=always` then remains only as the outer net for budget exhaustion.
+`ExecStopPost` covers the `kill -9` case; on a normal stop the interface is already gone and `down` exits 0. The server unit is the same shape with `ExecStart=/usr/local/bin/burrow up /etc/burrow/server.conf` (a `burrow@server` template instance). With a reconnect budget in place — `ExecStart=/usr/local/bin/burrow up --reconnect 100 /etc/burrow/alice.conf`, or `Reconnect` in the conf — ordinary failures never reach systemd at all, and because the first dial is retried like any other failure, `up` can start before the daemon exists and simply connects when the daemon comes up; `Restart=on-failure` then remains only as the outer net for budget exhaustion. The unit is hardened: it carries no capabilities beyond `CAP_NET_ADMIN` and `CAP_NET_RAW`, forbids privilege escalation (`NoNewPrivileges=yes`), grants access only to `/dev/net/tun`, and makes the filesystem read-only except the status-socket state paths (`ReadWritePaths`), so a compromised client cannot write the conf, the binary, or the key ring.
 
 ### What up does NOT touch
 
@@ -901,7 +907,7 @@ A failing `status` exits 1, and its message arrives after burrow's usual `burrow
 Edit `/etc/burrow/clients.json` and send `SIGHUP` to the daemon. It re-reads the ring from the path it loaded at start (`--client-key-file`, or `[Daemon].ClientKeyFile` on the conf path). No restart.
 
 - **Retained-and-unchanged clients notice nothing.** A new connection authenticates against the new ring and takes its `tun_ip`/`tun6_ip` from it. Sessions of clients whose entry is *unchanged* keep the ring generation they authenticated with: they are never re-authenticated, never dropped, and a rekey on an old session still succeeds after the file changed around them.
-- **Revocation takes effect immediately.** The reload diffs the two ring generations by each session's authenticated **(id, key) pair**, not just the id: an id that vanished is force-closed with a line-end ` reason=key removed from ring`, and a retained id whose `public_key` was replaced — the stolen-device response — is force-closed with ` reason=key rotated`. Both log `state=evicted`, both release the session's `tun_ip`/`tun6_ip` claim when they close so the address can be reassigned on the next reload, and both end the client process clean (exit 0, the authenticated EOF frame, the same exit class as any peer-side close). The force-closes are **dispatched**, not serial: one victim parked behind a backpressured writer delays neither the next eviction nor the `SIGHUP` watcher.
+- **Revocation takes effect immediately.** The reload diffs the two ring generations by each session's authenticated **(id, key) pair**, not just the id: an id that vanished is force-closed with a line-end ` reason=key removed from ring`, a retained id whose `public_key` was replaced — the stolen-device response — is force-closed with ` reason=key rotated`, and a retained client whose `tun_ip`/`tun6_ip` moved in the new ring generation is force-closed with ` reason=assignment changed`. All three log `state=evicted`, all three release the session's `tun_ip`/`tun6_ip` claim when they close so the address can be reassigned on the next reload, and both end the client process clean (exit 0, the authenticated EOF frame, the same exit class as any peer-side close). The force-closes are **dispatched**, not serial: one victim parked behind a backpressured writer delays neither the next eviction nor the `SIGHUP` watcher.
 - **A session mid-handshake cannot slip through the swap.** Each session re-checks the live ring exactly once, immediately after it registers its eviction hook at auth success: a client that authenticated against the previous generation and is admitted only after the reload lands is refused or evicted on the spot, through the same primitive and with the same close line.
 - **A broken edit cannot kill the daemon.** Malformed JSON, a duplicate `tun_ip`/`tun6_ip`, an unreadable or missing file: the running ring stays in place, the daemon keeps serving and authenticating with it, and the failure is one log line. Fix the file and send `SIGHUP` again.
 - **Every daemon has a ring to reload.** Both daemon paths require their key ring at start (`--client-key-file`, `[Daemon].ClientKeyFile`), so `SIGHUP` always reloads; the old v1 no-ring skipped line is gone with the v1 daemon mode.
@@ -1088,12 +1094,12 @@ Both halves are required. A missing QKD or PQC half is an error; the source neve
   "key_fingerprint": "d0dc7aa8b6c94f1a2b3c4d5e6f708192a3b4c5d6e7f80912a3b4c5d6e7f80912",
   "consumed": true,
   "fallback_used": false,
-  "compliance_profile": "CNSA 2.0",
+  "compliance_profile": "CNSA 2.0 key-establishment/symmetric (partial: HMAC-SHA256 KDF/MAC, Ed25519)",
   "timestamp": "2026-11-16T22:00:00Z"
 }
 ```
 
-The record never carries seed material. `compliance_profile` is `CNSA 2.0` for `aesgcm`, `non-CNSA` for `otp`, and `none` for `plain`.
+The record never carries seed material. `compliance_profile` is `CNSA 2.0 key-establishment/symmetric (partial: HMAC-SHA256 KDF/MAC, Ed25519)` for `aesgcm`, `non-CNSA` for `otp`, and `none` for `plain`. The `aesgcm` value is deliberately qualified: the key establishment (ML-KEM-1024) and the symmetric cipher (AES-256-GCM) are CNSA 2.0, but the HMAC-SHA256 KDF/MAC and the Ed25519 identities are not, so the record never claims full CNSA 2.0.
 
 ## Timeouts
 
@@ -1108,7 +1114,7 @@ Zero disables a timeout. `--dial-timeout` bounds the pool attempt, not the sessi
 
 ## Security notes
 
-- `aesgcm` is the CNSA 2.0 profile. `otp` and `plain` are not.
+- `aesgcm` is the CNSA 2.0 key-establishment/symmetric profile, partial: the HMAC-SHA256 KDF/MAC and Ed25519 identities are outside the CNSA 2.0 claim. `otp` and `plain` are not CNSA 2.0.
 - A port pool defeats a one-port sniffer only. It is obscurity, not secrecy.
 - A live `Conn` never hops ports mid-session.
 - QKD keys are one per session and zeroized after the seed is derived.
@@ -1186,7 +1192,7 @@ it can bite you:
 - **Every authenticated `dial` now requires a pinned server identity.** A dial
   with `--client-id`/`--identity-file` and no `--server-key` is refused with
   `an authenticated dial requires a pinned server identity`. Fix the script by
-  pointing `--server-key` at the daemon's `server.pub`, or pass
+  pointing `--server-key` at the daemon's `server.key.pub`, or pass
   `--insecure-unpinned` where you deliberately accept an unauthenticated
   identity. The conf path already required `[Server].ServerKey` and is
   unchanged. Related: a `--reconnect` attempt that reaches a server with a
@@ -1235,7 +1241,7 @@ it can bite you:
 | `status: daemon sent an unreadable document` / `status: daemon response too large` | something other than a burrow daemon answered that path (a stray `socat`/`nc` listener, a recycled socket), or the answer passed the 4 MiB read cap |
 | `status socket path exists and is not a socket: <path>` at daemon startup | the configured path is an object burrow does not own — a regular file, a directory, a FIFO. Unlike a stale *socket* file it is never removed automatically. Clear the path, or point `--status-socket`/`[Daemon].StatusSocket` at another one |
 | `burrow: --daemon requires --auth-timeout > 0: a zero timeout removes the only bound on pre-auth handshakes (stdio serve/dial still allow 0)` | a daemon with no pre-auth timer lets a handshake flood sit forever. Give `--auth-timeout` a positive duration (the default is 10 s); `0` remains valid on the one-shot stdio paths |
-| `burrow: an authenticated dial requires a pinned server identity: pass --server-key PATH, or --insecure-unpinned to dial without a pin` | an unpinned authenticated dial lets anyone on the path pose as the server — assign your addresses, see all your traffic. Point `--server-key` at the daemon's `server.pub`, or pass `--insecure-unpinned` deliberately |
+| `burrow: an authenticated dial requires a pinned server identity: pass --server-key PATH, or --insecure-unpinned to dial without a pin` | an unpinned authenticated dial lets anyone on the path pose as the server — assign your addresses, see all your traffic. Point `--server-key` at the daemon's `server.key.pub`, or pass `--insecure-unpinned` deliberately |
 | `burrow: server identity changed between sessions: first session saw <fp>, this attempt presented <fp>` | a reconnect attempt reached a server with a different identity than the one the first session verified (key swapped on the endpoint, or an attacker on an `--insecure-unpinned` path). The client refuses to reconnect onto it; verify the endpoint's current fingerprint out of band, then restart |
 | `burrow: conf ...: mode ... owned by uid ..., writable outside root; refusing to run root hooks` | running as root, you are about to run `UpCmd`/`DownCmd` from a conf someone other than root could rewrite. Chown the conf to root and drop group/other write bits (or move the hooks), see [Running as root](#running-as-root-conf-and-secret-governance) |
 | `burrow: --reconnect requires an authenticated session` | `--reconnect` on a one-shot stdio `dial` (no `--client-id`/`--identity-file`): there is no authenticated session to reconnect. Add the auth flags or drop the flag — the legacy stdio path never reconnects |
