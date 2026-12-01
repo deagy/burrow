@@ -152,11 +152,14 @@ func newDownCommand(stderr io.Writer) *cobra.Command {
 	return &cobra.Command{
 		Use:   "down CONF",
 		Short: "Tear down the interface of a burrow conf",
-		Long: `down reads the conf file and runs exactly one command: ip link set <tun> down,
-where <tun> is the conf's [Interface].Tun. It is idempotent by construction: a
+		Long: `down reads the conf file and runs ip link set <tun> down (where <tun> is the
+conf's [Interface].Tun), then deletes the non-TUN routes the conf's up can
+install: the per-session endpoint pin and the retained gap exception and
+blackhole halves at the gap metric. It is idempotent by construction: a
 missing interface (burrow owns the TUN fd, and closing it destroyed the device
-with its addresses and routes when the process ended) logs a notice and still
-exits 0. down runs no other commands and never contacts the daemon.`,
+with its addresses and routes when the process ended) or an absent route logs
+a notice and still exits 0. down runs no other commands and never contacts
+the daemon.`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return runDown(args[0], stderr, newExecRunner(stderr))
@@ -269,6 +272,12 @@ func runUp(ctx context.Context, stdin io.Reader, path string, dryRun bool, rc re
 				return refusal
 			}
 		}
+		// SIGHUP joins the client cancel set (R4-5/D3): a dropped terminal or
+		// SSH session must drain and tear down like a SIGINT, not take Go's
+		// default disposition and strand the non-TUN routes. The daemon
+		// ([Daemon] conf) keeps SIGHUP=reload and is not wrapped.
+		ctx, stop := withClientSIGHUP(ctx)
+		defer stop()
 		return upClient(ctx, cc, stdout, stderr, run, openTunDevice, nil, dryRun)
 	case confModeServer:
 		// --reconnect is a client flag. An up run on a [Daemon] conf
@@ -335,9 +344,13 @@ func undoTeardown(stderr io.Writer, walk *undoStack, retErr *error) {
 }
 
 // runDown parses either conf shape, requires [Interface].Tun, and runs the
-// single idempotent teardown command through the runner. A failure naming a
-// missing device logs the not-present notice; any other ip failure says so
-// explicitly. The exit status is 0 in every case, per the down contract.
+// idempotent teardown through the runner: the link down, then the deletions of
+// every non-TUN route the conf can make `up` own (see downClientRoutes). A
+// failure naming a missing device logs the not-present notice; any other ip
+// failure says so explicitly. The exit status is 0 in every case, per the down
+// contract: down is what a unit's ExecStopPost runs after a kill -9, and a
+// teardown that exits non-zero on an already-clean host teaches the supervisor
+// to ignore it.
 func runDown(path string, stderr io.Writer, run netconfRunner) error {
 	mode, err := confModeOf(path)
 	if err != nil {
@@ -354,7 +367,134 @@ func runDown(path string, stderr io.Writer, run netconfRunner) error {
 			_, _ = fmt.Fprintf(stderr, "down: ip link set %s down failed: %v\n", tunName, err)
 		}
 	}
+	// The routes outside the device go last: they are the ones a process death
+	// strands, and the link-down above never touches them. A [Daemon] conf
+	// installs no non-TUN route, so the server path stays one command.
+	if mode != confModeClient {
+		return nil
+	}
+	cmds, note := downClientRoutes(path)
+	if note != "" {
+		_, _ = fmt.Fprintf(stderr, "down: %s\n", note)
+	}
+	for _, c := range cmds {
+		if err := run.apply(c); err != nil {
+			if routeNotPresent(err) {
+				continue
+			}
+			_, _ = fmt.Fprintf(stderr, "down: %s failed: %v\n", shlexJoin(c), err)
+		}
+	}
 	return nil
+}
+
+// downEndpointResolveTimeout bounds the DNS lookup `down` runs to name a DNS
+// endpoint's pinned legs. It is short on purpose: down is a teardown path, and
+// an unanswering resolver is exactly the state a stranded blackhole leaves
+// behind, so a hung down is worse than an incomplete one.
+const downEndpointResolveTimeout = 5 * time.Second
+
+// downClientRoutes derives from the conf alone every route `up` can install
+// OUTSIDE the TUN device: the per-session endpoint pin (metric 0, on the
+// physical egress), the retained gap exception for the endpoint at the gap
+// metric, and the retained gap blackhole halves for the conf's protected
+// prefixes. None of them lives on the TUN, so none of them dies with it: a
+// SIGKILL, the OOM killer, or a panic strands them, and every later `up` then
+// failed its first route apply with EEXIST while the host stayed blackholed.
+// Deleting them here is what makes `down` the documented kill -9 recovery.
+//
+// The deletions deliberately carry no `via`/`dev`: down cannot know the egress
+// the pin was installed through, and the kernel matches a route delete on
+// prefix and priority alone, so the bare form removes whatever shape `up`
+// wrote. The pin delete carries no metric either — priority 0 is the kernel's
+// wildcard — which is why it goes FIRST, ahead of the explicit-metric exception
+// delete: the wildcard removes the lowest-priority match (the metric-0 pin),
+// and the metric-9100 delete then takes the exception. Reversing the two would
+// let the wildcard delete the exception and leave the pin behind.
+//
+// A DNS endpoint is resolved to name the legs `up` pinned (every leg the deny
+// set would swallow, the same set the gap guard pins); a resolution failure is
+// returned as note and costs only the endpoint routes — the prefix denies are
+// conf-derived and still get deleted.
+func downClientRoutes(path string) (cmds [][]string, note string) {
+	cc, err := LoadClientConf(path)
+	if err != nil {
+		return nil, fmt.Sprintf("route cleanup skipped, conf unreadable: %v", err)
+	}
+	// The same endpoint-name derivation upClient hands the retained coverage,
+	// with the port stripped before anything resolves it (the host:port form is
+	// not a resolvable name).
+	host := cc.endpoint.host
+	if host == "" {
+		host = cc.endpoint.addr
+	}
+	if h, _, perr := net.SplitHostPort(host); perr == nil {
+		host = h
+	}
+	if host != "" {
+		addrs, aerr := downEndpointAddrs(host)
+		if aerr != nil {
+			note = fmt.Sprintf("endpoint %q unresolved: %v; endpoint routes not cleared", host, aerr)
+		}
+		for _, a := range addrs {
+			pin := []string{"ip", "route", "del", a.String() + "/32"}
+			if a.Is6() {
+				pin = []string{"ip", "-6", "route", "del", a.String() + "/128"}
+			}
+			cmds = append(cmds, pin)
+			cmds = append(cmds, append(append([]string{}, pin...), "metric", gapDenyMetric))
+		}
+	}
+	for _, p := range expandGapCoverage(cc.allowedIPs, cc.allowedIPs6) {
+		deny := []string{"ip", "route", "del", "blackhole", p.String(), "metric", gapDenyMetric}
+		if p.Addr().Is6() {
+			deny = []string{"ip", "-6", "route", "del", "blackhole", p.String(), "metric", gapDenyMetric}
+		}
+		cmds = append(cmds, deny)
+	}
+	return cmds, note
+}
+
+// downEndpointAddrs names the addresses the conf's endpoint pins were installed
+// for: the literal itself when the conf holds an address, every leg the
+// resolver returns otherwise.
+func downEndpointAddrs(host string) ([]netip.Addr, error) {
+	if a, err := netip.ParseAddr(host); err == nil {
+		return []netip.Addr{a.Unmap()}, nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), downEndpointResolveTimeout)
+	defer cancel()
+	ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+	if err != nil {
+		return nil, err
+	}
+	var out []netip.Addr
+	for _, ip := range ips {
+		if a, ok := netip.AddrFromSlice(ip.IP); ok {
+			out = append(out, a.Unmap())
+		}
+	}
+	if len(out) == 0 {
+		return nil, errors.New("resolved to no address")
+	}
+	return out, nil
+}
+
+// routeNotPresent is the down-cleanup benign class: the kernel saying no route
+// matched the delete (ESRCH, "No such process") or the device a route named
+// being gone already (the linkNotPresent class — the routes died with the
+// interface, which is the goal state). Both mean the host is already where down
+// wanted it, and the normal case — a clean `up` exit that undid its own routes,
+// then `down` — hits it on every command. Every other failure (EPERM, a
+// rejected argument, a missing ip binary) names work the operator still owes
+// and is printed.
+//
+// This is deliberately WIDER than undoFailureBenign, which keeps "No such
+// process" a real failure: an undo walk that finds its own route already gone
+// lost something it installed, while down is a reconciliation of a table it
+// never owned in this process.
+func routeNotPresent(err error) bool {
+	return linkNotPresent(err) || strings.Contains(err.Error(), "No such process")
 }
 
 // linkNotPresent reports whether an `ip link set` failure is the kernel
@@ -754,7 +894,7 @@ func gapDenyCmd(p netip.Prefix) netcmd {
 	if p.Addr().Is6() {
 		args = append(args, "-6")
 	}
-	add := append(append([]string{}, args...), "route", "add", "blackhole", p.String(), "metric", gapDenyMetric)
+	add := append(append([]string{}, args...), "route", "replace", "blackhole", p.String(), "metric", gapDenyMetric)
 	del := append(append([]string{}, args...), "route", "del", "blackhole", p.String(), "metric", gapDenyMetric)
 	return netcmd{apply: add, undo: del}
 }
@@ -828,10 +968,10 @@ func (g *gapGuard) pinEndpoint(ctx context.Context, addr netip.Addr) error {
 			return rerr
 		}
 	}
-	add := []string{"ip", "route", "add", addr.String() + bits}
+	add := []string{"ip", "route", "replace", addr.String() + bits}
 	del := []string{"ip", "route", "del", addr.String() + bits}
 	if six {
-		add = []string{"ip", "-6", "route", "add", addr.String() + bits}
+		add = []string{"ip", "-6", "route", "replace", addr.String() + bits}
 		del = []string{"ip", "-6", "route", "del", addr.String() + bits}
 	}
 	if egress.via != "" {
@@ -1309,7 +1449,7 @@ func upClientSession(loop *reconnectLoop, ctx context.Context, cc *clientConf, e
 		// Reproduce the kernel's next hop when the endpoint is
 		// off-link; without the via the /32 lands as on-link and the
 		// transport loses its route out of the tunnel.
-		apply := []string{"ip", "route", "add", guard4 + "/32"}
+		apply := []string{"ip", "route", "replace", guard4 + "/32"}
 		undo := []string{"ip", "route", "del", guard4 + "/32"}
 		if egress.via != "" {
 			apply = append(apply, "via", egress.via)
@@ -1409,7 +1549,7 @@ func upClientSession(loop *reconnectLoop, ctx context.Context, cc *clientConf, e
 					return nil, rerr
 				}
 			}
-			apply := []string{"ip", "-6", "route", "add", guard6 + "/128"}
+			apply := []string{"ip", "-6", "route", "replace", guard6 + "/128"}
 			undo := []string{"ip", "-6", "route", "del", guard6 + "/128"}
 			if egress6.via != "" {
 				apply = append(apply, "via", egress6.via)

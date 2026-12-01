@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -11,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -701,5 +703,142 @@ func TestUpRootGapCoverageAndSelection(t *testing.T) {
 	}
 	if _, err := rootAddrShow(t, cliName); err == nil {
 		t.Errorf("client interface %s survived the loop end", cliName)
+	}
+}
+
+// TestUpRootKill9DownUpConverges is the kill-9 convergence proof (AA-A
+// step 2, D3): a hard-killed client strands the non-TUN routes it installed
+// (the per-session endpoint pin on the physical egress survives the device
+// death untouched), `burrow down` deletes them, and the second `up` then
+// converges against a clean host. The client is run as a real subprocess so
+// its death is a real SIGKILL, not a in-process cancel — the case exec
+// site-file exists for.
+//
+// The two phases:
+//
+// (1) Start the daemon in-process, run the client as a real subprocess, wait
+//
+//	for the tunnel to own the default, then SIGKILL the client.
+//
+// (2) Assert the endpoint pin survives the kill-9, then run `burrow down`
+//
+//	and the pin is gone, then a second `up` must install and use the
+//	tunnel — the convergence.
+func TestUpRootKill9DownUpConverges(t *testing.T) {
+	requireRootAxis(t)
+	probe, err := tun.Open("burrow-q-conv-probe")
+	if err != nil {
+		skipOrFatalOnOpenFailure(t, "root probe tun.Open burrow-q-conv-probe", err)
+	}
+	_ = probe.Close()
+
+	const (
+		srvName = "burrow-q-conv-s"
+		cliName = "burrow-q-conv-c"
+		srvCIDR = "10.78.0.1/24"
+		cliIP   = "10.78.0.2"
+	)
+
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	clients := filepath.Join(dir, "clients.json")
+	writeTunClients(t, clients, []testIdentity{alice}, []string{cliIP})
+	sk := makeTestServerKey(t, dir)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	// New base for the new root-suite: 23500.
+	addr := reserveAddr(t, 23500)
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		t.Fatalf("split endpoint %q: %v", addr, err)
+	}
+
+	// Phase 1: the daemon runs in-process.
+	dctx, daemonCancel := context.WithCancel(ctx)
+	srvConf := writeRootServerConf(t, dir, srvName, addr, srvCIDR, clients, sk.seedPath)
+	srvOut := &safeBuffer{}
+	srvDone := make(chan error, 1)
+	go func() {
+		srvDone <- upServer(dctx, strings.NewReader(""), mustLoadServer(t, srvConf), io.Discard, srvOut, newExecRunner(srvOut), openTunDevice, false)
+	}()
+	waitFor(t, 5*time.Second, "the daemon serving line", func() bool {
+		return strings.Contains(srvOut.String(), "daemon serving on "+addr+" [tcp]")
+	})
+
+	// Phase 1: the client is a real subprocess, killed with SIGKILL.
+	bin := buildBurrowBinary(t)
+	cliConf := writeRootClientConf(t, dir, cliName, addr, alice.seedPath, sk.pubPath, "AllowedIPs = 0.0.0.0/0")
+
+	cmd := exec.Command(bin, "up", cliConf)
+	var firstErr bytes.Buffer
+	cmd.Stdout = io.Discard
+	cmd.Stderr = &firstErr
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start first client: %v", err)
+	}
+	waitFor(t, 15*time.Second, "the tunnel owning the default", func() bool {
+		out, err := rootIP(t, "-4", "route", "get", "8.8.8.8")
+		return err == nil && strings.Contains(out, "dev "+cliName)
+	})
+	if err := cmd.Process.Kill(); err != nil {
+		t.Fatalf("SIGKILL: %v", err)
+	}
+	_, _ = cmd.Process.Wait()
+
+	// The device dies with the process; the endpoint pin does NOT (it lives
+	// on the physical egress the tunnel bypassed).
+	waitFor(t, 10*time.Second, "the destroyed client device", func() bool {
+		_, err := rootAddrShow(t, cliName)
+		return err != nil
+	})
+	out, err := rootIP(t, "-4", "route", "show")
+	if err != nil {
+		t.Fatalf("route show: %v", err)
+	}
+	if !strings.Contains(out, host+"/32") {
+		t.Fatalf("endpoint pin stranded after SIGKILL is missing:\n%s", out)
+	}
+
+	// Phase 2: down deletes the stranded pin; the second up must converge.
+	down := exec.Command(bin, "down", cliConf)
+	var downErr bytes.Buffer
+	down.Stderr = &downErr
+	if err := down.Run(); err != nil {
+		t.Fatalf("down: %v\n%s", err, downErr.String())
+	}
+	out, err = rootIP(t, "-4", "route", "show")
+	if err != nil {
+		t.Fatalf("route show after down: %v", err)
+	}
+	if strings.Contains(out, host+"/32") {
+		t.Errorf("endpoint pin survived down:\n%s", out)
+	}
+
+	second := exec.Command(bin, "up", cliConf)
+	var secondErr bytes.Buffer
+	second.Stdout = io.Discard
+	second.Stderr = &secondErr
+	if err := second.Start(); err != nil {
+		t.Fatalf("start second client: %v", err)
+	}
+	waitFor(t, 15*time.Second, "the second tunnel owning the default", func() bool {
+		out, err := rootIP(t, "-4", "route", "get", "8.8.8.8")
+		return err == nil && strings.Contains(out, "dev "+cliName)
+	})
+	// Clean end via SIGINT — the convergence proof is the tunnel coming back,
+	// so the exit code here is not pinned.
+	_ = second.Process.Signal(syscall.SIGINT)
+	done := make(chan error, 1)
+	go func() { done <- second.Wait() }()
+	select {
+	case <-done:
+	case <-time.After(15 * time.Second):
+		_ = second.Process.Kill()
+		t.Fatalf("second client did not exit on SIGINT\noutput:\n%s", secondErr.String())
+	}
+	daemonCancel()
+	if err := waitDaemonExit(t, srvDone); err != nil {
+		t.Fatalf("daemon exit: %v", err)
 	}
 }
