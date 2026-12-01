@@ -109,6 +109,7 @@ func runRootGapRepinScenario(t *testing.T) {
 		// a next hop.
 		endpoint = "192.0.2.30"
 	)
+	mustNetCmd(t, "link", "set", "lo", "up")
 	mustNetCmd(t, "link", "add", gwDev, "type", "veth", "peer", "name", epDev)
 	mustNetCmd(t, "addr", "add", gwAddr, "dev", gwDev)
 	mustNetCmd(t, "link", "set", gwDev, "up")

@@ -321,7 +321,37 @@ func TestRootDaemonAuditEndToEnd(t *testing.T) {
 		}
 	})
 
-	t.Run("readable-but-tight anchor warns and serves", func(t *testing.T) {
+	t.Run("readable-but-tight public anchor warns and serves", func(t *testing.T) {
+		if err := os.Chmod(clients, 0o640); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(clients, 0o600) })
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		addr := reserveAddr(t, opsIdentityPortBase)
+		stderr := &safeBuffer{}
+		done := startAuthDaemonStdin(t, ctx, addr, clients, []string{"--server-key-file", sk.seedPath},
+			strings.NewReader(""), &safeBuffer{}, stderr)
+		warn := "trust anchor " + clients + ": mode 0640 is looser than 0600"
+		warnDeadline := time.Now().Add(5 * time.Second)
+		for !strings.Contains(stderr.String(), warn) {
+			if time.Now().After(warnDeadline) {
+				t.Fatalf("no %q warning in daemon stderr:\n%s", warn, stderr.String())
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		if !strings.Contains(stderr.String(), "daemon serving") {
+			t.Errorf("the warning blocked serving:\n%s", stderr.String())
+		}
+		cancel()
+		if err := waitDaemonExit(t, done); err != nil {
+			t.Fatalf("daemon exit: %v", err)
+		}
+	})
+
+	t.Run("readable-but-tight private seed refuses", func(t *testing.T) {
+		// The server seed is a private anchor: group-readable is a refusal,
+		// not a warning — the warn-only class is public anchors only.
 		if err := os.Chmod(sk.seedPath, 0o640); err != nil {
 			t.Fatal(err)
 		}
@@ -330,17 +360,11 @@ func TestRootDaemonAuditEndToEnd(t *testing.T) {
 		defer cancel()
 		addr := reserveAddr(t, opsIdentityPortBase)
 		stderr := &safeBuffer{}
-		done := startAuthDaemonStdin(t, ctx, addr, clients, []string{"--server-key-file", sk.seedPath},
+		err := runContext(ctx, []string{"serve", "--daemon", "--addr", addr,
+			"--client-key-file", clients, "--server-key-file", sk.seedPath},
 			strings.NewReader(""), &safeBuffer{}, stderr)
-		waitFor(t, 5*time.Second, "the 0600 warning", func() bool {
-			return strings.Contains(stderr.String(), "trust anchor "+sk.seedPath+": mode 0640 is looser than 0600")
-		})
-		if !strings.Contains(stderr.String(), "daemon serving") {
-			t.Errorf("the warning blocked serving:\n%s", stderr.String())
-		}
-		cancel()
-		if err := waitDaemonExit(t, done); err != nil {
-			t.Fatalf("daemon exit: %v", err)
+		if err == nil || !strings.Contains(err.Error(), "private seed "+sk.seedPath) {
+			t.Fatalf("serve err = %v, want the private-seed refusal", err)
 		}
 	})
 }
@@ -387,10 +411,18 @@ func TestUpServerAuditsServerKeyFile(t *testing.T) {
 	go func() {
 		done <- runUp(ctx, strings.NewReader(""), confPath, false, reconnectFlag{}, io.Discard, stderr)
 	}()
-	// The audit runs before the TUN opens; the run then fails at the device
-	// open (no real TUN in the test), which is fine — the audited paths are
-	// what this test pins. Wait for the run to return, then assert.
-	_ = waitDaemonExit(t, done)
+	// The audit runs before the TUN opens. Unprivileged the run then fails
+	// at the device open; under root the device opens and the server keeps
+	// serving, so the run is bounded by cancellation either way — the
+	// audited paths are what this test pins.
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+	}
+	cancel()
+	if err := waitDaemonExit(t, done); err != nil {
+		t.Fatalf("the daemon did not exit: %v", err)
+	}
 	if strings.Join(*seedCalls, ",") != sk.seedPath {
 		t.Errorf("private-seed audited paths = %v, want [%s]", *seedCalls, sk.seedPath)
 	}

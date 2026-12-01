@@ -726,9 +726,9 @@ func TestUpRootGapCoverageAndSelection(t *testing.T) {
 //	tunnel — the convergence.
 func TestUpRootKill9DownUpConverges(t *testing.T) {
 	requireRootAxis(t)
-	probe, err := tun.Open("burrow-q-conv-probe")
+	probe, err := tun.Open("burrow-q-convp")
 	if err != nil {
-		skipOrFatalOnOpenFailure(t, "root probe tun.Open burrow-q-conv-probe", err)
+		skipOrFatalOnOpenFailure(t, "root probe tun.Open burrow-q-convp", err)
 	}
 	_ = probe.Close()
 
@@ -768,7 +768,7 @@ func TestUpRootKill9DownUpConverges(t *testing.T) {
 
 	// Phase 1: the client is a real subprocess, killed with SIGKILL.
 	bin := buildBurrowBinary(t)
-	cliConf := writeRootClientConf(t, dir, cliName, addr, alice.seedPath, sk.pubPath, "AllowedIPs = 0.0.0.0/0")
+	cliConf := writeRootGapClientConf(t, dir, cliName, addr, alice.seedPath, sk.pubPath, "AllowedIPs = 0.0.0.0/0")
 
 	cmd := exec.Command(bin, "up", cliConf)
 	var firstErr bytes.Buffer
@@ -796,7 +796,18 @@ func TestUpRootKill9DownUpConverges(t *testing.T) {
 	if err != nil {
 		t.Fatalf("route show: %v", err)
 	}
-	if !strings.Contains(out, host+"/32") {
+	// A host route to a local address renders without its /32 (the kernel
+	// moves it to the local table), so the pin is identified line-wise by
+	// the endpoint address and the gap metric, not by prefix syntax.
+	pinHeld := func(routes string) bool {
+		for _, line := range strings.Split(routes, "\n") {
+			if strings.Contains(line, host) && strings.Contains(line, "metric "+gapDenyMetric) {
+				return true
+			}
+		}
+		return false
+	}
+	if !pinHeld(out) {
 		t.Fatalf("endpoint pin stranded after SIGKILL is missing:\n%s", out)
 	}
 
@@ -811,7 +822,7 @@ func TestUpRootKill9DownUpConverges(t *testing.T) {
 	if err != nil {
 		t.Fatalf("route show after down: %v", err)
 	}
-	if strings.Contains(out, host+"/32") {
+	if pinHeld(out) {
 		t.Errorf("endpoint pin survived down:\n%s", out)
 	}
 
