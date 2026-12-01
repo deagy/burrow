@@ -446,3 +446,58 @@ func TestForwardClientReturnsCloseError(t *testing.T) {
 		t.Fatalf("ForwardClient error = %v, want it to carry the close failure", err)
 	}
 }
+
+// TestForwardClientCancelDuringWritePacket pins the clean-stop rule for a
+// pump parked inside a stream write: a SIGTERM that lands while the pump is
+// blocked in WritePacket must exit 0, not 1. The watchdog closes the stream
+// precisely so a pump parked in a write can return; the write error it answers
+// with is this process's own teardown, so the pump returns nil.
+//
+// Mutation: drop the ctx.Err() check after WritePacket → the pump returns the
+// write error instead of nil, and the session exits 1 on a clean stop.
+func TestForwardClientCancelDuringWritePacket(t *testing.T) {
+	tun := newFakeTUN()
+	r, w := net.Pipe()
+	defer func() { _ = w.Close() }()
+	st := NewStream(r)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- pumpTUNToStream(ctx, tun, st) }()
+
+	// Inject a packet; the pump reads it and calls WritePacket, which blocks
+	// on the pipe (no reader).
+	tun.inject(mkPkt(mustIP("8.8.8.8")))
+
+	// Park the pump inside WritePacket: a reader that reads one byte then
+	// blocks proves the pump is parked in the pipe write.
+	readStarted := make(chan struct{})
+	releaseReader := make(chan struct{})
+	go func() {
+		buf := make([]byte, 1)
+		_, _ = w.Read(buf) // reads the first byte of the frame
+		close(readStarted)
+		<-releaseReader // block until the test releases us
+	}()
+
+	// Wait for the pump to enter WritePacket (the reader read a byte).
+	select {
+	case <-readStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("pump never entered WritePacket")
+	}
+
+	// Cancel the context, then close the peer: the pipe write fails.
+	cancel()
+	_ = w.Close()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("pump end after cancellation = %v, want nil: a clean stop must not exit 1", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("pumpTUNToStream did not return")
+	}
+	close(releaseReader)
+}

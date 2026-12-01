@@ -7,12 +7,16 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
+	"os/exec"
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/deagy/burrow/pkg/packet"
+	"github.com/deagy/burrow/pkg/tun"
 	"github.com/deagy/burrow/pkg/tunnel"
 )
 
@@ -127,6 +131,23 @@ func TestSessionEndClassificationMatrix(t *testing.T) {
 			ferr: fmt.Errorf("packet: tun write: %w", syscall.ENOSPC), wantErr: true, state: "",
 			wantText: []string{"packet: tun write: no space left on device"}, wantReason: "local-failure", wantRetry: true,
 		},
+		// EBADFD/ENODEV from the device read: the kernel removed the interface
+		// under a running session. The producer chain (pumpTUNToStream) is
+		// deviceFailure(errno); this row feeds that exact shape to the classifier
+		// and asserts it surfaces as state=device-failure, not local-failure.
+		// Mutation: drop the ErrDeviceFailure branch in clientSessionEnd →
+		// these rows classify as local-failure (red). The producer half is the
+		// rooted test below (TestRootedIPLinkDelUnderForwardClient).
+		{
+			name: "kernel removed the interface (EBADFD)",
+			ferr: fmt.Errorf("%w: %w", packet.ErrDeviceFailure, syscall.EBADFD), wantErr: true, state: "client=alice state=device-failure\n",
+			wantText: []string{"state=device-failure", "file descriptor in bad state"}, wantReason: "device-failure", wantRetry: true,
+		},
+		{
+			name: "kernel removed the interface (ENODEV)",
+			ferr: fmt.Errorf("%w: %w", packet.ErrDeviceFailure, syscall.ENODEV), wantErr: true, state: "client=alice state=device-failure\n",
+			wantText: []string{"state=device-failure", "no such device"}, wantReason: "device-failure", wantRetry: true,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			stderr := &safeBuffer{}
@@ -193,5 +214,59 @@ func TestServerPlaneWriteDeathExitClass(t *testing.T) {
 				t.Errorf("daemon exit cause = %v, want %v (non-zero exit)", err, death)
 			}
 		})
+	}
+}
+
+// TestRootedIPLinkDelUnderForwardClient is the rooted half of the EBADFD row:
+// a real TUN device, a real ForwardClient pumping it, and the kernel removing
+// the interface under the running session. The pump must classify the kernel's
+// answer as ErrDeviceFailure — the same class the server side already
+// recognizes — not as a local-failure or a clean end.
+//
+// Mutation: drop the EBADFD/ENODEV branch in pumpTUNToStream → the pump
+// returns the raw errno, ForwardClient wraps it, and the error is NOT
+// ErrDeviceFailure (it classifies as local-failure).
+//
+// Gated on root (CAP_NET_ADMIN): the tun.Open probe runs through
+// skipOrFatalOnOpenFailure, which skips on EPERM/EACCES/ENOENT and fails when
+// the process is root and the device was still refused.
+func TestRootedIPLinkDelUnderForwardClient(t *testing.T) {
+	probe, err := tun.Open("burrow-aa-probe")
+	if err != nil {
+		skipOrFatalOnOpenFailure(t, "root probe tun.Open burrow-aa-probe", err)
+	}
+	_ = probe.Close()
+
+	dev, err := tun.Open("burrow-aa-del")
+	if err != nil {
+		skipOrFatalOnOpenFailure(t, "tun.Open burrow-aa-del", err)
+	}
+	defer func() { _ = dev.Close() }()
+
+	r, w := net.Pipe()
+	defer func() { _ = w.Close() }()
+	st := packet.NewStream(r)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- packet.ForwardClient(ctx, dev, st) }()
+
+	// Delete the link under the running forwarder.
+	cmd := exec.Command("ip", "link", "del", "burrow-aa-del")
+	var out, errb strings.Builder
+	cmd.Stdout = &out
+	cmd.Stderr = &errb
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("ip link del burrow-aa-del: %v\n%s", err, errb.String())
+	}
+
+	select {
+	case err := <-done:
+		if !errors.Is(err, packet.ErrDeviceFailure) {
+			t.Fatalf("ForwardClient error = %v, want ErrDeviceFailure: the kernel removed the interface under a running session", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("ForwardClient did not return after ip link del")
 	}
 }
