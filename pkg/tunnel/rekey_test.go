@@ -129,7 +129,6 @@ type rawFrame struct {
 
 func (f rawFrame) op() byte { return f.hdr[8] }
 
-
 // frameSink reassembles raw bytes into frames and hands them to test
 // goroutines in wire order.
 type frameSink struct {

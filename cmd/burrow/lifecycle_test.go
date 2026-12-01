@@ -37,4 +37,3 @@ func TestStartClientLifecycleWiresVolumeRekeyLimit(t *testing.T) {
 		t.Fatalf("VolumeRekeyLimit = %d, want rekeyFrameLimit (%d)", got, rekeyFrameLimit)
 	}
 }
-

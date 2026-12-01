@@ -18,7 +18,7 @@ import (
 type injectedFrameTransport struct {
 	mu      sync.Mutex
 	inbound bytes.Buffer
-	out bytes.Buffer
+	out     bytes.Buffer
 	closed  bool
 }
 
@@ -159,10 +159,7 @@ func TestSameDirectionPingReplayKills(t *testing.T) {
 	// Wait until the pong is on the wire (the ping was dispatched and
 	// answered), then replay the SAME bytes at position 1.
 	waitPong := time.After(3 * time.Second)
-	for {
-		if len(rt.written()) > 0 {
-			break
-		}
+	for len(rt.written()) == 0 {
 		select {
 		case rerr := <-readRes:
 			t.Fatalf("first read returned %v (session must stay alive across one legitimate ping)", rerr)

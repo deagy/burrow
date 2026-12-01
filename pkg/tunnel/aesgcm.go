@@ -135,7 +135,6 @@ func (c *aesGCMCipher) openSeq(ct, hdr []byte) ([]byte, error) {
 	return pt, nil
 }
 
-
 // NewAESGCM constructs the aesgcm policy with the client role, sealing the c2s
 // direction and opening the s2c direction.
 func NewAESGCM(seed []byte) (Cipher, error) {
