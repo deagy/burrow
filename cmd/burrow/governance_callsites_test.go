@@ -417,11 +417,16 @@ func TestUpServerAuditsServerKeyFile(t *testing.T) {
 	// audited paths are what this test pins.
 	select {
 	case <-done:
+		// Ended on its own (unprivileged: the device open fails the run).
 	case <-time.After(2 * time.Second):
-	}
-	cancel()
-	if err := waitDaemonExit(t, done); err != nil {
-		t.Fatalf("the daemon did not exit: %v", err)
+		// Rooted: the device opened and the server keeps serving; bound
+		// the run with cancellation.
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(15 * time.Second):
+			t.Fatal("the run did not exit after cancellation")
+		}
 	}
 	if strings.Join(*seedCalls, ",") != sk.seedPath {
 		t.Errorf("private-seed audited paths = %v, want [%s]", *seedCalls, sk.seedPath)
