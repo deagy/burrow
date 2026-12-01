@@ -8,6 +8,7 @@ import (
 	"net/netip"
 	"sync"
 	"sync/atomic"
+	"syscall"
 )
 
 // ParseIPv4Dest extracts the destination IPv4 address from an IPv4 packet's
@@ -214,6 +215,13 @@ func pumpTUNToStream(ctx context.Context, tunRW io.ReadWriter, st *Stream) error
 			if err == io.EOF {
 				return deviceFailure(io.EOF)
 			}
+			// A kernel that removed the interface under a running session
+			// answers the read with EBADFD (tun_chr_read_iter: !tun → -EBADFD)
+			// or ENODEV; both are this side's device dying, not a transient
+			// read error. Match the server side's device-death classification.
+			if errors.Is(err, syscall.EBADFD) || errors.Is(err, syscall.ENODEV) {
+				return deviceFailure(err)
+			}
 			return err
 		}
 		if n == 0 {
@@ -225,6 +233,12 @@ func pumpTUNToStream(ctx context.Context, tunRW io.ReadWriter, st *Stream) error
 			if errors.Is(err, ErrTooLarge) {
 				// Counted drop: the stream tracks its own oversized count.
 				continue
+			}
+			// A write error after cancellation is this process's own teardown
+			// (the watchdog closes the stream precisely so a pump parked in a
+			// write can return), so it stays clean — mirrors the post-Read rule.
+			if ctx.Err() != nil {
+				return nil
 			}
 			return err
 		}

@@ -1211,7 +1211,10 @@ func (r *daemonRunner) handlerAuth(nc net.Conn) error {
 		r.logf("session=%s client=%s policy=%s auth=mlkem-1024 fingerprint=%s state=%s rekeys=%d duration=%ds%s\n",
 			id, sess.ClientID, r.policy, sess.ServerKeyFingerprint, state, c.KeyEpoch(), int64(time.Since(started).Seconds()), evictField(evict))
 	}
-	return err
+	// D6: the pinned close line is the one per-session contract on both planes;
+	// the handler has already reported the end, so the serve loop must not
+	// double-report it as a raw session failure.
+	return nil
 }
 
 // openPacketSession runs the tunnel handshake of a packet session, applies the

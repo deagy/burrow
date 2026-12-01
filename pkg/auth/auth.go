@@ -74,6 +74,13 @@ var (
 	// It stays distinct from ErrIdentity, which remains the client-side
 	// rejection sentinel.
 	ErrServerIdentity = errors.New("auth: server identity verification failed")
+	// ErrProofRefused marks the refusal shape: the server closed the
+	// connection before writing any proof bytes at all. It is joined into the
+	// same proofError as ErrServerIdentity so errors.Is finds both.
+	ErrProofRefused = errors.New("auth: server closed before identity proof")
+	// ErrProofTruncated marks the truncated shape: partial proof bytes, then
+	// the transport went. Joined into the same proofError as ErrServerIdentity.
+	ErrProofTruncated = errors.New("auth: server identity proof truncated")
 	// ErrKey signals ML-KEM generation, parsing, decapsulation, or HKDF failure.
 	ErrKey = errors.New("auth: key material error")
 	// ErrConfig signals a nil or invalid caller-supplied configuration.
@@ -83,16 +90,29 @@ var (
 // proofError reports a server identity proof failure with the exact message
 // the protocol specifies while wrapping ErrServerIdentity for errors.Is.
 type proofError struct {
-	msg string
+	msg       string
+	sentinels []error
 }
 
 func (e proofError) Error() string { return e.msg }
 
-// Unwrap ties every proof failure to the ErrServerIdentity sentinel.
-func (e proofError) Unwrap() error { return ErrServerIdentity }
+// Unwrap ties every proof failure to the ErrServerIdentity sentinel, plus any
+// additional sentinels the specific failure joins (e.g. ErrProofRefused).
+func (e proofError) Unwrap() []error {
+	if len(e.sentinels) == 0 {
+		return []error{ErrServerIdentity}
+	}
+	return append([]error{ErrServerIdentity}, e.sentinels...)
+}
 
 func proofErrorf(format string, args ...any) error {
 	return proofError{msg: fmt.Sprintf(format, args...)}
+}
+
+// proofErrorfWith joins extra sentinels into the proof error alongside
+// ErrServerIdentity, so errors.Is finds each of them.
+func proofErrorfWith(sentinels []error, format string, args ...any) error {
+	return proofError{msg: fmt.Sprintf(format, args...), sentinels: sentinels}
 }
 
 // Session is the result of a successful auth exchange.
@@ -215,9 +235,9 @@ func ClientEstablish(ctx context.Context, rw io.ReadWriter, cfg ClientConfig) (*
 	n, err := io.ReadFull(rw, proof)
 	switch {
 	case errors.Is(err, io.EOF):
-		return nil, proofErrorf("auth: server closed before identity proof")
+		return nil, proofErrorfWith([]error{ErrProofRefused}, "auth: server closed before identity proof")
 	case err != nil:
-		return nil, proofErrorf("auth: server identity proof truncated (got %d of %d bytes)", n, identityProofSize)
+		return nil, proofErrorfWith([]error{ErrProofTruncated}, "auth: server identity proof truncated (got %d of %d bytes)", n, identityProofSize)
 	}
 	serverPublicKey := proof[:serverPublicKeySize]
 	serverSignature := proof[serverPublicKeySize:]
