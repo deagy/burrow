@@ -995,6 +995,7 @@ func TestKeyRingReloadConcurrency(t *testing.T) {
 		clients int
 	}
 	var observed []observation
+	observedSet := map[string]bool{}
 
 	stop := make(chan struct{})
 
@@ -1014,10 +1015,32 @@ func TestKeyRingReloadConcurrency(t *testing.T) {
 				return
 			}
 			sum := sha256.Sum256(content)
+			sumHex := hex.EncodeToString(sum[:])
 			mu.Lock()
-			written[hex.EncodeToString(sum[:])] = wantClients
+			written[sumHex] = wantClients
 			mu.Unlock()
 			runner.reloadKeyRing()
+			// Pace the swap loop to its observer: the point of the
+			// loop is what the status poller sees mid-swap, so it
+			// may not outrun the poller. On a contended runner an
+			// unpaced loop completed all 40 generations before the
+			// poller's first sample and left one generation to see.
+			// Bounded, so a poller that never reports fails loudly
+			// instead of hanging the test.
+			deadline := time.Now().Add(5 * time.Second)
+			for {
+				mu.Lock()
+				seen := observedSet[sumHex]
+				mu.Unlock()
+				if seen {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Errorf("the poller never reported the swapped-in generation %s", sumHex)
+					return
+				}
+				time.Sleep(200 * time.Microsecond)
+			}
 		}
 	}()
 
@@ -1081,6 +1104,7 @@ func TestKeyRingReloadConcurrency(t *testing.T) {
 			if snap.KeyRing != nil {
 				mu.Lock()
 				observed = append(observed, observation{sha: snap.KeyRing.SHA256, clients: snap.KeyRing.Clients})
+				observedSet[snap.KeyRing.SHA256] = true
 				mu.Unlock()
 			}
 		}
