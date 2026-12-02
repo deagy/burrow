@@ -1,0 +1,12 @@
+# Explicit pin of the golangci-lint configuration that yields the gate's
+# 0-issue verdict. Pinned to the five linters golangci-lint 2.13.2 enables by
+# default; do not add more here — that is a deliberate tightening, not a
+# documentation change.
+version: "2"
+linters:
+  enable:
+    - errcheck
+    - govet
+    - ineffassign
+    - staticcheck
+    - unused
