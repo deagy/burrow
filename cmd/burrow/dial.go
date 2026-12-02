@@ -109,9 +109,12 @@ func dialAuth(ctx context.Context, addr string, pool []string, dialTimeout time.
 	// server verifies against the ring. A degenerate identity (identity
 	// element / all-zero) accepts forged signatures, so it is refused here at
 	// load, before any session, rather than trusted at verify time.
-	if err := auth.ValidatePublicKey(ed25519.NewKeyFromSeed(identitySeed).Public().(ed25519.PublicKey)); err != nil {
+	identityProofKey := ed25519.NewKeyFromSeed(identitySeed)
+	if err := auth.ValidatePublicKey(identityProofKey.Public().(ed25519.PublicKey)); err != nil {
+		zeroizePrivateKey(identityProofKey)
 		return fmt.Errorf("burrow: --identity-file %s: %w", identityFile, err)
 	}
+	zeroizePrivateKey(identityProofKey)
 	// The pinned server public key is required for an authenticated dial
 	// (the gate above unless --insecure-unpinned). It is loaded before the
 	// socket opens so a malformed pin fails like a malformed identity — and

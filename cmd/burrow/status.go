@@ -29,7 +29,6 @@ import (
 	"sort"
 	"strconv"
 	"sync"
-	"syscall"
 	"text/tabwriter"
 	"time"
 
@@ -297,6 +296,11 @@ func (r *daemonRunner) startStatusSocket(meta statusMeta) (func(), error) {
 // delete, so it refuses and names it and the operator clears the path.
 var ErrStatusSocketNotSocket = errors.New("status socket path exists and is not a socket")
 
+// errUnprovableIdentity names a file-identity comparison that cannot be
+// proven on this platform — the status-socket ownership check fails closed
+// on it instead of silently treating every path as foreign.
+var errUnprovableIdentity = errors.New("file identity unprovable on this platform")
+
 // serveStatusSocket binds path and answers every connection with one status
 // document. The path is checked against sun_path before it is touched, an
 // existing path is probed by dialing (a live listener means another daemon owns
@@ -340,7 +344,7 @@ func serveStatusSocket(ctx context.Context, path string, snapshot func() statusS
 		// another dial error — EACCES, resource pressure — can
 		// come from a LIVE daemon we merely failed to reach, and removing its
 		// socket would silently split status traffic.
-		if !errors.Is(err, syscall.ECONNREFUSED) {
+		if !isConnectionRefused(err) {
 			return nil, fmt.Errorf("status socket %q: %w", path, err)
 		}
 		stale = true
@@ -439,7 +443,7 @@ func serveStatusSocket(ctx context.Context, path string, snapshot func() statusS
 		// The one ownership-aware cleanup: remove the path only
 		// while it still names THIS socket. Anything already replaced by
 		// someone outside this protocol is left alone.
-		if err := removeSocketPathIfOurs(path, owner); err != nil {
+		if err := removeSocketPathIfOurs(path, owner, logf); err != nil {
 			logf("status socket %q: remove path: %v", path, err)
 		}
 		if err := lock.Close(); err != nil { // releases ownership for the next claimant
@@ -483,14 +487,19 @@ func acquireStatusLock(path string) (*os.File, error) {
 // removeSocketPathIfOurs removes path only when it still names the same
 // object owner was captured for (same st_dev/st_ino). Anything else —
 // already gone, already replaced — is left alone.
-func removeSocketPathIfOurs(path string, owner os.FileInfo) error {
+func removeSocketPathIfOurs(path string, owner os.FileInfo, logf func(string, ...any)) error {
 	cur, err := os.Lstat(path)
 	if err != nil {
 		return nil // already gone: the ownership-aware cleanup does nothing
 	}
 	// Identity compare (st_dev/st_ino) is platform metadata: statowner_unix
 	// proves it; statowner_other can never prove it and leaves the path.
-	if sameFileIdentity(cur, owner) {
+	same, err := sameFileIdentity(cur, owner)
+	if err != nil {
+		logf("status socket %q: %v; leaving path alone\n", path, err)
+		return nil
+	}
+	if same {
 		if err := os.Remove(path); err != nil {
 			return err
 		}

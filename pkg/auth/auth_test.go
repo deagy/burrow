@@ -7,6 +7,7 @@ import (
 	"crypto/mlkem"
 	"crypto/rand"
 	"crypto/sha512"
+	"crypto/subtle"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -1481,5 +1482,20 @@ func TestServerIdentityDomainTags(t *testing.T) {
 	}
 	if len(fp) != 96 {
 		t.Errorf("fingerprint hex length = %d, want 96", len(fp))
+	}
+}
+
+func TestZeroizePrivateKey(t *testing.T) {
+	k := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{0x01}, ed25519.SeedSize))
+	keeplist := make([]byte, len(k))
+	copy(keeplist, k)
+	zeroizeKey(k)
+	for i, b := range k {
+		if b != 0 {
+			t.Errorf("private key byte %d = %02x, want zeroized", i, b)
+		}
+	}
+	if subtle.ConstantTimeCompare(k, keeplist) == 1 {
+		t.Error("private key was not erased")
 	}
 }

@@ -168,6 +168,7 @@ func loadServerKeySeedBytes(path string, seed []byte) (seedOut []byte, pub []byt
 	privateKey := ed25519.NewKeyFromSeed(seed)
 	pub = make([]byte, ed25519.PublicKeySize)
 	copy(pub, privateKey.Public().(ed25519.PublicKey))
+	zeroizePrivateKey(privateKey)
 	// The derived identity is what the world pins and verifies; a seed
 	// that derives a degenerate key is refused here, before any session.
 	if err := auth.ValidatePublicKey(ed25519.PublicKey(pub)); err != nil {

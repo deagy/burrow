@@ -433,3 +433,26 @@ func assertNoSeedLeakBytes(t *testing.T, name string, log, seed []byte) {
 		t.Errorf("%s contains the hex encoded server seed", name)
 	}
 }
+
+// TestLoadServerKeySeedBytesNoDerivedCopy: the loader must return exactly the
+// audited seed bytes (aliased, never a derived copy) and the public key
+// derived from it — the transient 64-byte private key is zeroized in-function
+// and never returned.
+func TestLoadServerKeySeedBytesNoDerivedCopy(t *testing.T) {
+	dir := t.TempDir()
+	sk := makeTestServerKey(t, dir)
+	seedBytes, err := os.ReadFile(sk.seedPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedOut, pub, err := loadServerKeySeedBytes(sk.seedPath, seedBytes)
+	if err != nil {
+		t.Fatalf("loadServerKeySeedBytes: %v", err)
+	}
+	if &seedOut[0] != &seedBytes[0] {
+		t.Error("loader returned an unrelated slice instead of the audited seed bytes")
+	}
+	if len(pub) != ed25519.PublicKeySize {
+		t.Errorf("derived pub len = %d, want %d", len(pub), ed25519.PublicKeySize)
+	}
+}

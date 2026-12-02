@@ -3,6 +3,7 @@
 package main
 
 import (
+	"errors"
 	"os"
 	"syscall"
 )
@@ -22,10 +23,22 @@ func fileOwnerUID(info os.FileInfo) (int, bool) {
 // sameFileIdentity reports whether a and b (from Stat/Lstat of the same
 // pathname at different times) name the SAME object — st_dev and st_ino
 // equal — which is the ownership proof the status-socket cleanup uses.
-func sameFileIdentity(a, b os.FileInfo) bool {
+// A metadata shape that is not *syscall.Stat_t is reported as unprovable
+// (fail closed) rather than a silent false, so the caller can log it.
+func sameFileIdentity(a, b os.FileInfo) (bool, error) {
 	as, ok1 := a.Sys().(*syscall.Stat_t)
 	bs, ok2 := b.Sys().(*syscall.Stat_t)
-	return ok1 && ok2 && as.Dev == bs.Dev && as.Ino == bs.Ino
+	if !ok1 || !ok2 {
+		return false, errUnprovableIdentity
+	}
+	return as.Dev == bs.Dev && as.Ino == bs.Ino, nil
+}
+
+// isConnectionRefused reports whether err is a connect refusal: nobody is
+// listening on the socket. The platform-set match is unix-only (this file's
+// build tag); non-unix builds report false explicitly.
+func isConnectionRefused(err error) bool {
+	return errors.Is(err, syscall.ECONNREFUSED)
 }
 
 // fileNlink reports the hard-link count of info's inode. A count above 1
