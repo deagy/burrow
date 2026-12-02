@@ -88,7 +88,9 @@ liveness" in `USAGE.md`):
   (`state=device-failure`).
 - **Clean** — the peer's authenticated EOF frame, or an operator signal that
   stopped a healthy session (including a signal whose own teardown closed the
-  device): exit 0.
+  device): exit 0. A teardown that *fails* on an otherwise-clean session
+  (link-down or device-close error) is not clean: it exits 1 carrying the
+  cleanup error as the last cause.
 
 Exit 0 is reserved for the clean class — a failure recorded in the same instant
 still exits non-zero, so the class is decided by what actually happened on this
@@ -105,8 +107,9 @@ charged.
 
 Close timing: `Conn.CloseWrite` bounds the EOF-frame half of the send path by
 the configured per-frame write deadline (`--write-timeout` / `[Tunnel] WriteTimeout`),
-falling back to a 200 ms bound when no deadline is configured; `Close`'s
-graceful half always uses the 200 ms bound instead of the configured one.
+with the same semantics as a data write — with no deadline configured the wait
+and the write are unbounded. The internal 200 ms bound belongs to `Close`'s
+graceful half only; a standalone `CloseWrite` never uses it.
 
 ## Why
 
