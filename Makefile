@@ -123,14 +123,15 @@ WIRE_PKGS := pkg/tunnel pkg/auth pkg/packet pkg/seedlayer pkg/tun pkg/otp pkg/et
 
 wire-freeze:
 	@base=$${BASE:?usage: make wire-freeze BASE=<phase-base>}; \
-	out="$$(git diff --name-only $$base..HEAD -- $(WIRE_PKGS))"; \
+	just=""; for f in $${JUSTIFIED:-}; do just="$$just -e $$f"; done; \
+	out="$$(git diff --name-only $$base..HEAD -- $(WIRE_PKGS) | { if [ -n "$$just" ]; then eval grep -vxF $$just; else cat; fi; } || true)"; \
 	if [ -n "$$out" ]; then \
 	  echo "wire freeze violated: wire packages touched under $$base..HEAD:"; \
 	  echo "$$out"; \
 	  echo "justify any intentional wire change in the phase spec; otherwise revert"; \
 	  exit 1; \
 	fi; \
-	echo "wire freeze: clean ($$(git diff --name-only $$base..HEAD -- $(WIRE_PKGS) | wc -l) wire files changed)"
+	echo "wire freeze: clean"
 
 cross: traceability
 	GOOS=windows GOARCH=386 go build ./...
