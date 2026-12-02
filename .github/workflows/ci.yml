@@ -93,9 +93,13 @@ jobs:
         # IPv4/6, TUNSETIFF, ...).
         run: |
           set -euo pipefail
+          # The substitution carries `|| true`: on a clean module both greps
+          # legitimately exit non-zero (no matches / nothing left after the
+          # allowlist), and under pipefail that must not abort the step — the
+          # -n check below is the verdict, not the pipeline's exit status.
           out="$(grep -rEn "\\b(SPEC-[A-Z]+|AC-[A-Z]{1,2}(-[A-Z0-9]+)?|Phase [A-Z]|[A-Z]{2}-[A-Z][0-9]+|R[0-9]+-[0-9]+|L[0-9]+-[0-9]+|D[0-9]+|aa[A-Z]|§[A-Z][0-9])\\b" \
             --include='*.go' --include='Makefile' --include='*.yml' . \
-            | grep -vE "(SHA-256|SHA-384|ML-KEM-1024|X\.509|TLS 1\.2|P-256|RFC 3339|IPv4|IPv6|C2S|S2C|MTU 65535|TUNSETIFF|TUNGETIFF)")"
+            | grep -vE "(SHA-256|SHA-384|ML-KEM-1024|X\.509|TLS 1\.2|P-256|RFC 3339|IPv4|IPv6|C2S|S2C|MTU 65535|TUNSETIFF|TUNGETIFF)")" || true
           if [ -n "$out" ]; then
             echo "citation grep: spec tokens leaked into the module:"
             echo "$out"
