@@ -2372,19 +2372,21 @@ func TestLivenessLoopTimesOutWithZeroWindowPeer(t *testing.T) {
 // TestCloseWriteBoundedBehindParkedWriter is a red→green proof for the two
 // deadline findings on the standalone EOF path.
 //
-// Case A pins the bound: with default timeouts and a parked writer holding
-// the send path on a zero-window peer, a standalone CloseWrite must return
-// inside closeWriteTimeout with the deadline-exceeded class — never after a
-// hard 200 ms EOF arm that never runs, never forever. Under the pre-semaphore
-// mutex CloseWrite parked on the mutex behind the deadline-less writer and
-// this phase only ended on the -timeout panic.
+// Case A pins the ownership of the bound: with default timeouts a parked
+// writer means the standalone CloseWrite keeps waiting on the send path,
+// exactly like a data Write with a zero write timeout — the 200 ms
+// closeWriteTimeout is Close's graceful half only, never the standalone
+// bound. Under the pre-semaphore mutex CloseWrite parked on the mutex behind
+// the deadline-less writer and this phase only ended on the -timeout panic.
 //
 // Case B pins the ownership of the bound: once a write deadline is
 // configured it governs — CloseWrite waits and writes on the session's
 // deadline, NOT the internal closeWriteTimeout fallback, so a caller with a
 // slow-but-live peer gets its full deadline for the EOF frame.
 func TestCloseWriteBoundedBehindParkedWriter(t *testing.T) {
-	// Case A — default timeouts: bounded by the closeWriteTimeout fallback.
+	// Case A — default timeouts: the standalone CloseWrite keeps waiting on
+	// the send path behind the deadline-less parked writer (unbounded), and
+	// does not disturb the writer in the meantime.
 	client, peer := cappedTCPConnPair(t)
 	_ = peer // zero-window: never read
 	plain, err := NewPolicy().Make("plain", nil)
@@ -2398,25 +2400,13 @@ func TestCloseWriteBoundedBehindParkedWriter(t *testing.T) {
 	writeDone := parkZeroWindowWriter(t, c1)
 
 	cwDone := make(chan error, 1)
-	start := time.Now()
 	go func() { cwDone <- c1.CloseWrite() }()
 	select {
 	case err := <-cwDone:
-		elapsed := time.Since(start)
-		if elapsed < 50*time.Millisecond {
-			t.Fatalf("CloseWrite returned after %s: it did not wait on the send path at all", elapsed)
-		}
-		if elapsed > closeWriteTimeout*4+time.Second {
-			t.Fatalf("CloseWrite behind parked writer took %s, want <= %s", elapsed, closeWriteTimeout*4+time.Second)
-		}
-		if !errors.Is(err, os.ErrDeadlineExceeded) {
-			t.Fatalf("CloseWrite behind parked writer = %v, want the deadline-exceeded class", err)
-		}
-	case <-time.After(closeWriteTimeout*4 + 2*time.Second):
-		dumpStacks(t, "CloseWrite never returned behind a parked writer")
+		t.Fatalf("standalone CloseWrite gave up early (err=%v) with no write deadline configured", err)
+	case <-time.After(closeWriteTimeout*4 + 500*time.Millisecond):
 	}
-	// Standalone CloseWrite is bounded, not fatal: the transport is untouched
-	// and the writer is still parked.
+	// The transport is untouched and the writer is still parked.
 	select {
 	case werr := <-writeDone:
 		t.Fatalf("CloseWrite disturbed the parked writer (err=%v)", werr)

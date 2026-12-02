@@ -569,15 +569,20 @@ func terminalTransportDeath(err error) bool {
 //
 // Callers hold readMu, which is the ownership discipline for streamEnd.
 func (c *Conn) noteReadFailure(err error, stage string, n, want int) error {
-	// The authenticated EOF frame already ended this stream cleanly (truncation
-	// is a transport end WITHOUT the EOF frame), so a transport
-	// death AFTER it is expected teardown, not truncation: record nothing and
-	// publish nothing. This is also what keeps the daemon's own end-of-session
-	// Close on its pre-classification path — kill() here would make our own
-	// teardown report ErrTransportClosed as the session's close error, and the
-	// pinned close lines would grow an err= field they never had.
+	// The authenticated EOF frame already ended the DATA stream cleanly, so
+	// a late transport close after it (the half-closed side tearing down) is
+	// expected teardown, not truncation. A zero-progress header read is the
+	// same shape — the liveness cadence — and passes through untouched. A
+	// torn or desynchronized read after the EOF frame (partial frame, body
+	// deadline with progress, or a reset mid-frame) is NOT teardown: the
+	// decoder is desynchronized and the caller must see the terminal, so
+	// it falls through to the ordinary classification and kill.
 	if c.eofSeen.Load() {
-		return err
+		if n == 0 && stage == frameStageHeader &&
+			(!terminalTransportDeath(err) ||
+				errors.Is(err, io.EOF) || errors.Is(err, io.ErrClosedPipe) || errors.Is(err, net.ErrClosed)) {
+			return err
+		}
 	}
 	if !terminalTransportDeath(err) && n == 0 && stage == frameStageHeader {
 		return err
@@ -837,17 +842,19 @@ func (c *Conn) Read(p []byte) (int, error) {
 	// only reach the wire after the handshake has released them — no frame
 	// ever interleaves with the handshake's fields.
 	c.handshakeAdmit()
-	// End-of-stream fast path: both end decisions are published atomically,
-	// so a repeated Read returns the sticky verdict WITHOUT waiting behind
-	// readMu — which the post-EOF control pump holds for the whole life of
-	// the half-closed session. Without this, a second Read after EOF blocks
-	// forever while promising io.EOF. Skipping markUserTraffic here is
+	// End-of-stream fast path: the terminal classification and the sticky
+	// EOF are both published atomically, so a repeated Read returns the
+	// verdict WITHOUT waiting behind readMu — which the post-EOF control
+	// pump holds for the whole life of the half-closed session. A recorded
+	// terminal outranks the clean-end verdict: the stream died (torn or
+	// desynchronized), and a caller must see that rather than a sticky io.EOF
+	// on a socket that is not whole. Skipping markUserTraffic here is
 	// deliberate: an end-of-stream poll is not traffic.
-	if c.eofSeen.Load() {
-		return 0, io.EOF // sticky: repeated Reads keep returning EOF
-	}
 	if se := c.streamEnd.Load(); se != nil {
 		return 0, *se // sticky: the first classification is the last verdict
+	}
+	if c.eofSeen.Load() {
+		return 0, io.EOF // sticky: repeated Reads keep returning EOF
 	}
 	c.readMu.Lock()
 	defer c.readMu.Unlock()
@@ -1309,16 +1316,13 @@ func (c *Conn) writeRawFrame(frame []byte, commit func()) (int, error) {
 
 // CloseWrite signals end-of-stream to the peer (tunnel-layer EOF) without
 // closing the transport, so this side can keep reading. It is idempotent.
-// Standalone CloseWrite follows data-write deadline semantics: the configured
-// write deadline bounds both the wait for the send slot and the EOF-frame
-// write; closeWriteTimeout is the fallback only while no write deadline is
-// set (Close's graceful half always uses closeWriteTimeout).
+// Standalone CloseWrite follows data-write deadline semantics: the
+// configured write deadline bounds both the wait for the send slot and the
+// EOF-frame write. With no deadline configured the wait and the write are
+// unbounded, exactly like a data Write. closeWriteTimeout is the bound of
+// Close's graceful half only — never of a standalone CloseWrite.
 func (c *Conn) CloseWrite() error {
-	bound := c.writeTimeoutValue()
-	if bound <= 0 {
-		bound = closeWriteTimeout
-	}
-	return c.closeWriteWithin(bound)
+	return c.closeWriteWithin(c.writeTimeoutValue())
 }
 
 // closeWriteWithin is CloseWrite with the bound passed in, so Close's
