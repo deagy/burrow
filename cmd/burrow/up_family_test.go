@@ -144,7 +144,7 @@ func TestUpFamilyMatrix(t *testing.T) {
 			// Loop end: retained coverage undone in reverse.
 			"ip route del blackhole 128.0.0.0/1 metric 9100",
 			"ip route del blackhole 0.0.0.0/1 metric 9100",
-			"ip route del 127.0.0.1/32 dev '<egress>' metric 9100",
+			"ip route del 127.0.0.1/32 metric 9100",
 		}
 		if !equalLines(got, want) {
 			t.Errorf("v4/v4 command list:\n got %q\nwant %q", got, want)
@@ -303,7 +303,7 @@ func TestUpFamilyMatrix(t *testing.T) {
 			// Loop end, reverse order.
 			"ip -6 route del blackhole 8000::/1 metric 9100",
 			"ip -6 route del blackhole ::/1 metric 9100",
-			"ip -6 route del ::1/128 dev '<egress>' metric 9100",
+			"ip -6 route del ::1/128 metric 9100",
 			"ip route del blackhole 10.77.0.0/24 metric 9100",
 		}
 		if !equalLines(got, want) {

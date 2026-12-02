@@ -257,6 +257,16 @@ type undoStack struct {
 	runner netconfRunner
 	mu     sync.Mutex
 	cmds   [][]string
+	// phyDev is the physical egress device whose route dels are treated as
+	// ESRCH-benign: an uplink change flushes the endpoint pin out from under
+	// the session and the kernel answers the delete with ESRCH, which is the
+	// same state the teardown was trying to reach. Empty (the default) means
+	// no tolerance.
+	phyDev string
+	// tolerateMissingRoute marks the retained gap walk, whose commands are all
+	// gap-coverage route dels (exception and blackhole halves): a missing route
+	// there is the achieved state, never a real failure.
+	tolerateMissingRoute bool
 }
 
 // newUndoStack returns an undo stack that runs each undo command through runner.
@@ -294,6 +304,10 @@ func (s *undoStack) Undo() (failed, benign int) {
 				benign++
 				continue
 			}
+			if s.toleratesRouteGone(s.cmds[i], err) {
+				benign++
+				continue
+			}
 			failed++
 		}
 	}
@@ -305,6 +319,67 @@ func (s *undoStack) Len() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return len(s.cmds)
+}
+
+// SetPhysicalEgress names the physical egress device whose route deletes are
+// ESRCH-benign in Undo. The per-session walk sets it to the endpoint pin's
+// device; the link-up and live-TUN addr commands are never matched by it.
+func (s *undoStack) SetPhysicalEgress(dev string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.phyDev = dev
+}
+
+// SetMissingRouteTolerant marks this stack's commands as gap-coverage route
+// deletes whose absence is the achieved state: the retained gap walk sets it
+// so that an exception or blackhole half the kernel flushed mid-session does
+// not count against the teardown.
+func (s *undoStack) SetMissingRouteTolerant() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.tolerateMissingRoute = true
+}
+
+// routeDelCommand reports whether argv is an `ip route del ...` command.
+func routeDelCommand(argv []string) bool {
+	for i, f := range argv {
+		if f == "route" && i+1 < len(argv) && argv[i+1] == "del" {
+			return true
+		}
+	}
+	return false
+}
+
+// physicalEgressRouteDel reports whether argv is an `ip route del` whose dev
+// is the named physical egress device — the one per-session command whose
+// absence after an uplink change is the goal state.
+func physicalEgressRouteDel(argv []string, phyDev string) bool {
+	if phyDev == "" || !routeDelCommand(argv) {
+		return false
+	}
+	for i, f := range argv {
+		if f == "dev" && i+1 < len(argv) && argv[i+1] == phyDev {
+			return true
+		}
+	}
+	return false
+}
+
+// toleratesRouteGone reports whether a failing undo command is a route the
+// kernel already said is gone: ESRCH on an `ip route del` for a route on the
+// physical egress (or on the retained gap stack, whose commands are all gap
+// route dels) is the goal state, everything else still counts.
+func (s *undoStack) toleratesRouteGone(argv []string, err error) bool {
+	if !strings.Contains(err.Error(), "No such process") {
+		return false
+	}
+	if !routeDelCommand(argv) {
+		return false
+	}
+	if s.tolerateMissingRoute {
+		return true
+	}
+	return physicalEgressRouteDel(argv, s.phyDev)
 }
 
 // shlexJoin shells-quotes argv the way a POSIX shell would join it on one line:
