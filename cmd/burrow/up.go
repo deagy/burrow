@@ -11,6 +11,7 @@ import (
 	"net/netip"
 	"os"
 	"os/exec"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -568,8 +569,9 @@ func warnPolicyDowngrade(policy string, explicit bool, w io.Writer) {
 // off-link endpoint — the kernel installs the /32 as on-link, ARPs for the
 // endpoint on the egress device, and the transport loses its gateway.
 type egressRoute struct {
-	dev string
-	via string
+	dev   string
+	via   string
+	table string
 }
 
 // parseEgressRoute extracts the egress device and next hop from `ip -o route
@@ -606,6 +608,7 @@ func parseEgressRoute(out string) (egressRoute, error) {
 		if table != "" && table != "main" {
 			r.via = ""
 		}
+		r.table = table
 		if r.dev != "" {
 			return r, nil
 		}
@@ -638,7 +641,35 @@ func defaultEgress(ctx context.Context, host string) (egressRoute, error) {
 	if perr != nil {
 		return egressRoute{}, fmt.Errorf("up: egress lookup for %s: %w", host, perr)
 	}
+	warnPolicyTableDrop(host, r)
 	return r, nil
+}
+
+// policyTableWarnOut is where the one-per-(host, table) policy-table drop
+// warning goes; tests substitute a buffer. Production keeps it on stderr.
+var policyTableWarnOut io.Writer = os.Stderr
+var policyTableWarned = map[string]bool{}
+
+// warnPolicyTableDrop emits the operator-visible warning for a next hop that
+// was dropped because the endpoint route is served by a policy table the
+// guard cannot copy into the main table. The kernel genuinely rejects a
+// foreign next hop: the drop itself is kept, only the visibility is new.
+func warnPolicyTableDrop(host string, r egressRoute) {
+	if r.table == "" || r.table == "main" || r.dev == "" {
+		return
+	}
+	key := fmt.Sprintf("%s|%s", host, r.table)
+	if policyTableWarned[key] {
+		return
+	}
+	policyTableWarned[key] = true
+	bits := "/32"
+	if a, err := netip.ParseAddr(host); err == nil && a.Is6() {
+		bits = "/128"
+	}
+	_, _ = fmt.Fprintf(policyTableWarnOut,
+		"up: endpoint route served from table %s: pinning %s%s on-link through %s (gateway not copyable)\n",
+		r.table, host, bits, r.dev)
 }
 
 // endpointFamilies classifies the host part of an endpoint for the route guard:
@@ -855,6 +886,9 @@ type gapGuard struct {
 	// stderr is the operator-facing writer the adoption/replacement lines go
 	// to; nil keeps install silent.
 	stderr io.Writer
+	// warn emits the gap guard's operator-visible lines; nil-safe, defaults
+	// to stderr in the production guard so tests inject a buffer.
+	warn func(format string, args ...any)
 }
 
 func newGapGuard(run netconfRunner, resolve egressResolver, dryRun bool) *gapGuard {
@@ -867,6 +901,9 @@ func newGapGuard(run netconfRunner, resolve egressResolver, dryRun bool) *gapGua
 		dryRun:  dryRun,
 		denied:  map[string]bool{},
 		pinned:  map[string]bool{},
+		warn: func(format string, args ...any) {
+			_, _ = fmt.Fprintf(os.Stderr, format, args...)
+		},
 	}
 	// The retained walk's commands are all gap-coverage route dels (exception
 	// and blackhole halves): a missing route is the achieved state, so the
@@ -1233,6 +1270,14 @@ func (g *gapGuard) repinEndpoints(ctx context.Context) error {
 	return errors.Join(errs...)
 }
 
+// warnf emits one gap-guard warning through the guard's writer.
+func (g *gapGuard) warnf(format string, args ...any) {
+	if g == nil || g.warn == nil {
+		return
+	}
+	g.warn(format, args...)
+}
+
 // dialAddr is the address one attempt should dial: the conf endpoint while no
 // gap coverage exists or nothing is known good, otherwise the last-known-good
 // address carrying the conf's port. During the gap the deny halves swallow the
@@ -1248,6 +1293,44 @@ func (g *gapGuard) dialAddr(addr string) string {
 		return addr
 	}
 	return net.JoinHostPort(g.lastGood.String(), port)
+}
+
+// dialPoolAddr is the pool-dial counterpart of dialAddr: every member's host
+// is rewritten to the last-known-good address with its port preserved. A pool
+// member that is not a host:port pair is left untouched.
+func (g *gapGuard) dialPoolAddr(pool []string) []string {
+	if g == nil || !g.lastGood.IsValid() || len(pool) == 0 {
+		return pool
+	}
+	out := make([]string, len(pool))
+	for i, m := range pool {
+		_, port, err := net.SplitHostPort(m)
+		if err != nil {
+			out[i] = m
+			continue
+		}
+		out[i] = net.JoinHostPort(g.lastGood.String(), port)
+	}
+	return out
+}
+
+// dialCompanion is the one line naming the address the dial attempt actually
+// carries when it differs from the conf endpoint. It is additive — the
+// pinned dialing line is unchanged.
+func (g *gapGuard) dialCompanion(epAddr string, pool []string) string {
+	if len(pool) > 0 {
+		rw := g.dialPoolAddr(pool)
+		if slices.Equal(rw, pool) {
+			return ""
+		}
+		return fmt.Sprintf("up: gap coverage: dialing last-known-good %s for endpoint %s",
+			strings.Join(rw, ","), strings.Join(pool, ","))
+	}
+	d := g.dialAddr(epAddr)
+	if d == epAddr {
+		return ""
+	}
+	return fmt.Sprintf("up: gap coverage: dialing last-known-good %s for endpoint %s", d, epAddr)
 }
 
 // installGapCoverage installs the endpoint exceptions first, then the deny
@@ -1394,6 +1477,7 @@ func (g *gapGuard) ensureSession(ctx context.Context, routes4, routes6 []netip.P
 	}
 	addrs, err := g.endpointAddrs(ctx, endpointHost)
 	if err != nil {
+		g.warnf("up: gap coverage: endpoint %q unresolved (%v): pinning the session's socket address only\n", endpointHost, err)
 		addrs = nil
 	}
 	if a, err := netip.ParseAddr(endpointIP); err == nil {
@@ -1404,6 +1488,8 @@ func (g *gapGuard) ensureSession(ctx context.Context, routes4, routes6 []netip.P
 		// The address this session actually dialled is the last-known-good one
 		// the gap dials from: it is the one the exception set definitely holds.
 		g.lastGood = a
+	} else if endpointIP != "" {
+		g.warnf("up: gap coverage: session socket address %q unparseable (%v): pinning endpoint resolution only\n", endpointIP, err)
 	}
 	return g.installGapCoverage(ctx, requested, addrs)
 }
@@ -1561,7 +1647,10 @@ func upClientSession(loop *reconnectLoop, ctx context.Context, cc *clientConf, e
 	// query, and these are the one addresses the guard's exceptions keep
 	// reachable.
 	out.stage = stageDial
-	nc, err := dialUpConn(ctx, cc.shared.net, gap.dialAddr(ep.addr), cc.shared.dialTimeout, pool)
+	if line := gap.dialCompanion(ep.addr, pool); line != "" {
+		_, _ = fmt.Fprintln(stderr, line)
+	}
+	nc, err := dialUpConn(ctx, cc.shared.net, gap.dialAddr(ep.addr), cc.shared.dialTimeout, gap.dialPoolAddr(pool))
 	if err != nil {
 		out.err = err
 		return out
