@@ -471,9 +471,13 @@ func TestUpServerCapacityRefusesBeforeAssignment(t *testing.T) {
 	if n := bop.opens.Load(); n != 0 {
 		t.Errorf("refused conf client opened the device %d times, want 0", n)
 	}
-	bcancel()
 	// Honest exit: the refused client ends non-zero naming the missing
-	// assignment, rather than reporting a session it never had.
+	// assignment, rather than reporting a session it never had. Await the
+	// client's OWN exit before cancelling: the refusal's exit class is
+	// decided by whichever arrives first at the netinfo read — the daemon's
+	// authenticated EOF or a local cancel — so cancelling first let the
+	// client report "transport closed" instead of the assignment cause
+	// under full-package load (gate pass 6).
 	if err := awaitDone(t, "refused up client", bdone); err == nil {
 		t.Fatal("refused up client exited cleanly, want the missing-assignment failure")
 	} else if !strings.Contains(err.Error(), "server closed before assignment") {
