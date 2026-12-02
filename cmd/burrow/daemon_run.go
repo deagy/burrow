@@ -1231,6 +1231,18 @@ func (r *daemonRunner) handlerAuth(nc net.Conn) error {
 		if evict != "" {
 			state = evictCloseState
 		}
+		// An assignment-change eviction's contract is the raw-close class on
+		// BOTH retire paths: the client must observe truncation and redial at
+		// its new address, never a clean EOF it would exit 0 on. The inline
+		// hook cancel wakes THIS handler while the dispatched force-close is
+		// still queued, so under load the handler used to win and its
+		// authenticated Close reached the wire first — the client exited 0
+		// and never redialed. Interrupting the transport here (idempotent
+		// against the dispatcher's) retires the EOF for this reason on every
+		// path; Close then reports the remembered first close error as usual.
+		if evict == evictCloseReasonAssignment {
+			_ = c.CloseTransport()
+		}
 		ss.Detach()
 		// The session-end Close reports the FIRST close-path error,
 		// including one remembered from an earlier eviction or drain Close,

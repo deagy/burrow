@@ -74,12 +74,12 @@ type evictableSession struct {
 	tun6  netip.Addr
 	// detach is the packet session's ServerSession.Detach, wired the instant
 	// the session Activates (so it exists exactly while the session can hold
-	// an address claim). An assignment-change eviction calls it BEFORE the
-	// raw transport close: the address must be reusable by the time the
-	// client observes the connection die, or the client's first reconnect
-	// races its own retired session for the very address the eviction was
-	// for. Detach is idempotent, so the session's own end-of-handler call
-	// remains as before.
+	// an address claim). An assignment-change eviction calls it in the
+	// dispatcher goroutine, immediately after the raw transport close: the
+	// address must be reusable long before the woken client's redial can
+	// complete a handshake and register, and the release must never wait on
+	// the descheduled handler goroutine's own end path. Detach is idempotent,
+	// so the session's own end-of-handler call remains as before.
 	detach func()
 }
 
@@ -383,18 +383,21 @@ func (r *daemonRunner) forceCloseSession(id string) {
 	// authenticated EOF frame — and never a success exit. Every other reason
 	// keeps the authenticated EOF (exit-0 contract unchanged).
 	raw := reason == evictCloseReasonAssignment
-	// Release the retired session's address claims BEFORE the raw close wakes
-	// the client: Detach stops the pumps, fences the routing authority, and
-	// drops the claims, so the reconnecting dial can claim the new address the
-	// moment it sees the dead transport, instead of colliding with the old
-	// session while its handler goroutine is still being scheduled under load.
+	// The raw close comes FIRST, then the claim release: the truncation the
+	// client must observe is produced by the transport death, and every
+	// wake-up path (this close, and the inline hook cancel that reaches the
+	// handler's own end path) is now EOF-free for this reason, so no ordering
+	// can hand the client a clean exit. Detach still runs synchronously in
+	// this dispatcher goroutine — the address claim is released microseconds
+	// after the client wakes, long before a redial can complete its handshake
+	// and register — so the reconnect never races the retired session.
 	// Called outside the locks: Detach fences on in-flight forwards.
-	if raw && detach != nil {
-		detach()
-	}
 	if tc, ok := c.(*tunnel.Conn); ok {
 		if !done || raw {
 			_ = tc.CloseTransport()
+			if raw && detach != nil {
+				detach()
+			}
 			return
 		}
 		_ = tc.Close()
@@ -402,6 +405,9 @@ func (r *daemonRunner) forceCloseSession(id string) {
 	}
 	if raw {
 		_ = c.Close()
+		if detach != nil {
+			detach()
+		}
 		return
 	}
 	_ = c.Close()

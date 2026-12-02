@@ -757,19 +757,21 @@ func (o *orderRecorder) Close() error {
 	return nil
 }
 
-// TestEvictAssignmentReleasesAddressBeforeRawClose pins the claim-release
-// ordering inside forceCloseSession: an assignment-change eviction calls the
-// activated session's Detach (its address-claim release) BEFORE the raw
-// transport close. The raw close is what wakes the reconnecting client, so
-// releasing first means the dial that follows can never collide with the
-// retired session's still-held address — the collision that made a
-// reconnecting client burn its whole budget on "ip already registered" under
-// load. Detach is wired only on the packet plane, so stdio sessions and
+// TestEvictAssignmentClosesRawThenReleasesAddress pins the side-effect order
+// inside forceCloseSession for an assignment-change eviction: the raw
+// transport close happens FIRST (it is what produces the truncation the
+// client's redial depends on — a Detach that wakes the handler's EOF first
+// can hand the client a clean exit), and the activated session's Detach —
+// its address-claim release — runs immediately after, in the same dispatcher
+// goroutine, so the claim is reusable long before a woken redial can finish
+// its handshake and register, and never waits on the handler goroutine's
+// scheduling. Detach is wired only on the packet plane, so stdio sessions and
 // every non-assignment reason keep their existing close paths unchanged.
 //
-// Mutation: delete the pre-close detach call — no "detach" event is recorded
-// (red). Move it after the close — the order inverts (red).
-func TestEvictAssignmentReleasesAddressBeforeRawClose(t *testing.T) {
+// Mutation: move the detach back before the close — the order inverts (red,
+// and the exit-class flake returns). Delete the detach — no "detach" event
+// is recorded (red).
+func TestEvictAssignmentClosesRawThenReleasesAddress(t *testing.T) {
 	dir := t.TempDir()
 	alice := makeTestIdentity(t, dir, "alice")
 	v1 := filepath.Join(dir, "ring-v1.json")
@@ -809,8 +811,8 @@ func TestEvictAssignmentReleasesAddressBeforeRawClose(t *testing.T) {
 	mu.Lock()
 	got := strings.Join(events, ",")
 	mu.Unlock()
-	if got != "detach,close" {
-		t.Errorf("assignment-eviction event order = %q, want %q", got, "detach,close")
+	if got != "close,detach" {
+		t.Errorf("assignment-eviction event order = %q, want %q", got, "close,detach")
 	}
 }
 
@@ -875,12 +877,20 @@ func TestEvictAssignmentChangeReconnectsClient(t *testing.T) {
 	})
 	// The client reconnects and session 2 is configured from the new record.
 	// The wait is inlined (rather than waitFor) so a timeout carries both
-	// buffers: the second under load pinned a reconnect that collided with a
-	// still-held address claim, and the collision is only diagnosable from
-	// the daemon's close and reload lines next to the client's attempts.
+	// buffers, and it fails FAST when the dial ends before redialing: an
+	// exit here means the eviction reached the client as a clean EOF (the
+	// exit-class race between the handler's Close and the dispatched raw
+	// kill), which is a different defect from a stalled reconnect and is
+	// only diagnosable from the daemon's close lines next to the client's.
 	{
 		deadline := time.Now().Add(10 * time.Second)
 		for !strings.Contains(cstderr.String(), "netinfo client=alice ip=10.77.0.5 prefix=none mtu=1420 ip6=none prefix6=none\n") {
+			select {
+			case err := <-cdone:
+				t.Fatalf("the assignment-evicted dial ended (exit %v) before redialing at the new address\n--- client stderr ---\n%s\n--- daemon stderr ---\n%s",
+					err, cstderr.String(), dstderr.String())
+			default:
+			}
 			if time.Now().After(deadline) {
 				t.Fatalf("timed out after 10s waiting for session 2's netinfo line with the new address\n--- client stderr ---\n%s\n--- daemon stderr ---\n%s",
 					cstderr.String(), dstderr.String())
