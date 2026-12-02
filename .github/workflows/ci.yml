@@ -105,14 +105,17 @@ jobs:
 
       - name: wire-freeze (pkg/ wire packages)
         # The wire packages must not change without an explicit, justified
-        # phase-spec exception. BASE pins the last accepted wire landing
-        # (the Phase AA sync commit) and JUSTIFIED lists exactly the files the
-        # Phase AB spec justified: internal classification, accounting, pad
-        # staging, ABI-assert and test changes — frame bytes, AAD derivation,
-        # and the status schema are unchanged, pinned independently by the
-        # frozen full-frame goldens. A landing that touches ANY wire file
-        # outside this list turns this step red until it is justified in the
-        # phase spec and this pin advances in the same landing.
+        # phase-spec exception. This job runs on the module mirror, so BASE
+        # pins the mirror ref of the last accepted landing (0cf55b0 = the
+        # AA landing tip on deagy/burrow main) — each phase advances
+        # this pin to the previous landing in the landing that starts it.
+        # JUSTIFIED lists exactly the files the phase spec for AB justified:
+        # internal classification, accounting, pad staging, ABI-assert and
+        # test changes — frame bytes, AAD derivation, and the status schema
+        # are unchanged, pinned independently by the frozen full-frame
+        # goldens. A landing that touches ANY wire file outside this list
+        # turns this step red until it is justified in the phase spec and
+        # this pin advances in the same landing.
         run: |
           set -euo pipefail
           make wire-freeze BASE=0cf55b0 JUSTIFIED="pkg/auth/keyring.go pkg/auth/keyring_test.go pkg/expand/expand.go pkg/otp/otp.go pkg/packet/client.go pkg/packet/client_test.go pkg/packet/server.go pkg/packet/server_test.go pkg/tun/tun_abi_linux_gen.go pkg/tun/tun_abi_linux_ppcmips.go pkg/tun/tun_abi_test.go pkg/tun/tun_test.go pkg/tunnel/ab_lane_test.go pkg/tunnel/aesgcm.go pkg/tunnel/conn.go pkg/tunnel/conn_test.go pkg/tunnel/conn_unix_test.go pkg/tunnel/otp.go pkg/tunnel/rekey.go pkg/tunnel/rekey_test.go pkg/tunnel/seq_test.go"
@@ -236,6 +239,12 @@ jobs:
             echo "systemd-analyze absent; skipping systemd unit verify (explicit skip, non-fatal)" >&2
             exit 0
           fi
+          # systemd-analyze refuses an ExecStart whose file does not exist,
+          # so install a real build at the unit's path before verifying:
+          # the check then judges the unit's directives, not the runner's
+          # missing deployment, and stays fail-red for real unit errors.
+          go build -o /tmp/burrow ./cmd/burrow/
+          sudo install -m 0755 /tmp/burrow /usr/local/bin/burrow
           out="$(systemd-analyze verify "$unit" 2>&1)" || {
             echo "systemd-analyze verify failed on $unit (fail-red):" >&2
             echo "$out" >&2
