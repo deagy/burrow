@@ -582,6 +582,12 @@ type egressRoute struct {
 	dev   string
 	via   string
 	table string
+	// policyVia is the next hop a policy-table selection names, retained
+	// separately from via (which the main-table pin drops) so the endpoint
+	// can be pinned in the owning table itself — the kernel only validates
+	// a gateway against the table the route is added to, so the gateway the
+	// main table cannot carry is usable in the table the selection came from.
+	policyVia string
 }
 
 // parseEgressRoute extracts the egress device and next hop from `ip -o route
@@ -614,8 +620,11 @@ func parseEgressRoute(out string) (egressRoute, error) {
 		// cannot copy into the main table: the kernel validates the gateway
 		// against the table the route is added to and rejects the pin with
 		// "Nexthop has invalid gateway". The device is still the egress the
-		// lookup chose, so keep it and drop the unusable gateway.
+		// lookup chose, so keep it and drop the unusable gateway — but keep
+		// the gateway separately: the endpoint can be pinned in the owning
+		// table itself, where the gateway is valid.
 		if table != "" && table != "main" {
+			r.policyVia = r.via
 			r.via = ""
 		}
 		r.table = table
@@ -651,7 +660,6 @@ func defaultEgress(ctx context.Context, host string) (egressRoute, error) {
 	if perr != nil {
 		return egressRoute{}, fmt.Errorf("up: egress lookup for %s: %w", host, perr)
 	}
-	warnPolicyTableDrop(host, r)
 	return r, nil
 }
 
@@ -680,6 +688,67 @@ func warnPolicyTableDrop(host string, r egressRoute) {
 	_, _ = fmt.Fprintf(policyTableWarnOut,
 		"up: endpoint route served from table %s: pinning %s%s on-link through %s (gateway not copyable)\n",
 		r.table, host, bits, r.dev)
+}
+
+// policyTablePinCmd builds the separate route that pins the endpoint inside
+// the policy table its pre-session lookup selected. The main-table pin cannot
+// carry the foreign gateway (the kernel rejects it with "Nexthop has invalid
+// gateway"), so the endpoint goes in the owning table itself, where the
+// gateway is valid: the next redial resolves through it. The delete is
+// shape-independent of the live route (bare prefix + table, priority 0), so
+// the undo is safe to record once.
+func policyTablePinCmd(host, dev, via, table string) (apply, undo []string) {
+	hostIs6 := strings.Contains(host, ":")
+	bits := "/32"
+	if hostIs6 {
+		bits = "/128"
+	}
+	prefix := host + bits
+	apply = []string{"ip"}
+	if hostIs6 {
+		apply = append(apply, "-6")
+	}
+	apply = append(apply, "route", "replace", prefix)
+	if via != "" {
+		apply = append(apply, "via", via)
+	}
+	apply = append(apply, "dev", dev, "table", table)
+	undo = []string{"ip"}
+	if hostIs6 {
+		undo = append(undo, "-6")
+	}
+	undo = append(undo, "route", "del", prefix, "table", table)
+	return apply, undo
+}
+
+// installPolicyTablePin installs the endpoint pin inside the policy table the
+// pre-session lookup selected, so the endpoint resolution — and the redial
+// that follows — goes through the table's own next hop instead of the dropped
+// on-link shape. On success the standard LIFO undo is pushed (the delete runs
+// through the same walk as every other route) and one installed line is
+// emitted, keeping the operator signal without touching the pinned warning.
+// On any failure the caller falls back to the on-link pin and the warning.
+func installPolicyTablePin(run netconfRunner, undo *undoStack, host string, r egressRoute, stderr io.Writer) bool {
+	if r.table == "" || r.table == "main" || r.dev == "" || r.policyVia == "" {
+		return false
+	}
+	apply, undoCmd := policyTablePinCmd(host, r.dev, r.policyVia, r.table)
+	if err := run.apply(apply); err != nil {
+		// The refuse/failure case: keep the fallback's visibility.
+		warnPolicyTableDrop(host, r)
+		return false
+	}
+	if undo != nil {
+		undo.Push(undoCmd)
+	}
+	bits := "/32"
+	if a, err := netip.ParseAddr(host); err == nil && a.Is6() {
+		bits = "/128"
+	}
+	_, _ = fmt.Fprintf(stderr,
+		"up: endpoint route served from table %s: pinned %s%s via %s dev %s\n",
+		r.table, host, bits, r.policyVia, r.dev)
+	return true
 }
 
 // endpointFamilies classifies the host part of an endpoint for the route guard:
@@ -748,13 +817,15 @@ func applyPlan(run netconfRunner, undo *undoStack, plan []netcmd) error {
 }
 
 // linkDown is the final teardown command, run after the undo walk in both
-// flows and logged through the runner; its failure is logged and ignored. It
-// only clears the admin state of the name — destruction of the interface goes
-// through the device's own descriptor-derived identity at close (deleteLink by
-// ifindex), never a by-name `ip link del` that could kill a renamed or
-// recreated interface wearing the old name.
-func linkDown(run netconfRunner, name string) {
-	_ = run.apply([]string{"ip", "link", "set", name, "down"})
+// flows and logged through the runner. It only clears the admin state of the
+// name — destruction of the interface goes through the device's own
+// descriptor-derived identity at close (deleteLink by ifindex), never a
+// by-name `ip link del` that could kill a renamed or recreated interface
+// wearing the old name. Its error is returned so the client flow can fold a
+// clean-session teardown failure into the exit status; the server flow keeps
+// the logged-and-ignored contract.
+func linkDown(run netconfRunner, name string) error {
+	return run.apply([]string{"ip", "link", "set", name, "down"})
 }
 
 var (
@@ -2123,6 +2194,13 @@ func upClientSession(loop *reconnectLoop, ctx context.Context, cc *clientConf, e
 	if needsGuard {
 		undoWalk.SetPhysicalEgress(egress.dev)
 	}
+	// The endpoint pin's next hop is dropped by the policy table's local/
+	// connected shape: install the same pin inside the table that served the
+	// lookup, so the endpoint resolution — and the next redial — goes
+	// through it. A failure degrades to the on-link pin and the warning.
+	if needsGuard && !dryRun && egress.table != "" && egress.table != "main" {
+		_ = installPolicyTablePin(run, undoWalk, guard4, egress, stderr)
+	}
 	var lc *clientLifecycle
 	var cancelSession context.CancelFunc
 	defer func() {
@@ -2148,9 +2226,28 @@ func upClientSession(loop *reconnectLoop, ctx context.Context, cc *clientConf, e
 			// failure: never retried, exactly as a one-shot up treated it.
 			out.stage = stageLocal
 		}
-		linkDown(run, name)
+		// Teardown failures are logged, and when the session itself ended
+		// cleanly they reach the exit status as the session's cause — a
+		// successful session whose teardown could not finish must not exit
+		// 0 silently. A session that already failed keeps its own cause:
+		// the last cause is the session's failure, not the cleanup's.
+		if err := linkDown(run, name); err != nil {
+			_, _ = fmt.Fprintf(stderr, "up: link down: err=%v\n", err)
+			// The interface is already gone — the same class the undo walk
+			// treats as benign (the device deletes the link at close) — so
+			// the link-down answer is neither a failure nor a cause. Any
+			// other link-down error on a clean session must reach the exit.
+			if !linkNotPresent(err) && out.err == nil {
+				out.err = fmt.Errorf("up: link down: %w", err)
+				out.stage = stageLocal
+			}
+		}
 		if cerr := dev.Close(); cerr != nil { // a dropped close error surfaces
 			_, _ = fmt.Fprintf(stderr, "up: tun close: err=%v\n", cerr)
+			if out.err == nil {
+				out.err = fmt.Errorf("up: tun close: %w", cerr)
+				out.stage = stageLocal
+			}
 		}
 	}()
 
@@ -2360,7 +2457,7 @@ func upServer(ctx context.Context, stdin io.Reader, sc *serverConf, stdout, stde
 			_ = runHook(stderr, "down", sc.tun.downCmd, name)
 		}
 		undoTeardown(stderr, undoWalk, &retErr)
-		linkDown(run, name)
+		_ = linkDown(run, name)
 		if packetSrv != nil {
 			if cerr := packetSrv.Close(); cerr != nil { // no silent teardown errors
 				_, _ = fmt.Fprintf(stderr, "up: packet server close: err=%v\n", cerr)

@@ -431,6 +431,46 @@ func (r *namedErrRW) Read(p []byte) (int, error) {
 func (r *namedErrRW) Write(p []byte) (int, error) { return len(p), nil }
 func (r *namedErrRW) Close() error                { return r.err }
 
+// errRW is a clean-ended ReadWriter whose Close fails, standing in for an
+// underlying stream whose teardown the test never closes itself.
+type errRW struct {
+	in  chan []byte
+	err error
+}
+
+func (r *errRW) Read(p []byte) (int, error) {
+	if _, ok := <-r.in; !ok {
+		return 0, io.EOF
+	}
+	return 0, io.EOF
+}
+
+func (r *errRW) Write(p []byte) (int, error) { return len(p), nil }
+
+func (r *errRW) Close() error { return r.err }
+
+// TestForwardClientCloseErrorOnFileWeDidNotClose pins the joined-end rule
+// for the half of the forwarder the test never closes: the stream is
+// closed by the production teardown, so a Close error on it must ride along
+// in the returned error instead of vanishing. Named against the sibling
+// TestForwardClientReturnsCloseError, whose TUN-closable side the test
+// knows about.
+//
+// Production mutation this test catches: drop the stream close from
+// closeResources (or swallow its error) — the joined end carries only the
+// pump outcome and this assertion fails.
+func TestForwardClientCloseErrorOnFileWeDidNotClose(t *testing.T) {
+	closeErr := errors.New("stream close boom")
+	rw := &errRW{in: make(chan []byte), err: closeErr}
+	close(rw.in) // the underlying stream ends cleanly on its own
+	tun := newFakeTUN()
+	// The test never closes rw (the stream); the production teardown does.
+	err := ForwardClient(t.Context(), tun, NewStream(rw))
+	if err == nil || !strings.Contains(err.Error(), "stream close boom") {
+		t.Fatalf("ForwardClient error = %v, want it to carry the close failure %q", err, closeErr.Error())
+	}
+}
+
 // TestForwardClientReturnsCloseError is the client-side close-error rule: after an
 // otherwise clean end, teardown close failures are joined into the returned
 // error instead of vanishing; the clean pump result stays the primary cause
