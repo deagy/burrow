@@ -276,25 +276,19 @@ func rawHandshakeInitiator(w io.ReadWriter, seed []byte) error {
 
 // productionSeal seals one raw-frame body under the production header +
 // implicit-sequence AAD (the Conn send path), so frames crafted for the
-// server/peer's read side open like real wire traffic. Ciphers without the
-// sequence binding keep the raw Encrypt path.
+// server/peer's read side open like real wire traffic. Ciphers that ignore
+// aad keep the raw Encrypt path.
 func productionSealBody(cipher Cipher, hdr []byte, pt []byte) ([]byte, error) {
-	if sb, ok := cipher.(seqBinder); ok {
-		ct, _ := sb.sealSeq(pt, hdr)
-		return ct, nil
-	}
-	return cipher.Encrypt(pt, hdr)
+	return cipher.Encrypt(pt, seqAAD(hdr, 0))
 }
 
 // productionOpenBody opens a frame body under the production sequence-bound
-// AAD. Ciphers without the sequence binding keep the raw Decrypt path. It is
-// what the Conn's recv side does; every frame read in these tests is one the
-// production send path produced, so it must be opened the same way.
+// AAD. Ciphers that ignore aad keep the raw Decrypt path. It is what the
+// Conn's recv side does at position 0 (the recv counter is reset with the
+// key); every frame read in these tests is one the production send path
+// produced, so it must be opened the same way.
 func productionOpenBody(cipher Cipher, hdr []byte, body []byte) ([]byte, error) {
-	if sb, ok := cipher.(seqBinder); ok {
-		return sb.openSeq(body, hdr)
-	}
-	return cipher.Decrypt(body, hdr)
+	return cipher.Decrypt(body, seqAAD(hdr, 0))
 }
 
 // openAt opens a captured frame under the frame's AUTHENTICATED key at the
@@ -302,37 +296,25 @@ func productionOpenBody(cipher Cipher, hdr []byte, body []byte) ([]byte, error) 
 // test. The Conn's reader goroutine consumes the same frames, so the
 // test-side check must keep its own counter.
 func openAt(c Cipher, hdr, body []byte, seq uint64) ([]byte, error) {
-	if sb, ok := c.(*aesGCMCipher); ok {
-		pt, err := sb.dec.Open(nil, nil, body, seqAAD(hdr, seq))
-		if err != nil {
-			return nil, fmt.Errorf("%w: %v", ErrAuthFailed, err)
-		}
-		return pt, nil
+	pt, err := c.Decrypt(body, seqAAD(hdr, seq))
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrAuthFailed, err)
 	}
-	return c.Decrypt(body, hdr)
+	return pt, nil
 }
 
 // newRecvClone builds an independent copy of the live recv cipher so the
 // test can open a frame under the new key without racing the live reader
-// goroutine that consumes the same stream.
-func newRecvClone(c Cipher) Cipher {
-	if sb, ok := c.(*aesGCMCipher); ok {
-		return &aesGCMCipher{enc: sb.enc, dec: sb.dec}
-	}
-	return c
-}
+// goroutine that consumes the same stream. Sequence counters live in the
+// Conn, so the clone carries no counters of its own.
+func newRecvClone(c Cipher) Cipher { return c }
 
 // sealRawAt seals pt under the given implicit sequence position. The fake
 // peers seal frames at explicit positions because the production send path
-// commits the sequence counter only after the write, and the fake initiator
-// does not commit (it is the wire, not the Conn).
+// commits the Conn's sequence counter only after the write, and the fake
+// initiator does not commit (it is the wire, not the Conn).
 func sealRawAt(cipher Cipher, hdr, pt []byte, seq uint64) ([]byte, error) {
-	if sb, ok := cipher.(*aesGCMCipher); ok {
-		clone := &aesGCMCipher{enc: sb.enc, dec: sb.dec, sendSeq: seq, recvSeq: sb.recvSeq}
-		ct, _ := clone.sealSeq(pt, hdr)
-		return ct, nil
-	}
-	return cipher.Encrypt(pt, hdr)
+	return cipher.Encrypt(pt, seqAAD(hdr, seq))
 }
 
 // craftRekeyInit seals a raw INIT (opRekey, subtype 0) at the given epoch

@@ -53,20 +53,22 @@ var (
 // may still back both ends of a Conn pair; each Conn owns its own instance with
 // its own role. plain is the only role-neutral policy.
 //
-// Beyond the direction key, every frame the Conn puts through this policy
-// (sealSeq/openSeq, not the raw Encrypt/Decrypt pair) also authenticates an
-// implicit per-direction sequence number: the AAD is the 9-byte frame header
-// followed by the direction's uint64 counter big-endian (hdr || seqBE64). The
-// counter is NOT sent on the wire — frame bytes are unchanged — and lives in
-// the instance, so a fresh instance (every rekey epoch builds one) restarts at
-// zero on both ends at the same frame boundary. A dropped, reordered, or
-// same-direction-replayed frame therefore opens at the wrong position and
-// fails authentication: the attacker who deletes the tail data frames and
-// forwards the genuine EOF can no longer present an authenticated stream end,
-// because the EOF opens at a sequence position that is not its own. The
-// counters are driven by the Conn's ownership discipline: sendSeq advances
-// only after a frame has fully reached the socket (a failed write burns no
-// sequence number), recvSeq only after a successful open.
+// Beyond the direction key, every frame the Conn puts through this policy also
+// authenticates an implicit per-direction sequence number: the AAD is the
+// 9-byte frame header followed by the direction's uint64 counter big-endian
+// (hdr || seqBE64). The counter is NOT sent on the wire — frame bytes are
+// unchanged — and lives in the Conn, not in the cipher instance: a cipher
+// shared between same-role Conns (the documented "stateless AES" pattern)
+// carries no per-session position, so connection A and connection B start
+// where each Conn's own counters place them and cannot leak position.
+// A dropped, reordered, or same-direction-replayed frame opens at the wrong
+// position and fails authentication: the attacker who deletes the tail data
+// frames and forwards the genuine EOF can no longer present an authenticated
+// stream end, because the EOF opens at a sequence position that is not its own.
+// The counters are driven by the Conn's ownership discipline: the send side
+// advances (via commit) only after a frame has fully reached the socket (a
+// failed write burns no sequence number), the receive side only after a
+// successful open.
 //
 // Honest bound for the legacy static-seed path: the counters order and
 // de-duplicate frames WITHIN one key window of one connection. On a seed that
@@ -79,14 +81,6 @@ var (
 type aesGCMCipher struct {
 	enc cipher.AEAD // seals this side's outgoing frames
 	dec cipher.AEAD // opens the peer's incoming frames
-
-	// sendSeq counts frames sealed AND committed under enc. Touched only by
-	// the goroutine holding the send slot (seal, write, commit are one
-	// critical section), so it needs no lock.
-	sendSeq uint64
-	// recvSeq counts frames successfully opened under dec. Touched only by
-	// the reader goroutine (or the post-EOF pump, which owns readMu).
-	recvSeq uint64
 }
 
 // seqAAD builds the sequence-bound additional authenticated data: the frame
@@ -99,40 +93,6 @@ func seqAAD(hdr []byte, seq uint64) []byte {
 	var s [8]byte
 	binary.BigEndian.PutUint64(s[:], seq)
 	return append(aad, s[:]...)
-}
-
-// sealSeq seals pt under hdr||seqBE64 with the instance's NEXT send sequence
-// number, without consuming it: the Conn commits only once the frame has
-// fully reached the socket, so a write that fails with zero bytes emitted
-// leaves the sequence untouched and the retry seals at the same position.
-func (c *aesGCMCipher) sealSeq(pt, hdr []byte) ([]byte, uint64) {
-	seq := c.sendSeq
-	buf := make([]byte, 0, aeadOverhead+len(pt))
-	return c.enc.Seal(buf, nil, pt, seqAAD(hdr, seq)), seq
-}
-
-// commitSeq advances the send sequence after the frame sealed at seq reached
-// the socket. The send slot serializes writers, so seq is always the pending
-// one; the equality guard keeps a mis-ordered commit from skipping a position.
-func (c *aesGCMCipher) commitSeq(seq uint64) {
-	if seq == c.sendSeq {
-		c.sendSeq++
-	}
-}
-
-// openSeq opens ct under hdr||seqBE64 at the instance's next receive sequence
-// and advances the counter only on success: a frame that fails authentication
-// never moves the window (the session dies on it anyway — see Conn.authDeath).
-func (c *aesGCMCipher) openSeq(ct, hdr []byte) ([]byte, error) {
-	if len(ct) < aeadOverhead {
-		return nil, fmt.Errorf("%w: %d bytes, want >= %d", ErrFrameTooShort, len(ct), aeadOverhead)
-	}
-	pt, err := c.dec.Open(nil, nil, ct, seqAAD(hdr, c.recvSeq))
-	if err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrAuthFailed, err)
-	}
-	c.recvSeq++
-	return pt, nil
 }
 
 // NewAESGCM constructs the aesgcm policy with the client role, sealing the c2s

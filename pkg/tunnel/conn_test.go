@@ -769,9 +769,9 @@ func TestAEADLegacyGCMGoldenVector(t *testing.T) {
 		var hdr [9]byte
 		binary.BigEndian.PutUint64(hdr[:8], uint64(len(pt)+aeadOverhead))
 		hdr[8] = opData
-		ct, gotSeq := sc.(seqBinder).sealSeq(pt, hdr[:])
-		if gotSeq != 0 {
-			t.Fatalf("sealSeq returned seq %d, want 0", gotSeq)
+		ct, err := sc.Encrypt(pt, seqAAD(hdr[:], 0))
+		if err != nil {
+			t.Fatalf("Encrypt: %v", err)
 		}
 		if len(ct) != len(pt)+aeadOverhead {
 			t.Fatalf("production ct = %d bytes, want %d", len(ct), len(pt)+aeadOverhead)
@@ -782,15 +782,15 @@ func TestAEADLegacyGCMGoldenVector(t *testing.T) {
 		if err != nil {
 			t.Fatalf("MakeFor server: %v", err)
 		}
-		got, err := rx.(seqBinder).openSeq(ct, hdr[:])
+		got, err := rx.Decrypt(ct, seqAAD(hdr[:], 0))
 		if err != nil {
-			t.Fatalf("openSeq(production frame) = %v, want nil", err)
+			t.Fatalf("Decrypt(production frame) = %v, want nil", err)
 		}
 		if !bytes.Equal(got, pt) {
-			t.Fatalf("openSeq(production frame) = %q, want %q", got, pt)
+			t.Fatalf("Decrypt(production frame) = %q, want %q", got, pt)
 		}
-		if _, err := rx.(seqBinder).openSeq(golden, aad); err == nil {
-			t.Fatal("openSeq(legacy golden frame) opened cleanly — the legacy frame must not open under the sequence-bound AAD")
+		if _, err := rx.Decrypt(golden, seqAAD(aad, 0)); err == nil {
+			t.Fatal("Decrypt(legacy golden frame) opened cleanly — the legacy frame must not open under the sequence-bound AAD")
 		}
 	})
 }
@@ -916,7 +916,7 @@ func TestAEADEOF(t *testing.T) {
 	if raw[8] != opEOF {
 		t.Fatalf("EOF opcode = 0x%02x, want 0x%02x", raw[8], opEOF)
 	}
-	pt, err := rx.(seqBinder).openSeq(raw[9:], raw[:9])
+	pt, err := rx.Decrypt(raw[9:], seqAAD(raw[:9], 0))
 	if err != nil {
 		t.Fatalf("EOF decrypt: %v", err)
 	}

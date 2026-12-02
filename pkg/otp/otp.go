@@ -84,6 +84,22 @@ var ErrZeroStream = errors.New("otp: zero-value Stream: create it with NewStream
 // A Stream built by hand — var s otp.Stream — is that mistake, and it is
 // refused by name rather than reported as a keystream error from a stream the
 // caller can see is empty.
+// Snapshot captures the stream's position into an independent copy.
+func (s *Stream) Snapshot() *expand.Keystream {
+	if s == nil || s.ks == nil {
+		return nil
+	}
+	return s.ks.Snapshot()
+}
+
+// Restore rewinds the stream to a prior Snapshot.
+func (s *Stream) Restore(snap *expand.Keystream) {
+	if s == nil || s.ks == nil || snap == nil {
+		return
+	}
+	s.ks.Restore(snap)
+}
+
 func (s *Stream) Transform(data []byte) []byte {
 	if s == nil || s.ks == nil {
 		panic(ErrZeroStream.Error())

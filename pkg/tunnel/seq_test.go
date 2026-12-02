@@ -66,22 +66,20 @@ func (t *injectedFrameTransport) Close() error {
 }
 
 // seqSealedFrame seals one frame as the attacker would build it: a fresh
-// server-role (s2c) cipher advanced to the target sequence position via its
-// sendSeq counter. The seq lives only in the AAD — the wire bytes are
-// header||ct with nothing else.
+// server-role (s2c) cipher, with the target sequence position bound into
+// the AAD only — the wire bytes are header||ct with nothing else.
 func seqSealedFrame(t *testing.T, seed []byte, op byte, pt []byte, seq uint64) []byte {
 	t.Helper()
 	sc, err := NewAESGCMWithRole(seed, false)
 	if err != nil {
 		t.Fatalf("NewAESGCMWithRole: %v", err)
 	}
-	sc.(*aesGCMCipher).sendSeq = seq
 	var hdr [9]byte
 	binary.BigEndian.PutUint64(hdr[:8], uint64(len(pt)+aeadOverhead))
 	hdr[8] = op
-	ct, gotSeq := sc.(seqBinder).sealSeq(pt, hdr[:])
-	if gotSeq != seq {
-		t.Fatalf("sealSeq returned seq %d, want %d", gotSeq, seq)
+	ct, err := sc.Encrypt(pt, seqAAD(hdr[:], seq))
+	if err != nil {
+		t.Fatalf("Encrypt: %v", err)
 	}
 	return append(append([]byte(nil), hdr[:]...), ct...)
 }
@@ -222,7 +220,7 @@ func TestSwappedDataFramesKill(t *testing.T) {
 // --- AC-AA-D2: hard per-key seal cap fails closed ---
 
 // TestSealCapKillsSession
-// Mutation demonstrated red: deleting the checkSealBudget call in Write (and
+// Mutation demonstrated red: deleting the chargeSeal call in Write (and
 // in writeControl/EOF) lets frames keep sealing past the cap with no kill.
 func TestSealCapKillsSession(t *testing.T) {
 	c1, c2 := newPair(t, "aesgcm")
@@ -264,16 +262,15 @@ func TestFailedWriteBurnsNoSeq(t *testing.T) {
 	if _, err := c1.Write([]byte("hello")); err == nil {
 		t.Fatal("first Write must fail against the failing transport")
 	}
-	sc := c1.sendCipher.(*aesGCMCipher)
-	if sc.sendSeq != 0 {
-		t.Fatalf("sendSeq = %d after a failed write (must stay 0)", sc.sendSeq)
+	if c1.sendSeq != 0 {
+		t.Fatalf("sendSeq = %d after a failed write (must stay 0)", c1.sendSeq)
 	}
 	fail.fail = false
 	if _, err := c1.Write([]byte("hello")); err != nil {
 		t.Fatalf("retry Write: %v", err)
 	}
-	if sc.sendSeq != 1 {
-		t.Fatalf("sendSeq = %d, want 1 after a successful retry", sc.sendSeq)
+	if c1.sendSeq != 1 {
+		t.Fatalf("sendSeq = %d, want 1 after a successful retry", c1.sendSeq)
 	}
 	// The retry frame is well-formed and sealed at position 0. Decrypt it
 	// with a fresh server-role instance at the same key window.
@@ -293,9 +290,9 @@ func TestFailedWriteBurnsNoSeq(t *testing.T) {
 	if err != nil {
 		t.Fatalf("receiver cipher: %v", err)
 	}
-	got, err := scRecv.(seqBinder).openSeq(frame[9:], hdr)
+	got, err := scRecv.Decrypt(frame[9:], seqAAD(hdr, 0))
 	if err != nil {
-		t.Fatalf("openSeq(retry frame): %v", err)
+		t.Fatalf("Decrypt(retry frame): %v", err)
 	}
 	if string(got) != "hello" {
 		t.Fatalf("openSeq(retry frame) = %q, want %q", got, "hello")
