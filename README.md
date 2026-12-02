@@ -163,8 +163,8 @@ b, _ := expand.Expand([]byte("seed"), 32)
 go vet ./...
 go test -race ./...
 make lint   # staticcheck ./... + golangci-lint run ./... (the static half of the gate)
-make fips   # GODEBUG=fips140=only go test -race ./pkg/tunnel/ — the aesgcm
-            # policy must run under FIPS 140-only mode, not merely claim to
+make fips   # GODEBUG=fips140=only go test -race ./pkg/tunnel/ ./pkg/auth/ ./pkg/expand/
+            # — the aesgcm policy must run under FIPS 140-only mode, not merely claim to
 make fuzz   # five fuzz targets: FuzzExpand (./pkg/expand), FuzzTunnelRoundTrip and
             # FuzzControlFrame (./pkg/tunnel), FuzzConf (cmd/burrow), FuzzHybridSeed
             # (./pkg/seedlayer). Target count and corpus size are generated claims:

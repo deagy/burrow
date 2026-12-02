@@ -1171,14 +1171,14 @@ func inspectGovernanceFile(path string) (governanceFile, error) {
 type confSnapshot struct {
 	path     string
 	gov      governanceFile
-	govOK    bool // false: the open descriptor's metadata was unavailable
+	govErr   error // non-nil: the open descriptor's metadata was unavailable
 	sections []*iniSection
 }
 
 // openConfSnapshot opens path once, fstats the open file, reads its bytes
 // from that same descriptor under the maxConfBytes bound, and lexes exactly
 // those bytes. A failed open is an error like the legacy loader's. A failed
-// fstat does not fail the load: it sets govOK=false, which the privileged
+// fstat does not fail the load: it sets govErr, which the privileged
 // audit turns into a refusal — fail closed at the point of the security
 // decision, not at the point of reading.
 func openConfSnapshot(path string) (*confSnapshot, error) {
@@ -1190,11 +1190,18 @@ func openConfSnapshot(path string) (*confSnapshot, error) {
 
 	snap := &confSnapshot{path: path, gov: governanceFile{path: path}}
 	if info, serr := f.Stat(); serr == nil {
-		snap.gov, snap.govOK = governanceFromInfo(path, info)
+		gv, ok := governanceFromInfo(path, info)
+		if ok {
+			snap.gov = gv
+		} else {
+			snap.govErr = errors.New("governance metadata unavailable")
+		}
 		if info.Size() > int64(maxConfBytes) {
 			return nil, fmt.Errorf("conf: %s: conf file too large (%d bytes, max %d)",
 				path, info.Size(), maxConfBytes)
 		}
+	} else {
+		snap.govErr = serr
 	}
 	// The bound lives on the READ, not on the stat: consuming at most
 	// maxConfBytes+1 bytes from the fd is what guarantees the lexer's input
@@ -1218,7 +1225,7 @@ func openConfSnapshot(path string) (*confSnapshot, error) {
 // LoadClientConf/LoadServerConf, which `down` also calls and which must not
 // refuse a teardown). The conf verdict comes from gov — the governance view
 // fstat'ed from the descriptor the parsed bytes were read from — never from a
-// later observation of the pathname. Metadata unavailable (govOK=false)
+// later observation of the pathname. Metadata unavailable (govErr non-nil)
 // REFUSES a privileged caller (the pre-fix path-based audit
 // passed on a stat failure). It is pure of any writer: it returns the warning
 // lines (the caller routes them to its own locked writer) and a terminal
@@ -1230,13 +1237,13 @@ func openConfSnapshot(path string) (*confSnapshot, error) {
 // is skipped (its own reader reports the absence). The conf-with-hooks loose
 // case REFUSES (a real trust decision would be made silently); every other
 // finding is a WARN.
-func auditConfSnapshot(gov governanceFile, govOK, root, hasHooks bool, secretPaths []string) (warnings []string, refusal error) {
+func auditConfSnapshot(gov governanceFile, govErr error, root, hasHooks bool, secretPaths []string) (warnings []string, refusal error) {
 	if !root {
 		return nil, nil
 	}
-	if !govOK {
-		return nil, fmt.Errorf("burrow: conf %s: file metadata unavailable; refusing to start (%w)",
-			gov.path, ErrConfGovernance)
+	if govErr != nil {
+		return nil, fmt.Errorf("burrow: conf %s: file metadata unavailable; refusing to start (%w; %v)",
+			gov.path, ErrConfGovernance, govErr)
 	}
 	if gov.loose {
 		line := fmt.Sprintf("burrow: conf %s: mode %04o owned by uid %d, writable outside root", gov.path, gov.mode, gov.owner)
@@ -1265,7 +1272,7 @@ func auditConfGovernance(confPath string, root, hasHooks bool, secretPaths []str
 	if err != nil {
 		gov = governanceFile{path: confPath}
 	}
-	return auditConfSnapshot(gov, err == nil, root, hasHooks, secretPaths)
+	return auditConfSnapshot(gov, err, root, hasHooks, secretPaths)
 }
 
 // ErrAnchorGovernance is the terminal refusal returned by auditTrustAnchors
@@ -1307,7 +1314,7 @@ func auditTrustAnchors(root bool, paths ...string) (warnings []string, refusal e
 			if errors.Is(err, fs.ErrNotExist) {
 				continue
 			}
-			return nil, fmt.Errorf("burrow: trust anchor %s: file metadata unavailable; refusing to assume it is safe (%w)", p, ErrAnchorGovernance)
+			return nil, fmt.Errorf("burrow: trust anchor %s: file metadata unavailable; refusing to assume it is safe (%w; %v)", p, ErrAnchorGovernance, err)
 		}
 		if f.loose {
 			return nil, fmt.Errorf("burrow: trust anchor %s: mode %04o owned by uid %d, writable outside root; refusing to authenticate against it (%w)",
@@ -1370,7 +1377,7 @@ func auditPrivateSeeds(root bool, paths ...string) (warnings []string, refusal e
 			if errors.Is(err, fs.ErrNotExist) {
 				continue
 			}
-			return nil, fmt.Errorf("burrow: private seed %s: file metadata unavailable; refusing to assume it is safe (%w)", p, ErrAnchorGovernance)
+			return nil, fmt.Errorf("burrow: private seed %s: file metadata unavailable; refusing to assume it is safe (%w; %v)", p, ErrAnchorGovernance, err)
 		}
 		if f.loose {
 			return nil, fmt.Errorf("burrow: private seed %s: mode %04o owned by uid %d, writable outside root; refusing to use it (%w)",

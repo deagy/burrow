@@ -51,7 +51,7 @@ func TestMetadataMissingRefuses(t *testing.T) {
 	}
 
 	gov := governanceFile{path: "/gone/absent.conf"}
-	warns, refusal := auditConfSnapshot(gov, false, true, true, nil)
+	warns, refusal := auditConfSnapshot(gov, errors.New("governance metadata unavailable"), true, true, nil)
 	if refusal == nil {
 		t.Fatal("missing metadata must REFUSE a privileged caller (it used to pass)")
 	}
@@ -67,12 +67,12 @@ func TestMetadataMissingRefuses(t *testing.T) {
 
 	// Fail closed even with no hooks configured: with no metadata no verdict
 	// (warn-vs-refuse) can be computed at all.
-	if _, refusal := auditConfSnapshot(gov, false, true, false, nil); refusal == nil {
+	if _, refusal := auditConfSnapshot(gov, errors.New("governance metadata unavailable"), true, false, nil); refusal == nil {
 		t.Error("missing metadata must refuse even without hooks (fail closed)")
 	}
 
 	// Root-only semantics survive: off-root the audit stays a no-op.
-	if warns, refusal := auditConfSnapshot(gov, false, false, true, nil); refusal != nil || len(warns) != 0 {
+	if warns, refusal := auditConfSnapshot(gov, errors.New("governance metadata unavailable"), false, true, nil); refusal != nil || len(warns) != 0 {
 		t.Errorf("root=false must no-op: refusal=%v warns=%v", refusal, warns)
 	}
 
@@ -112,7 +112,7 @@ func TestAuditFollowsOpenFile(t *testing.T) {
 	if err != nil {
 		t.Fatalf("openConfSnapshot: %v", err)
 	}
-	if !snap.govOK {
+	if snap.govErr != nil {
 		t.Fatal("snapshot must capture metadata from the open fd")
 	}
 	if !snap.gov.loose {
@@ -145,7 +145,7 @@ func TestAuditFollowsOpenFile(t *testing.T) {
 	// with hooks, so the privileged audit REFUSES even though the pathname
 	// now holds a tight, hookless conf — the state the pre-fix post-parse
 	// re-stat would have blessed.
-	warns, refusal := auditConfSnapshot(snap.gov, snap.govOK, true, true, nil)
+	warns, refusal := auditConfSnapshot(snap.gov, snap.govErr, true, true, nil)
 	if refusal == nil || !errors.Is(refusal, ErrConfGovernance) {
 		t.Fatalf("audit after pathname swap = refusal %v, want the ErrConfGovernance refusal of the ORIGINAL inode", refusal)
 	}
@@ -205,7 +205,7 @@ func TestRemoveAfterOpenStillRefuses(t *testing.T) {
 		t.Fatalf("path still observable: %v", err)
 	}
 
-	if _, refusal := auditConfSnapshot(snap.gov, snap.govOK, true, true, nil); refusal == nil || !errors.Is(refusal, ErrConfGovernance) {
+	if _, refusal := auditConfSnapshot(snap.gov, snap.govErr, true, true, nil); refusal == nil || !errors.Is(refusal, ErrConfGovernance) {
 		t.Errorf("audit after path deletion = %v, want the refusal the fd metadata supports (pre-fix: stat failure passed)", refusal)
 	}
 }
@@ -233,7 +233,7 @@ func TestRuledShapesUnchanged(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	warns, refusal := auditConfSnapshot(looseGov, true, true, true, nil)
+	warns, refusal := auditConfSnapshot(looseGov, nil, true, true, nil)
 	if refusal == nil || !errors.Is(refusal, ErrConfGovernance) {
 		t.Fatalf("loose conf with hooks must still refuse, got %v", refusal)
 	}
@@ -241,7 +241,7 @@ func TestRuledShapesUnchanged(t *testing.T) {
 		t.Errorf("refusal shape changed: %q / warns %v", refusal, warns)
 	}
 
-	if _, refusal := auditConfSnapshot(looseGov, true, true, false, nil); refusal != nil {
+	if _, refusal := auditConfSnapshot(looseGov, nil, true, false, nil); refusal != nil {
 		t.Errorf("loose conf without hooks must only warn, got %v", refusal)
 	}
 
@@ -249,7 +249,7 @@ func TestRuledShapesUnchanged(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	warns, refusal = auditConfSnapshot(tightGov, true, true, true, []string{leakyKey})
+	warns, refusal = auditConfSnapshot(tightGov, nil, true, true, []string{leakyKey})
 	if refusal != nil {
 		t.Fatalf("tight conf must not refuse: %v", refusal)
 	}
@@ -404,5 +404,58 @@ func TestReloadNeedsNoTempDir(t *testing.T) {
 		if strings.HasPrefix(e.Name(), "burrow-keyring-") {
 			t.Errorf("temp file %q left behind in the ring directory", e.Name())
 		}
+	}
+}
+
+// TestMetadataUnavailableWrapsUnderlyingError pins the ELOOP/errno wrap: a
+// conf path that cannot be stat'ed (a symlink loop) refuses with the
+// underlying error named, not a bare "metadata unavailable".
+//
+// Mutation: drop the %v/%w wrap of the underlying stat error and the refusal
+// names only the sentinel, losing the errno.
+func TestMetadataUnavailableWrapsUnderlyingError(t *testing.T) {
+	dir := t.TempDir()
+	loop := filepath.Join(dir, "loop.conf")
+	if err := os.Symlink("loop.conf", loop); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+	_, refusal := auditConfGovernance(loop, true, true, nil)
+	if refusal == nil {
+		t.Fatal("a symlink loop at the conf path must REFUSE")
+	}
+	if !errors.Is(refusal, ErrConfGovernance) {
+		t.Errorf("refusal %v does not wrap ErrConfGovernance", refusal)
+	}
+	if !strings.Contains(refusal.Error(), "too many levels") {
+		t.Errorf("refusal %q must name the underlying ELOOP error, got: %v", refusal, refusal)
+	}
+}
+
+// TestDownLooseConfWarning pins the teardown-side warning: down never refuses
+// the conf, but a writable-outside-root conf is surfaced on the same stderr
+// the operator reads, naming the mode and owner — the same looseness `up`
+// refused.
+//
+// Mutation: drop the warning block in runDown and the scenario below logs
+// nothing on stderr.
+func TestDownLooseConfWarning(t *testing.T) {
+	requireRootAxis(t)
+	dir := t.TempDir()
+	sk := makeTestServerKey(t, dir)
+	alice := makeTestIdentity(t, dir, "alice")
+	confPath := writeUpClientConf(t, dir, "127.0.0.1:20483", alice.seedPath, sk.pubPath, "UpCmd = true")
+	if err := os.Chmod(confPath, 0o666); err != nil {
+		t.Fatal(err)
+	}
+	recorder := newRecorderRunner(io.Discard)
+	var stderr bytes.Buffer
+	if err := runDown(confPath, &stderr, recorder); err != nil {
+		t.Fatalf("down: %v", err)
+	}
+	if !strings.Contains(stderr.String(), "writable outside root") {
+		t.Errorf("down on a loose conf did not surface the looseness: stderr=%q", stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "mode 0666") {
+		t.Errorf("down warning line must name the mode: stderr=%q", stderr.String())
 	}
 }

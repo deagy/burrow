@@ -247,9 +247,9 @@ func runUp(ctx context.Context, stdin io.Reader, path string, dryRun bool, rc re
 		// verdict comes from the snapshot's fstat: metadata that the
 		// open descriptor cannot provide REFUSES instead of passing.
 		if !dryRun {
-			warns, refusal := auditConfSnapshot(snap.gov, snap.govOK, os.Geteuid() == 0,
+			warns, refusal := auditConfSnapshot(snap.gov, snap.govErr, os.Geteuid() == 0,
 				cc.tun.upCmd != "" || cc.tun.downCmd != "",
-				[]string{cc.auth.identityFile, cc.auth.serverKey})
+				[]string{cc.auth.identityFile})
 			if refusal != nil {
 				return refusal
 			}
@@ -292,7 +292,7 @@ func runUp(ctx context.Context, stdin io.Reader, path string, dryRun bool, rc re
 			return err
 		}
 		if !dryRun {
-			warns, refusal := auditConfSnapshot(snap.gov, snap.govOK, os.Geteuid() == 0,
+			warns, refusal := auditConfSnapshot(snap.gov, snap.govErr, os.Geteuid() == 0,
 				sc.tun.upCmd != "" || sc.tun.downCmd != "",
 				[]string{sc.auth.serverKeyFile})
 			if refusal != nil {
@@ -355,6 +355,16 @@ func runDown(path string, stderr io.Writer, run netconfRunner) error {
 	mode, err := confModeOf(path)
 	if err != nil {
 		return err
+	}
+	// Teardown must never refuse the conf, but a writable-outside-root conf
+	// is exactly what `up` refused; surface the same warning here so the
+	// operator sees the same looseness on the teardown path. A metadata
+	// failure is silent: `down` cannot use a stat to decide what to delete,
+	// and a refusal would strand teardown.
+	if os.Geteuid() == 0 {
+		if f, ferr := inspectGovernanceFile(path); ferr == nil && f.loose {
+			_, _ = fmt.Fprintf(stderr, "burrow: conf %s: mode %04o owned by uid %d, writable outside root\n", f.path, f.mode, f.owner)
+		}
 	}
 	tunName, err := downTunName(path, mode)
 	if err != nil {

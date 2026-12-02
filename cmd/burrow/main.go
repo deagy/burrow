@@ -634,7 +634,7 @@ different machine. Legacy seed flags are rejected with an authenticated dial.`,
 
 func run(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	// Ignore SIGPIPE process-wide, once: a dead stdout/stderr pipe must
-	// surface as an EPIPE error the exit classifier can name (USAGE:777),
+	// surface as an EPIPE error the exit classifier can name the broken-pipe row in the reconnect table in USAGE.md ("terminal, exit 1 naming which end died"),
 	// not as a process kill that strands the non-TUN routes mid-teardown
 	// (R4-5). The error returns instead of terminating; every exit path is
 	// unchanged.

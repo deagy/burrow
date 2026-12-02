@@ -34,6 +34,21 @@ it; there are no known deployed peers to migrate.
   number) and in `runTunnel` before any network I/O.
 - **Status table mode refuses version != 1 documents** with the documented
   unreadable-document wording; `--json` still passes bytes through verbatim.
+- **Private seeds refuse instead of warning.** `IdentityFile` and
+  `ServerKeyFile` (and the other private seeds the daemon loads) that are
+  group/other-readable or writable outside root now refuse the run — a late
+  loose seed is a terminal error, not a warning that startup continues past.
+- **The status socket leaves a lock file.** The daemon next to the configured
+  status socket creates and holds `<socket>.lock` (root-owned, mode 0600) for
+  the whole lifetime of the socket — it is the lock file the flock rides on,
+  not a socket, and it is never removed.
+- **A conf that cannot be inspected is refused.** A conf that fails stat — a
+  symlink loop, a missing file — refuses the run with the underlying errno
+  named, rather than being assumed safe.
+- **Assignment-changed eviction reason.** A session whose server-assigned
+  address changes (after a key-ring edit) closes with
+  `reason=assignment changed` in its close line, distinct from the
+  rotated-key or removed-client evictions.
 
 ### Wire change
 

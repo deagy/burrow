@@ -90,6 +90,10 @@ func deviceFailure(cause error) error {
 // peer EOF in either direction returns nil. ctx bounds the pumps and cancellation
 // ends both cleanly.
 //
+// For a REAL tun.Device, cancelling ctx is the only clean stop: ForwardClient
+// closes the device on the way out, and the tun device does not report an
+// error it can hand back — so the caller owns the ctx lifecycle and must not
+// rely on a pump-side error to end a healthy session.
 // A local device that ends on its own is the exception to "a clean end returns
 // nil": see ErrDeviceFailure.
 //

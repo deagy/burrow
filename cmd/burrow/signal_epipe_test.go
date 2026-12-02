@@ -6,7 +6,7 @@ package main
 // one thing a process-wide ignored SIGPIPE protects is the exit classifier —
 // a broken stdout pipe must surface as a named error (exit 1), never as a
 // process death of the exiting kind, because the exit classifier needs the
-// error to name the end that died (USAGE:777). This test runs the binary as
+// error to name the end that died the broken-pipe row in the reconnect table in USAGE.md ("terminal, exit 1 naming which end died"). This test runs the binary as
 // a real subprocess against a live daemon and asserts the EPIPE contract on
 // the stdout side of a status command.
 
