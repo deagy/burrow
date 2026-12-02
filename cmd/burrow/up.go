@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"net/netip"
 	"os"
@@ -257,10 +258,10 @@ func runUp(ctx context.Context, stdin io.Reader, path string, dryRun bool, rc re
 			for _, w := range warns {
 				_, _ = fmt.Fprintln(lw, w)
 			}
-			// Trust-anchor audit at the point of use: the pinned server key is
-			// a public anchor (writable outside root refuses, loose read warns),
-			// and the client identity file is a private seed (group/other-
-			// readable refuses). Both run before anything dials.
+			// Trust-anchor audit at the point of use: the pinned server
+			// key is a public anchor (writable outside root refuses, loose
+			// read warns) and the client identity file is a private seed
+			// (group/other-readable refuses). Both run before anything dials.
 			if warns, refusal := trustAnchorAudit(os.Geteuid() == 0, cc.auth.serverKey); refusal != nil {
 				return refusal
 			} else {
@@ -302,9 +303,8 @@ func runUp(ctx context.Context, stdin io.Reader, path string, dryRun bool, rc re
 			for _, w := range warns {
 				_, _ = fmt.Fprintln(lw, w)
 			}
-			// Trust-anchor audit at the point of use: the server identity seed
-			// is a private seed (group/other-readable refuses). The ring is
-			// audited where upServer trusts its bytes.
+			// Trust-anchor audit at the point of use: the server identity
+			// seed is a private seed (group/other-readable refuses).
 			if _, refusal := privateSeedAudit(os.Geteuid() == 0, sc.auth.serverKeyFile); refusal != nil {
 				return refusal
 			}
@@ -1443,9 +1443,16 @@ func upClient(ctx context.Context, cc *clientConf, stdout, stderr io.Writer,
 
 	// The identity file is read before the socket opens: a missing or
 	// malformed identity is a parse-stage failure (step 1 of the contract).
-	identitySeed, err := os.ReadFile(cc.auth.identityFile)
-	if err != nil {
-		return fmt.Errorf("read identity-file: %w", err)
+	// The private-seed audit runs on the same file right here (the caller's
+	// audit and this one both happen before anything dials) so the bytes the
+	// loader parses are exactly the bytes the governance verdict saw.
+	_, refusal, audited := privateSeedAuditBytes(os.Geteuid() == 0, cc.auth.identityFile)
+	if refusal != nil {
+		return refusal
+	}
+	identitySeed, ok := audited[cc.auth.identityFile]
+	if !ok {
+		return fmt.Errorf("read identity-file: %w", fs.ErrNotExist)
 	}
 	if len(identitySeed) != ed25519.SeedSize {
 		return fmt.Errorf("burrow: --identity-file must hold exactly %d bytes, got %d", ed25519.SeedSize, len(identitySeed))
@@ -1457,7 +1464,15 @@ func upClient(ctx context.Context, cc *clientConf, stdout, stderr io.Writer,
 	}
 	// The conf path always pins the server identity: [Server].ServerKey is a
 	// required key, so this pin is always present and every session is verified.
-	serverPublicKey, err := loadServerPublicKey(cc.auth.serverKey)
+	_, refusal, auditedPin := trustAnchorAuditBytes(os.Geteuid() == 0, cc.auth.serverKey)
+	if refusal != nil {
+		return refusal
+	}
+	pinBytes, ok := auditedPin[cc.auth.serverKey]
+	if !ok {
+		return fmt.Errorf("server public key file %s: %w", cc.auth.serverKey, fs.ErrNotExist)
+	}
+	serverPublicKey, err := loadServerPublicKeyBytes(cc.auth.serverKey, pinBytes)
 	if err != nil {
 		return err
 	}
@@ -2165,15 +2180,19 @@ func upServer(ctx context.Context, stdin io.Reader, sc *serverConf, stdout, stde
 	// covered the conf file and the server identity seed; the ring the daemon
 	// authenticates clients against is audited here, where its bytes are
 	// trusted.
-	if warns, refusal := trustAnchorAudit(os.Geteuid() == 0, sc.auth.clientKeyFile); refusal != nil {
+	warns, refusal, audited := trustAnchorAuditBytes(os.Geteuid() == 0, sc.auth.clientKeyFile)
+	if refusal != nil {
 		return refusal
-	} else {
-		lw := &lockedWriter{w: stderr}
-		for _, w := range warns {
-			_, _ = fmt.Fprintln(lw, w)
-		}
 	}
-	keyRing, ringSHA, err := loadKeyRingHashed(sc.auth.clientKeyFile)
+	lw := &lockedWriter{w: stderr}
+	for _, w := range warns {
+		_, _ = fmt.Fprintln(lw, w)
+	}
+	ringBytes, ok := audited[sc.auth.clientKeyFile]
+	if !ok {
+		return fmt.Errorf("auth: read key ring: %w", fs.ErrNotExist)
+	}
+	keyRing, ringSHA, err := loadKeyRingHashedBytes(sc.auth.clientKeyFile, ringBytes)
 	if err != nil {
 		return err
 	}
@@ -2196,7 +2215,15 @@ func upServer(ctx context.Context, stdin io.Reader, sc *serverConf, stdout, stde
 	// ring: a missing or malformed [Daemon].ServerKeyFile must not leave a
 	// configured device behind. The fingerprint is identity, not secret, so it
 	// is logged once here; the seed itself never appears.
-	serverKeySeed, serverPub, err := loadServerKeySeed(sc.auth.serverKeyFile)
+	_, refusal, auditedSeed := privateSeedAuditBytes(os.Geteuid() == 0, sc.auth.serverKeyFile)
+	if refusal != nil {
+		return refusal
+	}
+	seedBytes, ok := auditedSeed[sc.auth.serverKeyFile]
+	if !ok {
+		return fmt.Errorf("server key file %s: %w", sc.auth.serverKeyFile, fs.ErrNotExist)
+	}
+	serverKeySeed, serverPub, err := loadServerKeySeedBytes(sc.auth.serverKeyFile, seedBytes)
 	if err != nil {
 		return err
 	}

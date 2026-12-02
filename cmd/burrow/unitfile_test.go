@@ -64,7 +64,8 @@ func TestContribUnitMatchesUsageRecipe(t *testing.T) {
 		"CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW",
 		"DeviceAllow=/dev/net/tun rw",
 		"ProtectSystem=strict",
-		"ReadWritePaths="} {
+		"RuntimeDirectory=burrow",
+		"RuntimeDirectoryMode=0700"} {
 		if !strings.Contains(string(unit), want) {
 			t.Errorf("contrib unit is missing %q:\n%s", want, unit)
 		}

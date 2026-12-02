@@ -90,20 +90,6 @@ func (h *keyRingHolder) replace(ring *auth.KeyRing, path, sha string) {
 // their key ring (the flag path demands --client-key-file, the conf path
 // [Daemon].ClientKeyFile), so a live daemon always has a ring and a path to
 // reload from.
-// auditAnchor governs the daemon's trust anchors at a point of use: warnings
-// go to the daemon log immediately, a refusal is returned for the caller to
-// honor (the running state stays in service).
-func (r *daemonRunner) auditAnchor(paths ...string) error {
-	warns, refusal := trustAnchorAudit(os.Geteuid() == 0, paths...)
-	if refusal != nil {
-		return refusal
-	}
-	for _, w := range warns {
-		r.logf("%s\n", w)
-	}
-	return nil
-}
-
 func (r *daemonRunner) reloadKeyRing() {
 	r.reloadMu.Lock()
 	defer r.reloadMu.Unlock()
@@ -114,9 +100,13 @@ func (r *daemonRunner) reloadKeyRing() {
 	// startup audit and now. The refusal keeps the running ring in service —
 	// the same posture as every other reload failure — and rides the pinned
 	// reload-failure line so operators see exactly which path failed.
-	if err := r.auditAnchor(path); err != nil {
-		r.logf("daemon keyring reload failed path=%s: %v\n", path, err)
+	warns, refusal, audited := trustAnchorAuditBytes(os.Geteuid() == 0, path)
+	if refusal != nil {
+		r.logf("daemon keyring reload failed path=%s: %v\n", path, refusal)
 		return
+	}
+	for _, w := range warns {
+		r.logf("%s\n", w)
 	}
 	// Startup and reload share ONE byte-based loader. The old
 	// reload validated through a temp file in the ring directory, so a
@@ -124,7 +114,7 @@ func (r *daemonRunner) reloadKeyRing() {
 	// revocation — fail, and the parsed file was not the hashed bytes. Parsing
 	// the buffer that was just read and hashed restores the sha≡ring invariant
 	// and needs no write anywhere.
-	newRing, newSHA, err := loadKeyRingHashed(path)
+	newRing, newSHA, err := loadKeyRingHashedBytes(path, audited[path])
 	if err != nil {
 		r.logf("daemon keyring reload failed path=%s: %v\n", path, err)
 		return

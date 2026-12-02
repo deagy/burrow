@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"os"
 	"strconv"
@@ -89,9 +90,17 @@ func dialAuth(ctx context.Context, addr string, pool []string, dialTimeout time.
 	if serverKeyFile == "" && !insecureUnpinned {
 		return fmt.Errorf("burrow: an authenticated dial requires a pinned server identity: pass --server-key PATH, or --insecure-unpinned to dial without a pin")
 	}
-	identitySeed, err := os.ReadFile(identityFile)
-	if err != nil {
-		return fmt.Errorf("read identity-file: %w", err)
+	// The private-seed audit runs on the identity file with the root axis
+	// (the same class up's flag and conf paths audit: 0644/0640 and similar
+	// are refused as root), and the loader parses exactly those bytes.
+	_, refusal, auditedIdentity := privateSeedAuditBytes(os.Geteuid() == 0, identityFile)
+	if refusal != nil {
+		return refusal
+	}
+	var err error
+	identitySeed, ok := auditedIdentity[identityFile]
+	if !ok {
+		return fmt.Errorf("read identity-file: %w", fs.ErrNotExist)
 	}
 	if len(identitySeed) != ed25519.SeedSize {
 		return fmt.Errorf("burrow: --identity-file must hold exactly %d bytes, got %d", ed25519.SeedSize, len(identitySeed))
@@ -110,10 +119,16 @@ func dialAuth(ctx context.Context, addr string, pool []string, dialTimeout time.
 	// is refused before a single byte of it authenticates anything.
 	var serverPublicKey []byte
 	if serverKeyFile != "" {
-		if err := auditAnchorsForRun(stderr, serverKeyFile); err != nil {
-			return err
+		warns, refusal, auditedPin := trustAnchorAuditBytes(os.Geteuid() == 0, serverKeyFile)
+		if refusal != nil {
+			return refusal
 		}
-		serverPublicKey, err = loadServerPublicKey(serverKeyFile)
+		renderAuditWarnings(stderr, warns)
+		pinBytes, ok := auditedPin[serverKeyFile]
+		if !ok {
+			return fmt.Errorf("server public key file %s: %w", serverKeyFile, fs.ErrNotExist)
+		}
+		serverPublicKey, err = loadServerPublicKeyBytes(serverKeyFile, pinBytes)
 		if err != nil {
 			return err
 		}

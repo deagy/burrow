@@ -21,7 +21,6 @@ import (
 	"io"
 	"net"
 	"net/netip"
-	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -718,22 +717,49 @@ func serveDaemonAuth(ctx context.Context, addr string, pool []string, policy, ne
 	// refuses, loose read warns) and proves itself with this seed (a private
 	// seed: group/other-readable refuses). A non-root daemon leaves the audit
 	// to the owner's discretion and is silent.
-	if err := auditAnchorsForRun(stderr, clientKeyFile); err != nil {
-		return err
-	}
-	if _, refusal := privateSeedAudit(os.Geteuid() == 0, serverKeyFile); refusal != nil {
-		return refusal
-	}
-	keyRing, ringSHA, err := loadKeyRingHashed(clientKeyFile)
+	auditedRing, err := auditAnchorsForRunBytes(stderr, clientKeyFile)
 	if err != nil {
 		return err
+	}
+	auditedSeed, err := auditPrivateSeedsForRunBytes(stderr, serverKeyFile)
+	if err != nil {
+		return err
+	}
+	var keyRing *auth.KeyRing
+	var ringSHA string
+	ringBytes, ok := auditedRing[clientKeyFile]
+	if ok {
+		// The audited bytes are the exact bytes the daemon parses.
+		var err error
+		keyRing, ringSHA, err = loadKeyRingHashedBytes(clientKeyFile, ringBytes)
+		if err != nil {
+			return err
+		}
+	} else {
+		// The audit skips missing files; the loader reports the absence.
+		var err error
+		keyRing, ringSHA, err = loadKeyRingHashed(clientKeyFile)
+		if err != nil {
+			return err
+		}
 	}
 	// Load the server identity seed before anything binds: a missing or
 	// malformed key is a startup failure, never a half-bound listener. The
 	// fingerprint is identity, not secret, so it is logged once here.
-	serverKeySeed, serverPub, err := loadServerKeySeed(serverKeyFile)
-	if err != nil {
-		return err
+	var serverKeySeed, serverPub []byte
+	seedBytes, ok := auditedSeed[serverKeyFile]
+	if ok {
+		var err error
+		serverKeySeed, serverPub, err = loadServerKeySeedBytes(serverKeyFile, seedBytes)
+		if err != nil {
+			return err
+		}
+	} else {
+		var err error
+		serverKeySeed, serverPub, err = loadServerKeySeed(serverKeyFile)
+		if err != nil {
+			return err
+		}
 	}
 	serverKeyFingerprint := auth.IdentityFingerprint(serverPub)
 	_, _ = fmt.Fprintf(stderr, "daemon server-key fingerprint=%s\n", serverKeyFingerprint)

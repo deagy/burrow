@@ -245,6 +245,14 @@ func loadKeyRingHashed(path string) (*auth.KeyRing, string, error) {
 	if err != nil {
 		return nil, "", fmt.Errorf("auth: read key ring: %w", err)
 	}
+	return loadKeyRingHashedBytes(path, raw)
+}
+
+// loadKeyRingHashedBytes parses exactly the audited bytes and reports the
+// sha256 hex of those same bytes — the load the daemon consumes after
+// trustAnchorAudit, so the reported hash can never describe bytes other than
+// the ring the daemon validated.
+func loadKeyRingHashedBytes(path string, raw []byte) (*auth.KeyRing, string, error) {
 	ring, err := auth.ParseKeyRing(raw)
 	if err != nil {
 		return nil, "", err

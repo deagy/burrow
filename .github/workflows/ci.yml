@@ -163,6 +163,28 @@ jobs:
           sudo modprobe tun || true
           ls -l /dev/net/tun || echo "preflight: /dev/net/tun absent (rooted tests will fail, not skip)"
 
+      - name: systemd unit verify (systemd-analyze verify)
+        # The shipped unit is only useful if systemd can parse and verify it:
+        # a unit with a bad directive, a missing runtime directory or a stale
+        # ReadWritePaths line would boot as status 226. When systemd is not
+        # present on the runner, skip with an explicit log — never silent.
+        # The guard is fail-red: systemd-analyze present + a unit that fails
+        # the verify is a hard error, not a skip.
+        run: |
+          set -euo pipefail
+          unit=contrib/burrow@.service
+          if ! command -v systemd-analyze >/dev/null 2>&1; then
+            echo "systemd-analyze absent; skipping systemd unit verify (explicit skip, non-fatal)" >&2
+            exit 0
+          fi
+          out="$(systemd-analyze verify "$unit" 2>&1)" || {
+            echo "systemd-analyze verify failed on $unit (fail-red):" >&2
+            echo "$out" >&2
+            exit 1
+          }
+          echo "systemd-analyze verify passed: $unit"
+          echo "$out"
+
       - name: rooted cmd/burrow + pkg/tun + pkg/packet with fail-on-not-run
         # The exact house gate command plus
         # BURROW_REQUIRE_ROOT=1: ENOENT — which the rooted suite would otherwise

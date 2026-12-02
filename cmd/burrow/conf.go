@@ -1275,6 +1275,56 @@ func auditConfGovernance(confPath string, root, hasHooks bool, secretPaths []str
 // as ErrConfGovernance.
 var ErrAnchorGovernance = errors.New("trust anchor writable outside root")
 
+// ErrAnchorNotRegular names the refusal when an anchor path resolves to a
+// non-regular file (a FIFO, device, socket, ...). It is a named error so
+// startup and reload can fail fast with a distinct, greppable message instead
+// of blocking on an open() of the wrong type.
+var ErrAnchorNotRegular = errors.New("trust anchor is not a regular file")
+
+// auditTrustAnchorsBytes is the byte-bound form of the trust-anchor audit:
+// it reads each anchor from the descriptor it fstats and returns the bytes so
+// the consumer parses exactly what was governed. A path that does not exist is
+// skipped (its own reader reports the absence). Non-regular files are refused
+// by name on both axes (a FIFO planted at the path is never read); on the
+// privileged axis, metadata that cannot be inspected also refuses, fail-closed.
+// Off root, the per-anchor verdict (loose/warn) is a no-op — a
+// non-privileged process holds nothing extra to grant — but the bytes are
+// always returned, so a consumer parses exactly what the audit saw. The
+// returned map is keyed by path.
+func auditTrustAnchorsBytes(root bool, paths ...string) (warnings []string, refusal error, audited map[string][]byte) {
+	audited = make(map[string][]byte, len(paths))
+	for _, p := range paths {
+		if p == "" {
+			continue
+		}
+		f, data, err := openAnchorFile(p)
+		if err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				continue
+			}
+			if errors.Is(err, ErrAnchorNotRegular) {
+				return nil, fmt.Errorf("burrow: trust anchor %s: %w; refusing to assume it is safe (%w)", p, err, ErrAnchorGovernance), nil
+			}
+			if root {
+				return nil, fmt.Errorf("burrow: trust anchor %s: file metadata unavailable; refusing to assume it is safe (%w)", p, ErrAnchorGovernance), nil
+			}
+			continue
+		}
+		audited[p] = data
+		if !root {
+			continue
+		}
+		if f.loose {
+			return nil, fmt.Errorf("burrow: trust anchor %s: mode %04o owned by uid %d, writable outside root; refusing to authenticate against it (%w)",
+				f.path, f.mode, f.owner, ErrAnchorGovernance), nil
+		}
+		if f.mode&0o077 != 0 {
+			warnings = append(warnings, fmt.Sprintf("burrow: trust anchor %s: mode %04o is looser than 0600", f.path, f.mode))
+		}
+	}
+	return warnings, nil, audited
+}
+
 // auditTrustAnchors extends the governance ruling from the conf to the
 // trust-anchor files the flow reads: the client key ring JSON and a pinned
 // server key. Paths arrive from conf keys or from flags alike — the audit runs
@@ -1295,42 +1345,23 @@ var ErrAnchorGovernance = errors.New("trust anchor writable outside root")
 // no-op: a non-privileged process grants nothing it does not already hold.
 // Empty paths (flags not set) are skipped.
 func auditTrustAnchors(root bool, paths ...string) (warnings []string, refusal error) {
-	if !root {
-		return nil, nil
-	}
-	for _, p := range paths {
-		if p == "" {
-			continue
-		}
-		f, _, err := openAnchorFile(p)
-		if err != nil {
-			if errors.Is(err, fs.ErrNotExist) {
-				continue
-			}
-			return nil, fmt.Errorf("burrow: trust anchor %s: file metadata unavailable; refusing to assume it is safe (%w)", p, ErrAnchorGovernance)
-		}
-		if f.loose {
-			return nil, fmt.Errorf("burrow: trust anchor %s: mode %04o owned by uid %d, writable outside root; refusing to authenticate against it (%w)",
-				f.path, f.mode, f.owner, ErrAnchorGovernance)
-		}
-		if f.mode&0o077 != 0 {
-			warnings = append(warnings, fmt.Sprintf("burrow: trust anchor %s: mode %04o is looser than 0600", f.path, f.mode))
-		}
-	}
-	return warnings, nil
+	warnings, refusal, _ = auditTrustAnchorsBytes(root, paths...)
+	return warnings, refusal
 }
 
-// openAnchorFile opens path once with O_NOFOLLOW, fstats the descriptor for
+// openAnchorFile opens path once with O_NOFOLLOW|O_NONBLOCK, fstats the descriptor for
 // the governance verdict, and reads its bytes from that same descriptor. The
 // verdict therefore describes the exact bytes the flow would read: a pathname
 // swap, chmod, or delete after the open cannot change what the audit saw
 // (the pre-fix audit re-STATed the pathname and read the file separately, so
 // a swapped inode could pass the check and be read uninspected). A failed
 // open is an error like the legacy loader's; a failed fstat is an error too
-// (the caller refuses). The bytes are read under maxAnchorBytes and discarded:
-// the audit's job is the governance verdict, not the content.
+// (the caller refuses). O_NONBLOCK and the S_ISREG fstat keep a FIFO planted
+// at the path from wedging startup or reload on a blocking open and keep a
+// non-regular file out of the governance verdict entirely. The bytes are read
+// under maxAnchorBytes and returned to the caller, who parses exactly those.
 func openAnchorFile(path string) (governanceFile, []byte, error) {
-	f, err := os.OpenFile(path, os.O_RDONLY|oNoFollow, 0)
+	f, err := os.OpenFile(path, os.O_RDONLY|oNoFollow|oNonblock, 0)
 	if err != nil {
 		return governanceFile{}, nil, err
 	}
@@ -1338,6 +1369,9 @@ func openAnchorFile(path string) (governanceFile, []byte, error) {
 	info, err := f.Stat()
 	if err != nil {
 		return governanceFile{}, nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return governanceFile{}, nil, fmt.Errorf("burrow: trust anchor %s is a non-regular file: %w", path, ErrAnchorNotRegular)
 	}
 	gov, ok := governanceFromInfo(path, info)
 	if !ok {
@@ -1350,6 +1384,45 @@ func openAnchorFile(path string) (governanceFile, []byte, error) {
 	return gov, data, nil
 }
 
+// auditPrivateSeedsBytes is the byte-bound form of the private-seed audit:
+// same contract as auditTrustAnchorsBytes — non-regular files refused by name
+// on both axes, missing files skipped, off-root verdicts a no-op — plus
+// refusal of group/other-readable seeds on the privileged axis.
+func auditPrivateSeedsBytes(root bool, paths ...string) (warnings []string, refusal error, audited map[string][]byte) {
+	audited = make(map[string][]byte, len(paths))
+	for _, p := range paths {
+		if p == "" {
+			continue
+		}
+		f, data, err := openAnchorFile(p)
+		if err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				continue
+			}
+			if errors.Is(err, ErrAnchorNotRegular) {
+				return nil, fmt.Errorf("burrow: private seed %s: %w; refusing to use it (%w)", p, err, ErrAnchorGovernance), nil
+			}
+			if root {
+				return nil, fmt.Errorf("burrow: private seed %s: file metadata unavailable; refusing to assume it is safe (%w)", p, ErrAnchorGovernance), nil
+			}
+			continue
+		}
+		audited[p] = data
+		if !root {
+			continue
+		}
+		if f.loose {
+			return nil, fmt.Errorf("burrow: private seed %s: mode %04o owned by uid %d, writable outside root; refusing to use it (%w)",
+				f.path, f.mode, f.owner, ErrAnchorGovernance), nil
+		}
+		if f.leaky {
+			return nil, fmt.Errorf("burrow: private seed %s: mode %04o readable by group or other; refusing to use it (%w)",
+				f.path, f.mode, ErrAnchorGovernance), nil
+		}
+	}
+	return nil, nil, audited
+}
+
 // auditPrivateSeeds refuses a private seed — the server key file and the
 // client identity file — that is group/other-readable or writable outside
 // root. This is a distinct class from the public-anchor rule: anchor content
@@ -1358,30 +1431,8 @@ func openAnchorFile(path string) (governanceFile, []byte, error) {
 // ErrAnchorGovernance, the same sentinel the public-anchor refusal uses.
 // Off root the audit is a no-op, exactly like the public-anchor audit.
 func auditPrivateSeeds(root bool, paths ...string) (warnings []string, refusal error) {
-	if !root {
-		return nil, nil
-	}
-	for _, p := range paths {
-		if p == "" {
-			continue
-		}
-		f, _, err := openAnchorFile(p)
-		if err != nil {
-			if errors.Is(err, fs.ErrNotExist) {
-				continue
-			}
-			return nil, fmt.Errorf("burrow: private seed %s: file metadata unavailable; refusing to assume it is safe (%w)", p, ErrAnchorGovernance)
-		}
-		if f.loose {
-			return nil, fmt.Errorf("burrow: private seed %s: mode %04o owned by uid %d, writable outside root; refusing to use it (%w)",
-				f.path, f.mode, f.owner, ErrAnchorGovernance)
-		}
-		if f.leaky {
-			return nil, fmt.Errorf("burrow: private seed %s: mode %04o readable by group or other; refusing to use it (%w)",
-				f.path, f.mode, ErrAnchorGovernance)
-		}
-	}
-	return nil, nil
+	warnings, refusal, _ = auditPrivateSeedsBytes(root, paths...)
+	return warnings, refusal
 }
 
 // trustAnchorAudit is the call-site seam for auditTrustAnchors: every point
@@ -1392,6 +1443,8 @@ func auditPrivateSeeds(root bool, paths ...string) (warnings []string, refusal e
 // against the real function by BURROW_REQUIRE_ROOT.
 var trustAnchorAudit = auditTrustAnchors
 
+var trustAnchorAuditBytes = auditTrustAnchorsBytes
+
 // privateSeedAudit is the call-site seam for auditPrivateSeeds: every point
 // that uses a PRIVATE seed — a daemon's server key file, a client's identity
 // file — routes through it. The private-seed class refuses a group/other-
@@ -1399,6 +1452,8 @@ var trustAnchorAudit = auditTrustAnchors
 // public-anchor warn rule. Tests capture the audited paths (or install a
 // synthetic refusal) through the seam.
 var privateSeedAudit = auditPrivateSeeds
+
+var privateSeedAuditBytes = auditPrivateSeedsBytes
 
 // auditAnchorsForRun runs the trust-anchor audit for paths and renders the
 // warnings to stderr. The refusal is returned for the caller to propagate:
@@ -1409,11 +1464,41 @@ func auditAnchorsForRun(stderr io.Writer, paths ...string) error {
 	if refusal != nil {
 		return refusal
 	}
+	renderAuditWarnings(stderr, warns)
+	return nil
+}
+
+// renderAuditWarnings prints governance warnings to stderr, serialized.
+func renderAuditWarnings(stderr io.Writer, warns []string) {
 	lw := &lockedWriter{w: stderr}
 	for _, w := range warns {
 		_, _ = fmt.Fprintln(lw, w)
 	}
-	return nil
+}
+
+// auditAnchorsForRunBytes is the byte-bound form of auditAnchorsForRun: same
+// governance and warning rendering, but it also returns the audited bytes
+// keyed by path so the caller can parse exactly what was governed instead of
+// reopening the path.
+func auditAnchorsForRunBytes(stderr io.Writer, paths ...string) (map[string][]byte, error) {
+	warns, refusal, audited := trustAnchorAuditBytes(os.Geteuid() == 0, paths...)
+	if refusal != nil {
+		return nil, refusal
+	}
+	renderAuditWarnings(stderr, warns)
+	return audited, nil
+}
+
+// auditPrivateSeedsForRunBytes is the private-seed form of
+// auditAnchorsForRunBytes: same governance and warning rendering, plus the
+// audited bytes keyed by path.
+func auditPrivateSeedsForRunBytes(stderr io.Writer, paths ...string) (map[string][]byte, error) {
+	warns, refusal, audited := privateSeedAuditBytes(os.Geteuid() == 0, paths...)
+	if refusal != nil {
+		return nil, refusal
+	}
+	renderAuditWarnings(stderr, warns)
+	return audited, nil
 }
 
 // checkKnownSections reports the first section whose name is not one of
