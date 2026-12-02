@@ -18,6 +18,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"os/signal"
 	"sync"
@@ -100,9 +101,27 @@ func (r *daemonRunner) reloadKeyRing() {
 	// startup audit and now. The refusal keeps the running ring in service —
 	// the same posture as every other reload failure — and rides the pinned
 	// reload-failure line so operators see exactly which path failed.
-	warns, refusal, audited := trustAnchorAuditBytes(os.Geteuid() == 0, path)
+	warns, audited, refusal := trustAnchorAuditBytes(os.Geteuid() == 0, path)
 	if refusal != nil {
 		r.logf("daemon keyring reload failed path=%s: %v\n", path, refusal)
+		return
+	}
+	// The audit SKIPS a missing path (an optional anchor may simply not
+	// exist); the key ring may not. A reload of a vanished ring fails with
+	// the same wrapped read error auth.LoadKeyRing gives, so the pinned
+	// failure line keeps naming open/no-such-file instead of parsing empty
+	// bytes as JSON.
+	data, ok := audited[path]
+	if !ok {
+		_, err := os.ReadFile(path)
+		if err == nil {
+			err = os.ErrNotExist
+		}
+		// Wrapped exactly as auth.LoadKeyRing (and the retired
+		// loadKeyRingHashed) wrap their read, so a vanished ring names the
+		// same open/no-such-file text on reload as everywhere else.
+		err = fmt.Errorf("auth: read key ring: %w", err)
+		r.logf("daemon keyring reload failed path=%s: %v\n", path, err)
 		return
 	}
 	for _, w := range warns {
@@ -114,7 +133,7 @@ func (r *daemonRunner) reloadKeyRing() {
 	// revocation — fail, and the parsed file was not the hashed bytes. Parsing
 	// the buffer that was just read and hashed restores the sha≡ring invariant
 	// and needs no write anywhere.
-	newRing, newSHA, err := loadKeyRingHashedBytes(path, audited[path])
+	newRing, newSHA, err := loadKeyRingHashedBytes(path, data)
 	if err != nil {
 		r.logf("daemon keyring reload failed path=%s: %v\n", path, err)
 		return

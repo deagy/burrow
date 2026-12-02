@@ -220,10 +220,11 @@ func pumpTUNToStream(ctx context.Context, tunRW io.ReadWriter, st *Stream) error
 				return deviceFailure(io.EOF)
 			}
 			// A kernel that removed the interface under a running session
-			// answers the read with EBADFD (tun_chr_read_iter: !tun → -EBADFD)
-			// or ENODEV; both are this side's device dying, not a transient
-			// read error. Match the server side's device-death classification.
-			if errors.Is(err, syscall.EBADFD) || errors.Is(err, syscall.ENODEV) {
+			// answers the read with EIO (disconnected tun file), EBADFD
+			// (tun_chr_read_iter: !tun → -EBADFD) or ENODEV; all are this
+			// side's device dying, not a transient read error. Match the
+			// server side's device-death classification.
+			if errors.Is(err, syscall.EBADFD) || errors.Is(err, syscall.ENODEV) || errors.Is(err, syscall.EIO) {
 				return deviceFailure(err)
 			}
 			return err
@@ -273,11 +274,15 @@ func pumpStreamToTUN(ctx context.Context, st *Stream, tunRW io.ReadWriter) error
 				// answers on the way out.
 				return nil
 			}
-			// The kernel that removed the interface under a running session
-			// answers the downlink write with EBADFD or ENODEV — the same
-			// errno the read side gets. Match the server side's device-death
-			// classification instead of reporting a local failure.
-			if errors.Is(err, syscall.EBADFD) || errors.Is(err, syscall.ENODEV) {
+			// A kernel that removed the interface under a running session
+			// answers the downlink write with EIO (disconnected tun file),
+			// EBADFD (detached persistent fd), ENODEV, or the interface-down
+			// classes ENETDOWN/ENETUNREACH/EHOSTUNREACH — exactly the set the
+			// server's deviceWriteDeath names. Match that classification
+			// instead of reporting a local failure.
+			if errors.Is(err, syscall.EBADFD) || errors.Is(err, syscall.ENODEV) ||
+				errors.Is(err, syscall.EIO) || errors.Is(err, syscall.ENETDOWN) ||
+				errors.Is(err, syscall.ENETUNREACH) || errors.Is(err, syscall.EHOSTUNREACH) {
 				return deviceFailure(err)
 			}
 			return err

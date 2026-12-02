@@ -590,7 +590,7 @@ func TestSealCapCloseReportsFatal(t *testing.T) {
 func TestPeerDeathCloseReportsFatal(t *testing.T) {
 	c, l := plainFrameConn(t, time.Second)
 	defer func() { _ = l.Close() }()
-	c.kill(ErrKeyExhausted) // the recorded fatal path
+	_ = c.kill(ErrKeyExhausted) // the recorded fatal path
 	if !c.isClosed() {
 		t.Fatal("kill must close the transport")
 	}
@@ -613,7 +613,7 @@ func TestPeerTruncationCloseReportsNonLocal(t *testing.T) {
 	defer func() { _ = l.Close() }()
 	// Simulate a kill recorded through a read-side terminal death:
 	end := errors.Join(ErrTruncated, io.ErrUnexpectedEOF)
-	c.kill(end)
+	_ = c.kill(end)
 	if err := c.CloseWrite(); !errors.Is(err, ErrTruncated) {
 		t.Fatalf("CloseWrite after peer truncation = %v, want ErrTruncated (a non-local cause)", err)
 	}

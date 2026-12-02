@@ -965,8 +965,12 @@ func TestEvictAssignmentChangeReassignsTunIP(t *testing.T) {
 	aliceCancel()
 	select {
 	case err := <-aliceDone:
-		if err != nil {
-			t.Fatalf("assignment-evicted dial exit = %v, want 0 (clean end class)\n%s", err, aliceErr.String())
+		// The raw close is a truncation, never a success exit: this dial
+		// carries no reconnect budget, so the truncated session end is the
+		// exit it reports. (An operator running with a budget reconnects at
+		// the new address instead — pinned by the reconnect suites.)
+		if err == nil || !strings.Contains(err.Error(), "state=truncated") {
+			t.Fatalf("assignment-evicted dial exit = %v, want a truncated end (raw close class)\n%s", err, aliceErr.String())
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatalf("assignment-evicted dial never exited\n%s", aliceErr.String())

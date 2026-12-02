@@ -36,7 +36,7 @@ func withAuditCapture(t *testing.T, refusal error) *[]string {
 	var mu sync.Mutex
 	var calls []string
 	old := trustAnchorAuditBytes
-	trustAnchorAuditBytes = func(_ bool, paths ...string) ([]string, error, map[string][]byte) {
+	trustAnchorAuditBytes = func(_ bool, paths ...string) ([]string, map[string][]byte, error) {
 		mu.Lock()
 		for _, p := range paths {
 			if p != "" {
@@ -45,10 +45,10 @@ func withAuditCapture(t *testing.T, refusal error) *[]string {
 		}
 		mu.Unlock()
 		if refusal != nil {
-			return nil, refusal, nil
+			return nil, nil, refusal
 		}
-		warns, realRefusal, audited := auditTrustAnchorsBytes(true, paths...)
-		return warns, realRefusal, audited
+		warns, audited, realRefusal := auditTrustAnchorsBytes(true, paths...)
+		return warns, audited, realRefusal
 	}
 	t.Cleanup(func() { trustAnchorAuditBytes = old })
 	return &calls
@@ -61,7 +61,7 @@ func withPrivateSeedCapture(t *testing.T, refusal error) *[]string {
 	var mu sync.Mutex
 	var calls []string
 	old := privateSeedAuditBytes
-	privateSeedAuditBytes = func(_ bool, paths ...string) ([]string, error, map[string][]byte) {
+	privateSeedAuditBytes = func(_ bool, paths ...string) ([]string, map[string][]byte, error) {
 		mu.Lock()
 		for _, p := range paths {
 			if p != "" {
@@ -70,10 +70,10 @@ func withPrivateSeedCapture(t *testing.T, refusal error) *[]string {
 		}
 		mu.Unlock()
 		if refusal != nil {
-			return nil, refusal, nil
+			return nil, nil, refusal
 		}
-		warns, realRefusal, audited := auditPrivateSeedsBytes(true, paths...)
-		return warns, realRefusal, audited
+		warns, audited, realRefusal := auditPrivateSeedsBytes(true, paths...)
+		return warns, audited, realRefusal
 	}
 	t.Cleanup(func() { privateSeedAuditBytes = old })
 	return &calls
@@ -270,8 +270,10 @@ func TestUpServerAuditsRingAtLoad(t *testing.T) {
 }
 
 // TestRootUpClientConfWarnsOnReadablePin runs the REAL conf-path audit: an up
-// client whose pinned server key is group/other-readable gets the warning
-// line before anything connects. Root axis only.
+// client whose pinned server key is group/other-readable gets the trust-anchor
+// warning line before anything connects — the pin is a PUBLIC anchor, so it
+// warns and never refuses, and carries no false secret-class line. Root axis
+// only.
 func TestRootUpClientConfWarnsOnReadablePin(t *testing.T) {
 	requireRootAxis(t)
 	dir := t.TempDir()
@@ -288,9 +290,12 @@ func TestRootUpClientConfWarnsOnReadablePin(t *testing.T) {
 	defer cancel()
 	stderr := &safeBuffer{}
 	_ = runUp(ctx, strings.NewReader(""), confPath, false, reconnectFlag{}, io.Discard, stderr)
-	want := "burrow: secret " + sk.pubPath + ": mode 0644 readable by group or other"
+	want := "burrow: trust anchor " + sk.pubPath + ": mode 0644 is looser than 0600"
 	if !strings.Contains(stderr.String(), want) {
 		t.Errorf("stderr lacks the readable-pin warning %q:\n%s", want, stderr.String())
+	}
+	if strings.Contains(stderr.String(), "secret "+sk.pubPath) {
+		t.Errorf("the public pin got a secret-class line:\n%s", stderr.String())
 	}
 }
 

@@ -137,7 +137,7 @@ esac
 	path := dir + string(os.PathListSeparator) + os.Getenv("PATH")
 	savedPath := os.Getenv("PATH")
 	t.Setenv("PATH", path)
-	defer os.Setenv("PATH", savedPath)
+	defer func() { _ = os.Setenv("PATH", savedPath) }()
 
 	var buf strings.Builder
 	savedOut := policyTableWarnOut

@@ -44,7 +44,7 @@ func TestAuditBytesMatchLoadedRing(t *testing.T) {
 	ringPath := filepath.Join(dir, "clients.json")
 	writeClientsFile(t, ringPath, alice)
 
-	_, refusal, audited := auditTrustAnchorsBytes(true, ringPath)
+	_, audited, refusal := auditTrustAnchorsBytes(true, ringPath)
 	if refusal != nil {
 		t.Fatalf("audit refusal: %v", refusal)
 	}
@@ -77,7 +77,7 @@ func TestAuditBytesMatchServerSeed(t *testing.T) {
 	dir := t.TempDir()
 	sk := makeTestServerKey(t, dir)
 
-	_, refusal, audited := auditPrivateSeedsBytes(true, sk.seedPath)
+	_, audited, refusal := auditPrivateSeedsBytes(true, sk.seedPath)
 	if refusal != nil {
 		t.Fatalf("audit refusal: %v", refusal)
 	}
@@ -115,7 +115,7 @@ func TestAuditBytesMatchServerPin(t *testing.T) {
 	dir := t.TempDir()
 	sk := makeTestServerKey(t, dir)
 	// makeTestServerKey writes the pin at 0644; reload governance tolerates it (warn).
-	_, refusal, audited := auditTrustAnchorsBytes(true, sk.pubPath)
+	_, audited, refusal := auditTrustAnchorsBytes(true, sk.pubPath)
 	if refusal != nil {
 		t.Fatalf("audit refusal: %v", refusal)
 	}

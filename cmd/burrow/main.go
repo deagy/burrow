@@ -164,9 +164,13 @@ func truncatedField(err error) string {
 
 // closeErrField returns the line-end ` err=%v` field (the append idiom) for a
 // non-nil Conn.Close error, so close-path failures stop vanishing; a clean
-// close keeps every close line byte-identical.
+// close keeps every close line byte-identical. The locally produced
+// transport-closed sentinel is filtered like the other transport-level ends:
+// when the daemon itself killed the transport (a raw eviction close, a drain)
+// a later Close reporting the local sentinel names nothing the line does not
+// already state, and the pinned close-line shapes stay byte-identical.
 func closeErrField(err error) string {
-	if err == nil {
+	if err == nil || errors.Is(err, tunnel.ErrTransportClosed) {
 		return ""
 	}
 	return fmt.Sprintf(" err=%v", err)

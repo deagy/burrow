@@ -509,8 +509,8 @@ func TestForwardClientCancelDuringWritePacket(t *testing.T) {
 // classification the downlink error rides as a raw local failure and the
 // classifier sees a local break instead of a device death.
 //
-// Mutation: drop the EBADFD/ENODEV → deviceFailure branch in pumpStreamToTUN →
-// the write error classifies as a raw failure → red.
+// Mutation: drop the EBADFD/ENODEV/EIO → deviceFailure branch in
+// pumpStreamToTUN → the write error classifies as a raw failure → red.
 func TestDownlinkDeviceDeathIsDeviceFailure(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -518,6 +518,7 @@ func TestDownlinkDeviceDeathIsDeviceFailure(t *testing.T) {
 	}{
 		{"EBADFD", syscall.EBADFD},
 		{"ENODEV", syscall.ENODEV},
+		{"EIO", syscall.EIO},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			pkt := make([]byte, 30)

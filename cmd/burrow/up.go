@@ -935,16 +935,6 @@ func (g *gapGuard) logGapLine(format string, args ...any) {
 	_, _ = fmt.Fprintf(g.stderr, format+"\n", args...)
 }
 
-// containsAddr reports whether the slice holds addr.
-func containsAddr(addrs []netip.Addr, addr netip.Addr) bool {
-	for _, a := range addrs {
-		if a == addr {
-			return true
-		}
-	}
-	return false
-}
-
 // gapHalves expands a default-route request into the two /1 halves; every
 // other prefix is its own coverage.
 func gapHalves(p netip.Prefix) []netip.Prefix {
@@ -1542,7 +1532,7 @@ func upClient(ctx context.Context, cc *clientConf, stdout, stderr io.Writer,
 	// The private-seed audit runs on the same file right here (the caller's
 	// audit and this one both happen before anything dials) so the bytes the
 	// loader parses are exactly the bytes the governance verdict saw.
-	_, refusal, audited := privateSeedAuditBytes(os.Geteuid() == 0, cc.auth.identityFile)
+	_, audited, refusal := privateSeedAuditBytes(os.Geteuid() == 0, cc.auth.identityFile)
 	if refusal != nil {
 		return refusal
 	}
@@ -1560,7 +1550,7 @@ func upClient(ctx context.Context, cc *clientConf, stdout, stderr io.Writer,
 	}
 	// The conf path always pins the server identity: [Server].ServerKey is a
 	// required key, so this pin is always present and every session is verified.
-	_, refusal, auditedPin := trustAnchorAuditBytes(os.Geteuid() == 0, cc.auth.serverKey)
+	_, auditedPin, refusal := trustAnchorAuditBytes(os.Geteuid() == 0, cc.auth.serverKey)
 	if refusal != nil {
 		return refusal
 	}
@@ -2279,7 +2269,7 @@ func upServer(ctx context.Context, stdin io.Reader, sc *serverConf, stdout, stde
 	// covered the conf file and the server identity seed; the ring the daemon
 	// authenticates clients against is audited here, where its bytes are
 	// trusted.
-	warns, refusal, audited := trustAnchorAuditBytes(os.Geteuid() == 0, sc.auth.clientKeyFile)
+	warns, audited, refusal := trustAnchorAuditBytes(os.Geteuid() == 0, sc.auth.clientKeyFile)
 	if refusal != nil {
 		return refusal
 	}
@@ -2314,7 +2304,7 @@ func upServer(ctx context.Context, stdin io.Reader, sc *serverConf, stdout, stde
 	// ring: a missing or malformed [Daemon].ServerKeyFile must not leave a
 	// configured device behind. The fingerprint is identity, not secret, so it
 	// is logged once here; the seed itself never appears.
-	_, refusal, auditedSeed := privateSeedAuditBytes(os.Geteuid() == 0, sc.auth.serverKeyFile)
+	_, auditedSeed, refusal := privateSeedAuditBytes(os.Geteuid() == 0, sc.auth.serverKeyFile)
 	if refusal != nil {
 		return refusal
 	}
