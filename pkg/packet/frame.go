@@ -43,8 +43,10 @@ type Stream struct {
 	// mu serializes Writes so two packets are never interleaved on the wire.
 	mu sync.Mutex
 	rw io.ReadWriter
-	// mtu is the max WritePacket size; 0 means unlimited. Guarded by mu.
-	mtu int
+	// mtu is the max WritePacket size; 0 means unlimited. Readers never take
+	// mu (ReadPacket must not block behind a blocked write), so it is an
+	// atomic; writers store it under mu.
+	mtu atomic.Int32
 	// sent, recv and dropped count framed packets. They are typed atomics so
 	// concurrent pumps can read them without the write lock, and so 64-bit
 	// atomic access stays safe on 32-bit builds (raw int64 fields at
@@ -71,15 +73,13 @@ func (s *Stream) SetMTU(n int) {
 		n = MaxPacket
 	}
 	s.mu.Lock()
-	s.mtu = n
+	s.mtu.Store(int32(n))
 	s.mu.Unlock()
 }
 
 // MTU reports the currently configured packet cap (0 = unlimited).
 func (s *Stream) MTU() int {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.mtu
+	return int(s.mtu.Load())
 }
 
 // Stats returns the number of packets written, read and dropped by the stream.
@@ -114,7 +114,7 @@ func (s *Stream) WritePacket(pkt []byte) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if mtu := s.mtu; mtu > 0 && len(pkt) > mtu {
+	if mtu := int(s.mtu.Load()); mtu > 0 && len(pkt) > mtu {
 		s.dropped.Add(1)
 		return fmt.Errorf("%w: %d > mtu %d", ErrTooLarge, len(pkt), mtu)
 	}
@@ -155,6 +155,18 @@ func (s *Stream) ReadPacket(buf []byte) ([]byte, error) {
 	if length == 0 {
 		// Zero-length frame: the stream is then unusable.
 		return nil, ErrProtocol
+	}
+	// Cap the declared length at the negotiated MTU plus framing slack so a
+	// peer cannot force an unbounded payload allocation on the read side.
+	// A declared frame over the cap is a protocol error and retires the
+	// session through the existing protocol-error path. When no MTU was
+	// configured, MaxPacket remains the ceiling.
+	maxPayload := MaxPacket
+	if mtu := int(s.mtu.Load()); mtu > 0 {
+		maxPayload = mtu + framePrefixLen
+	}
+	if length > maxPayload {
+		return nil, fmt.Errorf("%w: declared %d exceeds cap %d", ErrProtocol, length, maxPayload)
 	}
 	payload := make([]byte, length)
 	if _, err := io.ReadFull(s.rw, payload); err != nil {
