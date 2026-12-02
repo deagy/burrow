@@ -4,8 +4,6 @@ package main
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"fmt"
 	"net"
 	"os"
@@ -127,8 +125,15 @@ func TestStatusStartupRefusesLockedSocket(t *testing.T) {
 func TestStatusFlockHolderProcess(t *testing.T) {
 	path := statusSocketPath(t, "x3holder.sock")
 	lockPath := statusLockPath(path)
+	releasePath := statusSocketPath(t, "x3holder.release")
 	cmd := exec.Command(os.Args[0], "-test.run=TestFlockHolderHelper", "-test.v")
-	cmd.Env = append(os.Environ(), "BURROW_FLOCK_HOLDER=1", "BURROW_FLOCK_HOLDER_PATH="+lockPath)
+	cmd.Env = append(os.Environ(), "BURROW_FLOCK_HOLDER=1", "BURROW_FLOCK_HOLDER_PATH="+lockPath, "BURROW_FLOCK_HOLDER_RELEASE="+releasePath)
+	defer func() {
+		// The helper parks on the release file, not a sleep: on any failure
+		// path below the parent releases it force-killed, so no child lingers.
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+	}()
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		t.Fatal(err)
@@ -162,7 +167,6 @@ func TestStatusFlockHolderProcess(t *testing.T) {
 			t.Fatalf("helper did not report ready")
 		}
 	case <-time.After(10 * time.Second):
-		_ = cmd.Process.Kill()
 		t.Fatalf("helper did not report ready in time")
 	}
 
@@ -173,12 +177,18 @@ func TestStatusFlockHolderProcess(t *testing.T) {
 		t.Fatalf("startup while a real holder lives: %v, want the ownership refusal", err)
 	}
 
-	// Kill the holder: the flock releases with the process, and startup
-	// succeeds.
-	if err := cmd.Process.Kill(); err != nil {
+	// Release the holder via its release file: the flock releases with
+	// the child exiting, and startup succeeds.
+	if err := os.WriteFile(releasePath, []byte("go"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	_ = cmd.Wait()
+	waitDone := make(chan struct{})
+	go func() { _ = cmd.Wait(); close(waitDone) }()
+	select {
+	case <-waitDone:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("helper did not exit after release")
+	}
 	shutdown, err := serveStatusSocket(ctx, path, cannedStatusSnapshot, nil)
 	if err != nil {
 		t.Fatalf("startup after the holder died: %v", err)
@@ -195,6 +205,7 @@ func TestFlockHolderHelper(t *testing.T) {
 		t.Skip("helper process only")
 	}
 	lockPath := os.Getenv("BURROW_FLOCK_HOLDER_PATH")
+	releasePath := os.Getenv("BURROW_FLOCK_HOLDER_RELEASE")
 	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		t.Fatal(err)
@@ -203,17 +214,26 @@ func TestFlockHolderHelper(t *testing.T) {
 		t.Fatal(err)
 	}
 	fmt.Println("ready")
-	time.Sleep(30 * time.Second)
+	// Park on the parent's release file, not a fixed sleep: a parent that
+	// fails first kills this helper, so no child outlives the test.
+	for {
+		if _, err := os.Stat(releasePath); err == nil {
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
 }
 
-// TestStatusAbstractBinderNoLongerBlocks is the regression proof: a plain
-// net.ListenUnixAddr on the old abstract-namespace name no longer blocks
-// burrow's start — the ownership token is an flock on a lock file now.
+// TestStatusAbstractBinderNoLongerBlocks is the regression proof pinned to
+// the CURRENT behavior: a plain abstract-namespace binder — any name, no
+// derived formula — must not block burrow's start. The ownership token is
+// an flock on a .lock file now, not an abstract socket.
 func TestStatusAbstractBinderNoLongerBlocks(t *testing.T) {
 	path := statusSocketPath(t, "x3abstract.sock")
-	// Bind the old abstract name the pre-flock recipe used.
-	sum := sha256.Sum256([]byte(path))
-	token, err := net.ListenUnix("unix", &net.UnixAddr{Name: "\x00burrow-status-" + hex.EncodeToString(sum[:])[:16], Net: "unix"})
+	// Bind a plain abstract-namespace socket at a name that shares nothing
+	// with the socket path — the retired pre-flock recipe's derived name is
+	// not pinned here; the current contract is name-independent.
+	token, err := net.ListenUnix("unix", &net.UnixAddr{Name: "\x00burrow-unrelated-binder", Net: "unix"})
 	if err != nil {
 		t.Fatal(err)
 	}

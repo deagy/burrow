@@ -217,6 +217,7 @@ func ClientEstablish(ctx context.Context, rw io.ReadWriter, cfg ClientConfig) (*
 	// Step 4: sign the transcript with the client's Ed25519 private key.
 	privateKey := ed25519.NewKeyFromSeed(cfg.PrivateKeySeed)
 	signature := ed25519.Sign(privateKey, transcript(modeByte, challenge, cfg.ClientID, kemPublicKey, kemCiphertext))
+	zeroizeKey(privateKey)
 	if len(signature) != signatureSize {
 		return nil, fmt.Errorf("%w: signature must be %d bytes", ErrKey, signatureSize)
 	}
@@ -387,6 +388,7 @@ func ServerEstablish(ctx context.Context, rw io.ReadWriter, cfg ServerConfig) (*
 	serverPrivateKey := ed25519.NewKeyFromSeed(cfg.ServerPrivateKeySeed)
 	serverIdentityPublicKey := serverPrivateKey.Public().(ed25519.PublicKey)
 	serverSignature := ed25519.Sign(serverPrivateKey, serverTranscript(modeByte[0], challenge, string(clientID), kemPublicKey, kemCiphertext))
+	zeroizeKey(serverPrivateKey)
 	proof := make([]byte, 0, identityProofSize)
 	proof = append(proof, serverIdentityPublicKey...)
 	proof = append(proof, serverSignature...)
@@ -429,6 +431,16 @@ func ServerEstablish(ctx context.Context, rw io.ReadWriter, cfg ServerConfig) (*
 		ServerIdentityFingerprint: IdentityFingerprint(serverIdentityPublicKey),
 		ServerIdentityVerified:    false,
 	}, nil
+}
+
+// zeroizeKey clears an Ed25519 private key (including every derived byte) in
+// place. The signing keys are transient derived copies of the caller's seed,
+// never returned, and the exchange zeroizes them before returning — the
+// seed's own lifetime is owned by its caller, not by the exchange.
+func zeroizeKey(k []byte) {
+	for i := range k {
+		k[i] = 0
+	}
 }
 
 // Zeroize clears the session seed and sets it to nil. It is safe on nil and

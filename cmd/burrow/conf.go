@@ -19,6 +19,7 @@ import (
 	"io/fs"
 	"net/netip"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -1287,6 +1288,36 @@ var ErrAnchorGovernance = errors.New("trust anchor writable outside root")
 // of blocking on an open() of the wrong type.
 var ErrAnchorNotRegular = errors.New("trust anchor is not a regular file")
 
+// parentDirAudit refuses a world-writable parent directory at a point of
+// use: a root-run flow authenticating against (or loading) a file it opened
+// earlier is one link away from an attacker who can replace that file by
+// renaming it away and dropping in their own. The check matches the
+// existing path-vs-fd law — the file's bytes come from the fstat'd
+// descriptor, but the parent is where a future re-open (reload, re-use) would
+// resolve, so its writability is checked at the audit, not just at parse.
+// Off root the check is a no-op, like every other verdict at this layer.
+func parentDirAudit(path string, root bool) error {
+	if !root {
+		return nil
+	}
+	dir := filepath.Dir(path)
+	info, err := os.Stat(dir)
+	if err != nil {
+		return fmt.Errorf("parent directory %s of %s: file metadata unavailable; refusing to assume it is safe", dir, path)
+	}
+	if !info.Mode().IsDir() {
+		return fmt.Errorf("parent directory %s of %s is not a directory", dir, path)
+	}
+	gov, ok := governanceFromInfo(dir, info)
+	if !ok {
+		return fmt.Errorf("parent directory %s of %s: file metadata unavailable; refusing to assume it is safe", dir, path)
+	}
+	if gov.loose {
+		return fmt.Errorf("parent directory %s of %s is writable outside root", dir, path)
+	}
+	return nil
+}
+
 // auditTrustAnchorsBytes is the byte-bound form of the trust-anchor audit:
 // it reads each anchor from the descriptor it fstats and returns the bytes so
 // the consumer parses exactly what was governed. A path that does not exist is
@@ -1315,6 +1346,9 @@ func auditTrustAnchorsBytes(root bool, paths ...string) (warnings []string, audi
 				return nil, nil, fmt.Errorf("burrow: trust anchor %s: file metadata unavailable; refusing to assume it is safe (%w; %v)", p, ErrAnchorGovernance, err)
 			}
 			continue
+		}
+		if perr := parentDirAudit(p, root); perr != nil {
+			return nil, nil, fmt.Errorf("burrow: trust anchor %s: %w (%w)", p, perr, ErrAnchorGovernance)
 		}
 		audited[p] = data
 		if !root {
@@ -1412,6 +1446,9 @@ func auditPrivateSeedsBytes(root bool, paths ...string) (warnings []string, audi
 				return nil, nil, fmt.Errorf("burrow: private seed %s: file metadata unavailable; refusing to assume it is safe (%w; %v)", p, ErrAnchorGovernance, err)
 			}
 			continue
+		}
+		if perr := parentDirAudit(p, root); perr != nil {
+			return nil, nil, fmt.Errorf("burrow: private seed %s: %w (%w)", p, perr, ErrAnchorGovernance)
 		}
 		audited[p] = data
 		if !root {
