@@ -58,6 +58,7 @@ func TestKeyRingTun6Parse(t *testing.T) {
 		{"2001:db8::1/64", `tun6_ip "2001:db8::1/64" is not a valid address`},
 		{"not-an-ip", `tun6_ip "not-an-ip" is not a valid address`},
 		{"", `tun6_ip "" is not a valid address`},
+		{"fd00::2%eth0", `tun6_ip "fd00::2%eth0" is a zone-scoped address`},
 	}
 	for _, c := range invalid {
 		got, err := parseTun6IP(c.in)

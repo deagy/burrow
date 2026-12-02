@@ -329,6 +329,9 @@ func (s *Server) Reserve(clientID string, ip, ip6 netip.Addr) (*ServerSession, e
 	if has6 && (!ip6.Is6() || ip6.Is4In6()) {
 		return nil, fmt.Errorf("packet: ip6 %v is not an IPv6 address", ip6)
 	}
+	if has6 && ip6.Zone() != "" {
+		return nil, fmt.Errorf("packet: ip6 %v is a zone-scoped address", ip6)
+	}
 	if s.closed.Load() {
 		return nil, errors.New("packet: server closed")
 	}

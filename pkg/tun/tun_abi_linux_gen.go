@@ -2,6 +2,8 @@
 
 package tun
 
+import "syscall"
+
 // TUNSETIFF on the asm-generic ioctl ABI (amd64, arm64, 386, arm, riscv64,
 // s390x, loong64): _IOW('T', 202, int) with direction at bits 30-31, size at
 // bits 16-29, type at 8-15, nr at 0-7 → (1<<30)|(4<<16)|('T'<<8)|202 =
@@ -20,11 +22,11 @@ const TUNSETIFF = 0x400454ca
 const TUNGETIFF = 0x800454d2
 
 // Compile-time value asserts: make cross's go build proves the per-arch ioctl
-// values against the kernel uapi constants, so a flipped constant fails the
+// values against the stdlib syscall oracle, so a flipped constant fails the
 // build, not just a runtime test on the native runner. uint(a-b) and uint(b-a)
 // each overflow (a compile error) when a != b, in either direction; both are
-// zero when the constant matches the pinned uapi value.
-const _ = uint(TUNSETIFF - 0x400454ca)
-const _ = uint(0x400454ca - TUNSETIFF)
-const _ = uint(TUNGETIFF - 0x800454d2)
-const _ = uint(0x800454d2 - TUNGETIFF)
+// zero when the constant matches the pinned value.
+const _ = uint(TUNSETIFF - syscall.TUNSETIFF)
+const _ = uint(syscall.TUNSETIFF - TUNSETIFF)
+const _ = uint(TUNGETIFF - syscall.TUNGETIFF)
+const _ = uint(syscall.TUNGETIFF - TUNGETIFF)

@@ -362,6 +362,9 @@ func parseTun6IP(s string) (netip.Addr, error) {
 	if a.IsMulticast() {
 		return netip.Addr{}, fmt.Errorf("tun6_ip %q is a multicast address", s)
 	}
+	if a.Zone() != "" {
+		return netip.Addr{}, fmt.Errorf("tun6_ip %q is a zone-scoped address", s)
+	}
 	if a.String() != s {
 		return netip.Addr{}, fmt.Errorf("tun6_ip %q is not in canonical form", s)
 	}
