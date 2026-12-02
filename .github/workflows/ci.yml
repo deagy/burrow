@@ -86,10 +86,11 @@ jobs:
 
       - name: citation grep (no spec/finding/decision tokens)
         # Gate law: the module carries no spec references of any kind. The
-        # pattern matches two-letter criteria (AC-AA-F5), R<n>-<n>/L<n>-<n>/D<n>
-        # tokens, aa[A-Z] identifier prefixes and SPEC/phase shapes; the named
-        # protocol-vocabulary allowlist filters lines whose only match is
-        # protocol/domain vocabulary (SHA-256, IPv4/6, TUNSETIFF, ...).
+        # pattern matches two-letter phase criteria, review-finding and
+        # decision tokens, identifier prefixes coined from a phase name, and
+        # SPEC/phase shapes; the named protocol-vocabulary allowlist filters
+        # lines whose only match is protocol/domain vocabulary (SHA-256,
+        # IPv4/6, TUNSETIFF, ...).
         run: |
           set -euo pipefail
           out="$(grep -rEn "\\b(SPEC-[A-Z]+|AC-[A-Z]{1,2}(-[A-Z0-9]+)?|Phase [A-Z]|[A-Z]{2}-[A-Z][0-9]+|R[0-9]+-[0-9]+|L[0-9]+-[0-9]+|D[0-9]+|aa[A-Z]|§[A-Z][0-9])\\b" \

@@ -18,7 +18,7 @@ import (
 	"github.com/deagy/burrow/pkg/expand"
 )
 
-// --- AC-AB-D1: zero-progress write under a stateful pad is staged, never
+// --- A zero-progress write under a stateful pad is staged, never
 // committed, so the retry seals at the position the peer still expects. ---
 
 // passThroughFailTransport fails the first Write at the transport with zero
@@ -158,7 +158,7 @@ func waitOneFrame(t *testing.T, got chan []byte) []byte {
 	}
 }
 
-// --- AC-AB-D2: partial EOF write kills the session; the next control op sees
+// --- A partial EOF write kills the session; the next control op sees
 // the sticky fatal, and CloseWrite still surfaces the first short-write cause. ---
 
 // truncatedTransport emits only the first left bytes of the first frame write,
@@ -236,7 +236,7 @@ func TestPartialEOFFrameKillsSession(t *testing.T) {
 	}
 }
 
-// --- AC-AB-D3: a full frame accepted with an accompanying writer error reports
+// --- A full frame accepted with an accompanying writer error reports
 // (len(p), err); incomplete stays (0, err); a caller honoring n delivers one copy. ---
 
 // fullWriteErrTransport reports len(frame) bytes written and a non-nil error.
@@ -297,7 +297,7 @@ func TestIncompleteWriteReturnsZero(t *testing.T) {
 	}
 }
 
-// --- AC-AB-D4: seal accounting charges before seal and independent of frame
+// --- Seal accounting charges before seal and independent of frame
 // progress; zero-byte failed writes burn no sequence number. ---
 
 // TestSealChargesPerAEADInvocation
@@ -333,7 +333,7 @@ func TestSealChargesPerAEADInvocation(t *testing.T) {
 	}
 }
 
-// --- AC-AB-D5: AAD sequence counters live in the Conn per direction/epoch. ---
+// --- The AAD sequence counters live in the Conn per direction/epoch. ---
 
 // aadForwarder is a transparent wrapper embedding the public tunnel.Cipher
 // interface: it forwards Encrypt/Decrypt untouched, exactly as a third-party
@@ -448,7 +448,7 @@ func TestSharedCipherInstanceIndependentCounters(t *testing.T) {
 	}
 }
 
-// --- AC-AB-D6: independent frozen goldens for the frame layout — a fixed seed,
+// --- Frozen goldens: independent pins for the frame layout — a fixed seed,
 // role, seq, nonce, and literal ciphertext bytes, verified through the real
 // receive path, with a sender-output-vs-independent-GCM comparison. ---
 
@@ -554,7 +554,7 @@ func independentOpen(t *testing.T, seed []byte, ct, aad []byte) ([]byte, error) 
 	return g.Open(nil, nil, ct, aad)
 }
 
-// --- AC-AB-D7: rekey cancellation — staged reservation ownership verified
+// --- Rekey cancellation: staged reservation ownership verified
 // under rekeyMu before publication; the loser discards only its own locals;
 // cleanup never writes a claimed/detached reservation. ---
 
