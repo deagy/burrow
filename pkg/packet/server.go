@@ -26,21 +26,20 @@ type Stats struct {
 
 // ServerOptions configures a Server.
 //
-// Callback re-entrancy (all three callbacks): they run on server goroutines —
-// Log on the goroutine that observed the event, sometimes while the server's
-// own lock is held (the register event runs inside Activate's critical
-// section); OnPlaneDeath on the shared TUN read goroutine, which Close joins;
-// OnSpoofed on the session's read pump, which Close and Detach join. A
-// callback must therefore never call Close, Detach, or Release (directly or
-// indirectly): Close from OnPlaneDeath deadlocks against the read goroutine
-// it joins, and Close from OnSpoofed deadlocks against the pump it joins.
-// Report the event and return; take teardown actions on another goroutine.
+// Callback re-entrancy: Log runs on the goroutine that observed the event but
+// never while the server's own lock is held (the register event fires after
+// Activate's critical section releases it); OnPlaneDeath runs on a fresh
+// goroutine so Close never waits on it; OnSpoofed runs on the session's read
+// pump, which Close and Detach join. A callback must therefore never call
+// Close, Detach, or Release (directly or indirectly): the teardown paths
+// join the goroutines the callbacks run on. Report the event and return;
+// take teardown actions on another goroutine.
 type ServerOptions struct {
 	// QueueSize is the per-client send queue in packets; default defaultQueueSize
 	// when zero or negative.
 	QueueSize int
 	// Log, when non-nil, is called for notable events (drops, register, detach).
-	// It may be called while a server lock is held (see the type-level
+	// The register event fires with the server lock released (see the type-level
 	// re-entrancy note): keep it non-blocking, and never tear the server down
 	// from inside it.
 	Log func(event string, kv ...any)
@@ -49,9 +48,9 @@ type ServerOptions struct {
 	// plane is dead while the process still believes it is up, and only the
 	// caller can decide what that means (the daemon takes itself down with a
 	// non-zero exit). It is never called after Close, and never
-	// called twice. It runs on the TUN read goroutine that Close joins, so it
-	// must not call Close itself — the daemon's own reaction is a context
-	// cancellation, not a synchronous Close.
+	// called twice. It runs on a fresh goroutine, so Close never waits on it —
+	// the daemon's own reaction is a context cancellation, not a synchronous
+	// Close.
 	OnPlaneDeath func(err error)
 	// OnSpoofed, when non-nil, is called at most once per session the first
 	// time that session sends an uplink packet whose source address is not
@@ -390,14 +389,16 @@ func (ss *ServerSession) Activate(st *Stream) error {
 	}
 	s, c := ss.srv, ss.cl
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if c.detached.Load() {
+		s.mu.Unlock()
 		return errors.New("packet: session already released")
 	}
 	if s.closed.Load() {
+		s.mu.Unlock()
 		return errors.New("packet: server closed")
 	}
 	if c.active {
+		s.mu.Unlock()
 		return errors.New("packet: session already activated")
 	}
 	c.st = st
@@ -407,12 +408,16 @@ func (ss *ServerSession) Activate(st *Stream) error {
 	go c.readPump(s)
 	go c.writePump(s)
 	go c.reap(s)
-	if s.log != nil {
-		kv := []any{"client", c.id, "ip", c.ip.String()}
-		if c.ip6.IsValid() {
-			kv = append(kv, "ip6", c.ip6.String())
-		}
-		s.log("register", kv...)
+	kv := []any{"client", c.id, "ip", c.ip.String()}
+	if c.ip6.IsValid() {
+		kv = append(kv, "ip6", c.ip6.String())
+	}
+	log := s.log
+	s.mu.Unlock()
+	// The register event fires after the server lock is released so a
+	// callback that touches the server cannot deadlock the table.
+	if log != nil {
+		log("register", kv...)
 	}
 	return nil
 }
@@ -518,7 +523,10 @@ func (s *Server) lookup(ip netip.Addr) (*client, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	c, ok := s.table[ip]
-	return c, ok
+	if !ok || !c.active {
+		return nil, false
+	}
+	return c, true
 }
 
 // lookup6 returns the client assigned to ip6 in the v6 table, locking the table.
@@ -526,7 +534,10 @@ func (s *Server) lookup6(ip6 netip.Addr) (*client, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	c, ok := s.table6[ip6]
-	return c, ok
+	if !ok || !c.active {
+		return nil, false
+	}
+	return c, true
 }
 
 // owns reports whether c still holds its address claims in both family
@@ -548,6 +559,32 @@ func ipVersion(pkt []byte) byte {
 		return 0
 	}
 	return pkt[0] >> 4
+}
+
+// isLinkScopeControlTraffic reports whether pkt is benign link-scoped IPv6
+// control traffic: either both endpoints link-local unicast or the destination
+// in the ff02::/16 link-local-multicast range (Router Solicitations,
+// neighbor discovery and similar). It is not routable traffic — the session
+// was never claimed for it — so it is dropped before spoofed accounting.
+func isLinkScopeControlTraffic(pkt []byte) bool {
+	if ipVersion(pkt) != 6 {
+		return false
+	}
+	src, ok := ParseIPv6Src(pkt)
+	if !ok {
+		return false
+	}
+	dst, ok := ParseIPv6Dest(pkt)
+	if !ok {
+		return false
+	}
+	if dst.IsMulticast() && dst.As16()[0] == 0xff && dst.As16()[1] == 0x02 {
+		return true
+	}
+	if src.IsLinkLocalUnicast() && dst.IsLinkLocalUnicast() {
+		return true
+	}
+	return false
 }
 
 // destClient is the server's family switch: it resolves pkt's destination in the
@@ -625,7 +662,7 @@ func (s *Server) reportPlaneDeath(err error) {
 	if err == nil || s.closed.Load() || s.onPlaneDeath == nil {
 		return
 	}
-	s.planeOnce.Do(func() { s.onPlaneDeath(err) })
+	s.planeOnce.Do(func() { go s.onPlaneDeath(err) })
 }
 
 // deviceWriteDeath reports whether a failed write to the shared server device
@@ -801,6 +838,13 @@ func (c *client) route(s *Server, pkt []byte) (keepGoing bool) {
 	}
 	other, isIP := s.destClient(pkt)
 	if !isIP {
+		c.dropped.Add(1)
+		return true
+	}
+	// Benign link-scoped control traffic — link-local unicast or the
+	// ff02::/16 link-local-multicast range — is dropped before spoofed
+	// accounting so kernel-originated control probes do not read as theft.
+	if isLinkScopeControlTraffic(pkt) {
 		c.dropped.Add(1)
 		return true
 	}
