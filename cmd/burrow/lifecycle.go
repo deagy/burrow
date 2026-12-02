@@ -251,13 +251,15 @@ func namesTeardown(err, ctxErr error) bool {
 	if errors.Is(err, tunnel.ErrTransportClosed) {
 		return true
 	}
-	// Kept verbatim: ErrTransportClosed is only ever produced by a local
-	// Close/CloseTransport (a peer's raw death reads back as ErrTruncated,
-	// which the caller checks first, and a policy death records a lifecycle
-	// reason, checked before any of this), so a chain naming it needs no
-	// ctx.Err() sample at all — the teardown and this classification race the
-	// cancellation itself, and sampling the signal there could flip the exit
-	// class for the same end.
+	// Kept verbatim: ErrTransportClosed is produced only when the transport
+	// was closed with no death recorded — this process's own local
+	// Close/CloseTransport. A peer death records a sticky fatal (the
+	// truncation join, the seal-budget sentinel) before the socket closes,
+	// and transportState reports that fatal ahead of the local sentinel, so a
+	// chain naming ErrTransportClosed with no fatal behind it is teardown's
+	// own footprint and needs no ctx.Err() sample at all — the teardown and
+	// this classification race the cancellation itself, and sampling the
+	// signal there could flip the exit class for the same end.
 	if ctxErr != nil && errors.Is(err, ctxErr) {
 		return true
 	}

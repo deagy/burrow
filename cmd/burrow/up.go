@@ -1287,6 +1287,10 @@ func (g *gapGuard) install(ctx context.Context, allowed4 []netip.Prefix, endpoin
 // degrades to the socket-carried address alone rather than ending a healthy
 // session: previously pinned legs stay pinned, and the redial's own dial
 // resolution is the authority that fails if DNS is truly down.
+// The failure mode is deliberately a warning at the call site, not a terminal
+// end: the session continues, and the next attempt re-runs the widen — the
+// coverage is monotonic (installed denies are kept, pinned addresses stay
+// pinned), so retrying cannot double-install.
 func (g *gapGuard) ensureSession(ctx context.Context, routes4, routes6 []netip.Prefix, endpointIP, endpointHost string) error {
 	requested := expandGapCoverage(routes4, routes6)
 	if len(requested) == 0 {
@@ -1877,8 +1881,10 @@ func upClientSession(loop *reconnectLoop, ctx context.Context, cc *clientConf, e
 		// IPv6 — the same rule that put them off the pre-dial install.
 		if gap != nil {
 			if gerr := gap.ensureSession(ctx, routes, sessionRoutes6, endpointIP, endpointHost); gerr != nil {
-				out.err = gerr
-				return out
+				// A mid-session widen failure is a degradation, not a death:
+				// one named warning, the session continues, and the next attempt
+				// retries the widen (coverage is monotonic).
+				_, _ = fmt.Fprintf(stderr, "up: gap coverage: session widen: %v\n", gerr)
 			}
 		}
 		return out // clean: dry-run ends 0 with its pinned lines unchanged
@@ -1963,8 +1969,10 @@ func upClientSession(loop *reconnectLoop, ctx context.Context, cc *clientConf, e
 	// endpoint resolved elsewhere.
 	if gap != nil {
 		if gerr := gap.ensureSession(ctx, routes, sessionRoutes6, endpointIP, endpointHost); gerr != nil {
-			out.err = gerr
-			return out
+			// A mid-session widen failure is a degradation, not a death:
+			// one named warning, the session continues, and the next attempt
+			// retries the widen (coverage is monotonic).
+			_, _ = fmt.Fprintf(stderr, "up: gap coverage: session widen: %v\n", gerr)
 		}
 	}
 

@@ -2190,3 +2190,91 @@ func TestAfterSessionSignalOvershadowsAttemptError(t *testing.T) {
 		t.Errorf("engine-off afterSession err = %v, want the session's own error", err)
 	}
 }
+
+// TestAfterSessionSignalWithErrorEmitsOneLine pins the signal+error coexistence rule: a
+// signal that lands with a genuine session error recorded alongside it emits exactly one
+// line naming the error and still exits 0; a signal-only end emits no line; an error-only
+// end keeps the error standalone (the failure stands as the reconnect trigger).
+//
+// Mutation: swallow the error on the signal row without naming it → the line is missing
+// (red). Revert to the pre-existing silence and the test below fails.
+func TestAfterSessionSignalWithErrorEmitsOneLine(t *testing.T) {
+	attemptErr := errors.New("up: egress lookup for 127.0.0.1 failed: ip route get: context canceled")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	logBuf := &safeBuffer{}
+	enabled := newReconnectLoop(ctx, newReconnectPolicy(3, io.Discard), "alice", logBuf)
+	err, retry := enabled.afterSession(sessionOutcome{err: attemptErr, signal: true, stage: stageDial})
+	if retry {
+		t.Errorf("reconnect retried after a signal: err=%v", err)
+	}
+	if err != nil {
+		t.Errorf("afterSession err = %v, want nil (the signal outranks the failure)", err)
+	}
+	wantLine := "up: stopped by signal; last session error: " + flatErr(attemptErr)
+	if got := logBuf.String(); !strings.Contains(got, wantLine+"\n") {
+		t.Errorf("signal+error log = %q, want the one line %q", got, wantLine)
+	}
+	if n := strings.Count(logBuf.String(), "up: stopped by signal"); n != 1 {
+		t.Errorf("signal+error emitted %d stopped-by-signal lines, want exactly 1", n)
+	}
+
+	// Signal-only: byte-identical to today — no line at all.
+	signalOnly := &safeBuffer{}
+	enabled2 := newReconnectLoop(ctx, newReconnectPolicy(3, io.Discard), "alice", signalOnly)
+	err, retry = enabled2.afterSession(sessionOutcome{signal: true, stage: stageDial})
+	if retry {
+		t.Errorf("signal-only retried: err=%v", err)
+	}
+	if err != nil {
+		t.Errorf("signal-only afterSession err = %v, want nil", err)
+	}
+	if got := signalOnly.String(); got != "" {
+		t.Errorf("signal-only log = %q, want empty (byte-identical)", got)
+	}
+
+	// Error-only: the failure stays the reconnect trigger (the loop retries);
+	// no stopped-by-signal line.
+	only := &safeBuffer{}
+	fresh, freshCancel := context.WithCancel(context.Background())
+	defer freshCancel()
+	enabled3 := newReconnectLoop(fresh, newReconnectPolicy(3, io.Discard), "alice", only)
+	err, retry = enabled3.afterSession(sessionOutcome{err: attemptErr, stage: stageDial})
+	if err != nil {
+		t.Errorf("error-only afterSession err = %v, want the retry shape", err)
+	}
+	if !retry {
+		t.Error("error-only afterSession retry = false, want the reconnect shape")
+	}
+	if got := only.String(); strings.Contains(got, "stopped by signal") {
+		t.Errorf("error-only log = %q, want no stopped-by-signal line", got)
+	}
+}
+
+// TestStdoutSentinelIsTerminalRow pins the terminal stdout row: a sentinel-wrapped
+// stdout write failure is the only shape that ends the budget, and a raw transport
+// EPIPE (a genuine transport write failure, never wrapped) classifies on its own
+// rows instead — never as the terminal stdout row.
+//
+// Mutation: match the terminal row on any errors.Is(err, syscall.EPIPE) shape →
+// the EPIPE transport case goes red.
+func TestStdoutSentinelIsTerminalRow(t *testing.T) {
+	// A wrapped stdout failure: the consumer is gone for the rest of the process.
+	wrapped := fmt.Errorf("%w: %v", errStdoutWrite, syscall.EPIPE)
+	state, retry := reconnectEnd(sessionOutcome{err: wrapped, stage: stageSession})
+	if retry {
+		t.Errorf("terminal stdout row retry = true, state = %q", state)
+	}
+	if state != "" {
+		t.Errorf("terminal stdout row state = %q, want empty", state)
+	}
+
+	// A raw EPIPE from the transport chain (never sentinel-wrapped) must not
+	// terminalize: the chain classifies on its own rows.
+	raw := fmt.Errorf("tunnel: %w", syscall.EPIPE)
+	state, retry = reconnectEnd(sessionOutcome{err: raw, stage: stageSession})
+	if retry == false && state == "" {
+		t.Errorf("raw EPIPE classified as terminal stdout row (state=%q retry=%v)", state, retry)
+	}
+}

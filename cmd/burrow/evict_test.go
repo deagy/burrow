@@ -743,6 +743,85 @@ func TestEvictAssignmentChange(t *testing.T) {
 	}
 }
 
+// TestEvictAssignmentChangeReconnectsClient is the e2e for the assignment-change
+// eviction rule: a live reconnecting client whose address moves in a renumber
+// reload is evicted with the pinned close line, the close is raw (no authenticated
+// EOF), and the client's next session is configured from the NEW record — not
+// exited on the stale address. Rotation keeps the EOF-frame exit-0 contract
+// (TestEvictKeyRotationReassignsTunIP pins that).
+//
+// Mutation: close an assignment-change eviction via the EOF-frame Close —
+// the client sees the clean authenticated end, exits 0 instead of reconnecting
+// (red: the client never logs the second netinfo line).
+func TestEvictAssignmentChangeReconnectsClient(t *testing.T) {
+	fw := useFakeSignalWatcher(t)
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	clients := filepath.Join(dir, "clients.json")
+	writeTunClients(t, clients, []testIdentity{alice}, []string{"10.77.0.2"})
+	srv, cli := newFakeTun("srv0"), newFakeTun("cli0")
+	installFakeTuns(t, srv, cli)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	addr := reserveAddr(t, teardownRevocationPortBase)
+	dstderr := &safeBuffer{}
+	daemonDone := startPacketDaemon(t, ctx, addr, clients, nil, dstderr)
+	waitFor(t, 5*time.Second, "the serving line", func() bool {
+		return strings.Contains(dstderr.String(), "daemon serving on "+addr)
+	})
+
+	// The client dials for real on the old address with a reconnect budget.
+	dialCtx, dialCancel := context.WithCancel(context.Background())
+	cstderr := &safeBuffer{}
+	cdone := make(chan error, 1)
+	go func() {
+		cdone <- runContext(dialCtx, []string{"dial", "--addr", addr, "--net", "tcp",
+			"--client-id", "alice", "--identity-file", alice.seedPath,
+			"--tun", "cli0", "--reconnect", "2", "--insecure-unpinned"},
+			strings.NewReader("never-read"), io.Discard, cstderr)
+	}()
+	defer dialCancel()
+	waitFor(t, 5*time.Second, "session 1's netinfo line", func() bool {
+		return strings.Contains(cstderr.String(), "netinfo client=alice ip=10.77.0.2 prefix=none mtu=1420 ip6=none prefix6=none\n")
+	})
+
+	// The operator renumbers alice and reloads.
+	writeTunClients(t, clients, []testIdentity{alice}, []string{"10.77.0.5"})
+	fw.fire(t)
+
+	// The close line names the assignment change — the pinned evicted shape.
+	var sessionID string
+	waitFor(t, 5*time.Second, "the assignment-change evicted close line", func() bool {
+		for _, line := range strings.Split(dstderr.String(), "\n") {
+			if strings.Contains(line, "state=evicted") && strings.Contains(line, "reason=assignment changed") {
+				sessionID = strings.TrimSuffix(strings.Split(line, " ")[0], "")
+				sessionID = strings.TrimPrefix(sessionID, "session=")
+				return true
+			}
+		}
+		return false
+	})
+	// The client reconnects and session 2 is configured from the new record.
+	waitFor(t, 10*time.Second, "session 2's netinfo line with the new address", func() bool {
+		return strings.Contains(cstderr.String(), "netinfo client=alice ip=10.77.0.5 prefix=none mtu=1420 ip6=none prefix6=none\n")
+	})
+	if !strings.Contains(cstderr.String(), "reconnect attempt=1/2 in=") {
+		t.Errorf("the reconnecting client never logged the scheduled attempt:\n%s", cstderr.String())
+	}
+
+	dialCancel()
+	select {
+	case <-cdone:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("client never exited; log:\n%s", cstderr.String())
+	}
+	cancel()
+	if err := waitDaemonExit(t, daemonDone); err != nil {
+		t.Fatalf("daemon exit: %v", err)
+	}
+}
+
 // TestEvictReasonVocabulary pins the eviction reason vocabulary: the three
 // sanctioned reasons, byte-frozen.
 func TestEvictReasonVocabulary(t *testing.T) {

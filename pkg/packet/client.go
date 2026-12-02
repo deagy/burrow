@@ -264,6 +264,18 @@ func pumpStreamToTUN(ctx context.Context, st *Stream, tunRW io.ReadWriter) error
 			return err
 		}
 		if _, err := tunRW.Write(pkt); err != nil {
+			if ctx.Err() != nil {
+				// Cancellation ends the pumps cleanly, whatever the device
+				// answers on the way out.
+				return nil
+			}
+			// The kernel that removed the interface under a running session
+			// answers the downlink write with EBADFD or ENODEV — the same
+			// errno the read side gets. Match the server side's device-death
+			// classification instead of reporting a local failure.
+			if errors.Is(err, syscall.EBADFD) || errors.Is(err, syscall.ENODEV) {
+				return deviceFailure(err)
+			}
 			return err
 		}
 	}

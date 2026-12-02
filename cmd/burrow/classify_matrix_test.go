@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -49,7 +50,7 @@ func TestSessionEndClassificationMatrix(t *testing.T) {
 	deviceEnd := fmt.Errorf("%w: %w", packet.ErrDeviceFailure, io.ErrUnexpectedEOF)
 	deviceEOF := fmt.Errorf("%w: EOF", packet.ErrDeviceFailure)
 	localInterrupt := fmt.Errorf("packet: tun read: %w", os.ErrClosed)
-	stdioDeath := fmt.Errorf("write stdout: %w", syscall.EPIPE)
+	stdioDeath := fmt.Errorf("%w: %w", errStdoutWrite, syscall.EPIPE)
 
 	kernelAbort := func(errno error) error {
 		return errors.Join(tunnel.ErrTruncated, errno,
@@ -119,7 +120,7 @@ func TestSessionEndClassificationMatrix(t *testing.T) {
 		{
 			name: "burrow's own stdout died",
 			ferr: stdioDeath, wantErr: true, state: "",
-			wantText: []string{"write stdout: broken pipe"}, wantReason: "", wantRetry: false,
+			wantText: []string{"stdout write failed", "broken pipe"}, wantReason: "", wantRetry: false,
 		},
 		{
 			name: "frame stream desynchronized here",
@@ -242,16 +243,55 @@ func TestRootedIPLinkDelUnderForwardClient(t *testing.T) {
 		skipOrFatalOnOpenFailure(t, "tun.Open burrow-deld0", err)
 	}
 	defer func() { _ = dev.Close() }()
+	// Bring the interface up and give it an address: a TUN device that is
+	// down rejects writes with EINVAL, which would kill the downlink pump
+	// before the kernel sees the link disappear underneath it.
+	linkUp := exec.Command("ip", "link", "set", "burrow-deld0", "up")
+	if out, err := linkUp.CombinedOutput(); err != nil {
+		t.Fatalf("ip link set burrow-deld0 up: %v %s", err, out)
+	}
+	addrAdd := exec.Command("ip", "addr", "add", "10.254.99.1/24", "dev", "burrow-deld0")
+	if out, err := addrAdd.CombinedOutput(); err != nil {
+		t.Fatalf("ip addr add: %v %s", err, out)
+	}
 
 	r, w := net.Pipe()
 	defer func() { _ = w.Close() }()
 	st := packet.NewStream(r)
+
+	// Stream downlink packets into the forwarder's stream pump while the link
+	// is deleted: the read pump is not the only direction the kernel answers.
+	streamStop := make(chan struct{})
+	defer close(streamStop)
+	go func() {
+		pipe := packet.NewStream(w)
+		// A valid 60-byte IPv4 packet (UDP to loopback): the kernel rejects
+		// malformed packets on write, which would kill the downlink pump
+		// before the kernel ever sees the link disappear underneath it.
+		payload := make([]byte, 60)
+		payload[0] = 0x45
+		binary.BigEndian.PutUint16(payload[2:4], 60)
+		payload[8] = 17
+		copy(payload[12:16], net.ParseIP("10.254.99.1").To4())
+		copy(payload[16:20], net.ParseIP("10.254.99.2").To4())
+		for i := 0; i < 4; i++ {
+			select {
+			case <-streamStop:
+				return
+			case <-time.After(10 * time.Millisecond):
+			}
+			if err := pipe.WritePacket(payload); err != nil {
+				return
+			}
+		}
+	}()
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	done := make(chan error, 1)
 	go func() { done <- packet.ForwardClient(ctx, dev, st) }()
 
+	// Delete the link under the running forwarder.
 	// Delete the link under the running forwarder.
 	cmd := exec.Command("ip", "link", "del", "burrow-deld0")
 	var out, errb strings.Builder
@@ -268,5 +308,113 @@ func TestRootedIPLinkDelUnderForwardClient(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("ForwardClient did not return after ip link del")
+	}
+}
+
+// resetSocketWriteChain builds the real producer chain for the send-side death
+// row: a plain-policy Conn pair over a live TCP socket, the peer killed with
+// SO_LINGER-0 (the kernel's RST), and the initiator's actual write on the dead
+// socket. It returns the error the producer returned, so the row below classifies
+// exactly what the session would carry.
+//
+// Mutation: drop the terminalTransportDeath/killTerminalWrite path in
+// pkg/tunnel/conn.go (writeRawFrame and writeControlEOF) → the write returns a
+// raw errno or a hand-built chain, not the truncation join (red).
+func resetSocketWriteChain(t *testing.T) error {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ln.Close() }()
+	accepted := make(chan net.Conn, 1)
+	go func() {
+		raw, err := ln.Accept()
+		if err == nil {
+			accepted <- raw
+		}
+	}()
+	nc, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	peerRaw := <-accepted
+	responder, err := tunnel.NewConnWithPolicy(peerRaw, tunnel.NewPolicy(), "plain", nil, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	initiator, err := tunnel.NewConnWithPolicy(nc, tunnel.NewPolicy(), "plain", nil, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- responder.Handshake() }()
+	if err := initiator.Handshake(); err != nil {
+		t.Fatalf("initiator handshake: %v", err)
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("responder handshake: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("responder handshake never completed")
+	}
+	// The peer dies abruptly: SO_LINGER on with a zero timeout sends RST.
+	tcpRaw := peerRaw.(*net.TCPConn)
+	rc, err := tcpRaw.SyscallConn()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var serr error
+	if err := rc.Control(func(fd uintptr) {
+		serr = syscall.SetsockoptLinger(int(fd), syscall.SOL_SOCKET, syscall.SO_LINGER,
+			&syscall.Linger{Onoff: 1, Linger: 0})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if serr != nil {
+		t.Fatal(serr)
+	}
+	_ = tcpRaw.Close()
+	// Drive the initiator's write path until the dead socket answers. The write
+	// may land after the RST is consumed; retrying in bounded fashion pins the
+	// observed chain.
+	var werr error
+	for i := 0; i < 5; i++ {
+		_, werr = initiator.Write([]byte("x"))
+		if werr != nil {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if werr == nil {
+		t.Fatal("write to a dead reset socket never failed")
+	}
+	return werr
+}
+
+// TestWriteSideDeathMatrixRowsBuiltFromRealProducers pins the classification
+// matrix's send-side rows against the chains a real Conn.Write/Conn.CloseWrite
+// produce on a socket the kernel reset. The static table next door builds its
+// rows by hand; these rows come from the socket, so a producer change that
+// stops classifying a send-side death as truncation reddens here too.
+func TestWriteSideDeathMatrixRowsBuiltFromRealProducers(t *testing.T) {
+	// Mutation: remove the terminalTransportDeath path in pkg/tunnel/conn.go →
+	// the producer returns a raw errno, the rows below classify as local-failure
+	// or break on wantReason "truncated" (red).
+	err := resetSocketWriteChain(t)
+	if !errors.Is(err, tunnel.ErrTruncated) {
+		t.Fatalf("send-side death = %v, want ErrTruncated (a real Conn.Write on a reset socket)", err)
+	}
+	stderr := &safeBuffer{}
+	end := clientSessionEnd("alice", "", nil, err, stderr)
+	if got := stderr.String(); got != "client=alice state=truncated\n" {
+		t.Errorf("state line = %q, want the truncation line", got)
+	}
+	// The exit-class verdict must match the read-side shape: truncated => retried.
+	reason, retry := reconnectEnd(sessionOutcome{err: end, stage: stageSession})
+	if reason != "truncated" || !retry {
+		t.Errorf("reconnectEnd = (%q, %v), want (truncated, true)", reason, retry)
 	}
 }

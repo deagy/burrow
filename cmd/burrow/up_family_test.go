@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -394,7 +395,7 @@ func TestGapCoveragePinsEachResolvedFamilyLeg(t *testing.T) {
 	if got := cmdLines(rec.commands()); !equalLines(got, want) {
 		t.Fatalf("install over a dual-stack name:\n got %q\nwant %q", got, want)
 	}
-	if err := g.ensureSession(ctx, nil, []netip.Prefix{netip.MustParsePrefix("::/0")}, "203.0.113.7:12345", "srv.example:12345"); err != nil {
+	if err := g.ensureSession(ctx, nil, []netip.Prefix{netip.MustParsePrefix("::/0")}, "203.0.113.7", "srv.example:12345"); err != nil {
 		t.Fatalf("ensureSession: %v", err)
 	}
 	want2 := []string{
@@ -432,5 +433,55 @@ func TestGapCoverageUnmapsV4MappedEndpoint(t *testing.T) {
 	}
 	if got := cmdLines(rec.commands()); !equalLines(got, want) {
 		t.Errorf("v4-mapped endpoint coverage:\n got %q\nwant %q", got, want)
+	}
+}
+
+// TestGapWidenFailureDegradesAndRetries pins the mid-session widen contract:
+// ensureSession surfaces the failure (the caller turns it into one warning and
+// the session continues, not an out.err overwrite), and the next attempt
+// retries — coverage is monotonic, so a pinned exception or installed deny is
+// never double-applied.
+//
+// Mutation: surface the failure as a terminal end (out.err overwrite, session
+// aborts) → the retry keeps failing or the pinned address double-installs (red).
+func TestGapWidenFailureDegradesAndRetries(t *testing.T) {
+	g, _ := newTestGap(t)
+	ctx := context.Background()
+
+	// The failing resolver makes the widen's egress lookup die (the failure
+	// path the session widen has to survive).
+	g.resolve = func(context.Context, string) (egressRoute, error) {
+		return egressRoute{}, errors.New("injected egress failure")
+	}
+	// The address is blackholed by the v4 deny halves, so the pin actually
+	// runs and the resolver failure surfaces as the widen's own error.
+	err := g.ensureSession(ctx, []netip.Prefix{netip.MustParsePrefix("0.0.0.0/0")}, nil, "203.0.113.7", "203.0.113.7")
+	if err == nil {
+		t.Fatal("ensureSession must surface the widen failure")
+	}
+	if !strings.Contains(err.Error(), "injected egress failure") {
+		t.Errorf("ensureSession err = %v, want the injected egress failure", err)
+	}
+	// The failing widen must not mark the prefixes denied: the next attempt
+	// re-runs the pin and the deny.
+	if g.denied["0.0.0.0/1"] || g.denied["128.0.0.0/1"] {
+		t.Error("a failed widen must not mark the deny halves denied; retry would skip the deny install")
+	}
+
+	// The operator's next attempt: the resolver recovers; the widen installs
+	// BOTH the pinned exception and the deny halves in one pass.
+	g.resolve = func(context.Context, string) (egressRoute, error) {
+		return egressRoute{dev: "eth-test"}, nil
+	}
+	if err := g.ensureSession(ctx, []netip.Prefix{netip.MustParsePrefix("0.0.0.0/0")}, nil, "203.0.113.7", "203.0.113.7"); err != nil {
+		t.Fatalf("retry ensureSession: %v", err)
+	}
+	if !g.denied["0.0.0.0/1"] || !g.denied["128.0.0.0/1"] {
+		t.Error("the retry must install the deny halves (coverage monotonic)")
+	}
+	// A third call adds nothing — coverage monotonic, no double pin, no
+	// double deny.
+	if got := len(g.covered); got != 2 {
+		t.Errorf("covered = %d, want 2 (the retry's v4 halves)", got)
 	}
 }

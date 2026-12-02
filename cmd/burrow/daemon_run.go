@@ -1086,6 +1086,19 @@ func (r *daemonRunner) handlerAuth(nc net.Conn) error {
 		// pre-admission eviction writes.
 		r.recheckRingAfterRegister(id, sess.ClientID, authKey)
 		if reason := r.evictReason(id); reason != "" {
+			// An assignment-change eviction closes raw: the client is still
+			// authorized and must see a truncation and reconnect at the new
+			// address, not an authenticated EOF it would exit 0 on. Removal and
+			// rotation keep the authenticated EOF.
+			if reason == evictCloseReasonAssignment {
+				aerr := errors.Join(errors.New("burrow: evicted before activation"), c.CloseTransport())
+				r.registry.Remove(id)
+				ss.Release()
+				r.untrack(id)
+				r.logf("session=%s client=%s remote=%s plane=packets state=evicted err=%s reason=%s\n",
+					id, sess.ClientID, remote, flatErr(aerr), reason)
+				return aerr
+			}
 			aerr := errors.Join(errors.New("burrow: evicted before activation"), c.Close()) // a failed close is logged, not dropped
 			r.registry.Remove(id)
 			ss.Release()
@@ -1460,7 +1473,8 @@ func (r *daemonRunner) runSession(c *tunnel.Conn, binder []byte, sctx context.Co
 	}()
 
 	// The peer -> stdout direction runs until the peer closes its side.
-	_, copyErr := io.Copy(r.stdout, c)
+	_, cerr := io.Copy(r.stdout, c)
+	copyErr := wrapStdoutCopyErr(cerr)
 	// After a TERMINAL peer failure the session must not keep waiting
 	// on local input — release the forwarder parked on the shared stdin so the
 	// slot retires now instead of whenever stdin next moves. A clean EOF is NOT

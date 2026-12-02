@@ -352,12 +352,27 @@ func (r *daemonRunner) forceCloseSession(id string) {
 	if c == nil {
 		return
 	}
+	r.evictMu.Lock()
+	reason := ""
+	if e := r.evictables[id]; e != nil {
+		reason = e.closeReason()
+	}
+	r.evictMu.Unlock()
+	// An assignment-change eviction is the one reason the client can recover
+	// from by reconnecting at the new address, so it closes raw — no
+	// authenticated EOF frame — and never a success exit. Every other reason
+	// keeps the authenticated EOF (exit-0 contract unchanged).
+	raw := reason == evictCloseReasonAssignment
 	if tc, ok := c.(*tunnel.Conn); ok {
-		if !done {
+		if !done || raw {
 			_ = tc.CloseTransport()
 			return
 		}
 		_ = tc.Close()
+		return
+	}
+	if raw {
+		_ = c.Close()
 		return
 	}
 	_ = c.Close()

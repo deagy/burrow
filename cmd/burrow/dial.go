@@ -386,14 +386,15 @@ func dialAuthSession(loop *reconnectLoop, relay *stdioRelay, packetMode bool,
 		copyDone := make(chan error, 1)
 		go func() {
 			_, cerr := io.Copy(stdout, c)
-			copyDone <- cerr
+			copyDone <- wrapStdoutCopyErr(cerr)
 		}()
 		copyErr = <-copyDone
 		if upPipe != nil {
 			relay.detach(upPipe) // release a forwarder parked on this session's pipe
 		}
 	} else {
-		_, copyErr = io.Copy(stdout, c)
+		_, cerr := io.Copy(stdout, c)
+		copyErr = wrapStdoutCopyErr(cerr)
 	}
 
 	// The lifecycle's own end reason and the client identity ride
@@ -482,7 +483,8 @@ func dial(ctx context.Context, addr string, pool []string, dialTimeout time.Dura
 	// On signal/ctx cancellation, force-close the transport so io.Copy returns
 	// promptly. The cancellation goroutine is already running and may have
 	// closed the transport before this point.
-	_, copyErr := io.Copy(stdout, c)
+	_, cerr := io.Copy(stdout, c)
+	copyErr := wrapStdoutCopyErr(cerr)
 	// Wait for the forwarder to finish flushing every frame before the deferred
 	// Close runs: io.Copy returns as soon as we read the peer's EOF, which for
 	// an empty peer happens almost immediately, so a plain defer c.Close() can

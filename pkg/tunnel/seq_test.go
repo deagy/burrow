@@ -261,44 +261,25 @@ func TestFailedWriteBurnsNoSeq(t *testing.T) {
 	fail := &failOnceTransport{fail: true, err: io.ErrClosedPipe}
 	c1.raw = fail
 
-	if _, err := c1.Write([]byte("hello")); err == nil {
-		t.Fatal("first Write must fail against the failing transport")
+	// A transport-terminal 0-byte death classifies fail-closed: the session
+	// dies with Join(ErrTruncated, cause, "died on write") instead of
+	// returning the raw socket error. The failure never commits, so the
+	// send position stays 0 and no retry frame is ever sealed.
+	if _, err := c1.Write([]byte("hello")); !errors.Is(err, ErrTruncated) {
+		t.Fatalf("first Write = %v, want ErrTruncated (a terminal write death)", err)
 	}
 	sc := c1.sendCipher.(*aesGCMCipher)
 	if sc.sendSeq != 0 {
 		t.Fatalf("sendSeq = %d after a failed write (must stay 0)", sc.sendSeq)
 	}
-	fail.fail = false
-	if _, err := c1.Write([]byte("hello")); err != nil {
-		t.Fatalf("retry Write: %v", err)
+	if _, err := c1.Write([]byte("hello")); !errors.Is(err, ErrTruncated) {
+		t.Fatalf("retry Write = %v, want ErrTruncated (the session died on the first write)", err)
 	}
-	if sc.sendSeq != 1 {
-		t.Fatalf("sendSeq = %d, want 1 after a successful retry", sc.sendSeq)
+	if sc.sendSeq != 0 {
+		t.Fatalf("sendSeq = %d, want 0 (nothing committed, no retry)", sc.sendSeq)
 	}
-	// The retry frame is well-formed and sealed at position 0. Decrypt it
-	// with a fresh server-role instance at the same key window.
-	frame := fail.buf.Bytes()
-	if len(frame) < 9 {
-		t.Fatalf("captured frame too short: %d bytes", len(frame))
-	}
-	hdr := frame[:9]
-	length := binary.BigEndian.Uint64(hdr[:8])
-	if int64(len(frame)-9) != int64(length) {
-		t.Fatalf("frame length = %d, header says %d", len(frame)-9, length)
-	}
-	if hdr[8] != opData {
-		t.Fatalf("frame opcode = 0x%02x, want opData", hdr[8])
-	}
-	scRecv, err := NewAESGCMWithRole([]byte("tunnel-suite-seed"), false)
-	if err != nil {
-		t.Fatalf("receiver cipher: %v", err)
-	}
-	got, err := scRecv.(seqBinder).openSeq(frame[9:], hdr)
-	if err != nil {
-		t.Fatalf("openSeq(retry frame): %v", err)
-	}
-	if string(got) != "hello" {
-		t.Fatalf("openSeq(retry frame) = %q, want %q", got, "hello")
+	if got := fail.buf.Len(); got != 0 {
+		t.Fatalf("captured frame = %d bytes, want 0 (nothing committed)", got)
 	}
 }
 

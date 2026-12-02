@@ -466,11 +466,21 @@ func (c *Conn) isClosed() bool {
 	return c.closed
 }
 
-// transportState maps an underlying I/O error to ErrTransportClosed when the
-// transport was force-closed concurrently. This makes CloseTransport races
-// deterministic instead of leaking io.ErrClosedPipe or a reset error. A sticky
-// EOF is handled separately by Read.
+// transportState maps an underlying I/O error to the session's recorded fatal
+// when one exists — a peer death or a seal-budget kill records the cause as
+// the fatal, and every later Close/CloseWrite/close-path error must report
+// that truth, not the local sentinel. ErrTransportClosed is reserved for a
+// transport that was closed with no death recorded: this process's own local
+// Close/CloseTransport. This makes CloseTransport races deterministic instead of
+// leaking io.ErrClosedPipe or a reset error. A sticky EOF is handled separately
+// by Read.
 func (c *Conn) transportState(err error) error {
+	if f := c.fatal(); f != nil {
+		return f
+	}
+	if se := c.streamEnd.Load(); se != nil {
+		return *se
+	}
 	if c.isClosed() {
 		return ErrTransportClosed
 	}
@@ -1185,6 +1195,19 @@ func (c *Conn) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
+// killTerminalWrite classifies a transport death observed on the send side the
+// way the read side does: the session dies fail-closed with
+// errors.Join(ErrTruncated, cause, "died on write"), recorded sticky in
+// streamEnd so later reads and CloseWrite classify the same. Killing here —
+// not just returning an error — is what wakes a parked reader/rekey and makes
+// the session's death sticky, exactly like a read-side death.
+func (c *Conn) killTerminalWrite(werr error) error {
+	joined := errors.Join(ErrTruncated, werr, errors.New("died on write"))
+	end := joined
+	c.streamEnd.CompareAndSwap(nil, &end)
+	return c.kill(joined)
+}
+
 // writeRawFrame writes one assembled frame (header || ciphertext) straight to
 // the raw transport — never the shared bufio.Writer, whose error is sticky: a
 // single socket timeout used to poison every later Write/Flush/Ping/Rekey for
@@ -1218,9 +1241,15 @@ func (c *Conn) writeRawFrame(frame []byte, commit func()) error {
 		if werr == nil {
 			werr = io.ErrShortWrite
 		}
+		if terminalTransportDeath(werr) && !c.isClosed() && !c.eofSeen.Load() {
+			return c.killTerminalWrite(werr)
+		}
 		return c.kill(fmt.Errorf("tunnel: partial %d/%d frame write: %w", n, len(frame), werr))
 	}
 	if werr != nil {
+		if terminalTransportDeath(werr) && !c.isClosed() && !c.eofSeen.Load() {
+			return c.killTerminalWrite(werr)
+		}
 		return c.transportState(werr)
 	}
 	return fmt.Errorf("tunnel: %w: frame wrote 0/%d bytes", io.ErrShortWrite, len(frame))
@@ -1255,6 +1284,12 @@ func (c *Conn) closeWriteWithin(bound time.Duration) error {
 	}
 	defer c.releaseSendSlot()
 	if c.isClosed() {
+		if f := c.fatal(); f != nil {
+			return f
+		}
+		if se := c.streamEnd.Load(); se != nil {
+			return *se
+		}
 		if c.closeSent && c.closeErr == nil {
 			return nil
 		}
@@ -1334,11 +1369,23 @@ func (c *Conn) writeControlEOF(bound time.Duration) error {
 		return werr
 	}
 	if n > 0 {
+		if werr != nil && terminalTransportDeath(werr) && !c.isClosed() && !c.eofSeen.Load() {
+			joined := c.killTerminalWrite(werr)
+			c.closeSent = true
+			c.closeErr = joined
+			return joined
+		}
 		c.closeSent = true
 		c.closeErr = fmt.Errorf("%w: EOF frame short write (%d/%d): %v", io.ErrShortWrite, n, len(frame), werr)
 		return c.closeErr
 	}
 	if werr != nil {
+		if terminalTransportDeath(werr) && !c.isClosed() && !c.eofSeen.Load() {
+			joined := c.killTerminalWrite(werr)
+			c.closeSent = true
+			c.closeErr = joined
+			return joined
+		}
 		// Zero bytes emitted; a retry is safe and does not duplicate a header.
 		return werr
 	}

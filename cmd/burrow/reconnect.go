@@ -54,7 +54,6 @@ import (
 	"net/netip"
 	"strconv"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/deagy/burrow/pkg/auth"
@@ -389,6 +388,29 @@ const (
 	stageSession
 )
 
+// errStdoutWrite marks a failure of the process's own stdout as a local,
+// unrepairable end: the consumer is gone for the rest of the process's life,
+// retrying cannot bring it back. It is wrapped around raw stdout write errors
+// at the producer (the io.Copy(stdout, …) sites) so the terminal row below can
+// match only a wrapped stdout failure — a transport EPIPE must not end the
+// reconnect budget, because the message that brought the decision up is carried
+// by the session's own classification.
+var errStdoutWrite = errors.New("burrow: stdout write failed")
+
+// wrapStdoutCopyErr marks a raw io.Copy(stdout, …) error with errStdoutWrite.
+func wrapStdoutCopyErr(err error) error {
+	if err == nil || errors.Is(err, io.EOF) {
+		return err
+	}
+	// A tunnel-side error keeps its classification: only a failure of the
+	// stdout writer itself (broken pipe to the consumer) is marked.
+	if errors.Is(err, tunnel.ErrTruncated) || errors.Is(err, tunnel.ErrTransportClosed) ||
+		errors.Is(err, tunnel.ErrKeyExhausted) || errors.Is(err, tunnel.ErrProtocol) {
+		return err
+	}
+	return fmt.Errorf("%w: %v", errStdoutWrite, err)
+}
+
 // sessionOutcome is one session's end, in the terms the trigger table reads. The
 // three authenticated client paths build one per session; err is exactly the
 // error that path returns today, so a disabled engine returns it unchanged.
@@ -498,13 +520,13 @@ func reconnectEnd(o sessionOutcome) (state string, retry bool) {
 	if errors.Is(o.err, packet.ErrDeviceFailure) {
 		return "device-failure", true
 	}
-	// Row: a local end this process cannot repair by reconnecting. EPIPE is the
-	// shape of it — burrow was piped into a consumer that exited — so its stdout
-	// is dead for the rest of the process's life. Retrying would burn the whole
-	// budget to fail the same way, and every attempt would say "truncated" about
-	// a failure that has nothing to do with the server. Terminal, carrying the
-	// whole message that names which end failed.
-	if errors.Is(o.err, syscall.EPIPE) {
+	// Row: a local end this process cannot repair by reconnecting. A
+	// sentinel-wrapped stdout write failure is the shape of it — the consumer
+	// is gone for the rest of the process's life, and retrying would burn the
+	// whole budget to fail the same way. Terminal, carrying the whole message
+	// that names which end failed. A transport EPIPE in the chain is NOT this
+	// row: it classifies as truncated (or local-failure), never terminal.
+	if errors.Is(o.err, errStdoutWrite) {
 		return "", false
 	}
 	// Row: an established session that broke on this side without the transport
@@ -607,6 +629,14 @@ func (l *reconnectLoop) afterSession(o sessionOutcome) (retErr error, retry bool
 		// A signal outranks a failure recorded in the same end. Without the
 		// engine the session's own error still stands, unchanged.
 		if o.signal && l.rp.enabled() {
+			// A signal that lands with a genuine session error recorded alongside
+			// it must not swallow that error silently: the one line names it and
+			// the process still exits 0 on the sanctioned signal row. Signal-only
+			// stays byte-identical (no line), and an error-only end never reaches
+			// this branch.
+			if o.err != nil {
+				_, _ = fmt.Fprintf(l.log, "up: stopped by signal; last session error: %s\n", flatErr(o.err))
+			}
 			return nil, false
 		}
 		return o.err, false

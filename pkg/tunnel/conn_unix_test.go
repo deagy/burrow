@@ -476,6 +476,152 @@ func TestAbruptPeerResetReadsBackTruncated(t *testing.T) {
 	}
 }
 
+// TestWriteSideResetClassifiesTruncated pins the send-side half of the
+// truncation contract: a real Conn.Write on a socket the kernel reset records
+// the terminal error — sticky, fail-closed — instead of passing a raw errno
+// through and letting a later Close classify it as nothing.
+//
+// Mutation: drop the terminalTransportDeath/killTerminalWrite path in
+// pkg/tunnel/conn.go writeRawFrame → the write returns the raw errno, not the
+// truncation join (red).
+func TestWriteSideResetClassifiesTruncated(t *testing.T) {
+	seed := []byte("tunnel-suite-seed")
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ln.Close() }()
+	accepted := make(chan net.Conn, 1)
+	go func() {
+		raw, err := ln.Accept()
+		if err != nil {
+			accepted <- nil
+			return
+		}
+		if err := rawHandshakeResponder(raw, seed); err != nil {
+			_ = raw.Close()
+			accepted <- nil
+			return
+		}
+		accepted <- raw // parked forever: never read, never written again
+	}()
+
+	c1, raw := tcpClientConn(t, ln.Addr().String(), seed)
+	defer func() { _ = raw.Close() }()
+	c1.markHandshakeDone()
+	peer := <-accepted
+	if peer == nil {
+		t.Fatal("raw responder handshake failed")
+	}
+	abruptCloseTCP(t, peer)
+
+	var endErr error
+	for i := 0; i < 5; i++ {
+		_, endErr = c1.Write([]byte("x"))
+		if endErr != nil {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if endErr == nil {
+		t.Fatal("write to a reset socket never failed")
+	}
+	if !errors.Is(endErr, ErrTruncated) {
+		t.Fatalf("write-side death = %v, want ErrTruncated (a real Conn.Write on a reset socket)", endErr)
+	}
+	if !errors.Is(endErr, syscall.ECONNRESET) && !errors.Is(endErr, syscall.EPIPE) {
+		t.Fatalf("write-side death = %v, want the cause class alongside ErrTruncated", endErr)
+	}
+	if !c1.isClosed() {
+		t.Fatal("the terminal write death must kill the session (isClosed)")
+	}
+	// The sticky streamEnd must classify a later CloseWrite as the same
+	// truncation, not ErrTransportClosed.
+	if err := c1.CloseWrite(); !errors.Is(err, ErrTruncated) {
+		t.Fatalf("CloseWrite after terminal write death = %v, want ErrTruncated (the recorded death)", err)
+	}
+	if err := c1.Close(); !errors.Is(err, ErrTruncated) {
+		t.Fatalf("Close after terminal write death = %v, want ErrTruncated, not the local sentinel", err)
+	}
+}
+
+// TestSealCapCloseReportsFatal pins the seal-budget half of the CloseWrite/Close
+// contract: a session that killed itself on the cap reports the recorded
+// ErrKeyExhausted through CloseWrite and Close — never the local sentinel.
+//
+// Mutation: drop the stored-fatal check in transportState / closeWriteWithin →
+// CloseWrite reports ErrTransportClosed (red).
+func TestSealCapCloseReportsFatal(t *testing.T) {
+	c, l := plainFrameConn(t, time.Second)
+	defer func() { _ = l.Close() }()
+	// A concurrent reader drains the frames so the writes don't park.
+	go func() {
+		buf := make([]byte, 64)
+		for {
+			if _, err := l.Read(buf); err != nil {
+				return
+			}
+		}
+	}()
+	c.sealCap = 2
+	// Consume two frames; the third seal must kill with ErrKeyExhausted.
+	for i := 0; i < 2; i++ {
+		if _, err := c.Write([]byte("x")); err != nil {
+			t.Fatalf("write %d: %v", i, err)
+		}
+	}
+	if _, err := c.Write([]byte("x")); !errors.Is(err, ErrKeyExhausted) {
+		t.Fatalf("third Write = %v, want ErrKeyExhausted (the cap kill)", err)
+	}
+	if err := c.CloseWrite(); !errors.Is(err, ErrKeyExhausted) {
+		t.Fatalf("CloseWrite after seal-cap kill = %v, want ErrKeyExhausted (never ErrTransportClosed)", err)
+	}
+	if err := c.Close(); !errors.Is(err, ErrKeyExhausted) {
+		t.Fatalf("Close after seal-cap kill = %v, want ErrKeyExhausted (never ErrTransportClosed)", err)
+	}
+}
+
+// TestPeerDeathCloseReportsFatal pins the peer-death half: after a kill that
+// recorded the fatal, Close and CloseWrite report the recorded fatal — never
+// ErrTransportClosed.
+//
+// Mutation: drop the stored-fatal check in transportState / closeWriteWithin →
+// Close reports ErrTransportClosed (red).
+func TestPeerDeathCloseReportsFatal(t *testing.T) {
+	c, l := plainFrameConn(t, time.Second)
+	defer func() { _ = l.Close() }()
+	c.kill(ErrKeyExhausted) // the recorded fatal path
+	if !c.isClosed() {
+		t.Fatal("kill must close the transport")
+	}
+	if err := c.CloseWrite(); !errors.Is(err, ErrKeyExhausted) {
+		t.Fatalf("CloseWrite after kill = %v, want ErrKeyExhausted (the recorded fatal)", err)
+	}
+	if err := c.Close(); !errors.Is(err, ErrKeyExhausted) {
+		t.Fatalf("Close after kill = %v, want ErrKeyExhausted (the recorded fatal), not ErrTransportClosed", err)
+	}
+}
+
+// TestPeerTruncationCloseReportsNonLocal pins the read-side truncation half:
+// after a terminal read death tears the session down, Close reports the
+// truncation (a non-local cause), never ErrTransportClosed.
+//
+// Mutation: drop the stored-fatal check in transportState → Close reports
+// ErrTransportClosed (red).
+func TestPeerTruncationCloseReportsNonLocal(t *testing.T) {
+	c, l := plainFrameConn(t, time.Second)
+	defer func() { _ = l.Close() }()
+	// Simulate a kill recorded through a read-side terminal death:
+	end := errors.Join(ErrTruncated, io.ErrUnexpectedEOF)
+	c.kill(end)
+	if err := c.CloseWrite(); !errors.Is(err, ErrTruncated) {
+		t.Fatalf("CloseWrite after peer truncation = %v, want ErrTruncated (a non-local cause)", err)
+	}
+	if err := c.Close(); !errors.Is(err, ErrTruncated) {
+		t.Fatalf("Close after peer truncation = %v, want ErrTruncated (a non-local cause), not ErrTransportClosed", err)
+	}
+}
+
 // TestTerminalDeathFailsFastParkedRekey pins the publish half: a Rekey
 // parked waiting for REPLY must be released by the peer's terminal death,
 // not left to burn its whole deadline. The raw peer answers the handshake and
@@ -2293,10 +2439,10 @@ func TestCloseWriteBoundedBehindParkedWriter(t *testing.T) {
 	const wd = 1 * time.Second
 	c2.SetWriteTimeout(wd)
 	// A single big frame parks inside the write-deadline-bounded socket
-	// write; when the deadline breaks it, the frame is partially emitted and
-	// the send slot short-writes — the fail-closed kill is the correct
+	// write; when the deadline breaks it, the frame is partially emitted
+	// and the send slot short-writes — the fail-closed kill is the correct
 	// outcome, and the session dies with it (CloseWrite then reports the
-	// transport death, never the deadline class).
+	// recorded fatal, ErrTruncated, never the deadline class).
 	frame := make([]byte, 256<<10)
 	wDone := make(chan error, 1)
 	go func() {
@@ -2307,8 +2453,8 @@ func TestCloseWriteBoundedBehindParkedWriter(t *testing.T) {
 	time.Sleep(200 * time.Millisecond) // firmly inside the parked window
 
 	err = c2.CloseWrite()
-	if !errors.Is(err, ErrTransportClosed) {
-		t.Fatalf("CloseWrite with write deadline after a partial-write kill = %v, want the transport-closed class", err)
+	if err == nil || errors.Is(err, ErrTransportClosed) {
+		t.Fatalf("CloseWrite with write deadline after a partial-write kill = %v, want the recorded fatal (never ErrTransportClosed)", err)
 	}
 	select {
 	case err := <-wDone:

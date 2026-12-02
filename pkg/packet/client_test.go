@@ -9,6 +9,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -501,3 +502,54 @@ func TestForwardClientCancelDuringWritePacket(t *testing.T) {
 	}
 	close(releaseReader)
 }
+
+// TestDownlinkDeviceDeathIsDeviceFailure pins the downlink half of the device-death
+// classification: a TUN whose Write answers EBADFD/ENODEV kills the session with
+// ErrDeviceFailure — the same answer the kernel gives the read side. Without the
+// classification the downlink error rides as a raw local failure and the
+// classifier sees a local break instead of a device death.
+//
+// Mutation: drop the EBADFD/ENODEV → deviceFailure branch in pumpStreamToTUN →
+// the write error classifies as a raw failure → red.
+func TestDownlinkDeviceDeathIsDeviceFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"EBADFD", syscall.EBADFD},
+		{"ENODEV", syscall.ENODEV},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pkt := make([]byte, 30)
+			pkt[0] = 0x45
+			pkt[2] = 0x00
+			pkt[3] = 30
+
+			r, w := net.Pipe()
+			defer func() { _ = w.Close() }()
+			st := NewStream(r)
+
+			tun := &failingWriteTUN{err: tc.err}
+
+			go func() {
+				p := NewStream(w)
+				_ = p.WritePacket(pkt)
+			}()
+
+			err := pumpStreamToTUN(context.Background(), st, tun)
+			if !errors.Is(err, ErrDeviceFailure) {
+				t.Fatalf("pumpStreamToTUN error = %v, want ErrDeviceFailure (the kernel removed the interface under a running session)", err)
+			}
+		})
+	}
+}
+
+// failingWriteTUN answers every Write with the injected errno and never ends
+// the stream itself.
+type failingWriteTUN struct {
+	err error
+}
+
+func (d *failingWriteTUN) Read([]byte) (int, error)    { return 0, io.EOF }
+func (d *failingWriteTUN) Write(p []byte) (int, error) { return 0, d.err }
+func (d *failingWriteTUN) Close() error                { return nil }
