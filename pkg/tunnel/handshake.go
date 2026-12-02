@@ -31,26 +31,32 @@ func (c *Conn) Handshake() error {
 	// so a concurrent frame cannot interleave with the name/nonce/MAC fields.
 	// The slot wait is plain ownership here (no deadline): the exchange's own
 	// I/O is bounded by the handshake timeout, as it was under the mutex.
-	c.handshakeMu.Lock()
-	defer c.handshakeMu.Unlock()
-	c.readMu.Lock()
-	defer c.readMu.Unlock()
-	c.sendSlot <- slotToken
-	defer c.releaseSendSlot()
-
 	// A repeat Handshake on a session whose handshake already completed is a
 	// DEFINED no-op. The keys exist; running the
 	// exchange a second time would put another name/nonce/MAC sequence on a
 	// stream the peer is already framing (and on a synchronous transport it
 	// parks the caller on writes nobody reads), while the locks it takes make
-	// "handshake again" a way to wedge a Conn against queued control ops. The
-	// admission rules now keep every control path off the inversion, and this
-	// closes the other half: once markHandshakeDone published success, the
+	// "handshake again" a way to wedge a Conn against queued control ops.
+	// The decision is made BEFORE any lock is taken: a no-op call must not
+	// park on the send slot or hold handshakeMu while it does, because every
+	// writer queues on both. Once markHandshakeDone published success, the
 	// exchange is over. Re-calling BEFORE a completed handshake (a retry after
 	// a failure) still runs the full exchange.
 	if c.handshakeComplete() {
 		return nil
 	}
+	c.handshakeMu.Lock()
+	defer c.handshakeMu.Unlock()
+	// Re-check under the lock: a concurrent exchange may have completed
+	// between the no-op probe and this lock (or the session may have been
+	// torn down), in which case the exchange is still over.
+	if c.handshakeComplete() {
+		return nil
+	}
+	c.readMu.Lock()
+	defer c.readMu.Unlock()
+	c.sendSlot <- slotToken
+	defer c.releaseSendSlot()
 
 	// Bound the exchange on a net.Conn so a stuck peer cannot block forever.
 	// Clear both deadlines on exit so later data traffic is not stuck under
