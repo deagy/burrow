@@ -115,14 +115,17 @@ func TestGapDialCompanionLine(t *testing.T) {
 	}
 }
 
-// TestDefaultEgressPolicyTableWarns pins the one warning the next-hop drop
-// emits: the table, the prefix, and the on-link consequence, deduplicated at
-// most once per (host, table).
+// TestDefaultEgressPolicyTableRetainsPolicyVia pins the parse-level
+// contract the install relies on — the same one the rooted gate
+// asserts against the kernel: a policy-table selection keeps its next hop
+// in policyVia (the owning table can carry it) while via stays empty
+// (the main table cannot carry it). The warning for the drop is emitted by
+// the install path's refuse/failure branch (see
+// up_policy_table_pin_test.go), not by the resolver.
 //
-// Production mutation this test catches: remove the warning emission — the
-// warning assertion fails. Remove the dedupe — the second call's extra
-// warning fails.
-func TestDefaultEgressPolicyTableWarns(t *testing.T) {
+// Production mutation this test catches: drop the policyVia retention in
+// parseEgressRoute — the owning-table pin installs without its gateway.
+func TestDefaultEgressPolicyTableRetainsPolicyVia(t *testing.T) {
 	dir := t.TempDir()
 	shimPath := filepath.Join(dir, "ip")
 	shim := `echo "$*" >> "` + dir + `/log"
@@ -139,16 +142,6 @@ esac
 	t.Setenv("PATH", path)
 	defer func() { _ = os.Setenv("PATH", savedPath) }()
 
-	var buf strings.Builder
-	savedOut := policyTableWarnOut
-	savedWarned := policyTableWarned
-	policyTableWarnOut = &buf
-	policyTableWarned = map[string]bool{}
-	t.Cleanup(func() {
-		policyTableWarnOut = savedOut
-		policyTableWarned = savedWarned
-	})
-
 	r, err := defaultEgress(context.Background(), "203.0.113.7")
 	if err != nil {
 		t.Fatalf("defaultEgress: %v", err)
@@ -156,26 +149,11 @@ esac
 	if r.via != "" {
 		t.Errorf("via = %q, want dropped (policy table cannot be copied into main)", r.via)
 	}
+	if r.policyVia != "192.0.2.1" {
+		t.Errorf("policyVia = %q, want 192.0.2.1 (the owning table can carry it)", r.policyVia)
+	}
 	if r.table != "100" {
 		t.Errorf("table = %q, want 100", r.table)
-	}
-	got := buf.String()
-	for _, want := range []string{"table 100", "203.0.113.7/32", "on-link", "eth0"} {
-		if !strings.Contains(got, want) {
-			t.Errorf("warning %q missing %q", got, want)
-		}
-	}
-	if strings.Count(got, "endpoint route served") != 1 {
-		t.Errorf("warning count = %d, want exactly 1", strings.Count(got, "endpoint route served"))
-	}
-
-	// The same (host, table) pair must not warn again.
-	_, err = defaultEgress(context.Background(), "203.0.113.7")
-	if err != nil {
-		t.Fatalf("defaultEgress (second): %v", err)
-	}
-	if got := buf.String(); strings.Count(got, "endpoint route served") != 1 {
-		t.Errorf("second call warned again (%d lines), want deduplicated", strings.Count(got, "endpoint route served"))
 	}
 }
 
