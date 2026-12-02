@@ -2571,7 +2571,7 @@ func TestSessionRecordNoSeed(t *testing.T) {
 	if rec.FallbackUsed {
 		t.Error("the record must not mark a fallback")
 	}
-	// AC-AA-F1: the evidence record carries the PRD's qualified CNSA wording,
+	// The evidence record carries the PRD's qualified CNSA wording,
 	// not the bare "CNSA 2.0" the crypto does not meet. Mutation: restore
 	// complianceProfile's aesgcm return to "CNSA 2.0" and this reddens.
 	const wantCompliance = "CNSA 2.0 key-establishment/symmetric (partial: HMAC-SHA256 KDF/MAC, Ed25519)"

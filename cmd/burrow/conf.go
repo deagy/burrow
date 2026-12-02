@@ -47,8 +47,7 @@ type iniKey struct {
 // validPolicyName reports whether name is an authorized policy value. Unknown
 // values are rejected at load time, not silently accepted — a typo like
 // "aesgmc" or a case variant like "AESGCM" would otherwise load as a policy
-// name the daemon cannot honor. AC-AA-F4: mutation — drop this call and the
-// tests redden.
+// name the daemon cannot honor. Mutation: drop this call and the tests redden.
 func validPolicyName(name string) bool {
 	switch name {
 	case "plain", "otp", "aesgcm":

@@ -1,6 +1,6 @@
 package main
 
-// up_route_lifecycle_test.go pins the AA-A down-cleanup contract on the
+// up_route_lifecycle_test.go pins the down-cleanup contract on the
 // recorder runner: the exact ordered deletion list of a client conf's non-TUN
 // routes, the benign-when-absent class (Every route deletion that misses in
 // the kernel is the normal case and exits 0), and the one failure class that

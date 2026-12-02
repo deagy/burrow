@@ -338,7 +338,7 @@ func startClientLifecycle(ctx context.Context, cancel context.CancelFunc, c *tun
 		default:
 		}
 	})
-	// Rotate on volume too, with keepalive off as well (R2-9): the Conn
+	// Rotate on volume too, with keepalive off as well: the Conn
 	// asks on its own; the keepalive tick stays unchanged for the active case.
 	c.SetVolumeRekeyLimit(rekeyFrameLimit)
 

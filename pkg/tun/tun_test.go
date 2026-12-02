@@ -852,7 +852,7 @@ func runNetnsIdentityScenario(t *testing.T) {
 }
 
 // TestCloseDeletesRenamedLinkNotSameNameReplacement is the fd-derived-identity
-// proof for finding L4-6. Open a device, rename ITS interface from outside, then
+// fd-identity proof. Open a device, rename ITS interface from outside, then
 // hand the now-free original name to a second device. Closing the first handle
 // must destroy the interface it actually opened — the renamed one, tracked by the
 // index captured from its descriptor — and leave the second device (which now
@@ -928,11 +928,11 @@ func runNetnsRenameIdentityScenario(t *testing.T) {
 }
 
 // TestCloseWithoutIdentityDoesNotDeleteByName pins the fail-closed half of
-// finding L4-6/L4-7: a handle that has no descriptor-derived identity must
+// a handle that has no descriptor-derived identity must
 // refuse to delete by name at teardown. A live device holds an interface whose
 // name a separately-constructed, identity-less handle shares; closing that ghost
 // must fail closed and leave the name-matching interface standing, because
-// deleting by name is exactly the wrong-link hazard Z7 removes.
+// deleting by name is exactly the wrong-link hazard this ioctl removes.
 //
 // Mutation it pins: "restore the destructive name-fallback delete (when the
 // index is unknown, issue RTM_DELLINK for the handle's name)." Under that

@@ -693,7 +693,7 @@ func TestEvictReloadLateRegistrationEvicted(t *testing.T) {
 	})
 }
 
-// TestEvictAssignmentChange is the D4 proof: a retained client whose tun_ip
+// TestEvictAssignmentChange is the assignment-change eviction proof: a retained client whose tun_ip
 // moved in the new ring generation is evicted with the pinned reason
 // "assignment changed", while a retained client with the same key and the
 // same address is untouched. The captured addresses come from the ring

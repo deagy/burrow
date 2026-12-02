@@ -60,10 +60,6 @@ func containsPair(attempts, reasons []string, a, r string) bool {
 	return false
 }
 
-// aaReconnectPortBase — new test suites in this file start at 23000; the
-// shared base values in helpers_test.go end at opsIdentityPortBase=22000.
-const aaReconnectPortBase = 23000
-
 // TestDuplicateReconnectChargesAndRetries pins the admission ordering
 // against a real daemon pair: the first raw packet session holds 10.77.0.2,
 // so the upClient's first attempt is an adjudicated duplicate-ip refusal. The
@@ -87,7 +83,7 @@ func TestDuplicateReconnectChargesAndRetries(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	addr := reserveAddr(t, aaReconnectPortBase)
+	addr := reserveAddr(t, admissionOrderPortBase)
 	dstderr := &safeBuffer{}
 	done := startPacketDaemon(t, ctx, addr, clients, []string{"--server-key-file", sk.seedPath}, dstderr)
 	defer cancel()
@@ -172,7 +168,7 @@ func TestEvidenceFailurePostRecordTruncatedRetries(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	addr := reserveAddr(t, aaReconnectPortBase+1)
+	addr := reserveAddr(t, admissionOrderPortBase+1)
 	// The evidence path is a missing directory: openEvidenceFile refuses.
 	dstderr := &safeBuffer{}
 	done := startPacketDaemon(t, ctx, addr, clients, []string{

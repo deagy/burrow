@@ -2073,7 +2073,7 @@ func indexLine(lines []string, want string) int {
 	return -1
 }
 
-// TestStdioRelayReadErrorExitsNonZero pins the R5-1 fix: a non-EOF stdin read
+// TestStdioRelayReadErrorExitsNonZero pins the non-EOF stdin read fix: a non-EOF stdin read
 // error under --reconnect must exit non-zero naming the stdin fault, matching
 // the engine-off path. The relay records the error sticky and first-wins, and
 // closes the pipe with CloseWithError so the session's forwarder sees the real
@@ -2112,7 +2112,7 @@ func TestStdioRelayReadErrorExitsNonZero(t *testing.T) {
 	}
 }
 
-// TestTriggerTableKeysOnSentinels pins the R5-3 fix: the trigger table branches
+// TestTriggerTableKeysOnSentinels pins the sentinel-keyed trigger fix: the trigger table branches
 // on errors.Is against the exported auth sentinels, not on prose. The consumer
 // rows must stay green when the refusal prose is reworded — the sentinels are
 // the contract, the message text is not.

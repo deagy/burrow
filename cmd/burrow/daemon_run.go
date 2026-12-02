@@ -1268,7 +1268,7 @@ func (r *daemonRunner) handlerAuth(nc net.Conn) error {
 		r.logf("session=%s client=%s policy=%s auth=mlkem-1024 fingerprint=%s state=%s rekeys=%d duration=%ds%s\n",
 			id, sess.ClientID, r.policy, sess.ServerKeyFingerprint, state, c.KeyEpoch(), int64(time.Since(started).Seconds()), evictField(evict))
 	}
-	// D6: the pinned close line is the one per-session contract on both planes;
+	// The pinned close line is the one per-session contract on both planes;
 	// the handler has already reported the end, so the serve loop must not
 	// double-report it as a raw session failure.
 	return nil
@@ -1407,8 +1407,7 @@ func (r *daemonRunner) openPacketSession(c *tunnel.Conn, id, remote, clientID st
 	// client that had already been told its address, which the trigger table
 	// reads as a server-instructed clean end: exit 0, no retry, offline until
 	// the stale session dies on its own. The claim is given back on every path
-	// that does not reach the caller (the Z9 rule: a refusal leaves no
-	// assignment side effect). The caller Activates once admission completes.
+	// that does not reach the caller (a refusal leaves no assignment side effect). The caller Activates once admission completes.
 	ss, err := r.packetSrv.Reserve(clientID, tunIP, tun6)
 	if err != nil {
 		if errors.Is(err, packet.ErrDuplicate) {

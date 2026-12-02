@@ -274,7 +274,7 @@ func runUp(ctx context.Context, stdin io.Reader, path string, dryRun bool, rc re
 				return refusal
 			}
 		}
-		// SIGHUP joins the client cancel set (R4-5/D3): a dropped terminal or
+		// SIGHUP joins the client cancel set: a dropped terminal or
 		// SSH session must drain and tear down like a SIGINT, not take Go's
 		// default disposition and strand the non-TUN routes. The daemon
 		// ([Daemon] conf) keeps SIGHUP=reload and is not wrapped.

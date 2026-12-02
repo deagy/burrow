@@ -477,7 +477,7 @@ var rootPersistentFlagConf = map[string]string{
 // flag it silently ignores. The error names each offending flag and, for the
 // conf-driven commands (up/down), the conf key that replaces it. For status and
 // the keygens the flags have no conf equivalent and are simply not used.
-// AC-AA-F3: mutation — remove the gate wiring above and this never fires.
+// Mutation: remove the gate wiring above and this never fires.
 func rejectRootPersistentFlags(cmd *cobra.Command, name string, confDriven bool) error {
 	var set []string
 	for _, flag := range rootPersistentFlagNames {
@@ -636,7 +636,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	// Ignore SIGPIPE process-wide, once: a dead stdout/stderr pipe must
 	// surface as an EPIPE error the exit classifier can name the broken-pipe row in the reconnect table in USAGE.md ("terminal, exit 1 naming which end died"),
 	// not as a process kill that strands the non-TUN routes mid-teardown
-	// (R4-5). The error returns instead of terminating; every exit path is
+	// The error returns instead of terminating; every exit path is
 	// unchanged.
 	signal.Ignore(syscall.SIGPIPE)
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -645,7 +645,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 }
 
 // withClientSIGHUP returns a context cancelled by SIGHUP in addition to the
-// parent's cancellation. It is the client-TUN cancel set (D3/R4-5): a dropped
+// parent's cancellation. It is the client-TUN cancel set: a dropped
 // terminal or SSH session must run the same drain-and-teardown a SIGINT does,
 // instead of taking Go's default SIGHUP disposition and dying without defers
 // — which strands the non-TUN routes the client applied. Daemon-mode callers

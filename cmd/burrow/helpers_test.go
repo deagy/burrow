@@ -44,7 +44,8 @@ const (
 	gateTruthPortBase        = 21800 // gate/CI/doc truth
 	familyMatrixPortBase     = 21900 // endpoint/coverage address-family matrix suites
 	opsIdentityPortBase      = 22000 // build identity, identity pinning, anchor governance
-	exitHonestyPortBase      = 23100 // exit-shape honesty suites (AA-C)
+	exitHonestyPortBase      = 23100 // exit-shape honesty suites
+	admissionOrderPortBase   = 23200 // admission-order suites
 )
 
 // reserveCounter drives reserveAddr. One counter serves every range: the ranges

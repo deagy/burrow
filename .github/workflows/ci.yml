@@ -4,14 +4,21 @@
 # (`deagy/burrow`); the parent vault (`dw-sb`) stays CI-free, so the module
 # directory is the repository root as far as Actions is concerned.
 #
-# Job list (every gate half the project documents, executed here):
-#   test        gofmt + go vet + staticcheck + golangci-lint + cross-build
-#               matrix + race suite + make fuzz (the unrooted subset: the
-#               root-gated tests skip here, with the reason logged)
+# Job list (every vault-side gate the mirror can enforce, executed here):
+#   test        gofmt + go vet + citation grep + wire-freeze + staticcheck +
+#               golangci-lint + cross-build matrix + race suite + the
+#               reconnect/gap/admission -count=2 lane + make fips + fuzz
+#               (the unrooted subset: the root-gated tests skip here, with the
+#               reason logged)
 #   root-axis   the rooted trio (`cmd/burrow`, `pkg/tun`, `pkg/packet` under
 #               sudo) with BURROW_REQUIRE_ROOT=1, so the root axis FAILS when it
 #               did not run instead of skipping green: non-execution must be
 #               red.
+# Honest exceptions (vault-side, not mirror-enforced): `make traceability`
+# reads ../burrow-specs/TRACEABILITY.md, which does not exist in the mirror —
+# there it prints an explicit skip line instead of pretending it ran; the
+# citation grep and wire-freeze above are the mirror's own enforcement of the
+# law layer.
 #
 # Root axis — why this shape: the root-gated tests
 # self-skip when /dev/net/tun is absent (ENOENT), so on a
@@ -77,6 +84,33 @@ jobs:
       - name: go vet
         run: go vet ./...
 
+      - name: citation grep (no spec/finding/decision tokens)
+        # Gate law: the module carries no spec references of any kind. The
+        # pattern matches two-letter criteria (AC-AA-F5), R<n>-<n>/L<n>-<n>/D<n>
+        # tokens, aa[A-Z] identifier prefixes and SPEC/phase shapes; the named
+        # protocol-vocabulary allowlist filters lines whose only match is
+        # protocol/domain vocabulary (SHA-256, IPv4/6, TUNSETIFF, ...).
+        run: |
+          set -euo pipefail
+          out="$(grep -rEn "\\b(SPEC-[A-Z]+|AC-[A-Z]{1,2}(-[A-Z0-9]+)?|Phase [A-Z]|[A-Z]{2}-[A-Z][0-9]+|R[0-9]+-[0-9]+|L[0-9]+-[0-9]+|D[0-9]+|aa[A-Z]|§[A-Z][0-9])\\b" \
+            --include='*.go' --include='Makefile' --include='*.yml' . \
+            | grep -vE "(SHA-256|SHA-384|ML-KEM-1024|X\.509|TLS 1\.2|P-256|RFC 3339|IPv4|IPv6|C2S|S2C|MTU 65535|TUNSETIFF|TUNGETIFF)")"
+          if [ -n "$out" ]; then
+            echo "citation grep: spec tokens leaked into the module:"
+            echo "$out"
+            exit 1
+          fi
+          echo "citation grep: clean"
+
+      - name: wire-freeze (pkg/ wire packages)
+        # The wire packages must not change without an explicit, justified
+        # phase-spec exception. BASE is pinned to the phase base; a landing
+        # commit that touches pkg/tunnel pkg/auth pkg/packet pkg/seedlayer
+        # pkg/tun pkg/otp pkg/etsi pkg/expand fails this step.
+        run: |
+          set -euo pipefail
+          make wire-freeze BASE=ab0b68e
+
       - name: staticcheck + golangci-lint
         # The documented gate's static half (gofmt/vet/staticcheck/golangci
         # clean) previously ran in no job at all, which is how two live
@@ -91,7 +125,7 @@ jobs:
 
       - name: cross-build matrix
         # Windows CLI build + test-file vet and the Linux ABI/alignment
-        # targets (ppc64le, s390x, arm, 386). The tun ABI fixture
+        # targets (ppc64le, s390x, mips64le, arm, 386). The tun ABI fixture
         # (pkg/tun/tun_abi_test.go) pins the per-target TUNSETIFF value and the
         # host-order netlink encoding on the native runner; this job proves
         # every other target at least compiles the code path in.
@@ -99,6 +133,25 @@ jobs:
 
       - name: go test -race
         run: go test -race -timeout 900s ./...
+
+      - name: reconnect/gap/admission suites (-count=2)
+        # Local law: the reconnect/gap-redial/admission suites run -count=2
+        # (the repeat that found AA's only real race), never once per package.
+        # Bounded to ./cmd/burrow/ with the exact-token guard style
+        # of the end-shape step: a renamed suite cannot vacuously pass.
+        run: |
+          set -euo pipefail
+          # Anchor the pattern to full test names so a renamed suite cannot
+          # match and vacuously pass.
+          run_pattern='^(TestDuplicateReconnectChargesAndRetries|TestEvidenceFailurePostRecordTruncatedRetries|TestGapRepinReplacesMissingAndStaleException|TestGapRepinNoOpWhenKernelHolds|TestGapGuardBareHostArgument|TestGapDialAddrLastKnownGood|TestRootGapRepinAfterRouteFlush)$'
+          out="$(go test -race -count=2 -v -timeout 900s -run "$run_pattern" ./cmd/burrow/ 2>&1)"
+          echo "$out"
+          for t in TestDuplicateReconnectChargesAndRetries TestEvidenceFailurePostRecordTruncatedRetries TestGapRepinReplacesMissingAndStaleException TestGapRepinNoOpWhenKernelHolds TestGapGuardBareHostArgument TestGapDialAddrLastKnownGood TestRootGapRepinAfterRouteFlush; do
+            if ! grep -Eq "^=== RUN[[:space:]]+$t([[:space:]]|$)" <<<"$out"; then
+              echo "reconnect/gap/admission guard: $t did not run (pattern mismatch or renamed suite)" >&2
+              exit 1
+            fi
+          done
 
       - name: make fips
         # The aesgcm policy must stay operable in FIPS 140-only mode: this

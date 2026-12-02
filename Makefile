@@ -35,12 +35,16 @@
 #   make cross    cross-compile/vet matrix: the Windows CLI
 #                 targets (386/amd64/arm64; windows/arm is not a Go platform)
 #                 and the Linux ABI targets whose byte order or ioctl ABI
-#                 differs from the fleet default (ppc64le, s390x) plus the
+#                 differs from the fleet default (ppc64le, s390x, mips64le) plus the
 #                 32-bit arm/386 alignment targets.
+#   make wire-freeze
+#                 wire freeze: fails if any pkg/ wire package changed under the
+#                 given BASE (defaults to the current branch base); only docs
+#                 may ride a phase.
 #
 # `go` / `gofmt` are assumed on PATH. Only the Cobra dependency is external.
 
-.PHONY: all build dist test vet fmt fuzz cross lint fips
+.PHONY: all build dist test vet fmt fuzz cross lint fips wire-freeze
 
 all: vet test fmt
 
@@ -115,6 +119,19 @@ fuzz:
 # GOOS=windows GOARCH=arm does not exist as a Go platform (Windows on 32-bit
 # ARM was never a supported port), so the arm column here is windows/arm64
 # plus the Linux arm build that the 32-bit alignment work covers.
+WIRE_PKGS := pkg/tunnel pkg/auth pkg/packet pkg/seedlayer pkg/tun pkg/otp pkg/etsi pkg/expand
+
+wire-freeze:
+	@base=$${BASE:?usage: make wire-freeze BASE=<phase-base>}; \
+	out="$$(git diff --name-only $$base..HEAD -- $(WIRE_PKGS))"; \
+	if [ -n "$$out" ]; then \
+	  echo "wire freeze violated: wire packages touched under $$base..HEAD:"; \
+	  echo "$$out"; \
+	  echo "justify any intentional wire change in the phase spec; otherwise revert"; \
+	  exit 1; \
+	fi; \
+	echo "wire freeze: clean ($$(git diff --name-only $$base..HEAD -- $(WIRE_PKGS) | wc -l) wire files changed)"
+
 cross: traceability
 	GOOS=windows GOARCH=386 go build ./...
 	GOOS=windows GOARCH=386 go vet ./...
@@ -123,5 +140,6 @@ cross: traceability
 	GOOS=windows GOARCH=arm64 go build ./...
 	GOOS=linux GOARCH=ppc64le go build ./...
 	GOOS=linux GOARCH=s390x go build ./...
+	GOOS=linux GOARCH=mips64le go build ./...
 	GOOS=linux GOARCH=arm go build ./...
 	GOOS=linux GOARCH=386 go build ./...

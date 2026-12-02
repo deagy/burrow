@@ -2,7 +2,7 @@
 
 package main
 
-// serve_close_test.go pins the D6 serve-line parity: an established stdio
+// serve_close_test.go pins the serve-line parity: an established stdio
 // session that ends (a peer that established but dies before its stream
 // completes) logs exactly ONE pinned close line and the handler returns nil,
 // so the serve loop does not double-report the end as a raw session failure.
@@ -20,7 +20,7 @@ import (
 	"github.com/deagy/burrow/pkg/daemon"
 )
 
-// TestStdioHandlerCloseLineExactlyOnce pins the D6 contract for a truncated
+// TestStdioHandlerCloseLineExactlyOnce pins the contract for a truncated
 // stdio session: the pinned close line appears exactly once in the log, and
 // the handler returns nil (the serve loop must not additionally relay a
 // "raw session failed" line).
@@ -71,7 +71,7 @@ func TestStdioHandlerCloseLineExactlyOnce(t *testing.T) {
 	_ = clientEnd.Close()
 
 	err := <-done
-	// D6: the handler reports its own close line and returns nil.
+	// The handler reports its own close line and returns nil.
 	if err != nil {
 		t.Fatalf("handlerAuth returned %v, want nil (the serve loop must not double-report)", err)
 	}
