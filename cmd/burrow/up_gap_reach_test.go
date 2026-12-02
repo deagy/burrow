@@ -19,7 +19,7 @@ import (
 	"github.com/deagy/burrow/pkg/tunnel"
 )
 
-// TestGapDialPoolRewritesHostesToLastKnownGood pins the pool branch of the
+// TestGapDialPoolRewritesHostsToLastKnownGood pins the pool branch of the
 // last-known-good rewrite: under a blackholed DNS (the resolver stub fails
 // after the first resolution), an attempt that dials a Ports pool with a
 // hostname must rewrite every member's host to the resolved IP and keep its
@@ -28,7 +28,7 @@ import (
 // Production mutation this test catches: drop the rewrite in the pool branch
 // (or take the pool from dialAddr) and attempt 2+ re-resolves the hostname
 // into the blackhole — the rewritten members assertion fails.
-func TestGapDialPoolRewritesHostesToLastKnownGood(t *testing.T) {
+func TestGapDialPoolRewritesHostsToLastKnownGood(t *testing.T) {
 	g, _ := newTestGap(t)
 	calls := 0
 	g.lookup = func(context.Context, string) ([]net.IPAddr, error) {
