@@ -874,9 +874,20 @@ func TestEvictAssignmentChangeReconnectsClient(t *testing.T) {
 		return false
 	})
 	// The client reconnects and session 2 is configured from the new record.
-	waitFor(t, 10*time.Second, "session 2's netinfo line with the new address", func() bool {
-		return strings.Contains(cstderr.String(), "netinfo client=alice ip=10.77.0.5 prefix=none mtu=1420 ip6=none prefix6=none\n")
-	})
+	// The wait is inlined (rather than waitFor) so a timeout carries both
+	// buffers: the second under load pinned a reconnect that collided with a
+	// still-held address claim, and the collision is only diagnosable from
+	// the daemon's close and reload lines next to the client's attempts.
+	{
+		deadline := time.Now().Add(10 * time.Second)
+		for !strings.Contains(cstderr.String(), "netinfo client=alice ip=10.77.0.5 prefix=none mtu=1420 ip6=none prefix6=none\n") {
+			if time.Now().After(deadline) {
+				t.Fatalf("timed out after 10s waiting for session 2's netinfo line with the new address\n--- client stderr ---\n%s\n--- daemon stderr ---\n%s",
+					cstderr.String(), dstderr.String())
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
 	if !strings.Contains(cstderr.String(), "reconnect attempt=1/2 in=") {
 		t.Errorf("the reconnecting client never logged the scheduled attempt:\n%s", cstderr.String())
 	}
