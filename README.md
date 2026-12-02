@@ -75,6 +75,39 @@ A row reads `alice s3 packets active 203.0.113.7:52112 2m3s 1 120 98 2`, and ses
 close lines now end with `duration=<n>s`; the wire is untouched. See "Status and reload"
 in `USAGE.md`.
 
+## Exit codes and session end truth
+
+Every client session end classifies one of three ways (see "Key rotation and
+liveness" in `USAGE.md`):
+
+- **Truncated transport** — the peer died without an authenticated EOF frame:
+  exit 1 with `state=truncated` and the kernel cause named where known.
+- **Lifecycle end** — rekey failure or liveness timeout: exit 1 naming the
+  recorded reason (`state=rekey-failed`, `state=liveness-timeout`); the packet
+  plane also names a device that went away under a live session
+  (`state=device-failure`).
+- **Clean** — the peer's authenticated EOF frame, or an operator signal that
+  stopped a healthy session (including a signal whose own teardown closed the
+  device): exit 0.
+
+Exit 0 is reserved for the clean class — a failure recorded in the same instant
+still exits non-zero, so the class is decided by what actually happened on this
+side, never by the signal alone.
+
+Bounded reconnect: `--reconnect N` (`0..1000`, default `0` = off) on an
+authenticated `dial`/`up` re-establishes fresh full sessions in-process on a
+failure end — new dial, new identity proof, new tunnel handshake — with
+`min(1s × 2^(k-1), 30s)` jittered backoff, and 600 s of survival clearing the
+counter. When the budget is exhausted the process exits 1 carrying the last
+session's failure, the same shape as a terminal failure without the flag. A
+signal during a backoff wait interrupts the wait and exits 0 with no attempt
+charged.
+
+Close timing: `Conn.CloseWrite` bounds the EOF-frame half of the send path by
+the configured per-frame write deadline (`--write-timeout` / `[Tunnel] WriteTimeout`),
+falling back to a 200 ms bound when no deadline is configured; `Close`'s
+graceful half always uses the 200 ms bound instead of the configured one.
+
 ## Why
 
 You have a seed (a passphrase, a mnemonic, a key, an ID) and you need to derive
@@ -183,11 +216,8 @@ MIT — see [LICENSE](LICENSE).
 
 ## Further reading
 
-The design specs and traceability records below live in the source vault (`dw-sb`,
-`04-projects/burrow-specs/`); they are named here for provenance and are not shipped
-in this repo.
+Design documents covering this work live in the source vault (`dw-sb`,
+`04-projects/burrow-specs/`); they are not shipped in this repo.
 
 - [`../burrow-specs/TRACEABILITY.md`](../burrow-specs/TRACEABILITY.md): maps each spec
   criterion to the test that covers it — the reference for anything the docs describe.
-- [`../burrow-specs/SPEC.md`](../burrow-specs/SPEC.md): roadmap; per-phase design specs
-  are `SPEC-<letter>.md` in the same folder.
