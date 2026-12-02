@@ -157,7 +157,7 @@ jobs:
           # Anchor the pattern to full test names so a renamed suite cannot
           # match and vacuously pass.
           run_pattern='^(TestDuplicateReconnectChargesAndRetries|TestEvidenceFailurePostRecordTruncatedRetries|TestGapRepinReplacesMissingAndStaleException|TestGapRepinNoOpWhenKernelHolds|TestGapGuardBareHostArgument|TestGapDialAddrLastKnownGood|TestRootGapRepinAfterRouteFlush)$'
-          out="$(go test -race -count=2 -v -timeout 900s -run "$run_pattern" ./cmd/burrow/ 2>&1)"
+          out="$(go test -race -count=2 -v -timeout 900s -run "$run_pattern" ./cmd/burrow/ 2>&1)" || { echo "$out"; exit 1; }
           echo "$out"
           for t in TestDuplicateReconnectChargesAndRetries TestEvidenceFailurePostRecordTruncatedRetries TestGapRepinReplacesMissingAndStaleException TestGapRepinNoOpWhenKernelHolds TestGapGuardBareHostArgument TestGapDialAddrLastKnownGood TestRootGapRepinAfterRouteFlush; do
             if ! grep -Eq "^=== RUN[[:space:]]+$t([[:space:]]|$)" <<<"$out"; then
@@ -185,7 +185,7 @@ jobs:
           # Anchor the pattern to full test names so a renamed suite (even to a
           # superset of the pattern) cannot match and vacuously pass.
           run_pattern='^(TestClientSessionEndClasses|TestSessionEndClassificationMatrix|TestRekeySuccessRequiresCommit|TestStdioDialExitClasses)$'
-          out="$(go test -race -count=20 -v -run "$run_pattern" ./cmd/burrow/ ./pkg/tunnel/ 2>&1)"
+          out="$(go test -race -count=20 -v -run "$run_pattern" ./cmd/burrow/ ./pkg/tunnel/ 2>&1)" || { echo "$out"; exit 1; }
           echo "$out"
           # Guard: every expected test must have started, matched as an exact
           # token, in the verbose output. A missing or renamed name exits
