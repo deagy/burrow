@@ -241,26 +241,14 @@ func (c *Conn) markRecv() {
 	c.statsMu.Unlock()
 }
 
-// countFrameSealed / countFrameOpened advance the per-key frame counter of the
-// direction that touched the wire: seals count against the send window, opens
-// against the receive window. Every frame counts, including control frames
-// (conservative against the nonce birthday bound), and the nonce space is
-// per-direction — each direction gets its own key on rekey — so a shared
-// counter both over- and under-bills whichever direction it resets last.
-// Each increment also runs the Conn's own volume-rekey check: the
-// schedule for "this key has carried enough frames" rides the frame counters
-// themselves, so it stays live no matter what the caller's keepalive cadence
-// does.
-func (c *Conn) countFrameSealed() {
-	c.statsMu.Lock()
-	c.framesSealedSinceKey++
-	crossed := c.volumeCrossedLocked()
-	c.statsMu.Unlock()
-	if crossed {
-		c.deliverVolumeRekeyAsk()
-	}
-}
-
+// countFrameOpened advances the receive-window frame counter. The nonce
+// space is per-direction — each direction gets its own key on rekey — so a
+// shared counter both over- and under-bills whichever direction it resets
+// last. The increment runs the Conn's own volume-rekey check: the schedule for
+// "this key has carried enough frames" rides the frame counters themselves, so
+// it stays live no matter what the caller's keepalive cadence does. (The seal
+// side charges through chargeSeal, which performs the same check, so every
+// direction still fires the ask.)
 func (c *Conn) countFrameOpened() {
 	c.statsMu.Lock()
 	c.framesOpenedSinceKey++
@@ -347,6 +335,10 @@ func (c *Conn) resetSendKeyStats() {
 	c.volumeAskDelivered = false
 	c.lastKeyChange = time.Now()
 	c.statsMu.Unlock()
+	// The implicit sequence numbers restart with the key, not with the
+	// commit counters: they are the AAD's second half and both ends of the
+	// pair restart at zero at the same frame boundary.
+	c.sendSeq = 0
 }
 
 func (c *Conn) resetRecvKeyStats() {
@@ -355,6 +347,7 @@ func (c *Conn) resetRecvKeyStats() {
 	c.volumeAskDelivered = false
 	c.lastKeyChange = time.Now()
 	c.statsMu.Unlock()
+	c.recvSeq = 0
 }
 
 // --- control frame writer (caller must hold the send slot) ---
@@ -368,13 +361,13 @@ func (c *Conn) writeControl(op byte, payload []byte) error {
 	if length > c.maxFrame {
 		return ErrFrameTooLarge
 	}
-	if err := c.checkSealBudget(); err != nil {
+	if err := c.chargeSeal(); err != nil {
 		return err
 	}
 	var hdr [9]byte
 	binary.BigEndian.PutUint64(hdr[:8], uint64(length))
 	hdr[8] = op
-	ct, commit, err := sealFrame(c.sendCipher, payload, hdr[:])
+	ct, commit, err := sealFrame(c, c.sendCipher, payload, hdr[:])
 	if err != nil {
 		return err
 	}
@@ -386,7 +379,8 @@ func (c *Conn) writeControl(op byte, payload []byte) error {
 	frame := make([]byte, 0, len(hdr)+len(ct))
 	frame = append(frame, hdr[:]...)
 	frame = append(frame, ct...)
-	return c.writeRawFrame(frame, commit)
+	_, err = c.writeRawFrame(frame, commit)
+	return err
 }
 
 // writeControlAt writes one control frame (the caller holds the send slot), arming
@@ -664,10 +658,15 @@ func (c *Conn) Rekey(ctx context.Context) error {
 	// worker keeps ownership and erases (or publishes) on its own.
 	release := func() {
 		c.rekeyMu.Lock()
+		detached := c.rekeyCtx != st
 		if c.rekeyCtx == st {
 			c.rekeyCtx = nil
 		}
-		mine := !st.replied || st.handoff
+		// The loser discards only its own locals. st is touched only by the
+		// goroutine that actually claimed it (the REPLY worker's handoff, or
+		// this goroutine's own claim); a killer or clearStagedSecrets that
+		// detached the reservation owns the erase.
+		mine := !detached && (!st.replied || st.handoff)
 		if mine && !st.done {
 			st.done = true
 		}
@@ -710,11 +709,27 @@ func (c *Conn) Rekey(ctx context.Context) error {
 	// and it must never erase the very bytes this goroutine is still
 	// building the INIT frame from or computing proofI over.
 	c.rekeyMu.Lock()
-	st.dk = dk
-	st.kemPub = append([]byte(nil), kemPub...)
-	st.nonceI = append([]byte(nil), nonceI...)
-	st.ready = true
+	// Verify the reservation is still ours before publishing: a concurrent
+	// killer or CloseTransport (clearStagedSecrets) may have claimed and
+	// detached the exchange while keygen ran, so the staged fields must be
+	// written only into a reservation this goroutine still owns. A loser
+	// discards its own locals and leaves st — possibly already zeroized —
+	// untouched.
+	owned := c.rekeyCtx == st && !st.done
+	if owned {
+		st.dk = dk
+		st.kemPub = append([]byte(nil), kemPub...)
+		st.nonceI = append([]byte(nil), nonceI...)
+		st.ready = true
+	}
 	c.rekeyMu.Unlock()
+	if !owned {
+		zeroize(kemPub, nonceI)
+		if ferr := c.fatal(); ferr != nil {
+			return ferr
+		}
+		return errors.New("tunnel: rekey reservation lost during key generation")
+	}
 
 	// INIT is written under the single lock order: admission handoff first,
 	// then the send slot (the rekey exchange holds the send slot across the
@@ -800,12 +815,12 @@ func (c *Conn) Rekey(ctx context.Context) error {
 	// A delivered REPLY is itself the handoff: handleRekeyReply sets done
 	// to take the erase ownership with its claim, so ownership of the
 	// material follows the delivery, not the bare done flag.
-	owned := st.replied || !st.done
-	if owned {
+	commitOwned := st.replied || !st.done
+	if commitOwned {
 		st.done = true
 	}
 	c.rekeyMu.Unlock()
-	if !owned {
+	if !commitOwned {
 		if ferr := c.fatal(); ferr != nil {
 			return ferr
 		}

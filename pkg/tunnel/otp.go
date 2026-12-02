@@ -3,6 +3,7 @@ package tunnel
 import (
 	"fmt"
 
+	"github.com/deagy/burrow/pkg/expand"
 	"github.com/deagy/burrow/pkg/otp"
 )
 
@@ -56,6 +57,25 @@ func NewOTPWithRole(seed []byte, isClient bool) (Cipher, error) {
 }
 
 func (c *otpCipher) Name() string { return "otp" }
+
+// padSnapshot captures the outgoing pad's position. A Conn snapshots the pad
+// before a nonempty seal and rolls it back when the frame fails to reach the
+// transport, so a zero-progress write leaves the pad exactly where the peer
+// last saw it and a retry seals at the same position.
+func (c *otpCipher) padSnapshot() *expand.Keystream {
+	if c == nil || c.enc == nil {
+		return nil
+	}
+	return c.enc.Snapshot()
+}
+
+// padRollback restores the outgoing pad to a prior snapshot.
+func (c *otpCipher) padRollback(snap *expand.Keystream) {
+	if c == nil || c.enc == nil || snap == nil {
+		return
+	}
+	c.enc.Restore(snap)
+}
 
 func (c *otpCipher) Overhead() int { return 0 }
 

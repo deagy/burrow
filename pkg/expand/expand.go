@@ -177,6 +177,53 @@ func (k *Keystream) Next(n int) ([]byte, error) {
 	return out, nil
 }
 
+// Snapshot captures the keystream's position — counter, pending block tail,
+// and block chaining state — into an independent copy. The returned snapshot
+// is stable to Restore: it holds its own bytes, never aliases the live
+// stream. It is meant for the zero-progress-write staging rule: a caller
+// snapshots before sealing, rolls back on a zero-progress transport failure,
+// and commits by discarding the snapshot on full progress, so a failed write
+// can never advance the pad past bytes the peer never saw.
+func (k *Keystream) Snapshot() *Keystream {
+	if k == nil {
+		return nil
+	}
+	cp := &Keystream{
+		counter: k.counter,
+		buf:     k.buf,
+		seed:    append([]byte(nil), k.seed...),
+		info:    append([]byte(nil), k.info...),
+	}
+	if k.prev != nil {
+		cp.prev = append([]byte(nil), k.prev...)
+	}
+	if k.pending != nil {
+		cp.pending = append([]byte(nil), k.pending...)
+	}
+	return cp
+}
+
+// Restore rewinds the keystream to the position a Snapshot captured.
+func (k *Keystream) Restore(s *Keystream) {
+	if k == nil || s == nil {
+		return
+	}
+	k.counter = s.counter
+	k.buf = s.buf
+	k.seed = append([]byte(nil), s.seed...)
+	k.info = append([]byte(nil), s.info...)
+	if s.prev != nil {
+		k.prev = append([]byte(nil), s.prev...)
+	} else {
+		k.prev = nil
+	}
+	if s.pending != nil {
+		k.pending = append([]byte(nil), s.pending...)
+	} else {
+		k.pending = nil
+	}
+}
+
 // expand is the shared implementation. info is optional domain separation.
 func expand(seed, info []byte, length int) ([]byte, error) {
 	ks, err := newKeystream(seed, info)

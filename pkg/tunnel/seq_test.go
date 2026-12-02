@@ -66,22 +66,20 @@ func (t *injectedFrameTransport) Close() error {
 }
 
 // seqSealedFrame seals one frame as the attacker would build it: a fresh
-// server-role (s2c) cipher advanced to the target sequence position via its
-// sendSeq counter. The seq lives only in the AAD — the wire bytes are
-// header||ct with nothing else.
+// server-role (s2c) cipher, with the target sequence position bound into
+// the AAD only — the wire bytes are header||ct with nothing else.
 func seqSealedFrame(t *testing.T, seed []byte, op byte, pt []byte, seq uint64) []byte {
 	t.Helper()
 	sc, err := NewAESGCMWithRole(seed, false)
 	if err != nil {
 		t.Fatalf("NewAESGCMWithRole: %v", err)
 	}
-	sc.(*aesGCMCipher).sendSeq = seq
 	var hdr [9]byte
 	binary.BigEndian.PutUint64(hdr[:8], uint64(len(pt)+aeadOverhead))
 	hdr[8] = op
-	ct, gotSeq := sc.(seqBinder).sealSeq(pt, hdr[:])
-	if gotSeq != seq {
-		t.Fatalf("sealSeq returned seq %d, want %d", gotSeq, seq)
+	ct, err := sc.Encrypt(pt, seqAAD(hdr[:], seq))
+	if err != nil {
+		t.Fatalf("Encrypt: %v", err)
 	}
 	return append(append([]byte(nil), hdr[:]...), ct...)
 }
@@ -222,7 +220,7 @@ func TestSwappedDataFramesKill(t *testing.T) {
 // --- AC-AA-D2: hard per-key seal cap fails closed ---
 
 // TestSealCapKillsSession
-// Mutation demonstrated red: deleting the checkSealBudget call in Write (and
+// Mutation demonstrated red: deleting the chargeSeal call in Write (and
 // in writeControl/EOF) lets frames keep sealing past the cap with no kill.
 func TestSealCapKillsSession(t *testing.T) {
 	c1, c2 := newPair(t, "aesgcm")
@@ -268,15 +266,14 @@ func TestFailedWriteBurnsNoSeq(t *testing.T) {
 	if _, err := c1.Write([]byte("hello")); !errors.Is(err, ErrTruncated) {
 		t.Fatalf("first Write = %v, want ErrTruncated (a terminal write death)", err)
 	}
-	sc := c1.sendCipher.(*aesGCMCipher)
-	if sc.sendSeq != 0 {
-		t.Fatalf("sendSeq = %d after a failed write (must stay 0)", sc.sendSeq)
+	if c1.sendSeq != 0 {
+		t.Fatalf("sendSeq = %d after a failed write (must stay 0)", c1.sendSeq)
 	}
 	if _, err := c1.Write([]byte("hello")); !errors.Is(err, ErrTruncated) {
 		t.Fatalf("retry Write = %v, want ErrTruncated (the session died on the first write)", err)
 	}
-	if sc.sendSeq != 0 {
-		t.Fatalf("sendSeq = %d, want 0 (nothing committed, no retry)", sc.sendSeq)
+	if c1.sendSeq != 0 {
+		t.Fatalf("sendSeq = %d, want 0 (nothing committed, no retry)", c1.sendSeq)
 	}
 	if got := fail.buf.Len(); got != 0 {
 		t.Fatalf("captured frame = %d bytes, want 0 (nothing committed)", got)
