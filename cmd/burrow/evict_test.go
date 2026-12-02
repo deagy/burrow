@@ -752,3 +752,163 @@ func TestEvictReasonVocabulary(t *testing.T) {
 		t.Errorf("eviction reason vocabulary = %v, want %v", got, want)
 	}
 }
+
+// TestRingEvictReasonTable pins the direct ringEvictReason ruling across the
+// assignment axis: a moved v4 or v6 address evicts with the assignment reason,
+// an unchanged session is retained, a vanished id evicts with the removal
+// reason, a rotated key evicts with the rotation reason, and a zero-address
+// stdio session is never judged on assignments. The production call sites that
+// consume the reason (daemon_run.go setAssignments, the reload pass) are
+// covered by the assignment-changed e2e test below; this table pins the ruling
+// itself.
+func TestRingEvictReasonTable(t *testing.T) {
+	pub := testKey(t, 1)
+	otherPub := testKey(t, 2)
+	addr := netip.MustParseAddr("10.77.0.2")
+	moved := netip.MustParseAddr("10.77.0.9")
+	v6 := netip.MustParseAddr("fd00::2")
+	v6Moved := netip.MustParseAddr("fd00::3")
+
+	cases := []struct {
+		name    string
+		ring    *auth.KeyRing
+		authKey []byte
+		tunIP   netip.Addr
+		tun6    netip.Addr
+		want    string
+	}{
+		{"moved v4", ringOf(t, []auth.Entry{{ID: "alice", PublicKey: pub, TunIP: moved}}), pub, addr, netip.Addr{}, "assignment changed"},
+		{"moved v6", ringOf(t, []auth.Entry{{ID: "alice", PublicKey: pub, TunIP: addr, Tun6IP: v6Moved}}), pub, addr, v6, "assignment changed"},
+		{"unchanged", ringOf(t, []auth.Entry{{ID: "alice", PublicKey: pub, TunIP: addr, Tun6IP: v6}}), pub, addr, v6, ""},
+		{"vanished id", ringOf(t, []auth.Entry{{ID: "bob", PublicKey: pub, TunIP: addr}}), pub, addr, netip.Addr{}, "key removed from ring"},
+		{"rotated key", ringOf(t, []auth.Entry{{ID: "alice", PublicKey: otherPub, TunIP: addr}}), pub, addr, netip.Addr{}, "key rotated"},
+		{"zero-address stdio session", ringOf(t, []auth.Entry{{ID: "alice", PublicKey: pub}}), pub, netip.Addr{}, netip.Addr{}, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := ringEvictReason(tc.ring, "alice", tc.authKey, tc.tunIP, tc.tun6); got != tc.want {
+				t.Errorf("ringEvictReason(%s) = %q, want %q", tc.name, got, tc.want)
+			}
+		})
+	}
+}
+
+// TestEvictAssignmentChangeReassignsTunIP is the assignment-change wiring
+// witness: a real daemon, alice active on 10.77.0.2, the ring rewritten keeping
+// alice's key but moving her address to 10.77.0.9, and a reload. The pinned
+// close line carries reason=assignment changed, bob's retained session produces
+// no close line, and a fresh session on alice's (unchanged) key takes the new
+// address in the same daemon lifetime. Mutation: delete the production
+// setAssignments call and the eviction pass judges no assignments — alice is
+// retained instead of evicted, reddens here.
+func TestEvictAssignmentChangeReassignsTunIP(t *testing.T) {
+	fw := useFakeSignalWatcher(t)
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	bob := makeTestIdentity(t, dir, "bob")
+	clients := filepath.Join(dir, "clients.json")
+	writeTunClients(t, clients, []testIdentity{alice, bob}, []string{"10.77.0.2", "10.77.0.3"})
+	srv := newFakeTun("srv0")
+	aliceTun := newFakeTun("acli0")
+	installFakeTuns(t, srv, aliceTun)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	addr := reserveAddr(t, teardownRevocationPortBase)
+	sock := statusSocketPath(t, "evict-assigned.sock")
+	dstderr := &safeBuffer{}
+	daemonDone := startPacketDaemon(t, ctx, addr, clients, []string{"--status-socket", sock}, dstderr)
+	waitFor(t, 5*time.Second, "the serving line", func() bool {
+		return strings.Contains(dstderr.String(), "daemon serving on "+addr)
+	})
+
+	startDial := func(id testIdentity, tunName string) (context.CancelFunc, <-chan error, *safeBuffer) {
+		dialCtx, dialCancel := context.WithCancel(context.Background())
+		cstderr := &safeBuffer{}
+		cdone := make(chan error, 1)
+		go func() {
+			cdone <- runContext(dialCtx, []string{"dial", "--addr", addr, "--net", "tcp",
+				"--client-id", id.id, "--identity-file", id.seedPath, "--tun", tunName, "--insecure-unpinned"},
+				strings.NewReader("never-read"), io.Discard, cstderr)
+		}()
+		return dialCancel, cdone, cstderr
+	}
+	aliceCancel, aliceDone, aliceErr := startDial(alice, "acli0")
+	defer aliceCancel()
+	waitFor(t, 5*time.Second, "alice's netinfo line", func() bool {
+		return strings.Contains(aliceErr.String(), "netinfo client=alice ip=10.77.0.2 prefix=none mtu=1420 ip6=none prefix6=none\n")
+	})
+	cb, err := dialModeConn(t, ctx, addr, bob, "packet")
+	if err != nil {
+		t.Fatalf("dial bob: %v", err)
+	}
+	defer func() { _ = cb.Close() }()
+	var aliceID, bobID string
+	waitFor(t, 5*time.Second, "both session rows", func() bool {
+		s := parseStatusDocument(t, dialStatusDocument(t, sock))
+		aliceID, bobID = "", ""
+		for _, row := range s.Sessions {
+			switch row.Client {
+			case "alice":
+				aliceID = row.ID
+			case "bob":
+				bobID = row.ID
+			}
+		}
+		return aliceID != "" && bobID != ""
+	})
+
+	// The operator rewrites the ring keeping alice's key but moving her
+	// address, and reloads.
+	writeTunClients(t, clients, []testIdentity{alice, bob}, []string{"10.77.0.9", "10.77.0.3"})
+	newSHA := sha256HexFile(t, clients)
+	fw.fire(t)
+	reloadLine := "daemon keyring reloaded path=" + clients + " clients=2 sha256=" + newSHA
+	waitFor(t, 5*time.Second, "the reload line", func() bool {
+		return logHasLine(dstderr.String(), reloadLine)
+	})
+
+	// Pinned close line with the assignment reason.
+	assignedLine := regexp.MustCompile(`(?m)^session=` + regexp.QuoteMeta(aliceID) +
+		` client=alice plane=packets sent=[0-9]+ recv=[0-9]+ dropped=[0-9]+ state=evicted rekeys=[0-9]+ duration=[0-9]+s reason=assignment changed$`)
+	waitFor(t, 5*time.Second, "alice's assignment-evicted close line", func() bool {
+		return assignedLine.MatchString(dstderr.String())
+	})
+
+	// Bob is retained unchanged: no close line, row still active.
+	if closeLineFor(dstderr.String(), bobID) {
+		t.Errorf("the retained client got a close line on an assignment-change reload:\n%s", dstderr.String())
+	}
+	if s := parseStatusDocument(t, dialStatusDocument(t, sock)); len(s.Sessions) != 1 || s.Sessions[0].ID != bobID {
+		t.Errorf("sessions after the reload = %v, want only bob's row", s.Sessions)
+	}
+
+	aliceCancel()
+	select {
+	case err := <-aliceDone:
+		if err != nil {
+			t.Fatalf("assignment-evicted dial exit = %v, want 0 (clean end class)\n%s", err, aliceErr.String())
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatalf("assignment-evicted dial never exited\n%s", aliceErr.String())
+	}
+
+	// A fresh session on alice's unchanged key takes the new address in the
+	// same daemon lifetime.
+	alice2Cancel, alice2Done, alice2Err := startDial(alice, "acli0")
+	defer alice2Cancel()
+	waitFor(t, 5*time.Second, "the re-keyed alice's netinfo line reusing 10.77.0.9", func() bool {
+		return strings.Contains(alice2Err.String(), "netinfo client=alice ip=10.77.0.9 prefix=none mtu=1420 ip6=none prefix6=none\n")
+	})
+	alice2Cancel()
+	select {
+	case <-alice2Done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("re-evicted dial never exited")
+	}
+
+	cancel()
+	if err := waitDaemonExit(t, daemonDone); err != nil {
+		t.Fatalf("daemon exit: %v", err)
+	}
+}
