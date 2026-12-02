@@ -307,7 +307,9 @@ var ErrStatusSocketNotSocket = errors.New("status socket path exists and is not 
 // socket. A live daemon's socket therefore survives a concurrent, overlapping
 // start or stop, even when the dial probe failed to see the listener.
 func serveStatusSocket(ctx context.Context, path string, snapshot func() statusSnapshot, logf func(string, ...any)) (func(), error) {
-	_ = logf // the socket logs nothing: a status client is not a daemon event
+	if logf == nil {
+		logf = func(string, ...any) {}
+	}
 
 	if len(path) > statusSocketPathMax {
 		return nil, fmt.Errorf("status socket path %q too long (%d bytes, max %d)", path, len(path), statusSocketPathMax)
@@ -348,22 +350,30 @@ func serveStatusSocket(ctx context.Context, path string, snapshot func() statusS
 		// A stale socket file from a daemon that is no longer listening — and
 		// no owner holds the lock, so this file is truly orphaned.
 		if err := os.Remove(path); err != nil {
-			_ = lock.Close()
+			if cerr := lock.Close(); cerr != nil {
+				logf("status socket %q: lock close: %v", path, cerr)
+			}
 			return nil, fmt.Errorf("status socket %q: %w", path, err)
 		}
 	}
 
 	ln, err := net.Listen("unix", path)
 	if err != nil {
-		_ = lock.Close()
+		if cerr := lock.Close(); cerr != nil {
+			logf("status socket %q: lock close: %v", path, cerr)
+		}
 		return nil, fmt.Errorf("status socket %q: %w", path, err)
 	}
 	// The default-mode window between bind and chmod is a known risk;
 	// the mode is what an operator observes and tests assert.
 	if err := os.Chmod(path, 0o600); err != nil {
 		_ = ln.Close()
-		_ = os.Remove(path)
-		_ = lock.Close()
+		if rerr := os.Remove(path); rerr != nil {
+			logf("status socket %q: remove path: %v", path, rerr)
+		}
+		if cerr := lock.Close(); cerr != nil {
+			logf("status socket %q: lock close: %v", path, cerr)
+		}
 		return nil, fmt.Errorf("status socket %q: %w", path, err)
 	}
 	// Go's own unlink-on-close is turned off: the single ownership-aware
@@ -377,8 +387,12 @@ func serveStatusSocket(ctx context.Context, path string, snapshot func() statusS
 	owner, oerr := os.Lstat(path)
 	if oerr != nil {
 		_ = ln.Close()
-		_ = os.Remove(path)
-		_ = lock.Close()
+		if rerr := os.Remove(path); rerr != nil {
+			logf("status socket %q: remove path: %v", path, rerr)
+		}
+		if cerr := lock.Close(); cerr != nil {
+			logf("status socket %q: lock close: %v", path, cerr)
+		}
 		return nil, fmt.Errorf("status socket %q: %w", path, oerr)
 	}
 
@@ -417,8 +431,12 @@ func serveStatusSocket(ctx context.Context, path string, snapshot func() statusS
 		// The one ownership-aware cleanup: remove the path only
 		// while it still names THIS socket. Anything already replaced by
 		// someone outside this protocol is left alone.
-		removeSocketPathIfOurs(path, owner)
-		_ = lock.Close() // releases ownership for the next claimant
+		if err := removeSocketPathIfOurs(path, owner); err != nil {
+			logf("status socket %q: remove path: %v", path, err)
+		}
+		if err := lock.Close(); err != nil { // releases ownership for the next claimant
+			logf("status socket %q: lock close: %v", path, err)
+		}
 	}, nil
 }
 
@@ -457,16 +475,19 @@ func acquireStatusLock(path string) (*os.File, error) {
 // removeSocketPathIfOurs removes path only when it still names the same
 // object owner was captured for (same st_dev/st_ino). Anything else —
 // already gone, already replaced — is left alone.
-func removeSocketPathIfOurs(path string, owner os.FileInfo) {
+func removeSocketPathIfOurs(path string, owner os.FileInfo) error {
 	cur, err := os.Lstat(path)
 	if err != nil {
-		return
+		return nil // already gone: the ownership-aware cleanup does nothing
 	}
 	// Identity compare (st_dev/st_ino) is platform metadata: statowner_unix
 	// proves it; statowner_other can never prove it and leaves the path.
 	if sameFileIdentity(cur, owner) {
-		_ = os.Remove(path)
+		if err := os.Remove(path); err != nil {
+			return err
+		}
 	}
+	return nil
 }
 
 // writeStatus answers one status connection: exactly one newline-terminated
@@ -564,6 +585,15 @@ func readDocumentFrom(r io.Reader, path string) ([]byte, error) {
 	}
 	if len(body) > statusResponseMax {
 		return nil, errors.New("status: daemon response too large")
+	}
+	// An empty body — or a body that does not end with a newline — is not a
+	// status document. Refusing here keeps both modes failing closed: --json
+	// would otherwise write the bytes verbatim and exit 0 over silence.
+	if len(body) == 0 {
+		return nil, errors.New("status: daemon sent an empty document")
+	}
+	if body[len(body)-1] != '\n' {
+		return nil, errors.New("status: daemon sent an incomplete document (no trailing newline)")
 	}
 	return body, nil
 }

@@ -1309,3 +1309,80 @@ func TestStatusVersionMismatchJSONVerbatim(t *testing.T) {
 		t.Error("--json output was not the verbatim bytes (version 9)")
 	}
 }
+
+// TestStatusRefusesEmptyOrUnterminatedDocument pins the empty-body and
+// no-trailing-newline refusal in BOTH modes: --json passes the bytes verbatim
+// and would otherwise exit 0 over silence, while the table mode chokes on an
+// unreadable input — both must refuse with the same named wording.
+//
+// Mutation: drop the empty/newline refusal in readDocumentFrom and --json
+// writes the empty or unterminated body to stdout with exit 0.
+func TestStatusRefusesEmptyOrUnterminatedDocument(t *testing.T) {
+	writeRaw := func(t *testing.T, body []byte) string {
+		t.Helper()
+		sock := statusSocketPath(t, "raw-status.sock")
+		ln, err := net.Listen("unix", sock)
+		if err != nil {
+			t.Fatalf("listen: %v", err)
+		}
+		go func() {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			defer func() { _ = conn.Close() }()
+			_, _ = conn.Write(body)
+		}()
+		t.Cleanup(func() { _ = ln.Close() })
+		return sock
+	}
+
+	t.Run("empty body refused (table)", func(t *testing.T) {
+		sock := writeRaw(t, []byte{})
+		var stdout, stderr bytes.Buffer
+		err := runContext(context.Background(), []string{"status", sock}, strings.NewReader(""), &stdout, &stderr)
+		if err == nil || !strings.Contains(err.Error(), "empty document") {
+			t.Fatalf("err = %v, want empty-document refusal", err)
+		}
+	})
+	t.Run("empty body refused (json)", func(t *testing.T) {
+		sock := writeRaw(t, []byte{})
+		var stdout, stderr bytes.Buffer
+		err := runContext(context.Background(), []string{"status", sock, "--json"}, strings.NewReader(""), &stdout, &stderr)
+		if err == nil || !strings.Contains(err.Error(), "empty document") {
+			t.Fatalf("err = %v, want empty-document refusal", err)
+		}
+		if stdout.Len() != 0 {
+			t.Errorf("stdout = %q, want empty", stdout.String())
+		}
+	})
+	t.Run("no trailing newline refused (table)", func(t *testing.T) {
+		sock := writeRaw(t, []byte(`{"version":1}`))
+		var stdout, stderr bytes.Buffer
+		err := runContext(context.Background(), []string{"status", sock}, strings.NewReader(""), &stdout, &stderr)
+		if err == nil || !strings.Contains(err.Error(), "incomplete document") {
+			t.Fatalf("err = %v, want incomplete-document refusal", err)
+		}
+	})
+	t.Run("no trailing newline refused (json)", func(t *testing.T) {
+		sock := writeRaw(t, []byte(`{"version":1}`))
+		var stdout, stderr bytes.Buffer
+		err := runContext(context.Background(), []string{"status", sock, "--json"}, strings.NewReader(""), &stdout, &stderr)
+		if err == nil || !strings.Contains(err.Error(), "incomplete document") {
+			t.Fatalf("err = %v, want incomplete-document refusal", err)
+		}
+		if stdout.Len() != 0 {
+			t.Errorf("stdout = %q, want empty", stdout.String())
+		}
+	})
+
+	// The read path alone: both refusals fire regardless of mode.
+	t.Run("readDocumentFrom refuses", func(t *testing.T) {
+		if _, err := readDocumentFrom(strings.NewReader(""), "sock"); err == nil {
+			t.Error("readDocumentFrom accepted an empty document")
+		}
+		if _, err := readDocumentFrom(strings.NewReader(`{"version":1}`), "sock"); err == nil {
+			t.Error("readDocumentFrom accepted a document with no trailing newline")
+		}
+	})
+}
