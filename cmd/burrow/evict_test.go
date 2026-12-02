@@ -743,6 +743,77 @@ func TestEvictAssignmentChange(t *testing.T) {
 	}
 }
 
+// orderRecorder is a tracked transport that appends every close to a shared
+// event log, so a test can pin the ORDER of an eviction's side effects.
+type orderRecorder struct {
+	mu     *sync.Mutex
+	events *[]string
+}
+
+func (o *orderRecorder) Close() error {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	*o.events = append(*o.events, "close")
+	return nil
+}
+
+// TestEvictAssignmentReleasesAddressBeforeRawClose pins the claim-release
+// ordering inside forceCloseSession: an assignment-change eviction calls the
+// activated session's Detach (its address-claim release) BEFORE the raw
+// transport close. The raw close is what wakes the reconnecting client, so
+// releasing first means the dial that follows can never collide with the
+// retired session's still-held address — the collision that made a
+// reconnecting client burn its whole budget on "ip already registered" under
+// load. Detach is wired only on the packet plane, so stdio sessions and
+// every non-assignment reason keep their existing close paths unchanged.
+//
+// Mutation: delete the pre-close detach call — no "detach" event is recorded
+// (red). Move it after the close — the order inverts (red).
+func TestEvictAssignmentReleasesAddressBeforeRawClose(t *testing.T) {
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	v1 := filepath.Join(dir, "ring-v1.json")
+	writeTunClients(t, v1, []testIdentity{alice}, []string{"10.77.0.2"})
+	v2 := filepath.Join(dir, "ring-v2.json")
+	writeTunClients(t, v2, []testIdentity{alice}, []string{"10.77.0.5"})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	r := handWiredRunner(t, ctx, v1)
+	newRing, err := auth.LoadKeyRing(v2)
+	if err != nil {
+		t.Fatalf("load ring v2: %v", err)
+	}
+
+	var mu sync.Mutex
+	var events []string
+	r.track("sa", &orderRecorder{mu: &mu, events: &events})
+	r.trackEvictable("sa", "alice", identityPub(t, alice), func() {})
+	r.evictMu.Lock()
+	e := r.evictables["sa"]
+	e.setAssignments(netip.MustParseAddr("10.77.0.2"), netip.Addr{})
+	e.setDetach(func() {
+		mu.Lock()
+		defer mu.Unlock()
+		events = append(events, "detach")
+	})
+	r.evictMu.Unlock()
+
+	r.evictRemovedClients(newRing)
+
+	waitFor(t, 5*time.Second, "the evicted session's release and close", func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(events) >= 2
+	})
+	mu.Lock()
+	got := strings.Join(events, ",")
+	mu.Unlock()
+	if got != "detach,close" {
+		t.Errorf("assignment-eviction event order = %q, want %q", got, "detach,close")
+	}
+}
+
 // TestEvictAssignmentChangeReconnectsClient is the e2e for the assignment-change
 // eviction rule: a live reconnecting client whose address moves in a renumber
 // reload is evicted with the pinned close line, the close is raw (no authenticated

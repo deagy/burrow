@@ -72,6 +72,22 @@ type evictableSession struct {
 	// assignment-change check distinguishes a packet session from a stdio one.
 	tunIP netip.Addr
 	tun6  netip.Addr
+	// detach is the packet session's ServerSession.Detach, wired the instant
+	// the session Activates (so it exists exactly while the session can hold
+	// an address claim). An assignment-change eviction calls it BEFORE the
+	// raw transport close: the address must be reusable by the time the
+	// client observes the connection die, or the client's first reconnect
+	// races its own retired session for the very address the eviction was
+	// for. Detach is idempotent, so the session's own end-of-handler call
+	// remains as before.
+	detach func()
+}
+
+// setDetach records the activated packet session's claim-release seam.
+func (e *evictableSession) setDetach(detach func()) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.detach = detach
 }
 
 // setAssignments records the session's assigned v4/v6 addresses. Called once
@@ -354,8 +370,12 @@ func (r *daemonRunner) forceCloseSession(id string) {
 	}
 	r.evictMu.Lock()
 	reason := ""
+	var detach func()
 	if e := r.evictables[id]; e != nil {
 		reason = e.closeReason()
+		e.mu.Lock()
+		detach = e.detach
+		e.mu.Unlock()
 	}
 	r.evictMu.Unlock()
 	// An assignment-change eviction is the one reason the client can recover
@@ -363,6 +383,15 @@ func (r *daemonRunner) forceCloseSession(id string) {
 	// authenticated EOF frame — and never a success exit. Every other reason
 	// keeps the authenticated EOF (exit-0 contract unchanged).
 	raw := reason == evictCloseReasonAssignment
+	// Release the retired session's address claims BEFORE the raw close wakes
+	// the client: Detach stops the pumps, fences the routing authority, and
+	// drops the claims, so the reconnecting dial can claim the new address the
+	// moment it sees the dead transport, instead of colliding with the old
+	// session while its handler goroutine is still being scheduled under load.
+	// Called outside the locks: Detach fences on in-flight forwards.
+	if raw && detach != nil {
+		detach()
+	}
 	if tc, ok := c.(*tunnel.Conn); ok {
 		if !done || raw {
 			_ = tc.CloseTransport()

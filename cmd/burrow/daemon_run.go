@@ -1150,6 +1150,17 @@ func (r *daemonRunner) handlerAuth(nc net.Conn) error {
 
 	// The tracked raw connection is now owned by the session Conn.
 	r.track(id, c)
+	// Wire the eviction hook's claim-release seam the instant the packet
+	// session owns its address claims: an assignment-change eviction then
+	// releases the address before the raw close, so the client's reconnect
+	// never races the retired session for it.
+	if ss != nil {
+		r.evictMu.Lock()
+		if e := r.evictables[id]; e != nil {
+			e.setDetach(ss.Detach)
+		}
+		r.evictMu.Unlock()
+	}
 	// The status tracker pairs this id with its plane and live counters: a
 	// packet session reports sent/recv/dropped and the rekey epoch, a stdio
 	// session reports neither (its rows omit the counters). The accessor
