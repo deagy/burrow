@@ -1054,18 +1054,29 @@ func TestEvictAssignmentChangeReassignsTunIP(t *testing.T) {
 		t.Errorf("sessions after the reload = %v, want only bob's row", s.Sessions)
 	}
 
-	aliceCancel()
+	// No cancel before the dial ends: the eviction's raw close must end this
+	// session by itself. A cancel that arrives first lets a starved client
+	// close its own transport before it ever observes the peer's death, and
+	// an end naming only the local close classifies clean with exit 0 — what
+	// a loaded race build caught here. The deferred cancel stays as the
+	// failure-path cleanup.
+	var aliceEndErr error
 	select {
-	case err := <-aliceDone:
-		// The raw close is a truncation, never a success exit: this dial
-		// carries no reconnect budget, so the truncated session end is the
-		// exit it reports. (An operator running with a budget reconnects at
-		// the new address instead — pinned by the reconnect suites.)
-		if err == nil || !strings.Contains(err.Error(), "state=truncated") {
-			t.Fatalf("assignment-evicted dial exit = %v, want a truncated end (raw close class)\n%s", err, aliceErr.String())
-		}
+	case aliceEndErr = <-aliceDone:
 	case <-time.After(10 * time.Second):
-		t.Fatalf("assignment-evicted dial never exited\n%s", aliceErr.String())
+		aliceCancel()
+		select {
+		case aliceEndErr = <-aliceDone:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("assignment-evicted dial never exited\n%s", aliceErr.String())
+		}
+	}
+	// The raw close is a truncation, never a success exit: this dial
+	// carries no reconnect budget, so the truncated session end is the
+	// exit it reports. (An operator running with a budget reconnects at
+	// the new address instead — pinned by the reconnect suites.)
+	if aliceEndErr == nil || !strings.Contains(aliceEndErr.Error(), "state=truncated") {
+		t.Fatalf("assignment-evicted dial exit = %v, want a truncated end (raw close class)\n%s", aliceEndErr, aliceErr.String())
 	}
 
 	// A fresh session on alice's unchanged key takes the new address in the
