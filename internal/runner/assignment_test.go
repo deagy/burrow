@@ -1,4 +1,4 @@
-package main
+package runner
 
 import (
 	"crypto/ed25519"
@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/deagy/burrow/internal/conf"
 	"github.com/deagy/burrow/pkg/auth"
 )
 
@@ -42,28 +43,28 @@ func TestDeviceMTULimits(t *testing.T) {
 		hasV6   bool
 		wantErr error // nil = accepted; otherwise the sentinel it must match
 	}{
-		{mtu: 0, wantErr: errMTURange},
-		{mtu: -1, wantErr: errMTURange},
-		{mtu: 1, wantErr: errMTULinkMin},  // encodable, but no device runs this
-		{mtu: 67, wantErr: errMTULinkMin}, // one under the IPv4 link minimum
-		{mtu: 68},                         // the IPv4 link minimum itself
-		{mtu: 1279},                       // fine while no IPv6 address is configured
-		{mtu: 1279, hasV6: true, wantErr: errMTU6Min},
+		{mtu: 0, wantErr: conf.ErrMTURange},
+		{mtu: -1, wantErr: conf.ErrMTURange},
+		{mtu: 1, wantErr: conf.ErrMTULinkMin},  // encodable, but no device runs this
+		{mtu: 67, wantErr: conf.ErrMTULinkMin}, // one under the IPv4 link minimum
+		{mtu: 68},                              // the IPv4 link minimum itself
+		{mtu: 1279},                            // fine while no IPv6 address is configured
+		{mtu: 1279, hasV6: true, wantErr: conf.ErrMTU6Min},
 		{mtu: 1280, hasV6: true}, // the IPv6 minimum itself
 		{mtu: 1420, hasV6: true},
 		{mtu: 65535}, // the largest value the field can carry
-		{mtu: 65536, wantErr: errMTURange},
-		{mtu: 66956, wantErr: errMTURange}, // the value that used to advertise 1420
+		{mtu: 65536, wantErr: conf.ErrMTURange},
+		{mtu: 66956, wantErr: conf.ErrMTURange}, // the value that used to advertise 1420
 	}
 	for _, tc := range cases {
-		err := validateDeviceMTU(tc.mtu, tc.hasV6)
+		err := conf.ValidateDeviceMTU(tc.mtu, tc.hasV6)
 		switch {
 		case tc.wantErr == nil && err != nil:
-			t.Errorf("validateDeviceMTU(%d, v6=%v) = %v, want accepted", tc.mtu, tc.hasV6, err)
+			t.Errorf("conf.ValidateDeviceMTU(%d, v6=%v) = %v, want accepted", tc.mtu, tc.hasV6, err)
 		case tc.wantErr != nil && err == nil:
-			t.Errorf("validateDeviceMTU(%d, v6=%v) accepted, want %v", tc.mtu, tc.hasV6, tc.wantErr)
+			t.Errorf("conf.ValidateDeviceMTU(%d, v6=%v) accepted, want %v", tc.mtu, tc.hasV6, tc.wantErr)
 		case tc.wantErr != nil && !errors.Is(err, tc.wantErr):
-			t.Errorf("validateDeviceMTU(%d, v6=%v) = %v, want %v", tc.mtu, tc.hasV6, err, tc.wantErr)
+			t.Errorf("conf.ValidateDeviceMTU(%d, v6=%v) = %v, want %v", tc.mtu, tc.hasV6, err, tc.wantErr)
 		}
 	}
 }
@@ -144,12 +145,12 @@ func TestCheckAssignmentsSweep(t *testing.T) {
 	dev4 := netip.MustParseAddr("10.77.0.1")
 	dev6 := netip.MustParseAddr("fd00:b0::1")
 
-	if err := checkAssignments(ring, 1420, true, dev4, dev6); err != nil {
+	if err := CheckAssignments(ring, 1420, true, dev4, dev6); err != nil {
 		t.Errorf("checkAssignments on a sound ring = %v, want accepted", err)
 	}
 	// The MTU is judged in the same call: an IPv6 device under the IPv6 minimum
 	// is a startup failure even when every assignment is fine.
-	if err := checkAssignments(ring, 1000, true, dev4, dev6); err == nil {
+	if err := CheckAssignments(ring, 1000, true, dev4, dev6); err == nil {
 		t.Error("checkAssignments accepted an IPv6 device under the IPv6 minimum MTU")
 	}
 	// A collision anywhere in the ring is refused, and says which client.
@@ -157,7 +158,7 @@ func TestCheckAssignmentsSweep(t *testing.T) {
 		{ID: "alice", PublicKey: pub, TunIP: netip.MustParseAddr("10.77.0.2")},
 		{ID: "mallory", PublicKey: other, TunIP: netip.MustParseAddr("10.77.0.1")},
 	})
-	err := checkAssignments(clash, 1420, false, dev4, dev6)
+	err := CheckAssignments(clash, 1420, false, dev4, dev6)
 	if err == nil {
 		t.Fatal("checkAssignments accepted a ring whose entry is the daemon's own address")
 	}
@@ -172,25 +173,25 @@ func TestCheckAssignmentsSweep(t *testing.T) {
 func TestRunnerCheckAssignmentsUsesDeviceState(t *testing.T) {
 	pub := testKey(t, 3)
 	ring := ringOf(t, []auth.Entry{{ID: "alice", PublicKey: pub, TunIP: netip.MustParseAddr("10.77.0.1")}})
-	r := &daemonRunner{
-		mtu:         1420,
-		deviceAddr:  netip.MustParseAddr("10.77.0.1"),
-		deviceAddr6: netip.MustParseAddr("fd00:b0::1"),
+	r := &DaemonRunner{
+		Mtu:         1420,
+		DeviceAddr:  netip.MustParseAddr("10.77.0.1"),
+		DeviceAddr6: netip.MustParseAddr("fd00:b0::1"),
 	}
-	if err := r.checkAssignments(ring); err == nil {
+	if err := r.CheckAssignments(ring); err == nil {
 		t.Error("runner sweep accepted a ring entry equal to its own device address")
 	}
 	// With the device address cleared (the flag path), the same ring passes:
 	// the collision rule is a conf-path rule.
-	r.deviceAddr = netip.Addr{}
-	if err := r.checkAssignments(ring); err != nil {
+	r.DeviceAddr = netip.Addr{}
+	if err := r.CheckAssignments(ring); err != nil {
 		t.Errorf("runner sweep with no device address = %v, want accepted", err)
 	}
 	// And the runner's MTU is the MTU the sweep judges: an IPv6 device under
 	// the IPv6 minimum is refused with the ring unchanged.
-	r.mtu = 1200
-	r.tun6 = true
-	if err := r.checkAssignments(ring); err == nil {
+	r.Mtu = 1200
+	r.Tun6 = true
+	if err := r.CheckAssignments(ring); err == nil {
 		t.Error("runner sweep accepted a v6 device at MTU 1200")
 	}
 }

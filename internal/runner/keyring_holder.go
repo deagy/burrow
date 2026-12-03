@@ -1,4 +1,4 @@
-package main
+package runner
 
 // keyring_holder.go is the key-ring lifecycle: the holder the
 // daemon's client key ring lives behind, the reload entry point the SIGHUP
@@ -31,7 +31,7 @@ import (
 // keyRingHolder is the daemon's current key-ring generation: the ring, the
 // path it was loaded from, and the sha256 hex of the exact bytes that were
 // accepted, read and swapped as one unit.
-type keyRingHolder struct {
+type KeyRingHolder struct {
 	mu   sync.RWMutex
 	ring *auth.KeyRing
 	path string
@@ -43,14 +43,14 @@ type keyRingHolder struct {
 // requirement on both), so a daemon holder always carries a ring, a path, and
 // a hash; the status document reports a null keyring only for hand-built
 // runners that never installed one.
-func newKeyRingHolder(ring *auth.KeyRing, path, sha string) *keyRingHolder {
-	return &keyRingHolder{ring: ring, path: path, sha: sha}
+func NewKeyRingHolder(ring *auth.KeyRing, path, sha string) *KeyRingHolder {
+	return &KeyRingHolder{ring: ring, path: path, sha: sha}
 }
 
 // Snapshot returns the current generation's ring, path, and hash together:
 // all three always describe the same bytes. A nil holder reads as a daemon
 // with no key ring, so hand-built runners stay valid without one.
-func (h *keyRingHolder) Snapshot() (*auth.KeyRing, string, string) {
+func (h *KeyRingHolder) Snapshot() (*auth.KeyRing, string, string) {
 	if h == nil {
 		return nil, "", ""
 	}
@@ -61,7 +61,7 @@ func (h *keyRingHolder) Snapshot() (*auth.KeyRing, string, string) {
 
 // replace swaps the whole generation under the write lock, so a concurrent
 // Snapshot sees either the old unit or the new one, never a mix.
-func (h *keyRingHolder) replace(ring *auth.KeyRing, path, sha string) {
+func (h *KeyRingHolder) replace(ring *auth.KeyRing, path, sha string) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.ring, h.path, h.sha = ring, path, sha
@@ -92,11 +92,11 @@ func (h *keyRingHolder) replace(ring *auth.KeyRing, path, sha string) {
 // their key ring (the flag path demands --client-key-file, the conf path
 // [Daemon].ClientKeyFile), so a live daemon always has a ring and a path to
 // reload from.
-func (r *daemonRunner) reloadKeyRing() {
+func (r *DaemonRunner) ReloadKeyRing() {
 	r.reloadMu.Lock()
 	defer r.reloadMu.Unlock()
 
-	_, path, _ := r.keyRing.Snapshot()
+	_, path, _ := r.KeyRing.Snapshot()
 	// Governance runs before the bytes are trusted: a reload must not
 	// publish a ring that a non-root user could have rewritten between the
 	// startup audit and now. The refusal keeps the running ring in service —
@@ -104,7 +104,7 @@ func (r *daemonRunner) reloadKeyRing() {
 	// reload-failure line so operators see exactly which path failed.
 	warns, audited, refusal := conf.TrustAnchorAuditBytes(os.Geteuid() == 0, path)
 	if refusal != nil {
-		r.logf("daemon keyring reload failed path=%s: %v\n", path, refusal)
+		r.Logf("daemon keyring reload failed path=%s: %v\n", path, refusal)
 		return
 	}
 	// The audit SKIPS a missing path (an optional anchor may simply not
@@ -122,11 +122,11 @@ func (r *daemonRunner) reloadKeyRing() {
 		// loadKeyRingHashed) wrap their read, so a vanished ring names the
 		// same open/no-such-file text on reload as everywhere else.
 		err = fmt.Errorf("auth: read key ring: %w", err)
-		r.logf("daemon keyring reload failed path=%s: %v\n", path, err)
+		r.Logf("daemon keyring reload failed path=%s: %v\n", path, err)
 		return
 	}
 	for _, w := range warns {
-		r.logf("%s\n", w)
+		r.Logf("%s\n", w)
 	}
 	// Startup and reload share ONE byte-based loader. The old
 	// reload validated through a temp file in the ring directory, so a
@@ -134,9 +134,9 @@ func (r *daemonRunner) reloadKeyRing() {
 	// revocation — fail, and the parsed file was not the hashed bytes. Parsing
 	// the buffer that was just read and hashed restores the sha≡ring invariant
 	// and needs no write anywhere.
-	newRing, newSHA, err := loadKeyRingHashedBytes(path, data)
+	newRing, newSHA, err := LoadKeyRingHashedBytes(path, data)
 	if err != nil {
-		r.logf("daemon keyring reload failed path=%s: %v\n", path, err)
+		r.Logf("daemon keyring reload failed path=%s: %v\n", path, err)
 		return
 	}
 	// Reload re-runs startup's mode-specific validation before
@@ -144,9 +144,9 @@ func (r *daemonRunner) reloadKeyRing() {
 	// entries lack tun_ip before binding; without the same check here a reload
 	// could publish such a ring and serve a generation that fails per client
 	// only later. A refusal keeps the running ring in service.
-	if r.packetSrv != nil {
-		if err := requireRingTunIPs(newRing, "reload"); err != nil {
-			r.logf("daemon keyring reload failed path=%s: %v\n", path, err)
+	if r.PacketSrv != nil {
+		if err := RequireRingTunIPs(newRing, "reload"); err != nil {
+			r.Logf("daemon keyring reload failed path=%s: %v\n", path, err)
 			return
 		}
 		// A reload publishes a new assignment generation, so it runs the same
@@ -157,8 +157,8 @@ func (r *daemonRunner) reloadKeyRing() {
 		// or a loopback assignment, and every session against that entry would
 		// configure itself into a black hole. A refusal keeps the running ring
 		// in service, exactly like the completeness check above.
-		if err := r.checkAssignments(newRing); err != nil {
-			r.logf("daemon keyring reload failed path=%s: %v\n", path, err)
+		if err := r.CheckAssignments(newRing); err != nil {
+			r.Logf("daemon keyring reload failed path=%s: %v\n", path, err)
 			return
 		}
 	}
@@ -188,45 +188,45 @@ func (r *daemonRunner) reloadKeyRing() {
 	// (un)registration for every other session.
 	r.evictMu.Lock()
 	victims := r.scanEvictions(newRing)
-	if reloadSwapHook != nil {
-		reloadSwapHook()
+	if ReloadSwapHook != nil {
+		ReloadSwapHook()
 	}
-	r.keyRing.replace(newRing, path, newSHA)
+	r.KeyRing.replace(newRing, path, newSHA)
 	r.reloadGen.Add(1)
 	r.evictMu.Unlock()
 	r.dispatchEvictions(victims)
 	// The log line is pinned as sha256=%x over the raw accepted bytes; the
 	// holder's hex string is the same 64 lowercase hex characters.
-	r.logf("daemon keyring reloaded path=%s clients=%d sha256=%s\n", path, len(newRing.IDs()), newSHA)
+	r.Logf("daemon keyring reloaded path=%s clients=%d sha256=%s\n", path, len(newRing.IDs()), newSHA)
 }
 
-// reloadSwapHook is the test seam for the reload window: when non-nil it
+// ReloadSwapHook is the test seam for the reload window: when non-nil it
 // runs inside reloadKeyRing after the eviction scan and before the holder
 // swap, UNDER evictMu, so a registration attempted from the hook provably
 // lands inside that window and must block until the swap and the generation
 // bump have completed. Production leaves it nil; tests install and restore
 // it around a direct reloadKeyRing call.
-var reloadSwapHook func()
+var ReloadSwapHook func()
 
-// signalWatcher is the seam the daemon-mode SIGHUP wiring installs through.
+// SignalWatcher is the seam the daemon-mode SIGHUP wiring installs through.
 // Keeping it an interface lets a test drive the full watcher loop (install,
 // signal, reload, stop) without signalling the test process; the real-signal
 // test wires the default implementation.
-type signalWatcher interface {
+type SignalWatcher interface {
 	Watch(c chan<- os.Signal, sig ...os.Signal)
 	Stop(c chan<- os.Signal)
 }
 
-// osSignalWatcher is the process watcher: plain signal.Notify and signal.Stop,
+// OsSignalWatcher is the process watcher: plain signal.Notify and signal.Stop,
 // separate from the SIGINT/SIGTERM NotifyContext the CLI keeps untouched.
-type osSignalWatcher struct{}
+type OsSignalWatcher struct{}
 
-func (osSignalWatcher) Watch(c chan<- os.Signal, sig ...os.Signal) { signal.Notify(c, sig...) }
-func (osSignalWatcher) Stop(c chan<- os.Signal)                    { signal.Stop(c) }
+func (OsSignalWatcher) Watch(c chan<- os.Signal, sig ...os.Signal) { signal.Notify(c, sig...) }
+func (OsSignalWatcher) Stop(c chan<- os.Signal)                    { signal.Stop(c) }
 
-// daemonSignalWatcher is the watcher daemon-mode code installs through. Tests
-// swap it to observe and fire the wiring; production keeps osSignalWatcher.
-var daemonSignalWatcher signalWatcher = osSignalWatcher{}
+// DaemonSignalWatcher is the watcher daemon-mode code installs through. Tests
+// swap it to observe and fire the wiring; production keeps OsSignalWatcher.
+var DaemonSignalWatcher SignalWatcher = OsSignalWatcher{}
 
 // watchKeyRingReload installs the daemon-mode key-ring reload watcher on ctx:
 // every SIGHUP reloads the key ring, and cancellation stops watching so the
@@ -235,14 +235,14 @@ var daemonSignalWatcher signalWatcher = osSignalWatcher{}
 // the conf-path server) and nothing else: that set is pinned, and a
 // non-daemon command never reaches this function, so it keeps Go's default
 // disposition where SIGHUP terminates.
-func (r *daemonRunner) watchKeyRingReload(ctx context.Context) {
-	r.watchKeyRingReloadWith(ctx, daemonSignalWatcher)
+func (r *DaemonRunner) watchKeyRingReload(Ctx context.Context) {
+	r.watchKeyRingReloadWith(Ctx, DaemonSignalWatcher)
 }
 
 // watchKeyRingReloadWith is the injectable form. The returned channel closes
 // after the loop returns and Stop has run, which is how a test confirms the
 // handler was uninstalled.
-func (r *daemonRunner) watchKeyRingReloadWith(ctx context.Context, w signalWatcher) <-chan struct{} {
+func (r *DaemonRunner) watchKeyRingReloadWith(Ctx context.Context, w SignalWatcher) <-chan struct{} {
 	ch := make(chan os.Signal, 1)
 	w.Watch(ch, syscall.SIGHUP)
 	done := make(chan struct{})
@@ -251,7 +251,7 @@ func (r *daemonRunner) watchKeyRingReloadWith(ctx context.Context, w signalWatch
 		defer w.Stop(ch)
 		for {
 			select {
-			case <-ctx.Done():
+			case <-Ctx.Done():
 				return
 			case <-ch:
 				// Drain-and-reload: a signal that arrives while a reload is
@@ -261,7 +261,7 @@ func (r *daemonRunner) watchKeyRingReloadWith(ctx context.Context, w signalWatch
 				// bytes on disk at the last read.
 			drain:
 				for {
-					r.reloadKeyRing()
+					r.ReloadKeyRing()
 					select {
 					case <-ch:
 					default:

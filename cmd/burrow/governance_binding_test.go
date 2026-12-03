@@ -180,7 +180,7 @@ func TestAnchorFIFORefusedAtStartupAndReload(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 		r := handWiredRunner(t, ctx, ringPath)
-		_, _, shaBefore := r.keyRing.Snapshot()
+		_, _, shaBefore := r.KeyRing.Snapshot()
 
 		if err := os.Remove(ringPath); err != nil {
 			t.Fatal(err)
@@ -191,7 +191,7 @@ func TestAnchorFIFORefusedAtStartupAndReload(t *testing.T) {
 
 		done := make(chan struct{}, 1)
 		go func() {
-			r.reloadKeyRing()
+			r.ReloadKeyRing()
 			done <- struct{}{}
 		}()
 		select {
@@ -199,7 +199,7 @@ func TestAnchorFIFORefusedAtStartupAndReload(t *testing.T) {
 		case <-time.After(5 * time.Second):
 			t.Fatal("reloadKeyRing wedged on a FIFO at the ring path")
 		}
-		_, _, shaAfter := r.keyRing.Snapshot()
+		_, _, shaAfter := r.KeyRing.Snapshot()
 		if shaAfter != shaBefore {
 			t.Errorf("a refused reload published a new ring: sha %s -> %s", shaBefore[:8], shaAfter[:8])
 		}

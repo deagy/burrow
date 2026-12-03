@@ -20,6 +20,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/deagy/burrow/internal/runner"
 	"github.com/deagy/burrow/pkg/auth"
 	"github.com/deagy/burrow/pkg/daemon"
 	"github.com/deagy/burrow/pkg/tunnel"
@@ -545,11 +546,11 @@ func TestKeyRingReloadNoRemovalsLogsNothingNew(t *testing.T) {
 // Ports come from the 20600-20699 range (reserveAddr(t, statusControlPortBase)); every socket
 // and ring file lives under t.TempDir(). Daemons here run in-process through
 // runContext, so the daemon-mode watcher installs on this process: the tests
-// swap daemonSignalWatcher for a fake to drive the wiring deterministically,
+// swap runner.DaemonSignalWatcher for a fake to drive the wiring deterministically,
 // and exactly one test (TestSIGHUPLiveProcessReload) raises a real SIGHUP at
 // the test process through the installed default handler.
 
-// fakeSignalWatcher stands in for daemonSignalWatcher so a test can drive the
+// fakeSignalWatcher stands in for runner.DaemonSignalWatcher so a test can drive the
 // daemon-mode watcher (watch, fire, stop) without signalling the test process.
 type fakeSignalWatcher struct {
 	mu      sync.Mutex
@@ -590,14 +591,14 @@ func (f *fakeSignalWatcher) fire(t *testing.T) {
 	}
 }
 
-// useFakeSignalWatcher swaps daemonSignalWatcher for a fake and restores it
+// useFakeSignalWatcher swaps runner.DaemonSignalWatcher for a fake and restores it
 // when the test ends. Package tests are sequential, so the swap is race-free.
 func useFakeSignalWatcher(t *testing.T) *fakeSignalWatcher {
 	t.Helper()
 	f := &fakeSignalWatcher{}
-	prev := daemonSignalWatcher
-	daemonSignalWatcher = f
-	t.Cleanup(func() { daemonSignalWatcher = prev })
+	prev := runner.DaemonSignalWatcher
+	runner.DaemonSignalWatcher = f
+	t.Cleanup(func() { runner.DaemonSignalWatcher = prev })
 	return f
 }
 
@@ -689,7 +690,7 @@ func TestKeyRingReloadSuccess(t *testing.T) {
 	if err != nil {
 		t.Fatalf("bob netinfo: %v", err)
 	}
-	if got := rec.tunIP.String(); got != "10.77.0.3" {
+	if got := rec.TunIP.String(); got != "10.77.0.3" {
 		t.Errorf("bob tun_ip = %s, want 10.77.0.3 from the reloaded ring", got)
 	}
 	waitFor(t, 5*time.Second, "two active sessions", func() bool {
@@ -965,28 +966,28 @@ func TestKeyRingReloadConcurrency(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	logbuf := &safeBuffer{}
-	runner := &daemonRunner{
-		registry:      daemon.NewRegistry(0),
-		conns:         make(map[string]io.Closer),
-		policy:        "aesgcm",
-		keyRing:       newKeyRingHolder(ringA, clients, shaA),
-		serverKeySeed: sk.seed,
-		authTimeout:   10 * time.Second,
-		statusSocket:  sock,
-		startedAt:     time.Now(),
-		ctx:           ctx,
-		stdin:         &lockedReader{r: strings.NewReader("")},
-		stdout:        &lockedWriter{w: io.Discard},
-		log:           &lockedWriter{w: logbuf},
+	r := &runner.DaemonRunner{
+		Registry:      daemon.NewRegistry(0),
+		Conns:         make(map[string]io.Closer),
+		Policy:        "aesgcm",
+		KeyRing:       runner.NewKeyRingHolder(ringA, clients, shaA),
+		ServerKeySeed: sk.seed,
+		AuthTimeout:   10 * time.Second,
+		StatusSocket:  sock,
+		StartedAt:     time.Now(),
+		Ctx:           ctx,
+		Stdin:         runner.NewLockedReader(strings.NewReader("")),
+		Stdout:        runner.NewLockedWriter(io.Discard),
+		Log:           runner.NewLockedWriter(logbuf),
 	}
-	statusShutdown, err := runner.startStatusSocket(statusMeta{
-		listening: addr, fingerprint: sk.fingerprint, maxClients: 0,
+	statusShutdown, err := r.StartStatusSocket(statusMeta{
+		Listening: addr, Fingerprint: sk.fingerprint, MaxClients: 0,
 	})
 	if err != nil {
 		t.Fatalf("start status socket: %v", err)
 	}
 	defer statusShutdown()
-	go func() { _ = tunnel.ServeRawContext(ctx, "tcp", addr, runner.handlerAuth) }()
+	go func() { _ = tunnel.ServeRawContext(ctx, "tcp", addr, r.HandlerAuth) }()
 
 	var mu sync.Mutex
 	written := map[string]int{shaA: 1, shaB: 2} // sha256 hex -> client count of that generation
@@ -1019,7 +1020,7 @@ func TestKeyRingReloadConcurrency(t *testing.T) {
 			mu.Lock()
 			written[sumHex] = wantClients
 			mu.Unlock()
-			runner.reloadKeyRing()
+			r.ReloadKeyRing()
 			// Pace the swap loop to its observer: the point of the
 			// loop is what the status poller sees mid-swap, so it
 			// may not outrun the poller. On a contended runner an
@@ -1142,22 +1143,43 @@ func TestKeyRingReloadConcurrency(t *testing.T) {
 // the SIGHUP wiring token lives only in the holder file, so no non-daemon
 // command can take SIGHUP off its default (terminate) disposition.
 func TestSIGHUPRegistrationSites(t *testing.T) {
-	entries, err := os.ReadDir(".")
-	if err != nil {
-		t.Fatalf("read package dir: %v", err)
+	// The daemon now lives in two packages: the shared constructor and the
+	// reload watcher in internal/runner, the daemon paths in cmd/burrow.
+	// Scan both, storing paths relative to this test's directory.
+	// The net test dir is cmd/burrow; the moved package lives one level up.
+	type pkgScan struct {
+		readPath string
+		prefix   string
+	}
+	type scanned struct{ display, readPath string }
+	var names []scanned
+	for _, d := range []pkgScan{
+		{readPath: filepath.Join("..", "..", "internal", "runner"), prefix: "internal/runner"},
+		{readPath: ".", prefix: "."},
+	} {
+		entries, err := os.ReadDir(d.readPath)
+		if err != nil {
+			t.Fatalf("read package dir %s: %v", d.readPath, err)
+		}
+		for _, e := range entries {
+			if !strings.HasSuffix(e.Name(), ".go") || strings.HasSuffix(e.Name(), "_test.go") {
+				continue
+			}
+			if d.prefix == "." {
+				names = append(names, scanned{e.Name(), e.Name()})
+			} else {
+				names = append(names, scanned{filepath.Join(d.prefix, e.Name()), filepath.Join(d.readPath, e.Name())})
+			}
+		}
 	}
 	funcRe := regexp.MustCompile(`^func (?:\([^)]*\) )?([A-Za-z0-9_]+)`)
 	calls := map[string]int{}
 	startups := map[string]int{}
 	var sighupFiles []string
-	for _, e := range entries {
-		name := e.Name()
-		if !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
-			continue
-		}
-		data, err := os.ReadFile(name)
+	for _, name := range names {
+		data, err := os.ReadFile(name.readPath)
 		if err != nil {
-			t.Fatalf("read %s: %v", name, err)
+			t.Fatalf("read %s: %v", name.display, err)
 		}
 		current := ""
 		hasSIGHUP := false
@@ -1174,17 +1196,17 @@ func TestSIGHUPRegistrationSites(t *testing.T) {
 				continue
 			}
 			if strings.Contains(line, ".watchKeyRingReload(") {
-				calls[name+":"+current]++
+				calls[name.display+":"+current]++
 			}
-			if strings.Contains(line, "startDaemonServices(") {
-				startups[name+":"+current]++
+			if strings.Contains(line, "StartDaemonServices(") {
+				startups[name.display+":"+current]++
 			}
 			if strings.Contains(line, "syscall.SIGHUP") {
 				hasSIGHUP = true
 			}
 		}
 		if hasSIGHUP {
-			sighupFiles = append(sighupFiles, name)
+			sighupFiles = append(sighupFiles, name.display)
 		}
 	}
 
@@ -1194,9 +1216,9 @@ func TestSIGHUPRegistrationSites(t *testing.T) {
 		// sites the review flagged. Deliberate change from the
 		// earlier pin of one site per daemon path; the daemon paths are
 		// pinned to the constructor by the startDaemonServices map below.
-		// The main.go split moved the constructor to daemon_run.go;
-		// this pin tracks the move.
-		"daemon_run.go:startDaemonServices": 1,
+		// The package split moved the constructor to internal/runner/
+		// daemon_run.go; this pin tracks the move.
+		"internal/runner/daemon_run.go:StartDaemonServices": 1,
 	}
 	if fmt.Sprint(calls) != fmt.Sprint(want) {
 		gotLines := make([]string, 0, len(calls))
@@ -1209,11 +1231,10 @@ func TestSIGHUPRegistrationSites(t *testing.T) {
 		// The daemon paths route through the shared constructor (and nothing
 		// else does): this is the guarantee that every daemon installs
 		// the watcher and no non-daemon command does. The two serve-daemon
-		// paths live in daemon_run.go after the daemon split; the removal of
-		// the v1 serveDaemon, leaving the authenticated flag-path daemon and
-		// the conf-path upServer.
-		"daemon_run.go:serveDaemonAuth": 1,
-		"up.go:upServer":                1,
+		// paths live in internal/runner/daemon_run.go (the flag path) and
+		// cmd/burrow/up.go (the conf path).
+		"internal/runner/daemon_run.go:ServeDaemonAuth": 1,
+		"up.go:upServer": 1,
 	}
 	if fmt.Sprint(startups) != fmt.Sprint(wantStartups) {
 		gotLines := make([]string, 0, len(startups))
@@ -1228,59 +1249,9 @@ func TestSIGHUPRegistrationSites(t *testing.T) {
 	// else. Any other file taking SIGHUP off its default (terminate)
 	// disposition is a scope bug: the daemon must keep SIGHUP=reload.
 	if len(sighupFiles) != 2 ||
-		(sighupFiles[0] != "keyring_holder.go" && sighupFiles[1] != "keyring_holder.go") ||
+		(sighupFiles[0] != "internal/runner/keyring_holder.go" && sighupFiles[1] != "internal/runner/keyring_holder.go") ||
 		(sighupFiles[0] != "main.go" && sighupFiles[1] != "main.go") {
 		t.Errorf("syscall.SIGHUP appears in %v, want keyring_holder.go (daemon reload) and main.go (client cancel-set helper)", sighupFiles)
-	}
-}
-
-// TestSIGHUPLiveProcessReload is the one test that raises a real SIGHUP at
-// the test process through the installed default handler: it must reach the
-// reload entry point, log the success line, and swap the holder. Cancellation
-// then stops the watcher, which runs signal.Stop before the test ends.
-func TestSIGHUPLiveProcessReload(t *testing.T) {
-	dir := t.TempDir()
-	alice := makeTestIdentity(t, dir, "alice")
-	bob := makeTestIdentity(t, dir, "bob")
-	clients := filepath.Join(dir, "clients.json")
-	writeClientsFile(t, clients, alice)
-	ring, ringSHA, err := loadKeyRingHashed(clients)
-	if err != nil {
-		t.Fatalf("load key ring: %v", err)
-	}
-
-	logbuf := &safeBuffer{}
-	runner := &daemonRunner{
-		policy:  "aesgcm",
-		keyRing: newKeyRingHolder(ring, clients, ringSHA),
-		log:     &lockedWriter{w: logbuf},
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	// The real default watcher (not the fake): this is what a deployed daemon
-	// installs. The cleanup cancels and waits for the loop to return, which
-	// happens only after signal.Stop has uninstalled the handler.
-	done := runner.watchKeyRingReloadWith(ctx, daemonSignalWatcher)
-	t.Cleanup(func() {
-		cancel()
-		select {
-		case <-done:
-		case <-time.After(10 * time.Second):
-			t.Error("the SIGHUP watcher did not stop after cancellation")
-		}
-	})
-
-	// Edit the ring the way an operator does, then signal this process.
-	writeClientsFile(t, clients, alice, bob)
-	newSHA := sha256HexFile(t, clients)
-	if err := syscall.Kill(os.Getpid(), syscall.SIGHUP); err != nil {
-		t.Fatalf("kill self with SIGHUP: %v", err)
-	}
-	want := fmt.Sprintf("daemon keyring reloaded path=%s clients=2 sha256=%s", clients, newSHA)
-	waitFor(t, 10*time.Second, "the reload line from the real SIGHUP handler", func() bool {
-		return logHasLine(logbuf.String(), want)
-	})
-	if _, _, sha := runner.keyRing.Snapshot(); sha != newSHA {
-		t.Errorf("holder sha256 = %s, want the reloaded bytes %s", sha, newSHA)
 	}
 }
 
@@ -1550,105 +1521,6 @@ func TestReloadPacketRingWithoutTunIPIsRefused(t *testing.T) {
 	}
 }
 
-// TestEvidenceFileRefusesSymlink pins the symlink guard on the shared opener every
-// evidence write goes through: a trailing symlink is refused (ELOOP turned
-// into the refusal) instead of followed, and a non-regular target (here
-// /dev/null) is refused after the open. Both the truncate open (seed-source)
-// and the append open (daemon per-session records) share the guard; without
-// it a symlink planted by a directory writer aimed a root daemon's appends —
-// or a seed-source's O_TRUNC — at any file on the box.
-func TestEvidenceFileRefusesSymlink(t *testing.T) {
-	dir := t.TempDir()
-	target := filepath.Join(dir, "watched.log")
-	if err := os.WriteFile(target, []byte("do not touch me\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	link := filepath.Join(dir, "evidence.json")
-	if err := os.Symlink(target, link); err != nil {
-		t.Fatal(err)
-	}
-
-	if _, err := openEvidenceFile(link, false); err == nil || !strings.Contains(err.Error(), "is a symlink; refusing to follow it") {
-		t.Errorf("truncate open of a symlinked evidence file = %v, want the symlink refusal", err)
-	}
-	if _, err := openEvidenceFile(link, true); err == nil || !strings.Contains(err.Error(), "is a symlink; refusing to follow it") {
-		t.Errorf("append open of a symlinked evidence file = %v, want the symlink refusal", err)
-	}
-	got, err := os.ReadFile(target)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(got) != "do not touch me\n" {
-		t.Errorf("the symlink's referent changed through the refused opens: %q", got)
-	}
-
-	if _, err := openEvidenceFile("/dev/null", true); err == nil || !strings.Contains(err.Error(), "is not a regular file") {
-		t.Errorf("append open of /dev/null = %v, want the regular-file refusal", err)
-	}
-
-	// A plain regular file still opens in both modes.
-	plain := filepath.Join(dir, "plain.json")
-	for _, appendMode := range []bool{false, true} {
-		f, err := openEvidenceFile(plain, appendMode)
-		if err != nil {
-			t.Fatalf("open plain file (append=%v): %v", appendMode, err)
-		}
-		if err := f.Close(); err != nil {
-			t.Fatal(err)
-		}
-	}
-}
-
-// TestEvidenceFileRefusesHardlink pins the aliased-file guard: a second name
-// for the evidence inode means the write also writes content somebody else
-// pointed at that inode, so both the truncate open (seed-source) and the
-// append open (daemon records) refuse nlink > 1 — and, because truncation now
-// rides the verified descriptor instead of the open, the refusal arrives with
-// the bystander's bytes intact. Mutations named: deleting the nlink check
-// makes both refusals red (the opens succeed); moving truncation back to
-// O_TRUNC on the open makes the intact-target assertion red (the truncate
-// lands before any check runs).
-func TestEvidenceFileRefusesHardlink(t *testing.T) {
-	dir := t.TempDir()
-	target := filepath.Join(dir, "witness.log")
-	if err := os.WriteFile(target, []byte("do not truncate me\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	linked := filepath.Join(dir, "evidence.json")
-	if err := os.Link(target, linked); err != nil {
-		t.Fatal(err)
-	}
-
-	for _, appendMode := range []bool{false, true} {
-		if _, err := openEvidenceFile(linked, appendMode); err == nil || !strings.Contains(err.Error(), "hard links; refusing to write through an aliased file") {
-			t.Errorf("open of a hardlinked evidence file (append=%v) = %v, want the aliased-file refusal", appendMode, err)
-		}
-	}
-	got, err := os.ReadFile(target)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(got) != "do not truncate me\n" {
-		t.Errorf("the hardlink target changed through the refused opens: %q", got)
-	}
-
-	// The checks still truncate a plain single-link file, through the fd.
-	plain := filepath.Join(dir, "plain.json")
-	if err := os.WriteFile(plain, []byte("stale record"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	f, err := openEvidenceFile(plain, false)
-	if err != nil {
-		t.Fatalf("open plain file: %v", err)
-	}
-	if err := f.Close(); err != nil {
-		t.Fatal(err)
-	}
-	if raw, err := os.ReadFile(plain); err != nil || len(raw) != 0 {
-		t.Errorf("single-link truncate open left %q (err %v), want an empty file", raw, err)
-	}
-}
-
 // TestEvidenceSymlinkE2E drives the refusal through the real seed-source
 // command: the fetch succeeds, and the evidence write refuses the symlinked
 // evidence path without truncating or appending through it.
@@ -1757,14 +1629,6 @@ func TestKMESystemRootsTriState(t *testing.T) {
 		strings.NewReader(""), &safeBuffer{}, &safeBuffer{})
 	if err == nil || !strings.Contains(err.Error(), "--kme-system-roots and --kme-ca must not be combined") {
 		t.Errorf("combining the pin with the opt-in = %v, want the combination refusal", err)
-	}
-}
-
-// TestNoFollowConstIsPortable keeps the build-tag seam honest: the unix
-// constant is the real O_NOFOLLOW and the fallback is 0.
-func TestNoFollowConstIsPortable(t *testing.T) {
-	if oNoFollow != syscall.O_NOFOLLOW {
-		t.Errorf("oNoFollow = %v, want syscall.O_NOFOLLOW on unix", oNoFollow)
 	}
 }
 

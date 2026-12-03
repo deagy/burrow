@@ -12,6 +12,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"github.com/deagy/burrow/internal/runner"
 	"io"
 	"net"
 	"net/http"
@@ -2809,11 +2810,11 @@ func (f *fakeTun) isClosed() bool {
 	}
 }
 
-// installFakeTuns replaces openTun for the test.
+// installFakeTuns replaces runner.OpenTun for the test.
 func installFakeTuns(t *testing.T, devs ...*fakeTun) {
 	t.Helper()
-	old := openTun
-	openTun = func(name string) (tunDevice, error) {
+	old := runner.OpenTun
+	runner.OpenTun = func(name string) (runner.TunDevice, error) {
 		for _, d := range devs {
 			if d.name == name {
 				return d, nil
@@ -2821,7 +2822,7 @@ func installFakeTuns(t *testing.T, devs ...*fakeTun) {
 		}
 		return nil, fmt.Errorf("no fake device %q", name)
 	}
-	t.Cleanup(func() { openTun = old })
+	t.Cleanup(func() { runner.OpenTun = old })
 }
 
 func ipv4Packet(dst, payload string) []byte {
@@ -3256,7 +3257,7 @@ func TestTunSessionDetach(t *testing.T) {
 	srv.in <- pkt
 	// The server writes the network-info record as its first downlink frame;
 	// consume it before the packet stream reads the framed packet.
-	recBuf := make([]byte, netinfoLen)
+	recBuf := make([]byte, runner.NetinfoLen)
 	if _, err := io.ReadFull(cb, recBuf); err != nil {
 		t.Fatalf("read record: %v", err)
 	}
@@ -3979,69 +3980,6 @@ func orderedSubsequence(got, want [][]byte) bool {
 // connections are unaffected, and (c) the CLI refusal of --auth-timeout 0 in
 // daemon mode (one-shot stdio keeps 0 legal).
 
-// TestHandshakeAdmissionBudget pins the semaphore sizing formula and its
-// non-blocking acquire/release/idempotency semantics.
-func TestHandshakeAdmissionBudget(t *testing.T) {
-	t.Run("sizing is max(2*maxClients,64)", func(t *testing.T) {
-		cases := []struct {
-			maxClients int
-			want       int
-		}{
-			{0, 64},   // unlimited registry -> floor
-			{1, 64},   // 2 < 64 -> floor
-			{40, 80},  // 80 > 64 -> 2x
-			{64, 128}, //
-			{1000, 2000},
-		}
-		for _, tc := range cases {
-			if got := newHandshakeAdmission(tc.maxClients).limit; got != tc.want {
-				t.Errorf("newHandshakeAdmission(%d).limit = %d, want %d", tc.maxClients, got, tc.want)
-			}
-		}
-	})
-
-	t.Run("acquire is non-blocking and release frees a slot", func(t *testing.T) {
-		h := newHandshakeAdmission(1) // limit 64
-		var releases []func()
-		for i := 0; i < 64; i++ {
-			rel, ok := h.acquire()
-			if !ok {
-				t.Fatalf("acquire %d failed with cap 64", i)
-			}
-			releases = append(releases, rel)
-		}
-		if h.held.Load() != 64 {
-			t.Fatalf("held = %d, want 64", h.held.Load())
-		}
-		// Budget full: the next acquire must refuse, not block.
-		if _, ok := h.acquire(); ok {
-			t.Fatal("acquire succeeded past the cap (it must refuse)")
-		}
-		// Release one; the next now succeeds.
-		releases[0]()
-		if _, ok := h.acquire(); !ok {
-			t.Fatal("acquire failed after a slot was released")
-		}
-	})
-
-	t.Run("release is idempotent", func(t *testing.T) {
-		h := newHandshakeAdmission(1)
-		rel, ok := h.acquire()
-		if !ok {
-			t.Fatal("first acquire failed")
-		}
-		rel()
-		rel() // second call must not over-free
-		if h.held.Load() != 0 {
-			t.Errorf("held = %d after double release, want 0", h.held.Load())
-		}
-		// The single slot is still fully available.
-		if _, ok := h.acquire(); !ok {
-			t.Fatal("slot not reusable after idempotent release")
-		}
-	})
-}
-
 // overloadedLineRe pins the exact shape of the counted refusal line:
 // a rejected session close line naming the overloaded= budget with pending and
 // limit counts.
@@ -4328,10 +4266,10 @@ func TestDialAuthCancellation(t *testing.T) {
 		if elapsed := time.Since(start); elapsed > 3*time.Second {
 			t.Fatalf("the stalled auth exchange took %s to notice cancellation", elapsed)
 		}
-		if out.err == nil {
+		if out.Err == nil {
 			t.Error("the stalled auth session ended without an error")
 		}
-		if !out.signal {
+		if !out.Signal {
 			t.Errorf("the cancelled session was not classified as a signal: %+v", out)
 		}
 	case <-time.After(4 * time.Second):
@@ -4425,33 +4363,6 @@ func TestPacketDaemonPlaneCloseErrorLogged(t *testing.T) {
 	}
 	if !strings.Contains(logged, "tun close boom") {
 		t.Errorf("the logged close failure must carry the device's cause:\n%s", logged)
-	}
-}
-
-// TestRekeyAskFailureLogged is the lifecycle logging bullet: a rekey ask that
-// cannot reach the client names the session instead of vanishing.
-func TestRekeyAskFailureLogged(t *testing.T) {
-	// A Conn whose transport is already dead: every RekeyAsk write fails.
-	p1, p2 := net.Pipe()
-	_ = p2.Close()
-	c, err := tunnel.NewConnWithPolicy(p1, tunnel.NewPolicy(), "plain", nil, false)
-	if err != nil {
-		t.Fatalf("new conn: %v", err)
-	}
-
-	sctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	logged := &safeBuffer{}
-	logf := func(format string, args ...any) { _, _ = fmt.Fprintf(logged, format, args...) }
-	lf := &lifecycleFlags{RekeyMax: 40 * time.Millisecond}
-	m := startSessionMonitor(sctx, cancel, logf, c, "sess1", "alice", lf)
-	defer m.stop()
-
-	waitFor(t, 5*time.Second, "the rekey-ask failure line", func() bool {
-		return strings.Contains(logged.String(), "rekey-ask: err=")
-	})
-	if !strings.Contains(logged.String(), "session=sess1 client=alice rekey-ask: err=") {
-		t.Errorf("rekey-ask line must name the session and client:\n%s", logged.String())
 	}
 }
 
@@ -4567,8 +4478,8 @@ func TestPacketDaemonAdvertisesMTU65535(t *testing.T) {
 	if err != nil {
 		t.Fatalf("decode record: %v", err)
 	}
-	if rec.mtu != 65535 {
-		t.Fatalf("advertised mtu = %d, want 65535", rec.mtu)
+	if rec.Mtu != 65535 {
+		t.Fatalf("advertised mtu = %d, want 65535", rec.Mtu)
 	}
 	cancel()
 	if err := waitDaemonExit(t, done); err != nil {
@@ -4619,8 +4530,8 @@ func TestPacketDaemonRefusesMTUBelowLinkMinimum(t *testing.T) {
 	if err != nil {
 		t.Fatalf("decode record: %v", err)
 	}
-	if rec.mtu != 68 {
-		t.Errorf("advertised mtu = %d, want 68", rec.mtu)
+	if rec.Mtu != 68 {
+		t.Errorf("advertised mtu = %d, want 68", rec.Mtu)
 	}
 	cancel()
 	if err := waitDaemonExit(t, done); err != nil {

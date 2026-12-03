@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/deagy/burrow/internal/runner"
 	"github.com/deagy/burrow/pkg/auth"
 	"github.com/deagy/burrow/pkg/daemon"
 )
@@ -38,25 +39,24 @@ func TestStdioHandlerCloseLineExactlyOnce(t *testing.T) {
 	defer cancel()
 
 	logbuf := &safeBuffer{}
-	runner := &daemonRunner{
-		registry:      daemon.NewRegistry(0),
-		conns:         make(map[string]io.Closer),
-		evictables:    make(map[string]*evictableSession),
-		policy:        "aesgcm",
-		keyRing:       newKeyRingHolder(mustLoadRing(t, clients), clients, sha256HexFile(t, clients)),
-		serverKeySeed: sk.seed,
-		authTimeout:   5 * time.Second,
-		ctx:           ctx,
-		stdin:         &lockedReader{r: strings.NewReader("")},
-		stdout:        &lockedWriter{w: io.Discard},
-		log:           &lockedWriter{w: logbuf},
+	r := &runner.DaemonRunner{
+		Registry:      daemon.NewRegistry(0),
+		Conns:         make(map[string]io.Closer),
+		Policy:        "aesgcm",
+		KeyRing:       runner.NewKeyRingHolder(mustLoadRing(t, clients), clients, sha256HexFile(t, clients)),
+		ServerKeySeed: sk.seed,
+		AuthTimeout:   5 * time.Second,
+		Ctx:           ctx,
+		Stdin:         runner.NewLockedReader(strings.NewReader("")),
+		Stdout:        runner.NewLockedWriter(io.Discard),
+		Log:           runner.NewLockedWriter(logbuf),
 	}
 
 	// An in-process peer that establishes auth (via a real client) and then
 	// dies, so the session truncates mid-handshake.
 	clientEnd, serverEnd := net.Pipe()
 	done := make(chan error, 1)
-	go func() { done <- runner.handlerAuth(serverEnd) }()
+	go func() { done <- r.HandlerAuth(serverEnd) }()
 
 	// Real client handshake: authenticate against the ring, then die.
 	if _, err := auth.ClientEstablish(ctx, clientEnd, auth.ClientConfig{
@@ -73,7 +73,7 @@ func TestStdioHandlerCloseLineExactlyOnce(t *testing.T) {
 	err := <-done
 	// The handler reports its own close line and returns nil.
 	if err != nil {
-		t.Fatalf("handlerAuth returned %v, want nil (the serve loop must not double-report)", err)
+		t.Fatalf("HandlerAuth returned %v, want nil (the serve loop must not double-report)", err)
 	}
 
 	// Exactly one pinned close line — the duration-bearing line the per-session

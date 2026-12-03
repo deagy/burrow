@@ -1,7 +1,7 @@
 //go:build !unix
 
-package main
+package runner
 
 // oNoFollow is unavailable off unix; the regular-file fstat in
-// openEvidenceFile is the remaining guard there.
+// OpenEvidenceFile is the remaining guard there.
 const oNoFollow = 0

@@ -196,12 +196,3 @@ func (o *keygenOptions) validate() error {
 	}
 	return nil
 }
-
-// zeroizePrivateKey clears a transient derived Ed25519 private key in place.
-// The derived key is a copy of the seed's bytes; the loader never returns
-// it, so a zeroed copy is the only surviving residue.
-func zeroizePrivateKey(k []byte) {
-	for i := range k {
-		k[i] = 0
-	}
-}

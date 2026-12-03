@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/deagy/burrow/internal/runner"
 	"github.com/deagy/burrow/pkg/auth"
 	"github.com/deagy/burrow/pkg/tunnel"
 )
@@ -222,7 +223,7 @@ func TestUpClientAppliesCommands(t *testing.T) {
 // openTunFake returns the fake device installed under name by installFakeTuns.
 func openTunFake(t *testing.T, name string) tunDevice {
 	t.Helper()
-	d, err := openTun(name)
+	d, err := runner.OpenTun(name)
 	if err != nil {
 		t.Fatalf("fake device %s: %v", name, err)
 	}
@@ -315,11 +316,11 @@ func TestUpServerLoopback(t *testing.T) {
 			t.Fatalf("read record as %s: %v", id.id, err)
 		}
 		wantIP := fmt.Sprintf("10.77.0.%d", i+2)
-		if nr.tunIP.String() != wantIP {
-			t.Errorf("%s record ip = %s, want %s", id.id, nr.tunIP, wantIP)
+		if nr.TunIP.String() != wantIP {
+			t.Errorf("%s record ip = %s, want %s", id.id, nr.TunIP, wantIP)
 		}
-		if nr.mtu != 1420 {
-			t.Errorf("%s record mtu = %d, want 1420", id.id, nr.mtu)
+		if nr.Mtu != 1420 {
+			t.Errorf("%s record mtu = %d, want 1420", id.id, nr.Mtu)
 		}
 	}
 
@@ -498,8 +499,8 @@ func TestUpServerCapacityRefusesBeforeAssignment(t *testing.T) {
 	defer func() { _ = c2.Close() }()
 	if nr, err := decodeNetinfo(c2); err != nil {
 		t.Fatalf("bob's record once a slot freed: %v (a leaked reservation keeps the cap full)", err)
-	} else if nr.tunIP.String() != "10.77.0.3" {
-		t.Errorf("bob record ip = %s, want 10.77.0.3", nr.tunIP)
+	} else if nr.TunIP.String() != "10.77.0.3" {
+		t.Errorf("bob record ip = %s, want 10.77.0.3", nr.TunIP)
 	}
 
 	cancel()
@@ -633,7 +634,7 @@ func startRecordServer(t *testing.T, ctx context.Context, addr, clientsPath stri
 					return
 				}
 				c.SetSeed(nil)
-				if err := writeNetinfoRecord(c, send.tunIP, send.tun6, send.prefix, send.prefix6, send.mtu); err != nil {
+				if err := runner.WriteNetinfoRecord(c, send.TunIP, send.Tun6, send.Prefix, send.Prefix6, send.Mtu); err != nil {
 					return
 				}
 				<-ctx.Done()
@@ -672,12 +673,12 @@ func TestUpClientRefusesAssignmentBelowIPv6Minimum(t *testing.T) {
 			defer cancel()
 			addr := reserveAddr(t, ifaceConfigPortBase)
 			startRecordServer(t, ctx, addr, clients, sk, netinfoRecord{
-				version: netinfoVersion,
-				tunIP:   netip.MustParseAddr("10.77.0.2"),
-				prefix:  24,
-				mtu:     tc.mtu,
-				tun6:    netip.MustParseAddr("fd00:b0::2"),
-				prefix6: 64,
+				Version: runner.NetinfoVersion,
+				TunIP:   netip.MustParseAddr("10.77.0.2"),
+				Prefix:  24,
+				Mtu:     tc.mtu,
+				Tun6:    netip.MustParseAddr("fd00:b0::2"),
+				Prefix6: 64,
 			})
 
 			confPath := writeUpClientConf(t, dir, addr, alice.seedPath, sk.pubPath)
@@ -770,14 +771,14 @@ func TestUpServerSendsPrefix(t *testing.T) {
 	}
 	// The record prefix is the conf [Interface].Address prefix (24), asserted
 	// from the client side.
-	if nr.prefix != 24 {
-		t.Errorf("record prefix = %d, want 24 (the conf Address prefix)", nr.prefix)
+	if nr.Prefix != 24 {
+		t.Errorf("record prefix = %d, want 24 (the conf Address prefix)", nr.Prefix)
 	}
-	if nr.tunIP.String() != "10.77.0.2" {
-		t.Errorf("record ip = %s, want 10.77.0.2", nr.tunIP)
+	if nr.TunIP.String() != "10.77.0.2" {
+		t.Errorf("record ip = %s, want 10.77.0.2", nr.TunIP)
 	}
-	if nr.mtu != 1420 {
-		t.Errorf("record mtu = %d, want 1420", nr.mtu)
+	if nr.Mtu != 1420 {
+		t.Errorf("record mtu = %d, want 1420", nr.Mtu)
 	}
 	cancel()
 	if err := awaitDone(t, "up server", done); err != nil {

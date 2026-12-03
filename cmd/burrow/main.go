@@ -32,6 +32,8 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/deagy/burrow/internal/runner"
+
 	"github.com/deagy/burrow/pkg/tunnel"
 )
 
@@ -56,17 +58,6 @@ func versionString() string {
 	return version + " (commit " + commit + ")"
 }
 
-// buildStampSuffix renders the same identity for the END of the daemon
-// startup lines. The line-end position is the contract: every prefix of the
-// pinned startup line stays byte-identical, so anything that matches the
-// documented prefix keeps matching, and the stamp is pure append.
-func buildStampSuffix() string {
-	if commit == "" {
-		return " version=" + version
-	}
-	return " version=" + version + " commit=" + commit
-}
-
 func main() {
 	err := run(os.Args[1:], os.Stdin, os.Stdout, os.Stderr)
 	if err != nil && !errors.Is(err, flag.ErrHelp) {
@@ -82,135 +73,6 @@ func exitCode(err error) int {
 		return 0
 	}
 	return 1
-}
-
-// completion waits for the stdin -> burrow forwarder to flush, then classifies
-// how the session ended. A cancellation no longer erases an end that already happened:
-// the shared classifier (clientSessionEnd) decides all three classes, so
-// truncation and lifecycle reasons surface on every plane, while a plain
-// signal-stop with healthy planes still returns nil and keeps its pinned exit-0
-// behavior.
-//
-// reasonFn is the caller's lifecycle end reason, and it is read HERE, at the
-// terminal decision. Passing it as a thunk is what makes the read late:
-// evaluated as a call argument it captured only what the lifecycle had
-// recorded before the wait began, so a session whose peer half-closed first and
-// then died of a liveness or rekey failure — stdin still open, no signal —
-// logged state=liveness-timeout and exited 0. Every lifecycle records its
-// reason before it cancels, so a reason read after the wait wakes is always the
-// reason the wake was about. A caller with no lifecycle passes nil.
-//
-// The forwarder publishes its error just before closing forwardDone, so
-// *forwardErr is only readable once that channel is closed. A finished
-// forwarder is therefore preferred over the cancel signal at every decision
-// point: at entry, so the choice is deterministic instead of letting
-// select pick at random; while we wait; and when both are ready on the same
-// wake, because a forwarder that published a failure did end the session for a
-// reason and the copy side alone cannot tell that story truthfully. When
-// cancellation is all there is to observe, the goroutine still owns its error
-// and only the copy side can be reported: a truncation there (the peer's
-// transport died with no authenticated EOF frame) or a recorded lifecycle
-// reason still exits non-zero, and the local teardown a signal itself causes
-// stays class 3 (nil).
-func completion(ctx context.Context, forwardDone <-chan struct{}, forwardErr *error, copyErr error,
-	clientID string, reasonFn func() string, stderr io.Writer) error {
-	classify := func(withForwarder bool) error {
-		reason := ""
-		if reasonFn != nil {
-			reason = reasonFn()
-		}
-		// The full end observation: the forwarder's published outcome beside
-		// the copy side's. errors.Join is how a session states that its parts
-		// are independent things that happened, and the classifier judges each
-		// part on its own, so a failure either direction published on its own
-		// decides the exit even when a signal cancelled the session too.
-		ferr := copyErr
-		if withForwarder {
-			ferr = errors.Join(*forwardErr, copyErr)
-		}
-		return clientSessionEnd(clientID, reason, ctx.Err(), ferr, stderr)
-	}
-	select {
-	case <-forwardDone:
-		return classify(true)
-	default:
-	}
-	select {
-	case <-forwardDone:
-		return classify(true)
-	case <-ctx.Done():
-		// A forwarder that finished alongside the cancellation is still the
-		// truer witness: its error is the end it published, the copy
-		// side only shows what the cancel interrupted.
-		select {
-		case <-forwardDone:
-			return classify(true)
-		default:
-			return classify(false)
-		}
-	}
-}
-
-// truncatedField returns the line-end `state=truncated` field (the append idiom:
-// fields append at end of line) for a session whose end error is a tunnel
-// truncation (transport ended without an authenticated EOF frame), and "" for
-// every other end so existing close lines stay byte-identical.
-func truncatedField(err error) string {
-	if errors.Is(err, tunnel.ErrTruncated) {
-		return " state=truncated"
-	}
-	return ""
-}
-
-// closeErrField returns the line-end ` err=%v` field (the append idiom) for a
-// non-nil Conn.Close error, so close-path failures stop vanishing; a clean
-// close keeps every close line byte-identical. The locally produced
-// transport-closed sentinel is filtered like the other transport-level ends:
-// when the daemon itself killed the transport (a raw eviction close, a drain)
-// a later Close reporting the local sentinel names nothing the line does not
-// already state, and the pinned close-line shapes stay byte-identical.
-func closeErrField(err error) string {
-	if err == nil || errors.Is(err, tunnel.ErrTransportClosed) {
-		return ""
-	}
-	return fmt.Sprintf(" err=%v", err)
-}
-
-// streamErrField returns the line-end ` stream_err=%v` field (the append idiom)
-// naming why a packet session's stream died, for the ends no other field
-// already carries. A clean EOF and the transport-level ends (closed transport,
-// truncation, reported by state=truncated) keep every close line
-// byte-identical; a protocol error or any other stream failure names itself so
-// a session that died of a bad stream retires with its real reason.
-func streamErrField(err error) string {
-	if err == nil || errors.Is(err, io.EOF) ||
-		errors.Is(err, tunnel.ErrTransportClosed) || errors.Is(err, tunnel.ErrTruncated) {
-		return ""
-	}
-	return fmt.Sprintf(" stream_err=%v", err)
-}
-
-// spoofedField returns the line-end ` spoofed=%d` field (the append idiom) for
-// a packet session that dropped at least one source-address-violating uplink;
-// a session with no spoofed packets keeps every close line
-// byte-identical.
-func spoofedField(n int64) string {
-	if n == 0 {
-		return ""
-	}
-	return fmt.Sprintf(" spoofed=%d", n)
-}
-
-// evictField returns the line-end ` reason=%s` field (the append idiom) naming
-// why the daemon evicted a session — a client-id removed from the key ring at
-// SIGHUP reload. An evicted session's close line also
-// carries state=evicted in the existing state field; every close line of a
-// session that was not evicted stays byte-identical.
-func evictField(reason string) string {
-	if reason == "" {
-		return ""
-	}
-	return " reason=" + reason
 }
 
 // closeLogged closes the session Conn and reports a non-nil close error on
@@ -561,6 +423,9 @@ different machine. Legacy seed flags are rejected with an authenticated dial.`,
 }
 
 func run(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
+	// Push the link-time build identity to the runner so the daemon startup
+	// lines carry the same stamp --version reports.
+	runner.SetBuildIdentity(version, commit)
 	// Ignore SIGPIPE process-wide, once: a dead stdout/stderr pipe must
 	// surface as an EPIPE error the exit classifier can name the broken-pipe row in the reconnect table in USAGE.md ("terminal, exit 1 naming which end died"),
 	// not as a process kill that strands the non-TUN routes mid-teardown
@@ -688,7 +553,7 @@ func runTunnel(ctx context.Context, mode string, shared *tunnelFlags, ep *endpoi
 	// registered on the client commands only, so the serve CLI refuses it earlier
 	// as an unknown flag, and the conf path refuses [Tunnel] Reconnect on a
 	// [Daemon] conf.
-	if err := (reconnectFlag{budget: shared.Reconnect, set: shared.ReconnectSet}).validate(mode, auth); err != nil {
+	if err := (reconnectFlag{Budget: shared.Reconnect, Set: shared.ReconnectSet}).Validate(mode, auth); err != nil {
 		return err
 	}
 

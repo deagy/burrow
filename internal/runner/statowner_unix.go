@@ -1,6 +1,6 @@
 //go:build unix
 
-package main
+package runner
 
 import (
 	"errors"
@@ -12,7 +12,7 @@ import (
 // pathname at different times) name the SAME object — st_dev and st_ino
 // equal — which is the ownership proof the status-socket cleanup uses.
 // A metadata shape that is not *syscall.Stat_t is reported as unprovable
-// (fail closed) rather than a silent false, so the caller can log it.
+// (fail closed) rather than a silent false, so the caller can Log it.
 func sameFileIdentity(a, b os.FileInfo) (bool, error) {
 	as, ok1 := a.Sys().(*syscall.Stat_t)
 	bs, ok2 := b.Sys().(*syscall.Stat_t)

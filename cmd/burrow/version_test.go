@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/deagy/burrow/internal/runner"
 )
 
 // version_test.go pins the build identity: `burrow --version` prints the
@@ -22,8 +24,12 @@ import (
 func withStamp(t *testing.T, v, c string) {
 	t.Helper()
 	oldVersion, oldCommit := version, commit
-	t.Cleanup(func() { version, commit = oldVersion, oldCommit })
+	t.Cleanup(func() {
+		version, commit = oldVersion, oldCommit
+		runner.SetBuildIdentity(oldVersion, oldCommit)
+	})
 	version, commit = v, c
+	runner.SetBuildIdentity(v, c)
 }
 
 // TestVersionFlagPrintsStamp pins the whole --version line, commit included.

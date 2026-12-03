@@ -1,17 +1,24 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/deagy/burrow/internal/runner"
+	"github.com/deagy/burrow/pkg/auth"
+	"github.com/deagy/burrow/pkg/daemon"
 )
 
 // helpers_test.go holds the test helpers shared by every suite in this package:
@@ -250,5 +257,27 @@ func skipOrFatalOnOpenFailure(t *testing.T, what string, err error) {
 			t.Fatalf("%s=1 but the root axis could not run: %s", rootAxisEnv, reason)
 		}
 		t.Fatalf("TUN device expected but unavailable: %s", reason)
+	}
+}
+
+// handWiredRunner builds the hand-wired runner the white-box governance
+// tests drive directly (same shape as the reload-concurrency test).
+func handWiredRunner(t *testing.T, ctx context.Context, ringPath string) *runner.DaemonRunner {
+	t.Helper()
+	ring, err := auth.LoadKeyRing(ringPath)
+	if err != nil {
+		t.Fatalf("load ring: %v", err)
+	}
+	logbuf := &safeBuffer{}
+	return &runner.DaemonRunner{
+		Registry:    daemon.NewRegistry(0),
+		Conns:       make(map[string]io.Closer),
+		Policy:      "aesgcm",
+		KeyRing:     runner.NewKeyRingHolder(ring, ringPath, sha256HexFile(t, ringPath)),
+		AuthTimeout: 10 * time.Second,
+		Ctx:         ctx,
+		Stdin:       runner.NewLockedReader(strings.NewReader("")),
+		Stdout:      runner.NewLockedWriter(io.Discard),
+		Log:         runner.NewLockedWriter(logbuf),
 	}
 }

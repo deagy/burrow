@@ -1,6 +1,6 @@
 //go:build unix
 
-package main
+package runner
 
 // daemon_unix_test.go is the white-box proof surface for the daemon lifecycle:
 // one termination owner. Every test here is observation-gated: it waits on the
@@ -325,14 +325,14 @@ func TestMonitorStopInterruptsOnlyAParkedJoin(t *testing.T) {
 // stamped draining at birth — the status document can never gain an `active`
 // row behind the SetDraining sweep.
 func TestLateAdmissionNeverLandsActive(t *testing.T) {
-	r := &daemonRunner{
-		registry: daemon.NewRegistry(0),
-		conns:    make(map[string]io.Closer),
+	r := &DaemonRunner{
+		Registry: daemon.NewRegistry(0),
+		Conns:    make(map[string]io.Closer),
 	}
 	if err := r.admitSession(&daemon.Session{ID: "pre"}); err != nil {
 		t.Fatalf("admit pre-shutdown session: %v", err)
 	}
-	if s, ok := r.registry.Get("pre"); !ok || s.State != daemon.StateActive {
+	if s, ok := r.Registry.Get("pre"); !ok || s.State != daemon.StateActive {
 		t.Fatalf("pre-shutdown admission state = %+v (found=%v), want active", s, ok)
 	}
 
@@ -362,7 +362,7 @@ func TestLateAdmissionNeverLandsActive(t *testing.T) {
 	for i := 0; i < 8; i++ {
 		for j := 0; j < 25; j++ {
 			id := fmt.Sprintf("post-%d-%d", i, j)
-			s, ok := r.registry.Get(id)
+			s, ok := r.Registry.Get(id)
 			if !ok {
 				t.Fatalf("post-shutdown session %s never landed in the registry", id)
 			}
@@ -379,9 +379,9 @@ func TestLateAdmissionNeverLandsActive(t *testing.T) {
 // transport, so an evictor reading both under one lock can never choose the
 // authenticated-EOF Close for a transport whose handshake never completed.
 func TestHandshakeMarkerRetiresWithTransport(t *testing.T) {
-	r := &daemonRunner{
-		registry: daemon.NewRegistry(0),
-		conns:    make(map[string]io.Closer),
+	r := &DaemonRunner{
+		Registry: daemon.NewRegistry(0),
+		Conns:    make(map[string]io.Closer),
 	}
 	if r.handshakeDone("s") {
 		t.Fatal("an untracked id reports a completed handshake")
@@ -432,12 +432,12 @@ func TestReloadEnforcesRevocationBeforeTheLogWrite(t *testing.T) {
 		t.Fatalf("load ring: %v", err)
 	}
 	sink := &observeWriter{entered: make(chan struct{})}
-	r := &daemonRunner{
-		registry:   daemon.NewRegistry(0),
-		conns:      make(map[string]io.Closer),
+	r := &DaemonRunner{
+		Registry:   daemon.NewRegistry(0),
+		Conns:      make(map[string]io.Closer),
 		evictables: make(map[string]*evictableSession),
-		policy:     "aesgcm",
-		keyRing:    newKeyRingHolder(ring, clients, sha256HexFile(t, clients)),
+		Policy:     "aesgcm",
+		KeyRing:    NewKeyRingHolder(ring, clients, sha256HexFile(t, clients)),
 	}
 	// What the daemon state looks like at the instant the blocked sink is first
 	// touched — i.e. at the reload's log write.
@@ -445,11 +445,11 @@ func TestReloadEnforcesRevocationBeforeTheLogWrite(t *testing.T) {
 	var obsReason string
 	obsDone := make(chan struct{})
 	sink.onEnter = func() {
-		_, _, obsSHA = r.keyRing.Snapshot()
+		_, _, obsSHA = r.KeyRing.Snapshot()
 		obsReason = r.evictReason("alice-session")
 		close(obsDone)
 	}
-	r.log = &lockedWriter{w: sink}
+	r.Log = NewLockedWriter(sink)
 
 	cancelled := make(chan struct{})
 	closedCh := make(chan struct{})
@@ -462,7 +462,7 @@ func TestReloadEnforcesRevocationBeforeTheLogWrite(t *testing.T) {
 
 	reloadDone := make(chan struct{})
 	go func() {
-		r.reloadKeyRing()
+		r.ReloadKeyRing()
 		close(reloadDone)
 	}()
 
@@ -530,10 +530,10 @@ func (c *signalCloser) Close() error {
 // handler — the line is dropped, never queued unboundedly — and with a live
 // drainer the lines still land verbatim.
 func TestOverloadRefusalLogsAreBoundedAndOffPath(t *testing.T) {
-	r := &daemonRunner{
-		policy:    "aesgcm",
-		admission: newHandshakeAdmission(1),
-		log:       &lockedWriter{w: &blockingLogWriter{entered: make(chan struct{})}},
+	r := &DaemonRunner{
+		Policy:    "aesgcm",
+		Admission: NewHandshakeAdmission(1),
+		Log:       NewLockedWriter(&blockingLogWriter{entered: make(chan struct{})}),
 		refuseCh:  make(chan string, refusalLogQueue),
 	}
 	start := time.Now()
@@ -550,10 +550,10 @@ func TestOverloadRefusalLogsAreBoundedAndOffPath(t *testing.T) {
 	// With a live sink and a drainer, refusals delivered through the queue
 	// arrive byte-identically.
 	var buf safeBuffer
-	live := &daemonRunner{
-		policy:    "aesgcm",
-		admission: newHandshakeAdmission(1),
-		log:       &lockedWriter{w: &buf},
+	live := &DaemonRunner{
+		Policy:    "aesgcm",
+		Admission: NewHandshakeAdmission(1),
+		Log:       NewLockedWriter(&buf),
 		refuseCh:  make(chan string, refusalLogQueue),
 	}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -571,7 +571,7 @@ func TestOverloadRefusalLogsAreBoundedAndOffPath(t *testing.T) {
 // the write — the turnover that let the old late sample read below the limit —
 // the line still names the full budget the daemon held when it refused.
 func TestOverloadPendingIsTheDecisionInstantOccupancy(t *testing.T) {
-	adm := newHandshakeAdmission(1) // limit = max(2, floor 64) = 64
+	adm := NewHandshakeAdmission(1) // limit = max(2, floor 64) = 64
 	var releases []func()
 	for i := 0; i < adm.limit; i++ {
 		rel, ok := adm.acquire()
@@ -596,10 +596,10 @@ func TestOverloadPendingIsTheDecisionInstantOccupancy(t *testing.T) {
 		t.Fatal("test setup: the release did not free a slot")
 	}
 	var buf bytes.Buffer
-	r := &daemonRunner{
-		policy:    "aesgcm",
-		admission: adm,
-		log:       &lockedWriter{w: &buf},
+	r := &DaemonRunner{
+		Policy:    "aesgcm",
+		Admission: adm,
+		Log:       NewLockedWriter(&buf),
 	}
 	r.logOverloaded("s", "127.0.0.1:1", pending)
 	want := fmt.Sprintf("session=s remote=127.0.0.1:1 policy=aesgcm state=rejected overloaded=pre-auth handshake budget pending=%d limit=%d\n", adm.limit, adm.limit)

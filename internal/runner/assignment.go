@@ -1,10 +1,11 @@
-package main
+package runner
 
 import (
 	"errors"
 	"fmt"
 	"net/netip"
 
+	"github.com/deagy/burrow/internal/conf"
 	"github.com/deagy/burrow/pkg/auth"
 )
 
@@ -93,8 +94,8 @@ func validateClientAssignment(id string, tunIP, tun6, deviceAddr, deviceAddr6 ne
 // that does not collide with the device's own addresses. deviceAddr and
 // deviceAddr6 are the daemon's own device addresses; the flag path passes the
 // zero values because it does not own the device network.
-func checkAssignments(ring *auth.KeyRing, mtu int, hasV6 bool, deviceAddr, deviceAddr6 netip.Addr) error {
-	if err := validateDeviceMTU(mtu, hasV6); err != nil {
+func CheckAssignments(ring *auth.KeyRing, mtu int, hasV6 bool, deviceAddr, deviceAddr6 netip.Addr) error {
+	if err := conf.ValidateDeviceMTU(mtu, hasV6); err != nil {
 		return fmt.Errorf("burrow: %w", err)
 	}
 	if ring == nil {
@@ -112,6 +113,6 @@ func checkAssignments(ring *auth.KeyRing, mtu int, hasV6 bool, deviceAddr, devic
 
 // checkAssignments runs the sweep against the runner's own device MTU and
 // device addresses. It is the reload-path form of the same gate.
-func (r *daemonRunner) checkAssignments(ring *auth.KeyRing) error {
-	return checkAssignments(ring, r.mtu, r.tun6, r.deviceAddr, r.deviceAddr6)
+func (r *DaemonRunner) CheckAssignments(ring *auth.KeyRing) error {
+	return CheckAssignments(ring, r.Mtu, r.Tun6, r.DeviceAddr, r.DeviceAddr6)
 }

@@ -1,4 +1,4 @@
-package main
+package runner
 
 // reconnect.go is the bounded-reconnect engine: the attempt schedule
 // (delay = min(1s × 2^(k-1), 30s), full jitter from crypto/rand), the
@@ -37,7 +37,7 @@ package main
 //		err, rec = runOneSession(ctx, ...)             // full fresh session, new netinfo record
 //		if err != nil { continue }                     // charges the next attempt
 //		rp.markActive()                                // session reached state=active
-//		rp.logOK(attempt, sessionID, rec.tunIP, rec.tun6) // logs "reconnect ok attempt=k/n session=… ip=… ip6=…"
+//		rp.logOK(attempt, sessionID, rec.TunIP, rec.tun6) // logs "reconnect ok attempt=k/n session=… ip=… ip6=…"
 //	}
 //
 // With --reconnect 0 — the default — enabled() is false and the engine is never
@@ -56,6 +56,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/deagy/burrow/internal/conf"
 	"github.com/deagy/burrow/pkg/auth"
 	"github.com/deagy/burrow/pkg/packet"
 	"github.com/deagy/burrow/pkg/tunnel"
@@ -76,12 +77,12 @@ const (
 // The pinned refusal messages. They are named constants so the
 // CLI tests pin them verbatim instead of restating them.
 const (
-	// reconnectAuthRequiredMsg is --reconnect on a stdio path that has no
+	// ReconnectAuthRequiredMsg is --reconnect on a stdio path that has no
 	// authenticated session to reconnect.
-	reconnectAuthRequiredMsg = "burrow: --reconnect requires an authenticated session"
-	// reconnectClientOnlyMsg is --reconnect on the listening side (serve, or an
+	ReconnectAuthRequiredMsg = "burrow: --reconnect requires an authenticated session"
+	// ReconnectClientOnlyMsg is --reconnect on the listening side (serve, or an
 	// up server conf): the listener never reconnects, it is reconnected to.
-	reconnectClientOnlyMsg = "burrow: --reconnect requires a client role (dial with auth, or up with a [Server] conf)"
+	ReconnectClientOnlyMsg = "burrow: --reconnect requires a client role (dial with auth, or up with a [Server] conf)"
 	// reconnectConflictFmt is the flag-vs-conf disagreement refusal: the flag
 	// and [Tunnel] Reconnect must be equal, or only one of them present.
 	reconnectConflictFmt = "burrow: --reconnect %d conflicts with [Tunnel] Reconnect %d in %s"
@@ -108,27 +109,27 @@ var reconnectStates = []string{
 // whether the flag was given at all. The "given at all" half is what the
 // authenticated-role rule and the flag-vs-conf reconciliation need, because the
 // value 0 is both the default and a meaningful explicit "off".
-type reconnectFlag struct {
-	budget int
-	set    bool
+type ReconnectFlag struct {
+	Budget int
+	Set    bool
 }
 
 // validate enforces the reconnect rules before any network I/O: the 0..1000
 // bound always applies to a value that was given, an unset flag is accepted on
 // any path (it is today's behavior), a set flag needs a client role, and on a
 // client it needs an authenticated session. role is the runTunnel mode.
-func (r reconnectFlag) validate(role string, auth bool) error {
-	if r.budget < 0 || r.budget > reconnectBudgetMax {
-		return fmt.Errorf("burrow: --reconnect must be 0..%d, got %d", reconnectBudgetMax, r.budget)
+func (r ReconnectFlag) Validate(role string, auth bool) error {
+	if r.Budget < 0 || r.Budget > reconnectBudgetMax {
+		return fmt.Errorf("burrow: --reconnect must be 0..%d, got %d", reconnectBudgetMax, r.Budget)
 	}
-	if !r.set {
+	if !r.Set {
 		return nil
 	}
 	if role == "serve" {
-		return errors.New(reconnectClientOnlyMsg)
+		return errors.New(ReconnectClientOnlyMsg)
 	}
 	if !auth {
-		return errors.New(reconnectAuthRequiredMsg)
+		return errors.New(ReconnectAuthRequiredMsg)
 	}
 	return nil
 }
@@ -139,17 +140,17 @@ func (r reconnectFlag) validate(role string, auth bool) error {
 // same fail-closed stance the conf's Address override takes against the
 // server-assigned address. The conf's own value is already bound-checked by the
 // parser; the flag's is checked here.
-func (r reconnectFlag) resolveUp(path string, shared *tunnelFlags) error {
-	if err := r.validate("dial", true); err != nil {
+func (r ReconnectFlag) ResolveUp(path string, shared *conf.Tunnel) error {
+	if err := r.Validate("dial", true); err != nil {
 		return err
 	}
-	if !r.set {
+	if !r.Set {
 		return nil
 	}
-	if shared.ReconnectSet && shared.Reconnect != r.budget {
-		return fmt.Errorf(reconnectConflictFmt, r.budget, shared.Reconnect, path)
+	if shared.ReconnectSet && shared.Reconnect != r.Budget {
+		return fmt.Errorf(reconnectConflictFmt, r.Budget, shared.Reconnect, path)
 	}
-	shared.Reconnect = r.budget
+	shared.Reconnect = r.Budget
 	shared.ReconnectSet = true
 	return nil
 }
@@ -160,9 +161,9 @@ func (r reconnectFlag) resolveUp(path string, shared *tunnelFlags) error {
 //
 // It is not safe for concurrent use: one session loop owns one policy, exactly
 // like the client lifecycle it sits beside.
-type reconnectPolicy struct {
+type ReconnectPolicy struct {
 	budget int
-	log    io.Writer
+	Log    io.Writer
 
 	// jitter draws the full-jitter delay in [0, max]. Injected by tests for a
 	// deterministic schedule; production uses cryptoJitter.
@@ -180,12 +181,12 @@ type reconnectPolicy struct {
 
 // newReconnectPolicy builds the engine for a budget of n (0 = disabled)
 // writing its lines to log.
-func newReconnectPolicy(n int, log io.Writer) *reconnectPolicy {
-	return &reconnectPolicy{budget: n, log: log, jitter: cryptoJitter, now: time.Now}
+func NewReconnectPolicy(n int, Log io.Writer) *ReconnectPolicy {
+	return &ReconnectPolicy{budget: n, Log: Log, jitter: cryptoJitter, now: time.Now}
 }
 
 // withJitter replaces the jitter drawer (test seam) and returns the policy.
-func (p *reconnectPolicy) withJitter(f func(max time.Duration) time.Duration) *reconnectPolicy {
+func (p *ReconnectPolicy) withJitter(f func(max time.Duration) time.Duration) *ReconnectPolicy {
 	if f != nil {
 		p.jitter = f
 	}
@@ -193,7 +194,7 @@ func (p *reconnectPolicy) withJitter(f func(max time.Duration) time.Duration) *r
 }
 
 // withClock replaces the clock (test seam) and returns the policy.
-func (p *reconnectPolicy) withClock(f func() time.Time) *reconnectPolicy {
+func (p *ReconnectPolicy) withClock(f func() time.Time) *ReconnectPolicy {
 	if f != nil {
 		p.now = f
 	}
@@ -202,11 +203,11 @@ func (p *reconnectPolicy) withClock(f func() time.Time) *reconnectPolicy {
 
 // enabled reports whether a reconnect budget was asked for. A disabled engine
 // is consulted nowhere: --reconnect 0 reproduces today's behavior exactly.
-func (p *reconnectPolicy) enabled() bool { return p != nil && p.budget > 0 }
+func (p *ReconnectPolicy) Enabled() bool { return p != nil && p.budget > 0 }
 
 // failures reports the consecutive failed attempts charged so far (a test and
 // log-verbosity seam for the wiring lane).
-func (p *reconnectPolicy) failures() int {
+func (p *ReconnectPolicy) failures() int {
 	if p == nil {
 		return 0
 	}
@@ -252,8 +253,8 @@ func cryptoJitter(max time.Duration) time.Duration {
 // pinned attempt line. ok=false means the budget is already spent (the caller
 // then logs the exhausted line and exits 1 with its last failure); attempt is
 // then budget+1, the attempt that will not be made.
-func (p *reconnectPolicy) nextBackoff(state string) (delay time.Duration, attempt int, ok bool) {
-	if !p.enabled() {
+func (p *ReconnectPolicy) nextBackoff(state string) (delay time.Duration, attempt int, ok bool) {
+	if !p.Enabled() {
 		return 0, 0, false
 	}
 	attempt = p.attempts + 1
@@ -273,7 +274,7 @@ func (p *reconnectPolicy) nextBackoff(state string) (delay time.Duration, attemp
 	}
 	delay = delay.Truncate(time.Millisecond)
 
-	_, _ = fmt.Fprintf(p.log, "reconnect attempt=%d/%d in=%s reason=%s\n",
+	_, _ = fmt.Fprintf(p.Log, "reconnect attempt=%d/%d in=%s reason=%s\n",
 		attempt, p.budget, formatReconnectDelay(delay), state)
 	return delay, attempt, true
 }
@@ -282,11 +283,11 @@ func (p *reconnectPolicy) nextBackoff(state string) (delay time.Duration, attemp
 // session sessionID and consumed a fresh netinfo record (ip/ip6 are that
 // record's addresses; an absent v6 renders none, exactly like the netinfo
 // line's own convention).
-func (p *reconnectPolicy) logOK(attempt int, sessionID string, ip, ip6 netip.Addr) {
-	if !p.enabled() || p.log == nil {
+func (p *ReconnectPolicy) logOK(attempt int, sessionID string, ip, ip6 netip.Addr) {
+	if !p.Enabled() || p.Log == nil {
 		return
 	}
-	_, _ = fmt.Fprintf(p.log, "reconnect ok attempt=%d/%d session=%s ip=%s ip6=%s\n",
+	_, _ = fmt.Fprintf(p.Log, "reconnect ok attempt=%d/%d session=%s ip=%s ip6=%s\n",
 		attempt, p.budget, sessionID, reconnectIPField(ip), reconnectIPField(ip6))
 }
 
@@ -294,17 +295,17 @@ func (p *reconnectPolicy) logOK(attempt int, sessionID string, ip, ip6 netip.Add
 // given state. The caller owns the exit: n consecutive attempts failed, so the
 // process exits 1 carrying that last failure, same shape as today's terminal
 // failure.
-func (p *reconnectPolicy) logExhausted(state string) {
-	if !p.enabled() || p.log == nil {
+func (p *ReconnectPolicy) logExhausted(state string) {
+	if !p.Enabled() || p.Log == nil {
 		return
 	}
-	_, _ = fmt.Fprintf(p.log, "reconnect exhausted attempts=%d last=%s\n", p.budget, state)
+	_, _ = fmt.Fprintf(p.Log, "reconnect exhausted attempts=%d last=%s\n", p.budget, state)
 }
 
 // markActive records that the current session reached the active state, which
 // starts the 600 s survival window. It is idempotent within a session: a
 // repeated call keeps the original window.
-func (p *reconnectPolicy) markActive() {
+func (p *ReconnectPolicy) markActive() {
 	if p == nil || !p.activeSince.IsZero() {
 		return
 	}
@@ -316,7 +317,7 @@ func (p *reconnectPolicy) markActive() {
 // that reached the active state and stayed there for at least 600 s clears it
 // (the survival rule); a shorter session, or one that never got to active, leaves the
 // counter alone so a blip loop still burns its budget.
-func (p *reconnectPolicy) sessionEnded() (reset bool) {
+func (p *ReconnectPolicy) sessionEnded() (reset bool) {
 	if p == nil {
 		return false
 	}
@@ -366,23 +367,23 @@ func reconnectIPField(a netip.Addr) string {
 // every pre-existing message stays byte-identical when --reconnect is off —
 // re-wording an error to make it classifiable would have broken the exit/log
 // pins the no-engine-by-default contract exists to protect.
-type sessionStage int
+type SessionStage int
 
 const (
 	// stageLocal is a config/validation failure before the socket opens, or a
 	// conf-vs-record disagreement, or a device/command/hook failure: an
 	// operator fix is required, so it is terminal (exit 1, zero attempts).
-	stageLocal sessionStage = iota
+	StageLocal SessionStage = iota
 	// stageDial is the raw dial or the tunnel handshake: connect-failed.
-	stageDial
+	StageDial
 	// stageAuth is the v2 exchange: a pinned-identity mismatch is terminal,
 	// anything else the server did to the exchange burns an attempt.
-	stageAuth
+	StageAuth
 	// stageRecord is the network-info record read/decode: connect-failed.
-	stageRecord
+	StageRecord
 	// stageSession is an established session that then ended: the lifecycle
 	// reason, a truncation, or a transport error decides the state.
-	stageSession
+	StageSession
 )
 
 // errStdoutWrite marks a failure of the process's own stdout as a local,
@@ -395,7 +396,7 @@ const (
 var errStdoutWrite = errors.New("burrow: stdout write failed")
 
 // wrapStdoutCopyErr marks a raw io.Copy(stdout, …) error with errStdoutWrite.
-func wrapStdoutCopyErr(err error) error {
+func WrapStdoutCopyErr(err error) error {
 	if err == nil || errors.Is(err, io.EOF) {
 		return err
 	}
@@ -411,20 +412,20 @@ func wrapStdoutCopyErr(err error) error {
 // sessionOutcome is one session's end, in the terms the trigger table reads. The
 // three authenticated client paths build one per session; err is exactly the
 // error that path returns today, so a disabled engine returns it unchanged.
-type sessionOutcome struct {
+type SessionOutcome struct {
 	// err is the session's end error: nil for a clean end (an authenticated EOF
 	// frame, or our own teardown), non-nil for every failure end.
-	err error
+	Err error
 	// reason is the client lifecycle's own recorded end reason
 	// (clientLifecycle.Reason): "rekey-failed", "liveness-timeout", empty when
 	// the lifecycle did not end the session.
-	reason string
+	Reason string
 	// signal reports the caller's (process) context was cancelled — an operator
 	// SIGINT/SIGTERM. A lifecycle death cancels only the session context, so it
 	// never sets this.
-	signal bool
+	Signal bool
 	// stage is where the session ended.
-	stage sessionStage
+	Stage SessionStage
 }
 
 // isReconnectState reports whether a recorded lifecycle reason is a state the
@@ -442,46 +443,46 @@ func isReconnectState(state string) bool {
 
 // reconnectEnd applies the trigger table to one session end. It
 // returns the pinned <state> name and whether the end is reconnectable;
-// retry=false is terminal, and the caller exits with o.err (nil ⇒ exit 0).
-func reconnectEnd(o sessionOutcome) (state string, retry bool) {
+// retry=false is terminal, and the caller exits with o.Err (nil ⇒ exit 0).
+func reconnectEnd(o SessionOutcome) (state string, retry bool) {
 	// Row: operator signal ⇒ exit 0. The reconnect contract is explicit that a
 	// reconnect-enabled process exits 0 exactly when the last session ended
 	// clean or a signal stopped it, so a signal outranks a failure recorded in
 	// the same end: the operator asked for this process to stop, and the budget
 	// is not the reason it did.
-	if o.signal {
+	if o.Signal {
 		return "", false
 	}
 	// Row: clean authenticated EOF (the server closed the session) ⇒ exit 0. A
 	// clean close is an instruction, not a failure.
-	if o.err == nil {
+	if o.Err == nil {
 		return "", false
 	}
 	// Row: local config/validation error ⇒ exit 1. Retrying a bad identity file,
 	// a conf address the server did not assign, or a refused ip command cannot
 	// produce a different answer.
-	if o.stage == stageLocal {
+	if o.Stage == StageLocal {
 		return "", false
 	}
 	// Rows: state=rekey-failed and state=liveness-timeout. These are ends the
 	// client's own lifecycle recorded and reported; recovery is a fresh session
 	// (ruled: no in-session rekey retry).
-	if o.reason != "" {
-		if !isReconnectState(o.reason) {
+	if o.Reason != "" {
+		if !isReconnectState(o.Reason) {
 			return "", false
 		}
-		return o.reason, true
+		return o.Reason, true
 	}
 	// Row: pinned server identity mismatch ⇒ terminal, fail closed.
 	// Row: auth rejected by the server ⇒ burns an attempt, logs the refusal.
 	// Both ride the ErrServerIdentity sentinel (auth's proof errors are one
 	// family); the two transient shapes are separated by their own sentinels,
 	// not by prose, so a wording change cannot silently reclassify them.
-	if errors.Is(o.err, auth.ErrServerIdentity) {
+	if errors.Is(o.Err, auth.ErrServerIdentity) {
 		switch {
-		case errors.Is(o.err, auth.ErrProofRefused):
+		case errors.Is(o.Err, auth.ErrProofRefused):
 			return "rejected", true
-		case errors.Is(o.err, auth.ErrProofTruncated):
+		case errors.Is(o.Err, auth.ErrProofTruncated):
 			return "connect-failed", true
 		default:
 			return "", false
@@ -491,14 +492,14 @@ func reconnectEnd(o sessionOutcome) (state string, retry bool) {
 	// classifier's truncation sentinel is the peer-died-without-an-EOF-frame
 	// shape, checked before any transport-error fallback exactly as the
 	// classifier itself orders them.
-	if errors.Is(o.err, tunnel.ErrTruncated) {
+	if errors.Is(o.Err, tunnel.ErrTruncated) {
 		return "truncated", true
 	}
 	// The exchange dying mid-flight on a clean stream end is the server hanging
 	// up on us: a refusal, per the row above. Other exchange failures (a deadline
 	// or a protocol error) are dial-level transport failures.
-	if o.stage == stageAuth {
-		if errors.Is(o.err, io.EOF) || errors.Is(o.err, io.ErrUnexpectedEOF) || errors.Is(o.err, io.ErrClosedPipe) {
+	if o.Stage == StageAuth {
+		if errors.Is(o.Err, io.EOF) || errors.Is(o.Err, io.ErrUnexpectedEOF) || errors.Is(o.Err, io.ErrClosedPipe) {
 			return "rejected", true
 		}
 		return "connect-failed", true
@@ -506,7 +507,7 @@ func reconnectEnd(o sessionOutcome) (state string, retry bool) {
 	// Rows: dial-timeout / connection refused (including the FIRST dial, so an
 	// `up` started before its server works), a failed tunnel handshake, and a
 	// record that never arrived or did not decode.
-	if o.stage == stageDial || o.stage == stageRecord {
+	if o.Stage == StageDial || o.Stage == StageRecord {
 		return "connect-failed", true
 	}
 	// Row: this side's own packet device died while the session lived (its read
@@ -514,7 +515,7 @@ func reconnectEnd(o sessionOutcome) (state string, retry bool) {
 	// peer's doing, so calling it truncated pointed the operator at the wrong
 	// machine; it is reconnectable because the interface a different process
 	// owns can come back between attempts, and each attempt opens its own device.
-	if errors.Is(o.err, packet.ErrDeviceFailure) {
+	if errors.Is(o.Err, packet.ErrDeviceFailure) {
 		return "device-failure", true
 	}
 	// Row: a local end this process cannot repair by reconnecting. A
@@ -523,7 +524,7 @@ func reconnectEnd(o sessionOutcome) (state string, retry bool) {
 	// whole budget to fail the same way. Terminal, carrying the whole message
 	// that names which end failed. A transport EPIPE in the chain is NOT this
 	// row: it classifies as truncated (or local-failure), never terminal.
-	if errors.Is(o.err, errStdoutWrite) {
+	if errors.Is(o.Err, errStdoutWrite) {
 		return "", false
 	}
 	// Row: an established session that broke on this side without the transport
@@ -539,11 +540,11 @@ func reconnectEnd(o sessionOutcome) (state string, retry bool) {
 // during the backoff interrupts the wait immediately and the process exits 0
 // (a signal during backoff is a clean local close). The engine never sleeps — this is the only wait in the loop, and
 // it holds no lock and charges nothing, so an interrupted wait costs no attempt.
-func reconnectWait(ctx context.Context, d time.Duration) error {
+func reconnectWait(Ctx context.Context, d time.Duration) error {
 	if d <= 0 {
 		select {
-		case <-ctx.Done():
-			return ctx.Err()
+		case <-Ctx.Done():
+			return Ctx.Err()
 		default:
 			return nil
 		}
@@ -551,8 +552,8 @@ func reconnectWait(ctx context.Context, d time.Duration) error {
 	t := time.NewTimer(d)
 	defer t.Stop()
 	select {
-	case <-ctx.Done():
-		return ctx.Err()
+	case <-Ctx.Done():
+		return Ctx.Err()
 	case <-t.C:
 		return nil
 	}
@@ -564,29 +565,29 @@ func reconnectWait(ctx context.Context, d time.Duration) error {
 //
 // One loop instance belongs to one client process, exactly like the policy it
 // wraps, and is not safe for concurrent use.
-type reconnectLoop struct {
-	ctx context.Context
-	rp  *reconnectPolicy
+type ReconnectLoop struct {
+	Ctx context.Context
+	RP  *ReconnectPolicy
 	// clientID names the refusal line. A path with no client identity passes "",
 	// and then no refusal line is written (the same rule the classifier's
 	// standalone client= line follows).
 	clientID string
 	// log is where the refusal line goes (the same stream the engine writes to).
-	log io.Writer
+	Log io.Writer
 
 	// attempt is the attempt number granted by the last nextBackoff whose
 	// session has not reported itself active yet, and 0 when no reconnect is
 	// outstanding — so the very first session of a run never logs an ok line.
 	attempt int
 	// sessionID is the id the pending reconnect's ok line will carry. Fresh per
-	// attempt, random, and carrying no key material (newSessionID).
+	// attempt, random, and carrying no key material (NewSessionID).
 	sessionID string
 }
 
 // newReconnectLoop builds the driver for one policy. A disabled policy is fine:
 // the loop then runs exactly one session and returns its error.
-func newReconnectLoop(ctx context.Context, rp *reconnectPolicy, clientID string, log io.Writer) *reconnectLoop {
-	return &reconnectLoop{ctx: ctx, rp: rp, clientID: clientID, log: log}
+func NewReconnectLoop(Ctx context.Context, rp *ReconnectPolicy, clientID string, Log io.Writer) *ReconnectLoop {
+	return &ReconnectLoop{Ctx: Ctx, RP: rp, clientID: clientID, Log: Log}
 }
 
 // active is the session body's report that the session reached the active state
@@ -594,12 +595,12 @@ func newReconnectLoop(ctx context.Context, rp *reconnectPolicy, clientID string,
 // 600 s survival window and, when this session is the result of a reconnect,
 // writes the pinned ok line naming the attempt it satisfied and the addresses
 // from the record it just consumed (never one kept from the previous session).
-func (l *reconnectLoop) active(rec netinfoRecord) {
-	l.rp.markActive()
+func (l *ReconnectLoop) Active(rec NetinfoRecord) {
+	l.RP.markActive()
 	if l.attempt == 0 {
 		return
 	}
-	l.rp.logOK(l.attempt, l.sessionID, rec.tunIP, rec.tun6)
+	l.RP.logOK(l.attempt, l.sessionID, rec.TunIP, rec.Tun6)
 	l.attempt = 0
 }
 
@@ -608,16 +609,16 @@ func (l *reconnectLoop) active(rec netinfoRecord) {
 // the process result — today's error, unchanged, whenever the end is terminal or
 // the engine is off. retry=true means the caller must run one more full
 // session.
-func (l *reconnectLoop) afterSession(o sessionOutcome) (retErr error, retry bool) {
+func (l *ReconnectLoop) AfterSession(o SessionOutcome) (retErr error, retry bool) {
 	// The engine's own contract: the survival window closes before the next
 	// delay is computed, so a session that lived long enough clears the counter
 	// the schedule is read from.
-	l.rp.sessionEnded()
+	l.RP.sessionEnded()
 
 	state, reconnectable := reconnectEnd(o)
 	// With the engine off — the default — nothing below runs: one session, its
 	// own error, no new line. This is the no-engine-by-default hinge.
-	if !reconnectable || !l.rp.enabled() {
+	if !reconnectable || !l.RP.Enabled() {
 		// The signal row of the engine contract, applied where it was only
 		// documented before: with the engine on, a signal stops the process
 		// with exit 0 even when the cancellation interrupted a redial attempt
@@ -625,18 +626,18 @@ func (l *reconnectLoop) afterSession(o sessionOutcome) (retErr error, retry bool
 		// re-pinning the endpoint is the observed shape) as this end's error.
 		// A signal outranks a failure recorded in the same end. Without the
 		// engine the session's own error still stands, unchanged.
-		if o.signal && l.rp.enabled() {
+		if o.Signal && l.RP.Enabled() {
 			// A signal that lands with a genuine session error recorded alongside
 			// it must not swallow that error silently: the one line names it and
 			// the process still exits 0 on the sanctioned signal row. Signal-only
 			// stays byte-identical (no line), and an error-only end never reaches
 			// this branch.
-			if o.err != nil {
-				_, _ = fmt.Fprintf(l.log, "up: stopped by signal; last session error: %s\n", flatErr(o.err))
+			if o.Err != nil {
+				_, _ = fmt.Fprintf(l.Log, "up: stopped by signal; last session error: %s\n", flatErr(o.Err))
 			}
 			return nil, false
 		}
-		return o.err, false
+		return o.Err, false
 	}
 
 	// The refusal the server gave is the operator's whole diagnosis for a client
@@ -646,24 +647,24 @@ func (l *reconnectLoop) afterSession(o sessionOutcome) (retErr error, retry bool
 	// prefix, once per refused attempt. flatErr keeps it one line; the common
 	// refusal message carries no key material, and the reconnect-line guard
 	// checks that it stays that way.
-	if state == "rejected" && l.clientID != "" && l.log != nil {
-		_, _ = fmt.Fprintf(l.log, "client=%s state=rejected err=%s\n", l.clientID, flatErr(o.err))
+	if state == "rejected" && l.clientID != "" && l.Log != nil {
+		_, _ = fmt.Fprintf(l.Log, "client=%s state=rejected err=%s\n", l.clientID, flatErr(o.Err))
 	}
 
-	delay, attempt, ok := l.rp.nextBackoff(state)
+	delay, attempt, ok := l.RP.nextBackoff(state)
 	if !ok {
 		// Budget spent: n consecutive attempts failed. Exit 1 carrying this
 		// session's failure, same shape as today's terminal failure.
-		l.rp.logExhausted(state)
-		return o.err, false
+		l.RP.logExhausted(state)
+		return o.Err, false
 	}
-	if err := reconnectWait(l.ctx, delay); err != nil {
+	if err := reconnectWait(l.Ctx, delay); err != nil {
 		// Signal during the backoff: class-3 local close, exit 0, and nothing
 		// more was charged.
 		return nil, false
 	}
 	l.attempt = attempt
-	l.sessionID = newSessionID()
+	l.sessionID = NewSessionID()
 	return nil, true
 }
 
@@ -683,8 +684,8 @@ func (l *reconnectLoop) afterSession(o sessionOutcome) (retErr error, retry bool
 // With the engine OFF the stdio path does not use a relay at all: the
 // forwarder reads stdin directly, byte-identically to every run without
 // the feature. The relay exists only once reconnecting is on.
-type stdioRelay struct {
-	stdin    io.Reader
+type StdioRelay struct {
+	Stdin    io.Reader
 	stderr   io.Writer
 	clientID string
 
@@ -697,8 +698,8 @@ type stdioRelay struct {
 	closed  bool           // relay stopped (process end)
 }
 
-func newStdioRelay(stdin io.Reader, stderr io.Writer, clientID string) *stdioRelay {
-	r := &stdioRelay{stdin: stdin, stderr: stderr, clientID: clientID}
+func NewStdioRelay(Stdin io.Reader, stderr io.Writer, clientID string) *StdioRelay {
+	r := &StdioRelay{Stdin: Stdin, stderr: stderr, clientID: clientID}
 	r.cond = sync.NewCond(&r.mu)
 	go r.loop()
 	return r
@@ -707,7 +708,7 @@ func newStdioRelay(stdin io.Reader, stderr io.Writer, clientID string) *stdioRel
 // attach installs the write end of a new session's stdin pipe. A relay whose
 // stdin already ended closes the pipe at once: the session's forwarder then
 // sees the end of stream exactly when a direct stdin read would have.
-func (r *stdioRelay) attach(w *io.PipeWriter) {
+func (r *StdioRelay) Attach(w *io.PipeWriter) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.closed {
@@ -727,7 +728,7 @@ func (r *stdioRelay) attach(w *io.PipeWriter) {
 // session), and the relay parks until the next session attaches. Only the
 // session that owns w is detached, so a late detach can never cut short a
 // session that has already taken the relay.
-func (r *stdioRelay) detach(w *io.PipeWriter) {
+func (r *StdioRelay) Detach(w *io.PipeWriter) {
 	r.mu.Lock()
 	if r.w == w {
 		r.w = nil
@@ -744,7 +745,7 @@ func (r *stdioRelay) detach(w *io.PipeWriter) {
 // Close stops the relay. Anything still queued can never be delivered again —
 // the process is ending — and the loop counts and names that loss, never
 // silently. Close does not clear the queue: the loop owns the accounting.
-func (r *stdioRelay) Close() {
+func (r *StdioRelay) Close() {
 	r.mu.Lock()
 	if r.closed {
 		r.mu.Unlock()
@@ -775,7 +776,7 @@ func (r *stdioRelay) Close() {
 // backpressure, nothing silently swallowed" — bytes read from stdin are always
 // either in a session's stream, still in the queue for the next one, or counted
 // and named on the log when the process ends before delivery.
-func (r *stdioRelay) loop() {
+func (r *StdioRelay) loop() {
 	buf := make([]byte, 64*1024)
 	for {
 		r.mu.Lock()
@@ -808,7 +809,7 @@ func (r *stdioRelay) loop() {
 			}
 			// Only read stdin while a session stands ready to receive.
 			r.mu.Unlock()
-			n, err := r.stdin.Read(buf)
+			n, err := r.Stdin.Read(buf)
 			r.mu.Lock()
 			if n > 0 {
 				r.queued = append(r.queued, append([]byte(nil), buf[:n]...))
@@ -854,7 +855,7 @@ func (r *stdioRelay) loop() {
 
 // reportLoss names chunks that never reached a session on the client's log
 // (they cannot be delivered any more: the process is ending).
-func (r *stdioRelay) reportLoss(n int) {
+func (r *StdioRelay) reportLoss(n int) {
 	if n > 0 && r.clientID != "" && r.stderr != nil {
 		_, _ = fmt.Fprintf(r.stderr, "client=%s stdin: %d chunks dropped at shutdown\n", r.clientID, n)
 	}

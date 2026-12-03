@@ -1,4 +1,4 @@
-package main
+package runner
 
 // auth_admission.go is the daemon's pre-auth admission budget.
 //
@@ -40,10 +40,10 @@ const handshakeAdmissionFloor = 64
 // turns off its only pre-auth bound (--auth-timeout 0 with --daemon). It is one
 // constant so the CLI validator and the daemon constructor refuse with byte-
 // identical text and a single test pins both.
-const authTimeoutZeroDaemonMsg = "burrow: --daemon requires --auth-timeout > 0: a zero timeout removes the only bound on pre-auth handshakes (stdio serve/dial still allow 0)"
+const AuthTimeoutZeroDaemonMsg = "burrow: --daemon requires --auth-timeout > 0: a zero timeout removes the only bound on pre-auth handshakes (stdio serve/dial still allow 0)"
 
 // handshakeAdmission is a non-blocking counting semaphore of handshake slots.
-type handshakeAdmission struct {
+type HandshakeAdmission struct {
 	sem   chan struct{}
 	limit int
 
@@ -55,12 +55,12 @@ type handshakeAdmission struct {
 // newHandshakeAdmission builds the budget for a daemon with the given
 // maxClients, sized max(2*maxClients, handshakeAdmissionFloor). maxClients of
 // 0 (unlimited registry) yields the floor.
-func newHandshakeAdmission(maxClients int) *handshakeAdmission {
-	limit := 2 * maxClients
+func NewHandshakeAdmission(MaxClients int) *HandshakeAdmission {
+	limit := 2 * MaxClients
 	if limit < handshakeAdmissionFloor {
 		limit = handshakeAdmissionFloor
 	}
-	return &handshakeAdmission{sem: make(chan struct{}, limit), limit: limit}
+	return &HandshakeAdmission{sem: make(chan struct{}, limit), limit: limit}
 }
 
 // acquire takes one handshake slot without blocking. ok is false when the
@@ -70,7 +70,7 @@ func newHandshakeAdmission(maxClients int) *handshakeAdmission {
 // without an admission budget — e.g. a white-box test) reports unlimited and
 // returns a no-op release, so such a runner behaves exactly as it did before
 // the budget existed.
-func (h *handshakeAdmission) acquire() (release func(), ok bool) {
+func (h *HandshakeAdmission) acquire() (release func(), ok bool) {
 	release, ok, _ = h.acquireMeasured()
 	return release, ok
 }
@@ -84,7 +84,7 @@ func (h *handshakeAdmission) acquire() (release func(), ok bool) {
 // separately-adjusted counter could read below or above the limit during
 // turnover — a session admitted between the decision and the log flipped it.
 // len(h.sem) is the semaphore's own truth and cannot leave 0..limit.
-func (h *handshakeAdmission) acquireMeasured() (release func(), ok bool, pending int) {
+func (h *HandshakeAdmission) acquireMeasured() (release func(), ok bool, pending int) {
 	if h == nil {
 		return func() {}, true, 0
 	}
@@ -114,13 +114,13 @@ const refusalLogQueue = 64
 // daemon-services goroutine with the daemon's own lifetime: a blocked sink
 // parks HERE, off every handler's path, instead of parking one handler per
 // refused connection on the shared log writer.
-func drainRefusalLogs(ctx context.Context, r *daemonRunner) {
+func drainRefusalLogs(Ctx context.Context, r *DaemonRunner) {
 	for {
 		select {
-		case <-ctx.Done():
+		case <-Ctx.Done():
 			return
 		case line := <-r.refuseCh:
-			r.logf("%s", line)
+			r.Logf("%s", line)
 		}
 	}
 }
@@ -134,11 +134,11 @@ func drainRefusalLogs(ctx context.Context, r *daemonRunner) {
 // refusing handler — that handler has already closed its socket and returns
 // now. When no queue exists (a hand-built runner) the line is written inline,
 // exactly as before.
-func (r *daemonRunner) logOverloaded(id, remote string, pending int) {
+func (r *DaemonRunner) logOverloaded(id, remote string, pending int) {
 	line := fmt.Sprintf("session=%s remote=%s policy=%s state=rejected overloaded=pre-auth handshake budget pending=%d limit=%d\n",
-		id, remote, r.policy, pending, r.admission.limit)
+		id, remote, r.Policy, pending, r.Admission.limit)
 	if r.refuseCh == nil {
-		r.logf("%s", line)
+		r.Logf("%s", line)
 		return
 	}
 	select {

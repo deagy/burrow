@@ -1,6 +1,6 @@
 //go:build unix
 
-package main
+package runner
 
 import (
 	"bytes"
@@ -28,7 +28,7 @@ func TestHookKilledAsGroupOnTimeout(t *testing.T) {
 	// TERM means the shell survives a TERM and only the group SIGKILL ends it.
 	script := fmt.Sprintf("trap '' TERM; sleep 300 & echo $! > %s; wait", pidFile)
 
-	logw := &lockedWriter{w: &bytes.Buffer{}}
+	logw := NewLockedWriter(&bytes.Buffer{})
 	start := time.Now()
 	err := runHookTimeout(logw, "up", script, "wtun", 500*time.Millisecond)
 	if err == nil || !strings.Contains(err.Error(), "timed out") {
@@ -63,7 +63,7 @@ func TestHookKilledAsGroupOnTimeout(t *testing.T) {
 // hook summary.
 func TestHookOutputGoesThroughWriter(t *testing.T) {
 	var buf bytes.Buffer
-	logw := &lockedWriter{w: &buf}
+	logw := NewLockedWriter(&buf)
 	script := "echo HOOK-STDOUT; echo HOOK-STDERR 1>&2"
 	if err := runHookTimeout(logw, "up", script, "wtun", 5*time.Second); err != nil {
 		t.Fatalf("runHookTimeout: %v", err)

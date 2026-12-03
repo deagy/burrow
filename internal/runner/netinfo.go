@@ -1,4 +1,4 @@
-package main
+package runner
 
 import (
 	"encoding/binary"
@@ -43,6 +43,12 @@ const (
 	netinfoVersion byte = 0x02
 	// netinfoLen is the record width on the wire.
 	netinfoLen = 28
+	// NetinfoLen is the record width on the wire; the CLI and cmd e2e tests
+	// use it to read exactly one record.
+	NetinfoLen = netinfoLen
+	// NetinfoVersion is the only supported record version; the CLI and cmd
+	// e2e tests compare the record's Version field against it.
+	NetinfoVersion = netinfoVersion
 )
 
 // netinfo record errors. The version error carries the offending value; the
@@ -72,30 +78,30 @@ var (
 // assigned IPv6 address; its zero value means v6 is off for this client. The
 // decoder accepts any non-zero tun6 as-is — semantic address checks (loopback,
 // link-local, multicast, uniqueness) live in the key ring and conf parsers.
-type netinfoRecord struct {
-	version  byte
-	tunIP    netip.Addr
-	prefix   int
-	mtu      int
-	tun6     netip.Addr
-	prefix6  int
-	reserved int
+type NetinfoRecord struct {
+	Version  byte
+	TunIP    netip.Addr
+	Prefix   int
+	Mtu      int
+	Tun6     netip.Addr
+	Prefix6  int
+	Reserved int
 }
 
 // encodeNetinfo serialises rec to its exact 28-byte wire form.
-func encodeNetinfo(rec netinfoRecord) []byte {
+func encodeNetinfo(rec NetinfoRecord) []byte {
 	var buf [netinfoLen]byte
-	buf[0] = rec.version
-	octets := rec.tunIP.As4()
+	buf[0] = rec.Version
+	octets := rec.TunIP.As4()
 	copy(buf[1:5], octets[:])
-	buf[5] = byte(rec.prefix)
-	binary.BigEndian.PutUint16(buf[6:8], uint16(rec.mtu))
-	six := rec.tun6.As16()
+	buf[5] = byte(rec.Prefix)
+	binary.BigEndian.PutUint16(buf[6:8], uint16(rec.Mtu))
+	six := rec.Tun6.As16()
 	copy(buf[8:24], six[:])
-	buf[24] = byte(rec.prefix6)
-	buf[25] = byte(rec.reserved >> 16)
-	buf[26] = byte(rec.reserved >> 8)
-	buf[27] = byte(rec.reserved)
+	buf[24] = byte(rec.Prefix6)
+	buf[25] = byte(rec.Reserved >> 16)
+	buf[26] = byte(rec.Reserved >> 8)
+	buf[27] = byte(rec.Reserved)
 	return buf[:]
 }
 
@@ -110,61 +116,61 @@ func encodeNetinfo(rec netinfoRecord) []byte {
 // partial v2 record then EOF is a truncated-frame error; any other read error
 // is surfaced as-is. Validation order: version (pre-width), reserved,
 // prefix, prefix6 range, prefix6-without-assignment, mtu, tun_ip.
-func decodeNetinfo(r io.Reader) (netinfoRecord, error) {
+func DecodeNetinfo(r io.Reader) (NetinfoRecord, error) {
 	var buf [netinfoLen]byte
 	if _, err := io.ReadFull(r, buf[:1]); err != nil {
 		if errors.Is(err, io.EOF) {
-			return netinfoRecord{}, fmt.Errorf("%w", errNetinfoClosed)
+			return NetinfoRecord{}, fmt.Errorf("%w", errNetinfoClosed)
 		}
-		return netinfoRecord{}, fmt.Errorf("netinfo: read record: %w", err)
+		return NetinfoRecord{}, fmt.Errorf("netinfo: read record: %w", err)
 	}
-	rec := netinfoRecord{version: buf[0]}
-	if rec.version != netinfoVersion {
-		return netinfoRecord{}, fmt.Errorf("netinfo: unsupported version %d", rec.version)
+	rec := NetinfoRecord{Version: buf[0]}
+	if rec.Version != netinfoVersion {
+		return NetinfoRecord{}, fmt.Errorf("netinfo: unsupported version %d", rec.Version)
 	}
 	n, err := io.ReadFull(r, buf[1:])
 	if err != nil {
 		switch {
 		case errors.Is(err, io.ErrUnexpectedEOF), errors.Is(err, io.EOF):
-			return netinfoRecord{}, fmt.Errorf("netinfo: truncated record (got %d of %d bytes)", n+1, netinfoLen)
+			return NetinfoRecord{}, fmt.Errorf("netinfo: truncated record (got %d of %d bytes)", n+1, netinfoLen)
 		default:
-			return netinfoRecord{}, fmt.Errorf("netinfo: read record: %w", err)
+			return NetinfoRecord{}, fmt.Errorf("netinfo: read record: %w", err)
 		}
 	}
-	rec.tunIP = netip.AddrFrom4([4]byte{buf[1], buf[2], buf[3], buf[4]})
-	rec.prefix = int(buf[5])
-	rec.mtu = int(binary.BigEndian.Uint16(buf[6:8]))
+	rec.TunIP = netip.AddrFrom4([4]byte{buf[1], buf[2], buf[3], buf[4]})
+	rec.Prefix = int(buf[5])
+	rec.Mtu = int(binary.BigEndian.Uint16(buf[6:8]))
 	var sixBytes [16]byte
 	copy(sixBytes[:], buf[8:24])
 	if six := netip.AddrFrom16(sixBytes); !six.IsUnspecified() {
-		rec.tun6 = six
+		rec.Tun6 = six
 	}
-	rec.prefix6 = int(buf[24])
-	rec.reserved = int(buf[25])<<16 | int(buf[26])<<8 | int(buf[27])
+	rec.Prefix6 = int(buf[24])
+	rec.Reserved = int(buf[25])<<16 | int(buf[26])<<8 | int(buf[27])
 
-	if rec.reserved != 0 {
-		return netinfoRecord{}, fmt.Errorf("%w: got %d", errNetinfoReserved, rec.reserved)
+	if rec.Reserved != 0 {
+		return NetinfoRecord{}, fmt.Errorf("%w: got %d", errNetinfoReserved, rec.Reserved)
 	}
-	if rec.prefix > 32 {
-		return netinfoRecord{}, fmt.Errorf("%w: %d", errNetinfoPrefix, rec.prefix)
+	if rec.Prefix > 32 {
+		return NetinfoRecord{}, fmt.Errorf("%w: %d", errNetinfoPrefix, rec.Prefix)
 	}
-	if rec.prefix6 > 128 {
-		return netinfoRecord{}, fmt.Errorf("%w: %d", errNetinfoPrefix6, rec.prefix6)
+	if rec.Prefix6 > 128 {
+		return NetinfoRecord{}, fmt.Errorf("%w: %d", errNetinfoPrefix6, rec.Prefix6)
 	}
-	if rec.prefix6 > 0 && !rec.tun6.IsValid() {
-		return netinfoRecord{}, fmt.Errorf("%w", errNetinfoPrefix6NoIP)
+	if rec.Prefix6 > 0 && !rec.Tun6.IsValid() {
+		return NetinfoRecord{}, fmt.Errorf("%w", errNetinfoPrefix6NoIP)
 	}
-	if rec.mtu < 1 || rec.mtu > 65535 {
-		return netinfoRecord{}, fmt.Errorf("%w: %d", errNetinfoMTU, rec.mtu)
+	if rec.Mtu < 1 || rec.Mtu > 65535 {
+		return NetinfoRecord{}, fmt.Errorf("%w: %d", errNetinfoMTU, rec.Mtu)
 	}
-	if a := rec.tunIP.Unmap(); !a.IsValid() || !a.Is4() ||
+	if a := rec.TunIP.Unmap(); !a.IsValid() || !a.Is4() ||
 		a.Compare(netip.IPv4Unspecified()) == 0 || a.Compare(netip.AddrFrom4([4]byte{255, 255, 255, 255})) == 0 {
-		return netinfoRecord{}, fmt.Errorf("%w: %v", errNetinfoIP, rec.tunIP)
+		return NetinfoRecord{}, fmt.Errorf("%w: %v", errNetinfoIP, rec.TunIP)
 	}
 	return rec, nil
 }
 
-// writeNetinfoRecord writes the record for one session as a single sealed data
+// WriteNetinfoRecord writes the record for one session as a single sealed data
 // frame on c: version 0x02, the assigned v4 and v6 addresses (ip6 zero means
 // v6 off), the flag-path/server prefixes, and the effective MTU. It is the
 // server's first downlink write, before the session is activated so no
@@ -175,11 +181,11 @@ func decodeNetinfo(r io.Reader) (netinfoRecord, error) {
 // advertising 1420). The daemon's packet-mode startup pre-binds the same
 // bound; this guard makes the record itself the last line of defence for
 // every caller, including the conf path.
-func writeNetinfoRecord(c *tunnel.Conn, ip, ip6 netip.Addr, prefix, prefix6, mtu int) error {
-	if mtu < 1 || mtu > 65535 {
-		return fmt.Errorf("%w: %d", errNetinfoMTU, mtu)
+func WriteNetinfoRecord(c *tunnel.Conn, ip, ip6 netip.Addr, Prefix, Prefix6, Mtu int) error {
+	if Mtu < 1 || Mtu > 65535 {
+		return fmt.Errorf("%w: %d", errNetinfoMTU, Mtu)
 	}
-	rec := netinfoRecord{version: netinfoVersion, tunIP: ip, tun6: ip6, prefix: prefix, prefix6: prefix6, mtu: mtu, reserved: 0}
+	rec := NetinfoRecord{Version: netinfoVersion, TunIP: ip, Tun6: ip6, Prefix: Prefix, Prefix6: Prefix6, Mtu: Mtu, Reserved: 0}
 	_, err := c.Write(encodeNetinfo(rec))
 	return err
 }

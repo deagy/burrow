@@ -329,10 +329,10 @@ func normalizeStatusDocument(raw []byte) string {
 // unregistered session left out, and the null keyring case.
 func TestStatusDocumentGolden(t *testing.T) {
 	now := time.Now()
-	runner := &daemonRunner{
-		registry:  daemon.NewRegistry(64),
-		policy:    "aesgcm",
-		startedAt: now.Add(-time.Hour - 7*time.Minute),
+	r := &daemonRunner{
+		Registry:  daemon.NewRegistry(64),
+		Policy:    "aesgcm",
+		StartedAt: now.Add(-time.Hour - 7*time.Minute),
 	}
 
 	// Added out of order on purpose: the document must sort by startedAt.
@@ -350,7 +350,7 @@ func TestStatusDocumentGolden(t *testing.T) {
 		{id: "s4", client: "carol", remote: "203.0.113.8:44100", auth: "mlkem-1024", state: daemon.StateDraining, start: now.Add(-3 * time.Minute)},
 	}
 	for _, a := range added {
-		if err := runner.registry.Add(&daemon.Session{
+		if err := r.Registry.Add(&daemon.Session{
 			ID: a.id, RemoteAddr: a.remote, Policy: "aesgcm", ClientID: a.client,
 			AuthMethod: a.auth, StartedAt: a.start, State: a.state,
 		}); err != nil {
@@ -358,17 +358,17 @@ func TestStatusDocumentGolden(t *testing.T) {
 		}
 	}
 	packetStats := func() packet.Stats { return packet.Stats{Sent: 120, Recv: 98, Dropped: 2} }
-	runner.trackSession("s3", "packets", packetStats, func() int { return 1 })
-	runner.trackSession("s4", "packets", func() packet.Stats { return packet.Stats{Sent: 1, Recv: 0, Dropped: 1} }, func() int { return 0 })
-	runner.trackSession("s2", "stdio", nil, nil)
-	runner.trackSession("s1", "stdio", nil, nil)
+	r.TrackSession("s3", "packets", packetStats, func() int { return 1 })
+	r.TrackSession("s4", "packets", func() packet.Stats { return packet.Stats{Sent: 1, Recv: 0, Dropped: 1} }, func() int { return 0 })
+	r.TrackSession("s2", "stdio", nil, nil)
+	r.TrackSession("s1", "stdio", nil, nil)
 	// Tracked but not (or no longer) in the registry: never a row.
-	runner.trackSession("gone", "stdio", nil, nil)
+	r.TrackSession("gone", "stdio", nil, nil)
 
 	meta := statusMeta{
-		listening:   "127.0.0.1:20601",
-		fingerprint: strings.Repeat("ef", 48),
-		maxClients:  64,
+		Listening:   "127.0.0.1:20601",
+		Fingerprint: strings.Repeat("ef", 48),
+		MaxClients:  64,
 	}
 
 	// The keyring block reports the path, the client count, and the hash of the
@@ -382,9 +382,9 @@ func TestStatusDocumentGolden(t *testing.T) {
 	if err != nil {
 		t.Fatalf("load key ring: %v", err)
 	}
-	runner.keyRing = newKeyRingHolder(ring, clients, ringSHA)
+	r.KeyRing = newKeyRingHolder(ring, clients, ringSHA)
 
-	raw, err := json.Marshal(runner.buildStatusSnapshot(meta))
+	raw, err := json.Marshal(r.BuildStatusSnapshot(meta))
 	if err != nil {
 		t.Fatalf("encode snapshot: %v", err)
 	}
@@ -427,12 +427,12 @@ func TestStatusDocumentGolden(t *testing.T) {
 
 	t.Run("no ring reports a null keyring and empty sessions", func(t *testing.T) {
 		bare := &daemonRunner{
-			registry:  daemon.NewRegistry(0),
-			policy:    "plain",
-			startedAt: now,
+			Registry:  daemon.NewRegistry(0),
+			Policy:    "plain",
+			StartedAt: now,
 		}
-		bareMeta := statusMeta{listening: "127.0.0.1:20602", maxClients: 0}
-		braw, err := json.Marshal(bare.buildStatusSnapshot(bareMeta))
+		bareMeta := statusMeta{Listening: "127.0.0.1:20602", MaxClients: 0}
+		braw, err := json.Marshal(bare.BuildStatusSnapshot(bareMeta))
 		if err != nil {
 			t.Fatalf("encode snapshot: %v", err)
 		}

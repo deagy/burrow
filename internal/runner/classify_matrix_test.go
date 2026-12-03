@@ -1,6 +1,6 @@
 //go:build unix
 
-package main
+package runner
 
 import (
 	"context"
@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"os"
 	"os/exec"
@@ -152,7 +153,7 @@ func TestSessionEndClassificationMatrix(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			stderr := &safeBuffer{}
-			end := clientSessionEnd("alice", "", tc.ctxErr, tc.ferr, stderr)
+			end := ClientSessionEnd("alice", "", tc.ctxErr, tc.ferr, stderr)
 
 			// 1. The exit class: nil ⇒ 0, non-nil ⇒ non-zero.
 			if tc.wantErr && end == nil {
@@ -175,7 +176,7 @@ func TestSessionEndClassificationMatrix(t *testing.T) {
 				}
 			}
 			// 4. The reconnect trigger table's verdict on the same end.
-			reason, retry := reconnectEnd(sessionOutcome{err: end, stage: stageSession})
+			reason, retry := reconnectEnd(SessionOutcome{Err: end, Stage: StageSession})
 			if reason != tc.wantReason || retry != tc.wantRetry {
 				t.Errorf("reconnectEnd = (%q, %v), want (%q, %v)", reason, retry, tc.wantReason, tc.wantRetry)
 			}
@@ -196,11 +197,11 @@ func TestServerPlaneWriteDeathExitClass(t *testing.T) {
 		t.Run(death.Error(), func(t *testing.T) {
 			cancelled := make(chan struct{})
 			logged := &safeBuffer{}
-			pw := newPlaneWatch(func() { close(cancelled) }, func(format string, args ...any) {
+			pw := NewPlaneWatch(func() { close(cancelled) }, func(format string, args ...any) {
 				_, _ = fmt.Fprintf(logged, format, args...)
 			})
-			pw.onPlaneDeath(death)
-			pw.onPlaneDeath(death) // the same dead device seen from another session
+			pw.OnPlaneDeath(death)
+			pw.OnPlaneDeath(death) // the same dead device seen from another session
 
 			want := fmt.Sprintf("state=server-plane-stopped err=%v\n", death)
 			if got := logged.String(); got != want {
@@ -211,7 +212,7 @@ func TestServerPlaneWriteDeathExitClass(t *testing.T) {
 			default:
 				t.Fatal("plane death did not cancel the daemon context")
 			}
-			if err := pw.err(); !errors.Is(err, death) {
+			if err := pw.Err(); !errors.Is(err, death) {
 				t.Errorf("daemon exit cause = %v, want %v (non-zero exit)", err, death)
 			}
 		})
@@ -408,13 +409,59 @@ func TestWriteSideDeathMatrixRowsBuiltFromRealProducers(t *testing.T) {
 		t.Fatalf("send-side death = %v, want ErrTruncated (a real Conn.Write on a reset socket)", err)
 	}
 	stderr := &safeBuffer{}
-	end := clientSessionEnd("alice", "", nil, err, stderr)
+	end := ClientSessionEnd("alice", "", nil, err, stderr)
 	if got := stderr.String(); got != "client=alice state=truncated\n" {
 		t.Errorf("state line = %q, want the truncation line", got)
 	}
 	// The exit-class verdict must match the read-side shape: truncated => retried.
-	reason, retry := reconnectEnd(sessionOutcome{err: end, stage: stageSession})
+	reason, retry := reconnectEnd(SessionOutcome{Err: end, Stage: StageSession})
 	if reason != "truncated" || !retry {
 		t.Errorf("reconnectEnd = (%q, %v), want (truncated, true)", reason, retry)
+	}
+}
+
+// tunGateAction classifies a failed tun.Open: skip when the environment
+// cannot host the device, fail when it should have been able to.
+func tunGateAction(err error, root bool) string {
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		return "skip"
+	case errors.Is(err, syscall.EPERM), errors.Is(err, syscall.EACCES):
+		if root {
+			return "fail"
+		}
+		return "skip"
+	default:
+		return "fail"
+	}
+}
+
+const rootAxisEnv = "BURROW_REQUIRE_ROOT"
+
+// requireRootRequested reports whether the process was asked to fail closed
+// on the root axis.
+func requireRootRequested() bool { return os.Getenv(rootAxisEnv) == "1" }
+
+// rootAxisAction is tunGateAction with the root-axis override applied.
+func rootAxisAction(err error, root, requireRoot bool) string {
+	if action := tunGateAction(err, root); action == "skip" && requireRoot {
+		return "fail"
+	} else {
+		return action
+	}
+}
+
+// skipOrFatalOnOpenFailure applies tunGateAction to a failed tun.Open.
+func skipOrFatalOnOpenFailure(t *testing.T, what string, err error) {
+	t.Helper()
+	reason := fmt.Sprintf("%s: %v", what, err)
+	switch rootAxisAction(err, os.Geteuid() == 0, requireRootRequested()) {
+	case "skip":
+		t.Skipf("TUN device unavailable here: %s", reason)
+	case "fail":
+		if requireRootRequested() {
+			t.Fatalf("%s=1 but the root axis could not run: %s", rootAxisEnv, reason)
+		}
+		t.Fatalf("TUN device expected but unavailable: %s", reason)
 	}
 }

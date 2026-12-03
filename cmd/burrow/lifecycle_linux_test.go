@@ -54,10 +54,38 @@ import (
 	"github.com/deagy/burrow/pkg/tunnel"
 )
 
+// readWithin reads from r, failing the test if nothing arrives within d. The
+// read runs on its own goroutine so a parked read fails the gate instead of
+// hanging the test.
+func readWithin(t *testing.T, r io.Reader, d time.Duration, what string) string {
+	t.Helper()
+	type res struct {
+		s string
+	}
+	ch := make(chan res, 1)
+	go func() {
+		buf := make([]byte, 4096)
+		n, err := r.Read(buf)
+		if n == 0 && err != nil {
+			ch <- res{fmt.Sprintf("err:%v", err)}
+			return
+		}
+		ch <- res{string(buf[:n])}
+	}()
+	select {
+	case got := <-ch:
+		return got.s
+	case <-time.After(d):
+		t.Fatalf("timed out after %s waiting to read %s", d, what)
+		return ""
+	}
+}
+
 // dialAuthConnRaw runs the auth exchange and the tunnel handshake and returns
 // BOTH the session Conn and its raw socket, so a test can end the session the
 // way a vanished host does — the descriptor dies, no authenticated EOF frame —
 // which the tunnel.Conn Close cannot express.
+
 func dialAuthConnRaw(t *testing.T, ctx context.Context, addr string, id testIdentity) (*tunnel.Conn, net.Conn) {
 	t.Helper()
 	deadline := time.Now().Add(5 * time.Second)

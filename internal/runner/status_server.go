@@ -1,0 +1,513 @@
+package runner
+
+// status_server.go is the daemon's operability surface: the daemon's Unix
+// status control socket and the status document it answers with. The `burrow status`
+// client stays in cmd/burrow.
+//
+// The protocol is one-shot and request-free: the daemon binds a Unix stream
+// socket, every connection receives exactly one newline-terminated JSON
+// document, then EOF. Nothing on the socket mutates the daemon, so a status
+// client cannot disturb a running session; the write deadline and the silent
+// drop of a failed write keep a stalled or curious reader from becoming a
+// daemon event.
+//
+// The document joins the frozen daemon.Registry (identity, state, timing) with
+// the runner-local live-session tracker (plane, packet counters, rekey epoch),
+// which is why the join and the tracker live here rather than in daemon.
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"net"
+	"os"
+	"sort"
+	"sync"
+	"time"
+
+	"github.com/deagy/burrow/pkg/auth"
+	"github.com/deagy/burrow/pkg/packet"
+)
+
+const (
+	// StatusVersion is the status document schema version.
+	StatusVersion = 1
+	// StatusSocketPathMax is Linux's sun_path limit: a Unix socket address
+	// longer than this cannot be bound, and the raw syscall message is not
+	// something an operator should have to decode.
+	StatusSocketPathMax = 108
+	// StatusWriteDeadline bounds one status response write.
+	StatusWriteDeadline = 5 * time.Second
+	// StatusResponseMax caps what `burrow status` reads from a socket: a
+	// daemon that never closes must not pin the client's memory.
+	StatusResponseMax = 4 << 20
+)
+
+// StatusKeyRing is the key-ring block of the status document: the path the
+// daemon loaded from, how many clients it holds, and the sha256 hex of the
+// exact bytes it accepted. It is null in the document when no ring is
+// configured.
+type StatusKeyRing struct {
+	Path    string `json:"path"`
+	Clients int    `json:"clients"`
+	SHA256  string `json:"sha256"`
+}
+
+// StatusSession is one session row. sent/recv/dropped are pointers so a stdio
+// row omits the keys entirely: an stdio session has no packet counters, and
+// omitting beats zero-filling.
+type StatusSession struct {
+	ID         string `json:"id"`
+	Client     string `json:"client"`
+	Remote     string `json:"remote"`
+	Plane      string `json:"plane"`
+	Policy     string `json:"policy"`
+	State      string `json:"state"`
+	Auth       string `json:"auth"`
+	StartedAt  string `json:"startedAt"`
+	AgeSeconds int64  `json:"ageSeconds"`
+	Rekeys     int    `json:"rekeys"`
+	Sent       *int64 `json:"sent,omitempty"`
+	Recv       *int64 `json:"recv,omitempty"`
+	Dropped    *int64 `json:"dropped,omitempty"`
+}
+
+// StatusSnapshot is the version 1 status document. The field order here is the
+// wire order encoding/json emits, so it is part of the pinned contract.
+type StatusSnapshot struct {
+	Version       int             `json:"version"`
+	Fingerprint   string          `json:"fingerprint"`
+	Listening     string          `json:"listening"`
+	Handshake     string          `json:"handshake"`
+	Policy        string          `json:"policy"`
+	MaxClients    int             `json:"maxClients"`
+	Clients       int             `json:"clients"`
+	StartedAt     string          `json:"startedAt"`
+	UptimeSeconds int64           `json:"uptimeSeconds"`
+	KeyRing       *StatusKeyRing  `json:"keyring"`
+	Sessions      []StatusSession `json:"sessions"`
+}
+
+// StatusMeta carries the daemon-level facts the status document reports
+// verbatim. They are decided when the daemon starts (what it listens on, which
+// handshake it speaks, its server-key fingerprint, its client cap) and passed
+// into the snapshot builder, so the DaemonRunner itself keeps no duplicates of
+// them.
+type StatusMeta struct {
+	// Listening is the listen address as the daemon logged it at serve time:
+	// the single --addr, or the port pool joined the same way the serving Log
+	// line joins it.
+	Listening string
+	// Fingerprint is the server identity fingerprint, "" when the daemon has
+	// no identity key.
+	Fingerprint string
+	MaxClients  int
+}
+
+// LiveSession is one entry of the cmd-local live-session tracker: the per-plane
+// data the Registry does not carry. stats and epoch are nil for a session with
+// no packet plane (epoch is also nil when a plane has no rekey counter to
+// report).
+type LiveSession struct {
+	ID    string
+	Plane string
+	Stats func() packet.Stats
+	Epoch func() int
+}
+
+// TrackSession registers a live session's plane and its counter accessors
+// alongside the existing track/untrack lifecycle. The accessor closures are
+// captured from locals by the caller, so reading them at snapshot time cannot
+// race with the session goroutine that owns them.
+func (r *DaemonRunner) TrackSession(id, plane string, stats func() packet.Stats, epoch func() int) {
+	r.liveMu.Lock()
+	defer r.liveMu.Unlock()
+	if r.live == nil {
+		r.live = make(map[string]LiveSession)
+	}
+	r.live[id] = LiveSession{ID: id, Plane: plane, Stats: stats, Epoch: epoch}
+}
+
+// unTrackSession forgets a finished session. It runs in the same exit paths
+// that untrack the connection and remove the Registry entry.
+func (r *DaemonRunner) UntrackSession(id string) {
+	r.liveMu.Lock()
+	defer r.liveMu.Unlock()
+	delete(r.live, id)
+}
+
+// BuildStatusSnapshot joins the Registry with the live-session tracker. Only
+// sessions the tracker knows about are listed, and each one reads its identity,
+// state and timing from the Registry, so a draining session is visible during
+// the drain window and a session that has already left is gone from the next
+// document. Rows are ordered by StartedAt ascending, tie-broken by id.
+func (r *DaemonRunner) BuildStatusSnapshot(meta StatusMeta) StatusSnapshot {
+	now := time.Now()
+	snap := StatusSnapshot{
+		Version:     StatusVersion,
+		Fingerprint: meta.Fingerprint,
+		Listening:   meta.Listening,
+		// Every daemon is an authenticated one now; the field stays in
+		// the document (schema version 1, same field set) as a constant so
+		// consumers keep parsing it.
+		Handshake:     "v2",
+		Policy:        r.Policy,
+		MaxClients:    meta.MaxClients,
+		Clients:       r.Registry.Count(),
+		StartedAt:     r.StartedAt.UTC().Format(time.RFC3339),
+		UptimeSeconds: int64(now.Sub(r.StartedAt).Seconds()),
+	}
+	// The keyring block reads the holder's current unit: path, client count,
+	// and hash always come from the same accepted generation, and the block
+	// is null for a daemon with no ring.
+	if ring, ringPath, ringSHA := r.KeyRing.Snapshot(); ring != nil {
+		snap.KeyRing = &StatusKeyRing{
+			Path:    ringPath,
+			Clients: len(ring.IDs()),
+			SHA256:  ringSHA,
+		}
+	}
+
+	r.liveMu.Lock()
+	entries := make([]LiveSession, 0, len(r.live))
+	for _, e := range r.live {
+		entries = append(entries, e)
+	}
+	r.liveMu.Unlock()
+
+	type timedRow struct {
+		row   StatusSession
+		start time.Time
+	}
+	rows := make([]timedRow, 0, len(entries))
+	for _, e := range entries {
+		sess, ok := r.Registry.Get(e.ID)
+		if !ok {
+			// Registered by the tracker but not (or no longer) in the
+			// Registry: not a session an operator can act on yet.
+			continue
+		}
+		row := StatusSession{
+			ID:         sess.ID,
+			Client:     sess.ClientID,
+			Remote:     sess.RemoteAddr,
+			Plane:      e.Plane,
+			Policy:     sess.Policy,
+			State:      string(sess.State),
+			Auth:       sess.AuthMethod,
+			StartedAt:  sess.StartedAt.UTC().Format(time.RFC3339),
+			AgeSeconds: int64(now.Sub(sess.StartedAt).Seconds()),
+		}
+		if e.Epoch != nil {
+			row.Rekeys = e.Epoch()
+		}
+		if e.Stats != nil {
+			st := e.Stats()
+			sent, recv, dropped := st.Sent, st.Recv, st.Dropped
+			row.Sent, row.Recv, row.Dropped = &sent, &recv, &dropped
+		}
+		rows = append(rows, timedRow{row: row, start: sess.StartedAt})
+	}
+	sort.SliceStable(rows, func(i, j int) bool {
+		if !rows[i].start.Equal(rows[j].start) {
+			return rows[i].start.Before(rows[j].start)
+		}
+		return rows[i].row.ID < rows[j].row.ID
+	})
+	snap.Sessions = make([]StatusSession, 0, len(rows))
+	for _, tr := range rows {
+		snap.Sessions = append(snap.Sessions, tr.row)
+	}
+	return snap
+}
+
+// LoadKeyRingHashed loads the client key ring at path and reports the sha256
+// hex of the raw bytes it loaded, so the status document and the startup Log can
+// name the exact bytes the daemon is running. This is
+// a SINGLE read: the bytes are read once, hashed, and the SAME buffer is parsed
+// through auth.ParseKeyRing, so the reported hash can never describe bytes other
+// than the ring the daemon validated (a concurrent editor between a read-for-
+// parse and a read-for-hash used to make that possible). The read failure is
+// wrapped exactly as auth.LoadKeyRing wraps its own, so a missing or unreadable
+// file reads the same here as on reload.
+func LoadKeyRingHashed(path string) (*auth.KeyRing, string, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, "", fmt.Errorf("auth: read key ring: %w", err)
+	}
+	return LoadKeyRingHashedBytes(path, raw)
+}
+
+// LoadKeyRingHashedBytes parses exactly the audited bytes and reports the
+// sha256 hex of those same bytes — the load the daemon consumes after
+// trustAnchorAudit, so the reported hash can never describe bytes other than
+// the ring the daemon validated.
+func LoadKeyRingHashedBytes(path string, raw []byte) (*auth.KeyRing, string, error) {
+	ring, err := auth.ParseKeyRing(raw)
+	if err != nil {
+		return nil, "", err
+	}
+	sum := sha256.Sum256(raw)
+	return ring, hex.EncodeToString(sum[:]), nil
+}
+
+// StartStatusSocket binds the daemon's status socket when one is configured and
+// starts serving it. It runs before the listener serves, so the socket exists
+// exactly when sessions can exist, and a bind failure fails daemon startup. The
+// returned shutdown function closes the listener and removes the socket file,
+// and returns once that is done; it is safe to call more than once.
+//
+// The socket runs on its own context rather than the daemon's: the daemon
+// context is cancelled the moment shutdown begins, and an operator has to be
+// able to ask who is still draining throughout the drain window. The daemon
+// calls the returned shutdown when its serve loop returns, after the drain, so
+// the socket lives exactly as long as the daemon process does.
+func (r *DaemonRunner) StartStatusSocket(meta StatusMeta) (func(), error) {
+	if r.StatusSocket == "" {
+		return func() {}, nil
+	}
+	Ctx, cancel := context.WithCancel(context.Background())
+	shutdown, err := ServeStatusSocket(Ctx, r.StatusSocket, func() StatusSnapshot {
+		return r.BuildStatusSnapshot(meta)
+	}, r.Logf)
+	if err != nil {
+		cancel()
+		return nil, err
+	}
+	return func() {
+		shutdown()
+		cancel()
+	}, nil
+}
+
+// ErrStatusSocketNotSocket is returned when the configured status-socket path
+// exists but is not a Unix socket. ServeStatusSocket only ever removes a
+// stale SOCKET a dead daemon left behind, because it knows how to recreate one;
+// a regular file, directory, or any other object at that path is not its to
+// delete, so it refuses and names it and the operator clears the path.
+var ErrStatusSocketNotSocket = errors.New("status socket path exists and is not a socket")
+
+// errUnprovableIdentity names a file-identity comparison that cannot be
+// proven on this platform — the status-socket ownership check fails closed
+// on it instead of silently treating every path as foreign.
+var errUnprovableIdentity = errors.New("file identity unprovable on this platform")
+
+// ServeStatusSocket binds path and answers every connection with one status
+// document. The path is checked against sun_path before it is touched, an
+// existing path is probed by dialing (a live listener means another daemon owns
+// the socket and startup fails; a stale socket file is removed; any other
+// existing object is refused rather than deleted), and the bound socket is
+// chmod'ed to 0600. On Ctx cancellation, or when the returned shutdown function
+// runs, the listener is closed and the file removed.
+//
+// Ownership: every removal of the path is ownership-aware and
+// serialized. Socket inodes cannot be open(2)ed (ENXIO), so ownership is
+// tokened by an flock on a root-owned 0600 lock file adjacent to the socket
+// path: ServeStatusSocket opens the lock file and holds the flock for its
+// whole life. A startup that finds the lock held refuses with a distinct
+// error instead of deleting a socket another owner is mid-lifecycle over,
+// and a shutdown removes the path only while the path still names its own
+// socket. A live daemon's socket therefore survives a concurrent, overlapping
+// start or stop, even when the dial probe failed to see the listener.
+func ServeStatusSocket(Ctx context.Context, path string, snapshot func() StatusSnapshot, logf func(string, ...any)) (func(), error) {
+	if logf == nil {
+		logf = func(string, ...any) {}
+	}
+
+	if len(path) > StatusSocketPathMax {
+		return nil, fmt.Errorf("status socket path %q too long (%d bytes, max %d)", path, len(path), StatusSocketPathMax)
+	}
+	// Stale-file rule: dial before touching. A successful dial is a live daemon,
+	// and taking its socket would silently split status traffic. A failed dial
+	// over an existing path is either a stale socket (ours to remove) or some
+	// other object (not ours to remove).
+	stale := false
+	if c, err := net.Dial("unix", path); err == nil {
+		_ = c.Close()
+		return nil, fmt.Errorf("status socket %q already in use", path)
+	} else if info, lerr := os.Lstat(path); lerr == nil {
+		if info.Mode().Type()&fs.ModeSocket == 0 {
+			// Not a socket: the dial could not have reached a daemon, and this
+			// is not a file ServeStatusSocket created, so leave it alone.
+			return nil, fmt.Errorf("%w: %s", ErrStatusSocketNotSocket, path)
+		}
+		// Only "nobody is listening" (ECONNREFUSED) makes a socket file stale:
+		// another dial error — EACCES, resource pressure — can
+		// come from a LIVE daemon we merely failed to reach, and removing its
+		// socket would silently split status traffic.
+		if !isConnectionRefused(err) {
+			return nil, fmt.Errorf("status socket %q: %w", path, err)
+		}
+		stale = true
+	}
+
+	// Claim ownership BEFORE the path is touched. The flock is atomic:
+	// exactly one startup at a time can hold it, and it is held from here to
+	// the end of cleanup, so no other burrow owner can bind, unbind, or
+	// reclaim this path while we do.
+	lock, lerr := AcquireStatusLock(path)
+	if lerr != nil {
+		return nil, lerr
+	}
+	if stale {
+		// A stale socket file from a daemon that is no longer listening — and
+		// no owner holds the lock, so this file is truly orphaned.
+		if err := os.Remove(path); err != nil {
+			if cerr := lock.Close(); cerr != nil {
+				logf("status socket %q: lock close: %v", path, cerr)
+			}
+			return nil, fmt.Errorf("status socket %q: %w", path, err)
+		}
+	}
+
+	ln, err := net.Listen("unix", path)
+	if err != nil {
+		if cerr := lock.Close(); cerr != nil {
+			logf("status socket %q: lock close: %v", path, cerr)
+		}
+		return nil, fmt.Errorf("status socket %q: %w", path, err)
+	}
+	// The default-mode window between bind and chmod is a known risk;
+	// the mode is what an operator observes and tests assert.
+	if err := os.Chmod(path, 0o600); err != nil {
+		_ = ln.Close()
+		if rerr := os.Remove(path); rerr != nil {
+			logf("status socket %q: remove path: %v", path, rerr)
+		}
+		if cerr := lock.Close(); cerr != nil {
+			logf("status socket %q: lock close: %v", path, cerr)
+		}
+		return nil, fmt.Errorf("status socket %q: %w", path, err)
+	}
+	// Go's own unlink-on-close is turned off: the single ownership-aware
+	// cleanup at shutdown is the only thing that ever removes this path.
+	if ul, ok := ln.(*net.UnixListener); ok {
+		ul.SetUnlinkOnClose(false)
+	}
+	// owner is the identity of the socket this serve bound. The lock makes
+	// it impossible for another burrow owner to rebind the path meanwhile,
+	// so a lstat now captures exactly our inode for the cleanup compare.
+	owner, oerr := os.Lstat(path)
+	if oerr != nil {
+		_ = ln.Close()
+		if rerr := os.Remove(path); rerr != nil {
+			logf("status socket %q: remove path: %v", path, rerr)
+		}
+		if cerr := lock.Close(); cerr != nil {
+			logf("status socket %q: lock close: %v", path, cerr)
+		}
+		return nil, fmt.Errorf("status socket %q: %w", path, oerr)
+	}
+
+	stop := make(chan struct{})
+	loopDone := make(chan struct{})
+	watcherDone := make(chan struct{})
+
+	// The watcher owns closing the listener, so both shutdown paths (Ctx done
+	// and the explicit shutdown) take one code path and the accept loop always
+	// unblocks on a closed listener.
+	go func() {
+		defer close(watcherDone)
+		select {
+		case <-Ctx.Done():
+		case <-stop:
+		}
+		_ = ln.Close()
+	}()
+
+	go func() {
+		defer close(loopDone)
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				break
+			}
+			go writeStatus(conn, snapshot)
+		}
+	}()
+
+	var once sync.Once
+	return func() {
+		once.Do(func() { close(stop) })
+		<-loopDone
+		<-watcherDone
+		// The one ownership-aware cleanup: remove the path only
+		// while it still names THIS socket. Anything already replaced by
+		// someone outside this protocol is left alone.
+		if err := RemoveSocketPathIfOurs(path, owner, logf); err != nil {
+			logf("status socket %q: remove path: %v", path, err)
+		}
+		if err := lock.Close(); err != nil { // releases ownership for the next claimant
+			logf("status socket %q: lock close: %v", path, err)
+		}
+	}, nil
+}
+
+// StatusLockPath is the lock file adjacent to the socket path: the same
+// directory, the socket's name plus a ".lock" suffix. The lock file is
+// root-owned 0600 and is never removed by the daemon — it is a stable
+// identity the flock rides on, not a socket.
+func StatusLockPath(path string) string {
+	return path + ".lock"
+}
+
+// AcquireStatusLock opens the lock file adjacent to path with O_NOFOLLOW,
+// fchmod's it 0600, and flock's it LOCK_EX|LOCK_NB. The returned file is held
+// for the daemon's whole life; closing it releases the lock. A held lock
+// refuses with the pinned "held by another status-socket owner" error.
+func AcquireStatusLock(path string) (*os.File, error) {
+	lockPath := StatusLockPath(path)
+	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR|oNoFollow, 0o600)
+	if err != nil {
+		return nil, fmt.Errorf("status socket %q: %w", path, err)
+	}
+	if err := f.Chmod(0o600); err != nil {
+		_ = f.Close()
+		return nil, fmt.Errorf("status socket %q: %w", path, err)
+	}
+	if err := tryFlockExclusive(f); err != nil {
+		_ = f.Close()
+		if errors.Is(err, errFlockHeld) {
+			return nil, fmt.Errorf("status socket %q is held by another status-socket owner: %w", path, err)
+		}
+		return nil, fmt.Errorf("status socket %q: %w", path, err)
+	}
+	return f, nil
+}
+
+// RemoveSocketPathIfOurs removes path only when it still names the same
+// object owner was captured for (same st_dev/st_ino). Anything else —
+// already gone, already replaced — is left alone.
+func RemoveSocketPathIfOurs(path string, owner os.FileInfo, logf func(string, ...any)) error {
+	cur, err := os.Lstat(path)
+	if err != nil {
+		return nil // already gone: the ownership-aware cleanup does nothing
+	}
+	// Identity compare (st_dev/st_ino) is platform metadata: statowner_unix
+	// proves it; statowner_other can never prove it and leaves the path.
+	same, err := sameFileIdentity(cur, owner)
+	if err != nil {
+		logf("status socket %q: %v; leaving path alone\n", path, err)
+		return nil
+	}
+	if same {
+		if err := os.Remove(path); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// writeStatus answers one status connection: exactly one newline-terminated
+// JSON document, then close. A failed write is not an error anyone can act on,
+// so it is dropped.
+func writeStatus(conn net.Conn, snapshot func() StatusSnapshot) {
+	defer func() { _ = conn.Close() }()
+	_ = conn.SetWriteDeadline(time.Now().Add(StatusWriteDeadline))
+	enc := json.NewEncoder(conn)
+	_ = enc.Encode(snapshot())
+}

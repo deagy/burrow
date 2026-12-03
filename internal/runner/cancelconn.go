@@ -1,4 +1,4 @@
-package main
+package runner
 
 // cancelconn.go is the cancellation seam: bind cancellation to a CONNECTED
 // socket, not just to the dial. DialContext and the pool dialers already
@@ -16,17 +16,17 @@ import (
 	"time"
 )
 
-// interruptOnContext binds ctx's cancellation to c for as long as the
+// InterruptOnContext binds ctx's cancellation to c for as long as the
 // returned stop function has not run: when ctx is cancelled the socket's I/O
 // deadline is moved into the past, which fails every blocked read and write
 // on it and unblocks the caller. Calling stop retires the watcher, so a
 // session that owns the socket afterwards (deadlines of its own) never has
 // them overwritten by a late cancellation. If ctx is already cancelled the
 // deadline is set before returning.
-func interruptOnContext(ctx context.Context, c net.Conn) (stop func()) {
+func InterruptOnContext(Ctx context.Context, c net.Conn) (stop func()) {
 	deadline := func() { _ = c.SetDeadline(time.Now()) }
 	select {
-	case <-ctx.Done():
+	case <-Ctx.Done():
 		deadline()
 		return func() {}
 	default:
@@ -34,7 +34,7 @@ func interruptOnContext(ctx context.Context, c net.Conn) (stop func()) {
 	done := make(chan struct{})
 	go func() {
 		select {
-		case <-ctx.Done():
+		case <-Ctx.Done():
 			// Give stop a chance to win before interrupting: once stop has
 			// run, the socket belongs to its session again, and a stale
 			// deadline stamped here would poison deadlines the session set
@@ -57,14 +57,14 @@ func interruptOnContext(ctx context.Context, c net.Conn) (stop func()) {
 	}
 }
 
-// transportCloser is the force-close half of a session transport
+// TransportCloser is the force-close half of a session transport
 // (*tunnel.Conn.CloseTransport): it releases every pump and a handshake parked
 // on the stream without waiting for the peer.
-type transportCloser interface {
+type TransportCloser interface {
 	CloseTransport() error
 }
 
-// closeTransportOnContext binds ctx's cancellation to one session's transport:
+// CloseTransportOnContext binds ctx's cancellation to one session's transport:
 // when ctx is cancelled the transport is force-closed, which releases a
 // handshake or a pump blocked on it, so a signal ends the session promptly.
 //
@@ -76,9 +76,9 @@ type transportCloser interface {
 // attempt budget. Binding the watcher to the session that owns the transport
 // makes its lifetime the session's. If ctx is already cancelled the transport
 // is closed before returning.
-func closeTransportOnContext(ctx context.Context, c transportCloser) (stop func()) {
+func CloseTransportOnContext(Ctx context.Context, c TransportCloser) (stop func()) {
 	select {
-	case <-ctx.Done():
+	case <-Ctx.Done():
 		_ = c.CloseTransport()
 		return func() {}
 	default:
@@ -86,7 +86,7 @@ func closeTransportOnContext(ctx context.Context, c transportCloser) (stop func(
 	done := make(chan struct{})
 	go func() {
 		select {
-		case <-ctx.Done():
+		case <-Ctx.Done():
 			// Give stop a chance to win first: once the session has ended, its
 			// transport is already closed by the session's own teardown, and a
 			// late force-close is at best redundant.

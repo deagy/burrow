@@ -1,4 +1,4 @@
-package main
+package runner
 
 // evict.go is the daemon's revocation-execution surface: the evictable-session
 // registry the key-ring reload diff drives, the (id, key)-keyed eviction pass,
@@ -134,7 +134,7 @@ func (e *evictableSession) closeReason() string {
 // conns seam tracks the raw connection from accept, so forceCloseSession
 // reaches a transport that is still authenticating or handshaking. Entries
 // live exactly as long as the registered session.
-func (r *daemonRunner) trackEvictable(id, clientID string, authKey []byte, cancel func()) {
+func (r *DaemonRunner) trackEvictable(id, clientID string, authKey []byte, cancel func()) {
 	r.evictMu.Lock()
 	defer r.evictMu.Unlock()
 	if r.evictables == nil {
@@ -143,7 +143,7 @@ func (r *daemonRunner) trackEvictable(id, clientID string, authKey []byte, cance
 	r.evictables[id] = &evictableSession{client: clientID, authKey: authKey, cancel: cancel}
 }
 
-func (r *daemonRunner) untrackEvictable(id string) {
+func (r *DaemonRunner) untrackEvictable(id string) {
 	r.evictMu.Lock()
 	defer r.evictMu.Unlock()
 	delete(r.evictables, id)
@@ -153,7 +153,7 @@ func (r *daemonRunner) untrackEvictable(id string) {
 // the session was not evicted). The handler calls it while its own evictable
 // entry is still registered — the untrack runs in a defer after the close
 // line is written — so an evicted session's reason can never be missed.
-func (r *daemonRunner) evictReason(id string) string {
+func (r *DaemonRunner) evictReason(id string) string {
 	r.evictMu.Lock()
 	e := r.evictables[id]
 	r.evictMu.Unlock()
@@ -222,7 +222,7 @@ func ringEvictReason(ring *auth.KeyRing, client string, authKey []byte, tunIP, t
 // then the dispatched transport release), and the session's ordinary
 // handshake-failure path writes its state=evicted close line naming the
 // reason.
-func (r *daemonRunner) recheckRingAfterRegister(id, client string, authKey []byte) string {
+func (r *DaemonRunner) RecheckRingAfterRegister(id, client string, authKey []byte) string {
 	var tunIP, tun6 netip.Addr
 	r.evictMu.Lock()
 	if e := r.evictables[id]; e != nil {
@@ -232,7 +232,7 @@ func (r *daemonRunner) recheckRingAfterRegister(id, client string, authKey []byt
 	var reason string
 	for {
 		gen := r.reloadGen.Load()
-		live, _, _ := r.keyRing.Snapshot()
+		live, _, _ := r.KeyRing.Snapshot()
 		reason = ringEvictReason(live, client, authKey, tunIP, tun6)
 		if r.reloadGen.Load() == gen {
 			break
@@ -264,7 +264,7 @@ func (r *daemonRunner) recheckRingAfterRegister(id, client string, authKey []byt
 // own. Even if
 // that Close bound ever regressed, the pass stays concurrent — which is the
 // guarantee the dispatch rule states on its own.
-func (r *daemonRunner) evictSession(id string, e *evictableSession, reason string) {
+func (r *DaemonRunner) evictSession(id string, e *evictableSession, reason string) {
 	e.setReason(reason)
 	e.cancel()
 	go r.forceCloseSession(id)
@@ -283,7 +283,7 @@ type pendingEviction struct {
 // releases. The reload path does NOT use it — reloadKeyRing holds evictMu
 // across the scan AND the holder swap, which is what closes the late-
 // registration window.
-func (r *daemonRunner) decideEvictions(newRing *auth.KeyRing) []pendingEviction {
+func (r *DaemonRunner) decideEvictions(newRing *auth.KeyRing) []pendingEviction {
 	if newRing == nil {
 		return nil
 	}
@@ -301,7 +301,7 @@ func (r *daemonRunner) decideEvictions(newRing *auth.KeyRing) []pendingEviction 
 // decision: the reload path runs this before publishing the new ring, so the
 // SHA the status document advertises is never ahead of the revocation it
 // implies. Cancels and closes happen only in dispatchEvictions.
-func (r *daemonRunner) scanEvictions(newRing *auth.KeyRing) []pendingEviction {
+func (r *DaemonRunner) scanEvictions(newRing *auth.KeyRing) []pendingEviction {
 	if newRing == nil {
 		return nil
 	}
@@ -322,7 +322,7 @@ func (r *daemonRunner) scanEvictions(newRing *auth.KeyRing) []pendingEviction {
 // DISPATCHED so one backpressured victim can never delay the next,
 // the reload pass, or the SIGHUP watcher. A reload that evicts nobody does
 // nothing here and logs nothing (failure-only semantics).
-func (r *daemonRunner) dispatchEvictions(victims []pendingEviction) {
+func (r *DaemonRunner) dispatchEvictions(victims []pendingEviction) {
 	for _, v := range victims {
 		v.hook.cancel()
 		go r.forceCloseSession(v.id)
@@ -333,7 +333,7 @@ func (r *daemonRunner) dispatchEvictions(victims []pendingEviction) {
 // then dispatch. The reload path splits the two around its holder swap
 // (reloadKeyRing); direct callers (tests, and anything that judges
 // against an already-published ring) use this.
-func (r *daemonRunner) evictRemovedClients(newRing *auth.KeyRing) {
+func (r *DaemonRunner) evictRemovedClients(newRing *auth.KeyRing) {
 	r.dispatchEvictions(r.decideEvictions(newRing))
 }
 
@@ -360,9 +360,9 @@ func (r *daemonRunner) evictRemovedClients(newRing *auth.KeyRing) {
 // parked handshake on writeMu, and leave the session alive until the handshake
 // deadline fired. The marker is set the instant Handshake returns nil on either
 // plane and cleared with the tracked conn in untrack.
-func (r *daemonRunner) forceCloseSession(id string) {
+func (r *DaemonRunner) forceCloseSession(id string) {
 	r.mu.Lock()
-	c := r.conns[id]
+	c := r.Conns[id]
 	_, done := r.handshakes[id]
 	r.mu.Unlock()
 	if c == nil {

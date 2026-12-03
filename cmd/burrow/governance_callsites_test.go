@@ -200,7 +200,7 @@ func TestReloadKeyRingAuditsAndRefusalKeepsRing(t *testing.T) {
 	t.Run("reload audits the ring path", func(t *testing.T) {
 		r := handWiredRunner(t, ctx, clients)
 		calls := withAuditCapture(t, nil)
-		r.reloadKeyRing()
+		r.ReloadKeyRing()
 		if strings.Join(*calls, ",") != clients {
 			t.Errorf("audited paths = %v, want [%s]", *calls, clients)
 		}
@@ -208,7 +208,7 @@ func TestReloadKeyRingAuditsAndRefusalKeepsRing(t *testing.T) {
 
 	t.Run("refusal keeps the running ring", func(t *testing.T) {
 		r := handWiredRunner(t, ctx, clients)
-		_, _, shaBefore := r.keyRing.Snapshot()
+		_, _, shaBefore := r.KeyRing.Snapshot()
 		// Rewrite the ring WITHOUT bob: if the refusal were ignored, the
 		// reload would publish the one-client ring and the log would say
 		// reloaded clients=1.
@@ -217,15 +217,15 @@ func TestReloadKeyRingAuditsAndRefusalKeepsRing(t *testing.T) {
 			writeTunClients(t, clients, []testIdentity{alice, bob}, []string{"10.77.0.2", "10.77.0.3"})
 		})
 		calls := withAuditCapture(t, errors.New("burrow: trust anchor "+clients+": mode 0666 owned by uid 0, writable outside root; refusing to authenticate against it"))
-		r.reloadKeyRing()
+		r.ReloadKeyRing()
 		if len(*calls) != 1 || (*calls)[0] != clients {
 			t.Errorf("audited paths = %v, want [%s]", *calls, clients)
 		}
-		_, _, shaAfter := r.keyRing.Snapshot()
+		_, _, shaAfter := r.KeyRing.Snapshot()
 		if shaAfter != shaBefore {
 			t.Errorf("the refused reload published a new ring: sha %s -> %s", shaBefore[:8], shaAfter[:8])
 		}
-		if ring, _, _ := r.keyRing.Snapshot(); len(ring.IDs()) != 2 {
+		if ring, _, _ := r.KeyRing.Snapshot(); len(ring.IDs()) != 2 {
 			t.Errorf("running ring has %d clients after the refusal, want the original 2", len(ring.IDs()))
 		}
 	})

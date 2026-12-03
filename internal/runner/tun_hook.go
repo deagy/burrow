@@ -1,4 +1,4 @@
-package main
+package runner
 
 import (
 	"context"
@@ -10,17 +10,18 @@ import (
 	"sync"
 	"time"
 
+	"github.com/deagy/burrow/internal/conf"
 	"github.com/deagy/burrow/pkg/tun"
 )
 
 // tunDevice is the TUN surface the CLI needs; tests inject a fake.
-type tunDevice interface {
+type TunDevice interface {
 	io.ReadWriteCloser
 	Name() string
 }
 
 // openTun opens the named TUN device. Tests replace it with a fake device.
-var openTun = func(name string) (tunDevice, error) {
+var OpenTun = func(name string) (TunDevice, error) {
 	d, err := tun.Open(name)
 	if err != nil {
 		return nil, err
@@ -32,7 +33,7 @@ var openTun = func(name string) (tunDevice, error) {
 // flags. Empty hook strings are treated as unset. auth reports whether the
 // side runs an authenticated session (the packet plane always needs
 // one; the old --handshake gate is gone).
-func validateTun(mode string, tf *tunFlags, daemon bool, clientKeyFile string, auth bool) error {
+func ValidateTun(mode string, tf *conf.Tun, daemon bool, clientKeyFile string, auth bool) error {
 	if tf.Name == "" {
 		if tf.UpCmd != "" {
 			return fmt.Errorf("burrow: --up-cmd requires --tun")
@@ -66,8 +67,8 @@ func validateTun(mode string, tf *tunFlags, daemon bool, clientKeyFile string, a
 }
 
 // openTunDevice opens the device with an operator-facing error message.
-func openTunDevice(name string) (tunDevice, error) {
-	dev, err := openTun(name)
+func OpenTunDevice(name string) (TunDevice, error) {
+	dev, err := OpenTun(name)
 	if err != nil {
 		return nil, fmt.Errorf("burrow: open TUN device %q failed (needs /dev/net/tun and CAP_NET_ADMIN): %w", name, err)
 	}
@@ -78,7 +79,7 @@ func openTunDevice(name string) (tunDevice, error) {
 // StopIO wakes the packet pumps (a later Read/Write returns the closed-device
 // error exactly as after Close) while the network interface itself survives
 // until Close destroys it. The real *tun.Device has it; test fakes need not.
-type ioStoppable interface {
+type IoStoppable interface {
 	StopIO() error
 }
 
@@ -88,15 +89,15 @@ type ioStoppable interface {
 // and the session teardown now honors that — the link is deleted only when
 // the teardown closes the wrapped device. A device without
 // StopIO (a fake) keeps its single-shot Close, which remains the destroy.
-type ioStopCloser struct {
-	tunDevice
+type IoStopCloser struct {
+	TunDevice
 }
 
-func (w ioStopCloser) Close() error {
-	if s, ok := w.tunDevice.(ioStoppable); ok {
+func (w IoStopCloser) Close() error {
+	if s, ok := w.TunDevice.(IoStoppable); ok {
 		return s.StopIO()
 	}
-	return w.tunDevice.Close()
+	return w.TunDevice.Close()
 }
 
 // endRW wraps a stream and closes done the first time a Read fails, which is
@@ -150,14 +151,14 @@ const hookTimeout = 30 * time.Second
 
 // runHook runs cmd via /bin/sh -c with BURROW_TUN_NAME set. stdout and stderr
 // go to os.Stderr. One log line per hook is written to logw.
-func runHook(logw io.Writer, hook, cmd, tunName string) error {
+func RunHook(logw io.Writer, hook, cmd, tunName string) error {
 	return runHookTimeout(logw, hook, cmd, tunName, hookTimeout)
 }
 
 func runHookTimeout(logw io.Writer, hook, cmd, tunName string, timeout time.Duration) error {
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	Ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	c := exec.CommandContext(ctx, "/bin/sh", "-c", cmd)
+	c := exec.CommandContext(Ctx, "/bin/sh", "-c", cmd)
 	c.Env = append(os.Environ(), "BURROW_TUN_NAME="+tunName)
 	// Hook output goes to the daemon's writer (the locked writer in the daemon
 	// path), never raw os.Stderr, so it cannot interleave with other log lines
@@ -188,7 +189,7 @@ func runHookTimeout(logw io.Writer, hook, cmd, tunName string, timeout time.Dura
 	}
 	_, _ = fmt.Fprintf(logw, "hook=%s tun=%s exit=%d duration=%s\n", hook, tunName, code, time.Since(start).Round(time.Millisecond))
 	if err != nil {
-		if ctx.Err() != nil {
+		if Ctx.Err() != nil {
 			return fmt.Errorf("%s hook timed out after %s", hook, timeout)
 		}
 		return fmt.Errorf("%s hook failed: %w", hook, err)

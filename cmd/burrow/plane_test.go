@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/deagy/burrow/internal/runner"
 	"net"
 	"os"
 	"path/filepath"
@@ -37,17 +38,17 @@ func (d *failReadTun) Close() error {
 	return nil
 }
 
-// installFailReadTun routes openTun for the named device to the failing one.
+// installFailReadTun routes runner.OpenTun for the named device to the failing one.
 func installFailReadTun(t *testing.T, dev *failReadTun) {
 	t.Helper()
-	old := openTun
-	openTun = func(name string) (tunDevice, error) {
+	old := runner.OpenTun
+	runner.OpenTun = func(name string) (runner.TunDevice, error) {
 		if name == dev.name {
 			return dev, nil
 		}
 		return nil, fmt.Errorf("no fake device %q", name)
 	}
-	t.Cleanup(func() { openTun = old })
+	t.Cleanup(func() { runner.OpenTun = old })
 }
 
 // planePort carries the PID-derived start offset: the
@@ -73,38 +74,6 @@ func planeAddr(t *testing.T) string {
 	}
 	t.Fatal("no free port in 20800-20849")
 	return ""
-}
-
-// TestPlaneWatchPinnedLine pins the plane-watcher wiring unit by unit: the first death
-// logs exactly the pinned line, cancels the daemon context once, records the
-// first cause, and a nil watcher is inert.
-func TestPlaneWatchPinnedLine(t *testing.T) {
-	var buf safeBuffer
-	ctx, cancel := context.WithCancel(context.Background())
-	pw := newPlaneWatch(cancel, func(format string, args ...any) {
-		_, _ = fmt.Fprintf(&buf, format, args...)
-	})
-
-	pw.onPlaneDeath(errPlaneBoom)
-	pw.onPlaneDeath(errors.New("second death"))
-
-	select {
-	case <-ctx.Done():
-	case <-time.After(2 * time.Second):
-		t.Fatal("plane death did not cancel the daemon context")
-	}
-	if got := buf.String(); got != "state=server-plane-stopped err=tun device gone\n" {
-		t.Errorf("plane log = %q, want the pinned line once", got)
-	}
-	if err := pw.err(); !errors.Is(err, errPlaneBoom) {
-		t.Errorf("recorded cause = %v, want the first death %v", err, errPlaneBoom)
-	}
-
-	var nilWatch *planeWatch
-	nilWatch.onPlaneDeath(errPlaneBoom) // must not panic
-	if err := nilWatch.err(); err != nil {
-		t.Errorf("nil watcher recorded %v, want nothing", err)
-	}
 }
 
 // TestPacketDaemonPlaneDeath is the plane-death daemon test: a server TUN that dies

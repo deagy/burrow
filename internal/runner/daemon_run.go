@@ -1,4 +1,4 @@
-package main
+package runner
 
 // daemon_run.go is the daemon runtime, split out of main.go (file
 // move only, same package). It holds everything only the long-lived daemon
@@ -26,6 +26,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/deagy/burrow/internal/conf"
 	"github.com/deagy/burrow/pkg/auth"
 	"github.com/deagy/burrow/pkg/daemon"
 	"github.com/deagy/burrow/pkg/packet"
@@ -66,21 +67,21 @@ var errDaemonStopping = errors.New("burrow: daemon is shutting down")
 //
 // A nil *planeWatch is usable (every method is a no-op) so a daemon without a
 // packet plane needs no special case.
-type planeWatch struct {
+type PlaneWatch struct {
 	mu     sync.Mutex
 	cause  error
 	cancel context.CancelFunc
 	logf   func(format string, args ...any)
 }
 
-func newPlaneWatch(cancel context.CancelFunc, logf func(format string, args ...any)) *planeWatch {
-	return &planeWatch{cancel: cancel, logf: logf}
+func NewPlaneWatch(cancel context.CancelFunc, logf func(format string, args ...any)) *PlaneWatch {
+	return &PlaneWatch{cancel: cancel, logf: logf}
 }
 
 // onPlaneDeath matches packet.ServerOptions.OnPlaneDeath. packet.Server only
 // reports an error that is not its own Close, so anything reaching here is a
 // real plane failure.
-func (p *planeWatch) onPlaneDeath(err error) {
+func (p *PlaneWatch) OnPlaneDeath(err error) {
 	if p == nil || err == nil {
 		return
 	}
@@ -99,7 +100,7 @@ func (p *planeWatch) onPlaneDeath(err error) {
 
 // err returns the recorded plane-death cause, or nil when the plane died
 // healthy (or was never watched).
-func (p *planeWatch) err() error {
+func (p *PlaneWatch) Err() error {
 	if p == nil {
 		return nil
 	}
@@ -110,12 +111,17 @@ func (p *planeWatch) err() error {
 
 // lockedReader serializes the reads of a shared source. Every daemon session
 // forwards the same stdin, so the reads must not race.
-type lockedReader struct {
+type LockedReader struct {
 	mu sync.Mutex
 	r  io.Reader
 }
 
-func (l *lockedReader) Read(p []byte) (int, error) {
+// NewLockedReader serializes the reads of a shared source.
+func NewLockedReader(r io.Reader) *LockedReader {
+	return &LockedReader{r: r}
+}
+
+func (l *LockedReader) Read(p []byte) (int, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return l.r.Read(p)
@@ -123,12 +129,17 @@ func (l *lockedReader) Read(p []byte) (int, error) {
 
 // lockedWriter serializes the writes of a shared sink. Every daemon session
 // writes to the same stdout and stderr, so the writes must not race.
-type lockedWriter struct {
+type LockedWriter struct {
 	mu sync.Mutex
 	w  io.Writer
 }
 
-func (l *lockedWriter) Write(p []byte) (int, error) {
+// NewLockedWriter serializes the writes of a shared sink.
+func NewLockedWriter(w io.Writer) *LockedWriter {
+	return &LockedWriter{w: w}
+}
+
+func (l *LockedWriter) Write(p []byte) (int, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return l.w.Write(p)
@@ -173,10 +184,10 @@ func newStdinHub(r io.Reader) *stdinHub {
 // parks before the Read, so bytes a client sent before any session existed
 // wait in the descriptor for the first session to claim them — exactly what
 // the old shared-descriptor reader did by construction.
-func (h *stdinHub) run(ctx context.Context) {
+func (h *stdinHub) run(Ctx context.Context) {
 	buf := make([]byte, 4096)
 	for {
-		if !h.waitSubscriber(ctx) {
+		if !h.waitSubscriber(Ctx) {
 			h.closeAll()
 			return
 		}
@@ -195,17 +206,17 @@ func (h *stdinHub) run(ctx context.Context) {
 
 // waitSubscriber parks until at least one live subscriber exists. It reports
 // false when the hub is closing or ctx ended instead, which retires the loop.
-func (h *stdinHub) waitSubscriber(ctx context.Context) bool {
+func (h *stdinHub) waitSubscriber(Ctx context.Context) bool {
 	h.mu.Lock()
-	for len(h.subs) == 0 && !h.closed && ctx.Err() == nil {
+	for len(h.subs) == 0 && !h.closed && Ctx.Err() == nil {
 		h.mu.Unlock()
 		select {
 		case <-h.wake:
-		case <-ctx.Done():
+		case <-Ctx.Done():
 		}
 		h.mu.Lock()
 	}
-	ok := len(h.subs) > 0 && !h.closed && ctx.Err() == nil
+	ok := len(h.subs) > 0 && !h.closed && Ctx.Err() == nil
 	h.mu.Unlock()
 	return ok
 }
@@ -225,7 +236,7 @@ func (h *stdinHub) deliver(chunk []byte) {
 	for len(h.subs) > 0 {
 		idx := h.rr % len(h.subs)
 		sub := h.subs[idx]
-		if sub == nil || sub.ctx.Err() != nil {
+		if sub == nil || sub.Ctx.Err() != nil {
 			h.removeAtLocked(idx)
 			continue
 		}
@@ -236,7 +247,7 @@ func (h *stdinHub) deliver(chunk []byte) {
 		// that dies mid-delivery abandons the chunk rather than parking the hub.
 		select {
 		case sub.ch <- chunk:
-		case <-sub.ctx.Done():
+		case <-sub.Ctx.Done():
 		}
 		return
 	}
@@ -272,8 +283,8 @@ func (h *stdinHub) removeAtLocked(idx int) {
 // func. The forwarder reads through the subscriber; detach removes it from the
 // hub (and ends its delivery) and must be deferred by the forwarder so an ended
 // session stops receiving the shared stream immediately.
-func (h *stdinHub) subscribe(ctx context.Context) (*stdinHubSub, func()) {
-	sub := &stdinHubSub{ctx: ctx, ch: make(chan []byte, 64), eof: make(chan struct{})}
+func (h *stdinHub) subscribe(Ctx context.Context) (*stdinHubSub, func()) {
+	sub := &stdinHubSub{Ctx: Ctx, ch: make(chan []byte, 64), eof: make(chan struct{})}
 	if h == nil {
 		sub.hub = nil
 		return sub, func() {}
@@ -302,7 +313,7 @@ func (h *stdinHub) subscribe(ctx context.Context) (*stdinHubSub, func()) {
 // only from its own channel — never the shared descriptor — so it cannot steal
 // another session's bytes.
 type stdinHubSub struct {
-	ctx     context.Context
+	Ctx     context.Context
 	ch      chan []byte
 	hub     *stdinHub
 	eof     chan struct{} // closed by markEOF(); allocated eagerly so Read never races its creation
@@ -364,16 +375,16 @@ func (s *stdinHubSub) Read(p []byte) (int, error) {
 			s.pending = chunk
 		case <-s.eof:
 			return 0, io.EOF
-		case <-s.ctx.Done():
-			return 0, s.ctx.Err()
+		case <-s.Ctx.Done():
+			return 0, s.Ctx.Err()
 		}
 	}
 }
 
 // daemonRunner holds the state of one daemon process: the session registry,
 // the live connections, and the sinks the sessions share.
-type daemonRunner struct {
-	registry *daemon.Registry
+type DaemonRunner struct {
+	Registry *daemon.Registry
 	// maxClients mirrors the registry's session cap (0 = unlimited) so the
 	// packet admission path can reserve a slot BEFORE writing the client's
 	// assignment record: an over-capacity client gets no assignment at all.
@@ -384,22 +395,22 @@ type daemonRunner struct {
 	// session that never forwards a packet. The registry's Add stays the
 	// authoritative admission decision; the reservation is what makes the
 	// pre-record answer and the post-record decision agree instead of racing.
-	maxClients int
+	MaxClients int
 
 	// deviceAddr and deviceAddr6 are the addresses the daemon's own TUN device
 	// answers to: the conf path's [Interface].Address and [Interface].Address6
 	// hosts. The flag path leaves them zero because it does not own the device
 	// network, and a zero address collides with nothing. They are what the
 	// assignment gate refuses a client assignment against.
-	deviceAddr  netip.Addr
-	deviceAddr6 netip.Addr
+	DeviceAddr  netip.Addr
+	DeviceAddr6 netip.Addr
 
 	mu sync.Mutex
 	// conns tracks the closable transport of every session. v1 sessions track a
 	// *tunnel.Conn; v2 sessions track the raw net.Conn during auth and replace it
 	// with the session Conn once auth succeeds. The interface lets the drain path
 	// force-close a connection blocked in the v2 auth exchange.
-	conns map[string]io.Closer
+	Conns map[string]io.Closer
 	// handshakes records the ids whose tunnel handshake has COMPLETED. The
 	// evictor reads it to choose the right release for a session it is killing:
 	// a completed handshake gets the authenticated-EOF Close, a still-parked
@@ -420,27 +431,27 @@ type daemonRunner struct {
 	inflight     int
 	stopping     bool
 
-	policy       string
-	mtu          int
-	readTimeout  time.Duration
-	writeTimeout time.Duration
+	Policy       string
+	Mtu          int
+	ReadTimeout  time.Duration
+	WriteTimeout time.Duration
 
 	// v2 daemon state: the pinned key-ring holder (ring, path, and
 	// accepted-bytes hash as one swap unit, see keyring_holder.go), the
 	// auth-exchange timeout, and the optional per-session evidence file.
 	// Every read of the ring goes through the holder's Snapshot, so a reload
 	// cannot split a session between two rings.
-	keyRing *keyRingHolder
+	KeyRing *KeyRingHolder
 	// serverKeySeed is the 32-byte Ed25519 seed of the daemon's server identity
 	// key, loaded once at startup and used to sign every session's identity
 	// proof. It is secret and never logged (only its fingerprint is).
-	serverKeySeed []byte
-	authTimeout   time.Duration
+	ServerKeySeed []byte
+	AuthTimeout   time.Duration
 	// admission bounds the number of concurrent pre-auth (pre-registry-
 	// admission) handshakes a daemon runs: past its cap a fresh
 	// connection is refused before its keygen, so an unauthenticated flood
 	// cannot spend a goroutine + fd + ML-KEM keygen per accept beyond the bound.
-	admission *handshakeAdmission
+	Admission *HandshakeAdmission
 	// refuseCh carries the counted overload-refusal lines off the handler
 	// goroutines: with a blocked stderr the refusal used to park
 	// every rejected handler on the shared log writer. A single drainer
@@ -448,15 +459,15 @@ type daemonRunner struct {
 	// (refusal evidence must never become a new unbounded resource). nil on a
 	// hand-built runner, which then logs inline as before.
 	refuseCh     chan string
-	evidenceFile string
+	EvidenceFile string
 	// lf carries the v2 lifecycle policy (--rekey-max, --idle-timeout).
 	// Every v2 session monitor reads it; v1 sessions never see it.
-	lf *lifecycleFlags
+	Lf *conf.Lifecycle
 	// prefix is the interface prefix the session's network-info record
 	// carries: the conf path's [Interface].Address prefix on a `up`-started
 	// daemon, and 0 (no guidance) on the flag path, which does not own the
 	// device network.
-	prefix int
+	Prefix int
 	// tun6 reports whether the daemon's IPv6 device is enabled: true only when
 	// the conf path's server [Interface].Address6 was set. When true, each
 	// session's record carries the client's ring-assigned tun6_ip (and the
@@ -464,12 +475,12 @@ type daemonRunner struct {
 	// entry without tun6_ip still produces a v6-off record (dual-stack is
 	// opt-in per client). The flag path never sets it, so its records say
 	// "v6 off" exactly as before the v6 surface existed.
-	tun6 bool
+	Tun6 bool
 	// prefix6 is the v6 interface prefix carried in a v6-bearing record: the
 	// conf [Interface].Address6 prefix on a `up`-started daemon, 0 on the flag
 	// path. It is written only for a session whose ring entry has tun6_ip (a
 	// record with a zero tun6_ip must carry prefix6 0 to stay valid).
-	prefix6 int
+	Prefix6 int
 	// evidenceMu serializes concurrent session appends so records never interleave.
 	evidenceMu sync.Mutex
 
@@ -477,10 +488,10 @@ type daemonRunner struct {
 
 	// statusSocket is the path of the status control socket ("" = disabled).
 	// The socket is bound before the listener serves and removed on shutdown.
-	statusSocket string
+	StatusSocket string
 	// startedAt is the daemon start instant; the status document reports it and
 	// derives uptime from it.
-	startedAt time.Time
+	StartedAt time.Time
 	// The key ring's path and accepted-bytes hash that the status document
 	// reports live on the keyRing holder: the holder is the one unit that a
 	// SIGHUP reload swaps (ring, path, and hash together, keyring_holder.go).
@@ -506,16 +517,16 @@ type daemonRunner struct {
 	// liveMu guards the cmd-local live-session tracker: the per-session plane
 	// and counter accessors the frozen registry does not carry.
 	liveMu sync.Mutex
-	live   map[string]liveSession
+	live   map[string]LiveSession
 
 	// packetSrv is non-nil in packet mode (--tun); sessions then use the packet
 	// data plane instead of stdio.
-	packetSrv *packet.Server
+	PacketSrv *packet.Server
 
-	ctx    context.Context
-	stdin  *lockedReader
-	stdout *lockedWriter
-	log    *lockedWriter
+	Ctx    context.Context
+	Stdin  *LockedReader
+	Stdout *LockedWriter
+	Log    *LockedWriter
 
 	// --- termination-owner state (one owner: record cause → interrupt I/O →
 	// join workers) ---
@@ -547,9 +558,9 @@ type daemonRunner struct {
 // binds or mutates. what names the mode in the error ("--tun" on the flag
 // path, "up" on the conf path), keeping both messages byte-identical to
 // their original text.
-func requireRingTunIPs(keyRing *auth.KeyRing, what string) error {
-	for _, id := range keyRing.IDs() {
-		if _, ok := keyRing.TunIP(id); !ok {
+func RequireRingTunIPs(KeyRing *auth.KeyRing, what string) error {
+	for _, id := range KeyRing.IDs() {
+		if _, ok := KeyRing.TunIP(id); !ok {
 			return fmt.Errorf("burrow: %s requires a tun_ip for every key ring entry; %q has none", what, id)
 		}
 	}
@@ -577,7 +588,7 @@ func requireRingTunIPs(keyRing *auth.KeyRing, what string) error {
 // meta is the mode-specific status metadata: a v1 daemon has no identity key
 // and no key ring, so its document reports an empty fingerprint and a null
 // keyring; the v2 paths carry the server key fingerprint.
-func startDaemonServices(ctx context.Context, runner *daemonRunner, lf *lifecycleFlags, meta statusMeta) (func(), error) {
+func StartDaemonServices(Ctx context.Context, runner *DaemonRunner, Lf *conf.Lifecycle, meta StatusMeta) (func(), error) {
 	// Termination-owner wiring. The session-work context (forceCtx) and the
 	// reload-watcher lifetime (termCtx) are created here, where every daemon
 	// path passes, so neither up.go nor the flag path needs to know about them;
@@ -591,25 +602,25 @@ func startDaemonServices(ctx context.Context, runner *daemonRunner, lf *lifecycl
 	// neither parks on the shared descriptor nor steals the next session's
 	// bytes. Its lifetime is the daemon's: it retires when stdin reaches EOF or
 	// the process exits.
-	if runner.stdin != nil {
-		runner.hub = newStdinHub(runner.stdin)
-		go runner.hub.run(ctx)
+	if runner.Stdin != nil {
+		runner.hub = newStdinHub(runner.Stdin)
+		go runner.hub.run(Ctx)
 	}
 	// The bounded overload-refusal log queue: handlers never block
 	// on the shared log writer for a refusal line; one drainer writes them, and
 	// a full queue drops rather than growing.
 	runner.refuseCh = make(chan string, refusalLogQueue)
-	go drainRefusalLogs(ctx, runner)
+	go drainRefusalLogs(Ctx, runner)
 	// The SIGHUP reload watcher (reloads from the ring path, swaps the holder on
 	// success, keeps the running ring on any failure). Its lifetime is the
 	// teardown context, not the daemon context: a SIGHUP that lands during the
 	// drain window is consumed, never terminating.
 	runner.watchKeyRingReload(runner.termCtx)
-	if lf != nil && lf.IdleSet && lf.IdleTimeout > 0 && lf.IdleTimeout < 3*defaultClientKeepalive {
-		runner.logf("warning: --idle-timeout=%s is below 3x the default client --keepalive (30s); a default-rate keepalive client can be evicted as idle\n",
-			lf.IdleTimeout)
+	if Lf != nil && Lf.IdleSet && Lf.IdleTimeout > 0 && Lf.IdleTimeout < 3*defaultClientKeepalive {
+		runner.Logf("warning: --idle-timeout=%s is below 3x the default client --keepalive (30s); a default-rate keepalive client can be evicted as idle\n",
+			Lf.IdleTimeout)
 	}
-	statusShutdown, err := runner.startStatusSocket(meta)
+	statusShutdown, err := runner.StartStatusSocket(meta)
 	if err != nil {
 		return nil, err
 	}
@@ -633,7 +644,7 @@ func startDaemonServices(ctx context.Context, runner *daemonRunner, lf *lifecycl
 // outranks the swallowed serve error, because the plane death is what brought
 // the daemon down even though the cancellation made the shutdown look
 // orderly. The v1 path has no plane and passes nil.
-func runDaemonLifecycle(ctx context.Context, runner *daemonRunner, shutdownTimeout time.Duration, serve func() error, planeCause func() error) error {
+func RunDaemonLifecycle(Ctx context.Context, runner *DaemonRunner, shutdownTimeout time.Duration, serve func() error, planeCause func() error) error {
 	// Termination-owner teardown: forceCtx and termCtx were created in
 	// startDaemonServices and are released here as the very last act of the
 	// lifecycle. forceCancel is also fired earlier (by drain, at force-close) to
@@ -662,7 +673,7 @@ func runDaemonLifecycle(ctx context.Context, runner *daemonRunner, shutdownTimeo
 	select {
 	case serveErr = <-serveErrCh:
 		served = true
-	case <-ctx.Done():
+	case <-Ctx.Done():
 	}
 
 	// Stop accepting new sessions: a connection that arrives after the
@@ -670,9 +681,9 @@ func runDaemonLifecycle(ctx context.Context, runner *daemonRunner, shutdownTimeo
 	// never be drained. The active sessions are not cut short here: a client
 	// that is still talking gets the whole shutdown window to finish.
 	runner.stopAccepting()
-	if ctx.Err() != nil {
+	if Ctx.Err() != nil {
 		// The shutdown path: mark the sessions draining and wait for them.
-		runner.registry.SetDraining()
+		runner.Registry.SetDraining()
 		runner.logDraining()
 		runner.drain(shutdownTimeout)
 	}
@@ -688,7 +699,7 @@ func runDaemonLifecycle(ctx context.Context, runner *daemonRunner, shutdownTimeo
 			return fmt.Errorf("server TUN plane stopped: %w", pe)
 		}
 	}
-	if serveErr != nil && ctx.Err() == nil {
+	if serveErr != nil && Ctx.Err() == nil {
 		return serveErr
 	}
 	return nil
@@ -697,48 +708,48 @@ func runDaemonLifecycle(ctx context.Context, runner *daemonRunner, shutdownTimeo
 // serveDaemonAuth runs the authenticated daemon: it loads the pinned key
 // ring, accepts raw connections, authenticates each one, then wraps the
 // authenticated stream in the tunnel Conn and serves it like a daemon session.
-func serveDaemonAuth(ctx context.Context, addr string, pool []string, policy, netName string, mtu int,
-	readTimeout, writeTimeout time.Duration, clientKeyFile, serverKeyFile string, authTimeout time.Duration,
-	evidenceFile string, maxClients int, shutdownTimeout time.Duration, statusSocket string, tf *tunFlags, lf *lifecycleFlags, stdin io.Reader, stdout, stderr io.Writer) error {
+func ServeDaemonAuth(Ctx context.Context, addr string, pool []string, Policy, netName string, Mtu int,
+	ReadTimeout, WriteTimeout time.Duration, clientKeyFile, serverKeyFile string, AuthTimeout time.Duration,
+	EvidenceFile string, MaxClients int, shutdownTimeout time.Duration, StatusSocket string, tf *conf.Tun, Lf *conf.Lifecycle, Stdin io.Reader, Stdout, stderr io.Writer) error {
 	// The daemon owns a cancellation of its own: a server plane death
 	// cancels this context so the normal drain sequence runs, while signals
 	// cancel the parent and take the same path.
-	ctx, cancel := context.WithCancel(ctx)
+	Ctx, cancel := context.WithCancel(Ctx)
 	defer cancel()
 	// Backstop: a daemon with --auth-timeout 0 has no bound on a stalled
 	// pre-auth handshake. The CLI validator already refuses the flag path; this
 	// also covers the conf path and any future caller. (The conf `up` path
 	// coerces 0 to a default before reaching here, so it never trips.)
-	if authTimeout == 0 {
-		return errors.New(authTimeoutZeroDaemonMsg)
+	if AuthTimeout == 0 {
+		return errors.New(AuthTimeoutZeroDaemonMsg)
 	}
 	// Trust-anchor governance at the point of use: the daemon authenticates
 	// every client against this ring (a public anchor: writable outside root
 	// refuses, loose read warns) and proves itself with this seed (a private
 	// seed: group/other-readable refuses). A non-root daemon leaves the audit
 	// to the owner's discretion and is silent.
-	auditedRing, err := auditAnchorsForRunBytes(stderr, clientKeyFile)
+	auditedRing, err := conf.AuditAnchorsForRunBytes(stderr, clientKeyFile)
 	if err != nil {
 		return err
 	}
-	auditedSeed, err := auditPrivateSeedsForRunBytes(stderr, serverKeyFile)
+	auditedSeed, err := conf.AuditPrivateSeedsForRunBytes(stderr, serverKeyFile)
 	if err != nil {
 		return err
 	}
-	var keyRing *auth.KeyRing
+	var KeyRing *auth.KeyRing
 	var ringSHA string
 	ringBytes, ok := auditedRing[clientKeyFile]
 	if ok {
 		// The audited bytes are the exact bytes the daemon parses.
 		var err error
-		keyRing, ringSHA, err = loadKeyRingHashedBytes(clientKeyFile, ringBytes)
+		KeyRing, ringSHA, err = LoadKeyRingHashedBytes(clientKeyFile, ringBytes)
 		if err != nil {
 			return err
 		}
 	} else {
 		// The audit skips missing files; the loader reports the absence.
 		var err error
-		keyRing, ringSHA, err = loadKeyRingHashed(clientKeyFile)
+		KeyRing, ringSHA, err = LoadKeyRingHashed(clientKeyFile)
 		if err != nil {
 			return err
 		}
@@ -746,17 +757,17 @@ func serveDaemonAuth(ctx context.Context, addr string, pool []string, policy, ne
 	// Load the server identity seed before anything binds: a missing or
 	// malformed key is a startup failure, never a half-bound listener. The
 	// fingerprint is identity, not secret, so it is logged once here.
-	var serverKeySeed, serverPub []byte
+	var ServerKeySeed, serverPub []byte
 	seedBytes, ok := auditedSeed[serverKeyFile]
 	if ok {
 		var err error
-		serverKeySeed, serverPub, err = loadServerKeySeedBytes(serverKeyFile, seedBytes)
+		ServerKeySeed, serverPub, err = LoadServerKeySeedBytes(serverKeyFile, seedBytes)
 		if err != nil {
 			return err
 		}
 	} else {
 		var err error
-		serverKeySeed, serverPub, err = loadServerKeySeed(serverKeyFile)
+		ServerKeySeed, serverPub, err = LoadServerKeySeed(serverKeyFile)
 		if err != nil {
 			return err
 		}
@@ -766,7 +777,7 @@ func serveDaemonAuth(ctx context.Context, addr string, pool []string, policy, ne
 	packetMode := tf != nil && tf.Name != ""
 	if packetMode {
 		// Step 1: every client needs a tun_ip, checked before anything binds.
-		if err := requireRingTunIPs(keyRing, "--tun"); err != nil {
+		if err := RequireRingTunIPs(KeyRing, "--tun"); err != nil {
 			return err
 		}
 	}
@@ -778,32 +789,32 @@ func serveDaemonAuth(ctx context.Context, addr string, pool []string, policy, ne
 		}
 	}
 
-	runner := &daemonRunner{
-		registry:      daemon.NewRegistry(maxClients),
-		maxClients:    maxClients,
-		conns:         make(map[string]io.Closer),
+	runner := &DaemonRunner{
+		Registry:      daemon.NewRegistry(MaxClients),
+		MaxClients:    MaxClients,
+		Conns:         make(map[string]io.Closer),
 		handshakes:    make(map[string]struct{}),
-		policy:        policy,
-		mtu:           mtu,
-		readTimeout:   readTimeout,
-		writeTimeout:  writeTimeout,
-		keyRing:       newKeyRingHolder(keyRing, clientKeyFile, ringSHA),
-		serverKeySeed: serverKeySeed,
-		authTimeout:   authTimeout,
-		admission:     newHandshakeAdmission(maxClients),
-		evidenceFile:  evidenceFile,
-		lf:            lf,
-		statusSocket:  statusSocket,
-		startedAt:     time.Now(),
-		ctx:           ctx,
-		stdin:         &lockedReader{r: stdin},
-		stdout:        &lockedWriter{w: stdout},
-		log:           &lockedWriter{w: stderr},
+		Policy:        Policy,
+		Mtu:           Mtu,
+		ReadTimeout:   ReadTimeout,
+		WriteTimeout:  WriteTimeout,
+		KeyRing:       NewKeyRingHolder(KeyRing, clientKeyFile, ringSHA),
+		ServerKeySeed: ServerKeySeed,
+		AuthTimeout:   AuthTimeout,
+		Admission:     NewHandshakeAdmission(MaxClients),
+		EvidenceFile:  EvidenceFile,
+		Lf:            Lf,
+		StatusSocket:  StatusSocket,
+		StartedAt:     time.Now(),
+		Ctx:           Ctx,
+		Stdin:         &LockedReader{r: Stdin},
+		Stdout:        &LockedWriter{w: Stdout},
+		Log:           &LockedWriter{w: stderr},
 	}
 
 	// pw records a server TUN plane death. Non-packet modes
 	// have no plane and leave it nil.
-	var pw *planeWatch
+	var pw *PlaneWatch
 	if packetMode {
 		// The assignment record carries the MTU in a
 		// 16-bit field, so packet mode refuses an unusable MTU here, before the
@@ -813,36 +824,36 @@ func serveDaemonAuth(ctx context.Context, addr string, pool []string, policy, ne
 		// assignment.go); the wording stays the flag path's own because it names
 		// the flag the operator typed. The per-session transport-cap check below
 		// still bounds MTU against MaxFrame and overhead.
-		if err := validateDeviceMTU(mtu, false); err != nil {
-			if errors.Is(err, errMTURange) {
-				return fmt.Errorf("burrow: --mtu %d out of 1..65535 for --tun (the netinfo MTU field is 16-bit)", mtu)
+		if err := conf.ValidateDeviceMTU(Mtu, false); err != nil {
+			if errors.Is(err, conf.ErrMTURange) {
+				return fmt.Errorf("burrow: --mtu %d out of 1..65535 for --tun (the netinfo MTU field is 16-bit)", Mtu)
 			}
-			return fmt.Errorf("burrow: --mtu %d is unusable for --tun: %w", mtu, err)
+			return fmt.Errorf("burrow: --mtu %d is unusable for --tun: %w", Mtu, err)
 		}
 		// The same gate every daemon path and every key-ring reload runs: every
 		// pinned assignment must be deliverable before the device opens.
-		if err := runner.checkAssignments(keyRing); err != nil {
+		if err := runner.CheckAssignments(KeyRing); err != nil {
 			return err
 		}
 		// Steps 2-4: open the device, run --up-cmd, build the packet server.
-		dev, err := openTunDevice(tf.Name)
+		dev, err := OpenTunDevice(tf.Name)
 		if err != nil {
 			return err
 		}
 		if tf.UpCmd != "" {
-			if err := runHook(runner.log, "up", tf.UpCmd, dev.Name()); err != nil {
+			if err := RunHook(runner.Log, "up", tf.UpCmd, dev.Name()); err != nil {
 				if cerr := dev.Close(); cerr != nil { // log, never drop
-					runner.logf("tun close: err=%v\n", cerr)
+					runner.Logf("tun close: err=%v\n", cerr)
 				}
 				return err
 			}
 		}
-		pw = newPlaneWatch(cancel, runner.logf)
-		runner.packetSrv = packet.NewServer(dev, packet.ServerOptions{
+		pw = NewPlaneWatch(cancel, runner.Logf)
+		runner.PacketSrv = packet.NewServer(dev, packet.ServerOptions{
 			QueueSize:    tf.Queue,
-			OnPlaneDeath: pw.onPlaneDeath,
+			OnPlaneDeath: pw.OnPlaneDeath,
 			OnSpoofed: func(clientID, src, assigned string) {
-				runner.logf("spoofed source dropped: client=%s src=%s assigned=%s\n", clientID, src, assigned)
+				runner.Logf("spoofed source dropped: client=%s src=%s assigned=%s\n", clientID, src, assigned)
 			},
 		})
 		// Step 9 tail: after the sessions drain, run --down-cmd, then close
@@ -850,10 +861,10 @@ func serveDaemonAuth(ctx context.Context, addr string, pool []string, policy, ne
 		// never blocks shutdown.
 		defer func() {
 			if tf.DownCmd != "" {
-				_ = runHook(runner.log, "down", tf.DownCmd, dev.Name())
+				_ = RunHook(runner.Log, "down", tf.DownCmd, dev.Name())
 			}
-			if cerr := runner.packetSrv.Close(); cerr != nil { // the plane's close errors surface here
-				runner.logf("packet server close: err=%v\n", cerr)
+			if cerr := runner.PacketSrv.Close(); cerr != nil { // the plane's close errors surface here
+				runner.Logf("packet server close: err=%v\n", cerr)
 			}
 		}()
 	}
@@ -867,10 +878,10 @@ func serveDaemonAuth(ctx context.Context, addr string, pool []string, policy, ne
 	// keeps the running ring on any failure, stops when ctx is cancelled),
 	// emits the idle-timeout startup warning, and binds the status socket
 	// before the listener serves (CLI contract).
-	statusShutdown, err := startDaemonServices(ctx, runner, lf, statusMeta{
-		listening:   listening,
-		fingerprint: serverKeyFingerprint,
-		maxClients:  maxClients,
+	statusShutdown, err := StartDaemonServices(Ctx, runner, Lf, StatusMeta{
+		Listening:   listening,
+		Fingerprint: serverKeyFingerprint,
+		MaxClients:  MaxClients,
 	})
 	if err != nil {
 		return err
@@ -878,28 +889,28 @@ func serveDaemonAuth(ctx context.Context, addr string, pool []string, policy, ne
 	defer statusShutdown()
 
 	if len(pool) > 0 {
-		runner.logf("daemon serving pool %s [tcp] policy=%s max_clients=%d handshake=v2%s\n",
-			strings.Join(pool, ","), policy, maxClients, buildStampSuffix())
+		runner.Logf("daemon serving pool %s [tcp] policy=%s max_clients=%d handshake=v2%s\n",
+			strings.Join(pool, ","), Policy, MaxClients, BuildStampSuffix())
 	} else {
-		runner.logf("daemon serving on %s [%s] policy=%s max_clients=%d handshake=v2%s\n",
-			addr, netName, policy, maxClients, buildStampSuffix())
+		runner.Logf("daemon serving on %s [%s] policy=%s max_clients=%d handshake=v2%s\n",
+			addr, netName, Policy, MaxClients, BuildStampSuffix())
 	}
 
 	serve := func() error {
 		if len(pool) > 0 {
-			return tunnel.ServeRawPoolContext(ctx, "tcp", pool, runner.handlerAuth)
+			return tunnel.ServeRawPoolContext(Ctx, "tcp", pool, runner.HandlerAuth)
 		}
-		return tunnel.ServeRawContext(ctx, netName, addr, runner.handlerAuth)
+		return tunnel.ServeRawContext(Ctx, netName, addr, runner.HandlerAuth)
 	}
 	// pw.err is the terminal-cause hook, so a dead server plane
 	// still returns its cause after the orderly-looking drain.
-	return runDaemonLifecycle(ctx, runner, shutdownTimeout, serve, pw.err)
+	return RunDaemonLifecycle(Ctx, runner, shutdownTimeout, serve, pw.Err)
 }
 
 // handlerAuth runs one v2 session on a raw connection. The raw connection is
 // tracked before auth so a drain can force-close a connection blocked in the
 // exchange; after auth the tracked closer is replaced by the session Conn.
-func (r *daemonRunner) handlerAuth(nc net.Conn) error {
+func (r *DaemonRunner) HandlerAuth(nc net.Conn) error {
 	if !r.begin() {
 		_ = nc.Close()
 		return errDaemonStopping
@@ -921,7 +932,7 @@ func (r *daemonRunner) handlerAuth(nc net.Conn) error {
 	// The slot is released the moment the session is admitted to the registry
 	// (maxClients then bounds it); every early return path releases via the
 	// deferred call.
-	releaseHandshake, ok, pending := r.admission.acquireMeasured()
+	releaseHandshake, ok, pending := r.Admission.acquireMeasured()
 	if !ok {
 		_ = nc.Close()
 		r.logOverloaded(id, remote, pending)
@@ -931,7 +942,7 @@ func (r *daemonRunner) handlerAuth(nc net.Conn) error {
 	r.track(id, nc)
 
 	plane := ""
-	if r.packetSrv != nil {
+	if r.PacketSrv != nil {
 		plane = "packet"
 	}
 	// One key-ring snapshot for this session's whole life: the auth exchange
@@ -939,16 +950,16 @@ func (r *daemonRunner) handlerAuth(nc net.Conn) error {
 	// generation, so a reload landing mid-session cannot split the session
 	// between two rings, and the session keeps running against the ring it
 	// authenticated with.
-	ring, _, _ := r.keyRing.Snapshot()
-	sess, err := auth.ServerEstablish(r.ctx, nc, auth.ServerConfig{
+	ring, _, _ := r.KeyRing.Snapshot()
+	sess, err := auth.ServerEstablish(r.Ctx, nc, auth.ServerConfig{
 		KeyRing:              ring,
-		Timeout:              r.authTimeout,
+		Timeout:              r.AuthTimeout,
 		Plane:                plane,
-		ServerPrivateKeySeed: r.serverKeySeed,
+		ServerPrivateKeySeed: r.ServerKeySeed,
 	})
 	if err != nil {
 		r.untrack(id)
-		r.logf("session=%s remote=%s policy=%s state=rejected err=%v\n", id, remote, r.policy, err)
+		r.Logf("session=%s remote=%s policy=%s state=rejected err=%v\n", id, remote, r.Policy, err)
 		return err
 	}
 
@@ -981,27 +992,27 @@ func (r *daemonRunner) handlerAuth(nc net.Conn) error {
 	// records the reason and releases the transport now; the handshake or
 	// admission path below then fails against the closed transport and its
 	// ordinary close path writes the state=evicted line naming the reason.
-	r.recheckRingAfterRegister(id, sess.ClientID, authKey)
+	r.RecheckRingAfterRegister(id, sess.ClientID, authKey)
 
-	c, err := tunnel.NewConnWithPolicy(nc, tunnel.NewPolicy(), r.policy, sess.Seed, false)
+	c, err := tunnel.NewConnWithPolicy(nc, tunnel.NewPolicy(), r.Policy, sess.Seed, false)
 	// Copy the seed into the cipher before zeroizing the auth session.
 	auth.Zeroize(sess)
 	if err != nil {
 		r.untrack(id)
-		r.logf("session=%s remote=%s policy=%s state=rejected err=%v\n", id, remote, r.policy, err)
+		r.Logf("session=%s remote=%s policy=%s state=rejected err=%v\n", id, remote, r.Policy, err)
 		return err
 	}
 
 	maxMTU := tunnel.MaxFrame - c.Overhead()
-	if r.packetSrv != nil {
+	if r.PacketSrv != nil {
 		maxMTU -= 2 // the packet codec's 2-byte length prefix
 	}
-	if r.mtu > maxMTU {
+	if r.Mtu > maxMTU {
 		err := fmt.Errorf("burrow: --mtu %d exceeds %d for policy %q (MaxFrame %d - overhead %d)",
-			r.mtu, maxMTU, r.policy, tunnel.MaxFrame, c.Overhead())
+			r.Mtu, maxMTU, r.Policy, tunnel.MaxFrame, c.Overhead())
 		err = errors.Join(err, c.Close()) // a failed close is logged, not dropped
 		r.untrack(id)
-		r.logf("session=%s remote=%s policy=%s state=rejected err=%v\n", id, remote, r.policy, err)
+		r.Logf("session=%s remote=%s policy=%s state=rejected err=%v\n", id, remote, r.Policy, err)
 		return err
 	}
 
@@ -1012,8 +1023,8 @@ func (r *daemonRunner) handlerAuth(nc net.Conn) error {
 	// identity: pinned server key fingerprint, client id, and plane mode. The
 	// binder is key material and is never logged. It is set on the Conn after
 	// the handshake, inside openPacketSession and runSession.
-	binder := composeRekeyBinder(sess.ServerKeyFingerprint, sess.ClientID, sess.Mode)
-	if r.packetSrv != nil {
+	binder := ComposeRekeyBinder(sess.ServerKeyFingerprint, sess.ClientID, sess.Mode)
+	if r.PacketSrv != nil {
 		// Returns the session with its address claim RESERVED (no pumps
 		// running yet): activation waits for the admission decisions below
 		// The admission contract.
@@ -1026,7 +1037,7 @@ func (r *daemonRunner) handlerAuth(nc net.Conn) error {
 	session := &daemon.Session{
 		ID:         id,
 		RemoteAddr: remote,
-		Policy:     r.policy,
+		Policy:     r.Policy,
 		ClientID:   sess.ClientID,
 		AuthMethod: "mlkem-1024",
 		StartedAt:  time.Now(),
@@ -1049,8 +1060,8 @@ func (r *daemonRunner) handlerAuth(nc net.Conn) error {
 		// same end is a truncated stream, which the trigger table retries.
 		err = errors.Join(err, c.CloseTransport()) // a failed close is logged, not dropped
 		r.untrack(id)
-		r.logf("session=%s client=%s remote=%s policy=%s auth=mlkem-1024 fingerprint=%s state=rejected err=%v\n",
-			id, sess.ClientID, remote, r.policy, sess.ServerKeyFingerprint, err)
+		r.Logf("session=%s client=%s remote=%s policy=%s auth=mlkem-1024 fingerprint=%s state=rejected err=%v\n",
+			id, sess.ClientID, remote, r.Policy, sess.ServerKeyFingerprint, err)
 		return err
 	}
 	// Admitted: the registry now bounds this session (maxClients), so it no
@@ -1074,10 +1085,10 @@ func (r *daemonRunner) handlerAuth(nc net.Conn) error {
 		KeyFingerprint:    sess.ServerKeyFingerprint,
 		Consumed:          true,
 		FallbackUsed:      false,
-		ComplianceProfile: complianceProfile(r.policy),
+		ComplianceProfile: ComplianceProfile(r.Policy),
 		Timestamp:         time.Now().UTC(),
 	}); err != nil {
-		r.registry.Remove(id)
+		r.Registry.Remove(id)
 		if ss != nil {
 			// Evidence failure ends the admission: the claim is given up,
 			// the pumps never started.
@@ -1091,8 +1102,8 @@ func (r *daemonRunner) handlerAuth(nc net.Conn) error {
 		// server-instructed clean end it would exit 0 on.
 		err = errors.Join(err, c.CloseTransport())
 		r.untrack(id)
-		r.logf("session=%s client=%s policy=%s auth=mlkem-1024 fingerprint=%s state=stopped err=%v\n",
-			id, sess.ClientID, r.policy, sess.ServerKeyFingerprint, err)
+		r.Logf("session=%s client=%s policy=%s auth=mlkem-1024 fingerprint=%s state=stopped err=%v\n",
+			id, sess.ClientID, r.Policy, sess.ServerKeyFingerprint, err)
 		return err
 	}
 
@@ -1110,7 +1121,7 @@ func (r *daemonRunner) handlerAuth(nc net.Conn) error {
 		// records the reason and releases the transport; the session is given
 		// up without ever forwarding a packet, with the same evicted line a
 		// pre-admission eviction writes.
-		r.recheckRingAfterRegister(id, sess.ClientID, authKey)
+		r.RecheckRingAfterRegister(id, sess.ClientID, authKey)
 		if reason := r.evictReason(id); reason != "" {
 			// An assignment-change eviction closes raw: the client is still
 			// authorized and must see a truncation and reconnect at the new
@@ -1118,23 +1129,23 @@ func (r *daemonRunner) handlerAuth(nc net.Conn) error {
 			// rotation keep the authenticated EOF.
 			if reason == evictCloseReasonAssignment {
 				aerr := errors.Join(errors.New("burrow: evicted before activation"), c.CloseTransport())
-				r.registry.Remove(id)
+				r.Registry.Remove(id)
 				ss.Release()
 				r.untrack(id)
-				r.logf("session=%s client=%s remote=%s plane=packets state=evicted err=%s reason=%s\n",
+				r.Logf("session=%s client=%s remote=%s plane=packets state=evicted err=%s reason=%s\n",
 					id, sess.ClientID, remote, flatErr(aerr), reason)
 				return aerr
 			}
 			aerr := errors.Join(errors.New("burrow: evicted before activation"), c.Close()) // a failed close is logged, not dropped
-			r.registry.Remove(id)
+			r.Registry.Remove(id)
 			ss.Release()
 			r.untrack(id)
-			r.logf("session=%s client=%s remote=%s plane=packets state=evicted err=%s reason=%s\n",
+			r.Logf("session=%s client=%s remote=%s plane=packets state=evicted err=%s reason=%s\n",
 				id, sess.ClientID, remote, flatErr(aerr), reason)
 			return aerr
 		}
 		if aerr := ss.Activate(stream); aerr != nil {
-			r.registry.Remove(id)
+			r.Registry.Remove(id)
 			ss.Release()
 			// Raw close, as for the evidence failure above: an Activate
 			// failure (the plane closed under the session) is transient and
@@ -1142,8 +1153,8 @@ func (r *daemonRunner) handlerAuth(nc net.Conn) error {
 			// rather than an authenticated EOF it would exit 0 on.
 			aerr = errors.Join(aerr, c.CloseTransport()) // a failed close is logged, not dropped
 			r.untrack(id)
-			r.logf("session=%s client=%s policy=%s auth=mlkem-1024 fingerprint=%s state=stopped err=%v\n",
-				id, sess.ClientID, r.policy, sess.ServerKeyFingerprint, aerr)
+			r.Logf("session=%s client=%s policy=%s auth=mlkem-1024 fingerprint=%s state=stopped err=%v\n",
+				id, sess.ClientID, r.Policy, sess.ServerKeyFingerprint, aerr)
 			return aerr
 		}
 	}
@@ -1166,16 +1177,16 @@ func (r *daemonRunner) handlerAuth(nc net.Conn) error {
 	// session reports neither (its rows omit the counters). The accessor
 	// closures capture these locals, not the loop state.
 	if ss != nil {
-		r.trackSession(id, "packets", ss.Stats, func() int { return int(c.KeyEpoch()) })
+		r.TrackSession(id, "packets", ss.Stats, func() int { return int(c.KeyEpoch()) })
 	} else {
 		// Stdio rows must report the session's real rekey count. The
 		// same Conn's KeyEpoch drives the close line's rekeys=, so wiring the
 		// accessor here keeps the status row and the close line agreeing instead
 		// of both a rekeys=0 row and a non-zero close line.
-		r.trackSession(id, "stdio", nil, func() int { return int(c.KeyEpoch()) })
+		r.TrackSession(id, "stdio", nil, func() int { return int(c.KeyEpoch()) })
 	}
-	r.logf("session=%s client=%s remote=%s policy=%s auth=mlkem-1024 fingerprint=%s state=active\n",
-		id, sess.ClientID, remote, r.policy, sess.ServerKeyFingerprint)
+	r.Logf("session=%s client=%s remote=%s policy=%s auth=mlkem-1024 fingerprint=%s state=active\n",
+		id, sess.ClientID, remote, r.Policy, sess.ServerKeyFingerprint)
 
 	// The lifecycle monitor runs for v2 daemon sessions only, and only when a
 	// policy is configured. It owns the session-scoped context: an eviction
@@ -1185,8 +1196,8 @@ func (r *daemonRunner) handlerAuth(nc net.Conn) error {
 	// at auth success and its untrack defer was
 	// registered there, still after every close line below.
 	var mon *sessionMonitor
-	if r.lf != nil && (r.lf.RekeyMax > 0 || r.lf.IdleTimeout > 0) {
-		mon = startSessionMonitor(sctx, cancelSession, r.logf, c, id, sess.ClientID, r.lf)
+	if r.Lf != nil && (r.Lf.RekeyMax > 0 || r.Lf.IdleTimeout > 0) {
+		mon = startSessionMonitor(sctx, cancelSession, r.Logf, c, id, sess.ClientID, r.Lf)
 	}
 
 	if ss != nil {
@@ -1256,11 +1267,11 @@ func (r *daemonRunner) handlerAuth(nc net.Conn) error {
 		// one and the close line cannot omit a late disposition.
 		ss.Wait()
 		st := ss.Stats()
-		r.untrackSession(id)
+		r.UntrackSession(id)
 		r.untrack(id)
-		r.registry.Remove(id)
-		r.logf("session=%s client=%s plane=packets sent=%d recv=%d dropped=%d state=%s rekeys=%d duration=%ds%s%s%s%s%s\n",
-			id, sess.ClientID, st.Sent, st.Recv, st.Dropped, state, c.KeyEpoch(), int64(time.Since(started).Seconds()), truncatedField(ew.ReadErr()), closeErrField(cerr), streamErrField(ss.Err()), spoofedField(st.Spoofed), evictField(evict))
+		r.Registry.Remove(id)
+		r.Logf("session=%s client=%s plane=packets sent=%d recv=%d dropped=%d state=%s rekeys=%d duration=%ds%s%s%s%s%s\n",
+			id, sess.ClientID, st.Sent, st.Recv, st.Dropped, state, c.KeyEpoch(), int64(time.Since(started).Seconds()), TruncatedField(ew.ReadErr()), CloseErrField(cerr), StreamErrField(ss.Err()), SpoofedField(st.Spoofed), EvictField(evict))
 		return nil
 	}
 
@@ -1281,15 +1292,15 @@ func (r *daemonRunner) handlerAuth(nc net.Conn) error {
 	if evict != "" {
 		state = evictCloseState
 	}
-	r.untrackSession(id)
+	r.UntrackSession(id)
 	r.untrack(id)
-	r.registry.Remove(id)
+	r.Registry.Remove(id)
 	if err != nil {
-		r.logf("session=%s client=%s policy=%s auth=mlkem-1024 fingerprint=%s state=%s rekeys=%d err=%v duration=%ds%s%s\n",
-			id, sess.ClientID, r.policy, sess.ServerKeyFingerprint, state, c.KeyEpoch(), err, int64(time.Since(started).Seconds()), truncatedField(err), evictField(evict))
+		r.Logf("session=%s client=%s policy=%s auth=mlkem-1024 fingerprint=%s state=%s rekeys=%d err=%v duration=%ds%s%s\n",
+			id, sess.ClientID, r.Policy, sess.ServerKeyFingerprint, state, c.KeyEpoch(), err, int64(time.Since(started).Seconds()), TruncatedField(err), EvictField(evict))
 	} else {
-		r.logf("session=%s client=%s policy=%s auth=mlkem-1024 fingerprint=%s state=%s rekeys=%d duration=%ds%s\n",
-			id, sess.ClientID, r.policy, sess.ServerKeyFingerprint, state, c.KeyEpoch(), int64(time.Since(started).Seconds()), evictField(evict))
+		r.Logf("session=%s client=%s policy=%s auth=mlkem-1024 fingerprint=%s state=%s rekeys=%d duration=%ds%s\n",
+			id, sess.ClientID, r.Policy, sess.ServerKeyFingerprint, state, c.KeyEpoch(), int64(time.Since(started).Seconds()), EvictField(evict))
 	}
 	// The pinned close line is the one per-session contract on both planes;
 	// the handler has already reported the end, so the serve loop must not
@@ -1313,7 +1324,7 @@ func (r *daemonRunner) handlerAuth(nc net.Conn) error {
 // The ring is the session's key-ring snapshot, threaded in from handlerAuth so
 // the tun_ip/tun6_ip lookups read the same generation the session
 // authenticated against, not whatever the holder holds now.
-func (r *daemonRunner) openPacketSession(c *tunnel.Conn, id, remote, clientID string, binder []byte, ring *auth.KeyRing) (*packet.ServerSession, *packet.Stream, *endRW, error) {
+func (r *DaemonRunner) openPacketSession(c *tunnel.Conn, id, remote, clientID string, binder []byte, ring *auth.KeyRing) (*packet.ServerSession, *packet.Stream, *endRW, error) {
 	fail := func(err error, extra string) (*packet.ServerSession, *packet.Stream, *endRW, error) {
 		// Every exit from here is a session that never reaches the registry, so
 		// the admission slot it reserved (if it got that far) goes back to the
@@ -1330,9 +1341,9 @@ func (r *daemonRunner) openPacketSession(c *tunnel.Conn, id, remote, clientID st
 		// exactly like the admitted sessions' evicted lines. Rejections that
 		// sessions that were not evicted keep this line byte-identical (the append idiom).
 		if evict := r.evictReason(id); evict != "" {
-			r.logf("session=%s client=%s remote=%s plane=packets state=evicted%s err=%s reason=%s\n", id, clientID, remote, extra, flatErr(err), evict)
+			r.Logf("session=%s client=%s remote=%s plane=packets state=evicted%s err=%s reason=%s\n", id, clientID, remote, extra, flatErr(err), evict)
 		} else {
-			r.logf("session=%s client=%s remote=%s plane=packets state=rejected%s err=%v\n", id, clientID, remote, extra, err)
+			r.Logf("session=%s client=%s remote=%s plane=packets state=rejected%s err=%v\n", id, clientID, remote, extra, err)
 		}
 		return nil, nil, nil, err
 	}
@@ -1353,8 +1364,8 @@ func (r *daemonRunner) openPacketSession(c *tunnel.Conn, id, remote, clientID st
 	// and a socket for the tunnel default. An authTimeout of 0 keeps the
 	// tunnel default, exactly as before this item.
 	r.armAuthWindowHandshake(c)
-	c.SetReadTimeout(r.readTimeout)
-	c.SetWriteTimeout(r.writeTimeout)
+	c.SetReadTimeout(r.ReadTimeout)
+	c.SetWriteTimeout(r.WriteTimeout)
 	if err := c.Handshake(); err != nil {
 		r.restoreHandshakeTimeout(c)
 		return fail(fmt.Errorf("handshake: %w", err), "")
@@ -1381,7 +1392,7 @@ func (r *daemonRunner) openPacketSession(c *tunnel.Conn, id, remote, clientID st
 	// so every path after the reservation — a failed record write, a duplicate
 	// IP, a refused admission, the evidence write — gives the slot back.
 	if !r.reserveClientSlot(id) {
-		return fail(fmt.Errorf("%w (%d)", daemon.ErrMaxClients, r.maxClients), "")
+		return fail(fmt.Errorf("%w (%d)", daemon.ErrMaxClients, r.MaxClients), "")
 	}
 	// A stopping daemon refuses new packet sessions here too —
 	// the drain has begun, and a session that activates into it can only be
@@ -1404,10 +1415,10 @@ func (r *daemonRunner) openPacketSession(c *tunnel.Conn, id, remote, clientID st
 	// session, since it precedes any recoverable state.
 	var tun6 netip.Addr
 	var prefix6 int
-	if r.tun6 {
+	if r.Tun6 {
 		if a, ok := ring.Tun6IP(clientID); ok {
 			tun6 = a
-			prefix6 = r.prefix6
+			prefix6 = r.Prefix6
 		}
 	}
 	// Capture the session's assigned v4/v6 addresses on the eviction hook,
@@ -1418,7 +1429,7 @@ func (r *daemonRunner) openPacketSession(c *tunnel.Conn, id, remote, clientID st
 		e.setAssignments(tunIP, tun6)
 	}
 	r.evictMu.Unlock()
-	if err := validateClientAssignment(clientID, tunIP, tun6, r.deviceAddr, r.deviceAddr6); err != nil {
+	if err := validateClientAssignment(clientID, tunIP, tun6, r.DeviceAddr, r.DeviceAddr6); err != nil {
 		return fail(err, "")
 	}
 	// Claim the addresses BEFORE the assignment record is written, so the
@@ -1431,14 +1442,14 @@ func (r *daemonRunner) openPacketSession(c *tunnel.Conn, id, remote, clientID st
 	// reads as a server-instructed clean end: exit 0, no retry, offline until
 	// the stale session dies on its own. The claim is given back on every path
 	// that does not reach the caller (a refusal leaves no assignment side effect). The caller Activates once admission completes.
-	ss, err := r.packetSrv.Reserve(clientID, tunIP, tun6)
+	ss, err := r.PacketSrv.Reserve(clientID, tunIP, tun6)
 	if err != nil {
 		if errors.Is(err, packet.ErrDuplicate) {
 			return fail(err, " reason=duplicate-ip")
 		}
 		return fail(err, "")
 	}
-	if err := writeNetinfoRecord(c, tunIP, tun6, r.prefix, prefix6, r.mtu); err != nil {
+	if err := WriteNetinfoRecord(c, tunIP, tun6, r.Prefix, prefix6, r.Mtu); err != nil {
 		// The record never reached the client, so the claim it was written for
 		// is given back before the close: no pumps ever ran — Release, not
 		// Detach.
@@ -1448,7 +1459,7 @@ func (r *daemonRunner) openPacketSession(c *tunnel.Conn, id, remote, clientID st
 
 	ew := newEndRW(c)
 	stream := packet.NewStream(ew)
-	stream.SetMTU(r.mtu)
+	stream.SetMTU(r.Mtu)
 	return ss, stream, ew, nil
 }
 
@@ -1459,12 +1470,12 @@ func (r *daemonRunner) openPacketSession(c *tunnel.Conn, id, remote, clientID st
 // bounds the session: a plain session runs on the daemon context, while a
 // policy-monitored session gets a session-scoped cancel so an eviction can end
 // the session promptly.
-func (r *daemonRunner) runSession(c *tunnel.Conn, binder []byte, sctx context.Context, id string) error {
+func (r *DaemonRunner) runSession(c *tunnel.Conn, binder []byte, sctx context.Context, id string) error {
 	// Same auth-window bound on the post-auth
 	// handshake as openPacketSession applies on the packet plane.
 	r.armAuthWindowHandshake(c)
-	c.SetReadTimeout(r.readTimeout)
-	c.SetWriteTimeout(r.writeTimeout)
+	c.SetReadTimeout(r.ReadTimeout)
+	c.SetWriteTimeout(r.WriteTimeout)
 
 	if err := c.Handshake(); err != nil {
 		r.restoreHandshakeTimeout(c)
@@ -1499,7 +1510,7 @@ func (r *daemonRunner) runSession(c *tunnel.Conn, binder []byte, sctx context.Co
 	forwardDone := make(chan struct{})
 	var sub *stdinHubSub
 	var unsub func()
-	var src io.Reader = r.stdin
+	var src io.Reader = r.Stdin
 	if r.hub != nil {
 		sub, unsub = r.hub.subscribe(sctx)
 		src = sub
@@ -1509,7 +1520,7 @@ func (r *daemonRunner) runSession(c *tunnel.Conn, binder []byte, sctx context.Co
 		if unsub != nil {
 			defer unsub()
 		}
-		_, ferr := tunnel.ForwardChunked(c, src, r.mtu)
+		_, ferr := tunnel.ForwardChunked(c, src, r.Mtu)
 		forwardErr = ferr
 		if cerr := c.CloseWrite(); cerr != nil {
 			if forwardErr == nil {
@@ -1521,8 +1532,8 @@ func (r *daemonRunner) runSession(c *tunnel.Conn, binder []byte, sctx context.Co
 	}()
 
 	// The peer -> stdout direction runs until the peer closes its side.
-	_, cerr := io.Copy(r.stdout, c)
-	copyErr := wrapStdoutCopyErr(cerr)
+	_, cerr := io.Copy(r.Stdout, c)
+	copyErr := WrapStdoutCopyErr(cerr)
 	// After a TERMINAL peer failure the session must not keep waiting
 	// on local input — release the forwarder parked on the shared stdin so the
 	// slot retires now instead of whenever stdin next moves. A clean EOF is NOT
@@ -1538,12 +1549,12 @@ func (r *daemonRunner) runSession(c *tunnel.Conn, binder []byte, sctx context.Co
 	// reason here: it only needs the classifier's verdict, which keeps a plain
 	// drain-time force close a clean (nil) end and makes a truncation truthful
 	// even when it races the shutdown cancel.
-	return completion(sctx, forwardDone, &forwardErr, copyErr, "", nil, r.log)
+	return Completion(sctx, forwardDone, &forwardErr, copyErr, "", nil, r.Log)
 }
 
 // logf writes one structured log line to the daemon log.
-func (r *daemonRunner) logf(format string, args ...any) {
-	_, _ = fmt.Fprintf(r.log, format, args...)
+func (r *DaemonRunner) Logf(format string, args ...any) {
+	_, _ = fmt.Fprintf(r.Log, format, args...)
 }
 
 // tunnelDefaultHandshakeTimeout mirrors tunnel's unexported
@@ -1557,23 +1568,23 @@ const tunnelDefaultHandshakeTimeout = 10 * time.Second
 // the per-frame readTimeout does not reach it — so this is the seam that turns
 // "post-auth handshake bounded by the auth window" into a socket deadline.
 // An authTimeout of 0 leaves the tunnel default in place.
-func (r *daemonRunner) armAuthWindowHandshake(c *tunnel.Conn) {
-	if r.authTimeout > 0 {
-		c.SetHandshakeTimeout(r.authTimeout)
+func (r *DaemonRunner) armAuthWindowHandshake(c *tunnel.Conn) {
+	if r.AuthTimeout > 0 {
+		c.SetHandshakeTimeout(r.AuthTimeout)
 	}
 }
 
 // restoreHandshakeTimeout puts the tunnel default back after the post-auth
 // handshake, on success and on failure alike.
-func (r *daemonRunner) restoreHandshakeTimeout(c *tunnel.Conn) {
+func (r *DaemonRunner) restoreHandshakeTimeout(c *tunnel.Conn) {
 	c.SetHandshakeTimeout(tunnelDefaultHandshakeTimeout)
 }
 
 // appendSessionEvidence appends one provenance record to the evidence file.
 // The append mode keeps records from prior sessions, and the mutex serializes
 // concurrent writes so records never interleave. The record carries no seed.
-func (r *daemonRunner) appendSessionEvidence(rec seedlayer.Record) error {
-	if r.evidenceFile == "" {
+func (r *DaemonRunner) appendSessionEvidence(rec seedlayer.Record) error {
+	if r.EvidenceFile == "" {
 		return nil
 	}
 	r.evidenceMu.Lock()
@@ -1582,7 +1593,7 @@ func (r *daemonRunner) appendSessionEvidence(rec seedlayer.Record) error {
 	// Same no-follow + regular-file guard as the seed-source evidence
 	// write — a per-session append through a planted symlink used to let a
 	// directory writer aim a root daemon's appends at any file on the box.
-	f, err := openEvidenceFile(r.evidenceFile, true)
+	f, err := OpenEvidenceFile(r.EvidenceFile, true)
 	if err != nil {
 		return err
 	}
@@ -1599,7 +1610,7 @@ func (r *daemonRunner) appendSessionEvidence(rec seedlayer.Record) error {
 // begin registers a session goroutine. It reports false once the daemon is
 // draining, which is how a connection that arrives after the shutdown started
 // is refused.
-func (r *daemonRunner) begin() bool {
+func (r *DaemonRunner) begin() bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.stopping {
@@ -1610,7 +1621,7 @@ func (r *daemonRunner) begin() bool {
 }
 
 // end unregisters a session goroutine.
-func (r *daemonRunner) end() {
+func (r *DaemonRunner) end() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.inflight > 0 {
@@ -1619,17 +1630,17 @@ func (r *daemonRunner) end() {
 }
 
 // inflightCount returns the number of running session goroutines.
-func (r *daemonRunner) inflightCount() int {
+func (r *DaemonRunner) inflightCount() int {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.inflight
 }
 
 // track records the closable transport of a session so it can be force-closed.
-func (r *daemonRunner) track(id string, c io.Closer) {
+func (r *DaemonRunner) track(id string, c io.Closer) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.conns[id] = c
+	r.Conns[id] = c
 }
 
 // untrack forgets the connection of a finished session. It also clears the
@@ -1637,10 +1648,10 @@ func (r *daemonRunner) track(id string, c io.Closer) {
 // authenticated EOF) and the tracked transport retire together — the marker can
 // never outlive the transport it describes (the right close is decided
 // before untracking).
-func (r *daemonRunner) untrack(id string) {
+func (r *DaemonRunner) untrack(id string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	delete(r.conns, id)
+	delete(r.Conns, id)
 	if r.handshakes != nil {
 		delete(r.handshakes, id)
 	}
@@ -1651,7 +1662,7 @@ func (r *daemonRunner) untrack(id string) {
 // authenticated-EOF Close. It is called the instant Handshake returns nil on
 // either plane. The map is created lazily so hand-built runners (no daemon
 // services) stay valid.
-func (r *daemonRunner) trackHandshake(id string) {
+func (r *DaemonRunner) trackHandshake(id string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.handshakes == nil {
@@ -1663,7 +1674,7 @@ func (r *daemonRunner) trackHandshake(id string) {
 // handshakeDone reports whether a tracked session's tunnel handshake has
 // completed. The evictor reads it (under the same lock, together with the
 // tracked transport) to pick the right close.
-func (r *daemonRunner) handshakeDone(id string) bool {
+func (r *DaemonRunner) handshakeDone(id string) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	_, ok := r.handshakes[id]
@@ -1674,12 +1685,12 @@ func (r *daemonRunner) handshakeDone(id string) bool {
 // force-close context when the daemon services are wired (so the session keeps
 // its full drain window and is cut only at force-close), and the daemon
 // context on a hand-built runner that never installed forceCtx.
-func (r *daemonRunner) sessionBaseCtx() context.Context {
+func (r *DaemonRunner) sessionBaseCtx() context.Context {
 	if r.forceCtx != nil {
 		return r.forceCtx
 	}
-	if r.ctx != nil {
-		return r.ctx
+	if r.Ctx != nil {
+		return r.Ctx
 	}
 	return context.Background()
 }
@@ -1693,7 +1704,7 @@ func (r *daemonRunner) sessionBaseCtx() context.Context {
 // that saw stopping==false happened before stopAccepting and is therefore swept
 // by the SetDraining that follows it, while one that saw stopping==true lands
 // draining.
-func (r *daemonRunner) admitSession(s *daemon.Session) error {
+func (r *DaemonRunner) admitSession(s *daemon.Session) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.stopping {
@@ -1701,7 +1712,7 @@ func (r *daemonRunner) admitSession(s *daemon.Session) error {
 	} else {
 		s.State = daemon.StateActive
 	}
-	return r.registry.Add(s)
+	return r.Registry.Add(s)
 }
 
 // reserveClientSlot takes one of maxClients admission slots for a session that
@@ -1710,10 +1721,10 @@ func (r *daemonRunner) admitSession(s *daemon.Session) error {
 // false when the daemon is at capacity, counting live sessions AND outstanding
 // reservations. An unlimited daemon (maxClients 0) still records the
 // reservation so releaseClientSlot stays symmetric.
-func (r *daemonRunner) reserveClientSlot(id string) bool {
+func (r *DaemonRunner) reserveClientSlot(id string) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.maxClients > 0 && r.registry.Count()+len(r.reservations) >= r.maxClients {
+	if r.MaxClients > 0 && r.Registry.Count()+len(r.reservations) >= r.MaxClients {
 		return false
 	}
 	if r.reservations == nil {
@@ -1728,7 +1739,7 @@ func (r *daemonRunner) reserveClientSlot(id string) bool {
 // so a handler can defer it once and cover every exit path. Once the session is
 // in the registry the slot it reserved is the slot it occupies, and releasing
 // the reservation is exactly the hand-over from "promised" to "live".
-func (r *daemonRunner) releaseClientSlot(id string) {
+func (r *DaemonRunner) releaseClientSlot(id string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	delete(r.reservations, id)
@@ -1738,7 +1749,7 @@ func (r *daemonRunner) releaseClientSlot(id string) {
 // has run). The packet admission path consults it so a session that is still
 // mid-handshake when the drain starts refuses to activate into it
 // (decide set: cap / duplicate-IP / stopping / eviction re-check).
-func (r *daemonRunner) stoppingNow() bool {
+func (r *DaemonRunner) stoppingNow() bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.stopping
@@ -1746,7 +1757,7 @@ func (r *daemonRunner) stoppingNow() bool {
 
 // stopAccepting marks the daemon as draining so a connection that arrives
 // after the shutdown started is refused instead of starting a new session.
-func (r *daemonRunner) stopAccepting() {
+func (r *DaemonRunner) stopAccepting() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.stopping = true
@@ -1757,26 +1768,26 @@ func (r *daemonRunner) stopAccepting() {
 // fields never move, new fields only ever append), so shutdown reports what
 // the shared TUN demux did over the daemon's whole life; a daemon without a
 // packet plane keeps the line byte-identical.
-func (r *daemonRunner) logDraining() {
-	if r.packetSrv != nil {
-		st := r.packetSrv.Stats()
-		r.logf("state=draining packets_recv=%d packets_sent=%d packets_dropped=%d\n",
+func (r *DaemonRunner) logDraining() {
+	if r.PacketSrv != nil {
+		st := r.PacketSrv.Stats()
+		r.Logf("state=draining packets_recv=%d packets_sent=%d packets_dropped=%d\n",
 			st.Recv, st.Sent, st.Dropped)
 		return
 	}
-	r.logf("state=draining\n")
+	r.Logf("state=draining\n")
 }
 
 // drain waits for the active sessions to finish, up to timeout. When the
 // timeout expires the remaining sessions are force-closed.
-func (r *daemonRunner) drain(timeout time.Duration) {
+func (r *DaemonRunner) drain(timeout time.Duration) {
 	deadline := time.Now().Add(timeout)
 	// Two consecutive empty observations are needed: a session goroutine that
 	// the serve loop spawned but that has not started yet would otherwise be
 	// missed by a single empty reading.
 	empty := 0
 	for {
-		if r.inflightCount() == 0 && r.registry.Count() == 0 {
+		if r.inflightCount() == 0 && r.Registry.Count() == 0 {
 			empty++
 			if empty >= 2 {
 				return
@@ -1795,7 +1806,7 @@ func (r *daemonRunner) drain(timeout time.Duration) {
 	// grace after the force-close gives the session goroutines time to write
 	// their close lines before the daemon exits, so they are not silently
 	// dropped.
-	r.logf("drain: timeout with %d active session(s); force-closing\n", r.registry.Count())
+	r.Logf("drain: timeout with %d active session(s); force-closing\n", r.Registry.Count())
 	// Termination-owner order: record cause (the line above) → interrupt I/O
 	// (force-close every transport, then release the reads a transport close
 	// cannot reach — a stdio forwarder parked on the daemon's shared stdin) →
@@ -1811,21 +1822,21 @@ func (r *daemonRunner) drain(timeout time.Duration) {
 		time.Sleep(drainPoll)
 	}
 	if still := r.inflightCount(); still > 0 {
-		r.logf("drain: %d session(s) still closing after grace; their close lines may not appear\n", still)
+		r.Logf("drain: %d session(s) still closing after grace; their close lines may not appear\n", still)
 	}
 }
 
 // forceCloseAll closes the transport of every live session. A tunnel Conn is
 // closed with CloseTransport so it does not wait on handshakeMu; a raw net.Conn
 // (a v2 connection still blocked in auth) is closed directly.
-func (r *daemonRunner) forceCloseAll() {
+func (r *DaemonRunner) forceCloseAll() {
 	r.mu.Lock()
-	conns := make([]io.Closer, 0, len(r.conns))
-	for _, c := range r.conns {
-		conns = append(conns, c)
+	Conns := make([]io.Closer, 0, len(r.Conns))
+	for _, c := range r.Conns {
+		Conns = append(Conns, c)
 	}
 	r.mu.Unlock()
-	for _, c := range conns {
+	for _, c := range Conns {
 		if tc, ok := c.(*tunnel.Conn); ok {
 			_ = tc.CloseTransport()
 		} else {
@@ -1842,5 +1853,5 @@ func (r *daemonRunner) forceCloseAll() {
 // seed-source session id: 16 random bytes from the crypto/rand source, hex
 // encoded, carrying no key material.
 func newDaemonSessionID() string {
-	return newSessionID()
+	return NewSessionID()
 }

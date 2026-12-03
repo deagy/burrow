@@ -145,38 +145,6 @@ func runServerKeygen(opts *serverKeygenOptions, stderr io.Writer) error {
 	return nil
 }
 
-// loadServerKeySeed reads the daemon's server identity seed: a file holding
-// exactly the 32 raw Ed25519 seed bytes written by server-keygen. It returns
-// the seed and the public key derived from it, so callers never need the
-// private key itself. The strictness mirrors how --identity-file is read
-// today: an exact-size check, no mode rule on read.
-func loadServerKeySeed(path string) (seed []byte, pub []byte, err error) {
-	seed, err = os.ReadFile(path)
-	if err != nil {
-		return nil, nil, fmt.Errorf("server key file %s: %w", path, err)
-	}
-	return loadServerKeySeedBytes(path, seed)
-}
-
-// loadServerKeySeedBytes derives the public key from exactly the audited seed
-// bytes the daemon read, so the fingerprint it logs describes the bytes it
-// will actually authenticate with.
-func loadServerKeySeedBytes(path string, seed []byte) (seedOut []byte, pub []byte, err error) {
-	if len(seed) != ed25519.SeedSize {
-		return nil, nil, fmt.Errorf("server key file %s: expected %d bytes, got %d", path, ed25519.SeedSize, len(seed))
-	}
-	privateKey := ed25519.NewKeyFromSeed(seed)
-	pub = make([]byte, ed25519.PublicKeySize)
-	copy(pub, privateKey.Public().(ed25519.PublicKey))
-	zeroizePrivateKey(privateKey)
-	// The derived identity is what the world pins and verifies; a seed
-	// that derives a degenerate key is refused here, before any session.
-	if err := auth.ValidatePublicKey(ed25519.PublicKey(pub)); err != nil {
-		return nil, nil, fmt.Errorf("server key file %s: %w", path, err)
-	}
-	return seed, pub, nil
-}
-
 // loadServerPublicKey reads the client's pinned server public key: a file
 // holding exactly the 32 raw Ed25519 public key bytes written by
 // server-keygen. Public keys are not secret, so there is no mode rule.

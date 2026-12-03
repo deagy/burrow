@@ -2,14 +2,10 @@ package main
 
 import (
 	"context"
-	"crypto/rand"
 	"encoding/hex"
-	"errors"
 	"fmt"
 	"io"
-	"os"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -469,96 +465,4 @@ func writeEvidenceFile(path string, rec seedlayer.Record) error {
 		return fmt.Errorf("burrow: write evidence file: %w", err)
 	}
 	return nil
-}
-
-// openEvidenceFile opens the shared evidence file for writing (truncate for
-// the seed-source record, append for the daemon's per-session records)
-// without ever following a trailing symlink and never against a non-regular
-// file: in a directory this process may write to, a planted
-// symlink used to let a root-run daemon append — or seed-source truncate —
-// some unrelated system file. O_NOFOLLOW fails the symlink open (ELOOP) and
-// the fstat refuses FIFOs, devices, and directories that open otherwise
-// succeeds on. O_NONBLOCK is set so a planted FIFO at the path cannot wedge
-// the open: without it, opening a FIFO with no reader blocks before the
-// regular-file check runs, and the block lands under the admission mutex on
-// the session path. A second hard link at the path gets the same treatment as the
-// symlink: the file is aliased to another name this process never chose, and
-// writing it writes that name's content too, so the open refuses nlink > 1.
-// Truncation deliberately does NOT ride the open (no O_TRUNC): the open
-// happens, the fstat checks run, and only a file that passes every check is
-// truncated through the SAME descriptor, so an aliased or swapped target is
-// never already destroyed by the time the refusal is reached. The refusals
-// carry the "burrow:" prefix already so callers
-// propagate them unchanged; ordinary open failures keep the established
-// wrap text.
-func openEvidenceFile(path string, appendMode bool) (*os.File, error) {
-	mode := os.O_WRONLY | os.O_CREATE | syscall.O_NONBLOCK
-	if appendMode {
-		mode |= os.O_APPEND
-	}
-	f, err := os.OpenFile(path, mode|oNoFollow, 0o600)
-	if err != nil {
-		if errors.Is(err, syscall.ELOOP) {
-			return nil, fmt.Errorf("burrow: evidence file %s is a symlink; refusing to follow it", path)
-		}
-		if appendMode {
-			return nil, fmt.Errorf("burrow: open evidence file: %w", err)
-		}
-		return nil, fmt.Errorf("burrow: write evidence file: %w", err)
-	}
-	st, err := f.Stat()
-	if err != nil {
-		_ = f.Close()
-		if appendMode {
-			return nil, fmt.Errorf("burrow: open evidence file: %w", err)
-		}
-		return nil, fmt.Errorf("burrow: write evidence file: %w", err)
-	}
-	if !st.Mode().IsRegular() {
-		_ = f.Close()
-		return nil, fmt.Errorf("burrow: evidence file %s is not a regular file; refusing to write through a special file", path)
-	}
-	if nlink := fileNlink(st); nlink > 1 {
-		_ = f.Close()
-		return nil, fmt.Errorf("burrow: evidence file %s has %d hard links; refusing to write through an aliased file", path, nlink)
-	}
-	if !appendMode {
-		if err := f.Truncate(0); err != nil {
-			_ = f.Close()
-			return nil, fmt.Errorf("burrow: write evidence file: %w", err)
-		}
-	}
-	return f, nil
-}
-
-// newSessionID returns an identifier for one seed-source invocation.
-//
-// The identifier is random and carries no key material: it ties an evidence
-// record to one run without saying anything about the seed.
-func newSessionID() string {
-	var b [16]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		// A session identifier that cannot be randomized is still better
-		// than none at all.
-		return fmt.Sprintf("s%d", time.Now().UnixNano())
-	}
-	return hex.EncodeToString(b[:])
-}
-
-// complianceProfile names the compliance profile implied by the cipher policy
-// the seed is meant for.
-//
-// Only the aesgcm policy is the CNSA profile; otp is explicitly non-CNSA, and
-// plain carries no protection at all. The ruled wording is the PRD's own
-// qualification: CNSA 2.0 key-establishment/symmetric, partial — HMAC-SHA256
-// KDF/MAC and Ed25519 signatures are outside the CNSA 2.0 claim.
-func complianceProfile(policy string) string {
-	switch policy {
-	case "aesgcm":
-		return "CNSA 2.0 key-establishment/symmetric (partial: HMAC-SHA256 KDF/MAC, Ed25519)"
-	case "otp":
-		return "non-CNSA"
-	default:
-		return "none"
-	}
 }
