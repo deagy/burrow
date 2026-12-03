@@ -31,15 +31,27 @@ if not os.path.isfile(spec):
 text = open(spec).read()
 stale = 0
 
-# File citations: backticked spans shaped like a repo file path.
+# File citations: backticked spans shaped like a repo file path, and
+# `path.go (file-level)` witness citations. Spans are extracted per line:
+# a span crossing a newline means an unbalanced backtick, which shifts
+# every later citation and silently vacuums this whole leg, so an odd
+# backtick count on any line is itself a gate failure.
 path_re = re.compile(r"^([A-Za-z0-9_.-]+/)*[A-Za-z0-9_.@-]+\.(?:go|sh|md|service|yml|yaml)$|^Makefile$")
-for p in sorted(set(re.findall(r"`([^`]+)`", text))):
-    if not path_re.match(p):
-        continue
-    target = os.path.join(vault_root, p) if p.startswith("04-projects/") else os.path.join(module_dir, p)
-    if not os.path.exists(target):
-        print(f"stale path citation: {p}", file=sys.stderr)
+file_level_re = re.compile(r"^(.*?) \(file-level\)$")
+for lineno, line in enumerate(text.splitlines(), 1):
+    if line.count("`") % 2:
+        print(f"unbalanced backticks on line {lineno} (shifts every later citation)", file=sys.stderr)
         stale = 1
+    for p in sorted(set(re.findall(r"`([^`\n]+)`", line))):
+        m = file_level_re.match(p)
+        if m:
+            p = m.group(1)
+        if not path_re.match(p):
+            continue
+        target = os.path.join(vault_root, p) if p.startswith("04-projects/") else os.path.join(module_dir, p)
+        if not os.path.exists(target):
+            print(f"stale path citation: {p}", file=sys.stderr)
+            stale = 1
 
 # Test citations: per row, the named tests must exist in the package directory
 # of the row's implemented-in file (or, for rows with no implemented-in,
