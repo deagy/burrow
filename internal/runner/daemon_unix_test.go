@@ -246,6 +246,153 @@ func TestStdinHubDeliverPrunesMidScanAndServesSurvivor(t *testing.T) {
 	})
 }
 
+// TestStdinHubDetachDuringBlockedSendEndsDelivery is the send-on-closed
+// regression for the delivery channel. The hub goroutine is the only sender on
+// a subscriber's channel AND the only closer of it: teardown closes `gone`
+// instead, because detach can land at the exact moment the hub is blocked in
+// its send, and closing a channel under a blocked sender is a send-on-closed
+// panic that kills the daemon (this call runs in production with NO recover —
+// the deliverLiveSubs witness above). The scenario is the write-failure shape:
+// the forwarder stopped reading, the hub parked on its full channel, the
+// session's deferred unsub runs. It must end with the hub scan alive, the
+// chunk dropped, the detached reader at EOF, and the subscriber pruned. The
+// buffer is filled to capacity first, so the send is blocked deterministically,
+// not luckily: a close under it panics every iteration, never half.
+func TestStdinHubDetachDuringBlockedSendEndsDelivery(t *testing.T) {
+	for i := 0; i < 20; i++ {
+		h := newStdinHub(strings.NewReader("")) // deliver is called directly; the reader is not touched
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		sub, detach := h.subscribe(ctx)
+		for n := 0; n < cap(sub.ch); n++ {
+			sub.ch <- []byte("held")
+		}
+		sent := make(chan any, 1)
+		go func() {
+			defer func() { sent <- recover() }()
+			h.deliver([]byte("while-blocked"))
+		}()
+		detach()
+		if panicked := <-sent; panicked != nil {
+			t.Fatalf("iteration %d: detach during a blocked send panicked the hub: %v", i+1, panicked)
+		}
+		// Whatever the forwarder never read stays queued; past the queue the
+		// detached reader must see EOF (the shape detach had before, kept).
+		// A channel that closes underneath the drain is the bug itself: only
+		// the hub closes, and the hub never ran here.
+		var drained int
+	drain:
+		for {
+			select {
+			case _, ok := <-sub.ch:
+				if !ok {
+					t.Fatalf("iteration %d: the delivery channel was closed by teardown; only the hub closes it", i+1)
+				}
+				drained++
+			default:
+				break drain
+			}
+		}
+		if drained != cap(sub.ch) {
+			t.Fatalf("iteration %d: drained %d queued chunks, want the %d that were staged", i+1, drained, cap(sub.ch))
+		}
+		if got := readWithin(t, sub, 2*time.Second, "EOF after detach"); got != "err:EOF" {
+			t.Fatalf("iteration %d: detached subscriber read %q, want EOF", i+1, got)
+		}
+		h.mu.Lock()
+		remaining := len(h.subs)
+		h.mu.Unlock()
+		if remaining != 0 {
+			t.Fatalf("iteration %d: %d subscribers remain after the detach", i+1, remaining)
+		}
+	}
+}
+
+// TestStdinHubTeardownDuringFlowKeepsHubAlive drives the real hub loop over a
+// live pipe while sessions tear down mid-stream: the drain/force-cancel shape
+// where stdin keeps flowing while subscribers detach. Each round fills the new
+// subscriber's buffer before the write, so whenever the delivery scan meets
+// that subscriber the send parks on the full buffer — and the teardown lands
+// while it is parked. The write runs on its own goroutine because the pipe is
+// synchronous: a chunk the scan carries past a detached subscriber is the NEXT
+// session's bytes (the hub's documented inherit-the-stream semantics), and the
+// test must never gate its own teardown on the hub consuming an earlier write.
+// The hub goroutine's panic is captured and failed on rather than allowed to
+// end the test binary, because production has no recover on this goroutine.
+func TestStdinHubTeardownDuringFlowKeepsHubAlive(t *testing.T) {
+	for i := 0; i < 20; i++ {
+		pr, pw := io.Pipe()
+		h := newStdinHub(pr)
+		hubCtx, hubCancel := context.WithCancel(context.Background())
+		defer hubCancel()
+		hubPanic := make(chan any, 1)
+		go func() {
+			defer func() { hubPanic <- recover() }()
+			h.run(hubCtx)
+		}()
+		var writes []chan error
+		for j := 0; j < 4; j++ {
+			ctx, cancel := context.WithCancel(context.Background())
+			sub, detach := h.subscribe(ctx)
+			// Fill to capacity, tolerating a chunk the hub already carried
+			// past the previous teardown (that chunk belongs to this
+			// subscriber by the hub's inherit-the-stream semantics).
+		fill:
+			for {
+				select {
+				case sub.ch <- []byte("held"):
+					if len(sub.ch) >= cap(sub.ch) {
+						break fill
+					}
+				default:
+					break fill
+				}
+			}
+			written := make(chan error, 1)
+			go func() {
+				_, err := pw.Write([]byte("flow"))
+				written <- err
+			}()
+			// Teardown lands while the hub may be parked on this subscriber's
+			// full channel; the cancel afterwards is the forced teardown's own
+			// release, in production order. Gone must release any parked send.
+			detach()
+			cancel()
+			writes = append(writes, written)
+		}
+		// Bytes written while every subscriber was detached wait in the
+		// descriptor — the hub never reads ahead of its subscribers — and the
+		// next session claims them. A final live subscriber lets the hub
+		// retire every pending write before stdin closes.
+		dctx, dcancel := context.WithCancel(context.Background())
+		defer dcancel()
+		_, dunsub := h.subscribe(dctx)
+		for j, w := range writes {
+			select {
+			case err := <-w:
+				if err != nil {
+					t.Fatalf("iteration %d.%d: write stdin: %v", i+1, j+1, err)
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatalf("iteration %d.%d: stdin write never reached the hub", i+1, j+1)
+			}
+		}
+		dunsub()
+		if err := pw.Close(); err != nil {
+			t.Fatalf("iteration %d: close stdin: %v", i+1, err)
+		}
+		hubCancel()
+		select {
+		case panicked := <-hubPanic:
+			if panicked != nil {
+				t.Fatalf("iteration %d: the hub goroutine panicked mid-flow: %v", i+1, panicked)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("iteration %d: the hub did not retire after stdin closed", i+1)
+		}
+	}
+}
+
 // TestMonitorStopInterruptsOnlyAParkedJoin is the monitor-join proof in both
 // directions. A monitor parked past the join grace (the shape of a rekey-ask
 // stuck on writeMu with no deadline) is released by the interrupt, and the

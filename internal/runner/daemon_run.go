@@ -157,6 +157,13 @@ func (l *lockedWriter) Write(p []byte) (int, error) {
 //
 // A nil *stdinHub is usable from the subscriber side (subscribe falls back to a
 // direct reader) so a hand-built runner with no hub behaves exactly as before.
+//
+// Send-on-closed invariant: a subscriber's delivery channel ch has exactly one
+// sender (the hub goroutine) and exactly one closer (also the hub, in closeAll,
+// after its send loop has retired). Subscriber teardown — detach — closes the
+// separate gone channel instead of ch, because detach can land while the hub is
+// blocked sending on ch, and close-under-blocked-sender is a panic the hub
+// goroutine cannot recover.
 type stdinHub struct {
 	r      io.Reader
 	mu     sync.Mutex
@@ -245,8 +252,11 @@ func (h *stdinHub) deliver(chunk []byte) {
 		// Blocking-but-cancellable send: a slow forwarder applies backpressure
 		// to the daemon's stdin (as the shared mutex did), while a subscriber
 		// that dies mid-delivery abandons the chunk rather than parking the hub.
+		// gone is closed by detach under h.mu, so once this select is entered a
+		// detach cannot also close ch — the send below can never race a close.
 		select {
 		case sub.ch <- chunk:
+		case <-sub.gone:
 		case <-sub.Ctx.Done():
 		}
 		return
@@ -284,7 +294,7 @@ func (h *stdinHub) removeAtLocked(idx int) {
 // hub (and ends its delivery) and must be deferred by the forwarder so an ended
 // session stops receiving the shared stream immediately.
 func (h *stdinHub) subscribe(Ctx context.Context) (*stdinHubSub, func()) {
-	sub := &stdinHubSub{Ctx: Ctx, ch: make(chan []byte, 64), eof: make(chan struct{})}
+	sub := &stdinHubSub{Ctx: Ctx, ch: make(chan []byte, 64), eof: make(chan struct{}), gone: make(chan struct{})}
 	if h == nil {
 		sub.hub = nil
 		return sub, func() {}
@@ -313,13 +323,15 @@ func (h *stdinHub) subscribe(Ctx context.Context) (*stdinHubSub, func()) {
 // only from its own channel — never the shared descriptor — so it cannot steal
 // another session's bytes.
 type stdinHubSub struct {
-	Ctx     context.Context
-	ch      chan []byte
-	hub     *stdinHub
-	eof     chan struct{} // closed by markEOF(); allocated eagerly so Read never races its creation
-	pending []byte        // touched only on the Read (forwarder) goroutine
-	eofOnce sync.Once
-	closed  bool // touched only under the hub's lock
+	Ctx      context.Context
+	ch       chan []byte
+	hub      *stdinHub
+	eof      chan struct{} // closed by markEOF(); allocated eagerly so Read never races its creation
+	gone     chan struct{} // closed by detach() only; ends delivery WITHOUT closing ch (see the send-on-closed invariant on stdinHub)
+	pending  []byte        // touched only on the Read (forwarder) goroutine
+	eofOnce  sync.Once
+	goneOnce sync.Once
+	closed   bool // touched only under the hub's lock
 }
 
 // markEOF marks the peer's read side finished: the subscriber stops delivering
@@ -341,6 +353,18 @@ func (s *stdinHubSub) closeOnce() {
 	close(s.ch)
 }
 
+// markGone ends delivery to a detached subscriber. It MUST NOT close ch: the
+// hub goroutine is the only sender AND the only closer of ch, because detach
+// can land exactly while deliver is blocked in its send on that channel — a
+// close there is a send-on-closed panic, and the hub goroutine has no
+// recover. Closing gone instead lets the blocked send abandon the chunk.
+func (s *stdinHubSub) markGone() {
+	if s == nil {
+		return
+	}
+	s.goneOnce.Do(func() { close(s.gone) })
+}
+
 func (s *stdinHubSub) detach() {
 	if s == nil || s.hub == nil {
 		return
@@ -354,7 +378,7 @@ func (s *stdinHubSub) detach() {
 			break
 		}
 	}
-	s.closeOnce()
+	s.markGone()
 }
 
 func (s *stdinHubSub) Read(p []byte) (int, error) {
@@ -373,6 +397,8 @@ func (s *stdinHubSub) Read(p []byte) (int, error) {
 				return 0, io.EOF
 			}
 			s.pending = chunk
+		case <-s.gone:
+			return 0, io.EOF
 		case <-s.eof:
 			return 0, io.EOF
 		case <-s.Ctx.Done():
