@@ -240,7 +240,7 @@ func (s *IniSection) get(key string) (IniKey, bool) {
 //
 // This is the pathname-based entry used by the non-privileged flows (`down`
 // and the exported loaders). The privileged up/serve flow reads through
-// openConfSnapshot instead, which lexes the bytes of one open descriptor so
+// OpenConfSnapshot instead, which lexes the bytes of one open descriptor so
 // the governance verdict and the parsed bytes cannot name different files.
 func ParseINI(path string) ([]*IniSection, error) {
 	info, err := os.Stat(path)

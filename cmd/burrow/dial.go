@@ -20,6 +20,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/deagy/burrow/internal/conf"
 	"github.com/deagy/burrow/pkg/auth"
 	"github.com/deagy/burrow/pkg/packet"
 	"github.com/deagy/burrow/pkg/tunnel"
@@ -93,7 +94,7 @@ func dialAuth(ctx context.Context, addr string, pool []string, dialTimeout time.
 	// The private-seed audit runs on the identity file with the root axis
 	// (the same class up's flag and conf paths audit: 0644/0640 and similar
 	// are refused as root), and the loader parses exactly those bytes.
-	_, auditedIdentity, refusal := privateSeedAuditBytes(os.Geteuid() == 0, identityFile)
+	_, auditedIdentity, refusal := conf.PrivateSeedAuditBytes(os.Geteuid() == 0, identityFile)
 	if refusal != nil {
 		return refusal
 	}
@@ -122,7 +123,7 @@ func dialAuth(ctx context.Context, addr string, pool []string, dialTimeout time.
 	// is refused before a single byte of it authenticates anything.
 	var serverPublicKey []byte
 	if serverKeyFile != "" {
-		warns, auditedPin, refusal := trustAnchorAuditBytes(os.Geteuid() == 0, serverKeyFile)
+		warns, auditedPin, refusal := conf.TrustAnchorAuditBytes(os.Geteuid() == 0, serverKeyFile)
 		if refusal != nil {
 			return refusal
 		}

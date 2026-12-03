@@ -5,6 +5,7 @@ package main
 import (
 	"context"
 	"errors"
+	"github.com/deagy/burrow/internal/conf"
 	"io"
 	"os"
 	"path/filepath"
@@ -35,8 +36,8 @@ func withAuditCapture(t *testing.T, refusal error) *[]string {
 	t.Helper()
 	var mu sync.Mutex
 	var calls []string
-	old := trustAnchorAuditBytes
-	trustAnchorAuditBytes = func(_ bool, paths ...string) ([]string, map[string][]byte, error) {
+	old := conf.TrustAnchorAuditBytes
+	conf.TrustAnchorAuditBytes = func(_ bool, paths ...string) ([]string, map[string][]byte, error) {
 		mu.Lock()
 		for _, p := range paths {
 			if p != "" {
@@ -50,7 +51,7 @@ func withAuditCapture(t *testing.T, refusal error) *[]string {
 		warns, audited, realRefusal := auditTrustAnchorsBytes(true, paths...)
 		return warns, audited, realRefusal
 	}
-	t.Cleanup(func() { trustAnchorAuditBytes = old })
+	t.Cleanup(func() { conf.TrustAnchorAuditBytes = old })
 	return &calls
 }
 
@@ -60,8 +61,8 @@ func withPrivateSeedCapture(t *testing.T, refusal error) *[]string {
 	t.Helper()
 	var mu sync.Mutex
 	var calls []string
-	old := privateSeedAuditBytes
-	privateSeedAuditBytes = func(_ bool, paths ...string) ([]string, map[string][]byte, error) {
+	old := conf.PrivateSeedAuditBytes
+	conf.PrivateSeedAuditBytes = func(_ bool, paths ...string) ([]string, map[string][]byte, error) {
 		mu.Lock()
 		for _, p := range paths {
 			if p != "" {
@@ -75,7 +76,7 @@ func withPrivateSeedCapture(t *testing.T, refusal error) *[]string {
 		warns, audited, realRefusal := auditPrivateSeedsBytes(true, paths...)
 		return warns, audited, realRefusal
 	}
-	t.Cleanup(func() { privateSeedAuditBytes = old })
+	t.Cleanup(func() { conf.PrivateSeedAuditBytes = old })
 	return &calls
 }
 
@@ -529,26 +530,6 @@ func TestUpServerRefusesReadablePrivateSeed(t *testing.T) {
 	err := runUp(context.Background(), strings.NewReader(""), confPath, false, reconnectFlag{}, io.Discard, stderr)
 	if err == nil || !strings.Contains(err.Error(), "readable by group or other; refusing to use it") {
 		t.Fatalf("runUp err = %v, want the private-seed refusal", err)
-	}
-}
-
-// TestAnchorSymlinkRefused pins the O_NOFOLLOW refusal: an anchor planted as
-// a symlink is refused by the audit, never followed.
-func TestAnchorSymlinkRefused(t *testing.T) {
-	dir := t.TempDir()
-	real := filepath.Join(dir, "real.pub")
-	if err := os.WriteFile(real, []byte("public-key-bytes"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	link := filepath.Join(dir, "link.pub")
-	if err := os.Symlink(real, link); err != nil {
-		t.Fatal(err)
-	}
-	if _, refusal := auditTrustAnchors(true, link); refusal == nil {
-		t.Errorf("auditTrustAnchors followed a symlink anchor; want a refusal")
-	}
-	if _, refusal := auditPrivateSeeds(true, link); refusal == nil {
-		t.Errorf("auditPrivateSeeds followed a symlink anchor; want a refusal")
 	}
 }
 

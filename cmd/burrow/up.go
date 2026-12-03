@@ -17,6 +17,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/deagy/burrow/internal/conf"
 	"github.com/deagy/burrow/pkg/auth"
 	"github.com/deagy/burrow/pkg/daemon"
 	"github.com/deagy/burrow/pkg/packet"
@@ -228,13 +229,13 @@ func runUp(ctx context.Context, stdin io.Reader, path string, dryRun bool, rc re
 	if err != nil {
 		return err
 	}
-	mode, err := confModeFromSections(path, snap.sections)
+	mode, err := confModeFromSections(path, snap.Sections)
 	if err != nil {
 		return err
 	}
 	switch mode {
 	case confModeClient:
-		cc, err := clientConfFromSections(path, snap.sections)
+		cc, err := clientConfFromSections(path, snap.Sections)
 		if err != nil {
 			return err
 		}
@@ -249,7 +250,7 @@ func runUp(ctx context.Context, stdin io.Reader, path string, dryRun bool, rc re
 		// verdict comes from the snapshot's fstat: metadata that the
 		// open descriptor cannot provide REFUSES instead of passing.
 		if !dryRun {
-			warns, refusal := auditConfSnapshot(snap.gov, snap.govErr, os.Geteuid() == 0,
+			warns, refusal := auditConfSnapshot(snap.Gov, snap.GovErr, os.Geteuid() == 0,
 				cc.Tun.UpCmd != "" || cc.Tun.DownCmd != "",
 				[]string{cc.Auth.IdentityFile})
 			if refusal != nil {
@@ -263,14 +264,14 @@ func runUp(ctx context.Context, stdin io.Reader, path string, dryRun bool, rc re
 			// key is a public anchor (writable outside root refuses, loose
 			// read warns) and the client identity file is a private seed
 			// (group/other-readable refuses). Both run before anything dials.
-			if warns, refusal := trustAnchorAudit(os.Geteuid() == 0, cc.Auth.ServerKey); refusal != nil {
+			if warns, refusal := conf.TrustAnchorAudit(os.Geteuid() == 0, cc.Auth.ServerKey); refusal != nil {
 				return refusal
 			} else {
 				for _, w := range warns {
 					_, _ = fmt.Fprintln(lw, w)
 				}
 			}
-			if _, refusal := privateSeedAudit(os.Geteuid() == 0, cc.Auth.IdentityFile); refusal != nil {
+			if _, refusal := conf.PrivateSeedAudit(os.Geteuid() == 0, cc.Auth.IdentityFile); refusal != nil {
 				return refusal
 			}
 		}
@@ -289,12 +290,12 @@ func runUp(ctx context.Context, stdin io.Reader, path string, dryRun bool, rc re
 		if err := rc.validate("serve", true); err != nil {
 			return err
 		}
-		sc, err := serverConfFromSections(path, snap.sections)
+		sc, err := serverConfFromSections(path, snap.Sections)
 		if err != nil {
 			return err
 		}
 		if !dryRun {
-			warns, refusal := auditConfSnapshot(snap.gov, snap.govErr, os.Geteuid() == 0,
+			warns, refusal := auditConfSnapshot(snap.Gov, snap.GovErr, os.Geteuid() == 0,
 				sc.Tun.UpCmd != "" || sc.Tun.DownCmd != "",
 				[]string{sc.Auth.ServerKeyFile})
 			if refusal != nil {
@@ -306,7 +307,7 @@ func runUp(ctx context.Context, stdin io.Reader, path string, dryRun bool, rc re
 			}
 			// Trust-anchor audit at the point of use: the server identity
 			// seed is a private seed (group/other-readable refuses).
-			if _, refusal := privateSeedAudit(os.Geteuid() == 0, sc.Auth.ServerKeyFile); refusal != nil {
+			if _, refusal := conf.PrivateSeedAudit(os.Geteuid() == 0, sc.Auth.ServerKeyFile); refusal != nil {
 				return refusal
 			}
 		}
@@ -363,8 +364,8 @@ func runDown(path string, stderr io.Writer, run netconfRunner) error {
 	// failure is silent: `down` cannot use a stat to decide what to delete,
 	// and a refusal would strand teardown.
 	if os.Geteuid() == 0 {
-		if f, ferr := inspectGovernanceFile(path); ferr == nil && f.loose {
-			_, _ = fmt.Fprintf(stderr, "burrow: conf %s: mode %04o owned by uid %d, writable outside root\n", f.path, f.mode, f.owner)
+		if f, ferr := inspectGovernanceFile(path); ferr == nil && f.Loose {
+			_, _ = fmt.Fprintf(stderr, "burrow: conf %s: mode %04o owned by uid %d, writable outside root\n", f.Path, f.Mode, f.Owner)
 		}
 	}
 	tunName, err := downTunName(path, mode)
@@ -1603,7 +1604,7 @@ func upClient(ctx context.Context, cc *clientConf, stdout, stderr io.Writer,
 	// The private-seed audit runs on the same file right here (the caller's
 	// audit and this one both happen before anything dials) so the bytes the
 	// loader parses are exactly the bytes the governance verdict saw.
-	_, audited, refusal := privateSeedAuditBytes(os.Geteuid() == 0, cc.Auth.IdentityFile)
+	_, audited, refusal := conf.PrivateSeedAuditBytes(os.Geteuid() == 0, cc.Auth.IdentityFile)
 	if refusal != nil {
 		return refusal
 	}
@@ -1621,7 +1622,7 @@ func upClient(ctx context.Context, cc *clientConf, stdout, stderr io.Writer,
 	}
 	// The conf path always pins the server identity: [Server].ServerKey is a
 	// required key, so this pin is always present and every session is verified.
-	_, auditedPin, refusal := trustAnchorAuditBytes(os.Geteuid() == 0, cc.Auth.ServerKey)
+	_, auditedPin, refusal := conf.TrustAnchorAuditBytes(os.Geteuid() == 0, cc.Auth.ServerKey)
 	if refusal != nil {
 		return refusal
 	}
@@ -2366,7 +2367,7 @@ func upServer(ctx context.Context, stdin io.Reader, sc *serverConf, stdout, stde
 	// covered the conf file and the server identity seed; the ring the daemon
 	// authenticates clients against is audited here, where its bytes are
 	// trusted.
-	warns, audited, refusal := trustAnchorAuditBytes(os.Geteuid() == 0, sc.Auth.ClientKeyFile)
+	warns, audited, refusal := conf.TrustAnchorAuditBytes(os.Geteuid() == 0, sc.Auth.ClientKeyFile)
 	if refusal != nil {
 		return refusal
 	}
@@ -2401,7 +2402,7 @@ func upServer(ctx context.Context, stdin io.Reader, sc *serverConf, stdout, stde
 	// ring: a missing or malformed [Daemon].ServerKeyFile must not leave a
 	// configured device behind. The fingerprint is identity, not secret, so it
 	// is logged once here; the seed itself never appears.
-	_, auditedSeed, refusal := privateSeedAuditBytes(os.Geteuid() == 0, sc.Auth.ServerKeyFile)
+	_, auditedSeed, refusal := conf.PrivateSeedAuditBytes(os.Geteuid() == 0, sc.Auth.ServerKeyFile)
 	if refusal != nil {
 		return refusal
 	}

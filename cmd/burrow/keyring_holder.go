@@ -24,6 +24,7 @@ import (
 	"sync"
 	"syscall"
 
+	"github.com/deagy/burrow/internal/conf"
 	"github.com/deagy/burrow/pkg/auth"
 )
 
@@ -101,7 +102,7 @@ func (r *daemonRunner) reloadKeyRing() {
 	// startup audit and now. The refusal keeps the running ring in service —
 	// the same posture as every other reload failure — and rides the pinned
 	// reload-failure line so operators see exactly which path failed.
-	warns, audited, refusal := trustAnchorAuditBytes(os.Geteuid() == 0, path)
+	warns, audited, refusal := conf.TrustAnchorAuditBytes(os.Geteuid() == 0, path)
 	if refusal != nil {
 		r.logf("daemon keyring reload failed path=%s: %v\n", path, refusal)
 		return

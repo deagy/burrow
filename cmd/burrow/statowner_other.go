@@ -4,11 +4,6 @@ package main
 
 import "os"
 
-// fileOwnerUID: unix ownership metadata (st_uid) does not exist off unix, so
-// the owner cannot be known and governance callers fail closed on false
-// (the same fail-closed semantics on every platform).
-func fileOwnerUID(info os.FileInfo) (int, bool) { return 0, false }
-
 // sameFileIdentity: st_ino/st_dev identity does not exist off unix, so a
 // non-unix build can NEVER prove that two observations name the same object.
 // The conservative answer — refuse to remove the path — is therefore the
