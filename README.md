@@ -202,7 +202,7 @@ make lint   # staticcheck ./... + golangci-lint run ./... (the static half of th
 make fips   # GODEBUG=fips140=only go test -race ./pkg/tunnel/ ./pkg/auth/ ./pkg/expand/
             # — the aesgcm policy must run under FIPS 140-only mode, not merely claim to
 make fuzz   # five fuzz targets: FuzzExpand (./pkg/expand), FuzzTunnelRoundTrip and
-            # FuzzControlFrame (./pkg/tunnel), FuzzConf (cmd/burrow), FuzzHybridSeed
+            # FuzzControlFrame (./pkg/tunnel), FuzzConf (internal/conf), FuzzHybridSeed
             # (./pkg/seedlayer). Target count and corpus size are generated claims:
             # seed corpus of 396 files (pinned by TestFuzzSurface)
 ```

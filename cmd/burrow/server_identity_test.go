@@ -388,8 +388,8 @@ func TestConfServerIdentityKeys(t *testing.T) {
 		if err != nil {
 			t.Fatalf("load: %v", err)
 		}
-		if cc.auth.serverKey != "/k/server.pub" {
-			t.Errorf("serverKey = %q, want /k/server.pub", cc.auth.serverKey)
+		if cc.Auth.ServerKey != "/k/server.pub" {
+			t.Errorf("serverKey = %q, want /k/server.pub", cc.Auth.ServerKey)
 		}
 	})
 	t.Run("client requires ServerKey", func(t *testing.T) {
@@ -405,8 +405,8 @@ func TestConfServerIdentityKeys(t *testing.T) {
 		if err != nil {
 			t.Fatalf("load: %v", err)
 		}
-		if sc.auth.serverKeyFile != "/k/server.key" {
-			t.Errorf("serverKeyFile = %q, want /k/server.key", sc.auth.serverKeyFile)
+		if sc.Auth.ServerKeyFile != "/k/server.key" {
+			t.Errorf("serverKeyFile = %q, want /k/server.key", sc.Auth.ServerKeyFile)
 		}
 	})
 	t.Run("server requires ServerKeyFile", func(t *testing.T) {

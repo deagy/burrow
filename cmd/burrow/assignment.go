@@ -32,53 +32,6 @@ import (
 // to smuggle an undeliverable address past it, so the daemon re-checks the
 // same properties at the assignment site.
 
-const (
-	// minDeviceMTU is the smallest MTU the daemon will apply and advertise:
-	// the minimum IPv4 link MTU. Anything below it is not a link MTU the
-	// kernel accepts on a tun device, and every fragment-averse path (the
-	// packet codec caps frames at the MTU) silently loses traffic instead.
-	minDeviceMTU = 68
-	// minDevice6MTU is the minimum IPv6 link MTU. A device configured with an
-	// IPv6 address below it loses that address: the kernel removes it rather
-	// than keeping an address family it cannot send a minimum-sized packet on,
-	// which is why the daemon refuses it instead of applying it.
-	minDevice6MTU = 1280
-	// maxDeviceMTU is the largest MTU the assignment record can carry: the
-	// field is 16 bits wide, and a larger value used to be advertised as its
-	// low 16 bits (65536 advertised 0) while the local stream cap stayed put.
-	maxDeviceMTU = 65535
-)
-
-// Device-MTU and assignment refusals. Each carries the offending value; the
-// callers add the path-specific prefix (the flag path keeps its --mtu wording,
-// the conf path its conf: file:line: prefix) so the decision lives here and the
-// wording stays where it is pinned.
-var (
-	errMTURange   = errors.New("mtu out of 1..65535 (the assignment record field is 16-bit)")
-	errMTULinkMin = errors.New("mtu below the 68-byte minimum IPv4 link MTU")
-	errMTU6Min    = errors.New("mtu below the 1280-byte IPv6 minimum with an IPv6 address assigned")
-)
-
-// validateDeviceMTU reports whether mtu is usable as the daemon's device MTU
-// and as the value every session's assignment record advertises. hasV6 is
-// whether the daemon configures an IPv6 address on that device: with one, the
-// floor rises to the IPv6 minimum, because the kernel drops the v6 address
-// instead of keeping it on a device whose MTU cannot carry a minimum-sized
-// IPv6 packet — the daemon would keep advertising v6 guidance from a device
-// that has no v6 address left.
-func validateDeviceMTU(mtu int, hasV6 bool) error {
-	if mtu < 1 || mtu > maxDeviceMTU {
-		return fmt.Errorf("%w: %d", errMTURange, mtu)
-	}
-	if mtu < minDeviceMTU {
-		return fmt.Errorf("%w: %d", errMTULinkMin, mtu)
-	}
-	if hasV6 && mtu < minDevice6MTU {
-		return fmt.Errorf("%w: %d", errMTU6Min, mtu)
-	}
-	return nil
-}
-
 // validateAssignedIP reports whether addr is deliverable to a client through a
 // tunnel device: a single, routable unicast host address. The rejected classes
 // are the addresses a client cannot be routed to — the unspecified address is

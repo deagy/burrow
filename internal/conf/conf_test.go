@@ -1,4 +1,4 @@
-package main
+package conf
 
 import (
 	"fmt"
@@ -97,54 +97,54 @@ Address = 10.77.0.1/24
 			load: clientLoad,
 			check: func(t *testing.T, v any) {
 				t.Helper()
-				cc := v.(*clientConf)
-				if cc.endpoint.addr != "198.51.100.1:5000" {
-					t.Errorf("endpoint.addr = %q", cc.endpoint.addr)
+				cc := v.(*Client)
+				if cc.Endpoint.Addr != "198.51.100.1:5000" {
+					t.Errorf("endpoint.addr = %q", cc.Endpoint.Addr)
 				}
-				if cc.shared.policy != "otp" {
-					t.Errorf("policy = %q, want otp", cc.shared.policy)
+				if cc.Shared.Policy != "otp" {
+					t.Errorf("policy = %q, want otp", cc.Shared.Policy)
 				}
-				if !cc.explicitPolicy {
+				if !cc.ExplicitPolicy {
 					t.Error("explicitPolicy = false, want true (Policy set)")
 				}
-				if cc.auth.clientID != "alice" {
-					t.Errorf("clientID = %q", cc.auth.clientID)
+				if cc.Auth.ClientID != "alice" {
+					t.Errorf("clientID = %q", cc.Auth.ClientID)
 				}
-				if cc.auth.identityFile != "/keys/alice.key" {
-					t.Errorf("identityFile = %q", cc.auth.identityFile)
+				if cc.Auth.IdentityFile != "/keys/alice.key" {
+					t.Errorf("identityFile = %q", cc.Auth.IdentityFile)
 				}
-				if cc.auth.serverKey != "/keys/server.pub" {
-					t.Errorf("serverKey = %q", cc.auth.serverKey)
+				if cc.Auth.ServerKey != "/keys/server.pub" {
+					t.Errorf("serverKey = %q", cc.Auth.ServerKey)
 				}
-				if cc.life.rekey != time.Hour {
-					t.Errorf("rekey = %s, want 1h", cc.life.rekey)
+				if cc.Life.Rekey != time.Hour {
+					t.Errorf("rekey = %s, want 1h", cc.Life.Rekey)
 				}
-				if cc.life.keepalive != 30*time.Second {
-					t.Errorf("keepalive = %s, want 30s", cc.life.keepalive)
+				if cc.Life.Keepalive != 30*time.Second {
+					t.Errorf("keepalive = %s, want 30s", cc.Life.Keepalive)
 				}
-				if cc.life.deadTimeout != 90*time.Second {
-					t.Errorf("deadTimeout = %s, want 90s", cc.life.deadTimeout)
+				if cc.Life.DeadTimeout != 90*time.Second {
+					t.Errorf("deadTimeout = %s, want 90s", cc.Life.DeadTimeout)
 				}
-				if cc.tun.name != "burrow0" {
-					t.Errorf("tun = %q", cc.tun.name)
+				if cc.Tun.Name != "burrow0" {
+					t.Errorf("tun = %q", cc.Tun.Name)
 				}
-				if cc.address != netip.MustParseAddr("10.77.0.2") {
-					t.Errorf("address = %v, want 10.77.0.2", cc.address)
+				if cc.Address != netip.MustParseAddr("10.77.0.2") {
+					t.Errorf("address = %v, want 10.77.0.2", cc.Address)
 				}
-				if !cc.addressSet {
+				if !cc.AddressSet {
 					t.Error("addressSet = false, want true")
 				}
-				if len(cc.allowedIPs) != 2 {
-					t.Fatalf("allowedIPs len = %d, want 2", len(cc.allowedIPs))
+				if len(cc.AllowedIPs) != 2 {
+					t.Fatalf("allowedIPs len = %d, want 2", len(cc.AllowedIPs))
 				}
-				if cc.allowedIPs[0] != netip.MustParsePrefix("10.77.0.0/24") {
-					t.Errorf("allowedIPs[0] = %v, want 10.77.0.0/24", cc.allowedIPs[0])
+				if cc.AllowedIPs[0] != netip.MustParsePrefix("10.77.0.0/24") {
+					t.Errorf("allowedIPs[0] = %v, want 10.77.0.0/24", cc.AllowedIPs[0])
 				}
-				if cc.allowedIPs[1] != netip.MustParsePrefix("11.0.0.0/8") {
-					t.Errorf("allowedIPs[1] = %v, want 11.0.0.0/8", cc.allowedIPs[1])
+				if cc.AllowedIPs[1] != netip.MustParsePrefix("11.0.0.0/8") {
+					t.Errorf("allowedIPs[1] = %v, want 11.0.0.0/8", cc.AllowedIPs[1])
 				}
-				if cc.tun.upCmd != "route add default gw 10.0.0.1 # primary" {
-					t.Errorf("upCmd = %q, want inline # preserved", cc.tun.upCmd)
+				if cc.Tun.UpCmd != "route add default gw 10.0.0.1 # primary" {
+					t.Errorf("upCmd = %q, want inline # preserved", cc.Tun.UpCmd)
 				}
 			},
 		},
@@ -154,48 +154,48 @@ Address = 10.77.0.1/24
 			load: serverLoad,
 			check: func(t *testing.T, v any) {
 				t.Helper()
-				sc := v.(*serverConf)
-				if sc.endpoint.addr != "0.0.0.0:5000" {
-					t.Errorf("endpoint.addr = %q", sc.endpoint.addr)
+				sc := v.(*Server)
+				if sc.Endpoint.Addr != "0.0.0.0:5000" {
+					t.Errorf("endpoint.addr = %q", sc.Endpoint.Addr)
 				}
-				if sc.shared.policy != "aesgcm" {
-					t.Errorf("policy = %q, want aesgcm", sc.shared.policy)
+				if sc.Shared.Policy != "aesgcm" {
+					t.Errorf("policy = %q, want aesgcm", sc.Shared.Policy)
 				}
-				if sc.auth.clientKeyFile != "/keys/clients.json" {
-					t.Errorf("clientKeyFile = %q", sc.auth.clientKeyFile)
+				if sc.Auth.ClientKeyFile != "/keys/clients.json" {
+					t.Errorf("clientKeyFile = %q", sc.Auth.ClientKeyFile)
 				}
-				if sc.auth.serverKeyFile != "/keys/server.key" {
-					t.Errorf("serverKeyFile = %q", sc.auth.serverKeyFile)
+				if sc.Auth.ServerKeyFile != "/keys/server.key" {
+					t.Errorf("serverKeyFile = %q", sc.Auth.ServerKeyFile)
 				}
-				if sc.tun.queue != 512 {
-					t.Errorf("tun.queue = %d, want 512", sc.tun.queue)
+				if sc.Tun.Queue != 512 {
+					t.Errorf("tun.queue = %d, want 512", sc.Tun.Queue)
 				}
-				if !sc.tun.queueSet {
+				if !sc.Tun.QueueSet {
 					t.Error("queueSet = false, want true")
 				}
-				if sc.daemon.maxClients != 32 {
-					t.Errorf("maxClients = %d, want 32", sc.daemon.maxClients)
+				if sc.Daemon.MaxClients != 32 {
+					t.Errorf("maxClients = %d, want 32", sc.Daemon.MaxClients)
 				}
-				if sc.daemon.shutdownTimeout != 15*time.Second {
-					t.Errorf("shutdownTimeout = %s, want 15s", sc.daemon.shutdownTimeout)
+				if sc.Daemon.ShutdownTimeout != 15*time.Second {
+					t.Errorf("shutdownTimeout = %s, want 15s", sc.Daemon.ShutdownTimeout)
 				}
-				if sc.life.rekeyMax != 2*time.Hour {
-					t.Errorf("rekeyMax = %s, want 2h", sc.life.rekeyMax)
+				if sc.Life.RekeyMax != 2*time.Hour {
+					t.Errorf("rekeyMax = %s, want 2h", sc.Life.RekeyMax)
 				}
-				if sc.life.idleTimeout != 45*time.Second {
-					t.Errorf("idleTimeout = %s, want 45s", sc.life.idleTimeout)
+				if sc.Life.IdleTimeout != 45*time.Second {
+					t.Errorf("idleTimeout = %s, want 45s", sc.Life.IdleTimeout)
 				}
-				if sc.tun.name != "burrow0" {
-					t.Errorf("tun = %q", sc.tun.name)
+				if sc.Tun.Name != "burrow0" {
+					t.Errorf("tun = %q", sc.Tun.Name)
 				}
-				if sc.address != netip.MustParsePrefix("10.77.0.1/24") {
-					t.Errorf("address = %v, want 10.77.0.1/24", sc.address)
+				if sc.Address != netip.MustParsePrefix("10.77.0.1/24") {
+					t.Errorf("address = %v, want 10.77.0.1/24", sc.Address)
 				}
-				if sc.mtu != 1420 {
-					t.Errorf("mtu = %d, want 1420", sc.mtu)
+				if sc.Mtu != 1420 {
+					t.Errorf("mtu = %d, want 1420", sc.Mtu)
 				}
-				if sc.tun.upCmd != "up burrow0" || sc.tun.downCmd != "down burrow0" {
-					t.Errorf("hooks = %q/%q", sc.tun.upCmd, sc.tun.downCmd)
+				if sc.Tun.UpCmd != "up burrow0" || sc.Tun.DownCmd != "down burrow0" {
+					t.Errorf("hooks = %q/%q", sc.Tun.UpCmd, sc.Tun.DownCmd)
 				}
 			},
 		},
@@ -205,30 +205,30 @@ Address = 10.77.0.1/24
 			load: clientLoad,
 			check: func(t *testing.T, v any) {
 				t.Helper()
-				cc := v.(*clientConf)
-				if cc.shared.policy != "aesgcm" {
-					t.Errorf("policy = %q, want default aesgcm", cc.shared.policy)
+				cc := v.(*Client)
+				if cc.Shared.Policy != "aesgcm" {
+					t.Errorf("policy = %q, want default aesgcm", cc.Shared.Policy)
 				}
-				if cc.explicitPolicy {
+				if cc.ExplicitPolicy {
 					t.Error("explicitPolicy = true, want false (Policy absent)")
 				}
-				if cc.life.rekey != defaultRekey {
-					t.Errorf("rekey = %s, want default %s", cc.life.rekey, defaultRekey)
+				if cc.Life.Rekey != DefaultRekey {
+					t.Errorf("rekey = %s, want default %s", cc.Life.Rekey, DefaultRekey)
 				}
-				if cc.life.keepalive != defaultKeepalive {
-					t.Errorf("keepalive = %s, want default %s", cc.life.keepalive, defaultKeepalive)
+				if cc.Life.Keepalive != DefaultKeepalive {
+					t.Errorf("keepalive = %s, want default %s", cc.Life.Keepalive, DefaultKeepalive)
 				}
-				if cc.life.deadTimeout != 0 {
-					t.Errorf("deadTimeout = %s, want 0", cc.life.deadTimeout)
+				if cc.Life.DeadTimeout != 0 {
+					t.Errorf("deadTimeout = %s, want 0", cc.Life.DeadTimeout)
 				}
-				if cc.addressSet {
+				if cc.AddressSet {
 					t.Error("addressSet = true, want false")
 				}
-				if cc.allowedIPs != nil {
-					t.Errorf("allowedIPs = %v, want nil", cc.allowedIPs)
+				if cc.AllowedIPs != nil {
+					t.Errorf("allowedIPs = %v, want nil", cc.AllowedIPs)
 				}
-				if cc.tun.queue != 256 {
-					t.Errorf("tun.queue = %d, want default 256", cc.tun.queue)
+				if cc.Tun.Queue != 256 {
+					t.Errorf("tun.queue = %d, want default 256", cc.Tun.Queue)
 				}
 			},
 		},
@@ -238,27 +238,27 @@ Address = 10.77.0.1/24
 			load: serverLoad,
 			check: func(t *testing.T, v any) {
 				t.Helper()
-				sc := v.(*serverConf)
-				if sc.shared.policy != "aesgcm" {
-					t.Errorf("policy = %q, want default aesgcm", sc.shared.policy)
+				sc := v.(*Server)
+				if sc.Shared.Policy != "aesgcm" {
+					t.Errorf("policy = %q, want default aesgcm", sc.Shared.Policy)
 				}
-				if sc.tun.queue != 256 {
-					t.Errorf("tun.queue = %d, want default 256", sc.tun.queue)
+				if sc.Tun.Queue != 256 {
+					t.Errorf("tun.queue = %d, want default 256", sc.Tun.Queue)
 				}
-				if sc.daemon.maxClients != 64 {
-					t.Errorf("maxClients = %d, want default 64", sc.daemon.maxClients)
+				if sc.Daemon.MaxClients != 64 {
+					t.Errorf("maxClients = %d, want default 64", sc.Daemon.MaxClients)
 				}
-				if sc.daemon.shutdownTimeout != 10*time.Second {
-					t.Errorf("shutdownTimeout = %s, want default 10s", sc.daemon.shutdownTimeout)
+				if sc.Daemon.ShutdownTimeout != 10*time.Second {
+					t.Errorf("shutdownTimeout = %s, want default 10s", sc.Daemon.ShutdownTimeout)
 				}
-				if sc.life.rekeyMax != defaultRekeyMax {
-					t.Errorf("rekeyMax = %s, want default %s", sc.life.rekeyMax, defaultRekeyMax)
+				if sc.Life.RekeyMax != DefaultRekeyMax {
+					t.Errorf("rekeyMax = %s, want default %s", sc.Life.RekeyMax, DefaultRekeyMax)
 				}
-				if sc.life.idleTimeout != 0 {
-					t.Errorf("idleTimeout = %s, want 0", sc.life.idleTimeout)
+				if sc.Life.IdleTimeout != 0 {
+					t.Errorf("idleTimeout = %s, want 0", sc.Life.IdleTimeout)
 				}
-				if sc.mtu != defaultPacketMTU {
-					t.Errorf("mtu = %d, want default %d", sc.mtu, defaultPacketMTU)
+				if sc.Mtu != DefaultPacketMTU {
+					t.Errorf("mtu = %d, want default %d", sc.Mtu, DefaultPacketMTU)
 				}
 			},
 		},
@@ -600,8 +600,8 @@ UpCmd = route add default gw 10.0.0.1 # keep the hash
 	if err != nil {
 		t.Fatalf("load: %v", err)
 	}
-	if cc.tun.upCmd != "route add default gw 10.0.0.1 # keep the hash" {
-		t.Errorf("upCmd = %q, want the # preserved", cc.tun.upCmd)
+	if cc.Tun.UpCmd != "route add default gw 10.0.0.1 # keep the hash" {
+		t.Errorf("upCmd = %q, want the # preserved", cc.Tun.UpCmd)
 	}
 }
 
@@ -613,11 +613,11 @@ func TestConfCRLF(t *testing.T) {
 	if err != nil {
 		t.Fatalf("load: %v", err)
 	}
-	if cc.auth.clientID != "alice" {
-		t.Errorf("clientID = %q, want alice", cc.auth.clientID)
+	if cc.Auth.ClientID != "alice" {
+		t.Errorf("clientID = %q, want alice", cc.Auth.ClientID)
 	}
-	if cc.tun.name != "burrow0" {
-		t.Errorf("tun = %q, want burrow0", cc.tun.name)
+	if cc.Tun.Name != "burrow0" {
+		t.Errorf("tun = %q, want burrow0", cc.Tun.Name)
 	}
 }
 
@@ -638,11 +638,11 @@ func TestConfCaseInsensitive(t *testing.T) {
 	if err != nil {
 		t.Fatalf("load (case-insensitive): %v", err)
 	}
-	if cc.auth.clientID != "alice" {
-		t.Errorf("clientID = %q, want alice", cc.auth.clientID)
+	if cc.Auth.ClientID != "alice" {
+		t.Errorf("clientID = %q, want alice", cc.Auth.ClientID)
 	}
-	if cc.tun.name != "burrow0" {
-		t.Errorf("tun = %q, want burrow0", cc.tun.name)
+	if cc.Tun.Name != "burrow0" {
+		t.Errorf("tun = %q, want burrow0", cc.Tun.Name)
 	}
 }
 
@@ -725,20 +725,20 @@ func TestConfIPv6(t *testing.T) {
 		if err != nil {
 			t.Fatalf("load: %v", err)
 		}
-		if !cc.address6Set {
+		if !cc.Address6Set {
 			t.Fatal("address6Set = false, want true")
 		}
-		if cc.address6 != netip.MustParseAddr("fd00::2") {
-			t.Errorf("address6 = %v, want fd00::2", cc.address6)
+		if cc.Address6 != netip.MustParseAddr("fd00::2") {
+			t.Errorf("address6 = %v, want fd00::2", cc.Address6)
 		}
-		if len(cc.allowedIPs6) != 2 {
-			t.Fatalf("allowedIPs6 len = %d, want 2", len(cc.allowedIPs6))
+		if len(cc.AllowedIPs6) != 2 {
+			t.Fatalf("allowedIPs6 len = %d, want 2", len(cc.AllowedIPs6))
 		}
-		if cc.allowedIPs6[0] != netip.MustParsePrefix("fd00::/64") {
-			t.Errorf("allowedIPs6[0] = %v, want fd00::/64", cc.allowedIPs6[0])
+		if cc.AllowedIPs6[0] != netip.MustParsePrefix("fd00::/64") {
+			t.Errorf("allowedIPs6[0] = %v, want fd00::/64", cc.AllowedIPs6[0])
 		}
-		if cc.allowedIPs6[1] != netip.MustParsePrefix("fd01::/64") {
-			t.Errorf("allowedIPs6[1] = %v, want fd01::/64", cc.allowedIPs6[1])
+		if cc.AllowedIPs6[1] != netip.MustParsePrefix("fd01::/64") {
+			t.Errorf("allowedIPs6[1] = %v, want fd01::/64", cc.AllowedIPs6[1])
 		}
 	})
 
@@ -749,14 +749,14 @@ func TestConfIPv6(t *testing.T) {
 		if err != nil {
 			t.Fatalf("load: %v", err)
 		}
-		if !sc.address6Set {
+		if !sc.Address6Set {
 			t.Fatal("address6Set = false, want true")
 		}
-		if sc.address6 != netip.MustParsePrefix("fd00::1/64") {
-			t.Errorf("address6 = %v, want fd00::1/64", sc.address6)
+		if sc.Address6 != netip.MustParsePrefix("fd00::1/64") {
+			t.Errorf("address6 = %v, want fd00::1/64", sc.Address6)
 		}
-		if sc.address6.Bits() != 64 {
-			t.Errorf("address6.Bits() = %d, want 64", sc.address6.Bits())
+		if sc.Address6.Bits() != 64 {
+			t.Errorf("address6.Bits() = %d, want 64", sc.Address6.Bits())
 		}
 	})
 
@@ -766,14 +766,14 @@ func TestConfIPv6(t *testing.T) {
 		if err != nil {
 			t.Fatalf("load: %v", err)
 		}
-		if cc.address6Set {
+		if cc.Address6Set {
 			t.Error("address6Set = true, want false")
 		}
-		if cc.address6.IsValid() {
-			t.Errorf("address6 = %v, want zero", cc.address6)
+		if cc.Address6.IsValid() {
+			t.Errorf("address6 = %v, want zero", cc.Address6)
 		}
-		if cc.allowedIPs6 != nil {
-			t.Errorf("allowedIPs6 = %v, want nil", cc.allowedIPs6)
+		if cc.AllowedIPs6 != nil {
+			t.Errorf("allowedIPs6 = %v, want nil", cc.AllowedIPs6)
 		}
 	})
 
@@ -857,7 +857,7 @@ func TestConfIPv6(t *testing.T) {
 
 // TestConfTunnelWriteTimeout pins the write-timeout conf key: [Tunnel] WriteTimeout,
 // reachable from both a client (dial) and a server (serve) conf, wired into the
-// same shared.writeTimeout field --write-timeout feeds. The default stays 0
+// same shared.WriteTimeout field --write-timeout feeds. The default stays 0
 // (disabled) when the key is absent, so a bounded Close carries revocation
 // without a silent policy change. An unparseable value fails through the house
 // "conf:" error format.
@@ -945,15 +945,15 @@ func TestConfTunnelWriteTimeout(t *testing.T) {
 			}
 			var got time.Duration
 			switch cc := v.(type) {
-			case *clientConf:
-				got = cc.shared.writeTimeout
-			case *serverConf:
-				got = cc.shared.writeTimeout
+			case *Client:
+				got = cc.Shared.WriteTimeout
+			case *Server:
+				got = cc.Shared.WriteTimeout
 			default:
 				t.Fatalf("unexpected conf type %T", v)
 			}
 			if got != tc.want {
-				t.Errorf("shared.writeTimeout = %s, want %s", got, tc.want)
+				t.Errorf("shared.WriteTimeout = %s, want %s", got, tc.want)
 			}
 		})
 	}
@@ -1082,11 +1082,11 @@ func TestConfZeroDurationsStayLegal(t *testing.T) {
 		t.Fatalf("zero durations refused on the client conf: %v", err)
 	}
 	client := cc
-	if client.life.rekey != 0*time.Second || !client.life.rekeySet {
-		t.Errorf("Rekey = %s set=%v, want 0 set", client.life.rekey, client.life.rekeySet)
+	if client.Life.Rekey != 0*time.Second || !client.Life.RekeySet {
+		t.Errorf("Rekey = %s set=%v, want 0 set", client.Life.Rekey, client.Life.RekeySet)
 	}
-	if client.shared.writeTimeout != 0*time.Second {
-		t.Errorf("WriteTimeout = %s, want 0", client.shared.writeTimeout)
+	if client.Shared.WriteTimeout != 0*time.Second {
+		t.Errorf("WriteTimeout = %s, want 0", client.Shared.WriteTimeout)
 	}
 	sc, err := LoadServerConf(writeConfFile(t, dir, "zero-server.conf",
 		serverConfHeader+"ServerKeyFile = /keys/server.key\nShutdownTimeout = 0s\nIdleTimeout = 0s\n"+serverConfFooter))
@@ -1094,11 +1094,11 @@ func TestConfZeroDurationsStayLegal(t *testing.T) {
 		t.Fatalf("zero durations refused on the server conf: %v", err)
 	}
 	server := sc
-	if server.daemon.shutdownTimeout != 0*time.Second {
-		t.Errorf("ShutdownTimeout = %s, want 0", server.daemon.shutdownTimeout)
+	if server.Daemon.ShutdownTimeout != 0*time.Second {
+		t.Errorf("ShutdownTimeout = %s, want 0", server.Daemon.ShutdownTimeout)
 	}
-	if server.life.idleTimeout != 0*time.Second || !server.life.idleSet {
-		t.Errorf("IdleTimeout = %s set=%v, want 0 set", server.life.idleTimeout, server.life.idleSet)
+	if server.Life.IdleTimeout != 0*time.Second || !server.Life.IdleSet {
+		t.Errorf("IdleTimeout = %s set=%v, want 0 set", server.Life.IdleTimeout, server.Life.IdleSet)
 	}
 }
 
@@ -1112,9 +1112,9 @@ func TestConfPositiveDurationsUnchanged(t *testing.T) {
 		t.Fatal(err)
 	}
 	client := cc
-	if client.life.rekey != time.Hour || client.life.keepalive != 30*time.Second ||
-		client.life.deadTimeout != 90*time.Second || client.shared.writeTimeout != 5*time.Second {
-		t.Errorf("positive client durations changed meaning: %+v", client.life)
+	if client.Life.Rekey != time.Hour || client.Life.Keepalive != 30*time.Second ||
+		client.Life.DeadTimeout != 90*time.Second || client.Shared.WriteTimeout != 5*time.Second {
+		t.Errorf("positive client durations changed meaning: %+v", client.Life)
 	}
 	sc, err := LoadServerConf(writeConfFile(t, dir, "pos-server.conf",
 		serverConfHeader+"ServerKeyFile = /keys/server.key\nShutdownTimeout = 15s\nRekeyMax = 2h\nIdleTimeout = 45s\n"+serverConfFooter))
@@ -1122,8 +1122,8 @@ func TestConfPositiveDurationsUnchanged(t *testing.T) {
 		t.Fatal(err)
 	}
 	server := sc
-	if server.daemon.shutdownTimeout != 15*time.Second || server.life.rekeyMax != 2*time.Hour ||
-		server.life.idleTimeout != 45*time.Second {
-		t.Errorf("positive server durations changed meaning: %+v %+v", server.daemon, server.life)
+	if server.Daemon.ShutdownTimeout != 15*time.Second || server.Life.RekeyMax != 2*time.Hour ||
+		server.Life.IdleTimeout != 45*time.Second {
+		t.Errorf("positive server durations changed meaning: %+v %+v", server.Daemon, server.Life)
 	}
 }

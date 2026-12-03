@@ -1245,7 +1245,7 @@ func TestUpClientDownHookSeesLiveInterface(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			cc.life = &lifecycleFlags{keepalive: 60 * time.Millisecond, keepaliveSet: true, deadTimeout: 200 * time.Millisecond, deadSet: true}
+			cc.Life = &lifecycleFlags{Keepalive: 60 * time.Millisecond, KeepaliveSet: true, DeadTimeout: 200 * time.Millisecond, DeadSet: true}
 
 			stderr := &safeBuffer{}
 			xdev := &recordingTun{fakeTun: newFakeTun("cli0"), w: stderr}

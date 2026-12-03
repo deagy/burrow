@@ -605,9 +605,9 @@ func startDaemonServices(ctx context.Context, runner *daemonRunner, lf *lifecycl
 	// teardown context, not the daemon context: a SIGHUP that lands during the
 	// drain window is consumed, never terminating.
 	runner.watchKeyRingReload(runner.termCtx)
-	if lf != nil && lf.idleSet && lf.idleTimeout > 0 && lf.idleTimeout < 3*defaultClientKeepalive {
+	if lf != nil && lf.IdleSet && lf.IdleTimeout > 0 && lf.IdleTimeout < 3*defaultClientKeepalive {
 		runner.logf("warning: --idle-timeout=%s is below 3x the default client --keepalive (30s); a default-rate keepalive client can be evicted as idle\n",
-			lf.idleTimeout)
+			lf.IdleTimeout)
 	}
 	statusShutdown, err := runner.startStatusSocket(meta)
 	if err != nil {
@@ -763,7 +763,7 @@ func serveDaemonAuth(ctx context.Context, addr string, pool []string, policy, ne
 	}
 	serverKeyFingerprint := auth.IdentityFingerprint(serverPub)
 	_, _ = fmt.Fprintf(stderr, "daemon server-key fingerprint=%s\n", serverKeyFingerprint)
-	packetMode := tf != nil && tf.name != ""
+	packetMode := tf != nil && tf.Name != ""
 	if packetMode {
 		// Step 1: every client needs a tun_ip, checked before anything binds.
 		if err := requireRingTunIPs(keyRing, "--tun"); err != nil {
@@ -825,12 +825,12 @@ func serveDaemonAuth(ctx context.Context, addr string, pool []string, policy, ne
 			return err
 		}
 		// Steps 2-4: open the device, run --up-cmd, build the packet server.
-		dev, err := openTunDevice(tf.name)
+		dev, err := openTunDevice(tf.Name)
 		if err != nil {
 			return err
 		}
-		if tf.upCmd != "" {
-			if err := runHook(runner.log, "up", tf.upCmd, dev.Name()); err != nil {
+		if tf.UpCmd != "" {
+			if err := runHook(runner.log, "up", tf.UpCmd, dev.Name()); err != nil {
 				if cerr := dev.Close(); cerr != nil { // log, never drop
 					runner.logf("tun close: err=%v\n", cerr)
 				}
@@ -839,7 +839,7 @@ func serveDaemonAuth(ctx context.Context, addr string, pool []string, policy, ne
 		}
 		pw = newPlaneWatch(cancel, runner.logf)
 		runner.packetSrv = packet.NewServer(dev, packet.ServerOptions{
-			QueueSize:    tf.queue,
+			QueueSize:    tf.Queue,
 			OnPlaneDeath: pw.onPlaneDeath,
 			OnSpoofed: func(clientID, src, assigned string) {
 				runner.logf("spoofed source dropped: client=%s src=%s assigned=%s\n", clientID, src, assigned)
@@ -849,8 +849,8 @@ func serveDaemonAuth(ctx context.Context, addr string, pool []string, policy, ne
 		// the server, which closes the TUN. A down-hook failure is logged and
 		// never blocks shutdown.
 		defer func() {
-			if tf.downCmd != "" {
-				_ = runHook(runner.log, "down", tf.downCmd, dev.Name())
+			if tf.DownCmd != "" {
+				_ = runHook(runner.log, "down", tf.DownCmd, dev.Name())
 			}
 			if cerr := runner.packetSrv.Close(); cerr != nil { // the plane's close errors surface here
 				runner.logf("packet server close: err=%v\n", cerr)
@@ -1185,7 +1185,7 @@ func (r *daemonRunner) handlerAuth(nc net.Conn) error {
 	// at auth success and its untrack defer was
 	// registered there, still after every close line below.
 	var mon *sessionMonitor
-	if r.lf != nil && (r.lf.rekeyMax > 0 || r.lf.idleTimeout > 0) {
+	if r.lf != nil && (r.lf.RekeyMax > 0 || r.lf.IdleTimeout > 0) {
 		mon = startSessionMonitor(sctx, cancelSession, r.logf, c, id, sess.ClientID, r.lf)
 	}
 

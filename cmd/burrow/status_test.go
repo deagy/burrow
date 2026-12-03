@@ -648,8 +648,8 @@ func TestStatusConfKey(t *testing.T) {
 		if err != nil {
 			t.Fatalf("load: %v", err)
 		}
-		if sc.daemon.statusSocket != "/run/burrow.sock" {
-			t.Errorf("statusSocket = %q, want /run/burrow.sock", sc.daemon.statusSocket)
+		if sc.Daemon.StatusSocket != "/run/burrow.sock" {
+			t.Errorf("statusSocket = %q, want /run/burrow.sock", sc.Daemon.StatusSocket)
 		}
 	})
 
@@ -659,8 +659,8 @@ func TestStatusConfKey(t *testing.T) {
 		if err != nil {
 			t.Fatalf("load: %v", err)
 		}
-		if sc.daemon.statusSocket != "" {
-			t.Errorf("statusSocket = %q, want empty (disabled)", sc.daemon.statusSocket)
+		if sc.Daemon.StatusSocket != "" {
+			t.Errorf("statusSocket = %q, want empty (disabled)", sc.Daemon.StatusSocket)
 		}
 	})
 

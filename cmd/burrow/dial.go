@@ -78,7 +78,7 @@ func formatNetinfoLine(clientID string, rec netinfoRecord) string {
 func dialAuth(ctx context.Context, addr string, pool []string, dialTimeout time.Duration, policy, netName string, mtu int,
 	readTimeout, writeTimeout time.Duration, clientID, identityFile, serverKeyFile string, insecureUnpinned bool, authTimeout time.Duration, tf *tunFlags,
 	lf *lifecycleFlags, reconnect int, stdin io.Reader, stdout, stderr io.Writer) error {
-	packetMode := tf != nil && tf.name != ""
+	packetMode := tf != nil && tf.Name != ""
 	rp := newReconnectPolicy(reconnect, stderr)
 	loop := newReconnectLoop(ctx, rp, clientID, stderr)
 	// An authenticated dial verifies the server's identity but, without a pin,
@@ -518,12 +518,12 @@ func dial(ctx context.Context, addr string, pool []string, dialTimeout time.Dura
 // never touches stdin or stdout. The lifecycle carries the end
 // classification (lifecycle reason vs truncation vs clean).
 func runPacketClient(ctx context.Context, c *tunnel.Conn, mtu int, tf *tunFlags, stderr io.Writer, clientID string, lc *clientLifecycle) error {
-	dev, err := openTunDevice(tf.name)
+	dev, err := openTunDevice(tf.Name)
 	if err != nil {
 		return err
 	}
-	if tf.upCmd != "" {
-		if err := runHook(stderr, "up", tf.upCmd, dev.Name()); err != nil {
+	if tf.UpCmd != "" {
+		if err := runHook(stderr, "up", tf.UpCmd, dev.Name()); err != nil {
 			if cerr := dev.Close(); cerr != nil { // log, never drop (idempotent re-close after ForwardClient)
 				_, _ = fmt.Fprintf(stderr, "burrow: tun close: err=%v\n", cerr)
 			}
@@ -536,8 +536,8 @@ func runPacketClient(ctx context.Context, c *tunnel.Conn, mtu int, tf *tunFlags,
 	// (ioStopCloser), so --down-cmd runs while the interface still exists and
 	// the device close below is the destroy.
 	ferr := packet.ForwardClient(ctx, ioStopCloser{dev}, st)
-	if tf.downCmd != "" {
-		_ = runHook(stderr, "down", tf.downCmd, dev.Name())
+	if tf.DownCmd != "" {
+		_ = runHook(stderr, "down", tf.DownCmd, dev.Name())
 	}
 	if cerr := dev.Close(); cerr != nil { // log, never drop (idempotent re-close after ForwardClient)
 		_, _ = fmt.Fprintf(stderr, "burrow: tun close: err=%v\n", cerr)

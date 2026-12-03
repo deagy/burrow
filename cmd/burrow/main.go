@@ -248,82 +248,6 @@ func resolveSeed(seedHex, seedFilePath string) ([]byte, error) {
 	return nil, nil
 }
 
-// tunnelFlags holds the flags every subcommand shares. They are registered as
-// persistent flags on the root command, so serve, dial, seed-source, and
-// keygen all accept them.
-type tunnelFlags struct {
-	policy       string
-	seedHex      string
-	seedFile     string
-	mtu          int
-	net          string
-	readTimeout  time.Duration
-	writeTimeout time.Duration
-	dialTimeout  time.Duration
-	evidenceFile string
-
-	// experimental allows the weaker otp/plain policies with authenticated
-	// sessions (a daemon, or a dial carrying an identity).
-	experimental bool
-	// authTimeout bounds the authenticated session's identity/KEM exchange.
-	authTimeout time.Duration
-	// policySet records whether --policy was explicitly given, which decides
-	// whether v2 defaults to aesgcm or honors an explicit downgrade.
-	policySet bool
-	// mtuSet records whether --mtu was explicitly given (packet mode defaults
-	// an unset --mtu to 1420 but rejects an explicit 0).
-	mtuSet bool
-	// reconnect is the bounded-reconnect budget: how many consecutive
-	// failed attempts an authenticated client may make before it exits 1
-	// (0 = off, today's terminal-session behavior). reconnectSet records
-	// whether --reconnect was given at all, which is what the
-	// authenticated-session rule and the flag-vs-conf reconciliation need: the
-	// value 0 is both the default and a meaningful explicit "off".
-	reconnect    int
-	reconnectSet bool
-}
-
-// authFlags holds the authenticated-session identity flags. It is passed to
-// runTunnel only by the subcommand that owns the flag: serve owns
-// --client-key-file, dial owns --client-id and --identity-file.
-type authFlags struct {
-	clientKeyFile string
-	clientID      string
-	identityFile  string
-	// serverKeyFile is the daemon's server identity seed path (--server-key-file,
-	// required with --daemon).
-	serverKeyFile string
-	// serverKey is the dial side's pinned server identity public key path
-	// (--server-key, required for an authenticated dial unless
-	// --insecure-unpinned is set).
-	serverKey string
-	// insecureUnpinned opts an authenticated dial out of the pin requirement
-	// (--insecure-unpinned). Without it, an authenticated dial without
-	// --server-key is refused; with it the dial runs unpinned exactly as it did
-	// before the pin was required.
-	insecureUnpinned bool
-}
-
-// endpointFlags holds the flags that say where a tunnel side listens or
-// connects.
-type endpointFlags struct {
-	addr  string
-	ports string
-	host  string
-}
-
-// daemonFlags holds the serve flags that only apply to daemon mode. Without
-// --daemon the serve command stays one-shot, so these flags are inert.
-type daemonFlags struct {
-	daemon          bool
-	maxClients      int
-	shutdownTimeout time.Duration
-	// statusSocket is the path of the Unix status control socket ("" = no
-	// socket). It is a daemon-mode flag: without --daemon the serve command
-	// refuses it rather than accepting an inert flag.
-	statusSocket string
-}
-
 const rootLong = `burrow forwards bytes between stdio and an encrypted point-to-point tunnel.
 
 Two sides run burrow: "serve" listens, "dial" connects. Both sides need the
@@ -413,17 +337,17 @@ func newRootCommand(ctx context.Context, stdin io.Reader, stdout, stderr io.Writ
 	root.CompletionOptions.DisableDefaultCmd = true
 
 	fl := root.PersistentFlags()
-	fl.StringVar(&shared.policy, "policy", "aesgcm", "encryption policy: plain, otp, or aesgcm")
-	fl.StringVar(&shared.seedHex, "seed", "", "hex-encoded shared seed (legacy; prefer --seed-file or SEED_ENV)")
-	fl.StringVar(&shared.seedFile, "seed-file", "", "path to a file holding the raw shared seed (overrides --seed)")
-	fl.IntVar(&shared.mtu, "mtu", 0, "per-frame plaintext cap in bytes (0 = no explicit cap; io.Copy chunking)")
-	fl.StringVar(&shared.net, "net", "tcp", "transport: tcp or unix")
-	fl.DurationVar(&shared.readTimeout, "read-timeout", 0, "per-frame read deadline (0 = disabled)")
-	fl.DurationVar(&shared.writeTimeout, "write-timeout", 0, "per-frame write deadline (0 = disabled)")
-	fl.DurationVar(&shared.dialTimeout, "dial-timeout", 10*time.Second, "overall timeout for pool dial attempts (0 = caller context only)")
-	fl.StringVar(&shared.evidenceFile, "evidence-file", "", "path of the JSON provenance record written by seed-source or appended per daemon session")
-	fl.BoolVar(&shared.experimental, "experimental", false, "allow the otp/plain policies with authenticated sessions")
-	fl.DurationVar(&shared.authTimeout, "auth-timeout", 10*time.Second, "timeout bounding the identity/KEM exchange (0 = disabled)")
+	fl.StringVar(&shared.Policy, "policy", "aesgcm", "encryption policy: plain, otp, or aesgcm")
+	fl.StringVar(&shared.SeedHex, "seed", "", "hex-encoded shared seed (legacy; prefer --seed-file or SEED_ENV)")
+	fl.StringVar(&shared.SeedFile, "seed-file", "", "path to a file holding the raw shared seed (overrides --seed)")
+	fl.IntVar(&shared.Mtu, "mtu", 0, "per-frame plaintext cap in bytes (0 = no explicit cap; io.Copy chunking)")
+	fl.StringVar(&shared.Net, "net", "tcp", "transport: tcp or unix")
+	fl.DurationVar(&shared.ReadTimeout, "read-timeout", 0, "per-frame read deadline (0 = disabled)")
+	fl.DurationVar(&shared.WriteTimeout, "write-timeout", 0, "per-frame write deadline (0 = disabled)")
+	fl.DurationVar(&shared.DialTimeout, "dial-timeout", 10*time.Second, "overall timeout for pool dial attempts (0 = caller context only)")
+	fl.StringVar(&shared.EvidenceFile, "evidence-file", "", "path of the JSON provenance record written by seed-source or appended per daemon session")
+	fl.BoolVar(&shared.Experimental, "experimental", false, "allow the otp/plain policies with authenticated sessions")
+	fl.DurationVar(&shared.AuthTimeout, "auth-timeout", 10*time.Second, "timeout bounding the identity/KEM exchange (0 = disabled)")
 
 	root.AddCommand(
 		newServeCommand(ctx, shared, stdin, stdout, stderr),
@@ -521,7 +445,7 @@ func newServeCommand(ctx context.Context, shared *tunnelFlags, stdin io.Reader, 
 	ep := &endpointFlags{}
 	df := &daemonFlags{}
 	af := &authFlags{}
-	tf := &tunFlags{queue: 256}
+	tf := &tunFlags{Queue: 256}
 	lf := &lifecycleFlags{}
 	cmd := &cobra.Command{
 		Use:   "serve",
@@ -546,30 +470,30 @@ the daemon waits for the active sessions to drain before it force-closes them.
 connection to it receives one JSON status document and EOF. It requires --daemon.`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			shared.policySet = cmd.Root().PersistentFlags().Changed("policy")
-			shared.mtuSet = cmd.Root().PersistentFlags().Changed("mtu")
-			tf.queueSet = cmd.Flags().Changed("tun-queue")
-			lf.rekeyMaxSet = cmd.Flags().Changed("rekey-max")
-			lf.idleSet = cmd.Flags().Changed("idle-timeout")
+			shared.PolicySet = cmd.Root().PersistentFlags().Changed("policy")
+			shared.MtuSet = cmd.Root().PersistentFlags().Changed("mtu")
+			tf.QueueSet = cmd.Flags().Changed("tun-queue")
+			lf.RekeyMaxSet = cmd.Flags().Changed("rekey-max")
+			lf.IdleSet = cmd.Flags().Changed("idle-timeout")
 			return runTunnel(ctx, "serve", shared, ep, df, af, tf, lf, stdin, stdout, stderr)
 		},
 	}
 	fl := cmd.Flags()
-	fl.DurationVar(&lf.rekeyMax, "rekey-max", defaultRekeyMax, "ask the client to rekey once the session key is older than this; evict at twice the age (0 = no policy; --daemon)")
-	fl.DurationVar(&lf.idleTimeout, "idle-timeout", 0, "evict a daemon session with no received frame for longer than this (0 = off)")
-	fl.StringVar(&ep.addr, "addr", "", "single address to listen on; mutually exclusive with --ports")
-	fl.StringVar(&ep.ports, "ports", "", "comma-separated TCP port pool, e.g. 4000,4001,4002 (mutually exclusive with --addr)")
-	fl.StringVar(&ep.host, "host", "127.0.0.1", "host for the port pool")
-	fl.BoolVar(&df.daemon, "daemon", false, "run as a long-running daemon that serves many concurrent sessions")
-	fl.IntVar(&df.maxClients, "max-clients", 64, "maximum concurrent sessions in daemon mode (0 = unlimited)")
-	fl.DurationVar(&df.shutdownTimeout, "shutdown-timeout", 10*time.Second, "how long the daemon waits for the active sessions to drain before it force-closes them")
-	fl.StringVar(&df.statusSocket, "status-socket", "", "path of the Unix control socket that answers burrow status (requires --daemon)")
-	fl.StringVar(&af.clientKeyFile, "client-key-file", "", "path to clients.json key ring (required with --daemon)")
-	fl.StringVar(&af.serverKeyFile, "server-key-file", "", "path to the 32-byte Ed25519 server identity seed for --daemon (required)")
-	fl.StringVar(&tf.name, "tun", "", "enable the packet plane on a TUN device with this name (--daemon)")
-	fl.IntVar(&tf.queue, "tun-queue", 256, "per-client packet queue length for --tun (16..4096)")
-	fl.StringVar(&tf.upCmd, "up-cmd", "", "shell command run after the TUN opens and before traffic (needs --tun)")
-	fl.StringVar(&tf.downCmd, "down-cmd", "", "shell command run before the TUN closes (needs --tun)")
+	fl.DurationVar(&lf.RekeyMax, "rekey-max", defaultRekeyMax, "ask the client to rekey once the session key is older than this; evict at twice the age (0 = no policy; --daemon)")
+	fl.DurationVar(&lf.IdleTimeout, "idle-timeout", 0, "evict a daemon session with no received frame for longer than this (0 = off)")
+	fl.StringVar(&ep.Addr, "addr", "", "single address to listen on; mutually exclusive with --ports")
+	fl.StringVar(&ep.Ports, "ports", "", "comma-separated TCP port pool, e.g. 4000,4001,4002 (mutually exclusive with --addr)")
+	fl.StringVar(&ep.Host, "host", "127.0.0.1", "host for the port pool")
+	fl.BoolVar(&df.Daemon, "daemon", false, "run as a long-running daemon that serves many concurrent sessions")
+	fl.IntVar(&df.MaxClients, "max-clients", 64, "maximum concurrent sessions in daemon mode (0 = unlimited)")
+	fl.DurationVar(&df.ShutdownTimeout, "shutdown-timeout", 10*time.Second, "how long the daemon waits for the active sessions to drain before it force-closes them")
+	fl.StringVar(&df.StatusSocket, "status-socket", "", "path of the Unix control socket that answers burrow status (requires --daemon)")
+	fl.StringVar(&af.ClientKeyFile, "client-key-file", "", "path to clients.json key ring (required with --daemon)")
+	fl.StringVar(&af.ServerKeyFile, "server-key-file", "", "path to the 32-byte Ed25519 server identity seed for --daemon (required)")
+	fl.StringVar(&tf.Name, "tun", "", "enable the packet plane on a TUN device with this name (--daemon)")
+	fl.IntVar(&tf.Queue, "tun-queue", 256, "per-client packet queue length for --tun (16..4096)")
+	fl.StringVar(&tf.UpCmd, "up-cmd", "", "shell command run after the TUN opens and before traffic (needs --tun)")
+	fl.StringVar(&tf.DownCmd, "down-cmd", "", "shell command run before the TUN closes (needs --tun)")
 	return cmd
 }
 
@@ -577,7 +501,7 @@ connection to it receives one JSON status document and EOF. It requires --daemon
 func newDialCommand(ctx context.Context, shared *tunnelFlags, stdin io.Reader, stdout, stderr io.Writer) *cobra.Command {
 	ep := &endpointFlags{}
 	af := &authFlags{}
-	tf := &tunFlags{queue: 256}
+	tf := &tunFlags{Queue: 256}
 	lf := &lifecycleFlags{}
 	cmd := &cobra.Command{
 		Use:   "dial",
@@ -600,17 +524,17 @@ presents a different server ends the client instead of tunnelling onto a
 different machine. Legacy seed flags are rejected with an authenticated dial.`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			shared.policySet = cmd.Root().PersistentFlags().Changed("policy")
-			shared.mtuSet = cmd.Root().PersistentFlags().Changed("mtu")
-			lf.rekeySet = cmd.Flags().Changed("rekey")
-			lf.keepaliveSet = cmd.Flags().Changed("keepalive")
-			lf.deadSet = cmd.Flags().Changed("dead-timeout")
-			shared.reconnectSet = cmd.Flags().Changed("reconnect")
+			shared.PolicySet = cmd.Root().PersistentFlags().Changed("policy")
+			shared.MtuSet = cmd.Root().PersistentFlags().Changed("mtu")
+			lf.RekeySet = cmd.Flags().Changed("rekey")
+			lf.KeepaliveSet = cmd.Flags().Changed("keepalive")
+			lf.DeadSet = cmd.Flags().Changed("dead-timeout")
+			shared.ReconnectSet = cmd.Flags().Changed("reconnect")
 			// SIGHUP joins the cancel set only for the client TUN path: the
 			// flag-path dial holds a device and applies no routes, so its
 			// teardown is the device itself plus its hooks.
 			runCtx := ctx
-			if tf.name != "" {
+			if tf.Name != "" {
 				var stop context.CancelFunc
 				runCtx, stop = withClientSIGHUP(ctx)
 				defer stop()
@@ -619,20 +543,20 @@ different machine. Legacy seed flags are rejected with an authenticated dial.`,
 		},
 	}
 	fl := cmd.Flags()
-	fl.DurationVar(&lf.rekey, "rekey", defaultRekey, "client rekey interval; 0 rotates only on a server ask (authenticated dial)")
-	fl.DurationVar(&lf.keepalive, "keepalive", defaultKeepalive, "keepalive ping interval; 0 disables pings and the derived dead-timeout (authenticated dial)")
-	fl.DurationVar(&lf.deadTimeout, "dead-timeout", 0, "close the session when no frame arrives within this; 0 derives 3x --keepalive, must exceed it when set (authenticated dial)")
-	fl.IntVar(&shared.reconnect, "reconnect", 0, "after a failure end, establish up to N fresh sessions with 1s..30s jittered backoff; 0 ends the process on the first failure (authenticated dial)")
-	fl.StringVar(&ep.addr, "addr", "", "single address to dial; mutually exclusive with --ports")
-	fl.StringVar(&ep.ports, "ports", "", "comma-separated TCP port pool, e.g. 4000,4001,4002 (mutually exclusive with --addr)")
-	fl.StringVar(&ep.host, "host", "127.0.0.1", "host for the port pool")
-	fl.StringVar(&af.clientID, "client-id", "", "client identity for an authenticated dial (1..64 bytes; requires --identity-file)")
-	fl.StringVar(&af.identityFile, "identity-file", "", "path to a 32-byte Ed25519 private seed for an authenticated dial (requires --client-id)")
-	fl.StringVar(&af.serverKey, "server-key", "", "path to the pinned server identity public key (required for an authenticated dial unless --insecure-unpinned; without a pin the session logs the fingerprint unpinned)")
-	fl.BoolVar(&af.insecureUnpinned, "insecure-unpinned", false, "allow an authenticated dial without --server-key, trusting an unauthenticated server identity on the path")
-	fl.StringVar(&tf.name, "tun", "", "client TUN device name; enables the packet plane (authenticated dial)")
-	fl.StringVar(&tf.upCmd, "up-cmd", "", "shell command run after the TUN opens and before traffic (needs --tun)")
-	fl.StringVar(&tf.downCmd, "down-cmd", "", "shell command run before the TUN closes (needs --tun)")
+	fl.DurationVar(&lf.Rekey, "rekey", defaultRekey, "client rekey interval; 0 rotates only on a server ask (authenticated dial)")
+	fl.DurationVar(&lf.Keepalive, "keepalive", defaultKeepalive, "keepalive ping interval; 0 disables pings and the derived dead-timeout (authenticated dial)")
+	fl.DurationVar(&lf.DeadTimeout, "dead-timeout", 0, "close the session when no frame arrives within this; 0 derives 3x --keepalive, must exceed it when set (authenticated dial)")
+	fl.IntVar(&shared.Reconnect, "reconnect", 0, "after a failure end, establish up to N fresh sessions with 1s..30s jittered backoff; 0 ends the process on the first failure (authenticated dial)")
+	fl.StringVar(&ep.Addr, "addr", "", "single address to dial; mutually exclusive with --ports")
+	fl.StringVar(&ep.Ports, "ports", "", "comma-separated TCP port pool, e.g. 4000,4001,4002 (mutually exclusive with --addr)")
+	fl.StringVar(&ep.Host, "host", "127.0.0.1", "host for the port pool")
+	fl.StringVar(&af.ClientID, "client-id", "", "client identity for an authenticated dial (1..64 bytes; requires --identity-file)")
+	fl.StringVar(&af.IdentityFile, "identity-file", "", "path to a 32-byte Ed25519 private seed for an authenticated dial (requires --client-id)")
+	fl.StringVar(&af.ServerKey, "server-key", "", "path to the pinned server identity public key (required for an authenticated dial unless --insecure-unpinned; without a pin the session logs the fingerprint unpinned)")
+	fl.BoolVar(&af.InsecureUnpinned, "insecure-unpinned", false, "allow an authenticated dial without --server-key, trusting an unauthenticated server identity on the path")
+	fl.StringVar(&tf.Name, "tun", "", "client TUN device name; enables the packet plane (authenticated dial)")
+	fl.StringVar(&tf.UpCmd, "up-cmd", "", "shell command run after the TUN opens and before traffic (needs --tun)")
+	fl.StringVar(&tf.DownCmd, "down-cmd", "", "shell command run before the TUN closes (needs --tun)")
 	return cmd
 }
 
@@ -697,13 +621,13 @@ func runContext(ctx context.Context, args []string, stdin io.Reader, stdout, std
 // serve command stays one-shot.
 func runTunnel(ctx context.Context, mode string, shared *tunnelFlags, ep *endpointFlags, df *daemonFlags, af *authFlags, tf *tunFlags, lf *lifecycleFlags, stdin io.Reader, stdout, stderr io.Writer) error {
 	if tf == nil {
-		tf = &tunFlags{queue: 256}
+		tf = &tunFlags{Queue: 256}
 	}
 	if lf == nil {
 		lf = &lifecycleFlags{}
 	}
-	if shared.authTimeout < 0 {
-		return fmt.Errorf("burrow: --auth-timeout must be non-negative, got %s", shared.authTimeout)
+	if shared.AuthTimeout < 0 {
+		return fmt.Errorf("burrow: --auth-timeout must be non-negative, got %s", shared.AuthTimeout)
 	}
 	if af == nil {
 		af = &authFlags{}
@@ -712,24 +636,24 @@ func runTunnel(ctx context.Context, mode string, shared *tunnelFlags, ep *endpoi
 	// session is the only daemon handshake, and a dial is authenticated when
 	// it carries identity flags. A stdio tunnel built from the legacy shared
 	// seed stays available on the one-shot serve and dial paths.
-	auth := (df != nil && df.daemon) || af.clientKeyFile != "" || af.clientID != "" || af.identityFile != ""
-	if err := validateTun(mode, tf, df != nil && df.daemon, af.clientKeyFile, auth); err != nil {
+	auth := (df != nil && df.Daemon) || af.ClientKeyFile != "" || af.ClientID != "" || af.IdentityFile != ""
+	if err := validateTun(mode, tf, df != nil && df.Daemon, af.ClientKeyFile, auth); err != nil {
 		return err
 	}
-	if tf.name != "" {
-		if shared.mtuSet && shared.mtu == 0 {
+	if tf.Name != "" {
+		if shared.MtuSet && shared.Mtu == 0 {
 			return fmt.Errorf("burrow: --mtu must be positive with --tun, got 0")
 		}
-		if shared.mtu == 0 {
-			shared.mtu = defaultPacketMTU
+		if shared.Mtu == 0 {
+			shared.Mtu = defaultPacketMTU
 		}
 	}
 
 	// The auth flags belong to a daemon on the serve side and to an
 	// authenticated dial on the client side; a one-shot serve refuses them
 	// instead of accepting an inert flag.
-	if mode == "serve" && (df == nil || !df.daemon) &&
-		(af.clientKeyFile != "" || af.clientID != "" || af.identityFile != "") {
+	if mode == "serve" && (df == nil || !df.Daemon) &&
+		(af.ClientKeyFile != "" || af.ClientID != "" || af.IdentityFile != "") {
 		return fmt.Errorf("burrow: auth flags (--client-key-file, --client-id, --identity-file) require --daemon")
 	}
 	// The server-identity flags keep their own message naming the
@@ -738,14 +662,14 @@ func runTunnel(ctx context.Context, mode string, shared *tunnelFlags, ep *endpoi
 		name string
 		set  bool
 	}{
-		{"--server-key-file", af.serverKeyFile != ""},
-		{"--server-key", af.serverKey != ""},
+		{"--server-key-file", af.ServerKeyFile != ""},
+		{"--server-key", af.ServerKey != ""},
 	} {
 		if !f.set {
 			continue
 		}
 		if mode == "serve" {
-			if df == nil || !df.daemon {
+			if df == nil || !df.Daemon {
 				return fmt.Errorf("burrow: %s requires --daemon", f.name)
 			}
 		} else if !auth {
@@ -764,7 +688,7 @@ func runTunnel(ctx context.Context, mode string, shared *tunnelFlags, ep *endpoi
 	// registered on the client commands only, so the serve CLI refuses it earlier
 	// as an unknown flag, and the conf path refuses [Tunnel] Reconnect on a
 	// [Daemon] conf.
-	if err := (reconnectFlag{budget: shared.reconnect, set: shared.reconnectSet}).validate(mode, auth); err != nil {
+	if err := (reconnectFlag{budget: shared.Reconnect, set: shared.ReconnectSet}).validate(mode, auth); err != nil {
 		return err
 	}
 
@@ -773,18 +697,18 @@ func runTunnel(ctx context.Context, mode string, shared *tunnelFlags, ep *endpoi
 	// check runs at conf load (checkPolicyValid) so the conf path fails at
 	// load time, before the flow opens anything; the flag path needs this
 	// guard because flags bypass conf loading entirely.
-	if !validPolicyName(shared.policy) {
-		return fmt.Errorf("burrow: --policy %q is not one of plain|otp|aesgcm", shared.policy)
+	if !validPolicyName(shared.Policy) {
+		return fmt.Errorf("burrow: --policy %q is not one of plain|otp|aesgcm", shared.Policy)
 	}
 
 	var seed []byte
 	if auth {
 		// The session seed comes from the ML-KEM exchange, so a legacy seed
 		// must not be mixed in.
-		if shared.seedHex != "" {
+		if shared.SeedHex != "" {
 			return fmt.Errorf("burrow: --seed is not allowed with authenticated sessions")
 		}
-		if shared.seedFile != "" {
+		if shared.SeedFile != "" {
 			return fmt.Errorf("burrow: --seed-file is not allowed with authenticated sessions")
 		}
 		if os.Getenv("SEED_ENV") != "" {
@@ -792,19 +716,19 @@ func runTunnel(ctx context.Context, mode string, shared *tunnelFlags, ep *endpoi
 		}
 	} else {
 		var err error
-		seed, err = resolveSeed(shared.seedHex, shared.seedFile)
+		seed, err = resolveSeed(shared.SeedHex, shared.SeedFile)
 		if err != nil {
 			return err
 		}
-		if shared.seedHex != "" {
+		if shared.SeedHex != "" {
 			// A hex seed rode in on the command line, where every local user
 			// can read it from the process table. Accepted for compatibility,
 			// but never silently.
 			_, _ = fmt.Fprint(stderr, "warning: --seed passes the seed in the process command line, where other local users can read it; prefer --seed-file or SEED_ENV\n")
 		}
-		if shared.policy == "otp" || shared.policy == "aesgcm" {
+		if shared.Policy == "otp" || shared.Policy == "aesgcm" {
 			if len(seed) == 0 {
-				return fmt.Errorf("burrow: seed required for %q policy (use --seed, --seed-file, or SEED_ENV)", shared.policy)
+				return fmt.Errorf("burrow: seed required for %q policy (use --seed, --seed-file, or SEED_ENV)", shared.Policy)
 			}
 			// A recorded handshake (nonce + MAC / AEAD tag) lets an offline
 			// attacker confirm each seed guess without interacting, and the
@@ -815,10 +739,10 @@ func runTunnel(ctx context.Context, mode string, shared *tunnelFlags, ep *endpoi
 			// exchange) already delivers.
 			if len(seed) < 32 {
 				return fmt.Errorf("burrow: seed too short for %q policy (got %d bytes, need at least 32; derive a full-strength seed with \"burrow seed-source\")",
-					shared.policy, len(seed))
+					shared.Policy, len(seed))
 			}
 		}
-		if shared.policySet && shared.policy == "otp" {
+		if shared.PolicySet && shared.Policy == "otp" {
 			// A static seed with otp replays the SAME keystream pad on every run
 			// against that seed. The pad is one-time, so the seed file is
 			// single-use per pad: two sessions on one pad are two-time-pad on the
@@ -830,31 +754,31 @@ func runTunnel(ctx context.Context, mode string, shared *tunnelFlags, ep *endpoi
 
 	// Authenticated sessions default to aesgcm when --policy was not set. An
 	// explicit otp/plain downgrade needs the experimental opt-in.
-	policy := shared.policy
+	policy := shared.Policy
 	if auth {
-		if !shared.policySet {
+		if !shared.PolicySet {
 			policy = "aesgcm"
 		}
-		if (policy == "otp" || policy == "plain") && !shared.experimental {
+		if (policy == "otp" || policy == "plain") && !shared.Experimental {
 			return fmt.Errorf("burrow: policy %q requires --experimental with authenticated sessions", policy)
 		}
 	}
 
-	if shared.readTimeout < 0 || shared.writeTimeout < 0 || shared.dialTimeout < 0 {
+	if shared.ReadTimeout < 0 || shared.WriteTimeout < 0 || shared.DialTimeout < 0 {
 		return fmt.Errorf("burrow: timeouts must be non-negative, got read=%s write=%s dial=%s",
-			shared.readTimeout, shared.writeTimeout, shared.dialTimeout)
+			shared.ReadTimeout, shared.WriteTimeout, shared.DialTimeout)
 	}
 
 	if df != nil {
-		if df.maxClients < 0 {
-			return fmt.Errorf("burrow: --max-clients must be non-negative, got %d", df.maxClients)
+		if df.MaxClients < 0 {
+			return fmt.Errorf("burrow: --max-clients must be non-negative, got %d", df.MaxClients)
 		}
-		if df.shutdownTimeout < 0 {
-			return fmt.Errorf("burrow: --shutdown-timeout must be non-negative, got %s", df.shutdownTimeout)
+		if df.ShutdownTimeout < 0 {
+			return fmt.Errorf("burrow: --shutdown-timeout must be non-negative, got %s", df.ShutdownTimeout)
 		}
 		// The status socket answers a long-lived process; a one-shot serve has
 		// nothing to report, so the flag is refused rather than accepted inert.
-		if df.statusSocket != "" && !df.daemon {
+		if df.StatusSocket != "" && !df.Daemon {
 			return fmt.Errorf("burrow: --status-socket requires --daemon")
 		}
 		// A daemon must keep its pre-auth bound. --auth-timeout 0 is
@@ -862,7 +786,7 @@ func runTunnel(ctx context.Context, mode string, shared *tunnelFlags, ep *endpoi
 		// leaves an accept flood unbounded in daemon mode, so it is refused by
 		// name here; serveDaemonAuth repeats the refusal as a conf-path
 		// backstop with identical text.
-		if df.daemon && shared.authTimeout == 0 {
+		if df.Daemon && shared.AuthTimeout == 0 {
 			return errors.New(authTimeoutZeroDaemonMsg)
 		}
 	}
@@ -870,57 +794,57 @@ func runTunnel(ctx context.Context, mode string, shared *tunnelFlags, ep *endpoi
 	// A port pool is a TCP transport feature and is mutually exclusive with
 	// the single --addr path. Unix transports use socket paths, not ports.
 	var pool []string
-	if ep.ports != "" {
-		if ep.addr != "" {
+	if ep.Ports != "" {
+		if ep.Addr != "" {
 			return fmt.Errorf("burrow: --addr and --ports are mutually exclusive")
 		}
-		if shared.net != "tcp" {
-			return fmt.Errorf("burrow: port pool requires --net tcp, got %q", shared.net)
+		if shared.Net != "tcp" {
+			return fmt.Errorf("burrow: port pool requires --net tcp, got %q", shared.Net)
 		}
-		p, err := tunnel.ParsePortPool(ep.host, ep.ports)
+		p, err := tunnel.ParsePortPool(ep.Host, ep.Ports)
 		if err != nil {
 			return err
 		}
 		pool = p
-	} else if ep.addr == "" {
+	} else if ep.Addr == "" {
 		return fmt.Errorf("burrow: --addr or --ports is required")
 	}
 
 	// Authenticated serving is daemon-only and always needs the key ring and
 	// the server identity; an authenticated dial always needs its identity.
-	if mode == "serve" && df != nil && df.daemon {
-		if af.clientKeyFile == "" {
+	if mode == "serve" && df != nil && df.Daemon {
+		if af.ClientKeyFile == "" {
 			return fmt.Errorf("burrow: serve --daemon requires --client-key-file")
 		}
-		if af.serverKeyFile == "" {
+		if af.ServerKeyFile == "" {
 			return fmt.Errorf("burrow: serve --daemon requires --server-key-file")
 		}
 	}
 	if mode == "dial" && auth {
-		if af.clientID == "" {
+		if af.ClientID == "" {
 			return fmt.Errorf("burrow: authenticated dial requires --client-id")
 		}
-		if af.identityFile == "" {
+		if af.IdentityFile == "" {
 			return fmt.Errorf("burrow: authenticated dial requires --identity-file")
 		}
 	}
 
-	if shared.mtu < 0 {
-		return fmt.Errorf("burrow: --mtu must be non-negative, got %d", shared.mtu)
+	if shared.Mtu < 0 {
+		return fmt.Errorf("burrow: --mtu must be non-negative, got %d", shared.Mtu)
 	}
 
 	if !auth {
 		// Build the cipher for the role this side will use, so --mtu validation
 		// accounts for the policy's actual framing overhead.
 		isClient := mode == "dial"
-		cipher, err := tunnel.NewPolicy().MakeFor(shared.policy, seed, isClient)
+		cipher, err := tunnel.NewPolicy().MakeFor(shared.Policy, seed, isClient)
 		if err != nil {
 			return err
 		}
 		maxMTU := tunnel.MaxFrame - cipher.Overhead()
-		if shared.mtu > maxMTU {
+		if shared.Mtu > maxMTU {
 			return fmt.Errorf("burrow: --mtu %d exceeds %d for policy %q (MaxFrame %d - overhead %d)",
-				shared.mtu, maxMTU, shared.policy, tunnel.MaxFrame, cipher.Overhead())
+				shared.Mtu, maxMTU, shared.Policy, tunnel.MaxFrame, cipher.Overhead())
 		}
 	}
 	// An authenticated session cannot build the cipher before the session seed
@@ -929,19 +853,19 @@ func runTunnel(ctx context.Context, mode string, shared *tunnelFlags, ep *endpoi
 
 	switch mode {
 	case "serve":
-		if df != nil && df.daemon {
-			return serveDaemonAuth(ctx, ep.addr, pool, policy, shared.net, shared.mtu,
-				shared.readTimeout, shared.writeTimeout, af.clientKeyFile, af.serverKeyFile, shared.authTimeout,
-				shared.evidenceFile, df.maxClients, df.shutdownTimeout, df.statusSocket, tf, lf, stdin, stdout, stderr)
+		if df != nil && df.Daemon {
+			return serveDaemonAuth(ctx, ep.Addr, pool, policy, shared.Net, shared.Mtu,
+				shared.ReadTimeout, shared.WriteTimeout, af.ClientKeyFile, af.ServerKeyFile, shared.AuthTimeout,
+				shared.EvidenceFile, df.MaxClients, df.ShutdownTimeout, df.StatusSocket, tf, lf, stdin, stdout, stderr)
 		}
-		return serve(ctx, ep.addr, pool, shared.policy, shared.net, shared.mtu, shared.readTimeout, shared.writeTimeout, seed, stdin, stdout, stderr)
+		return serve(ctx, ep.Addr, pool, shared.Policy, shared.Net, shared.Mtu, shared.ReadTimeout, shared.WriteTimeout, seed, stdin, stdout, stderr)
 	case "dial":
 		if auth {
-			return dialAuth(ctx, ep.addr, pool, shared.dialTimeout, policy, shared.net, shared.mtu,
-				shared.readTimeout, shared.writeTimeout, af.clientID, af.identityFile, af.serverKey, af.insecureUnpinned,
-				shared.authTimeout, tf, lf, shared.reconnect, stdin, stdout, stderr)
+			return dialAuth(ctx, ep.Addr, pool, shared.DialTimeout, policy, shared.Net, shared.Mtu,
+				shared.ReadTimeout, shared.WriteTimeout, af.ClientID, af.IdentityFile, af.ServerKey, af.InsecureUnpinned,
+				shared.AuthTimeout, tf, lf, shared.Reconnect, stdin, stdout, stderr)
 		}
-		return dial(ctx, ep.addr, pool, shared.dialTimeout, shared.policy, shared.net, shared.mtu, shared.readTimeout, shared.writeTimeout, seed, stdin, stdout, stderr)
+		return dial(ctx, ep.Addr, pool, shared.DialTimeout, shared.Policy, shared.Net, shared.Mtu, shared.ReadTimeout, shared.WriteTimeout, seed, stdin, stdout, stderr)
 	default:
 		return fmt.Errorf("burrow: unknown mode %q (want serve or dial)", mode)
 	}

@@ -19,7 +19,7 @@ package main
 //
 // Usage sketch for the wiring lane:
 //
-//	rp := newReconnectPolicy(shared.reconnect, stderr) // 0 => disabled
+//	rp := newReconnectPolicy(shared.Reconnect, stderr) // 0 => disabled
 //	for {
 //		err, rec := runOneSession(ctx, ...)            // dial + auth + handshake + pumps
 //		if terminal(err) { rp.sessionEnded(); return classify(err) } // trigger table:
@@ -62,9 +62,6 @@ import (
 )
 
 const (
-	// reconnectBudgetMax is the largest --reconnect / [Tunnel] Reconnect value.
-	// Anything larger is a typo, not a policy.
-	reconnectBudgetMax = 1000
 	// reconnectBackoffBase is the k=1 cap the exponential schedule starts from,
 	// and reconnectBackoffCeiling is the cap it saturates at
 	// (delay = min(1s × 2^(k-1), 30s)).
@@ -149,11 +146,11 @@ func (r reconnectFlag) resolveUp(path string, shared *tunnelFlags) error {
 	if !r.set {
 		return nil
 	}
-	if shared.reconnectSet && shared.reconnect != r.budget {
-		return fmt.Errorf(reconnectConflictFmt, r.budget, shared.reconnect, path)
+	if shared.ReconnectSet && shared.Reconnect != r.budget {
+		return fmt.Errorf(reconnectConflictFmt, r.budget, shared.Reconnect, path)
 	}
-	shared.reconnect = r.budget
-	shared.reconnectSet = true
+	shared.Reconnect = r.budget
+	shared.ReconnectSet = true
 	return nil
 }
 

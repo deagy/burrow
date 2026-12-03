@@ -2975,10 +2975,10 @@ func TestTunHookValidation(t *testing.T) {
 	}
 
 	// Empty hook strings are unset.
-	if err := validateTun("serve", &tunFlags{queue: 256}, false, "", false); err != nil {
+	if err := validateTun("serve", &tunFlags{Queue: 256}, false, "", false); err != nil {
 		t.Fatalf("empty hooks without --tun: %v", err)
 	}
-	if err := validateTun("dial", &tunFlags{queue: 256, upCmd: "", downCmd: ""}, false, "", true); err != nil {
+	if err := validateTun("dial", &tunFlags{Queue: 256, UpCmd: "", DownCmd: ""}, false, "", true); err != nil {
 		t.Fatalf("empty hooks on dial: %v", err)
 	}
 }
@@ -2990,11 +2990,11 @@ func TestTunMTUValidation(t *testing.T) {
 	alice := makeTestIdentity(t, dir, "alice")
 	noIP := filepath.Join(dir, "noip.json")
 	writeClientsFile(t, noIP, alice)
-	_ = runTunnel(context.Background(), "serve", shared, &endpointFlags{addr: "127.0.0.1:20151"},
-		&daemonFlags{daemon: true, maxClients: 1}, &authFlags{clientKeyFile: noIP}, &tunFlags{name: "t0", queue: 256}, nil,
+	_ = runTunnel(context.Background(), "serve", shared, &endpointFlags{Addr: "127.0.0.1:20151"},
+		&daemonFlags{Daemon: true, MaxClients: 1}, &authFlags{ClientKeyFile: noIP}, &tunFlags{Name: "t0", Queue: 256}, nil,
 		strings.NewReader(""), io.Discard, io.Discard)
-	if shared.mtu != 1420 {
-		t.Fatalf("default packet mtu = %d, want 1420", shared.mtu)
+	if shared.Mtu != 1420 {
+		t.Fatalf("default packet mtu = %d, want 1420", shared.Mtu)
 	}
 
 	// An over-bound --mtu is refused by the client after the cipher exists.
@@ -4443,7 +4443,7 @@ func TestRekeyAskFailureLogged(t *testing.T) {
 	defer cancel()
 	logged := &safeBuffer{}
 	logf := func(format string, args ...any) { _, _ = fmt.Fprintf(logged, format, args...) }
-	lf := &lifecycleFlags{rekeyMax: 40 * time.Millisecond}
+	lf := &lifecycleFlags{RekeyMax: 40 * time.Millisecond}
 	m := startSessionMonitor(sctx, cancel, logf, c, "sess1", "alice", lf)
 	defer m.stop()
 

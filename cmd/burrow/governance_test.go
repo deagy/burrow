@@ -169,15 +169,15 @@ func TestAuditFollowsOpenFile(t *testing.T) {
 	if err != nil {
 		t.Fatalf("clientConfFromSections: %v", err)
 	}
-	if cc.tun.name != "cli0" || cc.tun.upCmd != "true" {
-		t.Errorf("snapshot conf = tun %q upCmd %q, want the ORIGINAL cli0/true bytes", cc.tun.name, cc.tun.upCmd)
+	if cc.Tun.Name != "cli0" || cc.Tun.UpCmd != "true" {
+		t.Errorf("snapshot conf = tun %q upCmd %q, want the ORIGINAL cli0/true bytes", cc.Tun.Name, cc.Tun.UpCmd)
 	}
 
 	// (b3) Control: a fresh path-based load NOW sees the swapped inode, so
 	// the test really replaced the pathname's file — an audit bound to the
 	// path would have seen 0600/hookless and passed.
 	fresh, err := LoadClientConf(confPath)
-	if err != nil || fresh.tun.name != "swapped0" {
+	if err != nil || fresh.Tun.Name != "swapped0" {
 		t.Fatalf("fresh LoadClientConf = tun %v, err %v, want the swapped-in inode to be live at the path", fresh, err)
 	}
 }

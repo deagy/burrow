@@ -7,24 +7,11 @@ import (
 	"io"
 	"os"
 	"os/exec"
-	"regexp"
 	"sync"
 	"time"
 
 	"github.com/deagy/burrow/pkg/tun"
 )
-
-// defaultPacketMTU is the --mtu applied in packet mode when the flag is unset.
-const defaultPacketMTU = 1420
-
-// tunFlags holds the packet-plane flags of serve and dial.
-type tunFlags struct {
-	name     string
-	queue    int
-	upCmd    string
-	downCmd  string
-	queueSet bool
-}
 
 // tunDevice is the TUN surface the CLI needs; tests inject a fake.
 type tunDevice interface {
@@ -41,21 +28,19 @@ var openTun = func(name string) (tunDevice, error) {
 	return d, nil
 }
 
-var tunNameRE = regexp.MustCompile(`^[a-zA-Z0-9._-]+$`)
-
 // validateTun checks the packet-plane flags that do not depend on other
 // flags. Empty hook strings are treated as unset. auth reports whether the
 // side runs an authenticated session (the packet plane always needs
 // one; the old --handshake gate is gone).
 func validateTun(mode string, tf *tunFlags, daemon bool, clientKeyFile string, auth bool) error {
-	if tf.name == "" {
-		if tf.upCmd != "" {
+	if tf.Name == "" {
+		if tf.UpCmd != "" {
 			return fmt.Errorf("burrow: --up-cmd requires --tun")
 		}
-		if tf.downCmd != "" {
+		if tf.DownCmd != "" {
 			return fmt.Errorf("burrow: --down-cmd requires --tun")
 		}
-		if tf.queueSet {
+		if tf.QueueSet {
 			return fmt.Errorf("burrow: --tun-queue requires --tun")
 		}
 		return nil
@@ -63,8 +48,8 @@ func validateTun(mode string, tf *tunFlags, daemon bool, clientKeyFile string, a
 	if mode == "dial" && !auth {
 		return fmt.Errorf("burrow: --tun requires --client-id and --identity-file")
 	}
-	if len(tf.name) > 15 || !tunNameRE.MatchString(tf.name) {
-		return fmt.Errorf("burrow: --tun %q must be 1..15 bytes of [a-zA-Z0-9._-]", tf.name)
+	if len(tf.Name) > 15 || !tunNameRE.MatchString(tf.Name) {
+		return fmt.Errorf("burrow: --tun %q must be 1..15 bytes of [a-zA-Z0-9._-]", tf.Name)
 	}
 	if mode == "serve" {
 		if !daemon {
@@ -73,8 +58,8 @@ func validateTun(mode string, tf *tunFlags, daemon bool, clientKeyFile string, a
 		if clientKeyFile == "" {
 			return fmt.Errorf("burrow: --tun requires --client-key-file")
 		}
-		if tf.queue < 16 || tf.queue > 4096 {
-			return fmt.Errorf("burrow: --tun-queue must be 16..4096, got %d", tf.queue)
+		if tf.Queue < 16 || tf.Queue > 4096 {
+			return fmt.Errorf("burrow: --tun-queue must be 16..4096, got %d", tf.Queue)
 		}
 	}
 	return nil

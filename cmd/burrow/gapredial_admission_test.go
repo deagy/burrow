@@ -110,7 +110,7 @@ func TestDuplicateReconnectChargesAndRetries(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cc.life = &lifecycleFlags{keepalive: 60 * time.Millisecond, keepaliveSet: true, deadTimeout: 30 * time.Second, deadSet: true}
+	cc.Life = &lifecycleFlags{Keepalive: 60 * time.Millisecond, KeepaliveSet: true, DeadTimeout: 30 * time.Second, DeadSet: true}
 	rec := newRecorderRunner(io.Discard)
 	op := &tunOpener{dev: openTunFake(t, "cli0")}
 	stderr := &safeBuffer{}

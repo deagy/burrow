@@ -188,7 +188,7 @@ func confModeOf(path string) (string, error) {
 func confModeFromSections(path string, sections []*iniSection) (string, error) {
 	hasServer, hasDaemon := false, false
 	for _, s := range sections {
-		switch strings.ToLower(s.name) {
+		switch strings.ToLower(s.Name) {
 		case "server":
 			hasServer = true
 		case "daemon":
@@ -240,7 +240,7 @@ func runUp(ctx context.Context, stdin io.Reader, path string, dryRun bool, rc re
 		}
 		// Reconcile --reconnect with [Tunnel] Reconnect (flag-only,
 		// conf-only, or equal; a disagreement is fatal) before anything dials.
-		if err := rc.resolveUp(path, cc.shared); err != nil {
+		if err := rc.resolveUp(path, cc.Shared); err != nil {
 			return err
 		}
 		// A root-run conf with hooks that is writable outside root
@@ -250,8 +250,8 @@ func runUp(ctx context.Context, stdin io.Reader, path string, dryRun bool, rc re
 		// open descriptor cannot provide REFUSES instead of passing.
 		if !dryRun {
 			warns, refusal := auditConfSnapshot(snap.gov, snap.govErr, os.Geteuid() == 0,
-				cc.tun.upCmd != "" || cc.tun.downCmd != "",
-				[]string{cc.auth.identityFile})
+				cc.Tun.UpCmd != "" || cc.Tun.DownCmd != "",
+				[]string{cc.Auth.IdentityFile})
 			if refusal != nil {
 				return refusal
 			}
@@ -263,14 +263,14 @@ func runUp(ctx context.Context, stdin io.Reader, path string, dryRun bool, rc re
 			// key is a public anchor (writable outside root refuses, loose
 			// read warns) and the client identity file is a private seed
 			// (group/other-readable refuses). Both run before anything dials.
-			if warns, refusal := trustAnchorAudit(os.Geteuid() == 0, cc.auth.serverKey); refusal != nil {
+			if warns, refusal := trustAnchorAudit(os.Geteuid() == 0, cc.Auth.ServerKey); refusal != nil {
 				return refusal
 			} else {
 				for _, w := range warns {
 					_, _ = fmt.Fprintln(lw, w)
 				}
 			}
-			if _, refusal := privateSeedAudit(os.Geteuid() == 0, cc.auth.identityFile); refusal != nil {
+			if _, refusal := privateSeedAudit(os.Geteuid() == 0, cc.Auth.IdentityFile); refusal != nil {
 				return refusal
 			}
 		}
@@ -295,8 +295,8 @@ func runUp(ctx context.Context, stdin io.Reader, path string, dryRun bool, rc re
 		}
 		if !dryRun {
 			warns, refusal := auditConfSnapshot(snap.gov, snap.govErr, os.Geteuid() == 0,
-				sc.tun.upCmd != "" || sc.tun.downCmd != "",
-				[]string{sc.auth.serverKeyFile})
+				sc.Tun.UpCmd != "" || sc.Tun.DownCmd != "",
+				[]string{sc.Auth.ServerKeyFile})
 			if refusal != nil {
 				return refusal
 			}
@@ -306,7 +306,7 @@ func runUp(ctx context.Context, stdin io.Reader, path string, dryRun bool, rc re
 			}
 			// Trust-anchor audit at the point of use: the server identity
 			// seed is a private seed (group/other-readable refuses).
-			if _, refusal := privateSeedAudit(os.Geteuid() == 0, sc.auth.serverKeyFile); refusal != nil {
+			if _, refusal := privateSeedAudit(os.Geteuid() == 0, sc.Auth.ServerKeyFile); refusal != nil {
 				return refusal
 			}
 		}
@@ -435,9 +435,9 @@ func downClientRoutes(path string) (cmds [][]string, note string) {
 	// The same endpoint-name derivation upClient hands the retained coverage,
 	// with the port stripped before anything resolves it (the host:port form is
 	// not a resolvable name).
-	host := cc.endpoint.host
+	host := cc.Endpoint.Host
 	if host == "" {
-		host = cc.endpoint.addr
+		host = cc.Endpoint.Addr
 	}
 	if h, _, perr := net.SplitHostPort(host); perr == nil {
 		host = h
@@ -456,7 +456,7 @@ func downClientRoutes(path string) (cmds [][]string, note string) {
 			cmds = append(cmds, append(append([]string{}, pin...), "metric", gapDenyMetric))
 		}
 	}
-	for _, p := range expandGapCoverage(cc.allowedIPs, cc.allowedIPs6) {
+	for _, p := range expandGapCoverage(cc.AllowedIPs, cc.AllowedIPs6) {
 		deny := []string{"ip", "route", "del", "blackhole", p.String(), "metric", gapDenyMetric}
 		if p.Addr().Is6() {
 			deny = []string{"ip", "-6", "route", "del", "blackhole", p.String(), "metric", gapDenyMetric}
@@ -553,13 +553,13 @@ func downTunName(path, mode string) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		return cc.tun.name, nil
+		return cc.Tun.Name, nil
 	}
 	sc, err := LoadServerConf(path)
 	if err != nil {
 		return "", err
 	}
-	return sc.tun.name, nil
+	return sc.Tun.Name, nil
 }
 
 // warnPolicyDowngrade prints the startup warning for an explicit otp/plain
@@ -1583,18 +1583,18 @@ func upClient(ctx context.Context, cc *clientConf, stdout, stderr io.Writer,
 	run netconfRunner, openDev func(string) (tunDevice, error),
 	resolveEgress egressResolver, dryRun bool) (retErr error) {
 
-	warnPolicyDowngrade(cc.shared.policy, cc.explicitPolicy, stderr)
-	rp := newReconnectPolicy(cc.shared.reconnect, stderr)
-	loop := newReconnectLoop(ctx, rp, cc.auth.clientID, stderr)
-	ep := cc.endpoint
+	warnPolicyDowngrade(cc.Shared.Policy, cc.ExplicitPolicy, stderr)
+	rp := newReconnectPolicy(cc.Shared.Reconnect, stderr)
+	loop := newReconnectLoop(ctx, rp, cc.Auth.ClientID, stderr)
+	ep := cc.Endpoint
 	var pool []string
-	if ep.ports != "" {
-		p, err := tunnel.ParsePortPool(ep.host, ep.ports)
+	if ep.Ports != "" {
+		p, err := tunnel.ParsePortPool(ep.Host, ep.Ports)
 		if err != nil {
 			return err
 		}
 		pool = p
-	} else if ep.addr == "" {
+	} else if ep.Addr == "" {
 		return fmt.Errorf("burrow: up requires an Endpoint or a Ports pool")
 	}
 
@@ -1603,11 +1603,11 @@ func upClient(ctx context.Context, cc *clientConf, stdout, stderr io.Writer,
 	// The private-seed audit runs on the same file right here (the caller's
 	// audit and this one both happen before anything dials) so the bytes the
 	// loader parses are exactly the bytes the governance verdict saw.
-	_, audited, refusal := privateSeedAuditBytes(os.Geteuid() == 0, cc.auth.identityFile)
+	_, audited, refusal := privateSeedAuditBytes(os.Geteuid() == 0, cc.Auth.IdentityFile)
 	if refusal != nil {
 		return refusal
 	}
-	identitySeed, ok := audited[cc.auth.identityFile]
+	identitySeed, ok := audited[cc.Auth.IdentityFile]
 	if !ok {
 		return fmt.Errorf("read identity-file: %w", fs.ErrNotExist)
 	}
@@ -1617,19 +1617,19 @@ func upClient(ctx context.Context, cc *clientConf, stdout, stderr io.Writer,
 	// Refuse a degenerate client identity (identity element / all-zero)
 	// at load: its key would accept forged signatures.
 	if err := auth.ValidatePublicKey(ed25519.NewKeyFromSeed(identitySeed).Public().(ed25519.PublicKey)); err != nil {
-		return fmt.Errorf("burrow: identity-file %s: %w", cc.auth.identityFile, err)
+		return fmt.Errorf("burrow: identity-file %s: %w", cc.Auth.IdentityFile, err)
 	}
 	// The conf path always pins the server identity: [Server].ServerKey is a
 	// required key, so this pin is always present and every session is verified.
-	_, auditedPin, refusal := trustAnchorAuditBytes(os.Geteuid() == 0, cc.auth.serverKey)
+	_, auditedPin, refusal := trustAnchorAuditBytes(os.Geteuid() == 0, cc.Auth.ServerKey)
 	if refusal != nil {
 		return refusal
 	}
-	pinBytes, ok := auditedPin[cc.auth.serverKey]
+	pinBytes, ok := auditedPin[cc.Auth.ServerKey]
 	if !ok {
-		return fmt.Errorf("server public key file %s: %w", cc.auth.serverKey, fs.ErrNotExist)
+		return fmt.Errorf("server public key file %s: %w", cc.Auth.ServerKey, fs.ErrNotExist)
 	}
-	serverPublicKey, err := loadServerPublicKeyBytes(cc.auth.serverKey, pinBytes)
+	serverPublicKey, err := loadServerPublicKeyBytes(cc.Auth.ServerKey, pinBytes)
 	if err != nil {
 		return err
 	}
@@ -1658,11 +1658,11 @@ func upClient(ctx context.Context, cc *clientConf, stdout, stderr io.Writer,
 				}
 			}
 		}()
-		endpointName := ep.host
+		endpointName := ep.Host
 		if endpointName == "" {
-			endpointName = ep.addr
+			endpointName = ep.Addr
 		}
-		if err := gap.install(ctx, cc.allowedIPs, endpointName); err != nil {
+		if err := gap.install(ctx, cc.AllowedIPs, endpointName); err != nil {
 			return err
 		}
 	}
@@ -1718,23 +1718,23 @@ func upClientSession(loop *reconnectLoop, ctx context.Context, cc *clientConf, e
 	// query, and these are the one addresses the guard's exceptions keep
 	// reachable.
 	out.stage = stageDial
-	if line := gap.dialCompanion(ep.addr, pool); line != "" {
+	if line := gap.dialCompanion(ep.Addr, pool); line != "" {
 		_, _ = fmt.Fprintln(stderr, line)
 	}
-	nc, err := dialUpConn(ctx, cc.shared.net, gap.dialAddr(ep.addr), cc.shared.dialTimeout, gap.dialPoolAddr(pool))
+	nc, err := dialUpConn(ctx, cc.Shared.Net, gap.dialAddr(ep.Addr), cc.Shared.DialTimeout, gap.dialPoolAddr(pool))
 	if err != nil {
 		out.err = err
 		return out
 	}
 	// The conf format carries no auth-timeout key, so an unset (zero) value
 	// takes the flag default rather than "disabled", matching the flags.
-	authTimeout := cc.shared.authTimeout
+	authTimeout := cc.Shared.AuthTimeout
 	if authTimeout == 0 {
 		authTimeout = upAuthTimeout
 	}
 	out.stage = stageAuth
 	sess, err := auth.ClientEstablish(ctx, nc, auth.ClientConfig{
-		ClientID:        cc.auth.clientID,
+		ClientID:        cc.Auth.ClientID,
 		PrivateKeySeed:  identitySeed,
 		Timeout:         authTimeout,
 		Mode:            "packet",
@@ -1749,7 +1749,7 @@ func upClientSession(loop *reconnectLoop, ctx context.Context, cc *clientConf, e
 	// form is shared with the flag path (one line per session, fingerprint only).
 	clientIdentityLog(stderr, sess)
 	out.stage = stageDial
-	c, err := tunnel.NewConnWithPolicy(nc, tunnel.NewPolicy(), cc.shared.policy, sess.Seed, true)
+	c, err := tunnel.NewConnWithPolicy(nc, tunnel.NewPolicy(), cc.Shared.Policy, sess.Seed, true)
 	auth.Zeroize(sess)
 	if err != nil {
 		_ = nc.Close()
@@ -1759,8 +1759,8 @@ func upClientSession(loop *reconnectLoop, ctx context.Context, cc *clientConf, e
 	// The session's own close, in the position the pre-reconnect function-level
 	// defer held: after the pumps and classification, once per session.
 	defer closeLogged(c, stderr)
-	c.SetReadTimeout(cc.shared.readTimeout)
-	c.SetWriteTimeout(cc.shared.writeTimeout)
+	c.SetReadTimeout(cc.Shared.ReadTimeout)
+	c.SetWriteTimeout(cc.Shared.WriteTimeout)
 
 	// Start the cancellation path before Handshake so a signal can
 	// force-close the transport and unblock a stuck handshake. stop is deferred
@@ -1776,10 +1776,10 @@ func upClientSession(loop *reconnectLoop, ctx context.Context, cc *clientConf, e
 			selected = ra.String()
 		}
 		_, _ = fmt.Fprintf(stderr, "dialing pool %s [tcp] selected %s policy=%s auth=mlkem-1024 client=%s\n",
-			strings.Join(pool, ","), selected, cc.shared.policy, cc.auth.clientID)
+			strings.Join(pool, ","), selected, cc.Shared.Policy, cc.Auth.ClientID)
 	} else {
 		_, _ = fmt.Fprintf(stderr, "dialing %s [%s] policy=%s auth=mlkem-1024 client=%s\n",
-			ep.addr, cc.shared.net, cc.shared.policy, cc.auth.clientID)
+			ep.Addr, cc.Shared.Net, cc.Shared.Policy, cc.Auth.ClientID)
 	}
 	if err := c.Handshake(); err != nil {
 		if ctx.Err() != nil {
@@ -1809,11 +1809,11 @@ func upClientSession(loop *reconnectLoop, ctx context.Context, cc *clientConf, e
 	if rec.prefix > 0 {
 		prefixStr = strconv.Itoa(rec.prefix)
 	}
-	_, _ = fmt.Fprint(stderr, formatNetinfoLine(cc.auth.clientID, rec))
+	_, _ = fmt.Fprint(stderr, formatNetinfoLine(cc.Auth.ClientID, rec))
 
 	assigned := rec.tunIP
-	if cc.addressSet && cc.address.Compare(assigned) != 0 {
-		out.err = fmt.Errorf("address mismatch: conf %s, server assigned %s", cc.address, assigned)
+	if cc.AddressSet && cc.Address.Compare(assigned) != 0 {
+		out.err = fmt.Errorf("address mismatch: conf %s, server assigned %s", cc.Address, assigned)
 		return out
 	}
 	// The v6 mismatch rules, evaluated before any command runs (this is above
@@ -1821,13 +1821,13 @@ func upClientSession(loop *reconnectLoop, ctx context.Context, cc *clientConf, e
 	// carries no v6 assignment fails closed (no silent v6-off); a set-but-
 	// different assignment uses the same message shape as v4. A record that
 	// carries v6 while the conf is silent applies v6 anyway (server knows best).
-	if cc.address6Set {
+	if cc.Address6Set {
 		if !rec.tun6.IsValid() {
 			out.err = fmt.Errorf("up: conf sets Address6 but server assigned no IPv6")
 			return out
 		}
-		if cc.address6.Compare(rec.tun6) != 0 {
-			out.err = fmt.Errorf("address mismatch: conf %s, server assigned %s", cc.address6, rec.tun6)
+		if cc.Address6.Compare(rec.tun6) != 0 {
+			out.err = fmt.Errorf("address mismatch: conf %s, server assigned %s", cc.Address6, rec.tun6)
 			return out
 		}
 	}
@@ -1837,7 +1837,7 @@ func upClientSession(loop *reconnectLoop, ctx context.Context, cc *clientConf, e
 	// promised routes in silence and leave every v6 flow on the physical
 	// default in cleartext. Fail closed on the same pre-command boundary as
 	// Address6: nothing has run yet here, so the refusal mutates nothing.
-	if cc.allowedIPs6 != nil && !rec.tun6.IsValid() {
+	if cc.AllowedIPs6 != nil && !rec.tun6.IsValid() {
 		out.err = fmt.Errorf("up: conf sets AllowedIPs6 but server assigned no IPv6")
 		return out
 	}
@@ -1845,7 +1845,7 @@ func upClientSession(loop *reconnectLoop, ctx context.Context, cc *clientConf, e
 	maxMTU := tunnel.MaxFrame - c.Overhead() - 2 // the packet codec's 2-byte length prefix
 	if mtu > maxMTU {
 		out.err = fmt.Errorf("burrow: assigned mtu %d exceeds %d for policy %q (MaxFrame %d - overhead %d)",
-			mtu, maxMTU, cc.shared.policy, tunnel.MaxFrame, c.Overhead())
+			mtu, maxMTU, cc.Shared.Policy, tunnel.MaxFrame, c.Overhead())
 		return out
 	}
 	// The record's MTU is the MTU this client is about to put on its own
@@ -1860,7 +1860,7 @@ func upClientSession(loop *reconnectLoop, ctx context.Context, cc *clientConf, e
 		out.err = fmt.Errorf("up: server-assigned device MTU is unusable: %w", err)
 		return out
 	}
-	routes := cc.allowedIPs
+	routes := cc.AllowedIPs
 	if routes == nil {
 		bits := 32
 		if rec.prefix > 0 {
@@ -1891,7 +1891,7 @@ func upClientSession(loop *reconnectLoop, ctx context.Context, cc *clientConf, e
 	// the kernel routes the transport to, in the family the socket really
 	// uses. Without a host:port remote address (a unix-domain transport) the
 	// historic conf-string rule applies unchanged.
-	endpoint := ep.addr
+	endpoint := ep.Addr
 	if endpoint == "" {
 		endpoint = pool[0]
 	}
@@ -1940,7 +1940,7 @@ func upClientSession(loop *reconnectLoop, ctx context.Context, cc *clientConf, e
 
 	// Device name: the conf name in dry-run (no device opens), the opened
 	// device's name in the live path.
-	name := cc.tun.name
+	name := cc.Tun.Name
 
 	// Step 4: resolve the pre-session egress before the device opens, for every
 	// route set that needs the endpoint pinned. The probe goes through the
@@ -2032,7 +2032,7 @@ func upClientSession(loop *reconnectLoop, ctx context.Context, cc *clientConf, e
 	needsDefault6 := false
 	var sessionRoutes6 []netip.Prefix
 	if rec.tun6.IsValid() {
-		routes6 := cc.allowedIPs6
+		routes6 := cc.AllowedIPs6
 		if routes6 == nil {
 			bits6 := 128
 			if rec.prefix6 > 0 {
@@ -2130,9 +2130,9 @@ func upClientSession(loop *reconnectLoop, ctx context.Context, cc *clientConf, e
 
 	// The endpoint host the retained coverage resolves and pins (the same
 	// derivation the pre-dial install uses).
-	endpointHost := ep.host
+	endpointHost := ep.Host
 	if endpointHost == "" {
-		endpointHost = ep.addr
+		endpointHost = ep.Addr
 	}
 
 	if dryRun {
@@ -2173,7 +2173,7 @@ func upClientSession(loop *reconnectLoop, ctx context.Context, cc *clientConf, e
 	// session's undo walk completes here, before the loop's next dial, and
 	// the next session reopens the device and reconfigures it from its own
 	// fresh record.
-	dev, err := openDevice(ctx, openDev, cc.tun.name, gap != nil)
+	dev, err := openDevice(ctx, openDev, cc.Tun.Name, gap != nil)
 	if err != nil {
 		out.err = err
 		return out
@@ -2212,12 +2212,12 @@ func upClientSession(loop *reconnectLoop, ctx context.Context, cc *clientConf, e
 		if cancelSession != nil {
 			cancelSession()
 		}
-		if cc.tun.downCmd != "" && setupDone {
+		if cc.Tun.DownCmd != "" && setupDone {
 			// The link still exists here — the forwarder only
 			// stopped packet I/O — so the hook sees the live interface, and
 			// the undo walk below deletes real routes rather than the ghost
 			// of an interface closed at pump end.
-			_ = runHook(stderr, "down", cc.tun.downCmd, name)
+			_ = runHook(stderr, "down", cc.Tun.DownCmd, name)
 		}
 		before := out.err
 		undoTeardown(stderr, undoWalk, &out.err)
@@ -2283,8 +2283,8 @@ func upClientSession(loop *reconnectLoop, ctx context.Context, cc *clientConf, e
 
 	// Step 7: the UpCmd hook after the device state is applied and before
 	// traffic; a failure unwinds through the deferred teardown.
-	if cc.tun.upCmd != "" {
-		if err := runHook(stderr, "up", cc.tun.upCmd, name); err != nil {
+	if cc.Tun.UpCmd != "" {
+		if err := runHook(stderr, "up", cc.Tun.UpCmd, name); err != nil {
 			out.err = err
 			return out
 		}
@@ -2298,7 +2298,7 @@ func upClientSession(loop *reconnectLoop, ctx context.Context, cc *clientConf, e
 	// user cancel whose transport teardown races the forwarder — ends 0.
 	sctx, cancel := context.WithCancel(ctx)
 	cancelSession = cancel
-	lc = startClientLifecycle(sctx, cancelSession, c, cc.life, cc.auth.clientID, stderr)
+	lc = startClientLifecycle(sctx, cancelSession, c, cc.Life, cc.Auth.ClientID, stderr)
 
 	// The session is active the moment its device is configured from THIS
 	// session's record and its plane is about to run: the pinned reconnect ok
@@ -2313,7 +2313,7 @@ func upClientSession(loop *reconnectLoop, ctx context.Context, cc *clientConf, e
 	// route/address undo against a live interface before the device close
 	// destroys it.
 	ferr := packet.ForwardClient(sctx, ioStopCloser{dev}, st)
-	out.err = clientSessionEnd(cc.auth.clientID, lc.Reason(), sctx.Err(), ferr, stderr)
+	out.err = clientSessionEnd(cc.Auth.ClientID, lc.Reason(), sctx.Err(), ferr, stderr)
 	out.reason = lc.Reason()
 	return out
 }
@@ -2346,16 +2346,16 @@ func dialUpConn(ctx context.Context, netName, addr string, dialTimeout time.Dura
 func upServer(ctx context.Context, stdin io.Reader, sc *serverConf, stdout, stderr io.Writer,
 	run netconfRunner, openDev func(string) (tunDevice, error), dryRun bool) (retErr error) {
 
-	warnPolicyDowngrade(sc.shared.policy, sc.explicitPolicy, stderr)
-	ep := sc.endpoint
+	warnPolicyDowngrade(sc.Shared.Policy, sc.ExplicitPolicy, stderr)
+	ep := sc.Endpoint
 	var pool []string
-	if ep.ports != "" {
-		p, err := tunnel.ParsePortPool(ep.host, ep.ports)
+	if ep.Ports != "" {
+		p, err := tunnel.ParsePortPool(ep.Host, ep.Ports)
 		if err != nil {
 			return err
 		}
 		pool = p
-	} else if ep.addr == "" {
+	} else if ep.Addr == "" {
 		return fmt.Errorf("burrow: up requires a Listen address or a Ports pool")
 	}
 
@@ -2366,7 +2366,7 @@ func upServer(ctx context.Context, stdin io.Reader, sc *serverConf, stdout, stde
 	// covered the conf file and the server identity seed; the ring the daemon
 	// authenticates clients against is audited here, where its bytes are
 	// trusted.
-	warns, audited, refusal := trustAnchorAuditBytes(os.Geteuid() == 0, sc.auth.clientKeyFile)
+	warns, audited, refusal := trustAnchorAuditBytes(os.Geteuid() == 0, sc.Auth.ClientKeyFile)
 	if refusal != nil {
 		return refusal
 	}
@@ -2374,11 +2374,11 @@ func upServer(ctx context.Context, stdin io.Reader, sc *serverConf, stdout, stde
 	for _, w := range warns {
 		_, _ = fmt.Fprintln(lw, w)
 	}
-	ringBytes, ok := audited[sc.auth.clientKeyFile]
+	ringBytes, ok := audited[sc.Auth.ClientKeyFile]
 	if !ok {
 		return fmt.Errorf("auth: read key ring: %w", fs.ErrNotExist)
 	}
-	keyRing, ringSHA, err := loadKeyRingHashedBytes(sc.auth.clientKeyFile, ringBytes)
+	keyRing, ringSHA, err := loadKeyRingHashedBytes(sc.Auth.ClientKeyFile, ringBytes)
 	if err != nil {
 		return err
 	}
@@ -2393,7 +2393,7 @@ func upServer(ctx context.Context, stdin io.Reader, sc *serverConf, stdout, stde
 	// A daemon that started anyway would advertise an MTU the kernel refuses
 	// (or an IPv6 address it silently loses) and hand one client a record whose
 	// address is the device's own.
-	if err := checkAssignments(keyRing, sc.mtu, sc.address6Set, sc.address.Addr(), sc.address6.Addr()); err != nil {
+	if err := checkAssignments(keyRing, sc.Mtu, sc.Address6Set, sc.Address.Addr(), sc.Address6.Addr()); err != nil {
 		return err
 	}
 
@@ -2401,34 +2401,34 @@ func upServer(ctx context.Context, stdin io.Reader, sc *serverConf, stdout, stde
 	// ring: a missing or malformed [Daemon].ServerKeyFile must not leave a
 	// configured device behind. The fingerprint is identity, not secret, so it
 	// is logged once here; the seed itself never appears.
-	_, auditedSeed, refusal := privateSeedAuditBytes(os.Geteuid() == 0, sc.auth.serverKeyFile)
+	_, auditedSeed, refusal := privateSeedAuditBytes(os.Geteuid() == 0, sc.Auth.ServerKeyFile)
 	if refusal != nil {
 		return refusal
 	}
-	seedBytes, ok := auditedSeed[sc.auth.serverKeyFile]
+	seedBytes, ok := auditedSeed[sc.Auth.ServerKeyFile]
 	if !ok {
-		return fmt.Errorf("server key file %s: %w", sc.auth.serverKeyFile, fs.ErrNotExist)
+		return fmt.Errorf("server key file %s: %w", sc.Auth.ServerKeyFile, fs.ErrNotExist)
 	}
-	serverKeySeed, serverPub, err := loadServerKeySeedBytes(sc.auth.serverKeyFile, seedBytes)
+	serverKeySeed, serverPub, err := loadServerKeySeedBytes(sc.Auth.ServerKeyFile, seedBytes)
 	if err != nil {
 		return err
 	}
 	serverKeyFingerprint := auth.IdentityFingerprint(serverPub)
 	_, _ = fmt.Fprintf(stderr, "daemon server-key fingerprint=%s\n", serverKeyFingerprint)
 
-	addrStr := sc.address.String()
+	addrStr := sc.Address.String()
 	// addr6Str is the v6 device CIDR the server applies ("" when Address6 is
 	// absent, leaving the v4-only plan byte-identical to the pre-v6 plan). prefix6
 	// is its prefix length, carried into every v6-bearing session record.
 	addr6Str := ""
 	prefix6 := 0
-	if sc.address6Set {
-		addr6Str = sc.address6.String()
-		prefix6 = sc.address6.Bits()
+	if sc.Address6Set {
+		addr6Str = sc.Address6.String()
+		prefix6 = sc.Address6.Bits()
 	}
 	if dryRun {
-		_, _ = fmt.Fprintf(stdout, "up[dry-run]: tun=%s address=%s mtu=%d\n", sc.tun.name, addrStr, sc.mtu)
-		printDryRunPlan(stdout, serverPlan(sc.tun.name, addrStr, addr6Str, sc.mtu))
+		_, _ = fmt.Fprintf(stdout, "up[dry-run]: tun=%s address=%s mtu=%d\n", sc.Tun.Name, addrStr, sc.Mtu)
+		printDryRunPlan(stdout, serverPlan(sc.Tun.Name, addrStr, addr6Str, sc.Mtu))
 		return nil
 	}
 
@@ -2438,7 +2438,7 @@ func upServer(ctx context.Context, stdin io.Reader, sc *serverConf, stdout, stde
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	dev, err := openDev(sc.tun.name)
+	dev, err := openDev(sc.Tun.Name)
 	if err != nil {
 		return err
 	}
@@ -2453,8 +2453,8 @@ func upServer(ctx context.Context, stdin io.Reader, sc *serverConf, stdout, stde
 	// link down; the server applies no routes), then the packet server,
 	// which closes the device. Teardown errors are logged and never fatal.
 	defer func() {
-		if sc.tun.downCmd != "" && setupDone {
-			_ = runHook(stderr, "down", sc.tun.downCmd, name)
+		if sc.Tun.DownCmd != "" && setupDone {
+			_ = runHook(stderr, "down", sc.Tun.DownCmd, name)
 		}
 		undoTeardown(stderr, undoWalk, &retErr)
 		_ = linkDown(run, name)
@@ -2467,11 +2467,11 @@ func upServer(ctx context.Context, stdin io.Reader, sc *serverConf, stdout, stde
 		}
 	}()
 
-	if err := applyPlan(run, undoWalk, serverPlan(name, addrStr, addr6Str, sc.mtu)); err != nil {
+	if err := applyPlan(run, undoWalk, serverPlan(name, addrStr, addr6Str, sc.Mtu)); err != nil {
 		return err
 	}
-	if sc.tun.upCmd != "" {
-		if err := runHook(stderr, "up", sc.tun.upCmd, name); err != nil {
+	if sc.Tun.UpCmd != "" {
+		if err := runHook(stderr, "up", sc.Tun.UpCmd, name); err != nil {
 			return err
 		}
 	}
@@ -2486,38 +2486,38 @@ func upServer(ctx context.Context, stdin io.Reader, sc *serverConf, stdout, stde
 		_, _ = fmt.Fprintf(dlog, format, args...)
 	})
 	packetSrv = packet.NewServer(dev, packet.ServerOptions{
-		QueueSize:    sc.tun.queue,
+		QueueSize:    sc.Tun.Queue,
 		OnPlaneDeath: pw.onPlaneDeath,
 		OnSpoofed: func(clientID, src, assigned string) {
 			_, _ = fmt.Fprintf(dlog, "spoofed source dropped: client=%s src=%s assigned=%s\n", clientID, src, assigned)
 		},
 	})
 
-	authTimeout := sc.shared.authTimeout
+	authTimeout := sc.Shared.AuthTimeout
 	if authTimeout == 0 {
 		authTimeout = upAuthTimeout
 	}
 	runner := &daemonRunner{
-		registry:      daemon.NewRegistry(sc.daemon.maxClients),
-		maxClients:    sc.daemon.maxClients,
-		deviceAddr:    sc.address.Addr(),
-		deviceAddr6:   sc.address6.Addr(),
+		registry:      daemon.NewRegistry(sc.Daemon.MaxClients),
+		maxClients:    sc.Daemon.MaxClients,
+		deviceAddr:    sc.Address.Addr(),
+		deviceAddr6:   sc.Address6.Addr(),
 		conns:         make(map[string]io.Closer),
-		policy:        sc.shared.policy,
-		mtu:           sc.mtu,
-		readTimeout:   sc.shared.readTimeout,
-		writeTimeout:  sc.shared.writeTimeout,
-		keyRing:       newKeyRingHolder(keyRing, sc.auth.clientKeyFile, ringSHA),
+		policy:        sc.Shared.Policy,
+		mtu:           sc.Mtu,
+		readTimeout:   sc.Shared.ReadTimeout,
+		writeTimeout:  sc.Shared.WriteTimeout,
+		keyRing:       newKeyRingHolder(keyRing, sc.Auth.ClientKeyFile, ringSHA),
 		serverKeySeed: serverKeySeed,
 		authTimeout:   authTimeout,
-		admission:     newHandshakeAdmission(sc.daemon.maxClients),
-		evidenceFile:  sc.shared.evidenceFile,
-		lf:            sc.life,
-		prefix:        sc.address.Bits(),
-		tun6:          sc.address6Set,
+		admission:     newHandshakeAdmission(sc.Daemon.MaxClients),
+		evidenceFile:  sc.Shared.EvidenceFile,
+		lf:            sc.Life,
+		prefix:        sc.Address.Bits(),
+		tun6:          sc.Address6Set,
 		prefix6:       prefix6,
 		packetSrv:     packetSrv,
-		statusSocket:  sc.daemon.statusSocket,
+		statusSocket:  sc.Daemon.StatusSocket,
 		startedAt:     time.Now(),
 		ctx:           ctx,
 		stdin:         &lockedReader{r: stdin},
@@ -2532,14 +2532,14 @@ func upServer(ctx context.Context, stdin io.Reader, sc *serverConf, stdout, stde
 	// path, and binds the status socket before the listener serves, exactly
 	// as the flag path does: [Daemon].StatusSocket is the conf-path equivalent
 	// of --status-socket, and an unset key leaves the daemon with no socket.
-	listening := ep.addr
+	listening := ep.Addr
 	if len(pool) > 0 {
 		listening = strings.Join(pool, ",")
 	}
-	statusShutdown, err := startDaemonServices(ctx, runner, sc.life, statusMeta{
+	statusShutdown, err := startDaemonServices(ctx, runner, sc.Life, statusMeta{
 		listening:   listening,
 		fingerprint: serverKeyFingerprint,
-		maxClients:  sc.daemon.maxClients,
+		maxClients:  sc.Daemon.MaxClients,
 	})
 	if err != nil {
 		return err
@@ -2548,10 +2548,10 @@ func upServer(ctx context.Context, stdin io.Reader, sc *serverConf, stdout, stde
 
 	if len(pool) > 0 {
 		runner.logf("daemon serving pool %s [tcp] policy=%s max_clients=%d handshake=v2%s\n",
-			strings.Join(pool, ","), sc.shared.policy, sc.daemon.maxClients, buildStampSuffix())
+			strings.Join(pool, ","), sc.Shared.Policy, sc.Daemon.MaxClients, buildStampSuffix())
 	} else {
 		runner.logf("daemon serving on %s [%s] policy=%s max_clients=%d handshake=v2%s\n",
-			ep.addr, sc.shared.net, sc.shared.policy, sc.daemon.maxClients, buildStampSuffix())
+			ep.Addr, sc.Shared.Net, sc.Shared.Policy, sc.Daemon.MaxClients, buildStampSuffix())
 	}
 
 	// The serve loop, drain, and shutdown-timeout handling are the shared
@@ -2563,9 +2563,9 @@ func upServer(ctx context.Context, stdin io.Reader, sc *serverConf, stdout, stde
 		if len(pool) > 0 {
 			return tunnel.ServeRawPoolContext(ctx, "tcp", pool, runner.handlerAuth)
 		}
-		return tunnel.ServeRawContext(ctx, sc.shared.net, ep.addr, runner.handlerAuth)
+		return tunnel.ServeRawContext(ctx, sc.Shared.Net, ep.Addr, runner.handlerAuth)
 	}
-	return runDaemonLifecycle(ctx, runner, sc.daemon.shutdownTimeout, serve, pw.err)
+	return runDaemonLifecycle(ctx, runner, sc.Daemon.ShutdownTimeout, serve, pw.err)
 }
 
 // serverPlan is the server's device apply plan: the conf Address CIDR on the

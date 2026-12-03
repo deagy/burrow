@@ -614,7 +614,7 @@ func TestReconnectResolveUp(t *testing.T) {
 	const confPath = "/etc/burrow/client.conf"
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			shared := &tunnelFlags{reconnect: tc.confValue, reconnectSet: tc.confSet}
+			shared := &tunnelFlags{Reconnect: tc.confValue, ReconnectSet: tc.confSet}
 			err := tc.flag.resolveUp(confPath, shared)
 			if tc.wantErr != "" {
 				if err == nil {
@@ -634,9 +634,9 @@ func TestReconnectResolveUp(t *testing.T) {
 			}
 			// A refusal leaves the resolved conf value standing: nothing is
 			// half-applied before the run dies.
-			if shared.reconnect != tc.want || shared.reconnectSet != tc.wantSet {
+			if shared.Reconnect != tc.want || shared.ReconnectSet != tc.wantSet {
 				t.Errorf("resolved = %d (set %v), want %d (set %v)",
-					shared.reconnect, shared.reconnectSet, tc.want, tc.wantSet)
+					shared.Reconnect, shared.ReconnectSet, tc.want, tc.wantSet)
 			}
 		})
 	}
@@ -706,13 +706,13 @@ func TestConfTunnelReconnect(t *testing.T) {
 				sc, serr := LoadServerConf(path)
 				err = serr
 				if serr == nil {
-					got, gotSet = sc.shared.reconnect, sc.shared.reconnectSet
+					got, gotSet = sc.Shared.Reconnect, sc.Shared.ReconnectSet
 				}
 			} else {
 				cc, cerr := LoadClientConf(path)
 				err = cerr
 				if cerr == nil {
-					got, gotSet = cc.shared.reconnect, cc.shared.reconnectSet
+					got, gotSet = cc.Shared.Reconnect, cc.Shared.ReconnectSet
 				}
 			}
 			if len(tc.wantErr) > 0 {
@@ -730,7 +730,7 @@ func TestConfTunnelReconnect(t *testing.T) {
 				t.Fatalf("load: %v", err)
 			}
 			if got != tc.want || gotSet != tc.wantSet {
-				t.Errorf("shared.reconnect = %d (set %v), want %d (set %v)", got, gotSet, tc.want, tc.wantSet)
+				t.Errorf("shared.Reconnect = %d (set %v), want %d (set %v)", got, gotSet, tc.want, tc.wantSet)
 			}
 		})
 	}
@@ -1911,11 +1911,11 @@ func TestUpReconnectReappliesNewRecord(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cc.shared.reconnect != 2 {
-		t.Fatalf("conf Reconnect did not reach the client flags: %+v", cc.shared)
+	if cc.Shared.Reconnect != 2 {
+		t.Fatalf("conf Reconnect did not reach the client flags: %+v", cc.Shared)
 	}
 	// Liveness outside the window so only the test's kills end sessions.
-	cc.life = &lifecycleFlags{keepalive: 60 * time.Millisecond, keepaliveSet: true, deadTimeout: 30 * time.Second, deadSet: true}
+	cc.Life = &lifecycleFlags{Keepalive: 60 * time.Millisecond, KeepaliveSet: true, DeadTimeout: 30 * time.Second, DeadSet: true}
 	rec := newRecorderRunner(io.Discard)
 	op := &tunOpener{dev: openTunFake(t, "cli0")}
 	stderr := &safeBuffer{}

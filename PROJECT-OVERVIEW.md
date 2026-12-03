@@ -423,7 +423,7 @@ gofmt -l .              # list unformatted files (empty == clean)
 make lint               # staticcheck + golangci-lint (the static half of the gate)
 make fuzz               # five fuzz targets: FuzzExpand (./pkg/expand),
                         # FuzzTunnelRoundTrip and FuzzControlFrame (./pkg/tunnel),
-                        # FuzzConf (cmd/burrow), and FuzzHybridSeed (./pkg/seedlayer)
+                        # FuzzConf (internal/conf), and FuzzHybridSeed (./pkg/seedlayer)
 ```
 
 The fuzz target set and corpus are generated claims. The tree holds a
@@ -452,7 +452,7 @@ everywhere, the semantics are proven on linux/amd64."
 | `test` | `go test -race ./...` |
 | `vet` | `go vet ./...` |
 | `fmt` | `gofmt -l .` then `gofmt -w .` |
-| `fuzz` | five fuzz targets, 10 s each: `FuzzExpand` (./pkg/expand), `FuzzTunnelRoundTrip` and `FuzzControlFrame` (`./pkg/tunnel`), `FuzzConf` (`cmd/burrow`, added during post-review hardening), `FuzzHybridSeed` (`./pkg/seedlayer`) |
+| `fuzz` | five fuzz targets, 10 s each: `FuzzExpand` (./pkg/expand), `FuzzTunnelRoundTrip` and `FuzzControlFrame` (`./pkg/tunnel`), `FuzzConf` (`internal/conf`, added during post-review hardening), `FuzzHybridSeed` (`./pkg/seedlayer`) |
 | `lint` | `staticcheck ./...` then `golangci-lint run ./...` (added during the consolidated-review verification lane so CI and the local gate run one command list) |
 
 ## Status

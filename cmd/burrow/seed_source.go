@@ -150,7 +150,7 @@ func runSeedSource(ctx context.Context, shared *tunnelFlags, opts *seedSourceOpt
 	// derived from) or the other one. Checked after flag validation and before
 	// the fetch, so a refusal neither reaches the key management entity nor
 	// truncates or replaces any file.
-	if err := refuseCollidingDestinations(opts.destinations(shared.evidenceFile)...); err != nil {
+	if err := refuseCollidingDestinations(opts.destinations(shared.EvidenceFile)...); err != nil {
 		return err
 	}
 	if opts.usesQKD() && strings.HasPrefix(strings.ToLower(opts.kmeURL), "http://") {
@@ -183,11 +183,11 @@ func runSeedSource(ctx context.Context, shared *tunnelFlags, opts *seedSourceOpt
 		KeyFingerprint:    seed.Fingerprint,
 		Consumed:          seed.Consumed,
 		FallbackUsed:      false,
-		ComplianceProfile: complianceProfile(shared.policy),
+		ComplianceProfile: complianceProfile(shared.Policy),
 		Timestamp:         time.Now().UTC(),
 	}
-	if shared.evidenceFile != "" {
-		if err := writeEvidenceFile(shared.evidenceFile, rec); err != nil {
+	if shared.EvidenceFile != "" {
+		if err := writeEvidenceFile(shared.EvidenceFile, rec); err != nil {
 			return err
 		}
 	}

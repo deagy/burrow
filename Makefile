@@ -10,7 +10,7 @@
 #   make fuzz     go test -fuzz=FuzzExpand -fuzztime=10s ./pkg/expand
 #                 go test -fuzz=FuzzTunnelRoundTrip -fuzztime=10s ./pkg/tunnel
 #                 go test -fuzz=FuzzControlFrame -fuzztime=10s ./pkg/tunnel
-#                 go test -fuzz=FuzzConf -fuzztime=10s ./cmd/burrow
+#                 go test -fuzz=FuzzConf -fuzztime=10s ./internal/conf
 #                 go test -fuzz=FuzzHybridSeed -fuzztime=10s ./pkg/seedlayer
 #                 Every target seeds from its committed corpus under
 #                 testdata/fuzz/<Target>/, so runs deepen the
@@ -110,7 +110,7 @@ fuzz:
 	go test -fuzz=FuzzExpand -fuzztime=10s ./pkg/expand
 	go test -fuzz=FuzzTunnelRoundTrip -fuzztime=10s ./pkg/tunnel
 	go test -fuzz=FuzzControlFrame -fuzztime=10s ./pkg/tunnel
-	go test -fuzz=FuzzConf -fuzztime=10s ./cmd/burrow
+	go test -fuzz=FuzzConf -fuzztime=10s ./internal/conf
 	go test -fuzz=FuzzHybridSeed -fuzztime=10s ./pkg/seedlayer
 
 # Portability matrix. `go build` proves the shipped CLI compiles

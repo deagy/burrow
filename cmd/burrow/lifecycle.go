@@ -25,62 +25,12 @@ import (
 // Flag defaults. The dead timeout derives 3x the effective keepalive interval
 // when it is unset, so only the keepalive default is a literal here.
 const (
-	defaultRekey                  = time.Hour
-	defaultKeepalive              = 30 * time.Second
-	defaultRekeyMax               = time.Hour
 	defaultClientKeepalive        = 30 * time.Second // reference for the --idle-timeout warning
 	rekeyRequestTimeout           = 10 * time.Second // spec constant, never a flag
 	rekeyFrameLimit        uint64 = 1 << 28          // frames in one key window that force a rekey
 	monitorTickCeiling            = 15 * time.Second // daemon monitor tick ceiling
 	minMonitorTick                = 10 * time.Millisecond
 )
-
-// lifecycleFlags carries the five authenticated-session-only lifecycle flags of
-// one side plus the Changed state of each. The rekey and rekey-max defaults are
-// non-zero, so the "lifecycle flags require authenticated sessions" rule cannot
-// test the values: it needs the explicit-set state captured in the RunE
-// closures.
-type lifecycleFlags struct {
-	// dial side.
-	rekey        time.Duration
-	rekeySet     bool
-	keepalive    time.Duration
-	keepaliveSet bool
-	deadTimeout  time.Duration
-	deadSet      bool
-
-	// serve --daemon side.
-	rekeyMax    time.Duration
-	rekeyMaxSet bool
-	idleTimeout time.Duration
-	idleSet     bool
-}
-
-// anySet reports whether any lifecycle flag was given explicitly.
-func (lf *lifecycleFlags) anySet() bool {
-	return lf.rekeySet || lf.keepaliveSet || lf.deadSet || lf.rekeyMaxSet || lf.idleSet
-}
-
-// validateLifecycle checks the lifecycle flags before any network I/O. The
-// unauthenticated rejection mirrors the auth-flag rule in runTunnel: a
-// lifecycle flag on a legacy stdio path would be silently ignored by the peer,
-// so it is an error. (This replaced the old --handshake v1 check.)
-func validateLifecycle(mode string, auth bool, lf *lifecycleFlags) error {
-	if !auth && lf.anySet() {
-		return fmt.Errorf("burrow: lifecycle flags require authenticated sessions (--rekey --keepalive --dead-timeout --rekey-max --idle-timeout)")
-	}
-	if lf.rekey < 0 || lf.keepalive < 0 || lf.deadTimeout < 0 || lf.rekeyMax < 0 || lf.idleTimeout < 0 {
-		return fmt.Errorf("burrow: lifecycle durations must be non-negative, got rekey=%s keepalive=%s dead-timeout=%s rekey-max=%s idle-timeout=%s",
-			lf.rekey, lf.keepalive, lf.deadTimeout, lf.rekeyMax, lf.idleTimeout)
-	}
-	// --dead-timeout must exceed the effective keepalive so a live peer that
-	// only answers pongs is never declared dead. A zero (unset or explicit)
-	// dead-timeout derives 3x the keepalive instead and cannot violate this.
-	if mode == "dial" && lf.deadTimeout > 0 && lf.keepalive > 0 && lf.deadTimeout <= lf.keepalive {
-		return fmt.Errorf("burrow: --dead-timeout %s must be greater than --keepalive %s", lf.deadTimeout, lf.keepalive)
-	}
-	return nil
-}
 
 // composeRekeyBinder builds the 32-byte rekey binder both ends must agree on:
 // SHA-384("burrow:rekey:v1:binder" || ServerKeyFingerprint || ClientID || Mode)
@@ -323,9 +273,9 @@ func teardownFreeParts(err, ctxErr error) error {
 func startClientLifecycle(ctx context.Context, cancel context.CancelFunc, c *tunnel.Conn, lf *lifecycleFlags, clientID string, logw io.Writer) *clientLifecycle {
 	// A zero dead-timeout (unset or explicitly zero) derives 3x the effective
 	// keepalive; with keepalive off it stays off.
-	dead := lf.deadTimeout
-	if dead == 0 && lf.keepalive > 0 {
-		dead = 3 * lf.keepalive
+	dead := lf.DeadTimeout
+	if dead == 0 && lf.Keepalive > 0 {
+		dead = 3 * lf.Keepalive
 	}
 
 	// The ask callback fires on the reader goroutine and must not block: the
@@ -347,13 +297,13 @@ func startClientLifecycle(ctx context.Context, cancel context.CancelFunc, c *tun
 	sessionStart := time.Now()
 
 	var keepTicker, rekeyTicker, checkTicker *time.Ticker
-	if lf.keepalive > 0 {
-		keepTicker = time.NewTicker(lf.keepalive)
+	if lf.Keepalive > 0 {
+		keepTicker = time.NewTicker(lf.Keepalive)
 	}
-	if lf.rekey > 0 {
-		rekeyTicker = time.NewTicker(lf.rekey)
+	if lf.Rekey > 0 {
+		rekeyTicker = time.NewTicker(lf.Rekey)
 	}
-	if dead > 0 && lf.keepalive == 0 {
+	if dead > 0 && lf.Keepalive == 0 {
 		interval := dead / 3
 		if interval < minMonitorTick {
 			interval = minMonitorTick
@@ -480,11 +430,11 @@ func startClientLifecycle(ctx context.Context, cancel context.CancelFunc, c *tun
 // scales tick at their threshold, floored to keep the loop from spinning.
 func monitorTick(lf *lifecycleFlags) time.Duration {
 	tick := monitorTickCeiling
-	if lf.rekeyMax > 0 && lf.rekeyMax < tick {
-		tick = lf.rekeyMax
+	if lf.RekeyMax > 0 && lf.RekeyMax < tick {
+		tick = lf.RekeyMax
 	}
-	if lf.idleTimeout > 0 && lf.idleTimeout < tick {
-		tick = lf.idleTimeout
+	if lf.IdleTimeout > 0 && lf.IdleTimeout < tick {
+		tick = lf.IdleTimeout
 	}
 	if tick < minMonitorTick {
 		tick = minMonitorTick
@@ -642,7 +592,7 @@ func startSessionMonitor(ctx context.Context, cancel context.CancelFunc, logf fu
 			}
 
 			age := clock.age(time.Now())
-			if lf.rekeyMax > 0 && age > 2*lf.rekeyMax {
+			if lf.RekeyMax > 0 && age > 2*lf.RekeyMax {
 				m.setReason("rekey-timeout")
 				cancel()
 				// An eviction close error is logged on its own line
@@ -660,7 +610,7 @@ func startSessionMonitor(ctx context.Context, cancel context.CancelFunc, logf fu
 				})
 				return
 			}
-			if lf.rekeyMax > 0 && !askPending && (age > lf.rekeyMax || c.FramesSinceKey() > rekeyFrameLimit) {
+			if lf.RekeyMax > 0 && !askPending && (age > lf.RekeyMax || c.FramesSinceKey() > rekeyFrameLimit) {
 				if err := c.RekeyAsk(); err == nil {
 					askPending = true
 					askAt = time.Now()
@@ -670,7 +620,7 @@ func startSessionMonitor(ctx context.Context, cancel context.CancelFunc, logf fu
 					logf("session=%s client=%s rekey-ask: err=%v\n", id, clientID, err)
 				}
 			}
-			if lf.idleTimeout > 0 && idleAge(c, sessionStart) > lf.idleTimeout {
+			if lf.IdleTimeout > 0 && idleAge(c, sessionStart) > lf.IdleTimeout {
 				m.setReason("idle-timeout")
 				cancel()
 				// Dispatched close, same as the rekey-timeout eviction
