@@ -17,13 +17,3 @@ func writeConf(t *testing.T, name, content string) string {
 	}
 	return path
 }
-
-// writeConfFile writes one conf file in dir and returns its path.
-func writeConfFile(t *testing.T, dir, name, body string) string {
-	t.Helper()
-	path := filepath.Join(dir, name)
-	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	return path
-}

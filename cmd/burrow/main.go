@@ -60,6 +60,12 @@ func versionString() string {
 }
 
 func main() {
+	// Push the link-time build identity to the runner once, before anything
+	// can reach the daemon startup lines: the stamp is process-once state, so
+	// it belongs to the process entry point, not to run(). (run() is called
+	// concurrently by tests; a push there is an unsynchronized global write
+	// under -race.)
+	runner.SetBuildIdentity(version, commit)
 	err := run(os.Args[1:], os.Stdin, os.Stdout, os.Stderr)
 	if err != nil && !errors.Is(err, flag.ErrHelp) {
 		fmt.Fprintln(os.Stderr, "burrow:", err)
@@ -414,9 +420,6 @@ different machine. Legacy seed flags are rejected with an authenticated dial.`,
 }
 
 func run(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
-	// Push the link-time build identity to the runner so the daemon startup
-	// lines carry the same stamp --version reports.
-	runner.SetBuildIdentity(version, commit)
 	// Ignore SIGPIPE process-wide, once: a dead stdout/stderr pipe must
 	// surface as an EPIPE error the exit classifier can name the broken-pipe row in the reconnect table in USAGE.md ("terminal, exit 1 naming which end died"),
 	// not as a process kill that strands the non-TUN routes mid-teardown
