@@ -3,23 +3,27 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/deagy/burrow/internal/iface"
+	"github.com/deagy/burrow/internal/runner"
+	"github.com/deagy/burrow/pkg/auth"
+	"github.com/deagy/burrow/pkg/tun"
+	"github.com/deagy/burrow/pkg/tunnel"
 	"io"
 	"net"
 	"net/netip"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
-
-	"github.com/deagy/burrow/internal/runner"
-	"github.com/deagy/burrow/pkg/auth"
-	"github.com/deagy/burrow/pkg/tunnel"
 )
 
 // up_test.go pins the conf-path flows: the exact applied-command
@@ -1579,4 +1583,3113 @@ func TestUpClientTeardownAfterDeviceGone(t *testing.T) {
 			t.Errorf("stderr must carry the counted undo line %q:\n%s", want, stderr)
 		}
 	})
+}
+
+// up_family_test.go pins the address-family rules of the route guards: every
+// guard is emitted for the family of the address it protects, formatted from
+// the parsed socket address, and an IPv6 policy the server never delivered is
+// refused before any command runs. Each case states the mutation it catches,
+// because every one of these lists used to contain a command in the wrong
+// family or a route the kernel never needed.
+
+// previewFamily runs `up` in dry-run against a live conf daemon and returns
+// every logged command line, in order, plus the run's exit error and how many
+// times the TUN device was opened. listen6 makes the daemon — and therefore
+// the conf's Endpoint — IPv6; daemon6 gives the server an IPv6 network so the
+// session record carries an IPv6 assignment; gap enables the reconnect budget
+// that activates the retained coverage. rewrite rewrites the daemon address
+// into the Endpoint line (a literal of another family or another syntax).
+func previewFamily(t *testing.T, listen6, daemon6, gap bool, rewrite func(addr string) string, ifaceLines ...string) (lines []string, opens int32, runErr error) {
+	t.Helper()
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	clients := filepath.Join(dir, "clients.json")
+	sk := makeTestServerKey(t, dir)
+	ips6 := []string{""}
+	if daemon6 {
+		ips6 = []string{"fd00::2"}
+	}
+	writeTunClientsDual(t, clients, []testIdentity{alice}, []string{"10.77.0.2"}, ips6)
+	installFakeTuns(t, newFakeTun("srv0"), newFakeTun("cli0"))
+
+	dctx, dcancel := context.WithCancel(context.Background())
+	defer dcancel()
+	var addr string
+	if listen6 {
+		addr = reserveAddrOn(t, "::1", familyMatrixPortBase)
+	} else {
+		addr = reserveAddr(t, familyMatrixPortBase)
+	}
+	var serverLines []string
+	if daemon6 {
+		serverLines = append(serverLines, "Address6 = fd00::1/64")
+	}
+	sc, err := LoadServerConf(sWriteServerConf(t, dir, addr, clients, sk.seedPath, serverLines...))
+	if err != nil {
+		t.Fatalf("load server conf: %v", err)
+	}
+	daemonDone := startConfServer(t, dctx, sc, addr)
+	defer func() {
+		dcancel()
+		if err := waitDaemonExit(t, daemonDone); err != nil {
+			t.Fatalf("daemon exit: %v", err)
+		}
+	}()
+
+	endpoint := addr
+	if rewrite != nil {
+		endpoint = rewrite(addr)
+	}
+	var conf string
+	if gap {
+		conf = writeGapUpClientConf(t, dir, endpoint, alice.seedPath, sk.pubPath, ifaceLines...)
+	} else {
+		conf = writeUpClientConf(t, dir, endpoint, alice.seedPath, sk.pubPath, ifaceLines...)
+	}
+	cc, err := LoadClientConf(conf)
+	if err != nil {
+		t.Fatalf("load client conf: %v", err)
+	}
+
+	op := &tunOpener{dev: openTunFake(t, "cli0")}
+	cctx, cancel := context.WithTimeout(dctx, 10*time.Second)
+	defer cancel()
+	// A freshly-reserved loopback address can fail one dial attempt
+	// (EADDRNOTAVAIL right after the reservation's probe listener closes),
+	// and upClient dials exactly once. Retry the whole preview only while the
+	// attempt failed at the dial and logged nothing, so a retry can never mix
+	// two sessions' command lists.
+	var stdout *safeBuffer
+	for attempt := 0; attempt < 3; attempt++ {
+		stdout = &safeBuffer{}
+		runErr = upClient(cctx, cc, stdout, &safeBuffer{}, newDryRunRunner(stdout), op.open, nil, true)
+		if runErr == nil || !strings.Contains(runErr.Error(), "dial tcp") || stdout.String() != "" {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	for _, ln := range strings.Split(stdout.String(), "\n") {
+		if rest, ok := strings.CutPrefix(ln, "up[dry-run]: "); ok && strings.HasPrefix(rest, "ip ") {
+			lines = append(lines, rest)
+		}
+	}
+	return lines, op.opens.Load(), runErr
+}
+
+// TestUpFamilyMatrix is the family matrix: endpoint family × delivered route
+// family, each cell pinned as the exact ordered command list.
+func TestUpFamilyMatrix(t *testing.T) {
+	hostPort := func(family string) func(string) string {
+		return func(addr string) string {
+			_, port, err := net.SplitHostPort(addr)
+			if err != nil {
+				t.Fatalf("split daemon address %q: %v", addr, err)
+			}
+			return net.JoinHostPort(family, port)
+		}
+	}
+
+	t.Run("v4 endpoint under a v4 default: pin the v4 /32, retain v4 denies", func(t *testing.T) {
+		// The baseline cell. The guard and the retained coverage are v4 in
+		// both syntax and command family; no IPv6 command appears anywhere,
+		// because neither the endpoint nor the coverage has an IPv6 address.
+		got, opens, err := previewFamily(t, false, false, true, nil, "AllowedIPs = 0.0.0.0/0")
+		if err != nil {
+			t.Fatalf("dry-run exit: %v", err)
+		}
+		if opens != 0 {
+			t.Errorf("dry-run opened the device %d times, want 0", opens)
+		}
+		want := []string{
+			// Retained coverage (pre-dial): exception first, then the denies.
+			"ip -o route get 127.0.0.1",
+			"ip route replace 127.0.0.1/32 dev '<egress>' metric 9100",
+			"ip route replace blackhole 0.0.0.0/1 metric 9100",
+			"ip route replace blackhole 128.0.0.0/1 metric 9100",
+			// The session: probe, plan, pin ahead of the halves.
+			"ip -o route get 127.0.0.1",
+			"ip addr add 10.77.0.2/32 dev cli0",
+			"ip link set cli0 up mtu 1420",
+			"ip route replace 127.0.0.1/32 dev '<egress>'",
+			"ip route add 0.0.0.0/1 dev cli0",
+			"ip route add 128.0.0.0/1 dev cli0",
+			// Loop end: retained coverage undone in reverse.
+			"ip route del blackhole 128.0.0.0/1 metric 9100",
+			"ip route del blackhole 0.0.0.0/1 metric 9100",
+			"ip route del 127.0.0.1/32 metric 9100",
+		}
+		if !equalLines(got, want) {
+			t.Errorf("v4/v4 command list:\n got %q\nwant %q", got, want)
+		}
+	})
+
+	t.Run("v6 endpoint under a v6 default: pin the v6 /128 only", func(t *testing.T) {
+		// The v6 guard fires because the endpoint IS an IPv6 the v6 routes
+		// carry; the v4 block ships no guard because the v4 routes carry no
+		// IPv4 address. Every guard command is `ip -6`.
+		got, _, err := previewFamily(t, true, true, false, hostPort("::1"),
+			"AllowedIPs = 10.77.0.0/24", "AllowedIPs6 = ::/0")
+		if err != nil {
+			t.Fatalf("dry-run exit: %v", err)
+		}
+		want := []string{
+			"ip addr add 10.77.0.2/32 dev cli0",
+			"ip link set cli0 up mtu 1420",
+			"ip route add 10.77.0.0/24 dev cli0",
+			"ip -6 addr add fd00::2/128 dev cli0",
+			"ip -6 -o route get ::1",
+			"ip -6 route replace ::1/128 dev '<egress>'",
+			"ip -6 route add ::/1 dev cli0",
+			"ip -6 route add 8000::/1 dev cli0",
+		}
+		if !equalLines(got, want) {
+			t.Errorf("v6/v6 command list:\n got %q\nwant %q", got, want)
+		}
+	})
+
+	t.Run("v6 endpoint under a v4 default: no v4 pin at all", func(t *testing.T) {
+		// The wrong-family mutation this catches: the guard used to be keyed
+		// on the route set alone, so a v6 endpoint under a v4 default emitted
+		// `ip route add ::1/32`, which iproute2 installs as an IPv6 route in
+		// the MAIN table through the physical egress — a slice of IPv6 space
+		// bypassing the tunnel and outranking its /1 halves. A v6 address has
+		// no IPv4 for the v4 routes to carry, so the v4 block ships no pin.
+		got, _, err := previewFamily(t, true, true, false, hostPort("::1"),
+			"AllowedIPs = 0.0.0.0/0")
+		if err != nil {
+			t.Fatalf("dry-run exit: %v", err)
+		}
+		want := []string{
+			"ip addr add 10.77.0.2/32 dev cli0",
+			"ip link set cli0 up mtu 1420",
+			"ip route add 0.0.0.0/1 dev cli0",
+			"ip route add 128.0.0.0/1 dev cli0",
+			// The record delivered IPv6 while the conf asked for no v6 policy:
+			// the server's network applies as the fallback route, with no v6
+			// guard (no v6 default) and no v4 pin.
+			"ip -6 addr add fd00::2/128 dev cli0",
+			"ip -6 route add fd00::/64 dev cli0",
+		}
+		if !equalLines(got, want) {
+			t.Errorf("v6-endpoint/v4-default command list:\n got %q\nwant %q", got, want)
+		}
+	})
+
+	t.Run("v4-mapped endpoint literal pins the v4 /32", func(t *testing.T) {
+		// "::ffff:127.0.0.1" is an IPv4 endpoint wearing IPv6 syntax. Pinned
+		// as written it would be an IPv6 /32 — the same wrong-family route the
+		// cell above catches — so the guard formats from the unmapped address
+		// and the commands are byte-identical to the plain v4 cell.
+		got, _, err := previewFamily(t, false, false, false, func(addr string) string {
+			_, port, serr := net.SplitHostPort(addr)
+			if serr != nil {
+				t.Fatalf("split daemon address %q: %v", addr, serr)
+			}
+			return net.JoinHostPort("::ffff:127.0.0.1", port)
+		}, "AllowedIPs = 0.0.0.0/0")
+		if err != nil {
+			t.Fatalf("dry-run exit: %v", err)
+		}
+		want := []string{
+			"ip -o route get 127.0.0.1",
+			"ip addr add 10.77.0.2/32 dev cli0",
+			"ip link set cli0 up mtu 1420",
+			"ip route replace 127.0.0.1/32 dev '<egress>'",
+			"ip route add 0.0.0.0/1 dev cli0",
+			"ip route add 128.0.0.0/1 dev cli0",
+		}
+		if !equalLines(got, want) {
+			t.Errorf("v4-mapped endpoint command list:\n got %q\nwant %q", got, want)
+		}
+	})
+
+	t.Run("AllowedIPs6 without a delivered v6 refuses before any command", func(t *testing.T) {
+		// An explicit AllowedIPs6 promises a v6 policy, but the whole v6 block
+		// runs only when the record carries an IPv6 assignment: the same
+		// record with no v6 would apply none of the promised routes in silence
+		// and leave every v6 flow on the physical default. Refused on the same
+		// pre-command boundary as Address6 — here with no gap budget, so the
+		// command list is empty and the device never opens.
+		got, opens, err := previewFamily(t, false, false, false, nil,
+			"AllowedIPs = 10.77.0.0/24", "AllowedIPs6 = ::/0")
+		if err == nil || !strings.Contains(err.Error(), "up: conf sets AllowedIPs6 but server assigned no IPv6") {
+			t.Fatalf("error = %v, want the AllowedIPs6 no-IPv6 refusal", err)
+		}
+		if len(got) != 0 {
+			t.Errorf("refusal mutated state: %d command(s) ran before it: %q", len(got), got)
+		}
+		if opens != 0 {
+			t.Errorf("dry-run opened the device %d times, want 0", opens)
+		}
+	})
+
+	t.Run("AllowedIPs6 without a delivered v6 refuses with coverage standing down", func(t *testing.T) {
+		// Same refusal with the reconnect budget on: the retained coverage may
+		// hold only IPv4 denies (installed from the conf's IPv4 policy before
+		// the first dial) — a v6 deny under a v6-less run would blackhole
+		// space the tunnel never carried — and the refusal still applies no
+		// session command; the installed coverage is undone at loop end.
+		got, _, err := previewFamily(t, false, false, true, nil,
+			"AllowedIPs = 10.77.0.0/24", "AllowedIPs6 = ::/0")
+		if err == nil || !strings.Contains(err.Error(), "up: conf sets AllowedIPs6 but server assigned no IPv6") {
+			t.Fatalf("error = %v, want the AllowedIPs6 no-IPv6 refusal", err)
+		}
+		want := []string{
+			"ip route replace blackhole 10.77.0.0/24 metric 9100",
+			"ip route del blackhole 10.77.0.0/24 metric 9100",
+		}
+		if !equalLines(got, want) {
+			t.Errorf("refused run's command list:\n got %q\nwant %q", got, want)
+		}
+	})
+
+	t.Run("v6 denies arrive with the session whose record delivered v6", func(t *testing.T) {
+		// The retained-coverage family rule, positive half: the IPv6 deny set
+		// follows IPv6 DELIVERY, not the request. It therefore lands with the
+		// session's own routes (after them, so the exception-before-deny
+		// invariant holds inside the same install), and the v6 endpoint keeps
+		// its exception at the gap metric before them.
+		got, _, err := previewFamily(t, true, true, true, hostPort("::1"),
+			"AllowedIPs = 10.77.0.0/24", "AllowedIPs6 = ::/0")
+		if err != nil {
+			t.Fatalf("dry-run exit: %v", err)
+		}
+		want := []string{
+			// Pre-dial install: the IPv4 policy only.
+			"ip route replace blackhole 10.77.0.0/24 metric 9100",
+			// The session (v6 endpoint guard pins the /128 before the halves).
+			"ip addr add 10.77.0.2/32 dev cli0",
+			"ip link set cli0 up mtu 1420",
+			"ip route add 10.77.0.0/24 dev cli0",
+			"ip -6 addr add fd00::2/128 dev cli0",
+			"ip -6 -o route get ::1",
+			"ip -6 route replace ::1/128 dev '<egress>'",
+			"ip -6 route add ::/1 dev cli0",
+			"ip -6 route add 8000::/1 dev cli0",
+			// Widened coverage from the delivered record: exception, then the
+			// v6 denies.
+			"ip -6 -o route get ::1",
+			"ip -6 route replace ::1/128 dev '<egress>' metric 9100",
+			"ip -6 route replace blackhole ::/1 metric 9100",
+			"ip -6 route replace blackhole 8000::/1 metric 9100",
+			// Loop end, reverse order.
+			"ip -6 route del blackhole 8000::/1 metric 9100",
+			"ip -6 route del blackhole ::/1 metric 9100",
+			"ip -6 route del ::1/128 metric 9100",
+			"ip route del blackhole 10.77.0.0/24 metric 9100",
+		}
+		if !equalLines(got, want) {
+			t.Errorf("delivered-v6 coverage command list:\n got %q\nwant %q", got, want)
+		}
+	})
+}
+
+// up_ipv6_test.go is the dual-stack test slice: the dual-stack loopback e2e
+// (plan order pinned end to end plus
+// the exact extended netinfo line), the v6-off discipline on a v6-enabled daemon,
+// the mismatch matrix, the AllowedIPs6 fallback, the v6 default-route guard
+// (v6-literal endpoint) and its unguarded counterpart (v4 endpoint), and the
+// dry-run transcripts for both shapes. All root-free: conf-path daemons and
+// clients run against fake TUN devices through the recorder runner, and the only
+// real process is the `ip` shim behind PATH for the live egress probe (the
+// up_test.go precedent).
+
+// ---------------------------------------------------------------------------
+// fixtures
+// ---------------------------------------------------------------------------
+
+// writeTunClientsDual writes a key ring whose entries carry tun_ip and tun6_ip.
+// ips6[i]=="" leaves that entry with no tun6_ip (the v6-off case for that client).
+func writeTunClientsDual(t *testing.T, path string, ids []testIdentity, ips, ips6 []string) {
+	t.Helper()
+	type entry struct {
+		ID        string `json:"id"`
+		PublicKey string `json:"public_key"`
+		TunIP     string `json:"tun_ip,omitempty"`
+		Tun6IP    string `json:"tun6_ip,omitempty"`
+	}
+	file := struct {
+		Clients []entry `json:"clients"`
+	}{}
+	for i, id := range ids {
+		e := entry{ID: id.id, PublicKey: id.pubHex}
+		if i < len(ips) {
+			e.TunIP = ips[i]
+		}
+		if i < len(ips6) {
+			e.Tun6IP = ips6[i]
+		}
+		file.Clients = append(file.Clients, e)
+	}
+	data, err := json.Marshal(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+var sConfSeq int32
+
+// sWriteServerConf writes a conf-path server conf with [Interface] Tun=srv0,
+// Address = 10.77.0.1/24, then any extra ifaceLines (e.g. "Address6 = ..."), and
+// the [Daemon] section. serverKeyFilePath must match the client's pinned key.
+func sWriteServerConf(t *testing.T, dir, addr, clientsPath, serverKeyFilePath string, ifaceLines ...string) string {
+	t.Helper()
+	p := filepath.Join(dir, fmt.Sprintf("srv6-%d.conf", atomic.AddInt32(&sConfSeq, 1)))
+	var b strings.Builder
+	b.WriteString("[Interface]\nTun = srv0\nAddress = 10.77.0.1/24\n")
+	for _, l := range ifaceLines {
+		b.WriteString(l + "\n")
+	}
+	b.WriteString("[Daemon]\n")
+	fmt.Fprintf(&b, "Listen = %s\n", addr)
+	fmt.Fprintf(&b, "ClientKeyFile = %s\n", clientsPath)
+	fmt.Fprintf(&b, "ServerKeyFile = %s\n", serverKeyFilePath)
+	if err := os.WriteFile(p, []byte(b.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+// startConfServer starts a conf-path daemon (upServer) on a fake srv0 device,
+// blocks until the listen address accepts a connection (upServer logs its
+// serving line just before the bind goroutine runs, and upClient's dial does not
+// retry), and returns the daemon's done channel for the caller to cancel + reap.
+// The daemon applies its device plan through a fresh recorder (not under test).
+func startConfServer(t *testing.T, ctx context.Context, sc *serverConf, addr string) <-chan error {
+	t.Helper()
+	op := &tunOpener{dev: newFakeTun("srv0")}
+	done := make(chan error, 1)
+	go func() {
+		done <- upServer(ctx, strings.NewReader(""), sc, os.Stdout, &safeBuffer{}, newRecorderRunner(os.Stdout), op.open, false)
+	}()
+	// Readiness barrier: poll-dial until the daemon accepts (or 5s elapses).
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		c, err := net.DialTimeout("tcp", addr, 200*time.Millisecond)
+		if err == nil {
+			_ = c.Close()
+			return done
+		}
+		select {
+		case err := <-done:
+			t.Fatalf("conf daemon exited before serving: %v", err)
+		default:
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("conf daemon did not start serving on %s: %v", addr, err)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Dual-stack loopback e2e — plan order pinned end to end + line
+// ---------------------------------------------------------------------------
+
+func TestUpIPv6DualStack(t *testing.T) {
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	clients := filepath.Join(dir, "clients.json")
+	writeTunClientsDual(t, clients, []testIdentity{alice}, []string{"10.77.0.2"}, []string{"fd00::2"})
+
+	installFakeTuns(t, newFakeTun("srv0"), newFakeTun("cli0"))
+	daemonCtx, daemonCancel := context.WithCancel(context.Background())
+	defer daemonCancel()
+	addr := reserveAddr(t, dualStackUpPortBase)
+	sk := makeTestServerKey(t, dir)
+
+	sc, err := LoadServerConf(sWriteServerConf(t, dir, addr, clients, sk.seedPath, "Address6 = fd00::1/64"))
+	if err != nil {
+		t.Fatalf("load server conf: %v", err)
+	}
+	daemonDone := startConfServer(t, daemonCtx, sc, addr)
+
+	confPath := writeUpClientConf(t, dir, addr, alice.seedPath, sk.pubPath,
+		"Address = 10.77.0.2", "AllowedIPs = 10.77.0.0/24",
+		"Address6 = fd00::2", "AllowedIPs6 = fd00::/64")
+	cc, err := LoadClientConf(confPath)
+	if err != nil {
+		t.Fatalf("load client conf: %v", err)
+	}
+
+	rec := newRecorderRunner(os.Stdout)
+	op := &tunOpener{dev: openTunFake(t, "cli0")}
+	stderr := &safeBuffer{}
+	done, cancel := runUpClientAsync(daemonCtx, cc, stderr, rec, op)
+
+	// The extended netinfo line, with the assigned v6 and the server prefix6.
+	waitFor(t, 5*time.Second, "the dual-stack netinfo log line", func() bool {
+		return strings.Contains(stderr.String(),
+			"netinfo client=alice ip=10.77.0.2 prefix=24 mtu=1420 ip6=fd00::2 prefix6=64\n")
+	})
+	waitFor(t, 5*time.Second, "the full dual-stack apply plan", func() bool {
+		return rec.ApplyCount() >= 5
+	})
+	cancel()
+	if err := awaitDone(t, "up client", done); err != nil {
+		t.Fatalf("up client exit: %v", err)
+	}
+
+	want := []string{
+		"ip addr add 10.77.0.2/32 dev cli0",
+		"ip link set cli0 up mtu 1420",
+		"ip route add 10.77.0.0/24 dev cli0",
+		"ip -6 addr add fd00::2/128 dev cli0",
+		"ip -6 route add fd00::/64 dev cli0",
+		// Teardown, LIFO: v6 route, v6 addr, then the v4 block in reverse.
+		"ip -6 route del fd00::/64 dev cli0",
+		"ip -6 addr del fd00::2/128 dev cli0",
+		"ip route del 10.77.0.0/24 dev cli0",
+		"ip addr del 10.77.0.2/32 dev cli0",
+		"ip link set cli0 down",
+	}
+	if got := cmdLines(rec.Commands()); !equalLines(got, want) {
+		t.Errorf("applied commands:\n got %v\nwant %v", got, want)
+	}
+
+	daemonCancel()
+	if err := waitDaemonExit(t, daemonDone); err != nil {
+		t.Fatalf("daemon exit: %v", err)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// v6-off discipline on a v6-enabled daemon (ring entry without tun6_ip)
+// ---------------------------------------------------------------------------
+
+func TestUpIPv6OffOnV6Daemon(t *testing.T) {
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	clients := filepath.Join(dir, "clients.json")
+	// v6-enabled daemon (server has Address6) but the ring entry has NO tun6_ip.
+	writeTunClientsDual(t, clients, []testIdentity{alice}, []string{"10.77.0.2"}, []string{""})
+
+	installFakeTuns(t, newFakeTun("srv0"), newFakeTun("cli0"))
+	daemonCtx, daemonCancel := context.WithCancel(context.Background())
+	defer daemonCancel()
+	addr := reserveAddr(t, dualStackUpPortBase)
+	sk := makeTestServerKey(t, dir)
+
+	sc, err := LoadServerConf(sWriteServerConf(t, dir, addr, clients, sk.seedPath, "Address6 = fd00::1/64"))
+	if err != nil {
+		t.Fatalf("load server conf: %v", err)
+	}
+	daemonDone := startConfServer(t, daemonCtx, sc, addr)
+
+	// The client is silent on Address6 (dual-stack is opt-in; a v6-off client
+	// never asks the daemon for v6).
+	confPath := writeUpClientConf(t, dir, addr, alice.seedPath, sk.pubPath, "AllowedIPs = 10.77.0.0/24")
+	cc, err := LoadClientConf(confPath)
+	if err != nil {
+		t.Fatalf("load client conf: %v", err)
+	}
+
+	rec := newRecorderRunner(os.Stdout)
+	op := &tunOpener{dev: openTunFake(t, "cli0")}
+	stderr := &safeBuffer{}
+	done, cancel := runUpClientAsync(daemonCtx, cc, stderr, rec, op)
+
+	waitFor(t, 5*time.Second, "the v6-off netinfo log line", func() bool {
+		return strings.Contains(stderr.String(),
+			"netinfo client=alice ip=10.77.0.2 prefix=24 mtu=1420 ip6=none prefix6=none\n")
+	})
+	waitFor(t, 5*time.Second, "the v4-only apply plan", func() bool {
+		return rec.ApplyCount() >= 3
+	})
+	cancel()
+	if err := awaitDone(t, "up client", done); err != nil {
+		t.Fatalf("up client exit: %v", err)
+	}
+
+	got := cmdLines(rec.Commands())
+	for _, c := range got {
+		if strings.Contains(c, " -6 ") {
+			t.Errorf("unexpected v6 command for a v6-off client: %q", c)
+		}
+	}
+	want := []string{
+		"ip addr add 10.77.0.2/32 dev cli0",
+		"ip link set cli0 up mtu 1420",
+		"ip route add 10.77.0.0/24 dev cli0",
+		"ip route del 10.77.0.0/24 dev cli0",
+		"ip addr del 10.77.0.2/32 dev cli0",
+		"ip link set cli0 down",
+	}
+	if !equalLines(got, want) {
+		t.Errorf("applied commands:\n got %v\nwant %v", got, want)
+	}
+
+	daemonCancel()
+	if err := waitDaemonExit(t, daemonDone); err != nil {
+		t.Fatalf("daemon exit: %v", err)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Mismatch matrix — both rules fail with zero commands
+// ---------------------------------------------------------------------------
+
+func TestUpIPv6MismatchRules(t *testing.T) {
+	t.Run("conf Address6 differs from the assigned tun6_ip", func(t *testing.T) {
+		dir := t.TempDir()
+		alice := makeTestIdentity(t, dir, "alice")
+		clients := filepath.Join(dir, "clients.json")
+		writeTunClientsDual(t, clients, []testIdentity{alice}, []string{"10.77.0.2"}, []string{"fd00::2"})
+		installFakeTuns(t, newFakeTun("srv0"), newFakeTun("cli0"))
+
+		daemonCtx, daemonCancel := context.WithCancel(context.Background())
+		defer daemonCancel()
+		addr := reserveAddr(t, dualStackUpPortBase)
+		sk := makeTestServerKey(t, dir)
+		sc, err := LoadServerConf(sWriteServerConf(t, dir, addr, clients, sk.seedPath, "Address6 = fd00::1/64"))
+		if err != nil {
+			t.Fatalf("load server conf: %v", err)
+		}
+		daemonDone := startConfServer(t, daemonCtx, sc, addr)
+
+		confPath := writeUpClientConf(t, dir, addr, alice.seedPath, sk.pubPath, "Address6 = fd00::9")
+		cc, err := LoadClientConf(confPath)
+		if err != nil {
+			t.Fatalf("load client conf: %v", err)
+		}
+
+		rec := newRecorderRunner(os.Stdout)
+		op := &tunOpener{dev: openTunFake(t, "cli0")}
+		done, cancel := runUpClientAsync(daemonCtx, cc, &safeBuffer{}, rec, op)
+		defer cancel()
+
+		err = awaitDone(t, "up client", done)
+		if err == nil || !strings.Contains(err.Error(), "address mismatch: conf fd00::9, server assigned fd00::2") {
+			t.Fatalf("error = %v, want the v6 address-mismatch message", err)
+		}
+		if got := op.opens.Load(); got != 0 {
+			t.Errorf("device opened %d times before the gate, want 0", got)
+		}
+		if got := rec.ApplyCount(); got != 0 {
+			t.Errorf("commands applied %d before the gate, want 0", got)
+		}
+		daemonCancel()
+		if err := waitDaemonExit(t, daemonDone); err != nil {
+			t.Fatalf("daemon exit: %v", err)
+		}
+	})
+
+	t.Run("conf Address6 set but the record carries no v6", func(t *testing.T) {
+		dir := t.TempDir()
+		alice := makeTestIdentity(t, dir, "alice")
+		clients := filepath.Join(dir, "clients.json")
+		// v6-enabled daemon but no ring tun6_ip → record v6 off.
+		writeTunClientsDual(t, clients, []testIdentity{alice}, []string{"10.77.0.2"}, []string{""})
+		installFakeTuns(t, newFakeTun("srv0"), newFakeTun("cli0"))
+
+		daemonCtx, daemonCancel := context.WithCancel(context.Background())
+		defer daemonCancel()
+		addr := reserveAddr(t, dualStackUpPortBase)
+		sk := makeTestServerKey(t, dir)
+		sc, err := LoadServerConf(sWriteServerConf(t, dir, addr, clients, sk.seedPath, "Address6 = fd00::1/64"))
+		if err != nil {
+			t.Fatalf("load server conf: %v", err)
+		}
+		daemonDone := startConfServer(t, daemonCtx, sc, addr)
+
+		confPath := writeUpClientConf(t, dir, addr, alice.seedPath, sk.pubPath, "Address6 = fd00::2")
+		cc, err := LoadClientConf(confPath)
+		if err != nil {
+			t.Fatalf("load client conf: %v", err)
+		}
+
+		rec := newRecorderRunner(os.Stdout)
+		op := &tunOpener{dev: openTunFake(t, "cli0")}
+		done, cancel := runUpClientAsync(daemonCtx, cc, &safeBuffer{}, rec, op)
+		defer cancel()
+
+		err = awaitDone(t, "up client", done)
+		if err == nil || !strings.Contains(err.Error(), "up: conf sets Address6 but server assigned no IPv6") {
+			t.Fatalf("error = %v, want the no-IPv6 fail-closed message", err)
+		}
+		if got := op.opens.Load(); got != 0 {
+			t.Errorf("device opened %d times before the gate, want 0", got)
+		}
+		if got := rec.ApplyCount(); got != 0 {
+			t.Errorf("commands applied %d before the gate, want 0", got)
+		}
+		daemonCancel()
+		if err := waitDaemonExit(t, daemonDone); err != nil {
+			t.Fatalf("daemon exit: %v", err)
+		}
+	})
+	t.Run("conf AllowedIPs6 set but the record carries no v6", func(t *testing.T) {
+		// The same fail-closed boundary as Address6: an explicit v6 policy on
+		// a record with no v6 would apply none of its routes in silence and
+		// leave every v6 flow on the physical default, so the run refuses
+		// before the first command and mutates nothing.
+		dir := t.TempDir()
+		alice := makeTestIdentity(t, dir, "alice")
+		clients := filepath.Join(dir, "clients.json")
+		// v6-enabled daemon but no ring tun6_ip → record v6 off.
+		writeTunClientsDual(t, clients, []testIdentity{alice}, []string{"10.77.0.2"}, []string{""})
+		installFakeTuns(t, newFakeTun("srv0"), newFakeTun("cli0"))
+
+		daemonCtx, daemonCancel := context.WithCancel(context.Background())
+		defer daemonCancel()
+		addr := reserveAddr(t, dualStackUpPortBase)
+		sk := makeTestServerKey(t, dir)
+		sc, err := LoadServerConf(sWriteServerConf(t, dir, addr, clients, sk.seedPath, "Address6 = fd00::1/64"))
+		if err != nil {
+			t.Fatalf("load server conf: %v", err)
+		}
+		daemonDone := startConfServer(t, daemonCtx, sc, addr)
+
+		confPath := writeUpClientConf(t, dir, addr, alice.seedPath, sk.pubPath, "AllowedIPs = 10.77.0.0/24", "AllowedIPs6 = fd00::/64")
+		cc, err := LoadClientConf(confPath)
+		if err != nil {
+			t.Fatalf("load client conf: %v", err)
+		}
+
+		rec := newRecorderRunner(os.Stdout)
+		op := &tunOpener{dev: openTunFake(t, "cli0")}
+		done, cancel := runUpClientAsync(daemonCtx, cc, &safeBuffer{}, rec, op)
+		defer cancel()
+
+		err = awaitDone(t, "up client", done)
+		if err == nil || !strings.Contains(err.Error(), "up: conf sets AllowedIPs6 but server assigned no IPv6") {
+			t.Fatalf("error = %v, want the AllowedIPs6 no-IPv6 fail-closed message", err)
+		}
+		if got := op.opens.Load(); got != 0 {
+			t.Errorf("device opened %d times before the gate, want 0", got)
+		}
+		if got := rec.ApplyCount(); got != 0 {
+			t.Errorf("commands applied %d before the gate, want 0", got)
+		}
+		daemonCancel()
+		if err := waitDaemonExit(t, daemonDone); err != nil {
+			t.Fatalf("daemon exit: %v", err)
+		}
+	})
+}
+
+// ---------------------------------------------------------------------------
+// AllowedIPs6 fallback (unset -> tun6/prefix6-or-128, masked)
+// ---------------------------------------------------------------------------
+
+func TestUpIPv6FallbackRoutes(t *testing.T) {
+	cases := []struct {
+		name       string
+		server6    string // server [Interface].Address6 (sets the record prefix6)
+		wantRoute6 string // expected fallback route prefix
+	}{
+		// The fallback is MASKED, so a prefix shorter than a
+		// host route names the network the assignment belongs to (fd00::/64),
+		// not the assigned address with a prefix glued on (the old fd00::2/64,
+		// which `ip -6 route add` rejects). A /128 is already a host route, so
+		// masking it is the identity and it stays fd00::2/128.
+		{"prefix6 from the server conf", "fd00::1/64", "fd00::/64"},
+		{"prefix6 zero falls back to /128", "fd00::/0", "fd00::2/128"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			alice := makeTestIdentity(t, dir, "alice")
+			clients := filepath.Join(dir, "clients.json")
+			writeTunClientsDual(t, clients, []testIdentity{alice}, []string{"10.77.0.2"}, []string{"fd00::2"})
+			installFakeTuns(t, newFakeTun("srv0"), newFakeTun("cli0"))
+
+			daemonCtx, daemonCancel := context.WithCancel(context.Background())
+			defer daemonCancel()
+			addr := reserveAddr(t, dualStackUpPortBase)
+			sk := makeTestServerKey(t, dir)
+			sc, err := LoadServerConf(sWriteServerConf(t, dir, addr, clients, sk.seedPath, "Address6 = "+tc.server6))
+			if err != nil {
+				t.Fatalf("load server conf: %v", err)
+			}
+			daemonDone := startConfServer(t, daemonCtx, sc, addr)
+
+			// AllowedIPs6 unset: the v6 route set falls back to tun6/prefix6-or-128.
+			confPath := writeUpClientConf(t, dir, addr, alice.seedPath, sk.pubPath, "AllowedIPs = 10.77.0.0/24")
+			cc, err := LoadClientConf(confPath)
+			if err != nil {
+				t.Fatalf("load client conf: %v", err)
+			}
+
+			rec := newRecorderRunner(os.Stdout)
+			op := &tunOpener{dev: openTunFake(t, "cli0")}
+			stderr := &safeBuffer{}
+			done, cancel := runUpClientAsync(daemonCtx, cc, stderr, rec, op)
+			waitFor(t, 5*time.Second, "the dual-stack netinfo line", func() bool {
+				return strings.Contains(stderr.String(), "ip6=fd00::2")
+			})
+			waitFor(t, 5*time.Second, "the apply plan", func() bool { return rec.ApplyCount() >= 5 })
+			cancel()
+			if err := awaitDone(t, "up client", done); err != nil {
+				t.Fatalf("up client exit: %v", err)
+			}
+
+			wantAdd := "ip -6 route add " + tc.wantRoute6 + " dev cli0"
+			var found bool
+			for _, c := range cmdLines(rec.Commands()) {
+				if c == wantAdd {
+					found = true
+				}
+			}
+			if !found {
+				t.Errorf("fallback v6 route %q not in plan:\n%v", wantAdd, cmdLines(rec.Commands()))
+			}
+			daemonCancel()
+			if err := waitDaemonExit(t, daemonDone); err != nil {
+				t.Fatalf("daemon exit: %v", err)
+			}
+		})
+	}
+}
+
+// ---------------------------------------------------------------------------
+// v6 default-route guard (v6-literal endpoint) pins the endpoint /128
+// ---------------------------------------------------------------------------
+
+func TestUpIPv6Guard(t *testing.T) {
+	dir := t.TempDir()
+	// The `ip` shim backs the live egress probe (defaultEgress runs `ip -o route
+	// get <host>` directly; the runner's apply only records the v6 probe step).
+	// The halves' selection probes answer "dev cli0" so the selection
+	// confirmation passes; the endpoint's v6 egress probe keeps answering the
+	// physical device, pinning the guard's /128 target independently.
+	ipShimPath := filepath.Join(dir, "ip")
+	shim := `echo "$*" >> "` + dir + `/probe.log"
+case "$*" in
+  *"route get 2001:db8::1"*|*"route get fc00::1"*) echo "2001:db8::1 dev cli0 metric 1024" ;;
+  *) echo "2001:db8:: dev eth6-test metric 1024" ;;
+esac
+`
+	if err := os.WriteFile(ipShimPath, []byte("#!/bin/sh\n"+shim), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	alice := makeTestIdentity(t, dir, "alice")
+	clients := filepath.Join(dir, "clients.json")
+	writeTunClientsDual(t, clients, []testIdentity{alice}, []string{"10.77.0.2"}, []string{"fd00::2"})
+	installFakeTuns(t, newFakeTun("srv0"), newFakeTun("cli0"))
+
+	daemonCtx, daemonCancel := context.WithCancel(context.Background())
+	defer daemonCancel()
+	addr := reserveAddrOn(t, "::1", dualStackUpPortBase) // [::1]:port — an IPv6 literal endpoint
+	sk := makeTestServerKey(t, dir)
+	sc, err := LoadServerConf(sWriteServerConf(t, dir, addr, clients, sk.seedPath, "Address6 = fd00::1/64"))
+	if err != nil {
+		t.Fatalf("load server conf: %v", err)
+	}
+	daemonDone := startConfServer(t, daemonCtx, sc, addr)
+
+	confPath := writeUpClientConf(t, dir, addr, alice.seedPath, sk.pubPath,
+		"AllowedIPs = 10.77.0.0/24", "AllowedIPs6 = ::/0")
+	cc, err := LoadClientConf(confPath)
+	if err != nil {
+		t.Fatalf("load client conf: %v", err)
+	}
+
+	rec := newRecorderRunner(os.Stdout)
+	op := &tunOpener{dev: openTunFake(t, "cli0")}
+	stderr := &safeBuffer{}
+	done, cancel := runUpClientAsync(daemonCtx, cc, stderr, rec, op)
+	// Wait for the whole plan (the live egress probe has already returned by then:
+	// it runs synchronously at plan-build time, before the forwarder blocks).
+	// Wait for the whole plan and the last selection probe (the live egress
+	// probe has already returned by then: it runs synchronously at plan-build
+	// time). Waiting for the probe log keeps the cancel from landing mid-probe.
+	waitFor(t, 5*time.Second, "the guarded v6 plan", func() bool {
+		if rec.ApplyCount() < 8 {
+			return false
+		}
+		log, err := os.ReadFile(filepath.Join(dir, "probe.log"))
+		return err == nil && strings.Contains(string(log), "route get fc00::1")
+	})
+	cancel()
+	if err := awaitDone(t, "up client", done); err != nil {
+		t.Fatalf("up client exit: %v", err)
+	}
+
+	host, _, _ := net.SplitHostPort(addr) // "::1"
+	want := []string{
+		"ip addr add 10.77.0.2/32 dev cli0",
+		"ip link set cli0 up mtu 1420",
+		"ip route add 10.77.0.0/24 dev cli0",
+		"ip -6 addr add fd00::2/128 dev cli0",
+		"ip -6 -o route get " + host,
+		"ip -6 route replace " + host + "/128 dev eth6-test",
+		"ip -6 route add ::/1 dev cli0",
+		"ip -6 route add 8000::/1 dev cli0",
+		// Teardown LIFO: the halves (in reverse), guard, (probe has no
+		// undo), v6 addr, v4. The v6 default landed as the two /1 halves —
+		// a literal v6 default installs at metric 1024 and silently loses
+		// selection to any lower-metric pre-existing default.
+		"ip -6 route del 8000::/1 dev cli0",
+		"ip -6 route del ::/1 dev cli0",
+		"ip -6 route del " + host + "/128 dev eth6-test",
+		"ip -6 addr del fd00::2/128 dev cli0",
+		"ip route del 10.77.0.0/24 dev cli0",
+		"ip addr del 10.77.0.2/32 dev cli0",
+		"ip link set cli0 down",
+	}
+	if got := cmdLines(rec.Commands()); !equalLines(got, want) {
+		t.Errorf("applied commands:\n got %v\nwant %v", got, want)
+	}
+
+	daemonCancel()
+	if err := waitDaemonExit(t, daemonDone); err != nil {
+		t.Fatalf("daemon exit: %v", err)
+	}
+}
+
+// TestUpIPv6V4EndpointUnguarded asserts the documented limitation: a v4 endpoint
+// applies the v6 default unguarded — no `ip -6 route get`, no endpoint /128.
+func TestUpIPv6V4EndpointUnguarded(t *testing.T) {
+	dir := t.TempDir()
+	// The v6 default is still selection-verified after apply: the shim answers
+	// the probes as if the tunnel won. The probes run outside the recorded
+	// plan (direct exec), so "no route get recorded" below stays true.
+	ipShimPath := filepath.Join(dir, "ip")
+	shim := `echo "$*" >> "` + dir + `/probe.log"
+echo "2001:db8::1 dev cli0 metric 1024"
+`
+	if err := os.WriteFile(ipShimPath, []byte("#!/bin/sh\n"+shim), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	alice := makeTestIdentity(t, dir, "alice")
+	clients := filepath.Join(dir, "clients.json")
+	writeTunClientsDual(t, clients, []testIdentity{alice}, []string{"10.77.0.2"}, []string{"fd00::2"})
+	installFakeTuns(t, newFakeTun("srv0"), newFakeTun("cli0"))
+
+	daemonCtx, daemonCancel := context.WithCancel(context.Background())
+	defer daemonCancel()
+	addr := reserveAddr(t, dualStackUpPortBase) // 127.0.0.1 — a v4 endpoint
+	sk := makeTestServerKey(t, dir)
+	sc, err := LoadServerConf(sWriteServerConf(t, dir, addr, clients, sk.seedPath, "Address6 = fd00::1/64"))
+	if err != nil {
+		t.Fatalf("load server conf: %v", err)
+	}
+	daemonDone := startConfServer(t, daemonCtx, sc, addr)
+
+	confPath := writeUpClientConf(t, dir, addr, alice.seedPath, sk.pubPath,
+		"AllowedIPs = 10.77.0.0/24", "AllowedIPs6 = ::/0")
+	cc, err := LoadClientConf(confPath)
+	if err != nil {
+		t.Fatalf("load client conf: %v", err)
+	}
+
+	rec := newRecorderRunner(os.Stdout)
+	op := &tunOpener{dev: openTunFake(t, "cli0")}
+	stderr := &safeBuffer{}
+	done, cancel := runUpClientAsync(daemonCtx, cc, stderr, rec, op)
+	waitFor(t, 5*time.Second, "the unguarded v6 plan", func() bool {
+		if rec.ApplyCount() < 6 {
+			return false
+		}
+		log, err := os.ReadFile(filepath.Join(dir, "probe.log"))
+		return err == nil && strings.Contains(string(log), "route get fc00::1")
+	})
+	cancel()
+	if err := awaitDone(t, "up client", done); err != nil {
+		t.Fatalf("up client exit: %v", err)
+	}
+
+	for _, c := range cmdLines(rec.Commands()) {
+		if strings.Contains(c, "route get") {
+			t.Errorf("unguarded v6 default must not probe egress, got %q", c)
+		}
+	}
+	want := []string{
+		"ip addr add 10.77.0.2/32 dev cli0",
+		"ip link set cli0 up mtu 1420",
+		"ip route add 10.77.0.0/24 dev cli0",
+		"ip -6 addr add fd00::2/128 dev cli0",
+		"ip -6 route add ::/1 dev cli0",
+		"ip -6 route add 8000::/1 dev cli0",
+		"ip -6 route del 8000::/1 dev cli0",
+		"ip -6 route del ::/1 dev cli0",
+		"ip -6 addr del fd00::2/128 dev cli0",
+		"ip route del 10.77.0.0/24 dev cli0",
+		"ip addr del 10.77.0.2/32 dev cli0",
+		"ip link set cli0 down",
+	}
+	if got := cmdLines(rec.Commands()); !equalLines(got, want) {
+		t.Errorf("applied commands:\n got %v\nwant %v", got, want)
+	}
+
+	daemonCancel()
+	if err := waitDaemonExit(t, daemonDone); err != nil {
+		t.Fatalf("daemon exit: %v", err)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Dry-run transcripts for both shapes (client + server)
+// ---------------------------------------------------------------------------
+
+// TestGapCoverageV6FamilyGuard pins the family discipline of retained coverage:
+// a v4-only protected set denies only v4 halves (no v6 blackhole that could
+// swallow a v6 path the tunnel never carried), and the v6 halves are denied by
+// the session whose record actually DELIVERED an IPv6 assignment — the same
+// delivery rule the session's address gate enforces — and only after that
+// session's own v6 routes are in place.
+func TestGapCoverageV6FamilyGuard(t *testing.T) {
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	sk := makeTestServerKey(t, dir)
+	installFakeTuns(t, newFakeTun("srv0"), newFakeTun("cli0"))
+
+	shim := `case "$*" in
+   *"route get 1.1.1.1"*|*"route get 200.0.0.1"*) echo "` + iface.SelectionProbe4Low + ` dev cli0 scope link" ;;
+   *"route get 2001:db8::1"*|*"route get fc00::1"*) echo "` + iface.SelectionProbe6Low + ` dev cli0 metric 1024" ;;
+   *) echo "127.0.0.1 dev eth-test scope link src 127.0.0.1" ;;
+esac
+`
+	if err := os.WriteFile(filepath.Join(dir, "ip"), []byte("#!/bin/sh\n"+shim), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	// v4-only protection, v4-only record: no v6 deny may appear.
+	t.Run("v4-only coverage denies only v4 halves", func(t *testing.T) {
+		clients := filepath.Join(dir, "v4-clients.json")
+		writeTunClients(t, clients, []testIdentity{alice}, []string{"10.77.0.2"})
+		daemonCtx, daemonCancel := context.WithCancel(context.Background())
+		defer daemonCancel()
+		addr := reserveAddr(t, familyMatrixPortBase)
+		daemonDone := startPacketDaemon(t, daemonCtx, addr, clients, []string{"--server-key-file", sk.seedPath}, &safeBuffer{})
+
+		cc, err := LoadClientConf(writeGapUpClientConf(t, dir, addr, alice.seedPath, sk.pubPath, "AllowedIPs = 0.0.0.0/0"))
+		if err != nil {
+			t.Fatalf("load v4-only gap conf: %v", err)
+		}
+		rec := newRecorderRunner(io.Discard)
+		op := &tunOpener{dev: openTunFake(t, "cli0")}
+		done, cancel := runUpClientAsync(daemonCtx, cc, &safeBuffer{}, rec, op)
+		waitFor(t, 5*time.Second, "v4-only gap session", func() bool { return rec.ApplyCount() >= 9 })
+		cancel()
+		if err := awaitDone(t, "up client", done); err != nil {
+			t.Fatalf("v4-only gap client exit: %v", err)
+		}
+		for _, c := range cmdLines(rec.Commands()) {
+			if strings.HasPrefix(c, "ip -6 route replace blackhole") || strings.HasPrefix(c, "ip -6 route del blackhole") {
+				t.Errorf("v4-only protection emitted a v6 deny: %q", c)
+			}
+		}
+		daemonCancel()
+		if err := waitDaemonExit(t, daemonDone); err != nil {
+			t.Fatalf("daemon exit: %v", err)
+		}
+	})
+
+	// The v6 halves arrive with the session the record delivered IPv6 to.
+	t.Run("a delivered IPv6 assignment denies the v6 halves after its routes", func(t *testing.T) {
+		clients := filepath.Join(dir, "dual-clients.json")
+		writeTunClientsDual(t, clients, []testIdentity{alice}, []string{"10.77.0.2"}, []string{"fd00::2"})
+		daemonCtx, daemonCancel := context.WithCancel(context.Background())
+		defer daemonCancel()
+		addr := reserveAddr(t, familyMatrixPortBase)
+		sc, err := LoadServerConf(sWriteServerConf(t, dir, addr, clients, sk.seedPath, "Address6 = fd00::1/64"))
+		if err != nil {
+			t.Fatalf("load server conf: %v", err)
+		}
+		daemonDone := startConfServer(t, daemonCtx, sc, addr)
+
+		cc6, err := LoadClientConf(writeGapUpClientConf(t, dir, addr, alice.seedPath, sk.pubPath, "AllowedIPs = 0.0.0.0/0", "AllowedIPs6 = ::/0"))
+		if err != nil {
+			t.Fatalf("load dual-stack gap conf: %v", err)
+		}
+		rec := newRecorderRunner(io.Discard)
+		op := &tunOpener{dev: openTunFake(t, "cli0")}
+		done, cancel := runUpClientAsync(daemonCtx, cc6, &safeBuffer{}, rec, op)
+		waitFor(t, 5*time.Second, "dual-stack gap session", func() bool { return rec.ApplyCount() >= 15 })
+		cancel()
+		if err := awaitDone(t, "dual-stack gap client", done); err != nil {
+			t.Fatalf("dual-stack gap client exit: %v", err)
+		}
+		got := cmdLines(rec.Commands())
+		for _, want := range []string{
+			"ip -6 route replace blackhole ::/1 metric 9100",
+			"ip -6 route replace blackhole 8000::/1 metric 9100",
+			"ip -6 route del blackhole 8000::/1 metric 9100",
+			"ip -6 route del blackhole ::/1 metric 9100",
+		} {
+			if !containsLine(got, want) {
+				t.Errorf("dual-stack gap coverage missing %q:\n%v", want, got)
+			}
+		}
+		// Delivery, not request: the deny comes after the session's own v6
+		// route, never before the tunnel ever carried v6.
+		deny, half := -1, -1
+		for i, c := range got {
+			if c == "ip -6 route replace blackhole ::/1 metric 9100" && deny < 0 {
+				deny = i
+			}
+			if c == "ip -6 route add 8000::/1 dev cli0" {
+				half = i
+			}
+		}
+		if deny < 0 || half < 0 || deny < half {
+			t.Errorf("v6 deny installed at %d must follow the session's v6 route at %d:\n%v", deny, half, got)
+		}
+		daemonCancel()
+		if err := waitDaemonExit(t, daemonDone); err != nil {
+			t.Fatalf("daemon exit: %v", err)
+		}
+	})
+}
+
+func TestUpIPv6DryRunClient(t *testing.T) {
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	clients := filepath.Join(dir, "clients.json")
+	writeTunClientsDual(t, clients, []testIdentity{alice}, []string{"10.77.0.2"}, []string{"fd00::2"})
+	installFakeTuns(t, newFakeTun("srv0"), newFakeTun("cli0"))
+
+	daemonCtx, daemonCancel := context.WithCancel(context.Background())
+	defer daemonCancel()
+	addr := reserveAddr(t, dualStackUpPortBase)
+	sk := makeTestServerKey(t, dir)
+	sc, err := LoadServerConf(sWriteServerConf(t, dir, addr, clients, sk.seedPath, "Address6 = fd00::1/64"))
+	if err != nil {
+		t.Fatalf("load server conf: %v", err)
+	}
+	daemonDone := startConfServer(t, daemonCtx, sc, addr)
+
+	confPath := writeUpClientConf(t, dir, addr, alice.seedPath, sk.pubPath,
+		"Address = 10.77.0.2", "AllowedIPs = 10.77.0.0/24",
+		"Address6 = fd00::2", "AllowedIPs6 = fd00::/64")
+	cc, err := LoadClientConf(confPath)
+	if err != nil {
+		t.Fatalf("load client conf: %v", err)
+	}
+
+	rec := newRecorderRunner(os.Stdout)
+	op := &tunOpener{dev: openTunFake(t, "cli0")}
+	stdout := &bytes.Buffer{}
+	cctx, cancel := context.WithTimeout(daemonCtx, 10*time.Second)
+	defer cancel()
+	if err := upClient(cctx, cc, stdout, &safeBuffer{}, rec, op.open, nil, true); err != nil {
+		t.Fatalf("dry-run exit: %v", err)
+	}
+	if got := op.opens.Load(); got != 0 {
+		t.Errorf("dry-run opened the device %d times, want 0", got)
+	}
+	if got := rec.ApplyCount(); got != 0 {
+		t.Errorf("dry-run applied %d commands, want 0", got)
+	}
+
+	out := stdout.String()
+	for _, want := range []string{
+		"up[dry-run]: tun=cli0 address=10.77.0.2/32 mtu=1420 prefix=24 routes=10.77.0.0/24 ip6=fd00::2 prefix6=64\n",
+		"up[dry-run]: ip addr add 10.77.0.2/32 dev cli0\n",
+		"up[dry-run]: ip link set cli0 up mtu 1420\n",
+		"up[dry-run]: ip route add 10.77.0.0/24 dev cli0\n",
+		"up[dry-run]: ip -6 addr add fd00::2/128 dev cli0\n",
+		"up[dry-run]: ip -6 route add fd00::/64 dev cli0\n",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("dry-run stdout missing %q:\n%s", want, out)
+		}
+	}
+
+	daemonCancel()
+	if err := waitDaemonExit(t, daemonDone); err != nil {
+		t.Fatalf("daemon exit: %v", err)
+	}
+}
+
+// TestUpIPv6DryRunGuard pins the guard placement in the dry-run plan (the probe
+// step then the pinned /128 with the egress placeholder, then the default).
+func TestUpIPv6DryRunGuard(t *testing.T) {
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	clients := filepath.Join(dir, "clients.json")
+	writeTunClientsDual(t, clients, []testIdentity{alice}, []string{"10.77.0.2"}, []string{"fd00::2"})
+	installFakeTuns(t, newFakeTun("srv0"), newFakeTun("cli0"))
+
+	daemonCtx, daemonCancel := context.WithCancel(context.Background())
+	defer daemonCancel()
+	addr := reserveAddrOn(t, "::1", dualStackUpPortBase)
+	sk := makeTestServerKey(t, dir)
+	sc, err := LoadServerConf(sWriteServerConf(t, dir, addr, clients, sk.seedPath, "Address6 = fd00::1/64"))
+	if err != nil {
+		t.Fatalf("load server conf: %v", err)
+	}
+	daemonDone := startConfServer(t, daemonCtx, sc, addr)
+
+	confPath := writeUpClientConf(t, dir, addr, alice.seedPath, sk.pubPath,
+		"AllowedIPs = 10.77.0.0/24", "AllowedIPs6 = ::/0")
+	cc, err := LoadClientConf(confPath)
+	if err != nil {
+		t.Fatalf("load client conf: %v", err)
+	}
+
+	rec := newRecorderRunner(os.Stdout)
+	op := &tunOpener{dev: openTunFake(t, "cli0")}
+	stdout := &bytes.Buffer{}
+	cctx, cancel := context.WithTimeout(daemonCtx, 10*time.Second)
+	defer cancel()
+	if err := upClient(cctx, cc, stdout, &safeBuffer{}, rec, op.open, nil, true); err != nil {
+		t.Fatalf("dry-run exit: %v", err)
+	}
+
+	host, _, _ := net.SplitHostPort(addr)
+	out := stdout.String()
+	probe := "up[dry-run]: ip -6 -o route get " + host + "\n"
+	guard := "up[dry-run]: ip -6 route replace " + host + "/128 dev '<egress>'\n"
+	dflt := "up[dry-run]: ip -6 route add ::/1 dev cli0\n"
+	dflt2 := "up[dry-run]: ip -6 route add 8000::/1 dev cli0\n"
+	pi, gi, di := strings.Index(out, probe), strings.Index(out, guard), strings.Index(out, dflt)
+	if pi < 0 || gi < 0 || di < 0 || !strings.Contains(out, dflt2) {
+		t.Fatalf("dry-run guard lines missing:\n%s", out)
+	}
+	if pi >= gi || gi >= di {
+		t.Errorf("guard placement wrong: probe@%d guard@%d default@%d\n%s", pi, gi, di, out)
+	}
+
+	daemonCancel()
+	if err := waitDaemonExit(t, daemonDone); err != nil {
+		t.Fatalf("daemon exit: %v", err)
+	}
+}
+
+func TestUpIPv6DryRunServer(t *testing.T) {
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	clients := filepath.Join(dir, "clients.json")
+	writeTunClientsDual(t, clients, []testIdentity{alice}, []string{"10.77.0.2"}, []string{"fd00::2"})
+
+	addr := reserveAddr(t, dualStackUpPortBase)
+	sk := makeTestServerKey(t, dir)
+	sc, err := LoadServerConf(sWriteServerConf(t, dir, addr, clients, sk.seedPath, "Address6 = fd00::1/64"))
+	if err != nil {
+		t.Fatalf("load server conf: %v", err)
+	}
+
+	rec := newRecorderRunner(os.Stdout)
+	op := &tunOpener{dev: newFakeTun("srv0")}
+	stdout := &bytes.Buffer{}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := upServer(ctx, strings.NewReader(""), sc, stdout, &safeBuffer{}, rec, op.open, true); err != nil {
+		t.Fatalf("dry-run exit: %v", err)
+	}
+	if got := op.opens.Load(); got != 0 {
+		t.Errorf("dry-run opened the device %d times, want 0", got)
+	}
+	out := stdout.String()
+	for _, want := range []string{
+		"up[dry-run]: tun=srv0 address=10.77.0.1/24 mtu=1420\n",
+		"up[dry-run]: ip addr add 10.77.0.1/24 dev srv0\n",
+		"up[dry-run]: ip addr add fd00::1/64 dev srv0\n",
+		"up[dry-run]: ip link set srv0 up mtu 1420\n",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("dry-run stdout missing %q:\n%s", want, out)
+		}
+	}
+	// The v6 addr step lands after the v4 addr step and before link up.
+	v4i := strings.Index(out, "ip addr add 10.77.0.1/24 dev srv0")
+	v6i := strings.Index(out, "ip addr add fd00::1/64 dev srv0")
+	li := strings.Index(out, "ip link set srv0 up mtu 1420")
+	if v4i < 0 || v6i <= v4i || li <= v6i {
+		t.Errorf("server v6 step position wrong: v4@%d v6@%d link@%d\n%s", v4i, v6i, li, out)
+	}
+}
+
+// up_root_test.go is the single root-gated up-flow test,
+// extended to a dual-stack run: real TUN devices
+// and the real `ip` binary, driven by the production seams of the up.go flows
+// (newExecRunner, openTunDevice, defaultEgress) instead of the recorder and
+// fake devices the up_test.go suites pin the command sequence with. Server and
+// client both run upServer/upClient against a loopback endpoint; the applied
+// state is verified by observing the artifact: `ip -j addr show` for both
+// families (`inet` and `inet6`), `ip -6 route` for the v6 route set, and one
+// real `ping6` from the client device to the server's v6 device address.
+// Teardown is verified the same way, and `down` is then exercised twice against
+// the destroyed interface (exit 0 either time).
+//
+// The v6 topology mirrors the v4 one: the client's assigned `tun6_ip` lives
+// INSIDE the daemon's `Address6` prefix (so the daemon's device prefix route is
+// what hands return traffic to the TUN, where the v6 demux table finishes the
+// job), while the two devices keep disjoint v4 subnets so
+// their auto-generated link routes cannot collide in the host's one main table.
+// The client's `AllowedIPs6` is a single /128 host route to the server's v6
+// address: the v6 mirror of the documented v4 recipe (`ip route add
+// 10.77.0.1/32 dev burrow0`), and the one v6 prefix that does not collide with
+// the server device's auto route for the same /64.
+//
+// Gated on root (CAP_NET_ADMIN): the tun.Open probe below runs through
+// tunGateAction in helpers_test.go — it skips on EPERM/EACCES (unprivileged) and
+// on ENOENT (no /dev/net/tun), and fails when the process is root and the device
+// was still refused, so plain `go test ./...` stays green unrooted while a root
+// run that silently cannot create a device says so. The ping6 leg skips when the
+// host has no ping6 binary. Rooted invocation (sudo breaks goenv shims, so pin
+// the PATH):
+//
+//	sudo -n env PATH=/home/deagy/.goenv/versions/1.27.1/bin:$PATH \
+//	  go test -race -count=1 -run TestUpRealIPCommands ./cmd/burrow/
+
+// ipLinkDump is the subset of one `ip -j addr show` object the test reads.
+// The field names are iproute2's JSON keys: ifname, mtu, operstate, flags,
+// and per-address addr_info with family, local, and prefixlen.
+type ipLinkDump struct {
+	Ifname    string `json:"ifname"`
+	MTU       int    `json:"mtu"`
+	Operstate string `json:"operstate"`
+	Flags     []string
+	AddrInfo  []ipAddrInfo `json:"addr_info"`
+}
+
+type ipAddrInfo struct {
+	Family     string
+	Local      string
+	Prefixlen  int
+	Deprecated bool
+	Tentative  bool
+}
+
+// rootIP runs a real `ip` subcommand and returns stdout with stderr attached
+// to any failure message.
+func rootIP(t *testing.T, args ...string) (string, error) {
+	t.Helper()
+	cmd := exec.Command("ip", args...)
+	var out, errb strings.Builder
+	cmd.Stdout = &out
+	cmd.Stderr = &errb
+	if err := cmd.Run(); err != nil {
+		return out.String(), fmt.Errorf("ip %s: %w: %s", strings.Join(args, " "), err, errb.String())
+	}
+	return out.String(), nil
+}
+
+// rootAddrShow returns the parsed `ip -j addr show dev <name>` object for one
+// interface, or an error when the interface does not exist (iproute2 emits an
+// empty JSON array and exits 1 in that case).
+func rootAddrShow(t *testing.T, name string) (ipLinkDump, error) {
+	t.Helper()
+	out, err := rootIP(t, "-j", "addr", "show", "dev", name)
+	if err != nil {
+		return ipLinkDump{}, err
+	}
+	var links []ipLinkDump
+	if err := json.Unmarshal([]byte(out), &links); err != nil {
+		return ipLinkDump{}, fmt.Errorf("parse ip -j addr show %s: %w (%s)", name, err, out)
+	}
+	if len(links) == 0 {
+		return ipLinkDump{}, fmt.Errorf("interface %s not present", name)
+	}
+	return links[0], nil
+}
+
+// hasAddr reports whether the dump carries a usable <addr>/<bits> address
+// (deprecated and tentative addresses are excluded).
+func (l ipLinkDump) hasAddr(addr string, bits int) bool {
+	for _, a := range l.AddrInfo {
+		if a.Family == "inet" && a.Local == addr && a.Prefixlen == bits && !a.Deprecated && !a.Tentative {
+			return true
+		}
+	}
+	return false
+}
+
+// hasAddr6 reports whether the dump carries a usable IPv6 <addr>/<bits>
+// address (deprecated and tentative addresses are excluded).
+func (l ipLinkDump) hasAddr6(addr string, bits int) bool {
+	for _, a := range l.AddrInfo {
+		if a.Family == "inet6" && a.Local == addr && a.Prefixlen == bits && !a.Deprecated && !a.Tentative {
+			return true
+		}
+	}
+	return false
+}
+
+func (l ipLinkDump) hasFlag(f string) bool {
+	for _, x := range l.Flags {
+		if x == f {
+			return true
+		}
+	}
+	return false
+}
+
+// rootV6State returns the host's IPv6 address and route state for the two test
+// devices plus the main-table v6 routes that mention them. It is the diagnostic
+// captured when the ping6 leg fails, so a failure reports observed state rather
+// than a redesign guess.
+func rootV6State(t *testing.T, names ...string) string {
+	t.Helper()
+	var b strings.Builder
+	for _, n := range names {
+		out, err := rootIP(t, "-6", "addr", "show", "dev", n)
+		fmt.Fprintf(&b, "ip -6 addr show dev %s (err=%v):\n%s", n, err, out)
+	}
+	for _, n := range names {
+		out, err := rootIP(t, "-6", "route", "show", "dev", n)
+		fmt.Fprintf(&b, "ip -6 route show dev %s (err=%v):\n%s", n, err, out)
+	}
+	out, err := rootIP(t, "-6", "route", "show")
+	fmt.Fprintf(&b, "ip -6 route show (err=%v):\n%s", err, out)
+	return b.String()
+}
+
+// rootPing6 runs exactly one real ping6 from the client side, bound to the
+// client device and its v6 address (`-I <src6>%<dev>`: SO_BINDTODEVICE plus a
+// source bind). The binding is what makes the leg mean anything: in this test's
+// single network namespace the server's v6 device address is also a host-local
+// address, so an unbound ping6 would be answered by the kernel's local route
+// without ever reaching the tunnel. Bound to the client device, the request must
+// leave through the client TUN, ride the tunnel, be uplinked by the daemon, and
+// be answered on a return path that goes out the daemon's v6 device-prefix route
+// into the daemon TUN, where the v6 demux table hands it back to the session
+// (the v6 return-path hazard). bin is the resolved ping6 path the caller looked up so a
+// host without the binary can skip this leg before the flows start.
+// rootLinkCounters returns the RX and TX packet counters iproute2 reports for
+// one device. On a TUN device RX counts packets the daemon wrote into the host
+// (an uplinked packet arriving from the peer) and TX counts packets the kernel
+// sent out the device (an applied plan step's traffic entering the tunnel), so
+// the counters around a ping are the artifact that the ICMP actually crossed the
+// tunnel rather than the host's own local routes.
+func rootLinkCounters(t *testing.T, name string) (rx, tx int64) {
+	t.Helper()
+	out, err := rootIP(t, "-s", "-j", "link", "show", "dev", name)
+	if err != nil {
+		t.Logf("ip -s -j link show dev %s: %v", name, err)
+		return 0, 0
+	}
+	var links []struct {
+		Stats64 struct {
+			RX struct {
+				Packets int64 `json:"packets"`
+			} `json:"rx"`
+			TX struct {
+				Packets int64 `json:"packets"`
+			} `json:"tx"`
+		} `json:"stats64"`
+	}
+	if err := json.Unmarshal([]byte(out), &links); err != nil || len(links) == 0 {
+		t.Logf("parse ip -s -j link show dev %s: err=%v out=%s", name, err, out)
+		return 0, 0
+	}
+	return links[0].Stats64.RX.Packets, links[0].Stats64.TX.Packets
+}
+
+func rootPing6(t *testing.T, bin, src6, dev, dst6 string, stateDevs ...string) {
+	t.Helper()
+	devs := append([]string{dev}, stateDevs...)
+	before := make([][2]int64, len(devs))
+	for i, d := range devs {
+		rx0, tx0 := rootLinkCounters(t, d)
+		before[i] = [2]int64{rx0, tx0}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, bin, "-c1", "-W2", "-I", src6+"%"+dev, dst6)
+	var out, errb strings.Builder
+	cmd.Stdout = &out
+	cmd.Stderr = &errb
+	runErr := cmd.Run()
+	t.Logf("ping6 -c1 -W2 -I %s%%%s %s:\n%s%s", src6, dev, dst6, out.String(), errb.String())
+	clientTXDelta := int64(0)
+	for i, d := range devs {
+		rx, tx := rootLinkCounters(t, d)
+		if i == 0 {
+			clientTXDelta = tx - before[i][1]
+		}
+		t.Logf("device %s counters around the ping: rx %d->%d (delta %d), tx %d->%d (delta %d)",
+			d, before[i][0], rx, rx-before[i][0], before[i][1], tx, tx-before[i][1])
+	}
+	if runErr != nil {
+		t.Errorf("ping6 %s -> %s via %s failed: %v: %s\n%s",
+			src6, dst6, dev, runErr, errb.String(), rootV6State(t, devs...))
+	} else if clientTXDelta < 1 {
+		// The reply proves the round trip; the client-device TX delta pins the
+		// request's egress through the tunnel, so a hypothetical future answer
+		// from a host-local route could not pass this check unnoticed.
+		t.Errorf("ping6 succeeded but client device %s TX counter did not move (%d), so the request did not egress the tunnel", dev, clientTXDelta)
+	}
+}
+
+func TestUpRealIPCommands(t *testing.T) {
+	// Root gate first, before any mutation: the decision table lives in
+	// tunGateAction (helpers_test.go), shared with the probe in tun/tun_test.go.
+	// Unprivileged (EPERM/EACCES) or a host with no /dev/net/tun (ENOENT) skip;
+	// running as root and still being refused a device fails, so a root suite
+	// that silently never ran cannot report green. The probe device is closed
+	// immediately; closing the fd destroys it with its kernel state.
+	probe, err := tun.Open("burrow-q-probe")
+	if err != nil {
+		skipOrFatalOnOpenFailure(t, "root probe tun.Open burrow-q-probe", err)
+	}
+	_ = probe.Close()
+
+	// The ping6 leg needs the ping6 binary. A host without it skips that one
+	// leg (logged, never silent) and still runs every artifact assertion.
+	ping6Bin, ping6Err := exec.LookPath("ping6")
+
+	// Distinct names and a distinct port so nothing collides with the
+	// fake-device suites or with a host's usual burrow0. The server and the
+	// client sit in disjoint subnets: both flows mutate the host's one main
+	// route table, and the server's auto-generated link route for its own
+	// /24 would otherwise collide with the client's explicit route add
+	// ("RTNETLINK answers: File exists"). The v6 pair mirrors PRODUCTION
+	// addressing instead: the client's assigned tun6_ip sits inside the
+	// daemon's Address6 prefix (fd50:78::/64), because that prefix route is
+	// what hands return traffic to the daemon TUN for the v6 demux to finish
+	// (the v6 return-path hazard); the client therefore only routes a /128 host route to
+	// the server's v6 address, which cannot collide with that /64.
+	const (
+		srvName  = "burrow-q-root-s"
+		cliName  = "burrow-q-root-c"
+		srvCIDR  = "10.78.0.1/24"
+		cliIP    = "10.77.0.2"
+		cliCIDR  = "10.77.0.0/24"
+		srvIP6   = "fd50:78::1"
+		srvCIDR6 = srvIP6 + "/64"
+		cliIP6   = "fd50:78::2"
+		route6   = srvIP6 + "/128"
+	)
+
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	clients := filepath.Join(dir, "clients.json")
+	writeTunClientsDual(t, clients, []testIdentity{alice}, []string{cliIP}, []string{cliIP6})
+	// One server identity shared by both confs: the daemon signs with the seed,
+	// the client pins the public key, so the session verifies.
+	sk := makeTestServerKey(t, dir)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	addr := reserveAddr(t, ifaceConfigPortBase)
+
+	// Server: [Interface] Tun/Address/Address6/MTU + [Daemon] Listen/
+	// ClientKeyFile. The up_test.go writers hardcode srv0/cli0, so the root
+	// test writes its own confs with its own device names.
+	srvConf := writeRootServerConf(t, dir, srvName, addr, srvCIDR, clients, sk.seedPath, "Address6 = "+srvCIDR6)
+	srvOut := &safeBuffer{}
+	srvDone := make(chan error, 1)
+	go func() {
+		srvDone <- upServer(ctx, strings.NewReader(""), mustLoadServer(t, srvConf), io.Discard, srvOut, newExecRunner(srvOut), openTunDevice, false)
+	}()
+	// The serving line follows the applied device state: upServer applies
+	// addr add + link up mtu before it binds and logs.
+	waitFor(t, 5*time.Second, "the daemon serving line", func() bool {
+		return strings.Contains(srvOut.String(), "daemon serving on "+addr+" [tcp]")
+	})
+
+	// The server's real device state, observed through the ip binary.
+	srv, err := rootAddrShow(t, srvName)
+	if err != nil {
+		t.Fatalf("server device state: %v\nup log:\n%s", err, srvOut.String())
+	}
+	if !srv.hasAddr("10.78.0.1", 24) {
+		t.Errorf("server %s lacks %s: %+v", srvName, srvCIDR, srv.AddrInfo)
+	}
+	// The conf's Address6 is applied on the same device, right after the v4
+	// address step, so the prefix travels to clients
+	// as prefix6 and the device owns the tunnel's v6 network.
+	if !srv.hasAddr6(srvIP6, 64) {
+		t.Errorf("server %s lacks %s: %+v", srvName, srvCIDR6, srv.AddrInfo)
+	}
+	if srv.MTU != defaultPacketMTU {
+		t.Errorf("server %s mtu = %d, want %d", srvName, srv.MTU, defaultPacketMTU)
+	}
+	if !srv.hasFlag("UP") || !srv.hasFlag("LOWER_UP") {
+		t.Errorf("server %s not up: operstate=%s flags=%v", srvName, srv.Operstate, srv.Flags)
+	}
+
+	// Client: [Interface] Tun/AllowedIPs/Address6/AllowedIPs6 + [Server]
+	// Endpoint/ClientID/IdentityFile. AllowedIPs pins the route set explicitly
+	// so no default route touches the host stack: a real main-table
+	// `default dev <tun>` would race the machine's own default route.
+	cliConf := writeRootClientConf(t, dir, cliName, addr, alice.seedPath, sk.pubPath,
+		"AllowedIPs = "+cliCIDR,
+		"Address6 = "+cliIP6,
+		"AllowedIPs6 = "+route6)
+	cliOut := &safeBuffer{}
+	cctx, cliCancel := context.WithCancel(ctx)
+	cliDone := make(chan error, 1)
+	go func() {
+		cliDone <- upClient(cctx, mustLoadClient(t, cliConf), io.Discard, cliOut, newExecRunner(cliOut), openTunDevice, nil, false)
+	}()
+
+	// The netinfo line proves the client read the server-assigned record
+	// (prefix 24 is the server conf's Address prefix; ip6/prefix6 are the ring
+	// tun6_ip and the server conf's Address6 prefix). It is logged before the
+	// apply plan runs, so the device state below is polled, not assumed.
+	waitFor(t, 10*time.Second, "the netinfo record line", func() bool {
+		return strings.Contains(cliOut.String(), "netinfo client=alice ip="+cliIP+" prefix=24 mtu=1420 ip6="+cliIP6+" prefix6=64\n")
+	})
+
+	var cli ipLinkDump
+	waitFor(t, 5*time.Second, "the applied client device state", func() bool {
+		d, err := rootAddrShow(t, cliName)
+		if err != nil {
+			cli = ipLinkDump{}
+			return false
+		}
+		cli = d
+		return d.hasAddr(cliIP, 32) && d.hasAddr6(cliIP6, 128) &&
+			d.MTU == defaultPacketMTU && d.hasFlag("UP") && d.hasFlag("LOWER_UP")
+	})
+	if !cli.hasAddr(cliIP, 32) {
+		t.Errorf("client %s lacks %s/32: %+v", cliName, cliIP, cli.AddrInfo)
+	}
+	// The record's v6 assignment lands as a point-to-point /128, mirroring the
+	// v4 /32 point-to-point form.
+	if !cli.hasAddr6(cliIP6, 128) {
+		t.Errorf("client %s lacks %s/128: %+v", cliName, cliIP6, cli.AddrInfo)
+	}
+	if cli.MTU != defaultPacketMTU {
+		t.Errorf("client %s mtu = %d, want %d", cliName, cli.MTU, defaultPacketMTU)
+	}
+	if !cli.hasFlag("UP") || !cli.hasFlag("LOWER_UP") {
+		t.Errorf("client %s not up: operstate=%s flags=%v", cliName, cli.Operstate, cli.Flags)
+	}
+	// The conf's route really landed on the device.
+	var routeOut string
+	var routeErr error
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		routeOut, routeErr = rootIP(t, "-4", "route", "show", cliCIDR)
+		if routeErr == nil && strings.Contains(routeOut, "dev "+cliName) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("no %s route on %s: ip show: %v, out=%q\nclient device: %+v\nclient log:\n%s",
+				cliCIDR, cliName, routeErr, routeOut, cli, cliOut.String())
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+
+	// The AllowedIPs6 entry landed as a v6 route on the same device.
+	deadline = time.Now().Add(5 * time.Second)
+	for {
+		routeOut, routeErr = rootIP(t, "-6", "route", "show", route6)
+		if routeErr == nil && strings.Contains(routeOut, "dev "+cliName) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("no %s v6 route on %s: ip show: %v, out=%q\nclient device: %+v\nclient log:\n%s\n%s",
+				route6, cliName, routeErr, routeOut, cli, cliOut.String(), rootV6State(t, cliName, srvName))
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+
+	// One real ping6 from the client side to the server's v6 device address
+	// Hosts without the ping6 binary skip this one leg.
+	if ping6Err != nil {
+		t.Logf("ping6 leg skipped: host has no ping6 binary (%v)", ping6Err)
+	} else {
+		rootPing6(t, ping6Bin, cliIP6, cliName, srvIP6, srvName)
+	}
+
+	// End the client session; the deferred teardown (v6 route del, v6 addr del,
+	// v4 route del, v4 addr del, link down, device close — the undo walk
+	// derives each family from the address text) runs inside upClient before it
+	// returns. Closing the device removes both families outright, which is what
+	// the disappearance check below observes.
+	cliCancel()
+	if err := awaitDone(t, "up client", cliDone); err != nil {
+		t.Fatalf("up client exit: %v\nclient log:\n%s", err, cliOut.String())
+	}
+	if _, err := rootAddrShow(t, cliName); err == nil {
+		t.Errorf("client interface %s still exists after teardown", cliName)
+	}
+
+	// down on the destroyed interface: exactly the idempotent exit-0 path,
+	// twice (the idempotent down contract).
+	if err := runDown(cliConf, io.Discard, newExecRunner(io.Discard)); err != nil {
+		t.Errorf("down after teardown: %v, want exit 0", err)
+	}
+	if err := runDown(cliConf, io.Discard, newExecRunner(io.Discard)); err != nil {
+		t.Errorf("second down after teardown: %v, want exit 0", err)
+	}
+
+	// End the daemon; its teardown removes the server address and link.
+	cancel()
+	if err := awaitDone(t, "up server", srvDone); err != nil {
+		t.Fatalf("up server exit: %v\nserver log:\n%s", err, srvOut.String())
+	}
+	if _, err := rootAddrShow(t, srvName); err == nil {
+		t.Errorf("server interface %s still exists after teardown", srvName)
+	}
+	if err := runDown(srvConf, io.Discard, newExecRunner(io.Discard)); err != nil {
+		t.Errorf("down after server teardown: %v, want exit 0", err)
+	}
+
+	// Zero debris: no burrow-q-* interface the test family may have created
+	// survives, and no route still points at the test subnets in either
+	// family. (Scoped to the test's burrow-q- prefix and its own subnets so a
+	// host's production burrow0 cannot fail the check spuriously.)
+	if out, err := rootIP(t, "-o", "link", "show"); err == nil {
+		for _, line := range strings.Split(out, "\n") {
+			if strings.Contains(line, "burrow-q-") {
+				t.Errorf("device debris after teardown: %s", line)
+			}
+		}
+	}
+	for _, probe := range []struct{ family, needle string }{
+		{"-4", "10.77.0."}, {"-4", "10.78.0."}, {"-6", "fd50:78::"},
+	} {
+		out, err := rootIP(t, probe.family, "route", "show")
+		if err == nil && strings.Contains(out, probe.needle) {
+			t.Errorf("route debris after teardown (%s route matching %s):\n%s", probe.family, probe.needle, out)
+		}
+	}
+}
+
+// mustLoadConf* are the root test's conf loaders; a parse failure is fatal
+// with the loader's file:line message.
+func mustLoadServer(t *testing.T, path string) *serverConf {
+	t.Helper()
+	sc, err := LoadServerConf(path)
+	if err != nil {
+		t.Fatalf("load server conf: %v", err)
+	}
+	return sc
+}
+
+func mustLoadClient(t *testing.T, path string) *clientConf {
+	t.Helper()
+	cc, err := LoadClientConf(path)
+	if err != nil {
+		t.Fatalf("load client conf: %v", err)
+	}
+	return cc
+}
+
+// writeRootServerConf / writeRootClientConf write confs under the test's own
+// device names, which the shared up_test.go writers cannot request.
+func writeRootServerConf(t *testing.T, dir, tunName, addr, cidr, clientsPath, serverKeyFilePath string, ifaceLines ...string) string {
+	t.Helper()
+	p := filepath.Join(dir, fmt.Sprintf("root-server-%d.conf", atomic.AddInt32(&upConfSeq, 1)))
+	var b strings.Builder
+	b.WriteString("[Interface]\nTun = " + tunName + "\nAddress = " + cidr + "\n")
+	for _, l := range ifaceLines {
+		b.WriteString(l + "\n")
+	}
+	b.WriteString("MTU = 1420\n[Daemon]\n")
+	fmt.Fprintf(&b, "Listen = %s\n", addr)
+	fmt.Fprintf(&b, "ClientKeyFile = %s\n", clientsPath)
+	fmt.Fprintf(&b, "ServerKeyFile = %s\n", serverKeyFilePath)
+	if err := os.WriteFile(p, []byte(b.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func writeRootClientConf(t *testing.T, dir, tunName, addr, identityFile, serverKeyPath string, ifaceLines ...string) string {
+	t.Helper()
+	p := filepath.Join(dir, fmt.Sprintf("root-client-%d.conf", atomic.AddInt32(&upConfSeq, 1)))
+	var b strings.Builder
+	b.WriteString("[Interface]\nTun = " + tunName + "\n")
+	for _, l := range ifaceLines {
+		b.WriteString(l + "\n")
+	}
+	b.WriteString("[Server]\n")
+	fmt.Fprintf(&b, "Endpoint = %s\n", addr)
+	b.WriteString("ClientID = alice\n")
+	fmt.Fprintf(&b, "IdentityFile = %s\n", identityFile)
+	fmt.Fprintf(&b, "ServerKey = %s\n", serverKeyPath)
+	if err := os.WriteFile(p, []byte(b.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+// writeRootGapClientConf writes a root client conf with a [Tunnel] reconnect
+// budget — the retained deny coverage exists exactly while the loop does.
+func writeRootGapClientConf(t *testing.T, dir, tunName, addr, identityFile, serverKeyPath string, ifaceLines ...string) string {
+	t.Helper()
+	p := filepath.Join(dir, fmt.Sprintf("root-gap-client-%d.conf", atomic.AddInt32(&upConfSeq, 1)))
+	var b strings.Builder
+	b.WriteString("[Interface]\nTun = " + tunName + "\n")
+	for _, l := range ifaceLines {
+		b.WriteString(l + "\n")
+	}
+	b.WriteString("[Tunnel]\nReconnect = 5\n")
+	b.WriteString("[Server]\n")
+	fmt.Fprintf(&b, "Endpoint = %s\n", addr)
+	b.WriteString("ClientID = alice\n")
+	fmt.Fprintf(&b, "IdentityFile = %s\n", identityFile)
+	fmt.Fprintf(&b, "ServerKey = %s\n", serverKeyPath)
+	if err := os.WriteFile(p, []byte(b.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+// TestUpRootGapCoverageAndSelection is the root-gated proof of the two kernel
+// claims the fake-device suites can only assert command lists for:
+//
+// (1) Selection: with AllowedIPs = 0.0.0.0/0 applied as the two /1 halves, a
+// real `ip -4 route get 8.8.8.8` names the tunnel device while the session is
+// up — the halves beat the machine's own pre-existing default on prefix
+// length, on this host, in the real kernel.
+//
+// (2) The gap: when the daemon dies, the session's device (and every route on
+// it) is destroyed, and the RETAINED blackhole coverage — installed before the
+// first dial, untouched by the per-session undo — is what the route lookup
+// then finds: 8.8.8.8 resolves to a dead end instead of silently falling back
+// to the physical default, while the transport endpoint's exception route
+// keeps `ip route get <endpoint>` working so the redial can happen.
+//
+// (3) The cleanup: when the loop ends, the retained coverage is gone — no
+// blackhole halves, no metric-9100 leftovers, no interface.
+func TestUpRootGapCoverageAndSelection(t *testing.T) {
+	probe, err := tun.Open("burrow-qg-probe")
+	if err != nil {
+		skipOrFatalOnOpenFailure(t, "root probe tun.Open burrow-qg-probe", err)
+	}
+	_ = probe.Close()
+
+	const (
+		srvName = "burrow-q-gap-s"
+		cliName = "burrow-q-gap-c"
+		srvCIDR = "10.79.0.1/24"
+		cliIP   = "10.76.0.2"
+	)
+
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	clients := filepath.Join(dir, "clients.json")
+	writeTunClients(t, clients, []testIdentity{alice}, []string{cliIP})
+	sk := makeTestServerKey(t, dir)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	addr := reserveAddr(t, ifaceConfigPortBase)
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		t.Fatalf("split endpoint %q: %v", addr, err)
+	}
+
+	// Daemon on its own cancel so it can die while the client loop lives.
+	dctx, daemonCancel := context.WithCancel(ctx)
+	srvConf := writeRootServerConf(t, dir, srvName, addr, srvCIDR, clients, sk.seedPath)
+	srvOut := &safeBuffer{}
+	srvDone := make(chan error, 1)
+	go func() {
+		srvDone <- upServer(dctx, strings.NewReader(""), mustLoadServer(t, srvConf), io.Discard, srvOut, newExecRunner(srvOut), openTunDevice, false)
+	}()
+	waitFor(t, 5*time.Second, "the daemon serving line", func() bool {
+		return strings.Contains(srvOut.String(), "daemon serving on "+addr+" [tcp]")
+	})
+
+	// Client with a reconnect budget and a full default request.
+	cliConf := writeRootGapClientConf(t, dir, cliName, addr, alice.seedPath, sk.pubPath, "AllowedIPs = 0.0.0.0/0")
+	cliOut := &safeBuffer{}
+	cctx, cliCancel := context.WithCancel(ctx)
+	var cliErr atomic.Value
+	cliEnded := make(chan struct{})
+	go func() {
+		err := upClient(cctx, mustLoadClient(t, cliConf), io.Discard, cliOut, newExecRunner(cliOut), openTunDevice, nil, false)
+		cliErr.Store(&err) // pointer: a nil error would panic in atomic.Value.Store
+		close(cliEnded)
+	}()
+	defer func() {
+		cliCancel()
+		select {
+		case <-cliEnded:
+		case <-time.After(15 * time.Second):
+		}
+	}()
+
+	// (1) Session: the tunnel owns the default — one probe address in each
+	// half must resolve through the tunnel device (the selection the
+	// post-apply verification checks in production; here the root test checks
+	// the verifier itself against the real kernel).
+	for _, probeAddr := range []string{"8.8.8.8", "200.0.0.1"} {
+		getDeadline := time.Now().Add(10 * time.Second)
+		var lastOut string
+		var lastErr error
+		for time.Now().Before(getDeadline) {
+			select {
+			case <-cliEnded:
+				t.Fatalf("client exited early while waiting for route get %s via %s: %v\nlog:\n%s",
+					probeAddr, cliName, *(cliErr.Load().(*error)), cliOut.String())
+			default:
+			}
+			lastOut, lastErr = rootIP(t, "-4", "route", "get", probeAddr)
+			if lastErr == nil && strings.Contains(lastOut, "dev "+cliName) {
+				break
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		if lastErr != nil || !strings.Contains(lastOut, "dev "+cliName) {
+			t.Fatalf("route get %s never resolved via %s: last=%q err=%v\nlog:\n%s",
+				probeAddr, cliName, lastOut, lastErr, cliOut.String())
+		}
+	}
+
+	// Kill the daemon: the session ends and the loop re-dials into nothing —
+	// a long gap to observe.
+	daemonCancel()
+	<-srvDone
+
+	// (2) The gap: after the session teardown destroyed the device and its
+	// routes, the retained blackholes are what the lookup finds — the probe
+	// address must NOT resolve through the tunnel device anymore, and must
+	// not silently return via the physical default either. Poll until the
+	// session routes are gone; every failure to name the device from then on
+	// is the deny holding.
+	gapDeadline := time.Now().Add(10 * time.Second)
+	sawDenied := false
+	for time.Now().Before(gapDeadline) {
+		out, err := rootIP(t, "-4", "route", "get", "8.8.8.8")
+		if err != nil || !strings.Contains(out, "dev "+cliName) {
+			// Lookup failed outright (blackhole answers the local route
+			// lookup with an error) or resolved away from the dead tunnel.
+			sawDenied = true
+			if bh, bhErr := rootIP(t, "-4", "route", "show", "type", "blackhole"); bhErr == nil &&
+				strings.Contains(bh, "0.0.0.0/1") && strings.Contains(bh, "128.0.0.0/1") &&
+				strings.Contains(bh, "metric "+gapDenyMetric) {
+				break
+			}
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if !sawDenied {
+		t.Fatalf("after the session died, route get 8.8.8.8 kept resolving through the dead tunnel (cleartext leak):\n%s", cliOut.String())
+	}
+	bh, bhErr := rootIP(t, "-4", "route", "show", "type", "blackhole")
+	if bhErr != nil || !strings.Contains(bh, "0.0.0.0/1") || !strings.Contains(bh, "128.0.0.0/1") || !strings.Contains(bh, "metric "+gapDenyMetric) {
+		t.Fatalf("retained deny coverage missing in the gap: ip route show type blackhole: %v out=%q\nclient log:\n%s", bhErr, bh, cliOut.String())
+	}
+	// The transport endpoint stays reachable through the gap — its exception
+	// route beats the deny halves — otherwise the redial could not happen.
+	if out, err := rootIP(t, "-4", "route", "get", host); err != nil {
+		t.Fatalf("endpoint %s unreachable during the gap: %v out=%q", host, err, out)
+	}
+	// The interface itself is gone by now (its destruction is what exposed
+	// the gap); the retained routes are not on it.
+	waitFor(t, 5*time.Second, "the destroyed client device", func() bool {
+		_, err := rootAddrShow(t, cliName)
+		return err != nil
+	})
+
+	// (3) End the loop: the retained coverage must leave with it.
+	cliCancel()
+	<-cliEnded
+	if leftover, err := rootIP(t, "-4", "route", "show", "type", "blackhole"); err == nil &&
+		(strings.Contains(leftover, "0.0.0.0/1") || strings.Contains(leftover, "128.0.0.0/1")) {
+		t.Errorf("blackhole coverage survived the loop end:\n%s", leftover)
+	}
+	if leftover, err := rootIP(t, "-4", "route", "show"); err == nil && strings.Contains(leftover, "metric "+gapDenyMetric) {
+		t.Errorf("metric-%s coverage survived the loop end:\n%s", gapDenyMetric, leftover)
+	}
+	if _, err := rootAddrShow(t, cliName); err == nil {
+		t.Errorf("client interface %s survived the loop end", cliName)
+	}
+}
+
+// TestUpRootKill9DownUpConverges is the kill-9 convergence proof (down-cleanup
+// step 2, the SIGHUP cancel-set ruling): a hard-killed client strands the non-TUN routes it installed
+// (the per-session endpoint pin on the physical egress survives the device
+// death untouched), `burrow down` deletes them, and the second `up` then
+// converges against a clean host. The client is run as a real subprocess so
+// its death is a real SIGKILL, not a in-process cancel — the case exec
+// site-file exists for.
+//
+// The two phases:
+//
+// (1) Start the daemon in-process, run the client as a real subprocess, wait
+//
+//	for the tunnel to own the default, then SIGKILL the client.
+//
+// (2) Assert the endpoint pin survives the kill-9, then run `burrow down`
+//
+//	and the pin is gone, then a second `up` must install and use the
+//	tunnel — the convergence.
+func TestUpRootKill9DownUpConverges(t *testing.T) {
+	requireRootAxis(t)
+	probe, err := tun.Open("burrow-q-convp")
+	if err != nil {
+		skipOrFatalOnOpenFailure(t, "root probe tun.Open burrow-q-convp", err)
+	}
+	_ = probe.Close()
+
+	const (
+		srvName = "burrow-q-conv-s"
+		cliName = "burrow-q-conv-c"
+		srvCIDR = "10.78.0.1/24"
+		cliIP   = "10.78.0.2"
+	)
+
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	clients := filepath.Join(dir, "clients.json")
+	writeTunClients(t, clients, []testIdentity{alice}, []string{cliIP})
+	sk := makeTestServerKey(t, dir)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	// New base for the new root-suite: 23500.
+	addr := reserveAddr(t, 23500)
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		t.Fatalf("split endpoint %q: %v", addr, err)
+	}
+
+	// Phase 1: the daemon runs in-process.
+	dctx, daemonCancel := context.WithCancel(ctx)
+	srvConf := writeRootServerConf(t, dir, srvName, addr, srvCIDR, clients, sk.seedPath)
+	srvOut := &safeBuffer{}
+	srvDone := make(chan error, 1)
+	go func() {
+		srvDone <- upServer(dctx, strings.NewReader(""), mustLoadServer(t, srvConf), io.Discard, srvOut, newExecRunner(srvOut), openTunDevice, false)
+	}()
+	waitFor(t, 5*time.Second, "the daemon serving line", func() bool {
+		return strings.Contains(srvOut.String(), "daemon serving on "+addr+" [tcp]")
+	})
+
+	// Phase 1: the client is a real subprocess, killed with SIGKILL.
+	bin := buildBurrowBinary(t)
+	cliConf := writeRootGapClientConf(t, dir, cliName, addr, alice.seedPath, sk.pubPath, "AllowedIPs = 0.0.0.0/0")
+
+	cmd := exec.Command(bin, "up", cliConf)
+	var firstErr bytes.Buffer
+	cmd.Stdout = io.Discard
+	cmd.Stderr = &firstErr
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start first client: %v", err)
+	}
+	waitFor(t, 15*time.Second, "the tunnel owning the default", func() bool {
+		out, err := rootIP(t, "-4", "route", "get", "8.8.8.8")
+		return err == nil && strings.Contains(out, "dev "+cliName)
+	})
+	if err := cmd.Process.Kill(); err != nil {
+		t.Fatalf("SIGKILL: %v", err)
+	}
+	_, _ = cmd.Process.Wait()
+
+	// The device dies with the process; the endpoint pin does NOT (it lives
+	// on the physical egress the tunnel bypassed).
+	waitFor(t, 10*time.Second, "the destroyed client device", func() bool {
+		_, err := rootAddrShow(t, cliName)
+		return err != nil
+	})
+	out, err := rootIP(t, "-4", "route", "show")
+	if err != nil {
+		t.Fatalf("route show: %v", err)
+	}
+	// A host route to a local address renders without its /32 (the kernel
+	// moves it to the local table), so the pin is identified line-wise by
+	// the endpoint address and the gap metric, not by prefix syntax.
+	pinHeld := func(routes string) bool {
+		for _, line := range strings.Split(routes, "\n") {
+			if strings.Contains(line, host) && strings.Contains(line, "metric "+gapDenyMetric) {
+				return true
+			}
+		}
+		return false
+	}
+	if !pinHeld(out) {
+		t.Fatalf("endpoint pin stranded after SIGKILL is missing:\n%s", out)
+	}
+
+	// Phase 2: down deletes the stranded pin; the second up must converge.
+	down := exec.Command(bin, "down", cliConf)
+	var downErr bytes.Buffer
+	down.Stderr = &downErr
+	if err := down.Run(); err != nil {
+		t.Fatalf("down: %v\n%s", err, downErr.String())
+	}
+	out, err = rootIP(t, "-4", "route", "show")
+	if err != nil {
+		t.Fatalf("route show after down: %v", err)
+	}
+	if pinHeld(out) {
+		t.Errorf("endpoint pin survived down:\n%s", out)
+	}
+
+	second := exec.Command(bin, "up", cliConf)
+	var secondErr bytes.Buffer
+	second.Stdout = io.Discard
+	second.Stderr = &secondErr
+	if err := second.Start(); err != nil {
+		t.Fatalf("start second client: %v", err)
+	}
+	waitFor(t, 15*time.Second, "the second tunnel owning the default", func() bool {
+		out, err := rootIP(t, "-4", "route", "get", "8.8.8.8")
+		return err == nil && strings.Contains(out, "dev "+cliName)
+	})
+	// Clean end via SIGINT — the convergence proof is the tunnel coming back,
+	// so the exit code here is not pinned.
+	_ = second.Process.Signal(syscall.SIGINT)
+	done := make(chan error, 1)
+	go func() { done <- second.Wait() }()
+	select {
+	case <-done:
+	case <-time.After(15 * time.Second):
+		_ = second.Process.Kill()
+		t.Fatalf("second client did not exit on SIGINT\noutput:\n%s", secondErr.String())
+	}
+	daemonCancel()
+	if err := waitDaemonExit(t, srvDone); err != nil {
+		t.Fatalf("daemon exit: %v", err)
+	}
+}
+
+// writeReconnectClientConf writes a client conf with a [Tunnel] Reconnect
+// budget and AllowedIPs = 0.0.0.0/0 — the exact fixture the retained-coverage
+// contract exists for, so the down-cleanup list can carry real gap denies.
+func writeReconnectClientConf(t *testing.T, dir, addr, identityFile, serverKeyPath string) string {
+	t.Helper()
+	p := filepath.Join(dir, "reconnect-client-conf.conf")
+	var b strings.Builder
+	b.WriteString("[Interface]\nTun = cli0\nAllowedIPs = 0.0.0.0/0\n")
+	b.WriteString("[Tunnel]\nReconnect = 5\n")
+	b.WriteString("[Server]\n")
+	fmt.Fprintf(&b, "Endpoint = %s\n", addr)
+	b.WriteString("ClientID = alice\n")
+	fmt.Fprintf(&b, "IdentityFile = %s\n", identityFile)
+	fmt.Fprintf(&b, "ServerKey = %s\n", serverKeyPath)
+	if err := os.WriteFile(p, []byte(b.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+// TestDownCleanupExactCommandOrder pins the exact ordered deletion list of a
+// reconnect client conf: the link down first, then the endpoint pin (bare,
+// priority 0 — the kernel wildcard) and the metric-9100 exception in the
+// pin's family, then the retained blackhole halves, each in its own family's
+// invocation. The bare pin delete goes first on purpose: the kernel's
+// wildcard priority removes the lowest-priority match (the metric-0 pin),
+// and the explicit-metric exception delete then takes the retained exception —
+// reversed, the wildcard would eat the exception and leave the pin behind.
+func TestDownCleanupExactCommandOrder(t *testing.T) {
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	sk := makeTestServerKey(t, dir)
+	confPath := writeReconnectClientConf(t, dir, "127.0.0.1:23501", alice.seedPath, sk.pubPath)
+
+	rec := newRecorderRunner(io.Discard)
+	if err := runDown(confPath, io.Discard, rec); err != nil {
+		t.Fatalf("down exit: %v", err)
+	}
+	want := []string{
+		"ip link set cli0 down",
+		"ip route del 127.0.0.1/32",
+		"ip route del 127.0.0.1/32 metric 9100",
+		"ip route del blackhole 0.0.0.0/1 metric 9100",
+		"ip route del blackhole 128.0.0.0/1 metric 9100",
+	}
+	if got := cmdLines(rec.Commands()); !equalLines(got, want) {
+		t.Errorf("down cleanup command order:\n got %q\nwant %q", got, want)
+	}
+}
+
+// TestDownCleanupBenignWhenAbsent pins the benign-when-absent class: every
+// route deletion that the kernel answers with "No such process" (or the
+// gone-device class) is the normal case — already-removed routes — and must
+// not fail down, and must not be printed as failures either. An absent
+// link-down notice is NOT in the benign class: a link-down failure is
+// classified separately and is not part of this test.
+func TestDownCleanupBenignWhenAbsent(t *testing.T) {
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	sk := makeTestServerKey(t, dir)
+	confPath := writeReconnectClientConf(t, dir, "127.0.0.1:23502", alice.seedPath, sk.pubPath)
+
+	rec := newRecorderRunner(io.Discard)
+	gone := errors.New("netconf: ip exit=1: RTNETLINK answers: No such process")
+	for step := 1; step <= 4; step++ {
+		rec.QueueErr(step, gone)
+	}
+	stderr := &bytes.Buffer{}
+	if err := runDown(confPath, stderr, rec); err != nil {
+		t.Fatalf("down with all routes absent must exit 0, got %v", err)
+	}
+	if got := rec.ApplyCount(); got != 5 {
+		t.Errorf("apply count %d, want 5 (one link-down plus four deletions)", got)
+	}
+	if s := stderr.String(); strings.Contains(s, "failed") || strings.Contains(s, "not present") {
+		t.Errorf("stderr = %q, want no failure or not-present notice for absent routes", s)
+	}
+}
+
+// TestDownCleanupRealFailureVisible pins the other half: a route deletion
+// that fails for a reason that stays visible (here, EPERM on the metric-9100
+// exception delete) must be named on stderr and must not hide behind the
+// benign class. down still exits 0 — a teardown that exits non-zero on an
+// already-unclean host teaches the supervisor to ignore it.
+func TestDownCleanupRealFailureVisible(t *testing.T) {
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	sk := makeTestServerKey(t, dir)
+	confPath := writeReconnectClientConf(t, dir, "127.0.0.1:23503", alice.seedPath, sk.pubPath)
+
+	rec := newRecorderRunner(io.Discard)
+	permErr := errors.New("netconf: ip exit=2: RTNETLINK answers: Operation not permitted")
+	// Step 2 is the metric-9100 exception delete; the rest succeed.
+	rec.QueueErr(2, permErr)
+	stderr := &bytes.Buffer{}
+	if err := runDown(confPath, stderr, rec); err != nil {
+		t.Fatalf("down with a named failure must still exit 0, got %v", err)
+	}
+	got := stderr.String()
+	if !strings.Contains(got, "down: ip route del 127.0.0.1/32 metric 9100 failed: netconf: ip exit=2: RTNETLINK answers: Operation not permitted") {
+		t.Errorf("stderr = %q, want the named metric-9100 exception failure", got)
+	}
+	if strings.Contains(got, "not present") {
+		t.Errorf("stderr = %q, must not claim the route is absent", got)
+	}
+}
+
+// up_route_test.go is the route-plan pin (the masked-fallback fix and the
+// default-route-guard low finding). Two behaviours changed in up.go and are
+// pinned here against the recorder runner:
+//
+//   - The AllowedIPs(/AllowedIPs6) fallback prefix is MASKED, so a route derived
+//     from the assigned address names the network it belongs to (10.77.0.0/24)
+//     rather than the host address with a prefix glued on (10.77.0.2/24), which
+//     `ip route add` refuses outright.
+//   - The default-route guard fires for ANY effective route that would carry the
+//     endpoint into the tunnel — a split default (0.0.0.0/1 + 128.0.0.0/1) or a
+//     plain supernet that contains the endpoint — not only the literal 0.0.0.0/0.
+//     The endpoint /32 is pinned ahead of the first carrying route, and a route
+//     set with no literal default keeps emitting its routes and never a `default`.
+
+// installIPShim installs an `ip` shim in dir that answers every `ip ... route get`
+// probe with the given body (so the egress resolver parses a fixed device).
+func installIPShim(t *testing.T, dir, body string) {
+	t.Helper()
+	p := filepath.Join(dir, "ip")
+	if err := os.WriteFile(p, []byte("#!/bin/sh\n"+body+"\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+}
+
+// runClientWithEgressProbe starts a v4 daemon, runs `up` with cc against it on a recorder,
+// waits for the whole apply plan, cancels, and returns the recorded argv lines.
+// The daemon is torn down before returning. egressBody is the `ip route get`
+// shim output (it pins the egress device the guard writes the /32 to). sk is the
+// SAME server key the conf pins via [Server].ServerKey, so the handshake confirms.
+func runClientWithEgressProbe(t *testing.T, cc *clientConf, addr string, alice testIdentity, sk testServerKey, egressBody string) []string {
+	t.Helper()
+	dir := t.TempDir()
+	installIPShim(t, dir, egressBody)
+
+	installFakeTuns(t, newFakeTun("srv0"), newFakeTun("cli0"))
+	daemonCtx, daemonCancel := context.WithCancel(context.Background())
+	defer daemonCancel()
+	clients := filepath.Join(dir, "clients.json")
+	writeTunClients(t, clients, []testIdentity{alice}, []string{"10.77.0.2"})
+	daemonDone := startPacketDaemon(t, daemonCtx, addr, clients, []string{"--server-key-file", sk.seedPath}, &safeBuffer{})
+
+	rec := newRecorderRunner(io.Discard)
+	op := &tunOpener{dev: openTunFake(t, "cli0")}
+	done, cancel := runUpClientAsync(daemonCtx, cc, &safeBuffer{}, rec, op)
+	waitFor(t, 5*time.Second, "the full apply plan", func() bool { return rec.ApplyCount() >= 3 })
+	cancel()
+	if err := awaitDone(t, "up client", done); err != nil {
+		t.Fatalf("up client exit: %v", err)
+	}
+	daemonCancel()
+	if err := waitDaemonExit(t, daemonDone); err != nil {
+		t.Fatalf("daemon exit: %v", err)
+	}
+	return cmdLines(rec.Commands())
+}
+
+func TestFallbackPrefixIsMasked(t *testing.T) {
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	clients := filepath.Join(dir, "clients.json")
+	writeTunClients(t, clients, []testIdentity{alice}, []string{"10.77.0.2"})
+	installFakeTuns(t, newFakeTun("srv0"), newFakeTun("cli0"))
+
+	daemonCtx, daemonCancel := context.WithCancel(context.Background())
+	defer daemonCancel()
+	addr := reserveAddr(t, teardownRevocationPortBase)
+	sk := makeTestServerKey(t, dir)
+	// A conf-path daemon (Address = 10.77.0.1/24) sends netinfo prefix=24, which
+	// the AllowedIPs fallback uses. (The flag path sends prefix=0 -> a /32 host
+	// route, which masking leaves unchanged, so only the conf path can show the
+	// masked network.)
+	sc, err := LoadServerConf(sWriteServerConf(t, dir, addr, clients, sk.seedPath))
+	if err != nil {
+		t.Fatalf("load server conf: %v", err)
+	}
+	daemonDone := startConfServer(t, daemonCtx, sc, addr)
+
+	// AllowedIPs unset -> fallback = tun_ip/prefix masked = 10.77.0.0/24, not the
+	// assigned host 10.77.0.2/24 (which `ip route add` rejects).
+	cc, err := LoadClientConf(writeUpClientConf(t, dir, addr, alice.seedPath, sk.pubPath))
+	if err != nil {
+		t.Fatalf("load client conf: %v", err)
+	}
+	installIPShim(t, dir, `echo "127.0.0.1 dev eth-test scope link src 127.0.0.1"`)
+	rec := newRecorderRunner(io.Discard)
+	op := &tunOpener{dev: openTunFake(t, "cli0")}
+	done, cancel := runUpClientAsync(daemonCtx, cc, &safeBuffer{}, rec, op)
+	waitFor(t, 5*time.Second, "the fallback apply plan", func() bool { return rec.ApplyCount() >= 3 })
+	cancel()
+	if err := awaitDone(t, "up client", done); err != nil {
+		t.Fatalf("up client exit: %v", err)
+	}
+	daemonCancel()
+	if err := waitDaemonExit(t, daemonDone); err != nil {
+		t.Fatalf("daemon exit: %v", err)
+	}
+
+	got := cmdLines(rec.Commands())
+	if !containsLine(got, "ip route add 10.77.0.0/24 dev cli0") {
+		t.Errorf("masked fallback route 10.77.0.0/24 missing:\n%v", got)
+	}
+	for _, c := range got {
+		if strings.HasPrefix(c, "ip route add 10.77.0.2/24 ") {
+			t.Errorf("unmasked fallback %q emitted (the pre-fix bug):\n%v", c, got)
+		}
+	}
+}
+
+func TestGuardPinsBeforeSplitDefault(t *testing.T) {
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	addr := reserveAddr(t, teardownRevocationPortBase)
+	sk := makeTestServerKey(t, dir)
+	// A split default (the wg-quick "everything but the LAN" idiom) covers every
+	// IPv4 address without naming 0.0.0.0/0. 127.0.0.1 (the endpoint) falls in
+	// 0.0.0.0/1, so the guard must pin the endpoint /32 AHEAD of that route and
+	// never emit a literal default.
+	cc, err := LoadClientConf(writeUpClientConf(t, dir, addr, alice.seedPath, sk.pubPath,
+		"AllowedIPs = 0.0.0.0/1,128.0.0.0/1"))
+	if err != nil {
+		t.Fatalf("load client conf: %v", err)
+	}
+	got := runClientWithEgressProbe(t, cc, addr, alice, sk, `echo "127.0.0.1 dev eth-test scope link src 127.0.0.1"`)
+	host, _, _ := net.SplitHostPort(addr) // 127.0.0.1
+	want := []string{
+		"ip -o route get " + host,
+		"ip addr add 10.77.0.2/32 dev cli0",
+		"ip link set cli0 up mtu 1420",
+		"ip route replace " + host + "/32 dev eth-test",
+		"ip route add 0.0.0.0/1 dev cli0",
+		"ip route add 128.0.0.0/1 dev cli0",
+		// Teardown LIFO.
+		"ip route del 128.0.0.0/1 dev cli0",
+		"ip route del 0.0.0.0/1 dev cli0",
+		"ip route del " + host + "/32 dev eth-test",
+		"ip addr del 10.77.0.2/32 dev cli0",
+		"ip link set cli0 down",
+	}
+	if !equalLines(got, want) {
+		t.Errorf("split-default guard commands:\n got %v\nwant %v", got, want)
+	}
+	for _, c := range got {
+		if strings.Contains(c, " add default ") || strings.Contains(c, " del default ") {
+			t.Errorf("split-default route set must not emit a literal default: %q", c)
+		}
+	}
+}
+
+func TestGuardPinsBeforeCarryingSupernet(t *testing.T) {
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	addr := reserveAddr(t, teardownRevocationPortBase)
+	sk := makeTestServerKey(t, dir)
+	// No default anywhere, but 127.0.0.0/8 carries the endpoint 127.0.0.1, so the
+	// endpoint /32 must be pinned ahead of that route; 8.8.8.8/32 follows as-is.
+	cc, err := LoadClientConf(writeUpClientConf(t, dir, addr, alice.seedPath, sk.pubPath,
+		"AllowedIPs = 127.0.0.0/8,8.8.8.8/32"))
+	if err != nil {
+		t.Fatalf("load client conf: %v", err)
+	}
+	got := runClientWithEgressProbe(t, cc, addr, alice, sk, `echo "127.0.0.1 dev eth-test scope link src 127.0.0.1"`)
+	host, _, _ := net.SplitHostPort(addr)
+	want := []string{
+		"ip -o route get " + host,
+		"ip addr add 10.77.0.2/32 dev cli0",
+		"ip link set cli0 up mtu 1420",
+		"ip route replace " + host + "/32 dev eth-test",
+		"ip route add 127.0.0.0/8 dev cli0",
+		"ip route add 8.8.8.8/32 dev cli0",
+		"ip route del 8.8.8.8/32 dev cli0",
+		"ip route del 127.0.0.0/8 dev cli0",
+		"ip route del " + host + "/32 dev eth-test",
+		"ip addr del 10.77.0.2/32 dev cli0",
+		"ip link set cli0 down",
+	}
+	if !equalLines(got, want) {
+		t.Errorf("carrying-supernet guard commands:\n got %v\nwant %v", got, want)
+	}
+}
+
+func TestNoGuardWhenEndpointNotCarried(t *testing.T) {
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	addr := reserveAddr(t, teardownRevocationPortBase)
+	sk := makeTestServerKey(t, dir)
+	// The tunnel network does not contain the endpoint 127.0.0.1, so no guard:
+	// no egress probe, no endpoint /32, just the configured route.
+	cc, err := LoadClientConf(writeUpClientConf(t, dir, addr, alice.seedPath, sk.pubPath,
+		"AllowedIPs = 10.77.0.0/24"))
+	if err != nil {
+		t.Fatalf("load client conf: %v", err)
+	}
+	// The shim would answer a probe, but none must be issued.
+	got := runClientWithEgressProbe(t, cc, addr, alice, sk, `echo "127.0.0.1 dev eth-test scope link src 127.0.0.1"`)
+	want := []string{
+		"ip addr add 10.77.0.2/32 dev cli0",
+		"ip link set cli0 up mtu 1420",
+		"ip route add 10.77.0.0/24 dev cli0",
+		"ip route del 10.77.0.0/24 dev cli0",
+		"ip addr del 10.77.0.2/32 dev cli0",
+		"ip link set cli0 down",
+	}
+	if !equalLines(got, want) {
+		t.Errorf("unguarded route set commands:\n got %v\nwant %v", got, want)
+	}
+	for _, c := range got {
+		if strings.Contains(c, "route get") {
+			t.Errorf("endpoint not carried must not probe egress: %q", c)
+		}
+	}
+}
+
+func containsLine(lines []string, want string) bool {
+	for _, l := range lines {
+		if l == want {
+			return true
+		}
+	}
+	return false
+}
+
+// The default-route guard must reproduce the endpoint's real
+// pre-session path. Two defects are pinned here:
+//
+//   - An off-link endpoint is reached through a next hop; the pinned /32
+//     must carry "via <gw>" (and its undo), because a /32 written "dev <dev>"
+//     alone is installed on-link, ARPs for the endpoint on the egress device,
+//     and the transport loses its route.
+//   - The /32 must name the address the session socket actually carries: a
+//     DNS endpoint resolves, and "ip route add localhost/32" is not a route.
+
+// TestGuardPinCarriesNextHop pins the via form: the `ip -o route get` shim
+// answers with a next hop, and both the applied and the undone /32 must
+// reproduce it.
+func TestGuardPinCarriesNextHop(t *testing.T) {
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	addr := reserveAddr(t, stateIdentityPortBase)
+	sk := makeTestServerKey(t, dir)
+	cc, err := LoadClientConf(writeUpClientConf(t, dir, addr, alice.seedPath, sk.pubPath,
+		"AllowedIPs = 127.0.0.0/8"))
+	if err != nil {
+		t.Fatalf("load client conf: %v", err)
+	}
+	got := runClientWithEgressProbe(t, cc, addr, alice, sk,
+		`echo "127.0.0.1 via 10.99.0.1 dev eth-test proto kernel scope link src 10.99.0.2"`)
+	host, _, _ := net.SplitHostPort(addr)
+	if !containsLine(got, "ip route replace "+host+"/32 via 10.99.0.1 dev eth-test") {
+		t.Errorf("endpoint /32 lost the next hop (add):\n%v", got)
+	}
+	if !containsLine(got, "ip route del "+host+"/32 via 10.99.0.1 dev eth-test") {
+		t.Errorf("endpoint /32 lost the next hop (del):\n%v", got)
+	}
+	for _, c := range got {
+		if strings.HasPrefix(c, "ip route replace "+host+"/32 dev") {
+			t.Errorf("via-less on-link pin emitted for an off-link endpoint: %q", c)
+		}
+	}
+}
+
+// TestGuardPinsResolvedEndpointAddress runs the session against a
+// "localhost" endpoint: the guard must pin the address the connected socket
+// carries (127.0.0.1), not the conf string. The shim answers every route get
+// with the same body, so the only signal is which host the probe and the
+// /32 name.
+func TestGuardPinsResolvedEndpointAddress(t *testing.T) {
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	addr := reserveAddr(t, stateIdentityPortBase)
+	sk := makeTestServerKey(t, dir)
+	_, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The daemon listens on addr (127.0.0.1:port); the client endpoint names
+	// it through the resolver.
+	cc, err := LoadClientConf(writeUpClientConf(t, dir, "localhost:"+port, alice.seedPath, sk.pubPath,
+		"AllowedIPs = 127.0.0.0/8"))
+	if err != nil {
+		t.Fatalf("load client conf: %v", err)
+	}
+	got := runClientWithEgressProbe(t, cc, addr, alice, sk,
+		`echo "127.0.0.1 dev eth-test scope link src 127.0.0.1"`)
+	if !containsLine(got, "ip -o route get 127.0.0.1") {
+		t.Errorf("egress probe did not name the resolved endpoint address:\n%v", got)
+	}
+	if !containsLine(got, "ip route replace 127.0.0.1/32 dev eth-test") {
+		t.Errorf("guard did not pin the resolved endpoint address:\n%v", got)
+	}
+	for _, c := range got {
+		if strings.Contains(c, "localhost") {
+			t.Errorf("conf endpoint string leaked into a route command: %q", c)
+		}
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Retained deny coverage across the reconnect gap, /1 default halves, and
+// post-apply selection verification.
+// ---------------------------------------------------------------------------
+
+// writeGapUpClientConf writes a client conf with a [Tunnel] Reconnect budget
+// (the gap coverage only exists while the loop does) plus caller [Interface]
+// lines.
+func writeGapUpClientConf(t *testing.T, dir, addr, identityFile, serverKeyPath string, ifaceLines ...string) string {
+	t.Helper()
+	p := filepath.Join(dir, fmt.Sprintf("gap-client-%d.conf", atomic.AddInt32(&upConfSeq, 1)))
+	var b strings.Builder
+	b.WriteString("[Interface]\nTun = cli0\n")
+	for _, l := range ifaceLines {
+		b.WriteString(l + "\n")
+	}
+	b.WriteString("[Tunnel]\nReconnect = 5\n")
+	b.WriteString("[Server]\n")
+	fmt.Fprintf(&b, "Endpoint = %s\nClientID = alice\nIdentityFile = %s\nServerKey = %s\n", addr, identityFile, serverKeyPath)
+	if err := os.WriteFile(p, []byte(b.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+// installGapIPShim installs an `ip` shim that logs every probe to dir/probe.log,
+// answers the selection probes as if devName owned the default, and answers
+// every other route get with egressBody (the physical path). Slowly faithful on
+// the gap exception: a `route show exact` for an address whose add/replace was
+// logged echoes the metric-9100 exception back, so the kernel-truth seam the
+// redial re-pin reads behaves like a real kernel holding exactly what the
+// guard applied.
+func installGapIPShim(t *testing.T, dir, devName, egressBody string) {
+	t.Helper()
+	shim := `echo "$*" >> "` + dir + `/probe.log"
+case "$*" in
+  *"route get 1.1.1.1"*|*"route get 200.0.0.1"*) echo "` + iface.SelectionProbe4Low + ` dev ` + devName + ` scope link" ;;
+  *" route show exact "*)
+    prefix=$(echo "$*" | sed -n 's/.*exact \([^ ]*\).*/\1/p')
+    if grep -qs "route add $prefix " "` + dir + `/probe.log" || grep -qs "route replace $prefix " "` + dir + `/probe.log"; then
+      echo "$prefix dev eth-test metric 9100"
+    fi
+    ;;
+  *) echo "` + egressBody + `" ;;
+esac
+`
+	if err := os.WriteFile(filepath.Join(dir, "ip"), []byte("#!/bin/sh\n"+shim), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+}
+
+func probeLogHas(dir, want string) bool {
+	log, err := os.ReadFile(filepath.Join(dir, "probe.log"))
+	return err == nil && strings.Contains(string(log), want)
+}
+
+// TestGapDeniesRetainedAcrossSessionUndo pins the whole gap story in one
+// ordered command list: the deny halves and the endpoint exception are
+// installed BEFORE the first session, sit outside the per-session LIFO undo
+// (a session teardown must not clear them — that deletion-before-redial is
+// what leaked traffic through the physical default), the default lands as the
+// two /1 halves rather than a literal default, and the deny coverage is
+// removed only when the loop ends, in reverse order. It also pins the
+// destruction identity rule: teardown never deletes a link by name — the
+// interface dies through the device's own descriptor-derived identity at
+// close — and never destroys a device it does not own.
+func TestGapDeniesRetainedAcrossSessionUndo(t *testing.T) {
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	addr := reserveAddr(t, teardownRevocationPortBase)
+	sk := makeTestServerKey(t, dir)
+	installGapIPShim(t, dir, "cli0", "127.0.0.1 dev eth-test scope link src 127.0.0.1")
+
+	clients := filepath.Join(dir, "clients.json")
+	writeTunClients(t, clients, []testIdentity{alice}, []string{"10.77.0.2"})
+	cli := newFakeTun("cli0")
+	installFakeTuns(t, newFakeTun("srv0"), cli)
+	daemonCtx, daemonCancel := context.WithCancel(context.Background())
+	defer daemonCancel()
+	daemonDone := startPacketDaemon(t, daemonCtx, addr, clients, []string{"--server-key-file", sk.seedPath}, &safeBuffer{})
+
+	cc, err := LoadClientConf(writeGapUpClientConf(t, dir, addr, alice.seedPath, sk.pubPath, "AllowedIPs = 0.0.0.0/0"))
+	if err != nil {
+		t.Fatalf("load client conf: %v", err)
+	}
+	// The runner's command log goes into the same probe.log the shim reads:
+	// the shim emulates the kernel, and the kernel holds exactly what this
+	// guard applied — so the shim's "route show exact" grep is answered from
+	// the same record the process keeps.
+	probeFile, err := os.OpenFile(filepath.Join(dir, "probe.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = probeFile.Close() })
+	rec := newRecorderRunner(probeFile)
+	op := &tunOpener{dev: openTunFake(t, "cli0")}
+	done, cancel := runUpClientAsync(daemonCtx, cc, &safeBuffer{}, rec, op)
+	waitFor(t, 5*time.Second, "session plus retained coverage", func() bool {
+		return rec.ApplyCount() >= 9 && probeLogHas(dir, "route get "+iface.SelectionProbe4High)
+	})
+	cancel()
+	if err := awaitDone(t, "up client", done); err != nil {
+		t.Fatalf("up client exit: %v", err)
+	}
+	daemonCancel()
+	if err := waitDaemonExit(t, daemonDone); err != nil {
+		t.Fatalf("daemon exit: %v", err)
+	}
+
+	host, _, _ := net.SplitHostPort(addr) // 127.0.0.1
+	want := []string{
+		// Retained coverage, installed once before the first dial: the
+		// endpoint exception first (its prefix must beat the deny from the
+		// first moment the deny exists), then the two deny halves.
+		"ip -o route get " + host,
+		"ip route replace " + host + "/32 dev eth-test metric 9100",
+		"ip route replace blackhole 0.0.0.0/1 metric 9100",
+		"ip route replace blackhole 128.0.0.0/1 metric 9100",
+		// The session, with its own metric-0 pin and /1 halves.
+		"ip -o route get " + host,
+		"ip addr add 10.77.0.2/32 dev cli0",
+		"ip link set cli0 up mtu 1420",
+		"ip route replace " + host + "/32 dev eth-test",
+		"ip route add 0.0.0.0/1 dev cli0",
+		"ip route add 128.0.0.0/1 dev cli0",
+		// Per-session teardown, LIFO — and NO deny command among it:
+		// the retained coverage survives the gap.
+		"ip route del 128.0.0.0/1 dev cli0",
+		"ip route del 0.0.0.0/1 dev cli0",
+		"ip route del " + host + "/32 dev eth-test",
+		"ip addr del 10.77.0.2/32 dev cli0",
+		"ip link set cli0 down",
+		// The loop ended: only now is the coverage removed, in reverse.
+		"ip route del blackhole 128.0.0.0/1 metric 9100",
+		"ip route del blackhole 0.0.0.0/1 metric 9100",
+		"ip route del " + host + "/32 metric 9100",
+	}
+	got := cmdLines(rec.Commands())
+	if !equalLines(got, want) {
+		t.Errorf("gap-coverage command list:\n got %v\nwant %v", got, want)
+	}
+	for _, c := range got {
+		if strings.Contains(c, "link del") {
+			t.Errorf("teardown deleted a link by name (the wrong-device hazard): %q", c)
+		}
+		if strings.Contains(c, " add default ") || strings.Contains(c, " del default ") {
+			t.Errorf("default emitted as a literal instead of the /1 halves: %q", c)
+		}
+	}
+	// The interface died through the device object's own close (which carries
+	// the descriptor-derived identity on a real device) — not through any
+	// by-name delete in the list above.
+	if !cli.isClosed() {
+		t.Error("device was never closed: the interface outlived the session")
+	}
+}
+
+// TestSelectionNotConfirmedFailsClosed pins the honest abort: when the tunnel
+// did not win the default after apply (here the probe keeps answering the
+// physical device), the session must end non-zero naming the probe, and the
+// deferred teardown must undo everything — no half-applied state, no exit 0.
+func TestSelectionNotConfirmedFailsClosed(t *testing.T) {
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	addr := reserveAddr(t, teardownRevocationPortBase)
+	sk := makeTestServerKey(t, dir)
+	// Every probe — endpoint egress AND selection — answers dev eth-test: the
+	// guard is happy, the selection check is not.
+	installIPShim(t, dir, `echo "127.0.0.1 dev eth-test scope link src 127.0.0.1"`)
+
+	savedDeadline, savedInterval := iface.SelectionVerifyDeadline, iface.SelectionVerifyInterval
+	iface.SelectionVerifyDeadline, iface.SelectionVerifyInterval = 400*time.Millisecond, 50*time.Millisecond
+	defer func() { iface.SelectionVerifyDeadline, iface.SelectionVerifyInterval = savedDeadline, savedInterval }()
+
+	clients := filepath.Join(dir, "clients.json")
+	writeTunClients(t, clients, []testIdentity{alice}, []string{"10.77.0.2"})
+	installFakeTuns(t, newFakeTun("srv0"), newFakeTun("cli0"))
+	daemonCtx, daemonCancel := context.WithCancel(context.Background())
+	defer daemonCancel()
+	daemonDone := startPacketDaemon(t, daemonCtx, addr, clients, []string{"--server-key-file", sk.seedPath}, &safeBuffer{})
+
+	cc, err := LoadClientConf(writeUpClientConf(t, dir, addr, alice.seedPath, sk.pubPath, "AllowedIPs = 0.0.0.0/0"))
+	if err != nil {
+		t.Fatalf("load client conf: %v", err)
+	}
+	rec := newRecorderRunner(io.Discard)
+	op := &tunOpener{dev: openTunFake(t, "cli0")}
+	done, cancel := runUpClientAsync(daemonCtx, cc, &safeBuffer{}, rec, op)
+	defer cancel()
+	err = awaitDone(t, "up client", done)
+	if err == nil {
+		t.Fatal("a lost default selection must exit non-zero")
+	}
+	for _, want := range []string{"default-route selection not confirmed", "route get " + iface.SelectionProbe4Low, "want cli0"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("selection error %q missing %q", err, want)
+		}
+	}
+	daemonCancel()
+	if err := waitDaemonExit(t, daemonDone); err != nil {
+		t.Fatalf("daemon exit: %v", err)
+	}
+	// Nothing half-applied: both halves are undone through the session's LIFO
+	// teardown even though the session aborted before traffic ever ran.
+	got := cmdLines(rec.Commands())
+	for _, want := range []string{"ip route del 0.0.0.0/1 dev cli0", "ip route del 128.0.0.0/1 dev cli0", "ip addr del 10.77.0.2/32 dev cli0", "ip link set cli0 down"} {
+		if !containsLine(got, want) {
+			t.Errorf("aborted session left state unapplied/undone, missing %q:\n%v", want, got)
+		}
+	}
+}
+
+// TestDefaultSelectionRetriesThenConfirms exercises the confirmation loop
+// directly: transient wrong answers are retried within the window until the
+// tunnel wins (the kernel route table can lag the install by one rtnl cycle),
+// a persistently wrong answer exhausts the window and reports the probe that
+// lost, and a resolver failure counts as a lost probe rather than a pass.
+func TestDefaultSelectionRetriesThenConfirms(t *testing.T) {
+	savedDeadline, savedInterval := iface.SelectionVerifyDeadline, iface.SelectionVerifyInterval
+	iface.SelectionVerifyDeadline, iface.SelectionVerifyInterval = 2*time.Second, 10*time.Millisecond
+	defer func() { iface.SelectionVerifyDeadline, iface.SelectionVerifyInterval = savedDeadline, savedInterval }()
+	ctx := context.Background()
+
+	calls := 0
+	flimsy := func(context.Context, string) (egressRoute, error) {
+		calls++
+		if calls <= 3 {
+			return egressRoute{Dev: "wlan0"}, nil
+		}
+		return egressRoute{Dev: "cli0"}, nil
+	}
+	if err := verifyDefaultSelection(ctx, flimsy, "cli0", true, false); err != nil {
+		t.Errorf("selection that wins after retries must pass, got %v", err)
+	}
+
+	losing := func(context.Context, string) (egressRoute, error) { return egressRoute{Dev: "wlan0"}, nil }
+	err := verifyDefaultSelection(ctx, losing, "cli0", true, false)
+	if err == nil || !strings.Contains(err.Error(), "not confirmed") || !strings.Contains(err.Error(), iface.SelectionProbe4Low) {
+		t.Errorf("persistently wrong selection must fail naming the probe, got %v", err)
+	}
+	if strings.Contains(err.Error(), iface.SelectionProbe6Low) {
+		t.Errorf("v4-only request probed v6: %v", err)
+	}
+	if !strings.Contains(err.Error(), "200.0.0.1") && strings.Contains(err.Error(), "1.1.1.1") {
+		// Both halves probed; the reported failure names the first losing one.
+		t.Log("first losing probe reported")
+	}
+
+	broken := func(_ context.Context, host string) (egressRoute, error) {
+		return egressRoute{}, fmt.Errorf("ip route get %s: Network is unreachable", host)
+	}
+	if err := verifyDefaultSelection(ctx, broken, "cli0", false, true); err == nil {
+		t.Error("resolver failure must not pass the selection check")
+	}
+
+	// A cancel mid-check is the operator signal winning, not a failure.
+	cctx, ccancel := context.WithCancel(ctx)
+	ccancel()
+	if err := verifyDefaultSelection(cctx, losing, "cli0", true, true); err != nil {
+		t.Errorf("cancelled selection check must end as the signal wins, got %v", err)
+	}
+}
+
+// TestOpenDeviceRetriesExclusiveBusy pins the reconnect re-open window: an
+// exclusive TUN open answers EBUSY while the previous session's destroy is
+// still draining the name, so the reconnect path retries EBUSY within the
+// window and succeeds the moment the name frees. A non-reconnect run
+// (retryBusy=false) gets the historical single attempt, and a non-EBUSY
+// failure — a foreign device truly holding the name — is reported unchanged
+// without burning the window.
+func TestOpenDeviceRetriesExclusiveBusy(t *testing.T) {
+	savedDeadline, savedInterval := iface.DeviceReopenDeadline, iface.DeviceReopenInterval
+	iface.DeviceReopenDeadline, iface.DeviceReopenInterval = 2*time.Second, 5*time.Millisecond
+	defer func() { iface.DeviceReopenDeadline, iface.DeviceReopenInterval = savedDeadline, savedInterval }()
+
+	busyThenFree := func(calls *int) func(string) (tunDevice, error) {
+		return func(string) (tunDevice, error) {
+			*calls++
+			if *calls <= 2 {
+				return nil, syscall.EBUSY
+			}
+			return &fakeTun{name: "cli0"}, nil
+		}
+	}
+	calls := 0
+	dev, err := openDevice(context.Background(), busyThenFree(&calls), "cli0", true)
+	if err != nil || dev == nil {
+		t.Errorf("reconnect re-open must ride out two EBUSY answers, got dev=%v err=%v", dev, err)
+	}
+	if calls != 3 {
+		t.Errorf("retries consumed %d attempts, want 3 (two EBUSY, one success)", calls)
+	}
+
+	calls = 0
+	dev, err = openDevice(context.Background(), busyThenFree(&calls), "cli0", false)
+	if dev != nil || err == nil {
+		t.Errorf("single-attempt path must neither retry nor pretend success: dev=%v err=%v", dev, err)
+	}
+	if calls != 1 {
+		t.Errorf("single-attempt path made %d attempts, want 1", calls)
+	}
+
+	permErr := errors.New("no such device")
+	calls = 0
+	never := func(string) (tunDevice, error) { calls++; return nil, permErr }
+	if _, err := openDevice(context.Background(), never, "cli0", true); !errors.Is(err, permErr) {
+		t.Errorf("a non-EBUSY failure must surface unchanged, got %v", err)
+	}
+	if calls != 1 {
+		t.Errorf("non-EBUSY failure retried %d times, want 1", calls)
+	}
+
+	// A genuine conflict (EBUSY for the whole window) reports the busy error
+	// rather than hanging or succeeding on a device it never got.
+	still := 0
+	conflict := func(string) (tunDevice, error) { still++; return nil, syscall.EBUSY }
+	if dev, err := openDevice(context.Background(), conflict, "cli0", true); dev != nil || !errors.Is(err, syscall.EBUSY) {
+		t.Errorf("an exhausted EBUSY window must report EBUSY, got dev=%v err=%v", dev, err)
+	}
+}
+
+// TestGapGuardDryRunPreview pins the no-mutation preview: with a reconnect
+// budget, the dry-run transcript shows the retained deny coverage, the
+// endpoint exception through the placeholder egress, the /1 halves, and the
+// coverage removal at loop end — and still opens no device and applies
+// nothing.
+func TestGapGuardDryRunPreview(t *testing.T) {
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	clients := filepath.Join(dir, "clients.json")
+	writeTunClients(t, clients, []testIdentity{alice}, []string{"10.77.0.2"})
+	installFakeTuns(t, newFakeTun("srv0"), newFakeTun("cli0"))
+	daemonCtx, daemonCancel := context.WithCancel(context.Background())
+	defer daemonCancel()
+	addr := reserveAddr(t, ifaceConfigPortBase)
+	sk := makeTestServerKey(t, dir)
+	daemonDone := startPacketDaemon(t, daemonCtx, addr, clients, []string{"--server-key-file", sk.seedPath}, &safeBuffer{})
+
+	cc, err := LoadClientConf(writeGapUpClientConf(t, dir, addr, alice.seedPath, sk.pubPath, "AllowedIPs = 0.0.0.0/0"))
+	if err != nil {
+		t.Fatalf("load client conf: %v", err)
+	}
+	stdout := &safeBuffer{}
+	op := &tunOpener{dev: openTunFake(t, "cli0")}
+	cctx, cancel := context.WithTimeout(daemonCtx, 10*time.Second)
+	defer cancel()
+	if err := upClient(cctx, cc, stdout, &safeBuffer{}, newDryRunRunner(stdout), op.open, nil, true); err != nil {
+		t.Fatalf("dry-run exit: %v", err)
+	}
+	if got := op.opens.Load(); got != 0 {
+		t.Errorf("dry-run opened the device %d times, want 0", got)
+	}
+	out := stdout.String()
+	host, _, _ := net.SplitHostPort(addr)
+	for _, want := range []string{
+		"up[dry-run]: ip route replace " + host + "/32 dev '<egress>' metric 9100\n",
+		"up[dry-run]: ip route replace blackhole 0.0.0.0/1 metric 9100\n",
+		"up[dry-run]: ip route replace blackhole 128.0.0.0/1 metric 9100\n",
+		"up[dry-run]: ip route add 0.0.0.0/1 dev cli0\n",
+		"up[dry-run]: ip route add 128.0.0.0/1 dev cli0\n",
+		"up[dry-run]: ip route del blackhole 128.0.0.0/1 metric 9100\n",
+		"up[dry-run]: ip route del " + host + "/32 metric 9100\n",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("dry-run preview missing %q:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "link del") {
+		t.Errorf("dry-run preview deletes a link by name:\n%s", out)
+	}
+	daemonCancel()
+	if err := waitDaemonExit(t, daemonDone); err != nil {
+		t.Fatalf("daemon exit: %v", err)
+	}
+}
+
+// stopIOCloseErrTun models the real device shape: StopIO is a clean no-error
+// wake of packet I/O (the destroy is deferred to the session teardown), while
+// the final Close — the destroy — fails. The fake must not implement
+// ioStoppable at all, or ioStopCloser would return StopIO's nil and the
+// Close path below would never be exercised.
+type stopIOCloseErrTun struct {
+	*fakeTun
+	closeErr error
+}
+
+func (x *stopIOCloseErrTun) StopIO() error { _ = x.fakeTun.Close(); return nil }
+
+func (x *stopIOCloseErrTun) Close() error { return x.closeErr }
+
+// TestUpClientTeardownFailureExitsNonZero pins the exit-status rule for a
+// successful session whose teardown fails: the tun-close error must reach
+// the exit status (stageLocal, non-zero), never logged-and-ignored.
+//
+// Production mutation this test catches: drop the two teardown-failure
+// branches in the deferred teardown — the session exits 0 and this
+// assertion fails.
+func TestUpClientTeardownFailureExitsNonZero(t *testing.T) {
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	clients := filepath.Join(dir, "clients.json")
+	writeTunClients(t, clients, []testIdentity{alice}, []string{"10.77.0.2"})
+	sk := makeTestServerKey(t, dir)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	addr := reserveAddr(t, stateIdentityPortBase)
+	endCmd := make(chan string, 1)
+	exitClassServer(t, ctx, addr, clients, sk, endCmd)
+
+	confPath := writeUpClientConf(t, dir, addr, alice.seedPath, sk.pubPath, "AllowedIPs = 10.77.0.0/24")
+	cc, err := LoadClientConf(confPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	sentinel := errors.New("boom-close")
+	xdev := &stopIOCloseErrTun{fakeTun: newFakeTun("cli0"), closeErr: sentinel}
+	stderr := &safeBuffer{}
+	op := &tunOpener{dev: xdev}
+	done, clientCancel := runUpClientAsync(ctx, cc, stderr, newRecorderRunner(io.Discard), op)
+	defer clientCancel()
+	waitFor(t, 5*time.Second, "netinfo (session established)", func() bool {
+		return strings.Contains(stderr.String(), "netinfo client=alice")
+	})
+	endCmd <- "eof"
+	exit := awaitDone(t, "up client", done)
+
+	if exit == nil {
+		t.Fatalf("successful session with a failing device close exited 0:\n%s", stderr.String())
+	}
+	if !strings.Contains(exit.Error(), "boom-close") {
+		t.Errorf("exit = %v, want it to carry the close error %q", exit, sentinel.Error())
+	}
+	if !strings.Contains(stderr.String(), "up: tun close: err=boom-close") {
+		t.Errorf("stderr must carry the close line:\n%s", stderr.String())
+	}
+}
+
+// TestUpClientDeviceCloseErrorExitsNonZeroThroughJoinedEnd pins the packet
+// layer's joined end through clientSessionEnd: a device without StopIO whose
+// Close fails produces a non-nil joined end, and the classifier exits
+// non-zero — even with the cancellation the end produced racing in behind it.
+//
+// Production mutation this test catches: drop the device-close part of
+// closeResources (or swallow it in clientSessionEnd) — the joined end is
+// nil and this assertion fails.
+func TestUpClientDeviceCloseErrorExitsNonZeroThroughJoinedEnd(t *testing.T) {
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	clients := filepath.Join(dir, "clients.json")
+	writeTunClients(t, clients, []testIdentity{alice}, []string{"10.77.0.2"})
+	sk := makeTestServerKey(t, dir)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	addr := reserveAddr(t, stateIdentityPortBase)
+	endCmd := make(chan string, 1)
+	exitClassServer(t, ctx, addr, clients, sk, endCmd)
+
+	confPath := writeUpClientConf(t, dir, addr, alice.seedPath, sk.pubPath, "AllowedIPs = 10.77.0.0/24")
+	cc, err := LoadClientConf(confPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	sentinel := errors.New("boom-close-joined")
+	xdev := newFakeTun("cli0")
+	xdev.closeErr = sentinel
+	op := &tunOpener{dev: xdev}
+	stderr := &safeBuffer{}
+	done, clientCancel := runUpClientAsync(ctx, cc, stderr, newRecorderRunner(io.Discard), op)
+	defer clientCancel()
+	waitFor(t, 5*time.Second, "netinfo (session established)", func() bool {
+		return strings.Contains(stderr.String(), "netinfo client=alice")
+	})
+	endCmd <- "eof"
+	exit := awaitDone(t, "up client", done)
+
+	if exit == nil {
+		t.Fatalf("session with a failing device close exited 0:\n%s", stderr.String())
+	}
+	if !strings.Contains(exit.Error(), "boom-close-joined") {
+		t.Errorf("exit = %v, want it to carry the close error %q", exit, sentinel.Error())
+	}
+}
+
+var (
+	errPhysicalPinGone = errors.New(`netconf: ip exit=2: RTNETLINK answers: No such process`)
+)
+
+// physicalPinESRCHRunner fails the endpoint-pin delete with ESRCH: what a
+// kernel that has already flushed the route answers. Every other command
+// passes through the recorder unchanged. The real session flow only invokes
+// it through the apply seam, so nothing here executes a command.
+type pinESRCHRunner struct {
+	inner *recorderRunner
+}
+
+func (r *pinESRCHRunner) Apply(argv []string) error {
+	joined := strings.Join(argv, " ")
+	if strings.Contains(joined, "route del ") && strings.Contains(joined, "127.0.0.1/32") {
+		return errPhysicalPinGone
+	}
+	return r.inner.Apply(argv)
+}
+
+func (r *pinESRCHRunner) Log(argv []string, exitCode int, firstOutputLine string) {
+	r.inner.Log(argv, exitCode, firstOutputLine)
+}
+
+// TestUndoStackPhysicalPinESRCHIsAchieved is the C2 class: the pin delete
+// failing ESRCH is counted as benign on a physical-egress pin, while a live
+// TUN addr delete failing the same way stays a real failure; and a EPERM on
+// the pin delete stays a real failure.
+//
+// Production mutation: drop the physical-egress tolerance from the walk —
+// every ESRCH pin delete counts as failed, the line is emitted, the exit
+// cause is set, and this test goes red.
+func TestUndoStackPhysicalPinESRCHIsAchieved(t *testing.T) {
+	physicalPinDel := []string{"ip", "route", "del", "127.0.0.1/32", "via", "10.99.0.1", "dev", "ep0"}
+	tunAddrDel := []string{"ip", "addr", "del", "10.77.0.2/32", "dev", "cli0"}
+	tunRouteDel := []string{"ip", "route", "del", "10.77.0.0/24", "dev", "cli0"}
+
+	t.Run("ESRCH on the physical pin is benign", func(t *testing.T) {
+		var buf bytes.Buffer
+		rec := newRecorderRunner(&buf)
+		stack := newUndoStack(rec)
+		stack.SetPhysicalEgress("ep0")
+		stack.Push(tunAddrDel)
+		stack.Push(tunRouteDel)
+		stack.Push(physicalPinDel)
+		// LIFO: pin(0) -> tunRoute(1) -> addr(2)
+		rec.QueueErr(0, errPhysicalPinGone)
+		failed, benign := stack.Undo()
+		if failed != 0 {
+			t.Errorf("failed=%d, want 0: the physical pin is gone, the teardown wanted that", failed)
+		}
+		if benign != 1 {
+			t.Errorf("benign=%d, want 1 (the pin)", benign)
+		}
+	})
+
+	t.Run("ESRCH on a live TUN route del stays a real failure", func(t *testing.T) {
+		var buf bytes.Buffer
+		rec := newRecorderRunner(&buf)
+		stack := newUndoStack(rec)
+		stack.SetPhysicalEgress("ep0")
+		stack.Push(tunRouteDel)
+		// LIFO: tunRoute(0)
+		rec.QueueErr(0, errPhysicalPinGone)
+		failed, benign := stack.Undo()
+		if failed != 1 || benign != 0 {
+			t.Errorf("failed=%d benign=%d, want failed=1 benign=0", failed, benign)
+		}
+	})
+
+	t.Run("ESRCH on a live TUN addr del stays a real failure", func(t *testing.T) {
+		var buf bytes.Buffer
+		rec := newRecorderRunner(&buf)
+		stack := newUndoStack(rec)
+		stack.SetPhysicalEgress("ep0")
+		stack.Push(tunAddrDel)
+		rec.QueueErr(0, errPhysicalPinGone)
+		failed, benign := stack.Undo()
+		if failed != 1 || benign != 0 {
+			t.Errorf("failed=%d benign=%d, want failed=1 benign=0", failed, benign)
+		}
+	})
+
+	t.Run("EPERM on the physical pin stays a real failure", func(t *testing.T) {
+		var buf bytes.Buffer
+		rec := newRecorderRunner(&buf)
+		stack := newUndoStack(rec)
+		stack.SetPhysicalEgress("ep0")
+		stack.Push(physicalPinDel)
+		rec.QueueErr(0, errEPerm)
+		failed, benign := stack.Undo()
+		if failed != 1 || benign != 0 {
+			t.Errorf("failed=%d benign=%d, want failed=1 benign=0", failed, benign)
+		}
+	})
+
+	t.Run("no physical egress configured: ESRCH on the pin stays a failure", func(t *testing.T) {
+		var buf bytes.Buffer
+		rec := newRecorderRunner(&buf)
+		stack := newUndoStack(rec)
+		stack.Push(physicalPinDel)
+		rec.QueueErr(0, errPhysicalPinGone)
+		failed, benign := stack.Undo()
+		if failed != 1 || benign != 0 {
+			t.Errorf("failed=%d benign=%d, want failed=1 benign=0", failed, benign)
+		}
+	})
+}
+
+// TestUpClientCleanEndWithPhysicalPinGone pins the F13 e2e: the endpoint pin
+// delete fails ESRCH on a clean session end; the teardown reports no failure,
+// the run exits 0 and no undo-incomplete line prints.
+func TestUpClientCleanEndWithPhysicalPinGone(t *testing.T) {
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	clients := filepath.Join(dir, "clients.json")
+	writeTunClients(t, clients, []testIdentity{alice}, []string{"10.77.0.2"})
+
+	installFakeTuns(t, newFakeTun("srv0"), newFakeTun("cli0"))
+	daemonCtx, daemonCancel := context.WithCancel(context.Background())
+	defer daemonCancel()
+	addr := reserveAddr(t, ifaceConfigPortBase)
+	sk := makeTestServerKey(t, dir)
+	daemonDone := startPacketDaemon(t, daemonCtx, addr, clients, []string{"--server-key-file", sk.seedPath}, &safeBuffer{})
+
+	// AllowedIPs must carry the endpoint (127.0.0.1) so the per-session
+	// endpoint pin is emitted ahead of the routing entries.
+	confPath := writeUpClientConf(t, dir, addr, alice.seedPath, sk.pubPath, "AllowedIPs = 127.0.0.0/8")
+	cc, err := LoadClientConf(confPath)
+	if err != nil {
+		t.Fatalf("load client conf: %v", err)
+	}
+
+	cmdLog := &bytes.Buffer{}
+	rec := newRecorderRunner(cmdLog)
+	wrapped := &pinESRCHRunner{inner: rec}
+	stderr := &safeBuffer{}
+	// The egress is a fake: the recorder runs no real command, and the pin
+	// undo is the physical-egress route delete this test instruments.
+	fakeEgress := func(context.Context, string) (egressRoute, error) {
+		return egressRoute{Dev: "ep0", Via: "10.99.0.1"}, nil
+	}
+	op := &tunOpener{dev: openTunFake(t, "cli0")}
+	cctx, cancel := context.WithCancel(daemonCtx)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- upClient(cctx, cc, io.Discard, stderr, wrapped, op.open, fakeEgress, false)
+	}()
+	waitFor(t, 5*time.Second, "the netinfo log line", func() bool {
+		return strings.Contains(stderr.String(), "netinfo client=alice")
+	})
+	cancel()
+	exit := awaitDone(t, "up client", done)
+	daemonCancel()
+	if err := waitDaemonExit(t, daemonDone); err != nil {
+		t.Fatalf("daemon exit: %v", err)
+	}
+	if exit != nil {
+		t.Errorf("up client exit = %v, want 0: the physical pin is gone, the teardown wanted that\nstderr:\n%s", exit, stderr)
+	}
+	if strings.Contains(stderr.String(), "undo incomplete") {
+		t.Errorf("stderr must not blame a clean teardown:\n%s", stderr.String())
+	}
 }

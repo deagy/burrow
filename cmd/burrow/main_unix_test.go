@@ -6,12 +6,20 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"github.com/deagy/burrow/internal/conf"
+	"github.com/deagy/burrow/internal/runner"
+	"github.com/deagy/burrow/pkg/auth"
+	"github.com/deagy/burrow/pkg/daemon"
+	"github.com/deagy/burrow/pkg/tunnel"
 	"io"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -19,11 +27,6 @@ import (
 	"syscall"
 	"testing"
 	"time"
-
-	"github.com/deagy/burrow/internal/runner"
-	"github.com/deagy/burrow/pkg/auth"
-	"github.com/deagy/burrow/pkg/daemon"
-	"github.com/deagy/burrow/pkg/tunnel"
 )
 
 // This section is the eviction proof:
@@ -1707,5 +1710,1598 @@ func TestUpServerReloadRefusesConflictingAssignment(t *testing.T) {
 	cancel()
 	if err := awaitDone(t, "up server", done); err != nil {
 		t.Fatalf("up server exit: %v", err)
+	}
+}
+
+// parkedConn is a client that completed the auth exchange and stopped before
+// the tunnel handshake: the daemon-side handler is parked in Handshake, the
+// session is not yet admitted — exactly the window early registration closes.
+type parkedConn struct {
+	conn *tunnel.Conn
+}
+
+// establishParked dials, runs the real v2 client exchange, builds the tunnel
+// Conn, and deliberately does NOT handshake.
+func establishParked(t *testing.T, ctx context.Context, addr string, id testIdentity, mode string) *parkedConn {
+	t.Helper()
+	nc, err := (&net.Dialer{}).DialContext(ctx, "tcp", addr)
+	if err != nil {
+		t.Fatalf("dial %s: %v", addr, err)
+	}
+	sess, err := auth.ClientEstablish(ctx, nc, auth.ClientConfig{
+		ClientID: id.id, PrivateKeySeed: id.seed, Timeout: 10 * time.Second, Mode: mode,
+	})
+	if err != nil {
+		_ = nc.Close()
+		t.Fatalf("client establish as %s: %v", id.id, err)
+	}
+	c, err := tunnel.NewConnWithPolicy(nc, tunnel.NewPolicy(), "aesgcm", sess.Seed, true)
+	auth.Zeroize(sess)
+	if err != nil {
+		_ = nc.Close()
+		t.Fatalf("new conn: %v", err)
+	}
+	return &parkedConn{conn: c}
+}
+
+// TestEvictPausedPreHandshakePacketSessions is the early-registration end-to-end proof:
+// three connections authenticate and pause before the tunnel handshake, the
+// ring then drops the client, and a SIGHUP evicts ALL THREE — which was
+// impossible before the early registration, because the evictable registry only ever held
+// admitted sessions. While parked they hold no registry slot
+// (the status document shows no rows: registration for the packet plane
+// happens after the handshake) and they hold no tun_ip claim; after the
+// eviction the retained client still connects normally, proving the daemon
+// and its slot budget survived the parked burst.
+func TestEvictPausedPreHandshakePacketSessions(t *testing.T) {
+	fw := useFakeSignalWatcher(t)
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	bob := makeTestIdentity(t, dir, "bob")
+	clients := filepath.Join(dir, "clients.json")
+	writeTunClients(t, clients, []testIdentity{alice, bob}, []string{"10.77.0.2", "10.77.0.3"})
+	srv := newFakeTun("srv0")
+	installFakeTuns(t, srv)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	addr := reserveAddr(t, teardownRevocationPortBase)
+	sock := statusSocketPath(t, "evict-parked.sock")
+	dstderr := &safeBuffer{}
+	daemonDone := startPacketDaemon(t, ctx, addr, clients, []string{"--status-socket", sock}, dstderr)
+	waitFor(t, 5*time.Second, "the serving line", func() bool {
+		return strings.Contains(dstderr.String(), "daemon serving on "+addr)
+	})
+
+	parked := make([]*parkedConn, 3)
+	for i := range parked {
+		parked[i] = establishParked(t, ctx, addr, alice, "packet")
+	}
+
+	// Parked connections consume no registry slot: after letting the handlers
+	// reach their handshake, the session table is still empty.
+	time.Sleep(300 * time.Millisecond)
+	if s := parseStatusDocument(t, dialStatusDocument(t, sock)); len(s.Sessions) != 0 {
+		t.Fatalf("parked pre-handshake conns hold registry rows: %+v", s.Sessions)
+	}
+
+	// The operator removes alice; SIGHUP must catch every parked session.
+	writeTunClients(t, clients, []testIdentity{bob}, []string{"10.77.0.3"})
+	newSHA := sha256HexFile(t, clients)
+	fw.fire(t)
+	reloadLine := "daemon keyring reloaded path=" + clients + " clients=1 sha256=" + newSHA
+	waitFor(t, 5*time.Second, "the reload line", func() bool {
+		return logHasLine(dstderr.String(), reloadLine)
+	})
+
+	// Resume happens implicitly: the eviction kills the parked handshake's
+	// transport (CloseTransport — the handshake holds writeMu, so Close
+	// would queue behind it), so each parked handler fails its handshake on
+	// the spot and writes its close line without any client action.
+	// Each parked session ends on the evicted line: the handshake failed
+	// against the released transport and the rejection path named the
+	// eviction (the sanctioned evicted variant of the packet rejection line).
+	evicted := regexp.MustCompile(`(?m)^session=[0-9a-f]+ client=alice remote=\S+ plane=packets state=evicted err=handshake: .* reason=key removed from ring$`)
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) && len(evicted.FindAllString(dstderr.String(), -1)) != 3 {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if n := len(evicted.FindAllString(dstderr.String(), -1)); n != 3 {
+		t.Fatalf("got %d evicted lines, want 3; daemon log:\n%s", n, dstderr.String())
+	}
+	if s := parseStatusDocument(t, dialStatusDocument(t, sock)); len(s.Sessions) != 0 {
+		t.Errorf("parked sessions ever registered: %+v", s.Sessions)
+	}
+
+	// The parked clients' side of the release: their handshake fails against
+	// the dead transport and never becomes a session.
+	for _, p := range parked {
+		if err := p.conn.Handshake(); err == nil {
+			t.Error("parked client handshake succeeded after the eviction, want failure")
+		}
+		_ = p.conn.Close()
+	}
+
+	// The retained client still connects, on a healthy daemon.
+	cb, err := dialModeConn(t, ctx, addr, bob, "packet")
+	if err != nil {
+		t.Fatalf("dial bob after the evictions: %v", err)
+	}
+	defer func() { _ = cb.Close() }()
+	waitFor(t, 5*time.Second, "bob's session row", func() bool {
+		s := parseStatusDocument(t, dialStatusDocument(t, sock))
+		return len(s.Sessions) == 1 && s.Sessions[0].Client == "bob"
+	})
+
+	select {
+	case err := <-daemonDone:
+		t.Fatalf("daemon exited on the evictions: %v\n%s", err, dstderr.String())
+	default:
+	}
+	cancel()
+	if err := waitDaemonExit(t, daemonDone); err != nil {
+		t.Fatalf("daemon exit: %v", err)
+	}
+}
+
+// TestEvictKeyRotationReassignsTunIP is the key-rotation end-to-end proof:
+// replacing alice's public_key under the SAME id evicts her
+// live session with the sanctioned `reason=key rotated` close line (the
+// removal line's shape, only the reason value differs), the rotated-out
+// client exits clean, bob's retained session is untouched, and alice's
+// tun_ip is immediately reassignable: a fresh session dialling on the NEW
+// key gets 10.77.0.2 in the same daemon lifetime (before the rotation rule the thief's
+// session kept both the tunnel and the address claim).
+func TestEvictKeyRotationReassignsTunIP(t *testing.T) {
+	fw := useFakeSignalWatcher(t)
+	dir := t.TempDir()
+	aliceA := makeTestIdentity(t, dir, "alice")
+	rotated := makeTestIdentity(t, dir, "alice-rotated")
+	rotated.id = "alice" // same client id, different key — the stolen-device gesture
+	bob := makeTestIdentity(t, dir, "bob")
+	clients := filepath.Join(dir, "clients.json")
+	writeTunClients(t, clients, []testIdentity{aliceA, bob}, []string{"10.77.0.2", "10.77.0.3"})
+	srv := newFakeTun("srv0")
+	aliceTun := newFakeTun("acli0")
+	installFakeTuns(t, srv, aliceTun)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	addr := reserveAddr(t, teardownRevocationPortBase)
+	sock := statusSocketPath(t, "evict-rotated.sock")
+	dstderr := &safeBuffer{}
+	daemonDone := startPacketDaemon(t, ctx, addr, clients, []string{"--status-socket", sock}, dstderr)
+	waitFor(t, 5*time.Second, "the serving line", func() bool {
+		return strings.Contains(dstderr.String(), "daemon serving on "+addr)
+	})
+
+	// alice dials for real on her old key; bob is the retained control.
+	// Like the eviction test above, these dials run unpinned via
+	// opt-out — this test asserts rotation eviction, not server identity.
+	startDial := func(id testIdentity, tunName string) (context.CancelFunc, <-chan error, *safeBuffer) {
+		dialCtx, dialCancel := context.WithCancel(context.Background())
+		cstderr := &safeBuffer{}
+		cdone := make(chan error, 1)
+		go func() {
+			cdone <- runContext(dialCtx, []string{"dial", "--addr", addr, "--net", "tcp",
+				"--client-id", id.id, "--identity-file", id.seedPath, "--tun", tunName, "--insecure-unpinned"},
+				strings.NewReader("never-read"), io.Discard, cstderr)
+		}()
+		return dialCancel, cdone, cstderr
+	}
+	aliceCancel, aliceDone, aliceErr := startDial(aliceA, "acli0")
+	defer aliceCancel()
+	waitFor(t, 5*time.Second, "alice's netinfo line", func() bool {
+		return strings.Contains(aliceErr.String(), "netinfo client=alice ip=10.77.0.2 prefix=none mtu=1420 ip6=none prefix6=none\n")
+	})
+	cb, err := dialModeConn(t, ctx, addr, bob, "packet")
+	if err != nil {
+		t.Fatalf("dial bob: %v", err)
+	}
+	defer func() { _ = cb.Close() }()
+	var aliceID, bobID string
+	waitFor(t, 5*time.Second, "both session rows", func() bool {
+		s := parseStatusDocument(t, dialStatusDocument(t, sock))
+		aliceID, bobID = "", ""
+		for _, row := range s.Sessions {
+			switch row.Client {
+			case "alice":
+				aliceID = row.ID
+			case "bob":
+				bobID = row.ID
+			}
+		}
+		return aliceID != "" && bobID != ""
+	})
+
+	// The operator rotates alice's key in place and reloads.
+	writeTunClients(t, clients, []testIdentity{rotated, bob}, []string{"10.77.0.2", "10.77.0.3"})
+	newSHA := sha256HexFile(t, clients)
+	fw.fire(t)
+	reloadLine := "daemon keyring reloaded path=" + clients + " clients=2 sha256=" + newSHA
+	waitFor(t, 5*time.Second, "the reload line", func() bool {
+		return logHasLine(dstderr.String(), reloadLine)
+	})
+
+	// The rotated-out session ends on the pinned line shape with the new
+	// reason value — the packet eviction pin with ONLY the reason
+	// changed (the sanctioned rotation variant).
+	rotatedLine := regexp.MustCompile(`(?m)^session=` + regexp.QuoteMeta(aliceID) +
+		` client=alice plane=packets sent=[0-9]+ recv=[0-9]+ dropped=[0-9]+ state=evicted rekeys=[0-9]+ duration=[0-9]+s reason=key rotated$`)
+	waitFor(t, 5*time.Second, "alice's rotated-key evicted close line", func() bool {
+		return rotatedLine.MatchString(dstderr.String())
+	})
+	// Bob is retained unchanged: no close line, row still active.
+	if closeLineFor(dstderr.String(), bobID) {
+		t.Errorf("the retained client got a close line on a rotation reload:\n%s", dstderr.String())
+	}
+	if s := parseStatusDocument(t, dialStatusDocument(t, sock)); len(s.Sessions) != 1 || s.Sessions[0].ID != bobID {
+		t.Errorf("sessions after the rotation = %v, want only bob's row", s.Sessions)
+	}
+
+	// The rotated-out client saw a clean tunnel end (the EOF-frame release).
+	aliceCancel()
+	select {
+	case err := <-aliceDone:
+		if err != nil {
+			t.Fatalf("rotated-out dial exit = %v, want 0 (clean end class)\n%s", err, aliceErr.String())
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatalf("rotated-out dial never exited\n%s", aliceErr.String())
+	}
+
+	// The evicted session released its tun_ip claim: a fresh session on the
+	// NEW key is assigned the same address in this same daemon lifetime —
+	// no duplicate-ip refusal.
+	alice2Cancel, alice2Done, alice2Err := startDial(rotated, "acli0")
+	defer alice2Cancel()
+	waitFor(t, 5*time.Second, "the re-keyed alice's netinfo line reusing 10.77.0.2", func() bool {
+		return strings.Contains(alice2Err.String(), "netinfo client=alice ip=10.77.0.2 prefix=none mtu=1420 ip6=none prefix6=none\n")
+	})
+	if strings.Contains(alice2Err.String(), "duplicate-ip") {
+		t.Errorf("the re-keyed client was refused duplicate-ip:\n%s", alice2Err.String())
+	}
+	alice2Cancel()
+	select {
+	case <-alice2Done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("re-keyed dial never exited")
+	}
+
+	cancel()
+	if err := waitDaemonExit(t, daemonDone); err != nil {
+		t.Fatalf("daemon exit: %v", err)
+	}
+}
+
+// TestEvictAssignmentChangeReconnectsClient is the e2e for the assignment-change
+// eviction rule: a live reconnecting client whose address moves in a renumber
+// reload is evicted with the pinned close line, the close is raw (no authenticated
+// EOF), and the client's next session is configured from the NEW record — not
+// exited on the stale address. Rotation keeps the EOF-frame exit-0 contract
+// (TestEvictKeyRotationReassignsTunIP pins that).
+//
+// Mutation: close an assignment-change eviction via the EOF-frame Close —
+// the client sees the clean authenticated end, exits 0 instead of reconnecting
+// (red: the client never logs the second netinfo line).
+func TestEvictAssignmentChangeReconnectsClient(t *testing.T) {
+	fw := useFakeSignalWatcher(t)
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	clients := filepath.Join(dir, "clients.json")
+	writeTunClients(t, clients, []testIdentity{alice}, []string{"10.77.0.2"})
+	srv, cli := newFakeTun("srv0"), newFakeTun("cli0")
+	installFakeTuns(t, srv, cli)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	addr := reserveAddr(t, teardownRevocationPortBase)
+	dstderr := &safeBuffer{}
+	daemonDone := startPacketDaemon(t, ctx, addr, clients, nil, dstderr)
+	waitFor(t, 5*time.Second, "the serving line", func() bool {
+		return strings.Contains(dstderr.String(), "daemon serving on "+addr)
+	})
+
+	// The client dials for real on the old address with a reconnect budget.
+	dialCtx, dialCancel := context.WithCancel(context.Background())
+	cstderr := &safeBuffer{}
+	cdone := make(chan error, 1)
+	go func() {
+		cdone <- runContext(dialCtx, []string{"dial", "--addr", addr, "--net", "tcp",
+			"--client-id", "alice", "--identity-file", alice.seedPath,
+			"--tun", "cli0", "--reconnect", "2", "--insecure-unpinned"},
+			strings.NewReader("never-read"), io.Discard, cstderr)
+	}()
+	defer dialCancel()
+	waitFor(t, 5*time.Second, "session 1's netinfo line", func() bool {
+		return strings.Contains(cstderr.String(), "netinfo client=alice ip=10.77.0.2 prefix=none mtu=1420 ip6=none prefix6=none\n")
+	})
+
+	// The operator renumbers alice and reloads.
+	writeTunClients(t, clients, []testIdentity{alice}, []string{"10.77.0.5"})
+	fw.fire(t)
+
+	// The close line names the assignment change — the pinned evicted shape.
+	var sessionID string
+	waitFor(t, 5*time.Second, "the assignment-change evicted close line", func() bool {
+		for _, line := range strings.Split(dstderr.String(), "\n") {
+			if strings.Contains(line, "state=evicted") && strings.Contains(line, "reason=assignment changed") {
+				sessionID = strings.TrimSuffix(strings.Split(line, " ")[0], "")
+				sessionID = strings.TrimPrefix(sessionID, "session=")
+				return true
+			}
+		}
+		return false
+	})
+	// The client reconnects and session 2 is configured from the new record.
+	// The wait is inlined (rather than waitFor) so a timeout carries both
+	// buffers, and it fails FAST when the dial ends before redialing: an
+	// exit here means the eviction reached the client as a clean EOF (the
+	// exit-class race between the handler's Close and the dispatched raw
+	// kill), which is a different defect from a stalled reconnect and is
+	// only diagnosable from the daemon's close lines next to the client's.
+	{
+		deadline := time.Now().Add(10 * time.Second)
+		for !strings.Contains(cstderr.String(), "netinfo client=alice ip=10.77.0.5 prefix=none mtu=1420 ip6=none prefix6=none\n") {
+			select {
+			case err := <-cdone:
+				t.Fatalf("the assignment-evicted dial ended (exit %v) before redialing at the new address\n--- client stderr ---\n%s\n--- daemon stderr ---\n%s",
+					err, cstderr.String(), dstderr.String())
+			default:
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("timed out after 10s waiting for session 2's netinfo line with the new address\n--- client stderr ---\n%s\n--- daemon stderr ---\n%s",
+					cstderr.String(), dstderr.String())
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+	if !strings.Contains(cstderr.String(), "reconnect attempt=1/2 in=") {
+		t.Errorf("the reconnecting client never logged the scheduled attempt:\n%s", cstderr.String())
+	}
+
+	dialCancel()
+	select {
+	case <-cdone:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("client never exited; log:\n%s", cstderr.String())
+	}
+	cancel()
+	if err := waitDaemonExit(t, daemonDone); err != nil {
+		t.Fatalf("daemon exit: %v", err)
+	}
+}
+
+// TestEvictAssignmentChangeReassignsTunIP is the assignment-change wiring
+// witness: a real daemon, alice active on 10.77.0.2, the ring rewritten keeping
+// alice's key but moving her address to 10.77.0.9, and a reload. The pinned
+// close line carries reason=assignment changed, bob's retained session produces
+// no close line, and a fresh session on alice's (unchanged) key takes the new
+// address in the same daemon lifetime. Mutation: delete the production
+// setAssignments call and the eviction pass judges no assignments — alice is
+// retained instead of evicted, reddens here.
+func TestEvictAssignmentChangeReassignsTunIP(t *testing.T) {
+	fw := useFakeSignalWatcher(t)
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	bob := makeTestIdentity(t, dir, "bob")
+	clients := filepath.Join(dir, "clients.json")
+	writeTunClients(t, clients, []testIdentity{alice, bob}, []string{"10.77.0.2", "10.77.0.3"})
+	srv := newFakeTun("srv0")
+	aliceTun := newFakeTun("acli0")
+	installFakeTuns(t, srv, aliceTun)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	addr := reserveAddr(t, teardownRevocationPortBase)
+	sock := statusSocketPath(t, "evict-assigned.sock")
+	dstderr := &safeBuffer{}
+	daemonDone := startPacketDaemon(t, ctx, addr, clients, []string{"--status-socket", sock}, dstderr)
+	waitFor(t, 5*time.Second, "the serving line", func() bool {
+		return strings.Contains(dstderr.String(), "daemon serving on "+addr)
+	})
+
+	startDial := func(id testIdentity, tunName string) (context.CancelFunc, <-chan error, *safeBuffer) {
+		dialCtx, dialCancel := context.WithCancel(context.Background())
+		cstderr := &safeBuffer{}
+		cdone := make(chan error, 1)
+		go func() {
+			cdone <- runContext(dialCtx, []string{"dial", "--addr", addr, "--net", "tcp",
+				"--client-id", id.id, "--identity-file", id.seedPath, "--tun", tunName, "--insecure-unpinned"},
+				strings.NewReader("never-read"), io.Discard, cstderr)
+		}()
+		return dialCancel, cdone, cstderr
+	}
+	aliceCancel, aliceDone, aliceErr := startDial(alice, "acli0")
+	defer aliceCancel()
+	waitFor(t, 5*time.Second, "alice's netinfo line", func() bool {
+		return strings.Contains(aliceErr.String(), "netinfo client=alice ip=10.77.0.2 prefix=none mtu=1420 ip6=none prefix6=none\n")
+	})
+	cb, err := dialModeConn(t, ctx, addr, bob, "packet")
+	if err != nil {
+		t.Fatalf("dial bob: %v", err)
+	}
+	defer func() { _ = cb.Close() }()
+	var aliceID, bobID string
+	waitFor(t, 5*time.Second, "both session rows", func() bool {
+		s := parseStatusDocument(t, dialStatusDocument(t, sock))
+		aliceID, bobID = "", ""
+		for _, row := range s.Sessions {
+			switch row.Client {
+			case "alice":
+				aliceID = row.ID
+			case "bob":
+				bobID = row.ID
+			}
+		}
+		return aliceID != "" && bobID != ""
+	})
+
+	// The operator rewrites the ring keeping alice's key but moving her
+	// address, and reloads.
+	writeTunClients(t, clients, []testIdentity{alice, bob}, []string{"10.77.0.9", "10.77.0.3"})
+	newSHA := sha256HexFile(t, clients)
+	fw.fire(t)
+	reloadLine := "daemon keyring reloaded path=" + clients + " clients=2 sha256=" + newSHA
+	waitFor(t, 5*time.Second, "the reload line", func() bool {
+		return logHasLine(dstderr.String(), reloadLine)
+	})
+
+	// Pinned close line with the assignment reason.
+	assignedLine := regexp.MustCompile(`(?m)^session=` + regexp.QuoteMeta(aliceID) +
+		` client=alice plane=packets sent=[0-9]+ recv=[0-9]+ dropped=[0-9]+ state=evicted rekeys=[0-9]+ duration=[0-9]+s reason=assignment changed$`)
+	waitFor(t, 5*time.Second, "alice's assignment-evicted close line", func() bool {
+		return assignedLine.MatchString(dstderr.String())
+	})
+
+	// Bob is retained unchanged: no close line, row still active.
+	if closeLineFor(dstderr.String(), bobID) {
+		t.Errorf("the retained client got a close line on an assignment-change reload:\n%s", dstderr.String())
+	}
+	if s := parseStatusDocument(t, dialStatusDocument(t, sock)); len(s.Sessions) != 1 || s.Sessions[0].ID != bobID {
+		t.Errorf("sessions after the reload = %v, want only bob's row", s.Sessions)
+	}
+
+	// No cancel before the dial ends: the eviction's raw close must end this
+	// session by itself. A cancel that arrives first lets a starved client
+	// close its own transport before it ever observes the peer's death, and
+	// an end naming only the local close classifies clean with exit 0 — what
+	// a loaded race build caught here. The deferred cancel stays as the
+	// failure-path cleanup.
+	var aliceEndErr error
+	select {
+	case aliceEndErr = <-aliceDone:
+	case <-time.After(10 * time.Second):
+		aliceCancel()
+		select {
+		case aliceEndErr = <-aliceDone:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("assignment-evicted dial never exited\n%s", aliceErr.String())
+		}
+	}
+	// The raw close is a truncation, never a success exit: this dial
+	// carries no reconnect budget, so the truncated session end is the
+	// exit it reports. (An operator running with a budget reconnects at
+	// the new address instead — pinned by the reconnect suites.)
+	if aliceEndErr == nil || !strings.Contains(aliceEndErr.Error(), "state=truncated") {
+		t.Fatalf("assignment-evicted dial exit = %v, want a truncated end (raw close class)\n%s", aliceEndErr, aliceErr.String())
+	}
+
+	// A fresh session on alice's unchanged key takes the new address in the
+	// same daemon lifetime.
+	alice2Cancel, alice2Done, alice2Err := startDial(alice, "acli0")
+	defer alice2Cancel()
+	waitFor(t, 5*time.Second, "the re-keyed alice's netinfo line reusing 10.77.0.9", func() bool {
+		return strings.Contains(alice2Err.String(), "netinfo client=alice ip=10.77.0.9 prefix=none mtu=1420 ip6=none prefix6=none\n")
+	})
+	alice2Cancel()
+	select {
+	case <-alice2Done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("re-evicted dial never exited")
+	}
+
+	cancel()
+	if err := waitDaemonExit(t, daemonDone); err != nil {
+		t.Fatalf("daemon exit: %v", err)
+	}
+}
+
+// TestStdioHandlerCloseLineExactlyOnce pins the contract for a truncated
+// stdio session: the pinned close line appears exactly once in the log, and
+// the handler returns nil (the serve loop must not additionally relay a
+// "raw session failed" line).
+//
+// Mutation: log the close line twice (or return err) → the session logs two
+// close lines / the handler reports a failure → this test goes red.
+func TestStdioHandlerCloseLineExactlyOnce(t *testing.T) {
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	clients := filepath.Join(dir, "clients.json")
+	writeClientsFile(t, clients, alice)
+	sk := makeTestServerKey(t, dir)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	logbuf := &safeBuffer{}
+	r := &runner.DaemonRunner{
+		Registry:      daemon.NewRegistry(0),
+		Conns:         make(map[string]io.Closer),
+		Policy:        "aesgcm",
+		KeyRing:       runner.NewKeyRingHolder(mustLoadRing(t, clients), clients, sha256HexFile(t, clients)),
+		ServerKeySeed: sk.seed,
+		AuthTimeout:   5 * time.Second,
+		Ctx:           ctx,
+		Stdin:         runner.NewLockedReader(strings.NewReader("")),
+		Stdout:        runner.NewLockedWriter(io.Discard),
+		Log:           runner.NewLockedWriter(logbuf),
+	}
+
+	// An in-process peer that establishes auth (via a real client) and then
+	// dies, so the session truncates mid-handshake.
+	clientEnd, serverEnd := net.Pipe()
+	done := make(chan error, 1)
+	go func() { done <- r.HandlerAuth(serverEnd) }()
+
+	// Real client handshake: authenticate against the ring, then die.
+	if _, err := auth.ClientEstablish(ctx, clientEnd, auth.ClientConfig{
+		ClientID:       "alice",
+		PrivateKeySeed: alice.seed,
+		Timeout:        5 * time.Second,
+	}); err != nil {
+		_ = clientEnd.Close()
+		t.Fatalf("client establish: %v", err)
+	}
+	// Client dies before the tunnel handshake → the daemon's Handshake fails.
+	_ = clientEnd.Close()
+
+	err := <-done
+	// The handler reports its own close line and returns nil.
+	if err != nil {
+		t.Fatalf("HandlerAuth returned %v, want nil (the serve loop must not double-report)", err)
+	}
+
+	// Exactly one pinned close line — the duration-bearing line the per-session
+	// contract pins (the admission "state=active" line is a different line and
+	// carries no duration field).
+	log := logbuf.String()
+	closeLines := 0
+	for _, line := range strings.Split(log, "\n") {
+		if strings.Contains(line, "duration=") {
+			closeLines++
+		}
+	}
+	if closeLines != 1 {
+		t.Errorf("log has %d close lines, want exactly 1:\n%s", closeLines, log)
+	}
+	if !strings.Contains(log, "duration=") {
+		t.Errorf("close line did not carry the duration field:\n%s", log)
+	}
+}
+
+// mustLoadRing is a helper so the test reads as a whole.
+func mustLoadRing(t *testing.T, path string) *auth.KeyRing {
+	t.Helper()
+	ring, err := auth.LoadKeyRing(path)
+	if err != nil {
+		t.Fatalf("load ring: %v", err)
+	}
+	return ring
+}
+
+// TestSIGPIPEIgnoredExitOne pins the SIGPIPE class: a stdout pipe whose read
+// end is gone must not kill the process — the write fails, the error is
+// classified, and the exit is 1 with a named cause. Removing the ignored
+// SIGPIPE in run() turns this test red: the child dies of the signal (exit -1,
+// no error message, no exit 1), which is exactly the daemon-stranding failure
+// the ignore exists to prevent.
+func TestSIGPIPEIgnoredExitOne(t *testing.T) {
+	bin := buildBurrowBinary(t)
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	clients := filepath.Join(dir, "clients.json")
+	writeClientsFile(t, clients, alice)
+	sk := makeTestServerKey(t, dir)
+	addr := reserveAddr(t, lifecyclePortBase)
+	sockPath := filepath.Join(dir, "status.sock")
+
+	// A plain serve --daemon: plain-TCP daemon, no device, no handshake with
+	// the test's client — just enough for the status socket to appear.
+	cmd := exec.Command(bin, "serve", "--daemon", "--addr", addr, "--net", "tcp",
+		"--client-key-file", clients, "--server-key-file", sk.seedPath,
+		"--status-socket", sockPath, "--max-clients", "1", "--shutdown-timeout", "1s")
+	var daemonErr bytes.Buffer
+	cmd.Stderr = &daemonErr
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start daemon: %v", err)
+	}
+	defer func() {
+		_ = cmd.Process.Kill()
+		_, _ = cmd.Process.Wait()
+	}()
+
+	waitFor(t, 10*time.Second, "the status socket", func() bool {
+		_, err := os.Stat(sockPath)
+		return err == nil
+	})
+
+	// The status child writes its document to a pipe with no reader. Closing
+	// the read end before the write is the EPIPE the ignore protects.
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("stdout pipe: %v", err)
+	}
+	child := exec.Command(bin, "status", "--json", sockPath)
+	child.Stdout = w
+	var childErr bytes.Buffer
+	child.Stderr = &childErr
+	if err := child.Start(); err != nil {
+		t.Fatalf("start status child: %v", err)
+	}
+	_ = r.Close() // no reader anywhere from here on
+	err = child.Wait()
+	_ = w.Close()
+
+	if err == nil {
+		t.Fatalf("status child exited 0 with a dead stdout pipe; it must exit nonzero")
+	}
+	if exitErr, ok := err.(*exec.ExitError); ok {
+		if exitErr.ExitCode() != 1 {
+			t.Fatalf("status child exit code = %d, want 1 (named error, not a signal death)", exitErr.ExitCode())
+		}
+	} else if !strings.Contains(err.Error(), "exit") {
+		t.Fatalf("status child error = %v, want an exit failure", err)
+	}
+	if exit := child.ProcessState.ExitCode(); exit != 1 {
+		t.Fatalf("status child ExitCode = %d, want 1 (a process that died of SIGPIPE would be -1)", exit)
+	}
+	if got := childErr.String(); !strings.Contains(got, "broken pipe") {
+		t.Errorf("status child stderr = %q, want a broken pipe message", got)
+	}
+}
+
+// TestClientUpSIGHUPExitsClean is the client-`up` SIGHUP contract on a real
+// process: the child is established (its netinfo line proves the handshake
+// completed), SIGHUP lands, and the process exits 0 — it does not die of the
+// signal's default disposition, and the deferred teardown runs.
+//
+// Mutation: delete the withClientSIGHUP wrap in runUp (the client branch) and
+// this child dies of SIGHUP (exit -1, no teardown), which the assertion reddens.
+func TestClientUpSIGHUPExitsClean(t *testing.T) {
+	srvName := "burrow-sig-s"
+	cliName := "burrow-sig-c"
+	// Root axis needs a real device; skip unless the suite asked for root.
+	probe, err := openTunDevice(srvName)
+	if err != nil {
+		skipOrFatalOnOpenFailure(t, "root probe tun.Open "+srvName, err)
+	}
+	_ = probe.Close()
+
+	const (
+		srvCIDR = "10.79.0.1/24"
+		cliIP   = "10.79.0.2"
+	)
+
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	clients := filepath.Join(dir, "clients.json")
+	writeTunClients(t, clients, []testIdentity{alice}, []string{cliIP})
+	sk := makeTestServerKey(t, dir)
+
+	addr := reserveAddr(t, teardownRevocationPortBase)
+
+	// Phase 1: the daemon runs in-process on the real device.
+	dctx, daemonCancel := context.WithCancel(context.Background())
+	defer daemonCancel()
+	srvConf := writeRootServerConf(t, dir, srvName, addr, srvCIDR, clients, sk.seedPath)
+	srvOut := &safeBuffer{}
+	srvDone := make(chan error, 1)
+	go func() {
+		srvDone <- upServer(dctx, strings.NewReader(""), mustLoadServer(t, srvConf), io.Discard, srvOut, newExecRunner(srvOut), openTunDevice, false)
+	}()
+	waitFor(t, 5*time.Second, "the daemon serving line", func() bool {
+		return strings.Contains(srvOut.String(), "daemon serving on "+addr+" [tcp]")
+	})
+
+	// Phase 2: the client is a real subprocess on the real device.
+	bin := buildBurrowBinary(t)
+	cliConf := writeRootClientConf(t, dir, cliName, addr, alice.seedPath, sk.pubPath, "AllowedIPs = 0.0.0.0/0")
+
+	cmd := exec.Command(bin, "up", cliConf)
+	var out, errBuf safeBuffer
+	cmd.Stdout = &out
+	cmd.Stderr = &errBuf
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start client: %v", err)
+	}
+	waitFor(t, 15*time.Second, "the client's device up line (established)", func() bool {
+		return strings.Contains(errBuf.String(), `netconf cmd="ip link set `+cliName+` up`)
+	})
+
+	// SIGHUP lands after establishment; exit 0 and no signal death.
+	if err := syscall.Kill(cmd.Process.Pid, syscall.SIGHUP); err != nil {
+		t.Fatalf("kill client with SIGHUP: %v", err)
+	}
+
+	waitErr := make(chan error, 1)
+	go func() { waitErr <- cmd.Wait() }()
+	select {
+	case err := <-waitErr:
+		if err != nil {
+			var exitErr *exec.ExitError
+			if !errors.As(err, &exitErr) || exitErr.ExitCode() != 0 {
+				t.Fatalf("client exit = %v, want 0 (SIGHUP must be consumed, not take the default disposition)\nstderr:\n%s", err, errBuf.String())
+			}
+		}
+	case <-time.After(15 * time.Second):
+		_ = cmd.Process.Kill()
+		t.Fatalf("client did not exit after SIGHUP\nstderr:\n%s", errBuf.String())
+	}
+
+	// The retained daemon keeps serving; cancel and wait for it to exit.
+	daemonCancel()
+	if err := waitDaemonExit(t, srvDone); err != nil {
+		t.Fatalf("daemon exit: %v", err)
+	}
+}
+
+// TestServerUpSIGHUPReloadsRingKeepsSessionAlive is the server-`up` SIGHUP
+// contract on a real process: the child reloads its key ring (the pinned
+// reload line is logged) and the live client session is NOT evicted — its
+// row is still published and never gets a close line.
+//
+// Mutation: delete the SIGHUP reload watcher in the daemon path and the reload
+// line never appears, reddening this test.
+func TestServerUpSIGHUPReloadsRingKeepsSessionAlive(t *testing.T) {
+	bin := buildBurrowBinary(t)
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	bob := makeTestIdentity(t, dir, "bob")
+	clients := filepath.Join(dir, "clients.json")
+	writeClientsFile(t, clients, alice, bob)
+	sk := makeTestServerKey(t, dir)
+	addr := reserveAddr(t, teardownRevocationPortBase)
+	sock := statusSocketPath(t, "sig-reload.sock")
+
+	cmd := exec.Command(bin, "serve", "--daemon", "--addr", addr, "--net", "tcp",
+		"--client-key-file", clients, "--server-key-file", sk.seedPath,
+		"--status-socket", sock, "--shutdown-timeout", "1s")
+	var dstderr safeBuffer
+	cmd.Stderr = &dstderr
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start daemon: %v", err)
+	}
+	defer func() {
+		_ = cmd.Process.Kill()
+		_, _ = cmd.Process.Wait()
+	}()
+
+	waitFor(t, 10*time.Second, "the serving line", func() bool {
+		return strings.Contains(dstderr.String(), "daemon serving on "+addr)
+	})
+	// The subprocess daemon is alive and its listener may not be bound yet.
+	if err := cmd.Process.Signal(syscall.Signal(0)); err != nil {
+		t.Fatalf("daemon process is not alive after serving line: %v", err)
+	}
+
+	// The listener is bound a beat after the serving line (the serve goroutine
+	// starts from runDaemonLifecycle). Poll until it accepts, then start the
+	// client.
+	waitFor(t, 10*time.Second, "the daemon's listener", func() bool {
+		c, err := net.DialTimeout("tcp", addr, 200*time.Millisecond)
+		if err != nil {
+			return false
+		}
+		_ = c.Close()
+		return true
+	})
+
+	// A live stdio client on the subprocess daemon (in-process dial, the
+	// daemon is the real signal target).
+	dialCtx, dialCancel := context.WithCancel(context.Background())
+	defer dialCancel()
+	cstdout := &safeBuffer{}
+	cstderr := &safeBuffer{}
+	cdone := make(chan error, 1)
+	go func() {
+		cdone <- runContext(dialCtx,
+			[]string{"dial", "--addr", addr, "--net", "tcp",
+				"--client-id", "alice", "--identity-file", alice.seedPath, "--insecure-unpinned"},
+			daemonStdin(dialCtx), cstdout, cstderr)
+	}()
+	rc := func() bool {
+		s := parseStatusDocument(t, dialStatusDocument(t, sock))
+		return len(s.Sessions) == 1 && s.Sessions[0].Client == "alice"
+	}
+	ok := func() bool {
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			if rc() {
+				return true
+			}
+			select {
+			case err := <-cdone:
+				t.Logf("client exited early: %v (stderr: %s)", err, cstderr.String())
+				return false
+			case <-time.After(10 * time.Millisecond):
+			}
+		}
+		return false
+	}()
+	if !ok {
+		t.Fatalf("alice's session row never appeared (client stderr: %s, stdout: %s, daemon stderr: %s)", cstderr.String(), cstdout.String(), dstderr.String())
+	}
+
+	// The reload: same ring bytes (same sha256), just the SIGHUP delivery.
+	newSHA := sha256HexFile(t, clients)
+	if err := syscall.Kill(cmd.Process.Pid, syscall.SIGHUP); err != nil {
+		t.Fatalf("kill daemon with SIGHUP: %v", err)
+	}
+	reloadLine := fmt.Sprintf("daemon keyring reloaded path=%s clients=2 sha256=%s", clients, newSHA)
+	waitFor(t, 5*time.Second, "the reload line", func() bool {
+		return logHasLine(dstderr.String(), reloadLine)
+	})
+
+	// The live session is NOT evicted: the row stays published.
+	if s := parseStatusDocument(t, dialStatusDocument(t, sock)); len(s.Sessions) != 1 || s.Sessions[0].Client != "alice" {
+		t.Errorf("sessions after the reload = %v, want only alice's row", s.Sessions)
+	}
+
+	// The client is still alive: signal it cleanly and wait for its exit.
+	dialCancel()
+	select {
+	case <-cdone:
+	case <-time.After(10 * time.Second):
+		t.Fatal("client did not exit after the reload")
+	}
+}
+
+// governance_binding_test.go pins the byte-bound governance: the audited fd
+// bytes are exactly the bytes the loaders parse, so a swap of the path
+// between audit and load cannot let a loader see unaudited content. The
+// seam-swap tests replace the file at the audited path after the audit and
+// assert the parsed result describes the audited generation, never the
+// swapped one.
+//
+// Mutation evidence (each red run was performed in this branch):
+//   TestAuditBytesMatchLoadedRing   — restore loadKeyRingHashed's os.ReadFile(path) → red
+//   TestAuditBytesMatchServerSeed   — restore loadServerKeySeed's os.ReadFile(path) → red
+//   TestAuditBytesMatchServerPin    — restore loadServerPublicKey's os.ReadFile(path) → red
+//   TestAnchorFIFORefusedAtStartupAndReload — restore openAnchorFile's O_NONBLOCK → wedge/hang → red
+//   TestDialRefusesLooseIdentityAsRoot     — delete the private-seed audit in dialAuth → red
+//   TestPrivateSeedAuditModeTable, TestTrustAnchorAuditModeTable — restore per-class
+//     refusal/warning arms in auditTrustAnchorsBytes/auditPrivateSeedsBytes → red
+
+func sha256Hex(raw []byte) string {
+	sum := sha256.Sum256(raw)
+	return fmt.Sprintf("%x", sum)
+}
+
+func TestAuditBytesMatchLoadedRing(t *testing.T) {
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	ringPath := filepath.Join(dir, "clients.json")
+	writeClientsFile(t, ringPath, alice)
+
+	_, audited, refusal := auditTrustAnchorsBytes(true, ringPath)
+	if refusal != nil {
+		t.Fatalf("audit refusal: %v", refusal)
+	}
+	auditedBytes, ok := audited[ringPath]
+	if !ok {
+		t.Fatalf("audited bytes missing for %s", ringPath)
+	}
+
+	// Swap: replace the path with a different, still-valid ring AFTER the audit.
+	bolt := makeTestIdentity(t, dir, "bolt")
+	if err := os.Remove(ringPath); err != nil {
+		t.Fatal(err)
+	}
+	writeClientsFile(t, ringPath, bolt)
+
+	ring, sha, err := loadKeyRingHashedBytes(ringPath, auditedBytes)
+	if err != nil {
+		t.Fatalf("loadKeyRingHashedBytes: %v", err)
+	}
+	ids := ring.IDs()
+	if len(ids) != 1 || ids[0] != "alice" {
+		t.Errorf("loaded ring = %v, want the audited generation ([alice]); swap must not leak", ids)
+	}
+	if want := sha256Hex(auditedBytes); sha != want {
+		t.Errorf("reported sha %q != audited-bytes sha %q (loader must hash the governed bytes)", sha, want)
+	}
+}
+
+func TestAuditBytesMatchServerSeed(t *testing.T) {
+	dir := t.TempDir()
+	sk := makeTestServerKey(t, dir)
+
+	_, audited, refusal := auditPrivateSeedsBytes(true, sk.seedPath)
+	if refusal != nil {
+		t.Fatalf("audit refusal: %v", refusal)
+	}
+	auditedSeed, ok := audited[sk.seedPath]
+	if !ok {
+		t.Fatalf("audited seed missing for %s", sk.seedPath)
+	}
+
+	// Swap: overwrite with a different seed AFTER the audit.
+	other := makeTestServerKey(t, t.TempDir())
+	otherSeed, err := os.ReadFile(other.seedPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(sk.seedPath, otherSeed, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	seedOut, pub, err := loadServerKeySeedBytes(sk.seedPath, auditedSeed)
+	if err != nil {
+		t.Fatalf("loadServerKeySeedBytes: %v", err)
+	}
+	if subtle.ConstantTimeCompare(seedOut, auditedSeed) != 1 {
+		t.Errorf("loaded seed != audited seed (swap must not leak)")
+	}
+	if subtle.ConstantTimeCompare(seedOut, otherSeed) == 1 {
+		t.Errorf("loaded seed is the swapped file's seed — loader reopened by path")
+	}
+	if len(pub) != 32 {
+		t.Errorf("derived pub length = %d", len(pub))
+	}
+}
+
+func TestAuditBytesMatchServerPin(t *testing.T) {
+	dir := t.TempDir()
+	sk := makeTestServerKey(t, dir)
+	// makeTestServerKey writes the pin at 0644; reload governance tolerates it (warn).
+	_, audited, refusal := auditTrustAnchorsBytes(true, sk.pubPath)
+	if refusal != nil {
+		t.Fatalf("audit refusal: %v", refusal)
+	}
+	auditedPin, ok := audited[sk.pubPath]
+	if !ok {
+		t.Fatalf("audited pin missing for %s", sk.pubPath)
+	}
+	// Swap to a different pin AFTER the audit.
+	other := makeTestServerKey(t, t.TempDir())
+	otherPub, err := os.ReadFile(other.pubPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(sk.pubPath, otherPub, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pin, err := loadServerPublicKeyBytes(sk.pubPath, auditedPin)
+	if err != nil {
+		t.Fatalf("loadServerPublicKeyBytes: %v", err)
+	}
+	if subtle.ConstantTimeCompare(pin, auditedPin) != 1 {
+		t.Errorf("loaded pin != audited pin (swap must not leak)")
+	}
+	if subtle.ConstantTimeCompare(pin, otherPub) == 1 {
+		t.Errorf("loaded pin is the swapped file's pin — loader reopened by path")
+	}
+}
+
+func TestAnchorFIFORefusedAtStartupAndReload(t *testing.T) {
+	requireRootAxis(t)
+	dir := t.TempDir()
+	fifo := filepath.Join(dir, "fifo-ring.json")
+	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("startup refuses promptly", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		done := make(chan error, 1)
+		go func() {
+			done <- serveDaemonAuth(ctx, "127.0.0.1:9", nil, "aesgcm", "tcp", 1420,
+				time.Second, time.Second, fifo, "", time.Second,
+				"", 4, time.Second, "", nil, nil, strings.NewReader(""), io.Discard, &safeBuffer{})
+		}()
+		select {
+		case err := <-done:
+			if err == nil || !errors.Is(err, ErrAnchorNotRegular) {
+				t.Fatalf("serveDaemonAuth = %v, want an ErrAnchorNotRegular refusal", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("serveDaemonAuth wedged on a FIFO at the ring path")
+		}
+	})
+
+	t.Run("reload refuses promptly (no reloadMu stall)", func(t *testing.T) {
+		// Valid ring to start from, then swap it for a FIFO at reload time.
+		dir2 := t.TempDir()
+		alice := makeTestIdentity(t, dir2, "alice")
+		ringPath := filepath.Join(dir2, "clients.json")
+		writeClientsFile(t, ringPath, alice)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		r := handWiredRunner(t, ctx, ringPath)
+		_, _, shaBefore := r.KeyRing.Snapshot()
+
+		if err := os.Remove(ringPath); err != nil {
+			t.Fatal(err)
+		}
+		if err := syscall.Mkfifo(ringPath, 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		done := make(chan struct{}, 1)
+		go func() {
+			r.ReloadKeyRing()
+			done <- struct{}{}
+		}()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatal("reloadKeyRing wedged on a FIFO at the ring path")
+		}
+		_, _, shaAfter := r.KeyRing.Snapshot()
+		if shaAfter != shaBefore {
+			t.Errorf("a refused reload published a new ring: sha %s -> %s", shaBefore[:8], shaAfter[:8])
+		}
+	})
+}
+
+func TestDialRefusesLooseIdentityAsRoot(t *testing.T) {
+	requireRootAxis(t)
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	if err := os.Chmod(alice.seedPath, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(alice.seedPath, 0o600) })
+
+	stderr := &safeBuffer{}
+	err := dialAuth(context.Background(), "127.0.0.1:9", nil, 50*time.Millisecond,
+		"aesgcm", "tcp", 1420, 50*time.Millisecond, 50*time.Millisecond,
+		"alice", alice.seedPath, "", true, time.Second, nil, nil, 0,
+		strings.NewReader(""), io.Discard, stderr)
+	if err == nil || !strings.Contains(err.Error(), "readable by group or other; refusing to use it") {
+		t.Fatalf("dialAuth = %v, want the private-seed refusal", err)
+	}
+}
+
+// governance_callsites_test.go pins the trust-anchor audit WIRED AT POINTS OF
+// USE: every flow that authenticates against a key — the flag-path daemon
+// (ring + server seed), the conf-path up server (ring at load), the SIGHUP
+// key-ring reload, the dial's pinned server key, and the up client's identity
+// and pin — routes its anchor paths through the audit before trusting the
+// bytes. The capture tests drive the seam (trustAnchorAudit): they prove each
+// call site exists, passes the right paths, honors a refusal, and (reload)
+// keeps the running ring in service when the refusal lands. The end-to-end
+// root tests drive the real audit against real file modes; under
+// BURROW_REQUIRE_ROOT=1 they must run, never skip.
+
+// withAuditCapture installs a recording trustAnchorAudit for one test and
+// restores the real one afterwards. When refusal is non-nil the fake refuses
+// every audit (a synthetic governance refusal, same shape as the real one);
+// otherwise audits pass silently. The returned slice pointer accumulates one
+// entry per audited path, in call order.
+func withAuditCapture(t *testing.T, refusal error) *[]string {
+	t.Helper()
+	var mu sync.Mutex
+	var calls []string
+	old := conf.TrustAnchorAuditBytes
+	conf.TrustAnchorAuditBytes = func(_ bool, paths ...string) ([]string, map[string][]byte, error) {
+		mu.Lock()
+		for _, p := range paths {
+			if p != "" {
+				calls = append(calls, p)
+			}
+		}
+		mu.Unlock()
+		if refusal != nil {
+			return nil, nil, refusal
+		}
+		warns, audited, realRefusal := auditTrustAnchorsBytes(true, paths...)
+		return warns, audited, realRefusal
+	}
+	t.Cleanup(func() { conf.TrustAnchorAuditBytes = old })
+	return &calls
+}
+
+// withPrivateSeedCapture installs a recording privateSeedAudit for one test
+// and restores the real one afterwards. Same shape as withAuditCapture.
+func withPrivateSeedCapture(t *testing.T, refusal error) *[]string {
+	t.Helper()
+	var mu sync.Mutex
+	var calls []string
+	old := conf.PrivateSeedAuditBytes
+	conf.PrivateSeedAuditBytes = func(_ bool, paths ...string) ([]string, map[string][]byte, error) {
+		mu.Lock()
+		for _, p := range paths {
+			if p != "" {
+				calls = append(calls, p)
+			}
+		}
+		mu.Unlock()
+		if refusal != nil {
+			return nil, nil, refusal
+		}
+		warns, audited, realRefusal := auditPrivateSeedsBytes(true, paths...)
+		return warns, audited, realRefusal
+	}
+	t.Cleanup(func() { conf.PrivateSeedAuditBytes = old })
+	return &calls
+}
+
+func TestServeDaemonAuditsRingAndServerKey(t *testing.T) {
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	clients := filepath.Join(dir, "clients.json")
+	writeClientsFile(t, clients, alice)
+	sk := makeTestServerKey(t, dir)
+	calls := withAuditCapture(t, nil)
+	seedCalls := withPrivateSeedCapture(t, nil)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	addr := reserveAddr(t, opsIdentityPortBase)
+	stderr := &safeBuffer{}
+	done := startAuthDaemonStdin(t, ctx, addr, clients, []string{"--server-key-file", sk.seedPath},
+		strings.NewReader(""), &safeBuffer{}, stderr)
+	waitFor(t, 5*time.Second, "the daemon serving line", func() bool {
+		return strings.Contains(stderr.String(), "daemon serving")
+	})
+	cancel()
+	if err := waitDaemonExit(t, done); err != nil {
+		t.Fatalf("daemon exit: %v", err)
+	}
+	if strings.Join(*calls, ",") != clients {
+		t.Errorf("audited paths = %v, want [%s]", *calls, clients)
+	}
+	if strings.Join(*seedCalls, ",") != sk.seedPath {
+		t.Errorf("private-seed audited paths = %v, want [%s]", *seedCalls, sk.seedPath)
+	}
+}
+
+func TestServeDaemonRefusesLooseAnchor(t *testing.T) {
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	clients := filepath.Join(dir, "clients.json")
+	writeClientsFile(t, clients, alice)
+	sk := makeTestServerKey(t, dir)
+	refusal := errors.New("burrow: trust anchor " + clients + ": mode 0666 owned by uid 0, writable outside root; refusing to authenticate against it")
+	withAuditCapture(t, refusal)
+	withPrivateSeedCapture(t, nil)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	addr := reserveAddr(t, opsIdentityPortBase)
+	stderr := &safeBuffer{}
+	err := runContext(ctx, []string{"serve", "--daemon", "--addr", addr,
+		"--client-key-file", clients, "--server-key-file", sk.seedPath},
+		strings.NewReader(""), &safeBuffer{}, stderr)
+	if err == nil || !strings.Contains(err.Error(), "refusing to authenticate against it") {
+		t.Fatalf("serve err = %v, want the governance refusal", err)
+	}
+	if strings.Contains(stderr.String(), "daemon serving") {
+		t.Errorf("the daemon served despite the refusal:\n%s", stderr.String())
+	}
+}
+
+func TestDialAuthAuditsPin(t *testing.T) {
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	sk := makeTestServerKey(t, dir)
+
+	t.Run("pinned dial audits the pin", func(t *testing.T) {
+		calls := withAuditCapture(t, nil)
+		stderr := &safeBuffer{}
+		addr := reserveAddr(t, opsIdentityPortBase)
+		err := runContext(context.Background(), []string{"dial", "--addr", addr, "--net", "tcp",
+			"--client-id", "alice", "--identity-file", alice.seedPath, "--server-key", sk.pubPath},
+			strings.NewReader(""), &safeBuffer{}, stderr)
+		if err == nil || !strings.Contains(err.Error(), "connection refused") {
+			t.Fatalf("err = %v, want the dead-socket failure", err)
+		}
+		if strings.Join(*calls, ",") != sk.pubPath {
+			t.Errorf("audited paths = %v, want [%s]", *calls, sk.pubPath)
+		}
+	})
+
+	t.Run("unpinned dial audits nothing it does not trust", func(t *testing.T) {
+		calls := withAuditCapture(t, nil)
+		stderr := &safeBuffer{}
+		addr := reserveAddr(t, opsIdentityPortBase)
+		_ = runContext(context.Background(), []string{"dial", "--addr", addr, "--net", "tcp",
+			"--client-id", "alice", "--identity-file", alice.seedPath, "--insecure-unpinned"},
+			strings.NewReader(""), &safeBuffer{}, stderr)
+		if len(*calls) != 0 {
+			t.Errorf("an unpinned dial audited %v; it trusts no key file", *calls)
+		}
+	})
+
+	t.Run("loose pin refuses before the socket", func(t *testing.T) {
+		refusal := errors.New("burrow: trust anchor " + sk.pubPath + ": mode 0666 owned by uid 0, writable outside root; refusing to authenticate against it")
+		calls := withAuditCapture(t, refusal)
+		stderr := &safeBuffer{}
+		addr := reserveAddr(t, opsIdentityPortBase)
+		err := runContext(context.Background(), []string{"dial", "--addr", addr, "--net", "tcp",
+			"--client-id", "alice", "--identity-file", alice.seedPath, "--server-key", sk.pubPath},
+			strings.NewReader(""), &safeBuffer{}, stderr)
+		if err == nil || !strings.Contains(err.Error(), "refusing to authenticate against it") {
+			t.Fatalf("err = %v, want the governance refusal", err)
+		}
+		if strings.Contains(err.Error(), "connection refused") {
+			t.Errorf("the dial reached the socket despite the refusal: %v", err)
+		}
+		if len(*calls) != 1 {
+			t.Errorf("audits = %v, want exactly the one pin", *calls)
+		}
+	})
+}
+
+func TestReloadKeyRingAuditsAndRefusalKeepsRing(t *testing.T) {
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	bob := makeTestIdentity(t, dir, "bob")
+	clients := filepath.Join(dir, "clients.json")
+	writeTunClients(t, clients, []testIdentity{alice, bob}, []string{"10.77.0.2", "10.77.0.3"})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	t.Run("reload audits the ring path", func(t *testing.T) {
+		r := handWiredRunner(t, ctx, clients)
+		calls := withAuditCapture(t, nil)
+		r.ReloadKeyRing()
+		if strings.Join(*calls, ",") != clients {
+			t.Errorf("audited paths = %v, want [%s]", *calls, clients)
+		}
+	})
+
+	t.Run("refusal keeps the running ring", func(t *testing.T) {
+		r := handWiredRunner(t, ctx, clients)
+		_, _, shaBefore := r.KeyRing.Snapshot()
+		// Rewrite the ring WITHOUT bob: if the refusal were ignored, the
+		// reload would publish the one-client ring and the log would say
+		// reloaded clients=1.
+		writeTunClients(t, clients, []testIdentity{alice}, []string{"10.77.0.2"})
+		t.Cleanup(func() {
+			writeTunClients(t, clients, []testIdentity{alice, bob}, []string{"10.77.0.2", "10.77.0.3"})
+		})
+		calls := withAuditCapture(t, errors.New("burrow: trust anchor "+clients+": mode 0666 owned by uid 0, writable outside root; refusing to authenticate against it"))
+		r.ReloadKeyRing()
+		if len(*calls) != 1 || (*calls)[0] != clients {
+			t.Errorf("audited paths = %v, want [%s]", *calls, clients)
+		}
+		_, _, shaAfter := r.KeyRing.Snapshot()
+		if shaAfter != shaBefore {
+			t.Errorf("the refused reload published a new ring: sha %s -> %s", shaBefore[:8], shaAfter[:8])
+		}
+		if ring, _, _ := r.KeyRing.Snapshot(); len(ring.IDs()) != 2 {
+			t.Errorf("running ring has %d clients after the refusal, want the original 2", len(ring.IDs()))
+		}
+	})
+}
+
+func TestUpServerAuditsRingAtLoad(t *testing.T) {
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	clients := filepath.Join(dir, "clients.json")
+	writeTunClients(t, clients, []testIdentity{alice}, []string{"10.77.0.2"})
+	sk := makeTestServerKey(t, dir)
+	addr := reserveAddr(t, opsIdentityPortBase)
+	confPath := writeUpServerConf(t, dir, addr, clients, sk.seedPath)
+	sc, err := LoadServerConf(confPath)
+	if err != nil {
+		t.Fatalf("load server conf: %v", err)
+	}
+	calls := withAuditCapture(t, nil)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	rec := newRecorderRunner(io.Discard)
+	op := &tunOpener{dev: newFakeTun("srv0")}
+	stderr := &safeBuffer{}
+	done := make(chan error, 1)
+	go func() {
+		done <- upServer(ctx, strings.NewReader(""), sc, io.Discard, stderr, rec, op.open, false)
+	}()
+	waitFor(t, 5*time.Second, "the daemon serving line", func() bool {
+		return strings.Contains(stderr.String(), "daemon serving")
+	})
+	cancel()
+	if err := waitDaemonExit(t, done); err != nil {
+		t.Fatalf("up server exit: %v", err)
+	}
+	// The ring is audited where upServer trusts its bytes; the server
+	// identity seed is audited at conf load by auditConfSnapshot (pinned
+	// against real modes by the root end-to-end).
+	joined := strings.Join(*calls, ",")
+	if !strings.Contains(joined, clients) {
+		t.Errorf("audited paths = %v, want the ring %s", *calls, clients)
+	}
+}
+
+// TestRootUpClientConfWarnsOnReadablePin runs the REAL conf-path audit: an up
+// client whose pinned server key is group/other-readable gets the trust-anchor
+// warning line before anything connects — the pin is a PUBLIC anchor, so it
+// warns and never refuses, and carries no false secret-class line. Root axis
+// only.
+func TestRootUpClientConfWarnsOnReadablePin(t *testing.T) {
+	requireRootAxis(t)
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	sk := makeTestServerKey(t, dir)
+	if err := os.Chmod(sk.pubPath, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(sk.pubPath, 0o600) })
+	addr := reserveAddr(t, opsIdentityPortBase) // dead: the client fails after the audit
+	confPath := writeUpClientConf(t, dir, addr, alice.seedPath, sk.pubPath, "Address = 10.77.0.2")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	stderr := &safeBuffer{}
+	_ = runUp(ctx, strings.NewReader(""), confPath, false, reconnectFlag{}, io.Discard, stderr)
+	want := "burrow: trust anchor " + sk.pubPath + ": mode 0644 is looser than 0600"
+	if !strings.Contains(stderr.String(), want) {
+		t.Errorf("stderr lacks the readable-pin warning %q:\n%s", want, stderr.String())
+	}
+	if strings.Contains(stderr.String(), "secret "+sk.pubPath) {
+		t.Errorf("the public pin got a secret-class line:\n%s", stderr.String())
+	}
+}
+
+// TestRootDaemonAuditEndToEnd drives the REAL audit against real file modes:
+// root-owned-but-world-writable anchors refuse the daemon, and an anchor only
+// group-readable warns while the daemon serves. It runs only on the root axis
+// (BURROW_REQUIRE_ROOT=1 makes it a failure, never a skip).
+func TestRootDaemonAuditEndToEnd(t *testing.T) {
+	requireRootAxis(t)
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	clients := filepath.Join(dir, "clients.json")
+	writeClientsFile(t, clients, alice)
+	sk := makeTestServerKey(t, dir)
+
+	t.Run("loose anchor refuses", func(t *testing.T) {
+		if err := os.Chmod(clients, 0o666); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(clients, 0o600) })
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		addr := reserveAddr(t, opsIdentityPortBase)
+		stderr := &safeBuffer{}
+		err := runContext(ctx, []string{"serve", "--daemon", "--addr", addr,
+			"--client-key-file", clients, "--server-key-file", sk.seedPath},
+			strings.NewReader(""), &safeBuffer{}, stderr)
+		if err == nil || !strings.Contains(err.Error(), "writable outside root; refusing to authenticate against it") {
+			t.Fatalf("serve err = %v, want the governance refusal", err)
+		}
+	})
+
+	t.Run("readable-but-tight public anchor warns and serves", func(t *testing.T) {
+		if err := os.Chmod(clients, 0o640); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(clients, 0o600) })
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		addr := reserveAddr(t, opsIdentityPortBase)
+		stderr := &safeBuffer{}
+		done := startAuthDaemonStdin(t, ctx, addr, clients, []string{"--server-key-file", sk.seedPath},
+			strings.NewReader(""), &safeBuffer{}, stderr)
+		warn := "trust anchor " + clients + ": mode 0640 is looser than 0600"
+		warnDeadline := time.Now().Add(5 * time.Second)
+		for !strings.Contains(stderr.String(), warn) {
+			if time.Now().After(warnDeadline) {
+				t.Fatalf("no %q warning in daemon stderr:\n%s", warn, stderr.String())
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		if !strings.Contains(stderr.String(), "daemon serving") {
+			t.Errorf("the warning blocked serving:\n%s", stderr.String())
+		}
+		cancel()
+		if err := waitDaemonExit(t, done); err != nil {
+			t.Fatalf("daemon exit: %v", err)
+		}
+	})
+
+	t.Run("readable-but-tight private seed refuses", func(t *testing.T) {
+		// The server seed is a private anchor: group-readable is a refusal,
+		// not a warning — the warn-only class is public anchors only.
+		if err := os.Chmod(sk.seedPath, 0o640); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(sk.seedPath, 0o600) })
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		addr := reserveAddr(t, opsIdentityPortBase)
+		stderr := &safeBuffer{}
+		err := runContext(ctx, []string{"serve", "--daemon", "--addr", addr,
+			"--client-key-file", clients, "--server-key-file", sk.seedPath},
+			strings.NewReader(""), &safeBuffer{}, stderr)
+		if err == nil || !strings.Contains(err.Error(), "private seed "+sk.seedPath) {
+			t.Fatalf("serve err = %v, want the private-seed refusal", err)
+		}
+	})
+}
+
+// TestUpClientAuditsPinAndIdentity mirrors TestDialAuthAuditsPin for the
+// conf-path up client: the pinned server key is audited as a public anchor
+// and the client identity file as a private seed, both before anything dials.
+func TestUpClientAuditsPinAndIdentity(t *testing.T) {
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	sk := makeTestServerKey(t, dir)
+	addr := reserveAddr(t, opsIdentityPortBase) // dead: the client fails after the audit
+	confPath := writeUpClientConf(t, dir, addr, alice.seedPath, sk.pubPath, "Address = 10.77.0.2")
+
+	calls := withAuditCapture(t, nil)
+	seedCalls := withPrivateSeedCapture(t, nil)
+	stderr := &safeBuffer{}
+	_ = runUp(context.Background(), strings.NewReader(""), confPath, false, reconnectFlag{}, io.Discard, stderr)
+	if strings.Join(*calls, ",") != sk.pubPath {
+		t.Errorf("audited paths = %v, want [%s]", *calls, sk.pubPath)
+	}
+	if strings.Join(*seedCalls, ",") != alice.seedPath {
+		t.Errorf("private-seed audited paths = %v, want [%s]", *seedCalls, alice.seedPath)
+	}
+}
+
+// TestUpServerAuditsServerKeyFile mirrors TestDialAuthAuditsPin for the
+// conf-path up server: the server identity seed is audited as a private seed
+// before anything binds.
+func TestUpServerAuditsServerKeyFile(t *testing.T) {
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	clients := filepath.Join(dir, "clients.json")
+	writeTunClients(t, clients, []testIdentity{alice}, []string{"10.77.0.2"})
+	sk := makeTestServerKey(t, dir)
+	addr := reserveAddr(t, opsIdentityPortBase)
+	confPath := writeUpServerConf(t, dir, addr, clients, sk.seedPath)
+
+	seedCalls := withPrivateSeedCapture(t, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	stderr := &safeBuffer{}
+	done := make(chan error, 1)
+	go func() {
+		done <- runUp(ctx, strings.NewReader(""), confPath, false, reconnectFlag{}, io.Discard, stderr)
+	}()
+	// The audit runs before the TUN opens. Unprivileged the run then fails
+	// at the device open; under root the device opens and the server keeps
+	// serving, so the run is bounded by cancellation either way — the
+	// audited paths are what this test pins.
+	select {
+	case <-done:
+		// Ended on its own (unprivileged: the device open fails the run).
+	case <-time.After(2 * time.Second):
+		// Rooted: the device opened and the server keeps serving; bound
+		// the run with cancellation.
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(15 * time.Second):
+			t.Fatal("the run did not exit after cancellation")
+		}
+	}
+	if strings.Join(*seedCalls, ",") != sk.seedPath {
+		t.Errorf("private-seed audited paths = %v, want [%s]", *seedCalls, sk.seedPath)
+	}
+}
+
+// TestUpClientRefusesLoosePin is the root end-to-end proof: a root-run up
+// client whose pinned server key is writable outside root is refused before
+// anything dials.
+func TestUpClientRefusesLoosePin(t *testing.T) {
+	requireRootAxis(t)
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	sk := makeTestServerKey(t, dir)
+	if err := os.Chmod(sk.pubPath, 0o666); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(sk.pubPath, 0o600) })
+	addr := reserveAddr(t, opsIdentityPortBase)
+	confPath := writeUpClientConf(t, dir, addr, alice.seedPath, sk.pubPath, "Address = 10.77.0.2")
+
+	stderr := &safeBuffer{}
+	err := runUp(context.Background(), strings.NewReader(""), confPath, false, reconnectFlag{}, io.Discard, stderr)
+	if err == nil || !strings.Contains(err.Error(), "writable outside root; refusing to authenticate against it") {
+		t.Fatalf("runUp err = %v, want the governance refusal", err)
+	}
+}
+
+// TestUpServerRefusesLooseServerKeyFile is the root end-to-end proof: a
+// root-run up server whose server identity seed is writable outside root is
+// refused before anything binds.
+func TestUpServerRefusesLooseServerKeyFile(t *testing.T) {
+	requireRootAxis(t)
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	clients := filepath.Join(dir, "clients.json")
+	writeTunClients(t, clients, []testIdentity{alice}, []string{"10.77.0.2"})
+	sk := makeTestServerKey(t, dir)
+	if err := os.Chmod(sk.seedPath, 0o666); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(sk.seedPath, 0o600) })
+	addr := reserveAddr(t, opsIdentityPortBase)
+	confPath := writeUpServerConf(t, dir, addr, clients, sk.seedPath)
+
+	stderr := &safeBuffer{}
+	err := runUp(context.Background(), strings.NewReader(""), confPath, false, reconnectFlag{}, io.Discard, stderr)
+	if err == nil || !strings.Contains(err.Error(), "writable outside root; refusing to use it") {
+		t.Fatalf("runUp err = %v, want the private-seed refusal", err)
+	}
+}
+
+// TestUpClientRefusesReadablePrivateSeed is the root end-to-end proof: a
+// root-run up client whose identity file is group/other-readable is refused
+// (the private-seed class, distinct from the public-anchor warn rule).
+func TestUpClientRefusesReadablePrivateSeed(t *testing.T) {
+	requireRootAxis(t)
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	sk := makeTestServerKey(t, dir)
+	if err := os.Chmod(alice.seedPath, 0o640); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(alice.seedPath, 0o600) })
+	addr := reserveAddr(t, opsIdentityPortBase)
+	confPath := writeUpClientConf(t, dir, addr, alice.seedPath, sk.pubPath, "Address = 10.77.0.2")
+
+	stderr := &safeBuffer{}
+	err := runUp(context.Background(), strings.NewReader(""), confPath, false, reconnectFlag{}, io.Discard, stderr)
+	if err == nil || !strings.Contains(err.Error(), "readable by group or other; refusing to use it") {
+		t.Fatalf("runUp err = %v, want the private-seed refusal", err)
+	}
+}
+
+// TestUpServerRefusesReadablePrivateSeed is the root end-to-end proof: a
+// root-run up server whose server identity seed is group/other-readable is
+// refused.
+func TestUpServerRefusesReadablePrivateSeed(t *testing.T) {
+	requireRootAxis(t)
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	clients := filepath.Join(dir, "clients.json")
+	writeTunClients(t, clients, []testIdentity{alice}, []string{"10.77.0.2"})
+	sk := makeTestServerKey(t, dir)
+	if err := os.Chmod(sk.seedPath, 0o640); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(sk.seedPath, 0o600) })
+	addr := reserveAddr(t, opsIdentityPortBase)
+	confPath := writeUpServerConf(t, dir, addr, clients, sk.seedPath)
+
+	stderr := &safeBuffer{}
+	err := runUp(context.Background(), strings.NewReader(""), confPath, false, reconnectFlag{}, io.Discard, stderr)
+	if err == nil || !strings.Contains(err.Error(), "readable by group or other; refusing to use it") {
+		t.Fatalf("runUp err = %v, want the private-seed refusal", err)
+	}
+}
+
+// TestEvidenceFIFODoesNotWedge pins the O_NONBLOCK fix: a FIFO at the
+// evidence path cannot wedge the open — the open returns promptly and the
+// regular-file check refuses it.
+func TestEvidenceFIFODoesNotWedge(t *testing.T) {
+	dir := t.TempDir()
+	fifo := filepath.Join(dir, "evidence.json")
+	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := openEvidenceFile(fifo, true)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Errorf("openEvidenceFile on a FIFO returned nil; want a refusal")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatalf("openEvidenceFile wedged on a FIFO")
 	}
 }

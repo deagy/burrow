@@ -3,28 +3,472 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"github.com/deagy/burrow/internal/runner"
+	"github.com/deagy/burrow/pkg/auth"
+	"github.com/deagy/burrow/pkg/tunnel"
 	"io"
 	"net"
 	"net/netip"
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
-
-	"crypto/ed25519"
-	"encoding/binary"
-
-	"github.com/deagy/burrow/internal/runner"
-	"github.com/deagy/burrow/pkg/auth"
-	"github.com/deagy/burrow/pkg/tunnel"
 )
+
+// dial_pin_test.go pins the server-identity pin requirement: every authenticated
+// dial — stdio or --tun — without a server identity pin is refused with a named
+// error and a hint, and --insecure-unpinned restores the prior unpinned
+// behavior (byte-identical identity line).
+
+// TestDialTunRequiresPin pins the refusal: --tun with no --server-key fails
+// before any connection, naming the flag, the missing pin, and the opt-out.
+func TestDialTunRequiresPin(t *testing.T) {
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	addr := reserveAddr(t, teardownRevocationPortBase)
+
+	err := runContext(context.Background(), []string{"dial", "--addr", addr, "--net", "tcp",
+		"--client-id", "alice", "--identity-file", alice.seedPath, "--tun", "cli0"},
+		strings.NewReader(""), &safeBuffer{}, &safeBuffer{})
+	if err == nil {
+		t.Fatal("an unpinned --tun dial was accepted")
+	}
+	msg := err.Error()
+	for _, want := range []string{"an authenticated dial requires a pinned server identity", "--server-key", "--insecure-unpinned"} {
+		if !strings.Contains(msg, want) {
+			t.Errorf("refusal missing %q: %v", want, err)
+		}
+	}
+	// The refusal happens before the socket opens: the dead address is never
+	// reached, so the error is not a connection error.
+	if strings.Contains(msg, "connection refused") {
+		t.Errorf("the refusal happened after connecting, not before: %v", err)
+	}
+}
+
+// TestDialTunInsecureUnpinnedProceeds pins that --insecure-unpinned clears the
+// gate: the dial proceeds past validation to the (dead) socket and fails there,
+// not at the pin check.
+func TestDialTunInsecureUnpinnedProceeds(t *testing.T) {
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	addr := reserveAddr(t, teardownRevocationPortBase)
+
+	err := runContext(context.Background(), []string{"dial", "--addr", addr, "--net", "tcp",
+		"--client-id", "alice", "--identity-file", alice.seedPath, "--tun", "cli0", "--insecure-unpinned"},
+		strings.NewReader(""), &safeBuffer{}, &safeBuffer{})
+	if err == nil {
+		t.Fatal("expected the dial to fail at the dead socket")
+	}
+	if strings.Contains(err.Error(), "pinned server identity") {
+		t.Errorf("--insecure-unpinned was not honored: %v", err)
+	}
+	if !strings.Contains(err.Error(), "connection refused") {
+		t.Errorf("dial did not reach the connect stage as expected: %v", err)
+	}
+}
+
+// TestDialTunPinnedProceeds pins that a --tun dial with --server-key clears the
+// gate without needing --insecure-unpinned.
+func TestDialTunPinnedProceeds(t *testing.T) {
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	sk := makeTestServerKey(t, dir)
+	addr := reserveAddr(t, teardownRevocationPortBase)
+
+	err := runContext(context.Background(), []string{"dial", "--addr", addr, "--net", "tcp",
+		"--client-id", "alice", "--identity-file", alice.seedPath, "--tun", "cli0", "--server-key", sk.pubPath},
+		strings.NewReader(""), &safeBuffer{}, &safeBuffer{})
+	if err == nil {
+		t.Fatal("expected the dial to fail at the dead socket")
+	}
+	if strings.Contains(err.Error(), "pinned server identity") {
+		t.Errorf("a pinned --tun dial was refused: %v", err)
+	}
+}
+
+// TestStdioDialRequiresPin pins that the pin requirement covers the stdio
+// authenticated dial too: no --server-key and no --insecure-unpinned is refused
+// before any connection, with the same named error as the --tun shape.
+func TestStdioDialRequiresPin(t *testing.T) {
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	addr := reserveAddr(t, teardownRevocationPortBase)
+
+	err := runContext(context.Background(), []string{"dial", "--addr", addr, "--net", "tcp",
+		"--client-id", "alice", "--identity-file", alice.seedPath},
+		strings.NewReader(""), &safeBuffer{}, &safeBuffer{})
+	if err == nil {
+		t.Fatal("an unpinned stdio dial was accepted")
+	}
+	msg := err.Error()
+	for _, want := range []string{"an authenticated dial requires a pinned server identity", "--server-key", "--insecure-unpinned"} {
+		if !strings.Contains(msg, want) {
+			t.Errorf("refusal missing %q: %v", want, err)
+		}
+	}
+	if strings.Contains(msg, "connection refused") {
+		t.Errorf("the refusal happened after connecting, not before: %v", err)
+	}
+}
+
+// TestStdioDialUnpinnedProceeds pins the two ways a stdio authenticated dial
+// still proceeds unpinned-or-pinned past the gate: --insecure-unpinned and a
+// real --server-key both reach the (dead) socket instead of the pin check.
+func TestStdioDialUnpinnedProceeds(t *testing.T) {
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	sk := makeTestServerKey(t, dir)
+
+	for _, tc := range []struct {
+		name string
+		args []string
+	}{
+		{"insecure-unpinned", []string{"--insecure-unpinned"}},
+		{"pinned", []string{"--server-key", sk.pubPath}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			addr := reserveAddr(t, teardownRevocationPortBase)
+			args := append([]string{"dial", "--addr", addr, "--net", "tcp",
+				"--client-id", "alice", "--identity-file", alice.seedPath}, tc.args...)
+			err := runContext(context.Background(), args,
+				strings.NewReader(""), &safeBuffer{}, &safeBuffer{})
+			if err == nil {
+				t.Fatal("expected the dial to fail at the dead socket")
+			}
+			if strings.Contains(err.Error(), "pinned server identity") {
+				t.Errorf("%s was not honored: %v", tc.name, err)
+			}
+			if !strings.Contains(err.Error(), "connection refused") {
+				t.Errorf("dial did not reach the connect stage as expected: %v", err)
+			}
+		})
+	}
+}
+
+// TestDialTunInsecureUnpinnedLine proves the opt-out restores today's behavior
+// end to end: an authenticated --tun dial with --insecure-unpinned against a
+// real daemon logs exactly one byte-identical unpinned identity line carrying
+// the server's fingerprint.
+func TestDialTunInsecureUnpinnedLine(t *testing.T) {
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	clients := filepath.Join(dir, "clients.json")
+	writeClientsFile(t, clients, alice)
+	sk := makeTestServerKey(t, dir)
+
+	addr := reserveAddr(t, teardownRevocationPortBase)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	dstderr := &safeBuffer{}
+	done := startAuthDaemonStdin(t, ctx, addr, clients, []string{"--server-key-file", sk.seedPath},
+		strings.NewReader(""), &safeBuffer{}, dstderr)
+	waitFor(t, 5*time.Second, "the daemon server-key line", func() bool {
+		return strings.Contains(dstderr.String(), "daemon server-key fingerprint="+sk.fingerprint+"\n")
+	})
+
+	cstderr := &safeBuffer{}
+	cdone := make(chan error, 1)
+	go func() {
+		cdone <- runContext(ctx, []string{"dial", "--addr", addr, "--net", "tcp",
+			"--client-id", "alice", "--identity-file", alice.seedPath, "--tun", "cli0", "--insecure-unpinned"},
+			strings.NewReader("never-read"), io.Discard, cstderr)
+	}()
+	waitFor(t, 5*time.Second, "the unpinned identity line", func() bool {
+		return strings.Contains(cstderr.String(), "server identity=unpinned fingerprint="+sk.fingerprint+"\n")
+	})
+	state, fp := countIdentityLines(t, cstderr.String())
+	if state != "unpinned" || fp != sk.fingerprint {
+		t.Errorf("client identity line = (%s, %s), want (unpinned, %s)", state, fp, sk.fingerprint)
+	}
+
+	cancel()
+	if err := waitDaemonExit(t, done); err != nil {
+		t.Fatalf("daemon exit: %v", err)
+	}
+	<-cdone // the --tun client may exit with a TUN error once the line is logged
+}
+
+// TestDialTunPinnedMatrix pins the full pin matrix on the packet plane against
+// one real pinned daemon: a real --tun client carrying the correct --server-key
+// verifies the server identity and establishes the session (one verified line,
+// session active), and the same --tun client with the wrong --server-key fails
+// ClientEstablish with the byte-identical auth mismatch line and logs no
+// identity line. The stdio-path wrong-pin twin already ships as
+// TestServerIdentityPinnedRejectsAttacker; this adds the packet-plane shape.
+func TestDialTunPinnedMatrix(t *testing.T) {
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	clients := filepath.Join(dir, "clients.json")
+	writeTunClients(t, clients, []testIdentity{alice}, []string{"10.77.0.2"})
+	sk := makeTestServerKey(t, dir)
+	wrong := makeTestServerKey(t, filepath.Join(dir, "wrong"))
+	srv, cli := newFakeTun("srv0"), newFakeTun("cli0")
+	installFakeTuns(t, srv, cli)
+
+	addr := reserveAddr(t, teardownRevocationPortBase)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	dstderr := &safeBuffer{}
+	done := startPacketDaemon(t, ctx, addr, clients, []string{"--server-key-file", sk.seedPath}, dstderr)
+
+	// (a) correct pin: the session establishes and logs one verified line.
+	cstderr := &safeBuffer{}
+	cdone := make(chan error, 1)
+	go func() {
+		cdone <- runContext(ctx, []string{"dial", "--addr", addr, "--net", "tcp",
+			"--client-id", "alice", "--identity-file", alice.seedPath, "--tun", "cli0", "--server-key", sk.pubPath},
+			strings.NewReader("never-read"), io.Discard, cstderr)
+	}()
+	waitFor(t, 5*time.Second, "the pinned packet session", func() bool {
+		return strings.Contains(dstderr.String(), "state=active")
+	})
+	if state, fp := countIdentityLines(t, cstderr.String()); state != "verified" || fp != sk.fingerprint {
+		t.Errorf("pinned client identity line = (%s, %s), want (verified, %s)", state, fp, sk.fingerprint)
+	}
+
+	// (b) wrong pin: the proof is rejected at ClientEstablish, before any
+	// session, with the byte-identical mismatch line naming both fingerprints.
+	wstderr := &safeBuffer{}
+	werr := runContext(ctx, []string{"dial", "--addr", addr, "--net", "tcp",
+		"--client-id", "alice", "--identity-file", alice.seedPath, "--tun", "cli0", "--server-key", wrong.pubPath},
+		strings.NewReader("never-read"), io.Discard, wstderr)
+	want := "auth: server identity mismatch: pinned " + wrong.fingerprint + ", presented " + sk.fingerprint
+	if werr == nil || !strings.Contains(werr.Error(), want) {
+		t.Fatalf("wrong-pin dial err = %v, want it to contain the byte-identical line %q", werr, want)
+	}
+	if identityLineRe.MatchString(wstderr.String()) {
+		t.Errorf("a rejected session must not log an identity line: %q", wstderr.String())
+	}
+
+	cancel()
+	<-cdone
+	if err := waitDaemonExit(t, done); err != nil {
+		t.Fatalf("daemon exit: %v", err)
+	}
+}
+
+// pin_test.go pins the two identity-pinning rules that live INSIDE the
+// reconnect loop (the flag-gate half lives in dial_pin_test.go), plus the
+// per-session transport watcher whose leak the same restructure fixed:
+//
+//   - the first session's server identity is the pin for every later attempt
+//     of the process, so a reconnect onto a different server is terminal;
+//   - that bound must not fire when the identity does not change;
+//   - the force-close watcher retires with the session that owns the
+//     transport instead of parking on the process context.
+
+// TestReconnectRefusesChangedServerIdentity drives the drift rule end to end:
+// an unpinned authenticated stdio client establishes session 1 against server
+// identity A, truncation triggers an attempt, and the attempt that reaches the
+// same address but meets identity B must end the client — not reconnect onto
+// it — naming both fingerprints and exiting 1.
+func TestReconnectRefusesChangedServerIdentity(t *testing.T) {
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	clients := filepath.Join(dir, "clients.json")
+	writeClientsFile(t, clients, alice)
+	skA := makeTestServerKey(t, dir)
+	skB := makeTestServerKey(t, filepath.Join(dir, "b"))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	addr := reserveAddr(t, opsIdentityPortBase)
+	srv := newRespawnServer(t, ctx, &respawnServer{
+		t: t, ctx: ctx, addr: addr, ring: clients, sk: skA,
+		switchAt: 2, sk2: skB, // session 2 onward presents B
+		marker: "s", readUp: true, end: make(chan string, 1),
+	})
+	srv.start()
+
+	stdin, stdinW := io.Pipe()
+	defer func() { _ = stdinW.Close() }()
+	stdout, stderr := &safeBuffer{}, &safeBuffer{}
+	done := make(chan error, 1)
+	go func() {
+		done <- runContext(ctx, []string{"dial", "--addr", addr, "--net", "tcp",
+			"--client-id", "alice", "--identity-file", alice.seedPath, "--insecure-unpinned",
+			"--keepalive", "60ms", "--dead-timeout", "30s", "--reconnect", "5"},
+			stdin, stdout, stderr)
+	}()
+
+	waitFor(t, 5*time.Second, "session 1 active against identity A", func() bool {
+		return strings.Contains(stderr.String(), "server identity=unpinned fingerprint="+skA.fingerprint) &&
+			srv.ready.Load() >= 1
+	})
+
+	// Kill session 1 raw: the attempt is scheduled and lands on the same
+	// address, where the server now presents B.
+	srv.end <- "truncate"
+
+	var exit error
+	select {
+	case exit = <-done:
+	case <-time.After(15 * time.Second):
+		t.Fatalf("dial never ended; the identity change was not terminal; log:\n%s", stderr.String())
+	}
+	want := "server identity changed between sessions: first session saw " + skA.fingerprint +
+		", this attempt presented " + skB.fingerprint
+	if exit == nil || !strings.Contains(exit.Error(), want) {
+		t.Fatalf("exit = %v, want it to name the identity change %q\n%s", exit, want, stderr.String())
+	}
+	if exitCode(exit) != 1 {
+		t.Errorf("exit code = %d, want 1 (terminal): %v", exitCode(exit), exit)
+	}
+	log := stderr.String()
+	// The refusal is terminal: the attempt was scheduled, but no session 2
+	// was ever accepted, and the run must not keep grinding through the
+	// remaining budget.
+	if got := strings.Count(log, "reconnect ok "); got != 0 {
+		t.Errorf("reconnect-ok lines = %d, want 0 (the changed identity never becomes a session):\n%s", got, log)
+	}
+	if srv.sessions.Load() != 2 {
+		t.Errorf("server sessions = %d, want exactly 2 (the drift check fires before the tunnel handshake):\n%s", srv.sessions.Load(), log)
+	}
+	if got := strings.Count(log, "reconnect attempt="); got > 2 {
+		t.Errorf("attempt lines = %d, want the drift to end the loop early:\n%s", got, log)
+	}
+}
+
+// TestReconnectSameIdentityNotRefused is the control for the drift bound: with
+// one stable server identity, reconnect proceeds exactly as before — the
+// refusal line never appears, both sessions log the same fingerprint, and the
+// clean end still exits 0. Removing the drift check cannot reddened this test;
+// making it fire on equal fingerprints does.
+func TestReconnectSameIdentityNotRefused(t *testing.T) {
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	clients := filepath.Join(dir, "clients.json")
+	writeClientsFile(t, clients, alice)
+	sk := makeTestServerKey(t, dir)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	addr := reserveAddr(t, opsIdentityPortBase)
+	srv := newRespawnServer(t, ctx, &respawnServer{
+		t: t, ctx: ctx, addr: addr, ring: clients, sk: sk,
+		marker: "s", readUp: true, end: make(chan string, 1),
+	})
+	srv.start()
+
+	stdin, stdinW := io.Pipe()
+	stdout, stderr := &safeBuffer{}, &safeBuffer{}
+	done := make(chan error, 1)
+	go func() {
+		done <- runContext(ctx, []string{"dial", "--addr", addr, "--net", "tcp",
+			"--client-id", "alice", "--identity-file", alice.seedPath, "--insecure-unpinned",
+			"--keepalive", "60ms", "--dead-timeout", "30s", "--reconnect", "3"},
+			stdin, stdout, stderr)
+	}()
+
+	waitFor(t, 5*time.Second, "session 1 active", func() bool { return srv.ready.Load() >= 1 })
+	srv.end <- "truncate"
+	waitFor(t, 10*time.Second, "session 2 established on the same identity", func() bool {
+		return strings.Contains(stderr.String(), "reconnect ok attempt=1/3 session=") &&
+			srv.ready.Load() >= 2
+	})
+
+	_ = stdinW.Close()
+	waitFor(t, 5*time.Second, "the server saw the client's stream end at EOF", func() bool {
+		return srv.upEOF.Load() >= 1
+	})
+	srv.end <- "eof"
+
+	var exit error
+	select {
+	case exit = <-done:
+	case <-time.After(8 * time.Second):
+		t.Fatalf("dial never exited; log:\n%s", stderr.String())
+	}
+	if exit != nil {
+		t.Fatalf("exit = %v, want 0 (same identity reconnects and ends clean)\n%s", exit, stderr.String())
+	}
+	log := stderr.String()
+	if strings.Contains(log, "server identity changed between sessions") {
+		t.Errorf("the drift bound fired on an unchanged identity:\n%s", log)
+	}
+	if got := strings.Count(log, "server identity=unpinned fingerprint="+sk.fingerprint); got != 2 {
+		t.Errorf("identity lines for %s = %d, want exactly 2 (both sessions):\n%s", sk.fingerprint, got, log)
+	}
+}
+
+// countingTransport records force-closes and lets the test observe them.
+type countingTransport struct {
+	closes chan struct{}
+}
+
+func (c *countingTransport) CloseTransport() error {
+	select {
+	case c.closes <- struct{}{}:
+	default:
+	}
+	return nil
+}
+
+// TestTransportWatchersRetireWithSessions pins the watcher fix directly: a
+// reconnect loop's process context is cancelled only when the process ends, so
+// a force-close watcher that watches only ctx is one leaked goroutine per
+// attempt, unbounded by the --reconnect budget. closeTransportOnContext binds
+// the watcher to the session instead: after every session's stop has run, the
+// watcher goroutines are gone even though ctx was never cancelled. Restoring
+// the old bare `go func(){ <-ctx.Done(); close() }()` reddens this test.
+func TestTransportWatchersRetireWithSessions(t *testing.T) {
+	const sessions = 50
+	ctx := context.Background() // never cancelled: the reconnect loop's reality
+
+	before := runtime.NumGoroutine()
+	stops := make([]func(), 0, sessions)
+	for i := 0; i < sessions; i++ {
+		tr := &countingTransport{closes: make(chan struct{}, 1)}
+		stops = append(stops, closeTransportOnContext(ctx, tr))
+	}
+	for _, stop := range stops {
+		stop()
+	}
+	// Give the scheduler a moment, then require the count back at baseline.
+	// The bound is generous on purpose: unrelated runtime goroutines may come
+	// and go, but 50 parked watchers never leave on their own.
+	waitFor(t, 5*time.Second, "all 50 watchers to retire", func() bool {
+		return runtime.NumGoroutine() <= before+sessions/5
+	})
+
+	// The cancellation half still works: a watcher armed on a live ctx closes
+	// the transport when ctx ends, and a stop() before cancellation means the
+	// session's own teardown owns the close (no stray force-close).
+	tr := &countingTransport{closes: make(chan struct{}, 1)}
+	stop := closeTransportOnContext(ctx, tr)
+	stop()
+	cctx, ccancel := context.WithCancel(context.Background())
+	stop2 := closeTransportOnContext(cctx, tr)
+	ccancel()
+	select {
+	case <-tr.closes:
+	case <-time.After(2 * time.Second):
+		t.Fatal("cancellation did not force-close the transport")
+	}
+	stop2()
+	// Already stopped + already cancelled: the close runs eagerly.
+	tr3 := &countingTransport{closes: make(chan struct{}, 1)}
+	dctx, dcancel := context.WithCancel(context.Background())
+	dcancel()
+	_ = closeTransportOnContext(dctx, tr3)
+	select {
+	case <-tr3.closes:
+	case <-time.After(time.Second):
+		t.Fatal("a pre-cancelled ctx must close the transport before returning")
+	}
+}
 
 // reconnect_test.go pins the reconnect engine and policy surface: the attempt
 // schedule (exponential, capped at 30 s, fully jittered from crypto/rand) and

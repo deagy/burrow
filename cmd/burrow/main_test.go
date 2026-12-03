@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
@@ -13,6 +14,10 @@ import (
 	"flag"
 	"fmt"
 	"github.com/deagy/burrow/internal/runner"
+	"github.com/deagy/burrow/pkg/auth"
+	"github.com/deagy/burrow/pkg/packet"
+	"github.com/deagy/burrow/pkg/seedlayer"
+	"github.com/deagy/burrow/pkg/tunnel"
 	"io"
 	"net"
 	"net/http"
@@ -26,11 +31,6 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
-
-	"github.com/deagy/burrow/pkg/auth"
-	"github.com/deagy/burrow/pkg/packet"
-	"github.com/deagy/burrow/pkg/seedlayer"
-	"github.com/deagy/burrow/pkg/tunnel"
 )
 
 func itoa(n int) string {
@@ -4729,5 +4729,2420 @@ func TestConfLoadRejectsOutOfSetPolicy(t *testing.T) {
 	}
 	if _, err := LoadServerConf(daemonConf); err == nil || !strings.Contains(err.Error(), "plain|otp|aesgcm") {
 		t.Errorf("daemon conf with aesgmc policy: err = %v, want a plain|otp|aesgcm refusal", err)
+	}
+}
+
+// exitclasses_test.go holds the exit-code contract: the table test mapping
+// each client session-end class to its exit outcome, and the end-to-end proof
+// on the conf-path (up) client that each class exits as documented in
+// USAGE.md "Key rotation and liveness": clean ⇒ 0, lifecycle-cancelled ⇒
+// non-zero naming the reason, transport truncation ⇒ non-zero with
+// state=truncated.
+
+// exitClassServer is the end-class trigger: it completes auth and the
+// tunnel handshake, sends the netinfo record, then holds the session silent
+// (burrow-layer dead, TCP alive) until the test names the end mode.
+func exitClassServer(t *testing.T, ctx context.Context, addr, clientsPath string, sk testServerKey, endCmd <-chan string) {
+	t.Helper()
+	keyRing, err := auth.LoadKeyRing(clientsPath)
+	if err != nil {
+		t.Fatalf("load key ring: %v", err)
+	}
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	go func() {
+		<-ctx.Done()
+		_ = ln.Close()
+	}()
+	go func() {
+		nc, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		sess, err := auth.ServerEstablish(ctx, nc, auth.ServerConfig{KeyRing: keyRing, Timeout: 5 * time.Second, ServerPrivateKeySeed: sk.seed, Plane: "packet"})
+		if err != nil {
+			return
+		}
+		c, err := tunnel.NewConnWithPolicy(nc, tunnel.NewPolicy(), "aesgcm", sess.Seed, false)
+		auth.Zeroize(sess)
+		if err != nil {
+			return
+		}
+		if err := c.Handshake(); err != nil {
+			return
+		}
+		c.SetSeed(nil)
+		if err := runner.WriteNetinfoRecord(c, netip.MustParseAddr("10.77.0.2"), netip.Addr{}, 0, 0, 1420); err != nil {
+			return
+		}
+		select {
+		case <-ctx.Done():
+			_ = c.Close()
+		case mode := <-endCmd:
+			switch mode {
+			case "eof": // authenticated EOF frame; the socket stays open
+				_ = c.CloseWrite()
+				<-ctx.Done()
+				_ = c.Close()
+			case "truncate": // raw socket death, no EOF frame
+				_ = nc.Close()
+			}
+		}
+	}()
+}
+
+// TestUpClientExitClasses drives the conf-path up client through each end
+// class and asserts the exit outcome and its log vocabulary. The expectations
+// are exact: wantExit is the whole exit-error string, wantExitPrefix is the
+// classifier's own wording up to its terminating colon-space (the cause tail
+// behind it is the real end chain, not this contract's text), and wantLine is
+// a whole log line. A state or reason token that grows a suffix reddens the
+// row — the substring form did not.
+func TestUpClientExitClasses(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		end            string // "eof" | "truncate" | "" (keep silent)
+		cancel         bool
+		wantNil        bool
+		wantExit       string // exact full exit error
+		wantExitPrefix string // exact classifier wording, terminator included
+		wantLine       string // exact log line
+	}{
+		{name: "clean", end: "eof", wantNil: true},
+		{name: "truncated", end: "truncate", wantExitPrefix: "burrow: session ended state=truncated: ", wantLine: "client=alice state=truncated"},
+		{name: "liveness-timeout", wantExit: "burrow: session ended by client lifecycle: liveness-timeout", wantLine: "client=alice state=liveness-timeout"},
+		{name: "signal stop", cancel: true, wantNil: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			alice := makeTestIdentity(t, dir, "alice")
+			clients := filepath.Join(dir, "clients.json")
+			writeTunClients(t, clients, []testIdentity{alice}, []string{"10.77.0.2"})
+			sk := makeTestServerKey(t, dir)
+			srv, cli := newFakeTun("srv0"), newFakeTun("cli0")
+			installFakeTuns(t, srv, cli)
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			addr := reserveAddr(t, lifecyclePortBase)
+			endCmd := make(chan string, 1)
+			exitClassServer(t, ctx, addr, clients, sk, endCmd)
+
+			confPath := writeUpClientConf(t, dir, addr, alice.seedPath, sk.pubPath, "AllowedIPs = 10.77.0.0/24")
+			cc, err := LoadClientConf(confPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cc.Life = &lifecycleFlags{Keepalive: 60 * time.Millisecond, KeepaliveSet: true, DeadTimeout: 200 * time.Millisecond, DeadSet: true}
+			rec := newRecorderRunner(io.Discard)
+			op := &tunOpener{dev: openTunFake(t, "cli0")}
+			stderr := &safeBuffer{}
+			done, clientCancel := runUpClientAsync(ctx, cc, stderr, rec, op)
+			defer clientCancel()
+			waitFor(t, 5*time.Second, "netinfo (session established)", func() bool {
+				return strings.Contains(stderr.String(), "netinfo client=alice")
+			})
+			switch tc.end {
+			case "eof":
+				endCmd <- "eof"
+			case "truncate":
+				endCmd <- "truncate"
+			}
+			if tc.cancel {
+				clientCancel()
+			}
+
+			var exit error
+			select {
+			case exit = <-done:
+			case <-time.After(8 * time.Second):
+				t.Fatalf("client never exited; log:\n%s", stderr.String())
+			}
+			combined := stderr.String() + "\n" + errString(exit)
+			if tc.wantNil {
+				if exit != nil {
+					t.Fatalf("exit = %v, want 0\n%s", exit, stderr.String())
+				}
+				return
+			}
+			if exit == nil {
+				t.Fatalf("exit = 0, want non-zero %q\n%s", tc.wantExit+tc.wantExitPrefix, stderr.String())
+			}
+			if tc.wantExit != "" && errString(exit) != tc.wantExit {
+				t.Errorf("exit error = %q, want exactly %q", errString(exit), tc.wantExit)
+			}
+			if tc.wantExitPrefix != "" && !strings.HasPrefix(errString(exit), tc.wantExitPrefix) {
+				t.Errorf("exit error = %q, want the exact class wording %q", errString(exit), tc.wantExitPrefix)
+			}
+			if tc.wantLine != "" && !hasExactLine(combined, tc.wantLine) {
+				t.Errorf("no log line equals %q:\n%s", tc.wantLine, combined)
+			}
+		})
+	}
+}
+
+func errString(err error) string {
+	if err == nil {
+		return ""
+	}
+	return err.Error()
+}
+
+// hasExactLine reports whether log carries a line equal to want — whole-line
+// matching, so a state token padded on either side does not satisfy it.
+func hasExactLine(log, want string) bool {
+	for _, line := range strings.Split(log, "\n") {
+		if line == want {
+			return true
+		}
+	}
+	return false
+}
+
+// stdioExitServer is the stdio twin of exitClassServer: it authenticates one
+// client on the stdio plane (no network-info record), completes the tunnel
+// handshake, then holds the session silent (burrow layer dead, TCP alive)
+// until the test names the end mode.
+func stdioExitServer(t *testing.T, ctx context.Context, addr, clientsPath string, sk testServerKey, endCmd <-chan string) {
+	t.Helper()
+	keyRing, err := auth.LoadKeyRing(clientsPath)
+	if err != nil {
+		t.Fatalf("load key ring: %v", err)
+	}
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	go func() {
+		<-ctx.Done()
+		_ = ln.Close()
+	}()
+	go func() {
+		nc, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		sess, err := auth.ServerEstablish(ctx, nc, auth.ServerConfig{
+			KeyRing: keyRing, Timeout: 5 * time.Second, ServerPrivateKeySeed: sk.seed, Plane: "",
+		})
+		if err != nil {
+			return
+		}
+		c, err := tunnel.NewConnWithPolicy(nc, tunnel.NewPolicy(), "aesgcm", sess.Seed, false)
+		auth.Zeroize(sess)
+		if err != nil {
+			return
+		}
+		if err := c.Handshake(); err != nil {
+			return
+		}
+		c.SetSeed(nil)
+		select {
+		case <-ctx.Done():
+			_ = c.Close()
+		case mode := <-endCmd:
+			switch mode {
+			case "eof": // authenticated EOF frame; the socket stays open
+				_ = c.CloseWrite()
+				<-ctx.Done()
+				_ = c.Close()
+			case "truncate": // raw socket death, no EOF frame
+				_ = nc.Close()
+			}
+		}
+	}()
+}
+
+// TestStdioDialExitClasses drives the authenticated stdio `dial` through each
+// end class and asserts its exit outcome and log vocabulary. Expectations are
+// exact (whole exit string where the classifier composes it whole, the exact
+// class wording plus the exact state line where the cause tail rides behind
+// it).
+func TestStdioDialExitClasses(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		end            string // "eof" | "truncate" | "" (keep the peer silent)
+		lifecycle      bool   // drive a real liveness timeout instead of a signal
+		observeEnd     bool   // gate on the reported end instead of sleeping
+		wantNil        bool
+		wantExit       string // exact full exit error
+		wantExitPrefix string // exact classifier wording, terminator included
+		wantLine       string // exact log line
+	}{
+		{name: "truncated then signal stop", end: "truncate", wantExitPrefix: "burrow: session ended state=truncated: ", wantLine: "client=alice state=truncated"},
+		// The sleep above is a mitigation, not a
+		// gate — "the truncation already happened" rests on a timer. This
+		// subtest removes every timing assumption: the peer transport dies
+		// and the LOCAL INPUT ends (pipe close) instead of a signal, so by
+		// the time the run can retire at all, both facts are certain — and
+		// the pinned classifier (an end that happened wins over
+		// the local retirement) must name state=truncated. Exit 0 here can
+		// only mean the classifier lost, never that the timer lost.
+		{name: "truncated, local input ends (no signal)", end: "truncate", observeEnd: true, wantExitPrefix: "burrow: session ended state=truncated: ", wantLine: "client=alice state=truncated"},
+		{name: "clean peer EOF frame", end: "eof", wantNil: true},
+		{name: "clean signal stop", wantNil: true},
+		{name: "liveness timeout", lifecycle: true, wantExit: "burrow: session ended by client lifecycle: liveness-timeout", wantLine: "client=alice state=liveness-timeout"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			alice := makeTestIdentity(t, dir, "alice")
+			clients := filepath.Join(dir, "clients.json")
+			writeClientsFile(t, clients, alice)
+			sk := makeTestServerKey(t, dir)
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			addr := reserveAddr(t, handshakeStdioPortBase)
+			endCmd := make(chan string, 1)
+			stdioExitServer(t, ctx, addr, clients, sk, endCmd)
+
+			args := []string{"dial", "--addr", addr, "--net", "tcp",
+				"--client-id", "alice", "--identity-file", alice.seedPath, "--insecure-unpinned"}
+			if tc.lifecycle {
+				// The peer answers nothing, so the liveness clock — not the
+				// signal — ends the session.
+				args = append(args, "--keepalive", "60ms", "--dead-timeout", "200ms")
+			}
+			stderr := &safeBuffer{}
+			done := make(chan error, 1)
+			stdin := daemonStdin(ctx)
+			var stdinEOF *io.PipeWriter
+			if tc.observeEnd {
+				// Controllable local input — closing it retires the
+				// process in place of a signal, with no timer involved.
+				var pr *io.PipeReader
+				pr, stdinEOF = io.Pipe()
+				stdin = pr
+			}
+			go func() {
+				// stdin blocks until ctx ends (or, in the observed case,
+				// until the test closes the pipe), so the forwarder is still
+				// open when the end happens: exactly the shape that used to
+				// exit 0.
+				done <- runContext(ctx, args, stdin, io.Discard, stderr)
+			}()
+			waitFor(t, 5*time.Second, "the dial line", func() bool {
+				return strings.Contains(stderr.String(), "dialing "+addr+" [tcp] policy=aesgcm auth=mlkem-1024 client=alice\n")
+			})
+
+			if tc.end != "" {
+				endCmd <- tc.end
+				if tc.observeEnd {
+					// No timer and no signal: the transport dies AND the local
+					// input ends, each a definite fact (kernel-visible socket
+					// death; pipe EOF). Whichever the process notices first,
+					// both ends are certainly ended by the time it can run its
+					// classifier at all, and the pinned priority
+					// makes it name the truncation — exit 0 here is a real
+					// bug, not a timing accident, so the strongest assertion
+					// in this file no longer rests on a sleep.
+					_ = stdinEOF.Close()
+				} else {
+					// Let the client observe the transport end before the signal
+					// lands: an end that already happened must survive the cancel.
+					time.Sleep(300 * time.Millisecond)
+				}
+			}
+			if tc.lifecycle {
+				waitFor(t, 5*time.Second, "the liveness state line", func() bool {
+					return strings.Contains(stderr.String(), "client=alice state=liveness-timeout\n")
+				})
+			}
+			if !tc.observeEnd {
+				cancel()
+			}
+
+			var exit error
+			select {
+			case exit = <-done:
+			case <-time.After(8 * time.Second):
+				t.Fatalf("dial never exited; log:\n%s", stderr.String())
+			}
+
+			if tc.wantNil {
+				if exit != nil {
+					t.Fatalf("dial exit = %v (exit code %d), want 0\n%s", exit, exitCode(exit), stderr.String())
+				}
+				if s := stderr.String(); strings.Contains(s, "state=") {
+					t.Errorf("a clean end logged a state line: %q", s)
+				}
+				return
+			}
+			if exit == nil {
+				t.Fatalf("dial exit = 0, want non-zero %q\n%s", tc.wantExit+tc.wantExitPrefix, stderr.String())
+			}
+			if exitCode(exit) == 0 {
+				t.Fatalf("exitCode(%v) = 0, want non-zero", exit)
+			}
+			if tc.wantExit != "" && errString(exit) != tc.wantExit {
+				t.Errorf("dial exit = %q, want exactly %q", errString(exit), tc.wantExit)
+			}
+			if tc.wantExitPrefix != "" && !strings.HasPrefix(errString(exit), tc.wantExitPrefix) {
+				t.Errorf("dial exit = %q, want the exact class wording %q", errString(exit), tc.wantExitPrefix)
+			}
+			if tc.wantLine != "" && !hasExactLine(stderr.String(), tc.wantLine) {
+				t.Errorf("no log line equals %q:\n%s", tc.wantLine, stderr.String())
+			}
+			if tc.end == "truncate" {
+				// The truncation class carries its own state line (the field
+				// vocabulary), naming the authenticated identity.
+				if !errors.Is(exit, tunnel.ErrTruncated) {
+					t.Errorf("dial exit = %v, want it to wrap tunnel.ErrTruncated", exit)
+				}
+			}
+		})
+	}
+}
+
+// TestStdioServeTruncationSurvivesCancel covers the other one-shot side named
+// here: a legacy (shared-seed, unauthenticated) `serve` whose peer's raw
+// transport dies after its own side of the session has verifiably ended exits
+// non-zero for the truncation. With no client identity the session carries no
+// standalone `client=` state line — its exit error is the report.
+//
+// The sequencing that used to rest on two sleeps is now gated on
+// observations. The local input is a controllable pipe: closing it makes the
+// serve side's forwarder half-close the tunnel, and the EOF frame that
+// half-close sends surfaces at the test's own peer reader — proof, not a
+// timer, that the serve side finished its handshake and is inside the copy
+// loop. Only then is the raw transport killed: the copy loop is provably
+// parked on a read when the FIN lands, so the end it records is the
+// truncation. No signal is involved; by the time the session can retire at
+// all, both facts are certain, and a clean exit can only mean the classifier
+// lost, never that a timer lost.
+func TestStdioServeTruncationSurvivesCancel(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	addr := reserveAddr(t, handshakeStdioPortBase)
+
+	stdinPipe, stdinWrite := io.Pipe()
+	stderr := &safeBuffer{}
+	done := make(chan error, 1)
+	go func() {
+		done <- runContext(ctx, []string{"serve", "--addr", addr, "--net", "tcp", "--policy", "plain"},
+			stdinPipe, io.Discard, stderr)
+	}()
+
+	// The peer handshakes over a raw connection the test can kill outright,
+	// so the session ends with no EOF frame. tunnel.ListenContext returns once
+	// a connection is accepted, so the peer has to connect before the serve
+	// side logs or handshakes; the dial retries while the listener binds.
+	var nc net.Conn
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		var derr error
+		nc, derr = net.Dial("tcp", addr)
+		if derr == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("dial the serve side: %v", derr)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	c, err := tunnel.NewConnWithPolicy(nc, tunnel.NewPolicy(), "plain", nil, true)
+	if err != nil {
+		t.Fatalf("build the client conn: %v", err)
+	}
+	if err := c.Handshake(); err != nil {
+		t.Fatalf("client handshake: %v", err)
+	}
+	waitFor(t, 5*time.Second, "the serving line", func() bool {
+		return strings.Contains(stderr.String(), "serving on "+addr+" [tcp] policy=plain\n")
+	})
+
+	// End the local input, then gate on its consequence: the forwarder's
+	// half-close puts an EOF frame on the wire, and the peer reader sees it
+	// as io.EOF. That byte-level observation is what the 200 ms settle sleep
+	// only hoped for.
+	if err := stdinWrite.Close(); err != nil {
+		t.Fatalf("end the local input: %v", err)
+	}
+	if err := nc.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatalf("set peer read deadline: %v", err)
+	}
+	buf := make([]byte, 1)
+	if _, err := c.Read(buf); err != io.EOF {
+		t.Fatalf("peer read after the local input ended = %v, want io.EOF from the half-close frame", err)
+	}
+	if err := nc.SetReadDeadline(time.Time{}); err != nil {
+		t.Fatalf("clear peer read deadline: %v", err)
+	}
+
+	// Now the copy loop is provably parked on the read direction; killing the
+	// transport under it ends the session mid-frame.
+	if err := nc.Close(); err != nil {
+		t.Fatalf("kill the peer transport: %v", err)
+	}
+
+	var exit error
+	select {
+	case exit = <-done:
+	case <-time.After(8 * time.Second):
+		t.Fatalf("serve never exited; log:\n%s", stderr.String())
+	}
+	if exit == nil {
+		t.Fatalf("serve exit = 0, want non-zero naming state=truncated\n%s", stderr.String())
+	}
+	if got := errString(exit); !strings.HasPrefix(got, "burrow: session ended state=truncated: ") {
+		t.Errorf("serve exit = %q, want the exact truncation class wording", got)
+	}
+	if !errors.Is(exit, tunnel.ErrTruncated) {
+		t.Errorf("serve exit = %v, want it to wrap tunnel.ErrTruncated", exit)
+	}
+	if s := stderr.String(); strings.Contains(s, "client=") {
+		t.Errorf("an unauthenticated session logged a client state line: %q", s)
+	}
+}
+
+// TestStdioDialLifecycleFailureAfterPeerHalfClose is the late-lifecycle-reason proof. The peer
+// half-closes first — an authenticated EOF frame, socket left open — so the
+// client's copy direction is finished while its own stdin is still open. The
+// failure that ends the session is recorded later, while completion is still
+// waiting on that forwarder.
+//
+// That ordering is the whole finding: the lifecycle reason used to be evaluated
+// as a call argument before completion waited, so it was still empty here. The
+// client logged client=alice state=liveness-timeout and exited 0, and
+// Restart=on-failure-style supervision left the client down with no failure to
+// react to. The reason is now read at the terminal decision, so this session
+// exits non-zero naming the same reason it logged. No signal is involved: the
+// liveness clock is the only thing that can end it.
+func TestStdioDialLifecycleFailureAfterPeerHalfClose(t *testing.T) {
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	clients := filepath.Join(dir, "clients.json")
+	writeClientsFile(t, clients, alice)
+	sk := makeTestServerKey(t, dir)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	addr := reserveAddr(t, handshakeStdioPortBase)
+	endCmd := make(chan string, 1)
+	stdioExitServer(t, ctx, addr, clients, sk, endCmd)
+
+	args := []string{"dial", "--addr", addr, "--net", "tcp",
+		"--client-id", "alice", "--identity-file", alice.seedPath, "--insecure-unpinned",
+		"--keepalive", "60ms", "--dead-timeout", "500ms"}
+	stderr := &safeBuffer{}
+	done := make(chan error, 1)
+	go func() {
+		// stdin never ends, so the forwarder is still open when the lifecycle
+		// failure lands: the exact shape the early reason read hid.
+		done <- runContext(ctx, args, blockingReader{done: make(chan struct{})}, io.Discard, stderr)
+	}()
+	waitFor(t, 5*time.Second, "the dial line", func() bool {
+		return strings.Contains(stderr.String(), "dialing "+addr+" [tcp] policy=aesgcm auth=mlkem-1024 client=alice\n")
+	})
+	// Observation gate: the peer ends the read direction first, long before the
+	// 500 ms liveness bound can matter (loopback lands in ~1 ms).
+	endCmd <- "eof"
+
+	waitFor(t, 5*time.Second, "the liveness state line", func() bool {
+		return strings.Contains(stderr.String(), "client=alice state=liveness-timeout\n")
+	})
+
+	var exit error
+	select {
+	case exit = <-done:
+	case <-time.After(8 * time.Second):
+		t.Fatalf("dial never exited; log:\n%s", stderr.String())
+	}
+	if exit == nil {
+		t.Fatalf("dial exit = 0 with a lifecycle failure recorded during the completion wait, want exit 1 naming liveness-timeout\n%s", stderr.String())
+	}
+	if code := exitCode(exit); code == 0 {
+		t.Fatalf("exitCode(%v) = 0, want 1", exit)
+	}
+	if got := errString(exit); got != "burrow: session ended by client lifecycle: liveness-timeout" {
+		t.Errorf("dial exit = %q, want exactly the liveness-timeout lifecycle text", got)
+	}
+	// The half-close itself was clean, so the truthful end is the lifecycle
+	// failure alone: no truncation line, and no other state reported.
+	for _, line := range strings.Split(stderr.String(), "\n") {
+		if strings.Contains(line, "state=") && !strings.Contains(line, "state=liveness-timeout") {
+			t.Errorf("session reported a state beside liveness-timeout: %q\nfull log:\n%s", line, stderr.String())
+		}
+	}
+}
+
+// version_test.go pins the build identity: `burrow --version` prints the
+// stamp, and the two daemon startup lines carry it appended at line END — the
+// sanctioned append — so every byte of the documented prefix stays exactly as
+// pinned elsewhere in the suite.
+
+// withStamp sets the link-time build identity for one test and restores the
+// process values afterwards. The stamp is what -ldflags writes into
+// main.version / main.commit; a test sets the same variables directly so the
+// rendering is pinned without a stamped test binary.
+func withStamp(t *testing.T, v, c string) {
+	t.Helper()
+	oldVersion, oldCommit := version, commit
+	t.Cleanup(func() {
+		version, commit = oldVersion, oldCommit
+		runner.SetBuildIdentity(oldVersion, oldCommit)
+	})
+	version, commit = v, c
+	runner.SetBuildIdentity(v, c)
+}
+
+// TestVersionFlagPrintsStamp pins the whole --version line, commit included.
+// --version goes to stdout, never stderr: a redirect must capture it.
+func TestVersionFlagPrintsStamp(t *testing.T) {
+	withStamp(t, "9.9.9-test", "deadbee")
+
+	stdout := &safeBuffer{}
+	stderr := &safeBuffer{}
+	if err := runContext(context.Background(), []string{"--version"},
+		strings.NewReader(""), stdout, stderr); err != nil {
+		t.Fatalf("--version returned %v, want success", err)
+	}
+	if got, want := stdout.String(), "burrow version 9.9.9-test (commit deadbee)\n"; got != want {
+		t.Fatalf("--version stdout = %q, want %q", got, want)
+	}
+	if got := stderr.String(); got != "" {
+		t.Fatalf("--version wrote to stderr: %q", got)
+	}
+}
+
+// TestVersionFlagOmitsAbsentCommit pins the unstamped half: a build that
+// cannot name its commit says version only, with no empty commit= remainder.
+func TestVersionFlagOmitsAbsentCommit(t *testing.T) {
+	withStamp(t, "9.9.9-test", "")
+
+	stdout := &safeBuffer{}
+	stderr := &safeBuffer{}
+	if err := runContext(context.Background(), []string{"--version"},
+		strings.NewReader(""), stdout, stderr); err != nil {
+		t.Fatalf("--version returned %v, want success", err)
+	}
+	if got, want := stdout.String(), "burrow version 9.9.9-test\n"; got != want {
+		t.Fatalf("--version stdout = %q, want %q", got, want)
+	}
+	if got := stderr.String(); got != "" {
+		t.Fatalf("--version wrote to stderr: %q", got)
+	}
+}
+
+// TestDaemonServingLinesCarryStampAtLineEnd pins both startup lines byte for
+// byte with the stamp at the very end of the line: the documented prefix —
+// address, transport, policy, max_clients, handshake=v2 — is unchanged, and
+// removing the append (or moving it before handshake=v2) reddens this test.
+func TestDaemonServingLinesCarryStampAtLineEnd(t *testing.T) {
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	clients := filepath.Join(dir, "clients.json")
+	writeClientsFile(t, clients, alice)
+	sk := makeTestServerKey(t, dir)
+	withStamp(t, "9.9.9-test", "deadbee")
+
+	stamp := " version=9.9.9-test commit=deadbee"
+
+	t.Run("single address", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		addr := reserveAddr(t, opsIdentityPortBase)
+		stderr := &safeBuffer{}
+		done := make(chan error, 1)
+		go func() {
+			done <- runContext(ctx, []string{"serve", "--daemon", "--addr", addr,
+				"--client-key-file", clients, "--server-key-file", sk.seedPath},
+				daemonStdin(ctx), &safeBuffer{}, stderr)
+		}()
+		waitFor(t, 5*time.Second, "the daemon serving line", func() bool {
+			return strings.Contains(stderr.String(), "daemon serving on")
+		})
+		cancel()
+		if err := waitDaemonExit(t, done); err != nil {
+			t.Fatalf("daemon exit: %v", err)
+		}
+		want := "daemon serving on " + addr + " [tcp] policy=aesgcm max_clients=64 handshake=v2" + stamp
+		assertLineEndsWith(t, stderr.String(), want)
+	})
+
+	t.Run("port pool", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		addr := reserveAddr(t, opsIdentityPortBase)
+		_, port, err := net.SplitHostPort(addr)
+		if err != nil {
+			t.Fatalf("split %s: %v", addr, err)
+		}
+		stderr := &safeBuffer{}
+		done := make(chan error, 1)
+		go func() {
+			done <- runContext(ctx, []string{"serve", "--daemon", "--ports", port,
+				"--host", "127.0.0.1", "--client-key-file", clients, "--server-key-file", sk.seedPath},
+				daemonStdin(ctx), &safeBuffer{}, stderr)
+		}()
+		waitFor(t, 5*time.Second, "the daemon serving line", func() bool {
+			return strings.Contains(stderr.String(), "daemon serving pool")
+		})
+		cancel()
+		if err := waitDaemonExit(t, done); err != nil {
+			t.Fatalf("daemon exit: %v", err)
+		}
+		want := "daemon serving pool 127.0.0.1:" + port + " [tcp] policy=aesgcm max_clients=64 handshake=v2" + stamp
+		assertLineEndsWith(t, stderr.String(), want)
+	})
+}
+
+// assertLineEndsWith requires exactly one line equal to want: the prefix must
+// be the documented line and the stamp must be the last thing on it.
+func assertLineEndsWith(t *testing.T, out, want string) {
+	t.Helper()
+	for _, line := range strings.Split(out, "\n") {
+		if line == want {
+			return
+		}
+	}
+	t.Fatalf("no line equal to %q in output:\n%s", want, out)
+}
+
+// TestUpServingLineCarriesStampAtLineEnd pins the conf-path (upServer) serving
+// line carrying the stamp appended at line END — the flag path is covered by
+// TestDaemonServingLinesCarryStampAtLineEnd. Mutation: remove buildStampSuffix()
+// from the upServer logf in up.go and this reddens.
+func TestUpServingLineCarriesStampAtLineEnd(t *testing.T) {
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	clients := filepath.Join(dir, "clients.json")
+	writeTunClients(t, clients, []testIdentity{alice}, []string{"10.77.0.2"})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	addr := reserveAddr(t, ifaceConfigPortBase)
+	sk := makeTestServerKey(t, dir)
+	confPath := writeUpServerConf(t, dir, addr, clients, sk.seedPath)
+	sc, err := LoadServerConf(confPath)
+	if err != nil {
+		t.Fatalf("load server conf: %v", err)
+	}
+
+	withStamp(t, "9.9.9-test", "deadbee")
+
+	rec := newRecorderRunner(io.Discard)
+	op := &tunOpener{dev: newFakeTun("srv0")}
+	stderr := &safeBuffer{}
+	done := make(chan error, 1)
+	go func() {
+		done <- upServer(ctx, strings.NewReader(""), sc, io.Discard, stderr, rec, op.open, false)
+	}()
+	waitFor(t, 5*time.Second, "the daemon serving line", func() bool {
+		return strings.Contains(stderr.String(), "daemon serving on")
+	})
+	cancel()
+	if err := waitDaemonExit(t, done); err != nil {
+		t.Fatalf("upServer exit: %v", err)
+	}
+	want := "daemon serving on " + addr + " [tcp] policy=aesgcm max_clients=64 handshake=v2" + " version=9.9.9-test commit=deadbee"
+	assertLineEndsWith(t, stderr.String(), want)
+}
+
+// TestFlagGateRejectsRootPersistentFlagsOnConfDrivenCommands pins the
+// PersistentPreRunE gate: up/down must refuse root persistent tunnel flags.
+// Mutation: remove the PersistentPreRunE wiring in newRootCommand and this
+// reddens (the command would reach its post-preRun path instead of erroring).
+func TestFlagGateRejectsRootPersistentFlagsOnConfDrivenCommands(t *testing.T) {
+	// up accepts --evidence-file (a root persistent flag); the gate must
+	// refuse it before any conf is read.
+	err := runContext(context.Background(), []string{"up", "--evidence-file", "/tmp/nope.ev", "conf.txt"},
+		strings.NewReader(""), &safeBuffer{}, &safeBuffer{})
+	if err == nil {
+		t.Fatal("up accepted --evidence-file; want a refusal")
+	}
+	if !strings.Contains(err.Error(), "--evidence-file") {
+		t.Fatalf("error = %q, want a message naming --evidence-file", err.Error())
+	}
+	if !strings.Contains(err.Error(), "conf file") {
+		t.Fatalf("error = %q, want a pointer to the conf equivalent", err.Error())
+	}
+
+	// The `down` twin: the same gate fires on the teardown command, naming
+	// the flag and pointing at the conf equivalent.
+	err = runContext(context.Background(), []string{"down", "--evidence-file", "/tmp/nope.ev", "conf.txt"},
+		strings.NewReader(""), &safeBuffer{}, &safeBuffer{})
+	if err == nil {
+		t.Fatal("down accepted --evidence-file; want a refusal")
+	}
+	if !strings.Contains(err.Error(), "--evidence-file") {
+		t.Fatalf("error = %q, want a message naming --evidence-file", err.Error())
+	}
+	if !strings.Contains(err.Error(), "conf file") {
+		t.Fatalf("error = %q, want a pointer to the conf equivalent", err.Error())
+	}
+}
+
+// TestFlagGateRejectsRootPersistentFlagsOnNonTunnelCommands pins the gate on
+// status/keygen/server-keygen/identity-keygen. Mutation: remove the gate and
+// these commands would proceed with inert flags.
+func TestFlagGateRejectsRootPersistentFlagsOnNonTunnelCommands(t *testing.T) {
+	for _, cmd := range []string{"status", "identity-keygen", "server-keygen", "keygen"} {
+		args := []string{cmd, "--policy", "aesgcm", "--seed-file", "/tmp/nope"}
+		if cmd == "status" {
+			args = append(args, "/tmp/status.sock")
+		}
+		err := runContext(context.Background(), args,
+			strings.NewReader(""), &safeBuffer{}, &safeBuffer{})
+		if err == nil {
+			t.Errorf("%s accepted inert root flags; want a refusal", cmd)
+			continue
+		}
+		if !strings.Contains(err.Error(), "--policy") || !strings.Contains(err.Error(), "--seed-file") {
+			t.Errorf("%s error = %q, want a message naming both flags", cmd, err.Error())
+		}
+	}
+}
+
+// policy_test.go pins the one-shot stdio default policy and its honest
+// companion warning: the default is aesgcm, an explicit otp on a static seed
+// says out loud that the seed file is single-use per pad, and silence is kept
+// everywhere the warning does not apply.
+
+// fullSeed is a 32-byte hex seed: long enough for the seed floor, so these
+// runs get past validation and reach the lines the test reads.
+const fullSeed = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+
+// runDialDead runs one stdio dial against a dead address and returns stderr.
+// The warnings print before the socket opens, so they are observable even
+// though the run ends in a connection error.
+func runDialDead(t *testing.T, args ...string) string {
+	t.Helper()
+	stderr := &safeBuffer{}
+	addr := reserveAddr(t, opsIdentityPortBase)
+	full := append([]string{"dial", "--addr", addr, "--net", "tcp"}, args...)
+	err := runContext(context.Background(), full, strings.NewReader(""), &safeBuffer{}, stderr)
+	if err == nil || !strings.Contains(err.Error(), "connection refused") {
+		t.Fatalf("dial %v: err = %v, want the dead-socket failure", args, err)
+	}
+	return stderr.String()
+}
+
+// runDialSilent runs one stdio dial against a listener that accepts and says
+// nothing: the per-session dialing line (which prints once the socket exists,
+// before the handshake) is observable, then the test cancels.
+func runDialSilent(t *testing.T, args ...string) string {
+	t.Helper()
+	addr := reserveAddr(t, opsIdentityPortBase)
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer func() { _ = ln.Close() }()
+	go func() {
+		for {
+			nc, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			_ = nc // held silently: the handshake never completes
+		}
+	}()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	stderr := &safeBuffer{}
+	done := make(chan error, 1)
+	go func() {
+		full := append([]string{"dial", "--addr", addr, "--net", "tcp"}, args...)
+		done <- runContext(ctx, full, strings.NewReader(""), &safeBuffer{}, stderr)
+	}()
+	waitFor(t, 5*time.Second, "the dialing line", func() bool {
+		return strings.Contains(stderr.String(), "dialing "+addr)
+	})
+	cancel()
+	<-done
+	return stderr.String()
+}
+
+// TestOneShotDefaultPolicyIsAesgcm pins the default itself: with no --policy,
+// the one-shot dial line carries policy=aesgcm, not the pre-change otp.
+func TestOneShotDefaultPolicyIsAesgcm(t *testing.T) {
+	log := runDialSilent(t, "--seed", fullSeed)
+	if !strings.Contains(log, "policy=aesgcm") {
+		t.Errorf("dial line does not show the aesgcm default:\n%s", log)
+	}
+	if strings.Contains(log, "policy=otp") {
+		t.Errorf("the one-shot default still names otp:\n%s", log)
+	}
+}
+
+// TestExplicitOtpWarnsSeedIsSingleUse pins the warning: an explicit
+// --policy otp on the one-shot path names the pad-reuse trap and the fix,
+// before the session runs, without changing the exit behavior.
+func TestExplicitOtpWarnsSeedIsSingleUse(t *testing.T) {
+	log := runDialDead(t, "--seed", fullSeed, "--policy", "otp")
+	for _, want := range []string{
+		"policy \"otp\" reuses the same keystream pad on every run against this seed",
+		"the seed file is single-use per pad",
+		"burrow seed-source",
+	} {
+		if !strings.Contains(log, want) {
+			t.Errorf("otp warning missing %q:\n%s", want, log)
+		}
+	}
+	// The warning lands before the socket opens: it is on the dead-socket
+	// run, which never reaches a dialing line.
+	if strings.Contains(log, "dialing ") {
+		t.Errorf("the warning must precede the connection attempt:\n%s", log)
+	}
+}
+
+// TestNoPolicyWarningWithoutExplicitOtp pins the quiet side: the default
+// (aesgcm) and an explicit aesgcm or plain run with no otp warning — the
+// warning targets exactly the pad-reuse choice, not the flag's presence.
+func TestNoPolicyWarningWithoutExplicitOtp(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		args []string
+	}{
+		{"default", nil},
+		{"explicit aesgcm", []string{"--policy", "aesgcm"}},
+		{"plain", []string{"--policy", "plain"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			args := append([]string{"--seed", fullSeed}, tc.args...)
+			log := runDialDead(t, args...)
+			if strings.Contains(log, "single-use per pad") {
+				t.Errorf("%s: unexpected otp warning:\n%s", tc.name, log)
+			}
+		})
+	}
+}
+
+// errPlaneBoom is the injected TUN read failure for the plane-watcher daemon tests.
+var errPlaneBoom = errors.New("tun device gone")
+
+// failReadTun is a TUN device whose every read fails: the server plane dies
+// the moment the packet server starts.
+type failReadTun struct {
+	name  string
+	err   error
+	once  sync.Once
+	clost chan struct{}
+}
+
+func (d *failReadTun) Name() string { return d.name }
+
+func (d *failReadTun) Read([]byte) (int, error) { return 0, d.err }
+
+func (d *failReadTun) Write(p []byte) (int, error) { return len(p), nil }
+
+func (d *failReadTun) Close() error {
+	d.once.Do(func() { close(d.clost) })
+	return nil
+}
+
+// installFailReadTun routes runner.OpenTun for the named device to the failing one.
+func installFailReadTun(t *testing.T, dev *failReadTun) {
+	t.Helper()
+	old := runner.OpenTun
+	runner.OpenTun = func(name string) (runner.TunDevice, error) {
+		if name == dev.name {
+			return dev, nil
+		}
+		return nil, fmt.Errorf("no fake device %q", name)
+	}
+	t.Cleanup(func() { runner.OpenTun = old })
+}
+
+// planePort carries the PID-derived start offset: the
+// 20800-20849 range is "not exclusive to this binary", so two concurrent
+// cmd/burrow test processes (a rooted -count=2 pass, a gate worktree, a
+// parallel CI job) must not both probe 20801 first and race to bind — the
+// bind-collision failure this pattern avoids. Same pattern as reserveCounter.
+var planePort = int32(os.Getpid() % 50)
+
+// planeAddr returns a free 127.0.0.1 address in the 20800-20849 range.
+func planeAddr(t *testing.T) string {
+	t.Helper()
+	for i := 0; i < 50; i++ {
+		port := 20800 + int(atomic.AddInt32(&planePort, 1)%50)
+		addr := fmt.Sprintf("127.0.0.1:%d", port)
+		ln, err := net.Listen("tcp", addr)
+		if err != nil {
+			continue
+		}
+		_ = ln.Close()
+		time.Sleep(20 * time.Millisecond)
+		return addr
+	}
+	t.Fatal("no free port in 20800-20849")
+	return ""
+}
+
+// TestPacketDaemonPlaneDeath is the plane-death daemon test: a server TUN that dies
+// outside teardown logs the plane-stopped line, still runs the pinned drain
+// sequence, and the daemon exits non-zero with the cause.
+func TestPacketDaemonPlaneDeath(t *testing.T) {
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	clients := filepath.Join(dir, "clients.json")
+	writeTunClients(t, clients, []testIdentity{alice}, []string{"10.77.0.2"})
+	installFailReadTun(t, &failReadTun{name: "srv0", err: errPlaneBoom, clost: make(chan struct{})})
+
+	addr := planeAddr(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	stderr := &safeBuffer{}
+	done := startPacketDaemon(t, ctx, addr, clients, nil, stderr)
+
+	// No signal: the daemon must take itself down.
+	err := waitDaemonExit(t, done)
+	if err == nil {
+		t.Fatal("daemon exited 0 after the server plane died, want non-zero with the cause")
+	}
+	if !strings.Contains(err.Error(), "server TUN plane stopped") {
+		t.Errorf("exit error = %v, want it to name the plane stop", err)
+	}
+	if !errors.Is(err, errPlaneBoom) || !strings.Contains(err.Error(), errPlaneBoom.Error()) {
+		t.Errorf("exit error = %v, want it to carry the cause %v", err, errPlaneBoom)
+	}
+
+	logged := stderr.String()
+	if got := strings.Count(logged, "state=server-plane-stopped err=tun device gone"); got != 1 {
+		t.Errorf("plane-stopped lines = %d, want exactly 1:\n%s", got, logged)
+	}
+	// The pinned drain sequence must still run to the end.
+	if !strings.Contains(logged, "state=draining") {
+		t.Errorf("drain sequence missing after plane death:\n%s", logged)
+	}
+}
+
+// TestPacketDaemonHealthyPlaneQuiet is the other half of that proof: a healthy
+// plane stopped by a signal stays silent about plane death and exits clean
+// with the pinned sequence.
+func TestPacketDaemonHealthyPlaneQuiet(t *testing.T) {
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	clients := filepath.Join(dir, "clients.json")
+	writeTunClients(t, clients, []testIdentity{alice}, []string{"10.77.0.2"})
+	srv := newFakeTun("srv0")
+	installFakeTuns(t, srv)
+
+	addr := planeAddr(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	stderr := &safeBuffer{}
+	done := startPacketDaemon(t, ctx, addr, clients, nil, stderr)
+	// Give the plane a moment to prove it is alive (no read failure).
+	time.Sleep(200 * time.Millisecond)
+	cancel()
+
+	if err := waitDaemonExit(t, done); err != nil {
+		t.Fatalf("healthy daemon exit = %v, want clean", err)
+	}
+	logged := stderr.String()
+	if strings.Contains(logged, "state=server-plane-stopped") {
+		t.Errorf("healthy shutdown reported a plane death:\n%s", logged)
+	}
+	if !strings.Contains(logged, "state=draining") {
+		t.Errorf("pinned drain sequence missing:\n%s", logged)
+	}
+	if !srv.isClosed() {
+		t.Error("the packet server must close its device at shutdown")
+	}
+}
+
+// unitfile_test.go pins the shipped systemd unit to the documented recipe:
+// contrib/burrow@.service must be the unit the USAGE systemd section shows,
+// byte for byte, so the contract an operator copies out of the docs and the
+// unit the repo ships cannot drift apart.
+
+// usageIniBlockAfter returns the contents of the first fenced ```ini block
+// after the given USAGE.md heading, including the trailing newline. A missing
+// heading or fence is a test failure, never a silent empty block.
+func usageIniBlockAfter(t *testing.T, usage, heading string) string {
+	t.Helper()
+	i := strings.Index(usage, heading)
+	if i < 0 {
+		t.Fatalf("USAGE.md has no %q section", heading)
+	}
+	rest := usage[i:]
+	start := strings.Index(rest, "```ini\n")
+	if start < 0 {
+		t.Fatalf("the %q section carries no ```ini block", heading)
+	}
+	rest = rest[start+len("```ini\n"):]
+	end := strings.Index(rest, "\n```")
+	if end < 0 {
+		t.Fatalf("the %q ini block is never closed", heading)
+	}
+	return rest[:end+1]
+}
+
+func TestContribUnitMatchesUsageRecipe(t *testing.T) {
+	root := filepath.Join("..", "..")
+	usageBytes, err := os.ReadFile(filepath.Join(root, "USAGE.md"))
+	if err != nil {
+		t.Fatalf("read USAGE.md: %v", err)
+	}
+	unit, err := os.ReadFile(filepath.Join(root, "contrib", "burrow@.service"))
+	if err != nil {
+		t.Fatalf("read contrib/burrow@.service: %v", err)
+	}
+	recipe := usageIniBlockAfter(t, string(usageBytes), "### Running under systemd")
+
+	if string(unit) != recipe {
+		t.Fatalf("contrib/burrow@.service is not the USAGE recipe verbatim:\n--- shipped unit ---\n%s\n--- USAGE recipe ---\n%s", unit, recipe)
+	}
+
+	// The verbatim unit is also a unit: the three sections the recipe
+	// documents are present, the ExecStart runs `up` (the foreground
+	// command the section describes) with ExecStopPost covering the kill case,
+	// and the restart policy matches the documented exit contract — on-failure,
+	// never always — so a clean session end (exit 0) is not restarted.
+	// Mutation: restore "Restart=always" and this reddens.
+	for _, want := range []string{"[Unit]", "[Service]", "[Install]",
+		"ExecStart=/usr/local/bin/burrow up ", "ExecStopPost=/usr/local/bin/burrow down ",
+		"Restart=on-failure",
+		"Type=exec", "%i.conf",
+		"NoNewPrivileges=yes",
+		"CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW",
+		"DeviceAllow=/dev/net/tun rw",
+		"ProtectSystem=strict",
+		"RuntimeDirectory=burrow",
+		"RuntimeDirectoryMode=0700"} {
+		if !strings.Contains(string(unit), want) {
+			t.Errorf("contrib unit is missing %q:\n%s", want, unit)
+		}
+	}
+}
+
+// hint_test.go pins the conf unknown-key hint: a refusal one typo away from
+// working names the candidate, a retired key says it was retired, and nothing
+// about the refusal changes — an unknown key stays fatal with or without a
+// hint, and an unrelated key stays unhinted rather than being tied to a
+// random real key.
+
+// The bases split at the extra-key slot: one line is injected inside the
+// [Server] (or [Daemon]) section, where the test's typo belongs, and the
+// [Interface] section closes the conf as the shape requires.
+const hintClientInject = `[Server]
+Endpoint = 198.51.100.1:5000
+ClientID = alice
+IdentityFile = /keys/alice.key
+ServerKey = /keys/server.pub
+%s
+[Interface]
+Tun = burrow0
+Address = 10.77.0.2
+`
+
+const hintServerInject = `[Daemon]
+Listen = 0.0.0.0:5000
+ClientKeyFile = /keys/clients.json
+ServerKeyFile = /keys/server.key
+%s
+[Interface]
+Tun = burrow0
+Address = 10.77.0.1
+`
+
+// hintClientValid is the same client conf with no injected key: it parses.
+var hintClientValid = fmt.Sprintf(hintClientInject, "")
+
+func TestConfUnknownKeyHint(t *testing.T) {
+	cases := []struct {
+		name    string
+		conf    string
+		load    func(path string) error
+		want    string // substring of the error
+		dontWan string // must NOT appear
+	}{
+		{
+			name: "one-typo key names the candidate",
+			conf: fmt.Sprintf(hintClientInject, "IdentifyFile = /keys/alice.key"),
+			load: func(p string) error { _, err := LoadClientConf(p); return err },
+			want: `unknown key IdentifyFile in [Server] (did you mean "identityfile"?)`,
+		},
+		{
+			name: "the hint ignores case",
+			conf: fmt.Sprintf(hintClientInject, "ENDPOONT = 198.51.100.1:5000"),
+			load: func(p string) error { _, err := LoadClientConf(p); return err },
+			want: `did you mean "endpoint"?`,
+		},
+		{
+			name: "transposition still lands",
+			conf: fmt.Sprintf(hintClientInject, "Plicy = aesgcm"),
+			load: func(p string) error { _, err := LoadClientConf(p); return err },
+			want: `did you mean "policy"?`,
+		},
+		{
+			name:    "an unrelated key gets no misleading hint",
+			conf:    fmt.Sprintf(hintClientInject, "Zebra = stripes"),
+			load:    func(p string) error { _, err := LoadClientConf(p); return err },
+			want:    "unknown key Zebra in [Server]",
+			dontWan: "did you mean",
+		},
+		{
+			name: "a retired key is named as retired",
+			conf: fmt.Sprintf(hintServerInject, "Handshake = v1"),
+			load: func(p string) error { _, err := LoadServerConf(p); return err },
+			want: `unknown key Handshake in [Daemon] (retired:`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			path := writeConf(t, "hint.conf", tc.conf)
+			err := tc.load(path)
+			if err == nil {
+				t.Fatal("an unknown key was accepted; the hint must not soften the refusal")
+			}
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("err = %v, want it to contain %q", err, tc.want)
+			}
+			if tc.dontWan != "" && strings.Contains(err.Error(), tc.dontWan) {
+				t.Errorf("err = %v, must not contain %q", err, tc.dontWan)
+			}
+		})
+	}
+}
+
+// TestConfHintDoesNotMaskStrictness pins the refusal itself with the hint
+// wired in: unknown keys and unknown sections still fail the load, and a conf
+// with only known keys still parses.
+func TestConfHintDoesNotMaskStrictness(t *testing.T) {
+	if _, err := LoadClientConf(writeConf(t, "ok.conf", hintClientValid)); err != nil {
+		t.Fatalf("valid conf rejected: %v", err)
+	}
+	if _, err := LoadClientConf(writeConf(t, "dup.conf",
+		fmt.Sprintf(hintClientInject, "Endpoint = x"))); err == nil {
+		t.Fatal("duplicate key accepted")
+	}
+	if _, err := LoadClientConf(writeConf(t, "sec.conf", hintClientValid+"[Nope]\nX = y\n")); err == nil {
+		t.Fatal("unknown section accepted")
+	}
+}
+
+// packetsCloseLine returns the session close line for the nth packet session
+// (1-based), or "" when fewer lines exist.
+func packetsCloseLine(log string, n int) string {
+	seen := 0
+	for _, line := range strings.Split(log, "\n") {
+		if strings.HasPrefix(line, "session=") && strings.Contains(line, "plane=packets") &&
+			strings.Contains(line, "sent=") {
+			seen++
+			if seen == n {
+				return line
+			}
+		}
+	}
+	return ""
+}
+
+// TestPacketSessionDiesWithRealReason is the session-death proof end to end: a client whose
+// packet stream breaks on a protocol error retires immediately with that
+// reason recorded, its tun_ip is immediately reusable by a reconnect, and the
+// drain line carries the server-wide packet totals at line end.
+func TestPacketSessionDiesWithRealReason(t *testing.T) {
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	clients := filepath.Join(dir, "clients.json")
+	writeTunClients(t, clients, []testIdentity{alice}, []string{"10.77.0.2"})
+	srv := newFakeTun("srv0")
+	installFakeTuns(t, srv)
+
+	addr := planeAddr(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	stderr := &safeBuffer{}
+	done := startPacketDaemon(t, ctx, addr, clients, nil, stderr)
+
+	c, err := dialModeConn(t, ctx, addr, alice, "packet")
+	if err != nil {
+		t.Fatalf("dial packet-mode client: %v", err)
+	}
+	defer func() { _ = c.Close() }()
+	waitFor(t, 5*time.Second, "the packet session to activate", func() bool {
+		return strings.Contains(stderr.String(), "state=active")
+	})
+
+	// A zero-length declared frame: the server's packet stream is unusable,
+	// and the session must die of THAT, not linger until an eviction.
+	if _, err := c.Write([]byte{0x00, 0x00}); err != nil {
+		t.Fatalf("write zero-length frame: %v", err)
+	}
+
+	waitFor(t, 5*time.Second, "the honest session close line", func() bool {
+		line := packetsCloseLine(stderr.String(), 1)
+		return line != "" && strings.Contains(line, "stream_err=")
+	})
+	line := packetsCloseLine(stderr.String(), 1)
+	if !strings.Contains(line, "state=stopped") {
+		t.Errorf("session close line does not end the session cleanly: %q", line)
+	}
+	if strings.Contains(line, "state=rekey-timeout") {
+		t.Errorf("dead stream was reported as %q, want its real reason", line)
+	}
+	if !strings.Contains(line, "stream_err=packet:") {
+		t.Errorf("close line %q must name the stream failure at line end", line)
+	}
+
+	// The tun_ip is released NOW: an immediate reconnect of the same client
+	// is admitted, not refused with reason=duplicate-ip.
+	c2, err := dialModeConn(t, ctx, addr, alice, "packet")
+	if err != nil {
+		t.Fatalf("reconnect after the honest death: %v", err)
+	}
+	defer func() { _ = c2.Close() }()
+	waitFor(t, 5*time.Second, "the reconnect to activate", func() bool {
+		return strings.Count(stderr.String(), "state=active") >= 2
+	})
+	if strings.Contains(stderr.String(), "reason=duplicate-ip") {
+		t.Errorf("reconnect was refused as a duplicate IP:\n%s", stderr.String())
+	}
+
+	// The drain line carries the packet totals as a line-END append.
+	cancel()
+	if err := waitDaemonExit(t, done); err != nil {
+		t.Fatalf("daemon exit: %v", err)
+	}
+	if !strings.Contains(stderr.String(), "state=draining packets_recv=0 packets_sent=0 packets_dropped=0") {
+		t.Errorf("drain line lacks the packet totals append:\n%s", stderr.String())
+	}
+}
+
+// TestPacketSessionTornPayloadIsNotClean is the end-to-end proof that a packet
+// frame torn in half cannot masquerade as a polite session end. The client
+// declares a payload of four bytes and then ends its half of the stream with an
+// authenticated EOF frame: the TRANSPORT really did end cleanly, so nothing at
+// the transport layer is wrong, and the only witness is the frame layer — a
+// length was promised and never delivered. Before that was recorded here the
+// stream ended with io.EOF at the payload read, the session's owner read io.EOF
+// as "peer closed politely" and stored no reason at all, and the daemon's raw
+// end-of-stream watcher (which fires on the same event, one layer lower) used to
+// reach Detach first — Detach ends a session with no cause, which is the same
+// clean verdict. The close line must therefore carry stream_err naming the torn
+// payload, and still not claim a transport truncation it did not see.
+func TestPacketSessionTornPayloadIsNotClean(t *testing.T) {
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	clients := filepath.Join(dir, "clients.json")
+	writeTunClients(t, clients, []testIdentity{alice}, []string{"10.77.0.2"})
+	srv := newFakeTun("srv0")
+	installFakeTuns(t, srv)
+
+	addr := planeAddr(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	stderr := &safeBuffer{}
+	done := startPacketDaemon(t, ctx, addr, clients, nil, stderr)
+
+	c, err := dialModeConn(t, ctx, addr, alice, "packet")
+	if err != nil {
+		t.Fatalf("dial packet-mode client: %v", err)
+	}
+	defer func() { _ = c.Close() }()
+	waitFor(t, 5*time.Second, "the packet session to activate", func() bool {
+		return strings.Contains(stderr.String(), "state=active")
+	})
+
+	// Promise four payload bytes, then close politely: the frame the prefix
+	// promised never arrives.
+	if _, err := c.Write([]byte{0x00, 0x04}); err != nil {
+		t.Fatalf("write length prefix: %v", err)
+	}
+	if err := c.CloseWrite(); err != nil {
+		t.Fatalf("close write half: %v", err)
+	}
+
+	waitFor(t, 5*time.Second, "the torn-frame session close line", func() bool {
+		line := packetsCloseLine(stderr.String(), 1)
+		return line != "" && strings.Contains(line, "stream_err=")
+	})
+	line := packetsCloseLine(stderr.String(), 1)
+	if !strings.Contains(line, "stream_err=packet: protocol violation: payload: unexpected EOF") {
+		t.Errorf("close line %q must name the torn payload as the session's reason", line)
+	}
+	if !strings.Contains(line, "state=stopped") {
+		t.Errorf("close line %q must keep the ordinary stop state (the transport itself ended cleanly)", line)
+	}
+	if strings.Contains(line, "state=truncated") {
+		t.Errorf("close line %q claims a transport truncation the transport did not suffer", line)
+	}
+
+	// The session bookkeeping still closes normally afterwards.
+	cancel()
+	if err := waitDaemonExit(t, done); err != nil {
+		t.Fatalf("daemon exit: %v", err)
+	}
+}
+
+// pacedReader releases its payload one chunk per delay tick and then EOF, so
+// a transfer's wall-clock duration is paced by the reader and stays well
+// bounded regardless of loopback socket speed.
+type pacedReader struct {
+	data  []byte
+	chunk int
+	delay time.Duration
+}
+
+func (r *pacedReader) Read(p []byte) (int, error) {
+	if len(r.data) == 0 {
+		return 0, io.EOF
+	}
+	time.Sleep(r.delay)
+	n := min(len(p), r.chunk, len(r.data))
+	copy(p[:n], r.data[:n])
+	r.data = r.data[n:]
+	return n, nil
+}
+
+// TestHalfClosedStdioTransfer is the half-close proof: a v2 stdio session in
+// which the daemon's stdin is an immediate EOF — the systemd
+// StandardInput=null shape — moves 1 MiB from the client's stdin to the
+// daemon's stdout byte-exactly and both sides exit 0. The daemon's early EOF
+// frame ends the client's data read at once, so before the fix the client's frame
+// reader stopped with it: pongs went unread, LastActivity froze, and the
+// client invented a liveness-timeout at ~3x keepalive, closing the session
+// mid-transfer. The truncated upload still exited 0 on both sides, and the
+// daemon's capture came up short. After the fix the control pump keeps dispatching
+// control frames on the half-closed stream, so no timeout fires and every
+// byte lands.
+func TestHalfClosedStdioTransfer(t *testing.T) {
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	clientsPath := filepath.Join(dir, "clients.json")
+	writeClientsFile(t, clientsPath, alice)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	addr := reserveAddr(t, lifecyclePortBase)
+	dlog := &safeBuffer{}
+	dstout := &safeBuffer{}
+	// Immediate-EOF daemon stdin: the first Read returns io.EOF, so the
+	// daemon half-closes every session at startup.
+	done := startAuthDaemonStdin(t, ctx, addr, clientsPath, nil, strings.NewReader(""), dstout, dlog)
+	waitFor(t, 5*time.Second, "the daemon banner", func() bool { return strings.Contains(dlog.String(), "daemon serving") })
+
+	// 1 MiB of positional bytes, paced at 16 KiB per 3 ms (~200 ms total).
+	// The client pings every 30 ms with a 90 ms dead timeout: before the fix
+	// the liveness-timeout fired at ~120 ms, roughly 80 ms before the
+	// transfer could finish.
+	payload := make([]byte, 1<<20)
+	for i := range payload {
+		payload[i] = byte(i*7 + i>>8)
+	}
+	cliLog := &safeBuffer{}
+	cstdout := &safeBuffer{}
+	args := []string{
+		"dial", "--addr", addr,
+		"--client-id", alice.id, "--identity-file", alice.seedPath, "--insecure-unpinned",
+		"--mtu", "4096", "--rekey", "0", "--keepalive", "30ms", "--dead-timeout", "90ms",
+	}
+	clientDone := make(chan error, 1)
+	go func() {
+		clientDone <- runContext(ctx, args, &pacedReader{data: payload, chunk: 16 << 10, delay: 3 * time.Millisecond}, cstdout, cliLog)
+	}()
+
+	select {
+	case err := <-clientDone:
+		if err != nil {
+			t.Fatalf("client exit = %v, want 0\nclient log:\n%s", err, cliLog.String())
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatalf("client did not finish\nclient log:\n%s", cliLog.String())
+	}
+	cancel()
+	if err := waitDaemonExit(t, done); err != nil {
+		t.Fatalf("daemon exit = %v, want 0\ndaemon log:\n%s", err, dlog.String())
+	}
+
+	if got := dstout.Bytes(); !bytes.Equal(got, payload) {
+		t.Errorf("daemon captured %d of %d bytes byte-exact (prefix match: %v)\ndaemon log:\n%s",
+			len(got), len(payload), bytes.HasPrefix(payload, got), dlog.String())
+	}
+	if got := cstdout.Bytes(); len(got) != 0 {
+		t.Errorf("client downlink = %d bytes, want 0", len(got))
+	}
+	// The bug is named in the client log when it happens: the half-closed
+	// client must never invent a liveness (or rekey) failure against a live
+	// peer that is still receiving its upload.
+	if s := cliLog.String(); strings.Contains(s, "state=liveness-timeout") || strings.Contains(s, "state=rekey-failed") {
+		t.Errorf("half-closed client invented a lifecycle failure:\n%s", s)
+	}
+}
+
+// netinfo_test.go is the network-info record test slice:
+// field rejections (unit), wire order (record frame before every packet frame),
+// the flag-path log line, and the stdio plane's zero record bytes. The codec
+// golden-byte cases live in internal/runner.
+
+// TestNetinfoWireOrder asserts the record is the first framed payload the
+// client reads on a packet-mode v2 session. The loopback-daemon subtest runs a
+// real session; the spy subtest pins the raw frame sequence on the transport.
+func TestNetinfoWireOrder(t *testing.T) {
+	t.Run("loopback daemon session", func(t *testing.T) {
+		dir := t.TempDir()
+		alice := makeTestIdentity(t, dir, "alice")
+		clients := filepath.Join(dir, "clients.json")
+		writeTunClients(t, clients, []testIdentity{alice}, []string{"10.77.0.2"})
+		srv := newFakeTun("srv0")
+		installFakeTuns(t, srv)
+
+		addr := reserveAddr(t, ifaceConfigPortBase)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		stderr := &safeBuffer{}
+		done := startPacketDaemon(t, ctx, addr, clients, nil, stderr)
+
+		c, err := dialModeConn(t, ctx, addr, alice, "packet")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = c.Close() }()
+
+		// The first thing the client reads is the record: the exact golden
+		// bytes for the assigned ip, Prefix 0 (flag-path server), the
+		// default MTU, and v6 off. If a packet frame had been written
+		// first, these 28 bytes would be the packet's header and this
+		// comparison would fail.
+		recBuf := make([]byte, runner.NetinfoLen)
+		if _, err := io.ReadFull(c, recBuf); err != nil {
+			t.Fatalf("read record: %v", err)
+		}
+		want := []byte{
+			0x02,
+			10, 77, 0, 2,
+			0x00,
+			0x05, 0x8c,
+			0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+			0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+			0x00,
+			0x00, 0x00, 0x00,
+		}
+		if !bytes.Equal(recBuf, want) {
+			t.Fatalf("first frame = % x, want record % x", recBuf, want)
+		}
+		rec, err := decodeNetinfo(bytes.NewReader(recBuf))
+		if err != nil {
+			t.Fatalf("decode first frame: %v", err)
+		}
+		if rec.TunIP.String() != "10.77.0.2" || rec.Prefix != 0 || rec.Mtu != 1420 ||
+			rec.Tun6.IsValid() || rec.Prefix6 != 0 {
+			t.Fatalf("record = %+v", rec)
+		}
+
+		// Only after the record do packet frames follow: a downlink packet
+		// arrives as the next frame on the packet stream.
+		waitFor(t, 5*time.Second, "active", func() bool {
+			return strings.Contains(stderr.String(), "state=active")
+		})
+		pkt := ipv4Packet("10.77.0.2", "after-record")
+		srv.in <- pkt
+		bs := packet.NewStream(c)
+		buf := make([]byte, 2048)
+		got, err := bs.ReadPacket(buf)
+		if err != nil || !bytes.Equal(got, pkt) {
+			t.Fatalf("packet after record: %v (got % x)", err, got)
+		}
+
+		cancel()
+		if err := waitDaemonExit(t, done); err != nil {
+			t.Fatalf("daemon exit: %v", err)
+		}
+	})
+
+	t.Run("spy transport frame sequence", func(t *testing.T) {
+		// A tunnel session over a spy-wrapped transport: the server writes the
+		// record then one packet payload. The spy records raw writes (one per
+		// Conn.Write, which flushes per frame), so the frame sequence is
+		// pinned: the first downlink frame seals exactly the 28-byte record,
+		// the second seals the packet.
+		seed := bytes.Repeat([]byte{0x51}, 32)
+		addr := reserveAddr(t, ifaceConfigPortBase)
+		ln, err := net.Listen("tcp", addr)
+		if err != nil {
+			t.Fatalf("listen: %v", err)
+		}
+		defer func() { _ = ln.Close() }()
+		accepted := make(chan net.Conn, 1)
+		go func() {
+			nc, err := ln.Accept()
+			if err == nil {
+				accepted <- nc
+			}
+		}()
+		clientTCP, err := (&net.Dialer{}).DialContext(context.Background(), "tcp", addr)
+		if err != nil {
+			t.Fatalf("dial: %v", err)
+		}
+		defer func() { _ = clientTCP.Close() }()
+		serverTCP := <-accepted
+		defer func() { _ = serverTCP.Close() }()
+
+		spy := &frameSpy{rw: serverTCP}
+		srvConnCh := make(chan *tunnel.Conn, 1)
+		hsDone := make(chan struct{})
+		go func() {
+			sc, err := tunnel.NewConnWithPolicy(spy, tunnel.NewPolicy(), "aesgcm", seed, false)
+			if err != nil {
+				t.Errorf("server conn: %v", err)
+				close(hsDone)
+				return
+			}
+			if err := sc.Handshake(); err != nil {
+				t.Errorf("server handshake: %v", err)
+				close(hsDone)
+				return
+			}
+			srvConnCh <- sc
+			close(hsDone)
+		}()
+		cli, err := tunnel.NewConnWithPolicy(clientTCP, tunnel.NewPolicy(), "aesgcm", seed, true)
+		if err != nil {
+			t.Fatalf("client conn: %v", err)
+		}
+		if err := cli.Handshake(); err != nil {
+			t.Fatalf("client handshake: %v", err)
+		}
+		<-hsDone
+		srv := <-srvConnCh
+		defer func() { _ = srv.Close() }()
+		defer func() { _ = cli.Close() }()
+
+		// Start recording after the handshake: only data-plane frames count.
+		spy.reset()
+		pkt := ipv4Packet("10.77.0.2", "spy-packet")
+		go func() {
+			if err := runner.WriteNetinfoRecord(srv, netip.MustParseAddr("10.77.0.2"), netip.Addr{}, 24, 0, 1420); err != nil {
+				t.Errorf("write record: %v", err)
+				return
+			}
+			if _, err := srv.Write(pkt); err != nil {
+				t.Errorf("write packet: %v", err)
+			}
+		}()
+
+		rec, err := decodeNetinfo(cli)
+		if err != nil {
+			t.Fatalf("decode record: %v", err)
+		}
+		if rec.TunIP.String() != "10.77.0.2" || rec.Prefix != 24 || rec.Mtu != 1420 {
+			t.Fatalf("record = %+v", rec)
+		}
+		buf := make([]byte, 2048)
+		n, err := cli.Read(buf)
+		if err != nil || !bytes.Equal(buf[:n], pkt) {
+			t.Fatalf("packet read: %v (got % x)", err, buf[:n])
+		}
+
+		// The tunnel frame header is 9 bytes (8-byte BE sealed length +
+		// opcode); the sealed length is plaintext + cipher overhead.
+		frames := spy.frames()
+		if len(frames) != 2 {
+			t.Fatalf("spy recorded %d writes, want 2 (record, packet): %v", len(frames), frameLens(frames))
+		}
+		oh := cli.Overhead()
+		if got := len(frames[0]); got != 9+runner.NetinfoLen+oh {
+			t.Fatalf("first frame length = %d, want %d (9 header + 28 record + %d overhead)", got, 9+runner.NetinfoLen+oh, oh)
+		}
+		if got := binary.BigEndian.Uint64(frames[0][:8]); got != uint64(runner.NetinfoLen+oh) {
+			t.Fatalf("first frame sealed length = %d, want %d", got, runner.NetinfoLen+oh)
+		}
+		if got := len(frames[1]); got != 9+len(pkt)+oh {
+			t.Fatalf("second frame length = %d, want %d", got, 9+len(pkt)+oh)
+		}
+	})
+}
+
+// frameSpy wraps an io.ReadWriter and records a copy of every Write payload
+// while recording is on. tunnel.Conn flushes once per frame, so one recorded
+// write is one wire frame.
+type frameSpy struct {
+	rw   io.ReadWriter
+	mu   sync.Mutex
+	hits [][]byte
+	on   bool
+}
+
+func (s *frameSpy) Read(p []byte) (int, error) { return s.rw.Read(p) }
+
+func (s *frameSpy) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	if s.on {
+		s.hits = append(s.hits, append([]byte(nil), p...))
+	}
+	s.mu.Unlock()
+	return s.rw.Write(p)
+}
+
+func (s *frameSpy) reset() {
+	s.mu.Lock()
+	s.hits = nil
+	s.on = true
+	s.mu.Unlock()
+}
+
+func (s *frameSpy) frames() [][]byte {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([][]byte(nil), s.hits...)
+}
+
+func frameLens(frames [][]byte) []int {
+	out := make([]int, len(frames))
+	for i, f := range frames {
+		out[i] = len(f)
+	}
+	return out
+}
+
+// TestTunFlagPathLogsNetinfo pins the flag-path client log line
+// `netinfo client=<id> ip=<a> prefix=<n|none> mtu=<n>`: Prefix 0 renders as
+// "none" (a flag-path server sends no subnet guidance), a positive Prefix
+// renders in decimal.
+func TestTunFlagPathLogsNetinfo(t *testing.T) {
+	t.Run("Prefix 0 logs none", func(t *testing.T) {
+		dir := t.TempDir()
+		alice := makeTestIdentity(t, dir, "alice")
+		clients := filepath.Join(dir, "clients.json")
+		writeTunClients(t, clients, []testIdentity{alice}, []string{"10.77.0.2"})
+		sk := makeTestServerKey(t, dir)
+		srv, cli := newFakeTun("srv0"), newFakeTun("cli0")
+		installFakeTuns(t, srv, cli)
+
+		addr := reserveAddr(t, ifaceConfigPortBase)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		dstderr := &safeBuffer{}
+		done := startPacketDaemon(t, ctx, addr, clients, []string{"--server-key-file", sk.seedPath}, dstderr)
+
+		// A real flag-path netinfo e2e runs the primary pinned path.
+		cstderr := &safeBuffer{}
+		cdone := make(chan error, 1)
+		go func() {
+			cdone <- runContext(ctx, []string{"dial", "--addr", addr, "--net", "tcp",
+				"--client-id", "alice", "--identity-file", alice.seedPath, "--tun", "cli0", "--server-key", sk.pubPath},
+				strings.NewReader("never-read"), io.Discard, cstderr)
+		}()
+		waitFor(t, 5*time.Second, "the netinfo log line", func() bool {
+			return strings.Contains(cstderr.String(), "netinfo client=alice ip=10.77.0.2 prefix=none mtu=1420 ip6=none prefix6=none\n")
+		})
+		if fp := "server identity=verified fingerprint=" + sk.fingerprint + "\n"; !strings.Contains(cstderr.String(), fp) {
+			t.Fatalf("pinned client stderr missing the identity line %q:\n%s", fp, cstderr.String())
+		}
+
+		cancel()
+		select {
+		case err := <-cdone:
+			if err != nil {
+				t.Fatalf("dial exit: %v", err)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("dial did not exit")
+		}
+		if err := waitDaemonExit(t, done); err != nil {
+			t.Fatalf("daemon exit: %v", err)
+		}
+	})
+
+	t.Run("positive Prefix logs decimal", func(t *testing.T) {
+		dir := t.TempDir()
+		alice := makeTestIdentity(t, dir, "alice")
+		clients := filepath.Join(dir, "clients.json")
+		writeTunClients(t, clients, []testIdentity{alice}, []string{"10.77.0.2"})
+		cli := newFakeTun("cli0")
+		installFakeTuns(t, cli)
+
+		addr := reserveAddr(t, ifaceConfigPortBase)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		// A v2 server that writes the record with Prefix 24 (the conf-path
+		// shape) and then holds the session open.
+		startNetinfoV2Server(t, ctx, addr, clients, 24, 1420, true)
+
+		// The fixture server pins its own throwaway identity; this test
+		// asserts the Prefix-24 record renders as decimal, so identity is
+		// orthogonal to the assertion and --insecure-unpinned is the right opt-out.
+		cstderr := &safeBuffer{}
+		cdone := make(chan error, 1)
+		go func() {
+			cdone <- runContext(ctx, []string{"dial", "--addr", addr, "--net", "tcp",
+				"--client-id", "alice", "--identity-file", alice.seedPath, "--tun", "cli0", "--insecure-unpinned"},
+				strings.NewReader("never-read"), io.Discard, cstderr)
+		}()
+		waitFor(t, 5*time.Second, "the Prefixed netinfo log line", func() bool {
+			return strings.Contains(cstderr.String(), "netinfo client=alice ip=10.77.0.2 prefix=24 mtu=1420 ip6=none prefix6=none\n")
+		})
+
+		cancel()
+		select {
+		case err := <-cdone:
+			if err != nil {
+				t.Fatalf("dial exit: %v", err)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("dial did not exit")
+		}
+	})
+}
+
+// startNetinfoV2Server accepts v2 packet clients, completes auth and the
+// tunnel handshake, then either writes the network-info record with the given
+// Prefix and MTU (the conf-server shape the flag-path daemon cannot produce)
+// or closes without writing one (sendRecord=false: the server-died-before-
+// assignment shape). With a record it holds the session open.
+func startNetinfoV2Server(t *testing.T, ctx context.Context, addr, clientsPath string, Prefix, Mtu int, sendRecord bool) {
+	t.Helper()
+	keyRing, err := auth.LoadKeyRing(clientsPath)
+	if err != nil {
+		t.Fatalf("load key ring: %v", err)
+	}
+	sk := makeTestServerKey(t, t.TempDir())
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	go func() {
+		<-ctx.Done()
+		_ = ln.Close()
+	}()
+	go func() {
+		for {
+			nc, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer func() { _ = nc.Close() }()
+				sess, err := auth.ServerEstablish(ctx, nc, auth.ServerConfig{KeyRing: keyRing, Timeout: 5 * time.Second, Plane: "packet", ServerPrivateKeySeed: sk.seed})
+				if err != nil {
+					return
+				}
+				ip, ok := keyRing.TunIP(sess.ClientID)
+				c, err := tunnel.NewConnWithPolicy(nc, tunnel.NewPolicy(), "aesgcm", sess.Seed, false)
+				auth.Zeroize(sess)
+				if err != nil {
+					return
+				}
+				if err := c.Handshake(); err != nil {
+					return
+				}
+				c.SetSeed(nil)
+				if !sendRecord || !ok {
+					_ = c.Close()
+					return
+				}
+				if err := runner.WriteNetinfoRecord(c, ip, netip.Addr{}, Prefix, 0, Mtu); err != nil {
+					return
+				}
+				<-ctx.Done()
+				_ = c.Close()
+			}()
+		}
+	}()
+}
+
+// TestStdioNoNetinfoRecord asserts stdio-plane v2 sessions carry no record:
+// the downlink is exactly the daemon's stdin bytes (no 28-byte record Prefix)
+// and the uplink is exactly what the client wrote.
+func TestStdioNoNetinfoRecord(t *testing.T) {
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	clients := filepath.Join(dir, "clients.json")
+	writeClientsFile(t, clients, alice)
+
+	addr := reserveAddr(t, ifaceConfigPortBase)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	stdout := &safeBuffer{}
+	stderr := &safeBuffer{}
+	done := startAuthDaemonStdin(t, ctx, addr, clients, nil,
+		strings.NewReader("stdio-downlink"), stdout, stderr)
+
+	c := dialAuthOK(t, ctx, addr, alice)
+	defer func() { _ = c.Close() }()
+	if _, err := c.Write([]byte("stdio-uplink")); err != nil {
+		t.Fatalf("client write: %v", err)
+	}
+	if err := c.CloseWrite(); err != nil {
+		t.Fatalf("client close write: %v", err)
+	}
+
+	got, err := io.ReadAll(c)
+	if err != nil {
+		t.Fatalf("client read: %v", err)
+	}
+	if string(got) != "stdio-downlink" {
+		t.Fatalf("downlink = %q, want exactly %q (no record Prefix)", got, "stdio-downlink")
+	}
+	waitFor(t, 5*time.Second, "the uplink at the daemon", func() bool {
+		return strings.Contains(stdout.String(), "stdio-uplink")
+	})
+	if stdout.String() != "stdio-uplink" {
+		t.Fatalf("daemon stdout = %q, want exactly %q (no record suffix)", stdout.String(), "stdio-uplink")
+	}
+
+	cancel()
+	if err := waitDaemonExit(t, done); err != nil {
+		t.Fatalf("daemon exit: %v", err)
+	}
+}
+
+// TestNetinfoRejectPathsE2E carries the loopback-daemon subtests of
+// TestNetinfoRejectPaths: they need the cmd e2e scaffolding (fake TUN install,
+// runContext, startPacketDaemon, the deterministic port reservation).
+func TestNetinfoRejectPathsE2E(t *testing.T) {
+	t.Run("server closes before the record", func(t *testing.T) {
+		// A session that dies post-auth and pre-record (the duplicate-IP
+		// shape the spec describes): the client's record read sees a clean
+		// EOF and the dial fails with the mapped message.
+		dir := t.TempDir()
+		alice := makeTestIdentity(t, dir, "alice")
+		clients := filepath.Join(dir, "clients.json")
+		writeTunClients(t, clients, []testIdentity{alice}, []string{"10.77.0.2"})
+		installFakeTuns(t, newFakeTun("cli0"))
+
+		addr := reserveAddr(t, ifaceConfigPortBase)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		startNetinfoV2Server(t, ctx, addr, clients, 0, 1420, false)
+
+		// This fixture server pins its own throwaway identity; the test
+		// asserts the EOF->"closed before assignment" mapping, so identity is
+		// orthogonal to the assertion and --insecure-unpinned is the right opt-out.
+		err := runContext(ctx, []string{"dial", "--addr", addr, "--net", "tcp",
+			"--client-id", "alice", "--identity-file", alice.seedPath, "--tun", "cli0", "--insecure-unpinned"},
+			strings.NewReader("never-read"), io.Discard, io.Discard)
+		if err == nil {
+			t.Fatal("err = nil, want the closed-before-assignment error")
+		}
+		if !strings.Contains(err.Error(), "server closed before assignment") {
+			t.Fatalf("err = %v, want it to contain %q", err, "server closed before assignment")
+		}
+	})
+
+	t.Run("duplicate-ip rejection closes before the record", func(t *testing.T) {
+		// The duplicate path is an adjudication BEFORE the record: Reserve
+		// refuses the second client, so it never receives one. The client
+		// exits with "server closed before assignment" (stageRecord: the
+		// reconnect classifier treats it as a connect-failed retry), the
+		// daemon logs the rejection, and the identity line — sent before
+		// the duplicate refusal — still lands on the client's stderr. This
+		// test fails (at close-time assertion) if the record is written
+		// before the duplicate check: the client would then exit clean.
+		dir := t.TempDir()
+		alice := makeTestIdentity(t, dir, "alice")
+		clients := filepath.Join(dir, "clients.json")
+		writeTunClients(t, clients, []testIdentity{alice}, []string{"10.77.0.2"})
+		sk := makeTestServerKey(t, dir)
+		srv, cli := newFakeTun("srv0"), newFakeTun("cli0")
+		installFakeTuns(t, srv, cli)
+
+		addr := reserveAddr(t, ifaceConfigPortBase)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		stderr := &safeBuffer{}
+		done := startPacketDaemon(t, ctx, addr, clients, []string{"--server-key-file", sk.seedPath}, stderr)
+
+		c1, err := dialModeConn(t, ctx, addr, alice, "packet")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = c1.Close() }()
+		waitFor(t, 5*time.Second, "alice active", func() bool {
+			return strings.Contains(stderr.String(), "state=active")
+		})
+
+		// A real netinfo-delivery e2e runs the primary pinned path
+		// (--server-key), and the pinned handshake is asserted to succeed.
+		cstderr := &safeBuffer{}
+		err = runContext(ctx, []string{"dial", "--addr", addr, "--net", "tcp",
+			"--client-id", "alice", "--identity-file", alice.seedPath, "--tun", "cli0", "--server-key", sk.pubPath},
+			strings.NewReader("never-read"), io.Discard, cstderr)
+		if err == nil {
+			t.Fatal("err = nil, want the closed-before-assignment error after the duplicate refusal")
+		}
+		if !strings.Contains(err.Error(), "server closed before assignment") {
+			t.Fatalf("err = %v, want it to contain %q", err, "server closed before assignment")
+		}
+		if fp := "server identity=verified fingerprint=" + sk.fingerprint + "\n"; !strings.Contains(cstderr.String(), fp) {
+			t.Fatalf("duplicate client stderr missing the pinned identity line %q:\n%s", fp, cstderr.String())
+		}
+		waitFor(t, 5*time.Second, "the duplicate rejection", func() bool {
+			return strings.Contains(stderr.String(), "state=rejected reason=duplicate-ip")
+		})
+		cancel()
+		if err := waitDaemonExit(t, done); err != nil {
+			t.Fatalf("daemon exit: %v", err)
+		}
+	})
+}
+
+// TestAuditFollowsOpenFile pins (b): once openConfSnapshot has fstat'ed
+// and read the descriptor, later PATHNAME state — chmod, a swapped inode, or
+// outright deletion — cannot change the verdict, and the bytes that would
+// feed the root hooks are exactly the audited bytes.
+func TestAuditFollowsOpenFile(t *testing.T) {
+	dir := t.TempDir()
+	sk := makeTestServerKey(t, dir)
+	alice := makeTestIdentity(t, dir, "alice")
+	const addr = "127.0.0.1:20481"
+
+	confPath := writeUpClientConf(t, dir, addr, alice.seedPath, sk.pubPath, "UpCmd = true")
+	// Loose AFTER writing: os.WriteFile masks the mode with the umask, so set
+	// the exact bits explicitly.
+	if err := os.Chmod(confPath, 0o666); err != nil {
+		t.Fatal(err)
+	}
+
+	snap, err := openConfSnapshot(confPath)
+	if err != nil {
+		t.Fatalf("openConfSnapshot: %v", err)
+	}
+	if snap.GovErr != nil {
+		t.Fatal("snapshot must capture metadata from the open fd")
+	}
+	if !snap.Gov.Loose {
+		t.Fatalf("snapshot gov = %+v, want the loose 0666 metadata", snap.Gov)
+	}
+
+	// Mutate the PATHNAME after the snapshot, three ways at once, so a
+	// hypothetical late path-based observation sees a different file than the
+	// descriptor did: chmod to tight AND swap in a different inode (tight
+	// mode, no hooks, different tun) AND prove it is really a different file.
+	replacement := writeUpClientConf(t, dir, addr, alice.seedPath, sk.pubPath)
+	if err := os.Chmod(confPath, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(replacement, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Rewrite the replacement to name a different device, so the parsed-bytes
+	// half of the claim is observable too.
+	replBody := "[Interface]\nTun = swapped0\n[Server]\nEndpoint = " + addr +
+		"\nClientID = alice\nIdentityFile = " + alice.seedPath + "\nServerKey = " + sk.pubPath + "\n"
+	if err := os.WriteFile(replacement, []byte(replBody), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(replacement, confPath); err != nil {
+		t.Fatal(err)
+	}
+
+	// (b1) The verdict follows the OPEN file: the original inode was loose
+	// with hooks, so the privileged audit REFUSES even though the pathname
+	// now holds a tight, hookless conf — the state the pre-fix post-parse
+	// re-stat would have blessed.
+	warns, refusal := auditConfSnapshot(snap.Gov, snap.GovErr, true, true, nil)
+	if refusal == nil || !errors.Is(refusal, ErrConfGovernance) {
+		t.Fatalf("audit after pathname swap = refusal %v, want the ErrConfGovernance refusal of the ORIGINAL inode", refusal)
+	}
+	if !strings.Contains(refusal.Error(), "writable outside root") {
+		t.Errorf("refusal %q must carry the pinned loose line", refusal)
+	}
+	if !strings.Contains(refusal.Error(), "mode 0666") {
+		t.Errorf("refusal %q must quote the ORIGINAL mode, not the swapped-in 0600", refusal)
+	}
+	if len(warns) != 0 {
+		t.Errorf("a refusal must not also emit warnings, got %v", warns)
+	}
+
+	// (b2) The parsed half is the same snapshot: mode detection and
+	// validation act on the audited bytes, not the swapped-in file.
+	mode, err := confModeFromSections(confPath, snap.Sections)
+	if err != nil || mode != confModeClient {
+		t.Fatalf("snapshot mode = %q, %v, want client (the swapped inode keeps [Server] in this fixture, but the audited bytes must win regardless)", mode, err)
+	}
+	cc, err := clientConfFromSections(confPath, snap.Sections)
+	if err != nil {
+		t.Fatalf("clientConfFromSections: %v", err)
+	}
+	if cc.Tun.Name != "cli0" || cc.Tun.UpCmd != "true" {
+		t.Errorf("snapshot conf = tun %q upCmd %q, want the ORIGINAL cli0/true bytes", cc.Tun.Name, cc.Tun.UpCmd)
+	}
+
+	// (b3) Control: a fresh path-based load NOW sees the swapped inode, so
+	// the test really replaced the pathname's file — an audit bound to the
+	// path would have seen 0600/hookless and passed.
+	fresh, err := LoadClientConf(confPath)
+	if err != nil || fresh.Tun.Name != "swapped0" {
+		t.Fatalf("fresh LoadClientConf = tun %v, err %v, want the swapped-in inode to be live at the path", fresh, err)
+	}
+}
+
+// TestRemoveAfterOpenStillRefuses pins the finding's other half: with the
+// pathname gone, the pre-fix re-stat FAILED and the gate PASSED. The
+// fd-bound metadata is still in hand, so the refusal stands.
+func TestRemoveAfterOpenStillRefuses(t *testing.T) {
+	dir := t.TempDir()
+	sk := makeTestServerKey(t, dir)
+	alice := makeTestIdentity(t, dir, "alice")
+
+	confPath := writeUpClientConf(t, dir, "127.0.0.1:20482", alice.seedPath, sk.pubPath, "UpCmd = true")
+	if err := os.Chmod(confPath, 0o666); err != nil {
+		t.Fatal(err)
+	}
+	snap, err := openConfSnapshot(confPath)
+	if err != nil {
+		t.Fatalf("openConfSnapshot: %v", err)
+	}
+	if err := os.Remove(confPath); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(confPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("path still observable: %v", err)
+	}
+
+	if _, refusal := auditConfSnapshot(snap.Gov, snap.GovErr, true, true, nil); refusal == nil || !errors.Is(refusal, ErrConfGovernance) {
+		t.Errorf("audit after path deletion = %v, want the refusal the fd metadata supports (pre-fix: stat failure passed)", refusal)
+	}
+}
+
+// TestDownLoadsLooseConf pins (c, second half): the audit placement is
+// unchanged — the shared loader and the down teardown do not gain a
+// governance refusal, loose conf or not.
+func TestDownLoadsLooseConf(t *testing.T) {
+	dir := t.TempDir()
+	sk := makeTestServerKey(t, dir)
+	alice := makeTestIdentity(t, dir, "alice")
+
+	confPath := writeUpClientConf(t, dir, "127.0.0.1:20483", alice.seedPath, sk.pubPath, "UpCmd = true")
+	if err := os.Chmod(confPath, 0o666); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := LoadClientConf(confPath); err != nil {
+		t.Fatalf("the shared loader must not refuse a loose conf: %v", err)
+	}
+	rec := newRecorderRunner(io.Discard)
+	if err := runDown(confPath, io.Discard, rec); err != nil {
+		t.Fatalf("down on a loose conf must not refuse: %v", err)
+	}
+	want := []string{
+		"ip link set cli0 down",
+		"ip route del 127.0.0.1/32",
+		"ip route del 127.0.0.1/32 metric 9100",
+	}
+	if got := cmdLines(rec.Commands()); !equalLines(got, want) {
+		t.Errorf("applied commands:\n got %v\nwant %v", got, want)
+	}
+}
+
+// This section is the ring-hash pin:
+// the key ring the daemon reports the hash of is exactly the bytes it
+// validated. The companion pin — the status socket never clobbers a
+// non-socket file — lives in status_test.go, beside the socket it exercises.
+
+// TestRingHashMatchesLoadedBytes pins that loadKeyRingHashed reports the
+// sha256 of the exact bytes it parsed (single read), and that the read/parse
+// error texts match what auth.LoadKeyRing reports so a missing or malformed ring
+// reads the same as before.
+func TestRingHashMatchesLoadedBytes(t *testing.T) {
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	bob := makeTestIdentity(t, dir, "bob")
+	clients := dir + "/clients.json"
+	writeTunClients(t, clients, []testIdentity{alice, bob}, []string{"10.77.0.2", "10.77.0.3"})
+
+	raw, err := os.ReadFile(clients)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantSHA := sha256.Sum256(raw)
+
+	ring, sha, err := loadKeyRingHashed(clients)
+	if err != nil {
+		t.Fatalf("loadKeyRingHashed: %v", err)
+	}
+	if sha != hex.EncodeToString(wantSHA[:]) {
+		t.Errorf("hash = %s, want sha256 of the loaded bytes %s", sha, hex.EncodeToString(wantSHA[:]))
+	}
+	got := ring.IDs()
+	if len(got) != 2 || got[0] != "alice" || got[1] != "bob" {
+		t.Errorf("ring ids = %v, want [alice bob]", got)
+	}
+
+	t.Run("missing ring reports the auth read error", func(t *testing.T) {
+		_, _, err := loadKeyRingHashed(dir + "/absent.json")
+		if err == nil || !strings.Contains(err.Error(), "auth: read key ring") {
+			t.Errorf("err = %v, want it to wrap auth: read key ring", err)
+		}
+	})
+
+	t.Run("malformed ring reports the auth parse error", func(t *testing.T) {
+		bad := dir + "/bad.json"
+		if err := os.WriteFile(bad, []byte("{not json"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_, _, err := loadKeyRingHashed(bad)
+		if err == nil || !strings.Contains(err.Error(), "auth: parse key ring") {
+			t.Errorf("err = %v, want it to wrap auth: parse key ring", err)
+		}
+	})
+}
+
+// TestReloadNeedsNoTempDir is the reload-safety pin.
+// The validation temp file once lived beside the ring instead of $TMPDIR;
+// the loader that replaced it deleted the temp file entirely — reload now parses the bytes it
+// hashed, through the same loadKeyRingHashed the startup path uses — so the
+// property holds by construction: no temp file exists anywhere, TMPDIR
+// cannot matter, and nothing can be left beside the ring. The assertion is
+// unchanged (reload succeeds with TMPDIR pointed at a nonexistent dir and the
+// ring directory stays free of burrow-keyring-* artifacts); what changed is
+// that it now holds because the loader writes nothing at all. The companion
+// read-only-ring-directory case is TestReloadReadOnlyRingDir in
+// keyring_unix_test.go, which the old temp-file design could not pass.
+func TestReloadNeedsNoTempDir(t *testing.T) {
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	clients := dir + "/clients.json"
+	writeTunClients(t, clients, []testIdentity{alice}, []string{"10.77.0.2"})
+
+	raw, err := os.ReadFile(clients)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantSHA := sha256.Sum256(raw)
+
+	t.Setenv("TMPDIR", "/nonexistent")
+
+	ring, sha, err := loadKeyRingHashed(clients)
+	if err != nil {
+		t.Fatalf("reload load with TMPDIR=/nonexistent: %v (reload must not depend on any temp dir)", err)
+	}
+	if sha != hex.EncodeToString(wantSHA[:]) {
+		t.Errorf("reload hash = %s, want %s", sha, hex.EncodeToString(wantSHA[:]))
+	}
+	if got := ring.IDs(); len(got) != 1 || got[0] != "alice" {
+		t.Errorf("reload ring ids = %v, want [alice]", got)
+	}
+
+	// The ring directory sees no loader artifact of any generation.
+	ents, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range ents {
+		if strings.HasPrefix(e.Name(), "burrow-keyring-") {
+			t.Errorf("temp file %q left behind in the ring directory", e.Name())
+		}
+	}
+}
+
+// TestDownLooseConfWarning pins the teardown-side warning: down never refuses
+// the conf, but a writable-outside-root conf is surfaced on the same stderr
+// the operator reads, naming the mode and owner — the same looseness `up`
+// refused.
+//
+// Mutation: drop the warning block in runDown and the scenario below logs
+// nothing on stderr.
+func TestDownLooseConfWarning(t *testing.T) {
+	requireRootAxis(t)
+	dir := t.TempDir()
+	sk := makeTestServerKey(t, dir)
+	alice := makeTestIdentity(t, dir, "alice")
+	confPath := writeUpClientConf(t, dir, "127.0.0.1:20483", alice.seedPath, sk.pubPath, "UpCmd = true")
+	if err := os.Chmod(confPath, 0o666); err != nil {
+		t.Fatal(err)
+	}
+	recorder := newRecorderRunner(io.Discard)
+	var stderr bytes.Buffer
+	if err := runDown(confPath, &stderr, recorder); err != nil {
+		t.Fatalf("down: %v", err)
+	}
+	if !strings.Contains(stderr.String(), "writable outside root") {
+		t.Errorf("down on a loose conf did not surface the looseness: stderr=%q", stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "mode 0666") {
+		t.Errorf("down warning line must name the mode: stderr=%q", stderr.String())
+	}
+}
+
+// attemptReasons parses the pinned attempt lines into their attempt and reason
+// halves. The order is the log's order.
+func attemptReasons(log string) ([]string, []string) {
+	var attempts, reasons []string
+	for _, line := range strings.Split(log, "\n") {
+		if !strings.Contains(line, "reconnect attempt=") {
+			continue
+		}
+		i := strings.Index(line, "attempt=")
+		j := strings.Index(line, " reason=")
+		if i < 0 || j < i {
+			continue
+		}
+		attempts = append(attempts, line[i:j])
+		reasons = append(reasons, line[j:])
+	}
+	return attempts, reasons
+}
+
+func containsPair(attempts, reasons []string, a, r string) bool {
+	for i := range attempts {
+		if strings.HasPrefix(attempts[i], a) && strings.Contains(reasons[i], r) {
+			return true
+		}
+	}
+	return false
+}
+
+// TestDuplicateReconnectChargesAndRetries pins the admission ordering
+// against a real daemon pair: the first raw packet session holds 10.77.0.2,
+// so the upClient's first attempt is an adjudicated duplicate-ip refusal. The
+// client must NOT exit clean — it must see the closed-before-assignment shape
+// (the record never reached it), charge the attempt as connect-failed, and
+// the second attempt must be refused the same way, leaving the exhausted line
+// with last=connect-failed.
+//
+// Production mutation this test catches: move the duplicate check back AFTER
+// the record write — then the client receives its record and exits 0, no
+// reconnect line appears, and the exhaust-line assertion fails, exactly the
+// bug this ordering fixes.
+func TestDuplicateReconnectChargesAndRetries(t *testing.T) {
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	clients := filepath.Join(dir, "clients.json")
+	writeTunClients(t, clients, []testIdentity{alice}, []string{"10.77.0.2"})
+	sk := makeTestServerKey(t, dir)
+	srv0, cli0 := newFakeTun("srv0"), newFakeTun("cli0")
+	installFakeTuns(t, srv0, cli0)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	addr := reserveAddr(t, admissionOrderPortBase)
+	dstderr := &safeBuffer{}
+	done := startPacketDaemon(t, ctx, addr, clients, []string{"--server-key-file", sk.seedPath}, dstderr)
+	defer cancel()
+
+	// Hold the address: a raw packet session that never ends before the loop.
+	c1, err := dialModeConn(t, ctx, addr, alice, "packet")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = c1.Close() }()
+	waitFor(t, 5*time.Second, "alice active", func() bool {
+		return strings.Contains(dstderr.String(), "state=active")
+	})
+
+	confPath := filepath.Join(dir, "client.conf")
+	if err := os.WriteFile(confPath, []byte(
+		"[Interface]\nTun = cli0\nAllowedIPs = 10.77.0.0/24\n"+
+			"[Server]\nEndpoint = "+addr+"\nClientID = alice\n"+
+			"IdentityFile = "+alice.seedPath+"\nServerKey = "+sk.pubPath+"\n"+
+			"[Tunnel]\nReconnect = 2\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cc, err := LoadClientConf(confPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cc.Life = &lifecycleFlags{Keepalive: 60 * time.Millisecond, KeepaliveSet: true, DeadTimeout: 30 * time.Second, DeadSet: true}
+	rec := newRecorderRunner(io.Discard)
+	op := &tunOpener{dev: openTunFake(t, "cli0")}
+	stderr := &safeBuffer{}
+	loopDone, clientCancel := runUpClientAsync(ctx, cc, stderr, rec, op)
+	defer clientCancel()
+
+	var exit error
+	select {
+	case exit = <-loopDone:
+	case <-time.After(20 * time.Second):
+		t.Fatalf("up client never exited; log:\n%s", stderr.String())
+	}
+	if exit == nil {
+		t.Fatal("exit = nil, want the exhausted-budget failure (last session refused)")
+	}
+	log := stderr.String()
+	attempts, reasons := attemptReasons(log)
+	if !containsPair(attempts, reasons, "attempt=1/2", "reason=connect-failed") {
+		t.Errorf("first attempt not classified connect-failed (expected the duplicate refusal to be charged, not a clean EOF):\n%s", log)
+	}
+	if !containsPair(attempts, reasons, "attempt=2/2", "reason=connect-failed") {
+		t.Errorf("second attempt missing — the loop did not retry the duplicate refusal:\n%s", log)
+	}
+	if !strings.Contains(log, "reconnect exhausted attempts=2 last=connect-failed") {
+		t.Errorf("exhausted line missing or misclassified:\n%s", log)
+	}
+	checkReconnectLineGuard(t, log)
+	if !strings.Contains(dstderr.String(), "state=rejected reason=duplicate-ip") {
+		t.Errorf("daemon never logged the duplicate rejection:\n%s", dstderr.String())
+	}
+	cancel()
+	if err := waitDaemonExit(t, done); err != nil {
+		t.Fatalf("daemon exit: %v", err)
+	}
+}
+
+// TestEvidenceFailurePostRecordTruncatedRetries pins the raw-close contract:
+// the client receives its record, the daemon fails to write the evidence
+// file (a non-existent directory), and it must see a truncation retry — the
+// evidence failure is transient and post-record, so it must not look like a
+// clean authenticated EOF the client would exit 0 on.
+//
+// Production mutation this test catches: make the evidence-failure path close
+// with the authenticated Close() again — the client observes a clean EOF and
+// exits 0 with no reconnect line, exactly the exit-0-on-failure shape this
+// pins closed.
+func TestEvidenceFailurePostRecordTruncatedRetries(t *testing.T) {
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	clients := filepath.Join(dir, "clients.json")
+	writeTunClients(t, clients, []testIdentity{alice}, []string{"10.77.0.2"})
+	sk := makeTestServerKey(t, dir)
+	srv0, cli0 := newFakeTun("srv0"), newFakeTun("cli0")
+	installFakeTuns(t, srv0, cli0)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	addr := reserveAddr(t, admissionOrderPortBase+1)
+	// The evidence path is a missing directory: openEvidenceFile refuses.
+	dstderr := &safeBuffer{}
+	done := startPacketDaemon(t, ctx, addr, clients, []string{
+		"--server-key-file", sk.seedPath,
+		"--evidence-file", filepath.Join(dir, "missing", "evidence.json"),
+	}, dstderr)
+
+	confPath := filepath.Join(dir, "client.conf")
+	if err := os.WriteFile(confPath, []byte(
+		"[Interface]\nTun = cli0\nAllowedIPs = 10.77.0.0/24\n"+
+			"[Server]\nEndpoint = "+addr+"\nClientID = alice\n"+
+			"IdentityFile = "+alice.seedPath+"\nServerKey = "+sk.pubPath+"\n"+
+			"[Tunnel]\nReconnect = 2\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cc, err := LoadClientConf(confPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// One fresh device per session: the loop drives the redial through the
+	// same tunOpener seam, but each session must see a device nobody else
+	// closed (the real kernel hands out a live device every session).
+	rec := newRecorderRunner(io.Discard)
+	stderr := &safeBuffer{}
+	cctx, clientCancel := context.WithCancel(ctx)
+	defer clientCancel()
+	loopDone := make(chan error, 1)
+	openDev := func(name string) (tunDevice, error) {
+		return newFakeTun(name), nil
+	}
+	go func() {
+		loopDone <- upClient(cctx, cc, io.Discard, stderr, rec, openDev, nil, false)
+	}()
+
+	var exit error
+	select {
+	case exit = <-loopDone:
+	case <-time.After(20 * time.Second):
+		t.Fatalf("up client never exited; log:\n%s", stderr.String())
+	}
+	t.Logf("exit=%v; log:\n%s", exit, stderr.String())
+	if exit == nil {
+		t.Fatalf("exit = nil: an evidence-failure must not read as a clean exit — attempts must be charged and the budget exhausted")
+	}
+	log := stderr.String()
+	attempts, reasons := attemptReasons(log)
+	if !containsPair(attempts, reasons, "attempt=1/2", "reason=truncated") {
+		t.Errorf("first attempt not classified truncated (expected the post-record close to read as a truncation retry):\n%s", log)
+	}
+	if !strings.Contains(log, "reconnect exhausted attempts=2 last=truncated") {
+		t.Errorf("exhausted line missing or misclassified:\n%s", log)
+	}
+	checkReconnectLineGuard(t, log)
+	cancel()
+	if err := waitDaemonExit(t, done); err != nil {
+		t.Fatalf("daemon exit: %v", err)
 	}
 }
