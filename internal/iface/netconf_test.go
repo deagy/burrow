@@ -1,4 +1,4 @@
-package main
+package iface
 
 import (
 	"bytes"
@@ -9,9 +9,9 @@ import (
 
 // applySeq applies each argv in seq to r in order. It is a helper for pinning
 // the exact sequence a recorder records.
-func applySeq(r *recorderRunner, seq ...[]string) {
+func applySeq(r *RecorderRunner, seq ...[]string) {
 	for _, argv := range seq {
-		_ = r.apply(argv)
+		_ = r.Apply(argv)
 	}
 }
 
@@ -19,7 +19,7 @@ func applySeq(r *recorderRunner, seq ...[]string) {
 // captures, matching the documented client apply sequence.
 func TestNetconfRecorderGoldenSequence(t *testing.T) {
 	var buf bytes.Buffer
-	r := newRecorderRunner(&buf)
+	r := NewRecorderRunner(&buf)
 
 	applySeq(r,
 		[]string{"ip", "addr", "add", "10.77.0.2/32", "dev", "burrow0"},
@@ -32,10 +32,10 @@ func TestNetconfRecorderGoldenSequence(t *testing.T) {
 		{"ip", "link", "set", "burrow0", "up", "mtu", "1420"},
 		{"ip", "route", "add", "10.77.0.3/32", "dev", "burrow0"},
 	}
-	if got := r.commands(); !reflect.DeepEqual(got, want) {
+	if got := r.Commands(); !reflect.DeepEqual(got, want) {
 		t.Fatalf("commands() =\n%v\nwant\n%v", got, want)
 	}
-	if n := r.applyCount(); n != len(want) {
+	if n := r.ApplyCount(); n != len(want) {
 		t.Fatalf("applyCount() = %d, want %d", n, len(want))
 	}
 }
@@ -44,10 +44,10 @@ func TestNetconfRecorderGoldenSequence(t *testing.T) {
 // that returns a queued error, in the canonical log format.
 func TestRecorderLogsExitOneOnError(t *testing.T) {
 	var buf bytes.Buffer
-	r := newRecorderRunner(&buf)
-	r.queueErr(0, errors.New("boom"))
+	r := NewRecorderRunner(&buf)
+	r.QueueErr(0, errors.New("boom"))
 
-	_ = r.apply([]string{"ip", "addr", "add", "10.0.0.1/32", "dev", "t0"})
+	_ = r.Apply([]string{"ip", "addr", "add", "10.0.0.1/32", "dev", "t0"})
 
 	const want = `netconf cmd="ip addr add 10.0.0.1/32 dev t0" exit=1`
 	if got := buf.String(); got != want+"\n" {
@@ -94,9 +94,9 @@ func TestNetconfLogLineFormat(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got := cmdLogLine(tc.argv, tc.exitCode, tc.output)
+			got := CmdLogLine(tc.argv, tc.exitCode, tc.output)
 			if got != tc.want {
-				t.Fatalf("cmdLogLine(%v, %d, %q) =\n  %q\nwant\n  %q", tc.argv, tc.exitCode, tc.output, got, tc.want)
+				t.Fatalf("CmdLogLine(%v, %d, %q) =\n  %q\nwant\n  %q", tc.argv, tc.exitCode, tc.output, got, tc.want)
 			}
 		})
 	}
@@ -106,8 +106,8 @@ func TestNetconfLogLineFormat(t *testing.T) {
 // undo command succeeds.
 func TestUndoLIFOAllSuccess(t *testing.T) {
 	var buf bytes.Buffer
-	rec := newRecorderRunner(&buf)
-	stack := newUndoStack(rec)
+	rec := NewRecorderRunner(&buf)
+	stack := NewUndoStack(rec)
 
 	stack.Push([]string{"ip", "addr", "del", "10.0.0.1/32", "dev", "t0"})
 	stack.Push([]string{"ip", "route", "del", "10.0.0.1/32", "dev", "t0"})
@@ -122,7 +122,7 @@ func TestUndoLIFOAllSuccess(t *testing.T) {
 		{"ip", "route", "del", "10.0.0.1/32", "dev", "t0"},
 		{"ip", "addr", "del", "10.0.0.1/32", "dev", "t0"},
 	}
-	if got := rec.commands(); !reflect.DeepEqual(got, want) {
+	if got := rec.Commands(); !reflect.DeepEqual(got, want) {
 		t.Fatalf("undo applies =\n%v\nwant\n%v", got, want)
 	}
 }
@@ -132,8 +132,8 @@ func TestUndoLIFOAllSuccess(t *testing.T) {
 // (Len is unchanged by the walk).
 func TestUndoLIFOPartialFailure(t *testing.T) {
 	var buf bytes.Buffer
-	rec := newRecorderRunner(&buf)
-	stack := newUndoStack(rec)
+	rec := NewRecorderRunner(&buf)
+	stack := NewUndoStack(rec)
 
 	// Record three undo candidates (Push records, does not apply).
 	stack.Push([]string{"ip", "addr", "del", "10.0.0.1/32", "dev", "t0"})  // A (undone last)
@@ -145,7 +145,7 @@ func TestUndoLIFOPartialFailure(t *testing.T) {
 
 	// Undo runs C, B, A (LIFO). Fail the middle one (B = 2nd apply, index 1)
 	// with a real error: it counts, and nothing is benign here.
-	rec.queueErr(1, errors.New("link down failed"))
+	rec.QueueErr(1, errors.New("link down failed"))
 
 	if failed, benign := stack.Undo(); failed != 1 || benign != 0 {
 		t.Fatalf("Undo() failed,benign = %d,%d, want 1,0", failed, benign)
@@ -156,10 +156,10 @@ func TestUndoLIFOPartialFailure(t *testing.T) {
 		{"ip", "route", "del", "10.0.0.1/32", "dev", "t0"}, // B, fail
 		{"ip", "addr", "del", "10.0.0.1/32", "dev", "t0"},  // A, ok
 	}
-	if got := rec.commands(); !reflect.DeepEqual(got, want) {
+	if got := rec.Commands(); !reflect.DeepEqual(got, want) {
 		t.Fatalf("undo applies =\n%v\nwant\n%v", got, want)
 	}
-	if n := rec.applyCount(); n != 3 {
+	if n := rec.ApplyCount(); n != 3 {
 		t.Fatalf("applyCount() = %d, want 3", n)
 	}
 	if n := stack.Len(); n != 3 {
@@ -173,9 +173,9 @@ func TestNetconfIPNotFound(t *testing.T) {
 	t.Setenv("PATH", "/no/such/path/for/test")
 
 	var buf bytes.Buffer
-	r := newExecRunner(&buf)
+	r := NewExecRunner(&buf)
 
-	err := r.apply([]string{"ip", "addr", "add", "10.0.0.1/32", "dev", "t0"})
+	err := r.Apply([]string{"ip", "addr", "add", "10.0.0.1/32", "dev", "t0"})
 	if err == nil {
 		t.Fatal("expected an error when ip is absent from PATH")
 	}
@@ -194,10 +194,10 @@ func TestNetconfIPNotFound(t *testing.T) {
 // returned error and in the log line.
 func TestExecRunnerRealApply(t *testing.T) {
 	var buf bytes.Buffer
-	r := newExecRunner(&buf)
+	r := NewExecRunner(&buf)
 
 	// sh -c 'echo hello; exit 3' prints "hello" to stdout and exits 3.
-	err := r.apply([]string{"sh", "-c", "echo hello; exit 3"})
+	err := r.Apply([]string{"sh", "-c", "echo hello; exit 3"})
 	if err == nil {
 		t.Fatal("expected an error for a non-zero exit")
 	}
@@ -215,18 +215,18 @@ func TestExecRunnerRealApply(t *testing.T) {
 // dry-run apply never executes (a missing binary still returns nil).
 func TestDryRunPrinterEmitsLinesMutatesNothing(t *testing.T) {
 	var buf bytes.Buffer
-	r := newDryRunRunner(&buf)
+	r := NewDryRunRunner(&buf)
 
 	for _, argv := range [][]string{
 		{"ip", "addr", "add", "10.0.0.1/32", "dev", "t0"},
 		{"ip", "route", "add", "10.0.0.1/32", "dev", "t0"},
 	} {
-		if err := r.apply(argv); err != nil {
+		if err := r.Apply(argv); err != nil {
 			t.Fatalf("apply(%v) = %v, want nil", argv, err)
 		}
 	}
 	// A missing binary: dry-run never execs, so it still returns nil.
-	if err := r.apply([]string{"/no/such/binary", "x"}); err != nil {
+	if err := r.Apply([]string{"/no/such/binary", "x"}); err != nil {
 		t.Fatalf("dry-run apply(nonexistent) = %v, want nil (does not exec)", err)
 	}
 
@@ -243,22 +243,22 @@ func TestDryRunPrinterEmitsLinesMutatesNothing(t *testing.T) {
 // counted failure and two benign, and never stops early.
 func TestUndoStackCountsOnlyRealFailures(t *testing.T) {
 	var buf bytes.Buffer
-	rec := newRecorderRunner(&buf)
-	stack := newUndoStack(rec)
+	rec := NewRecorderRunner(&buf)
+	stack := NewUndoStack(rec)
 	stack.Push([]string{"ip", "addr", "del", "10.0.0.1/32", "dev", "cli0"})
 	stack.Push([]string{"ip", "route", "del", "10.0.0.0/24", "dev", "cli0"})
 	stack.Push([]string{"ip", "-6", "route", "del", "fd00::/128", "dev", "cli0"})
 
 	// LIFO order: the v6 route del, the route del, the addr del.
-	rec.queueErr(0, errGoneDevice)
-	rec.queueErr(1, errEPerm)
-	rec.queueErr(2, errGoneDevice)
+	rec.QueueErr(0, errGoneDevice)
+	rec.QueueErr(1, errEPerm)
+	rec.QueueErr(2, errGoneDevice)
 
 	failed, benign := stack.Undo()
 	if failed != 1 || benign != 2 {
 		t.Fatalf("Undo() failed,benign = %d,%d, want 1,2", failed, benign)
 	}
-	if n := rec.applyCount(); n != 3 {
+	if n := rec.ApplyCount(); n != 3 {
 		t.Errorf("applyCount() = %d, want 3 (the walk does not stop on a benign failure)", n)
 	}
 }

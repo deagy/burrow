@@ -30,16 +30,16 @@ type pinESRCHRunner struct {
 	inner *recorderRunner
 }
 
-func (r *pinESRCHRunner) apply(argv []string) error {
+func (r *pinESRCHRunner) Apply(argv []string) error {
 	joined := strings.Join(argv, " ")
 	if strings.Contains(joined, "route del ") && strings.Contains(joined, "127.0.0.1/32") {
 		return errPhysicalPinGone
 	}
-	return r.inner.apply(argv)
+	return r.inner.Apply(argv)
 }
 
-func (r *pinESRCHRunner) log(argv []string, exitCode int, firstOutputLine string) {
-	r.inner.log(argv, exitCode, firstOutputLine)
+func (r *pinESRCHRunner) Log(argv []string, exitCode int, firstOutputLine string) {
+	r.inner.Log(argv, exitCode, firstOutputLine)
 }
 
 // TestUndoStackPhysicalPinESRCHIsAchieved is the C2 class: the pin delete
@@ -64,7 +64,7 @@ func TestUndoStackPhysicalPinESRCHIsAchieved(t *testing.T) {
 		stack.Push(tunRouteDel)
 		stack.Push(physicalPinDel)
 		// LIFO: pin(0) -> tunRoute(1) -> addr(2)
-		rec.queueErr(0, errPhysicalPinGone)
+		rec.QueueErr(0, errPhysicalPinGone)
 		failed, benign := stack.Undo()
 		if failed != 0 {
 			t.Errorf("failed=%d, want 0: the physical pin is gone, the teardown wanted that", failed)
@@ -81,7 +81,7 @@ func TestUndoStackPhysicalPinESRCHIsAchieved(t *testing.T) {
 		stack.SetPhysicalEgress("ep0")
 		stack.Push(tunRouteDel)
 		// LIFO: tunRoute(0)
-		rec.queueErr(0, errPhysicalPinGone)
+		rec.QueueErr(0, errPhysicalPinGone)
 		failed, benign := stack.Undo()
 		if failed != 1 || benign != 0 {
 			t.Errorf("failed=%d benign=%d, want failed=1 benign=0", failed, benign)
@@ -94,7 +94,7 @@ func TestUndoStackPhysicalPinESRCHIsAchieved(t *testing.T) {
 		stack := newUndoStack(rec)
 		stack.SetPhysicalEgress("ep0")
 		stack.Push(tunAddrDel)
-		rec.queueErr(0, errPhysicalPinGone)
+		rec.QueueErr(0, errPhysicalPinGone)
 		failed, benign := stack.Undo()
 		if failed != 1 || benign != 0 {
 			t.Errorf("failed=%d benign=%d, want failed=1 benign=0", failed, benign)
@@ -107,7 +107,7 @@ func TestUndoStackPhysicalPinESRCHIsAchieved(t *testing.T) {
 		stack := newUndoStack(rec)
 		stack.SetPhysicalEgress("ep0")
 		stack.Push(physicalPinDel)
-		rec.queueErr(0, errEPerm)
+		rec.QueueErr(0, errEPerm)
 		failed, benign := stack.Undo()
 		if failed != 1 || benign != 0 {
 			t.Errorf("failed=%d benign=%d, want failed=1 benign=0", failed, benign)
@@ -119,7 +119,7 @@ func TestUndoStackPhysicalPinESRCHIsAchieved(t *testing.T) {
 		rec := newRecorderRunner(&buf)
 		stack := newUndoStack(rec)
 		stack.Push(physicalPinDel)
-		rec.queueErr(0, errPhysicalPinGone)
+		rec.QueueErr(0, errPhysicalPinGone)
 		failed, benign := stack.Undo()
 		if failed != 1 || benign != 0 {
 			t.Errorf("failed=%d benign=%d, want failed=1 benign=0", failed, benign)
@@ -158,7 +158,7 @@ func TestUpClientCleanEndWithPhysicalPinGone(t *testing.T) {
 	// The egress is a fake: the recorder runs no real command, and the pin
 	// undo is the physical-egress route delete this test instruments.
 	fakeEgress := func(context.Context, string) (egressRoute, error) {
-		return egressRoute{dev: "ep0", via: "10.99.0.1"}, nil
+		return egressRoute{Dev: "ep0", Via: "10.99.0.1"}, nil
 	}
 	op := &tunOpener{dev: openTunFake(t, "cli0")}
 	cctx, cancel := context.WithCancel(daemonCtx)

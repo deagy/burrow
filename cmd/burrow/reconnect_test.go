@@ -1198,7 +1198,7 @@ func TestUpReconnectReappliesNewRecord(t *testing.T) {
 	defer clientCancel()
 
 	waitFor(t, 5*time.Second, "session 1 configured from its record", func() bool {
-		return containsLine(cmdLines(rec.commands()), "ip addr add 10.77.0.2/32 dev cli0") &&
+		return containsLine(cmdLines(rec.Commands()), "ip addr add 10.77.0.2/32 dev cli0") &&
 			strings.Contains(stderr.String(), "netinfo client=alice ip=10.77.0.2")
 	})
 	// Kill session 1 now that its state is provably applied.
@@ -1209,7 +1209,7 @@ func TestUpReconnectReappliesNewRecord(t *testing.T) {
 			strings.Contains(stderr.String(), "ip=10.99.0.2 ip6=none") && srv.ready.Load() >= 2
 	})
 	waitFor(t, 5*time.Second, "the rebuilt interface carries the new address", func() bool {
-		return containsLine(cmdLines(rec.commands()), "ip addr add 10.99.0.2/32 dev cli0")
+		return containsLine(cmdLines(rec.Commands()), "ip addr add 10.99.0.2/32 dev cli0")
 	})
 
 	srv.end <- "eof"
@@ -1226,7 +1226,7 @@ func TestUpReconnectReappliesNewRecord(t *testing.T) {
 	// The rollback ordering, read off the applied-command sequence: the
 	// dead session's undo walk (addr del 10.77.0.2) completes BEFORE the new
 	// session's state lands (addr add 10.99.0.2).
-	cmds := cmdLines(rec.commands())
+	cmds := cmdLines(rec.Commands())
 	oldAdd := indexLine(cmds, "ip addr add 10.77.0.2/32 dev cli0")
 	oldDel := indexLine(cmds, "ip addr del 10.77.0.2/32 dev cli0")
 	newAdd := indexLine(cmds, "ip addr add 10.99.0.2/32 dev cli0")

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/deagy/burrow/internal/iface"
 	"io"
 	"net"
 	"os"
@@ -157,7 +158,7 @@ func TestUpIPv6DualStack(t *testing.T) {
 			"netinfo client=alice ip=10.77.0.2 prefix=24 mtu=1420 ip6=fd00::2 prefix6=64\n")
 	})
 	waitFor(t, 5*time.Second, "the full dual-stack apply plan", func() bool {
-		return rec.applyCount() >= 5
+		return rec.ApplyCount() >= 5
 	})
 	cancel()
 	if err := awaitDone(t, "up client", done); err != nil {
@@ -177,7 +178,7 @@ func TestUpIPv6DualStack(t *testing.T) {
 		"ip addr del 10.77.0.2/32 dev cli0",
 		"ip link set cli0 down",
 	}
-	if got := cmdLines(rec.commands()); !equalLines(got, want) {
+	if got := cmdLines(rec.Commands()); !equalLines(got, want) {
 		t.Errorf("applied commands:\n got %v\nwant %v", got, want)
 	}
 
@@ -228,14 +229,14 @@ func TestUpIPv6OffOnV6Daemon(t *testing.T) {
 			"netinfo client=alice ip=10.77.0.2 prefix=24 mtu=1420 ip6=none prefix6=none\n")
 	})
 	waitFor(t, 5*time.Second, "the v4-only apply plan", func() bool {
-		return rec.applyCount() >= 3
+		return rec.ApplyCount() >= 3
 	})
 	cancel()
 	if err := awaitDone(t, "up client", done); err != nil {
 		t.Fatalf("up client exit: %v", err)
 	}
 
-	got := cmdLines(rec.commands())
+	got := cmdLines(rec.Commands())
 	for _, c := range got {
 		if strings.Contains(c, " -6 ") {
 			t.Errorf("unexpected v6 command for a v6-off client: %q", c)
@@ -299,7 +300,7 @@ func TestUpIPv6MismatchRules(t *testing.T) {
 		if got := op.opens.Load(); got != 0 {
 			t.Errorf("device opened %d times before the gate, want 0", got)
 		}
-		if got := rec.applyCount(); got != 0 {
+		if got := rec.ApplyCount(); got != 0 {
 			t.Errorf("commands applied %d before the gate, want 0", got)
 		}
 		daemonCancel()
@@ -344,7 +345,7 @@ func TestUpIPv6MismatchRules(t *testing.T) {
 		if got := op.opens.Load(); got != 0 {
 			t.Errorf("device opened %d times before the gate, want 0", got)
 		}
-		if got := rec.applyCount(); got != 0 {
+		if got := rec.ApplyCount(); got != 0 {
 			t.Errorf("commands applied %d before the gate, want 0", got)
 		}
 		daemonCancel()
@@ -392,7 +393,7 @@ func TestUpIPv6MismatchRules(t *testing.T) {
 		if got := op.opens.Load(); got != 0 {
 			t.Errorf("device opened %d times before the gate, want 0", got)
 		}
-		if got := rec.applyCount(); got != 0 {
+		if got := rec.ApplyCount(); got != 0 {
 			t.Errorf("commands applied %d before the gate, want 0", got)
 		}
 		daemonCancel()
@@ -452,7 +453,7 @@ func TestUpIPv6FallbackRoutes(t *testing.T) {
 			waitFor(t, 5*time.Second, "the dual-stack netinfo line", func() bool {
 				return strings.Contains(stderr.String(), "ip6=fd00::2")
 			})
-			waitFor(t, 5*time.Second, "the apply plan", func() bool { return rec.applyCount() >= 5 })
+			waitFor(t, 5*time.Second, "the apply plan", func() bool { return rec.ApplyCount() >= 5 })
 			cancel()
 			if err := awaitDone(t, "up client", done); err != nil {
 				t.Fatalf("up client exit: %v", err)
@@ -460,13 +461,13 @@ func TestUpIPv6FallbackRoutes(t *testing.T) {
 
 			wantAdd := "ip -6 route add " + tc.wantRoute6 + " dev cli0"
 			var found bool
-			for _, c := range cmdLines(rec.commands()) {
+			for _, c := range cmdLines(rec.Commands()) {
 				if c == wantAdd {
 					found = true
 				}
 			}
 			if !found {
-				t.Errorf("fallback v6 route %q not in plan:\n%v", wantAdd, cmdLines(rec.commands()))
+				t.Errorf("fallback v6 route %q not in plan:\n%v", wantAdd, cmdLines(rec.Commands()))
 			}
 			daemonCancel()
 			if err := waitDaemonExit(t, daemonDone); err != nil {
@@ -531,7 +532,7 @@ esac
 	// probe has already returned by then: it runs synchronously at plan-build
 	// time). Waiting for the probe log keeps the cancel from landing mid-probe.
 	waitFor(t, 5*time.Second, "the guarded v6 plan", func() bool {
-		if rec.applyCount() < 8 {
+		if rec.ApplyCount() < 8 {
 			return false
 		}
 		log, err := os.ReadFile(filepath.Join(dir, "probe.log"))
@@ -564,7 +565,7 @@ esac
 		"ip addr del 10.77.0.2/32 dev cli0",
 		"ip link set cli0 down",
 	}
-	if got := cmdLines(rec.commands()); !equalLines(got, want) {
+	if got := cmdLines(rec.Commands()); !equalLines(got, want) {
 		t.Errorf("applied commands:\n got %v\nwant %v", got, want)
 	}
 
@@ -617,7 +618,7 @@ echo "2001:db8::1 dev cli0 metric 1024"
 	stderr := &safeBuffer{}
 	done, cancel := runUpClientAsync(daemonCtx, cc, stderr, rec, op)
 	waitFor(t, 5*time.Second, "the unguarded v6 plan", func() bool {
-		if rec.applyCount() < 6 {
+		if rec.ApplyCount() < 6 {
 			return false
 		}
 		log, err := os.ReadFile(filepath.Join(dir, "probe.log"))
@@ -628,7 +629,7 @@ echo "2001:db8::1 dev cli0 metric 1024"
 		t.Fatalf("up client exit: %v", err)
 	}
 
-	for _, c := range cmdLines(rec.commands()) {
+	for _, c := range cmdLines(rec.Commands()) {
 		if strings.Contains(c, "route get") {
 			t.Errorf("unguarded v6 default must not probe egress, got %q", c)
 		}
@@ -647,7 +648,7 @@ echo "2001:db8::1 dev cli0 metric 1024"
 		"ip addr del 10.77.0.2/32 dev cli0",
 		"ip link set cli0 down",
 	}
-	if got := cmdLines(rec.commands()); !equalLines(got, want) {
+	if got := cmdLines(rec.Commands()); !equalLines(got, want) {
 		t.Errorf("applied commands:\n got %v\nwant %v", got, want)
 	}
 
@@ -674,8 +675,8 @@ func TestGapCoverageV6FamilyGuard(t *testing.T) {
 	installFakeTuns(t, newFakeTun("srv0"), newFakeTun("cli0"))
 
 	shim := `case "$*" in
-   *"route get 1.1.1.1"*|*"route get 200.0.0.1"*) echo "` + selectionProbe4Low + ` dev cli0 scope link" ;;
-   *"route get 2001:db8::1"*|*"route get fc00::1"*) echo "` + selectionProbe6Low + ` dev cli0 metric 1024" ;;
+   *"route get 1.1.1.1"*|*"route get 200.0.0.1"*) echo "` + iface.SelectionProbe4Low + ` dev cli0 scope link" ;;
+   *"route get 2001:db8::1"*|*"route get fc00::1"*) echo "` + iface.SelectionProbe6Low + ` dev cli0 metric 1024" ;;
    *) echo "127.0.0.1 dev eth-test scope link src 127.0.0.1" ;;
 esac
 `
@@ -700,12 +701,12 @@ esac
 		rec := newRecorderRunner(io.Discard)
 		op := &tunOpener{dev: openTunFake(t, "cli0")}
 		done, cancel := runUpClientAsync(daemonCtx, cc, &safeBuffer{}, rec, op)
-		waitFor(t, 5*time.Second, "v4-only gap session", func() bool { return rec.applyCount() >= 9 })
+		waitFor(t, 5*time.Second, "v4-only gap session", func() bool { return rec.ApplyCount() >= 9 })
 		cancel()
 		if err := awaitDone(t, "up client", done); err != nil {
 			t.Fatalf("v4-only gap client exit: %v", err)
 		}
-		for _, c := range cmdLines(rec.commands()) {
+		for _, c := range cmdLines(rec.Commands()) {
 			if strings.HasPrefix(c, "ip -6 route replace blackhole") || strings.HasPrefix(c, "ip -6 route del blackhole") {
 				t.Errorf("v4-only protection emitted a v6 deny: %q", c)
 			}
@@ -736,12 +737,12 @@ esac
 		rec := newRecorderRunner(io.Discard)
 		op := &tunOpener{dev: openTunFake(t, "cli0")}
 		done, cancel := runUpClientAsync(daemonCtx, cc6, &safeBuffer{}, rec, op)
-		waitFor(t, 5*time.Second, "dual-stack gap session", func() bool { return rec.applyCount() >= 15 })
+		waitFor(t, 5*time.Second, "dual-stack gap session", func() bool { return rec.ApplyCount() >= 15 })
 		cancel()
 		if err := awaitDone(t, "dual-stack gap client", done); err != nil {
 			t.Fatalf("dual-stack gap client exit: %v", err)
 		}
-		got := cmdLines(rec.commands())
+		got := cmdLines(rec.Commands())
 		for _, want := range []string{
 			"ip -6 route replace blackhole ::/1 metric 9100",
 			"ip -6 route replace blackhole 8000::/1 metric 9100",
@@ -809,7 +810,7 @@ func TestUpIPv6DryRunClient(t *testing.T) {
 	if got := op.opens.Load(); got != 0 {
 		t.Errorf("dry-run opened the device %d times, want 0", got)
 	}
-	if got := rec.applyCount(); got != 0 {
+	if got := rec.ApplyCount(); got != 0 {
 		t.Errorf("dry-run applied %d commands, want 0", got)
 	}
 

@@ -155,7 +155,7 @@ func TestDownLoadsLooseConf(t *testing.T) {
 		"ip route del 127.0.0.1/32",
 		"ip route del 127.0.0.1/32 metric 9100",
 	}
-	if got := cmdLines(rec.commands()); !equalLines(got, want) {
+	if got := cmdLines(rec.Commands()); !equalLines(got, want) {
 		t.Errorf("applied commands:\n got %v\nwant %v", got, want)
 	}
 }

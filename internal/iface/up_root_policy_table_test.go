@@ -1,4 +1,4 @@
-package main
+package iface
 
 // up_root_policy_table_test.go — the rooted netns test for the owning-table
 // endpoint pin: with a policy table active, the endpoint pin is installed
@@ -78,18 +78,18 @@ func runRootPolicyTableScenario(t *testing.T) {
 
 	// The production resolver must report the policy-table selection.
 	ctx := context.Background()
-	egress, err := defaultEgress(ctx, endpoint)
+	egress, err := DefaultEgress(ctx, endpoint)
 	if err != nil {
-		t.Fatalf("defaultEgress: %v", err)
+		t.Fatalf("DefaultEgress: %v", err)
 	}
-	if egress.table != table {
-		t.Fatalf("egress table = %q, want %q (the policy table must be active)", egress.table, table)
+	if egress.Table != table {
+		t.Fatalf("egress table = %q, want %q (the policy table must be active)", egress.Table, table)
 	}
-	if egress.policyVia != "10.99.0.1" {
-		t.Fatalf("egress policyVia = %q, want 10.99.0.1", egress.policyVia)
+	if egress.PolicyVia != "10.99.0.1" {
+		t.Fatalf("egress policyVia = %q, want 10.99.0.1", egress.PolicyVia)
 	}
-	if egress.via != "" {
-		t.Fatalf("egress via = %q, want dropped (main table cannot carry the gateway)", egress.via)
+	if egress.Via != "" {
+		t.Fatalf("egress via = %q, want dropped (main table cannot carry the gateway)", egress.Via)
 	}
 
 	// The owning table already carries the operator's route before the
@@ -99,11 +99,11 @@ func runRootPolicyTableScenario(t *testing.T) {
 	}
 
 	// Install through the production function.
-	run := newExecRunner(io.Discard)
-	undo := newUndoStack(run)
+	run := NewExecRunner(io.Discard)
+	undo := NewUndoStack(run)
 	var stderr strings.Builder
-	if !installPolicyTablePin(run, undo, endpoint, egress, &stderr) {
-		t.Fatalf("installPolicyTablePin returned false; stderr:\n%s", stderr.String())
+	if !InstallPolicyTablePin(run, undo, endpoint, egress, &stderr) {
+		t.Fatalf("InstallPolicyTablePin returned false; stderr:\n%s", stderr.String())
 	}
 	if line := stderr.String(); !strings.Contains(line, "pinned") || !strings.Contains(line, endpoint) {
 		t.Fatalf("installed line missing the pinned prefix:\n%s", line)

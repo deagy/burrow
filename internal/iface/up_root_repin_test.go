@@ -1,4 +1,4 @@
-package main
+package iface
 
 // up_root_repin_test.go — the rooted netns test for the pre-redial exception
 // re-pin: the gap redial re-derives the endpoint exception from
@@ -123,7 +123,7 @@ func runRootGapRepinScenario(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	g := newGapGuard(newExecRunner(discardWriter{}), defaultEgress, false)
+	g := NewGapGuard(NewExecRunner(discardWriter{}), DefaultEgress, false)
 	if err := g.install(ctx, []netip.Prefix{netip.MustParsePrefix("0.0.0.0/0")}, endpoint+":443"); err != nil {
 		t.Fatalf("gap install: %v", err)
 	}

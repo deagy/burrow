@@ -1,4 +1,4 @@
-package main
+package iface
 
 // up_policy_table_pin_test.go — the owning-table pin: a policy-table egress
 // selects the pin's next hop, so the main-table pin cannot carry it. The
@@ -16,8 +16,8 @@ import (
 // policy-table selection: the device the kernel chose, the next hop it
 // named (kept separately because the main table cannot carry it), and the
 // table that served the selection.
-func testEgressPolicyTable(dev, via, table string) egressRoute {
-	return egressRoute{dev: dev, via: "", policyVia: via, table: table}
+func testEgressPolicyTable(dev, via, table string) EgressRoute {
+	return EgressRoute{Dev: dev, Via: "", PolicyVia: via, Table: table}
 }
 
 // TestInstallPolicyTablePin pins the successful install: the route is
@@ -35,8 +35,8 @@ func TestInstallPolicyTablePin(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			egress := testEgressPolicyTable("ep0", "192.0.2.1", "100")
 			var buf strings.Builder
-			rec := newRecorderRunner(&buf)
-			undo := newUndoStack(rec)
+			rec := NewRecorderRunner(&buf)
+			undo := NewUndoStack(rec)
 			errOut := &strings.Builder{}
 			savedOut := policyTableWarnOut
 			savedWarned := policyTableWarned
@@ -47,14 +47,14 @@ func TestInstallPolicyTablePin(t *testing.T) {
 				policyTableWarned = savedWarned
 			})
 
-			ok := installPolicyTablePin(rec, undo, tc.host, egress, errOut)
+			ok := InstallPolicyTablePin(rec, undo, tc.host, egress, errOut)
 			if !ok {
-				t.Fatalf("installPolicyTablePin returned false")
+				t.Fatalf("InstallPolicyTablePin returned false")
 			}
 
 			wantPrefix := tc.host + tc.bits
 			if !recHasApply(rec, "route", "replace", wantPrefix, "via", "192.0.2.1", "dev", "ep0", "table", "100") {
-				t.Errorf("applied commands = %v, want a replace of %s via 192.0.2.1 dev ep0 table 100", rec.commands(), wantPrefix)
+				t.Errorf("applied commands = %v, want a replace of %s via 192.0.2.1 dev ep0 table 100", rec.Commands(), wantPrefix)
 			}
 			if undo.Len() != 1 {
 				t.Errorf("undo entries = %d, want 1 (the delete)", undo.Len())
@@ -90,13 +90,13 @@ func TestInstallPolicyTablePinFailureWarns(t *testing.T) {
 	})
 
 	var buf strings.Builder
-	rec := newRecorderRunner(&buf)
-	rec.queueErr(0, errors.New("table 100 not found"))
-	undo := newUndoStack(rec)
+	rec := NewRecorderRunner(&buf)
+	rec.QueueErr(0, errors.New("table 100 not found"))
+	undo := NewUndoStack(rec)
 	errOut := &strings.Builder{}
 
-	if ok := installPolicyTablePin(rec, undo, "203.0.113.7", egress, errOut); ok {
-		t.Fatalf("installPolicyTablePin returned true on a failed apply")
+	if ok := InstallPolicyTablePin(rec, undo, "203.0.113.7", egress, errOut); ok {
+		t.Fatalf("InstallPolicyTablePin returned true on a failed apply")
 	}
 	if undo.Len() != 0 {
 		t.Errorf("undo entries = %d, want 0 (install failed)", undo.Len())
@@ -112,11 +112,11 @@ func TestInstallPolicyTablePinFailureWarns(t *testing.T) {
 	}
 
 	// A second failure for the same (host, table) deduplicates the warning.
-	rec2 := newRecorderRunner(&buf)
-	rec2.queueErr(0, errors.New("table 100 not found"))
-	undo2 := newUndoStack(rec2)
-	if ok := installPolicyTablePin(rec2, undo2, "203.0.113.7", egress, errOut); ok {
-		t.Fatalf("installPolicyTablePin (second) returned true on a failed apply")
+	rec2 := NewRecorderRunner(&buf)
+	rec2.QueueErr(0, errors.New("table 100 not found"))
+	undo2 := NewUndoStack(rec2)
+	if ok := InstallPolicyTablePin(rec2, undo2, "203.0.113.7", egress, errOut); ok {
+		t.Fatalf("InstallPolicyTablePin (second) returned true on a failed apply")
 	}
 	if got := policyTableWarnOut.(*strings.Builder).String(); strings.Count(got, "endpoint route served") != 1 {
 		t.Errorf("second failure warned again (%d lines), want deduplicated", strings.Count(got, "endpoint route served"))
@@ -129,39 +129,39 @@ func TestInstallPolicyTablePinFailureWarns(t *testing.T) {
 // table cannot), and keeps the table.
 //
 // Production mutation this test catches: drop the policyVia retention in
-// parseEgressRoute — every install becomes un-installable and the rooted
+// ParseEgressRoute — every install becomes un-installable and the rooted
 // gate goes red.
 func TestEgressPolicyTableRetainsPolicyVia(t *testing.T) {
-	r, err := parseEgressRoute("203.0.113.7 via 192.0.2.1 dev ep0 table 100 metric 1024")
+	r, err := ParseEgressRoute("203.0.113.7 via 192.0.2.1 dev ep0 table 100 metric 1024")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if r.via != "" {
-		t.Errorf("via = %q, want dropped (main table cannot carry the gateway)", r.via)
+	if r.Via != "" {
+		t.Errorf("via = %q, want dropped (main table cannot carry the gateway)", r.Via)
 	}
-	if r.policyVia != "192.0.2.1" {
-		t.Errorf("policyVia = %q, want 192.0.2.1", r.policyVia)
+	if r.PolicyVia != "192.0.2.1" {
+		t.Errorf("policyVia = %q, want 192.0.2.1", r.PolicyVia)
 	}
-	if r.table != "100" {
-		t.Errorf("table = %q, want 100", r.table)
+	if r.Table != "100" {
+		t.Errorf("table = %q, want 100", r.Table)
 	}
 }
 
 // TestEgressMainTableKeepsVia pins the non-policy-table shape is unchanged.
 func TestEgressMainTableKeepsVia(t *testing.T) {
-	r, err := parseEgressRoute("203.0.113.7 via 192.0.2.1 dev ep0")
+	r, err := ParseEgressRoute("203.0.113.7 via 192.0.2.1 dev ep0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if r.via != "192.0.2.1" || r.table != "" || r.policyVia != "" {
-		t.Errorf("main table: got via=%q table=%q policyVia=%q, want via=192.0.2.1 table='' policyVia=''", r.via, r.table, r.policyVia)
+	if r.Via != "192.0.2.1" || r.Table != "" || r.PolicyVia != "" {
+		t.Errorf("main Table: got via=%q table=%q policyVia=%q, want via=192.0.2.1 table='' policyVia=''", r.Via, r.Table, r.PolicyVia)
 	}
 }
 
 // recHasApply reports whether the recorder applied argv matching the wanted
 // token sequence (a contiguous slice of some argv).
-func recHasApply(r *recorderRunner, tokens ...string) bool {
-	for _, argv := range r.commands() {
+func recHasApply(r *RecorderRunner, tokens ...string) bool {
+	for _, argv := range r.Commands() {
 		joined := make([]string, 0, len(argv))
 		joined = append(joined, argv...)
 		for i := 0; i+len(tokens) <= len(joined); i++ {

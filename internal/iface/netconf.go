@@ -1,4 +1,4 @@
-package main
+package iface
 
 import (
 	"bytes"
@@ -25,11 +25,11 @@ import (
 // dry-run printer can all stand in for it.
 
 // commandTimeout bounds a single apply. It is fixed, not operator-configurable:
-// one ip command should never hang the up flow. It is a field on execRunner so
+// one ip command should never hang the up flow. It is a field on ExecRunner so
 // a test can shrink it without waiting ten seconds.
 const commandTimeout = 10 * time.Second
 
-// netconfRunner applies one network-configuration command and reports it. An
+// NetconfRunner applies one network-configuration command and reports it. An
 // argv is the program name followed by its arguments, so argv[0] is looked up
 // on PATH and argv[1:] are the arguments passed to it, exactly as `argv` would
 // be run from a shell:
@@ -38,56 +38,56 @@ const commandTimeout = 10 * time.Second
 //
 // apply runs one command and logs one line; log writes one line in the
 // canonical format so callers and the undo list share a single formatter.
-type netconfRunner interface {
-	apply(argv []string) error
-	log(argv []string, exitCode int, firstOutputLine string)
+type NetconfRunner interface {
+	Apply(argv []string) error
+	Log(argv []string, exitCode int, firstOutputLine string)
 }
 
-// firstLine returns the first line of b, split on the first '\n'. An empty or
+// FirstLine returns the first line of b, split on the first '\n'. An empty or
 // newline-leading input yields an empty string.
-func firstLine(b []byte) string {
+func FirstLine(b []byte) string {
 	if i := bytes.IndexByte(b, '\n'); i >= 0 {
 		return string(b[:i])
 	}
 	return string(b)
 }
 
-// cmdLogLine renders one command line in the exact format the up flow logs:
+// CmdLogLine renders one command line in the exact format the up flow logs:
 //
 //	netconf cmd="<shell-quoted argv>" exit=<n> [output: <first line>]
 //
 // The trailing "output: <first line>" segment is present only when the command
 // produced combined output; it is omitted otherwise.
-func cmdLogLine(argv []string, exitCode int, firstOutputLine string) string {
-	quoted := shlexJoin(argv)
+func CmdLogLine(argv []string, exitCode int, firstOutputLine string) string {
+	quoted := ShlexJoin(argv)
 	if firstOutputLine == "" {
 		return fmt.Sprintf(`netconf cmd=%q exit=%d`, quoted, exitCode)
 	}
 	return fmt.Sprintf(`netconf cmd=%q exit=%d output: %s`, quoted, exitCode, firstOutputLine)
 }
 
-// execRunner is the production netconfRunner. It resolves argv[0] on PATH, runs
+// ExecRunner is the production NetconfRunner. It resolves argv[0] on PATH, runs
 // the command with a fixed timeout, captures the combined stdout+stderr, logs
 // one line, and returns an error naming the first output line on failure.
 //
 // It is safe for concurrent use: the combined buffer is guarded so the stdout
 // and stderr copy goroutines exec spawns do not race the same buffer.
-type execRunner struct {
+type ExecRunner struct {
 	logw    io.Writer
 	timeout time.Duration
 }
 
-// newExecRunner returns an execRunner that logs to w and bounds each command by
+// NewExecRunner returns an ExecRunner that logs to w and bounds each command by
 // commandTimeout.
-func newExecRunner(w io.Writer) *execRunner {
-	return &execRunner{logw: w, timeout: commandTimeout}
+func NewExecRunner(w io.Writer) *ExecRunner {
+	return &ExecRunner{logw: w, timeout: commandTimeout}
 }
 
-func (r *execRunner) log(argv []string, exitCode int, firstOutputLine string) {
-	_, _ = fmt.Fprintf(r.logw, "%s\n", cmdLogLine(argv, exitCode, firstOutputLine))
+func (r *ExecRunner) Log(argv []string, exitCode int, firstOutputLine string) {
+	_, _ = fmt.Fprintf(r.logw, "%s\n", CmdLogLine(argv, exitCode, firstOutputLine))
 }
 
-func (r *execRunner) apply(argv []string) error {
+func (r *ExecRunner) Apply(argv []string) error {
 	if len(argv) == 0 {
 		return errors.New("netconf: empty command")
 	}
@@ -98,7 +98,7 @@ func (r *execRunner) apply(argv []string) error {
 	// operator asked for rather than the resolved path in the error.
 	path, err := exec.LookPath(prog)
 	if err != nil {
-		r.log(argv, -1, "")
+		r.Log(argv, -1, "")
 		return fmt.Errorf("netconf: %q not found on PATH", prog)
 	}
 
@@ -107,17 +107,17 @@ func (r *execRunner) apply(argv []string) error {
 
 	c := exec.CommandContext(ctx, path, argv[1:]...)
 	c.Env = os.Environ()
-	var out combinedBuffer
+	var out CombinedBuffer
 	c.Stdout = &out
 	c.Stderr = &out
 
 	_ = time.Now()
 	runErr := c.Run()
-	code, _ := netconfExitCode(runErr)
+	code, _ := NetconfExitCode(runErr)
 
-	r.log(argv, code, firstLine(out.bytes()))
+	r.Log(argv, code, FirstLine(out.bytes()))
 	if runErr != nil {
-		if line := firstLine(out.bytes()); line != "" {
+		if line := FirstLine(out.bytes()); line != "" {
 			return fmt.Errorf("netconf: %s exit=%d: %s", prog, code, line)
 		}
 		return fmt.Errorf("netconf: %s exit=%d", prog, code)
@@ -126,36 +126,36 @@ func (r *execRunner) apply(argv []string) error {
 }
 
 // deadline returns the per-command timeout, defaulting to commandTimeout.
-func (r *execRunner) deadline() time.Duration {
+func (r *ExecRunner) deadline() time.Duration {
 	if r.timeout <= 0 {
 		return commandTimeout
 	}
 	return r.timeout
 }
 
-// combinedBuffer is a race-free writer backed by a bytes.Buffer, so exec's
+// CombinedBuffer is a race-free writer backed by a bytes.Buffer, so exec's
 // separate stdout and stderr copy goroutines can both write to it.
-type combinedBuffer struct {
+type CombinedBuffer struct {
 	mu sync.Mutex
 	b  bytes.Buffer
 }
 
-func (c *combinedBuffer) Write(p []byte) (int, error) {
+func (c *CombinedBuffer) Write(p []byte) (int, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.b.Write(p)
 }
 
-func (c *combinedBuffer) bytes() []byte {
+func (c *CombinedBuffer) bytes() []byte {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.b.Bytes()
 }
 
-// netconfExitCode maps an exec error to a numeric exit code: the process exit
+// NetconfExitCode maps an exec error to a numeric exit code: the process exit
 // code for a normal non-zero exit, and -1 for a signal kill, a context timeout,
 // or any other exec error. A nil error is an exit code of 0.
-func netconfExitCode(err error) (int, error) {
+func NetconfExitCode(err error) (int, error) {
 	if err == nil {
 		return 0, nil
 	}
@@ -166,10 +166,10 @@ func netconfExitCode(err error) (int, error) {
 	return -1, err
 }
 
-// recorderRunner is a test netconfRunner. It records every argv it is applied
+// RecorderRunner is a test NetconfRunner. It records every argv it is applied
 // with, returns a queued error for each step index, and re-logs in the
 // canonical format to w. It never runs a real command.
-type recorderRunner struct {
+type RecorderRunner struct {
 	logw io.Writer
 
 	mu        sync.Mutex
@@ -177,12 +177,12 @@ type recorderRunner struct {
 	errByStep []error
 }
 
-func newRecorderRunner(w io.Writer) *recorderRunner {
-	return &recorderRunner{logw: w}
+func NewRecorderRunner(w io.Writer) *RecorderRunner {
+	return &RecorderRunner{logw: w}
 }
 
-// queueErr makes step i return err on apply. A nil err clears any previous one.
-func (r *recorderRunner) queueErr(step int, err error) {
+// QueueErr makes step i return err on apply. A nil err clears any previous one.
+func (r *RecorderRunner) QueueErr(step int, err error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	for len(r.errByStep) <= step {
@@ -191,11 +191,11 @@ func (r *recorderRunner) queueErr(step int, err error) {
 	r.errByStep[step] = err
 }
 
-func (r *recorderRunner) log(argv []string, exitCode int, firstOutputLine string) {
-	_, _ = fmt.Fprintf(r.logw, "%s\n", cmdLogLine(argv, exitCode, firstOutputLine))
+func (r *RecorderRunner) Log(argv []string, exitCode int, firstOutputLine string) {
+	_, _ = fmt.Fprintf(r.logw, "%s\n", CmdLogLine(argv, exitCode, firstOutputLine))
 }
 
-func (r *recorderRunner) apply(argv []string) error {
+func (r *RecorderRunner) Apply(argv []string) error {
 	r.mu.Lock()
 	r.order = append(r.order, append([]string(nil), argv...))
 	idx := len(r.order) - 1
@@ -209,12 +209,12 @@ func (r *recorderRunner) apply(argv []string) error {
 	if stepErr != nil {
 		code = 1
 	}
-	r.log(argv, code, "")
+	r.Log(argv, code, "")
 	return stepErr
 }
 
 // commands returns a copy of the argvs applied so far, in order.
-func (r *recorderRunner) commands() [][]string {
+func (r *RecorderRunner) Commands() [][]string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	out := make([][]string, len(r.order))
@@ -223,38 +223,38 @@ func (r *recorderRunner) commands() [][]string {
 }
 
 // applyCount returns how many times apply has been called.
-func (r *recorderRunner) applyCount() int {
+func (r *RecorderRunner) ApplyCount() int {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return len(r.order)
 }
 
-// dryRunRunner is a netconfRunner that logs each argv as an up[dry-run] line
+// DryRunRunner is a NetconfRunner that logs each argv as an up[dry-run] line
 // and never executes. It is the root-free preview of the up sequence.
-type dryRunRunner struct {
+type DryRunRunner struct {
 	logw io.Writer
 }
 
-func newDryRunRunner(w io.Writer) *dryRunRunner {
-	return &dryRunRunner{logw: w}
+func NewDryRunRunner(w io.Writer) *DryRunRunner {
+	return &DryRunRunner{logw: w}
 }
 
-func (r *dryRunRunner) log(argv []string, exitCode int, firstOutputLine string) {
-	_, _ = fmt.Fprintf(r.logw, "up[dry-run]: %s\n", shlexJoin(argv))
+func (r *DryRunRunner) Log(argv []string, exitCode int, firstOutputLine string) {
+	_, _ = fmt.Fprintf(r.logw, "up[dry-run]: %s\n", ShlexJoin(argv))
 }
 
-func (r *dryRunRunner) apply(argv []string) error {
-	r.log(argv, 0, "")
+func (r *DryRunRunner) Apply(argv []string) error {
+	r.Log(argv, 0, "")
 	return nil
 }
 
-// undoStack is the LIFO list of commands that roll back a partially-applied
+// UndoStack is the LIFO list of commands that roll back a partially-applied
 // configuration. Push records a command after its apply succeeds; Undo runs the
 // recorded commands last-applied-first, logging each like a normal apply, and
 // reports how many failed without stopping, separating the failures that count
 // against the teardown from the benign ones (see Undo).
-type undoStack struct {
-	runner netconfRunner
+type UndoStack struct {
+	runner NetconfRunner
 	mu     sync.Mutex
 	cmds   [][]string
 	// phyDev is the physical egress device whose route dels are treated as
@@ -269,15 +269,15 @@ type undoStack struct {
 	tolerateMissingRoute bool
 }
 
-// newUndoStack returns an undo stack that runs each undo command through runner.
+// NewUndoStack returns an undo stack that runs each undo command through runner.
 // The runner must not push back onto the stack, so Undo never re-pushes.
-func newUndoStack(runner netconfRunner) *undoStack {
-	return &undoStack{runner: runner}
+func NewUndoStack(runner NetconfRunner) *UndoStack {
+	return &UndoStack{runner: runner}
 }
 
 // Push records argv as an undo command. Call it after an apply succeeds so the
 // command can be undone if a later command fails.
-func (s *undoStack) Push(argv []string) {
+func (s *UndoStack) Push(argv []string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	c := append([]string(nil), argv...)
@@ -295,12 +295,12 @@ func (s *undoStack) Push(argv []string) {
 // Only the first count is a real failure: a missing interface is the goal
 // state, while EPERM, an unusable ip binary, or a rejected argument means work
 // the operator still has to do.
-func (s *undoStack) Undo() (failed, benign int) {
+func (s *UndoStack) Undo() (failed, benign int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for i := len(s.cmds) - 1; i >= 0; i-- {
-		if err := s.runner.apply(s.cmds[i]); err != nil {
-			if undoFailureBenign(err) {
+		if err := s.runner.Apply(s.cmds[i]); err != nil {
+			if UndoFailureBenign(err) {
 				benign++
 				continue
 			}
@@ -315,7 +315,7 @@ func (s *undoStack) Undo() (failed, benign int) {
 }
 
 // Len returns the number of recorded undo commands.
-func (s *undoStack) Len() int {
+func (s *UndoStack) Len() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return len(s.cmds)
@@ -324,7 +324,7 @@ func (s *undoStack) Len() int {
 // SetPhysicalEgress names the physical egress device whose route deletes are
 // ESRCH-benign in Undo. The per-session walk sets it to the endpoint pin's
 // device; the link-up and live-TUN addr commands are never matched by it.
-func (s *undoStack) SetPhysicalEgress(dev string) {
+func (s *UndoStack) SetPhysicalEgress(dev string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.phyDev = dev
@@ -334,14 +334,14 @@ func (s *undoStack) SetPhysicalEgress(dev string) {
 // deletes whose absence is the achieved state: the retained gap walk sets it
 // so that an exception or blackhole half the kernel flushed mid-session does
 // not count against the teardown.
-func (s *undoStack) SetMissingRouteTolerant() {
+func (s *UndoStack) SetMissingRouteTolerant() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.tolerateMissingRoute = true
 }
 
-// routeDelCommand reports whether argv is an `ip route del ...` command.
-func routeDelCommand(argv []string) bool {
+// RouteDelCommand reports whether argv is an `ip route del ...` command.
+func RouteDelCommand(argv []string) bool {
 	for i, f := range argv {
 		if f == "route" && i+1 < len(argv) && argv[i+1] == "del" {
 			return true
@@ -350,11 +350,11 @@ func routeDelCommand(argv []string) bool {
 	return false
 }
 
-// physicalEgressRouteDel reports whether argv is an `ip route del` whose dev
+// PhysicalEgressRouteDel reports whether argv is an `ip route del` whose dev
 // is the named physical egress device — the one per-session command whose
 // absence after an uplink change is the goal state.
-func physicalEgressRouteDel(argv []string, phyDev string) bool {
-	if phyDev == "" || !routeDelCommand(argv) {
+func PhysicalEgressRouteDel(argv []string, phyDev string) bool {
+	if phyDev == "" || !RouteDelCommand(argv) {
 		return false
 	}
 	for i, f := range argv {
@@ -369,33 +369,33 @@ func physicalEgressRouteDel(argv []string, phyDev string) bool {
 // kernel already said is gone: ESRCH on an `ip route del` for a route on the
 // physical egress (or on the retained gap stack, whose commands are all gap
 // route dels) is the goal state, everything else still counts.
-func (s *undoStack) toleratesRouteGone(argv []string, err error) bool {
+func (s *UndoStack) toleratesRouteGone(argv []string, err error) bool {
 	if !strings.Contains(err.Error(), "No such process") {
 		return false
 	}
-	if !routeDelCommand(argv) {
+	if !RouteDelCommand(argv) {
 		return false
 	}
 	if s.tolerateMissingRoute {
 		return true
 	}
-	return physicalEgressRouteDel(argv, s.phyDev)
+	return PhysicalEgressRouteDel(argv, s.phyDev)
 }
 
-// shlexJoin shells-quotes argv the way a POSIX shell would join it on one line:
+// ShlexJoin shells-quotes argv the way a POSIX shell would join it on one line:
 // a token that needs no quoting is written verbatim, otherwise it is wrapped in
 // single quotes with embedded single quotes escaped as '\” (the shell idiom).
-func shlexJoin(argv []string) string {
+func ShlexJoin(argv []string) string {
 	parts := make([]string, len(argv))
 	for i, a := range argv {
-		parts[i] = shlexQuote(a)
+		parts[i] = ShlexQuote(a)
 	}
 	return strings.Join(parts, " ")
 }
 
-// shlexQuote shells-quotes a single token.
-func shlexQuote(s string) string {
-	if simpleShellToken(s) {
+// ShlexQuote shells-quotes a single token.
+func ShlexQuote(s string) string {
+	if SimpleShellToken(s) {
 		return s
 	}
 	var b strings.Builder
@@ -411,10 +411,10 @@ func shlexQuote(s string) string {
 	return b.String()
 }
 
-// simpleShellToken reports whether s can be written verbatim in a shell: every
+// SimpleShellToken reports whether s can be written verbatim in a shell: every
 // rune is a letter, digit, or one of the punctuation marks ip/config commands
 // commonly use and that need no quoting.
-func simpleShellToken(s string) bool {
+func SimpleShellToken(s string) bool {
 	if s == "" {
 		return false
 	}

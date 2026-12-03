@@ -75,16 +75,6 @@ func exitCode(err error) int {
 	return 1
 }
 
-// closeLogged closes the session Conn and reports a non-nil close error on
-// stderr: the client paths have no structured close lines, so a failing
-// Close() (half-closed or not) surfaces as one dedicated stderr line only
-// when it actually fails.
-func closeLogged(c *tunnel.Conn, stderr io.Writer) {
-	if err := c.Close(); err != nil {
-		_, _ = fmt.Fprintf(stderr, "burrow: session close: err=%v\n", err)
-	}
-}
-
 // resolveSeed derives the shared seed from the most specific source, in order:
 // --seed-file (raw bytes) > SEED_ENV (raw bytes) > --seed (hex). Reading from a
 // file or env avoids exposing the seed in the process table the way hex argv

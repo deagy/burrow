@@ -1,4 +1,4 @@
-package main
+package iface
 
 // up_gap_reach_test.go — reconnect-reachability fixes: a pool conf under a
 // re-resolution that fails must still dial the last-known-good address, and
@@ -124,7 +124,7 @@ func TestGapDialCompanionLine(t *testing.T) {
 // up_policy_table_pin_test.go), not by the resolver.
 //
 // Production mutation this test catches: drop the policyVia retention in
-// parseEgressRoute — the owning-table pin installs without its gateway.
+// ParseEgressRoute — the owning-table pin installs without its gateway.
 func TestDefaultEgressPolicyTableRetainsPolicyVia(t *testing.T) {
 	dir := t.TempDir()
 	shimPath := filepath.Join(dir, "ip")
@@ -142,18 +142,18 @@ esac
 	t.Setenv("PATH", path)
 	defer func() { _ = os.Setenv("PATH", savedPath) }()
 
-	r, err := defaultEgress(context.Background(), "203.0.113.7")
+	r, err := DefaultEgress(context.Background(), "203.0.113.7")
 	if err != nil {
-		t.Fatalf("defaultEgress: %v", err)
+		t.Fatalf("DefaultEgress: %v", err)
 	}
-	if r.via != "" {
-		t.Errorf("via = %q, want dropped (policy table cannot be copied into main)", r.via)
+	if r.Via != "" {
+		t.Errorf("via = %q, want dropped (policy table cannot be copied into main)", r.Via)
 	}
-	if r.policyVia != "192.0.2.1" {
-		t.Errorf("policyVia = %q, want 192.0.2.1 (the owning table can carry it)", r.policyVia)
+	if r.PolicyVia != "192.0.2.1" {
+		t.Errorf("policyVia = %q, want 192.0.2.1 (the owning table can carry it)", r.PolicyVia)
 	}
-	if r.table != "100" {
-		t.Errorf("table = %q, want 100", r.table)
+	if r.Table != "100" {
+		t.Errorf("table = %q, want 100", r.Table)
 	}
 }
 

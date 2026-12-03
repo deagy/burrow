@@ -1,4 +1,4 @@
-package main
+package iface
 
 // up_root_undo_test.go — the rooted netns tests for the route book across the
 // re-pin (F4/F13/F14): the retained undo names the live shape after a re-pin,
@@ -131,7 +131,7 @@ func runRootGapRetainedUndoScenario(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	g := newGapGuard(newExecRunner(discardWriter{}), defaultEgress, false)
+	g := NewGapGuard(NewExecRunner(discardWriter{}), DefaultEgress, false)
 	if err := g.install(ctx, []netip.Prefix{netip.MustParsePrefix("0.0.0.0/0")}, endpoint+":443"); err != nil {
 		t.Fatalf("gap install: %v", err)
 	}
@@ -198,7 +198,7 @@ func runRootGapInstallAdoptsScenario(t *testing.T) {
 	// 1. install → the exception is exactly what the current default wants:
 	//    adopted (not replaced), undo pushed, route untouched.
 	var adoptBuf strings.Builder
-	g := newGapGuard(newExecRunner(discardWriter{}), defaultEgress, false)
+	g := NewGapGuard(NewExecRunner(discardWriter{}), DefaultEgress, false)
 	g.SetStderr(&adoptBuf)
 	if err := g.install(ctx, []netip.Prefix{netip.MustParsePrefix("0.0.0.0/0")}, endpoint+":443"); err != nil {
 		t.Fatalf("gap install (adoption): %v", err)
@@ -224,7 +224,7 @@ func runRootGapInstallAdoptsScenario(t *testing.T) {
 	mustNetCmd(t, "route", "replace", endpoint+"/32", "via", "10.99.0.1", "dev", "ep0", "metric", "9100")
 	switchEgress(t)
 	var replaceBuf strings.Builder
-	g2 := newGapGuard(newExecRunner(discardWriter{}), defaultEgress, false)
+	g2 := NewGapGuard(NewExecRunner(discardWriter{}), DefaultEgress, false)
 	g2.SetStderr(&replaceBuf)
 	if err := g2.install(ctx, []netip.Prefix{netip.MustParsePrefix("0.0.0.0/0")}, endpoint+":443"); err != nil {
 		t.Fatalf("gap install (stale): %v", err)

@@ -211,7 +211,7 @@ func TestUpClientAppliesCommands(t *testing.T) {
 		"ip addr del 10.77.0.2/32 dev cli0",
 		"ip link set cli0 down",
 	}
-	if got := cmdLines(rec.commands()); !equalLines(got, want) {
+	if got := cmdLines(rec.Commands()); !equalLines(got, want) {
 		t.Errorf("applied commands:\n got %v\nwant %v", got, want)
 	}
 	daemonCancel()
@@ -265,7 +265,7 @@ func TestUpClientMismatch(t *testing.T) {
 	if got := op.opens.Load(); got != 0 {
 		t.Errorf("device opened %d times before the mismatch gate, want 0", got)
 	}
-	if got := rec.applyCount(); got != 0 {
+	if got := rec.ApplyCount(); got != 0 {
 		t.Errorf("commands applied %d before the mismatch gate, want 0", got)
 	}
 	daemonCancel()
@@ -335,7 +335,7 @@ func TestUpServerLoopback(t *testing.T) {
 		"ip addr del 10.77.0.1/24 dev srv0",
 		"ip link set srv0 down",
 	}
-	if got := cmdLines(rec.commands()); !equalLines(got, want) {
+	if got := cmdLines(rec.Commands()); !equalLines(got, want) {
 		t.Errorf("applied commands:\n got %v\nwant %v", got, want)
 	}
 	if dev := op.dev.(*fakeTun); !dev.isClosed() {
@@ -466,7 +466,7 @@ func TestUpServerCapacityRefusesBeforeAssignment(t *testing.T) {
 	if strings.Contains(bsb.String(), "netinfo client=bob") {
 		t.Errorf("refused conf client logged an assignment line:\n%s", bsb.String())
 	}
-	if n := brec.applyCount(); n != 0 {
+	if n := brec.ApplyCount(); n != 0 {
 		t.Errorf("refused conf client applied %d commands, want 0 (an assignment it does not get to use)", n)
 	}
 	if n := bop.opens.Load(); n != 0 {
@@ -582,7 +582,7 @@ func TestUpServerRefusesUndeliverableAssignment(t *testing.T) {
 			if !strings.Contains(srvErr.Error(), tc.wantErr) {
 				t.Errorf("upServer err = %v, want it to name %q", srvErr, tc.wantErr)
 			}
-			if n := rec.applyCount(); n != 0 {
+			if n := rec.ApplyCount(); n != 0 {
 				t.Errorf("refused daemon applied %d commands, want 0", n)
 			}
 			if n := op.opens.Load(); n != 0 {
@@ -692,7 +692,7 @@ func TestUpClientRefusesAssignmentBelowIPv6Minimum(t *testing.T) {
 			defer ccancel()
 			if tc.wantErr == "" {
 				waitFor(t, 5*time.Second, "the client's setup commands", func() bool {
-					return rec.applyCount() >= 3
+					return rec.ApplyCount() >= 3
 				})
 				ccancel()
 			}
@@ -702,7 +702,7 @@ func TestUpClientRefusesAssignmentBelowIPv6Minimum(t *testing.T) {
 				if err != nil {
 					t.Fatalf("up client exit = %v, want the assignment applied at MTU %d", err, tc.mtu)
 				}
-				got := cmdLines(rec.commands())
+				got := cmdLines(rec.Commands())
 				if !containsLine(got, "ip link set cli0 up mtu "+strconv.Itoa(tc.mtu)) {
 					t.Errorf("applied commands %v, want the device brought up at mtu %d", got, tc.mtu)
 				}
@@ -725,7 +725,7 @@ func TestUpClientRefusesAssignmentBelowIPv6Minimum(t *testing.T) {
 			}
 			// Pre-command refusal: nothing was configured, so there is
 			// nothing to undo.
-			if n := rec.applyCount(); n != 0 {
+			if n := rec.ApplyCount(); n != 0 {
 				t.Errorf("refused client applied %d commands, want 0", n)
 			}
 			if n := op.opens.Load(); n != 0 {
@@ -836,7 +836,7 @@ esac`)
 		// both the egress probe and the selection confirmation are complete
 		// before the cancel.
 		waitFor(t, 5*time.Second, "the full apply plan", func() bool {
-			if rec.applyCount() < 7 {
+			if rec.ApplyCount() < 7 {
 				return false
 			}
 			log, err := os.ReadFile(filepath.Join(dir, "probe.log"))
@@ -866,7 +866,7 @@ esac`)
 			"ip addr del 10.77.0.2/32 dev cli0",
 			"ip link set cli0 down",
 		}
-		if got := cmdLines(rec.commands()); !equalLines(got, want) {
+		if got := cmdLines(rec.Commands()); !equalLines(got, want) {
 			t.Errorf("applied commands:\n got %v\nwant %v", got, want)
 		}
 		daemonCancel()
@@ -911,7 +911,7 @@ esac`)
 			t.Errorf("device opened %d times, want 0 (abort before device open)", got)
 		}
 		want := []string{"ip -o route get 127.0.0.1"}
-		if got := cmdLines(rec.commands()); !equalLines(got, want) {
+		if got := cmdLines(rec.Commands()); !equalLines(got, want) {
 			t.Errorf("applied commands:\n got %v\nwant %v", got, want)
 		}
 		daemonCancel()
@@ -944,7 +944,7 @@ func TestUpRollback(t *testing.T) {
 	// Step 2 is the first route add: it fails, and only the two applied
 	// commands (addr add, link up) get undone in LIFO order afterwards.
 	routeErr := errors.New("netconf: ip exit=2: RTNETLINK answers: Network is unreachable")
-	rec.queueErr(2, routeErr)
+	rec.QueueErr(2, routeErr)
 
 	op := &tunOpener{dev: openTunFake(t, "cli0")}
 	stderr := &safeBuffer{}
@@ -967,7 +967,7 @@ func TestUpRollback(t *testing.T) {
 		"ip addr del 10.77.0.2/32 dev cli0",
 		"ip link set cli0 down",
 	}
-	if got := cmdLines(rec.commands()); !equalLines(got, want) {
+	if got := cmdLines(rec.Commands()); !equalLines(got, want) {
 		t.Errorf("applied commands:\n got %v\nwant %v", got, want)
 	}
 	if dev := op.dev.(*fakeTun); !dev.isClosed() {
@@ -997,14 +997,14 @@ func TestDownIdempotent(t *testing.T) {
 			"ip route del 127.0.0.1/32",
 			"ip route del 127.0.0.1/32 metric 9100",
 		}
-		if got := cmdLines(rec.commands()); !equalLines(got, want) {
+		if got := cmdLines(rec.Commands()); !equalLines(got, want) {
 			t.Errorf("applied commands:\n got %v\nwant %v", got, want)
 		}
 	})
 
 	t.Run("missing interface logs and exits 0", func(t *testing.T) {
 		rec := newRecorderRunner(io.Discard)
-		rec.queueErr(0, errors.New("netconf: ip exit=1: Cannot find device \"cli0\""))
+		rec.QueueErr(0, errors.New("netconf: ip exit=1: Cannot find device \"cli0\""))
 		stderr := &bytes.Buffer{}
 		if err := runDown(confPath, stderr, rec); err != nil {
 			t.Fatalf("down must exit 0 on a missing interface, got %v", err)
@@ -1017,22 +1017,22 @@ func TestDownIdempotent(t *testing.T) {
 			"ip route del 127.0.0.1/32",
 			"ip route del 127.0.0.1/32 metric 9100",
 		}
-		if got := cmdLines(rec.commands()); !equalLines(got, want) {
+		if got := cmdLines(rec.Commands()); !equalLines(got, want) {
 			t.Errorf("applied commands:\n got %v\nwant %v", got, want)
 		}
 	})
 
 	t.Run("runs twice against the never-created device", func(t *testing.T) {
 		rec := newRecorderRunner(io.Discard)
-		rec.queueErr(0, errors.New("netconf: ip exit=1: Cannot find device \"cli0\""))
-		rec.queueErr(3, errors.New("netconf: ip exit=1: Cannot find device \"cli0\""))
+		rec.QueueErr(0, errors.New("netconf: ip exit=1: Cannot find device \"cli0\""))
+		rec.QueueErr(3, errors.New("netconf: ip exit=1: Cannot find device \"cli0\""))
 		for i := 0; i < 2; i++ {
 			if err := runDown(confPath, io.Discard, rec); err != nil {
 				t.Fatalf("second down must also exit 0, got %v", err)
 			}
 		}
 		// Three applies per down: link down + the two endpoint-pin deletions.
-		if got := rec.applyCount(); got != 6 {
+		if got := rec.ApplyCount(); got != 6 {
 			t.Errorf("commands applied %d, want 6 (three per down)", got)
 		}
 	})
@@ -1069,7 +1069,7 @@ func TestUpDryRunClient(t *testing.T) {
 	if got := op.opens.Load(); got != 0 {
 		t.Errorf("dry-run opened the device %d times, want 0", got)
 	}
-	if got := rec.applyCount(); got != 0 {
+	if got := rec.ApplyCount(); got != 0 {
 		t.Errorf("dry-run applied %d commands, want 0", got)
 	}
 
@@ -1116,7 +1116,7 @@ func TestUpDryRunServer(t *testing.T) {
 	if got := op.opens.Load(); got != 0 {
 		t.Errorf("dry-run opened the device %d times, want 0", got)
 	}
-	if got := rec.applyCount(); got != 0 {
+	if got := rec.ApplyCount(); got != 0 {
 		t.Errorf("dry-run applied %d commands, want 0", got)
 	}
 	out := stdout.String()
@@ -1311,7 +1311,7 @@ func TestUpClientNoDownHookAfterEarlyApplyFailure(t *testing.T) {
 	}
 
 	rec := newRecorderRunner(io.Discard)
-	rec.queueErr(0, errors.New("boom"))
+	rec.QueueErr(0, errors.New("boom"))
 	stderr := &safeBuffer{}
 	op := &tunOpener{dev: newFakeTun("cli0")}
 	done, clientCancel := runUpClientAsync(ctx, cc, stderr, rec, op)
@@ -1326,8 +1326,8 @@ func TestUpClientNoDownHookAfterEarlyApplyFailure(t *testing.T) {
 	if !strings.Contains(log, "netinfo client=alice") {
 		t.Fatalf("no session was established; test proves nothing:\n%s", log)
 	}
-	if rec.applyCount() < 1 {
-		t.Fatalf("the plan never reached apply; test proves nothing (applies=%d):\n%s", rec.applyCount(), log)
+	if rec.ApplyCount() < 1 {
+		t.Fatalf("the plan never reached apply; test proves nothing (applies=%d):\n%s", rec.ApplyCount(), log)
 	}
 	if strings.Contains(log, "hook=down") {
 		t.Errorf("--down-cmd ran for a setup that never completed:\n%s", log)
@@ -1345,7 +1345,7 @@ func TestDownDistinguishesIpFailure(t *testing.T) {
 	confPath := writeUpClientConf(t, dir, "127.0.0.1:20850", alice.seedPath, sk.pubPath)
 
 	rec := newRecorderRunner(io.Discard)
-	rec.queueErr(0, errors.New("netconf: ip exit=2: RTNETLINK answers: Operation not permitted"))
+	rec.QueueErr(0, errors.New("netconf: ip exit=2: RTNETLINK answers: Operation not permitted"))
 	stderr := &bytes.Buffer{}
 	if err := runDown(confPath, stderr, rec); err != nil {
 		t.Fatalf("down must still exit 0 when ip fails, got %v", err)
@@ -1382,7 +1382,7 @@ func TestUpServerUndoIncompleteExitsNonZero(t *testing.T) {
 	// Step order: apply addr add (0), apply link up (1), undo addr del (2),
 	// teardown link down (3). Failing the undo walk's only command must be
 	// reported and flip the exit status.
-	rec.queueErr(2, errors.New("netconf: ip exit=2: RTNETLINK answers: Operation not permitted"))
+	rec.QueueErr(2, errors.New("netconf: ip exit=2: RTNETLINK answers: Operation not permitted"))
 	op := &tunOpener{dev: newFakeTun("srv0")}
 	stderr := &safeBuffer{}
 	done := make(chan error, 1)
@@ -1453,8 +1453,8 @@ func TestUndoTeardownGoneDeviceIsComplete(t *testing.T) {
 		stack := newUndoStack(rec)
 		stack.Push([]string{"ip", "route", "del", "10.0.0.0/24", "dev", "cli0"})
 		stack.Push([]string{"ip", "addr", "del", "10.0.0.1/32", "dev", "cli0"})
-		rec.queueErr(0, errGoneDevice)
-		rec.queueErr(1, errGoneDevice)
+		rec.QueueErr(0, errGoneDevice)
+		rec.QueueErr(1, errGoneDevice)
 
 		stderr := &bytes.Buffer{}
 		var retErr error
@@ -1473,8 +1473,8 @@ func TestUndoTeardownGoneDeviceIsComplete(t *testing.T) {
 		stack := newUndoStack(rec)
 		stack.Push([]string{"ip", "route", "del", "10.0.0.0/24", "dev", "cli0"})
 		stack.Push([]string{"ip", "addr", "del", "10.0.0.1/32", "dev", "cli0"})
-		rec.queueErr(0, errGoneDevice)
-		rec.queueErr(1, errEPerm)
+		rec.QueueErr(0, errGoneDevice)
+		rec.QueueErr(1, errEPerm)
 
 		stderr := &bytes.Buffer{}
 		var retErr error
@@ -1527,7 +1527,7 @@ func TestUpClientTeardownAfterDeviceGone(t *testing.T) {
 		cmdLog := &bytes.Buffer{}
 		rec := newRecorderRunner(cmdLog)
 		for step, err := range undoErrs {
-			rec.queueErr(step, err)
+			rec.QueueErr(step, err)
 		}
 		op := &tunOpener{dev: openTunFake(t, "cli0")}
 		stderr := &safeBuffer{}
@@ -1541,7 +1541,7 @@ func TestUpClientTeardownAfterDeviceGone(t *testing.T) {
 		if err := waitDaemonExit(t, daemonDone); err != nil {
 			t.Fatalf("daemon exit: %v", err)
 		}
-		return stderr.String(), cmdLines(rec.commands()), exit
+		return stderr.String(), cmdLines(rec.Commands()), exit
 	}
 
 	t.Run("gone-device undos exit 0", func(t *testing.T) {

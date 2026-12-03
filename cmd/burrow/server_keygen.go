@@ -155,18 +155,3 @@ func loadServerPublicKey(path string) ([]byte, error) {
 	}
 	return loadServerPublicKeyBytes(path, pub)
 }
-
-// loadServerPublicKeyBytes validates exactly the audited pinned bytes and
-// returns them, so the pin consumed names the bytes governed.
-func loadServerPublicKeyBytes(path string, pub []byte) ([]byte, error) {
-	if len(pub) != ed25519.PublicKeySize {
-		return nil, fmt.Errorf("server public key file %s: expected %d bytes, got %d", path, ed25519.PublicKeySize, len(pub))
-	}
-	// The pinned server key is the client's trust anchor; the identity
-	// element under it accepts any signature, so a pinned degenerate key is
-	// refused at load.
-	if err := auth.ValidatePublicKey(ed25519.PublicKey(pub)); err != nil {
-		return nil, fmt.Errorf("server public key file %s: %w", path, err)
-	}
-	return pub, nil
-}

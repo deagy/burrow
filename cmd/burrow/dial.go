@@ -16,7 +16,6 @@ import (
 	"io/fs"
 	"net"
 	"os"
-	"strconv"
 	"strings"
 	"time"
 
@@ -25,45 +24,6 @@ import (
 	"github.com/deagy/burrow/pkg/packet"
 	"github.com/deagy/burrow/pkg/tunnel"
 )
-
-// clientIdentityLog writes the single per-session server-identity line that
-// both v2 client paths emit after the server proof verifies (before the tunnel
-// handshake). The form is pinned exactly: verified when a configured pin
-// matched, unpinned when no pin was configured. Only the fingerprint appears;
-// no raw key or seed material is ever logged.
-func clientIdentityLog(w io.Writer, sess *auth.Session) {
-	state := "unpinned"
-	if sess.ServerIdentityVerified {
-		state = "verified"
-	}
-	_, _ = fmt.Fprintf(w, "server identity=%s fingerprint=%s\n", state, sess.ServerIdentityFingerprint)
-}
-
-// formatNetinfoLine renders the shared client-side network-info log line for a
-// decoded record, used identically by the flag-path dial and the conf-path up
-// client:
-//
-//	netinfo client=<id> ip=<a> prefix=<n|none> mtu=<n> ip6=<a|none> prefix6=<n|none>
-//
-// The two v4 fields are unchanged; the v6 fields were added later
-// and render "none" for a zero assignment / zero prefix, exactly like
-// the prefix field already does for absent subnet guidance.
-func formatNetinfoLine(clientID string, rec netinfoRecord) string {
-	prefix := "none"
-	if rec.Prefix > 0 {
-		prefix = strconv.Itoa(rec.Prefix)
-	}
-	ip6 := "none"
-	if rec.Tun6.IsValid() {
-		ip6 = rec.Tun6.String()
-	}
-	prefix6 := "none"
-	if rec.Prefix6 > 0 {
-		prefix6 = strconv.Itoa(rec.Prefix6)
-	}
-	return fmt.Sprintf("netinfo client=%s ip=%s prefix=%s mtu=%d ip6=%s prefix6=%s\n",
-		clientID, rec.TunIP.String(), prefix, rec.Mtu, ip6, prefix6)
-}
 
 // dialAuth runs the v2 connecting side: raw dial, Ed25519/ML-KEM auth exchange,
 // then the existing tunnel handshake and stdio forwarding over the derived seed.

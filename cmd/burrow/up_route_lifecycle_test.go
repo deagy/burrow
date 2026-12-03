@@ -63,7 +63,7 @@ func TestDownCleanupExactCommandOrder(t *testing.T) {
 		"ip route del blackhole 0.0.0.0/1 metric 9100",
 		"ip route del blackhole 128.0.0.0/1 metric 9100",
 	}
-	if got := cmdLines(rec.commands()); !equalLines(got, want) {
+	if got := cmdLines(rec.Commands()); !equalLines(got, want) {
 		t.Errorf("down cleanup command order:\n got %q\nwant %q", got, want)
 	}
 }
@@ -83,13 +83,13 @@ func TestDownCleanupBenignWhenAbsent(t *testing.T) {
 	rec := newRecorderRunner(io.Discard)
 	gone := errors.New("netconf: ip exit=1: RTNETLINK answers: No such process")
 	for step := 1; step <= 4; step++ {
-		rec.queueErr(step, gone)
+		rec.QueueErr(step, gone)
 	}
 	stderr := &bytes.Buffer{}
 	if err := runDown(confPath, stderr, rec); err != nil {
 		t.Fatalf("down with all routes absent must exit 0, got %v", err)
 	}
-	if got := rec.applyCount(); got != 5 {
+	if got := rec.ApplyCount(); got != 5 {
 		t.Errorf("apply count %d, want 5 (one link-down plus four deletions)", got)
 	}
 	if s := stderr.String(); strings.Contains(s, "failed") || strings.Contains(s, "not present") {
@@ -111,7 +111,7 @@ func TestDownCleanupRealFailureVisible(t *testing.T) {
 	rec := newRecorderRunner(io.Discard)
 	permErr := errors.New("netconf: ip exit=2: RTNETLINK answers: Operation not permitted")
 	// Step 2 is the metric-9100 exception delete; the rest succeed.
-	rec.queueErr(2, permErr)
+	rec.QueueErr(2, permErr)
 	stderr := &bytes.Buffer{}
 	if err := runDown(confPath, stderr, rec); err != nil {
 		t.Fatalf("down with a named failure must still exit 0, got %v", err)

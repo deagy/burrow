@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/deagy/burrow/internal/iface"
 	"io"
 	"net"
 	"os"
@@ -60,7 +61,7 @@ func runClientWithEgressProbe(t *testing.T, cc *clientConf, addr string, alice t
 	rec := newRecorderRunner(io.Discard)
 	op := &tunOpener{dev: openTunFake(t, "cli0")}
 	done, cancel := runUpClientAsync(daemonCtx, cc, &safeBuffer{}, rec, op)
-	waitFor(t, 5*time.Second, "the full apply plan", func() bool { return rec.applyCount() >= 3 })
+	waitFor(t, 5*time.Second, "the full apply plan", func() bool { return rec.ApplyCount() >= 3 })
 	cancel()
 	if err := awaitDone(t, "up client", done); err != nil {
 		t.Fatalf("up client exit: %v", err)
@@ -69,7 +70,7 @@ func runClientWithEgressProbe(t *testing.T, cc *clientConf, addr string, alice t
 	if err := waitDaemonExit(t, daemonDone); err != nil {
 		t.Fatalf("daemon exit: %v", err)
 	}
-	return cmdLines(rec.commands())
+	return cmdLines(rec.Commands())
 }
 
 func TestFallbackPrefixIsMasked(t *testing.T) {
@@ -103,7 +104,7 @@ func TestFallbackPrefixIsMasked(t *testing.T) {
 	rec := newRecorderRunner(io.Discard)
 	op := &tunOpener{dev: openTunFake(t, "cli0")}
 	done, cancel := runUpClientAsync(daemonCtx, cc, &safeBuffer{}, rec, op)
-	waitFor(t, 5*time.Second, "the fallback apply plan", func() bool { return rec.applyCount() >= 3 })
+	waitFor(t, 5*time.Second, "the fallback apply plan", func() bool { return rec.ApplyCount() >= 3 })
 	cancel()
 	if err := awaitDone(t, "up client", done); err != nil {
 		t.Fatalf("up client exit: %v", err)
@@ -113,7 +114,7 @@ func TestFallbackPrefixIsMasked(t *testing.T) {
 		t.Fatalf("daemon exit: %v", err)
 	}
 
-	got := cmdLines(rec.commands())
+	got := cmdLines(rec.Commands())
 	if !containsLine(got, "ip route add 10.77.0.0/24 dev cli0") {
 		t.Errorf("masked fallback route 10.77.0.0/24 missing:\n%v", got)
 	}
@@ -348,7 +349,7 @@ func installGapIPShim(t *testing.T, dir, devName, egressBody string) {
 	t.Helper()
 	shim := `echo "$*" >> "` + dir + `/probe.log"
 case "$*" in
-  *"route get 1.1.1.1"*|*"route get 200.0.0.1"*) echo "` + selectionProbe4Low + ` dev ` + devName + ` scope link" ;;
+  *"route get 1.1.1.1"*|*"route get 200.0.0.1"*) echo "` + iface.SelectionProbe4Low + ` dev ` + devName + ` scope link" ;;
   *" route show exact "*)
     prefix=$(echo "$*" | sed -n 's/.*exact \([^ ]*\).*/\1/p')
     if grep -qs "route add $prefix " "` + dir + `/probe.log" || grep -qs "route replace $prefix " "` + dir + `/probe.log"; then
@@ -411,7 +412,7 @@ func TestGapDeniesRetainedAcrossSessionUndo(t *testing.T) {
 	op := &tunOpener{dev: openTunFake(t, "cli0")}
 	done, cancel := runUpClientAsync(daemonCtx, cc, &safeBuffer{}, rec, op)
 	waitFor(t, 5*time.Second, "session plus retained coverage", func() bool {
-		return rec.applyCount() >= 9 && probeLogHas(dir, "route get "+selectionProbe4High)
+		return rec.ApplyCount() >= 9 && probeLogHas(dir, "route get "+iface.SelectionProbe4High)
 	})
 	cancel()
 	if err := awaitDone(t, "up client", done); err != nil {
@@ -450,7 +451,7 @@ func TestGapDeniesRetainedAcrossSessionUndo(t *testing.T) {
 		"ip route del blackhole 0.0.0.0/1 metric 9100",
 		"ip route del " + host + "/32 metric 9100",
 	}
-	got := cmdLines(rec.commands())
+	got := cmdLines(rec.Commands())
 	if !equalLines(got, want) {
 		t.Errorf("gap-coverage command list:\n got %v\nwant %v", got, want)
 	}
@@ -483,9 +484,9 @@ func TestSelectionNotConfirmedFailsClosed(t *testing.T) {
 	// guard is happy, the selection check is not.
 	installIPShim(t, dir, `echo "127.0.0.1 dev eth-test scope link src 127.0.0.1"`)
 
-	savedDeadline, savedInterval := selectionVerifyDeadline, selectionVerifyInterval
-	selectionVerifyDeadline, selectionVerifyInterval = 400*time.Millisecond, 50*time.Millisecond
-	defer func() { selectionVerifyDeadline, selectionVerifyInterval = savedDeadline, savedInterval }()
+	savedDeadline, savedInterval := iface.SelectionVerifyDeadline, iface.SelectionVerifyInterval
+	iface.SelectionVerifyDeadline, iface.SelectionVerifyInterval = 400*time.Millisecond, 50*time.Millisecond
+	defer func() { iface.SelectionVerifyDeadline, iface.SelectionVerifyInterval = savedDeadline, savedInterval }()
 
 	clients := filepath.Join(dir, "clients.json")
 	writeTunClients(t, clients, []testIdentity{alice}, []string{"10.77.0.2"})
@@ -506,7 +507,7 @@ func TestSelectionNotConfirmedFailsClosed(t *testing.T) {
 	if err == nil {
 		t.Fatal("a lost default selection must exit non-zero")
 	}
-	for _, want := range []string{"default-route selection not confirmed", "route get " + selectionProbe4Low, "want cli0"} {
+	for _, want := range []string{"default-route selection not confirmed", "route get " + iface.SelectionProbe4Low, "want cli0"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("selection error %q missing %q", err, want)
 		}
@@ -517,7 +518,7 @@ func TestSelectionNotConfirmedFailsClosed(t *testing.T) {
 	}
 	// Nothing half-applied: both halves are undone through the session's LIFO
 	// teardown even though the session aborted before traffic ever ran.
-	got := cmdLines(rec.commands())
+	got := cmdLines(rec.Commands())
 	for _, want := range []string{"ip route del 0.0.0.0/1 dev cli0", "ip route del 128.0.0.0/1 dev cli0", "ip addr del 10.77.0.2/32 dev cli0", "ip link set cli0 down"} {
 		if !containsLine(got, want) {
 			t.Errorf("aborted session left state unapplied/undone, missing %q:\n%v", want, got)
@@ -531,29 +532,29 @@ func TestSelectionNotConfirmedFailsClosed(t *testing.T) {
 // a persistently wrong answer exhausts the window and reports the probe that
 // lost, and a resolver failure counts as a lost probe rather than a pass.
 func TestDefaultSelectionRetriesThenConfirms(t *testing.T) {
-	savedDeadline, savedInterval := selectionVerifyDeadline, selectionVerifyInterval
-	selectionVerifyDeadline, selectionVerifyInterval = 2*time.Second, 10*time.Millisecond
-	defer func() { selectionVerifyDeadline, selectionVerifyInterval = savedDeadline, savedInterval }()
+	savedDeadline, savedInterval := iface.SelectionVerifyDeadline, iface.SelectionVerifyInterval
+	iface.SelectionVerifyDeadline, iface.SelectionVerifyInterval = 2*time.Second, 10*time.Millisecond
+	defer func() { iface.SelectionVerifyDeadline, iface.SelectionVerifyInterval = savedDeadline, savedInterval }()
 	ctx := context.Background()
 
 	calls := 0
 	flimsy := func(context.Context, string) (egressRoute, error) {
 		calls++
 		if calls <= 3 {
-			return egressRoute{dev: "wlan0"}, nil
+			return egressRoute{Dev: "wlan0"}, nil
 		}
-		return egressRoute{dev: "cli0"}, nil
+		return egressRoute{Dev: "cli0"}, nil
 	}
 	if err := verifyDefaultSelection(ctx, flimsy, "cli0", true, false); err != nil {
 		t.Errorf("selection that wins after retries must pass, got %v", err)
 	}
 
-	losing := func(context.Context, string) (egressRoute, error) { return egressRoute{dev: "wlan0"}, nil }
+	losing := func(context.Context, string) (egressRoute, error) { return egressRoute{Dev: "wlan0"}, nil }
 	err := verifyDefaultSelection(ctx, losing, "cli0", true, false)
-	if err == nil || !strings.Contains(err.Error(), "not confirmed") || !strings.Contains(err.Error(), selectionProbe4Low) {
+	if err == nil || !strings.Contains(err.Error(), "not confirmed") || !strings.Contains(err.Error(), iface.SelectionProbe4Low) {
 		t.Errorf("persistently wrong selection must fail naming the probe, got %v", err)
 	}
-	if strings.Contains(err.Error(), selectionProbe6Low) {
+	if strings.Contains(err.Error(), iface.SelectionProbe6Low) {
 		t.Errorf("v4-only request probed v6: %v", err)
 	}
 	if !strings.Contains(err.Error(), "200.0.0.1") && strings.Contains(err.Error(), "1.1.1.1") {
@@ -584,9 +585,9 @@ func TestDefaultSelectionRetriesThenConfirms(t *testing.T) {
 // failure — a foreign device truly holding the name — is reported unchanged
 // without burning the window.
 func TestOpenDeviceRetriesExclusiveBusy(t *testing.T) {
-	savedDeadline, savedInterval := deviceReopenDeadline, deviceReopenInterval
-	deviceReopenDeadline, deviceReopenInterval = 2*time.Second, 5*time.Millisecond
-	defer func() { deviceReopenDeadline, deviceReopenInterval = savedDeadline, savedInterval }()
+	savedDeadline, savedInterval := iface.DeviceReopenDeadline, iface.DeviceReopenInterval
+	iface.DeviceReopenDeadline, iface.DeviceReopenInterval = 2*time.Second, 5*time.Millisecond
+	defer func() { iface.DeviceReopenDeadline, iface.DeviceReopenInterval = savedDeadline, savedInterval }()
 
 	busyThenFree := func(calls *int) func(string) (tunDevice, error) {
 		return func(string) (tunDevice, error) {

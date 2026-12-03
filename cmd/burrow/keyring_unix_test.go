@@ -1155,6 +1155,7 @@ func TestSIGHUPRegistrationSites(t *testing.T) {
 	var names []scanned
 	for _, d := range []pkgScan{
 		{readPath: filepath.Join("..", "..", "internal", "runner"), prefix: "internal/runner"},
+		{readPath: filepath.Join("..", "..", "internal", "iface"), prefix: "internal/iface"},
 		{readPath: ".", prefix: "."},
 	} {
 		entries, err := os.ReadDir(d.readPath)
@@ -1234,7 +1235,7 @@ func TestSIGHUPRegistrationSites(t *testing.T) {
 		// paths live in internal/runner/daemon_run.go (the flag path) and
 		// cmd/burrow/up.go (the conf path).
 		"internal/runner/daemon_run.go:ServeDaemonAuth": 1,
-		"up.go:upServer": 1,
+		"internal/iface/engine.go:UpServer":             1,
 	}
 	if fmt.Sprint(startups) != fmt.Sprint(wantStartups) {
 		gotLines := make([]string, 0, len(startups))
