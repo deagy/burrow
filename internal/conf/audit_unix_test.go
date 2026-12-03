@@ -10,7 +10,7 @@ import (
 	"testing"
 )
 
-// TestConfGovernanceAudit exercises AuditConfGovernance directly so the
+// TestConfGovernanceAudit exercises auditConfGovernance directly so the
 // ruled verdicts (refuse conf-with-hooks, warn the rest, no-op off-root) are
 // pinned without needing the test process to be uid 0: the function's `root`
 // argument is what gates the audit, not the live euid.
@@ -38,7 +38,7 @@ func TestConfGovernanceAudit(t *testing.T) {
 	tightKey := writeMode("id.tight", 0o600)
 
 	t.Run("loose conf with hooks refuses", func(t *testing.T) {
-		warns, refusal := AuditConfGovernance(looseConf, true, true, nil)
+		warns, refusal := auditConfGovernance(looseConf, true, true, nil)
 		if refusal == nil {
 			t.Fatal("loose conf with hooks must refuse")
 		}
@@ -54,7 +54,7 @@ func TestConfGovernanceAudit(t *testing.T) {
 	})
 
 	t.Run("loose conf without hooks warns", func(t *testing.T) {
-		warns, refusal := AuditConfGovernance(looseConf, true, false, nil)
+		warns, refusal := auditConfGovernance(looseConf, true, false, nil)
 		if refusal != nil {
 			t.Fatalf("loose conf without hooks must only warn, got refusal %v", refusal)
 		}
@@ -67,7 +67,7 @@ func TestConfGovernanceAudit(t *testing.T) {
 	})
 
 	t.Run("group-readable secret warns", func(t *testing.T) {
-		warns, refusal := AuditConfGovernance(tightConf, true, false, []string{leakyKey})
+		warns, refusal := auditConfGovernance(tightConf, true, false, []string{leakyKey})
 		if refusal != nil {
 			t.Fatalf("tight conf must not refuse: %v", refusal)
 		}
@@ -77,21 +77,21 @@ func TestConfGovernanceAudit(t *testing.T) {
 	})
 
 	t.Run("tight conf and tight secret is silent", func(t *testing.T) {
-		warns, refusal := AuditConfGovernance(tightConf, true, true, []string{tightKey})
+		warns, refusal := auditConfGovernance(tightConf, true, true, []string{tightKey})
 		if refusal != nil || len(warns) != 0 {
 			t.Errorf("tight everything: refusal=%v warns=%v, want none", refusal, warns)
 		}
 	})
 
 	t.Run("off-root is a no-op", func(t *testing.T) {
-		warns, refusal := AuditConfGovernance(looseConf, false, true, []string{leakyKey})
+		warns, refusal := auditConfGovernance(looseConf, false, true, []string{leakyKey})
 		if refusal != nil || len(warns) != 0 {
 			t.Errorf("root=false must no-op: refusal=%v warns=%v", refusal, warns)
 		}
 	})
 }
 
-// TestTrustAnchorGovernance exercises AuditTrustAnchors — the extension of the
+// TestTrustAnchorGovernance exercises auditTrustAnchors — the extension of the
 // governance ruling to the key ring JSON and the pinned server key, the two
 // files that decide WHO the privileged flow authenticates against. The ruled
 // verdicts: root refuses a loose anchor (a non-root writer gets its own chosen
@@ -117,12 +117,12 @@ func TestTrustAnchorGovernance(t *testing.T) {
 	tightPin := writeMode("pin.tight.pub", 0o600)
 
 	t.Run("group-writable ring refuses as root", func(t *testing.T) {
-		warns, refusal := AuditTrustAnchors(true, groupWritableRing)
+		warns, refusal := auditTrustAnchors(true, groupWritableRing)
 		if refusal == nil {
 			t.Fatal("root must refuse a group-writable ring")
 		}
-		if !errors.Is(refusal, ErrAnchorGovernance) {
-			t.Errorf("refusal %v does not wrap ErrAnchorGovernance", refusal)
+		if !errors.Is(refusal, errAnchorGovernance) {
+			t.Errorf("refusal %v does not wrap errAnchorGovernance", refusal)
 		}
 		if !strings.Contains(refusal.Error(), "writable outside root; refusing to authenticate against it") {
 			t.Errorf("refusal line = %q, want the pinned governance refusal text", refusal)
@@ -136,14 +136,14 @@ func TestTrustAnchorGovernance(t *testing.T) {
 	})
 
 	t.Run("other-writable pin refuses as root", func(t *testing.T) {
-		_, refusal := AuditTrustAnchors(true, otherWritablePin)
-		if !errors.Is(refusal, ErrAnchorGovernance) {
+		_, refusal := auditTrustAnchors(true, otherWritablePin)
+		if !errors.Is(refusal, errAnchorGovernance) {
 			t.Fatalf("root must refuse an other-writable pin, got %v", refusal)
 		}
 	})
 
 	t.Run("group-readable anchor warns, never passes silently", func(t *testing.T) {
-		warns, refusal := AuditTrustAnchors(true, leakyRing, tightPin)
+		warns, refusal := auditTrustAnchors(true, leakyRing, tightPin)
 		if refusal != nil {
 			t.Fatalf("a readable-but-not-writable anchor must only warn: %v", refusal)
 		}
@@ -153,21 +153,21 @@ func TestTrustAnchorGovernance(t *testing.T) {
 	})
 
 	t.Run("tight anchors are silent", func(t *testing.T) {
-		warns, refusal := AuditTrustAnchors(true, tightPin)
+		warns, refusal := auditTrustAnchors(true, tightPin)
 		if refusal != nil || len(warns) != 0 {
 			t.Errorf("tight anchor: refusal=%v warns=%v, want none", refusal, warns)
 		}
 	})
 
 	t.Run("empty and absent paths are skipped", func(t *testing.T) {
-		warns, refusal := AuditTrustAnchors(true, "", filepath.Join(dir, "gone.pub"))
+		warns, refusal := auditTrustAnchors(true, "", filepath.Join(dir, "gone.pub"))
 		if refusal != nil || len(warns) != 0 {
 			t.Errorf("absent/empty anchors: refusal=%v warns=%v, want none (the reader reports absence)", refusal, warns)
 		}
 	})
 
 	t.Run("off-root is a no-op", func(t *testing.T) {
-		warns, refusal := AuditTrustAnchors(false, groupWritableRing, otherWritablePin, leakyRing)
+		warns, refusal := auditTrustAnchors(false, groupWritableRing, otherWritablePin, leakyRing)
 		if refusal != nil || len(warns) != 0 {
 			t.Errorf("root=false must no-op: refusal=%v warns=%v", refusal, warns)
 		}
@@ -177,7 +177,7 @@ func TestTrustAnchorGovernance(t *testing.T) {
 		// The leaky anchor is audited first and only warns; the loose anchor
 		// after it refuses, and the run must surface the refusal ALONE,
 		// matching the conf audit's shape.
-		warns, refusal := AuditTrustAnchors(true, leakyRing, groupWritableRing)
+		warns, refusal := auditTrustAnchors(true, leakyRing, groupWritableRing)
 		if refusal == nil {
 			t.Fatal("a loose anchor later in the list must still refuse")
 		}
@@ -199,10 +199,10 @@ func TestAnchorSymlinkRefused(t *testing.T) {
 	if err := os.Symlink(real, link); err != nil {
 		t.Fatal(err)
 	}
-	if _, refusal := AuditTrustAnchors(true, link); refusal == nil {
-		t.Errorf("AuditTrustAnchors followed a symlink anchor; want a refusal")
+	if _, refusal := auditTrustAnchors(true, link); refusal == nil {
+		t.Errorf("auditTrustAnchors followed a symlink anchor; want a refusal")
 	}
-	if _, refusal := AuditPrivateSeeds(true, link); refusal == nil {
-		t.Errorf("AuditPrivateSeeds followed a symlink anchor; want a refusal")
+	if _, refusal := auditPrivateSeeds(true, link); refusal == nil {
+		t.Errorf("auditPrivateSeeds followed a symlink anchor; want a refusal")
 	}
 }

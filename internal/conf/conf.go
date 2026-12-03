@@ -23,10 +23,10 @@ import (
 	"time"
 )
 
-// MaxConfBytes caps a conf file's size. The lexer reads the whole file, so
+// maxConfBytes caps a conf file's size. The lexer reads the whole file, so
 // bound it so a pathological file cannot exhaust memory. 64 KiB covers every
 // key in the conf tables many times over.
-const MaxConfBytes = 64 * 1024
+const maxConfBytes = 64 * 1024
 
 // Tunnel holds the flags every subcommand shares. They are registered as
 // persistent flags on the root command in cmd/burrow, so serve, dial, seed-source, and
@@ -157,9 +157,9 @@ const (
 
 // --- INI lexer-lite ---------------------------------------------------------
 
-// IniKey is one parsed "Key = value" line. value is verbatim to end of line
+// iniKey is one parsed "Key = value" line. value is verbatim to end of line
 // with surrounding whitespace trimmed; the key is matched case-insensitively.
-type IniKey struct {
+type iniKey struct {
 	Key   string
 	Value string
 	Line  int
@@ -177,10 +177,10 @@ func ValidPolicyName(name string) bool {
 	return false
 }
 
-// CheckPolicyValid validates a [Server]/[Daemon] Policy key. pk.Line is the
+// checkPolicyValid validates a [Server]/[Daemon] Policy key. pk.Line is the
 // source line the key was declared on. Returns a conf-error if the value is
 // outside plain|otp|aesgcm.
-func CheckPolicyValid(path string, pk IniKey, section string) error {
+func checkPolicyValid(path string, pk iniKey, section string) error {
 	if !ValidPolicyName(pk.Value) {
 		return fmt.Errorf("conf: %s:%d: [%s].Policy %q is not one of plain|otp|aesgcm", path, pk.Line, section, pk.Value)
 	}
@@ -191,18 +191,18 @@ func CheckPolicyValid(path string, pk IniKey, section string) error {
 type IniSection struct {
 	Name  string
 	Line  int
-	Keys  []IniKey
+	Keys  []iniKey
 	byKey map[string]int // lowercased key -> index into Keys
 }
 
-// ConfSections indexes parsed sections by name while preserving input order so
+// confSections indexes parsed sections by name while preserving input order so
 // unknown-section errors can report the header line.
-type ConfSections struct {
+type confSections struct {
 	order  []*IniSection
 	byName map[string]*IniSection
 }
 
-func newConfSections(sections []*IniSection) *ConfSections {
+func newConfSections(sections []*IniSection) *confSections {
 	m := make(map[string]*IniSection, len(sections))
 	order := make([]*IniSection, 0, len(sections))
 	for _, s := range sections {
@@ -212,23 +212,23 @@ func newConfSections(sections []*IniSection) *ConfSections {
 		}
 		m[lname] = s
 	}
-	return &ConfSections{order: order, byName: m}
+	return &confSections{order: order, byName: m}
 }
 
 // get returns the section by name, matched case-insensitively. The conf format
 // pins keys as case-insensitive and leaves sections unspecified; we extend the same
 // case-insensitivity to section names (operator-friendly, and wg-quick itself is
 // case-insensitive for section headers).
-func (c *ConfSections) get(name string) (*IniSection, bool) {
+func (c *confSections) get(name string) (*IniSection, bool) {
 	s, ok := c.byName[strings.ToLower(name)]
 	return s, ok
 }
 
 // get returns the key (case-insensitive) from a section, or ok=false.
-func (s *IniSection) get(key string) (IniKey, bool) {
+func (s *IniSection) get(key string) (iniKey, bool) {
 	idx, ok := s.byKey[strings.ToLower(key)]
 	if !ok {
-		return IniKey{}, false
+		return iniKey{}, false
 	}
 	return s.Keys[idx], true
 }
@@ -247,21 +247,21 @@ func ParseINI(path string) ([]*IniSection, error) {
 	if err != nil {
 		return nil, fmt.Errorf("conf: %s: read: %w", path, err)
 	}
-	if info.Size() > int64(MaxConfBytes) {
+	if info.Size() > int64(maxConfBytes) {
 		return nil, fmt.Errorf("conf: %s: conf file too large (%d bytes, max %d)",
-			path, info.Size(), MaxConfBytes)
+			path, info.Size(), maxConfBytes)
 	}
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("conf: %s: read: %w", path, err)
 	}
-	return ParseINIFromBytes(path, data)
+	return parseINIFromBytes(path, data)
 }
 
-// ParseINIFromBytes lexes conf bytes already read from path. The caller owns
-// the size bound (MaxConfBytes); the lexer itself allocates in proportion to
+// parseINIFromBytes lexes conf bytes already read from path. The caller owns
+// the size bound (maxConfBytes); the lexer itself allocates in proportion to
 // len(data).
-func ParseINIFromBytes(path string, data []byte) ([]*IniSection, error) {
+func parseINIFromBytes(path string, data []byte) ([]*IniSection, error) {
 	var sections []*IniSection
 	cur := (func() *IniSection { return nil })()
 	byName := map[string]*IniSection{}
@@ -327,7 +327,7 @@ func ParseINIFromBytes(path string, data []byte) ([]*IniSection, error) {
 		}
 		idx := len(cur.Keys)
 		cur.byKey[strings.ToLower(key)] = idx
-		cur.Keys = append(cur.Keys, IniKey{Key: key, Value: value, Line: line})
+		cur.Keys = append(cur.Keys, iniKey{Key: key, Value: value, Line: line})
 	}
 
 	return sections, nil
@@ -451,9 +451,9 @@ func abs(x int) int {
 
 // --- value parsers ----------------------------------------------------------
 
-// ParseBareIPv4 mirrors auth.parseTunIP: a canonical, non-IPv6-mapped IPv4.
+// parseBareIPv4 mirrors auth.parseTunIP: a canonical, non-IPv6-mapped IPv4.
 // The client Address is a bare IPv4 that must equal the server-assigned IP.
-func ParseBareIPv4(s string) (netip.Addr, error) {
+func parseBareIPv4(s string) (netip.Addr, error) {
 	a, err := netip.ParseAddr(s)
 	if err != nil {
 		return netip.Addr{}, fmt.Errorf("%q is not a valid IPv4 address", s)
@@ -468,11 +468,11 @@ func ParseBareIPv4(s string) (netip.Addr, error) {
 	return a4, nil
 }
 
-// ParseCIDR parses a strict IPv4 CIDR prefix: canonical form with the host
+// parseCIDR parses a strict IPv4 CIDR prefix: canonical form with the host
 // bits (below the prefix length) zero. netip.ParsePrefix allows host bits to
 // be set, so the masked comparison enforces strictness. The 0..32 range is the
 // IPv4 prefix-length range ParsePrefix enforces for IPv4 addresses.
-func ParseCIDR(s string) (netip.Prefix, error) {
+func parseCIDR(s string) (netip.Prefix, error) {
 	p, err := netip.ParsePrefix(s)
 	if err != nil {
 		return netip.Prefix{}, fmt.Errorf("%q is not a valid CIDR prefix", s)
@@ -486,14 +486,14 @@ func ParseCIDR(s string) (netip.Prefix, error) {
 	return p, nil
 }
 
-// ParseDeviceAddress parses the server Interface.Address CIDR. Unlike ParseCIDR
+// parseDeviceAddress parses the server Interface.Address CIDR. Unlike parseCIDR
 // (used for AllowedIPs route entries), a device address legitimately carries a
 // non-zero host part: 10.77.0.1/24 is the server's own device address on the
 // 10.77.0.0/24 network, and wg-quick accepts it. The full address feeds `ip addr
 // add` while the prefix feeds the netinfo record, so both are kept verbatim. Only
 // a malformed prefix, a non-IPv4 address, or a prefix length outside 0..32 (which
 // netip.ParsePrefix rejects for IPv4) is fatal.
-func ParseDeviceAddress(s string) (netip.Prefix, error) {
+func parseDeviceAddress(s string) (netip.Prefix, error) {
 	p, err := netip.ParsePrefix(s)
 	if err != nil {
 		return netip.Prefix{}, fmt.Errorf("%q is not a valid CIDR prefix", s)
@@ -504,9 +504,9 @@ func ParseDeviceAddress(s string) (netip.Prefix, error) {
 	return p, nil
 }
 
-// ParseAllowedIPs parses a comma-separated list of strict IPv4 CIDRs, preserving
+// parseAllowedIPs parses a comma-separated list of strict IPv4 CIDRs, preserving
 // order. An empty list is valid (means "no explicit routes").
-func ParseAllowedIPs(value string) ([]netip.Prefix, error) {
+func parseAllowedIPs(value string) ([]netip.Prefix, error) {
 	value = strings.TrimSpace(value)
 	if value == "" {
 		return nil, nil
@@ -518,7 +518,7 @@ func ParseAllowedIPs(value string) ([]netip.Prefix, error) {
 		if part == "" {
 			return nil, fmt.Errorf("empty entry in AllowedIPs list")
 		}
-		cidr, err := ParseCIDR(part)
+		cidr, err := parseCIDR(part)
 		if err != nil {
 			return nil, err
 		}
@@ -527,12 +527,12 @@ func ParseAllowedIPs(value string) ([]netip.Prefix, error) {
 	return out, nil
 }
 
-// ParseBareIPv6 mirrors ParseBareIPv4 for the client Interface.Address6: a
+// parseBareIPv6 mirrors parseBareIPv4 for the client Interface.Address6: a
 // canonical, true IPv6. A plain IPv4 and the IPv4-mapped form (::ffff:x.x.x.x,
 // which netip reports as Is6) are both rejected, and the text must be in netip's
 // canonical form. The client Address6, when set, must equal the server-assigned
 // tun6_ip — same equality rule as the v4 Address.
-func ParseBareIPv6(s string) (netip.Addr, error) {
+func parseBareIPv6(s string) (netip.Addr, error) {
 	a, err := netip.ParseAddr(s)
 	if err != nil {
 		return netip.Addr{}, fmt.Errorf("%q is not a valid IPv6 address", s)
@@ -546,11 +546,11 @@ func ParseBareIPv6(s string) (netip.Addr, error) {
 	return a, nil
 }
 
-// ParseCIDR6 mirrors ParseCIDR for an AllowedIPs6 route entry: a strict IPv6
+// parseCIDR6 mirrors parseCIDR for an AllowedIPs6 route entry: a strict IPv6
 // CIDR in canonical form with the host bits (below the prefix length) zero.
 // ::/0 is a valid entry (the v6 default route). A plain IPv4 prefix or the
 // IPv4-mapped form is rejected.
-func ParseCIDR6(s string) (netip.Prefix, error) {
+func parseCIDR6(s string) (netip.Prefix, error) {
 	p, err := netip.ParsePrefix(s)
 	if err != nil {
 		return netip.Prefix{}, fmt.Errorf("%q is not a valid CIDR prefix", s)
@@ -564,10 +564,10 @@ func ParseCIDR6(s string) (netip.Prefix, error) {
 	return p, nil
 }
 
-// ParseAllowedIPv6s mirrors ParseAllowedIPs for AllowedIPs6: a comma-separated
+// parseAllowedIPv6s mirrors parseAllowedIPs for AllowedIPs6: a comma-separated
 // list of strict IPv6 CIDRs, order preserved, an empty list meaning "no explicit
 // v6 routes".
-func ParseAllowedIPv6s(value string) ([]netip.Prefix, error) {
+func parseAllowedIPv6s(value string) ([]netip.Prefix, error) {
 	value = strings.TrimSpace(value)
 	if value == "" {
 		return nil, nil
@@ -579,7 +579,7 @@ func ParseAllowedIPv6s(value string) ([]netip.Prefix, error) {
 		if part == "" {
 			return nil, fmt.Errorf("empty entry in AllowedIPs6 list")
 		}
-		cidr, err := ParseCIDR6(part)
+		cidr, err := parseCIDR6(part)
 		if err != nil {
 			return nil, err
 		}
@@ -588,13 +588,13 @@ func ParseAllowedIPv6s(value string) ([]netip.Prefix, error) {
 	return out, nil
 }
 
-// ParseDeviceAddress6 mirrors ParseDeviceAddress for the server Interface.Address6:
+// parseDeviceAddress6 mirrors parseDeviceAddress for the server Interface.Address6:
 // a strict-prefix parse that still ACCEPTS a non-zero host part (wg-quick device
 // semantics: fd00::1/64 is the server's own address on fd00::/64). The full
 // prefix feeds `ip addr add` while the prefix length feeds the netinfo record's
 // prefix6, so both are kept verbatim. Only a malformed prefix, a non-IPv6
 // address, or a non-IPv6 (plain IPv4 or IPv4-mapped) prefix is fatal.
-func ParseDeviceAddress6(s string) (netip.Prefix, error) {
+func parseDeviceAddress6(s string) (netip.Prefix, error) {
 	p, err := netip.ParsePrefix(s)
 	if err != nil {
 		return netip.Prefix{}, fmt.Errorf("%q is not a valid CIDR prefix", s)
@@ -714,7 +714,7 @@ var (
 	}
 )
 
-// ApplyTunnelSection parses the optional shared [Tunnel] section into shared.
+// applyTunnelSection parses the optional shared [Tunnel] section into shared.
 // It is absent in most confs, in which case WriteTimeout keeps its flag
 // default of 0 (disabled). When present, the unknown-key machine applies as to
 // any other section and WriteTimeout is parsed as a duration, the same value
@@ -726,7 +726,7 @@ var (
 // same bound and the same default (0 = off) --reconnect carries. It is a client
 // key: ServerConfFromSections refuses it on a [Daemon] conf rather than accept
 // a knob the listening side would ignore.
-func ApplyTunnelSection(path string, cs *ConfSections, shared *Tunnel) error {
+func applyTunnelSection(path string, cs *confSections, shared *Tunnel) error {
 	tun, ok := cs.get("Tunnel")
 	if !ok {
 		return nil
@@ -768,7 +768,7 @@ func LoadClientConf(path string) (*Client, error) {
 // behavior for other callers is unchanged.
 func ClientConfFromSections(path string, sections []*IniSection) (*Client, error) {
 	cs := newConfSections(sections)
-	if err := CheckKnownSections(path, cs, "client"); err != nil {
+	if err := checkKnownSections(path, cs, "client"); err != nil {
 		return nil, err
 	}
 
@@ -793,7 +793,7 @@ func ClientConfFromSections(path string, sections []*IniSection) (*Client, error
 	}
 
 	// Optional shared [Tunnel] section (WriteTimeout).
-	if err := ApplyTunnelSection(path, cs, cc.Shared); err != nil {
+	if err := applyTunnelSection(path, cs, cc.Shared); err != nil {
 		return nil, err
 	}
 
@@ -824,7 +824,7 @@ func ClientConfFromSections(path string, sections []*IniSection) (*Client, error
 	// Server.Policy (default aesgcm). Validated before it is loaded: an
 	// out-of-set value is a hard conf error, not a silent policy downgrade.
 	if pk, ok := server.get("Policy"); ok {
-		if err := CheckPolicyValid(path, pk, "Server"); err != nil {
+		if err := checkPolicyValid(path, pk, "Server"); err != nil {
 			return nil, err
 		}
 		cc.Shared.Policy = pk.Value
@@ -901,7 +901,7 @@ func ClientConfFromSections(path string, sections []*IniSection) (*Client, error
 
 	// Interface.Address (optional bare IPv4).
 	if k, ok := iface.get("Address"); ok {
-		addr, aerr := ParseBareIPv4(k.Value)
+		addr, aerr := parseBareIPv4(k.Value)
 		if aerr != nil {
 			return nil, fmt.Errorf("conf: %s:%d: Address %q: %w", path, k.Line, k.Value, aerr)
 		}
@@ -911,7 +911,7 @@ func ClientConfFromSections(path string, sections []*IniSection) (*Client, error
 
 	// Interface.AllowedIPs (optional CSV of strict CIDRs).
 	if k, ok := iface.get("AllowedIPs"); ok {
-		ipss, ierr := ParseAllowedIPs(k.Value)
+		ipss, ierr := parseAllowedIPs(k.Value)
 		if ierr != nil {
 			return nil, fmt.Errorf("conf: %s:%d: AllowedIPs %q: %w", path, k.Line, k.Value, ierr)
 		}
@@ -921,7 +921,7 @@ func ClientConfFromSections(path string, sections []*IniSection) (*Client, error
 	// Interface.Address6 (optional bare canonical IPv6). When set it must equal
 	// the server-assigned tun6_ip; the equality check lives in the up client.
 	if k, ok := iface.get("Address6"); ok {
-		addr, aerr := ParseBareIPv6(k.Value)
+		addr, aerr := parseBareIPv6(k.Value)
 		if aerr != nil {
 			return nil, fmt.Errorf("conf: %s:%d: Address6 %q: %w", path, k.Line, k.Value, aerr)
 		}
@@ -931,7 +931,7 @@ func ClientConfFromSections(path string, sections []*IniSection) (*Client, error
 
 	// Interface.AllowedIPs6 (optional CSV of strict IPv6 CIDRs).
 	if k, ok := iface.get("AllowedIPs6"); ok {
-		ipss, ierr := ParseAllowedIPv6s(k.Value)
+		ipss, ierr := parseAllowedIPv6s(k.Value)
 		if ierr != nil {
 			return nil, fmt.Errorf("conf: %s:%d: AllowedIPs6 %q: %w", path, k.Line, k.Value, ierr)
 		}
@@ -974,7 +974,7 @@ func LoadServerConf(path string) (*Server, error) {
 // behavior for other callers is unchanged.
 func ServerConfFromSections(path string, sections []*IniSection) (*Server, error) {
 	cs := newConfSections(sections)
-	if err := CheckKnownSections(path, cs, "server"); err != nil {
+	if err := checkKnownSections(path, cs, "server"); err != nil {
 		return nil, err
 	}
 
@@ -1000,7 +1000,7 @@ func ServerConfFromSections(path string, sections []*IniSection) (*Server, error
 	}
 
 	// Optional shared [Tunnel] section (WriteTimeout).
-	if err := ApplyTunnelSection(path, cs, sc.Shared); err != nil {
+	if err := applyTunnelSection(path, cs, sc.Shared); err != nil {
 		return nil, err
 	}
 	// Reconnect is a client key. The listening side is reconnected to, it never
@@ -1038,7 +1038,7 @@ func ServerConfFromSections(path string, sections []*IniSection) (*Server, error
 	// Daemon.Policy (default aesgcm). Validated before it is loaded: an
 	// out-of-set value is a hard conf error, not a silent policy downgrade.
 	if pk, ok := daemon.get("Policy"); ok {
-		if err := CheckPolicyValid(path, pk, "Daemon"); err != nil {
+		if err := checkPolicyValid(path, pk, "Daemon"); err != nil {
 			return nil, err
 		}
 		sc.Shared.Policy = pk.Value
@@ -1148,10 +1148,10 @@ func ServerConfFromSections(path string, sections []*IniSection) (*Server, error
 	}
 
 	// Interface.Address (required CIDR). A device address may carry a non-zero
-	// host part (wg-quick semantics), so it uses ParseDeviceAddress, not the
+	// host part (wg-quick semantics), so it uses parseDeviceAddress, not the
 	// strict route-CIDR parser.
 	if k, ok := iface.get("Address"); ok {
-		prefix, cerr := ParseDeviceAddress(k.Value)
+		prefix, cerr := parseDeviceAddress(k.Value)
 		if cerr != nil {
 			return nil, fmt.Errorf("conf: %s:%d: Address %q: %w", path, k.Line, k.Value, cerr)
 		}
@@ -1163,9 +1163,9 @@ func ServerConfFromSections(path string, sections []*IniSection) (*Server, error
 	// Interface.Address6 (optional v6 device CIDR). When set, upServer applies
 	// it to the device and every session's record carries its prefix as prefix6
 	// (for clients whose ring entry pins a tun6_ip). A device address may carry
-	// a non-zero host part (wg-quick semantics), so it uses ParseDeviceAddress6.
+	// a non-zero host part (wg-quick semantics), so it uses parseDeviceAddress6.
 	if k, ok := iface.get("Address6"); ok {
-		prefix, cerr := ParseDeviceAddress6(k.Value)
+		prefix, cerr := parseDeviceAddress6(k.Value)
 		if cerr != nil {
 			return nil, fmt.Errorf("conf: %s:%d: Address6 %q: %w", path, k.Line, k.Value, cerr)
 		}
@@ -1224,10 +1224,10 @@ func ServerConfFromSections(path string, sections []*IniSection) (*Server, error
 	return sc, nil
 }
 
-// CheckKnownSections reports the first section whose name is not one of
+// checkKnownSections reports the first section whose name is not one of
 // Interface/Server/Daemon, so an unknown section is fatal before per-section
 // key validation runs.
-func CheckKnownSections(path string, cs *ConfSections, mode string) error {
+func checkKnownSections(path string, cs *confSections, mode string) error {
 	allowed := map[string]bool{"interface": true, "server": true, "daemon": true, "tunnel": true}
 	for _, s := range cs.order {
 		if _, ok := allowed[strings.ToLower(s.Name)]; ok {
@@ -1261,20 +1261,20 @@ func ValidateLifecycle(mode string, auth bool, lf *Lifecycle) error {
 
 // Device-MTU constants for ValidateDeviceMTU.
 const (
-	// MinDeviceMTU is the smallest MTU the daemon will apply and advertise:
+	// minDeviceMTU is the smallest MTU the daemon will apply and advertise:
 	// the minimum IPv4 link MTU. Anything below it is not a link MTU the
 	// kernel accepts on a tun device, and every fragment-averse path (the
 	// packet codec caps frames at the MTU) silently loses traffic instead.
-	MinDeviceMTU = 68
-	// MinDevice6MTU is the minimum IPv6 link MTU. A device configured with an
+	minDeviceMTU = 68
+	// minDevice6MTU is the minimum IPv6 link MTU. A device configured with an
 	// IPv6 address below it loses that address: the kernel removes it rather
 	// than keeping an address family it cannot send a minimum-sized packet on,
 	// which is why the daemon refuses it instead of applying it.
-	MinDevice6MTU = 1280
-	// MaxDeviceMTU is the largest MTU the assignment record can carry: the
+	minDevice6MTU = 1280
+	// maxDeviceMTU is the largest MTU the assignment record can carry: the
 	// field is 16 bits wide, and a larger value used to be advertised as its
 	// low 16 bits (65536 advertised 0) while the local stream cap stayed put.
-	MaxDeviceMTU = 65535
+	maxDeviceMTU = 65535
 )
 
 // Device-MTU and assignment refusals. Each carries the offending value; the
@@ -1295,13 +1295,13 @@ var (
 // IPv6 packet — the daemon would keep advertising v6 guidance from a device
 // that has no v6 address left.
 func ValidateDeviceMTU(mtu int, hasV6 bool) error {
-	if mtu < 1 || mtu > MaxDeviceMTU {
+	if mtu < 1 || mtu > maxDeviceMTU {
 		return fmt.Errorf("%w: %d", ErrMTURange, mtu)
 	}
-	if mtu < MinDeviceMTU {
+	if mtu < minDeviceMTU {
 		return fmt.Errorf("%w: %d", ErrMTULinkMin, mtu)
 	}
-	if hasV6 && mtu < MinDevice6MTU {
+	if hasV6 && mtu < minDevice6MTU {
 		return fmt.Errorf("%w: %d", ErrMTU6Min, mtu)
 	}
 	return nil

@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"github.com/deagy/burrow/internal/iface"
 	"io"
 	"os"
 
@@ -153,5 +154,5 @@ func loadServerPublicKey(path string) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("server public key file %s: %w", path, err)
 	}
-	return loadServerPublicKeyBytes(path, pub)
+	return iface.LoadServerPublicKeyBytes(path, pub)
 }

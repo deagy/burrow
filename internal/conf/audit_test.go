@@ -30,11 +30,11 @@ func (fakeFileInfo) Sys() any           { return nil }
 func TestMetadataMissingRefuses(t *testing.T) {
 	// Metadata without platform stat maps to not-ok, it does not silently
 	// rule "tight".
-	if _, ok := GovernanceFromInfo("/x.conf", fakeFileInfo{}); ok {
+	if _, ok := governanceFromInfo("/x.conf", fakeFileInfo{}); ok {
 		t.Fatal("Sys()-less metadata must map to govOK=false")
 	}
 
-	gov := GovernanceFile{Path: "/gone/absent.conf"}
+	gov := governanceFile{Path: "/gone/absent.conf"}
 	warns, refusal := AuditConfSnapshot(gov, errors.New("governance metadata unavailable"), true, true, nil)
 	if refusal == nil {
 		t.Fatal("missing metadata must REFUSE a privileged caller (it used to pass)")
@@ -63,8 +63,8 @@ func TestMetadataMissingRefuses(t *testing.T) {
 	// The pathname-based wrapper: a conf path that cannot be stat'ed used to
 	// PASS the gate; it now refuses.
 	absent := filepath.Join(t.TempDir(), "absent.conf")
-	if _, refusal := AuditConfGovernance(absent, true, true, nil); refusal == nil || !errors.Is(refusal, ErrConfGovernance) {
-		t.Errorf("AuditConfGovernance on an unstat-able path = %v, want an ErrConfGovernance refusal", refusal)
+	if _, refusal := auditConfGovernance(absent, true, true, nil); refusal == nil || !errors.Is(refusal, ErrConfGovernance) {
+		t.Errorf("auditConfGovernance on an unstat-able path = %v, want an ErrConfGovernance refusal", refusal)
 	}
 
 	// The snapshot loader surfaces a failed open as the same read error the
@@ -149,7 +149,7 @@ func TestMetadataUnavailableWrapsUnderlyingError(t *testing.T) {
 	if err := os.Symlink("loop.conf", loop); err != nil {
 		t.Fatalf("symlink: %v", err)
 	}
-	_, refusal := AuditConfGovernance(loop, true, true, nil)
+	_, refusal := auditConfGovernance(loop, true, true, nil)
 	if refusal == nil {
 		t.Fatal("a symlink loop at the conf path must REFUSE")
 	}
@@ -206,16 +206,16 @@ func TestPrivateSeedAuditModeTable(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Run(fmt.Sprintf("%04o", tc.mode), func(t *testing.T) {
-			_, refusal := AuditPrivateSeeds(true, path)
+			_, refusal := auditPrivateSeeds(true, path)
 			if tc.want && refusal == nil {
-				t.Fatalf("AuditPrivateSeeds(%s, %04o) returned nil refusal, want refuse", path, tc.mode)
+				t.Fatalf("auditPrivateSeeds(%s, %04o) returned nil refusal, want refuse", path, tc.mode)
 			}
 			if !tc.want && refusal != nil {
-				t.Fatalf("AuditPrivateSeeds(%s, %04o) = %v, want accept", path, tc.mode, refusal)
+				t.Fatalf("auditPrivateSeeds(%s, %04o) = %v, want accept", path, tc.mode, refusal)
 			}
 			if tc.want {
-				if !errors.Is(refusal, ErrAnchorGovernance) {
-					t.Errorf("refusal %v does not wrap ErrAnchorGovernance", refusal)
+				if !errors.Is(refusal, errAnchorGovernance) {
+					t.Errorf("refusal %v does not wrap errAnchorGovernance", refusal)
 				}
 				if !strings.Contains(refusal.Error(), path) || !strings.Contains(refusal.Error(), "mode") {
 					t.Errorf("refusal %q does not name path+mode", refusal)
@@ -247,16 +247,16 @@ func TestTrustAnchorAuditModeTable(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Run(fmt.Sprintf("%04o", tc.mode), func(t *testing.T) {
-			warns, refusal := AuditTrustAnchors(true, path)
+			warns, refusal := auditTrustAnchors(true, path)
 			if tc.want && refusal != nil {
-				t.Fatalf("AuditTrustAnchors(%s, %04o) = %v, want warn-class (no refusal)", path, tc.mode, refusal)
+				t.Fatalf("auditTrustAnchors(%s, %04o) = %v, want warn-class (no refusal)", path, tc.mode, refusal)
 			}
 			if !tc.want && refusal == nil {
-				t.Fatalf("AuditTrustAnchors(%s, %04o) returned nil refusal, want refuse", path, tc.mode)
+				t.Fatalf("auditTrustAnchors(%s, %04o) returned nil refusal, want refuse", path, tc.mode)
 			}
 			if tc.want && tc.mode != 0o600 {
 				if len(warns) == 0 {
-					t.Fatalf("AuditTrustAnchors(%s, %04o) returned no warnings, want a warn-class line", path, tc.mode)
+					t.Fatalf("auditTrustAnchors(%s, %04o) returned no warnings, want a warn-class line", path, tc.mode)
 				}
 				if !strings.Contains(warns[0], path) {
 					t.Errorf("warning %q does not name the path", warns[0])

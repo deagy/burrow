@@ -6,6 +6,7 @@ import (
 	"crypto/ed25519"
 	"crypto/sha512"
 	"encoding/hex"
+	"github.com/deagy/burrow/internal/runner"
 	"github.com/deagy/burrow/pkg/auth"
 	"github.com/deagy/burrow/pkg/seedlayer"
 	"math/big"
@@ -130,9 +131,9 @@ func TestServerKeyLoad(t *testing.T) {
 	onDiskSeed := readSeedFile(t, seedPath)
 	onDiskPublic := readSeedFile(t, publicPath)
 
-	seed, pub, err := loadServerKeySeed(seedPath)
+	seed, pub, err := runner.LoadServerKeySeed(seedPath)
 	if err != nil {
-		t.Fatalf("loadServerKeySeed: %v", err)
+		t.Fatalf("runner.LoadServerKeySeed: %v", err)
 	}
 	if string(seed) != string(onDiskSeed) {
 		t.Errorf("loaded seed = %x, want %x", seed, onDiskSeed)
@@ -160,14 +161,14 @@ func TestServerKeyLoad(t *testing.T) {
 		}
 		want := "expected 32 bytes, got " + itoa(size)
 
-		if _, _, err := loadServerKeySeed(badSeed); err == nil {
-			t.Errorf("loadServerKeySeed accepted a %d-byte file", size)
+		if _, _, err := runner.LoadServerKeySeed(badSeed); err == nil {
+			t.Errorf("runner.LoadServerKeySeed accepted a %d-byte file", size)
 		} else {
 			if !strings.Contains(err.Error(), want) {
-				t.Errorf("loadServerKeySeed error = %v, want %q", err, want)
+				t.Errorf("runner.LoadServerKeySeed error = %v, want %q", err, want)
 			}
 			if !strings.Contains(err.Error(), badSeed) {
-				t.Errorf("loadServerKeySeed error does not name the path: %v", err)
+				t.Errorf("runner.LoadServerKeySeed error does not name the path: %v", err)
 			}
 		}
 		if _, err := loadServerPublicKey(badPublic); err == nil {
@@ -183,10 +184,10 @@ func TestServerKeyLoad(t *testing.T) {
 	}
 
 	missingSeed := filepath.Join(dir, "gone.key")
-	if _, _, err := loadServerKeySeed(missingSeed); err == nil {
-		t.Error("loadServerKeySeed accepted a missing file")
+	if _, _, err := runner.LoadServerKeySeed(missingSeed); err == nil {
+		t.Error("runner.LoadServerKeySeed accepted a missing file")
 	} else if !strings.Contains(err.Error(), missingSeed) {
-		t.Errorf("loadServerKeySeed missing-file error does not name the path: %v", err)
+		t.Errorf("runner.LoadServerKeySeed missing-file error does not name the path: %v", err)
 	}
 
 	missingPublic := filepath.Join(dir, "gone.pub")
@@ -353,9 +354,9 @@ func TestServerKeygenRefusesCollidingDestinations(t *testing.T) {
 	}
 	beforeSeed := append([]byte(nil), readSeedFile(t, seedPath)...)
 	beforePublic := append([]byte(nil), readSeedFile(t, publicPath)...)
-	_, oldPub, err := loadServerKeySeed(seedPath)
+	_, oldPub, err := runner.LoadServerKeySeed(seedPath)
 	if err != nil {
-		t.Fatalf("loadServerKeySeed after setup: %v", err)
+		t.Fatalf("runner.LoadServerKeySeed after setup: %v", err)
 	}
 
 	t.Run("explicit --public-key-file equal to --out under --force", func(t *testing.T) {
@@ -371,12 +372,12 @@ func TestServerKeygenRefusesCollidingDestinations(t *testing.T) {
 			t.Errorf("the public key changed: got %x, want %x", got, beforePublic)
 		}
 		// The regression this fixes: server.key readable as public bytes at
-		// 0644, which loadServerKeySeed accepts as a private seed.
+		// 0644, which runner.LoadServerKeySeed accepts as a private seed.
 		assertMode(t, seedPath, 0o600)
 		if len(readSeedFile(t, seedPath)) != ed25519.SeedSize {
 			t.Fatalf("private seed is no longer %d bytes", ed25519.SeedSize)
 		}
-		_, pub, err := loadServerKeySeed(seedPath)
+		_, pub, err := runner.LoadServerKeySeed(seedPath)
 		if err != nil {
 			t.Fatalf("the refused run broke the daemon's seed file: %v", err)
 		}
@@ -1459,10 +1460,10 @@ func TestLoadServerPublicKeyRejectsDegenerate(t *testing.T) {
 		})
 	}
 	// A real key still loads unchanged.
-	_, pub, err := loadServerKeySeed(write("server.seed",
+	_, pub, err := runner.LoadServerKeySeed(write("server.seed",
 		"1111111111111111111111111111111111111111111111111111111111111111"))
 	if err != nil {
-		t.Fatalf("loadServerKeySeed: %v", err)
+		t.Fatalf("runner.LoadServerKeySeed: %v", err)
 	}
 	pinned, err := loadServerPublicKey(write("server.pub", hex.EncodeToString(pub)))
 	if err != nil {

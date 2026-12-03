@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/hex"
 	"fmt"
+	"github.com/deagy/burrow/internal/conf"
+	"github.com/deagy/burrow/internal/runner"
 	"io"
 	"strings"
 	"time"
@@ -90,7 +92,7 @@ Examples:
 `
 
 // newSeedSourceCommand builds the seed-source subcommand.
-func newSeedSourceCommand(ctx context.Context, shared *tunnelFlags, stderr io.Writer) *cobra.Command {
+func newSeedSourceCommand(ctx context.Context, shared *conf.Tunnel, stderr io.Writer) *cobra.Command {
 	opts := &seedSourceOptions{}
 
 	cmd := &cobra.Command{
@@ -137,7 +139,7 @@ func newSeedSourceCommand(ctx context.Context, shared *tunnelFlags, stderr io.Wr
 // Every flag is validated before the first network call and before the first
 // file is touched, so a mistyped invocation never leaves a half-written seed
 // behind and never reaches the key management entity.
-func runSeedSource(ctx context.Context, shared *tunnelFlags, opts *seedSourceOptions, stderr io.Writer) error {
+func runSeedSource(ctx context.Context, shared *conf.Tunnel, opts *seedSourceOptions, stderr io.Writer) error {
 	if err := opts.validate(); err != nil {
 		return err
 	}
@@ -175,11 +177,11 @@ func runSeedSource(ctx context.Context, shared *tunnelFlags, opts *seedSourceOpt
 		Method:            string(seed.Method),
 		KeyID:             seed.KeyID,
 		KeySourceID:       seed.KeySourceID,
-		SessionID:         newSessionID(),
+		SessionID:         runner.NewSessionID(),
 		KeyFingerprint:    seed.Fingerprint,
 		Consumed:          seed.Consumed,
 		FallbackUsed:      false,
-		ComplianceProfile: complianceProfile(shared.Policy),
+		ComplianceProfile: runner.ComplianceProfile(shared.Policy),
 		Timestamp:         time.Now().UTC(),
 	}
 	if shared.EvidenceFile != "" {
@@ -453,7 +455,7 @@ func writeSeedFile(path string, data []byte) error {
 // The record names the source, the method, the key ID, and the fingerprint. It
 // carries no seed material.
 func writeEvidenceFile(path string, rec seedlayer.Record) error {
-	f, err := openEvidenceFile(path, false)
+	f, err := runner.OpenEvidenceFile(path, false)
 	if err != nil {
 		return err
 	}

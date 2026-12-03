@@ -67,21 +67,21 @@ var errDaemonStopping = errors.New("burrow: daemon is shutting down")
 //
 // A nil *planeWatch is usable (every method is a no-op) so a daemon without a
 // packet plane needs no special case.
-type PlaneWatch struct {
+type planeWatch struct {
 	mu     sync.Mutex
 	cause  error
 	cancel context.CancelFunc
 	logf   func(format string, args ...any)
 }
 
-func NewPlaneWatch(cancel context.CancelFunc, logf func(format string, args ...any)) *PlaneWatch {
-	return &PlaneWatch{cancel: cancel, logf: logf}
+func NewPlaneWatch(cancel context.CancelFunc, logf func(format string, args ...any)) *planeWatch {
+	return &planeWatch{cancel: cancel, logf: logf}
 }
 
 // onPlaneDeath matches packet.ServerOptions.OnPlaneDeath. packet.Server only
 // reports an error that is not its own Close, so anything reaching here is a
 // real plane failure.
-func (p *PlaneWatch) OnPlaneDeath(err error) {
+func (p *planeWatch) OnPlaneDeath(err error) {
 	if p == nil || err == nil {
 		return
 	}
@@ -100,7 +100,7 @@ func (p *PlaneWatch) OnPlaneDeath(err error) {
 
 // err returns the recorded plane-death cause, or nil when the plane died
 // healthy (or was never watched).
-func (p *PlaneWatch) Err() error {
+func (p *planeWatch) Err() error {
 	if p == nil {
 		return nil
 	}
@@ -111,17 +111,17 @@ func (p *PlaneWatch) Err() error {
 
 // lockedReader serializes the reads of a shared source. Every daemon session
 // forwards the same stdin, so the reads must not race.
-type LockedReader struct {
+type lockedReader struct {
 	mu sync.Mutex
 	r  io.Reader
 }
 
 // NewLockedReader serializes the reads of a shared source.
-func NewLockedReader(r io.Reader) *LockedReader {
-	return &LockedReader{r: r}
+func NewLockedReader(r io.Reader) *lockedReader {
+	return &lockedReader{r: r}
 }
 
-func (l *LockedReader) Read(p []byte) (int, error) {
+func (l *lockedReader) Read(p []byte) (int, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return l.r.Read(p)
@@ -129,17 +129,17 @@ func (l *LockedReader) Read(p []byte) (int, error) {
 
 // lockedWriter serializes the writes of a shared sink. Every daemon session
 // writes to the same stdout and stderr, so the writes must not race.
-type LockedWriter struct {
+type lockedWriter struct {
 	mu sync.Mutex
 	w  io.Writer
 }
 
 // NewLockedWriter serializes the writes of a shared sink.
-func NewLockedWriter(w io.Writer) *LockedWriter {
-	return &LockedWriter{w: w}
+func NewLockedWriter(w io.Writer) *lockedWriter {
+	return &lockedWriter{w: w}
 }
 
-func (l *LockedWriter) Write(p []byte) (int, error) {
+func (l *lockedWriter) Write(p []byte) (int, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return l.w.Write(p)
@@ -441,7 +441,7 @@ type DaemonRunner struct {
 	// auth-exchange timeout, and the optional per-session evidence file.
 	// Every read of the ring goes through the holder's Snapshot, so a reload
 	// cannot split a session between two rings.
-	KeyRing *KeyRingHolder
+	KeyRing *keyRingHolder
 	// serverKeySeed is the 32-byte Ed25519 seed of the daemon's server identity
 	// key, loaded once at startup and used to sign every session's identity
 	// proof. It is secret and never logged (only its fingerprint is).
@@ -451,7 +451,7 @@ type DaemonRunner struct {
 	// admission) handshakes a daemon runs: past its cap a fresh
 	// connection is refused before its keygen, so an unauthenticated flood
 	// cannot spend a goroutine + fd + ML-KEM keygen per accept beyond the bound.
-	Admission *HandshakeAdmission
+	Admission *handshakeAdmission
 	// refuseCh carries the counted overload-refusal lines off the handler
 	// goroutines: with a blocked stderr the refusal used to park
 	// every rejected handler on the shared log writer. A single drainer
@@ -517,16 +517,16 @@ type DaemonRunner struct {
 	// liveMu guards the cmd-local live-session tracker: the per-session plane
 	// and counter accessors the frozen registry does not carry.
 	liveMu sync.Mutex
-	live   map[string]LiveSession
+	live   map[string]liveSession
 
 	// packetSrv is non-nil in packet mode (--tun); sessions then use the packet
 	// data plane instead of stdio.
 	PacketSrv *packet.Server
 
 	Ctx    context.Context
-	Stdin  *LockedReader
-	Stdout *LockedWriter
-	Log    *LockedWriter
+	Stdin  *lockedReader
+	Stdout *lockedWriter
+	Log    *lockedWriter
 
 	// --- termination-owner state (one owner: record cause → interrupt I/O →
 	// join workers) ---
@@ -807,14 +807,14 @@ func ServeDaemonAuth(Ctx context.Context, addr string, pool []string, Policy, ne
 		StatusSocket:  StatusSocket,
 		StartedAt:     time.Now(),
 		Ctx:           Ctx,
-		Stdin:         &LockedReader{r: Stdin},
-		Stdout:        &LockedWriter{w: Stdout},
-		Log:           &LockedWriter{w: stderr},
+		Stdin:         &lockedReader{r: Stdin},
+		Stdout:        &lockedWriter{w: Stdout},
+		Log:           &lockedWriter{w: stderr},
 	}
 
 	// pw records a server TUN plane death. Non-packet modes
 	// have no plane and leave it nil.
-	var pw *PlaneWatch
+	var pw *planeWatch
 	if packetMode {
 		// The assignment record carries the MTU in a
 		// 16-bit field, so packet mode refuses an unusable MTU here, before the
@@ -1271,7 +1271,7 @@ func (r *DaemonRunner) HandlerAuth(nc net.Conn) error {
 		r.untrack(id)
 		r.Registry.Remove(id)
 		r.Logf("session=%s client=%s plane=packets sent=%d recv=%d dropped=%d state=%s rekeys=%d duration=%ds%s%s%s%s%s\n",
-			id, sess.ClientID, st.Sent, st.Recv, st.Dropped, state, c.KeyEpoch(), int64(time.Since(started).Seconds()), TruncatedField(ew.ReadErr()), CloseErrField(cerr), StreamErrField(ss.Err()), SpoofedField(st.Spoofed), EvictField(evict))
+			id, sess.ClientID, st.Sent, st.Recv, st.Dropped, state, c.KeyEpoch(), int64(time.Since(started).Seconds()), truncatedField(ew.ReadErr()), closeErrField(cerr), streamErrField(ss.Err()), spoofedField(st.Spoofed), evictField(evict))
 		return nil
 	}
 
@@ -1297,10 +1297,10 @@ func (r *DaemonRunner) HandlerAuth(nc net.Conn) error {
 	r.Registry.Remove(id)
 	if err != nil {
 		r.Logf("session=%s client=%s policy=%s auth=mlkem-1024 fingerprint=%s state=%s rekeys=%d err=%v duration=%ds%s%s\n",
-			id, sess.ClientID, r.Policy, sess.ServerKeyFingerprint, state, c.KeyEpoch(), err, int64(time.Since(started).Seconds()), TruncatedField(err), EvictField(evict))
+			id, sess.ClientID, r.Policy, sess.ServerKeyFingerprint, state, c.KeyEpoch(), err, int64(time.Since(started).Seconds()), truncatedField(err), evictField(evict))
 	} else {
 		r.Logf("session=%s client=%s policy=%s auth=mlkem-1024 fingerprint=%s state=%s rekeys=%d duration=%ds%s\n",
-			id, sess.ClientID, r.Policy, sess.ServerKeyFingerprint, state, c.KeyEpoch(), int64(time.Since(started).Seconds()), EvictField(evict))
+			id, sess.ClientID, r.Policy, sess.ServerKeyFingerprint, state, c.KeyEpoch(), int64(time.Since(started).Seconds()), evictField(evict))
 	}
 	// The pinned close line is the one per-session contract on both planes;
 	// the handler has already reported the end, so the serve loop must not

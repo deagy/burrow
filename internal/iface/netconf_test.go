@@ -94,9 +94,9 @@ func TestNetconfLogLineFormat(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got := CmdLogLine(tc.argv, tc.exitCode, tc.output)
+			got := cmdLogLine(tc.argv, tc.exitCode, tc.output)
 			if got != tc.want {
-				t.Fatalf("CmdLogLine(%v, %d, %q) =\n  %q\nwant\n  %q", tc.argv, tc.exitCode, tc.output, got, tc.want)
+				t.Fatalf("cmdLogLine(%v, %d, %q) =\n  %q\nwant\n  %q", tc.argv, tc.exitCode, tc.output, got, tc.want)
 			}
 		})
 	}

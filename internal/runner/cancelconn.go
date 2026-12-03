@@ -57,10 +57,10 @@ func InterruptOnContext(Ctx context.Context, c net.Conn) (stop func()) {
 	}
 }
 
-// TransportCloser is the force-close half of a session transport
+// transportCloser is the force-close half of a session transport
 // (*tunnel.Conn.CloseTransport): it releases every pump and a handshake parked
 // on the stream without waiting for the peer.
-type TransportCloser interface {
+type transportCloser interface {
 	CloseTransport() error
 }
 
@@ -76,7 +76,7 @@ type TransportCloser interface {
 // attempt budget. Binding the watcher to the session that owns the transport
 // makes its lifetime the session's. If ctx is already cancelled the transport
 // is closed before returning.
-func CloseTransportOnContext(Ctx context.Context, c TransportCloser) (stop func()) {
+func CloseTransportOnContext(Ctx context.Context, c transportCloser) (stop func()) {
 	select {
 	case <-Ctx.Done():
 		_ = c.CloseTransport()

@@ -367,13 +367,13 @@ func reconnectIPField(a netip.Addr) string {
 // every pre-existing message stays byte-identical when --reconnect is off —
 // re-wording an error to make it classifiable would have broken the exit/log
 // pins the no-engine-by-default contract exists to protect.
-type SessionStage int
+type sessionStage int
 
 const (
 	// stageLocal is a config/validation failure before the socket opens, or a
 	// conf-vs-record disagreement, or a device/command/hook failure: an
 	// operator fix is required, so it is terminal (exit 1, zero attempts).
-	StageLocal SessionStage = iota
+	StageLocal sessionStage = iota
 	// stageDial is the raw dial or the tunnel handshake: connect-failed.
 	StageDial
 	// stageAuth is the v2 exchange: a pinned-identity mismatch is terminal,
@@ -425,7 +425,7 @@ type SessionOutcome struct {
 	// never sets this.
 	Signal bool
 	// stage is where the session ended.
-	Stage SessionStage
+	Stage sessionStage
 }
 
 // isReconnectState reports whether a recorded lifecycle reason is a state the

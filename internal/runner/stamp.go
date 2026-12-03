@@ -106,38 +106,38 @@ func Completion(Ctx context.Context, forwardDone <-chan struct{}, forwardErr *er
 	}
 }
 
-// TruncatedField returns the line-end `state=truncated` field (the append idiom:
+// truncatedField returns the line-end `state=truncated` field (the append idiom:
 // fields append at end of line) for a session whose end error is a tunnel
 // truncation (transport ended without an authenticated EOF frame), and "" for
 // every other end so existing close lines stay byte-identical.
-func TruncatedField(err error) string {
+func truncatedField(err error) string {
 	if errors.Is(err, tunnel.ErrTruncated) {
 		return " state=truncated"
 	}
 	return ""
 }
 
-// CloseErrField returns the line-end ` err=%v` field (the append idiom) for a
+// closeErrField returns the line-end ` err=%v` field (the append idiom) for a
 // non-nil Conn.Close error, so close-path failures stop vanishing; a clean
 // close keeps every close line byte-identical. The locally produced
 // transport-closed sentinel is filtered like the other transport-level ends:
 // when the daemon itself killed the transport (a raw eviction close, a drain)
 // a later Close reporting the local sentinel names nothing the line does not
 // already state, and the pinned close-line shapes stay byte-identical.
-func CloseErrField(err error) string {
+func closeErrField(err error) string {
 	if err == nil || errors.Is(err, tunnel.ErrTransportClosed) {
 		return ""
 	}
 	return fmt.Sprintf(" err=%v", err)
 }
 
-// StreamErrField returns the line-end ` stream_err=%v` field (the append idiom)
+// streamErrField returns the line-end ` stream_err=%v` field (the append idiom)
 // naming why a packet session's stream died, for the ends no other field
 // already carries. A clean EOF and the transport-level ends (closed transport,
 // truncation, reported by state=truncated) keep every close line
 // byte-identical; a protocol error or any other stream failure names itself so
 // a session that died of a bad stream retires with its real reason.
-func StreamErrField(err error) string {
+func streamErrField(err error) string {
 	if err == nil || errors.Is(err, io.EOF) ||
 		errors.Is(err, tunnel.ErrTransportClosed) || errors.Is(err, tunnel.ErrTruncated) {
 		return ""
@@ -145,23 +145,23 @@ func StreamErrField(err error) string {
 	return fmt.Sprintf(" stream_err=%v", err)
 }
 
-// SpoofedField returns the line-end ` spoofed=%d` field (the append idiom) for
+// spoofedField returns the line-end ` spoofed=%d` field (the append idiom) for
 // a packet session that dropped at least one source-address-violating uplink;
 // a session with no spoofed packets keeps every close line
 // byte-identical.
-func SpoofedField(n int64) string {
+func spoofedField(n int64) string {
 	if n == 0 {
 		return ""
 	}
 	return fmt.Sprintf(" spoofed=%d", n)
 }
 
-// EvictField returns the line-end ` reason=%s` field (the append idiom) naming
+// evictField returns the line-end ` reason=%s` field (the append idiom) naming
 // why the daemon evicted a session — a client-id removed from the key ring at
 // SIGHUP reload. An evicted session's close line also
 // carries state=evicted in the existing state field; every close line of a
 // session that was not evicted stays byte-identical.
-func EvictField(reason string) string {
+func evictField(reason string) string {
 	if reason == "" {
 		return ""
 	}

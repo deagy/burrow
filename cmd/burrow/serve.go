@@ -6,13 +6,15 @@ package main
 // exits; the long-lived daemon serving loops are in daemon_run.go.
 //
 // serve documents itself below; the shared end-classification helpers it
-// uses (completion, closeLogged) stay in main.go because every tunnel
+// uses (runner.Completion, iface.CloseLogged) stay in main.go because every tunnel
 // side uses them.
 
 import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/deagy/burrow/internal/iface"
+	"github.com/deagy/burrow/internal/runner"
 	"io"
 	"strings"
 	"time"
@@ -38,7 +40,7 @@ func serve(ctx context.Context, addr string, pool []string, policy, net string, 
 	if err != nil {
 		return err
 	}
-	defer closeLogged(c, stderr)
+	defer iface.CloseLogged(c, stderr)
 	c.SetReadTimeout(readTimeout)
 	c.SetWriteTimeout(writeTimeout)
 
@@ -93,5 +95,5 @@ func serve(ctx context.Context, addr string, pool []string, policy, net string, 
 	// keep the process alive after cancellation.
 	// A legacy stdio session has no client identity and no lifecycle, so it
 	// classifies on the transport end alone.
-	return completion(ctx, forwardDone, &forwardErr, copyErr, "", nil, stderr)
+	return runner.Completion(ctx, forwardDone, &forwardErr, copyErr, "", nil, stderr)
 }

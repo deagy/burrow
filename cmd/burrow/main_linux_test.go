@@ -39,6 +39,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/deagy/burrow/internal/runner"
 	"io"
 	"net"
 	"os"
@@ -152,7 +153,7 @@ func TestPacketSessionRidesShutdownWindow(t *testing.T) {
 		t.Fatalf("dial alice: %v", err)
 	}
 	defer func() { _ = c.Close() }()
-	if _, err := decodeNetinfo(c); err != nil {
+	if _, err := runner.DecodeNetinfo(c); err != nil {
 		t.Fatalf("read record: %v", err)
 	}
 	waitFor(t, 5*time.Second, "alice's active packet row", func() bool {

@@ -16,7 +16,7 @@ import (
 // up.go is the wg-quick-style CLI: `burrow up CONF` and `burrow down
 // CONF`. The mode comes from the conf section present ([Server] client,
 // [Daemon] server), never from argv. The flows take seams instead of touching
-// the world directly: the runner (production execRunner, test recorder, dry-run
+// the world directly: the runner (production iface.ExecRunner, test recorder, dry-run
 // printer), the device-open function, and the egress resolver for the
 // default-route guard. Every applied command is logged by the runner and undone
 // in LIFO order, either through the deferred teardown at session end or on an
@@ -56,7 +56,7 @@ changes nothing.`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return runUp(ctx, stdin, args[0], dryRun,
-				reconnectFlag{Budget: reconnect, Set: cmd.Flags().Changed("reconnect")},
+				runner.ReconnectFlag{Budget: reconnect, Set: cmd.Flags().Changed("reconnect")},
 				stdout, stderr)
 		},
 	}
@@ -90,7 +90,7 @@ the daemon.`,
 // parse failure is returned as-is: it is fatal either way. Two or neither
 // mode section is fatal per the conf contract.
 func confModeOf(path string) (string, error) {
-	sections, err := parseINI(path)
+	sections, err := conf.ParseINI(path)
 	if err != nil {
 		return "", err
 	}
@@ -101,7 +101,7 @@ func confModeOf(path string) (string, error) {
 // sections. The up path drives it from the fd-bound snapshot
 // so mode detection, validation, and the governance audit all act on one
 // read; the rules are identical to confModeOf's.
-func confModeFromSections(path string, sections []*iniSection) (string, error) {
+func confModeFromSections(path string, sections []*conf.IniSection) (string, error) {
 	hasServer, hasDaemon := false, false
 	for _, s := range sections {
 		switch strings.ToLower(s.Name) {
@@ -124,9 +124,9 @@ func confModeFromSections(path string, sections []*iniSection) (string, error) {
 }
 
 // runUp parses the conf, decides the mode, and runs the matching flow with
-// the production seams: execRunner on stderr (a dry-run prints to stdout),
+// the production seams: iface.ExecRunner on stderr (a dry-run prints to stdout),
 // the real device opener, and the production egress resolver.
-func runUp(ctx context.Context, stdin io.Reader, path string, dryRun bool, rc reconnectFlag, stdout, stderr io.Writer) error {
+func runUp(ctx context.Context, stdin io.Reader, path string, dryRun bool, rc runner.ReconnectFlag, stdout, stderr io.Writer) error {
 	var run iface.NetconfRunner = iface.NewExecRunner(stderr)
 	if dryRun {
 		run = iface.NewDryRunRunner(stdout)
@@ -135,7 +135,7 @@ func runUp(ctx context.Context, stdin io.Reader, path string, dryRun bool, rc re
 	// and the governance audit from that single open descriptor, so the
 	// bytes that get parsed (and whose hooks may run as root) are exactly the
 	// bytes the ownership check saw.
-	snap, err := openConfSnapshot(path)
+	snap, err := conf.OpenConfSnapshot(path)
 	if err != nil {
 		return err
 	}
@@ -145,7 +145,7 @@ func runUp(ctx context.Context, stdin io.Reader, path string, dryRun bool, rc re
 	}
 	switch mode {
 	case confModeClient:
-		cc, err := clientConfFromSections(path, snap.Sections)
+		cc, err := conf.ClientConfFromSections(path, snap.Sections)
 		if err != nil {
 			return err
 		}
@@ -160,7 +160,7 @@ func runUp(ctx context.Context, stdin io.Reader, path string, dryRun bool, rc re
 		// verdict comes from the snapshot's fstat: metadata that the
 		// open descriptor cannot provide REFUSES instead of passing.
 		if !dryRun {
-			warns, refusal := auditConfSnapshot(snap.Gov, snap.GovErr, os.Geteuid() == 0,
+			warns, refusal := conf.AuditConfSnapshot(snap.Gov, snap.GovErr, os.Geteuid() == 0,
 				cc.Tun.UpCmd != "" || cc.Tun.DownCmd != "",
 				[]string{cc.Auth.IdentityFile})
 			if refusal != nil {
@@ -191,7 +191,7 @@ func runUp(ctx context.Context, stdin io.Reader, path string, dryRun bool, rc re
 		// ([Daemon] conf) keeps SIGHUP=reload and is not wrapped.
 		ctx, stop := withClientSIGHUP(ctx)
 		defer stop()
-		return iface.UpClient(ctx, cc, stdout, stderr, run, openTunDevice, nil, dryRun)
+		return iface.UpClient(ctx, cc, stdout, stderr, run, runner.OpenTunDevice, nil, dryRun)
 	case confModeServer:
 		// --reconnect is a client flag. An up run on a [Daemon] conf
 		// takes the listening role, which never reconnects, so the flag is
@@ -200,12 +200,12 @@ func runUp(ctx context.Context, stdin io.Reader, path string, dryRun bool, rc re
 		if err := rc.Validate("serve", true); err != nil {
 			return err
 		}
-		sc, err := serverConfFromSections(path, snap.Sections)
+		sc, err := conf.ServerConfFromSections(path, snap.Sections)
 		if err != nil {
 			return err
 		}
 		if !dryRun {
-			warns, refusal := auditConfSnapshot(snap.Gov, snap.GovErr, os.Geteuid() == 0,
+			warns, refusal := conf.AuditConfSnapshot(snap.Gov, snap.GovErr, os.Geteuid() == 0,
 				sc.Tun.UpCmd != "" || sc.Tun.DownCmd != "",
 				[]string{sc.Auth.ServerKeyFile})
 			if refusal != nil {
@@ -221,7 +221,7 @@ func runUp(ctx context.Context, stdin io.Reader, path string, dryRun bool, rc re
 				return refusal
 			}
 		}
-		return iface.UpServer(ctx, stdin, sc, stdout, stderr, run, openTunDevice, dryRun)
+		return iface.UpServer(ctx, stdin, sc, stdout, stderr, run, runner.OpenTunDevice, dryRun)
 	default:
 		return fmt.Errorf("conf: %s: unknown conf mode %q", path, mode)
 	}
@@ -244,7 +244,7 @@ func runDown(path string, stderr io.Writer, run iface.NetconfRunner) error {
 	// failure is silent: `down` cannot use a stat to decide what to delete,
 	// and a refusal would strand teardown.
 	if os.Geteuid() == 0 {
-		if f, ferr := inspectGovernanceFile(path); ferr == nil && f.Loose {
+		if f, ferr := conf.InspectGovernanceFile(path); ferr == nil && f.Loose {
 			_, _ = fmt.Fprintf(stderr, "burrow: conf %s: mode %04o owned by uid %d, writable outside root\n", f.Path, f.Mode, f.Owner)
 		}
 	}

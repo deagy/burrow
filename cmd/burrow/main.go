@@ -23,6 +23,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"github.com/deagy/burrow/internal/conf"
 	"io"
 	"os"
 	"os/signal"
@@ -145,7 +146,7 @@ Examples:
 // and nothing else. That keeps the pre-Cobra contract, where `burrow serve
 // --help` wrote to stderr.
 func newRootCommand(ctx context.Context, stdin io.Reader, stdout, stderr io.Writer) *cobra.Command {
-	shared := &tunnelFlags{}
+	shared := &conf.Tunnel{}
 
 	root := &cobra.Command{
 		Use:   "burrow",
@@ -183,7 +184,7 @@ func newRootCommand(ctx context.Context, stdin io.Reader, stdout, stderr io.Writ
 	root.Flags().Bool("version", false, "version for burrow")
 	root.SetOut(stderr)
 	root.SetErr(stderr)
-	// The default completion command would add a tenth subcommand to the
+	// The default runner.Completion command would add a tenth subcommand to the
 	// tree; the documented structure is the nine commands named in the
 	// usage line above.
 	root.CompletionOptions.DisableDefaultCmd = true
@@ -293,12 +294,12 @@ func rejectRootPersistentFlags(cmd *cobra.Command, name string, confDriven bool)
 }
 
 // newServeCommand builds the listening side of the tunnel.
-func newServeCommand(ctx context.Context, shared *tunnelFlags, stdin io.Reader, stdout, stderr io.Writer) *cobra.Command {
-	ep := &endpointFlags{}
-	df := &daemonFlags{}
-	af := &authFlags{}
-	tf := &tunFlags{Queue: 256}
-	lf := &lifecycleFlags{}
+func newServeCommand(ctx context.Context, shared *conf.Tunnel, stdin io.Reader, stdout, stderr io.Writer) *cobra.Command {
+	ep := &conf.Endpoint{}
+	df := &conf.Daemon{}
+	af := &conf.Auth{}
+	tf := &conf.Tun{Queue: 256}
+	lf := &conf.Lifecycle{}
 	cmd := &cobra.Command{
 		Use:   "serve",
 		Short: "Listen for a tunnel connection",
@@ -331,7 +332,7 @@ connection to it receives one JSON status document and EOF. It requires --daemon
 		},
 	}
 	fl := cmd.Flags()
-	fl.DurationVar(&lf.RekeyMax, "rekey-max", defaultRekeyMax, "ask the client to rekey once the session key is older than this; evict at twice the age (0 = no policy; --daemon)")
+	fl.DurationVar(&lf.RekeyMax, "rekey-max", conf.DefaultRekeyMax, "ask the client to rekey once the session key is older than this; evict at twice the age (0 = no policy; --daemon)")
 	fl.DurationVar(&lf.IdleTimeout, "idle-timeout", 0, "evict a daemon session with no received frame for longer than this (0 = off)")
 	fl.StringVar(&ep.Addr, "addr", "", "single address to listen on; mutually exclusive with --ports")
 	fl.StringVar(&ep.Ports, "ports", "", "comma-separated TCP port pool, e.g. 4000,4001,4002 (mutually exclusive with --addr)")
@@ -350,11 +351,11 @@ connection to it receives one JSON status document and EOF. It requires --daemon
 }
 
 // newDialCommand builds the connecting side of the tunnel.
-func newDialCommand(ctx context.Context, shared *tunnelFlags, stdin io.Reader, stdout, stderr io.Writer) *cobra.Command {
-	ep := &endpointFlags{}
-	af := &authFlags{}
-	tf := &tunFlags{Queue: 256}
-	lf := &lifecycleFlags{}
+func newDialCommand(ctx context.Context, shared *conf.Tunnel, stdin io.Reader, stdout, stderr io.Writer) *cobra.Command {
+	ep := &conf.Endpoint{}
+	af := &conf.Auth{}
+	tf := &conf.Tun{Queue: 256}
+	lf := &conf.Lifecycle{}
 	cmd := &cobra.Command{
 		Use:   "dial",
 		Short: "Connect to a tunnel and forward stdio",
@@ -395,8 +396,8 @@ different machine. Legacy seed flags are rejected with an authenticated dial.`,
 		},
 	}
 	fl := cmd.Flags()
-	fl.DurationVar(&lf.Rekey, "rekey", defaultRekey, "client rekey interval; 0 rotates only on a server ask (authenticated dial)")
-	fl.DurationVar(&lf.Keepalive, "keepalive", defaultKeepalive, "keepalive ping interval; 0 disables pings and the derived dead-timeout (authenticated dial)")
+	fl.DurationVar(&lf.Rekey, "rekey", conf.DefaultRekey, "client rekey interval; 0 rotates only on a server ask (authenticated dial)")
+	fl.DurationVar(&lf.Keepalive, "keepalive", conf.DefaultKeepalive, "keepalive ping interval; 0 disables pings and the derived dead-timeout (authenticated dial)")
 	fl.DurationVar(&lf.DeadTimeout, "dead-timeout", 0, "close the session when no frame arrives within this; 0 derives 3x --keepalive, must exceed it when set (authenticated dial)")
 	fl.IntVar(&shared.Reconnect, "reconnect", 0, "after a failure end, establish up to N fresh sessions with 1s..30s jittered backoff; 0 ends the process on the first failure (authenticated dial)")
 	fl.StringVar(&ep.Addr, "addr", "", "single address to dial; mutually exclusive with --ports")
@@ -474,25 +475,25 @@ func runContext(ctx context.Context, args []string, stdin io.Reader, stdout, std
 // df carries the daemon-only serve flags. It is nil for the dial side, and
 // the daemon path is taken only when df.Daemon is set: without --daemon the
 // serve command stays one-shot.
-func runTunnel(ctx context.Context, mode string, shared *tunnelFlags, ep *endpointFlags, df *daemonFlags, af *authFlags, tf *tunFlags, lf *lifecycleFlags, stdin io.Reader, stdout, stderr io.Writer) error {
+func runTunnel(ctx context.Context, mode string, shared *conf.Tunnel, ep *conf.Endpoint, df *conf.Daemon, af *conf.Auth, tf *conf.Tun, lf *conf.Lifecycle, stdin io.Reader, stdout, stderr io.Writer) error {
 	if tf == nil {
-		tf = &tunFlags{Queue: 256}
+		tf = &conf.Tun{Queue: 256}
 	}
 	if lf == nil {
-		lf = &lifecycleFlags{}
+		lf = &conf.Lifecycle{}
 	}
 	if shared.AuthTimeout < 0 {
 		return fmt.Errorf("burrow: --auth-timeout must be non-negative, got %s", shared.AuthTimeout)
 	}
 	if af == nil {
-		af = &authFlags{}
+		af = &conf.Auth{}
 	}
 	// The --handshake flag is gone: the authenticated
 	// session is the only daemon handshake, and a dial is authenticated when
 	// it carries identity flags. A stdio tunnel built from the legacy shared
 	// seed stays available on the one-shot serve and dial paths.
 	auth := (df != nil && df.Daemon) || af.ClientKeyFile != "" || af.ClientID != "" || af.IdentityFile != ""
-	if err := validateTun(mode, tf, df != nil && df.Daemon, af.ClientKeyFile, auth); err != nil {
+	if err := runner.ValidateTun(mode, tf, df != nil && df.Daemon, af.ClientKeyFile, auth); err != nil {
 		return err
 	}
 	if tf.Name != "" {
@@ -500,7 +501,7 @@ func runTunnel(ctx context.Context, mode string, shared *tunnelFlags, ep *endpoi
 			return fmt.Errorf("burrow: --mtu must be positive with --tun, got 0")
 		}
 		if shared.Mtu == 0 {
-			shared.Mtu = defaultPacketMTU
+			shared.Mtu = conf.DefaultPacketMTU
 		}
 	}
 
@@ -534,7 +535,7 @@ func runTunnel(ctx context.Context, mode string, shared *tunnelFlags, ep *endpoi
 
 	// The lifecycle flags follow the same rule and the same position:
 	// every check here runs before any network I/O.
-	if err := validateLifecycle(mode, auth, lf); err != nil {
+	if err := conf.ValidateLifecycle(mode, auth, lf); err != nil {
 		return err
 	}
 	// The bounded-reconnect budget is validated in the same place and
@@ -543,7 +544,7 @@ func runTunnel(ctx context.Context, mode string, shared *tunnelFlags, ep *endpoi
 	// registered on the client commands only, so the serve CLI refuses it earlier
 	// as an unknown flag, and the conf path refuses [Tunnel] Reconnect on a
 	// [Daemon] conf.
-	if err := (reconnectFlag{Budget: shared.Reconnect, Set: shared.ReconnectSet}).Validate(mode, auth); err != nil {
+	if err := (runner.ReconnectFlag{Budget: shared.Reconnect, Set: shared.ReconnectSet}).Validate(mode, auth); err != nil {
 		return err
 	}
 
@@ -552,7 +553,7 @@ func runTunnel(ctx context.Context, mode string, shared *tunnelFlags, ep *endpoi
 	// check runs at conf load (checkPolicyValid) so the conf path fails at
 	// load time, before the flow opens anything; the flag path needs this
 	// guard because flags bypass conf loading entirely.
-	if !validPolicyName(shared.Policy) {
+	if !conf.ValidPolicyName(shared.Policy) {
 		return fmt.Errorf("burrow: --policy %q is not one of plain|otp|aesgcm", shared.Policy)
 	}
 
@@ -639,10 +640,10 @@ func runTunnel(ctx context.Context, mode string, shared *tunnelFlags, ep *endpoi
 		// A daemon must keep its pre-auth bound. --auth-timeout 0 is
 		// legal on a one-shot stdio serve/dial (it means "no idle bound") but
 		// leaves an accept flood unbounded in daemon mode, so it is refused by
-		// name here; serveDaemonAuth repeats the refusal as a conf-path
+		// name here; runner.ServeDaemonAuth repeats the refusal as a conf-path
 		// backstop with identical text.
 		if df.Daemon && shared.AuthTimeout == 0 {
-			return errors.New(authTimeoutZeroDaemonMsg)
+			return errors.New(runner.AuthTimeoutZeroDaemonMsg)
 		}
 	}
 
@@ -709,7 +710,7 @@ func runTunnel(ctx context.Context, mode string, shared *tunnelFlags, ep *endpoi
 	switch mode {
 	case "serve":
 		if df != nil && df.Daemon {
-			return serveDaemonAuth(ctx, ep.Addr, pool, policy, shared.Net, shared.Mtu,
+			return runner.ServeDaemonAuth(ctx, ep.Addr, pool, policy, shared.Net, shared.Mtu,
 				shared.ReadTimeout, shared.WriteTimeout, af.ClientKeyFile, af.ServerKeyFile, shared.AuthTimeout,
 				shared.EvidenceFile, df.MaxClients, df.ShutdownTimeout, df.StatusSocket, tf, lf, stdin, stdout, stderr)
 		}

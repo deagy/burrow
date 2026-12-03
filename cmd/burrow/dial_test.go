@@ -7,6 +7,8 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"github.com/deagy/burrow/internal/conf"
+	"github.com/deagy/burrow/internal/iface"
 	"github.com/deagy/burrow/internal/runner"
 	"github.com/deagy/burrow/pkg/auth"
 	"github.com/deagy/burrow/pkg/tunnel"
@@ -419,7 +421,7 @@ func (c *countingTransport) CloseTransport() error {
 // TestTransportWatchersRetireWithSessions pins the watcher fix directly: a
 // reconnect loop's process context is cancelled only when the process ends, so
 // a force-close watcher that watches only ctx is one leaked goroutine per
-// attempt, unbounded by the --reconnect budget. closeTransportOnContext binds
+// attempt, unbounded by the --reconnect budget. runner.CloseTransportOnContext binds
 // the watcher to the session instead: after every session's stop has run, the
 // watcher goroutines are gone even though ctx was never cancelled. Restoring
 // the old bare `go func(){ <-ctx.Done(); close() }()` reddens this test.
@@ -431,7 +433,7 @@ func TestTransportWatchersRetireWithSessions(t *testing.T) {
 	stops := make([]func(), 0, sessions)
 	for i := 0; i < sessions; i++ {
 		tr := &countingTransport{closes: make(chan struct{}, 1)}
-		stops = append(stops, closeTransportOnContext(ctx, tr))
+		stops = append(stops, runner.CloseTransportOnContext(ctx, tr))
 	}
 	for _, stop := range stops {
 		stop()
@@ -447,10 +449,10 @@ func TestTransportWatchersRetireWithSessions(t *testing.T) {
 	// the transport when ctx ends, and a stop() before cancellation means the
 	// session's own teardown owns the close (no stray force-close).
 	tr := &countingTransport{closes: make(chan struct{}, 1)}
-	stop := closeTransportOnContext(ctx, tr)
+	stop := runner.CloseTransportOnContext(ctx, tr)
 	stop()
 	cctx, ccancel := context.WithCancel(context.Background())
-	stop2 := closeTransportOnContext(cctx, tr)
+	stop2 := runner.CloseTransportOnContext(cctx, tr)
 	ccancel()
 	select {
 	case <-tr.closes:
@@ -462,7 +464,7 @@ func TestTransportWatchersRetireWithSessions(t *testing.T) {
 	tr3 := &countingTransport{closes: make(chan struct{}, 1)}
 	dctx, dcancel := context.WithCancel(context.Background())
 	dcancel()
-	_ = closeTransportOnContext(dctx, tr3)
+	_ = runner.CloseTransportOnContext(dctx, tr3)
 	select {
 	case <-tr3.closes:
 	case <-time.After(time.Second):
@@ -529,12 +531,12 @@ func TestReconnectCLI(t *testing.T) {
 		{
 			name:    "one-shot stdio dial refused",
 			args:    []string{"dial", "--addr", "127.0.0.1:1", "--policy", "plain", "--reconnect", "3"},
-			wantErr: reconnectAuthRequiredMsg,
+			wantErr: runner.ReconnectAuthRequiredMsg,
 		},
 		{
 			name:    "one-shot stdio dial refuses even an explicit 0",
 			args:    []string{"dial", "--addr", "127.0.0.1:1", "--policy", "plain", "--reconnect", "0"},
-			wantErr: reconnectAuthRequiredMsg,
+			wantErr: runner.ReconnectAuthRequiredMsg,
 		},
 		{
 			name: "authenticated dial above the bound refused pre-dial",
@@ -573,7 +575,7 @@ func TestReconnectCLI(t *testing.T) {
 		{
 			name:    "up on a server conf refuses the flag",
 			args:    []string{"up", "--reconnect", "2", "SERVER"},
-			wantErr: reconnectClientOnlyMsg,
+			wantErr: runner.ReconnectClientOnlyMsg,
 		},
 		{
 			name:     "up on a client conf above the bound refused pre-dial",
@@ -638,7 +640,7 @@ func TestReconnectCLI(t *testing.T) {
 				// the exhaustion line with the last failure are the proof. Every
 				// other accepted case must print no reconnect line at all — the
 				// default-off guarantee for an engine that is off.
-				for _, leak := range []string{"--reconnect", reconnectAuthRequiredMsg, reconnectClientOnlyMsg} {
+				for _, leak := range []string{"--reconnect", runner.ReconnectAuthRequiredMsg, runner.ReconnectClientOnlyMsg} {
 					if err != nil && strings.Contains(err.Error(), leak) {
 						t.Errorf("accepted run reported %q, want no reconnect refusal", err)
 					}
@@ -1030,7 +1032,7 @@ func (s *respawnServer) session(nc net.Conn) {
 					if s.closeOnUpEnd {
 						// The client half-closed: a real peer ends the session
 						// here, so the client's down pump sees the close and
-						// completion runs on the forwarder's published error.
+						// runner.Completion runs on the forwarder's published error.
 						_ = c.Close()
 						_ = nc.Close()
 					}
@@ -1626,7 +1628,7 @@ func TestUpReconnectReappliesNewRecord(t *testing.T) {
 			"[Tunnel]\nReconnect = 2\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	cc, err := LoadClientConf(confPath)
+	cc, err := conf.LoadClientConf(confPath)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1634,8 +1636,8 @@ func TestUpReconnectReappliesNewRecord(t *testing.T) {
 		t.Fatalf("conf Reconnect did not reach the client flags: %+v", cc.Shared)
 	}
 	// Liveness outside the window so only the test's kills end sessions.
-	cc.Life = &lifecycleFlags{Keepalive: 60 * time.Millisecond, KeepaliveSet: true, DeadTimeout: 30 * time.Second, DeadSet: true}
-	rec := newRecorderRunner(io.Discard)
+	cc.Life = &conf.Lifecycle{Keepalive: 60 * time.Millisecond, KeepaliveSet: true, DeadTimeout: 30 * time.Second, DeadSet: true}
+	rec := iface.NewRecorderRunner(io.Discard)
 	op := &tunOpener{dev: openTunFake(t, "cli0")}
 	stderr := &safeBuffer{}
 	done, clientCancel := runUpClientAsync(ctx, cc, stderr, rec, op)

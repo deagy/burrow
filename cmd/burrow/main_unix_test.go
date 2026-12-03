@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/deagy/burrow/internal/conf"
+	"github.com/deagy/burrow/internal/iface"
 	"github.com/deagy/burrow/internal/runner"
 	"github.com/deagy/burrow/pkg/auth"
 	"github.com/deagy/burrow/pkg/daemon"
@@ -647,7 +648,7 @@ func TestKeyRingReloadSuccess(t *testing.T) {
 	if err != nil {
 		t.Fatalf("dial alice: %v", err)
 	}
-	if _, err := decodeNetinfo(ca); err != nil {
+	if _, err := runner.DecodeNetinfo(ca); err != nil {
 		_ = ca.Close()
 		t.Fatalf("alice netinfo: %v", err)
 	}
@@ -666,7 +667,7 @@ func TestKeyRingReloadSuccess(t *testing.T) {
 	// the accepted ring and the re-tracked live session
 	// land in the next snapshots at slightly different instants, so poll
 	// until both halves show instead of reading one snapshot and hoping.
-	var snap statusSnapshot
+	var snap runner.StatusSnapshot
 	waitFor(t, 10*time.Second, "the accepted ring and alice's still-active row in the document", func() bool {
 		snap = parseStatusDocument(t, dialStatusDocument(t, sock))
 		return snap.KeyRing != nil && snap.KeyRing.Path == clients && snap.KeyRing.Clients == 2 &&
@@ -689,7 +690,7 @@ func TestKeyRingReloadSuccess(t *testing.T) {
 		t.Fatalf("dial bob after reload: %v", err)
 	}
 	defer func() { _ = cb.Close() }()
-	rec, err := decodeNetinfo(cb)
+	rec, err := runner.DecodeNetinfo(cb)
 	if err != nil {
 		t.Fatalf("bob netinfo: %v", err)
 	}
@@ -983,7 +984,7 @@ func TestKeyRingReloadConcurrency(t *testing.T) {
 		Stdout:        runner.NewLockedWriter(io.Discard),
 		Log:           runner.NewLockedWriter(logbuf),
 	}
-	statusShutdown, err := r.StartStatusSocket(statusMeta{
+	statusShutdown, err := r.StartStatusSocket(runner.StatusMeta{
 		Listening: addr, Fingerprint: sk.fingerprint, MaxClients: 0,
 	})
 	if err != nil {
@@ -1100,7 +1101,7 @@ func TestKeyRingReloadConcurrency(t *testing.T) {
 				time.Sleep(200 * time.Microsecond)
 				continue
 			}
-			var snap statusSnapshot
+			var snap runner.StatusSnapshot
 			if err := json.Unmarshal(body, &snap); err != nil {
 				t.Errorf("decode polled status document: %v", err)
 				continue
@@ -1219,7 +1220,7 @@ func TestSIGHUPRegistrationSites(t *testing.T) {
 		// daemon-startup constructor — replacing the three verbatim call
 		// sites the review flagged. Deliberate change from the
 		// earlier pin of one site per daemon path; the daemon paths are
-		// pinned to the constructor by the startDaemonServices map below.
+		// pinned to the constructor by the runner.StartDaemonServices map below.
 		// The package split moved the constructor to internal/runner/
 		// daemon_run.go; this pin tracks the move.
 		"internal/runner/daemon_run.go:StartDaemonServices": 1,
@@ -1245,7 +1246,7 @@ func TestSIGHUPRegistrationSites(t *testing.T) {
 		for k, v := range startups {
 			gotLines = append(gotLines, fmt.Sprintf("%s=%d", k, v))
 		}
-		t.Errorf("startDaemonServices call sites = [%s], want exactly the two daemon paths", strings.Join(gotLines, " "))
+		t.Errorf("runner.StartDaemonServices call sites = [%s], want exactly the two daemon paths", strings.Join(gotLines, " "))
 	}
 	// Ruling: SIGHUP has exactly three sanctioned uses —
 	// the daemon reload (keyring_holder.go), the client cancel-set helper in
@@ -1264,7 +1265,7 @@ func TestSIGHUPRegistrationSites(t *testing.T) {
 //   - the ring parser is strict at the byte level: duplicate keys, keys that
 //     differ from a canonical one only in case, and unknown keys are all
 //     refused, so what a reviewer reads is what the daemon authenticates;
-//   - startup and reload share ONE byte-based loader (loadKeyRingHashed), so
+//   - startup and reload share ONE byte-based loader (runner.LoadKeyRingHashed), so
 //     a reload no longer needs to write beside the ring: a read-only ring
 //     directory — the ProtectSystem=strict reality — reloads instead of
 //     failing every revocation;
@@ -1359,7 +1360,7 @@ func TestStrictErrorsCarryRingPrefix(t *testing.T) {
 
 // TestStartupAndReloadShareOneLoader pins the shared-loader rule at the function the daemon
 // uses: a duplicate-key ring is refused identically by the startup loader
-// (auth.LoadKeyRing), the shared byte loader (loadKeyRingHashed), and
+// (auth.LoadKeyRing), the shared byte loader (runner.LoadKeyRingHashed), and
 // ParseKeyRing. The old reload path could not drift here because it wrote the
 // bytes to a temp file; the shared loader cannot drift at all.
 func TestStartupAndReloadShareOneLoader(t *testing.T) {
@@ -1370,7 +1371,7 @@ func TestStartupAndReloadShareOneLoader(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, ferr := auth.LoadKeyRing(path)
-	_, _, lerr := loadKeyRingHashed(path)
+	_, _, lerr := runner.LoadKeyRingHashed(path)
 	if ferr == nil || lerr == nil {
 		t.Fatalf("startup refused=%v reload refused=%v, want both refused", ferr, lerr)
 	}
@@ -1660,7 +1661,7 @@ func TestUpServerReloadRefusesConflictingAssignment(t *testing.T) {
 	sock := statusSocketPath(t, "reload.sock")
 	sk := makeTestServerKey(t, dir)
 	confPath := writeUpServerConf(t, dir, addr, clients, sk.seedPath, "StatusSocket = "+sock)
-	sc, err := LoadServerConf(confPath)
+	sc, err := conf.LoadServerConf(confPath)
 	if err != nil {
 		t.Fatalf("load server conf: %v", err)
 	}
@@ -1668,7 +1669,7 @@ func TestUpServerReloadRefusesConflictingAssignment(t *testing.T) {
 	dstderr := &safeBuffer{}
 	done := make(chan error, 1)
 	go func() {
-		done <- upServer(ctx, strings.NewReader(""), sc, io.Discard, dstderr, newRecorderRunner(io.Discard), op.open, false)
+		done <- iface.UpServer(ctx, strings.NewReader(""), sc, io.Discard, dstderr, iface.NewRecorderRunner(io.Discard), op.open, false)
 	}()
 	waitFor(t, 5*time.Second, "the daemon serving line", func() bool {
 		return strings.Contains(dstderr.String(), "daemon serving on "+addr)
@@ -2372,7 +2373,7 @@ func TestClientUpSIGHUPExitsClean(t *testing.T) {
 	srvName := "burrow-sig-s"
 	cliName := "burrow-sig-c"
 	// Root axis needs a real device; skip unless the suite asked for root.
-	probe, err := openTunDevice(srvName)
+	probe, err := runner.OpenTunDevice(srvName)
 	if err != nil {
 		skipOrFatalOnOpenFailure(t, "root probe tun.Open "+srvName, err)
 	}
@@ -2398,7 +2399,7 @@ func TestClientUpSIGHUPExitsClean(t *testing.T) {
 	srvOut := &safeBuffer{}
 	srvDone := make(chan error, 1)
 	go func() {
-		srvDone <- upServer(dctx, strings.NewReader(""), mustLoadServer(t, srvConf), io.Discard, srvOut, newExecRunner(srvOut), openTunDevice, false)
+		srvDone <- iface.UpServer(dctx, strings.NewReader(""), mustLoadServer(t, srvConf), io.Discard, srvOut, iface.NewExecRunner(srvOut), runner.OpenTunDevice, false)
 	}()
 	waitFor(t, 5*time.Second, "the daemon serving line", func() bool {
 		return strings.Contains(srvOut.String(), "daemon serving on "+addr+" [tcp]")
@@ -2486,7 +2487,7 @@ func TestServerUpSIGHUPReloadsRingKeepsSessionAlive(t *testing.T) {
 	}
 
 	// The listener is bound a beat after the serving line (the serve goroutine
-	// starts from runDaemonLifecycle). Poll until it accepts, then start the
+	// starts from runner.RunDaemonLifecycle). Poll until it accepts, then start the
 	// client.
 	waitFor(t, 10*time.Second, "the daemon's listener", func() bool {
 		c, err := net.DialTimeout("tcp", addr, 200*time.Millisecond)
@@ -2565,13 +2566,13 @@ func TestServerUpSIGHUPReloadsRingKeepsSessionAlive(t *testing.T) {
 // swapped one.
 //
 // Mutation evidence (each red run was performed in this branch):
-//   TestAuditBytesMatchLoadedRing   — restore loadKeyRingHashed's os.ReadFile(path) → red
-//   TestAuditBytesMatchServerSeed   — restore loadServerKeySeed's os.ReadFile(path) → red
+//   TestAuditBytesMatchLoadedRing   — restore runner.LoadKeyRingHashed's os.ReadFile(path) → red
+//   TestAuditBytesMatchServerSeed   — restore runner.LoadServerKeySeed's os.ReadFile(path) → red
 //   TestAuditBytesMatchServerPin    — restore loadServerPublicKey's os.ReadFile(path) → red
 //   TestAnchorFIFORefusedAtStartupAndReload — restore openAnchorFile's O_NONBLOCK → wedge/hang → red
 //   TestDialRefusesLooseIdentityAsRoot     — delete the private-seed audit in dialAuth → red
 //   TestPrivateSeedAuditModeTable, TestTrustAnchorAuditModeTable — restore per-class
-//     refusal/warning arms in auditTrustAnchorsBytes/auditPrivateSeedsBytes → red
+//     refusal/warning arms in conf.AuditTrustAnchorsBytes/conf.AuditPrivateSeedsBytes → red
 
 func sha256Hex(raw []byte) string {
 	sum := sha256.Sum256(raw)
@@ -2584,7 +2585,7 @@ func TestAuditBytesMatchLoadedRing(t *testing.T) {
 	ringPath := filepath.Join(dir, "clients.json")
 	writeClientsFile(t, ringPath, alice)
 
-	_, audited, refusal := auditTrustAnchorsBytes(true, ringPath)
+	_, audited, refusal := conf.AuditTrustAnchorsBytes(true, ringPath)
 	if refusal != nil {
 		t.Fatalf("audit refusal: %v", refusal)
 	}
@@ -2600,9 +2601,9 @@ func TestAuditBytesMatchLoadedRing(t *testing.T) {
 	}
 	writeClientsFile(t, ringPath, bolt)
 
-	ring, sha, err := loadKeyRingHashedBytes(ringPath, auditedBytes)
+	ring, sha, err := runner.LoadKeyRingHashedBytes(ringPath, auditedBytes)
 	if err != nil {
-		t.Fatalf("loadKeyRingHashedBytes: %v", err)
+		t.Fatalf("runner.LoadKeyRingHashedBytes: %v", err)
 	}
 	ids := ring.IDs()
 	if len(ids) != 1 || ids[0] != "alice" {
@@ -2617,7 +2618,7 @@ func TestAuditBytesMatchServerSeed(t *testing.T) {
 	dir := t.TempDir()
 	sk := makeTestServerKey(t, dir)
 
-	_, audited, refusal := auditPrivateSeedsBytes(true, sk.seedPath)
+	_, audited, refusal := conf.AuditPrivateSeedsBytes(true, sk.seedPath)
 	if refusal != nil {
 		t.Fatalf("audit refusal: %v", refusal)
 	}
@@ -2636,9 +2637,9 @@ func TestAuditBytesMatchServerSeed(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	seedOut, pub, err := loadServerKeySeedBytes(sk.seedPath, auditedSeed)
+	seedOut, pub, err := runner.LoadServerKeySeedBytes(sk.seedPath, auditedSeed)
 	if err != nil {
-		t.Fatalf("loadServerKeySeedBytes: %v", err)
+		t.Fatalf("runner.LoadServerKeySeedBytes: %v", err)
 	}
 	if subtle.ConstantTimeCompare(seedOut, auditedSeed) != 1 {
 		t.Errorf("loaded seed != audited seed (swap must not leak)")
@@ -2655,7 +2656,7 @@ func TestAuditBytesMatchServerPin(t *testing.T) {
 	dir := t.TempDir()
 	sk := makeTestServerKey(t, dir)
 	// makeTestServerKey writes the pin at 0644; reload governance tolerates it (warn).
-	_, audited, refusal := auditTrustAnchorsBytes(true, sk.pubPath)
+	_, audited, refusal := conf.AuditTrustAnchorsBytes(true, sk.pubPath)
 	if refusal != nil {
 		t.Fatalf("audit refusal: %v", refusal)
 	}
@@ -2672,9 +2673,9 @@ func TestAuditBytesMatchServerPin(t *testing.T) {
 	if err := os.WriteFile(sk.pubPath, otherPub, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	pin, err := loadServerPublicKeyBytes(sk.pubPath, auditedPin)
+	pin, err := iface.LoadServerPublicKeyBytes(sk.pubPath, auditedPin)
 	if err != nil {
-		t.Fatalf("loadServerPublicKeyBytes: %v", err)
+		t.Fatalf("iface.LoadServerPublicKeyBytes: %v", err)
 	}
 	if subtle.ConstantTimeCompare(pin, auditedPin) != 1 {
 		t.Errorf("loaded pin != audited pin (swap must not leak)")
@@ -2697,17 +2698,17 @@ func TestAnchorFIFORefusedAtStartupAndReload(t *testing.T) {
 		defer cancel()
 		done := make(chan error, 1)
 		go func() {
-			done <- serveDaemonAuth(ctx, "127.0.0.1:9", nil, "aesgcm", "tcp", 1420,
+			done <- runner.ServeDaemonAuth(ctx, "127.0.0.1:9", nil, "aesgcm", "tcp", 1420,
 				time.Second, time.Second, fifo, "", time.Second,
 				"", 4, time.Second, "", nil, nil, strings.NewReader(""), io.Discard, &safeBuffer{})
 		}()
 		select {
 		case err := <-done:
-			if err == nil || !errors.Is(err, ErrAnchorNotRegular) {
-				t.Fatalf("serveDaemonAuth = %v, want an ErrAnchorNotRegular refusal", err)
+			if err == nil || !errors.Is(err, conf.ErrAnchorNotRegular) {
+				t.Fatalf("runner.ServeDaemonAuth = %v, want an conf.ErrAnchorNotRegular refusal", err)
 			}
 		case <-time.After(5 * time.Second):
-			t.Fatal("serveDaemonAuth wedged on a FIFO at the ring path")
+			t.Fatal("runner.ServeDaemonAuth wedged on a FIFO at the ring path")
 		}
 	})
 
@@ -2797,7 +2798,7 @@ func withAuditCapture(t *testing.T, refusal error) *[]string {
 		if refusal != nil {
 			return nil, nil, refusal
 		}
-		warns, audited, realRefusal := auditTrustAnchorsBytes(true, paths...)
+		warns, audited, realRefusal := conf.AuditTrustAnchorsBytes(true, paths...)
 		return warns, audited, realRefusal
 	}
 	t.Cleanup(func() { conf.TrustAnchorAuditBytes = old })
@@ -2822,7 +2823,7 @@ func withPrivateSeedCapture(t *testing.T, refusal error) *[]string {
 		if refusal != nil {
 			return nil, nil, refusal
 		}
-		warns, audited, realRefusal := auditPrivateSeedsBytes(true, paths...)
+		warns, audited, realRefusal := conf.AuditPrivateSeedsBytes(true, paths...)
 		return warns, audited, realRefusal
 	}
 	t.Cleanup(func() { conf.PrivateSeedAuditBytes = old })
@@ -2988,7 +2989,7 @@ func TestUpServerAuditsRingAtLoad(t *testing.T) {
 	sk := makeTestServerKey(t, dir)
 	addr := reserveAddr(t, opsIdentityPortBase)
 	confPath := writeUpServerConf(t, dir, addr, clients, sk.seedPath)
-	sc, err := LoadServerConf(confPath)
+	sc, err := conf.LoadServerConf(confPath)
 	if err != nil {
 		t.Fatalf("load server conf: %v", err)
 	}
@@ -2996,12 +2997,12 @@ func TestUpServerAuditsRingAtLoad(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	rec := newRecorderRunner(io.Discard)
+	rec := iface.NewRecorderRunner(io.Discard)
 	op := &tunOpener{dev: newFakeTun("srv0")}
 	stderr := &safeBuffer{}
 	done := make(chan error, 1)
 	go func() {
-		done <- upServer(ctx, strings.NewReader(""), sc, io.Discard, stderr, rec, op.open, false)
+		done <- iface.UpServer(ctx, strings.NewReader(""), sc, io.Discard, stderr, rec, op.open, false)
 	}()
 	waitFor(t, 5*time.Second, "the daemon serving line", func() bool {
 		return strings.Contains(stderr.String(), "daemon serving")
@@ -3010,8 +3011,8 @@ func TestUpServerAuditsRingAtLoad(t *testing.T) {
 	if err := waitDaemonExit(t, done); err != nil {
 		t.Fatalf("up server exit: %v", err)
 	}
-	// The ring is audited where upServer trusts its bytes; the server
-	// identity seed is audited at conf load by auditConfSnapshot (pinned
+	// The ring is audited where iface.UpServer trusts its bytes; the server
+	// identity seed is audited at conf load by conf.AuditConfSnapshot (pinned
 	// against real modes by the root end-to-end).
 	joined := strings.Join(*calls, ",")
 	if !strings.Contains(joined, clients) {
@@ -3039,7 +3040,7 @@ func TestRootUpClientConfWarnsOnReadablePin(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	stderr := &safeBuffer{}
-	_ = runUp(ctx, strings.NewReader(""), confPath, false, reconnectFlag{}, io.Discard, stderr)
+	_ = runUp(ctx, strings.NewReader(""), confPath, false, runner.ReconnectFlag{}, io.Discard, stderr)
 	want := "burrow: trust anchor " + sk.pubPath + ": mode 0644 is looser than 0600"
 	if !strings.Contains(stderr.String(), want) {
 		t.Errorf("stderr lacks the readable-pin warning %q:\n%s", want, stderr.String())
@@ -3139,7 +3140,7 @@ func TestUpClientAuditsPinAndIdentity(t *testing.T) {
 	calls := withAuditCapture(t, nil)
 	seedCalls := withPrivateSeedCapture(t, nil)
 	stderr := &safeBuffer{}
-	_ = runUp(context.Background(), strings.NewReader(""), confPath, false, reconnectFlag{}, io.Discard, stderr)
+	_ = runUp(context.Background(), strings.NewReader(""), confPath, false, runner.ReconnectFlag{}, io.Discard, stderr)
 	if strings.Join(*calls, ",") != sk.pubPath {
 		t.Errorf("audited paths = %v, want [%s]", *calls, sk.pubPath)
 	}
@@ -3166,7 +3167,7 @@ func TestUpServerAuditsServerKeyFile(t *testing.T) {
 	stderr := &safeBuffer{}
 	done := make(chan error, 1)
 	go func() {
-		done <- runUp(ctx, strings.NewReader(""), confPath, false, reconnectFlag{}, io.Discard, stderr)
+		done <- runUp(ctx, strings.NewReader(""), confPath, false, runner.ReconnectFlag{}, io.Discard, stderr)
 	}()
 	// The audit runs before the TUN opens. Unprivileged the run then fails
 	// at the device open; under root the device opens and the server keeps
@@ -3206,7 +3207,7 @@ func TestUpClientRefusesLoosePin(t *testing.T) {
 	confPath := writeUpClientConf(t, dir, addr, alice.seedPath, sk.pubPath, "Address = 10.77.0.2")
 
 	stderr := &safeBuffer{}
-	err := runUp(context.Background(), strings.NewReader(""), confPath, false, reconnectFlag{}, io.Discard, stderr)
+	err := runUp(context.Background(), strings.NewReader(""), confPath, false, runner.ReconnectFlag{}, io.Discard, stderr)
 	if err == nil || !strings.Contains(err.Error(), "writable outside root; refusing to authenticate against it") {
 		t.Fatalf("runUp err = %v, want the governance refusal", err)
 	}
@@ -3230,7 +3231,7 @@ func TestUpServerRefusesLooseServerKeyFile(t *testing.T) {
 	confPath := writeUpServerConf(t, dir, addr, clients, sk.seedPath)
 
 	stderr := &safeBuffer{}
-	err := runUp(context.Background(), strings.NewReader(""), confPath, false, reconnectFlag{}, io.Discard, stderr)
+	err := runUp(context.Background(), strings.NewReader(""), confPath, false, runner.ReconnectFlag{}, io.Discard, stderr)
 	if err == nil || !strings.Contains(err.Error(), "writable outside root; refusing to use it") {
 		t.Fatalf("runUp err = %v, want the private-seed refusal", err)
 	}
@@ -3252,7 +3253,7 @@ func TestUpClientRefusesReadablePrivateSeed(t *testing.T) {
 	confPath := writeUpClientConf(t, dir, addr, alice.seedPath, sk.pubPath, "Address = 10.77.0.2")
 
 	stderr := &safeBuffer{}
-	err := runUp(context.Background(), strings.NewReader(""), confPath, false, reconnectFlag{}, io.Discard, stderr)
+	err := runUp(context.Background(), strings.NewReader(""), confPath, false, runner.ReconnectFlag{}, io.Discard, stderr)
 	if err == nil || !strings.Contains(err.Error(), "readable by group or other; refusing to use it") {
 		t.Fatalf("runUp err = %v, want the private-seed refusal", err)
 	}
@@ -3276,7 +3277,7 @@ func TestUpServerRefusesReadablePrivateSeed(t *testing.T) {
 	confPath := writeUpServerConf(t, dir, addr, clients, sk.seedPath)
 
 	stderr := &safeBuffer{}
-	err := runUp(context.Background(), strings.NewReader(""), confPath, false, reconnectFlag{}, io.Discard, stderr)
+	err := runUp(context.Background(), strings.NewReader(""), confPath, false, runner.ReconnectFlag{}, io.Discard, stderr)
 	if err == nil || !strings.Contains(err.Error(), "readable by group or other; refusing to use it") {
 		t.Fatalf("runUp err = %v, want the private-seed refusal", err)
 	}
@@ -3293,15 +3294,15 @@ func TestEvidenceFIFODoesNotWedge(t *testing.T) {
 	}
 	done := make(chan error, 1)
 	go func() {
-		_, err := openEvidenceFile(fifo, true)
+		_, err := runner.OpenEvidenceFile(fifo, true)
 		done <- err
 	}()
 	select {
 	case err := <-done:
 		if err == nil {
-			t.Errorf("openEvidenceFile on a FIFO returned nil; want a refusal")
+			t.Errorf("runner.OpenEvidenceFile on a FIFO returned nil; want a refusal")
 		}
 	case <-time.After(5 * time.Second):
-		t.Fatalf("openEvidenceFile wedged on a FIFO")
+		t.Fatalf("runner.OpenEvidenceFile wedged on a FIFO")
 	}
 }

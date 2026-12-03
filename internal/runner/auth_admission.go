@@ -43,7 +43,7 @@ const handshakeAdmissionFloor = 64
 const AuthTimeoutZeroDaemonMsg = "burrow: --daemon requires --auth-timeout > 0: a zero timeout removes the only bound on pre-auth handshakes (stdio serve/dial still allow 0)"
 
 // handshakeAdmission is a non-blocking counting semaphore of handshake slots.
-type HandshakeAdmission struct {
+type handshakeAdmission struct {
 	sem   chan struct{}
 	limit int
 
@@ -55,12 +55,12 @@ type HandshakeAdmission struct {
 // newHandshakeAdmission builds the budget for a daemon with the given
 // maxClients, sized max(2*maxClients, handshakeAdmissionFloor). maxClients of
 // 0 (unlimited registry) yields the floor.
-func NewHandshakeAdmission(MaxClients int) *HandshakeAdmission {
+func NewHandshakeAdmission(MaxClients int) *handshakeAdmission {
 	limit := 2 * MaxClients
 	if limit < handshakeAdmissionFloor {
 		limit = handshakeAdmissionFloor
 	}
-	return &HandshakeAdmission{sem: make(chan struct{}, limit), limit: limit}
+	return &handshakeAdmission{sem: make(chan struct{}, limit), limit: limit}
 }
 
 // acquire takes one handshake slot without blocking. ok is false when the
@@ -70,7 +70,7 @@ func NewHandshakeAdmission(MaxClients int) *HandshakeAdmission {
 // without an admission budget — e.g. a white-box test) reports unlimited and
 // returns a no-op release, so such a runner behaves exactly as it did before
 // the budget existed.
-func (h *HandshakeAdmission) acquire() (release func(), ok bool) {
+func (h *handshakeAdmission) acquire() (release func(), ok bool) {
 	release, ok, _ = h.acquireMeasured()
 	return release, ok
 }
@@ -84,7 +84,7 @@ func (h *HandshakeAdmission) acquire() (release func(), ok bool) {
 // separately-adjusted counter could read below or above the limit during
 // turnover — a session admitted between the decision and the log flipped it.
 // len(h.sem) is the semaphore's own truth and cannot leave 0..limit.
-func (h *HandshakeAdmission) acquireMeasured() (release func(), ok bool, pending int) {
+func (h *handshakeAdmission) acquireMeasured() (release func(), ok bool, pending int) {
 	if h == nil {
 		return func() {}, true, 0
 	}

@@ -36,7 +36,7 @@ func TestPlaneWatchPinnedLine(t *testing.T) {
 		t.Errorf("recorded cause = %v, want the first death %v", err, errPlaneBoom)
 	}
 
-	var nilWatch *PlaneWatch
+	var nilWatch *planeWatch
 	nilWatch.OnPlaneDeath(errPlaneBoom) // must not panic
 	if err := nilWatch.Err(); err != nil {
 		t.Errorf("nil watcher recorded %v, want nothing", err)

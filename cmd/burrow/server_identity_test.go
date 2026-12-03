@@ -5,6 +5,8 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/hex"
+	"github.com/deagy/burrow/internal/conf"
+	"github.com/deagy/burrow/internal/runner"
 	"io"
 	"net"
 	"os"
@@ -380,11 +382,11 @@ func TestServerIdentityNoKeyMaterial(t *testing.T) {
 
 // TestConfServerIdentityKeys covers the server-identity conf keys: [Server].ServerKey
 // on the client shape and [Daemon].ServerKeyFile on the server shape, each
-// required, and each captured onto the authFlags the flows read.
+// required, and each captured onto the conf.Auth the flows read.
 func TestConfServerIdentityKeys(t *testing.T) {
 	t.Run("client parses and captures ServerKey", func(t *testing.T) {
 		path := writeConf(t, "c.conf", "[Server]\nEndpoint = a:5000\nClientID = alice\nIdentityFile = /k/alice.key\nServerKey = /k/server.pub\n[Interface]\nTun = burrow0\n")
-		cc, err := LoadClientConf(path)
+		cc, err := conf.LoadClientConf(path)
 		if err != nil {
 			t.Fatalf("load: %v", err)
 		}
@@ -394,14 +396,14 @@ func TestConfServerIdentityKeys(t *testing.T) {
 	})
 	t.Run("client requires ServerKey", func(t *testing.T) {
 		path := writeConf(t, "c.conf", "[Server]\nEndpoint = a:5000\nClientID = alice\nIdentityFile = /k/alice.key\n[Interface]\nTun = burrow0\n")
-		_, err := LoadClientConf(path)
+		_, err := conf.LoadClientConf(path)
 		if err == nil || !strings.Contains(err.Error(), "ServerKey is required") {
 			t.Fatalf("err = %v, want ServerKey is required", err)
 		}
 	})
 	t.Run("server parses and captures ServerKeyFile", func(t *testing.T) {
 		path := writeConf(t, "s.conf", "[Daemon]\nListen = b:5000\nClientKeyFile = /k/clients.json\nServerKeyFile = /k/server.key\n[Interface]\nTun = burrow0\nAddress = 10.77.0.1/24\n")
-		sc, err := LoadServerConf(path)
+		sc, err := conf.LoadServerConf(path)
 		if err != nil {
 			t.Fatalf("load: %v", err)
 		}
@@ -411,7 +413,7 @@ func TestConfServerIdentityKeys(t *testing.T) {
 	})
 	t.Run("server requires ServerKeyFile", func(t *testing.T) {
 		path := writeConf(t, "s.conf", "[Daemon]\nListen = b:5000\nClientKeyFile = /k/clients.json\n[Interface]\nTun = burrow0\nAddress = 10.77.0.1/24\n")
-		_, err := LoadServerConf(path)
+		_, err := conf.LoadServerConf(path)
 		if err == nil || !strings.Contains(err.Error(), "ServerKeyFile is required") {
 			t.Fatalf("err = %v, want ServerKeyFile is required", err)
 		}
@@ -445,9 +447,9 @@ func TestLoadServerKeySeedBytesNoDerivedCopy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	seedOut, pub, err := loadServerKeySeedBytes(sk.seedPath, seedBytes)
+	seedOut, pub, err := runner.LoadServerKeySeedBytes(sk.seedPath, seedBytes)
 	if err != nil {
-		t.Fatalf("loadServerKeySeedBytes: %v", err)
+		t.Fatalf("runner.LoadServerKeySeedBytes: %v", err)
 	}
 	if &seedOut[0] != &seedBytes[0] {
 		t.Error("loader returned an unrelated slice instead of the audited seed bytes")

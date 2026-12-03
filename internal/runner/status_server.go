@@ -40,8 +40,8 @@ const (
 	// longer than this cannot be bound, and the raw syscall message is not
 	// something an operator should have to decode.
 	StatusSocketPathMax = 108
-	// StatusWriteDeadline bounds one status response write.
-	StatusWriteDeadline = 5 * time.Second
+	// statusWriteDeadline bounds one status response write.
+	statusWriteDeadline = 5 * time.Second
 	// StatusResponseMax caps what `burrow status` reads from a socket: a
 	// daemon that never closes must not pin the client's memory.
 	StatusResponseMax = 4 << 20
@@ -108,11 +108,11 @@ type StatusMeta struct {
 	MaxClients  int
 }
 
-// LiveSession is one entry of the cmd-local live-session tracker: the per-plane
+// liveSession is one entry of the cmd-local live-session tracker: the per-plane
 // data the Registry does not carry. stats and epoch are nil for a session with
 // no packet plane (epoch is also nil when a plane has no rekey counter to
 // report).
-type LiveSession struct {
+type liveSession struct {
 	ID    string
 	Plane string
 	Stats func() packet.Stats
@@ -127,9 +127,9 @@ func (r *DaemonRunner) TrackSession(id, plane string, stats func() packet.Stats,
 	r.liveMu.Lock()
 	defer r.liveMu.Unlock()
 	if r.live == nil {
-		r.live = make(map[string]LiveSession)
+		r.live = make(map[string]liveSession)
 	}
-	r.live[id] = LiveSession{ID: id, Plane: plane, Stats: stats, Epoch: epoch}
+	r.live[id] = liveSession{ID: id, Plane: plane, Stats: stats, Epoch: epoch}
 }
 
 // unTrackSession forgets a finished session. It runs in the same exit paths
@@ -173,7 +173,7 @@ func (r *DaemonRunner) BuildStatusSnapshot(meta StatusMeta) StatusSnapshot {
 	}
 
 	r.liveMu.Lock()
-	entries := make([]LiveSession, 0, len(r.live))
+	entries := make([]liveSession, 0, len(r.live))
 	for _, e := range r.live {
 		entries = append(entries, e)
 	}
@@ -349,7 +349,7 @@ func ServeStatusSocket(Ctx context.Context, path string, snapshot func() StatusS
 	// exactly one startup at a time can hold it, and it is held from here to
 	// the end of cleanup, so no other burrow owner can bind, unbind, or
 	// reclaim this path while we do.
-	lock, lerr := AcquireStatusLock(path)
+	lock, lerr := acquireStatusLock(path)
 	if lerr != nil {
 		return nil, lerr
 	}
@@ -438,7 +438,7 @@ func ServeStatusSocket(Ctx context.Context, path string, snapshot func() StatusS
 		// The one ownership-aware cleanup: remove the path only
 		// while it still names THIS socket. Anything already replaced by
 		// someone outside this protocol is left alone.
-		if err := RemoveSocketPathIfOurs(path, owner, logf); err != nil {
+		if err := removeSocketPathIfOurs(path, owner, logf); err != nil {
 			logf("status socket %q: remove path: %v", path, err)
 		}
 		if err := lock.Close(); err != nil { // releases ownership for the next claimant
@@ -455,11 +455,11 @@ func StatusLockPath(path string) string {
 	return path + ".lock"
 }
 
-// AcquireStatusLock opens the lock file adjacent to path with O_NOFOLLOW,
+// acquireStatusLock opens the lock file adjacent to path with O_NOFOLLOW,
 // fchmod's it 0600, and flock's it LOCK_EX|LOCK_NB. The returned file is held
 // for the daemon's whole life; closing it releases the lock. A held lock
 // refuses with the pinned "held by another status-socket owner" error.
-func AcquireStatusLock(path string) (*os.File, error) {
+func acquireStatusLock(path string) (*os.File, error) {
 	lockPath := StatusLockPath(path)
 	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR|oNoFollow, 0o600)
 	if err != nil {
@@ -479,10 +479,10 @@ func AcquireStatusLock(path string) (*os.File, error) {
 	return f, nil
 }
 
-// RemoveSocketPathIfOurs removes path only when it still names the same
+// removeSocketPathIfOurs removes path only when it still names the same
 // object owner was captured for (same st_dev/st_ino). Anything else —
 // already gone, already replaced — is left alone.
-func RemoveSocketPathIfOurs(path string, owner os.FileInfo, logf func(string, ...any)) error {
+func removeSocketPathIfOurs(path string, owner os.FileInfo, logf func(string, ...any)) error {
 	cur, err := os.Lstat(path)
 	if err != nil {
 		return nil // already gone: the ownership-aware cleanup does nothing
@@ -507,7 +507,7 @@ func RemoveSocketPathIfOurs(path string, owner os.FileInfo, logf func(string, ..
 // so it is dropped.
 func writeStatus(conn net.Conn, snapshot func() StatusSnapshot) {
 	defer func() { _ = conn.Close() }()
-	_ = conn.SetWriteDeadline(time.Now().Add(StatusWriteDeadline))
+	_ = conn.SetWriteDeadline(time.Now().Add(statusWriteDeadline))
 	enc := json.NewEncoder(conn)
 	_ = enc.Encode(snapshot())
 }

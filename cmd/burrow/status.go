@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/deagy/burrow/internal/runner"
 	"io"
 	"net"
 	"strconv"
@@ -46,7 +47,7 @@ open the socket sees client ids, remote addresses, and counters.`,
 				_, err := stdout.Write(body)
 				return err
 			}
-			var snap statusSnapshot
+			var snap runner.StatusSnapshot
 			if err := json.Unmarshal(body, &snap); err != nil {
 				return fmt.Errorf("status: daemon sent an unreadable document: %w", err)
 			}
@@ -56,8 +57,8 @@ open the socket sees client ids, remote addresses, and counters.`,
 			// verbatim for scripts, but the table cannot render a schema it
 			// does not pin. Mutation: drop this check and the
 			// table renders a v2 doc as if it were v1.
-			if snap.Version != statusVersion {
-				return fmt.Errorf("status: daemon sent an unreadable document: version %d (expected %d)", snap.Version, statusVersion)
+			if snap.Version != runner.StatusVersion {
+				return fmt.Errorf("status: daemon sent an unreadable document: version %d (expected %d)", snap.Version, runner.StatusVersion)
 			}
 			return renderStatus(stdout, snap)
 		},
@@ -72,7 +73,7 @@ open the socket sees client ids, remote addresses, and counters.`,
 // Cancellation is bound to the socket for the whole operation. The
 // dial already honored ctx; the read did not, so a daemon that accepted and
 // then stayed silent blocked `burrow status` forever (the 4-MiB cap bounds
-// bytes, not time) and SIGINT could not interrupt it. interruptOnContext fails
+// bytes, not time) and SIGINT could not interrupt it. runner.InterruptOnContext fails
 // the blocked read the moment the command's context ends.
 func readStatusDocument(ctx context.Context, path string) ([]byte, error) {
 	conn, err := (&net.Dialer{}).DialContext(ctx, "unix", path)
@@ -81,7 +82,7 @@ func readStatusDocument(ctx context.Context, path string) ([]byte, error) {
 	}
 	defer func() { _ = conn.Close() }()
 
-	stop := interruptOnContext(ctx, conn)
+	stop := runner.InterruptOnContext(ctx, conn)
 	defer stop()
 
 	body, err := readDocumentFrom(conn, path)
@@ -96,11 +97,11 @@ func readStatusDocument(ctx context.Context, path string) ([]byte, error) {
 // reachability failure: the connect already succeeded, and saying so is
 // what keeps a wedged or truncated daemon from being misdiagnosed.
 func readDocumentFrom(r io.Reader, path string) ([]byte, error) {
-	body, err := io.ReadAll(io.LimitReader(r, statusResponseMax+1))
+	body, err := io.ReadAll(io.LimitReader(r, runner.StatusResponseMax+1))
 	if err != nil {
 		return nil, fmt.Errorf("status: short read from %s: %w", path, err)
 	}
-	if len(body) > statusResponseMax {
+	if len(body) > runner.StatusResponseMax {
 		return nil, errors.New("status: daemon response too large")
 	}
 	// An empty body — or a body that does not end with a newline — is not a
@@ -118,7 +119,7 @@ func readDocumentFrom(r io.Reader, path string) ([]byte, error) {
 // renderStatus writes the pinned human-readable form: a summary line, the
 // keyring line, then the session table aligned by text/tabwriter. Rows without
 // a client id print "-" in CLIENT, and stdio rows print "-" counters.
-func renderStatus(w io.Writer, snap statusSnapshot) error {
+func renderStatus(w io.Writer, snap runner.StatusSnapshot) error {
 	tw := tabwriter.NewWriter(w, 0, 8, 2, ' ', 0)
 	_, _ = fmt.Fprintf(tw, "burrow daemon %s handshake=%s policy=%s clients=%d/%d uptime=%s fingerprint=%s\n",
 		snap.Listening, snap.Handshake, snap.Policy, snap.Clients, snap.MaxClients,

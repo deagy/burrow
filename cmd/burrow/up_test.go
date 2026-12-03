@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/deagy/burrow/internal/conf"
 	"github.com/deagy/burrow/internal/iface"
 	"github.com/deagy/burrow/internal/runner"
 	"github.com/deagy/burrow/pkg/auth"
@@ -37,10 +38,10 @@ import (
 // tunOpener counts device opens and delegates to the fake-device seam.
 type tunOpener struct {
 	opens atomic.Int32
-	dev   tunDevice
+	dev   runner.TunDevice
 }
 
-func (o *tunOpener) open(name string) (tunDevice, error) {
+func (o *tunOpener) open(name string) (runner.TunDevice, error) {
 	o.opens.Add(1)
 	if o.dev == nil || o.dev.Name() != name {
 		return nil, fmt.Errorf("no fake device %q", name)
@@ -142,13 +143,13 @@ func equalLines(got []string, want []string) bool {
 	return true
 }
 
-// runUpClientAsync starts upClient on its own context and returns the done
+// runUpClientAsync starts iface.UpClient on its own context and returns the done
 // channel plus its cancel.
-func runUpClientAsync(ctx context.Context, cc *clientConf, stderr io.Writer, run netconfRunner, op *tunOpener) (<-chan error, context.CancelFunc) {
+func runUpClientAsync(ctx context.Context, cc *conf.Client, stderr io.Writer, run iface.NetconfRunner, op *tunOpener) (<-chan error, context.CancelFunc) {
 	cctx, cancel := context.WithCancel(ctx)
 	done := make(chan error, 1)
 	go func() {
-		done <- upClient(cctx, cc, io.Discard, stderr, run, op.open, nil, false)
+		done <- iface.UpClient(cctx, cc, io.Discard, stderr, run, op.open, nil, false)
 	}()
 	return done, cancel
 }
@@ -185,12 +186,12 @@ func TestUpClientAppliesCommands(t *testing.T) {
 	daemonDone := startPacketDaemon(t, daemonCtx, addr, clients, []string{"--server-key-file", sk.seedPath}, dstderr)
 
 	confPath := writeUpClientConf(t, dir, addr, alice.seedPath, sk.pubPath, "AllowedIPs = 10.77.0.0/24")
-	cc, err := LoadClientConf(confPath)
+	cc, err := conf.LoadClientConf(confPath)
 	if err != nil {
 		t.Fatalf("load client conf: %v", err)
 	}
 
-	rec := newRecorderRunner(io.Discard)
+	rec := iface.NewRecorderRunner(io.Discard)
 	op := &tunOpener{dev: openTunFake(t, "cli0")}
 	stderr := &safeBuffer{}
 	done, cancel := runUpClientAsync(daemonCtx, cc, stderr, rec, op)
@@ -225,7 +226,7 @@ func TestUpClientAppliesCommands(t *testing.T) {
 }
 
 // openTunFake returns the fake device installed under name by installFakeTuns.
-func openTunFake(t *testing.T, name string) tunDevice {
+func openTunFake(t *testing.T, name string) runner.TunDevice {
 	t.Helper()
 	d, err := runner.OpenTun(name)
 	if err != nil {
@@ -248,12 +249,12 @@ func TestUpClientMismatch(t *testing.T) {
 	daemonDone := startPacketDaemon(t, daemonCtx, addr, clients, []string{"--server-key-file", sk.seedPath}, &safeBuffer{})
 
 	confPath := writeUpClientConf(t, dir, addr, alice.seedPath, sk.pubPath, "Address = 10.77.0.9")
-	cc, err := LoadClientConf(confPath)
+	cc, err := conf.LoadClientConf(confPath)
 	if err != nil {
 		t.Fatalf("load client conf: %v", err)
 	}
 
-	rec := newRecorderRunner(io.Discard)
+	rec := iface.NewRecorderRunner(io.Discard)
 	op := &tunOpener{dev: openTunFake(t, "cli0")}
 	done, cancel := runUpClientAsync(daemonCtx, cc, &safeBuffer{}, rec, op)
 	defer cancel()
@@ -290,17 +291,17 @@ func TestUpServerLoopback(t *testing.T) {
 	addr := reserveAddr(t, ifaceConfigPortBase)
 	sk := makeTestServerKey(t, dir)
 	confPath := writeUpServerConf(t, dir, addr, clients, sk.seedPath)
-	sc, err := LoadServerConf(confPath)
+	sc, err := conf.LoadServerConf(confPath)
 	if err != nil {
 		t.Fatalf("load server conf: %v", err)
 	}
 
-	rec := newRecorderRunner(io.Discard)
+	rec := iface.NewRecorderRunner(io.Discard)
 	op := &tunOpener{dev: newFakeTun("srv0")}
 	stderr := &safeBuffer{}
 	done := make(chan error, 1)
 	go func() {
-		done <- upServer(ctx, strings.NewReader(""), sc, io.Discard, stderr, rec, op.open, false)
+		done <- iface.UpServer(ctx, strings.NewReader(""), sc, io.Discard, stderr, rec, op.open, false)
 	}()
 	waitFor(t, 5*time.Second, "the daemon serving line", func() bool {
 		return strings.Contains(stderr.String(), "daemon serving on "+addr+" [tcp] policy=aesgcm max_clients=64 handshake=v2")
@@ -315,7 +316,7 @@ func TestUpServerLoopback(t *testing.T) {
 			t.Fatalf("dial %s: %v", id.id, err)
 		}
 		defer func() { _ = c.Close() }()
-		nr, err := decodeNetinfo(c)
+		nr, err := runner.DecodeNetinfo(c)
 		if err != nil {
 			t.Fatalf("read record as %s: %v", id.id, err)
 		}
@@ -375,17 +376,17 @@ func TestUpServerCapacityRefusesBeforeAssignment(t *testing.T) {
 	sk := makeTestServerKey(t, dir)
 	confPath := writeUpServerConf(t, dir, addr, clients, sk.seedPath,
 		"MaxClients = 1", "StatusSocket = "+sock)
-	sc, err := LoadServerConf(confPath)
+	sc, err := conf.LoadServerConf(confPath)
 	if err != nil {
 		t.Fatalf("load server conf: %v", err)
 	}
 
-	rec := newRecorderRunner(io.Discard)
+	rec := iface.NewRecorderRunner(io.Discard)
 	op := &tunOpener{dev: newFakeTun("srv0")}
 	dstderr := &safeBuffer{}
 	done := make(chan error, 1)
 	go func() {
-		done <- upServer(ctx, strings.NewReader(""), sc, io.Discard, dstderr, rec, op.open, false)
+		done <- iface.UpServer(ctx, strings.NewReader(""), sc, io.Discard, dstderr, rec, op.open, false)
 	}()
 	waitFor(t, 5*time.Second, "the serving line with the conf cap", func() bool {
 		return strings.Contains(dstderr.String(), "policy=aesgcm max_clients=1 handshake=v2")
@@ -398,7 +399,7 @@ func TestUpServerCapacityRefusesBeforeAssignment(t *testing.T) {
 		t.Fatalf("dial alice: %v", err)
 	}
 	defer func() { _ = ca.Close() }()
-	if _, err := decodeNetinfo(ca); err != nil {
+	if _, err := runner.DecodeNetinfo(ca); err != nil {
 		t.Fatalf("alice's record: %v (the cap gate must not refuse the admitted client)", err)
 	}
 	waitFor(t, 5*time.Second, "alice active", func() bool {
@@ -413,7 +414,7 @@ func TestUpServerCapacityRefusesBeforeAssignment(t *testing.T) {
 		t.Fatalf("dial bob: %v", err)
 	}
 	defer func() { _ = cb.Close() }()
-	if _, err := decodeNetinfo(cb); err == nil {
+	if _, err := runner.DecodeNetinfo(cb); err == nil {
 		t.Fatal("over-capacity client received an assignment record on the conf path")
 	} else if !strings.Contains(err.Error(), "server closed before assignment") {
 		t.Fatalf("over-capacity decode err = %v, want %q", err, "netinfo: server closed before assignment")
@@ -446,11 +447,11 @@ func TestUpServerCapacityRefusesBeforeAssignment(t *testing.T) {
 		addr, bob.seedPath, sk.pubPath)), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	cc, err := LoadClientConf(bobConf)
+	cc, err := conf.LoadClientConf(bobConf)
 	if err != nil {
 		t.Fatalf("load bob client conf: %v", err)
 	}
-	brec := newRecorderRunner(io.Discard)
+	brec := iface.NewRecorderRunner(io.Discard)
 	bop := &tunOpener{dev: openTunFake(t, "cli0")}
 	bsb := &safeBuffer{}
 	bdone, bcancel := runUpClientAsync(ctx, cc, bsb, brec, bop)
@@ -501,7 +502,7 @@ func TestUpServerCapacityRefusesBeforeAssignment(t *testing.T) {
 		t.Fatalf("dial bob after alice left: %v", err)
 	}
 	defer func() { _ = c2.Close() }()
-	if nr, err := decodeNetinfo(c2); err != nil {
+	if nr, err := runner.DecodeNetinfo(c2); err != nil {
 		t.Fatalf("bob's record once a slot freed: %v (a leaked reservation keeps the cap full)", err)
 	} else if nr.TunIP.String() != "10.77.0.3" {
 		t.Errorf("bob record ip = %s, want 10.77.0.3", nr.TunIP)
@@ -553,13 +554,13 @@ func TestUpServerRefusesUndeliverableAssignment(t *testing.T) {
 			addr := reserveAddr(t, ifaceConfigPortBase)
 			sk := makeTestServerKey(t, dir)
 			confPath := writeUpServerConf(t, dir, addr, clients, sk.seedPath)
-			sc, err := LoadServerConf(confPath)
+			sc, err := conf.LoadServerConf(confPath)
 			if err != nil {
 				t.Fatalf("load server conf: %v", err)
 			}
-			rec := newRecorderRunner(io.Discard)
+			rec := iface.NewRecorderRunner(io.Discard)
 			op := &tunOpener{dev: newFakeTun("srv0")}
-			// The gate is pre-device: upServer returns the cause before it opens
+			// The gate is pre-device: iface.UpServer returns the cause before it opens
 			// anything. It runs on a goroutine so a daemon that skipped the gate
 			// reports a bounded refusal instead of sitting in its accept loop
 			// until the package timeout (and the fake device keeps such a run
@@ -567,7 +568,7 @@ func TestUpServerRefusesUndeliverableAssignment(t *testing.T) {
 			installFakeTuns(t, newFakeTun("srv0"))
 			srvDone := make(chan error, 1)
 			go func() {
-				srvDone <- upServer(ctx, strings.NewReader(""), sc, io.Discard, &safeBuffer{}, rec, op.open, false)
+				srvDone <- iface.UpServer(ctx, strings.NewReader(""), sc, io.Discard, &safeBuffer{}, rec, op.open, false)
 			}()
 			var srvErr error
 			select {
@@ -577,14 +578,14 @@ func TestUpServerRefusesUndeliverableAssignment(t *testing.T) {
 				select {
 				case srvErr = <-srvDone:
 				case <-time.After(5 * time.Second):
-					t.Fatal("upServer kept serving with an undeliverable assignment: the pre-device gate never ran")
+					t.Fatal("iface.UpServer kept serving with an undeliverable assignment: the pre-device gate never ran")
 				}
 			}
 			if srvErr == nil {
-				t.Fatal("upServer started with an undeliverable assignment, want a refusal")
+				t.Fatal("iface.UpServer started with an undeliverable assignment, want a refusal")
 			}
 			if !strings.Contains(srvErr.Error(), tc.wantErr) {
-				t.Errorf("upServer err = %v, want it to name %q", srvErr, tc.wantErr)
+				t.Errorf("iface.UpServer err = %v, want it to name %q", srvErr, tc.wantErr)
 			}
 			if n := rec.ApplyCount(); n != 0 {
 				t.Errorf("refused daemon applied %d commands, want 0", n)
@@ -601,7 +602,7 @@ func TestUpServerRefusesUndeliverableAssignment(t *testing.T) {
 // open. It is the shape no current server produces on its own: the record the
 // client must judge for itself, including an assignment whose MTU cannot carry
 // the IPv6 address it also carries.
-func startRecordServer(t *testing.T, ctx context.Context, addr, clientsPath string, sk testServerKey, send netinfoRecord) {
+func startRecordServer(t *testing.T, ctx context.Context, addr, clientsPath string, sk testServerKey, send runner.NetinfoRecord) {
 	t.Helper()
 	keyRing, err := auth.LoadKeyRing(clientsPath)
 	if err != nil {
@@ -676,7 +677,7 @@ func TestUpClientRefusesAssignmentBelowIPv6Minimum(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			addr := reserveAddr(t, ifaceConfigPortBase)
-			startRecordServer(t, ctx, addr, clients, sk, netinfoRecord{
+			startRecordServer(t, ctx, addr, clients, sk, runner.NetinfoRecord{
 				Version: runner.NetinfoVersion,
 				TunIP:   netip.MustParseAddr("10.77.0.2"),
 				Prefix:  24,
@@ -686,11 +687,11 @@ func TestUpClientRefusesAssignmentBelowIPv6Minimum(t *testing.T) {
 			})
 
 			confPath := writeUpClientConf(t, dir, addr, alice.seedPath, sk.pubPath)
-			cc, err := LoadClientConf(confPath)
+			cc, err := conf.LoadClientConf(confPath)
 			if err != nil {
 				t.Fatalf("load client conf: %v", err)
 			}
-			rec := newRecorderRunner(io.Discard)
+			rec := iface.NewRecorderRunner(io.Discard)
 			op := &tunOpener{dev: openTunFake(t, "cli0")}
 			done, ccancel := runUpClientAsync(ctx, cc, &safeBuffer{}, rec, op)
 			defer ccancel()
@@ -752,16 +753,16 @@ func TestUpServerSendsPrefix(t *testing.T) {
 	addr := reserveAddr(t, ifaceConfigPortBase)
 	sk := makeTestServerKey(t, dir)
 	confPath := writeUpServerConf(t, dir, addr, clients, sk.seedPath)
-	sc, err := LoadServerConf(confPath)
+	sc, err := conf.LoadServerConf(confPath)
 	if err != nil {
 		t.Fatalf("load server conf: %v", err)
 	}
 
-	rec := newRecorderRunner(io.Discard)
+	rec := iface.NewRecorderRunner(io.Discard)
 	op := &tunOpener{dev: newFakeTun("srv0")}
 	done := make(chan error, 1)
 	go func() {
-		done <- upServer(ctx, strings.NewReader(""), sc, io.Discard, &safeBuffer{}, rec, op.open, false)
+		done <- iface.UpServer(ctx, strings.NewReader(""), sc, io.Discard, &safeBuffer{}, rec, op.open, false)
 	}()
 
 	c, err := dialModeConn(t, ctx, addr, alice, "packet")
@@ -769,7 +770,7 @@ func TestUpServerSendsPrefix(t *testing.T) {
 		t.Fatalf("dial alice: %v", err)
 	}
 	defer func() { _ = c.Close() }()
-	nr, err := decodeNetinfo(c)
+	nr, err := runner.DecodeNetinfo(c)
 	if err != nil {
 		t.Fatalf("read record: %v", err)
 	}
@@ -826,12 +827,12 @@ case "$*" in
 esac`)
 
 		confPath := writeUpClientConf(t, dir, addr, alice.seedPath, sk.pubPath, "AllowedIPs = 0.0.0.0/0,10.99.0.0/24")
-		cc, err := LoadClientConf(confPath)
+		cc, err := conf.LoadClientConf(confPath)
 		if err != nil {
 			t.Fatalf("load client conf: %v", err)
 		}
 
-		rec := newRecorderRunner(io.Discard)
+		rec := iface.NewRecorderRunner(io.Discard)
 		op := &tunOpener{dev: openTunFake(t, "cli0")}
 		stderr := &safeBuffer{}
 		done, cancel := runUpClientAsync(daemonCtx, cc, stderr, rec, op)
@@ -894,12 +895,12 @@ esac`)
 		ipShim(`echo "RTNETLINK answers: Network is unreachable"`)
 
 		confPath := writeUpClientConf(t, dir, addr, alice.seedPath, sk.pubPath, "AllowedIPs = 0.0.0.0/0")
-		cc, err := LoadClientConf(confPath)
+		cc, err := conf.LoadClientConf(confPath)
 		if err != nil {
 			t.Fatalf("load client conf: %v", err)
 		}
 
-		rec := newRecorderRunner(io.Discard)
+		rec := iface.NewRecorderRunner(io.Discard)
 		op := &tunOpener{dev: openTunFake(t, "cli0")}
 		done, cancel := runUpClientAsync(daemonCtx, cc, &safeBuffer{}, rec, op)
 		defer cancel()
@@ -939,12 +940,12 @@ func TestUpRollback(t *testing.T) {
 	daemonDone := startPacketDaemon(t, daemonCtx, addr, clients, []string{"--server-key-file", sk.seedPath}, &safeBuffer{})
 
 	confPath := writeUpClientConf(t, dir, addr, alice.seedPath, sk.pubPath, "AllowedIPs = 10.77.0.0/24,10.99.0.0/24")
-	cc, err := LoadClientConf(confPath)
+	cc, err := conf.LoadClientConf(confPath)
 	if err != nil {
 		t.Fatalf("load client conf: %v", err)
 	}
 
-	rec := newRecorderRunner(io.Discard)
+	rec := iface.NewRecorderRunner(io.Discard)
 	// Step 2 is the first route add: it fails, and only the two applied
 	// commands (addr add, link up) get undone in LIFO order afterwards.
 	routeErr := errors.New("netconf: ip exit=2: RTNETLINK answers: Network is unreachable")
@@ -990,7 +991,7 @@ func TestDownIdempotent(t *testing.T) {
 	confPath := writeUpClientConf(t, dir, "127.0.0.1:20399", alice.seedPath, sk.pubPath)
 
 	t.Run("success runs the link down and the conf's route deletions", func(t *testing.T) {
-		rec := newRecorderRunner(io.Discard)
+		rec := iface.NewRecorderRunner(io.Discard)
 		if err := runDown(confPath, io.Discard, rec); err != nil {
 			t.Fatalf("down exit: %v", err)
 		}
@@ -1007,7 +1008,7 @@ func TestDownIdempotent(t *testing.T) {
 	})
 
 	t.Run("missing interface logs and exits 0", func(t *testing.T) {
-		rec := newRecorderRunner(io.Discard)
+		rec := iface.NewRecorderRunner(io.Discard)
 		rec.QueueErr(0, errors.New("netconf: ip exit=1: Cannot find device \"cli0\""))
 		stderr := &bytes.Buffer{}
 		if err := runDown(confPath, stderr, rec); err != nil {
@@ -1027,7 +1028,7 @@ func TestDownIdempotent(t *testing.T) {
 	})
 
 	t.Run("runs twice against the never-created device", func(t *testing.T) {
-		rec := newRecorderRunner(io.Discard)
+		rec := iface.NewRecorderRunner(io.Discard)
 		rec.QueueErr(0, errors.New("netconf: ip exit=1: Cannot find device \"cli0\""))
 		rec.QueueErr(3, errors.New("netconf: ip exit=1: Cannot find device \"cli0\""))
 		for i := 0; i < 2; i++ {
@@ -1056,17 +1057,17 @@ func TestUpDryRunClient(t *testing.T) {
 	daemonDone := startPacketDaemon(t, daemonCtx, addr, clients, []string{"--server-key-file", sk.seedPath}, &safeBuffer{})
 
 	confPath := writeUpClientConf(t, dir, addr, alice.seedPath, sk.pubPath, "AllowedIPs = 10.77.0.0/24")
-	cc, err := LoadClientConf(confPath)
+	cc, err := conf.LoadClientConf(confPath)
 	if err != nil {
 		t.Fatalf("load client conf: %v", err)
 	}
 
-	rec := newRecorderRunner(io.Discard)
+	rec := iface.NewRecorderRunner(io.Discard)
 	op := &tunOpener{dev: openTunFake(t, "cli0")}
 	stdout := &bytes.Buffer{}
 	cctx, cancel := context.WithTimeout(daemonCtx, 10*time.Second)
 	defer cancel()
-	err = upClient(cctx, cc, stdout, &safeBuffer{}, rec, op.open, nil, true)
+	err = iface.UpClient(cctx, cc, stdout, &safeBuffer{}, rec, op.open, nil, true)
 	if err != nil {
 		t.Fatalf("dry-run exit: %v", err)
 	}
@@ -1104,17 +1105,17 @@ func TestUpDryRunServer(t *testing.T) {
 	addr := reserveAddr(t, ifaceConfigPortBase)
 	sk := makeTestServerKey(t, dir)
 	confPath := writeUpServerConf(t, dir, addr, clients, sk.seedPath)
-	sc, err := LoadServerConf(confPath)
+	sc, err := conf.LoadServerConf(confPath)
 	if err != nil {
 		t.Fatalf("load server conf: %v", err)
 	}
 
-	rec := newRecorderRunner(io.Discard)
+	rec := iface.NewRecorderRunner(io.Discard)
 	op := &tunOpener{dev: newFakeTun("srv0")}
 	stdout := &bytes.Buffer{}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	if err := upServer(ctx, strings.NewReader(""), sc, stdout, &safeBuffer{}, rec, op.open, true); err != nil {
+	if err := iface.UpServer(ctx, strings.NewReader(""), sc, stdout, &safeBuffer{}, rec, op.open, true); err != nil {
 		t.Fatalf("dry-run exit: %v", err)
 	}
 	if got := op.opens.Load(); got != 0 {
@@ -1157,17 +1158,17 @@ func TestUpLifecycleKeys(t *testing.T) {
 	// state=rekey-timeout, exactly as on the flag path.
 	sk := makeTestServerKey(t, dir)
 	confPath := writeUpServerConf(t, dir, addr, clients, sk.seedPath, "RekeyMax = 150ms")
-	sc, err := LoadServerConf(confPath)
+	sc, err := conf.LoadServerConf(confPath)
 	if err != nil {
 		t.Fatalf("load server conf: %v", err)
 	}
 
-	rec := newRecorderRunner(io.Discard)
+	rec := iface.NewRecorderRunner(io.Discard)
 	op := &tunOpener{dev: newFakeTun("srv0")}
 	stderr := &safeBuffer{}
 	done := make(chan error, 1)
 	go func() {
-		done <- upServer(ctx, strings.NewReader(""), sc, io.Discard, stderr, rec, op.open, false)
+		done <- iface.UpServer(ctx, strings.NewReader(""), sc, io.Discard, stderr, rec, op.open, false)
 	}()
 
 	c, err := dialModeConn(t, ctx, addr, alice, "packet")
@@ -1246,15 +1247,15 @@ func TestUpClientDownHookSeesLiveInterface(t *testing.T) {
 
 			confPath := writeUpClientConf(t, dir, addr, alice.seedPath, sk.pubPath,
 				"AllowedIPs = 10.77.0.0/24", "DownCmd = /bin/true")
-			cc, err := LoadClientConf(confPath)
+			cc, err := conf.LoadClientConf(confPath)
 			if err != nil {
 				t.Fatal(err)
 			}
-			cc.Life = &lifecycleFlags{Keepalive: 60 * time.Millisecond, KeepaliveSet: true, DeadTimeout: 200 * time.Millisecond, DeadSet: true}
+			cc.Life = &conf.Lifecycle{Keepalive: 60 * time.Millisecond, KeepaliveSet: true, DeadTimeout: 200 * time.Millisecond, DeadSet: true}
 
 			stderr := &safeBuffer{}
 			xdev := &recordingTun{fakeTun: newFakeTun("cli0"), w: stderr}
-			rec := newRecorderRunner(io.Discard)
+			rec := iface.NewRecorderRunner(io.Discard)
 			op := &tunOpener{dev: xdev}
 			done, clientCancel := runUpClientAsync(ctx, cc, stderr, rec, op)
 			defer clientCancel()
@@ -1309,12 +1310,12 @@ func TestUpClientNoDownHookAfterEarlyApplyFailure(t *testing.T) {
 
 	confPath := writeUpClientConf(t, dir, addr, alice.seedPath, sk.pubPath,
 		"AllowedIPs = 10.77.0.0/24", "DownCmd = /bin/true")
-	cc, err := LoadClientConf(confPath)
+	cc, err := conf.LoadClientConf(confPath)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	rec := newRecorderRunner(io.Discard)
+	rec := iface.NewRecorderRunner(io.Discard)
 	rec.QueueErr(0, errors.New("boom"))
 	stderr := &safeBuffer{}
 	op := &tunOpener{dev: newFakeTun("cli0")}
@@ -1348,7 +1349,7 @@ func TestDownDistinguishesIpFailure(t *testing.T) {
 	sk := makeTestServerKey(t, dir)
 	confPath := writeUpClientConf(t, dir, "127.0.0.1:20850", alice.seedPath, sk.pubPath)
 
-	rec := newRecorderRunner(io.Discard)
+	rec := iface.NewRecorderRunner(io.Discard)
 	rec.QueueErr(0, errors.New("netconf: ip exit=2: RTNETLINK answers: Operation not permitted"))
 	stderr := &bytes.Buffer{}
 	if err := runDown(confPath, stderr, rec); err != nil {
@@ -1377,12 +1378,12 @@ func TestUpServerUndoIncompleteExitsNonZero(t *testing.T) {
 	addr := reserveAddr(t, ifaceConfigPortBase)
 	sk := makeTestServerKey(t, dir)
 	confPath := writeUpServerConf(t, dir, addr, clients, sk.seedPath)
-	sc, err := LoadServerConf(confPath)
+	sc, err := conf.LoadServerConf(confPath)
 	if err != nil {
 		t.Fatalf("load server conf: %v", err)
 	}
 
-	rec := newRecorderRunner(io.Discard)
+	rec := iface.NewRecorderRunner(io.Discard)
 	// Step order: apply addr add (0), apply link up (1), undo addr del (2),
 	// teardown link down (3). Failing the undo walk's only command must be
 	// reported and flip the exit status.
@@ -1391,7 +1392,7 @@ func TestUpServerUndoIncompleteExitsNonZero(t *testing.T) {
 	stderr := &safeBuffer{}
 	done := make(chan error, 1)
 	go func() {
-		done <- upServer(ctx, strings.NewReader(""), sc, io.Discard, stderr, rec, op.open, false)
+		done <- iface.UpServer(ctx, strings.NewReader(""), sc, io.Discard, stderr, rec, op.open, false)
 	}()
 	waitFor(t, 5*time.Second, "the daemon serving line", func() bool {
 		return strings.Contains(stderr.String(), "daemon serving on "+addr)
@@ -1401,7 +1402,7 @@ func TestUpServerUndoIncompleteExitsNonZero(t *testing.T) {
 
 	want := "up: undo incomplete: 1 of 1 commands failed"
 	if exit == nil || !strings.Contains(exit.Error(), want) {
-		t.Errorf("upServer exit = %v, want it to carry %q", exit, want)
+		t.Errorf("iface.UpServer exit = %v, want it to carry %q", exit, want)
 	}
 	if !strings.Contains(stderr.String(), want+"\n") {
 		t.Errorf("stderr must carry the counted undo line %q:\n%s", want, stderr.String())
@@ -1409,7 +1410,7 @@ func TestUpServerUndoIncompleteExitsNonZero(t *testing.T) {
 }
 
 // errGoneDevice and errEPerm are the two undo failure classes as the production
-// execRunner words them: the kernel saying the interface is gone (which the
+// iface.ExecRunner words them: the kernel saying the interface is gone (which the
 // teardown wanted anyway) and a real failure the operator must act on.
 var (
 	errGoneDevice = errors.New(`netconf: ip exit=2: Cannot find device "cli0"`)
@@ -1439,22 +1440,22 @@ func TestUndoFailureBenignClassifiesGoneDevice(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := undoFailureBenign(tc.err); got != tc.benign {
-				t.Errorf("undoFailureBenign(%v) = %v, want %v", tc.err, got, tc.benign)
+			if got := iface.UndoFailureBenign(tc.err); got != tc.benign {
+				t.Errorf("iface.UndoFailureBenign(%v) = %v, want %v", tc.err, got, tc.benign)
 			}
 		})
 	}
 }
 
-// TestUndoTeardownGoneDeviceIsComplete pins undoTeardown on both halves of the
+// TestUndoTeardownGoneDeviceIsComplete pins iface.UndoTeardown on both halves of the
 // benign/gone-device rule: a walk whose only failures are gone-device neither prints nor sets an
 // exit cause, while one real failure keeps the counted line and the cause, with
 // the benign ones named alongside it.
 func TestUndoTeardownGoneDeviceIsComplete(t *testing.T) {
 	t.Run("benign only exits clean", func(t *testing.T) {
 		var buf bytes.Buffer
-		rec := newRecorderRunner(&buf)
-		stack := newUndoStack(rec)
+		rec := iface.NewRecorderRunner(&buf)
+		stack := iface.NewUndoStack(rec)
 		stack.Push([]string{"ip", "route", "del", "10.0.0.0/24", "dev", "cli0"})
 		stack.Push([]string{"ip", "addr", "del", "10.0.0.1/32", "dev", "cli0"})
 		rec.QueueErr(0, errGoneDevice)
@@ -1462,7 +1463,7 @@ func TestUndoTeardownGoneDeviceIsComplete(t *testing.T) {
 
 		stderr := &bytes.Buffer{}
 		var retErr error
-		undoTeardown(stderr, stack, &retErr)
+		iface.UndoTeardown(stderr, stack, &retErr)
 		if retErr != nil {
 			t.Errorf("exit cause = %v, want nil: the link died with its routes", retErr)
 		}
@@ -1473,8 +1474,8 @@ func TestUndoTeardownGoneDeviceIsComplete(t *testing.T) {
 
 	t.Run("one real failure counts", func(t *testing.T) {
 		var buf bytes.Buffer
-		rec := newRecorderRunner(&buf)
-		stack := newUndoStack(rec)
+		rec := iface.NewRecorderRunner(&buf)
+		stack := iface.NewUndoStack(rec)
 		stack.Push([]string{"ip", "route", "del", "10.0.0.0/24", "dev", "cli0"})
 		stack.Push([]string{"ip", "addr", "del", "10.0.0.1/32", "dev", "cli0"})
 		rec.QueueErr(0, errGoneDevice)
@@ -1482,7 +1483,7 @@ func TestUndoTeardownGoneDeviceIsComplete(t *testing.T) {
 
 		stderr := &bytes.Buffer{}
 		var retErr error
-		undoTeardown(stderr, stack, &retErr)
+		iface.UndoTeardown(stderr, stack, &retErr)
 		want := "up: undo incomplete: 1 of 2 commands failed (1 already gone)"
 		if retErr == nil || retErr.Error() != want {
 			t.Errorf("exit cause = %v, want %q", retErr, want)
@@ -1523,13 +1524,13 @@ func TestUpClientTeardownAfterDeviceGone(t *testing.T) {
 		daemonDone := startPacketDaemon(t, daemonCtx, addr, clients, []string{"--server-key-file", sk.seedPath}, &safeBuffer{})
 
 		confPath := writeUpClientConf(t, dir, addr, alice.seedPath, sk.pubPath, "AllowedIPs = 10.77.0.0/24")
-		cc, err := LoadClientConf(confPath)
+		cc, err := conf.LoadClientConf(confPath)
 		if err != nil {
 			t.Fatalf("load client conf: %v", err)
 		}
 
 		cmdLog := &bytes.Buffer{}
-		rec := newRecorderRunner(cmdLog)
+		rec := iface.NewRecorderRunner(cmdLog)
 		for step, err := range undoErrs {
 			rec.QueueErr(step, err)
 		}
@@ -1624,7 +1625,7 @@ func previewFamily(t *testing.T, listen6, daemon6, gap bool, rewrite func(addr s
 	if daemon6 {
 		serverLines = append(serverLines, "Address6 = fd00::1/64")
 	}
-	sc, err := LoadServerConf(sWriteServerConf(t, dir, addr, clients, sk.seedPath, serverLines...))
+	sc, err := conf.LoadServerConf(sWriteServerConf(t, dir, addr, clients, sk.seedPath, serverLines...))
 	if err != nil {
 		t.Fatalf("load server conf: %v", err)
 	}
@@ -1640,13 +1641,13 @@ func previewFamily(t *testing.T, listen6, daemon6, gap bool, rewrite func(addr s
 	if rewrite != nil {
 		endpoint = rewrite(addr)
 	}
-	var conf string
+	var confPath string
 	if gap {
-		conf = writeGapUpClientConf(t, dir, endpoint, alice.seedPath, sk.pubPath, ifaceLines...)
+		confPath = writeGapUpClientConf(t, dir, endpoint, alice.seedPath, sk.pubPath, ifaceLines...)
 	} else {
-		conf = writeUpClientConf(t, dir, endpoint, alice.seedPath, sk.pubPath, ifaceLines...)
+		confPath = writeUpClientConf(t, dir, endpoint, alice.seedPath, sk.pubPath, ifaceLines...)
 	}
-	cc, err := LoadClientConf(conf)
+	cc, err := conf.LoadClientConf(confPath)
 	if err != nil {
 		t.Fatalf("load client conf: %v", err)
 	}
@@ -1656,13 +1657,13 @@ func previewFamily(t *testing.T, listen6, daemon6, gap bool, rewrite func(addr s
 	defer cancel()
 	// A freshly-reserved loopback address can fail one dial attempt
 	// (EADDRNOTAVAIL right after the reservation's probe listener closes),
-	// and upClient dials exactly once. Retry the whole preview only while the
+	// and iface.UpClient dials exactly once. Retry the whole preview only while the
 	// attempt failed at the dial and logged nothing, so a retry can never mix
 	// two sessions' command lists.
 	var stdout *safeBuffer
 	for attempt := 0; attempt < 3; attempt++ {
 		stdout = &safeBuffer{}
-		runErr = upClient(cctx, cc, stdout, &safeBuffer{}, newDryRunRunner(stdout), op.open, nil, true)
+		runErr = iface.UpClient(cctx, cc, stdout, &safeBuffer{}, iface.NewDryRunRunner(stdout), op.open, nil, true)
 		if runErr == nil || !strings.Contains(runErr.Error(), "dial tcp") || stdout.String() != "" {
 			break
 		}
@@ -1953,17 +1954,17 @@ func sWriteServerConf(t *testing.T, dir, addr, clientsPath, serverKeyFilePath st
 	return p
 }
 
-// startConfServer starts a conf-path daemon (upServer) on a fake srv0 device,
-// blocks until the listen address accepts a connection (upServer logs its
-// serving line just before the bind goroutine runs, and upClient's dial does not
+// startConfServer starts a conf-path daemon (iface.UpServer) on a fake srv0 device,
+// blocks until the listen address accepts a connection (iface.UpServer logs its
+// serving line just before the bind goroutine runs, and iface.UpClient's dial does not
 // retry), and returns the daemon's done channel for the caller to cancel + reap.
 // The daemon applies its device plan through a fresh recorder (not under test).
-func startConfServer(t *testing.T, ctx context.Context, sc *serverConf, addr string) <-chan error {
+func startConfServer(t *testing.T, ctx context.Context, sc *conf.Server, addr string) <-chan error {
 	t.Helper()
 	op := &tunOpener{dev: newFakeTun("srv0")}
 	done := make(chan error, 1)
 	go func() {
-		done <- upServer(ctx, strings.NewReader(""), sc, os.Stdout, &safeBuffer{}, newRecorderRunner(os.Stdout), op.open, false)
+		done <- iface.UpServer(ctx, strings.NewReader(""), sc, os.Stdout, &safeBuffer{}, iface.NewRecorderRunner(os.Stdout), op.open, false)
 	}()
 	// Readiness barrier: poll-dial until the daemon accepts (or 5s elapses).
 	deadline := time.Now().Add(5 * time.Second)
@@ -2001,7 +2002,7 @@ func TestUpIPv6DualStack(t *testing.T) {
 	addr := reserveAddr(t, dualStackUpPortBase)
 	sk := makeTestServerKey(t, dir)
 
-	sc, err := LoadServerConf(sWriteServerConf(t, dir, addr, clients, sk.seedPath, "Address6 = fd00::1/64"))
+	sc, err := conf.LoadServerConf(sWriteServerConf(t, dir, addr, clients, sk.seedPath, "Address6 = fd00::1/64"))
 	if err != nil {
 		t.Fatalf("load server conf: %v", err)
 	}
@@ -2010,12 +2011,12 @@ func TestUpIPv6DualStack(t *testing.T) {
 	confPath := writeUpClientConf(t, dir, addr, alice.seedPath, sk.pubPath,
 		"Address = 10.77.0.2", "AllowedIPs = 10.77.0.0/24",
 		"Address6 = fd00::2", "AllowedIPs6 = fd00::/64")
-	cc, err := LoadClientConf(confPath)
+	cc, err := conf.LoadClientConf(confPath)
 	if err != nil {
 		t.Fatalf("load client conf: %v", err)
 	}
 
-	rec := newRecorderRunner(os.Stdout)
+	rec := iface.NewRecorderRunner(os.Stdout)
 	op := &tunOpener{dev: openTunFake(t, "cli0")}
 	stderr := &safeBuffer{}
 	done, cancel := runUpClientAsync(daemonCtx, cc, stderr, rec, op)
@@ -2073,7 +2074,7 @@ func TestUpIPv6OffOnV6Daemon(t *testing.T) {
 	addr := reserveAddr(t, dualStackUpPortBase)
 	sk := makeTestServerKey(t, dir)
 
-	sc, err := LoadServerConf(sWriteServerConf(t, dir, addr, clients, sk.seedPath, "Address6 = fd00::1/64"))
+	sc, err := conf.LoadServerConf(sWriteServerConf(t, dir, addr, clients, sk.seedPath, "Address6 = fd00::1/64"))
 	if err != nil {
 		t.Fatalf("load server conf: %v", err)
 	}
@@ -2082,12 +2083,12 @@ func TestUpIPv6OffOnV6Daemon(t *testing.T) {
 	// The client is silent on Address6 (dual-stack is opt-in; a v6-off client
 	// never asks the daemon for v6).
 	confPath := writeUpClientConf(t, dir, addr, alice.seedPath, sk.pubPath, "AllowedIPs = 10.77.0.0/24")
-	cc, err := LoadClientConf(confPath)
+	cc, err := conf.LoadClientConf(confPath)
 	if err != nil {
 		t.Fatalf("load client conf: %v", err)
 	}
 
-	rec := newRecorderRunner(os.Stdout)
+	rec := iface.NewRecorderRunner(os.Stdout)
 	op := &tunOpener{dev: openTunFake(t, "cli0")}
 	stderr := &safeBuffer{}
 	done, cancel := runUpClientAsync(daemonCtx, cc, stderr, rec, op)
@@ -2144,19 +2145,19 @@ func TestUpIPv6MismatchRules(t *testing.T) {
 		defer daemonCancel()
 		addr := reserveAddr(t, dualStackUpPortBase)
 		sk := makeTestServerKey(t, dir)
-		sc, err := LoadServerConf(sWriteServerConf(t, dir, addr, clients, sk.seedPath, "Address6 = fd00::1/64"))
+		sc, err := conf.LoadServerConf(sWriteServerConf(t, dir, addr, clients, sk.seedPath, "Address6 = fd00::1/64"))
 		if err != nil {
 			t.Fatalf("load server conf: %v", err)
 		}
 		daemonDone := startConfServer(t, daemonCtx, sc, addr)
 
 		confPath := writeUpClientConf(t, dir, addr, alice.seedPath, sk.pubPath, "Address6 = fd00::9")
-		cc, err := LoadClientConf(confPath)
+		cc, err := conf.LoadClientConf(confPath)
 		if err != nil {
 			t.Fatalf("load client conf: %v", err)
 		}
 
-		rec := newRecorderRunner(os.Stdout)
+		rec := iface.NewRecorderRunner(os.Stdout)
 		op := &tunOpener{dev: openTunFake(t, "cli0")}
 		done, cancel := runUpClientAsync(daemonCtx, cc, &safeBuffer{}, rec, op)
 		defer cancel()
@@ -2189,19 +2190,19 @@ func TestUpIPv6MismatchRules(t *testing.T) {
 		defer daemonCancel()
 		addr := reserveAddr(t, dualStackUpPortBase)
 		sk := makeTestServerKey(t, dir)
-		sc, err := LoadServerConf(sWriteServerConf(t, dir, addr, clients, sk.seedPath, "Address6 = fd00::1/64"))
+		sc, err := conf.LoadServerConf(sWriteServerConf(t, dir, addr, clients, sk.seedPath, "Address6 = fd00::1/64"))
 		if err != nil {
 			t.Fatalf("load server conf: %v", err)
 		}
 		daemonDone := startConfServer(t, daemonCtx, sc, addr)
 
 		confPath := writeUpClientConf(t, dir, addr, alice.seedPath, sk.pubPath, "Address6 = fd00::2")
-		cc, err := LoadClientConf(confPath)
+		cc, err := conf.LoadClientConf(confPath)
 		if err != nil {
 			t.Fatalf("load client conf: %v", err)
 		}
 
-		rec := newRecorderRunner(os.Stdout)
+		rec := iface.NewRecorderRunner(os.Stdout)
 		op := &tunOpener{dev: openTunFake(t, "cli0")}
 		done, cancel := runUpClientAsync(daemonCtx, cc, &safeBuffer{}, rec, op)
 		defer cancel()
@@ -2237,19 +2238,19 @@ func TestUpIPv6MismatchRules(t *testing.T) {
 		defer daemonCancel()
 		addr := reserveAddr(t, dualStackUpPortBase)
 		sk := makeTestServerKey(t, dir)
-		sc, err := LoadServerConf(sWriteServerConf(t, dir, addr, clients, sk.seedPath, "Address6 = fd00::1/64"))
+		sc, err := conf.LoadServerConf(sWriteServerConf(t, dir, addr, clients, sk.seedPath, "Address6 = fd00::1/64"))
 		if err != nil {
 			t.Fatalf("load server conf: %v", err)
 		}
 		daemonDone := startConfServer(t, daemonCtx, sc, addr)
 
 		confPath := writeUpClientConf(t, dir, addr, alice.seedPath, sk.pubPath, "AllowedIPs = 10.77.0.0/24", "AllowedIPs6 = fd00::/64")
-		cc, err := LoadClientConf(confPath)
+		cc, err := conf.LoadClientConf(confPath)
 		if err != nil {
 			t.Fatalf("load client conf: %v", err)
 		}
 
-		rec := newRecorderRunner(os.Stdout)
+		rec := iface.NewRecorderRunner(os.Stdout)
 		op := &tunOpener{dev: openTunFake(t, "cli0")}
 		done, cancel := runUpClientAsync(daemonCtx, cc, &safeBuffer{}, rec, op)
 		defer cancel()
@@ -2301,7 +2302,7 @@ func TestUpIPv6FallbackRoutes(t *testing.T) {
 			defer daemonCancel()
 			addr := reserveAddr(t, dualStackUpPortBase)
 			sk := makeTestServerKey(t, dir)
-			sc, err := LoadServerConf(sWriteServerConf(t, dir, addr, clients, sk.seedPath, "Address6 = "+tc.server6))
+			sc, err := conf.LoadServerConf(sWriteServerConf(t, dir, addr, clients, sk.seedPath, "Address6 = "+tc.server6))
 			if err != nil {
 				t.Fatalf("load server conf: %v", err)
 			}
@@ -2309,12 +2310,12 @@ func TestUpIPv6FallbackRoutes(t *testing.T) {
 
 			// AllowedIPs6 unset: the v6 route set falls back to tun6/prefix6-or-128.
 			confPath := writeUpClientConf(t, dir, addr, alice.seedPath, sk.pubPath, "AllowedIPs = 10.77.0.0/24")
-			cc, err := LoadClientConf(confPath)
+			cc, err := conf.LoadClientConf(confPath)
 			if err != nil {
 				t.Fatalf("load client conf: %v", err)
 			}
 
-			rec := newRecorderRunner(os.Stdout)
+			rec := iface.NewRecorderRunner(os.Stdout)
 			op := &tunOpener{dev: openTunFake(t, "cli0")}
 			stderr := &safeBuffer{}
 			done, cancel := runUpClientAsync(daemonCtx, cc, stderr, rec, op)
@@ -2351,7 +2352,7 @@ func TestUpIPv6FallbackRoutes(t *testing.T) {
 
 func TestUpIPv6Guard(t *testing.T) {
 	dir := t.TempDir()
-	// The `ip` shim backs the live egress probe (defaultEgress runs `ip -o route
+	// The `ip` shim backs the live egress probe (iface.DefaultEgress runs `ip -o route
 	// get <host>` directly; the runner's apply only records the v6 probe step).
 	// The halves' selection probes answer "dev cli0" so the selection
 	// confirmation passes; the endpoint's v6 egress probe keeps answering the
@@ -2377,7 +2378,7 @@ esac
 	defer daemonCancel()
 	addr := reserveAddrOn(t, "::1", dualStackUpPortBase) // [::1]:port — an IPv6 literal endpoint
 	sk := makeTestServerKey(t, dir)
-	sc, err := LoadServerConf(sWriteServerConf(t, dir, addr, clients, sk.seedPath, "Address6 = fd00::1/64"))
+	sc, err := conf.LoadServerConf(sWriteServerConf(t, dir, addr, clients, sk.seedPath, "Address6 = fd00::1/64"))
 	if err != nil {
 		t.Fatalf("load server conf: %v", err)
 	}
@@ -2385,12 +2386,12 @@ esac
 
 	confPath := writeUpClientConf(t, dir, addr, alice.seedPath, sk.pubPath,
 		"AllowedIPs = 10.77.0.0/24", "AllowedIPs6 = ::/0")
-	cc, err := LoadClientConf(confPath)
+	cc, err := conf.LoadClientConf(confPath)
 	if err != nil {
 		t.Fatalf("load client conf: %v", err)
 	}
 
-	rec := newRecorderRunner(os.Stdout)
+	rec := iface.NewRecorderRunner(os.Stdout)
 	op := &tunOpener{dev: openTunFake(t, "cli0")}
 	stderr := &safeBuffer{}
 	done, cancel := runUpClientAsync(daemonCtx, cc, stderr, rec, op)
@@ -2468,7 +2469,7 @@ echo "2001:db8::1 dev cli0 metric 1024"
 	defer daemonCancel()
 	addr := reserveAddr(t, dualStackUpPortBase) // 127.0.0.1 — a v4 endpoint
 	sk := makeTestServerKey(t, dir)
-	sc, err := LoadServerConf(sWriteServerConf(t, dir, addr, clients, sk.seedPath, "Address6 = fd00::1/64"))
+	sc, err := conf.LoadServerConf(sWriteServerConf(t, dir, addr, clients, sk.seedPath, "Address6 = fd00::1/64"))
 	if err != nil {
 		t.Fatalf("load server conf: %v", err)
 	}
@@ -2476,12 +2477,12 @@ echo "2001:db8::1 dev cli0 metric 1024"
 
 	confPath := writeUpClientConf(t, dir, addr, alice.seedPath, sk.pubPath,
 		"AllowedIPs = 10.77.0.0/24", "AllowedIPs6 = ::/0")
-	cc, err := LoadClientConf(confPath)
+	cc, err := conf.LoadClientConf(confPath)
 	if err != nil {
 		t.Fatalf("load client conf: %v", err)
 	}
 
-	rec := newRecorderRunner(os.Stdout)
+	rec := iface.NewRecorderRunner(os.Stdout)
 	op := &tunOpener{dev: openTunFake(t, "cli0")}
 	stderr := &safeBuffer{}
 	done, cancel := runUpClientAsync(daemonCtx, cc, stderr, rec, op)
@@ -2562,11 +2563,11 @@ esac
 		addr := reserveAddr(t, familyMatrixPortBase)
 		daemonDone := startPacketDaemon(t, daemonCtx, addr, clients, []string{"--server-key-file", sk.seedPath}, &safeBuffer{})
 
-		cc, err := LoadClientConf(writeGapUpClientConf(t, dir, addr, alice.seedPath, sk.pubPath, "AllowedIPs = 0.0.0.0/0"))
+		cc, err := conf.LoadClientConf(writeGapUpClientConf(t, dir, addr, alice.seedPath, sk.pubPath, "AllowedIPs = 0.0.0.0/0"))
 		if err != nil {
 			t.Fatalf("load v4-only gap conf: %v", err)
 		}
-		rec := newRecorderRunner(io.Discard)
+		rec := iface.NewRecorderRunner(io.Discard)
 		op := &tunOpener{dev: openTunFake(t, "cli0")}
 		done, cancel := runUpClientAsync(daemonCtx, cc, &safeBuffer{}, rec, op)
 		waitFor(t, 5*time.Second, "v4-only gap session", func() bool { return rec.ApplyCount() >= 9 })
@@ -2592,17 +2593,17 @@ esac
 		daemonCtx, daemonCancel := context.WithCancel(context.Background())
 		defer daemonCancel()
 		addr := reserveAddr(t, familyMatrixPortBase)
-		sc, err := LoadServerConf(sWriteServerConf(t, dir, addr, clients, sk.seedPath, "Address6 = fd00::1/64"))
+		sc, err := conf.LoadServerConf(sWriteServerConf(t, dir, addr, clients, sk.seedPath, "Address6 = fd00::1/64"))
 		if err != nil {
 			t.Fatalf("load server conf: %v", err)
 		}
 		daemonDone := startConfServer(t, daemonCtx, sc, addr)
 
-		cc6, err := LoadClientConf(writeGapUpClientConf(t, dir, addr, alice.seedPath, sk.pubPath, "AllowedIPs = 0.0.0.0/0", "AllowedIPs6 = ::/0"))
+		cc6, err := conf.LoadClientConf(writeGapUpClientConf(t, dir, addr, alice.seedPath, sk.pubPath, "AllowedIPs = 0.0.0.0/0", "AllowedIPs6 = ::/0"))
 		if err != nil {
 			t.Fatalf("load dual-stack gap conf: %v", err)
 		}
-		rec := newRecorderRunner(io.Discard)
+		rec := iface.NewRecorderRunner(io.Discard)
 		op := &tunOpener{dev: openTunFake(t, "cli0")}
 		done, cancel := runUpClientAsync(daemonCtx, cc6, &safeBuffer{}, rec, op)
 		waitFor(t, 5*time.Second, "dual-stack gap session", func() bool { return rec.ApplyCount() >= 15 })
@@ -2653,7 +2654,7 @@ func TestUpIPv6DryRunClient(t *testing.T) {
 	defer daemonCancel()
 	addr := reserveAddr(t, dualStackUpPortBase)
 	sk := makeTestServerKey(t, dir)
-	sc, err := LoadServerConf(sWriteServerConf(t, dir, addr, clients, sk.seedPath, "Address6 = fd00::1/64"))
+	sc, err := conf.LoadServerConf(sWriteServerConf(t, dir, addr, clients, sk.seedPath, "Address6 = fd00::1/64"))
 	if err != nil {
 		t.Fatalf("load server conf: %v", err)
 	}
@@ -2662,17 +2663,17 @@ func TestUpIPv6DryRunClient(t *testing.T) {
 	confPath := writeUpClientConf(t, dir, addr, alice.seedPath, sk.pubPath,
 		"Address = 10.77.0.2", "AllowedIPs = 10.77.0.0/24",
 		"Address6 = fd00::2", "AllowedIPs6 = fd00::/64")
-	cc, err := LoadClientConf(confPath)
+	cc, err := conf.LoadClientConf(confPath)
 	if err != nil {
 		t.Fatalf("load client conf: %v", err)
 	}
 
-	rec := newRecorderRunner(os.Stdout)
+	rec := iface.NewRecorderRunner(os.Stdout)
 	op := &tunOpener{dev: openTunFake(t, "cli0")}
 	stdout := &bytes.Buffer{}
 	cctx, cancel := context.WithTimeout(daemonCtx, 10*time.Second)
 	defer cancel()
-	if err := upClient(cctx, cc, stdout, &safeBuffer{}, rec, op.open, nil, true); err != nil {
+	if err := iface.UpClient(cctx, cc, stdout, &safeBuffer{}, rec, op.open, nil, true); err != nil {
 		t.Fatalf("dry-run exit: %v", err)
 	}
 	if got := op.opens.Load(); got != 0 {
@@ -2715,7 +2716,7 @@ func TestUpIPv6DryRunGuard(t *testing.T) {
 	defer daemonCancel()
 	addr := reserveAddrOn(t, "::1", dualStackUpPortBase)
 	sk := makeTestServerKey(t, dir)
-	sc, err := LoadServerConf(sWriteServerConf(t, dir, addr, clients, sk.seedPath, "Address6 = fd00::1/64"))
+	sc, err := conf.LoadServerConf(sWriteServerConf(t, dir, addr, clients, sk.seedPath, "Address6 = fd00::1/64"))
 	if err != nil {
 		t.Fatalf("load server conf: %v", err)
 	}
@@ -2723,17 +2724,17 @@ func TestUpIPv6DryRunGuard(t *testing.T) {
 
 	confPath := writeUpClientConf(t, dir, addr, alice.seedPath, sk.pubPath,
 		"AllowedIPs = 10.77.0.0/24", "AllowedIPs6 = ::/0")
-	cc, err := LoadClientConf(confPath)
+	cc, err := conf.LoadClientConf(confPath)
 	if err != nil {
 		t.Fatalf("load client conf: %v", err)
 	}
 
-	rec := newRecorderRunner(os.Stdout)
+	rec := iface.NewRecorderRunner(os.Stdout)
 	op := &tunOpener{dev: openTunFake(t, "cli0")}
 	stdout := &bytes.Buffer{}
 	cctx, cancel := context.WithTimeout(daemonCtx, 10*time.Second)
 	defer cancel()
-	if err := upClient(cctx, cc, stdout, &safeBuffer{}, rec, op.open, nil, true); err != nil {
+	if err := iface.UpClient(cctx, cc, stdout, &safeBuffer{}, rec, op.open, nil, true); err != nil {
 		t.Fatalf("dry-run exit: %v", err)
 	}
 
@@ -2765,17 +2766,17 @@ func TestUpIPv6DryRunServer(t *testing.T) {
 
 	addr := reserveAddr(t, dualStackUpPortBase)
 	sk := makeTestServerKey(t, dir)
-	sc, err := LoadServerConf(sWriteServerConf(t, dir, addr, clients, sk.seedPath, "Address6 = fd00::1/64"))
+	sc, err := conf.LoadServerConf(sWriteServerConf(t, dir, addr, clients, sk.seedPath, "Address6 = fd00::1/64"))
 	if err != nil {
 		t.Fatalf("load server conf: %v", err)
 	}
 
-	rec := newRecorderRunner(os.Stdout)
+	rec := iface.NewRecorderRunner(os.Stdout)
 	op := &tunOpener{dev: newFakeTun("srv0")}
 	stdout := &bytes.Buffer{}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	if err := upServer(ctx, strings.NewReader(""), sc, stdout, &safeBuffer{}, rec, op.open, true); err != nil {
+	if err := iface.UpServer(ctx, strings.NewReader(""), sc, stdout, &safeBuffer{}, rec, op.open, true); err != nil {
 		t.Fatalf("dry-run exit: %v", err)
 	}
 	if got := op.opens.Load(); got != 0 {
@@ -2804,9 +2805,9 @@ func TestUpIPv6DryRunServer(t *testing.T) {
 // up_root_test.go is the single root-gated up-flow test,
 // extended to a dual-stack run: real TUN devices
 // and the real `ip` binary, driven by the production seams of the up.go flows
-// (newExecRunner, openTunDevice, defaultEgress) instead of the recorder and
+// (iface.NewExecRunner, runner.OpenTunDevice, iface.DefaultEgress) instead of the recorder and
 // fake devices the up_test.go suites pin the command sequence with. Server and
-// client both run upServer/upClient against a loopback endpoint; the applied
+// client both run iface.UpServer/iface.UpClient against a loopback endpoint; the applied
 // state is verified by observing the artifact: `ip -j addr show` for both
 // families (`inet` and `inet6`), `ip -6 route` for the v6 route set, and one
 // real `ping6` from the client device to the server's v6 device address.
@@ -3073,9 +3074,9 @@ func TestUpRealIPCommands(t *testing.T) {
 	srvOut := &safeBuffer{}
 	srvDone := make(chan error, 1)
 	go func() {
-		srvDone <- upServer(ctx, strings.NewReader(""), mustLoadServer(t, srvConf), io.Discard, srvOut, newExecRunner(srvOut), openTunDevice, false)
+		srvDone <- iface.UpServer(ctx, strings.NewReader(""), mustLoadServer(t, srvConf), io.Discard, srvOut, iface.NewExecRunner(srvOut), runner.OpenTunDevice, false)
 	}()
-	// The serving line follows the applied device state: upServer applies
+	// The serving line follows the applied device state: iface.UpServer applies
 	// addr add + link up mtu before it binds and logs.
 	waitFor(t, 5*time.Second, "the daemon serving line", func() bool {
 		return strings.Contains(srvOut.String(), "daemon serving on "+addr+" [tcp]")
@@ -3095,8 +3096,8 @@ func TestUpRealIPCommands(t *testing.T) {
 	if !srv.hasAddr6(srvIP6, 64) {
 		t.Errorf("server %s lacks %s: %+v", srvName, srvCIDR6, srv.AddrInfo)
 	}
-	if srv.MTU != defaultPacketMTU {
-		t.Errorf("server %s mtu = %d, want %d", srvName, srv.MTU, defaultPacketMTU)
+	if srv.MTU != conf.DefaultPacketMTU {
+		t.Errorf("server %s mtu = %d, want %d", srvName, srv.MTU, conf.DefaultPacketMTU)
 	}
 	if !srv.hasFlag("UP") || !srv.hasFlag("LOWER_UP") {
 		t.Errorf("server %s not up: operstate=%s flags=%v", srvName, srv.Operstate, srv.Flags)
@@ -3114,7 +3115,7 @@ func TestUpRealIPCommands(t *testing.T) {
 	cctx, cliCancel := context.WithCancel(ctx)
 	cliDone := make(chan error, 1)
 	go func() {
-		cliDone <- upClient(cctx, mustLoadClient(t, cliConf), io.Discard, cliOut, newExecRunner(cliOut), openTunDevice, nil, false)
+		cliDone <- iface.UpClient(cctx, mustLoadClient(t, cliConf), io.Discard, cliOut, iface.NewExecRunner(cliOut), runner.OpenTunDevice, nil, false)
 	}()
 
 	// The netinfo line proves the client read the server-assigned record
@@ -3134,7 +3135,7 @@ func TestUpRealIPCommands(t *testing.T) {
 		}
 		cli = d
 		return d.hasAddr(cliIP, 32) && d.hasAddr6(cliIP6, 128) &&
-			d.MTU == defaultPacketMTU && d.hasFlag("UP") && d.hasFlag("LOWER_UP")
+			d.MTU == conf.DefaultPacketMTU && d.hasFlag("UP") && d.hasFlag("LOWER_UP")
 	})
 	if !cli.hasAddr(cliIP, 32) {
 		t.Errorf("client %s lacks %s/32: %+v", cliName, cliIP, cli.AddrInfo)
@@ -3144,8 +3145,8 @@ func TestUpRealIPCommands(t *testing.T) {
 	if !cli.hasAddr6(cliIP6, 128) {
 		t.Errorf("client %s lacks %s/128: %+v", cliName, cliIP6, cli.AddrInfo)
 	}
-	if cli.MTU != defaultPacketMTU {
-		t.Errorf("client %s mtu = %d, want %d", cliName, cli.MTU, defaultPacketMTU)
+	if cli.MTU != conf.DefaultPacketMTU {
+		t.Errorf("client %s mtu = %d, want %d", cliName, cli.MTU, conf.DefaultPacketMTU)
 	}
 	if !cli.hasFlag("UP") || !cli.hasFlag("LOWER_UP") {
 		t.Errorf("client %s not up: operstate=%s flags=%v", cliName, cli.Operstate, cli.Flags)
@@ -3190,7 +3191,7 @@ func TestUpRealIPCommands(t *testing.T) {
 
 	// End the client session; the deferred teardown (v6 route del, v6 addr del,
 	// v4 route del, v4 addr del, link down, device close — the undo walk
-	// derives each family from the address text) runs inside upClient before it
+	// derives each family from the address text) runs inside iface.UpClient before it
 	// returns. Closing the device removes both families outright, which is what
 	// the disappearance check below observes.
 	cliCancel()
@@ -3203,10 +3204,10 @@ func TestUpRealIPCommands(t *testing.T) {
 
 	// down on the destroyed interface: exactly the idempotent exit-0 path,
 	// twice (the idempotent down contract).
-	if err := runDown(cliConf, io.Discard, newExecRunner(io.Discard)); err != nil {
+	if err := runDown(cliConf, io.Discard, iface.NewExecRunner(io.Discard)); err != nil {
 		t.Errorf("down after teardown: %v, want exit 0", err)
 	}
-	if err := runDown(cliConf, io.Discard, newExecRunner(io.Discard)); err != nil {
+	if err := runDown(cliConf, io.Discard, iface.NewExecRunner(io.Discard)); err != nil {
 		t.Errorf("second down after teardown: %v, want exit 0", err)
 	}
 
@@ -3218,7 +3219,7 @@ func TestUpRealIPCommands(t *testing.T) {
 	if _, err := rootAddrShow(t, srvName); err == nil {
 		t.Errorf("server interface %s still exists after teardown", srvName)
 	}
-	if err := runDown(srvConf, io.Discard, newExecRunner(io.Discard)); err != nil {
+	if err := runDown(srvConf, io.Discard, iface.NewExecRunner(io.Discard)); err != nil {
 		t.Errorf("down after server teardown: %v, want exit 0", err)
 	}
 
@@ -3245,18 +3246,18 @@ func TestUpRealIPCommands(t *testing.T) {
 
 // mustLoadConf* are the root test's conf loaders; a parse failure is fatal
 // with the loader's file:line message.
-func mustLoadServer(t *testing.T, path string) *serverConf {
+func mustLoadServer(t *testing.T, path string) *conf.Server {
 	t.Helper()
-	sc, err := LoadServerConf(path)
+	sc, err := conf.LoadServerConf(path)
 	if err != nil {
 		t.Fatalf("load server conf: %v", err)
 	}
 	return sc
 }
 
-func mustLoadClient(t *testing.T, path string) *clientConf {
+func mustLoadClient(t *testing.T, path string) *conf.Client {
 	t.Helper()
-	cc, err := LoadClientConf(path)
+	cc, err := conf.LoadClientConf(path)
 	if err != nil {
 		t.Fatalf("load client conf: %v", err)
 	}
@@ -3375,7 +3376,7 @@ func TestUpRootGapCoverageAndSelection(t *testing.T) {
 	srvOut := &safeBuffer{}
 	srvDone := make(chan error, 1)
 	go func() {
-		srvDone <- upServer(dctx, strings.NewReader(""), mustLoadServer(t, srvConf), io.Discard, srvOut, newExecRunner(srvOut), openTunDevice, false)
+		srvDone <- iface.UpServer(dctx, strings.NewReader(""), mustLoadServer(t, srvConf), io.Discard, srvOut, iface.NewExecRunner(srvOut), runner.OpenTunDevice, false)
 	}()
 	waitFor(t, 5*time.Second, "the daemon serving line", func() bool {
 		return strings.Contains(srvOut.String(), "daemon serving on "+addr+" [tcp]")
@@ -3388,7 +3389,7 @@ func TestUpRootGapCoverageAndSelection(t *testing.T) {
 	var cliErr atomic.Value
 	cliEnded := make(chan struct{})
 	go func() {
-		err := upClient(cctx, mustLoadClient(t, cliConf), io.Discard, cliOut, newExecRunner(cliOut), openTunDevice, nil, false)
+		err := iface.UpClient(cctx, mustLoadClient(t, cliConf), io.Discard, cliOut, iface.NewExecRunner(cliOut), runner.OpenTunDevice, nil, false)
 		cliErr.Store(&err) // pointer: a nil error would panic in atomic.Value.Store
 		close(cliEnded)
 	}()
@@ -3448,7 +3449,7 @@ func TestUpRootGapCoverageAndSelection(t *testing.T) {
 			sawDenied = true
 			if bh, bhErr := rootIP(t, "-4", "route", "show", "type", "blackhole"); bhErr == nil &&
 				strings.Contains(bh, "0.0.0.0/1") && strings.Contains(bh, "128.0.0.0/1") &&
-				strings.Contains(bh, "metric "+gapDenyMetric) {
+				strings.Contains(bh, "metric "+iface.GapDenyMetric) {
 				break
 			}
 		}
@@ -3458,7 +3459,7 @@ func TestUpRootGapCoverageAndSelection(t *testing.T) {
 		t.Fatalf("after the session died, route get 8.8.8.8 kept resolving through the dead tunnel (cleartext leak):\n%s", cliOut.String())
 	}
 	bh, bhErr := rootIP(t, "-4", "route", "show", "type", "blackhole")
-	if bhErr != nil || !strings.Contains(bh, "0.0.0.0/1") || !strings.Contains(bh, "128.0.0.0/1") || !strings.Contains(bh, "metric "+gapDenyMetric) {
+	if bhErr != nil || !strings.Contains(bh, "0.0.0.0/1") || !strings.Contains(bh, "128.0.0.0/1") || !strings.Contains(bh, "metric "+iface.GapDenyMetric) {
 		t.Fatalf("retained deny coverage missing in the gap: ip route show type blackhole: %v out=%q\nclient log:\n%s", bhErr, bh, cliOut.String())
 	}
 	// The transport endpoint stays reachable through the gap — its exception
@@ -3480,8 +3481,8 @@ func TestUpRootGapCoverageAndSelection(t *testing.T) {
 		(strings.Contains(leftover, "0.0.0.0/1") || strings.Contains(leftover, "128.0.0.0/1")) {
 		t.Errorf("blackhole coverage survived the loop end:\n%s", leftover)
 	}
-	if leftover, err := rootIP(t, "-4", "route", "show"); err == nil && strings.Contains(leftover, "metric "+gapDenyMetric) {
-		t.Errorf("metric-%s coverage survived the loop end:\n%s", gapDenyMetric, leftover)
+	if leftover, err := rootIP(t, "-4", "route", "show"); err == nil && strings.Contains(leftover, "metric "+iface.GapDenyMetric) {
+		t.Errorf("metric-%s coverage survived the loop end:\n%s", iface.GapDenyMetric, leftover)
 	}
 	if _, err := rootAddrShow(t, cliName); err == nil {
 		t.Errorf("client interface %s survived the loop end", cliName)
@@ -3542,7 +3543,7 @@ func TestUpRootKill9DownUpConverges(t *testing.T) {
 	srvOut := &safeBuffer{}
 	srvDone := make(chan error, 1)
 	go func() {
-		srvDone <- upServer(dctx, strings.NewReader(""), mustLoadServer(t, srvConf), io.Discard, srvOut, newExecRunner(srvOut), openTunDevice, false)
+		srvDone <- iface.UpServer(dctx, strings.NewReader(""), mustLoadServer(t, srvConf), io.Discard, srvOut, iface.NewExecRunner(srvOut), runner.OpenTunDevice, false)
 	}()
 	waitFor(t, 5*time.Second, "the daemon serving line", func() bool {
 		return strings.Contains(srvOut.String(), "daemon serving on "+addr+" [tcp]")
@@ -3583,7 +3584,7 @@ func TestUpRootKill9DownUpConverges(t *testing.T) {
 	// the endpoint address and the gap metric, not by prefix syntax.
 	pinHeld := func(routes string) bool {
 		for _, line := range strings.Split(routes, "\n") {
-			if strings.Contains(line, host) && strings.Contains(line, "metric "+gapDenyMetric) {
+			if strings.Contains(line, host) && strings.Contains(line, "metric "+iface.GapDenyMetric) {
 				return true
 			}
 		}
@@ -3670,7 +3671,7 @@ func TestDownCleanupExactCommandOrder(t *testing.T) {
 	sk := makeTestServerKey(t, dir)
 	confPath := writeReconnectClientConf(t, dir, "127.0.0.1:23501", alice.seedPath, sk.pubPath)
 
-	rec := newRecorderRunner(io.Discard)
+	rec := iface.NewRecorderRunner(io.Discard)
 	if err := runDown(confPath, io.Discard, rec); err != nil {
 		t.Fatalf("down exit: %v", err)
 	}
@@ -3698,7 +3699,7 @@ func TestDownCleanupBenignWhenAbsent(t *testing.T) {
 	sk := makeTestServerKey(t, dir)
 	confPath := writeReconnectClientConf(t, dir, "127.0.0.1:23502", alice.seedPath, sk.pubPath)
 
-	rec := newRecorderRunner(io.Discard)
+	rec := iface.NewRecorderRunner(io.Discard)
 	gone := errors.New("netconf: ip exit=1: RTNETLINK answers: No such process")
 	for step := 1; step <= 4; step++ {
 		rec.QueueErr(step, gone)
@@ -3726,7 +3727,7 @@ func TestDownCleanupRealFailureVisible(t *testing.T) {
 	sk := makeTestServerKey(t, dir)
 	confPath := writeReconnectClientConf(t, dir, "127.0.0.1:23503", alice.seedPath, sk.pubPath)
 
-	rec := newRecorderRunner(io.Discard)
+	rec := iface.NewRecorderRunner(io.Discard)
 	permErr := errors.New("netconf: ip exit=2: RTNETLINK answers: Operation not permitted")
 	// Step 2 is the metric-9100 exception delete; the rest succeed.
 	rec.QueueErr(2, permErr)
@@ -3773,7 +3774,7 @@ func installIPShim(t *testing.T, dir, body string) {
 // The daemon is torn down before returning. egressBody is the `ip route get`
 // shim output (it pins the egress device the guard writes the /32 to). sk is the
 // SAME server key the conf pins via [Server].ServerKey, so the handshake confirms.
-func runClientWithEgressProbe(t *testing.T, cc *clientConf, addr string, alice testIdentity, sk testServerKey, egressBody string) []string {
+func runClientWithEgressProbe(t *testing.T, cc *conf.Client, addr string, alice testIdentity, sk testServerKey, egressBody string) []string {
 	t.Helper()
 	dir := t.TempDir()
 	installIPShim(t, dir, egressBody)
@@ -3785,7 +3786,7 @@ func runClientWithEgressProbe(t *testing.T, cc *clientConf, addr string, alice t
 	writeTunClients(t, clients, []testIdentity{alice}, []string{"10.77.0.2"})
 	daemonDone := startPacketDaemon(t, daemonCtx, addr, clients, []string{"--server-key-file", sk.seedPath}, &safeBuffer{})
 
-	rec := newRecorderRunner(io.Discard)
+	rec := iface.NewRecorderRunner(io.Discard)
 	op := &tunOpener{dev: openTunFake(t, "cli0")}
 	done, cancel := runUpClientAsync(daemonCtx, cc, &safeBuffer{}, rec, op)
 	waitFor(t, 5*time.Second, "the full apply plan", func() bool { return rec.ApplyCount() >= 3 })
@@ -3815,7 +3816,7 @@ func TestFallbackPrefixIsMasked(t *testing.T) {
 	// the AllowedIPs fallback uses. (The flag path sends prefix=0 -> a /32 host
 	// route, which masking leaves unchanged, so only the conf path can show the
 	// masked network.)
-	sc, err := LoadServerConf(sWriteServerConf(t, dir, addr, clients, sk.seedPath))
+	sc, err := conf.LoadServerConf(sWriteServerConf(t, dir, addr, clients, sk.seedPath))
 	if err != nil {
 		t.Fatalf("load server conf: %v", err)
 	}
@@ -3823,12 +3824,12 @@ func TestFallbackPrefixIsMasked(t *testing.T) {
 
 	// AllowedIPs unset -> fallback = tun_ip/prefix masked = 10.77.0.0/24, not the
 	// assigned host 10.77.0.2/24 (which `ip route add` rejects).
-	cc, err := LoadClientConf(writeUpClientConf(t, dir, addr, alice.seedPath, sk.pubPath))
+	cc, err := conf.LoadClientConf(writeUpClientConf(t, dir, addr, alice.seedPath, sk.pubPath))
 	if err != nil {
 		t.Fatalf("load client conf: %v", err)
 	}
 	installIPShim(t, dir, `echo "127.0.0.1 dev eth-test scope link src 127.0.0.1"`)
-	rec := newRecorderRunner(io.Discard)
+	rec := iface.NewRecorderRunner(io.Discard)
 	op := &tunOpener{dev: openTunFake(t, "cli0")}
 	done, cancel := runUpClientAsync(daemonCtx, cc, &safeBuffer{}, rec, op)
 	waitFor(t, 5*time.Second, "the fallback apply plan", func() bool { return rec.ApplyCount() >= 3 })
@@ -3861,7 +3862,7 @@ func TestGuardPinsBeforeSplitDefault(t *testing.T) {
 	// IPv4 address without naming 0.0.0.0/0. 127.0.0.1 (the endpoint) falls in
 	// 0.0.0.0/1, so the guard must pin the endpoint /32 AHEAD of that route and
 	// never emit a literal default.
-	cc, err := LoadClientConf(writeUpClientConf(t, dir, addr, alice.seedPath, sk.pubPath,
+	cc, err := conf.LoadClientConf(writeUpClientConf(t, dir, addr, alice.seedPath, sk.pubPath,
 		"AllowedIPs = 0.0.0.0/1,128.0.0.0/1"))
 	if err != nil {
 		t.Fatalf("load client conf: %v", err)
@@ -3899,7 +3900,7 @@ func TestGuardPinsBeforeCarryingSupernet(t *testing.T) {
 	sk := makeTestServerKey(t, dir)
 	// No default anywhere, but 127.0.0.0/8 carries the endpoint 127.0.0.1, so the
 	// endpoint /32 must be pinned ahead of that route; 8.8.8.8/32 follows as-is.
-	cc, err := LoadClientConf(writeUpClientConf(t, dir, addr, alice.seedPath, sk.pubPath,
+	cc, err := conf.LoadClientConf(writeUpClientConf(t, dir, addr, alice.seedPath, sk.pubPath,
 		"AllowedIPs = 127.0.0.0/8,8.8.8.8/32"))
 	if err != nil {
 		t.Fatalf("load client conf: %v", err)
@@ -3931,7 +3932,7 @@ func TestNoGuardWhenEndpointNotCarried(t *testing.T) {
 	sk := makeTestServerKey(t, dir)
 	// The tunnel network does not contain the endpoint 127.0.0.1, so no guard:
 	// no egress probe, no endpoint /32, just the configured route.
-	cc, err := LoadClientConf(writeUpClientConf(t, dir, addr, alice.seedPath, sk.pubPath,
+	cc, err := conf.LoadClientConf(writeUpClientConf(t, dir, addr, alice.seedPath, sk.pubPath,
 		"AllowedIPs = 10.77.0.0/24"))
 	if err != nil {
 		t.Fatalf("load client conf: %v", err)
@@ -3983,7 +3984,7 @@ func TestGuardPinCarriesNextHop(t *testing.T) {
 	alice := makeTestIdentity(t, dir, "alice")
 	addr := reserveAddr(t, stateIdentityPortBase)
 	sk := makeTestServerKey(t, dir)
-	cc, err := LoadClientConf(writeUpClientConf(t, dir, addr, alice.seedPath, sk.pubPath,
+	cc, err := conf.LoadClientConf(writeUpClientConf(t, dir, addr, alice.seedPath, sk.pubPath,
 		"AllowedIPs = 127.0.0.0/8"))
 	if err != nil {
 		t.Fatalf("load client conf: %v", err)
@@ -4020,7 +4021,7 @@ func TestGuardPinsResolvedEndpointAddress(t *testing.T) {
 	}
 	// The daemon listens on addr (127.0.0.1:port); the client endpoint names
 	// it through the resolver.
-	cc, err := LoadClientConf(writeUpClientConf(t, dir, "localhost:"+port, alice.seedPath, sk.pubPath,
+	cc, err := conf.LoadClientConf(writeUpClientConf(t, dir, "localhost:"+port, alice.seedPath, sk.pubPath,
 		"AllowedIPs = 127.0.0.0/8"))
 	if err != nil {
 		t.Fatalf("load client conf: %v", err)
@@ -4122,7 +4123,7 @@ func TestGapDeniesRetainedAcrossSessionUndo(t *testing.T) {
 	defer daemonCancel()
 	daemonDone := startPacketDaemon(t, daemonCtx, addr, clients, []string{"--server-key-file", sk.seedPath}, &safeBuffer{})
 
-	cc, err := LoadClientConf(writeGapUpClientConf(t, dir, addr, alice.seedPath, sk.pubPath, "AllowedIPs = 0.0.0.0/0"))
+	cc, err := conf.LoadClientConf(writeGapUpClientConf(t, dir, addr, alice.seedPath, sk.pubPath, "AllowedIPs = 0.0.0.0/0"))
 	if err != nil {
 		t.Fatalf("load client conf: %v", err)
 	}
@@ -4135,7 +4136,7 @@ func TestGapDeniesRetainedAcrossSessionUndo(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = probeFile.Close() })
-	rec := newRecorderRunner(probeFile)
+	rec := iface.NewRecorderRunner(probeFile)
 	op := &tunOpener{dev: openTunFake(t, "cli0")}
 	done, cancel := runUpClientAsync(daemonCtx, cc, &safeBuffer{}, rec, op)
 	waitFor(t, 5*time.Second, "session plus retained coverage", func() bool {
@@ -4222,11 +4223,11 @@ func TestSelectionNotConfirmedFailsClosed(t *testing.T) {
 	defer daemonCancel()
 	daemonDone := startPacketDaemon(t, daemonCtx, addr, clients, []string{"--server-key-file", sk.seedPath}, &safeBuffer{})
 
-	cc, err := LoadClientConf(writeUpClientConf(t, dir, addr, alice.seedPath, sk.pubPath, "AllowedIPs = 0.0.0.0/0"))
+	cc, err := conf.LoadClientConf(writeUpClientConf(t, dir, addr, alice.seedPath, sk.pubPath, "AllowedIPs = 0.0.0.0/0"))
 	if err != nil {
 		t.Fatalf("load client conf: %v", err)
 	}
-	rec := newRecorderRunner(io.Discard)
+	rec := iface.NewRecorderRunner(io.Discard)
 	op := &tunOpener{dev: openTunFake(t, "cli0")}
 	done, cancel := runUpClientAsync(daemonCtx, cc, &safeBuffer{}, rec, op)
 	defer cancel()
@@ -4265,19 +4266,19 @@ func TestDefaultSelectionRetriesThenConfirms(t *testing.T) {
 	ctx := context.Background()
 
 	calls := 0
-	flimsy := func(context.Context, string) (egressRoute, error) {
+	flimsy := func(context.Context, string) (iface.EgressRoute, error) {
 		calls++
 		if calls <= 3 {
-			return egressRoute{Dev: "wlan0"}, nil
+			return iface.EgressRoute{Dev: "wlan0"}, nil
 		}
-		return egressRoute{Dev: "cli0"}, nil
+		return iface.EgressRoute{Dev: "cli0"}, nil
 	}
-	if err := verifyDefaultSelection(ctx, flimsy, "cli0", true, false); err != nil {
+	if err := iface.VerifyDefaultSelection(ctx, flimsy, "cli0", true, false); err != nil {
 		t.Errorf("selection that wins after retries must pass, got %v", err)
 	}
 
-	losing := func(context.Context, string) (egressRoute, error) { return egressRoute{Dev: "wlan0"}, nil }
-	err := verifyDefaultSelection(ctx, losing, "cli0", true, false)
+	losing := func(context.Context, string) (iface.EgressRoute, error) { return iface.EgressRoute{Dev: "wlan0"}, nil }
+	err := iface.VerifyDefaultSelection(ctx, losing, "cli0", true, false)
 	if err == nil || !strings.Contains(err.Error(), "not confirmed") || !strings.Contains(err.Error(), iface.SelectionProbe4Low) {
 		t.Errorf("persistently wrong selection must fail naming the probe, got %v", err)
 	}
@@ -4289,17 +4290,17 @@ func TestDefaultSelectionRetriesThenConfirms(t *testing.T) {
 		t.Log("first losing probe reported")
 	}
 
-	broken := func(_ context.Context, host string) (egressRoute, error) {
-		return egressRoute{}, fmt.Errorf("ip route get %s: Network is unreachable", host)
+	broken := func(_ context.Context, host string) (iface.EgressRoute, error) {
+		return iface.EgressRoute{}, fmt.Errorf("ip route get %s: Network is unreachable", host)
 	}
-	if err := verifyDefaultSelection(ctx, broken, "cli0", false, true); err == nil {
+	if err := iface.VerifyDefaultSelection(ctx, broken, "cli0", false, true); err == nil {
 		t.Error("resolver failure must not pass the selection check")
 	}
 
 	// A cancel mid-check is the operator signal winning, not a failure.
 	cctx, ccancel := context.WithCancel(ctx)
 	ccancel()
-	if err := verifyDefaultSelection(cctx, losing, "cli0", true, true); err != nil {
+	if err := iface.VerifyDefaultSelection(cctx, losing, "cli0", true, true); err != nil {
 		t.Errorf("cancelled selection check must end as the signal wins, got %v", err)
 	}
 }
@@ -4316,8 +4317,8 @@ func TestOpenDeviceRetriesExclusiveBusy(t *testing.T) {
 	iface.DeviceReopenDeadline, iface.DeviceReopenInterval = 2*time.Second, 5*time.Millisecond
 	defer func() { iface.DeviceReopenDeadline, iface.DeviceReopenInterval = savedDeadline, savedInterval }()
 
-	busyThenFree := func(calls *int) func(string) (tunDevice, error) {
-		return func(string) (tunDevice, error) {
+	busyThenFree := func(calls *int) func(string) (runner.TunDevice, error) {
+		return func(string) (runner.TunDevice, error) {
 			*calls++
 			if *calls <= 2 {
 				return nil, syscall.EBUSY
@@ -4326,7 +4327,7 @@ func TestOpenDeviceRetriesExclusiveBusy(t *testing.T) {
 		}
 	}
 	calls := 0
-	dev, err := openDevice(context.Background(), busyThenFree(&calls), "cli0", true)
+	dev, err := iface.OpenDevice(context.Background(), busyThenFree(&calls), "cli0", true)
 	if err != nil || dev == nil {
 		t.Errorf("reconnect re-open must ride out two EBUSY answers, got dev=%v err=%v", dev, err)
 	}
@@ -4335,7 +4336,7 @@ func TestOpenDeviceRetriesExclusiveBusy(t *testing.T) {
 	}
 
 	calls = 0
-	dev, err = openDevice(context.Background(), busyThenFree(&calls), "cli0", false)
+	dev, err = iface.OpenDevice(context.Background(), busyThenFree(&calls), "cli0", false)
 	if dev != nil || err == nil {
 		t.Errorf("single-attempt path must neither retry nor pretend success: dev=%v err=%v", dev, err)
 	}
@@ -4345,8 +4346,8 @@ func TestOpenDeviceRetriesExclusiveBusy(t *testing.T) {
 
 	permErr := errors.New("no such device")
 	calls = 0
-	never := func(string) (tunDevice, error) { calls++; return nil, permErr }
-	if _, err := openDevice(context.Background(), never, "cli0", true); !errors.Is(err, permErr) {
+	never := func(string) (runner.TunDevice, error) { calls++; return nil, permErr }
+	if _, err := iface.OpenDevice(context.Background(), never, "cli0", true); !errors.Is(err, permErr) {
 		t.Errorf("a non-EBUSY failure must surface unchanged, got %v", err)
 	}
 	if calls != 1 {
@@ -4356,8 +4357,8 @@ func TestOpenDeviceRetriesExclusiveBusy(t *testing.T) {
 	// A genuine conflict (EBUSY for the whole window) reports the busy error
 	// rather than hanging or succeeding on a device it never got.
 	still := 0
-	conflict := func(string) (tunDevice, error) { still++; return nil, syscall.EBUSY }
-	if dev, err := openDevice(context.Background(), conflict, "cli0", true); dev != nil || !errors.Is(err, syscall.EBUSY) {
+	conflict := func(string) (runner.TunDevice, error) { still++; return nil, syscall.EBUSY }
+	if dev, err := iface.OpenDevice(context.Background(), conflict, "cli0", true); dev != nil || !errors.Is(err, syscall.EBUSY) {
 		t.Errorf("an exhausted EBUSY window must report EBUSY, got dev=%v err=%v", dev, err)
 	}
 }
@@ -4379,7 +4380,7 @@ func TestGapGuardDryRunPreview(t *testing.T) {
 	sk := makeTestServerKey(t, dir)
 	daemonDone := startPacketDaemon(t, daemonCtx, addr, clients, []string{"--server-key-file", sk.seedPath}, &safeBuffer{})
 
-	cc, err := LoadClientConf(writeGapUpClientConf(t, dir, addr, alice.seedPath, sk.pubPath, "AllowedIPs = 0.0.0.0/0"))
+	cc, err := conf.LoadClientConf(writeGapUpClientConf(t, dir, addr, alice.seedPath, sk.pubPath, "AllowedIPs = 0.0.0.0/0"))
 	if err != nil {
 		t.Fatalf("load client conf: %v", err)
 	}
@@ -4387,7 +4388,7 @@ func TestGapGuardDryRunPreview(t *testing.T) {
 	op := &tunOpener{dev: openTunFake(t, "cli0")}
 	cctx, cancel := context.WithTimeout(daemonCtx, 10*time.Second)
 	defer cancel()
-	if err := upClient(cctx, cc, stdout, &safeBuffer{}, newDryRunRunner(stdout), op.open, nil, true); err != nil {
+	if err := iface.UpClient(cctx, cc, stdout, &safeBuffer{}, iface.NewDryRunRunner(stdout), op.open, nil, true); err != nil {
 		t.Fatalf("dry-run exit: %v", err)
 	}
 	if got := op.opens.Load(); got != 0 {
@@ -4420,7 +4421,7 @@ func TestGapGuardDryRunPreview(t *testing.T) {
 // stopIOCloseErrTun models the real device shape: StopIO is a clean no-error
 // wake of packet I/O (the destroy is deferred to the session teardown), while
 // the final Close — the destroy — fails. The fake must not implement
-// ioStoppable at all, or ioStopCloser would return StopIO's nil and the
+// runner.IoStoppable at all, or runner.IoStopCloser would return StopIO's nil and the
 // Close path below would never be exercised.
 type stopIOCloseErrTun struct {
 	*fakeTun
@@ -4433,7 +4434,7 @@ func (x *stopIOCloseErrTun) Close() error { return x.closeErr }
 
 // TestUpClientTeardownFailureExitsNonZero pins the exit-status rule for a
 // successful session whose teardown fails: the tun-close error must reach
-// the exit status (stageLocal, non-zero), never logged-and-ignored.
+// the exit status (runner.StageLocal, non-zero), never logged-and-ignored.
 //
 // Production mutation this test catches: drop the two teardown-failure
 // branches in the deferred teardown — the session exits 0 and this
@@ -4452,7 +4453,7 @@ func TestUpClientTeardownFailureExitsNonZero(t *testing.T) {
 	exitClassServer(t, ctx, addr, clients, sk, endCmd)
 
 	confPath := writeUpClientConf(t, dir, addr, alice.seedPath, sk.pubPath, "AllowedIPs = 10.77.0.0/24")
-	cc, err := LoadClientConf(confPath)
+	cc, err := conf.LoadClientConf(confPath)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -4461,7 +4462,7 @@ func TestUpClientTeardownFailureExitsNonZero(t *testing.T) {
 	xdev := &stopIOCloseErrTun{fakeTun: newFakeTun("cli0"), closeErr: sentinel}
 	stderr := &safeBuffer{}
 	op := &tunOpener{dev: xdev}
-	done, clientCancel := runUpClientAsync(ctx, cc, stderr, newRecorderRunner(io.Discard), op)
+	done, clientCancel := runUpClientAsync(ctx, cc, stderr, iface.NewRecorderRunner(io.Discard), op)
 	defer clientCancel()
 	waitFor(t, 5*time.Second, "netinfo (session established)", func() bool {
 		return strings.Contains(stderr.String(), "netinfo client=alice")
@@ -4481,12 +4482,12 @@ func TestUpClientTeardownFailureExitsNonZero(t *testing.T) {
 }
 
 // TestUpClientDeviceCloseErrorExitsNonZeroThroughJoinedEnd pins the packet
-// layer's joined end through clientSessionEnd: a device without StopIO whose
+// layer's joined end through runner.ClientSessionEnd: a device without StopIO whose
 // Close fails produces a non-nil joined end, and the classifier exits
 // non-zero — even with the cancellation the end produced racing in behind it.
 //
 // Production mutation this test catches: drop the device-close part of
-// closeResources (or swallow it in clientSessionEnd) — the joined end is
+// closeResources (or swallow it in runner.ClientSessionEnd) — the joined end is
 // nil and this assertion fails.
 func TestUpClientDeviceCloseErrorExitsNonZeroThroughJoinedEnd(t *testing.T) {
 	dir := t.TempDir()
@@ -4502,7 +4503,7 @@ func TestUpClientDeviceCloseErrorExitsNonZeroThroughJoinedEnd(t *testing.T) {
 	exitClassServer(t, ctx, addr, clients, sk, endCmd)
 
 	confPath := writeUpClientConf(t, dir, addr, alice.seedPath, sk.pubPath, "AllowedIPs = 10.77.0.0/24")
-	cc, err := LoadClientConf(confPath)
+	cc, err := conf.LoadClientConf(confPath)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -4512,7 +4513,7 @@ func TestUpClientDeviceCloseErrorExitsNonZeroThroughJoinedEnd(t *testing.T) {
 	xdev.closeErr = sentinel
 	op := &tunOpener{dev: xdev}
 	stderr := &safeBuffer{}
-	done, clientCancel := runUpClientAsync(ctx, cc, stderr, newRecorderRunner(io.Discard), op)
+	done, clientCancel := runUpClientAsync(ctx, cc, stderr, iface.NewRecorderRunner(io.Discard), op)
 	defer clientCancel()
 	waitFor(t, 5*time.Second, "netinfo (session established)", func() bool {
 		return strings.Contains(stderr.String(), "netinfo client=alice")
@@ -4537,7 +4538,7 @@ var (
 // passes through the recorder unchanged. The real session flow only invokes
 // it through the apply seam, so nothing here executes a command.
 type pinESRCHRunner struct {
-	inner *recorderRunner
+	inner *iface.RecorderRunner
 }
 
 func (r *pinESRCHRunner) Apply(argv []string) error {
@@ -4567,8 +4568,8 @@ func TestUndoStackPhysicalPinESRCHIsAchieved(t *testing.T) {
 
 	t.Run("ESRCH on the physical pin is benign", func(t *testing.T) {
 		var buf bytes.Buffer
-		rec := newRecorderRunner(&buf)
-		stack := newUndoStack(rec)
+		rec := iface.NewRecorderRunner(&buf)
+		stack := iface.NewUndoStack(rec)
 		stack.SetPhysicalEgress("ep0")
 		stack.Push(tunAddrDel)
 		stack.Push(tunRouteDel)
@@ -4586,8 +4587,8 @@ func TestUndoStackPhysicalPinESRCHIsAchieved(t *testing.T) {
 
 	t.Run("ESRCH on a live TUN route del stays a real failure", func(t *testing.T) {
 		var buf bytes.Buffer
-		rec := newRecorderRunner(&buf)
-		stack := newUndoStack(rec)
+		rec := iface.NewRecorderRunner(&buf)
+		stack := iface.NewUndoStack(rec)
 		stack.SetPhysicalEgress("ep0")
 		stack.Push(tunRouteDel)
 		// LIFO: tunRoute(0)
@@ -4600,8 +4601,8 @@ func TestUndoStackPhysicalPinESRCHIsAchieved(t *testing.T) {
 
 	t.Run("ESRCH on a live TUN addr del stays a real failure", func(t *testing.T) {
 		var buf bytes.Buffer
-		rec := newRecorderRunner(&buf)
-		stack := newUndoStack(rec)
+		rec := iface.NewRecorderRunner(&buf)
+		stack := iface.NewUndoStack(rec)
 		stack.SetPhysicalEgress("ep0")
 		stack.Push(tunAddrDel)
 		rec.QueueErr(0, errPhysicalPinGone)
@@ -4613,8 +4614,8 @@ func TestUndoStackPhysicalPinESRCHIsAchieved(t *testing.T) {
 
 	t.Run("EPERM on the physical pin stays a real failure", func(t *testing.T) {
 		var buf bytes.Buffer
-		rec := newRecorderRunner(&buf)
-		stack := newUndoStack(rec)
+		rec := iface.NewRecorderRunner(&buf)
+		stack := iface.NewUndoStack(rec)
 		stack.SetPhysicalEgress("ep0")
 		stack.Push(physicalPinDel)
 		rec.QueueErr(0, errEPerm)
@@ -4626,8 +4627,8 @@ func TestUndoStackPhysicalPinESRCHIsAchieved(t *testing.T) {
 
 	t.Run("no physical egress configured: ESRCH on the pin stays a failure", func(t *testing.T) {
 		var buf bytes.Buffer
-		rec := newRecorderRunner(&buf)
-		stack := newUndoStack(rec)
+		rec := iface.NewRecorderRunner(&buf)
+		stack := iface.NewUndoStack(rec)
 		stack.Push(physicalPinDel)
 		rec.QueueErr(0, errPhysicalPinGone)
 		failed, benign := stack.Undo()
@@ -4656,26 +4657,26 @@ func TestUpClientCleanEndWithPhysicalPinGone(t *testing.T) {
 	// AllowedIPs must carry the endpoint (127.0.0.1) so the per-session
 	// endpoint pin is emitted ahead of the routing entries.
 	confPath := writeUpClientConf(t, dir, addr, alice.seedPath, sk.pubPath, "AllowedIPs = 127.0.0.0/8")
-	cc, err := LoadClientConf(confPath)
+	cc, err := conf.LoadClientConf(confPath)
 	if err != nil {
 		t.Fatalf("load client conf: %v", err)
 	}
 
 	cmdLog := &bytes.Buffer{}
-	rec := newRecorderRunner(cmdLog)
+	rec := iface.NewRecorderRunner(cmdLog)
 	wrapped := &pinESRCHRunner{inner: rec}
 	stderr := &safeBuffer{}
 	// The egress is a fake: the recorder runs no real command, and the pin
 	// undo is the physical-egress route delete this test instruments.
-	fakeEgress := func(context.Context, string) (egressRoute, error) {
-		return egressRoute{Dev: "ep0", Via: "10.99.0.1"}, nil
+	fakeEgress := func(context.Context, string) (iface.EgressRoute, error) {
+		return iface.EgressRoute{Dev: "ep0", Via: "10.99.0.1"}, nil
 	}
 	op := &tunOpener{dev: openTunFake(t, "cli0")}
 	cctx, cancel := context.WithCancel(daemonCtx)
 	defer cancel()
 	done := make(chan error, 1)
 	go func() {
-		done <- upClient(cctx, cc, io.Discard, stderr, wrapped, op.open, fakeEgress, false)
+		done <- iface.UpClient(cctx, cc, io.Discard, stderr, wrapped, op.open, fakeEgress, false)
 	}()
 	waitFor(t, 5*time.Second, "the netinfo log line", func() bool {
 		return strings.Contains(stderr.String(), "netinfo client=alice")

@@ -8,6 +8,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/deagy/burrow/internal/conf"
+	"github.com/deagy/burrow/internal/iface"
+	"github.com/deagy/burrow/internal/runner"
 	"io"
 	"net"
 	"os"
@@ -36,8 +39,8 @@ import (
 func statusSocketPath(t *testing.T, name string) string {
 	t.Helper()
 	p := filepath.Join(t.TempDir(), name)
-	if len(p) > statusSocketPathMax {
-		t.Fatalf("test socket path %q is %d bytes, over the %d-byte sun_path limit", p, len(p), statusSocketPathMax)
+	if len(p) > runner.StatusSocketPathMax {
+		t.Fatalf("test socket path %q is %d bytes, over the %d-byte sun_path limit", p, len(p), runner.StatusSocketPathMax)
 	}
 	return p
 }
@@ -76,9 +79,9 @@ func dialStatusDocument(t *testing.T, path string) []byte {
 }
 
 // parseStatusDocument decodes a status document, failing the test on any error.
-func parseStatusDocument(t *testing.T, body []byte) statusSnapshot {
+func parseStatusDocument(t *testing.T, body []byte) runner.StatusSnapshot {
 	t.Helper()
-	var snap statusSnapshot
+	var snap runner.StatusSnapshot
 	if err := json.Unmarshal(body, &snap); err != nil {
 		t.Fatalf("decode status document %q: %v", body, err)
 	}
@@ -99,10 +102,10 @@ func sha256HexFile(t *testing.T, path string) string {
 
 // serveStatusForTest binds a status socket serving one fixed document and
 // returns its shutdown function.
-func serveStatusForTest(t *testing.T, path string, snapshot func() statusSnapshot) func() {
+func serveStatusForTest(t *testing.T, path string, snapshot func() runner.StatusSnapshot) func() {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
-	shutdown, err := serveStatusSocket(ctx, path, snapshot, nil)
+	shutdown, err := runner.ServeStatusSocket(ctx, path, snapshot, nil)
 	if err != nil {
 		t.Fatalf("serve status socket: %v", err)
 	}
@@ -116,10 +119,10 @@ func serveStatusForTest(t *testing.T, path string, snapshot func() statusSnapsho
 // cannedStatusSnapshot is the fixed document the CLI golden tests render: the
 // spec's example shape, with one packet row carrying counters and one legacy
 // v1 stdio row without them.
-func cannedStatusSnapshot() statusSnapshot {
+func cannedStatusSnapshot() runner.StatusSnapshot {
 	sent, recv, dropped := int64(120), int64(98), int64(2)
-	return statusSnapshot{
-		Version:       statusVersion,
+	return runner.StatusSnapshot{
+		Version:       runner.StatusVersion,
 		Fingerprint:   strings.Repeat("ab", 48),
 		Listening:     "127.0.0.1:20600",
 		Handshake:     "v2",
@@ -128,12 +131,12 @@ func cannedStatusSnapshot() statusSnapshot {
 		Clients:       2,
 		StartedAt:     "2026-11-18T12:00:00Z",
 		UptimeSeconds: 4567,
-		KeyRing: &statusKeyRing{
+		KeyRing: &runner.StatusKeyRing{
 			Path:    "/etc/burrow/clients.json",
 			Clients: 5,
 			SHA256:  strings.Repeat("cd", 32),
 		},
-		Sessions: []statusSession{
+		Sessions: []runner.StatusSession{
 			{
 				ID: "s3", Client: "alice", Remote: "203.0.113.7:52112", Plane: "packets",
 				Policy: "aesgcm", State: "active", Auth: "mlkem-1024",
@@ -176,8 +179,8 @@ func TestStatusSocketLifecycle(t *testing.T) {
 		if !bytes.HasSuffix(body, []byte("\n")) {
 			t.Errorf("response is not newline-terminated: %q", body)
 		}
-		if snap := parseStatusDocument(t, body); snap.Version != statusVersion {
-			t.Errorf("version = %d, want %d", snap.Version, statusVersion)
+		if snap := parseStatusDocument(t, body); snap.Version != runner.StatusVersion {
+			t.Errorf("version = %d, want %d", snap.Version, runner.StatusVersion)
 		}
 
 		// Concurrent readers each get one whole document.
@@ -213,13 +216,13 @@ func TestStatusSocketLifecycle(t *testing.T) {
 	t.Run("regular file refused and preserved", func(t *testing.T) {
 		sock := statusSocketPath(t, "stale.sock")
 		// A plain file at the status path (the shape a stray `touch` leaves) is
-		// NOT a stale socket: serveStatusSocket refuses it instead of
+		// NOT a stale socket: runner.ServeStatusSocket refuses it instead of
 		// deleting a file it did not create.
 		if err := os.WriteFile(sock, []byte("stale"), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := serveStatusSocket(context.Background(), sock, cannedStatusSnapshot, nil); err == nil {
-			t.Fatal("serveStatusSocket bound over a regular file (it must refuse)")
+		if _, err := runner.ServeStatusSocket(context.Background(), sock, cannedStatusSnapshot, nil); err == nil {
+			t.Fatal("runner.ServeStatusSocket bound over a regular file (it must refuse)")
 		} else if !strings.Contains(err.Error(), "not a socket") {
 			t.Errorf("err = %q, want a not-a-socket refusal", err)
 		}
@@ -237,7 +240,7 @@ func TestStatusSocketLifecycle(t *testing.T) {
 		// Close the listener but keep its file: the file is now stale, because
 		// nothing is accepting on it.
 		_ = ln.Close()
-		if _, err := serveStatusSocket(context.Background(), sock, cannedStatusSnapshot, nil); err != nil {
+		if _, err := runner.ServeStatusSocket(context.Background(), sock, cannedStatusSnapshot, nil); err != nil {
 			t.Fatalf("bind over a stale socket file: %v", err)
 		}
 	})
@@ -246,7 +249,7 @@ func TestStatusSocketLifecycle(t *testing.T) {
 		sock := statusSocketPath(t, "live.sock")
 		serveStatusForTest(t, sock, cannedStatusSnapshot)
 
-		_, err := serveStatusSocket(context.Background(), sock, cannedStatusSnapshot, nil)
+		_, err := runner.ServeStatusSocket(context.Background(), sock, cannedStatusSnapshot, nil)
 		if err == nil {
 			t.Fatal("a second daemon bound over a live status socket")
 		}
@@ -256,15 +259,15 @@ func TestStatusSocketLifecycle(t *testing.T) {
 	})
 
 	t.Run("path too long", func(t *testing.T) {
-		sock := filepath.Join(t.TempDir(), strings.Repeat("s", statusSocketPathMax))
-		if len(sock) <= statusSocketPathMax {
+		sock := filepath.Join(t.TempDir(), strings.Repeat("s", runner.StatusSocketPathMax))
+		if len(sock) <= runner.StatusSocketPathMax {
 			t.Fatalf("test path is only %d bytes", len(sock))
 		}
-		_, err := serveStatusSocket(context.Background(), sock, cannedStatusSnapshot, nil)
+		_, err := runner.ServeStatusSocket(context.Background(), sock, cannedStatusSnapshot, nil)
 		if err == nil {
 			t.Fatal("a path over sun_path bound without an error")
 		}
-		want := fmt.Sprintf("status socket path %q too long (%d bytes, max %d)", sock, len(sock), statusSocketPathMax)
+		want := fmt.Sprintf("status socket path %q too long (%d bytes, max %d)", sock, len(sock), runner.StatusSocketPathMax)
 		if err.Error() != want {
 			t.Errorf("err = %q, want %q", err, want)
 		}
@@ -276,7 +279,7 @@ func TestStatusSocketLifecycle(t *testing.T) {
 	t.Run("context cancellation removes the socket", func(t *testing.T) {
 		sock := statusSocketPath(t, "cancel.sock")
 		ctx, cancel := context.WithCancel(context.Background())
-		shutdown, err := serveStatusSocket(ctx, sock, cannedStatusSnapshot, nil)
+		shutdown, err := runner.ServeStatusSocket(ctx, sock, cannedStatusSnapshot, nil)
 		if err != nil {
 			t.Fatalf("bind: %v", err)
 		}
@@ -291,7 +294,7 @@ func TestStatusSocketLifecycle(t *testing.T) {
 		sock := statusSocketPath(t, "shutdown.sock")
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
-		shutdown, err := serveStatusSocket(ctx, sock, cannedStatusSnapshot, nil)
+		shutdown, err := runner.ServeStatusSocket(ctx, sock, cannedStatusSnapshot, nil)
 		if err != nil {
 			t.Fatalf("bind: %v", err)
 		}
@@ -329,7 +332,7 @@ func normalizeStatusDocument(raw []byte) string {
 // unregistered session left out, and the null keyring case.
 func TestStatusDocumentGolden(t *testing.T) {
 	now := time.Now()
-	r := &daemonRunner{
+	r := &runner.DaemonRunner{
 		Registry:  daemon.NewRegistry(64),
 		Policy:    "aesgcm",
 		StartedAt: now.Add(-time.Hour - 7*time.Minute),
@@ -365,7 +368,7 @@ func TestStatusDocumentGolden(t *testing.T) {
 	// Tracked but not (or no longer) in the registry: never a row.
 	r.TrackSession("gone", "stdio", nil, nil)
 
-	meta := statusMeta{
+	meta := runner.StatusMeta{
 		Listening:   "127.0.0.1:20601",
 		Fingerprint: strings.Repeat("ef", 48),
 		MaxClients:  64,
@@ -378,11 +381,11 @@ func TestStatusDocumentGolden(t *testing.T) {
 	alice := makeTestIdentity(t, dir, "alice")
 	bob := makeTestIdentity(t, dir, "bob")
 	writeClientsFile(t, clients, alice, bob)
-	ring, ringSHA, err := loadKeyRingHashed(clients)
+	ring, ringSHA, err := runner.LoadKeyRingHashed(clients)
 	if err != nil {
 		t.Fatalf("load key ring: %v", err)
 	}
-	r.KeyRing = newKeyRingHolder(ring, clients, ringSHA)
+	r.KeyRing = runner.NewKeyRingHolder(ring, clients, ringSHA)
 
 	raw, err := json.Marshal(r.BuildStatusSnapshot(meta))
 	if err != nil {
@@ -426,12 +429,12 @@ func TestStatusDocumentGolden(t *testing.T) {
 	}
 
 	t.Run("no ring reports a null keyring and empty sessions", func(t *testing.T) {
-		bare := &daemonRunner{
+		bare := &runner.DaemonRunner{
 			Registry:  daemon.NewRegistry(0),
 			Policy:    "plain",
 			StartedAt: now,
 		}
-		bareMeta := statusMeta{Listening: "127.0.0.1:20602", MaxClients: 0}
+		bareMeta := runner.StatusMeta{Listening: "127.0.0.1:20602", MaxClients: 0}
 		braw, err := json.Marshal(bare.BuildStatusSnapshot(bareMeta))
 		if err != nil {
 			t.Fatalf("encode snapshot: %v", err)
@@ -471,7 +474,7 @@ func TestStatusCommandGolden(t *testing.T) {
 
 	t.Run("table transcript without a key ring", func(t *testing.T) {
 		sock := statusSocketPath(t, "status.sock")
-		serveStatusForTest(t, sock, func() statusSnapshot {
+		serveStatusForTest(t, sock, func() runner.StatusSnapshot {
 			snap := cannedStatusSnapshot()
 			snap.KeyRing = nil
 			snap.Fingerprint = ""
@@ -506,7 +509,7 @@ func TestStatusCommandGolden(t *testing.T) {
 		if stdout.String() != string(served) {
 			t.Errorf("--json output is not verbatim:\n got %s\nwant %s", stdout.String(), served)
 		}
-		if parseStatusDocument(t, stdout.Bytes()).Version != statusVersion {
+		if parseStatusDocument(t, stdout.Bytes()).Version != runner.StatusVersion {
 			t.Error("--json output did not decode as the version 1 document")
 		}
 	})
@@ -571,7 +574,7 @@ func TestStatusCommandGolden(t *testing.T) {
 
 	t.Run("oversized body", func(t *testing.T) {
 		sock := statusSocketPath(t, "huge.sock")
-		bodyStatus(t, sock, strings.Repeat("x", statusResponseMax+1))
+		bodyStatus(t, sock, strings.Repeat("x", runner.StatusResponseMax+1))
 
 		var stdout, stderr bytes.Buffer
 		err := runContext(context.Background(), []string{"status", sock}, strings.NewReader(""), &stdout, &stderr)
@@ -594,7 +597,7 @@ func TestStatusCommandGolden(t *testing.T) {
 }
 
 // bodyStatus serves a fixed raw body on a Unix socket: one connection, the
-// body, then close. It bypasses serveStatusSocket so the CLI's decode and cap
+// body, then close. It bypasses runner.ServeStatusSocket so the CLI's decode and cap
 // paths can be driven with arbitrary bytes.
 func bodyStatus(t *testing.T, path, body string) {
 	t.Helper()
@@ -644,7 +647,7 @@ func TestStatusConfKey(t *testing.T) {
 
 	t.Run("parsed and captured", func(t *testing.T) {
 		path := writeConf(t, "s.conf", serverConfBody)
-		sc, err := LoadServerConf(path)
+		sc, err := conf.LoadServerConf(path)
 		if err != nil {
 			t.Fatalf("load: %v", err)
 		}
@@ -655,7 +658,7 @@ func TestStatusConfKey(t *testing.T) {
 
 	t.Run("absent means disabled", func(t *testing.T) {
 		path := writeConf(t, "s.conf", strings.Replace(serverConfBody, "StatusSocket = /run/burrow.sock\n", "", 1))
-		sc, err := LoadServerConf(path)
+		sc, err := conf.LoadServerConf(path)
 		if err != nil {
 			t.Fatalf("load: %v", err)
 		}
@@ -668,7 +671,7 @@ func TestStatusConfKey(t *testing.T) {
 		for _, value := range []string{"", "   "} {
 			body := strings.Replace(serverConfBody, "StatusSocket = /run/burrow.sock", "StatusSocket = "+value, 1)
 			path := writeConf(t, "s.conf", body)
-			_, err := LoadServerConf(path)
+			_, err := conf.LoadServerConf(path)
 			if err == nil {
 				t.Fatalf("empty value %q was accepted", value)
 			}
@@ -681,7 +684,7 @@ func TestStatusConfKey(t *testing.T) {
 
 	t.Run("client conf still rejects the Daemon section", func(t *testing.T) {
 		path := writeConf(t, "c.conf", "[Interface]\nTun = burrow0\n[Server]\nEndpoint = 127.0.0.1:20699\nClientID = alice\nIdentityFile = /k/alice.key\nServerKey = /k/server.pub\n[Daemon]\nStatusSocket = /run/burrow.sock\n")
-		_, err := LoadClientConf(path)
+		_, err := conf.LoadClientConf(path)
 		if err == nil || !strings.Contains(err.Error(), "client conf must not have a [Daemon] section") {
 			t.Fatalf("err = %v, want the client-must-not-have-Daemon error", err)
 		}
@@ -967,14 +970,14 @@ func TestStatusEndToEndPacketCounters(t *testing.T) {
 	}
 	defer func() { _ = c.Close() }()
 	// Consume the network-info record so the session is fully open.
-	if _, err := decodeNetinfo(c); err != nil {
+	if _, err := runner.DecodeNetinfo(c); err != nil {
 		t.Fatalf("read record: %v", err)
 	}
 
 	// Observation gate: the freshly-opened session reaches
 	// the document asynchronously, so poll until alice's packet row shows
 	// instead of reading one snapshot and hoping.
-	var snap statusSnapshot
+	var snap runner.StatusSnapshot
 	waitFor(t, 10*time.Second, "alice's packet row in the status document", func() bool {
 		snap = parseStatusDocument(t, dialStatusDocument(t, sock))
 		return len(snap.Sessions) == 1 && snap.Sessions[0].Client == "alice" &&
@@ -1068,7 +1071,7 @@ func TestCloseLinesCarryDuration(t *testing.T) {
 		if err != nil {
 			t.Fatalf("dial alice: %v", err)
 		}
-		if _, err := decodeNetinfo(c); err != nil {
+		if _, err := runner.DecodeNetinfo(c); err != nil {
 			t.Fatalf("read record: %v", err)
 		}
 		if err := c.Close(); err != nil {
@@ -1104,19 +1107,19 @@ func TestStatusConfPathSocket(t *testing.T) {
 		addr := reserveAddr(t, statusControlPortBase)
 		sock := statusSocketPath(t, "up.sock")
 		confPath := writeUpServerConf(t, dir, addr, clients, sk.seedPath, "StatusSocket = "+sock)
-		sc, err := LoadServerConf(confPath)
+		sc, err := conf.LoadServerConf(confPath)
 		if err != nil {
 			t.Fatalf("load server conf: %v", err)
 		}
 
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
-		rec := newRecorderRunner(io.Discard)
+		rec := iface.NewRecorderRunner(io.Discard)
 		op := &tunOpener{dev: newFakeTun("srv0")}
 		stderr := &safeBuffer{}
 		done := make(chan error, 1)
 		go func() {
-			done <- upServer(ctx, strings.NewReader(""), sc, io.Discard, stderr, rec, op.open, false)
+			done <- iface.UpServer(ctx, strings.NewReader(""), sc, io.Discard, stderr, rec, op.open, false)
 		}()
 		waitFor(t, 5*time.Second, "the serving line", func() bool {
 			return strings.Contains(stderr.String(), "daemon serving on "+addr)
@@ -1153,19 +1156,19 @@ func TestStatusConfPathSocket(t *testing.T) {
 		addr := reserveAddr(t, statusControlPortBase)
 		sock := statusSocketPath(t, "absent.sock")
 		confPath := writeUpServerConf(t, dir, addr, clients, sk.seedPath)
-		sc, err := LoadServerConf(confPath)
+		sc, err := conf.LoadServerConf(confPath)
 		if err != nil {
 			t.Fatalf("load server conf: %v", err)
 		}
 
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
-		rec := newRecorderRunner(io.Discard)
+		rec := iface.NewRecorderRunner(io.Discard)
 		op := &tunOpener{dev: newFakeTun("srv0")}
 		stderr := &safeBuffer{}
 		done := make(chan error, 1)
 		go func() {
-			done <- upServer(ctx, strings.NewReader(""), sc, io.Discard, stderr, rec, op.open, false)
+			done <- iface.UpServer(ctx, strings.NewReader(""), sc, io.Discard, stderr, rec, op.open, false)
 		}()
 		waitFor(t, 5*time.Second, "the serving line", func() bool {
 			return strings.Contains(stderr.String(), "daemon serving on "+addr)
@@ -1187,8 +1190,8 @@ func TestStatusConfPathSocket(t *testing.T) {
 
 		planOf := func(path string) string {
 			var stdout bytes.Buffer
-			if err := upServer(context.Background(), strings.NewReader(""), mustLoadServer(t, path),
-				&stdout, &safeBuffer{}, newRecorderRunner(io.Discard), (&tunOpener{dev: newFakeTun("srv0")}).open, true); err != nil {
+			if err := iface.UpServer(context.Background(), strings.NewReader(""), mustLoadServer(t, path),
+				&stdout, &safeBuffer{}, iface.NewRecorderRunner(io.Discard), (&tunOpener{dev: newFakeTun("srv0")}).open, true); err != nil {
 				t.Fatalf("dry-run %s: %v", path, err)
 			}
 			return stdout.String()
@@ -1239,9 +1242,9 @@ func TestStatusSocketRefusesNonSocket(t *testing.T) {
 		if err := os.WriteFile(sock, []byte("do not delete me"), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		_, err := serveStatusSocket(context.Background(), sock, cannedStatusSnapshot, nil)
-		if !errors.Is(err, ErrStatusSocketNotSocket) {
-			t.Fatalf("err = %v, want errors.Is(..., ErrStatusSocketNotSocket)", err)
+		_, err := runner.ServeStatusSocket(context.Background(), sock, cannedStatusSnapshot, nil)
+		if !errors.Is(err, runner.ErrStatusSocketNotSocket) {
+			t.Fatalf("err = %v, want errors.Is(..., runner.ErrStatusSocketNotSocket)", err)
 		}
 		b, rerr := os.ReadFile(sock)
 		if rerr != nil || string(b) != "do not delete me" {
@@ -1256,7 +1259,7 @@ func TestStatusSocketRefusesNonSocket(t *testing.T) {
 			t.Fatalf("listen: %v", err)
 		}
 		_ = ln.Close() // leaves a stale socket file with nothing accepting
-		shutdown, err := serveStatusSocket(context.Background(), sock, cannedStatusSnapshot, nil)
+		shutdown, err := runner.ServeStatusSocket(context.Background(), sock, cannedStatusSnapshot, nil)
 		if err != nil {
 			t.Fatalf("bind over a stale socket must still succeed: %v", err)
 		}
@@ -1268,10 +1271,10 @@ func TestStatusSocketRefusesNonSocket(t *testing.T) {
 // a version != 1 document is refused with the documented unreadable-document
 // wording. The --json form passes bytes verbatim (a script can still read
 // the bytes), so this only gates table mode. Mutation: remove the
-// snap.Version != statusVersion check in the RunE and this reddens.
+// snap.Version != runner.StatusVersion check in the RunE and this reddens.
 func TestStatusVersionMismatchRefusedTableMode(t *testing.T) {
 	sock := statusSocketPath(t, "status.sock")
-	serveStatusForTest(t, sock, func() statusSnapshot {
+	serveStatusForTest(t, sock, func() runner.StatusSnapshot {
 		snap := cannedStatusSnapshot()
 		snap.Version = 2
 		return snap
@@ -1295,7 +1298,7 @@ func TestStatusVersionMismatchRefusedTableMode(t *testing.T) {
 // pass through verbatim regardless of version (scripts handle the gate).
 func TestStatusVersionMismatchJSONVerbatim(t *testing.T) {
 	sock := statusSocketPath(t, "status.sock")
-	serveStatusForTest(t, sock, func() statusSnapshot {
+	serveStatusForTest(t, sock, func() runner.StatusSnapshot {
 		snap := cannedStatusSnapshot()
 		snap.Version = 9
 		return snap

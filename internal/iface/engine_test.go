@@ -49,7 +49,7 @@ func newTestGap(t *testing.T) (*gapGuard, *RecorderRunner) {
 	resolve := func(context.Context, string) (EgressRoute, error) {
 		return EgressRoute{Dev: "eth-test"}, nil
 	}
-	g := NewGapGuard(rec, resolve, false)
+	g := newGapGuard(rec, resolve, false)
 	g.show = func(_ context.Context, argv []string) (string, error) {
 		// The main-table default is a canned physical route: no real kernel.
 		joined := strings.Join(argv, " ")
@@ -234,7 +234,7 @@ func TestGapGuardBareHostArgument(t *testing.T) {
 	resolve := func(context.Context, string) (EgressRoute, error) {
 		return EgressRoute{Dev: "eth-test"}, nil
 	}
-	g := NewGapGuard(rec, resolve, false)
+	g := newGapGuard(rec, resolve, false)
 	var gotCall string
 	g.lookup = func(_ context.Context, host string) ([]net.IPAddr, error) {
 		gotCall = host
@@ -290,7 +290,7 @@ func TestGapRepinReplacesMissingAndStaleException(t *testing.T) {
 	resolve := func(context.Context, string) (EgressRoute, error) {
 		return EgressRoute{Dev: "new-eth", Via: "192.0.2.1"}, nil
 	}
-	g := NewGapGuard(rec, resolve, false)
+	g := newGapGuard(rec, resolve, false)
 	g.show = show
 	g.pinnedAddrs = addrs
 	g.pinned = map[string]bool{
@@ -322,7 +322,7 @@ func TestGapRepinNoOpWhenKernelHolds(t *testing.T) {
 	resolve := func(context.Context, string) (EgressRoute, error) {
 		return EgressRoute{Dev: "eth-test"}, nil
 	}
-	g := NewGapGuard(rec, resolve, false)
+	g := newGapGuard(rec, resolve, false)
 	g.show = func(_ context.Context, argv []string) (string, error) {
 		joined := strings.Join(argv, " ")
 		if strings.Contains(joined, "show table main default") {
@@ -348,7 +348,7 @@ func TestGapDialAddrLastKnownGood(t *testing.T) {
 	resolve := func(context.Context, string) (EgressRoute, error) {
 		return EgressRoute{Dev: "eth-test"}, nil
 	}
-	g := NewGapGuard(rec, resolve, false)
+	g := newGapGuard(rec, resolve, false)
 	if got := g.dialAddr("203.0.113.7:443"); got != "203.0.113.7:443" {
 		t.Errorf("no lastGood: dialAddr = %q, want the conf endpoint", got)
 	}
@@ -400,18 +400,18 @@ func TestParseMainDefaultTable(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := ParseMainDefault(tc.input)
+			got, err := parseMainDefault(tc.input)
 			if tc.wantErr {
 				if err == nil {
-					t.Errorf("ParseMainDefault(%q) = %+v, want an error", tc.input, got)
+					t.Errorf("parseMainDefault(%q) = %+v, want an error", tc.input, got)
 				}
 				return
 			}
 			if err != nil {
-				t.Fatalf("ParseMainDefault(%q): %v", tc.input, err)
+				t.Fatalf("parseMainDefault(%q): %v", tc.input, err)
 			}
 			if got != tc.want {
-				t.Errorf("ParseMainDefault(%q) = %+v, want %+v", tc.input, got, tc.want)
+				t.Errorf("parseMainDefault(%q) = %+v, want %+v", tc.input, got, tc.want)
 			}
 		})
 	}
@@ -522,7 +522,7 @@ func TestGapDialCompanionLine(t *testing.T) {
 // up_policy_table_pin_test.go), not by the resolver.
 //
 // Production mutation this test catches: drop the policyVia retention in
-// ParseEgressRoute — the owning-table pin installs without its gateway.
+// parseEgressRoute — the owning-table pin installs without its gateway.
 func TestDefaultEgressPolicyTableRetainsPolicyVia(t *testing.T) {
 	dir := t.TempDir()
 	shimPath := filepath.Join(dir, "ip")
@@ -540,9 +540,9 @@ esac
 	t.Setenv("PATH", path)
 	defer func() { _ = os.Setenv("PATH", savedPath) }()
 
-	r, err := DefaultEgress(context.Background(), "203.0.113.7")
+	r, err := defaultEgress(context.Background(), "203.0.113.7")
 	if err != nil {
-		t.Fatalf("DefaultEgress: %v", err)
+		t.Fatalf("defaultEgress: %v", err)
 	}
 	if r.Via != "" {
 		t.Errorf("via = %q, want dropped (policy table cannot be copied into main)", r.Via)
@@ -630,9 +630,9 @@ func TestInstallPolicyTablePin(t *testing.T) {
 				policyTableWarned = savedWarned
 			})
 
-			ok := InstallPolicyTablePin(rec, undo, tc.host, egress, errOut)
+			ok := installPolicyTablePin(rec, undo, tc.host, egress, errOut)
 			if !ok {
-				t.Fatalf("InstallPolicyTablePin returned false")
+				t.Fatalf("installPolicyTablePin returned false")
 			}
 
 			wantPrefix := tc.host + tc.bits
@@ -678,8 +678,8 @@ func TestInstallPolicyTablePinFailureWarns(t *testing.T) {
 	undo := NewUndoStack(rec)
 	errOut := &strings.Builder{}
 
-	if ok := InstallPolicyTablePin(rec, undo, "203.0.113.7", egress, errOut); ok {
-		t.Fatalf("InstallPolicyTablePin returned true on a failed apply")
+	if ok := installPolicyTablePin(rec, undo, "203.0.113.7", egress, errOut); ok {
+		t.Fatalf("installPolicyTablePin returned true on a failed apply")
 	}
 	if undo.Len() != 0 {
 		t.Errorf("undo entries = %d, want 0 (install failed)", undo.Len())
@@ -698,8 +698,8 @@ func TestInstallPolicyTablePinFailureWarns(t *testing.T) {
 	rec2 := NewRecorderRunner(&buf)
 	rec2.QueueErr(0, errors.New("table 100 not found"))
 	undo2 := NewUndoStack(rec2)
-	if ok := InstallPolicyTablePin(rec2, undo2, "203.0.113.7", egress, errOut); ok {
-		t.Fatalf("InstallPolicyTablePin (second) returned true on a failed apply")
+	if ok := installPolicyTablePin(rec2, undo2, "203.0.113.7", egress, errOut); ok {
+		t.Fatalf("installPolicyTablePin (second) returned true on a failed apply")
 	}
 	if got := policyTableWarnOut.(*strings.Builder).String(); strings.Count(got, "endpoint route served") != 1 {
 		t.Errorf("second failure warned again (%d lines), want deduplicated", strings.Count(got, "endpoint route served"))
@@ -712,10 +712,10 @@ func TestInstallPolicyTablePinFailureWarns(t *testing.T) {
 // table cannot), and keeps the table.
 //
 // Production mutation this test catches: drop the policyVia retention in
-// ParseEgressRoute — every install becomes un-installable and the rooted
+// parseEgressRoute — every install becomes un-installable and the rooted
 // gate goes red.
 func TestEgressPolicyTableRetainsPolicyVia(t *testing.T) {
-	r, err := ParseEgressRoute("203.0.113.7 via 192.0.2.1 dev ep0 table 100 metric 1024")
+	r, err := parseEgressRoute("203.0.113.7 via 192.0.2.1 dev ep0 table 100 metric 1024")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -732,7 +732,7 @@ func TestEgressPolicyTableRetainsPolicyVia(t *testing.T) {
 
 // TestEgressMainTableKeepsVia pins the non-policy-table shape is unchanged.
 func TestEgressMainTableKeepsVia(t *testing.T) {
-	r, err := ParseEgressRoute("203.0.113.7 via 192.0.2.1 dev ep0")
+	r, err := parseEgressRoute("203.0.113.7 via 192.0.2.1 dev ep0")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -823,9 +823,9 @@ func runRootPolicyTableScenario(t *testing.T) {
 
 	// The production resolver must report the policy-table selection.
 	ctx := context.Background()
-	egress, err := DefaultEgress(ctx, endpoint)
+	egress, err := defaultEgress(ctx, endpoint)
 	if err != nil {
-		t.Fatalf("DefaultEgress: %v", err)
+		t.Fatalf("defaultEgress: %v", err)
 	}
 	if egress.Table != table {
 		t.Fatalf("egress table = %q, want %q (the policy table must be active)", egress.Table, table)
@@ -847,8 +847,8 @@ func runRootPolicyTableScenario(t *testing.T) {
 	run := NewExecRunner(io.Discard)
 	undo := NewUndoStack(run)
 	var stderr strings.Builder
-	if !InstallPolicyTablePin(run, undo, endpoint, egress, &stderr) {
-		t.Fatalf("InstallPolicyTablePin returned false; stderr:\n%s", stderr.String())
+	if !installPolicyTablePin(run, undo, endpoint, egress, &stderr) {
+		t.Fatalf("installPolicyTablePin returned false; stderr:\n%s", stderr.String())
 	}
 	if line := stderr.String(); !strings.Contains(line, "pinned") || !strings.Contains(line, endpoint) {
 		t.Fatalf("installed line missing the pinned prefix:\n%s", line)
@@ -980,7 +980,7 @@ func runRootGapRepinScenario(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	g := NewGapGuard(NewExecRunner(discardWriter{}), DefaultEgress, false)
+	g := newGapGuard(NewExecRunner(discardWriter{}), defaultEgress, false)
 	if err := g.install(ctx, []netip.Prefix{netip.MustParsePrefix("0.0.0.0/0")}, endpoint+":443"); err != nil {
 		t.Fatalf("gap install: %v", err)
 	}
@@ -1180,7 +1180,7 @@ func runRootGapRetainedUndoScenario(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	g := NewGapGuard(NewExecRunner(discardWriter{}), DefaultEgress, false)
+	g := newGapGuard(NewExecRunner(discardWriter{}), defaultEgress, false)
 	if err := g.install(ctx, []netip.Prefix{netip.MustParsePrefix("0.0.0.0/0")}, endpoint+":443"); err != nil {
 		t.Fatalf("gap install: %v", err)
 	}
@@ -1247,7 +1247,7 @@ func runRootGapInstallAdoptsScenario(t *testing.T) {
 	// 1. install → the exception is exactly what the current default wants:
 	//    adopted (not replaced), undo pushed, route untouched.
 	var adoptBuf strings.Builder
-	g := NewGapGuard(NewExecRunner(discardWriter{}), DefaultEgress, false)
+	g := newGapGuard(NewExecRunner(discardWriter{}), defaultEgress, false)
 	g.SetStderr(&adoptBuf)
 	if err := g.install(ctx, []netip.Prefix{netip.MustParsePrefix("0.0.0.0/0")}, endpoint+":443"); err != nil {
 		t.Fatalf("gap install (adoption): %v", err)
@@ -1273,7 +1273,7 @@ func runRootGapInstallAdoptsScenario(t *testing.T) {
 	mustNetCmd(t, "route", "replace", endpoint+"/32", "via", "10.99.0.1", "dev", "ep0", "metric", "9100")
 	switchEgress(t)
 	var replaceBuf strings.Builder
-	g2 := NewGapGuard(NewExecRunner(discardWriter{}), DefaultEgress, false)
+	g2 := newGapGuard(NewExecRunner(discardWriter{}), defaultEgress, false)
 	g2.SetStderr(&replaceBuf)
 	if err := g2.install(ctx, []netip.Prefix{netip.MustParsePrefix("0.0.0.0/0")}, endpoint+":443"); err != nil {
 		t.Fatalf("gap install (stale): %v", err)

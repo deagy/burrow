@@ -68,7 +68,7 @@ const (
 	SelectionProbe4Low  = "1.1.1.1"
 	SelectionProbe4High = "200.0.0.1"
 	SelectionProbe6Low  = "2001:db8::1"
-	SelectionProbe6High = "fc00::1"
+	selectionProbe6High = "fc00::1"
 )
 
 // GapDenyMetric keeps the loop-retained deny coverage from colliding with the
@@ -112,7 +112,7 @@ const (
 // gone. A teardown whose every failure is of that class is a complete teardown.
 // The benign count is only named on the line when real failures are also being
 // reported, so a run with none stays byte-identical to the established format.
-func UndoTeardown(stderr io.Writer, walk *UndoStack, retErr *error) {
+func UndoTeardown(stderr io.Writer, walk *undoStack, retErr *error) {
 	failed, benign := walk.Undo()
 	if failed == 0 {
 		return
@@ -289,7 +289,7 @@ func DownTunName(path, mode string) (string, error) {
 // warnPolicyDowngrade prints the startup warning for an explicit otp/plain
 // conf policy. The conf format has no --experimental key: the warning is the
 // documented opt-in (see the policy tables in the conf documentation).
-func WarnPolicyDowngrade(policy string, explicit bool, w io.Writer) {
+func warnPolicyDowngrade(policy string, explicit bool, w io.Writer) {
 	if explicit && (policy == "otp" || policy == "plain") {
 		_, _ = fmt.Fprintf(w, "warning: conf policy %q is a downgrade from the default aesgcm; it authenticates nothing on its own\n", policy)
 	}
@@ -322,7 +322,7 @@ type EgressRoute struct {
 // first line that has a dev field. Minimal by design: an
 // output without a usable dev field is an error, and the up flow aborts
 // before any mutation.
-func ParseEgressRoute(out string) (EgressRoute, error) {
+func parseEgressRoute(out string) (EgressRoute, error) {
 	for _, line := range strings.Split(out, "\n") {
 		fields := strings.Fields(line)
 		r := EgressRoute{}
@@ -367,7 +367,7 @@ func ParseEgressRoute(out string) (EgressRoute, error) {
 // command output) and parses the egress device and next hop out of it. The
 // route-get command itself is applied and logged through the runner by the
 // flows, so the operator sees one netconf line for the probe.
-func DefaultEgress(ctx context.Context, host string) (EgressRoute, error) {
+func defaultEgress(ctx context.Context, host string) (EgressRoute, error) {
 	var r EgressRoute
 	path, err := exec.LookPath("ip")
 	if err != nil {
@@ -377,13 +377,13 @@ func DefaultEgress(ctx context.Context, host string) (EgressRoute, error) {
 	defer cancel()
 	c := exec.CommandContext(cctx, path, "-o", "route", "get", host)
 	c.Env = os.Environ()
-	var out CombinedBuffer
+	var out combinedBuffer
 	c.Stdout = &out
 	c.Stderr = &out
 	if err := c.Run(); err != nil {
 		return r, fmt.Errorf("up: egress lookup for %s failed: ip route get: %w", host, err)
 	}
-	r, perr := ParseEgressRoute(string(out.bytes()))
+	r, perr := parseEgressRoute(string(out.bytes()))
 	if perr != nil {
 		return EgressRoute{}, fmt.Errorf("up: egress lookup for %s: %w", host, perr)
 	}
@@ -399,7 +399,7 @@ var policyTableWarned = map[string]bool{}
 // was dropped because the endpoint route is served by a policy table the
 // guard cannot copy into the main table. The kernel genuinely rejects a
 // foreign next hop: the drop itself is kept, only the visibility is new.
-func WarnPolicyTableDrop(host string, r EgressRoute) {
+func warnPolicyTableDrop(host string, r EgressRoute) {
 	if r.Table == "" || r.Table == "main" || r.Dev == "" {
 		return
 	}
@@ -455,14 +455,14 @@ func policyTablePinCmd(host, dev, via, table string) (apply, undo []string) {
 // through the same walk as every other route) and one installed line is
 // emitted, keeping the operator signal without touching the pinned warning.
 // On any failure the caller falls back to the on-link pin and the warning.
-func InstallPolicyTablePin(run NetconfRunner, undo *UndoStack, host string, r EgressRoute, stderr io.Writer) bool {
+func installPolicyTablePin(run NetconfRunner, undo *undoStack, host string, r EgressRoute, stderr io.Writer) bool {
 	if r.Table == "" || r.Table == "main" || r.Dev == "" || r.PolicyVia == "" {
 		return false
 	}
 	apply, undoCmd := policyTablePinCmd(host, r.Dev, r.PolicyVia, r.Table)
 	if err := run.Apply(apply); err != nil {
 		// The refuse/failure case: keep the fallback's visibility.
-		WarnPolicyTableDrop(host, r)
+		warnPolicyTableDrop(host, r)
 		return false
 	}
 	if undo != nil {
@@ -531,7 +531,7 @@ type netcmd struct {
 // order is the route dels (LIFO), then addr del, then ip link set down last
 // (the wg-quick delete idiom), so the link-down command is
 // run by the teardown itself, after the undo walk, not inside it.
-func applyPlan(run NetconfRunner, undo *UndoStack, plan []netcmd) error {
+func applyPlan(run NetconfRunner, undo *undoStack, plan []netcmd) error {
 	for _, c := range plan {
 		if err := run.Apply(c.apply); err != nil {
 			return fmt.Errorf("up: %s: %w", ShlexJoin(c.apply), err)
@@ -598,11 +598,11 @@ func printDryRunPlan(w io.Writer, plan []netcmd) {
 	}
 }
 
-// EgressResolver looks up the pre-session egress route (device plus, for an
+// egressResolver looks up the pre-session egress route (device plus, for an
 // off-link target, next hop) for the default-route guard. A resolver error is
 // fatal before the device opens: applying a default-route guard without
 // knowing the egress would lock the operator out.
-type EgressResolver func(ctx context.Context, host string) (EgressRoute, error)
+type egressResolver func(ctx context.Context, host string) (EgressRoute, error)
 
 // verifyDefaultSelection confirms after the plan applied that the tunnel
 // actually won the default: `ip route get` must name the tunnel device for one
@@ -611,13 +611,13 @@ type EgressResolver func(ctx context.Context, host string) (EgressRoute, error)
 // differently than the plan named) is reported honestly — the caller aborts
 // the session, tears everything back down, and exits non-zero rather than
 // leaving the operator on a half-applied tunnel that silently carries nothing.
-func VerifyDefaultSelection(ctx context.Context, resolve EgressResolver, dev string, want4, want6 bool) error {
+func VerifyDefaultSelection(ctx context.Context, resolve egressResolver, dev string, want4, want6 bool) error {
 	probes := make([]string, 0, 4)
 	if want4 {
 		probes = append(probes, SelectionProbe4Low, SelectionProbe4High)
 	}
 	if want6 {
-		probes = append(probes, SelectionProbe6Low, SelectionProbe6High)
+		probes = append(probes, SelectionProbe6Low, selectionProbe6High)
 	}
 	deadline := time.Now().Add(SelectionVerifyDeadline)
 	last := "no probe ran"
@@ -667,14 +667,14 @@ func VerifyDefaultSelection(ctx context.Context, resolve EgressResolver, dev str
 // prohibit answers every lookup with an ICMP administratively-prohibited.
 type gapGuard struct {
 	run     NetconfRunner
-	resolve EgressResolver
+	resolve egressResolver
 	lookup  func(context.Context, string) ([]net.IPAddr, error)
 	// show runs a read-only iproute2 command and returns its stdout. It is the
 	// kernel-truth seam the pre-redial re-pin reads: the runner's apply exposes
 	// no output, and inside the gap `ip route get` is answered by the guard's
 	// own blackhole, so the tables have to be read directly.
 	show   func(context.Context, []string) (string, error)
-	stack  *UndoStack
+	stack  *undoStack
 	dryRun bool
 
 	covered []netip.Prefix // deny coverage installed so far, halves expanded
@@ -699,7 +699,7 @@ type gapGuard struct {
 	warn func(format string, args ...any)
 }
 
-func NewGapGuard(run NetconfRunner, resolve EgressResolver, dryRun bool) *gapGuard {
+func newGapGuard(run NetconfRunner, resolve egressResolver, dryRun bool) *gapGuard {
 	g := &gapGuard{
 		run:     run,
 		resolve: resolve,
@@ -908,7 +908,7 @@ func defaultRouteShow(ctx context.Context, argv []string) (string, error) {
 	defer cancel()
 	c := exec.CommandContext(cctx, path, argv[1:]...)
 	c.Env = os.Environ()
-	var out CombinedBuffer
+	var out combinedBuffer
 	c.Stdout = &out
 	c.Stderr = &out
 	if err := c.Run(); err != nil {
@@ -922,7 +922,7 @@ func defaultRouteShow(ctx context.Context, argv []string) (string, error) {
 // Inside the gap this is the only way to ask the question — `ip route get` is
 // answered by the guard's own metric-9100 blackhole, which is exactly what
 // makes the endpoint look unreachable.
-func ParseMainDefault(out string) (EgressRoute, error) {
+func parseMainDefault(out string) (EgressRoute, error) {
 	for _, line := range strings.Split(out, "\n") {
 		fields := strings.Fields(line)
 		if len(fields) == 0 || fields[0] != "default" {
@@ -965,7 +965,7 @@ func (g *gapGuard) wantEgress(ctx context.Context, a netip.Addr) (EgressRoute, e
 	if err != nil {
 		return EgressRoute{}, fmt.Errorf("up: gap coverage: main-table default lookup: %w", err)
 	}
-	want, err := ParseMainDefault(out)
+	want, err := parseMainDefault(out)
 	if err != nil {
 		return EgressRoute{}, fmt.Errorf("up: gap coverage: %w", err)
 	}
@@ -1308,9 +1308,9 @@ func (g *gapGuard) ensureSession(ctx context.Context, routes4, routes6 []netip.P
 // that attempt's assignment, never one kept from the previous session.
 func UpClient(ctx context.Context, cc *conf.Client, stdout, stderr io.Writer,
 	run NetconfRunner, openDev func(string) (runner.TunDevice, error),
-	resolveEgress EgressResolver, dryRun bool) (retErr error) {
+	resolveEgress egressResolver, dryRun bool) (retErr error) {
 
-	WarnPolicyDowngrade(cc.Shared.Policy, cc.ExplicitPolicy, stderr)
+	warnPolicyDowngrade(cc.Shared.Policy, cc.ExplicitPolicy, stderr)
 	rp := runner.NewReconnectPolicy(cc.Shared.Reconnect, stderr)
 	loop := runner.NewReconnectLoop(ctx, rp, cc.Auth.ClientID, stderr)
 	ep := cc.Endpoint
@@ -1362,7 +1362,7 @@ func UpClient(ctx context.Context, cc *conf.Client, stdout, stderr io.Writer,
 	}
 
 	if resolveEgress == nil {
-		resolveEgress = DefaultEgress
+		resolveEgress = defaultEgress
 	}
 
 	// While a reconnect budget is enabled, deny coverage for the protected
@@ -1375,7 +1375,7 @@ func UpClient(ctx context.Context, cc *conf.Client, stdout, stderr io.Writer,
 	// runs keep their historical command list untouched.
 	var gap *gapGuard
 	if rp.Enabled() {
-		gap = NewGapGuard(run, resolveEgress, dryRun)
+		gap = newGapGuard(run, resolveEgress, dryRun)
 		gap.SetStderr(stderr)
 		defer func() {
 			if failed, _ := gap.stack.Undo(); failed > 0 {
@@ -1408,7 +1408,7 @@ func UpClient(ctx context.Context, cc *conf.Client, stdout, stderr io.Writer,
 				_, _ = fmt.Fprintf(stderr, "up: gap coverage: redial re-pin: %v\n", err)
 			}
 		}
-		out := UpClientSession(loop, ctx, cc, ep, pool, identitySeed, serverPublicKey,
+		out := upClientSession(loop, ctx, cc, ep, pool, identitySeed, serverPublicKey,
 			run, openDev, resolveEgress, gap, dryRun, stdout, stderr)
 		attempt++
 		endErr, retry := loop.AfterSession(out)
@@ -1420,7 +1420,7 @@ func UpClient(ctx context.Context, cc *conf.Client, stdout, stderr io.Writer,
 	}
 }
 
-// UpClientSession runs exactly one conf-path client session — dial, auth,
+// upClientSession runs exactly one conf-path client session — dial, auth,
 // tunnel handshake, network-info record, device plan, lifecycle, packet
 // plane — and reports how it ended in the terms the reconnect trigger table
 // reads. Every log line, applied command, and error is what the same code
@@ -1429,9 +1429,9 @@ func UpClient(ctx context.Context, cc *conf.Client, stdout, stderr io.Writer,
 // the one-shot teardown (down hook, LIFO undo walk, link down,
 // device close) scoped to the session that registered it, which is also the
 // rebuild requirement: the undo completes before the loop re-dials.
-func UpClientSession(loop *runner.ReconnectLoop, ctx context.Context, cc *conf.Client, ep *conf.Endpoint,
+func upClientSession(loop *runner.ReconnectLoop, ctx context.Context, cc *conf.Client, ep *conf.Endpoint,
 	pool []string, identitySeed, serverPublicKey []byte, run NetconfRunner,
-	openDev func(string) (runner.TunDevice, error), resolveEgress EgressResolver,
+	openDev func(string) (runner.TunDevice, error), resolveEgress egressResolver,
 	gap *gapGuard, dryRun bool, stdout, stderr io.Writer) (out runner.SessionOutcome) {
 	// An operator signal outranks every other end observation:
 	// this path's process context is cancelled only by SIGINT/SIGTERM.
@@ -1926,7 +1926,7 @@ func UpClientSession(loop *runner.ReconnectLoop, ctx context.Context, cc *conf.C
 	// lookup, so the endpoint resolution — and the next redial — goes
 	// through it. A failure degrades to the on-link pin and the warning.
 	if needsGuard && !dryRun && egress.Table != "" && egress.Table != "main" {
-		_ = InstallPolicyTablePin(run, undoWalk, guard4, egress, stderr)
+		_ = installPolicyTablePin(run, undoWalk, guard4, egress, stderr)
 	}
 	var lc *runner.ClientLifecycle
 	var cancelSession context.CancelFunc
@@ -2073,7 +2073,7 @@ func dialUpConn(ctx context.Context, netName, addr string, dialTimeout time.Dura
 func UpServer(ctx context.Context, stdin io.Reader, sc *conf.Server, stdout, stderr io.Writer,
 	run NetconfRunner, openDev func(string) (runner.TunDevice, error), dryRun bool) (retErr error) {
 
-	WarnPolicyDowngrade(sc.Shared.Policy, sc.ExplicitPolicy, stderr)
+	warnPolicyDowngrade(sc.Shared.Policy, sc.ExplicitPolicy, stderr)
 	ep := sc.Endpoint
 	var pool []string
 	if ep.Ports != "" {

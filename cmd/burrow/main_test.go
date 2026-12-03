@@ -13,6 +13,8 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"github.com/deagy/burrow/internal/conf"
+	"github.com/deagy/burrow/internal/iface"
 	"github.com/deagy/burrow/internal/runner"
 	"github.com/deagy/burrow/pkg/auth"
 	"github.com/deagy/burrow/pkg/packet"
@@ -480,7 +482,7 @@ func TestRunContextCancelHandshake(t *testing.T) {
 	}
 }
 
-// TestCompletionCancellationPriority verifies the teardown-attribution rule at the completion
+// TestCompletionCancellationPriority verifies the teardown-attribution rule at the runner.Completion
 // seam: a forwarder error the session published on its own survives a
 // cancellation (the forwarder was already finished, so its error is the truth
 // about the end), while an end that is only the cancellation — or the teardown
@@ -502,12 +504,12 @@ func TestCompletionCancellationPriority(t *testing.T) {
 		close(done)
 
 		forwardErr := localInput
-		err := completion(ctx, done, &forwardErr, errors.New("copy error"), "alice", nil, &safeBuffer{})
+		err := runner.Completion(ctx, done, &forwardErr, errors.New("copy error"), "alice", nil, &safeBuffer{})
 		if err == nil {
-			t.Fatalf("completion on a published local failure = nil, want non-zero (exit 1)")
+			t.Fatalf("runner.Completion on a published local failure = nil, want non-zero (exit 1)")
 		}
 		if !strings.Contains(err.Error(), "input/output error") {
-			t.Errorf("completion error = %v, want it to name the local input failure", err)
+			t.Errorf("runner.Completion error = %v, want it to name the local input failure", err)
 		}
 	})
 
@@ -519,12 +521,12 @@ func TestCompletionCancellationPriority(t *testing.T) {
 		close(done)
 
 		forwardErr := errors.Join(localInput, fmt.Errorf("close write: %w", tunnel.ErrTransportClosed))
-		err := completion(ctx, done, &forwardErr, nil, "alice", nil, &safeBuffer{})
+		err := runner.Completion(ctx, done, &forwardErr, nil, "alice", nil, &safeBuffer{})
 		if err == nil {
-			t.Fatalf("completion = nil, want the local failure reported beside the teardown close")
+			t.Fatalf("runner.Completion = nil, want the local failure reported beside the teardown close")
 		}
 		if !strings.Contains(err.Error(), "input/output error") {
-			t.Errorf("completion error = %v, want it to name the local input failure", err)
+			t.Errorf("runner.Completion error = %v, want it to name the local input failure", err)
 		}
 	})
 
@@ -536,17 +538,17 @@ func TestCompletionCancellationPriority(t *testing.T) {
 		close(done)
 
 		forwardErr := errors.Join(context.Canceled, fmt.Errorf("read: %w", tunnel.ErrTransportClosed))
-		if err := completion(ctx, done, &forwardErr, context.Canceled, "alice", nil, &safeBuffer{}); err != nil {
-			t.Fatalf("completion on an end that is only the cancellation = %v, want nil", err)
+		if err := runner.Completion(ctx, done, &forwardErr, context.Canceled, "alice", nil, &safeBuffer{}); err != nil {
+			t.Fatalf("runner.Completion on an end that is only the cancellation = %v, want nil", err)
 		}
 	})
 }
 
 // TestCompletionReadsLifecycleReasonAfterTheWait is the late-read unit pin: the
-// lifecycle reason is read at the terminal decision, not when completion is
-// entered. Here the reason is still empty when completion starts (the shape of
+// lifecycle reason is read at the terminal decision, not when runner.Completion is
+// entered. Here the reason is still empty when runner.Completion starts (the shape of
 // a session whose peer half-closed first, so io.Copy had already returned), and
-// the lifecycle records it while completion is waiting; a reason captured as a
+// the lifecycle records it while runner.Completion is waiting; a reason captured as a
 // call argument would be invisible and the session would exit 0 while logging a
 // lifecycle failure.
 func TestCompletionReadsLifecycleReasonAfterTheWait(t *testing.T) {
@@ -572,12 +574,12 @@ func TestCompletionReadsLifecycleReasonAfterTheWait(t *testing.T) {
 		cancel()
 	}()
 
-	err := completion(ctx, done, &forwardErr, nil, "alice", reasonFn, &safeBuffer{})
+	err := runner.Completion(ctx, done, &forwardErr, nil, "alice", reasonFn, &safeBuffer{})
 	if err == nil {
-		t.Fatalf("completion = nil, want the reason recorded during the wait to decide the exit")
+		t.Fatalf("runner.Completion = nil, want the reason recorded during the wait to decide the exit")
 	}
 	if got := err.Error(); got != "burrow: session ended by client lifecycle: liveness-timeout" {
-		t.Errorf("completion error = %q, want exactly the liveness-timeout lifecycle text", got)
+		t.Errorf("runner.Completion error = %q, want exactly the liveness-timeout lifecycle text", got)
 	}
 	close(done)
 }
@@ -597,9 +599,9 @@ func TestCompletionSelfCausedCloseNotYetCancelled(t *testing.T) {
 
 	forwardErr := tunnel.ErrTransportClosed
 	stderr := &safeBuffer{}
-	err := completion(ctx, done, &forwardErr, tunnel.ErrTransportClosed, "alice", nil, stderr)
+	err := runner.Completion(ctx, done, &forwardErr, tunnel.ErrTransportClosed, "alice", nil, stderr)
 	if err != nil {
-		t.Fatalf("completion on a self-caused close = %v, want nil (clean class)", err)
+		t.Fatalf("runner.Completion on a self-caused close = %v, want nil (clean class)", err)
 	}
 	if s := stderr.String(); s != "" {
 		t.Errorf("a self-caused close logged %q, want nothing", s)
@@ -620,9 +622,9 @@ func TestCompletionTruncationSurvivesCancellation(t *testing.T) {
 		close(done)
 		var forwardErr error
 		stderr := &safeBuffer{}
-		err := completion(ctx, done, &forwardErr, truncated, "alice", nil, stderr)
+		err := runner.Completion(ctx, done, &forwardErr, truncated, "alice", nil, stderr)
 		if !errors.Is(err, tunnel.ErrTruncated) {
-			t.Fatalf("completion = %v, want the truncation to survive the cancel", err)
+			t.Fatalf("runner.Completion = %v, want the truncation to survive the cancel", err)
 		}
 		if !strings.Contains(stderr.String(), "client=alice state=truncated\n") {
 			t.Errorf("truncation state line missing: %q", stderr.String())
@@ -638,9 +640,9 @@ func TestCompletionTruncationSurvivesCancellation(t *testing.T) {
 			time.Sleep(20 * time.Millisecond)
 			cancel()
 		}()
-		err := completion(ctx, done, &forwardErr, truncated, "alice", nil, stderr)
+		err := runner.Completion(ctx, done, &forwardErr, truncated, "alice", nil, stderr)
 		if !errors.Is(err, tunnel.ErrTruncated) {
-			t.Fatalf("completion = %v, want the truncation to survive the cancel", err)
+			t.Fatalf("runner.Completion = %v, want the truncation to survive the cancel", err)
 		}
 		if !strings.Contains(stderr.String(), "client=alice state=truncated\n") {
 			t.Errorf("truncation state line missing: %q", stderr.String())
@@ -653,9 +655,9 @@ func TestCompletionTruncationSurvivesCancellation(t *testing.T) {
 		cancel()
 		done := make(chan struct{})
 		var forwardErr error
-		err := completion(ctx, done, &forwardErr, tunnel.ErrTransportClosed, "alice", func() string { return "liveness-timeout" }, &safeBuffer{})
+		err := runner.Completion(ctx, done, &forwardErr, tunnel.ErrTransportClosed, "alice", func() string { return "liveness-timeout" }, &safeBuffer{})
 		if got := errString(err); got != "burrow: session ended by client lifecycle: liveness-timeout" {
-			t.Fatalf("completion = %q, want exactly the liveness-timeout lifecycle text", got)
+			t.Fatalf("runner.Completion = %q, want exactly the liveness-timeout lifecycle text", got)
 		}
 		close(done)
 	})
@@ -670,9 +672,9 @@ func TestCompletionTruncationSurvivesCancellation(t *testing.T) {
 		done := make(chan struct{})
 		var forwardErr error
 		stderr := &safeBuffer{}
-		err := completion(ctx, done, &forwardErr, fmt.Errorf("read frame: %w", tunnel.ErrTransportClosed), "alice", nil, stderr)
+		err := runner.Completion(ctx, done, &forwardErr, fmt.Errorf("read frame: %w", tunnel.ErrTransportClosed), "alice", nil, stderr)
 		if err != nil {
-			t.Fatalf("completion on a clean signal stop = %v, want nil", err)
+			t.Fatalf("runner.Completion on a clean signal stop = %v, want nil", err)
 		}
 		if s := stderr.String(); s != "" {
 			t.Errorf("a clean signal stop logged %q, want nothing", s)
@@ -2574,7 +2576,7 @@ func TestSessionRecordNoSeed(t *testing.T) {
 	}
 	// The evidence record carries the PRD's qualified CNSA wording,
 	// not the bare "CNSA 2.0" the crypto does not meet. Mutation: restore
-	// complianceProfile's aesgcm return to "CNSA 2.0" and this reddens.
+	// runner.ComplianceProfile's aesgcm return to "CNSA 2.0" and this reddens.
 	const wantCompliance = "CNSA 2.0 key-establishment/symmetric (partial: HMAC-SHA256 KDF/MAC, Ed25519)"
 	if rec.ComplianceProfile != wantCompliance {
 		t.Errorf("record compliance profile = %q, want %q", rec.ComplianceProfile, wantCompliance)
@@ -2976,23 +2978,23 @@ func TestTunHookValidation(t *testing.T) {
 	}
 
 	// Empty hook strings are unset.
-	if err := validateTun("serve", &tunFlags{Queue: 256}, false, "", false); err != nil {
+	if err := runner.ValidateTun("serve", &conf.Tun{Queue: 256}, false, "", false); err != nil {
 		t.Fatalf("empty hooks without --tun: %v", err)
 	}
-	if err := validateTun("dial", &tunFlags{Queue: 256, UpCmd: "", DownCmd: ""}, false, "", true); err != nil {
+	if err := runner.ValidateTun("dial", &conf.Tun{Queue: 256, UpCmd: "", DownCmd: ""}, false, "", true); err != nil {
 		t.Fatalf("empty hooks on dial: %v", err)
 	}
 }
 
 func TestTunMTUValidation(t *testing.T) {
 	// An unset --mtu defaults to 1420 in packet mode.
-	shared := &tunnelFlags{}
+	shared := &conf.Tunnel{}
 	dir := t.TempDir()
 	alice := makeTestIdentity(t, dir, "alice")
 	noIP := filepath.Join(dir, "noip.json")
 	writeClientsFile(t, noIP, alice)
-	_ = runTunnel(context.Background(), "serve", shared, &endpointFlags{Addr: "127.0.0.1:20151"},
-		&daemonFlags{Daemon: true, MaxClients: 1}, &authFlags{ClientKeyFile: noIP}, &tunFlags{Name: "t0", Queue: 256}, nil,
+	_ = runTunnel(context.Background(), "serve", shared, &conf.Endpoint{Addr: "127.0.0.1:20151"},
+		&conf.Daemon{Daemon: true, MaxClients: 1}, &conf.Auth{ClientKeyFile: noIP}, &conf.Tun{Name: "t0", Queue: 256}, nil,
 		strings.NewReader(""), io.Discard, io.Discard)
 	if shared.Mtu != 1420 {
 		t.Fatalf("default packet mtu = %d, want 1420", shared.Mtu)
@@ -3974,7 +3976,7 @@ func orderedSubsequence(got, want [][]byte) bool {
 }
 
 // This section is the pin for the pre-auth
-// admission budget: (a) the handshakeAdmission semaphore and its
+// admission budget: (a) the runner.HandshakeAdmission semaphore and its
 // max(2*maxClients,64) sizing, (b) a live daemon that refuses pre-auth
 // connections past the cap with a counted overloaded= line while in-cap
 // connections are unaffected, and (c) the CLI refusal of --auth-timeout 0 in
@@ -4125,8 +4127,8 @@ func TestAuthTimeoutZeroInDaemon(t *testing.T) {
 			"serve", "--daemon", "--addr", addr,
 			"--client-key-file", clients, "--auth-timeout", "0",
 		}, strings.NewReader(""), &safeBuffer{}, &safeBuffer{})
-		if err == nil || !strings.Contains(err.Error(), authTimeoutZeroDaemonMsg) {
-			t.Fatalf("daemon + --auth-timeout 0: err = %v, want the named refusal %q", err, authTimeoutZeroDaemonMsg)
+		if err == nil || !strings.Contains(err.Error(), runner.AuthTimeoutZeroDaemonMsg) {
+			t.Fatalf("daemon + --auth-timeout 0: err = %v, want the named refusal %q", err, runner.AuthTimeoutZeroDaemonMsg)
 		}
 	})
 
@@ -4249,13 +4251,13 @@ func TestDialAuthCancellation(t *testing.T) {
 	addr, accepted := holdingListener(t)
 
 	ctx, cancel := context.WithCancel(context.Background())
-	loop := newReconnectLoop(ctx, &reconnectPolicy{}, "alice", io.Discard)
+	loop := runner.NewReconnectLoop(ctx, &runner.ReconnectPolicy{}, "alice", io.Discard)
 	start := time.Now()
-	done := make(chan sessionOutcome, 1)
+	done := make(chan runner.SessionOutcome, 1)
 	go func() {
 		done <- dialAuthSession(loop, nil, false, alice.seed, nil, nil, ctx, addr, nil,
 			5*time.Second, "aesgcm", "tcp", 1400, 0, 0, "alice", 0,
-			&tunFlags{}, &lifecycleFlags{}, strings.NewReader(""), io.Discard, io.Discard)
+			&conf.Tun{}, &conf.Lifecycle{}, strings.NewReader(""), io.Discard, io.Discard)
 	}()
 	<-accepted
 	time.Sleep(100 * time.Millisecond) // the exchange is stalled in its read
@@ -4286,7 +4288,7 @@ func TestInterruptOnContextRetirement(t *testing.T) {
 	ctx1, cancel1 := context.WithCancel(context.Background())
 	a, b := net.Pipe()
 	defer func() { _ = a.Close(); _ = b.Close() }()
-	stop := interruptOnContext(ctx1, a)
+	stop := runner.InterruptOnContext(ctx1, a)
 	writerDone := make(chan error, 1)
 	go func() {
 		_, err := a.Write([]byte("never read")) // net.Pipe has no buffer
@@ -4308,7 +4310,7 @@ func TestInterruptOnContextRetirement(t *testing.T) {
 	ctx2, cancel2 := context.WithCancel(context.Background())
 	c, d := net.Pipe()
 	defer func() { _ = c.Close(); _ = d.Close() }()
-	stop2 := interruptOnContext(ctx2, c)
+	stop2 := runner.InterruptOnContext(ctx2, c)
 	stop2()
 	stop2() // retiring twice is a no-op
 	cancel2()
@@ -4406,7 +4408,7 @@ func TestMaxClientsPacketGetsNoAssignment(t *testing.T) {
 
 	// The admission refusal must arrive as "no record at all": the client's
 	// first read ends on the closed connection, not on an assignment.
-	_, err = decodeNetinfo(c2)
+	_, err = runner.DecodeNetinfo(c2)
 	if err == nil {
 		t.Fatal("over-capacity packet client received an assignment record (the pre-fix order)")
 	}
@@ -4474,7 +4476,7 @@ func TestPacketDaemonAdvertisesMTU65535(t *testing.T) {
 		t.Fatalf("dial: %v", err)
 	}
 	defer func() { _ = c.Close() }()
-	rec, err := decodeNetinfo(c)
+	rec, err := runner.DecodeNetinfo(c)
 	if err != nil {
 		t.Fatalf("decode record: %v", err)
 	}
@@ -4526,7 +4528,7 @@ func TestPacketDaemonRefusesMTUBelowLinkMinimum(t *testing.T) {
 		t.Fatalf("dial: %v", err)
 	}
 	defer func() { _ = c.Close() }()
-	rec, err := decodeNetinfo(c)
+	rec, err := runner.DecodeNetinfo(c)
 	if err != nil {
 		t.Fatalf("decode record: %v", err)
 	}
@@ -4688,7 +4690,7 @@ func TestPacketUplinkSourceBinding(t *testing.T) {
 
 // TestRunTunnelRejectsOutOfSetPolicyPreListen pins the flag-path policy check:
 // an out-of-set policy value (plain|otp|aesgcm only) is refused before any
-// socket opens. Mutation: remove the validPolicyName guard in runTunnel and
+// socket opens. Mutation: remove the conf.ValidPolicyName guard in runTunnel and
 // this reddens. Includes the AESGCM case variant and the aesgmc typo.
 func TestRunTunnelRejectsOutOfSetPolicyPreListen(t *testing.T) {
 	for _, p := range []string{"AESGCM", "aesgmc", "aes", ""} {
@@ -4717,7 +4719,7 @@ func TestConfLoadRejectsOutOfSetPolicy(t *testing.T) {
 	if err := os.WriteFile(clientConf, []byte(clientBody), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := LoadClientConf(clientConf); err == nil || !strings.Contains(err.Error(), "plain|otp|aesgcm") {
+	if _, err := conf.LoadClientConf(clientConf); err == nil || !strings.Contains(err.Error(), "plain|otp|aesgcm") {
 		t.Errorf("client conf with AESGCM policy: err = %v, want a plain|otp|aesgcm refusal", err)
 	}
 
@@ -4727,7 +4729,7 @@ func TestConfLoadRejectsOutOfSetPolicy(t *testing.T) {
 	if err := os.WriteFile(daemonConf, []byte(daemonBody), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := LoadServerConf(daemonConf); err == nil || !strings.Contains(err.Error(), "plain|otp|aesgcm") {
+	if _, err := conf.LoadServerConf(daemonConf); err == nil || !strings.Contains(err.Error(), "plain|otp|aesgcm") {
 		t.Errorf("daemon conf with aesgmc policy: err = %v, want a plain|otp|aesgcm refusal", err)
 	}
 }
@@ -4831,12 +4833,12 @@ func TestUpClientExitClasses(t *testing.T) {
 			exitClassServer(t, ctx, addr, clients, sk, endCmd)
 
 			confPath := writeUpClientConf(t, dir, addr, alice.seedPath, sk.pubPath, "AllowedIPs = 10.77.0.0/24")
-			cc, err := LoadClientConf(confPath)
+			cc, err := conf.LoadClientConf(confPath)
 			if err != nil {
 				t.Fatal(err)
 			}
-			cc.Life = &lifecycleFlags{Keepalive: 60 * time.Millisecond, KeepaliveSet: true, DeadTimeout: 200 * time.Millisecond, DeadSet: true}
-			rec := newRecorderRunner(io.Discard)
+			cc.Life = &conf.Lifecycle{Keepalive: 60 * time.Millisecond, KeepaliveSet: true, DeadTimeout: 200 * time.Millisecond, DeadSet: true}
+			rec := iface.NewRecorderRunner(io.Discard)
 			op := &tunOpener{dev: openTunFake(t, "cli0")}
 			stderr := &safeBuffer{}
 			done, clientCancel := runUpClientAsync(ctx, cc, stderr, rec, op)
@@ -5200,11 +5202,11 @@ func TestStdioServeTruncationSurvivesCancel(t *testing.T) {
 // TestStdioDialLifecycleFailureAfterPeerHalfClose is the late-lifecycle-reason proof. The peer
 // half-closes first — an authenticated EOF frame, socket left open — so the
 // client's copy direction is finished while its own stdin is still open. The
-// failure that ends the session is recorded later, while completion is still
+// failure that ends the session is recorded later, while runner.Completion is still
 // waiting on that forwarder.
 //
 // That ordering is the whole finding: the lifecycle reason used to be evaluated
-// as a call argument before completion waited, so it was still empty here. The
+// as a call argument before runner.Completion waited, so it was still empty here. The
 // client logged client=alice state=liveness-timeout and exited 0, and
 // Restart=on-failure-style supervision left the client down with no failure to
 // react to. The reason is now read at the terminal decision, so this session
@@ -5251,7 +5253,7 @@ func TestStdioDialLifecycleFailureAfterPeerHalfClose(t *testing.T) {
 		t.Fatalf("dial never exited; log:\n%s", stderr.String())
 	}
 	if exit == nil {
-		t.Fatalf("dial exit = 0 with a lifecycle failure recorded during the completion wait, want exit 1 naming liveness-timeout\n%s", stderr.String())
+		t.Fatalf("dial exit = 0 with a lifecycle failure recorded during the runner.Completion wait, want exit 1 naming liveness-timeout\n%s", stderr.String())
 	}
 	if code := exitCode(exit); code == 0 {
 		t.Fatalf("exitCode(%v) = 0, want 1", exit)
@@ -5401,10 +5403,10 @@ func assertLineEndsWith(t *testing.T, out, want string) {
 	t.Fatalf("no line equal to %q in output:\n%s", want, out)
 }
 
-// TestUpServingLineCarriesStampAtLineEnd pins the conf-path (upServer) serving
+// TestUpServingLineCarriesStampAtLineEnd pins the conf-path (iface.UpServer) serving
 // line carrying the stamp appended at line END — the flag path is covered by
-// TestDaemonServingLinesCarryStampAtLineEnd. Mutation: remove buildStampSuffix()
-// from the upServer logf in up.go and this reddens.
+// TestDaemonServingLinesCarryStampAtLineEnd. Mutation: remove runner.BuildStampSuffix()
+// from the iface.UpServer logf in up.go and this reddens.
 func TestUpServingLineCarriesStampAtLineEnd(t *testing.T) {
 	dir := t.TempDir()
 	alice := makeTestIdentity(t, dir, "alice")
@@ -5416,26 +5418,26 @@ func TestUpServingLineCarriesStampAtLineEnd(t *testing.T) {
 	addr := reserveAddr(t, ifaceConfigPortBase)
 	sk := makeTestServerKey(t, dir)
 	confPath := writeUpServerConf(t, dir, addr, clients, sk.seedPath)
-	sc, err := LoadServerConf(confPath)
+	sc, err := conf.LoadServerConf(confPath)
 	if err != nil {
 		t.Fatalf("load server conf: %v", err)
 	}
 
 	withStamp(t, "9.9.9-test", "deadbee")
 
-	rec := newRecorderRunner(io.Discard)
+	rec := iface.NewRecorderRunner(io.Discard)
 	op := &tunOpener{dev: newFakeTun("srv0")}
 	stderr := &safeBuffer{}
 	done := make(chan error, 1)
 	go func() {
-		done <- upServer(ctx, strings.NewReader(""), sc, io.Discard, stderr, rec, op.open, false)
+		done <- iface.UpServer(ctx, strings.NewReader(""), sc, io.Discard, stderr, rec, op.open, false)
 	}()
 	waitFor(t, 5*time.Second, "the daemon serving line", func() bool {
 		return strings.Contains(stderr.String(), "daemon serving on")
 	})
 	cancel()
 	if err := waitDaemonExit(t, done); err != nil {
-		t.Fatalf("upServer exit: %v", err)
+		t.Fatalf("iface.UpServer exit: %v", err)
 	}
 	want := "daemon serving on " + addr + " [tcp] policy=aesgcm max_clients=64 handshake=v2" + " version=9.9.9-test commit=deadbee"
 	assertLineEndsWith(t, stderr.String(), want)
@@ -5854,32 +5856,32 @@ func TestConfUnknownKeyHint(t *testing.T) {
 		{
 			name: "one-typo key names the candidate",
 			conf: fmt.Sprintf(hintClientInject, "IdentifyFile = /keys/alice.key"),
-			load: func(p string) error { _, err := LoadClientConf(p); return err },
+			load: func(p string) error { _, err := conf.LoadClientConf(p); return err },
 			want: `unknown key IdentifyFile in [Server] (did you mean "identityfile"?)`,
 		},
 		{
 			name: "the hint ignores case",
 			conf: fmt.Sprintf(hintClientInject, "ENDPOONT = 198.51.100.1:5000"),
-			load: func(p string) error { _, err := LoadClientConf(p); return err },
+			load: func(p string) error { _, err := conf.LoadClientConf(p); return err },
 			want: `did you mean "endpoint"?`,
 		},
 		{
 			name: "transposition still lands",
 			conf: fmt.Sprintf(hintClientInject, "Plicy = aesgcm"),
-			load: func(p string) error { _, err := LoadClientConf(p); return err },
+			load: func(p string) error { _, err := conf.LoadClientConf(p); return err },
 			want: `did you mean "policy"?`,
 		},
 		{
 			name:    "an unrelated key gets no misleading hint",
 			conf:    fmt.Sprintf(hintClientInject, "Zebra = stripes"),
-			load:    func(p string) error { _, err := LoadClientConf(p); return err },
+			load:    func(p string) error { _, err := conf.LoadClientConf(p); return err },
 			want:    "unknown key Zebra in [Server]",
 			dontWan: "did you mean",
 		},
 		{
 			name: "a retired key is named as retired",
 			conf: fmt.Sprintf(hintServerInject, "Handshake = v1"),
-			load: func(p string) error { _, err := LoadServerConf(p); return err },
+			load: func(p string) error { _, err := conf.LoadServerConf(p); return err },
 			want: `unknown key Handshake in [Daemon] (retired:`,
 		},
 	}
@@ -5904,14 +5906,14 @@ func TestConfUnknownKeyHint(t *testing.T) {
 // wired in: unknown keys and unknown sections still fail the load, and a conf
 // with only known keys still parses.
 func TestConfHintDoesNotMaskStrictness(t *testing.T) {
-	if _, err := LoadClientConf(writeConf(t, "ok.conf", hintClientValid)); err != nil {
+	if _, err := conf.LoadClientConf(writeConf(t, "ok.conf", hintClientValid)); err != nil {
 		t.Fatalf("valid conf rejected: %v", err)
 	}
-	if _, err := LoadClientConf(writeConf(t, "dup.conf",
+	if _, err := conf.LoadClientConf(writeConf(t, "dup.conf",
 		fmt.Sprintf(hintClientInject, "Endpoint = x"))); err == nil {
 		t.Fatal("duplicate key accepted")
 	}
-	if _, err := LoadClientConf(writeConf(t, "sec.conf", hintClientValid+"[Nope]\nX = y\n")); err == nil {
+	if _, err := conf.LoadClientConf(writeConf(t, "sec.conf", hintClientValid+"[Nope]\nX = y\n")); err == nil {
 		t.Fatal("unknown section accepted")
 	}
 }
@@ -6216,7 +6218,7 @@ func TestNetinfoWireOrder(t *testing.T) {
 		if !bytes.Equal(recBuf, want) {
 			t.Fatalf("first frame = % x, want record % x", recBuf, want)
 		}
-		rec, err := decodeNetinfo(bytes.NewReader(recBuf))
+		rec, err := runner.DecodeNetinfo(bytes.NewReader(recBuf))
 		if err != nil {
 			t.Fatalf("decode first frame: %v", err)
 		}
@@ -6316,7 +6318,7 @@ func TestNetinfoWireOrder(t *testing.T) {
 			}
 		}()
 
-		rec, err := decodeNetinfo(cli)
+		rec, err := runner.DecodeNetinfo(cli)
 		if err != nil {
 			t.Fatalf("decode record: %v", err)
 		}
@@ -6618,7 +6620,7 @@ func TestNetinfoRejectPathsE2E(t *testing.T) {
 	t.Run("duplicate-ip rejection closes before the record", func(t *testing.T) {
 		// The duplicate path is an adjudication BEFORE the record: Reserve
 		// refuses the second client, so it never receives one. The client
-		// exits with "server closed before assignment" (stageRecord: the
+		// exits with "server closed before assignment" (runner.StageRecord: the
 		// reconnect classifier treats it as a connect-failed retry), the
 		// daemon logs the rejection, and the identity line — sent before
 		// the duplicate refusal — still lands on the client's stderr. This
@@ -6672,7 +6674,7 @@ func TestNetinfoRejectPathsE2E(t *testing.T) {
 	})
 }
 
-// TestAuditFollowsOpenFile pins (b): once openConfSnapshot has fstat'ed
+// TestAuditFollowsOpenFile pins (b): once conf.OpenConfSnapshot has fstat'ed
 // and read the descriptor, later PATHNAME state — chmod, a swapped inode, or
 // outright deletion — cannot change the verdict, and the bytes that would
 // feed the root hooks are exactly the audited bytes.
@@ -6689,9 +6691,9 @@ func TestAuditFollowsOpenFile(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	snap, err := openConfSnapshot(confPath)
+	snap, err := conf.OpenConfSnapshot(confPath)
 	if err != nil {
-		t.Fatalf("openConfSnapshot: %v", err)
+		t.Fatalf("conf.OpenConfSnapshot: %v", err)
 	}
 	if snap.GovErr != nil {
 		t.Fatal("snapshot must capture metadata from the open fd")
@@ -6726,9 +6728,9 @@ func TestAuditFollowsOpenFile(t *testing.T) {
 	// with hooks, so the privileged audit REFUSES even though the pathname
 	// now holds a tight, hookless conf — the state the pre-fix post-parse
 	// re-stat would have blessed.
-	warns, refusal := auditConfSnapshot(snap.Gov, snap.GovErr, true, true, nil)
-	if refusal == nil || !errors.Is(refusal, ErrConfGovernance) {
-		t.Fatalf("audit after pathname swap = refusal %v, want the ErrConfGovernance refusal of the ORIGINAL inode", refusal)
+	warns, refusal := conf.AuditConfSnapshot(snap.Gov, snap.GovErr, true, true, nil)
+	if refusal == nil || !errors.Is(refusal, conf.ErrConfGovernance) {
+		t.Fatalf("audit after pathname swap = refusal %v, want the conf.ErrConfGovernance refusal of the ORIGINAL inode", refusal)
 	}
 	if !strings.Contains(refusal.Error(), "writable outside root") {
 		t.Errorf("refusal %q must carry the pinned loose line", refusal)
@@ -6746,9 +6748,9 @@ func TestAuditFollowsOpenFile(t *testing.T) {
 	if err != nil || mode != confModeClient {
 		t.Fatalf("snapshot mode = %q, %v, want client (the swapped inode keeps [Server] in this fixture, but the audited bytes must win regardless)", mode, err)
 	}
-	cc, err := clientConfFromSections(confPath, snap.Sections)
+	cc, err := conf.ClientConfFromSections(confPath, snap.Sections)
 	if err != nil {
-		t.Fatalf("clientConfFromSections: %v", err)
+		t.Fatalf("conf.ClientConfFromSections: %v", err)
 	}
 	if cc.Tun.Name != "cli0" || cc.Tun.UpCmd != "true" {
 		t.Errorf("snapshot conf = tun %q upCmd %q, want the ORIGINAL cli0/true bytes", cc.Tun.Name, cc.Tun.UpCmd)
@@ -6757,9 +6759,9 @@ func TestAuditFollowsOpenFile(t *testing.T) {
 	// (b3) Control: a fresh path-based load NOW sees the swapped inode, so
 	// the test really replaced the pathname's file — an audit bound to the
 	// path would have seen 0600/hookless and passed.
-	fresh, err := LoadClientConf(confPath)
+	fresh, err := conf.LoadClientConf(confPath)
 	if err != nil || fresh.Tun.Name != "swapped0" {
-		t.Fatalf("fresh LoadClientConf = tun %v, err %v, want the swapped-in inode to be live at the path", fresh, err)
+		t.Fatalf("fresh conf.LoadClientConf = tun %v, err %v, want the swapped-in inode to be live at the path", fresh, err)
 	}
 }
 
@@ -6775,9 +6777,9 @@ func TestRemoveAfterOpenStillRefuses(t *testing.T) {
 	if err := os.Chmod(confPath, 0o666); err != nil {
 		t.Fatal(err)
 	}
-	snap, err := openConfSnapshot(confPath)
+	snap, err := conf.OpenConfSnapshot(confPath)
 	if err != nil {
-		t.Fatalf("openConfSnapshot: %v", err)
+		t.Fatalf("conf.OpenConfSnapshot: %v", err)
 	}
 	if err := os.Remove(confPath); err != nil {
 		t.Fatal(err)
@@ -6786,7 +6788,7 @@ func TestRemoveAfterOpenStillRefuses(t *testing.T) {
 		t.Fatalf("path still observable: %v", err)
 	}
 
-	if _, refusal := auditConfSnapshot(snap.Gov, snap.GovErr, true, true, nil); refusal == nil || !errors.Is(refusal, ErrConfGovernance) {
+	if _, refusal := conf.AuditConfSnapshot(snap.Gov, snap.GovErr, true, true, nil); refusal == nil || !errors.Is(refusal, conf.ErrConfGovernance) {
 		t.Errorf("audit after path deletion = %v, want the refusal the fd metadata supports (pre-fix: stat failure passed)", refusal)
 	}
 }
@@ -6804,10 +6806,10 @@ func TestDownLoadsLooseConf(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if _, err := LoadClientConf(confPath); err != nil {
+	if _, err := conf.LoadClientConf(confPath); err != nil {
 		t.Fatalf("the shared loader must not refuse a loose conf: %v", err)
 	}
-	rec := newRecorderRunner(io.Discard)
+	rec := iface.NewRecorderRunner(io.Discard)
 	if err := runDown(confPath, io.Discard, rec); err != nil {
 		t.Fatalf("down on a loose conf must not refuse: %v", err)
 	}
@@ -6826,7 +6828,7 @@ func TestDownLoadsLooseConf(t *testing.T) {
 // validated. The companion pin — the status socket never clobbers a
 // non-socket file — lives in status_test.go, beside the socket it exercises.
 
-// TestRingHashMatchesLoadedBytes pins that loadKeyRingHashed reports the
+// TestRingHashMatchesLoadedBytes pins that runner.LoadKeyRingHashed reports the
 // sha256 of the exact bytes it parsed (single read), and that the read/parse
 // error texts match what auth.LoadKeyRing reports so a missing or malformed ring
 // reads the same as before.
@@ -6843,9 +6845,9 @@ func TestRingHashMatchesLoadedBytes(t *testing.T) {
 	}
 	wantSHA := sha256.Sum256(raw)
 
-	ring, sha, err := loadKeyRingHashed(clients)
+	ring, sha, err := runner.LoadKeyRingHashed(clients)
 	if err != nil {
-		t.Fatalf("loadKeyRingHashed: %v", err)
+		t.Fatalf("runner.LoadKeyRingHashed: %v", err)
 	}
 	if sha != hex.EncodeToString(wantSHA[:]) {
 		t.Errorf("hash = %s, want sha256 of the loaded bytes %s", sha, hex.EncodeToString(wantSHA[:]))
@@ -6856,7 +6858,7 @@ func TestRingHashMatchesLoadedBytes(t *testing.T) {
 	}
 
 	t.Run("missing ring reports the auth read error", func(t *testing.T) {
-		_, _, err := loadKeyRingHashed(dir + "/absent.json")
+		_, _, err := runner.LoadKeyRingHashed(dir + "/absent.json")
 		if err == nil || !strings.Contains(err.Error(), "auth: read key ring") {
 			t.Errorf("err = %v, want it to wrap auth: read key ring", err)
 		}
@@ -6867,7 +6869,7 @@ func TestRingHashMatchesLoadedBytes(t *testing.T) {
 		if err := os.WriteFile(bad, []byte("{not json"), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		_, _, err := loadKeyRingHashed(bad)
+		_, _, err := runner.LoadKeyRingHashed(bad)
 		if err == nil || !strings.Contains(err.Error(), "auth: parse key ring") {
 			t.Errorf("err = %v, want it to wrap auth: parse key ring", err)
 		}
@@ -6877,7 +6879,7 @@ func TestRingHashMatchesLoadedBytes(t *testing.T) {
 // TestReloadNeedsNoTempDir is the reload-safety pin.
 // The validation temp file once lived beside the ring instead of $TMPDIR;
 // the loader that replaced it deleted the temp file entirely — reload now parses the bytes it
-// hashed, through the same loadKeyRingHashed the startup path uses — so the
+// hashed, through the same runner.LoadKeyRingHashed the startup path uses — so the
 // property holds by construction: no temp file exists anywhere, TMPDIR
 // cannot matter, and nothing can be left beside the ring. The assertion is
 // unchanged (reload succeeds with TMPDIR pointed at a nonexistent dir and the
@@ -6899,7 +6901,7 @@ func TestReloadNeedsNoTempDir(t *testing.T) {
 
 	t.Setenv("TMPDIR", "/nonexistent")
 
-	ring, sha, err := loadKeyRingHashed(clients)
+	ring, sha, err := runner.LoadKeyRingHashed(clients)
 	if err != nil {
 		t.Fatalf("reload load with TMPDIR=/nonexistent: %v (reload must not depend on any temp dir)", err)
 	}
@@ -6938,7 +6940,7 @@ func TestDownLooseConfWarning(t *testing.T) {
 	if err := os.Chmod(confPath, 0o666); err != nil {
 		t.Fatal(err)
 	}
-	recorder := newRecorderRunner(io.Discard)
+	recorder := iface.NewRecorderRunner(io.Discard)
 	var stderr bytes.Buffer
 	if err := runDown(confPath, &stderr, recorder); err != nil {
 		t.Fatalf("down: %v", err)
@@ -6981,7 +6983,7 @@ func containsPair(attempts, reasons []string, a, r string) bool {
 
 // TestDuplicateReconnectChargesAndRetries pins the admission ordering
 // against a real daemon pair: the first raw packet session holds 10.77.0.2,
-// so the upClient's first attempt is an adjudicated duplicate-ip refusal. The
+// so the iface.UpClient's first attempt is an adjudicated duplicate-ip refusal. The
 // client must NOT exit clean — it must see the closed-before-assignment shape
 // (the record never reached it), charge the attempt as connect-failed, and
 // the second attempt must be refused the same way, leaving the exhausted line
@@ -7025,12 +7027,12 @@ func TestDuplicateReconnectChargesAndRetries(t *testing.T) {
 			"[Tunnel]\nReconnect = 2\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	cc, err := LoadClientConf(confPath)
+	cc, err := conf.LoadClientConf(confPath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	cc.Life = &lifecycleFlags{Keepalive: 60 * time.Millisecond, KeepaliveSet: true, DeadTimeout: 30 * time.Second, DeadSet: true}
-	rec := newRecorderRunner(io.Discard)
+	cc.Life = &conf.Lifecycle{Keepalive: 60 * time.Millisecond, KeepaliveSet: true, DeadTimeout: 30 * time.Second, DeadSet: true}
+	rec := iface.NewRecorderRunner(io.Discard)
 	op := &tunOpener{dev: openTunFake(t, "cli0")}
 	stderr := &safeBuffer{}
 	loopDone, clientCancel := runUpClientAsync(ctx, cc, stderr, rec, op)
@@ -7088,7 +7090,7 @@ func TestEvidenceFailurePostRecordTruncatedRetries(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	addr := reserveAddr(t, admissionOrderPortBase+1)
-	// The evidence path is a missing directory: openEvidenceFile refuses.
+	// The evidence path is a missing directory: runner.OpenEvidenceFile refuses.
 	dstderr := &safeBuffer{}
 	done := startPacketDaemon(t, ctx, addr, clients, []string{
 		"--server-key-file", sk.seedPath,
@@ -7103,23 +7105,23 @@ func TestEvidenceFailurePostRecordTruncatedRetries(t *testing.T) {
 			"[Tunnel]\nReconnect = 2\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	cc, err := LoadClientConf(confPath)
+	cc, err := conf.LoadClientConf(confPath)
 	if err != nil {
 		t.Fatal(err)
 	}
 	// One fresh device per session: the loop drives the redial through the
 	// same tunOpener seam, but each session must see a device nobody else
 	// closed (the real kernel hands out a live device every session).
-	rec := newRecorderRunner(io.Discard)
+	rec := iface.NewRecorderRunner(io.Discard)
 	stderr := &safeBuffer{}
 	cctx, clientCancel := context.WithCancel(ctx)
 	defer clientCancel()
 	loopDone := make(chan error, 1)
-	openDev := func(name string) (tunDevice, error) {
+	openDev := func(name string) (runner.TunDevice, error) {
 		return newFakeTun(name), nil
 	}
 	go func() {
-		loopDone <- upClient(cctx, cc, io.Discard, stderr, rec, openDev, nil, false)
+		loopDone <- iface.UpClient(cctx, cc, io.Discard, stderr, rec, openDev, nil, false)
 	}()
 
 	var exit error

@@ -31,7 +31,7 @@ import (
 // keyRingHolder is the daemon's current key-ring generation: the ring, the
 // path it was loaded from, and the sha256 hex of the exact bytes that were
 // accepted, read and swapped as one unit.
-type KeyRingHolder struct {
+type keyRingHolder struct {
 	mu   sync.RWMutex
 	ring *auth.KeyRing
 	path string
@@ -43,14 +43,14 @@ type KeyRingHolder struct {
 // requirement on both), so a daemon holder always carries a ring, a path, and
 // a hash; the status document reports a null keyring only for hand-built
 // runners that never installed one.
-func NewKeyRingHolder(ring *auth.KeyRing, path, sha string) *KeyRingHolder {
-	return &KeyRingHolder{ring: ring, path: path, sha: sha}
+func NewKeyRingHolder(ring *auth.KeyRing, path, sha string) *keyRingHolder {
+	return &keyRingHolder{ring: ring, path: path, sha: sha}
 }
 
 // Snapshot returns the current generation's ring, path, and hash together:
 // all three always describe the same bytes. A nil holder reads as a daemon
 // with no key ring, so hand-built runners stay valid without one.
-func (h *KeyRingHolder) Snapshot() (*auth.KeyRing, string, string) {
+func (h *keyRingHolder) Snapshot() (*auth.KeyRing, string, string) {
 	if h == nil {
 		return nil, "", ""
 	}
@@ -61,7 +61,7 @@ func (h *KeyRingHolder) Snapshot() (*auth.KeyRing, string, string) {
 
 // replace swaps the whole generation under the write lock, so a concurrent
 // Snapshot sees either the old unit or the new one, never a mix.
-func (h *KeyRingHolder) replace(ring *auth.KeyRing, path, sha string) {
+func (h *keyRingHolder) replace(ring *auth.KeyRing, path, sha string) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.ring, h.path, h.sha = ring, path, sha
@@ -217,16 +217,16 @@ type SignalWatcher interface {
 	Stop(c chan<- os.Signal)
 }
 
-// OsSignalWatcher is the process watcher: plain signal.Notify and signal.Stop,
+// osSignalWatcher is the process watcher: plain signal.Notify and signal.Stop,
 // separate from the SIGINT/SIGTERM NotifyContext the CLI keeps untouched.
-type OsSignalWatcher struct{}
+type osSignalWatcher struct{}
 
-func (OsSignalWatcher) Watch(c chan<- os.Signal, sig ...os.Signal) { signal.Notify(c, sig...) }
-func (OsSignalWatcher) Stop(c chan<- os.Signal)                    { signal.Stop(c) }
+func (osSignalWatcher) Watch(c chan<- os.Signal, sig ...os.Signal) { signal.Notify(c, sig...) }
+func (osSignalWatcher) Stop(c chan<- os.Signal)                    { signal.Stop(c) }
 
 // DaemonSignalWatcher is the watcher daemon-mode code installs through. Tests
-// swap it to observe and fire the wiring; production keeps OsSignalWatcher.
-var DaemonSignalWatcher SignalWatcher = OsSignalWatcher{}
+// swap it to observe and fire the wiring; production keeps osSignalWatcher.
+var DaemonSignalWatcher SignalWatcher = osSignalWatcher{}
 
 // watchKeyRingReload installs the daemon-mode key-ring reload watcher on ctx:
 // every SIGHUP reloads the key ring, and cancellation stops watching so the

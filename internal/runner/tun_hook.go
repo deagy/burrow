@@ -79,7 +79,7 @@ func OpenTunDevice(name string) (TunDevice, error) {
 // StopIO wakes the packet pumps (a later Read/Write returns the closed-device
 // error exactly as after Close) while the network interface itself survives
 // until Close destroys it. The real *tun.Device has it; test fakes need not.
-type IoStoppable interface {
+type ioStoppable interface {
 	StopIO() error
 }
 
@@ -94,7 +94,7 @@ type IoStopCloser struct {
 }
 
 func (w IoStopCloser) Close() error {
-	if s, ok := w.TunDevice.(IoStoppable); ok {
+	if s, ok := w.TunDevice.(ioStoppable); ok {
 		return s.StopIO()
 	}
 	return w.TunDevice.Close()

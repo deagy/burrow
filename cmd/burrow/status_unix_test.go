@@ -5,6 +5,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"github.com/deagy/burrow/internal/runner"
 	"net"
 	"os"
 	"os/exec"
@@ -30,7 +31,7 @@ func TestStatusShutdownNeverUnlinksReplacedSocket(t *testing.T) {
 	path := statusSocketPath(t, "x3swap.sock")
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	shutdown, err := serveStatusSocket(ctx, path, cannedStatusSnapshot, nil)
+	shutdown, err := runner.ServeStatusSocket(ctx, path, cannedStatusSnapshot, nil)
 	if err != nil {
 		t.Fatalf("first serve: %v", err)
 	}
@@ -60,7 +61,7 @@ func TestStatusShutdownNeverUnlinksReplacedSocket(t *testing.T) {
 
 func TestStatusStartupRefusesLockedSocket(t *testing.T) {
 	path := statusSocketPath(t, "x3lock.sock")
-	lockPath := statusLockPath(path)
+	lockPath := runner.StatusLockPath(path)
 	// Hold the lock the way a live daemon would: an flock on the lock file.
 	lock, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
@@ -87,7 +88,7 @@ func TestStatusStartupRefusesLockedSocket(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	shutdown, err := serveStatusSocket(ctx, path, cannedStatusSnapshot, nil)
+	shutdown, err := runner.ServeStatusSocket(ctx, path, cannedStatusSnapshot, nil)
 	if err == nil {
 		shutdown()
 		_ = lock.Close()
@@ -111,7 +112,7 @@ func TestStatusStartupRefusesLockedSocket(t *testing.T) {
 	if err := lock.Close(); err != nil {
 		t.Fatal(err)
 	}
-	shutdown2, err := serveStatusSocket(ctx, path, cannedStatusSnapshot, nil)
+	shutdown2, err := runner.ServeStatusSocket(ctx, path, cannedStatusSnapshot, nil)
 	if err != nil {
 		t.Fatalf("startup after the lock was released: %v", err)
 	}
@@ -124,7 +125,7 @@ func TestStatusStartupRefusesLockedSocket(t *testing.T) {
 // exits the lock is released and startup succeeds.
 func TestStatusFlockHolderProcess(t *testing.T) {
 	path := statusSocketPath(t, "x3holder.sock")
-	lockPath := statusLockPath(path)
+	lockPath := runner.StatusLockPath(path)
 	releasePath := statusSocketPath(t, "x3holder.release")
 	cmd := exec.Command(os.Args[0], "-test.run=TestFlockHolderHelper", "-test.v")
 	cmd.Env = append(os.Environ(), "BURROW_FLOCK_HOLDER=1", "BURROW_FLOCK_HOLDER_PATH="+lockPath, "BURROW_FLOCK_HOLDER_RELEASE="+releasePath)
@@ -172,7 +173,7 @@ func TestStatusFlockHolderProcess(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	if _, err := serveStatusSocket(ctx, path, cannedStatusSnapshot, nil); err == nil ||
+	if _, err := runner.ServeStatusSocket(ctx, path, cannedStatusSnapshot, nil); err == nil ||
 		!strings.Contains(err.Error(), "held by another status-socket owner") {
 		t.Fatalf("startup while a real holder lives: %v, want the ownership refusal", err)
 	}
@@ -189,7 +190,7 @@ func TestStatusFlockHolderProcess(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatalf("helper did not exit after release")
 	}
-	shutdown, err := serveStatusSocket(ctx, path, cannedStatusSnapshot, nil)
+	shutdown, err := runner.ServeStatusSocket(ctx, path, cannedStatusSnapshot, nil)
 	if err != nil {
 		t.Fatalf("startup after the holder died: %v", err)
 	}
@@ -241,7 +242,7 @@ func TestStatusAbstractBinderNoLongerBlocks(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	shutdown, err := serveStatusSocket(ctx, path, cannedStatusSnapshot, nil)
+	shutdown, err := runner.ServeStatusSocket(ctx, path, cannedStatusSnapshot, nil)
 	if err != nil {
 		t.Fatalf("startup blocked by a plain abstract-namespace binder: %v", err)
 	}
