@@ -27,6 +27,7 @@ import (
 	"os"
 	"sort"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/deagy/burrow/pkg/auth"
@@ -421,13 +422,7 @@ func ServeStatusSocket(Ctx context.Context, path string, snapshot func() StatusS
 
 	go func() {
 		defer close(loopDone)
-		for {
-			conn, err := ln.Accept()
-			if err != nil {
-				break
-			}
-			go writeStatus(conn, snapshot)
-		}
+		acceptLoop(Ctx, ln, snapshot, logf)
 	}()
 
 	var once sync.Once
@@ -445,6 +440,59 @@ func ServeStatusSocket(Ctx context.Context, path string, snapshot func() StatusS
 			logf("status socket %q: lock close: %v", path, err)
 		}
 	}, nil
+}
+
+// acceptRetryStart/Cap bound the backoff between retries of a non-shutdown
+// accept error: a transient accept failure (descriptor pressure, an aborted
+// connection mid-accept) must not take the status plane down.
+const (
+	acceptRetryStart = 5 * time.Millisecond
+	acceptRetryCap   = 1 * time.Second
+)
+
+// acceptLoop accepts connections until the listener is closed (net.ErrClosed)
+// or the context is cancelled — the two shutdown paths. Any other accept
+// error is logged once per distinct reason and retried with capped
+// exponential backoff; recovery serves exactly like the healthy path.
+func acceptLoop(Ctx context.Context, ln net.Listener, snapshot func() StatusSnapshot, logf func(string, ...any)) {
+	backoff := acceptRetryStart
+	seen := map[string]bool{}
+	for {
+		conn, err := ln.Accept()
+		if err != nil {
+			if Ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
+				return
+			}
+			reason := acceptReason(err)
+			if !seen[reason] {
+				seen[reason] = true
+				logf("state=status-accept reason=%s err=%v (retrying)\n", reason, err)
+			}
+			t := time.NewTimer(backoff)
+			select {
+			case <-Ctx.Done():
+				t.Stop()
+				return
+			case <-t.C:
+			}
+			if backoff *= 2; backoff > acceptRetryCap {
+				backoff = acceptRetryCap
+			}
+			continue
+		}
+		backoff = acceptRetryStart
+		go writeStatus(conn, snapshot)
+	}
+}
+
+// acceptReason classifies an accept error structurally (never prose-matched)
+// so distinct reasons log distinct lines.
+func acceptReason(err error) string {
+	var errno syscall.Errno
+	if errors.As(err, &errno) {
+		return errno.Error()
+	}
+	return fmt.Sprintf("%T", err)
 }
 
 // StatusLockPath is the lock file adjacent to the socket path: the same
