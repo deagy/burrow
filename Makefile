@@ -8,6 +8,7 @@
 #   make vet      go vet ./...
 #   make fmt      gofmt -l . (list unformatted) + gofmt -w . (write in place)
 #   make fuzz     go test -fuzz=FuzzExpand -fuzztime=10s ./pkg/expand
+#                 go test -fuzz=FuzzPacketRoute -fuzztime=10s ./pkg/packet
 #                 go test -fuzz=FuzzTunnelRoundTrip -fuzztime=10s ./pkg/tunnel
 #                 go test -fuzz=FuzzControlFrame -fuzztime=10s ./pkg/tunnel
 #                 go test -fuzz=FuzzConf -fuzztime=10s ./internal/conf
@@ -108,6 +109,7 @@ fips:
 
 fuzz:
 	go test -fuzz=FuzzExpand -fuzztime=10s ./pkg/expand
+	go test -fuzz=FuzzPacketRoute -fuzztime=10s ./pkg/packet
 	go test -fuzz=FuzzTunnelRoundTrip -fuzztime=10s ./pkg/tunnel
 	go test -fuzz=FuzzControlFrame -fuzztime=10s ./pkg/tunnel
 	go test -fuzz=FuzzConf -fuzztime=10s ./internal/conf

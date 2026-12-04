@@ -1,3 +1,0 @@
-go test fuzz v1
-[]byte("gith)b.com/deagy/bu\x00row")
-int(-1)

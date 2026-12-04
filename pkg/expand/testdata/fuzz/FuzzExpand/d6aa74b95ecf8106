@@ -1,0 +1,5 @@
+go test fuzz v1
+[]byte("0")
+int(100)
+int(7)
+int(52)
