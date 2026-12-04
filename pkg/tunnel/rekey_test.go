@@ -1282,6 +1282,11 @@ func fatalEnded(err error) bool {
 // fakeOpts tunes serveFakeInitiator's corruptions.
 type fakeOpts struct {
 	corruptReplyCT bool // flip one kemCT byte before writing REPLY
+	setReplyEpoch  bool // write the REPLY with the explicit epoch (default: the INIT epoch)
+	replyEpoch     uint32
+	duplicateReply bool    // write the REPLY frame twice, back-to-back
+	derivedSeed    []byte  // if set, use this seed instead of the handshake seed for the INIT read and REPLY seal
+	captureNewSeed *[]byte // if set, write the rekey-derived new seed here
 }
 
 // serveFakeInitiator runs the initiator side of a rekey exchange against a
@@ -1294,7 +1299,11 @@ func serveFakeInitiator(rw net.Conn, seed []byte, opts fakeOpts) error {
 	// session, so its INIT and CONFIRM arrive on the s2c stream and its REPLY
 	// is expected on the c2s stream: the client-role cipher seals REPLY with
 	// the c2s key and opens the server's frames with the s2c key.
-	cliCipher, err := p.MakeFor("aesgcm", seed, true)
+	useSeed := seed
+	if opts.derivedSeed != nil {
+		useSeed = opts.derivedSeed
+	}
+	cliCipher, err := p.MakeFor("aesgcm", useSeed, true)
 	if err != nil {
 		return err
 	}
@@ -1337,6 +1346,9 @@ func serveFakeInitiator(rw net.Conn, seed []byte, opts fakeOpts) error {
 	if err != nil {
 		return err
 	}
+	if opts.captureNewSeed != nil {
+		*opts.captureNewSeed = append([]byte(nil), newSeed...)
+	}
 	proofKey, err := rekeyProofKey(newSeed)
 	if err != nil {
 		return err
@@ -1344,8 +1356,12 @@ func serveFakeInitiator(rw net.Conn, seed []byte, opts fakeOpts) error {
 	proofR := rekeyProof(proofKey, rekeyRoleResponder, epoch+1, nonceI, nonceR, kemPub, kemCT)
 	reply := make([]byte, 0, rekeyMsgReplySize)
 	reply = append(reply, rekeySubReply)
+	replyBodyEpoch := epoch
+	if opts.setReplyEpoch {
+		replyBodyEpoch = opts.replyEpoch
+	}
 	var eb [4]byte
-	binary.BigEndian.PutUint32(eb[:], epoch)
+	binary.BigEndian.PutUint32(eb[:], replyBodyEpoch)
 	reply = append(reply, eb[:]...)
 	reply = append(reply, kemCT...)
 	reply = append(reply, nonceR...)
@@ -1361,6 +1377,22 @@ func serveFakeInitiator(rw net.Conn, seed []byte, opts fakeOpts) error {
 	}
 	if _, err := rw.Write(append(rhdr[:], rct...)); err != nil {
 		return err
+	}
+	if opts.duplicateReply {
+		// The second frame is read by the Conn AFTER it swapped keys — it is
+		// sealed under the derived new seed at position 0 — so it must
+		// authenticate under the new key, not the handshake seed.
+		dupCipher, err := p.MakeFor("aesgcm", newSeed, true)
+		if err != nil {
+			return err
+		}
+		dupCT, err := sealRawAt(dupCipher, rhdr[:], reply, 0)
+		if err != nil {
+			return err
+		}
+		if _, err := rw.Write(append(rhdr[:], dupCT...)); err != nil {
+			return err
+		}
 	}
 
 	// Read and verify CONFIRM (sealed under the OLD initiator key, bridging).

@@ -795,6 +795,83 @@ func TestDetachedPumpStopsRouting(t *testing.T) {
 	})
 }
 
+// TestOwnsGatesRoutingWhenClaimEvictedWithPumpLive pins the route-path
+// !s.owns(c) check in the case that guards it: the session's table claim is
+// evicted (a reconnect remapped the address — the daemon's Reserve/Activate
+// or the Detach path) while the old pump is STILL live on its open stream.
+// TestDetachedPumpStopsRouting exercises the stop channel instead — Stop is
+// closed before the claim is dropped, so the stop check always fires first
+// and owns() is never the operative gate. Here the claim is evicted directly
+// (srv.evict) while stop stays open, making owns() the only gate between the
+// stale pump and the TUN. A packet whose destination no client owns must be
+// dropped (counted) and never uplinked, and the stale session must not
+// forward through the NEW generation either.
+func TestOwnsGatesRoutingWhenClaimEvictedWithPumpLive(t *testing.T) {
+	dev := newFakeTUN()
+	srv := NewServer(dev, ServerOptions{})
+	defer func() { _ = srv.Close() }()
+
+	ipA := netip.MustParseAddr("10.99.0.2")
+	cliA, srvA := net.Pipe()
+	defer func() { _ = cliA.Close() }()
+
+	old, err := srv.Register("alice-old", ipA, netip.Addr{}, NewStream(srvA))
+	if err != nil {
+		t.Fatalf("register old alice: %v", err)
+	}
+
+	// Remap the same IP to a new generation: the old session's claim is
+	// evicted while its stop channel stays open and its stream stays live,
+	// so the old pump is still reading. The new session must claim the IP.
+	srv.evict(old.cl)
+
+	cliB, srvB := net.Pipe()
+	defer func() { _ = cliB.Close() }()
+	drainStream(NewStream(cliB))
+	newSess, err := srv.Register("alice-new", ipA, netip.Addr{}, NewStream(srvB))
+	if err != nil {
+		t.Fatalf("register new alice (same IP): %v", err)
+	}
+
+	// An unroutable destination (no client owns it): the stale pump must not
+	// inject it onto the shared TUN.
+	stale := mkPktSrc(ipA, netip.MustParseAddr("10.99.0.99"))
+	waitPacket(t, NewStream(cliA), stale)
+	deadline := time.Now().Add(5 * time.Second)
+	for old.Stats().Recv < 1 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if got := old.Stats().Recv; got != 1 {
+		t.Fatalf("old pump recv = %d, want 1", got)
+	}
+
+	deadline = time.Now().Add(5 * time.Second)
+	for old.Stats().Dropped < 1 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if got := old.Stats().Dropped; got != 1 {
+		t.Fatalf("old pump dropped = %d, want 1 (the stale packet must not uplink)", got)
+	}
+	// Nothing stale may reach the TUN.
+	select {
+	case pkt := <-dev.toOS:
+		t.Fatalf("stale session uplinked %v to the TUN", pkt)
+	case <-time.After(200 * time.Millisecond):
+	}
+	// The new generation must not receive the stale packet either.
+	if got := newSess.Stats().Sent; got != 0 {
+		t.Fatalf("new session sent = %d, want 0 (the stale packet must not forward)", got)
+	}
+
+	// And the new generation itself still uplinks its own live traffic.
+	waitPacket(t, NewStream(cliB), mkPktSrc(ipA, ipA))
+	select {
+	case <-dev.toOS:
+	case <-time.After(5 * time.Second):
+		t.Fatal("live new generation's own-address packet never uplinked")
+	}
+}
+
 // TestQueueConservationUnderDetachRace hammers queue conservation: producers push into
 // a client's send queue while that client is detached and its write pump runs
 // its final drain. Every push a producer completed must land exactly one
