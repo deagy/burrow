@@ -996,3 +996,55 @@ func assertNoSeedLeak(t *testing.T, name string, b, seed []byte) {
 		t.Errorf("%s contains the hex encoded seed", name)
 	}
 }
+
+// TestStdioRelayWriteErrorAdvancesConsumedBytes pins AC-AD8 (H6): a write that
+// fails after consuming bytes must not re-deliver them. 64 KiB queued as one
+// chunk, consumer reads 32 KiB, Detach closes the pipe mid-write, and the
+// re-attached session must receive ONLY the undelivered tail.
+func TestStdioRelayWriteErrorAdvancesConsumedBytes(t *testing.T) {
+	chunk := make([]byte, 64*1024)
+	for i := range chunk {
+		if i < 32*1024 {
+			chunk[i] = 'a'
+		} else {
+			chunk[i] = 'b'
+		}
+	}
+	tail := make([]byte, 32*1024)
+	copy(tail, chunk[32*1024:])
+
+	src := &chanReader{ch: make(chan []byte, 1)}
+	src.ch <- chunk
+	stderr := &safeBuffer{}
+	r := NewStdioRelay(src, stderr, "alice")
+
+	prA, pwA := io.Pipe()
+	r.Attach(pwA)
+	buf := make([]byte, 32*1024)
+	n, err := prA.Read(buf)
+	if err != nil {
+		t.Fatalf("session A read: %v", err)
+	}
+	if n != 32*1024 {
+		t.Fatalf("session A read %d bytes, want 32768", n)
+	}
+	r.Detach(pwA) // closes the pipe mid-write; the relay sees n=32KiB, error
+
+	prB, pwB := io.Pipe()
+	r.Attach(pwB)
+	got := make([]byte, 0, 32*1024)
+	rest := make([]byte, 32*1024)
+	for len(got) < 32*1024 {
+		m, err := prB.Read(rest)
+		if err != nil {
+			t.Fatalf("session B read: %v (got %d of %d bytes)", err, len(got), 32*1024)
+		}
+		got = append(got, rest[:m]...)
+	}
+	if !bytes.Equal(got, tail) {
+		t.Fatalf("session B received %d bytes; want only the undelivered tail (%d bytes)", len(got), len(tail))
+	}
+	_ = prA.Close()
+	_ = prB.Close()
+	r.Close()
+}

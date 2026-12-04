@@ -837,16 +837,22 @@ func (r *StdioRelay) loop() {
 			continue
 		}
 
-		// Deliver the head chunk outside the lock; remove it only on success.
+		// Deliver the head chunk outside the lock; advance the queue by what the
+		// session accepted, and remove the chunk only once it is fully drained.
 		chunk := r.queued[0]
 		r.mu.Unlock()
-		_, werr := w.Write(chunk)
+		n, werr := w.Write(chunk)
 		r.mu.Lock()
-		if werr == nil {
-			if len(r.queued) > 0 {
+		if n > 0 {
+			// Advance the queue past bytes the session accepted before a
+			// mid-write close: already-delivered bytes are never re-sent.
+			if n >= len(chunk) {
 				r.queued = r.queued[1:]
+			} else {
+				r.queued[0] = append([]byte(nil), chunk[n:]...)
 			}
-		} else if r.w == w {
+		}
+		if werr != nil && r.w == w {
 			r.w = nil // that session's pipe ended: stop offering it the chunk
 		}
 		r.mu.Unlock()
