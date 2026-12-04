@@ -206,7 +206,7 @@ func newRootCommand(ctx context.Context, stdin io.Reader, stdout, stderr io.Writ
 	fl.DurationVar(&shared.DialTimeout, "dial-timeout", 10*time.Second, "overall timeout for pool dial attempts (0 = caller context only)")
 	fl.StringVar(&shared.EvidenceFile, "evidence-file", "", "path of the JSON provenance record written by seed-source or appended per daemon session")
 	fl.BoolVar(&shared.Experimental, "experimental", false, "allow the otp/plain policies with authenticated sessions")
-	fl.DurationVar(&shared.AuthTimeout, "auth-timeout", 10*time.Second, "timeout bounding the identity/KEM exchange (0 = disabled)")
+	fl.DurationVar(&shared.AuthTimeout, "auth-timeout", 10*time.Second, "timeout bounding the identity/KEM exchange after the ~2s hello window (0 = disabled after the hello)")
 
 	root.AddCommand(
 		newServeCommand(ctx, shared, stdin, stdout, stderr),

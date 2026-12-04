@@ -484,8 +484,14 @@ type DaemonRunner struct {
 	// goroutine writes the lines; the queue is bounded and a full queue drops
 	// (refusal evidence must never become a new unbounded resource). nil on a
 	// hand-built runner, which then logs inline as before.
-	refuseCh     chan string
-	EvidenceFile string
+	refuseCh chan string
+	// refusals counts every connection this daemon turned away: the
+	// pre-auth budget refusals and the hello-deadline refusals. The counts
+	// are surfaced in the status document (refusals / refusals_dropped),
+	// bumped 1->2 by ruling D4.
+	refusals        atomic.Int64
+	refusalsDropped atomic.Int64
+	EvidenceFile    string
 	// lf carries the v2 lifecycle policy (--rekey-max, --idle-timeout).
 	// Every v2 session monitor reads it; v1 sessions never see it.
 	Lf *conf.Lifecycle
@@ -942,6 +948,60 @@ func ServeDaemonAuth(Ctx context.Context, addr string, pool []string, Policy, ne
 	return RunDaemonLifecycle(Ctx, runner, shutdownTimeout, serve, pw.Err)
 }
 
+// helloConn applies the hello deadline in the auth exchange. The client's
+// hello — version/idLen/clientID/mode — is bounded by helloWindow; after the
+// server's first write (the KEM offer, which is the moment the hello is done)
+// the socket deadline switches to the operator-configured --auth-timeout, so
+// the rest of the exchange is still bounded by it. The flag helloTimedOut
+// records when the deadline was the hello window that fired, which lets the
+// caller distinguish the hello refusal from an ordinary exchange failure.
+type helloConn struct {
+	net.Conn
+	window      time.Time
+	authTimeout time.Duration
+	done        bool
+	timedOut    bool
+}
+
+func (w *helloConn) Read(b []byte) (int, error) {
+	if !w.done {
+		_ = w.Conn.SetDeadline(w.window)
+	}
+	n, err := w.Conn.Read(b)
+	if err != nil && !w.done {
+		// Only a socket deadline that fired inside the hello window is a
+		// hello refusal; an EOF (client closed its socket) is an ordinary
+		// exchange failure, not the window expiring.
+		var ne net.Error
+		if errors.As(err, &ne) && ne.Timeout() {
+			w.timedOut = true
+		}
+	}
+	return n, err
+}
+
+func (w *helloConn) Write(b []byte) (int, error) {
+	if !w.done {
+		w.done = true
+		if w.authTimeout > 0 {
+			_ = w.Conn.SetDeadline(time.Now().Add(w.authTimeout))
+		} else {
+			_ = w.Conn.SetDeadline(time.Time{})
+		}
+	}
+	return w.Conn.Write(b)
+}
+
+// clear drops the socket deadline after the exchange returns, exactly as the
+// deadline that --auth-timeout installs today.
+func (w *helloConn) clear() {
+	_ = w.Conn.SetDeadline(time.Time{})
+}
+
+// reasonHelloDeadline is the per-connection refusal reason logged when the
+// hello window expired before the client sent a complete hello.
+const reasonHelloDeadline = "hello-deadline"
+
 // handlerAuth runs one v2 session on a raw connection. The raw connection is
 // tracked before auth so a drain can force-close a connection blocked in the
 // exchange; after auth the tracked closer is replaced by the session Conn.
@@ -967,10 +1027,10 @@ func (r *DaemonRunner) HandlerAuth(nc net.Conn) error {
 	// The slot is released the moment the session is admitted to the registry
 	// (maxClients then bounds it); every early return path releases via the
 	// deferred call.
-	releaseHandshake, ok, pending := r.Admission.acquireMeasured()
+	releaseHandshake, ok, pending, reason := r.Admission.acquireMeasured(remote)
 	if !ok {
 		_ = nc.Close()
-		r.logOverloaded(id, remote, pending)
+		r.logOverloaded(id, remote, pending, r.Admission.Limit(), reason)
 		return nil
 	}
 	defer releaseHandshake()
@@ -986,14 +1046,25 @@ func (r *DaemonRunner) HandlerAuth(nc net.Conn) error {
 	// between two rings, and the session keeps running against the ring it
 	// authenticated with.
 	ring, _, _ := r.KeyRing.Snapshot()
-	sess, err := auth.ServerEstablish(r.Ctx, nc, auth.ServerConfig{
+	// The hello window bounds only the client's hello; the rest of the
+	// exchange runs on the operator's auth timeout (distinct from the hello
+	// window, by design).
+	hw := &helloConn{Conn: nc, window: time.Now().Add(helloWindow), authTimeout: r.AuthTimeout}
+	defer hw.clear()
+	sess, err := auth.ServerEstablish(r.Ctx, hw, auth.ServerConfig{
 		KeyRing:              ring,
-		Timeout:              r.AuthTimeout,
+		Timeout:              0, // the deadlines are the helloConn's concern
 		Plane:                plane,
 		ServerPrivateKeySeed: r.ServerKeySeed,
 	})
 	if err != nil {
 		r.untrack(id)
+		if hw.timedOut {
+			// The hello window expired: a client that sent nothing (or
+			// nothing valid) inside the window. Refused with its reason.
+			r.logRefusal(id, remote, reasonHelloDeadline)
+			return err
+		}
 		r.Logf("session=%s remote=%s policy=%s state=rejected err=%v\n", id, remote, r.Policy, err)
 		return err
 	}

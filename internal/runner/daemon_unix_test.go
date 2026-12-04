@@ -663,7 +663,7 @@ func TestOverloadRefusalLogsAreBoundedAndOffPath(t *testing.T) {
 	}
 	start := time.Now()
 	for i := 0; i < 10*refusalLogQueue; i++ {
-		r.logOverloaded(fmt.Sprintf("s%d", i), "127.0.0.1:1", refusalLogQueue)
+		r.logOverloaded(fmt.Sprintf("s%d", i), "127.0.0.1:1", refusalLogQueue, r.Admission.Limit(), "budget")
 	}
 	if d := time.Since(start); d > 2*time.Second {
 		t.Fatalf("10x queue-full refusals took %v: the refusal path still blocks on the sink", d)
@@ -684,7 +684,7 @@ func TestOverloadRefusalLogsAreBoundedAndOffPath(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	go drainRefusalLogs(ctx, live)
-	live.logOverloaded("abc", "127.0.0.1:9", 64)
+	live.logOverloaded("abc", "127.0.0.1:9", 64, 64, "")
 	waitFor(t, 2*time.Second, "the queued refusal line", func() bool {
 		return strings.Contains(buf.String(), "session=abc remote=127.0.0.1:9 policy=aesgcm state=rejected overloaded=pre-auth handshake budget pending=64 limit=64\n")
 	})
@@ -699,13 +699,13 @@ func TestOverloadPendingIsTheDecisionInstantOccupancy(t *testing.T) {
 	adm := NewHandshakeAdmission(1) // limit = max(2, floor 64) = 64
 	var releases []func()
 	for i := 0; i < adm.limit; i++ {
-		rel, ok := adm.acquire()
+		rel, ok := adm.acquire(fmt.Sprintf("10.0.%d.%d:1", i/256, i%256))
 		if !ok {
 			t.Fatalf("slot %d refused while filling to the limit", i)
 		}
 		releases = append(releases, rel)
 	}
-	rel, ok, pending := adm.acquireMeasured()
+	rel, ok, pending, _ := adm.acquireMeasured("192.0.2.1:1")
 	if ok {
 		t.Fatal("acquire succeeded past the limit")
 	}
@@ -726,8 +726,8 @@ func TestOverloadPendingIsTheDecisionInstantOccupancy(t *testing.T) {
 		Admission: adm,
 		Log:       NewLockedWriter(&buf),
 	}
-	r.logOverloaded("s", "127.0.0.1:1", pending)
-	want := fmt.Sprintf("session=s remote=127.0.0.1:1 policy=aesgcm state=rejected overloaded=pre-auth handshake budget pending=%d limit=%d\n", adm.limit, adm.limit)
+	r.logOverloaded("s", "127.0.0.1:1", pending, adm.Limit(), "budget")
+	want := fmt.Sprintf("session=s remote=127.0.0.1:1 policy=aesgcm state=rejected overloaded=pre-auth handshake budget pending=%d limit=%d reason=budget\n", adm.limit, adm.limit)
 	if got := buf.String(); got != want {
 		t.Fatalf("refusal line = %q, want the decision-instant occupancy %q", got, want)
 	}

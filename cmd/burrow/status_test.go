@@ -391,7 +391,7 @@ func TestStatusDocumentGolden(t *testing.T) {
 	if err != nil {
 		t.Fatalf("encode snapshot: %v", err)
 	}
-	want := `{"version":1,` +
+	want := `{"version":2,` +
 		`"fingerprint":"` + strings.Repeat("ef", 48) + `",` +
 		`"listening":"127.0.0.1:20601","handshake":"v2","policy":"aesgcm",` +
 		`"maxClients":64,"clients":4,"startedAt":"<TIME>","uptimeSeconds":<UP>,` +
@@ -401,7 +401,7 @@ func TestStatusDocumentGolden(t *testing.T) {
 		`{"id":"s3","client":"alice","remote":"203.0.113.7:52112","plane":"packets","policy":"aesgcm","state":"active","auth":"mlkem-1024","startedAt":"<TIME>","ageSeconds":<AGE>,"rekeys":1,"sent":120,"recv":98,"dropped":2},` +
 		`{"id":"s2","client":"","remote":"203.0.113.9:40123","plane":"stdio","policy":"aesgcm","state":"active","auth":"","startedAt":"<TIME>","ageSeconds":<AGE>,"rekeys":0},` +
 		`{"id":"s1","client":"bob","remote":"203.0.113.10:41000","plane":"stdio","policy":"aesgcm","state":"active","auth":"mlkem-1024","startedAt":"<TIME>","ageSeconds":<AGE>,"rekeys":0}` +
-		`]}`
+		`],"refusals":0,"refusals_dropped":0}`
 	if got := normalizeStatusDocument(raw); got != want {
 		t.Errorf("status document:\n got %s\nwant %s", got, want)
 	}
@@ -439,9 +439,9 @@ func TestStatusDocumentGolden(t *testing.T) {
 		if err != nil {
 			t.Fatalf("encode snapshot: %v", err)
 		}
-		bwant := `{"version":1,"fingerprint":"","listening":"127.0.0.1:20602","handshake":"v2","policy":"plain",` +
+		bwant := `{"version":2,"fingerprint":"","listening":"127.0.0.1:20602","handshake":"v2","policy":"plain",` +
 			`"maxClients":0,"clients":0,"startedAt":"<TIME>","uptimeSeconds":<UP>,` +
-			`"keyring":null,"sessions":[]}`
+			`"keyring":null,"sessions":[],"refusals":0,"refusals_dropped":0}`
 		if got := normalizeStatusDocument(braw); got != bwant {
 			t.Errorf("no-ring document:\n got %s\nwant %s", got, bwant)
 		}
@@ -510,7 +510,7 @@ func TestStatusCommandGolden(t *testing.T) {
 			t.Errorf("--json output is not verbatim:\n got %s\nwant %s", stdout.String(), served)
 		}
 		if parseStatusDocument(t, stdout.Bytes()).Version != runner.StatusVersion {
-			t.Error("--json output did not decode as the version 1 document")
+			t.Error("--json output did not decode as the version 2 document")
 		}
 	})
 
@@ -1268,27 +1268,28 @@ func TestStatusSocketRefusesNonSocket(t *testing.T) {
 }
 
 // TestStatusVersionMismatchRefusedTableMode pins the table-mode version gate:
-// a version != 1 document is refused with the documented unreadable-document
-// wording. The --json form passes bytes verbatim (a script can still read
-// the bytes), so this only gates table mode. Mutation: remove the
-// snap.Version != runner.StatusVersion check in the RunE and this reddens.
+// a document whose version is not the pinned schema is refused with the
+// documented unreadable-document wording. The --json form passes bytes
+// verbatim (a script can still read the bytes), so this only gates table mode.
+// Mutation: remove the snap.Version != runner.StatusVersion check in the RunE
+// and this reddens.
 func TestStatusVersionMismatchRefusedTableMode(t *testing.T) {
 	sock := statusSocketPath(t, "status.sock")
 	serveStatusForTest(t, sock, func() runner.StatusSnapshot {
 		snap := cannedStatusSnapshot()
-		snap.Version = 2
+		snap.Version = 3
 		return snap
 	})
 
 	var stdout, stderr bytes.Buffer
 	if err := runContext(context.Background(), []string{"status", sock}, strings.NewReader(""), &stdout, &stderr); err == nil {
-		t.Fatal("status table mode accepted a version 2 document; want a refusal")
+		t.Fatal("status table mode accepted a version 3 document; want a refusal")
 	} else {
 		err := err
 		if !strings.Contains(err.Error(), "unreadable document") {
 			t.Errorf("error = %v, want unreadable-document wording", err)
 		}
-		if !strings.Contains(err.Error(), "version 2") {
+		if !strings.Contains(err.Error(), "version 3") {
 			t.Errorf("error = %v, want the version named", err)
 		}
 	}

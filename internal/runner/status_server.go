@@ -35,8 +35,11 @@ import (
 )
 
 const (
-	// StatusVersion is the status document schema version.
-	StatusVersion = 1
+	// StatusVersion is the status document schema version. The schema grows
+	// additively: readers tolerate unknown fields, so a new version is only
+	// required when a field changes meaning or is removed. Version 2 adds
+	// refusals / refusals_dropped (ruling D4) after sessions.
+	StatusVersion = 2
 	// StatusSocketPathMax is Linux's sun_path limit: a Unix socket address
 	// longer than this cannot be bound, and the raw syscall message is not
 	// something an operator should have to decode.
@@ -77,8 +80,10 @@ type StatusSession struct {
 	Dropped    *int64 `json:"dropped,omitempty"`
 }
 
-// StatusSnapshot is the version 1 status document. The field order here is the
+// StatusSnapshot is the schema document. The field order here is the
 // wire order encoding/json emits, so it is part of the pinned contract.
+// Version 1 fields are byte-identical; version 2 appends the refusal counters
+// after sessions.
 type StatusSnapshot struct {
 	Version       int             `json:"version"`
 	Fingerprint   string          `json:"fingerprint"`
@@ -91,6 +96,13 @@ type StatusSnapshot struct {
 	UptimeSeconds int64           `json:"uptimeSeconds"`
 	KeyRing       *StatusKeyRing  `json:"keyring"`
 	Sessions      []StatusSession `json:"sessions"`
+	// Refusals counts every connection the daemon turned away: pre-auth budget
+	// refusals and hello-deadline refusals (ruling D4).
+	Refusals int64 `json:"refusals"`
+	// RefusalsDropped counts refusal lines that did not reach the refuse
+	// queue (drained or bounded) — the silent-drop count the D4 ruling asked
+	// to surface.
+	RefusalsDropped int64 `json:"refusals_dropped"`
 }
 
 // StatusMeta carries the daemon-level facts the status document reports
@@ -223,6 +235,8 @@ func (r *DaemonRunner) BuildStatusSnapshot(meta StatusMeta) StatusSnapshot {
 	for _, tr := range rows {
 		snap.Sessions = append(snap.Sessions, tr.row)
 	}
+	snap.Refusals = r.refusals.Load()
+	snap.RefusalsDropped = r.refusalsDropped.Load()
 	return snap
 }
 

@@ -25,9 +25,13 @@ package runner
 
 import (
 	"context"
+	"encoding/hex"
 	"fmt"
+	"net"
+	"net/netip"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 // handshakeAdmissionFloor is the minimum pre-auth handshake budget. Even a
@@ -35,6 +39,19 @@ import (
 // many concurrent handshakes, so the bound never starves a healthy small
 // server while still capping a flood.
 const handshakeAdmissionFloor = 64
+
+// perSourceCap bounds PENDING handshakes (pre-registry-admission) per remote
+// source: a /32 in the v4 family and a /64 in the v6 family (mapped v4 sources
+// share the v4 bucket). 4 is small enough that one hostile source flooding
+// idle connections cannot starve the global budget from every other source,
+// while a legitimate small client (a gateway, a single reconnecting client)
+// always fits. It is a plain constant — the global budget above keeps
+// --max-clients for the registry cap; no new flag is needed to tune this.
+const perSourceCap = 4
+
+// reasonPerSource is the refusal reason the overloaded line carries when the
+// per-source bound is what refused the connection (vs the global budget).
+const reasonPerSource = "per-source"
 
 // authTimeoutZeroDaemonMsg is the named, CLI-visible refusal for a daemon that
 // turns off its only pre-auth bound (--auth-timeout 0 with --daemon). It is one
@@ -50,6 +67,11 @@ type handshakeAdmission struct {
 	// held is the live count of acquired slots, reported in the overloaded=
 	// line so the refusal is counted, not just signalled.
 	held atomic.Int64
+
+	// perSrc tracks the pending handshakes per source bucket (see sourceKey).
+	// Guarded by perSrcMu. Empty/absent key means the global budget answered.
+	perSrc   map[string]int
+	perSrcMu sync.Mutex
 }
 
 // newHandshakeAdmission builds the budget for a daemon with the given
@@ -60,7 +82,16 @@ func NewHandshakeAdmission(MaxClients int) *handshakeAdmission {
 	if limit < handshakeAdmissionFloor {
 		limit = handshakeAdmissionFloor
 	}
-	return &handshakeAdmission{sem: make(chan struct{}, limit), limit: limit}
+	return &handshakeAdmission{sem: make(chan struct{}, limit), limit: limit, perSrc: make(map[string]int)}
+}
+
+// Limit returns the global budget this instance enforces, for the refusal
+// line's limit= field.
+func (h *handshakeAdmission) Limit() int {
+	if h == nil {
+		return 0
+	}
+	return h.limit
 }
 
 // acquire takes one handshake slot without blocking. ok is false when the
@@ -70,24 +101,39 @@ func NewHandshakeAdmission(MaxClients int) *handshakeAdmission {
 // without an admission budget — e.g. a white-box test) reports unlimited and
 // returns a no-op release, so such a runner behaves exactly as it did before
 // the budget existed.
-func (h *handshakeAdmission) acquire() (release func(), ok bool) {
-	release, ok, _ = h.acquireMeasured()
+func (h *handshakeAdmission) acquire(remote string) (release func(), ok bool) {
+	release, ok, _, _ = h.acquireMeasured(remote)
 	return release, ok
 }
 
-// acquireMeasured is acquire with the occupancy of the semaphore AT THE
-// DECISION INSTANT. The overloaded= line's pending= must describe
-// what the daemon was holding when it turned this connection away, so the
-// value is read inside the very select that made the decision: on success the
-// slot that was just taken (len after the send), on refusal the full budget as
-// observed by the default branch that refused. A value sampled later off a
-// separately-adjusted counter could read below or above the limit during
-// turnover — a session admitted between the decision and the log flipped it.
-// len(h.sem) is the semaphore's own truth and cannot leave 0..limit.
-func (h *handshakeAdmission) acquireMeasured() (release func(), ok bool, pending int) {
+// acquireMeasured is acquire with the occupancy of the semaphore AND the
+// per-source bucket at the DECISION INSTANT. The overloaded= line's pending=
+// must describe what the daemon was holding when it turned this connection
+// away, so the value is read inside the very check that made the decision:
+// on success the slot that was just taken (len after the send), on refusal
+// the per-source occupancy (this is the cap that refused) for a per-source
+// refusal, or the full budget as observed by the default branch that refused
+// a budget refusal. A value sampled later off a separately-adjusted counter
+// could read below or above the limit during turnover — a session admitted
+// between the decision and the log flipped it.
+//
+// The per-source check runs BEFORE the semaphore: an over-cap source is
+// refused without taking a global slot, so one flooding host cannot freeze
+// the budget for every other source.
+func (h *handshakeAdmission) acquireMeasured(remote string) (release func(), ok bool, pending int, reason string) {
 	if h == nil {
-		return func() {}, true, 0
+		return func() {}, true, 0, ""
 	}
+	key := sourceKey(remote)
+	h.perSrcMu.Lock()
+	if h.perSrc[key] >= perSourceCap {
+		pending = h.perSrc[key]
+		h.perSrcMu.Unlock()
+		return nil, false, pending, reasonPerSource
+	}
+	h.perSrc[key]++
+	h.perSrcMu.Unlock()
+
 	select {
 	case h.sem <- struct{}{}:
 		pending = len(h.sem)
@@ -97,11 +143,41 @@ func (h *handshakeAdmission) acquireMeasured() (release func(), ok bool, pending
 			once.Do(func() {
 				<-h.sem
 				h.held.Add(-1)
+				h.perSrcMu.Lock()
+				h.perSrc[key]--
+				h.perSrcMu.Unlock()
 			})
-		}, true, pending
+		}, true, pending, ""
 	default:
-		return nil, false, len(h.sem)
+		h.perSrcMu.Lock()
+		h.perSrc[key]--
+		h.perSrcMu.Unlock()
+		pending = len(h.sem)
+		return nil, false, pending, "budget"
 	}
+}
+
+// sourceKey buckets a remote address by the scope the cap is defined against:
+// /32 for an IPv4 source (a v4-mapped v6 remote is a v4 source) and /64 for
+// an IPv6 source. An unparseable remote shares a single "unknown" bucket, so
+// a broken remote string cannot buy an unlimited budget.
+func sourceKey(remote string) string {
+	host, _, err := net.SplitHostPort(remote)
+	if err != nil {
+		host = remote
+	}
+	a, err := netip.ParseAddr(host)
+	if err != nil {
+		return "unknown"
+	}
+	if a.Is4() || a.Is4In6() {
+		return "v4:" + a.Unmap().String()
+	}
+	if a.Is6() {
+		b := a.As16()
+		return "v6:" + hex.EncodeToString(b[:8])
+	}
+	return "unknown"
 }
 
 // refusalLogQueue bounds how many undelivered overload-refusal lines the
@@ -134,9 +210,14 @@ func drainRefusalLogs(Ctx context.Context, r *DaemonRunner) {
 // refusing handler — that handler has already closed its socket and returns
 // now. When no queue exists (a hand-built runner) the line is written inline,
 // exactly as before.
-func (r *DaemonRunner) logOverloaded(id, remote string, pending int) {
-	line := fmt.Sprintf("session=%s remote=%s policy=%s state=rejected overloaded=pre-auth handshake budget pending=%d limit=%d\n",
-		id, remote, r.Policy, pending, r.Admission.limit)
+func (r *DaemonRunner) logOverloaded(id, remote string, pending, limit int, reason string) {
+	r.refusals.Add(1)
+	line := fmt.Sprintf("session=%s remote=%s policy=%s state=rejected overloaded=pre-auth handshake budget pending=%d limit=%d",
+		id, remote, r.Policy, pending, limit)
+	if reason != "" {
+		line += " reason=" + reason
+	}
+	line += "\n"
 	if r.refuseCh == nil {
 		r.Logf("%s", line)
 		return
@@ -144,5 +225,36 @@ func (r *DaemonRunner) logOverloaded(id, remote string, pending int) {
 	select {
 	case r.refuseCh <- line:
 	default:
+		r.refusalsDropped.Add(1)
 	}
 }
+
+// logRefusal writes a reasoned refusal line through the same bounded refuse
+// queue as the overloaded= line (a blocked sink must not park the handler),
+// counting every delivery attempt in refusals and every queue drop in
+// refusals_dropped. The line is `state=rejected reason=<reason>` — no
+// pending/limit — and is used for the hello-deadline refusal.
+func (r *DaemonRunner) logRefusal(id, remote, reason string) {
+	r.refusals.Add(1)
+	line := fmt.Sprintf("session=%s remote=%s policy=%s state=rejected reason=%s\n",
+		id, remote, r.Policy, reason)
+	if r.refuseCh == nil {
+		r.Logf("%s", line)
+		return
+	}
+	select {
+	case r.refuseCh <- line:
+	default:
+		r.refusalsDropped.Add(1)
+	}
+}
+
+// helloWindow is the bound on the client's hello (the first version/idLen/
+// clientID/mode bytes) — the one thing in the exchange the daemon can refuse
+// BEFORE deliberation: a connection that sends nothing (or sends nothing
+// valid) inside this window is refused without spending a goroutine or keygen.
+// It is a distinct constant, not a slice of --auth-timeout, because the
+// hello is one small read with no keygen behind it, while the rest of the
+// exchange (keygen, signature verification, identity proof) runs on the
+// operator's configured timeout.
+const helloWindow = 2 * time.Second

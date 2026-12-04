@@ -194,6 +194,16 @@ a keygen nor a `--max-clients` slot. Because `--auth-timeout 0` would remove the
 timer that retires a stalled pre-auth handshake, a daemon refuses it; the one-shot
 stdio `serve`/`dial` still allow `0`, where there is no accept flood.
 
+Two bounds sit on top of that budget. The **per-source cap** (4 pending handshakes
+per remote /32 in the v4 family and /64 in the v6 family) keeps a single flooding
+host from freezing the global budget: a source over its cap is refused as
+`reason=per-source` without consuming a global slot, and the global default stays
+64. The **hello deadline** (~2 s) bounds only the client's hello — version/idLen/
+clientID/mode — before the exchange begins; after the server's first write the
+socket runs on the operator-configured `--auth-timeout`, so the hello window is
+distinct from and tighter than the overall exchange bound. An idle connection past
+the hello window is refused as `reason=hello-deadline`.
+
 On `SIGTERM` (or cancellation) the daemon stops accepting, marks its sessions as
 draining, waits up to `--shutdown-timeout` for them to finish, then closes the
 listeners and exits. Sessions still running when the timeout expires are closed.
@@ -220,7 +230,7 @@ The two planes differ in what they authenticate, and there is no middle ground. 
 | Flag | Default | Meaning |
 |---|---|---|
 | `--experimental` | off | allow `otp`/`plain` on authenticated sessions |
-| `--auth-timeout D` | 10 s | bounds the identity/KEM exchange; `0` disables the bound and is refused in daemon mode |
+| `--auth-timeout D` | 10 s | bounds the identity/KEM exchange after the hello window (~2 s, always on); `0` disables the bound and is refused in daemon mode |
 | `--client-key-file PATH` | — | server key ring; required for `serve --daemon` |
 | `--server-key-file PATH` | — | 32-byte Ed25519 server identity seed; required for `serve --daemon` |
 | `--client-id ID` | — | client identity; required for an authenticated `dial` |
@@ -891,28 +901,30 @@ CLIENT  ID                                PLANE  STATE     REMOTE  AGE  REKEYS  
 alice   47b09e3625fdb39c7361c274161fd2d3  stdio  draining  @       1s   0       -     -     -
 ```
 
-`--json` writes the daemon's bytes verbatim — the form for scripts and `jq`. The document is `version: 1`:
+`--json` writes the daemon's bytes verbatim — the form for scripts and `jq`. The document is `version: 2`:
 
 | Field | Notes |
 |---|---|
-| `version` | always `1` |
+| `version` | always `2` (the version 1 document, minus the refusal counters, is the additive superset — readers tolerate unknown fields) |
 | `fingerprint` | server identity fingerprint; `""` only in the defensive no-identity case (every daemon path requires `--server-key-file`) |
-| `listening`, `handshake`, `policy` | the same values as the summary line; `handshake` is the constant `"v2"` since the flag and the mode it used to select were removed (the schema version stays `1` and the field set is unchanged) |
+| `listening`, `handshake`, `policy` | the same values as the summary line; `handshake` is the constant `"v2"` since the flag and the mode it used to select were removed |
 | `maxClients`, `clients` | the cap (`0` = unlimited) and the current registry count; a draining session still holds its slot until it leaves |
 | `startedAt`, `uptimeSeconds` | daemon start (RFC3339 UTC) and uptime |
 | `keyring` | `{"path": "...", "clients": <n>, "sha256": "<hex of the accepted bytes>"}`, or `null` with no ring |
 | `sessions[]` | `id`, `client`, `remote`, `plane` (`packets` or `stdio`), `policy`, `state`, `auth`, `startedAt`, `ageSeconds`, `rekeys` — plus `sent`, `recv`, `dropped` on `plane=packets` rows only |
+| `refusals` | every connection the daemon turned away (pre-auth budget and hello-deadline refusals); a cumulative counter |
+| `refusals_dropped` | refusal lines that did not reach the daemon's bounded refuse queue (the silent-drop count); a cumulative counter |
 
 ### Scraping and alerting
 
-The socket is a one-shot server: every connection gets exactly one newline-terminated JSON document and EOF, so the idiomatic consumer is a per-poll `burrow status --json /run/burrow.sock | jq ...` in a cron/systemd timer/monitoring agent, never an opened stream. Each poll is independent and carries a whole snapshot: do not diff the previous document to infer liveness — each one is complete. Available headline fields: `version` (always `1`), `listening`, `handshake` (`v2`), `policy`, `maxClients` (`0` = unlimited), `clients` (current registry count), `startedAt`/`uptimeSeconds`, `keyring` (path, clients, sha256 of the accepted bytes — or `null`), and `sessions[]`. Per-session counters `sent`/`recv`/`dropped` are per-session, not cumulative: a row re-appears with a fresh counter set when the session is re-established, and there is no history — a session that existed between two polls and is gone by the next does not leave residue. `state` is `active` or `draining`; a stale `active` row after the daemon should have exited means the socket is stale or the daemon is hung — check the lock file, the journal, and the process, and do not alert on the counters themselves. Note also that `status` exits 1 (not a partial document) on a transport failure or an unreadable answer — a cron job should treat exit 1 as the alert trigger, not parse stdout.
+The socket is a one-shot server: every connection gets exactly one newline-terminated JSON document and EOF, so the idiomatic consumer is a per-poll `burrow status --json /run/burrow.sock | jq ...` in a cron/systemd timer/monitoring agent, never an opened stream. Each poll is independent and carries a whole snapshot: do not diff the previous document to infer liveness — each one is complete. Available headline fields: `version` (always `2`), `listening`, `handshake` (`v2`), `policy`, `maxClients` (`0` = unlimited), `clients` (current registry count), `startedAt`/`uptimeSeconds`, `keyring` (path, clients, sha256 of the accepted bytes — or `null`), `sessions[]`, and the refusal counters `refusals` (every connection the daemon turned away: pre-auth budget and hello-deadline refusals) and `refusals_dropped` (refusal lines that did not reach the daemon's bounded refuse queue — the silent-drop count). Per-session counters `sent`/`recv`/`dropped` are per-session, not cumulative: a row re-appears with a fresh counter set when the session is re-established, and there is no history — a session that existed between two polls and is gone by the next does not leave residue. `state` is `active` or `draining`; a stale `active` row after the daemon should have exited means the socket is stale or the daemon is hung — check the lock file, the journal, and the process, and do not alert on the counters themselves. Note also that `status` exits 1 (not a partial document) on a transport failure or an unreadable answer — a cron job should treat exit 1 as the alert trigger, not parse stdout.
 
 Security: the socket is unauthenticated apart from its `0600` mode. Anything that can open it — same uid, or root — sees client ids, peer addresses, and traffic counters. There is no access control beyond the file mode.
 
 A failing `status` exits 1, and its message arrives after burrow's usual `burrow:` error prefix:
 
 - `burrow: status: cannot reach daemon at "/run/burrow.sock": <err>` — wrong path, or the daemon is not running (this also covers a socket file left behind by a `kill -9`ed daemon: it dials, nothing answers)
-- `burrow: status: daemon sent an unreadable document: <err>` — the socket answered with something that is not the version 1 document
+- `burrow: status: daemon sent an unreadable document: <err>` — the socket answered with something that is not the version 2 document
 - `burrow: status: daemon response too large` — the answer exceeded the 4 MiB read cap; the cap applies to `--json` too, because it is a read limit, not a rendering one
 
 ### Reloading the key ring with `SIGHUP`

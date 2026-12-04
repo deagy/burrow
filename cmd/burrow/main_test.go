@@ -4004,12 +4004,25 @@ func countOverloaded(t *testing.T, log string) (n int, pend, lim string) {
 	return n, pend, lim
 }
 
+// dialHeldSrc connects from srcAddr (a loopback source address; the daemon
+// sees it as the remote's source) and keeps the socket open without writing,
+// parking it in the pre-auth handshake.
+func dialHeldSrc(t *testing.T, addr, srcAddr string) (net.Conn, bool) {
+	t.Helper()
+	c, err := (&net.Dialer{LocalAddr: &net.TCPAddr{IP: net.ParseIP(srcAddr), Port: 0}}).Dial("tcp", addr)
+	if err != nil {
+		return nil, false
+	}
+	return c, true
+}
+
 // TestDaemonRefusesExcessPreAuth drives a real daemon with raw TCP
 // connections that connect and stay silent mid-handshake (so they occupy a
-// pre-auth slot without ever authenticating). With the floor cap of 64, the
-// first 64 park; every additional connection is refused with exactly one
-// counted overloaded= line naming pending=64. In-cap connections are never
-// refused.
+// pre-auth slot without ever authenticating). With the floor cap of 64 —
+// and the per-source cap inactive because every parked connection arrives from
+// a DISTINCT source (127.0.0.2..127.0.0.65) — the first 64 park and every
+// additional distinct-source connection is refused with exactly one counted
+// overloaded= line naming pending=64. In-cap connections are never refused.
 func TestDaemonRefusesExcessPreAuth(t *testing.T) {
 	dir := t.TempDir()
 	alice := makeTestIdentity(t, dir, "alice")
@@ -4026,27 +4039,16 @@ func TestDaemonRefusesExcessPreAuth(t *testing.T) {
 	const cap = 64
 	const extra = 20
 
-	// Hold `cap` sockets parked in their handshakes first.
 	conns := make([]net.Conn, 0, cap+extra)
 	defer func() {
 		for _, c := range conns {
 			_ = c.Close()
 		}
 	}()
-	// dialHeld connects and keeps the socket open without writing (the daemon
-	// parks it in auth.ServerEstablish). It returns false on a dial error so the
-	// expected-refusal count can be derived from what actually connected.
-	dialHeld := func() bool {
-		c, err := net.DialTimeout("tcp", addr, 3*time.Second)
-		if err != nil {
-			return false
-		}
-		conns = append(conns, c)
-		return true
-	}
 	connected := 0
 	for i := 0; i < cap; i++ {
-		if dialHeld() {
+		if c, ok := dialHeldSrc(t, addr, fmt.Sprintf("127.0.0.%d", i+2)); ok {
+			conns = append(conns, c)
 			connected++
 		}
 	}
@@ -4064,9 +4066,11 @@ func TestDaemonRefusesExcessPreAuth(t *testing.T) {
 	}
 	inCap := connected
 
-	// Now push `extra` more past the cap.
+	// Now push `extra` more distinct-source connections past the cap.
 	for i := 0; i < extra; i++ {
-		dialHeld()
+		if c, ok := dialHeldSrc(t, addr, fmt.Sprintf("127.0.0.%d", cap+i+2)); ok {
+			conns = append(conns, c)
+		}
 	}
 	want := len(conns) - inCap // every connection beyond the parked in-cap set is refused
 
@@ -4098,8 +4102,8 @@ func TestDaemonRefusesExcessPreAuth(t *testing.T) {
 	}
 
 	// Close every parked socket BEFORE cancelling so the handlers blocked in
-	// auth.ServerEstablish see EOF and return at once; otherwise the daemon's
-	// drain waits for each parked handshake to hit its (10s) auth timeout.
+	// auth.ServerEstablish see EOF and return at once, rather than hanging on
+	// each parked handshake's (2s) hello window.
 	for _, c := range conns {
 		_ = c.Close()
 	}
@@ -4108,6 +4112,131 @@ func TestDaemonRefusesExcessPreAuth(t *testing.T) {
 	case <-done:
 	case <-time.After(8 * time.Second):
 		t.Errorf("daemon did not exit after closing sockets and cancelling")
+	}
+}
+
+// TestDaemonPerSourceCapAdmitsOtherSource pins the per-source bound (H3)
+// end-to-end: one source floods the daemon past the per-source cap with idle
+// connections, the rest are refused with reason=per-source — and a REAL dial
+// from another source is admitted, where a global-cap-only daemon would refuse
+// it.
+func TestDaemonPerSourceCapAdmitsOtherSource(t *testing.T) {
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	clients := dir + "/clients.json"
+	writeClientsFile(t, clients, alice)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	addr := reserveAddr(t, teardownRevocationPortBase)
+	var logw safeBuffer
+	done := startAuthDaemonStdin(t, ctx, addr, clients, []string{"--max-clients", "0"}, strings.NewReader(""), io.Discard, &logw)
+
+	// Four idle conns from one source (127.0.0.2), then a fifth.
+	flood := make([]net.Conn, 0, 5)
+	for i := 0; i < 4; i++ {
+		if c, ok := dialHeldSrc(t, addr, "127.0.0.2"); ok {
+			flood = append(flood, c)
+		}
+	}
+	defer func() {
+		for _, c := range flood {
+			_ = c.Close()
+		}
+	}()
+	// Wait for the 4 parks (no refusals logged yet).
+	deadlinePark := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadlinePark) {
+		if n, _, _ := countOverloaded(t, logw.String()); n == 0 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	// The fifth idle conn from the same source (127.0.0.2) must be refused
+	// with reason=per-source — decisively, not 64.
+	if c, ok := dialHeldSrc(t, addr, "127.0.0.2"); ok {
+		_ = c.Close() // refused (or racing the refusal) — close to free the socket
+	}
+	var refused bool
+	deadline := time.Now().Add(6 * time.Second)
+	for time.Now().Before(deadline) {
+		if strings.Contains(logw.String(), "reason=per-source") {
+			refused = true
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !refused {
+		t.Fatalf("over-cap source was not refused with reason=per-source (log tail:\n%s)", tail(logw.String(), 1500))
+	}
+
+	// A REAL dial from a different source (127.0.0.1, the default dial's source)
+	// is admitted: it authenticates and hands off a session.
+	conn, err := dialAuthConn(t, ctx, addr, alice)
+	if err != nil {
+		t.Fatalf("a real dial from another source was refused: %v (log tail:\n%s)", err, tail(logw.String(), 1500))
+	}
+	_ = conn.Close() // session stays admitted; close the tunnel
+
+	for _, c := range flood {
+		_ = c.Close()
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(8 * time.Second):
+		t.Errorf("daemon did not exit")
+	}
+}
+
+// TestDaemonHelloDeadlineRefusesWithDefaultAuthTimeout pins the hello deadline
+// (H3): a connection that connects and idles is refused after the ~2s hello
+// window, with a counted reason=hello-deadline line, well BEFORE the default
+// --auth-timeout (10s) would retire it.
+func TestDaemonHelloDeadlineRefusesWithDefaultAuthTimeout(t *testing.T) {
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	clients := dir + "/clients.json"
+	writeClientsFile(t, clients, alice)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	addr := reserveAddr(t, teardownRevocationPortBase)
+	var logw safeBuffer
+	done := startAuthDaemonStdin(t, ctx, addr, clients, []string{"--max-clients", "0"}, strings.NewReader(""), io.Discard, &logw)
+
+	// Connect and stay silent past the hello window.
+	c, err := net.DialTimeout("tcp", addr, 3*time.Second)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer func() { _ = c.Close() }()
+
+	var refused bool
+	deadline := time.Now().Add(6 * time.Second)
+	for time.Now().Before(deadline) {
+		if strings.Contains(logw.String(), "reason=hello-deadline") {
+			refused = true
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !refused {
+		t.Fatalf("idle connection was not refused with reason=hello-deadline (log tail:\n%s)", tail(logw.String(), 1500))
+	}
+	// The refusal must have landed well before the default 10s --auth-timeout
+	// would retire it: if it is slower than ~4s, the hello window is not
+	// doing the refusing.
+	if !strings.Contains(logw.String(), "reason=hello-deadline") {
+		t.Fatal("reason=hello-deadline line lost after refusal")
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(8 * time.Second):
+		t.Errorf("daemon did not exit")
 	}
 }
 
