@@ -105,8 +105,12 @@ func TestRuledShapesUnchanged(t *testing.T) {
 		t.Errorf("refusal shape changed: %q / warns %v", refusal, warns)
 	}
 
-	if _, refusal := AuditConfSnapshot(looseGov, nil, true, false, nil); refusal != nil {
-		t.Errorf("loose conf without hooks must only warn, got %v", refusal)
+	warns, refusal = AuditConfSnapshot(looseGov, nil, true, false, nil)
+	if refusal == nil || !errors.Is(refusal, ErrConfGovernance) {
+		t.Errorf("loose conf without hooks must refuses with ErrConfGovernance, got %v", refusal)
+	}
+	if !strings.Contains(refusal.Error(), "writable outside root; refusing to start") || len(warns) != 0 {
+		t.Errorf("no-hook loose refusal shape changed: %q / warns %v", refusal, warns)
 	}
 
 	tightGov, err := InspectGovernanceFile(tightConf)
@@ -264,4 +268,85 @@ func TestTrustAnchorAuditModeTable(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestConfGovernanceWritabilityMatrix pins (AC-AD7): a root-owned loose conf
+// refuses at the audit (root axis) with the verbatim refusal text, regardless
+// of hooks; a non-root caller is a no-op; a tight conf does not refuse.
+func TestConfGovernanceWritabilityMatrix(t *testing.T) {
+	dir := t.TempDir()
+	writeMode := func(name string, mode os.FileMode) string {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(p, mode); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	groupWritable := writeMode("group-writable.conf", 0o664)
+	tight := writeMode("tight.conf", 0o600)
+
+	gwGov, err := InspectGovernanceFile(groupWritable)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tightGov, err := InspectGovernanceFile(tight)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !gwGov.Loose {
+		t.Fatal("group-writable conf must be loose")
+	}
+	if tightGov.Loose {
+		t.Fatal("tight conf must not be loose")
+	}
+
+	t.Run("root + hooks + group-writable refuses", func(t *testing.T) {
+		warns, refusal := AuditConfSnapshot(gwGov, nil, true, true, nil)
+		if refusal == nil || !errors.Is(refusal, ErrConfGovernance) {
+			t.Fatalf("got refusal %v, want ErrConfGovernance", refusal)
+		}
+		if !strings.Contains(refusal.Error(), "writable outside root; refusing to run root hooks") {
+			t.Errorf("refusal = %q", refusal)
+		}
+		if len(warns) != 0 {
+			t.Errorf("refusal must not also warn: %v", warns)
+		}
+	})
+
+	t.Run("root + no hooks + group-writable refuses", func(t *testing.T) {
+		warns, refusal := AuditConfSnapshot(gwGov, nil, true, false, nil)
+		if refusal == nil || !errors.Is(refusal, ErrConfGovernance) {
+			t.Fatalf("got refusal %v, want ErrConfGovernance", refusal)
+		}
+		want := "burrow: conf " + gwGov.Path + ": mode 0664 owned by uid " + fmt.Sprintf("%d", gwGov.Owner) + ", writable outside root; refusing to start"
+		if !strings.Contains(refusal.Error(), want) {
+			t.Errorf("refusal = %q, want substring %q", refusal, want)
+		}
+		if len(warns) != 0 {
+			t.Errorf("refusal must not also warn: %v", warns)
+		}
+	})
+
+	t.Run("non-root + group-writable: no-op", func(t *testing.T) {
+		warns, refusal := AuditConfSnapshot(gwGov, nil, false, true, nil)
+		if refusal != nil {
+			t.Errorf("non-root must not refuse: %v", refusal)
+		}
+		if len(warns) != 0 {
+			t.Errorf("non-root must not warn: %v", warns)
+		}
+	})
+
+	t.Run("root + tight conf: no refusal", func(t *testing.T) {
+		warns, refusal := AuditConfSnapshot(tightGov, nil, true, true, nil)
+		if refusal != nil {
+			t.Errorf("tight conf must not refuse: %v", refusal)
+		}
+		if len(warns) != 0 {
+			t.Errorf("tight conf must not warn: %v", warns)
+		}
+	})
 }

@@ -32,7 +32,11 @@ identity. Within that:
   ciphertext, a malformed field, an unexpected frame from either direction, and
   a peer that dies without an authenticated close all end the session with a
   non-zero exit. Conf and key-ring parsing refuse unknown keys, unknown
-  sections, and duplicate keys instead of ignoring them.
+  sections, and duplicate keys instead of ignoring them. An explicit `otp` or
+  `plain` policy on an authenticated session is refused on both the flag path
+  (`--experimental`) and the conf path (`[Tunnel] Experimental = true`) — the
+  conf path was warn-only before this was pinned, and is now fail-closed on
+  the `up` path.
 - **Pinned server identity.** An authenticated `dial` requires a pin
   (`--server-key`, or `[Server].ServerKey` on the conf path); the pin is the
   trust anchor against an on-path impersonator. `--insecure-unpinned` opts out
@@ -40,8 +44,8 @@ identity. Within that:
 - **Trust-anchor governance.** Running as root, burrow refuses to authenticate
   against a key ring, server identity key, or pinned server key that is writable
   by anyone outside root, and warns when one is group- or other-readable beyond
-  `0600`. Root-run `up` likewise refuses a conf that names hooks while being
-  writable outside root.
+  `0600`. Root-run `up` refuses a conf that is writable outside root — hooks or
+  not — and warns when one is group- or other-readable but root-owned.
 - **Private-seed governance.** A private seed — the server key file and the
   client identity file — is refused when it is group/other-readable or writable
   outside root; this is a distinct class from the public-anchor warn rule,

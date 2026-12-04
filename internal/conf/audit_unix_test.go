@@ -53,16 +53,19 @@ func TestConfGovernanceAudit(t *testing.T) {
 		}
 	})
 
-	t.Run("loose conf without hooks warns", func(t *testing.T) {
+	t.Run("loose conf without hooks refuses", func(t *testing.T) {
 		warns, refusal := auditConfGovernance(looseConf, true, false, nil)
-		if refusal != nil {
-			t.Fatalf("loose conf without hooks must only warn, got refusal %v", refusal)
+		if refusal == nil {
+			t.Fatal("loose conf without hooks must refuse")
 		}
-		if len(warns) != 1 || !strings.Contains(warns[0], "writable outside root") {
-			t.Errorf("warnings = %v, want one 'writable outside root' line", warns)
+		if !errors.Is(refusal, ErrConfGovernance) {
+			t.Errorf("refusal %v does not wrap ErrConfGovernance", refusal)
 		}
-		if strings.Contains(warns[0], "refusing") {
-			t.Errorf("no-hook warning must not say refusing: %q", warns[0])
+		if !strings.Contains(refusal.Error(), "writable outside root; refusing to start") {
+			t.Errorf("refusal line = %q, want the pinned governance refusal text", refusal)
+		}
+		if len(warns) != 0 {
+			t.Errorf("a refusal must not also emit warnings, got %v", warns)
 		}
 	})
 

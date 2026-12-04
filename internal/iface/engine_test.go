@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/deagy/burrow/internal/conf"
 	"github.com/deagy/burrow/pkg/tunnel"
 	"io"
 	"net"
@@ -1430,4 +1431,98 @@ func TestInstallV6EndpointPolicyTablePinMatrix(t *testing.T) {
 			t.Errorf("warning missing: %q", policyTableWarnOut.(*strings.Builder).String())
 		}
 	})
+}
+
+// TestRequireConfPolicyRegisteredMatrix pins the conf-path fail-closed policy
+// gate (AC-AD7, ruling D2): an explicit otp/plain policy refuses unless the
+// conf carries Experimental = true, naming the file, the offending value, and
+// the fix. The flag path is untouched (pinned in cmd/burrow/main_test.go).
+func TestRequireConfPolicyRegisteredMatrix(t *testing.T) {
+	cases := []struct {
+		name         string
+		policy       string
+		explicit     bool
+		experimental bool
+		wantErr      bool
+	}{
+		{"default policy (not explicit) allows", "", false, false, false},
+		{"aesgcm explicit allows", "aesgcm", true, false, false},
+		{"aesgcm explicit with experimental allows", "aesgcm", true, true, false},
+		{"plain not explicit allows", "plain", false, false, false},
+		{"plain explicit, no experimental refuses", "plain", true, false, true},
+		{"plain explicit with experimental allows", "plain", true, true, false},
+		{"otp explicit, no experimental refuses", "otp", true, false, true},
+		{"otp explicit with experimental allows", "otp", true, true, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := requireConfPolicyRegistered("/tmp/x.conf", tc.policy, tc.explicit, tc.experimental)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("expected refusal, got nil")
+				}
+				want := fmt.Sprintf("burrow: up: policy %q requires experimental = true; set experimental=true in /tmp/x.conf to run policy=%s", tc.policy, tc.policy)
+				if err.Error() != want {
+					t.Errorf("refusal = %q, want %q", err.Error(), want)
+				}
+			} else if err != nil {
+				t.Errorf("unexpected error: %v", err)
+			}
+		})
+	}
+}
+
+// TestUpClientConfPolicyGate pins the gate at the up path: UpClient refuses
+// an explicit otp/plain conf without Experimental = true before any device or
+// dial work, with the verbatim refusal text.
+func TestUpClientConfPolicyGate(t *testing.T) {
+	for _, policy := range []string{"otp", "plain"} {
+		t.Run(policy, func(t *testing.T) {
+			cc := &conf.Client{
+				Path:     "/tmp/x.conf",
+				Shared:   &conf.Tunnel{Policy: policy},
+				Auth:     &conf.Auth{},
+				Endpoint: &conf.Endpoint{},
+				Life:     &conf.Lifecycle{},
+				Tun:      &conf.Tun{Queue: 256},
+			}
+			cc.ExplicitPolicy = true
+			err := UpClient(context.Background(), cc, io.Discard, io.Discard,
+				NewDryRunRunner(io.Discard), nil, nil, true)
+			if err == nil {
+				t.Fatal("expected refusal")
+			}
+			want := fmt.Sprintf("burrow: up: policy %q requires experimental = true; set experimental=true in /tmp/x.conf to run policy=%s", policy, policy)
+			if err.Error() != want {
+				t.Errorf("refusal = %q, want %q", err.Error(), want)
+			}
+		})
+	}
+}
+
+// TestUpServerConfPolicyGate pins the server side of the same gate.
+func TestUpServerConfPolicyGate(t *testing.T) {
+	for _, policy := range []string{"otp", "plain"} {
+		t.Run(policy, func(t *testing.T) {
+			sc := &conf.Server{
+				Path:     "/tmp/x.conf",
+				Shared:   &conf.Tunnel{Policy: policy},
+				Auth:     &conf.Auth{},
+				Endpoint: &conf.Endpoint{Addr: "127.0.0.1:5000"},
+				Life:     &conf.Lifecycle{},
+				Tun:      &conf.Tun{Queue: 256},
+				Daemon:   &conf.Daemon{},
+			}
+			sc.ExplicitPolicy = true
+			err := UpServer(context.Background(), strings.NewReader(""), sc, io.Discard, io.Discard,
+				NewDryRunRunner(io.Discard), nil, true)
+			if err == nil {
+				t.Fatal("expected refusal")
+			}
+			want := fmt.Sprintf("burrow: up: policy %q requires experimental = true; set experimental=true in /tmp/x.conf to run policy=%s", policy, policy)
+			if err.Error() != want {
+				t.Errorf("refusal = %q, want %q", err.Error(), want)
+			}
+		})
+	}
 }

@@ -1212,3 +1212,96 @@ func checkLoad(t *testing.T, name, path string, load func(string) error) {
 		t.Fatalf("%s returned a non-conf:-branded error: %s", name, first)
 	}
 }
+
+// TestConfTunnelExperimental pins the Experimental opt-in key: it mirrors the
+// flag path's --experimental opt-in for the otp/plain policies with
+// authenticated sessions. Absent keeps the zero default (false); an explicit
+// true loads; an out-of-set value refuses at the key's file:line.
+func TestConfTunnelExperimental(t *testing.T) {
+	clientHead := "[Server]\nEndpoint = a:5000\nClientID = alice\nIdentityFile = k\nServerKey = s\n[Interface]\nTun = t\n"
+	serverHead := "[Daemon]\nListen = b:5000\nClientKeyFile = c\nServerKeyFile = s\n[Interface]\nTun = t\nAddress = 10.77.0.1/24\n"
+
+	cases := []struct {
+		name    string
+		conf    string
+		load    func(string) (any, error)
+		want    bool
+		wantErr []string
+	}{
+		{
+			name: "client absent keeps false",
+			conf: clientHead,
+			load: func(p string) (any, error) { return LoadClientConf(p) }, want: false,
+		},
+		{
+			name: "server absent keeps false",
+			conf: serverHead,
+			load: func(p string) (any, error) { return LoadServerConf(p) }, want: false,
+		},
+		{
+			name: "client sets true",
+			conf: clientHead + "[Tunnel]\nExperimental = true\n",
+			load: func(p string) (any, error) { return LoadClientConf(p) }, want: true,
+		},
+		{
+			name: "server sets true",
+			conf: serverHead + "[Tunnel]\nExperimental = true\n",
+			load: func(p string) (any, error) { return LoadServerConf(p) }, want: true,
+		},
+		{
+			name: "explicit false stays false",
+			conf: clientHead + "[Tunnel]\nExperimental = false\n",
+			load: func(p string) (any, error) { return LoadClientConf(p) }, want: false,
+		},
+		{
+			name: "case-insensitive key",
+			conf: clientHead + "[tunnel]\nEXPERIMENTAL = true\n",
+			load: func(p string) (any, error) { return LoadClientConf(p) }, want: true,
+		},
+		{
+			name:    "out-of-set value is a conf error",
+			conf:    clientHead + "[Tunnel]\nExperimental = maybe\n",
+			load:    func(p string) (any, error) { return LoadClientConf(p) },
+			wantErr: []string{"conf:", "Experimental", `"maybe"`, "not a bool"},
+		},
+		{
+			name:    "duplicate Experimental rejected",
+			conf:    clientHead + "[Tunnel]\nExperimental = true\nExperimental = false\n",
+			load:    func(p string) (any, error) { return LoadClientConf(p) },
+			wantErr: []string{"conf:", "duplicate key Experimental in [Tunnel]"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			path := writeConf(t, "experimental.conf", tc.conf)
+			v, err := tc.load(path)
+			if len(tc.wantErr) > 0 {
+				if err == nil {
+					t.Fatalf("load = nil error, want error containing %q", tc.wantErr)
+				}
+				for _, sub := range tc.wantErr {
+					if !strings.Contains(err.Error(), sub) {
+						t.Errorf("error %q does not contain %q", err.Error(), sub)
+					}
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("load: %v", err)
+			}
+			var got bool
+			switch cc := v.(type) {
+			case *Client:
+				got = cc.Shared.Experimental
+			case *Server:
+				got = cc.Shared.Experimental
+			default:
+				t.Fatalf("unexpected conf type %T", v)
+			}
+			if got != tc.want {
+				t.Errorf("shared.Experimental = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}

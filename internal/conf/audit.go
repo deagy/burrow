@@ -147,9 +147,10 @@ func OpenConfSnapshot(path string) (*confSnapshot, error) {
 // because a non-privileged process grants nothing it does not already hold.
 // hasHooks is true when UpCmd or DownCmd is set, and secretPaths are the
 // private key/identity files the conf names; a secret that cannot be stat'ed
-// is skipped (its own reader reports the absence). The conf-with-hooks loose
-// case REFUSES (a real trust decision would be made silently); every other
-// finding is a WARN.
+// is skipped (its own reader reports the absence). A loose conf — writable by
+// someone outside root — REFUSES unconditionally (root, hooks or not): the
+// operator who configures the tunnel has made a trust decision the privileged
+// path must not relay silently. Every other finding is a WARN.
 func AuditConfSnapshot(gov governanceFile, govErr error, root, hasHooks bool, secretPaths []string) (warnings []string, refusal error) {
 	if !root {
 		return nil, nil
@@ -163,7 +164,7 @@ func AuditConfSnapshot(gov governanceFile, govErr error, root, hasHooks bool, se
 		if hasHooks {
 			return nil, fmt.Errorf("%s; refusing to run root hooks (%w)", line, ErrConfGovernance)
 		}
-		warnings = append(warnings, line)
+		return nil, fmt.Errorf("%s; refusing to start (%w)", line, ErrConfGovernance)
 	}
 	for _, sp := range secretPaths {
 		if sp == "" {

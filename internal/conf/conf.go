@@ -638,6 +638,9 @@ func getDuration(section *IniSection, key string) (time.Duration, int, bool, err
 // freshly built flag structs so up.go can reuse the serve/dial paths, plus the
 // resolved address and allowed-IP set for the apply path.
 type Client struct {
+	// Path is the conf the record was loaded from; the up path's policy-down
+	// refusal names it.
+	Path     string
 	Shared   *Tunnel
 	Auth     *Auth
 	Endpoint *Endpoint
@@ -661,6 +664,9 @@ type Client struct {
 
 // Server is a parsed+validated server (serve) conf.
 type Server struct {
+	// Path is the conf the record was loaded from; the up path's policy-down
+	// refusal names it.
+	Path     string
 	Shared   *Tunnel
 	Auth     *Auth
 	Endpoint *Endpoint
@@ -711,6 +717,7 @@ var (
 	tunnelKeys = map[string]bool{
 		"writetimeout": true,
 		"reconnect":    true,
+		"experimental": true,
 	}
 )
 
@@ -739,6 +746,17 @@ func applyTunnelSection(path string, cs *confSections, shared *Tunnel) error {
 			return fmt.Errorf("conf: %s:%d: WriteTimeout %s", path, line, derr)
 		}
 		shared.WriteTimeout = d
+	}
+	// Experimental allows the weaker otp/plain policies with authenticated
+	// sessions, the same opt-in the flag path's --experimental carries. It is
+	// a bool (true or false); an out-of-set value refuses at load like every
+	// other malformed key.
+	if k, ok := tun.get("Experimental"); ok {
+		b, err := strconv.ParseBool(k.Value)
+		if err != nil {
+			return fmt.Errorf("conf: %s:%d: Experimental %q is not a bool (want true or false)", path, k.Line, k.Value)
+		}
+		shared.Experimental = b
 	}
 	if k, ok := tun.get("Reconnect"); ok {
 		n, perr := strconv.Atoi(k.Value)
@@ -785,6 +803,7 @@ func ClientConfFromSections(path string, sections []*IniSection) (*Client, error
 	}
 
 	cc := &Client{
+		Path:     path,
 		Shared:   &Tunnel{Net: "tcp"},
 		Auth:     &Auth{},
 		Endpoint: &Endpoint{},
@@ -991,6 +1010,7 @@ func ServerConfFromSections(path string, sections []*IniSection) (*Server, error
 	}
 
 	sc := &Server{
+		Path:     path,
 		Shared:   &Tunnel{Net: "tcp"},
 		Auth:     &Auth{},
 		Endpoint: &Endpoint{},

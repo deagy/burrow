@@ -286,13 +286,18 @@ func DownTunName(path, mode string) (string, error) {
 	return sc.Tun.Name, nil
 }
 
-// warnPolicyDowngrade prints the startup warning for an explicit otp/plain
-// conf policy. The conf format has no --experimental key: the warning is the
-// documented opt-in (see the policy tables in the conf documentation).
-func warnPolicyDowngrade(policy string, explicit bool, w io.Writer) {
-	if explicit && (policy == "otp" || policy == "plain") {
-		_, _ = fmt.Fprintf(w, "warning: conf policy %q is a downgrade from the default aesgcm; it authenticates nothing on its own\n", policy)
+// requireConfPolicyRegistered refuses an explicit otp/plain conf policy
+// unless the conf opted in with Experimental = true — the same fail-closed
+// gate the flag path's --experimental carries. The refusal names the file,
+// the offending value, and the fix. The flag path is untouched.
+func requireConfPolicyRegistered(confPath, policy string, explicit, experimental bool) error {
+	if !explicit || (policy != "otp" && policy != "plain") {
+		return nil
 	}
+	if experimental {
+		return nil
+	}
+	return fmt.Errorf("burrow: up: policy %q requires experimental = true; set experimental=true in %s to run policy=%s", policy, confPath, policy)
 }
 
 // EgressRoute is the pre-session path to the endpoint: the interface the
@@ -1324,7 +1329,9 @@ func UpClient(ctx context.Context, cc *conf.Client, stdout, stderr io.Writer,
 	run NetconfRunner, openDev func(string) (runner.TunDevice, error),
 	resolveEgress egressResolver, dryRun bool) (retErr error) {
 
-	warnPolicyDowngrade(cc.Shared.Policy, cc.ExplicitPolicy, stderr)
+	if err := requireConfPolicyRegistered(cc.Path, cc.Shared.Policy, cc.ExplicitPolicy, cc.Shared.Experimental); err != nil {
+		return err
+	}
 	rp := runner.NewReconnectPolicy(cc.Shared.Reconnect, stderr)
 	loop := runner.NewReconnectLoop(ctx, rp, cc.Auth.ClientID, stderr)
 	ep := cc.Endpoint
@@ -2101,7 +2108,9 @@ func dialUpConn(ctx context.Context, netName, addr string, dialTimeout time.Dura
 func UpServer(ctx context.Context, stdin io.Reader, sc *conf.Server, stdout, stderr io.Writer,
 	run NetconfRunner, openDev func(string) (runner.TunDevice, error), dryRun bool) (retErr error) {
 
-	warnPolicyDowngrade(sc.Shared.Policy, sc.ExplicitPolicy, stderr)
+	if err := requireConfPolicyRegistered(sc.Path, sc.Shared.Policy, sc.ExplicitPolicy, sc.Shared.Experimental); err != nil {
+		return err
+	}
 	ep := sc.Endpoint
 	var pool []string
 	if ep.Ports != "" {
