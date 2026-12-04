@@ -213,12 +213,16 @@ func (ss *ServerSession) Detach() {
 	c := ss.cl
 	if c.detached.CompareAndSwap(false, true) {
 		close(c.stop)
-		// The empty section is the fence: taking and releasing routeMu
-		// waits for every in-flight forward to commit.
-		c.routeMu.Lock()
-		//lint:ignore SA2001 intentional drain fence, see Detach docs
-		c.routeMu.Unlock() //nolint:staticcheck // empty section is the drain fence
 	}
+	// The drain fence is UNCONDITIONAL: both racing callers (first and
+	// loser) take and release routeMu, so whichever call returns first the
+	// session's claims are no longer reachable by in-flight forwards. The
+	// empty section is the fence: acquiring routeMu waits for every in-flight
+	// forward to commit, then releasing it lets the next forward see the
+	// closed stop and drop.
+	c.routeMu.Lock()
+	//lint:ignore SA2001 intentional drain fence, see Detach docs
+	c.routeMu.Unlock() //nolint:staticcheck // empty section is the drain fence
 	c.end(nil)
 	ss.srv.evict(c)
 }

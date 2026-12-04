@@ -1086,3 +1086,53 @@ func TestKeeperFdNotInheritedByChild(t *testing.T) {
 		t.Errorf("keeper identity appears %d times in child, want 1 (the ExtraFiles copy only): the keeper itself leaked past O_CLOEXEC", hits)
 	}
 }
+
+// TestStopIOCloseRaceLeavesNoKeeper is the L7 leak witness: StopIO's dup→re-lock window is
+// exactly where Close can run in between. A leaked keeper duplicate would
+// survive a closing Close (Close takes d.keeper under the same lock; a StopIO
+// racing it must close the dup it made). The test loops the two calls past the
+// race many times and asserts the device ends with no keeper surviving: the
+// post-condition is a stable /proc/self/fd count and dev.keeper == -1.
+func TestStopIOCloseRaceLeavesNoKeeper(t *testing.T) {
+	// Resolve fd count once per iteration as the baseline.
+	countFds := func() int {
+		fds, err := os.ReadDir("/proc/self/fd")
+		if err != nil {
+			t.Fatalf("read /proc/self/fd: %v", err)
+		}
+		return len(fds)
+	}
+	deadline := time.Now().Add(30 * time.Second)
+	for i := 0; i < 200 && time.Now().Before(deadline); i++ {
+		name := fmt.Sprintf("brw-leak-%d", i%10)
+		dev := openReal(t, name) // self-cleans via cleanup Close
+		target := countFds()
+
+		stopDone := make(chan error, 1)
+		go func() { stopDone <- dev.StopIO() }()
+		// Close races the dup window: sometimes before, sometimes during.
+		time.Sleep(time.Duration(i%3) * time.Millisecond)
+		if err := dev.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		if err := <-stopDone; err != nil {
+			t.Fatalf("StopIO: %v", err)
+		}
+
+		// The device must be closed and no keeper outstanding. openReal's
+		// cleanup Close is idempotent, so it is safe to run again here.
+		dev.mu.Lock()
+		keeper := dev.keeper
+		closed := dev.closed
+		dev.mu.Unlock()
+		if !closed {
+			t.Error("device not closed after Close")
+		}
+		if keeper >= 0 {
+			t.Errorf("keeper leaked after Close: fd %d survived", keeper)
+		}
+		if got := countFds(); got != target {
+			t.Errorf("fd count drifted across StopIO/Close race: before=%d after=%d (leaked duplicate?)", target, got)
+		}
+	}
+}

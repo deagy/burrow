@@ -1,3 +1,5 @@
+//go:build unix
+
 package runner
 
 import (
@@ -568,5 +570,99 @@ func TestRingEvictReasonTable(t *testing.T) {
 				t.Errorf("ringEvictReason(%s) = %q, want %q", tc.name, got, tc.want)
 			}
 		})
+	}
+}
+
+// TestCaptureHookAssignmentsIsFinal is the mid-handshake capture proof for
+// the AD12 finality rule: the assignments recorded on the eviction hook are
+// the auth-time ring snapshot's, not a re-read of the live ring. handlerAuth
+// captures right after registration; a reload landing during the handshake is
+// judged against those captured addresses, so a session can never be admitted
+// against a stale re-read and a retained legitimate holder is never refused on
+// a stale comparison.
+func TestCaptureHookAssignmentsIsFinal(t *testing.T) {
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	bob := makeTestIdentity(t, dir, "bob")
+
+	v1 := filepath.Join(dir, "ring-v1.json")
+	writeTunClients(t, v1, []testIdentity{alice, bob}, []string{"10.77.0.2", "10.77.0.3"})
+	v2 := filepath.Join(dir, "ring-v2.json")
+	// alice moved; bob did not.
+	writeTunClients(t, v2, []testIdentity{alice, bob}, []string{"10.77.0.9", "10.77.0.3"})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	r := handWiredRunner(t, ctx, v1)
+
+	a := &cancelFlag{fired: make(chan struct{})}
+	r.trackEvictable("sa", "alice", identityPub(t, alice), a.cancel)
+	// The capture handlerAuth performs: ring snapshot is the v1 the session
+	// authenticated against, not the live holder (which after the reload
+	// would read 10.77.0.9 and judge the session on the NEW address).
+	ring, err := auth.LoadKeyRing(v1)
+	if err != nil {
+		t.Fatalf("load ring v1: %v", err)
+	}
+	r.captureHookAssignments("sa", "alice", ring)
+
+	// A reload lands during the handshake window: alice's address moved.
+	newRing, err := auth.LoadKeyRing(v2)
+	if err != nil {
+		t.Fatalf("load ring v2: %v", err)
+	}
+	r.evictRemovedClients(newRing)
+
+	// The session is judged on the v1 address it authenticated with, so the
+	// moved alice is evicted with the assignment reason — never judged against
+	// the live 10.77.0.9, which would have been a stale comparison or an
+	// undetected change.
+	if got := r.evictReason("sa"); got != "assignment changed" {
+		t.Errorf("mid-handshake reload reason = %q, want \"assignment changed\" (judged on the captured v1 address)", got)
+	}
+	if !a.firedNow() {
+		t.Error("mid-handshake reload did not cancel the captured session's hook")
+	}
+	// The captured-assignment rule is the same one that gates admission
+	// before Reserve: the gate reads evictReason(id), not the live ring.
+	if got := r.evictReason("sa"); got == "" {
+		t.Error("evictReason returned empty for a session judged evicted on its captured assignments")
+	}
+}
+
+// TestCaptureHookAssignmentsUnchangedRetains is the other half: a retained
+// client that authenticated the same address stays retained across the reload
+// even when the capture is taken in the same auth-time window.
+func TestCaptureHookAssignmentsUnchangedRetains(t *testing.T) {
+	dir := t.TempDir()
+	bob := makeTestIdentity(t, dir, "bob")
+	v1 := filepath.Join(dir, "ring-v1.json")
+	writeTunClients(t, v1, []testIdentity{bob}, []string{"10.77.0.3"})
+	v2 := filepath.Join(dir, "ring-v2.json")
+	writeTunClients(t, v2, []testIdentity{bob}, []string{"10.77.0.3"})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	r := handWiredRunner(t, ctx, v1)
+
+	b := &cancelFlag{fired: make(chan struct{})}
+	r.trackEvictable("sb", "bob", identityPub(t, bob), b.cancel)
+	ring, err := auth.LoadKeyRing(v1)
+	if err != nil {
+		t.Fatalf("load ring v1: %v", err)
+	}
+	r.captureHookAssignments("sb", "bob", ring)
+
+	newRing, err := auth.LoadKeyRing(v2)
+	if err != nil {
+		t.Fatalf("load ring v2: %v", err)
+	}
+	r.evictRemovedClients(newRing)
+
+	if got := r.evictReason("sb"); got != "" {
+		t.Errorf("retained session reason = %q, want empty", got)
+	}
+	if b.firedNow() {
+		t.Error("retained session's hook was cancelled")
 	}
 }

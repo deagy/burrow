@@ -648,6 +648,15 @@ func StartDaemonServices(Ctx context.Context, runner *DaemonRunner, Lf *conf.Lif
 	}
 	statusShutdown, err := runner.StartStatusSocket(meta)
 	if err != nil {
+		// The status bind is the last startup step: a failure must not orphan
+		// the SIGHUP watcher (termCtx) or the session-work context (forceCtx)
+		// the startup just installed. Cancel both before propagating.
+		if runner.termCancel != nil {
+			runner.termCancel()
+		}
+		if runner.forceCancel != nil {
+			runner.forceCancel()
+		}
 		return nil, err
 	}
 	return statusShutdown, nil
@@ -1011,6 +1020,13 @@ func (r *DaemonRunner) HandlerAuth(nc net.Conn) error {
 	}
 	r.trackEvictable(id, sess.ClientID, authKey, cancelSession)
 	defer r.untrackEvictable(id)
+	// Capture the session's assigned v4/v6 addresses on the eviction hook
+	// from the auth-time ring snapshot right now: a reload landing during
+	// the handshake must judge the session on the addresses it authenticated
+	// with, not on a re-read that would hand the client a stale address.
+	if ring != nil && r.PacketSrv != nil {
+		r.captureHookAssignments(id, sess.ClientID, ring)
+	}
 	// Register first, then snapshot the live ring: a reload that swapped
 	// BEFORE this snapshot is caught here, and one that lands AFTER the
 	// registration is caught by evictRemovedClients, which already sees this
@@ -1069,7 +1085,7 @@ func (r *DaemonRunner) HandlerAuth(nc net.Conn) error {
 		StartedAt:  time.Now(),
 		State:      daemon.StateActive,
 	}
-	if err := r.admitSession(session); err != nil {
+	if err := r.admitSession(id, session); err != nil {
 		// The reserved admission slot goes back to the daemon: this session is
 		// not in the registry, so it never occupies the capacity it asked for.
 		r.releaseClientSlot(id)
@@ -1093,13 +1109,10 @@ func (r *DaemonRunner) HandlerAuth(nc net.Conn) error {
 	// Admitted: the registry now bounds this session (maxClients), so it no
 	// longer needs a pre-auth handshake slot. Releasing here (idempotent with
 	// the deferred call) frees the budget for the next flood arrival the moment
-	// a handshake graduates to an active session.
+	// a handshake graduates to an active session. The admission-slot hand-over
+	// (reservation -> registry) happened inside admitSession's critical
+	// section, so no interleaving can double-count this session.
 	releaseHandshake()
-	// Same hand-over for the admission slot: the session is in the registry, so
-	// the slot it reserved before its assignment record was written is now the
-	// slot it actually occupies. Releasing it here is what keeps the reserved
-	// count and the live count from double-counting one session.
-	r.releaseClientSlot(id)
 
 	// Record the admitted v2 session. The record carries provenance only and
 	// never the derived seed.
@@ -1334,6 +1347,28 @@ func (r *DaemonRunner) HandlerAuth(nc net.Conn) error {
 	return nil
 }
 
+// captureHookAssignments records the session's assigned v4/v6 addresses on
+// its eviction hook, from the auth-time ring snapshot. Captured once, right
+// after registration: a reload inside the handshake is judged against the
+// addresses the session authenticated with, not a re-read of the live ring.
+func (r *DaemonRunner) captureHookAssignments(id, clientID string, ring *auth.KeyRing) {
+	tunIP, ok := ring.TunIP(clientID)
+	if !ok {
+		tunIP = netip.Addr{}
+	}
+	var tun6 netip.Addr
+	if r.Tun6 {
+		if a, ok := ring.Tun6IP(clientID); ok {
+			tun6 = a
+		}
+	}
+	r.evictMu.Lock()
+	if e := r.evictables[id]; e != nil {
+		e.setAssignments(tunIP, tun6)
+	}
+	r.evictMu.Unlock()
+}
+
 // openPacketSession runs the tunnel handshake of a packet session, applies the
 // admission decisions observable before activation, claims (Reserve) the
 // client's tun_ip, and returns the session WITHOUT starting its pumps: the
@@ -1447,16 +1482,14 @@ func (r *DaemonRunner) openPacketSession(c *tunnel.Conn, id, remote, clientID st
 			prefix6 = r.Prefix6
 		}
 	}
-	// Capture the session's assigned v4/v6 addresses on the eviction hook,
-	// from the same ring snapshot the lookups above used: the reload diff
-	// judges a retained session on its assignments, not just its key.
-	r.evictMu.Lock()
-	if e := r.evictables[id]; e != nil {
-		e.setAssignments(tunIP, tun6)
-	}
-	r.evictMu.Unlock()
 	if err := validateClientAssignment(clientID, tunIP, tun6, r.DeviceAddr, r.DeviceAddr6); err != nil {
 		return fail(err, "")
+	}
+	// Final revocation gate: a reload that landed across the auth/handshake
+	// window must stop this session before anything reaches the client —
+	// no stale address, no duplicate-IP refusal for the legitimate holder.
+	if evict := r.evictReason(id); evict != "" {
+		return fail(fmt.Errorf("burrow: evicted before admission"), "")
 	}
 	// Claim the addresses BEFORE the assignment record is written, so the
 	// duplicate-IP decision is taken while the client still has nothing: the
@@ -1730,7 +1763,7 @@ func (r *DaemonRunner) sessionBaseCtx() context.Context {
 // that saw stopping==false happened before stopAccepting and is therefore swept
 // by the SetDraining that follows it, while one that saw stopping==true lands
 // draining.
-func (r *DaemonRunner) admitSession(s *daemon.Session) error {
+func (r *DaemonRunner) admitSession(id string, s *daemon.Session) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.stopping {
@@ -1738,7 +1771,16 @@ func (r *DaemonRunner) admitSession(s *daemon.Session) error {
 	} else {
 		s.State = daemon.StateActive
 	}
-	return r.Registry.Add(s)
+	if err := r.Registry.Add(s); err != nil {
+		return err
+	}
+	// The registry now bounds this session (maxClients): the pre-admission
+	// reservation it used to hold is the slot it now occupies. Delete it in
+	// the SAME critical section as the Add — between Add and a release here
+	// the session counted twice against maxClients, spuriously refusing the
+	// legitimate next arrival at the boundary.
+	delete(r.reservations, id)
+	return nil
 }
 
 // reserveClientSlot takes one of maxClients admission slots for a session that

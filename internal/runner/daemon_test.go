@@ -4,8 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/deagy/burrow/pkg/daemon"
 )
 
 // errPlaneBoom is the injected TUN read failure for the plane-watcher tests.
@@ -40,5 +45,37 @@ func TestPlaneWatchPinnedLine(t *testing.T) {
 	nilWatch.OnPlaneDeath(errPlaneBoom) // must not panic
 	if err := nilWatch.Err(); err != nil {
 		t.Errorf("nil watcher recorded %v, want nothing", err)
+	}
+}
+
+// TestStartDaemonServicesCancelsContextsOnStatusFailure pins the L8 contract: a status-socket bind
+// failure is the last startup step, and it must not orphan the termCtx / forceCtx the startup just
+// installed (the SIGHUP watcher and the session-work context would live past the failed startup).
+func TestStartDaemonServicesCancelsContextsOnStatusFailure(t *testing.T) {
+	dir := t.TempDir()
+	// A regular file where the socket must bind: ServeStatusSocket refuses it.
+	path := filepath.Join(dir, "status.sock")
+	if err := os.WriteFile(path, []byte("not a socket"), 0o600); err != nil {
+		t.Fatalf("seed path: %v", err)
+	}
+
+	r := &DaemonRunner{
+		Registry:     daemon.NewRegistry(0),
+		Conns:        make(map[string]io.Closer),
+		StatusSocket: path,
+		Log:          NewLockedWriter(io.Discard),
+	}
+	// A log writer that is nil would panic inside the refusal path; the
+	// helper above is enough.
+
+	_, err := StartDaemonServices(context.Background(), r, nil, StatusMeta{})
+	if err == nil {
+		t.Fatal("StartDaemonServices succeeded on a non-socket path")
+	}
+	if r.termCtx == nil || r.termCtx.Err() == nil {
+		t.Errorf("termCtx not cancelled on status-socket failure: err=%v", r.termCtx.Err())
+	}
+	if r.forceCtx == nil || r.forceCtx.Err() == nil {
+		t.Errorf("forceCtx not cancelled on status-socket failure: err=%v", r.forceCtx.Err())
 	}
 }

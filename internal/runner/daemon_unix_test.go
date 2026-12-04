@@ -454,7 +454,7 @@ func TestLateAdmissionNeverLandsActive(t *testing.T) {
 		Registry: daemon.NewRegistry(0),
 		Conns:    make(map[string]io.Closer),
 	}
-	if err := r.admitSession(&daemon.Session{ID: "pre"}); err != nil {
+	if err := r.admitSession("pre", &daemon.Session{ID: "pre"}); err != nil {
 		t.Fatalf("admit pre-shutdown session: %v", err)
 	}
 	if s, ok := r.Registry.Get("pre"); !ok || s.State != daemon.StateActive {
@@ -470,14 +470,14 @@ func TestLateAdmissionNeverLandsActive(t *testing.T) {
 		go func(i int) {
 			defer wg.Done()
 			for j := 0; j < 25; j++ {
-				_ = r.admitSession(&daemon.Session{ID: fmt.Sprintf("race-%d-%d", i, j)})
+				_ = r.admitSession(fmt.Sprintf("race-%d-%d", i, j), &daemon.Session{ID: fmt.Sprintf("race-%d-%d", i, j)})
 			}
 		}(i)
 	}
 	r.stopAccepting()
 	for i := 0; i < 8; i++ {
 		for j := 0; j < 25; j++ {
-			if err := r.admitSession(&daemon.Session{ID: fmt.Sprintf("post-%d-%d", i, j)}); err != nil {
+			if err := r.admitSession(fmt.Sprintf("post-%d-%d", i, j), &daemon.Session{ID: fmt.Sprintf("post-%d-%d", i, j)}); err != nil {
 				t.Fatalf("admit post-shutdown session: %v", err)
 			}
 		}
@@ -1217,5 +1217,44 @@ func skipOrFatalOnOpenFailure(t *testing.T, what string, err error) {
 			t.Fatalf("%s=1 but the root axis could not run: %s", rootAxisEnv, reason)
 		}
 		t.Fatalf("TUN device expected but unavailable: %s", reason)
+	}
+}
+
+// TestAdmitSessionDeletesReservation is the L6 double-count proof: a session
+// admitted after reserving its slot must not count twice against maxClients
+// (once via the registry, once via the stale reservation). Before the fix the
+// reservation survived the Add, so the legitimate next arrival at exactly
+// maxClients was refused; after the fix the reservation is deleted inside the
+// same critical section as the Add.
+func TestAdmitSessionDeletesReservation(t *testing.T) {
+	r := &DaemonRunner{
+		Registry:   daemon.NewRegistry(2),
+		Conns:      make(map[string]io.Closer),
+		MaxClients: 2,
+	}
+
+	// Session A reserves its admission slot, then admits.
+	if !r.reserveClientSlot("a") {
+		t.Fatal("reserve A: refused at empty daemon")
+	}
+	if err := r.admitSession("a", &daemon.Session{ID: "a"}); err != nil {
+		t.Fatalf("admit A: %v", err)
+	}
+	if len(r.reservations) != 0 {
+		t.Fatalf("reservation survived admission: %v (double-count against maxClients)", r.reservations)
+	}
+
+	// Session B arrives at exactly maxClients=2: the registry (1) plus an
+	// empty reservation set (0) must leave one slot, so B reserves and admits.
+	if !r.reserveClientSlot("b") {
+		t.Fatal("reserve B at exactly maxClients=2: refused (spurious double-count)")
+	}
+	if err := r.admitSession("b", &daemon.Session{ID: "b"}); err != nil {
+		t.Fatalf("admit B: %v", err)
+	}
+
+	// Session C now arrives with both slots taken: correctly refused.
+	if r.reserveClientSlot("c") {
+		t.Fatal("reserve C at full daemon: must return false")
 	}
 }

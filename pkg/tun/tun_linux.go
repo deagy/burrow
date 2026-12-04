@@ -244,6 +244,14 @@ func (d *Device) StopIO() error {
 		return errors.Join(fmt.Errorf("tun: hold interface %s: %w", name, kerr), dlErr, f.Close())
 	}
 	d.mu.Lock()
+	if d.closed {
+		// Close ran while StopIO was past its initial lock: the device is
+		// already torn down (Close retired everything it could see), so the
+		// freshly duped keeper must not leak. Close the duplicate here.
+		d.mu.Unlock()
+		_ = syscall.Close(keeper)
+		return f.Close()
+	}
 	d.keeper = keeper
 	d.mu.Unlock()
 	return f.Close()

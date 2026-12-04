@@ -741,7 +741,24 @@ func (c *Conn) Rekey(ctx context.Context) error {
 	// the exchange claimed: the erase of everything staged is OURS here,
 	// exactly as it is on every post-claim failure below.
 	abandonInit := func(err error) error {
-		e := abandon(err)
+		// Claim the exchange BEFORE erasing it. A concurrent kill or
+		// CloseTransport may already hold the claim: only the claimer
+		// zeroizes the staged material. Zeroize-without-claim would erase
+		// the winner's committed reservation.
+		c.rekeyMu.Lock()
+		claimed := c.rekeyCtx == st && !st.done
+		if claimed {
+			st.done = true
+			c.rekeyState = rekeyStateIdle
+			c.rekeyCtx = nil
+		}
+		c.rekeyMu.Unlock()
+		if !claimed {
+			// The exchange was already claimed by a killer or the REPLY
+			// path: discard only our own locals, untouched by the winner.
+			zeroize(kemPub, nonceI)
+			return err
+		}
 		// The field clears ride rekeyMu — the same lock every reader of a
 		// staged exchange uses — so an observer can never catch a half
 		// erased reservation; the local slices have no other reader at all.
@@ -749,7 +766,7 @@ func (c *Conn) Rekey(ctx context.Context) error {
 		zeroizeRekeySt(st)
 		c.rekeyMu.Unlock()
 		zeroize(kemPub, nonceI)
-		return e
+		return err
 	}
 	c.handshakeAdmit()
 	initWait, initBound := c.controlSendBounds(ctx)

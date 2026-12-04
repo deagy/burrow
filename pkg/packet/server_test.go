@@ -1407,9 +1407,10 @@ func TestSourceBinding(t *testing.T) {
 		// alice claims bob's address as her source; the packet must not be
 		// forwarded to bob and must not reach the TUN.
 		writeClient(t, aCli, mkPktSrc(mustIP("10.0.0.3"), mustIP("10.0.0.3")))
-		poll(t, func() bool { return as.Stats().Spoofed == 1 })
-		// alice's pump is single-threaded, so by the time the spoof counted,
-		// the earlier forward already landed: bob's sent total is still 1.
+		// The spoof counter increments on alice's read pump; bob's sent
+		// total increments on bob's downlink pump, a different goroutine —
+		// so poll for both instead of trusting one side to imply the other.
+		poll(t, func() bool { return as.Stats().Spoofed == 1 && bs.Stats().Sent == 1 })
 		if s := bs.Stats(); s.Sent != 1 {
 			t.Fatalf("the spoofed packet was routed anyway: bob %+v", s)
 		}
@@ -2080,4 +2081,48 @@ func TestServerUplinkRejectIsNotPlaneDeath(t *testing.T) {
 			xfixWaitFor(t, "the counted drops", func() bool { return sess.Stats().Dropped >= 2 })
 		})
 	}
+}
+
+// TestDoubleDetachFencesBothCallers is the L5 witness for the drain fence:
+// two goroutines racing Detach must both return (neither is stuck behind the
+// other's fence), and both must take routeMu — that is what lets the second
+// caller observe the address claim as reusable. The loser is the one that
+// used to skip the fence: a pump preempted between its stop check and its
+// commit would race the claim release.
+func TestDoubleDetachFencesBothCallers(t *testing.T) {
+	f := newFakeTUN()
+	srv := NewServer(f, ServerOptions{})
+	defer func() { _ = srv.Close() }()
+
+	_, st := connPair()
+	sess, err := srv.Register("alice", mustIP("10.0.0.2"), netip.Addr{}, st)
+	if err != nil {
+		t.Fatalf("register alice: %v", err)
+	}
+	defer sess.Detach()
+
+	// Fire two Detachs from two goroutines; both must return promptly.
+	var wg sync.WaitGroup
+	wg.Add(2)
+	for i := 0; i < 2; i++ {
+		go func() {
+			defer wg.Done()
+			sess.Detach()
+		}()
+	}
+	done := make(chan struct{})
+	go func() { wg.Wait(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("concurrent Detaches did not both return")
+	}
+
+	// The claim is released: the same address must register cleanly now.
+	bSrv, _ := connPair()
+	bSess, err := srv.Register("bob", mustIP("10.0.0.2"), netip.Addr{}, bSrv)
+	if err != nil {
+		t.Fatalf("address not reusable after concurrent Detaches: %v", err)
+	}
+	defer bSess.Detach()
 }
