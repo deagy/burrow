@@ -1298,3 +1298,136 @@ func runRootGapInstallAdoptsScenario(t *testing.T) {
 		t.Errorf("metric-9100 route survived the replacement undo: %q", line)
 	}
 }
+
+// TestInstallV6EndpointPolicyTablePinMatrix pins the (family × table) v6
+// policy-table install: a non-main table gets the in-table pin with via, a
+// failed in-table install warns (once), and the main-table / empty-table
+// shapes emit nothing — the main-table v6 command list stays byte-identical
+// to today's (the plan prints its commands from the same closure, so nothing
+// here adds or reorders an output line).
+//
+// Production mutation this test catches: delete the v6 pin call
+// (installV6EndpointPolicyTablePin) — the applied-command assertion fails.
+func TestInstallV6EndpointPolicyTablePinMatrix(t *testing.T) {
+	savedOut := policyTableWarnOut
+	savedWarned := policyTableWarned
+	policyTableWarnOut = &strings.Builder{}
+	policyTableWarned = map[string]bool{}
+	t.Cleanup(func() {
+		policyTableWarnOut = savedOut
+		policyTableWarned = savedWarned
+	})
+
+	t.Run("v6 + non-main table: in-table pin with via", func(t *testing.T) {
+		policyTableWarned = map[string]bool{}
+		var buf strings.Builder
+		rec := NewRecorderRunner(&buf)
+		undo := NewUndoStack(rec)
+		errOut := &strings.Builder{}
+		egress6 := EgressRoute{Dev: "ep0", Via: "", PolicyVia: "2001:db8::1", Table: "100"}
+		installV6EndpointPolicyTablePin(rec, undo, "2001:db8::7", egress6, errOut)
+
+		if !recHasApply(rec, "route", "replace", "2001:db8::7/128", "via", "2001:db8::1", "dev", "ep0", "table", "100") {
+			t.Errorf("commands = %v, want in-table pin with via", cmdLines(rec.Commands()))
+		}
+		if !recHasApply(rec, "-6") {
+			t.Errorf("commands = %v, want an ip -6 pin", cmdLines(rec.Commands()))
+		}
+		if undo.Len() != 1 {
+			t.Errorf("undo entries = %d, want 1", undo.Len())
+		}
+		if errOut.String() == "" {
+			t.Errorf("installed line missing")
+		}
+		if strings.Contains(policyTableWarnOut.(*strings.Builder).String(), "gateway not copyable") {
+			t.Errorf("installed install emitted the fallback warning: %q", policyTableWarnOut.(*strings.Builder).String())
+		}
+	})
+
+	t.Run("v6 + failed in-table install: warning fires once", func(t *testing.T) {
+		policyTableWarned = map[string]bool{}
+		policyTableWarnOut = &strings.Builder{}
+		var buf strings.Builder
+		rec := NewRecorderRunner(&buf)
+		rec.QueueErr(0, errors.New("table 100 not found"))
+		undo := NewUndoStack(rec)
+		errOut := &strings.Builder{}
+		egress6 := EgressRoute{Dev: "ep0", Via: "", PolicyVia: "2001:db8::1", Table: "100"}
+		installV6EndpointPolicyTablePin(rec, undo, "2001:db8::7", egress6, errOut)
+
+		got := policyTableWarnOut.(*strings.Builder).String()
+		for _, want := range []string{"table 100", "2001:db8::7/128", "on-link", "ep0"} {
+			if !strings.Contains(got, want) {
+				t.Errorf("warning %q missing %q", got, want)
+			}
+		}
+		if undo.Len() != 0 {
+			t.Errorf("undo entries = %d, want 0", undo.Len())
+		}
+		// Second call dedupes the warning.
+		installV6EndpointPolicyTablePin(rec, undo, "2001:db8::7", egress6, errOut)
+		if strings.Count(policyTableWarnOut.(*strings.Builder).String(), "endpoint route served") != 1 {
+			t.Errorf("warning not deduplicated: %q", policyTableWarnOut.(*strings.Builder).String())
+		}
+	})
+
+	t.Run("v6 + main table: no-op, no warning", func(t *testing.T) {
+		policyTableWarned = map[string]bool{}
+		policyTableWarnOut = &strings.Builder{}
+		var buf strings.Builder
+		rec := NewRecorderRunner(&buf)
+		undo := NewUndoStack(rec)
+		errOut := &strings.Builder{}
+		egress6 := EgressRoute{Dev: "ep0", Via: "2001:db8::1", PolicyVia: "", Table: "main"}
+		installV6EndpointPolicyTablePin(rec, undo, "2001:db8::7", egress6, errOut)
+
+		if got := rec.Commands(); len(got) != 0 {
+			t.Errorf("main-table v6 install emitted %v, want nothing", cmdLines(got))
+		}
+		if undo.Len() != 0 {
+			t.Errorf("undo entries = %d, want 0", undo.Len())
+		}
+		if errOut.String() != "" {
+			t.Errorf("installed line on a main-table selection: %q", errOut.String())
+		}
+		if strings.Contains(policyTableWarnOut.(*strings.Builder).String(), "endpoint route served") {
+			t.Errorf("main-table v6 emitted a warning: %q", policyTableWarnOut.(*strings.Builder).String())
+		}
+	})
+
+	t.Run("v6 + empty table: no-op, no warning", func(t *testing.T) {
+		policyTableWarned = map[string]bool{}
+		policyTableWarnOut = &strings.Builder{}
+		var buf strings.Builder
+		rec := NewRecorderRunner(&buf)
+		undo := NewUndoStack(rec)
+		errOut := &strings.Builder{}
+		egress6 := EgressRoute{Dev: "ep0", Via: "2001:db8::1"}
+		installV6EndpointPolicyTablePin(rec, undo, "2001:db8::7", egress6, errOut)
+
+		if got := rec.Commands(); len(got) != 0 {
+			t.Errorf("empty-table v6 install emitted %v, want nothing", cmdLines(got))
+		}
+		if strings.Contains(policyTableWarnOut.(*strings.Builder).String(), "endpoint route served") {
+			t.Errorf("empty-table v6 emitted a warning: %q", policyTableWarnOut.(*strings.Builder).String())
+		}
+	})
+
+	t.Run("v6 + non-main table, unsatisfiable selection (no policyVia): warning fires", func(t *testing.T) {
+		policyTableWarned = map[string]bool{}
+		policyTableWarnOut = &strings.Builder{}
+		var buf strings.Builder
+		rec := NewRecorderRunner(&buf)
+		undo := NewUndoStack(rec)
+		errOut := &strings.Builder{}
+		egress6 := EgressRoute{Dev: "ep0", Table: "100"}
+		installV6EndpointPolicyTablePin(rec, undo, "2001:db8::7", egress6, errOut)
+
+		if got := rec.Commands(); len(got) != 0 {
+			t.Errorf("unsatisfiable v6 selection emitted %v, want nothing", cmdLines(got))
+		}
+		if !strings.Contains(policyTableWarnOut.(*strings.Builder).String(), "gateway not copyable") {
+			t.Errorf("warning missing: %q", policyTableWarnOut.(*strings.Builder).String())
+		}
+	})
+}

@@ -448,6 +448,20 @@ func policyTablePinCmd(host, dev, via, table string) (apply, undo []string) {
 	return apply, undo
 }
 
+// installV6EndpointPolicyTablePin installs the v6 endpoint pin inside the
+// policy table its pre-session lookup selected (H2), mirroring the v4 path.
+// On a failure — or silently unsatisfiable selection — the warning fires so
+// the on-link fallback never goes silent. Main-table and empty egress
+// selections are no-ops, keeping today's exact v6 command list.
+func installV6EndpointPolicyTablePin(run NetconfRunner, undo *undoStack, host string, egress6 EgressRoute, stderr io.Writer) {
+	if egress6.Table == "" || egress6.Table == "main" {
+		return
+	}
+	if !installPolicyTablePin(run, undo, host, egress6, stderr) {
+		warnPolicyTableDrop(host, egress6)
+	}
+}
+
 // installPolicyTablePin installs the endpoint pin inside the policy table the
 // pre-session lookup selected, so the endpoint resolution — and the redial
 // that follows — goes through the table's own next hop instead of the dropped
@@ -1675,6 +1689,11 @@ func upClientSession(loop *runner.ReconnectLoop, ctx context.Context, cc *conf.C
 	// resolver, which is never called in dry-run: no command runs there, so the
 	// placeholder stands in.
 	var egress EgressRoute
+	// egress6 carries the v6 pre-session egress, captured by pinEndpoint6 when
+	// the v6 endpoint pin is built (or the main-table case below). Kept at
+	// function scope so the policy-table pin can be installed after the device
+	// opens, before the plan applies — the v4 shape, mirrored.
+	var egress6 EgressRoute
 	if needsGuard {
 		host := guard4
 		if err := run.Apply([]string{"ip", "-o", "route", "get", host}); err != nil {
@@ -1800,7 +1819,7 @@ func upClientSession(loop *runner.ReconnectLoop, ctx context.Context, cc *conf.C
 			dst = append(dst, netcmd{
 				apply: []string{"ip", "-6", "-o", "route", "get", guard6},
 			})
-			egress6 := EgressRoute{Dev: dryRunEgressPlaceholder}
+			egress6 = EgressRoute{Dev: dryRunEgressPlaceholder}
 			if !dryRun {
 				var rerr error
 				egress6, rerr = resolveEgress(ctx, guard6)
@@ -1927,6 +1946,15 @@ func upClientSession(loop *runner.ReconnectLoop, ctx context.Context, cc *conf.C
 	// through it. A failure degrades to the on-link pin and the warning.
 	if needsGuard && !dryRun && egress.Table != "" && egress.Table != "main" {
 		_ = installPolicyTablePin(run, undoWalk, guard4, egress, stderr)
+	}
+	// The v6 mirror of the v4 fix (H2): a policy-table v6 egress resolves the
+	// endpoint on-link without the in-table pin, and the on-link /128 then
+	// falls into the tunnel's own default — self-consumption black-hole with
+	// a clean exit=0. Install the pin inside the owning table with the gateway
+	// when the lookup came from one, else warn. The main-table v6 path keeps
+	// today's exact commands.
+	if !dryRun {
+		installV6EndpointPolicyTablePin(run, undoWalk, ep6.String(), egress6, stderr)
 	}
 	var lc *runner.ClientLifecycle
 	var cancelSession context.CancelFunc
