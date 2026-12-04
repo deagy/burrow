@@ -71,6 +71,10 @@ var (
 	// errNetinfoIP is returned when the assigned address is not a valid,
 	// non-zero, non-broadcast IPv4.
 	errNetinfoIP = errors.New("netinfo: assigned ip is not a valid non-zero non-broadcast IPv4")
+	// errNetinfoIP6 is returned when the assigned IPv6 address is unusable:
+	// not a true IPv6 (IPv4 or IPv4-mapped), unspecified, loopback,
+	// link-local, or multicast.
+	errNetinfoIP6 = errors.New("netinfo: assigned ip6 is not a valid IPv6 address")
 )
 
 // netinfoRecord is the decoded network-info record. prefix, prefix6, and mtu
@@ -164,8 +168,16 @@ func DecodeNetinfo(r io.Reader) (NetinfoRecord, error) {
 		return NetinfoRecord{}, fmt.Errorf("%w: %d", errNetinfoMTU, rec.Mtu)
 	}
 	if a := rec.TunIP.Unmap(); !a.IsValid() || !a.Is4() ||
-		a.Compare(netip.IPv4Unspecified()) == 0 || a.Compare(netip.AddrFrom4([4]byte{255, 255, 255, 255})) == 0 {
+		a.IsUnspecified() || a.IsLoopback() || a.IsLinkLocalUnicast() || a.IsMulticast() ||
+		a.Compare(netip.AddrFrom4([4]byte{255, 255, 255, 255})) == 0 {
 		return NetinfoRecord{}, fmt.Errorf("%w: %v", errNetinfoIP, rec.TunIP)
+	}
+	if rec.Tun6.IsValid() {
+		a6 := rec.Tun6
+		if !a6.Is6() || a6.Is4In6() || a6.Unmap().Is4() ||
+			a6.IsUnspecified() || a6.IsLoopback() || a6.IsLinkLocalUnicast() || a6.IsMulticast() {
+			return NetinfoRecord{}, fmt.Errorf("%w: %v", errNetinfoIP6, rec.Tun6)
+		}
 	}
 	return rec, nil
 }

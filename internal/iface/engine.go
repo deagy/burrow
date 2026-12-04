@@ -327,6 +327,32 @@ type EgressRoute struct {
 // first line that has a dev field. Minimal by design: an
 // output without a usable dev field is an error, and the up flow aborts
 // before any mutation.
+// v4FallbackPrefix resolves the no-AllowedIPs v4 route from the pushed
+// prefix. A pushed prefix shorter than /16 — a netinfo record claiming the
+// client owns a share of the internet — is rejected as a prefix and the only
+// installable route is the /32 host route; a /16-or-better prefix is masked
+// to the network the assignment belongs to (the daemon's [Interface].Address
+// the fallback means).
+func v4FallbackPrefix(assigned netip.Addr, pushed int) netip.Prefix {
+	bits := 32
+	if pushed >= 16 {
+		bits = pushed
+	}
+	return netip.PrefixFrom(assigned, bits).Masked()
+}
+
+// v6FallbackPrefix is the v6 mirror: pushed prefix must be >= /64 — anything
+// under the floor keeps only the /128 host route instead. Masked, so the
+// emitted prefix is the network the assignment belongs to, never the host
+// address with a prefix length glued onto it.
+func v6FallbackPrefix(tun6 netip.Addr, pushed int) netip.Prefix {
+	bits := 128
+	if pushed >= 64 {
+		bits = pushed
+	}
+	return netip.PrefixFrom(tun6, bits).Masked()
+}
+
 func parseEgressRoute(out string) (EgressRoute, error) {
 	for _, line := range strings.Split(out, "\n") {
 		fields := strings.Fields(line)
@@ -1610,18 +1636,7 @@ func upClientSession(loop *runner.ReconnectLoop, ctx context.Context, cc *conf.C
 	}
 	routes := cc.AllowedIPs
 	if routes == nil {
-		bits := 32
-		if rec.Prefix > 0 {
-			bits = rec.Prefix
-		}
-		// PrefixFrom keeps the host bits it is handed, so the
-		// fallback derived from the assigned address used to be emitted as
-		// 10.77.0.2/24, which `ip route add` refuses ("Invalid prefix for given
-		// prefix length") and the undo and log strings named a prefix the kernel
-		// never accepted. Masked, it is the network the assigned address actually
-		// belongs to — the prefix the daemon's [Interface].Address names, which
-		// is what this fallback means.
-		routes = []netip.Prefix{netip.PrefixFrom(assigned, bits).Masked()}
+		routes = []netip.Prefix{v4FallbackPrefix(assigned, rec.Prefix)}
 	}
 	routeStrs := make([]string, 0, len(routes))
 	needsDefault := false
@@ -1787,14 +1802,7 @@ func upClientSession(loop *runner.ReconnectLoop, ctx context.Context, cc *conf.C
 	if rec.Tun6.IsValid() {
 		routes6 := cc.AllowedIPs6
 		if routes6 == nil {
-			bits6 := 128
-			if rec.Prefix6 > 0 {
-				bits6 = rec.Prefix6
-			}
-			// v6 mirror of the v4 fallback: masked, so the emitted prefix
-			// is the network the assignment belongs to and not the host address
-			// with a prefix length glued onto it.
-			routes6 = []netip.Prefix{netip.PrefixFrom(rec.Tun6, bits6).Masked()}
+			routes6 = []netip.Prefix{v6FallbackPrefix(rec.Tun6, rec.Prefix6)}
 		}
 		tun6CIDR := rec.Tun6.String() + "/128"
 		plan = append(plan, netcmd{
