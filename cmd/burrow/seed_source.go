@@ -186,7 +186,10 @@ func runSeedSource(ctx context.Context, shared *conf.Tunnel, opts *seedSourceOpt
 	}
 	if shared.EvidenceFile != "" {
 		if err := writeEvidenceFile(shared.EvidenceFile, rec); err != nil {
-			return err
+			// The seed file was already written and the key consumed: a
+			// partial run must say so, naming what is already live.
+			return fmt.Errorf("evidence: %w (out-file %q already live; key_id=%s consumed)",
+				err, opts.out, rec.KeyID)
 		}
 	}
 

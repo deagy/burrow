@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"strings"
 	"time"
 )
 
@@ -18,7 +19,7 @@ import (
 //
 // Cancelling ctx closes the listener and makes ServeRawContext return nil. Any
 // other accept failure is returned to the caller.
-func ServeRawContext(ctx context.Context, network, addr string, handler func(net.Conn) error) error {
+func ServeRawContext(ctx context.Context, network, addr string, handler func(net.Conn) error, onListening ...func(addr string)) error {
 	if handler == nil {
 		return errors.New("tunnel: raw serve handler must not be nil")
 	}
@@ -26,6 +27,7 @@ func ServeRawContext(ctx context.Context, network, addr string, handler func(net
 	if err != nil {
 		return fmt.Errorf("tunnel: raw serve listen %s: %w", addr, err)
 	}
+	callOnListening(onListening, addr)
 	return serveRawListeners(ctx, []net.Listener{ln}, handler)
 }
 
@@ -36,7 +38,7 @@ func ServeRawContext(ctx context.Context, network, addr string, handler func(net
 // pool is a set of equivalent entry points rather than a one-shot selection.
 // The pool is capped at maxServePoolSize members, checked before binding, so an
 // oversized pool never opens a single file descriptor.
-func ServeRawPoolContext(ctx context.Context, network string, addresses []string, handler func(net.Conn) error) error {
+func ServeRawPoolContext(ctx context.Context, network string, addresses []string, handler func(net.Conn) error, onListening ...func(addr string)) error {
 	if handler == nil {
 		return errors.New("tunnel: raw serve handler must not be nil")
 	}
@@ -55,6 +57,7 @@ func ServeRawPoolContext(ctx context.Context, network string, addresses []string
 	if err != nil {
 		return err
 	}
+	callOnListening(onListening, strings.Join(addresses, ","))
 	return serveRawListeners(ctx, listeners, handler)
 }
 

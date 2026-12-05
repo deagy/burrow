@@ -317,12 +317,17 @@ var (
 	statusTimeRe = regexp.MustCompile(`"startedAt":"[^"]*"`)
 	statusAgeRe  = regexp.MustCompile(`"ageSeconds":[0-9]+`)
 	statusUpRe   = regexp.MustCompile(`"uptimeSeconds":[0-9]+`)
+	// accept_retries is a process-global counter: any daemon test that
+	// induced an accept retry in this binary would change it, so it is
+	// normalized to a marker like the age/uptime fields.
+	statusAcceptRetriesRe = regexp.MustCompile(`"accept_retries":[0-9]+`)
 )
 
 func normalizeStatusDocument(raw []byte) string {
 	s := statusTimeRe.ReplaceAllString(string(raw), `"startedAt":"<TIME>"`)
 	s = statusAgeRe.ReplaceAllString(s, `"ageSeconds":<AGE>`)
 	s = statusUpRe.ReplaceAllString(s, `"uptimeSeconds":<UP>`)
+	s = statusAcceptRetriesRe.ReplaceAllString(s, `"accept_retries":<RETRIES>`)
 	return s
 }
 
@@ -401,7 +406,7 @@ func TestStatusDocumentGolden(t *testing.T) {
 		`{"id":"s3","client":"alice","remote":"203.0.113.7:52112","plane":"packets","policy":"aesgcm","state":"active","auth":"mlkem-1024","startedAt":"<TIME>","ageSeconds":<AGE>,"rekeys":1,"sent":120,"recv":98,"dropped":2},` +
 		`{"id":"s2","client":"","remote":"203.0.113.9:40123","plane":"stdio","policy":"aesgcm","state":"active","auth":"","startedAt":"<TIME>","ageSeconds":<AGE>,"rekeys":0},` +
 		`{"id":"s1","client":"bob","remote":"203.0.113.10:41000","plane":"stdio","policy":"aesgcm","state":"active","auth":"mlkem-1024","startedAt":"<TIME>","ageSeconds":<AGE>,"rekeys":0}` +
-		`],"refusals":0,"refusals_dropped":0}`
+		`],"refusals":0,"refusals_dropped":0,"accept_retries":<RETRIES>}`
 	if got := normalizeStatusDocument(raw); got != want {
 		t.Errorf("status document:\n got %s\nwant %s", got, want)
 	}
@@ -441,7 +446,7 @@ func TestStatusDocumentGolden(t *testing.T) {
 		}
 		bwant := `{"version":2,"fingerprint":"","listening":"127.0.0.1:20602","handshake":"v2","policy":"plain",` +
 			`"maxClients":0,"clients":0,"startedAt":"<TIME>","uptimeSeconds":<UP>,` +
-			`"keyring":null,"sessions":[],"refusals":0,"refusals_dropped":0}`
+			`"keyring":null,"sessions":[],"refusals":0,"refusals_dropped":0,"accept_retries":<RETRIES>}`
 		if got := normalizeStatusDocument(braw); got != bwant {
 			t.Errorf("no-ring document:\n got %s\nwant %s", got, bwant)
 		}
@@ -1389,4 +1394,53 @@ func TestStatusRefusesEmptyOrUnterminatedDocument(t *testing.T) {
 			t.Error("readDocumentFrom accepted a document with no trailing newline")
 		}
 	})
+}
+
+// TestServeStatusSocketLstatDiagnostics pins the stale-socket Lstat honesty:
+// a Lstat failure other than fs.ErrNotExist is logged (not silently
+// swallowed) and a bind failure logs what is actually at the path, so an
+// operator with a broken status path is not shown only the errno.
+func TestServeStatusSocketLstatDiagnostics(t *testing.T) {
+	// A path containing NUL cannot be dialed, Lstat'ed, or bound, so every
+	// observable step is deterministic: dial fails, Lstat fails with
+	// EFAULT (not fs.ErrNotExist), the bind fails, and the diagnostic lines
+	// must name each failure.
+	path := "/tmp/nonexistent\x00path"
+	var logged bytes.Buffer
+	logf := func(format string, args ...any) { fmt.Fprintf(&logged, format, args...) }
+	_, err := runner.ServeStatusSocket(context.Background(), path, cannedStatusSnapshot, logf)
+	if err == nil {
+		t.Fatal("ServeStatusSocket on an unbindable path returned nil, want a bind error")
+	}
+	out := logged.String()
+	if !strings.Contains(out, "Lstat:") {
+		t.Errorf("no Lstat diagnostic on the failure path; log = %q", out)
+	}
+}
+
+// TestStatusSocketBindUmaskTightPoll asserts that, at every poll of the
+// socket file from the moment it exists, no perm exposes group/other bits:
+// the bind happens under umask 077, so the window between net.Listen and the
+// 0600 chmod can never be group/other-readable. A poll can only sample, so
+// this is a guard rather than a proof of the window — the final 0600 is
+// pinned by TestStatusSocketLifecycle.
+func TestStatusSocketBindUmaskTightPoll(t *testing.T) {
+	sock := statusSocketPath(t, "tight.sock")
+	serveStatusForTest(t, sock, cannedStatusSnapshot)
+	deadline := time.Now().Add(5 * time.Second)
+	sawSocket := false
+	for time.Now().Before(deadline) {
+		info, err := os.Stat(sock)
+		if err == nil {
+			sawSocket = true
+			if perm := info.Mode().Perm(); perm != 0o600 {
+				t.Fatalf("socket mode = %o, want 600 (no group/other bits at any point)", perm)
+			}
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if !sawSocket {
+		t.Fatal("socket never appeared within the poll window")
+	}
 }

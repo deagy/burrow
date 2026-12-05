@@ -47,6 +47,11 @@ type Tunnel struct {
 	Experimental bool
 	// AuthTimeout bounds the authenticated session's identity/KEM exchange.
 	AuthTimeout time.Duration
+	// AuthTimeoutSet records whether --auth-timeout was explicitly given. A
+	// zero value on the flag path is honored as "disabled after the hello";
+	// the conf path has no key for it and coerces unset (zero) to the flag
+	// default at the point of use, so this state distinguishes the two.
+	AuthTimeoutSet bool
 	// PolicySet records whether --policy was explicitly given, which decides
 	// whether v2 defaults to aesgcm or honors an explicit downgrade.
 	PolicySet bool

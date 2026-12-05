@@ -32,6 +32,7 @@ import (
 
 	"github.com/deagy/burrow/pkg/auth"
 	"github.com/deagy/burrow/pkg/packet"
+	"github.com/deagy/burrow/pkg/tunnel"
 )
 
 const (
@@ -103,6 +104,9 @@ type StatusSnapshot struct {
 	// queue (drained or bounded) — the silent-drop count the D4 ruling asked
 	// to surface.
 	RefusalsDropped int64 `json:"refusals_dropped"`
+	// AcceptRetries counts temporary accept retries across every tunnel
+	// serve loop since process start (ruling D4, AD11).
+	AcceptRetries int64 `json:"accept_retries"`
 }
 
 // StatusMeta carries the daemon-level facts the status document reports
@@ -237,6 +241,7 @@ func (r *DaemonRunner) BuildStatusSnapshot(meta StatusMeta) StatusSnapshot {
 	}
 	snap.Refusals = r.refusals.Load()
 	snap.RefusalsDropped = r.refusalsDropped.Load()
+	snap.AcceptRetries = tunnel.AcceptRetryCount()
 	return snap
 }
 
@@ -344,20 +349,30 @@ func ServeStatusSocket(Ctx context.Context, path string, snapshot func() StatusS
 	if c, err := net.Dial("unix", path); err == nil {
 		_ = c.Close()
 		return nil, fmt.Errorf("status socket %q already in use", path)
-	} else if info, lerr := os.Lstat(path); lerr == nil {
-		if info.Mode().Type()&fs.ModeSocket == 0 {
+	} else {
+		info, lerr := os.Lstat(path)
+		if lerr != nil {
+			// A Lstat failure other than "not there" (EACCES, a directory
+			// we cannot read, resource pressure) is not silently swallowed:
+			// the bind that follows would state a setup problem without
+			// telling the operator what is at the path.
+			if !errors.Is(lerr, fs.ErrNotExist) {
+				logf("status socket %q: Lstat: %v (continuing with the bind)\n", path, lerr)
+			}
+		} else if info.Mode().Type()&fs.ModeSocket == 0 {
 			// Not a socket: the dial could not have reached a daemon, and this
 			// is not a file ServeStatusSocket created, so leave it alone.
 			return nil, fmt.Errorf("%w: %s", ErrStatusSocketNotSocket, path)
+		} else {
+			// Only "nobody is listening" (ECONNREFUSED) makes a socket file stale:
+			// another dial error — EACCES, resource pressure — can
+			// come from a LIVE daemon we merely failed to reach, and removing its
+			// socket would silently split status traffic.
+			if !isConnectionRefused(err) {
+				return nil, fmt.Errorf("status socket %q: %w", path, err)
+			}
+			stale = true
 		}
-		// Only "nobody is listening" (ECONNREFUSED) makes a socket file stale:
-		// another dial error — EACCES, resource pressure — can
-		// come from a LIVE daemon we merely failed to reach, and removing its
-		// socket would silently split status traffic.
-		if !isConnectionRefused(err) {
-			return nil, fmt.Errorf("status socket %q: %w", path, err)
-		}
-		stale = true
 	}
 
 	// Claim ownership BEFORE the path is touched. The flock is atomic:
@@ -379,8 +394,22 @@ func ServeStatusSocket(Ctx context.Context, path string, snapshot func() StatusS
 		}
 	}
 
+	// Bind under umask 077: the socket file is only mode-chmod'ed to 0600
+	// after bind, and the mode is what operators observe — the default
+	// umask window between net.Listen and Chmod exposed the socket to
+	// group/other for the length of that window.
+	oldUmask := syscall.Umask(0o077)
 	ln, err := net.Listen("unix", path)
+	syscall.Umask(oldUmask)
 	if err != nil {
+		// A bind failure with a live object at the path says nothing about
+		// what is there; log the Lstat so the operator can see that a stale
+		// socket (or a directory) was left behind, not just the errno.
+		if info, lerr := os.Lstat(path); lerr == nil {
+			logf("status socket %q: bind failed (%v); Lstat: type=%s mode=%o size=%d\n", path, err, info.Mode().Type(), info.Mode().Perm(), info.Size())
+		} else if !errors.Is(lerr, fs.ErrNotExist) {
+			logf("status socket %q: bind failed (%v); Lstat: %v\n", path, err, lerr)
+		}
 		if cerr := lock.Close(); cerr != nil {
 			logf("status socket %q: lock close: %v", path, cerr)
 		}

@@ -331,6 +331,7 @@ connection to it receives one JSON status document and EOF. It requires --daemon
 		RunE: func(cmd *cobra.Command, args []string) error {
 			shared.PolicySet = cmd.Root().PersistentFlags().Changed("policy")
 			shared.MtuSet = cmd.Root().PersistentFlags().Changed("mtu")
+			shared.AuthTimeoutSet = cmd.Root().PersistentFlags().Changed("auth-timeout")
 			tf.QueueSet = cmd.Flags().Changed("tun-queue")
 			lf.RekeyMaxSet = cmd.Flags().Changed("rekey-max")
 			lf.IdleSet = cmd.Flags().Changed("idle-timeout")
@@ -386,6 +387,7 @@ different machine. Legacy seed flags are rejected with an authenticated dial.`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			shared.PolicySet = cmd.Root().PersistentFlags().Changed("policy")
 			shared.MtuSet = cmd.Root().PersistentFlags().Changed("mtu")
+			shared.AuthTimeoutSet = cmd.Root().PersistentFlags().Changed("auth-timeout")
 			lf.RekeySet = cmd.Flags().Changed("rekey")
 			lf.KeepaliveSet = cmd.Flags().Changed("keepalive")
 			lf.DeadSet = cmd.Flags().Changed("dead-timeout")

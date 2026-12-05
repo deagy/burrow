@@ -890,3 +890,94 @@ func TestRefuseFixedSeedOTPAdviceNamesWorkableRemedies(t *testing.T) {
 		t.Fatalf("refusal advice still offers the unworkable empty-seed remedy: %q", msg)
 	}
 }
+
+// TestServeContextOnListeningFiresAfterBind pins the banner-after-bind fix:
+// the OnListening hook fires only once a listener actually bound, and never
+// on a bind failure.
+func TestServeContextOnListeningFiresAfterBind(t *testing.T) {
+	addr := serveFreeAddresses(t, 1)[0]
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var fired atomic.Int32
+	hook := func(s string) {
+		if s != addr {
+			t.Errorf("hook addr = %q, want %q", s, addr)
+		}
+		fired.Add(1)
+	}
+	serveErr := make(chan error, 1)
+	go func() {
+		serveErr <- ServeContext(ctx, "tcp", addr, "plain", nil, func(*Conn) error { return nil }, hook)
+	}()
+	waitFor(t, 5*time.Second, "OnListening hook", func() bool { return fired.Load() == 1 })
+	cancel()
+	if err := <-serveErr; err != nil {
+		t.Fatalf("ServeContext after cancel = %v, want nil", err)
+	}
+}
+
+// TestServeContextOnListeningNotFiredOnBindFailure pins the other half: when
+// the bind itself fails, the hook must NOT fire — a banner printed on a failed
+// bind would claim the daemon is serving when it is not.
+func TestServeContextOnListeningNotFiredOnBindFailure(t *testing.T) {
+	addr := serveFreeAddresses(t, 1)[0]
+	// Occupy the address so the bind fails.
+	l, err := net.Listen("tcp", addr)
+	if err != nil {
+		t.Fatalf("listen %s: %v", addr, err)
+	}
+	defer l.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var fired atomic.Int32
+	hook := func(s string) { fired.Add(1) }
+	err = ServeContext(ctx, "tcp", addr, "plain", nil, func(*Conn) error { return nil }, hook)
+	if err == nil {
+		t.Fatal("ServeContext on a taken address returned nil, want a bind error")
+	}
+	if fired.Load() != 0 {
+		t.Fatalf("OnListening hook fired %d times, want 0 on bind failure", fired.Load())
+	}
+}
+
+// TestServeRawContextOnListeningFiresAfterBind pins the same fix for the raw
+// serve helper (the daemon path): the hook fires after the bind.
+func TestServeRawContextOnListeningFiresAfterBind(t *testing.T) {
+	addr := serveFreeAddresses(t, 1)[0]
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var fired atomic.Int32
+	hook := func(s string) {
+		if s != addr {
+			t.Errorf("hook addr = %q, want %q", s, addr)
+		}
+		fired.Add(1)
+	}
+	serveErr := make(chan error, 1)
+	go func() {
+		serveErr <- ServeRawContext(ctx, "tcp", addr, func(net.Conn) error { return nil }, hook)
+	}()
+	waitFor(t, 5*time.Second, "OnListening hook", func() bool { return fired.Load() == 1 })
+	cancel()
+	if err := <-serveErr; err != nil {
+		t.Fatalf("ServeRawContext after cancel = %v, want nil", err)
+	}
+}
+
+// TestAcceptRetriesCounted pins the accept_retries counter: a temporary
+// accept failure bumps the process-wide count and is visible to the status
+// snapshot.
+func TestAcceptRetriesCounted(t *testing.T) {
+	before := AcceptRetryCount()
+	ln := newFlakyListener("127.0.0.1:0")
+	ln.errs = []error{tempAcceptErr{}, tempAcceptErr{}}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	conns := make(chan net.Conn, 1)
+	errs := make(chan error, 1)
+	go func() {
+		acceptLoop(ctx, ln, "member", conns, errs)
+	}()
+	waitFor(t, 5*time.Second, "accept retry", func() bool { return AcceptRetryCount() >= before+2 })
+	cancel()
+}

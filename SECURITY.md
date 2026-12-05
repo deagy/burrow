@@ -75,6 +75,10 @@ handling as any other issue, with the fix landing on the current tip.
   tunnel boundary.
 - Side-channel resistance on general-purpose hardware; nothing here has been
   evaluated against local cache or power measurement.
-- Replay of a *whole, fresh* session: the handshake is not a forward-secure
-  ratchet across sessions, and a long-lived server identity key is a rotation
-  responsibility of the operator (see `USAGE.md`).
+- Replay of a *whole, fresh* session over the legacy static-seed one-shot
+  handshake: that handshake carries no server liveness nonce (`pkg/tunnel/
+  handshake.go`), so a whole captured session can be replayed against a peer
+  that has gone away and returned; the missing control is a server liveness
+  nonce, not forward secrecy. Authenticated sessions (the v2 identity
+  exchange) are not covered here. A long-lived server identity key is a
+  rotation responsibility of the operator (see `USAGE.md`).

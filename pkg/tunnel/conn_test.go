@@ -3993,3 +3993,34 @@ func TestSecondReadAfterEOFDoesNotBlock(t *testing.T) {
 		dumpStacks(t, "second Read after EOF blocked behind the control pump's readMu hold")
 	}
 }
+
+// failingReadWriter is an io.ReadWriter + io.Closer whose Close returns
+// an injected error, modelling a kernel close that reports something other
+// than nil.
+type failingReadWriter struct {
+	closeErr error
+}
+
+func (f *failingReadWriter) Read(p []byte) (int, error)  { return 0, io.EOF }
+func (f *failingReadWriter) Write(p []byte) (int, error) { return 0, f.closeErr }
+func (f *failingReadWriter) Close() error                { return f.closeErr }
+
+// TestCloseTransportRecordsCloseError pins the M6 fix: a physical close
+// whose own error is not ErrClosedPipe is remembered in closeResult, so a
+// caller that only ever had CloseTransport's return value (no graceful
+// half) still sees the real errno in a later Close, never a nil.
+func TestCloseTransportRecordsCloseError(t *testing.T) {
+	injected := errors.New("injected close error")
+	rw := &failingReadWriter{closeErr: injected}
+	p := NewPolicy()
+	c, err := NewConnWithPolicy(rw, p, "plain", []byte("tunnel-suite-seed"), true)
+	if err != nil {
+		t.Fatalf("NewConnWithPolicy: %v", err)
+	}
+	if err := c.CloseTransport(); !errors.Is(err, injected) {
+		t.Fatalf("CloseTransport = %v, want %v", err, injected)
+	}
+	if err := c.Close(); !errors.Is(err, injected) {
+		t.Fatalf("Close after CloseTransport = %v, want %v (the recorded physical-close error, not nil)", err, injected)
+	}
+}

@@ -1600,6 +1600,14 @@ func (c *Conn) CloseTransport() error {
 	err := closer.Close()
 	c.closeCompletedRun.Do(func() { close(c.closeCompleted) })
 	if err != nil && !errors.Is(err, io.ErrClosedPipe) {
+		// The physical close's own error is remembered too: a caller that
+		// only had CloseTransport's return value (no graceful half) must
+		// still see the real errno in a later Close, not a nil.
+		c.closeMu.Lock()
+		if c.closeResult == nil {
+			c.closeResult = err
+		}
+		c.closeMu.Unlock()
 		return err
 	}
 	return nil

@@ -1739,3 +1739,109 @@ func indexLine(lines []string, want string) int {
 	}
 	return -1
 }
+
+// TestDialAuthSignalRacedHandshakeRecordsCause pins the M5 record site in
+// dialAuthSession: a signal racing a handshake failure must still record the
+// cause on out.Err (the classifier ranks signal over failure afterwards, but
+// the recorded cause is what the exit report and the one-line refusal name).
+func TestDialAuthSignalRacedHandshakeRecordsCause(t *testing.T) {
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	clientsPath := filepath.Join(dir, "clients.json")
+	writeClientsFile(t, clientsPath, alice)
+	keyRing, err := auth.LoadKeyRing(clientsPath)
+	if err != nil {
+		t.Fatalf("load key ring: %v", err)
+	}
+	sk := makeTestServerKey(t, t.TempDir())
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	addr := ln.Addr().String()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	accepted := make(chan struct{})
+	go func() {
+		nc, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer func() { _ = nc.Close() }()
+		close(accepted)
+		_, err = auth.ServerEstablish(ctx, nc, auth.ServerConfig{
+			KeyRing:              keyRing,
+			Timeout:              5 * time.Second,
+			ServerPrivateKeySeed: sk.seed,
+		})
+		if err != nil {
+			return
+		}
+		// Stall inside the tunnel handshake: never answer the client.
+		<-ctx.Done()
+	}()
+	loop := runner.NewReconnectLoop(ctx, &runner.ReconnectPolicy{}, "alice", io.Discard)
+	done := make(chan runner.SessionOutcome, 1)
+	go func() {
+		done <- dialAuthSession(loop, nil, false, alice.seed, nil, nil, ctx, addr, nil,
+			5*time.Second, "aesgcm", "tcp", 1400, 0, 0, "alice", 5*time.Second,
+			&conf.Tun{}, &conf.Lifecycle{}, strings.NewReader(""), io.Discard, io.Discard)
+	}()
+	<-accepted
+	time.Sleep(300 * time.Millisecond) // let the client reach the stalled handshake
+	cancel()
+	select {
+	case out := <-done:
+		if !out.Signal {
+			t.Errorf("a signal racing the handshake was not classified as a signal: %+v", out)
+		}
+		if out.Err == nil || !strings.Contains(out.Err.Error(), "handshake:") {
+			t.Errorf("signal-raced handshake failure recorded out.Err = %v, want a handshake-cause record", out.Err)
+		}
+	case <-time.After(4 * time.Second):
+		t.Fatal("dialAuthSession did not end after cancellation during the handshake")
+	}
+}
+
+// TestDialSignalRacedHandshakeLine pins the M5 record on the plain `dial`
+// path: a signal racing a handshake failure prints the cause on stderr and
+// still exits 0 (a signal is a clean local close; the cause must not vanish).
+func TestDialSignalRacedHandshakeLine(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Skip("no tcp listen")
+	}
+	defer ln.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	serverSawConn := make(chan struct{})
+	go func() {
+		nc, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer func() { _ = nc.Close() }()
+		close(serverSawConn)
+		<-ctx.Done() // stall: never answer the client's handshake
+	}()
+	var stderr bytes.Buffer
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- dial(ctx, ln.Addr().String(), nil, 0, "plain", "tcp", 0, 0, 0, []byte("seed"), strings.NewReader(""), io.Discard, &stderr)
+	}()
+	<-serverSawConn
+	time.Sleep(200 * time.Millisecond) // the client is now blocked in the handshake read
+	cancel()
+	select {
+	case err := <-errCh:
+		if err != nil {
+			t.Fatalf("dial = %v, want nil (signal-raced handshake failure exits 0)", err)
+		}
+	case <-time.After(4 * time.Second):
+		t.Fatal("dial did not end after cancellation during the handshake")
+	}
+	if !strings.Contains(stderr.String(), "dial: stopped by signal; last session error: ") {
+		t.Errorf("signal-raced handshake printed no named cause line; log = %q", stderr.String())
+	}
+}

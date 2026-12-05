@@ -930,19 +930,23 @@ func ServeDaemonAuth(Ctx context.Context, addr string, pool []string, Policy, ne
 	}
 	defer statusShutdown()
 
-	if len(pool) > 0 {
-		runner.Logf("daemon serving pool %s [tcp] policy=%s max_clients=%d handshake=v2%s\n",
-			strings.Join(pool, ","), Policy, MaxClients, BuildStampSuffix())
-	} else {
-		runner.Logf("daemon serving on %s [%s] policy=%s max_clients=%d handshake=v2%s\n",
-			addr, netName, Policy, MaxClients, BuildStampSuffix())
-	}
-
+	// The banner is emitted by the OnListening hook, after the listener is
+	// actually bound: a bind failure must not print a line that claims the
+	// daemon is serving.
 	serve := func() error {
-		if len(pool) > 0 {
-			return tunnel.ServeRawPoolContext(Ctx, "tcp", pool, runner.HandlerAuth)
+		banner := func(_ string) {
+			if len(pool) > 0 {
+				runner.Logf("daemon serving pool %s [tcp] policy=%s max_clients=%d handshake=v2%s\n",
+					strings.Join(pool, ","), Policy, MaxClients, BuildStampSuffix())
+			} else {
+				runner.Logf("daemon serving on %s [%s] policy=%s max_clients=%d handshake=v2%s\n",
+					addr, netName, Policy, MaxClients, BuildStampSuffix())
+			}
 		}
-		return tunnel.ServeRawContext(Ctx, netName, addr, runner.HandlerAuth)
+		if len(pool) > 0 {
+			return tunnel.ServeRawPoolContext(Ctx, "tcp", pool, runner.HandlerAuth, banner)
+		}
+		return tunnel.ServeRawContext(Ctx, netName, addr, runner.HandlerAuth, banner)
 	}
 	// pw.err is the terminal-cause hook, so a dead server plane
 	// still returns its cause after the orderly-looking drain.

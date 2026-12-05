@@ -1454,3 +1454,48 @@ func mustRequest(t *testing.T, method, raw string) *http.Request {
 	}
 	return req
 }
+
+// TestKMEProxyIsNil pins the KME transport honesty: QKD key material must
+// never transit an HTTP proxy or any other intermediary the operator did not
+// name explicitly. The client is always built with Proxy nil, even when the
+// environment sets proxy variables — so a misconfigured environment cannot
+// silently route key material through a third party.
+func TestKMEProxyIsNil(t *testing.T) {
+	t.Setenv("HTTP_PROXY", "http://attacker.example:8080")
+	t.Setenv("HTTPS_PROXY", "http://attacker.example:8080")
+	t.Setenv("http_proxy", "http://attacker.example:8080")
+	t.Setenv("https_proxy", "http://attacker.example:8080")
+
+	// Plaintext transport: the proxy is overridden to nil explicitly.
+	tr := fallbackTransport()
+	if tr == nil {
+		t.Fatal("fallbackTransport returned nil")
+	}
+	if tr.Proxy != nil {
+		t.Fatalf("fallback transport proxy is non-nil, want nil")
+	}
+
+	// The default-cloned transport (what the real client uses) is also
+	// override to nil at construction time: construct a real client and
+	// inspect its transport.
+	dir := t.TempDir()
+	mat := writeTestMaterial(t, dir)
+	k, err := New(Config{
+		BaseURL:      "http://127.0.0.1:1", // loopback: the client is built, never dials
+		PeerSAE:      testPeerSAE,
+		CAFile:       mat.caPath,
+		CertFile:     mat.clientCert,
+		KeyFile:      mat.clientKey,
+		InsecureHTTP: true,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if k == nil {
+		t.Fatal("New returned nil KME")
+	}
+	tr2 := k.client.Transport.(*http.Transport)
+	if tr2.Proxy != nil {
+		t.Fatalf("client transport proxy = non-nil func, want nil")
+	}
+}

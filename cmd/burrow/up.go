@@ -59,6 +59,7 @@ changes nothing.`,
 			return runUp(ctx, stdin, args[0], dryRun,
 				runner.ReconnectFlag{Budget: reconnect, Set: cmd.Flags().Changed("reconnect")},
 				runner.ClientToClientFlag{Value: clientToClient, Set: cmd.Flags().Changed("client-to-client")},
+				cmd.Root().PersistentFlags().Changed("auth-timeout"),
 				stdout, stderr)
 		},
 	}
@@ -129,7 +130,7 @@ func confModeFromSections(path string, sections []*conf.IniSection) (string, err
 // runUp parses the conf, decides the mode, and runs the matching flow with
 // the production seams: iface.ExecRunner on stderr (a dry-run prints to stdout),
 // the real device opener, and the production egress resolver.
-func runUp(ctx context.Context, stdin io.Reader, path string, dryRun bool, rc runner.ReconnectFlag, ctcf runner.ClientToClientFlag, stdout, stderr io.Writer) error {
+func runUp(ctx context.Context, stdin io.Reader, path string, dryRun bool, rc runner.ReconnectFlag, ctcf runner.ClientToClientFlag, authTimeoutSet bool, stdout, stderr io.Writer) error {
 	var run iface.NetconfRunner = iface.NewExecRunner(stderr)
 	if dryRun {
 		run = iface.NewDryRunRunner(stdout)
@@ -155,6 +156,10 @@ func runUp(ctx context.Context, stdin io.Reader, path string, dryRun bool, rc ru
 		if err != nil {
 			return err
 		}
+		// An explicit --auth-timeout on the up command is honored as the
+		// flag path treats it (0 = disabled); the conf path itself has no
+		// auth-timeout key and coerces an unset zero to the flag default.
+		cc.Shared.AuthTimeoutSet = authTimeoutSet
 		// Reconcile --reconnect with [Tunnel] Reconnect (flag-only,
 		// conf-only, or equal; a disagreement is fatal) before anything dials.
 		if err := rc.ResolveUp(path, cc.Shared); err != nil {
@@ -210,6 +215,7 @@ func runUp(ctx context.Context, stdin io.Reader, path string, dryRun bool, rc ru
 		if err != nil {
 			return err
 		}
+		sc.Shared.AuthTimeoutSet = authTimeoutSet
 		if err := ctcf.ResolveDaemon(path, sc.Daemon); err != nil {
 			return err
 		}

@@ -1484,6 +1484,19 @@ func upClientSession(loop *runner.ReconnectLoop, ctx context.Context, cc *conf.C
 	// this path's process context is cancelled only by SIGINT/SIGTERM.
 	defer func() { out.Signal = ctx.Err() != nil }()
 
+	// The conf format carries no auth-timeout key, so an unset (zero) value
+	// takes the flag default rather than "disabled", matching the flags. The
+	// rewrite is logged once and the coerced value replaces the conf field,
+	// so later session attempts stop re-deriving it. It is done before the
+	// dial: the notice must land regardless of whether the session gets to
+	// the handshake.
+	authTimeout := cc.Shared.AuthTimeout
+	if authTimeout == 0 && !cc.Shared.AuthTimeoutSet {
+		_, _ = fmt.Fprintln(stderr, "up: auth-timeout unset; defaulting to 10s (the flag path treats --auth-timeout 0 as disabled)")
+		authTimeout = upAuthTimeout
+		cc.Shared.AuthTimeout = upAuthTimeout
+	}
+
 	// Step 2: dial and run the v2 handshake with plane=packet. The session
 	// keeps the caller's context; only a pool attempt is bounded by the dial
 	// timeout, exactly like the flag path. The conf's endpoint string is
@@ -1499,12 +1512,6 @@ func upClientSession(loop *runner.ReconnectLoop, ctx context.Context, cc *conf.C
 	if err != nil {
 		out.Err = err
 		return out
-	}
-	// The conf format carries no auth-timeout key, so an unset (zero) value
-	// takes the flag default rather than "disabled", matching the flags.
-	authTimeout := cc.Shared.AuthTimeout
-	if authTimeout == 0 {
-		authTimeout = upAuthTimeout
 	}
 	out.Stage = runner.StageAuth
 	sess, err := auth.ClientEstablish(ctx, nc, auth.ClientConfig{
@@ -2267,8 +2274,10 @@ func UpServer(ctx context.Context, stdin io.Reader, sc *conf.Server, stdout, std
 	})
 
 	authTimeout := sc.Shared.AuthTimeout
-	if authTimeout == 0 {
+	if authTimeout == 0 && !sc.Shared.AuthTimeoutSet {
+		_, _ = fmt.Fprintln(dlog, "auth-timeout unset; defaulting to 10s (the flag path treats --auth-timeout 0 as disabled)")
 		authTimeout = upAuthTimeout
+		sc.Shared.AuthTimeout = upAuthTimeout
 	}
 	dr := &runner.DaemonRunner{
 		Registry:      daemon.NewRegistry(sc.Daemon.MaxClients),
@@ -2319,24 +2328,23 @@ func UpServer(ctx context.Context, stdin io.Reader, sc *conf.Server, stdout, std
 	}
 	defer statusShutdown()
 
-	if len(pool) > 0 {
-		dr.Logf("daemon serving pool %s [tcp] policy=%s max_clients=%d handshake=v2%s\n",
-			strings.Join(pool, ","), sc.Shared.Policy, sc.Daemon.MaxClients, runner.BuildStampSuffix())
-	} else {
-		dr.Logf("daemon serving on %s [%s] policy=%s max_clients=%d handshake=v2%s\n",
-			ep.Addr, sc.Shared.Net, sc.Shared.Policy, sc.Daemon.MaxClients, runner.BuildStampSuffix())
-	}
-
-	// The serve loop, drain, and shutdown-timeout handling are the shared
-	// daemon lifecycle, so SIGINT/SIGTERM (the caller's context) take the
-	// same drain -> teardown path as the flag-path daemon. pw.err keeps
-	// its precedence: a dead server plane ends the daemon non-zero
-	// with its cause.
+	// The banner is emitted by the OnListening hook, after the listener is
+	// actually bound: a bind failure must not print a line that claims the
+	// daemon is serving.
 	serve := func() error {
-		if len(pool) > 0 {
-			return tunnel.ServeRawPoolContext(ctx, "tcp", pool, dr.HandlerAuth)
+		banner := func(_ string) {
+			if len(pool) > 0 {
+				dr.Logf("daemon serving pool %s [tcp] policy=%s max_clients=%d handshake=v2%s\n",
+					strings.Join(pool, ","), sc.Shared.Policy, sc.Daemon.MaxClients, runner.BuildStampSuffix())
+			} else {
+				dr.Logf("daemon serving on %s [%s] policy=%s max_clients=%d handshake=v2%s\n",
+					ep.Addr, sc.Shared.Net, sc.Shared.Policy, sc.Daemon.MaxClients, runner.BuildStampSuffix())
+			}
 		}
-		return tunnel.ServeRawContext(ctx, sc.Shared.Net, ep.Addr, dr.HandlerAuth)
+		if len(pool) > 0 {
+			return tunnel.ServeRawPoolContext(ctx, "tcp", pool, dr.HandlerAuth, banner)
+		}
+		return tunnel.ServeRawContext(ctx, sc.Shared.Net, ep.Addr, dr.HandlerAuth, banner)
 	}
 	return runner.RunDaemonLifecycle(ctx, dr, sc.Daemon.ShutdownTimeout, serve, pw.Err)
 }

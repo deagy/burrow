@@ -7277,3 +7277,109 @@ func TestEvidenceFailurePostRecordTruncatedRetries(t *testing.T) {
 		t.Fatalf("daemon exit: %v", err)
 	}
 }
+
+// TestSeedSourceEvidenceFailureNamesLiveOut pins the M4d partial-completion
+// text: when the evidence file cannot be written after the seed was written
+// and the key consumed, the error names the out-file already live and the
+// key id — a bare errno would leave the operator guessing whether anything
+// was consumed.
+func TestSeedSourceEvidenceFailureNamesLiveOut(t *testing.T) {
+	material := bytes.Repeat([]byte{0xA5}, 32)
+	keyID := "3f2504e0-4f89-41d3-9a0c-0305e82c3301"
+	mock := newMockETSIServer(t, material, keyID)
+
+	dir := t.TempDir()
+	out := filepath.Join(dir, "seed")
+	// The evidence file's parent does not exist: the write must fail.
+	evidence := filepath.Join(dir, "no-such-dir", "evidence.json")
+
+	var stderr bytes.Buffer
+	err := run(
+		[]string{
+			"seed-source",
+			"--source", "qkd",
+			"--kme-url", mock.URL,
+			"--insecure-http",
+			"--sae", "sae-1",
+			"--peer-sae", "sae-2",
+			"--key-id", keyID,
+			"--out", out,
+			"--evidence-file", evidence,
+		},
+		strings.NewReader(""), io.Discard, &stderr,
+	)
+	if err == nil {
+		t.Fatal("seed-source did not fail on an unwritable evidence file")
+	}
+	// The seed file was already written and is live.
+	seed := readSeedFile(t, out)
+	if len(seed) != 32 {
+		t.Fatalf("seed length = %d, want 32 (the seed was already written)", len(seed))
+	}
+	if !bytes.Contains([]byte(err.Error()), []byte(out)) {
+		t.Errorf("error = %q, want it to name the out-file %q that is already live", err.Error(), out)
+	}
+	if !bytes.Contains([]byte(err.Error()), []byte(keyID)) {
+		t.Errorf("error = %q, want it to name the key id %q that was consumed", err.Error(), keyID)
+	}
+}
+
+// TestUpAuthTimeout rewrite pins M7's log line: an unset (zero) auth-timeout
+// in the conf path is coerced to the flag default with a one-line note, and an
+// explicit --auth-timeout 0 is honored (disabled, no rewrite, no line).
+// The dial itself is dead (no server) — the line is printed before any
+// session runs, so the test can assert on stderr regardless of the dial.
+func TestUpAuthTimeoutRewriteLog(t *testing.T) {
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	sk := makeTestServerKey(t, dir)
+	addr := reserveAddr(t, opsIdentityPortBase) // dead: refuses after audit
+	confPath := writeUpClientConf(t, dir, addr, alice.seedPath, sk.pubPath)
+
+	t.Run("unset conf logs the rewrite", func(t *testing.T) {
+		stderr := &safeBuffer{}
+		_ = runUp(context.Background(), strings.NewReader(""), confPath, false,
+			runner.ReconnectFlag{}, runner.ClientToClientFlag{}, false, io.Discard, stderr)
+		if !strings.Contains(stderr.String(), "auth-timeout unset; defaulting to 10s") {
+			t.Errorf("unset conf: stderr missing the rewrite line:\n%s", stderr.String())
+		}
+	})
+	t.Run("explicit --auth-timeout 0 is honored", func(t *testing.T) {
+		stderr := &safeBuffer{}
+		_ = runUp(context.Background(), strings.NewReader(""), confPath, false,
+			runner.ReconnectFlag{}, runner.ClientToClientFlag{}, true, io.Discard, stderr)
+		if strings.Contains(stderr.String(), "auth-timeout unset; defaulting") {
+			t.Errorf("explicit --auth-timeout 0 rewrote the flag path default; stderr =\n%s", stderr.String())
+		}
+	})
+}
+
+// TestDaemonBindFailureBanner pins the banner-after-bind fix at the daemon
+// layer: the serving banner must not print when the listener bind fails, so
+// an operator never sees a line claiming the daemon is serving on a
+// rejected address.
+func TestDaemonBindFailureBanner(t *testing.T) {
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	clients := filepath.Join(dir, "clients.json")
+	writeTunClients(t, clients, []testIdentity{alice}, []string{"10.77.0.2"})
+
+	addr := reserveAddr(t, packetModePortBase)
+	// Occupy the address so the daemon's listener bind fails.
+	blocker, err := net.Listen("tcp", addr)
+	if err != nil {
+		t.Fatalf("listen %s: %v", addr, err)
+	}
+	defer blocker.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	stderr := &safeBuffer{}
+	done := startAuthDaemon(t, ctx, addr, clients, []string{}, io.Discard, stderr)
+	if err := <-done; err == nil {
+		t.Fatal("daemon exited without an error after a bind failure")
+	}
+	if strings.Contains(stderr.String(), "daemon serving") {
+		t.Errorf("banner printed on a failed bind:\n%q", stderr.String())
+	}
+}

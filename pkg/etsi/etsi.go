@@ -196,15 +196,18 @@ func New(cfg Config) (*KME, error) {
 
 	// The client needs a *http.Transport of its own so it can pin the TLS
 	// config without touching the process-wide default. Cloning
-	// http.DefaultTransport keeps whatever the environment configured — proxy,
-	// HTTP/2, connection pooling — and the type assertion is checked because
-	// an embedding application, or a future standard library, may replace the
+	// http.DefaultTransport keeps whatever the environment configured — HTTP/2,
+	// connection pooling — and the type assertion is checked because an
+	// embedding application, or a future standard library, may replace the
 	// default with something else: an unchecked assertion there panics inside
-	// a library.
+	// a library. Proxy is always overridden to nil: QKD key material must
+	// never transit an HTTP proxy or intermediary the operator did not name,
+	// regardless of the environment's proxy settings.
 	transport, ok := cloneDefaultTransport()
 	if !ok {
 		transport = fallbackTransport()
 	}
+	transport.Proxy = nil
 	transport.TLSClientConfig = tlsConfig
 	client := &http.Client{Transport: transport}
 	client.CheckRedirect = redirectPolicy(cfg.InsecureHTTP, u)
@@ -227,11 +230,11 @@ func New(cfg Config) (*KME, error) {
 const maxRedirectHops = 10
 
 // cloneDefaultTransport copies http.DefaultTransport so the client keeps what
-// the environment configured — proxy settings, HTTP/2, connection pooling —
-// and only overrides the TLS config. The assertion is checked: an embedding
-// application, or a later standard library, may replace the default with
-// something that is not a *http.Transport, and an unchecked assertion would
-// panic inside a library.
+// the environment configured — HTTP/2, connection pooling — and only the
+// caller's TLS config (and the nil Proxy override) is applied. The assertion
+// is checked: an embedding application, or a later standard library, may
+// replace the default with something that is not a *http.Transport, and an
+// unchecked assertion would panic inside a library.
 func cloneDefaultTransport() (*http.Transport, bool) {
 	base, ok := http.DefaultTransport.(*http.Transport)
 	if !ok || base == nil {
@@ -241,13 +244,13 @@ func cloneDefaultTransport() (*http.Transport, bool) {
 }
 
 // fallbackTransport is the transport used when there is no default to clone:
-// the shape the standard library's own default uses — proxy from the
-// environment, HTTP/2 attempted, ordinary keep-alives — with this package's
-// idle-connection bound, so the client is still built and still pinned to its
-// CA instead of failing or panicking.
+// the shape the standard library's own default uses minus the proxy
+// (HTTP/2 attempted, ordinary keep-alives, no environment proxy) with this
+// package's idle-connection bound, so the client is still built and still
+// pinned to its CA instead of failing or panicking.
 func fallbackTransport() *http.Transport {
 	return &http.Transport{
-		Proxy: http.ProxyFromEnvironment,
+		Proxy: nil,
 		DialContext: (&net.Dialer{
 			Timeout:   30 * time.Second,
 			KeepAlive: 30 * time.Second,

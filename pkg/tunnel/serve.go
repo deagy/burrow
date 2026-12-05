@@ -13,6 +13,17 @@ import (
 	"time"
 )
 
+// acceptRetryTotal is the process-wide counter of temporary accept retries
+// across every serve loop: it backs the status snapshot's accept_retries
+// field so an operator can see the retry volume without parsing logs.
+var acceptRetryTotal atomic.Int64
+
+// AcceptRetryCount reports how many temporary accept retries the tunnel
+// serve loop(s) have performed since the process started.
+func AcceptRetryCount() int64 {
+	return acceptRetryTotal.Load()
+}
+
 // Accept-retry backoff bounds. A transient accept failure (descriptor
 // exhaustion, a connection aborted between accept and handoff) is retried with
 // capped exponential backoff instead of ending the serve loop: one EMFILE
@@ -20,6 +31,11 @@ import (
 const (
 	acceptRetryStart = 5 * time.Millisecond
 	acceptRetryCap   = 1 * time.Second
+	// acceptSummaryEvery: how many consecutive retries of one loop log the
+	// periodic total line. A retry storm must not be silent for minutes
+	// after the first "suppressed" line — every tenth retry re-states the
+	// running total and which member is struggling.
+	acceptSummaryEvery = 10
 )
 
 // acceptTemporary reports whether an Accept error is transient: the listener
@@ -117,7 +133,7 @@ func init() {
 // serving. Cancelling ctx stops accepting, closes the listener, and makes
 // ServeContext return nil. Any other accept failure is returned to the caller.
 func ServeContext(ctx context.Context, network, addr, policyName string, seed []byte,
-	handler func(*Conn) error) error {
+	handler func(*Conn) error, onListening ...func(addr string)) error {
 	if handler == nil {
 		return errors.New("tunnel: serve handler must not be nil")
 	}
@@ -128,6 +144,7 @@ func ServeContext(ctx context.Context, network, addr, policyName string, seed []
 	if err != nil {
 		return fmt.Errorf("tunnel: serve listen %s: %w", addr, err)
 	}
+	callOnListening(onListening, addr)
 	return serveListeners(ctx, []net.Listener{ln}, policyName, seed, handler)
 }
 
@@ -144,7 +161,7 @@ func ServeContext(ctx context.Context, network, addr, policyName string, seed []
 // session, a handler error is logged and does not stop the loop, and
 // cancelling ctx closes every listener and returns nil.
 func ServePoolContext(ctx context.Context, network string, addresses []string, policyName string,
-	seed []byte, handler func(*Conn) error) error {
+	seed []byte, handler func(*Conn) error, onListening ...func(addr string)) error {
 	if handler == nil {
 		return errors.New("tunnel: serve handler must not be nil")
 	}
@@ -166,6 +183,7 @@ func ServePoolContext(ctx context.Context, network string, addresses []string, p
 	if err != nil {
 		return err
 	}
+	callOnListening(onListening, strings.Join(addresses, ","))
 	return serveListeners(ctx, listeners, policyName, seed, handler)
 }
 
@@ -235,6 +253,15 @@ func serveListeners(ctx context.Context, listeners []net.Listener, policyName st
 	return nil
 }
 
+// callOnListening fires the optional OnListening hook after a listener
+// (or pool) has actually bound, so callers can announce a successful serve
+// without lying about a failed bind.
+func callOnListening(hooks []func(string), addr string) {
+	for _, h := range hooks {
+		h(addr)
+	}
+}
+
 // memberTag labels a pool member in accept-retry logs. A single listener is
 // anonymous (no tag); every member of a pool is identified by index and bound
 // address, so a line names the member whose accept loop died.
@@ -259,6 +286,7 @@ func memberTag(i int, listeners []net.Listener, ln net.Listener) string {
 func acceptLoop(ctx context.Context, ln net.Listener, member string, conns chan<- net.Conn, acceptErrs chan<- error) {
 	backoff := acceptRetryStart
 	retryLogged := false
+	retryCount := 0
 	for {
 		nc, err := ln.Accept()
 		if err != nil {
@@ -266,9 +294,14 @@ func acceptLoop(ctx context.Context, ln net.Listener, member string, conns chan<
 				return
 			}
 			if acceptTemporary(err) {
+				retryCount++
+				acceptRetryTotal.Add(1)
 				if !retryLogged {
 					serveLogger.Load().Printf("accept retrying after temporary error: %s%v (further retry lines suppressed)", member, err)
 					retryLogged = true
+				}
+				if retryCount%acceptSummaryEvery == 0 {
+					serveLogger.Load().Printf("accept retries summary: total=%d (member=%s)", acceptRetryTotal.Load(), member)
 				}
 				t := time.NewTimer(backoff)
 				select {
