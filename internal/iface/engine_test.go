@@ -1434,7 +1434,8 @@ func TestInstallV6EndpointPolicyTablePinMatrix(t *testing.T) {
 }
 
 // TestRequireConfPolicyRegisteredMatrix pins the conf-path fail-closed policy
-// gate (AC-AD7, ruling D2): an explicit otp/plain policy refuses unless the
+// gate (the 2026-12 review ruling's fail-closed policy call): an explicit
+// otp/plain policy refuses unless the
 // conf carries Experimental = true, naming the file, the offending value, and
 // the fix. The flag path is untouched (pinned in cmd/burrow/main_test.go).
 func TestRequireConfPolicyRegisteredMatrix(t *testing.T) {

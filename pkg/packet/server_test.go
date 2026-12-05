@@ -338,7 +338,8 @@ func TestServerDemux(t *testing.T) {
 	})
 }
 
-// TestServerClientToClient pins the ruling-D1 bridge switch: with the switch
+// TestServerClientToClient pins the bridge switch (the 2026-12 review ruling
+// keeps the default off): with the switch
 // off (the default), an alice->bob packet is written to the server TUN like
 // any other routed packet (host netfilter/routing decides) — bob's session
 // queue stays silent; with it on (the opt-in), the packet is pushed straight

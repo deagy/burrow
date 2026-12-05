@@ -110,7 +110,8 @@ type Daemon struct {
 	// TUN (the off path, so netfilter/routing decides). It is a
 	// server-side knob (the daemon serves many clients; a one-shot serve has
 	// no second peer to reach), so the flag is refused without --daemon and
-	// the conf key is a [Daemon]-only key. Default false per ruling D1.
+	// the conf key is a [Daemon]-only key. Default false per the 2026-12
+	// review ruling on client isolation.
 	ClientToClient bool
 	// ClientToClientSet reports whether the [Daemon] conf carried the
 	// key at all, mirroring the Set state of the other conf-driven knobs.
@@ -1148,7 +1149,8 @@ func ServerConfFromSections(path string, sections []*IniSection) (*Server, error
 		sc.Daemon.StatusSocket = k.Value
 	}
 
-	// Daemon.client_to_client (optional; absent = false per ruling D1). A bool
+	// Daemon.client_to_client (optional; absent = false per the 2026-12
+	// review ruling on client isolation). A bool
 	// (true or false); an out-of-set value refuses at load like every other
 	// malformed key.
 	if k, ok := daemon.get("client_to_client"); ok {

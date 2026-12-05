@@ -61,7 +61,8 @@ type ServerOptions struct {
 	// happens regardless. It runs on the session's read pump, so the same
 	// no-teardown-from-callback rule applies.
 	OnSpoofed func(clientID, src, assigned string)
-	// ClientToClient, when true (the default is false, per ruling D1),
+	// ClientToClient, when true (the default is false, per the 2026-12
+	// review ruling on client isolation),
 	// forwards peer-addressed packets straight into the destination client's
 	// bounded queue. When false, a peer-addressed packet is written to the
 	// server TUN like any other routed packet — host netfilter/routing then
@@ -263,7 +264,8 @@ type Server struct {
 	tunRecv    atomic.Int64
 	tunSent    atomic.Int64
 	tunDropped atomic.Int64
-	// clientToClient is the D1 bridge switch (default off): when false, a
+	// clientToClient is the bridge switch (default off per the 2026-12 review
+	// ruling on client isolation): when false, a
 	// peer-addressed packet is written to the TUN like any other routed
 	// packet, not pushed to the peer's queue.
 	clientToClient bool
@@ -888,7 +890,7 @@ func (c *client) route(s *Server, pkt []byte) (keepGoing bool) {
 		s.push(other, pkt)
 		return true
 	}
-	// Own address, unroutable, or — with the switch off (the D1 default) —
+	// Own address, unroutable, or — with the switch off (the review default) —
 	// a peer-addressed packet: uplink to the TUN like any other routed
 	// packet, where host netfilter/routing decides. Only while this
 	// session still owns its claim. A session detached and superseded by a

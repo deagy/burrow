@@ -139,16 +139,17 @@ jobs:
         # secret erasure, library-edge honesty, and their tests - frame bytes,
         # AAD derivation, the netinfo record, and the status schema are
         # unchanged, pinned independently by the frozen full-frame goldens.
-        # AD's set (SPEC-AD, ruling "this phase touches no wire bytes"): the
-        # byte-level claim is pinned by ZERO deleted lines in
+        # AD's set (the AD-era phase spec, ruling "this phase touches no
+        # wire bytes"): the byte-level claim is pinned by ZERO deleted lines in
         # frame_prefix_golden_test.go and handshake_goldens_test.go (AD only
         # ADDED pinned-hex witnesses), green at the phase gate x2 fresh plus
         # fuzz. The path-level freeze below is coarser, so every path this
         # landing touches under the wire packages is listed (the pre-AD
         # tree-sync commits in this landing touched no pkg/ production files
-        # beyond AD's own set): D1 client-to-client dispatch and D3/D4 status
-        # and stdio wiring, D5/D6 package moves and pool-wrapper removal, the
-        # keeper-fd ownership fix, accept-retry counters, and their tests and
+        # beyond AD's own set): the phase's rulings on client-to-client
+        # dispatch, status and stdio wiring, package moves and pool-wrapper
+        # removal, the keeper-fd ownership fix, accept-retry counters, and their
+        # tests and
         # fuzz corpora. A landing that touches ANY wire file outside this list
         # turns this step red until it is justified in the phase spec and this
         # pin advances in the same landing.

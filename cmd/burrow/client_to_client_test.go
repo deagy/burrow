@@ -9,7 +9,8 @@ import (
 	"testing"
 )
 
-// TestClientToClientCLI pins the ruling-D1 bridge flag at the CLI seam:
+// TestClientToClientCLI pins the bridge flag (the 2026-12 review ruling
+// keeps the default off) at the CLI seam:
 // --client-to-client is refused without --daemon (the serve path), refused on
 // a client conf, refused when it disagrees with the [Daemon] client_to_client
 // key, and accepted (flag equal to or absent of the conf key) otherwise.

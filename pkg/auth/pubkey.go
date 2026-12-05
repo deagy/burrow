@@ -151,7 +151,8 @@ func ValidatePublicKey(pub ed25519.PublicKey) error {
 	return nil
 }
 
-// Note: this is stricter than the earlier D6 ruling (reject the identity element
+// Note: this is stricter than the earlier review ruling on identity
+// elements (reject the identity element
 // (order 1) at every public-key intake; full small-order rejection via
 // filippo.io/edwards25519 was deferred). The code now rejects all seven small-order
 // encodings with stdlib-only byte arithmetic, so no dependency is needed for the

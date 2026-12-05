@@ -7381,7 +7381,8 @@ func TestDaemonBindFailureBanner(t *testing.T) {
 	}
 }
 
-// TestDaemonStdioSingleSessionRefusesSecond pins the D3 default (M12): with
+// TestDaemonStdioSingleSessionRefusesSecond pins the single-session default
+// from the 2026-12 review ruling on stdio tenancy (M12): with
 // the daemon serving stdio sessions, the first concurrent session is admitted
 // and the second is refused with the pinned reason line, before any keygen, and
 // the first session's flow is unaffected. The refusal is counted in the status
@@ -7408,7 +7409,7 @@ func TestDaemonStdioSingleSessionRefusesSecond(t *testing.T) {
 
 	// Second session from a different identity: refused with the pinned line.
 	if _, err := dialAuthConn(t, ctx, addr, bob); err == nil {
-		t.Fatal("second concurrent stdio session was admitted under the D3 default")
+		t.Fatal("second concurrent stdio session was admitted under the single-session default")
 	}
 	var refused bool
 	deadline := time.Now().Add(6 * time.Second)
@@ -7466,7 +7467,8 @@ func TestDaemonStdioSingleSessionRefusesSecond(t *testing.T) {
 }
 
 // TestDaemonStdioMultiAllowsTwoSessions pins the opt-in: with --stdio-multi
-// the two concurrent stdio sessions flow as they did before D3 — no
+// the two concurrent stdio sessions flow as they did before the
+// single-session default — no
 // stdio-single-session refusal — and both connect.
 func TestDaemonStdioMultiAllowsTwoSessions(t *testing.T) {
 	dir := t.TempDir()

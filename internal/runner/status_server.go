@@ -39,7 +39,8 @@ const (
 	// StatusVersion is the status document schema version. The schema grows
 	// additively: readers tolerate unknown fields, so a new version is only
 	// required when a field changes meaning or is removed. Version 2 adds
-	// refusals / refusals_dropped (ruling D4) after sessions.
+	// refusals / refusals_dropped (the 2026-12 review ruling on status
+	// counters) after sessions.
 	StatusVersion = 2
 	// StatusSocketPathMax is Linux's sun_path limit: a Unix socket address
 	// longer than this cannot be bound, and the raw syscall message is not
@@ -98,14 +99,16 @@ type StatusSnapshot struct {
 	KeyRing       *StatusKeyRing  `json:"keyring"`
 	Sessions      []StatusSession `json:"sessions"`
 	// Refusals counts every connection the daemon turned away: pre-auth budget
-	// refusals and hello-deadline refusals (ruling D4).
+	// refusals and hello-deadline refusals (the 2026-12 review ruling
+	// on status counters).
 	Refusals int64 `json:"refusals"`
 	// RefusalsDropped counts refusal lines that did not reach the refuse
-	// queue (drained or bounded) — the silent-drop count the D4 ruling asked
-	// to surface.
+	// queue (drained or bounded) — the silent-drop count the review ruling
+	// on status counters asked to surface.
 	RefusalsDropped int64 `json:"refusals_dropped"`
 	// AcceptRetries counts temporary accept retries across every tunnel
-	// serve loop since process start (ruling D4, AD11).
+	// serve loop since process start (the review ruling on status counters,
+	// added by the operator-truth batch).
 	AcceptRetries int64 `json:"accept_retries"`
 }
 

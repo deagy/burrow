@@ -488,12 +488,13 @@ type DaemonRunner struct {
 	// refusals counts every connection this daemon turned away: the
 	// pre-auth budget refusals and the hello-deadline refusals. The counts
 	// are surfaced in the status document (refusals / refusals_dropped),
-	// bumped 1->2 by ruling D4.
+	// bumped 1->2 by the 2026-12 review ruling that surfaced the counters.
 	refusals        atomic.Int64
 	refusalsDropped atomic.Int64
 	EvidenceFile    string
-	// StdioMulti opts into more than one concurrent stdio session (ruling
-	// D3). The default is one: a second concurrent stdio session is refused
+	// StdioMulti opts into more than one concurrent stdio session (the
+	// 2026-12 review ruling on stdio tenancy). The default is one: a second
+	// concurrent stdio session is refused
 	// with reason=stdio-single-session before any keygen or handshake work,
 	// because every concurrent stdio session reads the same stdin and writes
 	// the same stdout — a stated-contract single-writer line, not ambient
@@ -1021,7 +1022,7 @@ const reasonHelloDeadline = "hello-deadline"
 
 // reasonStdioSingle is the per-connection refusal reason logged when a second
 // concurrent stdio session arrives while the daemon is not in --stdio-multi
-// mode (ruling D3, M12).
+// mode (the 2026-12 review ruling on stdio tenancy, M12).
 const reasonStdioSingle = "stdio-single-session"
 
 // acquireStdioSession takes one stdio slot. Only one session may hold it in
@@ -1076,7 +1077,8 @@ func (r *DaemonRunner) HandlerAuth(nc net.Conn) error {
 		return nil
 	}
 	defer releaseHandshake()
-	// Stdio single-session gate (ruling D3): with --stdio-multi unset, a
+	// Stdio single-session gate (per the 2026-12 review ruling on stdio
+	// tenancy): with --stdio-multi unset, a
 	// second concurrent stdio session is refused with a stated reason
 	// BEFORE the keygen/handshake below, so a flooding second client costs
 	// no keygen and no session slot. Track is deliberately NOT taken — a

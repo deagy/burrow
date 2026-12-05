@@ -5,7 +5,8 @@ import (
 	"testing"
 )
 
-// TestV4FallbackPrefixPinsFloor pins (AC-AD13, ruling D2-adjacent floor):
+// TestV4FallbackPrefixPinsFloor pins the pushed-prefix floor rule from the
+// 2026-12 review (the fail-closed ruling's adjacent floor):
 // without AllowedIPs, a pushed prefix below /16 installs only the /32 host
 // route (never PrefixFrom(tun_ip, pushed)); a /16-or-better pushed prefix is
 // masked to the network the assignment belongs to — the daemon's

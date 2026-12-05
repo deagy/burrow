@@ -1307,7 +1307,8 @@ func TestConfTunnelExperimental(t *testing.T) {
 }
 
 // TestConfDaemonClientToClient pins the client_to_client opt-in key in the
-// [Daemon] section (default false per ruling D1): absent keeps false, an
+// [Daemon] section (default false per the 2026-12 review ruling on client
+// isolation): absent keeps false, an
 // explicit true/false loads, an out-of-set value refuses at the key's
 // file:line, and a client conf refuses the key outright.
 func TestConfDaemonClientToClient(t *testing.T) {

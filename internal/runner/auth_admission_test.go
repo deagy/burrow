@@ -161,7 +161,8 @@ func TestHandshakeAdmissionGlobalBudgetStillEnforced(t *testing.T) {
 	}
 }
 
-// TestRefusalCountersSurfaceInSnapshot pins the D4 ruling: refusals and
+// TestRefusalCountersSurfaceInSnapshot pins the review ruling on status
+// counters: refusals and
 // refusals_dropped are additive snapshot counters, and every refusal line
 // that could not reach the queue is counted (the silent-drop count).
 func TestRefusalCountersSurfaceInSnapshot(t *testing.T) {
