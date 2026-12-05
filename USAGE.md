@@ -173,6 +173,7 @@ A daemon is always authenticated: `serve --daemon` requires `--client-key-file` 
 | `--max-clients N` | 64 | maximum concurrent sessions; `0` means unlimited |
 | `--shutdown-timeout D` | 10 s | how long to wait for active sessions to drain before force-closing them |
 | `--status-socket PATH` | unset (off) | Unix control socket that answers `burrow status`; requires `--daemon` (see [Status and reload](#status-and-reload)) |
+| `--client-to-client` | off | forward client-to-client packets straight to the destination client's queue instead of dropping them; requires `--daemon` (see [VPN / packet plane](#vpn--packet-plane)) |
 
 In daemon mode the daemon binds the listener (or pool), accepts in a loop, and runs
 each accepted connection in its own goroutine. A session that ends or fails is closed
@@ -403,7 +404,7 @@ The client opens its own `burrow0`, runs the session, and forwards packets until
 - On the flag path no client receives a `tun6_ip` (assignment is conf-path only), so the IPv6 table is empty there: an IPv6 frame read from the server TUN parses, matches no client, and is a counted drop.
 - A second session that presents a `tun_ip` already held by an active session is rejected after authentication. It logs `state=rejected reason=duplicate-ip`, uses no `--max-clients` slot, and the daemon keeps serving.
 
-Because client-to-client packets bypass the server TUN, firewall rules or captures on the server TUN do not see them.
+Because client-to-client packets bypass the server TUN, firewall rules or captures on the server TUN do not see them. By default they do not reach another client either: with the bridge off (the default, ruling D1), a client-to-client packet is dropped on the sending session's `dropped` counter instead of being forwarded. `--client-to-client` / `[Daemon] client_to_client` turns the bridge on — the packet then takes the peer's bounded queue, exactly like a TUN-routed packet.
 
 ### MTU and drops
 
@@ -566,6 +567,10 @@ ServerKeyFile = /etc/burrow/server.key
 # Under the shipped unit, use /run/burrow/burrow.sock — the `RuntimeDirectory`
 # (mode 0700) that the unit creates.
 StatusSocket = /run/burrow/burrow.sock
+# Forward client-to-client packets straight to the destination client's queue
+# instead of dropping them. Optional; absent = false (dropped, the ruling-D1
+# default). A bool (true or false); an out-of-set value refuses at load.
+# client_to_client = false
 # Policy = aesgcm
 # TunQueue = 256
 # MaxClients = 64
@@ -704,7 +709,7 @@ IPv6 on the packet plane is opt-in per client and configured entirely on the `up
 
 The record is the single point where the assignment crosses the wire. It was amended in place from 10 to 28 bytes and its version bumped to `0x02`: the v4 fields are unchanged, then `tun6_ip` (16 bytes, all-zero means v6 off, which forces `prefix6` to 0), `prefix6`, and three reserved zero bytes. The decoder accepts `0x02` only — a v1 record ends the session with `netinfo: unsupported version 1` — so a client that predates the record change cannot talk to a current daemon. The flag path (`serve`/`dial`) and stdio mode send no v6 and are unaffected apart from the log line, which now always shows both families: `netinfo client=alice ip=10.77.0.2 prefix=24 mtu=1420 ip6=fd00:b0::2 prefix6=64`, or `ip6=none prefix6=none` when the session is v4-only.
 
-On the wire the demux is a family switch: a packet's version nibble picks the table — 4 against `tun_ip`, 6 against `tun6_ip`. Client-to-client delivery works in both families and bypasses the server TUN, exactly as v4 does.
+On the wire the demux is a family switch: a packet's version nibble picks the table — 4 against `tun_ip`, 6 against `tun6_ip`. Client-to-client delivery works in both families and bypasses the server TUN, exactly as v4 does — gated by the same `--client-to-client` / `[Daemon] client_to_client` switch, off by default.
 
 Return traffic needs no extra route on the daemon. The client's assigned address sits inside the daemon's `Address6` prefix, so the daemon's own device-prefix route (`fd00:b0::/64 dev burrow0`) is what hands a reply to the TUN, where the v6 table finishes the delivery — the v4 mirror of how `Address`'s prefix serves v4. The root-gated test (`TestUpRealIPCommands`) proves the full path with a real `ping6` through two live TUN devices.
 
@@ -1262,6 +1267,7 @@ it can bite you:
 | no endpoint pin in one family | by design: a pin belongs to the family of the address it protects, so a v6-literal endpoint under a v4-only route set ships no v4 pin, and an IPv4 endpoint ships no v6 pin |
 | `status socket "/run/burrow.sock" already in use` at daemon startup | another daemon is live on that path (the startup dial answered). Point `--status-socket`/`[Daemon].StatusSocket` at a different path, or stop the other daemon. A file left by a `kill -9`ed daemon is *not* this error — a path that refuses the dial is removed and re-bound at the next start |
 | `--status-socket requires --daemon` | the status socket only exists on the daemon paths; add `--daemon`, or drop the flag. Nothing binds before this check, so no socket file is left behind |
+| `--client-to-client requires --daemon` | the bridge only reaches a second peer, which only a daemon serves; add `--daemon`, or drop the flag. Nothing binds before this check |
 | `status: cannot reach daemon at "<path>": ...` | wrong socket path, or the daemon is not running, or a stale socket file from a `kill -9` that nothing has replaced yet. Check the path against the daemon's `--status-socket`/`[Daemon].StatusSocket`, and that the process is up |
 | `status: daemon sent an unreadable document` / `status: daemon response too large` | something other than a burrow daemon answered that path (a stray `socat`/`nc` listener, a recycled socket), or the answer passed the 4 MiB read cap |
 | `status socket path exists and is not a socket: <path>` at daemon startup | the configured path is an object burrow does not own — a regular file, a directory, a FIFO. Unlike a stale *socket* file it is never removed automatically. Clear the path, or point `--status-socket`/`[Daemon].StatusSocket` at another one |

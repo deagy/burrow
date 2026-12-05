@@ -10,6 +10,17 @@ burrow is pre-1.0 (see `SECURITY.md`). The authenticated wire format changed in
 this cycle, so a build from before it does not interoperate with a build after
 it; there are no known deployed peers to migrate.
 
+### Phase AD
+
+- **Client-to-client bridge flag, default off.** `--client-to-client` (flag
+  path) and `[Daemon] client_to_client` (conf path) gate the client-to-client
+  bridge, per ruling D1: off (the default), a peer-addressed packet is dropped
+  on the sending session's `dropped` counter instead of being forwarded — no
+  wire change, so a client cannot reach another client without the operator
+  opting in. The flag is refused without `--daemon`; the conf key is a
+  `[Daemon]`-only key, refused on a client conf, and flag/conf must be equal
+  when both are present.
+
 ### Phase AA
 
 - **Compliance claim qualified.** The `CNSA 2.0` marker in the evidence record

@@ -147,7 +147,7 @@ func TestServerIPv6Routes(t *testing.T) {
 	)
 
 	f := newFakeTUN()
-	srv := NewServer(f, ServerOptions{})
+	srv := NewServer(f, ServerOptions{ClientToClient: true})
 	defer func() { _ = srv.Close() }()
 
 	aSrv, aCli := connPair()

@@ -79,3 +79,22 @@ new default behavior:
 - Exhaustion exits 1 carrying the last session's failure (`reconnect exhausted
   attempts=<n> last=<state>`), the same shape as a terminal failure without the
   flag; a signal during a backoff wait interrupts the wait and exits 0.
+
+## Client-to-client bridge flag (`--client-to-client` / `[Daemon] client_to_client`)
+
+`--client-to-client` (flag path) and `[Daemon] client_to_client` (conf path) are
+new and additive — nothing breaks. Default is off (ruling D1): a client-to-client
+packet is dropped on the sending session's `dropped` counter, so a peer cannot
+reach another peer without the operator opting in. When the switch is on, the
+packet is forwarded straight into the destination client's bounded queue, the
+same path a TUN-routed packet takes.
+
+- The switch is refused without `--daemon` on the flag path — the bridge only
+  reaches a second peer, which only a daemon serves — and the conf key is a
+  `[Daemon]`-only key, refused on a client conf.
+- Flag and conf key must be equal when both are present, or the run fails
+  before anything starts; an unset flag leaves the conf's own value.
+- An out-of-set value (`client_to_client = maybe`) refuses at conf load; an
+  explicit `true`/`false` loads.
+- Drops with the switch off are counted per session and end no session, same
+  accounting as any other drop.

@@ -2263,6 +2263,7 @@ func UpServer(ctx context.Context, stdin io.Reader, sc *conf.Server, stdout, std
 		OnSpoofed: func(clientID, src, assigned string) {
 			_, _ = fmt.Fprintf(dlog, "spoofed source dropped: client=%s src=%s assigned=%s\n", clientID, src, assigned)
 		},
+		ClientToClient: sc.Daemon.ClientToClient,
 	})
 
 	authTimeout := sc.Shared.AuthTimeout

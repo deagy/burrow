@@ -286,7 +286,7 @@ func TestServerTunQueueCopy(t *testing.T) {
 
 func TestServerDemux(t *testing.T) {
 	f := newFakeTUN()
-	srv := NewServer(f, ServerOptions{})
+	srv := NewServer(f, ServerOptions{ClientToClient: true})
 	defer func() { _ = srv.Close() }()
 
 	aSrv, aCli := connPair()
@@ -338,24 +338,53 @@ func TestServerDemux(t *testing.T) {
 	})
 }
 
+// TestServerClientToClient pins the ruling-D1 bridge switch: with the switch
+// off (the default), a peer-addressed packet is dropped on the sending
+// session's Dropped counter and the destination receives nothing; with it on,
+// the packet is forwarded straight into the destination's queue. Distinct
+// witnesses in both directions: the off-case is a queue-silence + drop-counter
+// pair, the on-case is an exact-frame delivery.
 func TestServerClientToClient(t *testing.T) {
-	f := newFakeTUN()
-	srv := NewServer(f, ServerOptions{})
-	defer func() { _ = srv.Close() }()
+	t.Run("off (default) drops on the sender, peer receives nothing", func(t *testing.T) {
+		f := newFakeTUN()
+		srv := NewServer(f, ServerOptions{}) // ClientToClient defaults to false
+		defer func() { _ = srv.Close() }()
 
-	aSrv, aCli := connPair()
-	bSrv, bCli := connPair()
-	as, _ := srv.Register("alice", mustIP("10.0.0.2"), netip.Addr{}, aSrv)
-	bs, _ := srv.Register("bob", mustIP("10.0.0.3"), netip.Addr{}, bSrv)
+		aSrv, aCli := connPair()
+		bSrv, _ := connPair()
+		as, _ := srv.Register("alice", mustIP("10.0.0.2"), netip.Addr{}, aSrv)
+		bs, _ := srv.Register("bob", mustIP("10.0.0.3"), netip.Addr{}, bSrv)
 
-	// alice -> bob direct forward.
-	writeClient(t, aCli, mkPktSrc(mustIP("10.0.0.2"), mustIP("10.0.0.3")))
-	got := readOne(t, bCli)
-	if !bytes.Equal(mkPktSrc(mustIP("10.0.0.2"), mustIP("10.0.0.3")), got) {
-		t.Fatalf("bob did not get alice's packet: %v", got)
-	}
-	poll(t, func() bool { return int(bs.Stats().Sent) == 1 })
-	poll(t, func() bool { return int(as.Stats().Recv) == 1 })
+		// alice -> bob (peer-addressed). Off: no delivery to bob.
+		writeClient(t, aCli, mkPktSrc(mustIP("10.0.0.2"), mustIP("10.0.0.3")))
+		poll(t, func() bool { return int(as.Stats().Dropped) == 1 })
+		if int(bs.Stats().Sent) != 0 {
+			t.Errorf("bob sent %d packets with the switch off, want 0", bs.Stats().Sent)
+		}
+		if int(bs.Stats().Recv) != 0 { // bob's downlink queue got nothing
+			t.Errorf("bob recv %d packets with the switch off, want 0", bs.Stats().Recv)
+		}
+	})
+
+	t.Run("on forwards the exact frame to the peer", func(t *testing.T) {
+		f := newFakeTUN()
+		srv := NewServer(f, ServerOptions{ClientToClient: true})
+		defer func() { _ = srv.Close() }()
+
+		aSrv, aCli := connPair()
+		bSrv, bCli := connPair()
+		as, _ := srv.Register("alice", mustIP("10.0.0.2"), netip.Addr{}, aSrv)
+		bs, _ := srv.Register("bob", mustIP("10.0.0.3"), netip.Addr{}, bSrv)
+
+		// alice -> bob direct forward.
+		writeClient(t, aCli, mkPktSrc(mustIP("10.0.0.2"), mustIP("10.0.0.3")))
+		got := readOne(t, bCli)
+		if !bytes.Equal(mkPktSrc(mustIP("10.0.0.2"), mustIP("10.0.0.3")), got) {
+			t.Fatalf("bob did not get alice's packet: %v", got)
+		}
+		poll(t, func() bool { return int(bs.Stats().Sent) == 1 })
+		poll(t, func() bool { return int(as.Stats().Recv) == 1 })
+	})
 }
 
 func TestServerDropNoRoute(t *testing.T) {
@@ -696,7 +725,7 @@ func TestTerminalWriteEndsSession(t *testing.T) {
 func TestDetachedPumpStopsRouting(t *testing.T) {
 	t.Run("stop revokes authority", func(t *testing.T) {
 		dev := newFakeTUN()
-		srv := NewServer(dev, ServerOptions{})
+		srv := NewServer(dev, ServerOptions{ClientToClient: true})
 		defer func() { _ = srv.Close() }()
 
 		ipA := netip.MustParseAddr("10.99.0.2")
@@ -1005,7 +1034,7 @@ func TestWaitJoinsPumps(t *testing.T) {
 // packets must surface as bob's drops.
 func TestInterClientUsesBoundedQueue(t *testing.T) {
 	f := newFakeTUN()
-	srv := NewServer(f, ServerOptions{QueueSize: 4})
+	srv := NewServer(f, ServerOptions{QueueSize: 4, ClientToClient: true})
 	defer func() { _ = srv.Close() }()
 
 	aSrv, aCli := connPair()
@@ -1074,7 +1103,7 @@ func TestInterClientUsesBoundedQueue(t *testing.T) {
 // client-to-client route as well as the TUN one.
 func TestInterClientDeliveryStillCounted(t *testing.T) {
 	f := newFakeTUN()
-	srv := NewServer(f, ServerOptions{QueueSize: 8})
+	srv := NewServer(f, ServerOptions{QueueSize: 8, ClientToClient: true})
 	defer func() { _ = srv.Close() }()
 
 	aSrv, aCli := connPair()
@@ -1439,7 +1468,7 @@ func TestSourceBinding(t *testing.T) {
 	f := newFakeTUN()
 	var mu sync.Mutex
 	var events []string
-	srv := NewServer(f, ServerOptions{OnSpoofed: func(id, src, assigned string) {
+	srv := NewServer(f, ServerOptions{ClientToClient: true, OnSpoofed: func(id, src, assigned string) {
 		mu.Lock()
 		events = append(events, id+"|"+src+"|"+assigned)
 		mu.Unlock()

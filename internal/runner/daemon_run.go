@@ -751,7 +751,7 @@ func RunDaemonLifecycle(Ctx context.Context, runner *DaemonRunner, shutdownTimeo
 // authenticated stream in the tunnel Conn and serves it like a daemon session.
 func ServeDaemonAuth(Ctx context.Context, addr string, pool []string, Policy, netName string, Mtu int,
 	ReadTimeout, WriteTimeout time.Duration, clientKeyFile, serverKeyFile string, AuthTimeout time.Duration,
-	EvidenceFile string, MaxClients int, shutdownTimeout time.Duration, StatusSocket string, tf *conf.Tun, Lf *conf.Lifecycle, Stdin io.Reader, Stdout, stderr io.Writer) error {
+	EvidenceFile string, MaxClients int, shutdownTimeout time.Duration, StatusSocket string, tf *conf.Tun, Lf *conf.Lifecycle, Stdin io.Reader, Stdout, stderr io.Writer, clientToClient bool) error {
 	// The daemon owns a cancellation of its own: a server plane death
 	// cancels this context so the normal drain sequence runs, while signals
 	// cancel the parent and take the same path.
@@ -896,6 +896,7 @@ func ServeDaemonAuth(Ctx context.Context, addr string, pool []string, Policy, ne
 			OnSpoofed: func(clientID, src, assigned string) {
 				runner.Logf("spoofed source dropped: client=%s src=%s assigned=%s\n", clientID, src, assigned)
 			},
+			ClientToClient: clientToClient,
 		})
 		// Step 9 tail: after the sessions drain, run --down-cmd, then close
 		// the server, which closes the TUN. A down-hook failure is logged and

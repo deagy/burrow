@@ -61,6 +61,12 @@ type ServerOptions struct {
 	// happens regardless. It runs on the session's read pump, so the same
 	// no-teardown-from-callback rule applies.
 	OnSpoofed func(clientID, src, assigned string)
+	// ClientToClient, when true, forwards peer-addressed packets straight
+	// into the destination client's bounded queue — today's direct bridge.
+	// When false (the default, per ruling D1), a client-to-client packet is
+	// dropped and counted on the sending session's Dropped instead, so a
+	// peer cannot reach another peer without the operator opting in.
+	ClientToClient bool
 }
 
 const defaultQueueSize = 256
@@ -256,6 +262,10 @@ type Server struct {
 	tunRecv    atomic.Int64
 	tunSent    atomic.Int64
 	tunDropped atomic.Int64
+	// clientToClient is the D1 bridge switch (default off): when false, a
+	// peer-addressed packet is dropped on the sending session instead of
+	// being pushed to the peer's queue.
+	clientToClient bool
 }
 
 // NewServer creates a Server over the shared TUN rw. opts.QueueSize defaults to
@@ -270,14 +280,15 @@ type Server struct {
 // every counter behave normally.
 func NewServer(tunRW io.ReadWriter, opts ServerOptions) *Server {
 	s := &Server{
-		table:        make(map[netip.Addr]*client),
-		table6:       make(map[netip.Addr]*client),
-		all:          make(map[*client]struct{}),
-		tunRW:        tunRW,
-		queueSize:    opts.QueueSize,
-		log:          opts.Log,
-		onPlaneDeath: opts.OnPlaneDeath,
-		onSpoofed:    opts.OnSpoofed,
+		table:          make(map[netip.Addr]*client),
+		table6:         make(map[netip.Addr]*client),
+		all:            make(map[*client]struct{}),
+		tunRW:          tunRW,
+		queueSize:      opts.QueueSize,
+		log:            opts.Log,
+		onPlaneDeath:   opts.OnPlaneDeath,
+		onSpoofed:      opts.OnSpoofed,
+		clientToClient: opts.ClientToClient,
 	}
 	if s.queueSize <= 0 {
 		s.queueSize = defaultQueueSize
@@ -863,6 +874,14 @@ func (c *client) route(s *Server, pkt []byte) (keepGoing bool) {
 		return true
 	}
 	if other != nil && other != c {
+		if !s.clientToClient {
+			// Ruling D1: with the switch off (the default), a client-to-client
+			// packet is dropped on the sending session's Dropped counter — the
+			// peer cannot reach the peer without the operator opting in. The
+			// same is true for v6.
+			c.dropped.Add(1)
+			return true
+		}
 		// Forward through the destination's bounded queue,
 		// exactly like the TUN path, instead of writing into its stream from
 		// inside this pump. A direct WritePacket takes the peer's stream

@@ -34,6 +34,7 @@ const (
 func newUpCommand(ctx context.Context, stdin io.Reader, stdout, stderr io.Writer) *cobra.Command {
 	var dryRun bool
 	var reconnect int
+	var clientToClient bool
 	cmd := &cobra.Command{
 		Use:   "up CONF",
 		Short: "Bring up a burrow VPN from a conf file",
@@ -57,11 +58,13 @@ changes nothing.`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return runUp(ctx, stdin, args[0], dryRun,
 				runner.ReconnectFlag{Budget: reconnect, Set: cmd.Flags().Changed("reconnect")},
+				runner.ClientToClientFlag{Value: clientToClient, Set: cmd.Flags().Changed("client-to-client")},
 				stdout, stderr)
 		},
 	}
 	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "print the resolved command sequence without opening a device or running any command")
 	cmd.Flags().IntVar(&reconnect, "reconnect", 0, "after a failure end, establish up to N fresh sessions with 1s..30s jittered backoff; 0 ends the process on the first failure (client conf)")
+	cmd.Flags().BoolVar(&clientToClient, "client-to-client", false, "forward client-to-client packets straight to the peer's queue instead of dropping them ([Daemon] conf)")
 	return cmd
 }
 
@@ -126,7 +129,7 @@ func confModeFromSections(path string, sections []*conf.IniSection) (string, err
 // runUp parses the conf, decides the mode, and runs the matching flow with
 // the production seams: iface.ExecRunner on stderr (a dry-run prints to stdout),
 // the real device opener, and the production egress resolver.
-func runUp(ctx context.Context, stdin io.Reader, path string, dryRun bool, rc runner.ReconnectFlag, stdout, stderr io.Writer) error {
+func runUp(ctx context.Context, stdin io.Reader, path string, dryRun bool, rc runner.ReconnectFlag, ctcf runner.ClientToClientFlag, stdout, stderr io.Writer) error {
 	var run iface.NetconfRunner = iface.NewExecRunner(stderr)
 	if dryRun {
 		run = iface.NewDryRunRunner(stdout)
@@ -145,6 +148,9 @@ func runUp(ctx context.Context, stdin io.Reader, path string, dryRun bool, rc ru
 	}
 	switch mode {
 	case confModeClient:
+		if ctcf.Set {
+			return fmt.Errorf("burrow: --client-to-client requires a [Daemon] conf")
+		}
 		cc, err := conf.ClientConfFromSections(path, snap.Sections)
 		if err != nil {
 			return err
@@ -202,6 +208,9 @@ func runUp(ctx context.Context, stdin io.Reader, path string, dryRun bool, rc ru
 		}
 		sc, err := conf.ServerConfFromSections(path, snap.Sections)
 		if err != nil {
+			return err
+		}
+		if err := ctcf.ResolveDaemon(path, sc.Daemon); err != nil {
 			return err
 		}
 		if !dryRun {

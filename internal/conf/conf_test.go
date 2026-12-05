@@ -1305,3 +1305,91 @@ func TestConfTunnelExperimental(t *testing.T) {
 		})
 	}
 }
+
+// TestConfDaemonClientToClient pins the client_to_client opt-in key in the
+// [Daemon] section (default false per ruling D1): absent keeps false, an
+// explicit true/false loads, an out-of-set value refuses at the key's
+// file:line, and a client conf refuses the key outright.
+func TestConfDaemonClientToClient(t *testing.T) {
+	// serverHead carries the key in its single [Daemon] section; the cases
+	// below swap the section body to add or replace the key.
+	serverHead := "[Daemon]\nListen = b:5000\nClientKeyFile = c\nServerKeyFile = s\n[Interface]\nTun = t\nAddress = 10.77.0.1/24\n"
+
+	withKey := func(body string) string {
+		return strings.Replace(serverHead, "[Interface]", body+"[Interface]", 1)
+	}
+
+	cases := []struct {
+		name    string
+		conf    string
+		want    bool
+		wantSet bool
+		wantErr []string
+	}{
+		{
+			name: "absent keeps false",
+			conf: serverHead,
+			want: false,
+		},
+		{
+			name:    "explicit true loads and sets",
+			conf:    withKey("client_to_client = true\n"),
+			want:    true,
+			wantSet: true,
+		},
+		{
+			name:    "explicit false stays false but sets",
+			conf:    withKey("client_to_client = false\n"),
+			want:    false,
+			wantSet: true,
+		},
+		{
+			name:    "case-insensitive key",
+			conf:    withKey("CLIENT_TO_CLIENT = true\n"),
+			want:    true,
+			wantSet: true,
+		},
+		{
+			name:    "out-of-set value is a conf error",
+			conf:    withKey("client_to_client = maybe\n"),
+			wantErr: []string{"conf:", "client_to_client", `"maybe"`, "not a bool"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			path := writeConf(t, "client_to_client.conf", tc.conf)
+			sc, err := LoadServerConf(path)
+			if len(tc.wantErr) > 0 {
+				if err == nil {
+					t.Fatalf("load = nil error, want error containing %q", tc.wantErr)
+				}
+				for _, sub := range tc.wantErr {
+					if !strings.Contains(err.Error(), sub) {
+						t.Errorf("error %q does not contain %q", err.Error(), sub)
+					}
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("load: %v", err)
+			}
+			if sc.Daemon.ClientToClient != tc.want {
+				t.Errorf("Daemon.ClientToClient = %v, want %v", sc.Daemon.ClientToClient, tc.want)
+			}
+			if sc.Daemon.ClientToClientSet != tc.wantSet {
+				t.Errorf("Daemon.ClientToClientSet = %v, want %v", sc.Daemon.ClientToClientSet, tc.wantSet)
+			}
+		})
+	}
+
+	t.Run("client conf refuses the key", func(t *testing.T) {
+		path := writeConf(t, "client_to_client_client.conf",
+			"[Server]\nEndpoint = a:5000\nClientID = alice\nIdentityFile = k\nServerKey = s\n[Interface]\nTun = t\n[Daemon]\nListen = b:5000\nclient_to_client = true\n")
+		if _, err := LoadClientConf(path); err == nil {
+			t.Fatal("load = nil error, want a client conf refusal")
+		} else if !strings.Contains(err.Error(), "must not have a [Daemon] section") {
+			t.Errorf("error = %q, want the client-conf [Daemon] refusal", err.Error())
+		}
+	})
+}
