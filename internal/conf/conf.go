@@ -116,6 +116,17 @@ type Daemon struct {
 	// ClientToClientSet reports whether the [Daemon] conf carried the
 	// key at all, mirroring the Set state of the other conf-driven knobs.
 	ClientToClientSet bool
+	// LegacyV2, when true, admits pre-v3 (version 0x02) clients on the
+	// auth intake and their matching pre-v3 tunnel handshakes: the
+	// migration window for upgrading a fleet. Default false (fail-closed):
+	// a v2 hello is refused with a line naming the version and this key.
+	// Server-side only, daemon-only — a one-shot serve shares no session
+	// window with old clients, so the flag surface stays v3-only. Startup
+	// warns once while it is on, and every legacy session logs one line.
+	LegacyV2 bool
+	// LegacyV2Set reports whether the [Daemon] conf carried the key at
+	// all, mirroring the Set state of the other conf-driven knobs.
+	LegacyV2Set bool
 }
 
 // Tun holds the packet-plane flags of serve and dial.
@@ -724,7 +735,7 @@ var (
 		"listen": true, "ports": true, "host": true, "policy": true,
 		"clientkeyfile": true, "serverkeyfile": true, "tunqueue": true, "maxclients": true,
 		"shutdowntimeout": true, "rekeymax": true, "idletimeout": true, "statussocket": true,
-		"client_to_client": true,
+		"client_to_client": true, "legacyv2": true,
 	}
 	// tunnelKeys is the shared [Tunnel] section key set: transport knobs
 	// that are identical on a client (dial) and a server (serve) conf. It holds
@@ -1160,6 +1171,19 @@ func ServerConfFromSections(path string, sections []*IniSection) (*Server, error
 		}
 		sc.Daemon.ClientToClient = b
 		sc.Daemon.ClientToClientSet = true
+	}
+
+	// Daemon.LegacyV2 (optional; absent = false, fail-closed). A bool (true
+	// or false); an out-of-set value refuses at load like every other
+	// malformed key. It opens the pre-v3 migration window on the daemon's
+	// auth intake and tunnel handshake; see the Daemon struct docs.
+	if k, ok := daemon.get("legacyv2"); ok {
+		b, err := strconv.ParseBool(k.Value)
+		if err != nil {
+			return nil, fmt.Errorf("conf: %s:%d: LegacyV2 %q is not a bool (want true or false)", path, k.Line, k.Value)
+		}
+		sc.Daemon.LegacyV2 = b
+		sc.Daemon.LegacyV2Set = true
 	}
 
 	// Daemon.RekeyMax (default DefaultRekeyMax) and IdleTimeout (default 0).

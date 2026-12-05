@@ -1394,3 +1394,89 @@ func TestConfDaemonClientToClient(t *testing.T) {
 		}
 	})
 }
+
+// TestConfDaemonLegacyV2 pins the LegacyV2 migration-window key in the
+// [Daemon] section: absent keeps the intake fail-closed (false), an explicit
+// true/false loads, an out-of-set value refuses at the key's file:line, and
+// a client conf refuses the key outright (the switch is daemon-only).
+func TestConfDaemonLegacyV2(t *testing.T) {
+	serverHead := "[Daemon]\nListen = b:5000\nClientKeyFile = c\nServerKeyFile = s\n[Interface]\nTun = t\nAddress = 10.77.0.1/24\n"
+
+	withKey := func(body string) string {
+		return strings.Replace(serverHead, "[Interface]", body+"[Interface]", 1)
+	}
+
+	cases := []struct {
+		name    string
+		conf    string
+		want    bool
+		wantSet bool
+		wantErr []string
+	}{
+		{
+			name: "absent keeps the intake fail-closed",
+			conf: serverHead,
+			want: false,
+		},
+		{
+			name:    "explicit true opens the window and sets",
+			conf:    withKey("LegacyV2 = true\n"),
+			want:    true,
+			wantSet: true,
+		},
+		{
+			name:    "explicit false stays closed but sets",
+			conf:    withKey("LegacyV2 = false\n"),
+			want:    false,
+			wantSet: true,
+		},
+		{
+			name:    "case-insensitive key",
+			conf:    withKey("legacyv2 = true\n"),
+			want:    true,
+			wantSet: true,
+		},
+		{
+			name:    "out-of-set value is a conf error",
+			conf:    withKey("LegacyV2 = maybe\n"),
+			wantErr: []string{"conf:", "LegacyV2", `"maybe"`, "not a bool"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			path := writeConf(t, "legacyv2.conf", tc.conf)
+			sc, err := LoadServerConf(path)
+			if len(tc.wantErr) > 0 {
+				if err == nil {
+					t.Fatalf("load = nil error, want error containing %q", tc.wantErr)
+				}
+				for _, sub := range tc.wantErr {
+					if !strings.Contains(err.Error(), sub) {
+						t.Errorf("error %q does not contain %q", err.Error(), sub)
+					}
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("load: %v", err)
+			}
+			if sc.Daemon.LegacyV2 != tc.want {
+				t.Errorf("Daemon.LegacyV2 = %v, want %v", sc.Daemon.LegacyV2, tc.want)
+			}
+			if sc.Daemon.LegacyV2Set != tc.wantSet {
+				t.Errorf("Daemon.LegacyV2Set = %v, want %v", sc.Daemon.LegacyV2Set, tc.wantSet)
+			}
+		})
+	}
+
+	t.Run("client conf refuses the key", func(t *testing.T) {
+		path := writeConf(t, "legacyv2_client.conf",
+			"[Server]\nEndpoint = a:5000\nClientID = alice\nIdentityFile = k\nServerKey = s\n[Interface]\nTun = t\n[Daemon]\nListen = b:5000\nLegacyV2 = true\n")
+		if _, err := LoadClientConf(path); err == nil {
+			t.Fatal("load = nil error, want a client conf refusal")
+		} else if !strings.Contains(err.Error(), "must not have a [Daemon] section") {
+			t.Errorf("error = %q, want the client-conf [Daemon] refusal", err.Error())
+		}
+	})
+}

@@ -1,12 +1,14 @@
 package runner
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -77,5 +79,36 @@ func TestStartDaemonServicesCancelsContextsOnStatusFailure(t *testing.T) {
 	}
 	if r.forceCtx == nil || r.forceCtx.Err() == nil {
 		t.Errorf("forceCtx not cancelled on status-socket failure: err=%v", r.forceCtx.Err())
+	}
+}
+
+// TestStartDaemonServicesLegacyV2Warning pins the migration-window startup
+// witness: with LegacyV2 on, the daemon says once, at startup, that the
+// pre-v3 intake is open and names the per-session line that counts its
+// traffic; with the switch off it says nothing about it.
+func TestStartDaemonServicesLegacyV2Warning(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		legacyV2 bool
+		want     bool
+	}{{"switch on warns", true, true}, {"switch off is silent", false, false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			r := &DaemonRunner{
+				Registry: daemon.NewRegistry(0),
+				Conns:    make(map[string]io.Closer),
+				LegacyV2: tc.legacyV2,
+				Log:      NewLockedWriter(&buf),
+			}
+			shutdown, err := StartDaemonServices(context.Background(), r, nil, StatusMeta{})
+			if err != nil {
+				t.Fatalf("StartDaemonServices: %v", err)
+			}
+			defer shutdown()
+			got := strings.Contains(buf.String(), "LegacyV2 = true admits pre-v3")
+			if got != tc.want {
+				t.Errorf("startup warning present = %v, want %v; log = %q", got, tc.want, buf.String())
+			}
+		})
 	}
 }

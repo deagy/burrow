@@ -2337,6 +2337,7 @@ func UpServer(ctx context.Context, stdin io.Reader, sc *conf.Server, stdout, std
 		Prefix6:       prefix6,
 		PacketSrv:     packetSrv,
 		StatusSocket:  sc.Daemon.StatusSocket,
+		LegacyV2:      sc.Daemon.LegacyV2,
 		StartedAt:     time.Now(),
 		Ctx:           ctx,
 		Stdin:         runner.NewLockedReader(stdin),

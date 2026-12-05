@@ -500,6 +500,15 @@ type DaemonRunner struct {
 	// the same stdout — a stated-contract single-writer line, not ambient
 	// sharing. Packet sessions never reach the gate.
 	StdioMulti bool
+	// LegacyV2 is the daemon-side migration switch (the conf
+	// [Daemon].LegacyV2 key). When true the daemon admits auth sessions that
+	// hello at version 0x02 and runs their tunnel handshake under the
+	// pre-v3 layout, one line is logged at startup and one per legacy
+	// session; every other session runs v3. Default false: a v2 hello is
+	// refused, naming the version and this key. The flag path never sets
+	// it — the switch is deliberately conf-only so it is visible in the
+	// conf document an operator audits.
+	LegacyV2 bool
 	// stdioActive counts live stdio sessions: the single-session gate takes
 	// one slot per admitted stdio session in handlerAuth and releases it when
 	// the session returns.
@@ -663,6 +672,13 @@ func StartDaemonServices(ctx context.Context, rd *DaemonRunner, lf *conf.Lifecyc
 	if lf != nil && lf.IdleSet && lf.IdleTimeout > 0 && lf.IdleTimeout < 3*defaultClientKeepalive {
 		rd.Logf("warning: --idle-timeout=%s is below 3x the default client --keepalive (30s); a default-rate keepalive client can be evicted as idle\n",
 			lf.IdleTimeout)
+	}
+	if rd.LegacyV2 {
+		// The migration switch is a deliberate exposure of the pre-v3
+		// intake (no server identity in the client transcript): say so once
+		// at startup, and point at the per-session line that counts what
+		// still uses it.
+		rd.Logf("warning: LegacyV2 = true admits pre-v3 (version 0x02) auth and handshakes; each legacy session logs handshake=legacy-v2 — set LegacyV2 = false when none remain\n")
 	}
 	statusShutdown, err := rd.StartStatusSocket(meta)
 	if err != nil {
@@ -856,14 +872,18 @@ func ServeDaemonAuth(ctx context.Context, addr string, pool []string, policy, ne
 		AuthTimeout:   authTimeout,
 		Admission:     NewHandshakeAdmission(maxClients),
 		StdioMulti:    stdioMulti,
-		EvidenceFile:  evidenceFile,
-		Lf:            lf,
-		StatusSocket:  statusSocket,
-		StartedAt:     time.Now(),
-		Ctx:           ctx,
-		Stdin:         &lockedReader{r: stdin},
-		Stdout:        &lockedWriter{w: stdout},
-		Log:           &lockedWriter{w: stderr},
+		// The flag path never opens the pre-v3 migration window: the
+		// LegacyV2 switch is conf-only, so it is visible in the conf
+		// document an operator audits. See DaemonRunner.LegacyV2.
+		LegacyV2:     false,
+		EvidenceFile: evidenceFile,
+		Lf:           lf,
+		StatusSocket: statusSocket,
+		StartedAt:    time.Now(),
+		Ctx:          ctx,
+		Stdin:        &lockedReader{r: stdin},
+		Stdout:       &lockedWriter{w: stdout},
+		Log:          &lockedWriter{w: stderr},
 	}
 
 	// pw records a server TUN plane death. Non-packet modes
@@ -1114,6 +1134,7 @@ func (r *DaemonRunner) HandlerAuth(nc net.Conn) error {
 		Timeout:              0, // the deadlines are the helloConn's concern
 		Plane:                plane,
 		ServerPrivateKeySeed: r.ServerKeySeed,
+		AllowLegacyV2:        r.LegacyV2,
 	})
 	if err != nil {
 		r.untrack(id)
@@ -1125,6 +1146,15 @@ func (r *DaemonRunner) HandlerAuth(nc net.Conn) error {
 		}
 		r.Logf("session=%s remote=%s policy=%s state=rejected err=%v\n", id, remote, r.Policy, err)
 		return err
+	}
+	// Migration witness: only the LegacyV2 switch can admit an auth session
+	// at version 2, and that session must confirm its keys under the same
+	// pre-v3 handshake. One named line per legacy session lets the operator
+	// count the remaining v2 clients and close the switch when it stops
+	// printing. Captured before auth.Zeroize below.
+	legacyHandshake := sess.Version == 2
+	if legacyHandshake {
+		r.Logf("session=%s remote=%s policy=%s handshake=legacy-v2 client=%s\n", id, remote, r.Policy, sess.ClientID)
 	}
 
 	// The eviction hook registers NOW, at auth
@@ -1172,6 +1202,12 @@ func (r *DaemonRunner) HandlerAuth(nc net.Conn) error {
 		r.untrack(id)
 		r.Logf("session=%s remote=%s policy=%s state=rejected err=%v\n", id, remote, r.Policy, err)
 		return err
+	}
+	// A version-2 auth session confirms its keys with the matching pre-v3
+	// tunnel handshake; a version-3 session never sees this knob, so the
+	// transport can never downgrade a v3-authenticated session.
+	if legacyHandshake {
+		c.SetLegacyV2Handshake(true)
 	}
 
 	maxMTU := tunnel.MaxFrame - c.Overhead()
