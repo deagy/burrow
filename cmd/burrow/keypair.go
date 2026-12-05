@@ -17,6 +17,8 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+
+	"github.com/deagy/burrow/internal/secretfile"
 )
 
 // stagedFile is one captured publish target: its content as the run found it
@@ -50,7 +52,7 @@ func stageFile(path string, mode fs.FileMode) (stagedFile, error) {
 // both the failed publish and the failed undo.
 func (s stagedFile) restore(cause error) error {
 	if s.had {
-		if err := writePublishedFile(s.path, s.old, s.mode, true); err != nil {
+		if err := secretfile.Write(s.path, s.old, s.mode, true); err != nil {
 			return errors.Join(cause, fmt.Errorf("burrow: restore %s: %w", s.path, err))
 		}
 		return cause

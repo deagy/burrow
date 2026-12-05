@@ -9,6 +9,8 @@ import (
 	"io/fs"
 	"os"
 	"strings"
+
+	"github.com/deagy/burrow/internal/secretfile"
 )
 
 // KEMMLKEM1024 is the only supported key encapsulation mechanism.
@@ -32,7 +34,7 @@ const (
 // client pins out of band.
 //
 // Both files are published atomically with their final mode (see
-// writeSecretFile), and the call refuses aliased targets: --private-key and
+// secretfile.Write), and the call refuses aliased targets: --private-key and
 // --public-key must name two different files. Without that guard, writing the
 // public key over the private key (the same file, or a symlink or hardlink to
 // the same inode) silently replaced the private seed with public bytes while
@@ -68,7 +70,7 @@ func PQCKeygen(cfg PQCConfig) (string, string, error) {
 	public := dk.EncapsulationKey().Bytes()
 	// Both are this call's own serialized scratch buffers and are dropped once
 	// written: private is the 64-byte ML-KEM seed, public is the encapsulation
-	// key handed to writeSecretFile. They are cleared on every path (success and
+	// key handed to secretfile.Write. They are cleared on every path (success and
 	// each write failure) so neither outlives the call. The deferred clear
 	// runs after the return value is computed, which is safe because Fingerprint
 	// has already rendered public to a string by then.
@@ -84,16 +86,16 @@ func PQCKeygen(cfg PQCConfig) (string, string, error) {
 	if err != nil {
 		return "", "", fmt.Errorf("seedlayer: pqc keygen: %w", err)
 	}
-	if err := writeSecretFile(cfg.PublicKeyFile, public, 0o644, cfg.Force); err != nil {
+	if err := secretfile.Write(cfg.PublicKeyFile, public, 0o644, cfg.Force); err != nil {
 		return "", "", fmt.Errorf("seedlayer: pqc keygen write public key: %w", err)
 	}
 	// Private second: if this invocation just created the public file and the
 	// private write fails, remove it so no half-written keypair survives; if
 	// it replaced one, republish the captured bytes instead.
-	if err := writeSecretFile(cfg.PrivateKeyFile, private, 0o600, cfg.Force); err != nil {
+	if err := secretfile.Write(cfg.PrivateKeyFile, private, 0o600, cfg.Force); err != nil {
 		if !hadPublic {
 			_ = os.Remove(cfg.PublicKeyFile)
-		} else if rerr := writeSecretFile(cfg.PublicKeyFile, oldPublic, 0o644, true); rerr != nil {
+		} else if rerr := secretfile.Write(cfg.PublicKeyFile, oldPublic, 0o644, true); rerr != nil {
 			return "", "", errors.Join(err, fmt.Errorf("seedlayer: pqc keygen restore public key: %w", rerr))
 		}
 		return "", "", fmt.Errorf("seedlayer: pqc keygen write private key: %w", err)
@@ -204,7 +206,7 @@ func pqcClientSeed(ctx context.Context, cfg PQCConfig) (*Seed, error) {
 	}
 	shared, ciphertext := ek.Encapsulate()
 	// Both are this call's own buffers: shared is the 32-byte ML-KEM shared secret,
-	// ciphertext is handed to writeSecretFile. They are cleared on every path,
+	// ciphertext is handed to secretfile.Write. They are cleared on every path,
 	// including the ctx/write/normalize failures below. NormalizeSeed
 	// returns a fresh HKDF output, so clearing shared cannot disturb the seed.
 	defer clear(shared)
@@ -212,7 +214,7 @@ func pqcClientSeed(ctx context.Context, cfg PQCConfig) (*Seed, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, fmt.Errorf("seedlayer: pqc: %w", err)
 	}
-	if err := writeSecretFile(cfg.CiphertextFile, ciphertext, 0o600, true); err != nil {
+	if err := secretfile.Write(cfg.CiphertextFile, ciphertext, 0o600, true); err != nil {
 		return nil, fmt.Errorf("seedlayer: pqc write ciphertext: %w", err)
 	}
 	seedBytes, err := NormalizeSeed(shared, HashSHA384)

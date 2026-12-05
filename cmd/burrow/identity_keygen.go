@@ -10,6 +10,7 @@ import (
 	"io/fs"
 	"os"
 
+	"github.com/deagy/burrow/internal/secretfile"
 	"github.com/deagy/burrow/pkg/auth"
 	"github.com/spf13/cobra"
 )
@@ -117,12 +118,12 @@ func runIdentityKeygen(opts *identityKeygenOptions, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
-	if err := writeSecretFile(opts.out, seed, opts.force); err != nil {
+	if err := secretfile.WriteSecret(opts.out, seed, opts.force); err != nil {
 		return fmt.Errorf("burrow: write private seed: %w", err)
 	}
 
 	publicHex := []byte(hex.EncodeToString(publicKey))
-	if err := writePublishedFile(opts.publicKeyFile, publicHex, 0o644, opts.force); err != nil {
+	if err := secretfile.Write(opts.publicKeyFile, publicHex, 0o644, opts.force); err != nil {
 		return staged.restore(fmt.Errorf("burrow: write public key: %w", err))
 	}
 

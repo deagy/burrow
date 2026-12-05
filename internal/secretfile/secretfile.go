@@ -1,4 +1,14 @@
-package main
+// Package secretfile publishes files atomically with a guaranteed mode.
+//
+// This is the single implementation of the atomic-publish helper that
+// cmd/burrow and pkg/seedlayer each carried as a near-clone. The fold keeps
+// both packages' load-bearing controls — temp-first 0600 writes, fsync,
+// fchmod-before-close, refuse-or-replace publish, and post-publish inode
+// identity — in one place so the two call sites cannot drift again. An
+// internal package keeps both properties the duplication was written to
+// protect: the implementation stays stdlib-only and pkg/seedlayer imports
+// no CLI code (the internal/ edge stays inside this module).
+package secretfile
 
 import (
 	"errors"
@@ -8,7 +18,7 @@ import (
 	"path/filepath"
 )
 
-// writeSecretFile publishes data at path atomically with mode 0600.
+// WriteSecret publishes data at path atomically with mode 0600.
 //
 // A secret is never readable at looser permissions at any point of the write:
 // the bytes go to a sibling temp file created 0600 in the target's directory,
@@ -21,42 +31,48 @@ import (
 // the returned error wraps fs.ErrExist and names path, and the existing target
 // is left untouched. When force is true an existing target is replaced
 // atomically (a reader sees either the whole old file or the whole new one,
-// never a partial file).
+// never a partial file). A failed publish never modifies the target and leaves
+// no temp artifact behind.
 //
 // A symlink at path is replaced, never followed: the bytes land at path as a
 // regular file and the link's referent is left alone.
-//
-// The atomic refuse uses os.Link onto the target. link(2) fails with EEXIST when
-// path exists and does not dereference path when it is a symlink, so a single
-// call both refuses an existing target and leaves a symlink referent untouched.
-// renameat2(RENAME_NOREPLACE) would express the same thing but is not exposed by
-// the Go standard library, so os.Link is the portable stdlib recipe; this choice
-// is pinned here and exercised by secretfile_test.go.
-func writeSecretFile(path string, data []byte, force bool) error {
-	return writePublishedFile(path, data, 0o600, force)
+func WriteSecret(path string, data []byte, force bool) error {
+	return Write(path, data, 0o600, force)
 }
 
-// writePublishedFile is the shared atomic-publish implementation behind
-// writeSecretFile. mode is the mode of the published file. The bytes are always
-// written to a 0600 temp first, so a mode looser than 0600 (the non-secret
-// public-key targets) is applied only after every byte is on disk and still
-// before the file is visible at path; a secret (mode 0600) is never exposed at
-// looser permissions at all.
+// Write publishes data at path atomically with the given mode. WriteSecret is
+// this function pinned to 0600; use Write when the target is a non-secret
+// file (the public-key targets at 0644).
 //
-// The temp is named ".<base>.tmp*" so it sorts next to the target and is hidden
-// from directory listings that skip dot-files; it is removed on every failure
-// path so a failed publish leaves no partial artifact behind.
+// The bytes are always written to a 0600 temp first, so a mode looser than
+// 0600 is applied only after every byte is on disk and still before the file
+// is visible at path; a secret (mode 0600) is never exposed at looser
+// permissions at all.
+//
+// The temp is named ".<base>.tmp*" so it sorts next to the target and is
+// hidden from directory listings that skip dot-files; it is removed on every
+// failure path so a failed publish leaves no partial artifact behind.
+//
+// force selects the publish primitive. With force the temp is renamed onto
+// path: rename(2) is atomic within a directory and replaces an existing path,
+// including a symlink, without following it. Without force the temp is
+// hard-linked onto path: link(2) refuses an existing path atomically (EEXIST,
+// wrapped as fs.ErrExist) and does not dereference a symlink there, so a
+// single call both refuses an existing target and leaves a symlink referent
+// untouched. renameat2(RENAME_NOREPLACE) would express the same thing but is
+// not exposed by the Go standard library, so os.Link is the portable stdlib
+// recipe; this choice is pinned here and exercised by the unix tests.
 //
 // Two controls make the publish race-safe in a directory another user can
-// write to (no sticky bit): the final mode is set with fchmod on the temp's OWN
-// descriptor before the descriptor closes — a chmod by path would follow a
-// symlink swapped onto the temp name and put the published mode on some
+// write to (no sticky bit): the final mode is set with fchmod on the temp's
+// OWN descriptor before the descriptor closes — a chmod by path would follow
+// a symlink swapped onto the temp name and put the published mode on some
 // unrelated file the attacker chose — and after the publish the file at path
 // must still be the very inode that was written (st_dev+st_ino identity, the
 // same comparison the status-socket owner check makes), so a symlink or file
 // swapped in between close and publish cannot publish someone else's content
 // under this call's success return. os.SameFile is that identity check.
-func writePublishedFile(path string, data []byte, mode fs.FileMode, force bool) error {
+func Write(path string, data []byte, mode fs.FileMode, force bool) error {
 	dir := filepath.Dir(path)
 	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp")
 	if err != nil {

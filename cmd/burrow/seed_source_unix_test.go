@@ -8,6 +8,34 @@ import (
 	"testing"
 )
 
+// assertOnlyFiles fails unless dir contains exactly the given names. It proves
+// a failed publish left no leftover .<base>.tmp* artifact behind. (It lived
+// with the publish helper's tests until the helper moved to
+// internal/secretfile; the seed sink keeps the no-artifact witness.)
+func assertOnlyFiles(t *testing.T, dir string, names ...string) {
+	t.Helper()
+	ents, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("read dir: %v", err)
+	}
+	if len(ents) != len(names) {
+		got := make([]string, 0, len(ents))
+		for _, e := range ents {
+			got = append(got, e.Name())
+		}
+		t.Fatalf("dir holds %v, want exactly %v", got, names)
+	}
+	set := make(map[string]bool, len(names))
+	for _, n := range names {
+		set[n] = true
+	}
+	for _, e := range ents {
+		if !set[e.Name()] {
+			t.Fatalf("dir holds unexpected entry %q (want exactly %v)", e.Name(), names)
+		}
+	}
+}
+
 // seed_source_secret_test.go pins the atomic secret write: the seed file write routes through the
 // atomic secret helper, so the seed lands at 0600 with no write-then-chmod
 // window, and a pre-existing seed file is replaced atomically (force).

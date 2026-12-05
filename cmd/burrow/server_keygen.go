@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/deagy/burrow/internal/iface"
+	"github.com/deagy/burrow/internal/secretfile"
 	"io"
 	"os"
 
@@ -134,10 +135,10 @@ func runServerKeygen(opts *serverKeygenOptions, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
-	if err := writeSecretFile(opts.out, seed, opts.force); err != nil {
+	if err := secretfile.WriteSecret(opts.out, seed, opts.force); err != nil {
 		return fmt.Errorf("burrow: write private seed: %w", err)
 	}
-	if err := writePublishedFile(publicPath, publicKey, 0o644, opts.force); err != nil {
+	if err := secretfile.Write(publicPath, publicKey, 0o644, opts.force); err != nil {
 		return staged.restore(fmt.Errorf("burrow: write public key: %w", err))
 	}
 

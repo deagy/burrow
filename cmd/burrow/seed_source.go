@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"github.com/deagy/burrow/internal/conf"
 	"github.com/deagy/burrow/internal/runner"
+	"github.com/deagy/burrow/internal/secretfile"
 	"io"
 	"strings"
 	"time"
@@ -441,13 +442,13 @@ func (o *seedSourceOptions) pqcConfig() seedlayer.PQCConfig {
 
 // writeSeedFile writes the seed atomically with mode 0600.
 //
-// It publishes through writeSecretFile, so the seed is never readable under
+// It publishes through secretfile.WriteSecret, so the seed is never readable under
 // looser permissions at any point of the write (the bytes go to a 0600 sibling
 // temp, are fsynced, then move into place); there is no write-then-chmod window
 // and a reader of an existing seed file never sees a truncated file. The seed
 // file is regenerated each run, so the publish is unconditional (force).
 func writeSeedFile(path string, data []byte) error {
-	if err := writeSecretFile(path, data, true); err != nil {
+	if err := secretfile.WriteSecret(path, data, true); err != nil {
 		return fmt.Errorf("burrow: write seed file: %w", err)
 	}
 	return nil

@@ -1,6 +1,6 @@
 //go:build unix
 
-package main
+package secretfile
 
 import (
 	"errors"
@@ -12,10 +12,16 @@ import (
 	"testing"
 )
 
-// secretfile_test.go pins the atomic secret-publish helper: an existing target
-// is refused without --force and left byte-identical, replaced atomically with
-// it, the published mode is exactly the requested one with no write-then-chmod
-// window, and a symlink destination is replaced rather than followed.
+// secretfile_unix_test.go pins the atomic publish helper the CLI keygens,
+// the seed sink, and seedlayer's PQC keygen all publish through: an existing
+// target is refused without force and left byte-identical, replaced with it;
+// the published mode is exactly the requested one (asserted by stat) with no
+// write-then-chmod window; a failed publish leaves the old file intact and
+// no artifact behind; a symlink destination is replaced rather than followed;
+// the mode is set through the temp's own descriptor before that descriptor
+// closes; and the published path must hold the very inode that was written.
+// These tests are the merged former cmd/burrow/secretfile_unix_test.go and
+// pkg/seedlayer/secretfile_test.go, which mirrored each other per copy.
 
 // inodeOf returns the inode number of path, used to prove a refused target keeps
 // its original inode (it was never opened for writing).
@@ -30,6 +36,18 @@ func inodeOf(t *testing.T, path string) uint64 {
 		t.Fatalf("no Stat_t for %s", path)
 	}
 	return stt.Ino
+}
+
+// assertMode checks the permission bits of a file.
+func assertMode(t *testing.T, path string, want os.FileMode) {
+	t.Helper()
+	st, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("stat %s: %v", path, err)
+	}
+	if got := st.Mode().Perm(); got != want {
+		t.Errorf("%s mode = %v, want %v", path, got, want)
+	}
 }
 
 // assertOnlyFiles fails unless dir contains exactly the given names. It proves a
@@ -58,6 +76,31 @@ func assertOnlyFiles(t *testing.T, dir string, names ...string) {
 	}
 }
 
+// setPublishHook installs a publish-window hook for one test and restores the
+// production nil on cleanup.
+func setPublishHook(t *testing.T, hook func(tmpName, path string)) {
+	t.Helper()
+	prev := publishTestHook
+	publishTestHook = hook
+	t.Cleanup(func() { publishTestHook = prev })
+}
+
+// swapTempWithSymlink is the attacker the publish race controls defend
+// against: between the temp's close and the publish primitive, the temp name
+// is replaced by a symlink to the attacker's bystander file.
+func swapTempWithSymlink(t *testing.T, bystander string) func(tmpName, path string) {
+	t.Helper()
+	return func(tmpName, _ string) {
+		if err := os.Remove(tmpName); err != nil {
+			t.Errorf("remove temp for swap: %v", err)
+			return
+		}
+		if err := os.Symlink(bystander, tmpName); err != nil {
+			t.Errorf("plant swap symlink: %v", err)
+		}
+	}
+}
+
 // TestWriteSecretFileRefusesExisting pins the no-force refuse: an existing
 // target is refused with an error naming the path and wrapping fs.ErrExist, the
 // target keeps its exact bytes and inode, and no temp artifact survives.
@@ -70,9 +113,9 @@ func TestWriteSecretFileRefusesExisting(t *testing.T) {
 	}
 	before := inodeOf(t, path)
 
-	err := writeSecretFile(path, []byte("new secret"), false)
+	err := WriteSecret(path, []byte("new secret"), false)
 	if err == nil {
-		t.Fatal("writeSecretFile overwrote an existing target without force")
+		t.Fatal("WriteSecret overwrote an existing target without force")
 	}
 	if !errors.Is(err, fs.ErrExist) {
 		t.Errorf("refusal does not wrap fs.ErrExist: %v", err)
@@ -96,6 +139,8 @@ func TestWriteSecretFileRefusesExisting(t *testing.T) {
 // TestWriteSecretFileForceReplaces pins the force replace: the target's bytes
 // become the new content with mode 0600, and an inherited looser mode is
 // corrected to 0600 (the published mode is the helper's, never the old file's).
+// Mutation named: dropping the force branch's os.Rename (the "drop-the-rename"
+// mutant) leaves the old bytes in place and turns the content assertion red.
 func TestWriteSecretFileForceReplaces(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "secret")
@@ -105,7 +150,7 @@ func TestWriteSecretFileForceReplaces(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := writeSecretFile(path, []byte("new secret"), true); err != nil {
+	if err := WriteSecret(path, []byte("new secret"), true); err != nil {
 		t.Fatalf("force replace: %v", err)
 	}
 	got, err := os.ReadFile(path)
@@ -115,43 +160,98 @@ func TestWriteSecretFileForceReplaces(t *testing.T) {
 	if string(got) != "new secret" {
 		t.Errorf("force replace wrote %q, want %q", got, "new secret")
 	}
-	st, err := os.Stat(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if st.Mode().Perm() != 0o600 {
-		t.Errorf("published mode = %v, want 0600", st.Mode().Perm())
-	}
+	assertMode(t, path, 0o600)
 	assertOnlyFiles(t, dir, "secret")
 }
 
-// TestWriteSecretFileModeAtPublish pins that a fresh secret lands at 0600 and a
-// non-secret public-key target lands at 0644: the published inode carries the
-// requested mode from creation (the temp is 0600 while bytes are in flight and
-// is widened only for a non-0600 mode before publish), so there is no
-// write-then-chmod window in which a secret is readable under looser
-// permissions at its final name.
+// TestWriteSecretFileModeAtPublish pins that a fresh secret lands at 0600
+// (asserted via stat, not by trusting the mode argument) and a non-secret
+// public-key target lands at 0644 and stays at 0644 across a force replace:
+// the published inode carries the requested mode from creation (the temp is
+// 0600 while bytes are in flight and is widened only for a non-0600 mode
+// before publish), so there is no write-then-chmod window in which a secret
+// is readable under looser permissions at its final name. The non-secret path
+// keeps the same refuse semantics. Mutation named: publishing the secret at
+// 0644 (the chmod-to-0644 mutant) turns the secret stat assertions red here
+// and in TestWriteSecretFileForceReplaces.
 func TestWriteSecretFileModeAtPublish(t *testing.T) {
 	dir := t.TempDir()
 	secret := filepath.Join(dir, "secret")
-	if err := writeSecretFile(secret, []byte("s"), false); err != nil {
+	if err := WriteSecret(secret, []byte("s"), false); err != nil {
 		t.Fatal(err)
 	}
 	assertMode(t, secret, 0o600)
 
 	pub := filepath.Join(dir, "public")
-	if err := writePublishedFile(pub, []byte("p"), 0o644, false); err != nil {
+	if err := Write(pub, []byte("p"), 0o644, false); err != nil {
 		t.Fatal(err)
 	}
 	assertMode(t, pub, 0o644)
 
-	// The non-secret path keeps the same refuse semantics.
-	if err := writePublishedFile(pub, []byte("p2"), 0o644, false); !errors.Is(err, fs.ErrExist) {
+	if err := Write(pub, []byte("p2"), 0o644, false); !errors.Is(err, fs.ErrExist) {
 		t.Errorf("public refuse without force = %v, want fs.ErrExist", err)
+	}
+	if err := Write(pub, []byte("q"), 0o644, true); err != nil {
+		t.Fatalf("public force replace: %v", err)
+	}
+	if raw, err := os.ReadFile(pub); err != nil || string(raw) != "q" {
+		t.Errorf("public force replace left %q (err %v)", raw, err)
+	}
+	assertMode(t, pub, 0o644)
+}
+
+// TestWriteSecretFileFailedPublishLeavesOldFileIntact pins rename atomicity
+// from the failure side: when the publish primitive itself fails (here, a
+// temp name the hook replaced with a directory, so rename onto the existing
+// file fails), the target keeps its old bytes and inode and the directory
+// holds no leftover artifact — a reader never sees a partially written file
+// and a failed publish never widens the set of files in the target directory.
+// Mutation named: the drop-the-rename mutant (skip the publish but report
+// success) turns the error assertion red; removing the temp cleanup defer
+// turns the no-artifact assertion red.
+func TestWriteSecretFileFailedPublishLeavesOldFileIntact(t *testing.T) {
+	for _, force := range []bool{true, false} {
+		name := "link"
+		if force {
+			name = "rename"
+		}
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "secret")
+			sentinel := []byte("the bytes a failed publish must not touch")
+			if err := os.WriteFile(path, sentinel, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			before := inodeOf(t, path)
+			setPublishHook(t, func(tmpName, _ string) {
+				if err := os.Remove(tmpName); err != nil {
+					t.Errorf("remove temp: %v", err)
+					return
+				}
+				if err := os.Mkdir(tmpName, 0o700); err != nil {
+					t.Errorf("swap temp for dir: %v", err)
+				}
+			})
+
+			if err := WriteSecret(path, []byte("half-written"), force); err == nil {
+				t.Fatal("publish onto the target failed to report an error")
+			}
+			got, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(got) != string(sentinel) {
+				t.Errorf("a failed publish changed the target: got %q, want %q", got, sentinel)
+			}
+			if after := inodeOf(t, path); after != before {
+				t.Errorf("a failed publish replaced the target inode: %d -> %d", before, after)
+			}
+			assertOnlyFiles(t, dir, "secret")
+		})
 	}
 }
 
-// TestWriteSecretFileSymlinkReplaced pins that --force replaces a symlink
+// TestWriteSecretFileSymlinkReplaced pins that force replaces a symlink
 // destination instead of writing through it: the link is gone, the bytes are a
 // regular file at the target name, and the link's referent is untouched.
 func TestWriteSecretFileSymlinkReplaced(t *testing.T) {
@@ -165,7 +265,7 @@ func TestWriteSecretFileSymlinkReplaced(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := writeSecretFile(link, []byte("new"), true); err != nil {
+	if err := WriteSecret(link, []byte("new"), true); err != nil {
 		t.Fatalf("force replace symlink: %v", err)
 	}
 	// The link itself is now a regular file, not a symlink.
@@ -207,7 +307,7 @@ func TestWriteSecretFileSymlinkRefused(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	err := writeSecretFile(link, []byte("new"), false)
+	err := WriteSecret(link, []byte("new"), false)
 	if !errors.Is(err, fs.ErrExist) {
 		t.Fatalf("refusal = %v, want fs.ErrExist", err)
 	}
@@ -231,33 +331,8 @@ func TestWriteSecretFileSymlinkRefused(t *testing.T) {
 // and leaves nothing behind.
 func TestWriteSecretFileMissingDir(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "missing", "secret")
-	if err := writeSecretFile(path, []byte("x"), false); err == nil {
+	if err := WriteSecret(path, []byte("x"), false); err == nil {
 		t.Fatal("expected an error writing into a missing directory")
-	}
-}
-
-// setPublishHook installs a publish-window hook for one test and restores the
-// production nil on cleanup.
-func setPublishHook(t *testing.T, hook func(tmpName, path string)) {
-	t.Helper()
-	prev := publishTestHook
-	publishTestHook = hook
-	t.Cleanup(func() { publishTestHook = prev })
-}
-
-// swapTempWithSymlink is the attacker the publish race controls defend
-// against: between the temp's close and the publish primitive, the temp name
-// is replaced by a symlink to the attacker's bystander file.
-func swapTempWithSymlink(t *testing.T, bystander string) func(tmpName, path string) {
-	t.Helper()
-	return func(tmpName, _ string) {
-		if err := os.Remove(tmpName); err != nil {
-			t.Errorf("remove temp for swap: %v", err)
-			return
-		}
-		if err := os.Symlink(bystander, tmpName); err != nil {
-			t.Errorf("plant swap symlink: %v", err)
-		}
 	}
 }
 
@@ -284,7 +359,7 @@ func TestWriteSecretFileChmodIsFchmodBeforeClose(t *testing.T) {
 			path := filepath.Join(dir, "public")
 			setPublishHook(t, swapTempWithSymlink(t, bystander))
 
-			err := writePublishedFile(path, []byte("pubkey"), 0o644, force)
+			err := Write(path, []byte("pubkey"), 0o644, force)
 			if err == nil || !strings.Contains(err.Error(), "not the file that was written") {
 				t.Fatalf("swapped publish = %v, want the identity refusal", err)
 			}
@@ -316,12 +391,15 @@ func TestWriteSecretFilePublishIdentityVerified(t *testing.T) {
 			path := filepath.Join(dir, "secret")
 			setPublishHook(t, swapTempWithSymlink(t, bystander))
 
-			err := writeSecretFile(path, []byte("real secret"), force)
+			err := WriteSecret(path, []byte("real secret"), force)
 			if err == nil || !strings.Contains(err.Error(), "not the file that was written") {
 				t.Fatalf("swapped publish = %v, want the identity refusal naming the mismatch", err)
 			}
 			if !strings.Contains(err.Error(), path) {
 				t.Errorf("refusal does not name the path %q: %v", path, err)
+			}
+			if raw, err := os.ReadFile(bystander); err != nil || string(raw) != "attacker bytes" {
+				t.Errorf("the bystander changed: %q (err %v)", raw, err)
 			}
 		})
 	}
@@ -330,7 +408,7 @@ func TestWriteSecretFilePublishIdentityVerified(t *testing.T) {
 		dir := t.TempDir()
 		path := filepath.Join(dir, "secret")
 		setPublishHook(t, nil)
-		if err := writeSecretFile(path, []byte("bytes"), true); err != nil {
+		if err := WriteSecret(path, []byte("bytes"), true); err != nil {
 			t.Fatalf("unswapped publish refused: %v", err)
 		}
 		got, err := os.ReadFile(path)
