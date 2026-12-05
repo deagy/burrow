@@ -32,7 +32,7 @@ func TestDialInstallsCoreDumpPostureLine(t *testing.T) {
 	}
 	for _, line := range strings.Split(out, "\n") {
 		if strings.HasPrefix(line, "core-dump suppression:") {
-			if strings.Contains(line, "\r") || !(strings.Contains(line, "suppressed") || strings.Contains(line, "failed")) {
+			if strings.Contains(line, "\r") || (!strings.Contains(line, "suppressed") && !strings.Contains(line, "failed")) {
 				t.Errorf("startup line names no per-control outcome: %q", line)
 			}
 		}
