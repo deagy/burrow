@@ -174,6 +174,7 @@ A daemon is always authenticated: `serve --daemon` requires `--client-key-file` 
 | `--shutdown-timeout D` | 10 s | how long to wait for active sessions to drain before force-closing them |
 | `--status-socket PATH` | unset (off) | Unix control socket that answers `burrow status`; requires `--daemon` (see [Status and reload](#status-and-reload)) |
 | `--client-to-client` | off | forward client-to-client packets straight to the destination client's queue instead of writing them to the server TUN (netfilter/routing decides); requires `--daemon` (see [VPN / packet plane](#vpn--packet-plane)) |
+| `--stdio-multi` | off | allow more than one concurrent stdio session; the default refuses the second with `reason=stdio-single-session` (see [Daemon mode](#daemon-mode)); requires `--daemon` |
 
 In daemon mode the daemon binds the listener (or pool), accepts in a loop, and runs
 each accepted connection in its own goroutine. A session that ends or fails is closed
@@ -204,6 +205,16 @@ clientID/mode — before the exchange begins; after the server's first write the
 socket runs on the operator-configured `--auth-timeout`, so the hello window is
 distinct from and tighter than the overall exchange bound. An idle connection past
 the hello window is refused as `reason=hello-deadline`.
+
+**Stdio tenancy.** A daemon serving stdio sessions holds **one** stdio session at
+a time by default (ruling D3): a second concurrent stdio session is refused with
+`state=rejected reason=stdio-single-session` before any keygen, and the refusal is
+counted in the `refusals` counter. Both sessions would share one stdin and one
+stdout, so an accidental second session would cross-inject every byte into every
+other session's stream. `--stdio-multi` opts into the pre-D3 behavior: concurrent
+stdio sessions flow as they did before (no new accounting). The flag is refused
+without `--daemon`. Note `--stdio-multi` is a flag-only knob: the conf path (`up`)
+has no equivalent key and always runs the single-session default.
 
 On `SIGTERM` (or cancellation) the daemon stops accepting, marks its sessions as
 draining, waits up to `--shutdown-timeout` for them to finish, then closes the

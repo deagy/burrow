@@ -492,6 +492,17 @@ type DaemonRunner struct {
 	refusals        atomic.Int64
 	refusalsDropped atomic.Int64
 	EvidenceFile    string
+	// StdioMulti opts into more than one concurrent stdio session (ruling
+	// D3). The default is one: a second concurrent stdio session is refused
+	// with reason=stdio-single-session before any keygen or handshake work,
+	// because every concurrent stdio session reads the same stdin and writes
+	// the same stdout — a stated-contract single-writer line, not ambient
+	// sharing. Packet sessions never reach the gate.
+	StdioMulti bool
+	// stdioActive counts live stdio sessions: the single-session gate takes
+	// one slot per admitted stdio session in handlerAuth and releases it when
+	// the session returns.
+	stdioActive atomic.Int32
 	// lf carries the v2 lifecycle policy (--rekey-max, --idle-timeout).
 	// Every v2 session monitor reads it; v1 sessions never see it.
 	Lf *conf.Lifecycle
@@ -751,7 +762,7 @@ func RunDaemonLifecycle(Ctx context.Context, runner *DaemonRunner, shutdownTimeo
 // authenticated stream in the tunnel Conn and serves it like a daemon session.
 func ServeDaemonAuth(Ctx context.Context, addr string, pool []string, Policy, netName string, Mtu int,
 	ReadTimeout, WriteTimeout time.Duration, clientKeyFile, serverKeyFile string, AuthTimeout time.Duration,
-	EvidenceFile string, MaxClients int, shutdownTimeout time.Duration, StatusSocket string, tf *conf.Tun, Lf *conf.Lifecycle, Stdin io.Reader, Stdout, stderr io.Writer, clientToClient bool) error {
+	EvidenceFile string, MaxClients int, shutdownTimeout time.Duration, StatusSocket string, tf *conf.Tun, Lf *conf.Lifecycle, Stdin io.Reader, Stdout, stderr io.Writer, clientToClient, stdioMulti bool) error {
 	// The daemon owns a cancellation of its own: a server plane death
 	// cancels this context so the normal drain sequence runs, while signals
 	// cancel the parent and take the same path.
@@ -843,6 +854,7 @@ func ServeDaemonAuth(Ctx context.Context, addr string, pool []string, Policy, ne
 		ServerKeySeed: ServerKeySeed,
 		AuthTimeout:   AuthTimeout,
 		Admission:     NewHandshakeAdmission(MaxClients),
+		StdioMulti:    stdioMulti,
 		EvidenceFile:  EvidenceFile,
 		Lf:            Lf,
 		StatusSocket:  StatusSocket,
@@ -1007,6 +1019,31 @@ func (w *helloConn) clear() {
 // hello window expired before the client sent a complete hello.
 const reasonHelloDeadline = "hello-deadline"
 
+// reasonStdioSingle is the per-connection refusal reason logged when a second
+// concurrent stdio session arrives while the daemon is not in --stdio-multi
+// mode (ruling D3, M12).
+const reasonStdioSingle = "stdio-single-session"
+
+// acquireStdioSession takes one stdio slot. Only one session may hold it in
+// the default (single-session) mode; --stdio-multi bypasses the gate entirely.
+func (r *DaemonRunner) acquireStdioSession() bool {
+	for {
+		n := r.stdioActive.Load()
+		if n >= 1 {
+			return false
+		}
+		if r.stdioActive.CompareAndSwap(n, n+1) {
+			return true
+		}
+	}
+}
+
+// releaseStdioSession gives one stdio slot back. Called exactly once per
+// admitted stdio session (handlerAuth's deferred release).
+func (r *DaemonRunner) releaseStdioSession() {
+	r.stdioActive.Add(-1)
+}
+
 // handlerAuth runs one v2 session on a raw connection. The raw connection is
 // tracked before auth so a drain can force-close a connection blocked in the
 // exchange; after auth the tracked closer is replaced by the session Conn.
@@ -1039,6 +1076,20 @@ func (r *DaemonRunner) HandlerAuth(nc net.Conn) error {
 		return nil
 	}
 	defer releaseHandshake()
+	// Stdio single-session gate (ruling D3): with --stdio-multi unset, a
+	// second concurrent stdio session is refused with a stated reason
+	// BEFORE the keygen/handshake below, so a flooding second client costs
+	// no keygen and no session slot. Track is deliberately NOT taken — a
+	// refused connection retires as a plain closed socket. Packet sessions
+	// never reach the gate.
+	if r.PacketSrv == nil && !r.StdioMulti {
+		if !r.acquireStdioSession() {
+			_ = nc.Close()
+			r.logRefusal(id, remote, reasonStdioSingle)
+			return nil
+		}
+		defer r.releaseStdioSession()
+	}
 	r.track(id, nc)
 
 	plane := ""

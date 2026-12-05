@@ -2995,7 +2995,7 @@ func TestTunMTUValidation(t *testing.T) {
 	writeClientsFile(t, noIP, alice)
 	_ = runTunnel(context.Background(), "serve", shared, &conf.Endpoint{Addr: "127.0.0.1:20151"},
 		&conf.Daemon{Daemon: true, MaxClients: 1}, &conf.Auth{ClientKeyFile: noIP}, &conf.Tun{Name: "t0", Queue: 256}, nil,
-		strings.NewReader(""), io.Discard, io.Discard)
+		strings.NewReader(""), io.Discard, io.Discard, false)
 	if shared.Mtu != 1420 {
 		t.Fatalf("default packet mtu = %d, want 1420", shared.Mtu)
 	}
@@ -4034,7 +4034,7 @@ func TestDaemonRefusesExcessPreAuth(t *testing.T) {
 
 	addr := reserveAddr(t, teardownRevocationPortBase)
 	var logw safeBuffer
-	done := startAuthDaemonStdin(t, ctx, addr, clients, []string{"--max-clients", "0"}, strings.NewReader(""), io.Discard, &logw)
+	done := startAuthDaemonStdin(t, ctx, addr, clients, []string{"--max-clients", "0", "--stdio-multi"}, strings.NewReader(""), io.Discard, &logw)
 
 	const cap = 64
 	const extra = 20
@@ -4131,7 +4131,7 @@ func TestDaemonPerSourceCapAdmitsOtherSource(t *testing.T) {
 
 	addr := reserveAddr(t, teardownRevocationPortBase)
 	var logw safeBuffer
-	done := startAuthDaemonStdin(t, ctx, addr, clients, []string{"--max-clients", "0"}, strings.NewReader(""), io.Discard, &logw)
+	done := startAuthDaemonStdin(t, ctx, addr, clients, []string{"--max-clients", "0", "--stdio-multi"}, strings.NewReader(""), io.Discard, &logw)
 
 	// Four idle conns from one source (127.0.0.2), then a fifth.
 	flood := make([]net.Conn, 0, 5)
@@ -7381,5 +7381,148 @@ func TestDaemonBindFailureBanner(t *testing.T) {
 	}
 	if strings.Contains(stderr.String(), "daemon serving") {
 		t.Errorf("banner printed on a failed bind:\n%q", stderr.String())
+	}
+}
+
+// TestDaemonStdioSingleSessionRefusesSecond pins the D3 default (M12): with
+// the daemon serving stdio sessions, the first concurrent session is admitted
+// and the second is refused with the pinned reason line, before any keygen, and
+// the first session's flow is unaffected. The refusal is counted in the status
+// snapshot's refusals counter.
+func TestDaemonStdioSingleSessionRefusesSecond(t *testing.T) {
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	bob := makeTestIdentity(t, dir, "bob")
+	clients := dir + "/clients.json"
+	writeClientsFile(t, clients, alice, bob)
+	sock := statusSocketPath(t, "stdio-single.sock")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	addr := reserveAddr(t, teardownRevocationPortBase)
+	var logw safeBuffer
+	done := startAuthDaemonStdin(t, ctx, addr, clients,
+		[]string{"--max-clients", "0", "--status-socket", sock},
+		strings.NewReader(""), io.Discard, &logw)
+
+	// First session: admitted and actively flowing.
+	c1 := dialAuthOK(t, ctx, addr, alice)
+
+	// Second session from a different identity: refused with the pinned line.
+	if _, err := dialAuthConn(t, ctx, addr, bob); err == nil {
+		t.Fatal("second concurrent stdio session was admitted under the D3 default")
+	}
+	var refused bool
+	deadline := time.Now().Add(6 * time.Second)
+	for time.Now().Before(deadline) {
+		if strings.Contains(logw.String(), "reason=stdio-single-session") {
+			refused = true
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !refused {
+		t.Fatalf("second concurrent stdio session was not refused with reason=stdio-single-session (log tail:\n%s)", tail(logw.String(), 1500))
+	}
+
+	// The refusal is surfaced in the status document (refusals counter).
+	var snap runner.StatusSnapshot
+	deadline = time.Now().Add(6 * time.Second)
+	for {
+		body := dialStatusDocument(t, sock)
+		snap = parseStatusDocument(t, body)
+		if snap.Refusals >= 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("refusals counter did not surface (snapshot: %+v)", snap)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+
+	// The first session's flow is unaffected: it is still up and still writable.
+	if _, err := c1.Write([]byte("hello-still-live")); err != nil {
+		t.Fatalf("first stdio session is not writable after the second was refused: %v", err)
+	}
+	// Closing it frees the slot again: a fresh dial is admitted.
+	_ = c1.Close()
+	deadline = time.Now().Add(6 * time.Second)
+	for {
+		c2, err := dialAuthConn(t, ctx, addr, alice)
+		if err == nil {
+			_ = c2.Close()
+			break // admitted — the slot was released
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("first session's slot was not released after it closed")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(8 * time.Second):
+		t.Errorf("daemon did not exit")
+	}
+}
+
+// TestDaemonStdioMultiAllowsTwoSessions pins the opt-in: with --stdio-multi
+// the two concurrent stdio sessions flow as they did before D3 — no
+// stdio-single-session refusal — and both connect.
+func TestDaemonStdioMultiAllowsTwoSessions(t *testing.T) {
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	bob := makeTestIdentity(t, dir, "bob")
+	clients := dir + "/clients.json"
+	writeClientsFile(t, clients, alice, bob)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	addr := reserveAddr(t, teardownRevocationPortBase)
+	var logw safeBuffer
+	done := startAuthDaemonStdin(t, ctx, addr, clients,
+		[]string{"--max-clients", "0", "--stdio-multi"},
+		strings.NewReader(""), io.Discard, &logw)
+
+	c1 := dialAuthOK(t, ctx, addr, alice)
+	c2 := dialAuthOK(t, ctx, addr, bob)
+	// Both sessions flow: each is writable and the log carries no tenancy refusal.
+	if _, err := c1.Write([]byte("alice-bytes")); err != nil {
+		t.Fatalf("first session not writable under --stdio-multi: %v", err)
+	}
+	if _, err := c2.Write([]byte("bob-bytes")); err != nil {
+		t.Fatalf("second session not writable under --stdio-multi: %v", err)
+	}
+	time.Sleep(300 * time.Millisecond)
+	if strings.Contains(logw.String(), "reason=stdio-single-session") {
+		t.Fatalf("--stdio-multi refused a concurrent session:\n%s", tail(logw.String(), 1500))
+	}
+	_ = c1.Close()
+	_ = c2.Close()
+
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(8 * time.Second):
+		t.Errorf("daemon did not exit")
+	}
+}
+
+// TestStdioMultiRequiresDaemon: the flag is a daemon-mode tenancy knob, so a
+// one-shot serve refuses it by name rather than accepting it inert.
+func TestStdioMultiRequiresDaemon(t *testing.T) {
+	seedPath := filepath.Join(t.TempDir(), "s.bin")
+	if err := os.WriteFile(seedPath, bytes.Repeat([]byte{0x11}, 32), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	err := runContext(context.Background(), []string{
+		"serve", "--addr", "127.0.0.1:20151", "--stdio-multi",
+		"--seed-file", seedPath,
+	}, strings.NewReader(""), &safeBuffer{}, &safeBuffer{})
+	if err == nil || !strings.Contains(err.Error(), "--stdio-multi requires --daemon") {
+		t.Fatalf("one-shot serve with --stdio-multi: err = %v, want the named refusal", err)
 	}
 }

@@ -12,6 +12,14 @@ it; there are no known deployed peers to migrate.
 
 ### Phase AD
 
+- **Single stdio session by default.** A daemon serving stdio now holds one
+  concurrent stdio session by default (ruling D3): a second one is refused with
+  `state=rejected reason=stdio-single-session` before any keygen, and the refusal
+  is counted in the status `refusals` counter. `--stdio-multi` opts into the
+  pre-D3 multi-session behavior — the same flag/conf reconciliation convention as
+  `--client-to-client`: flag-only, refused without `--daemon`, and the conf path
+  has no key for it (it keeps the single-session default). Refusal surfacing:
+  counted via the same bounded refuse queue the pre-auth refusals use.
 - **Client-to-client bridge flag, default off.** `--client-to-client` (flag
   path) and `[Daemon] client_to_client` (conf path) gate the client-to-client
   bridge, per ruling D1: off (the default), a peer-addressed packet is written

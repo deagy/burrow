@@ -394,7 +394,7 @@ func TestKeyRingReloadEvictsOnlyRemovedClient(t *testing.T) {
 	dstdout, dstderr := &safeBuffer{}, &safeBuffer{}
 	release := make(chan struct{})
 	daemonDone := startAuthDaemonStdin(t, ctx, addr, clients,
-		[]string{"--server-key-file", sk.seedPath, "--status-socket", sock},
+		[]string{"--server-key-file", sk.seedPath, "--status-socket", sock, "--stdio-multi"},
 		blockingReader{done: release}, dstdout, dstderr)
 	waitFor(t, 5*time.Second, "the serving line", func() bool {
 		return strings.Contains(dstderr.String(), "daemon serving on "+addr)
@@ -489,7 +489,7 @@ func TestKeyRingReloadNoRemovalsLogsNothingNew(t *testing.T) {
 	dstdout, dstderr := &safeBuffer{}, &safeBuffer{}
 	release := make(chan struct{})
 	daemonDone := startAuthDaemonStdin(t, ctx, addr, clients,
-		[]string{"--server-key-file", sk.seedPath, "--status-socket", sock},
+		[]string{"--server-key-file", sk.seedPath, "--status-socket", sock, "--stdio-multi"},
 		blockingReader{done: release}, dstdout, dstderr)
 	waitFor(t, 5*time.Second, "the serving line", func() bool {
 		return strings.Contains(dstderr.String(), "daemon serving on "+addr)
@@ -971,6 +971,7 @@ func TestKeyRingReloadConcurrency(t *testing.T) {
 	defer cancel()
 	logbuf := &safeBuffer{}
 	r := &runner.DaemonRunner{
+		StdioMulti:    true,
 		Registry:      daemon.NewRegistry(0),
 		Conns:         make(map[string]io.Closer),
 		Policy:        "aesgcm",
@@ -2700,7 +2701,7 @@ func TestAnchorFIFORefusedAtStartupAndReload(t *testing.T) {
 		go func() {
 			done <- runner.ServeDaemonAuth(ctx, "127.0.0.1:9", nil, "aesgcm", "tcp", 1420,
 				time.Second, time.Second, fifo, "", time.Second,
-				"", 4, time.Second, "", nil, nil, strings.NewReader(""), io.Discard, &safeBuffer{}, false)
+				"", 4, time.Second, "", nil, nil, strings.NewReader(""), io.Discard, &safeBuffer{}, false, false)
 		}()
 		select {
 		case err := <-done:

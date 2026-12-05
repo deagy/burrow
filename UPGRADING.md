@@ -80,6 +80,24 @@ new default behavior:
   attempts=<n> last=<state>`), the same shape as a terminal failure without the
   flag; a signal during a backoff wait interrupts the wait and exits 0.
 
+## Single stdio session by default (`--stdio-multi`)
+
+On the stdio plane a daemon previously accepted any number of concurrent stdio
+sessions, each reading the shared stdin and writing the shared stdout — which
+cross-injected every byte into every other session's stream. Since ruling D3 the
+default is **one** concurrent stdio session: a second one is refused with
+`state=rejected reason=stdio-single-session` before any keygen or handshake, and
+the refusal is counted in the status `refusals` counter. A refused session still
+closes the socket cleanly, and the first session's flow is unaffected.
+
+- `--stdio-multi` (flag path only) restores the pre-D3 multi-session behavior.
+  It is refused without `--daemon`, and the conf path (`up`) has no `[Daemon]`
+  key for it — it keeps the single-session default.
+- Packet-plane sessions are unaffected: `--stdio-multi` only governs the stdio
+  admission gate.
+- A deployment relying on concurrent stdio sessions must pass `--stdio-multi`
+  on the flag path (or accept the single-session default on the conf path).
+
 ## Client-to-client bridge flag (`--client-to-client` / `[Daemon] client_to_client`)
 
 `--client-to-client` (flag path) and `[Daemon] client_to_client` (conf path) are

@@ -303,6 +303,7 @@ func rejectRootPersistentFlags(cmd *cobra.Command, name string, confDriven bool)
 func newServeCommand(ctx context.Context, shared *conf.Tunnel, stdin io.Reader, stdout, stderr io.Writer) *cobra.Command {
 	ep := &conf.Endpoint{}
 	df := &conf.Daemon{}
+	var stdioMulti bool
 	af := &conf.Auth{}
 	tf := &conf.Tun{Queue: 256}
 	lf := &conf.Lifecycle{}
@@ -335,7 +336,7 @@ connection to it receives one JSON status document and EOF. It requires --daemon
 			tf.QueueSet = cmd.Flags().Changed("tun-queue")
 			lf.RekeyMaxSet = cmd.Flags().Changed("rekey-max")
 			lf.IdleSet = cmd.Flags().Changed("idle-timeout")
-			return runTunnel(ctx, "serve", shared, ep, df, af, tf, lf, stdin, stdout, stderr)
+			return runTunnel(ctx, "serve", shared, ep, df, af, tf, lf, stdin, stdout, stderr, stdioMulti)
 		},
 	}
 	fl := cmd.Flags()
@@ -349,6 +350,7 @@ connection to it receives one JSON status document and EOF. It requires --daemon
 	fl.DurationVar(&df.ShutdownTimeout, "shutdown-timeout", 10*time.Second, "how long the daemon waits for the active sessions to drain before it force-closes them")
 	fl.StringVar(&df.StatusSocket, "status-socket", "", "path of the Unix control socket that answers burrow status (requires --daemon)")
 	fl.BoolVar(&df.ClientToClient, "client-to-client", false, "forward client-to-client packets straight to the peer's queue instead of writing them to the server TUN (requires --daemon)")
+	fl.BoolVar(&stdioMulti, "stdio-multi", false, "allow more than one concurrent stdio session; the default refuses the second with a stated reason (requires --daemon)")
 	fl.StringVar(&af.ClientKeyFile, "client-key-file", "", "path to clients.json key ring (required with --daemon)")
 	fl.StringVar(&af.ServerKeyFile, "server-key-file", "", "path to the 32-byte Ed25519 server identity seed for --daemon (required)")
 	fl.StringVar(&tf.Name, "tun", "", "enable the packet plane on a TUN device with this name (--daemon)")
@@ -401,7 +403,7 @@ different machine. Legacy seed flags are rejected with an authenticated dial.`,
 				runCtx, stop = withClientSIGHUP(ctx)
 				defer stop()
 			}
-			return runTunnel(runCtx, "dial", shared, ep, nil, af, tf, lf, stdin, stdout, stderr)
+			return runTunnel(runCtx, "dial", shared, ep, nil, af, tf, lf, stdin, stdout, stderr, false)
 		},
 	}
 	fl := cmd.Flags()
@@ -481,7 +483,7 @@ func runContext(ctx context.Context, args []string, stdin io.Reader, stdout, std
 // df carries the daemon-only serve flags. It is nil for the dial side, and
 // the daemon path is taken only when df.Daemon is set: without --daemon the
 // serve command stays one-shot.
-func runTunnel(ctx context.Context, mode string, shared *conf.Tunnel, ep *conf.Endpoint, df *conf.Daemon, af *conf.Auth, tf *conf.Tun, lf *conf.Lifecycle, stdin io.Reader, stdout, stderr io.Writer) error {
+func runTunnel(ctx context.Context, mode string, shared *conf.Tunnel, ep *conf.Endpoint, df *conf.Daemon, af *conf.Auth, tf *conf.Tun, lf *conf.Lifecycle, stdin io.Reader, stdout, stderr io.Writer, stdioMulti bool) error {
 	if tf == nil {
 		tf = &conf.Tun{Queue: 256}
 	}
@@ -649,6 +651,12 @@ func runTunnel(ctx context.Context, mode string, shared *conf.Tunnel, ep *conf.E
 		if df.ClientToClient && !df.Daemon {
 			return fmt.Errorf("burrow: --client-to-client requires --daemon")
 		}
+		// Stdio-multi is a daemon-mode tenancy knob: a one-shot serve has
+		// exactly one session by construction, so the flag is refused rather
+		// than accepted inert.
+		if stdioMulti && !df.Daemon {
+			return fmt.Errorf("burrow: --stdio-multi requires --daemon")
+		}
 		// A daemon must keep its pre-auth bound. --auth-timeout 0 is
 		// legal on a one-shot stdio serve/dial (it means "no idle bound") but
 		// leaves an accept flood unbounded in daemon mode, so it is refused by
@@ -724,7 +732,7 @@ func runTunnel(ctx context.Context, mode string, shared *conf.Tunnel, ep *conf.E
 		if df != nil && df.Daemon {
 			return runner.ServeDaemonAuth(ctx, ep.Addr, pool, policy, shared.Net, shared.Mtu,
 				shared.ReadTimeout, shared.WriteTimeout, af.ClientKeyFile, af.ServerKeyFile, shared.AuthTimeout,
-				shared.EvidenceFile, df.MaxClients, df.ShutdownTimeout, df.StatusSocket, tf, lf, stdin, stdout, stderr, df.ClientToClient)
+				shared.EvidenceFile, df.MaxClients, df.ShutdownTimeout, df.StatusSocket, tf, lf, stdin, stdout, stderr, df.ClientToClient, stdioMulti)
 		}
 		return serve(ctx, ep.Addr, pool, shared.Policy, shared.Net, shared.Mtu, shared.ReadTimeout, shared.WriteTimeout, seed, stdin, stdout, stderr)
 	case "dial":
