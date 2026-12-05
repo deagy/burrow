@@ -1,16 +1,20 @@
 # burrow
 
-A small Go library that **deterministically expands a seed into
-an arbitrary-length byte stream**. The same seed and length always produce the
-same bytes, on any machine or Go version.
+A point-to-point encrypted stream tunnel and a Linux TUN-based VPN: `burrow serve`
+runs the daemon, `burrow dial` the client, and `burrow up`/`down` the automated
+interface. Both directions (initiator and responder) drive key rotation, and the
+CLI is a stdlib-only Go module with one deliberate exception: the CLI itself uses Cobra.
+The encryption, handshake and wire formats are in `pkg/tunnel`; the seed→bytes core
+is in `pkg/expand` (below).
 
-The library packages (`pkg/expand`, `pkg/otp`, `pkg/tunnel`, `pkg/daemon`, `pkg/seedlayer`, `pkg/etsi`, `pkg/auth`, `pkg/tun`, `pkg/packet`) are stdlib-only.
+The library packages (`pkg/expand`, `pkg/otp`, `pkg/tunnel`, `internal/daemon`, `pkg/seedlayer`, `pkg/etsi`, `pkg/auth`, `pkg/tun`, `pkg/packet`) and the
+internal support packages (`internal/conf`, `internal/iface`, `internal/runner`) are stdlib-only.
 The CLI (`cmd/burrow`) uses Cobra, a deliberate CLI-only dependency exception.
 
-This README covers the `pkg/expand` package. The library packages live under `pkg/` —
-`pkg/otp`, `pkg/tunnel`, `pkg/daemon`, `pkg/seedlayer`, `pkg/etsi`, `pkg/auth`, `pkg/tun`,
-`pkg/packet`, alongside `cmd/burrow`; see `USAGE.md` for the CLI end to end, and
-`PROJECT-OVERVIEW.md` and `pkg/tunnel/README.md` for those packages. The per-phase design
+This README covers the `burrow` tunnel/VPN product end to end. The library packages live under `pkg/` —
+`pkg/expand`, `pkg/otp`, `pkg/tunnel`, `internal/daemon`, `pkg/seedlayer`, `pkg/etsi`, `pkg/auth`, `pkg/tun`,
+`pkg/packet` — alongside `cmd/burrow` and the `internal/` support packages; see `USAGE.md` for the CLI
+end to end, and `PROJECT-OVERVIEW.md` and `pkg/tunnel/README.md` for those packages. The per-phase design
 specs and the spec-criterion-to-test traceability map are kept in the source vault
 (`dw-sb`, `04-projects/burrow-specs/`) and are not shipped in this repo.
 
@@ -33,8 +37,10 @@ Addressing, routes, and NAT stay with the operator on the flag path; see the VPN
 Authenticated sessions rotate their session keys and detect dead tunnels while they run:
 five authenticated-session-only flags — `--rekey` (default `1h`) and `--keepalive` (default `30s`) and
 `--dead-timeout` (default `0`, derives `3x --keepalive`) on `dial`, `--rekey-max`
-(default `1h`) and `--idle-timeout` (default `0`, off) on `serve --daemon` — with the
-client the only rekey initiator and each rotation a fresh sealed ML-KEM-1024 exchange;
+(default `1h`) and `--idle-timeout` (default `0`, off) on `serve --daemon` — with either side
+initiating a rekey and each rotation a fresh sealed ML-KEM-1024 exchange; simultaneous
+initiation terminates the session (see the simultaneous-initiation guard in
+`pkg/tunnel/rekey_test.go`);
 a failed rekey closes the session and recovery is always a fresh one — either a supervisor
 that restarts `dial`, or the opt-in bounded reconnect budget (`--reconnect` /
 `[Tunnel] Reconnect`) that re-establishes fresh sessions in-process (see
@@ -111,14 +117,21 @@ with the same semantics as a data write — with no deadline configured the wait
 and the write are unbounded. The internal 200 ms bound belongs to `Close`'s
 graceful half only; a standalone `CloseWrite` never uses it.
 
-## Why
+## The seed-expand library (`pkg/expand`)
+
+The `pkg/expand` package is the burrow module's stdlib-only seed→bytes core.
+It exists for callers that want a deterministic pseudo-random byte stream from
+a seed: the daemon derives its per-session seeds from it, and any other
+caller can reuse it directly.
+
+### Why
 
 You have a seed (a passphrase, a mnemonic, a key, an ID) and you need to derive
 a fixed or variable number of pseudo-random bytes from it — for keys, nonces,
 tokens, or addresses — and you need it to be **reproducible**: seed `X` + length
 `N` must always give back the same `N` bytes.
 
-## Install
+### Install
 
 ```
 go get github.com/deagy/burrow
@@ -128,7 +141,7 @@ go get github.com/deagy/burrow
 import "github.com/deagy/burrow/pkg/expand"
 ```
 
-## API
+### API
 
 ```go
 // Expand returns length bytes deterministically derived from seed.
@@ -157,7 +170,7 @@ func (k *Keystream) Next(n int) ([]byte, error)
   output. `Keystream.Next(n)` allocates an `n`-byte output buffer but keeps only
   one pending block between calls, so its state is O(BlockSize).
 
-## Construction
+### Construction
 
 A **HKDF-style HMAC-SHA256 keystream** (RFC 5869, the "expand" step generalized
 to a counter mode). Each 32-byte block is:
@@ -172,7 +185,7 @@ and truncated to `length`. Stdlib only — no external modules.
 The output is a cryptographically secure pseudo-random byte stream when the seed
 carries enough entropy.
 
-## Usage
+### Usage
 
 ```go
 key, _ := expand.Expand([]byte("my-passphrase"), 32) // 32-byte key
@@ -185,7 +198,7 @@ auth, _ := expand.ExpandWithInfo(seed, []byte("auth-key"),    32)
 token, _ := expand.ExpandString([]byte("session-seed"), 16)
 ```
 
-## Determinism
+### Determinism
 
 ```go
 a, _ := expand.Expand([]byte("seed"), 32)

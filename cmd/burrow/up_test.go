@@ -2802,7 +2802,7 @@ func TestUpIPv6DryRunServer(t *testing.T) {
 	}
 }
 
-// up_root_test.go is the single root-gated up-flow test,
+// The root-gated up-flow test (this file) is the single root-gated up-flow test,
 // extended to a dual-stack run: real TUN devices
 // and the real `ip` binary, driven by the production seams of the up.go flows
 // (iface.NewExecRunner, runner.OpenTunDevice, iface.DefaultEgress) instead of the recorder and

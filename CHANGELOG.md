@@ -35,9 +35,11 @@ it; there are no known deployed peers to migrate.
   (HMAC-SHA256 KDF/MAC, Ed25519), explicitly partial.
 - **Systemd unit hardened.** `contrib/burrow@.service` now carries `Type=exec`,
   `NoNewPrivileges=yes`, `CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW`,
-  `DeviceAllow=/dev/net/tun rw`, `ProtectSystem=strict` + `ReadWritePaths`, and
+  `DeviceAllow=/dev/net/tun rw`, `ProtectSystem=strict` with
+  `RuntimeDirectory=burrow` (`RuntimeDirectoryMode=0700`), and
   `Restart=on-failure` (was `always`); `ExecStart`/`ExecStopPost` use the
-  `%i.conf` template instance.
+  `%i.conf` template instance. No `ReadWritePaths` line is shipped — the runtime
+  directory covers the one writable path the unit needs.
 - **Inert flags refused.** `up`, `down`, `status`, `identity-keygen`,
   `server-keygen`, and `keygen` reject root persistent tunnel flags they silently
   ignored (`--evidence-file`, `--policy`, `--seed-file`, …); the error names

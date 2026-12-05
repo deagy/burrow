@@ -29,7 +29,7 @@ import (
 //
 // The seven values are derived and verified from the curve equation, not
 // copied from memory: TestSmallOrderBlocklistDerivation in
-// cmd/burrow/pubkey_test.go enumerates the 8-torsion with math/big
+// pkg/auth/pubkey_test.go enumerates the 8-torsion with math/big
 // (affine group law over p = 2^255 - 19, d = -121665/121666) and asserts
 // that every blocked masked y has order <= 8, that every encoding of every
 // enumerated small-order point is blocked, and that sampled real public
@@ -150,3 +150,9 @@ func ValidatePublicKey(pub ed25519.PublicKey) error {
 	}
 	return nil
 }
+
+// Note: this is stricter than the earlier D6 ruling (reject the identity element
+// (order 1) at every public-key intake; full small-order rejection via
+// filippo.io/edwards25519 was deferred). The code now rejects all seven small-order
+// encodings with stdlib-only byte arithmetic, so no dependency is needed for the
+// full check; the deferral is moot.

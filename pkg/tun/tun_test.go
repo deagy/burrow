@@ -59,8 +59,8 @@ const (
 //
 // root is a parameter rather than an os.Geteuid call inside, so
 // TestOpenGateDecisions can pin every branch without changing the test process's
-// privileges. tun/tun_test.go and cmd/burrow/up_root_test.go both gate on
-// tun.Open and keep the same decision table.
+// privileges. tun/tun_test.go and the root-gated up-flow test in
+// cmd/burrow/up_test.go both gate on tun.Open and keep the same decision table.
 func gateAction(err error, root bool) string {
 	switch {
 	case errors.Is(err, fs.ErrNotExist):

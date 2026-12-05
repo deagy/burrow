@@ -303,7 +303,7 @@ The daemon supplies the seed on every authenticated path: `serve --daemon` requi
 
 Pin semantics on the client:
 
-- **Pinned** (`dial --server-key /etc/burrow/server.key.pub`, or `ServerKey` in the conf — required there, so the conf path is always pinned): the presented key must equal the pinned key and the signature must verify against it. A different key with a valid signature is still a mismatch: the client exits with `auth: server identity mismatch: pinned <fp>, presented <fp>` before the tunnel handshake. Every session logs `server identity=verified fingerprint=<hex>`. There is no TOFU and no known-hosts file.
+- **Pinned** (`dial --server-key /etc/burrow/server.key.pub`, or `ServerKey` in the conf — required there, so the conf path is always pinned): the presented key must equal the pinned key and the signature must verify against it. A different key with a valid signature is still a mismatch: the client exits with `auth: server identity mismatch: pinned <fp>, presented <fp>` before the tunnel handshake. Every session logs `server identity=verified fingerprint=<hex>`. There is no known-hosts file.
 - **Unpinned** (`dial --insecure-unpinned`): the client only checks that the signature is valid for the key *presented* — self-consistency. A MITM with its own identity key terminates the session and the client cannot tell. Each session logs `server identity=unpinned fingerprint=<hex>` so an operator can notice; that log line is the whole detection affordance, not an authentication guarantee.
 - **Required for every authenticated dial**: an unpinned authenticated dial — stdio or `--tun` — is refused at dial time — `burrow: an authenticated dial requires a pinned server identity: pass --server-key PATH, or --insecure-unpinned to dial without a pin`. The packet plane was the original reason (a stranger assigns the client's addresses and carries all of its traffic), but an unpinned stdio session is just as exposed: every byte goes to whoever answered. `--insecure-unpinned` opts out knowingly.
 - **Reconnect keeps the first pin**: within one client process the first session's server fingerprint is the pin for every later attempt. A reconnect attempt that presents a different fingerprint ends the client with `burrow: server identity changed between sessions: first session saw <fp>, this attempt presented <fp>` (exit 1) instead of tunnelling onto a different machine. With `--server-key` the pin file is loaded once at the first session, so a pin-file swap mid-run cannot fire this check — it only fires when a reconnect attempt presents a different server fingerprint than the first session did. With `--insecure-unpinned` it is the trust-on-first-use bound that pins an otherwise unpinned process.
@@ -736,7 +736,7 @@ What stays operator-owned for v6, same as v4: `net.ipv6.conf.all.forwarding=1` o
 
 ## Key rotation and liveness
 
-Authenticated sessions rotate their session keys and detect dead tunnels while they run. All five flags below require an authenticated session; giving any of them on a legacy one-shot stdio path is an error. The client is the only initiator of a rekey: the daemon asks, the client answers. A rekey is a short exchange on the control plane (10 s reply deadline); during it, packets in flight keep flowing on both ends.
+Authenticated sessions rotate their session keys and detect dead tunnels while they run. All five flags below require an authenticated session; giving any of them on a legacy one-shot stdio path is an error. Either side may initiate a rekey (a duplicate INIT from the other side terminates the session, per the simultaneous-initiation guard in `pkg/tunnel`). A rekey is a short exchange on the control plane (10 s reply deadline); during it, packets in flight keep flowing on both ends.
 
 How those ends reach the exit code is the same on every plane: a session that died of a failed rekey (`state=rekey-failed`), a dead tunnel (`state=liveness-timeout`), a truncated transport (`state=truncated`, a peer that vanished without an authenticated EOF frame), or a packet device that disappeared under the client (`state=device-failure`, this side's own interface gone while its session was still live) exits `dial` non-zero naming that reason — even when a signal lands in the same instant, which used to swallow the end and exit 0. A genuinely clean end still exits 0: the peer's EOF frame, or a signal that stopped a healthy session — including the moment a signal's own teardown closes the device under a pump that was reading from it. A supervisor therefore restarts a client that actually lost its tunnel and leaves down one you stopped on purpose. An opt-in alternative to the supervisor restart is `--reconnect`: it recovers from those failure ends inside the process with fresh full sessions, on the same exit contract — exit 0 exactly when the last session ended clean or a signal stopped it, exit 1 with the last recorded reason when the budget is spent ([Bounded reconnect](#bounded-reconnect)).
 
@@ -777,7 +777,7 @@ The daemon line appears only for rekeys it asked for; client-timer rekeys are lo
 Recipes:
 
 ```bash
-# long-lived keys: the client never rotates on its own; the daemon asks at 24h
+# long-lived keys: only the daemon rotates (the client opts out) at 24h
 sudo ./burrow serve --daemon ... --rekey-max 24h
 sudo ./burrow dial ... --rekey 0
 
