@@ -926,7 +926,7 @@ func TestServeContextOnListeningNotFiredOnBindFailure(t *testing.T) {
 	if err != nil {
 		t.Fatalf("listen %s: %v", addr, err)
 	}
-	defer l.Close()
+	defer func() { _ = l.Close() }()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	var fired atomic.Int32
@@ -951,7 +951,7 @@ func TestServePoolContextOnListeningNotFiredOnBindFailure(t *testing.T) {
 	if err != nil {
 		t.Fatalf("listen %s: %v", addrs[1], err)
 	}
-	defer l.Close()
+	defer func() { _ = l.Close() }()
 	var fired atomic.Int32
 	hook := func(string) { fired.Add(1) }
 	err = ServePoolContext(context.Background(), "tcp", addrs, "plain", nil, func(*Conn) error { return nil }, hook)
@@ -971,7 +971,7 @@ func TestServeRawPoolContextOnListeningNotFiredOnBindFailure(t *testing.T) {
 	if err != nil {
 		t.Fatalf("listen %s: %v", addrs[1], err)
 	}
-	defer l.Close()
+	defer func() { _ = l.Close() }()
 	var fired atomic.Int32
 	hook := func(string) { fired.Add(1) }
 	err = ServeRawPoolContext(context.Background(), "tcp", addrs, func(net.Conn) error { return nil }, hook)

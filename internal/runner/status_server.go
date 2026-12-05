@@ -397,10 +397,12 @@ func ServeStatusSocket(ctx context.Context, path string, snapshot func() StatusS
 	// Bind under umask 077: the socket file is only mode-chmod'ed to 0600
 	// after bind, and the mode is what operators observe — the default
 	// umask window between net.Listen and Chmod exposed the socket to
-	// group/other for the length of that window.
-	oldUmask := syscall.Umask(0o077)
+	// group/other for the length of that window. The mask itself is unix-only;
+	// off unix the helpers are documented no-ops (see status_umask_other.go)
+	// and the explicit Chmod below is the only mode control there.
+	oldUmask := hideSocketMode()
 	ln, err := net.Listen("unix", path)
-	syscall.Umask(oldUmask)
+	restoreSocketMode(oldUmask)
 	if err != nil {
 		// A bind failure with a live object at the path says nothing about
 		// what is there; log the Lstat so the operator can see that a stale

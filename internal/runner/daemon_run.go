@@ -982,7 +982,7 @@ type helloConn struct {
 
 func (w *helloConn) Read(b []byte) (int, error) {
 	if !w.done {
-		_ = w.Conn.SetDeadline(w.window)
+		_ = w.SetDeadline(w.window)
 	}
 	n, err := w.Conn.Read(b)
 	if err != nil && !w.done {
@@ -1001,9 +1001,9 @@ func (w *helloConn) Write(b []byte) (int, error) {
 	if !w.done {
 		w.done = true
 		if w.authTimeout > 0 {
-			_ = w.Conn.SetDeadline(time.Now().Add(w.authTimeout))
+			_ = w.SetDeadline(time.Now().Add(w.authTimeout))
 		} else {
-			_ = w.Conn.SetDeadline(time.Time{})
+			_ = w.SetDeadline(time.Time{})
 		}
 	}
 	return w.Conn.Write(b)
@@ -1012,7 +1012,7 @@ func (w *helloConn) Write(b []byte) (int, error) {
 // clear drops the socket deadline after the exchange returns, exactly as the
 // deadline that --auth-timeout installs today.
 func (w *helloConn) clear() {
-	_ = w.Conn.SetDeadline(time.Time{})
+	_ = w.SetDeadline(time.Time{})
 }
 
 // reasonHelloDeadline is the per-connection refusal reason logged when the

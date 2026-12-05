@@ -41,7 +41,7 @@ func TestAcceptLoopLogsAndRetries(t *testing.T) {
 	if ul, ok := ln.(*net.UnixListener); ok {
 		ul.SetUnlinkOnClose(false)
 	}
-	defer func() { _ = ln.Close(); os.Remove(path) }()
+	defer func() { _ = ln.Close(); _ = os.Remove(path) }()
 
 	var mu sync.Mutex
 	var lines []string
@@ -70,7 +70,7 @@ func TestAcceptLoopLogsAndRetries(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
 	buf := make([]byte, 4096)
 	n, err := conn.Read(buf)
 	if err != nil {
@@ -104,7 +104,7 @@ func TestAcceptLoopShutdownExitsSilently(t *testing.T) {
 	if ul, ok := ln.(*net.UnixListener); ok {
 		ul.SetUnlinkOnClose(false)
 	}
-	defer func() { _ = ln.Close(); os.Remove(path) }()
+	defer func() { _ = ln.Close(); _ = os.Remove(path) }()
 
 	var mu sync.Mutex
 	var lines []string

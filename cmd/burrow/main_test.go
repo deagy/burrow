@@ -7367,7 +7367,7 @@ func TestDaemonBindFailureBanner(t *testing.T) {
 	if err != nil {
 		t.Fatalf("listen %s: %v", addr, err)
 	}
-	defer blocker.Close()
+	defer func() { _ = blocker.Close() }()
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

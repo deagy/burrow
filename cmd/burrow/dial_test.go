@@ -1759,7 +1759,7 @@ func TestDialAuthSignalRacedHandshakeCleanExit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer ln.Close()
+	defer func() { _ = ln.Close() }()
 	addr := ln.Addr().String()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -1817,7 +1817,7 @@ func TestDialSignalRacedHandshakeLine(t *testing.T) {
 	if err != nil {
 		t.Skip("no tcp listen")
 	}
-	defer ln.Close()
+	defer func() { _ = ln.Close() }()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	serverSawConn := make(chan struct{})
