@@ -52,7 +52,18 @@ jobs:
     timeout-minutes: 30
     steps:
       - name: Check out the module
+        # fetch-depth: 0 is REQUIRED, not an optimization: the wire-freeze
+        # step and its BASE ancestor check diff against a pin from the
+        # previous landing, and with the default shallow checkout that
+        # object is absent — the ancestor check fails "not an ancestor",
+        # and wire-freeze itself would pass VACUOUSLY (git diff dies on the
+        # unknown revision, the target's `|| true` swallows it, and an
+        # empty diff reads as clean). Mirror run 47533406697 proved the
+        # ancestor check is not forgiving of this; the step before it had
+        # been green on exactly that vacuity.
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Set up Go
         # Patched toolchain pinned EXPLICITLY, not resolved from go.mod: the
