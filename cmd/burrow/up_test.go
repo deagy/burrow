@@ -995,13 +995,9 @@ func TestDownIdempotent(t *testing.T) {
 		if err := runDown(confPath, io.Discard, rec); err != nil {
 			t.Fatalf("down exit: %v", err)
 		}
-		// The client conf names an endpoint; the per-session pin and the
-		// metric-9100 exception are derivable from it, so down deletes both.
-		want := []string{
-			"ip link set cli0 down",
-			"ip route del 127.0.0.1/32",
-			"ip route del 127.0.0.1/32 metric 9100",
-		}
+		// The client conf names only an endpoint — no routes, so the guard
+		// never installed a pin, and down must not delete one (M2).
+		want := []string{"ip link set cli0 down"}
 		if got := cmdLines(rec.Commands()); !equalLines(got, want) {
 			t.Errorf("applied commands:\n got %v\nwant %v", got, want)
 		}
@@ -1017,11 +1013,7 @@ func TestDownIdempotent(t *testing.T) {
 		if !strings.Contains(stderr.String(), "down: interface cli0 not present\n") {
 			t.Errorf("stderr = %q, want the not-present notice", stderr.String())
 		}
-		want := []string{
-			"ip link set cli0 down",
-			"ip route del 127.0.0.1/32",
-			"ip route del 127.0.0.1/32 metric 9100",
-		}
+		want := []string{"ip link set cli0 down"}
 		if got := cmdLines(rec.Commands()); !equalLines(got, want) {
 			t.Errorf("applied commands:\n got %v\nwant %v", got, want)
 		}
@@ -1030,15 +1022,16 @@ func TestDownIdempotent(t *testing.T) {
 	t.Run("runs twice against the never-created device", func(t *testing.T) {
 		rec := iface.NewRecorderRunner(io.Discard)
 		rec.QueueErr(0, errors.New("netconf: ip exit=1: Cannot find device \"cli0\""))
-		rec.QueueErr(3, errors.New("netconf: ip exit=1: Cannot find device \"cli0\""))
+		rec.QueueErr(1, errors.New("netconf: ip exit=1: Cannot find device \"cli0\""))
 		for i := 0; i < 2; i++ {
 			if err := runDown(confPath, io.Discard, rec); err != nil {
 				t.Fatalf("second down must also exit 0, got %v", err)
 			}
 		}
-		// Three applies per down: link down + the two endpoint-pin deletions.
-		if got := rec.ApplyCount(); got != 6 {
-			t.Errorf("commands applied %d, want 6 (three per down)", got)
+		// One apply per down: link down. No guard (routes-less conf), no
+		// gap-coverage lines.
+		if got := rec.ApplyCount(); got != 2 {
+			t.Errorf("commands applied %d, want 2 (one per down)", got)
 		}
 	})
 }
@@ -4693,4 +4686,224 @@ func TestUpClientCleanEndWithPhysicalPinGone(t *testing.T) {
 	if strings.Contains(stderr.String(), "undo incomplete") {
 		t.Errorf("stderr must not blame a clean teardown:\n%s", stderr.String())
 	}
+}
+
+// TestDownRouteGuardSymmetry pins the AC-AD17 down-route finality rule:
+// `up`'s guard install (the per-endpoint /32|/128 the route guard emits ahead
+// of the first route that carries the endpoint) and `down`'s cleanup (the
+// per-endpoint pin deletes) must agree per address family — a guard-false
+// run installs no guard routes AND deletes none, a guard-true run installs
+// and deletes symmetrically. Each cell drives the dry-run install output
+// AND the runDown command list from the same conf, per family and per
+// endpoint literal.
+func TestDownRouteGuardSymmetry(t *testing.T) {
+	t.Run("v4 guard-false: non-default non-carrying routes install nothing, delete nothing", func(t *testing.T) {
+		dir := t.TempDir()
+		alice := makeTestIdentity(t, dir, "alice")
+		clients := filepath.Join(dir, "clients.json")
+		writeTunClients(t, clients, []testIdentity{alice}, []string{"10.77.0.2"})
+
+		installFakeTuns(t, newFakeTun("srv0"), newFakeTun("cli0"))
+		daemonCtx, daemonCancel := context.WithCancel(context.Background())
+		defer daemonCancel()
+		addr := reserveAddr(t, ifaceConfigPortBase)
+		sk := makeTestServerKey(t, dir)
+		daemonDone := startPacketDaemon(t, daemonCtx, addr, clients, []string{"--server-key-file", sk.seedPath}, &safeBuffer{})
+
+		confPath := writeUpClientConf(t, dir, addr, alice.seedPath, sk.pubPath, "AllowedIPs = 10.77.0.0/24")
+		cc, err := conf.LoadClientConf(confPath)
+		if err != nil {
+			t.Fatalf("load client conf: %v", err)
+		}
+
+		op := &tunOpener{dev: openTunFake(t, "cli0")}
+		stdout := &bytes.Buffer{}
+		cctx, cancel := context.WithTimeout(daemonCtx, 10*time.Second)
+		defer cancel()
+		if err := iface.UpClient(cctx, cc, stdout, &safeBuffer{}, iface.NewRecorderRunner(io.Discard), op.open, nil, true); err != nil {
+			t.Fatalf("dry-run exit: %v", err)
+		}
+		if out := stdout.String(); strings.Contains(out, "route replace 127.0.0.1/32") {
+			t.Errorf("guard-false dry-run must not emit the endpoint pin:\n%s", out)
+		}
+
+		rec := iface.NewRecorderRunner(io.Discard)
+		if err := runDown(confPath, io.Discard, rec); err != nil {
+			t.Fatalf("down exit: %v", err)
+		}
+		want := []string{
+			"ip link set cli0 down",
+			"ip route del blackhole 10.77.0.0/24 metric 9100",
+		}
+		if got := cmdLines(rec.Commands()); !equalLines(got, want) {
+			t.Errorf("guard-false down deleted:\n got %v\nwant %v", got, want)
+		}
+
+		daemonCancel()
+		if err := waitDaemonExit(t, daemonDone); err != nil {
+			t.Fatalf("daemon exit: %v", err)
+		}
+	})
+
+	t.Run("v4 guard-true: default route installs the pin, down deletes it symmetrically", func(t *testing.T) {
+		dir := t.TempDir()
+		alice := makeTestIdentity(t, dir, "alice")
+		clients := filepath.Join(dir, "clients.json")
+		writeTunClients(t, clients, []testIdentity{alice}, []string{"10.77.0.2"})
+
+		installFakeTuns(t, newFakeTun("srv0"), newFakeTun("cli0"))
+		daemonCtx, daemonCancel := context.WithCancel(context.Background())
+		defer daemonCancel()
+		addr := reserveAddr(t, ifaceConfigPortBase)
+		sk := makeTestServerKey(t, dir)
+		daemonDone := startPacketDaemon(t, daemonCtx, addr, clients, []string{"--server-key-file", sk.seedPath}, &safeBuffer{})
+
+		confPath := writeUpClientConf(t, dir, addr, alice.seedPath, sk.pubPath, "AllowedIPs = 0.0.0.0/0")
+		cc, err := conf.LoadClientConf(confPath)
+		if err != nil {
+			t.Fatalf("load client conf: %v", err)
+		}
+
+		op := &tunOpener{dev: openTunFake(t, "cli0")}
+		stdout := &bytes.Buffer{}
+		cctx, cancel := context.WithTimeout(daemonCtx, 10*time.Second)
+		defer cancel()
+		if err := iface.UpClient(cctx, cc, stdout, &safeBuffer{}, iface.NewRecorderRunner(io.Discard), op.open, nil, true); err != nil {
+			t.Fatalf("dry-run exit: %v", err)
+		}
+		if out := stdout.String(); !strings.Contains(out, "route replace 127.0.0.1/32") {
+			t.Errorf("guard-true dry-run must emit the endpoint pin:\n%s", out)
+		}
+
+		rec := iface.NewRecorderRunner(io.Discard)
+		if err := runDown(confPath, io.Discard, rec); err != nil {
+			t.Fatalf("down exit: %v", err)
+		}
+		want := []string{
+			"ip link set cli0 down",
+			"ip route del 127.0.0.1/32",
+			"ip route del 127.0.0.1/32 metric 9100",
+			"ip route del blackhole 0.0.0.0/1 metric 9100",
+			"ip route del blackhole 128.0.0.0/1 metric 9100",
+		}
+		if got := cmdLines(rec.Commands()); !equalLines(got, want) {
+			t.Errorf("guard-true down:\n got %v\nwant %v", got, want)
+		}
+
+		daemonCancel()
+		if err := waitDaemonExit(t, daemonDone); err != nil {
+			t.Fatalf("daemon exit: %v", err)
+		}
+	})
+
+	t.Run("v6 guard-false: non-default non-carrying v6 routes install nothing, delete nothing", func(t *testing.T) {
+		dir := t.TempDir()
+		alice := makeTestIdentity(t, dir, "alice")
+		clients := filepath.Join(dir, "clients.json")
+		writeTunClientsDual(t, clients, []testIdentity{alice}, []string{"10.77.0.2"}, []string{"fd00::2"})
+		installFakeTuns(t, newFakeTun("srv0"), newFakeTun("cli0"))
+
+		daemonCtx, daemonCancel := context.WithCancel(context.Background())
+		defer daemonCancel()
+		addr := reserveAddrOn(t, "::1", dualStackUpPortBase)
+		sk := makeTestServerKey(t, dir)
+		sc, err := conf.LoadServerConf(sWriteServerConf(t, dir, addr, clients, sk.seedPath, "Address6 = fd00::1/64"))
+		if err != nil {
+			t.Fatalf("load server conf: %v", err)
+		}
+		daemonDone := startConfServer(t, daemonCtx, sc, addr)
+
+		confPath := writeUpClientConf(t, dir, addr, alice.seedPath, sk.pubPath,
+			"AllowedIPs = 10.77.0.0/24", "AllowedIPs6 = fd00::/64")
+		cc, err := conf.LoadClientConf(confPath)
+		if err != nil {
+			t.Fatalf("load client conf: %v", err)
+		}
+
+		op := &tunOpener{dev: openTunFake(t, "cli0")}
+		stdout := &bytes.Buffer{}
+		cctx, cancel := context.WithTimeout(daemonCtx, 10*time.Second)
+		defer cancel()
+		if err := iface.UpClient(cctx, cc, stdout, &safeBuffer{}, iface.NewRecorderRunner(io.Discard), op.open, nil, true); err != nil {
+			t.Fatalf("dry-run exit: %v", err)
+		}
+		if out := stdout.String(); strings.Contains(out, "route replace") {
+			t.Errorf("guard-false dry-run must not emit any endpoint pin:\n%s", out)
+		}
+
+		rec := iface.NewRecorderRunner(io.Discard)
+		if err := runDown(confPath, io.Discard, rec); err != nil {
+			t.Fatalf("down exit: %v", err)
+		}
+		want := []string{
+			"ip link set cli0 down",
+			"ip route del blackhole 10.77.0.0/24 metric 9100",
+			"ip -6 route del blackhole fd00::/64 metric 9100",
+		}
+		if got := cmdLines(rec.Commands()); !equalLines(got, want) {
+			t.Errorf("guard-false down deleted:\n got %v\nwant %v", got, want)
+		}
+
+		daemonCancel()
+		if err := waitDaemonExit(t, daemonDone); err != nil {
+			t.Fatalf("daemon exit: %v", err)
+		}
+	})
+
+	t.Run("v6 guard-true: v6 default route installs the /128, down deletes it symmetrically", func(t *testing.T) {
+		dir := t.TempDir()
+		alice := makeTestIdentity(t, dir, "alice")
+		clients := filepath.Join(dir, "clients.json")
+		writeTunClientsDual(t, clients, []testIdentity{alice}, []string{"10.77.0.2"}, []string{"fd00::2"})
+		installFakeTuns(t, newFakeTun("srv0"), newFakeTun("cli0"))
+
+		daemonCtx, daemonCancel := context.WithCancel(context.Background())
+		defer daemonCancel()
+		addr := reserveAddrOn(t, "::1", dualStackUpPortBase)
+		sk := makeTestServerKey(t, dir)
+		sc, err := conf.LoadServerConf(sWriteServerConf(t, dir, addr, clients, sk.seedPath, "Address6 = fd00::1/64"))
+		if err != nil {
+			t.Fatalf("load server conf: %v", err)
+		}
+		daemonDone := startConfServer(t, daemonCtx, sc, addr)
+
+		confPath := writeUpClientConf(t, dir, addr, alice.seedPath, sk.pubPath,
+			"AllowedIPs = 10.77.0.0/24", "AllowedIPs6 = ::/0")
+		cc, err := conf.LoadClientConf(confPath)
+		if err != nil {
+			t.Fatalf("load client conf: %v", err)
+		}
+
+		op := &tunOpener{dev: openTunFake(t, "cli0")}
+		stdout := &bytes.Buffer{}
+		cctx, cancel := context.WithTimeout(daemonCtx, 10*time.Second)
+		defer cancel()
+		if err := iface.UpClient(cctx, cc, stdout, &safeBuffer{}, iface.NewRecorderRunner(io.Discard), op.open, nil, true); err != nil {
+			t.Fatalf("dry-run exit: %v", err)
+		}
+		if out := stdout.String(); !strings.Contains(out, "route replace ::1/128") {
+			t.Errorf("guard-true dry-run must emit the v6 endpoint pin:\n%s", out)
+		}
+
+		rec := iface.NewRecorderRunner(io.Discard)
+		if err := runDown(confPath, io.Discard, rec); err != nil {
+			t.Fatalf("down exit: %v", err)
+		}
+		want := []string{
+			"ip link set cli0 down",
+			"ip -6 route del ::1/128",
+			"ip -6 route del ::1/128 metric 9100",
+			"ip route del blackhole 10.77.0.0/24 metric 9100",
+			"ip -6 route del blackhole ::/1 metric 9100",
+			"ip -6 route del blackhole 8000::/1 metric 9100",
+		}
+		if got := cmdLines(rec.Commands()); !equalLines(got, want) {
+			t.Errorf("guard-true down:\n got %v\nwant %v", got, want)
+		}
+
+		daemonCancel()
+		if err := waitDaemonExit(t, daemonDone); err != nil {
+			t.Fatalf("daemon exit: %v", err)
+		}
+	})
 }

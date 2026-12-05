@@ -6942,11 +6942,8 @@ func TestDownLoadsLooseConf(t *testing.T) {
 	if err := runDown(confPath, io.Discard, rec); err != nil {
 		t.Fatalf("down on a loose conf must not refuse: %v", err)
 	}
-	want := []string{
-		"ip link set cli0 down",
-		"ip route del 127.0.0.1/32",
-		"ip route del 127.0.0.1/32 metric 9100",
-	}
+	// No routes + no guard = the pin deletes must not fire (M2).
+	want := []string{"ip link set cli0 down"}
 	if got := cmdLines(rec.Commands()); !equalLines(got, want) {
 		t.Errorf("applied commands:\n got %v\nwant %v", got, want)
 	}

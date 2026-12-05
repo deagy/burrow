@@ -167,15 +167,52 @@ func DownClientRoutes(path string) (cmds [][]string, note string) {
 		host = h
 	}
 	if host != "" {
+		// The installs in `up` are gated by the route guard; the deletes must
+		// be emitted under the same predicate or `down` removes routes the
+		// same run never installed (M2). The conf is the only input available
+		// here — the same derivation the install uses, minus the
+		// session-socket-resolved endpoint. A conf with no explicit
+		// AllowedIPs cannot be re-derived (the fallback prefix depends on the
+		// record's pushed prefix), so the predicate is computed on the
+		// explicit sets only.
+		ep4, ep6 := endpointFamilies(host)
+		literalEndpoint := ep4.IsValid() || ep6.IsValid()
+		needsDefault := false
+		for _, p := range cc.AllowedIPs {
+			if p.String() == defaultRouteCIDR {
+				needsDefault = true
+				break
+			}
+		}
+		needsGuard := (ep4.IsValid() && (needsDefault || routeSetCarries(cc.AllowedIPs, ep4))) ||
+			(!literalEndpoint && needsDefault)
+		needsDefault6 := false
+		for _, p := range cc.AllowedIPs6 {
+			if p.String() == defaultRoute6CIDR {
+				needsDefault6 = true
+				break
+			}
+		}
+		needsGuard6 := ep6.IsValid() && (needsDefault6 || routeSetCarries(cc.AllowedIPs6, ep6))
+
 		addrs, aerr := downEndpointAddrs(host)
 		if aerr != nil {
 			note = fmt.Sprintf("endpoint %q unresolved: %v; endpoint routes not cleared", host, aerr)
 		}
 		for _, a := range addrs {
-			pin := []string{"ip", "route", "del", a.String() + "/32"}
 			if a.Is6() {
-				pin = []string{"ip", "-6", "route", "del", a.String() + "/128"}
+				if !needsGuard6 {
+					continue
+				}
+				pin := []string{"ip", "-6", "route", "del", a.String() + "/128"}
+				cmds = append(cmds, pin)
+				cmds = append(cmds, append(append([]string{}, pin...), "metric", GapDenyMetric))
+				continue
 			}
+			if !needsGuard {
+				continue
+			}
+			pin := []string{"ip", "route", "del", a.String() + "/32"}
 			cmds = append(cmds, pin)
 			cmds = append(cmds, append(append([]string{}, pin...), "metric", GapDenyMetric))
 		}
