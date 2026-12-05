@@ -131,6 +131,14 @@ func confModeFromSections(path string, sections []*conf.IniSection) (string, err
 // the production seams: iface.ExecRunner on stderr (a dry-run prints to stdout),
 // the real device opener, and the production egress resolver.
 func runUp(ctx context.Context, stdin io.Reader, path string, dryRun bool, rc runner.ReconnectFlag, ctcf runner.ClientToClientFlag, authTimeoutSet bool, stdout, stderr io.Writer) error {
+	// The up client ends up holding the full client session (identity seed,
+	// derived tunnel keys), so it takes the same startup posture the daemon
+	// and dial take, before the conf — and through it the identity files —
+	// is opened. A dry run resolves no secrets and needs no posture: it
+	// neither reads key files nor starts a session.
+	if !dryRun {
+		installCoreDumpPosture(stderr)
+	}
 	var run iface.NetconfRunner = iface.NewExecRunner(stderr)
 	if dryRun {
 		run = iface.NewDryRunRunner(stdout)

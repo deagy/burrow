@@ -196,6 +196,13 @@ func (c *Conn) kill(err error) error {
 // REPLY, then the connection closed before CONFIRM ever arrived) would
 // otherwise outlive the session with its derived seed and proof key in heap
 // memory.
+//
+// The teardown sweep covers the Conn's OWNED session seed too: it is the root
+// every handshake key and data key derives from, the Conn copied it in
+// SetSeed and owns that copy's lifetime, and after transport death no
+// derivation can run again (the exchange is over and rekey dies with the
+// session), so the copy is erased in place rather than outliving the session
+// in heap memory.
 func (c *Conn) clearStagedSecrets() {
 	c.rekeyMu.Lock()
 	st := c.rekeyCtx
@@ -210,6 +217,14 @@ func (c *Conn) clearStagedSecrets() {
 	if st != nil {
 		zeroizeRekeySt(st)
 	}
+	c.configMu.Lock()
+	ownedSeed := c.seed
+	c.seed = nil
+	c.configMu.Unlock()
+	// Cleared outside the lock for SetSeed's reason: seedValue hands out a
+	// copy, so no caller can hold a reference into this array while it is
+	// erased.
+	zeroize(ownedSeed)
 }
 
 func (c *Conn) markUserTraffic() {

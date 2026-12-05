@@ -138,12 +138,28 @@ func NewAESGCMWithRole(seed []byte, isClient bool) (Cipher, error) {
 }
 
 // newAeadFromInfo derives one direction's AES-256 key from the seed under the
-// given domain label and builds the random-nonce AEAD around it.
+// given domain label and builds the random-nonce AEAD around it. The derived
+// key is consumed by newAeadFromKey, which erases it once the key schedule has
+// copied it — the per-direction label stays the derivation's business, the
+// erase is the constructor's.
 func newAeadFromInfo(seed []byte, info string) (cipher.AEAD, error) {
 	key, err := expand.ExpandWithInfo(seed, []byte(info), aeadKeySize)
 	if err != nil {
 		return nil, err
 	}
+	return newAeadFromKey(key)
+}
+
+// newAeadFromKey builds the random-nonce AEAD around key and CONSUMES key:
+// aes.NewCipher copies the key into its own schedule, so the input buffer is
+// the last live copy this package holds and is erased in place before
+// returning, on both the success and the failure path. The erase being in
+// place is what makes it real: a caller that keeps the slice header it passed
+// in observes the bytes go zero through that same header, while the returned
+// AEAD keeps sealing and opening — the key schedule's copy, not this buffer,
+// backs every later frame.
+func newAeadFromKey(key []byte) (cipher.AEAD, error) {
+	defer zeroize(key)
 	block, err := aes.NewCipher(key)
 	if err != nil {
 		return nil, err

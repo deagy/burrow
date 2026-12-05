@@ -5,17 +5,17 @@ import (
 	"context"
 	"crypto/aes"
 	"crypto/cipher"
+	"crypto/rand"
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
+	"github.com/deagy/burrow/pkg/expand"
 	"io"
 	"net"
 	"os"
 	"sync"
 	"testing"
 	"time"
-
-	"github.com/deagy/burrow/pkg/expand"
 )
 
 // --- A zero-progress write under a stateful pad is staged, never
@@ -694,5 +694,119 @@ func TestRekeyStagedSecretsNotSharedAfterKill(t *testing.T) {
 	c1.rekeyMu.Unlock()
 	if st != nil && st.kemPub != nil {
 		t.Fatalf("killed rekey left a published staged reservation: kemPub=%x", st.kemPub)
+	}
+}
+
+// TestNewAeadFromKeyConsumesKey pins the data-key erase at the single site
+// both directions derive through: newAeadFromKey erases the key buffer it was
+// handed IN PLACE — observed through the caller's own slice header — while a
+// private copy proves the bytes were live at capture, and the returned AEAD
+// keeps sealing and opening after the erase. The key schedule's copy, not the
+// caller's buffer, must back every later frame; mutating the erased buffer
+// afterwards and opening again proves the AEAD holds no live alias into it.
+func TestNewAeadFromKeyConsumesKey(t *testing.T) {
+	key := make([]byte, aeadKeySize)
+	if _, err := rand.Read(key); err != nil {
+		t.Fatalf("rand: %v", err)
+	}
+	alias := key
+	live := append([]byte(nil), key...)
+	aead, err := newAeadFromKey(key)
+	if err != nil {
+		t.Fatalf("newAeadFromKey: %v", err)
+	}
+	if !allZero(alias) {
+		t.Fatal("derived key still live through the caller's header after construction")
+	}
+	if allZero(live) {
+		t.Fatal("private copy changed — the erase was not in place on the caller's buffer")
+	}
+	pt := []byte("post-erase frame")
+	ct := aead.Seal(nil, nil, pt, nil)
+	// Mutate the erased buffer: if the AEAD had kept a live slice of it,
+	// opening would now fail.
+	for i := range alias {
+		alias[i] = byte(i + 1)
+	}
+	got, err := aead.Open(nil, nil, ct, nil)
+	if err != nil {
+		t.Fatalf("Open after mutating the erased buffer: %v — the AEAD aliases the caller's key", err)
+	}
+	if !bytes.Equal(got, pt) {
+		t.Fatal("opened wrong plaintext")
+	}
+}
+
+// padSnapSpy wraps the otp cipher to record every snapshot the write path
+// stages, so the write path's release contract is observable from a test.
+type padSnapSpy struct {
+	Cipher
+	stager padStager
+	snaps  []*expand.Keystream
+}
+
+func (s *padSnapSpy) padSnapshot() *expand.Keystream {
+	snap := s.stager.padSnapshot()
+	s.snaps = append(s.snaps, snap)
+	return snap
+}
+
+func (s *padSnapSpy) padRollback(snap *expand.Keystream) { s.stager.padRollback(snap) }
+
+// TestWriteReleasesStagedPadSnapshot pins that a committed data write leaves
+// no live pad snapshot behind: the snapshot staged across the seal is
+// released (its captured seed, chaining state, and pending block erased) when
+// the write returns, whether the attempt committed or rolled back. The spy
+// records the very snapshot the Conn staged, so a dropped release on either
+// path is visible as an unreleased snapshot.
+func TestWriteReleasesStagedPadSnapshot(t *testing.T) {
+	c1, c2 := newPair(t, "otp")
+	handshake(t, c1, c2)
+	spy := &padSnapSpy{Cipher: c1.sendCipher, stager: c1.sendCipher.(padStager)}
+	c1.sendCipher = spy
+	peer := make(chan struct{})
+	go func() {
+		defer close(peer)
+		buf := make([]byte, 1024)
+		_, _ = c2.Read(buf)
+	}()
+	if _, err := c1.Write([]byte("release-pin")); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	<-peer
+	if len(spy.snaps) != 1 {
+		t.Fatalf("write staged %d snapshots, want 1", len(spy.snaps))
+	}
+	if !spy.snaps[0].Released() {
+		t.Fatal("committed write left its staged pad snapshot unreleased — pad bytes outlive the attempt")
+	}
+}
+
+// TestOtpPadRollbackConsumesSnapshot pins the rollback half of the same
+// contract: restoring the outgoing pad is the snapshot's last read, and
+// padRollback consumes it (released) right after the restore, so the captured
+// pad state never survives the rollback it served.
+func TestOtpPadRollbackConsumesSnapshot(t *testing.T) {
+	c, err := NewOTP([]byte("rollback-consume"))
+	if err != nil {
+		t.Fatalf("NewOTP: %v", err)
+	}
+	stager, ok := c.(padStager)
+	if !ok {
+		t.Fatal("otp cipher must stage pads")
+	}
+	snap := stager.padSnapshot()
+	if snap.Released() {
+		t.Fatal("fresh snapshot already released")
+	}
+	stager.padRollback(snap)
+	if !snap.Released() {
+		t.Fatal("padRollback did not consume the snapshot it restored from")
+	}
+	// A second rollback with the consumed snapshot restores nothing (no-op)
+	// and must not corrupt the live pad.
+	stager.padRollback(snap)
+	if _, err := c.Encrypt([]byte("still-streaming"), nil); err != nil {
+		t.Fatalf("cipher unusable after consuming a rollback snapshot: %v", err)
 	}
 }

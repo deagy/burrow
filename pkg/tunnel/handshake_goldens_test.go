@@ -373,3 +373,37 @@ func TestHandshakeV3FieldBinding(t *testing.T) {
 		}
 	})
 }
+
+// TestHandshakeKeyConsumedByExchange pins that the key-confirmation key is
+// consumed by its exchange: withHandshakeKey derives the version's key (v2
+// and v3 labels), hands it to the flow, and erases the derived buffer IN
+// PLACE when the flow returns — observed through the slice header the flow
+// itself received — while a private copy proves the bytes were live, so the
+// session seed's HMAC key never outlives the exchange that needed it.
+func TestHandshakeKeyConsumedByExchange(t *testing.T) {
+	c1, c2 := newPair(t, "otp")
+	defer func() {
+		_ = c1.CloseTransport()
+		_ = c2.CloseTransport()
+	}()
+	for _, v3 := range []bool{false, true} {
+		var alias, live []byte
+		err := c1.withHandshakeKey(v3, func(key []byte) error {
+			alias = key
+			live = append([]byte(nil), key...)
+			if allZero(live) {
+				t.Errorf("v3=%v: derived confirmation key is zero — the flow ran on an unseeded key", v3)
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("withHandshakeKey(v3=%v): %v", v3, err)
+		}
+		if !allZero(alias) {
+			t.Errorf("v3=%v: confirmation key still live through the flow's own header after the exchange", v3)
+		}
+		if allZero(live) {
+			t.Errorf("v3=%v: private copy changed — the erase was not in place on the derived buffer", v3)
+		}
+	}
+}

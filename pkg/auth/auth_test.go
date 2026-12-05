@@ -19,6 +19,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -2031,4 +2032,96 @@ func TestAuthRelayIdentityBinding(t *testing.T) {
 			t.Error("client oracle must not complete behind a refused relay")
 		}
 	})
+}
+
+// TestDeriveSeedWithInfoConsumesSharedSecret pins the consumption rule at the
+// single site both establish roles derive through: the ML-KEM shared secret is
+// erased IN PLACE (observed through the caller's own slice header) on the
+// derivation's way out, while a private copy proves the bytes were live at
+// capture — the erase must not have leaked into any other buffer, and the
+// derived seed must not alias the erased one.
+func TestDeriveSeedWithInfoConsumesSharedSecret(t *testing.T) {
+	secret := make([]byte, seedSize)
+	if _, err := rand.Read(secret); err != nil {
+		t.Fatalf("rand: %v", err)
+	}
+	alias := secret
+	live := append([]byte(nil), secret...)
+	seed, err := deriveSeedWithInfo(secret, sessionInfo)
+	if err != nil {
+		t.Fatalf("deriveSeedWithInfo: %v", err)
+	}
+	for i, v := range alias {
+		if v != 0 {
+			t.Fatalf("shared secret byte %d still live through the caller's header after derivation", i)
+		}
+	}
+	if allZero(live) {
+		t.Fatal("private copy of the shared secret changed — the erase was not in place on the input buffer")
+	}
+	if len(seed) != seedSize || allZero(seed) {
+		t.Fatal("derived seed missing or zero")
+	}
+	// Erasing a second time (the idempotent reuse the exchange relies on if
+	// another owner also sweeps) must be a no-op, not a panic.
+	zeroizeKey(alias)
+}
+
+// TestEstablishErasesMLKEMSharedSecret runs one full authenticated exchange
+// per role over net.Pipe with the observation trap installed, and pins that
+// each role's shared secret is erased in place by the time its establish
+// returns: the aliases the trap captured are all zero, the private copies
+// prove each secret was live at capture, and the sessions on both sides
+// still match — erasure must not have reached past the secret into the
+// derived seed.
+func TestEstablishErasesMLKEMSharedSecret(t *testing.T) {
+	type capture struct {
+		alias []byte
+		live  []byte
+	}
+	var mu sync.Mutex
+	var captures []*capture
+	sharedSecretTrap = func(secret []byte) {
+		mu.Lock()
+		defer mu.Unlock()
+		captures = append(captures, &capture{
+			alias: secret,
+			live:  append([]byte(nil), secret...),
+		})
+	}
+	t.Cleanup(func() { sharedSecretTrap = nil })
+
+	clientSeed := bytes.Repeat([]byte{0x22}, ed25519.SeedSize)
+	client, server, clientErr, serverErr := roundTrip(t, "alice", clientSeed, "alice", clientSeed)
+	if clientErr != nil || serverErr != nil {
+		t.Fatalf("exchange failed: client=%v server=%v", clientErr, serverErr)
+	}
+	if client == nil || server == nil {
+		t.Fatal("nil session")
+	}
+	if !bytes.Equal(client.Seed, server.Seed) {
+		t.Fatal("sessions derived different seeds")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(captures) != 2 {
+		t.Fatalf("trap saw %d shared secrets, want 2 (client and server role)", len(captures))
+	}
+	for i, c := range captures {
+		if !allZero(c.alias) {
+			t.Errorf("role %d: shared secret still live through its own header after establish returned", i)
+		}
+		if allZero(c.live) {
+			t.Errorf("role %d: private copy changed — the erase was not in place on the secret buffer", i)
+		}
+	}
+}
+
+func allZero(b []byte) bool {
+	for _, v := range b {
+		if v != 0 {
+			return false
+		}
+	}
+	return true
 }

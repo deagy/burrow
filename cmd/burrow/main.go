@@ -24,6 +24,7 @@ import (
 	"flag"
 	"fmt"
 	"github.com/deagy/burrow/internal/conf"
+	"github.com/deagy/burrow/internal/plat"
 	"io"
 	"os"
 	"os/signal"
@@ -436,6 +437,16 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	return runContext(ctx, args, stdin, stdout, stderr)
 }
 
+// installCoreDumpPosture is the startup core-dump suppression every
+// secret-holding command runs before it touches keys or sockets: the daemon,
+// both dial paths, and the up client each call it exactly once, and each
+// prints the one outcome line naming both controls. Suppression is
+// best-effort — a kernel that refuses the posture leaves the process running
+// and says so on this line, and nothing else ever logs it.
+func installCoreDumpPosture(stderr io.Writer) {
+	_, _ = fmt.Fprintln(stderr, plat.SuppressCoreDump().LogLine())
+}
+
 // withClientSIGHUP returns a context cancelled by SIGHUP in addition to the
 // parent's cancellation. It is the client-TUN cancel set: a dropped
 // terminal or SSH session must run the same drain-and-teardown a SIGINT does,
@@ -726,6 +737,12 @@ func runTunnel(ctx context.Context, mode string, shared *conf.Tunnel, ep *conf.E
 	// An authenticated session cannot build the cipher before the session seed
 	// exists; the per-session handler validates --mtu against Conn.Overhead()
 	// after the exchange.
+
+	// The core-dump posture is installed after validation (a refused flag
+	// combination is a usage answer, not a started process) and before any
+	// secret is read or socket opened: from here on this process holds
+	// session material, and the one outcome line names both controls.
+	installCoreDumpPosture(stderr)
 
 	switch mode {
 	case "serve":

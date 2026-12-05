@@ -2129,3 +2129,36 @@ func allZero(b []byte) bool {
 	}
 	return true
 }
+
+// TestCloseTransportErasesOwnedSessionSeed pins the teardown sweep of the
+// Conn's own session seed: the seed is the root every handshake key and data
+// key derives from, the Conn copied it in SetSeed and owns that copy, and
+// after the transport dies no derivation can run again — so closing must
+// erase the owned copy in place and leave the caller's original untouched.
+func TestCloseTransportErasesOwnedSessionSeed(t *testing.T) {
+	c1, c2 := newPair(t, "aesgcm")
+	defer func() { _ = c2.CloseTransport() }()
+	c1.configMu.RLock()
+	owned := c1.seed
+	c1.configMu.RUnlock()
+	if allZero(owned) {
+		t.Fatal("Conn never owned a session seed")
+	}
+	live := append([]byte(nil), owned...)
+	if string(live) != "tunnel-suite-seed" {
+		t.Fatalf("owned seed is not the SetSeed copy: %q", live)
+	}
+	if err := c1.CloseTransport(); err != nil {
+		t.Fatalf("CloseTransport: %v", err)
+	}
+	if !allZero(owned) {
+		t.Error("session seed still live through its own header after the transport died")
+	}
+	if got := c1.seedValue(); len(got) != 0 {
+		t.Errorf("seedValue after teardown returned %d bytes, want none", len(got))
+	}
+	// A second teardown must be a no-op, not a double-erase fault.
+	if err := c1.CloseTransport(); err != nil {
+		t.Fatalf("second CloseTransport: %v", err)
+	}
+}

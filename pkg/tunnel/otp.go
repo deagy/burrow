@@ -69,12 +69,17 @@ func (c *otpCipher) padSnapshot() *expand.Keystream {
 	return c.enc.Snapshot()
 }
 
-// padRollback restores the outgoing pad to a prior snapshot.
+// padRollback restores the outgoing pad to a prior snapshot and consumes the
+// snapshot: Restore copies out of it, the rollback is that snapshot's last
+// read, and the write path never stages the same attempt twice, so its copies
+// of the stream's seed, chaining state, and pending pad block are erased in
+// place here rather than surviving the rollback until the collector runs.
 func (c *otpCipher) padRollback(snap *expand.Keystream) {
 	if c == nil || c.enc == nil || snap == nil {
 		return
 	}
 	c.enc.Restore(snap)
+	snap.Release()
 }
 
 func (c *otpCipher) Overhead() int { return 0 }

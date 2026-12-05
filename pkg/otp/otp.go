@@ -41,10 +41,24 @@ func SafeTransform(seed, data []byte) ([]byte, error) {
 		return nil, err
 	}
 	out := make([]byte, len(data))
+	return xorPad(out, data, pad), nil
+}
+
+// xorPad writes data XOR pad into out and CONSUMES pad: the pad bytes are
+// keystream material, and once the XOR is done this call's reference is the
+// last one to the pad's live bytes, so the consumed region is erased in place
+// before returning. out and data are left as they are. The erase is in place
+// on the buffer the caller passed as pad — a test that hands in its own slice
+// observes it go zero through its own header while out keeps the transform
+// result.
+func xorPad(out, data, pad []byte) []byte {
 	for i := range data {
 		out[i] = data[i] ^ pad[i]
 	}
-	return out, nil
+	for i := range pad {
+		pad[i] = 0
+	}
+	return out
 }
 
 // Stream applies a continuous OTP pad: each Transform consumes the next bytes
@@ -104,15 +118,15 @@ func (s *Stream) Transform(data []byte) []byte {
 	if s == nil || s.ks == nil {
 		panic(ErrZeroStream.Error())
 	}
+	// Next hands out a fresh copy of the pad bytes it consumed, so this
+	// call owns them outright: xorPad erases the consumed region on the way
+	// out, leaving the stream's own pending tail untouched.
 	pad, err := s.ks.Next(len(data))
 	if err != nil {
 		panic("otp: " + err.Error())
 	}
 	out := make([]byte, len(data))
-	for i := range data {
-		out[i] = data[i] ^ pad[i]
-	}
-	return out
+	return xorPad(out, data, pad)
 }
 
 // Encrypt returns plaintext XOR Expand(seed, len(plaintext)): a ciphertext of

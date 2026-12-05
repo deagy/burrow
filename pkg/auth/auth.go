@@ -310,6 +310,7 @@ func ClientEstablish(ctx context.Context, rw io.ReadWriter, cfg ClientConfig) (*
 	if len(kemCiphertext) != kemCiphertextSize {
 		return nil, fmt.Errorf("%w: ciphertext must be %d bytes", ErrKey, kemCiphertextSize)
 	}
+	observeSharedSecret(sharedSecret)
 
 	// Step 4: sign the transcript with the client's Ed25519 private key. The
 	// v2 signature message is the unhashed v2 transcript; the v3 signature
@@ -568,7 +569,12 @@ func ServerEstablish(ctx context.Context, rw io.ReadWriter, cfg ServerConfig) (*
 		return nil, fmt.Errorf("%w: server plane %q, client mode %q", ErrProtocol, plane, mode)
 	}
 
-	// Step 6: decapsulate and derive the seed.
+	// Step 6: decapsulate and derive the seed. The decapsulated secret is the
+	// server-side twin of the client's encapsulation secret, and
+	// deriveSeedWithInfo below consumes it — the length checks that stand
+	// between here and the derivation reject exactly the sizes that cannot
+	// carry a session secret, so the derivation is the secret's last use on
+	// every path that holds one.
 	sharedSecret, err := dk.Decapsulate(kemCiphertext)
 	if err != nil {
 		return nil, fmt.Errorf("%w: decapsulate: %v", ErrKey, err)
@@ -576,6 +582,7 @@ func ServerEstablish(ctx context.Context, rw io.ReadWriter, cfg ServerConfig) (*
 	if len(sharedSecret) != seedSize {
 		return nil, fmt.Errorf("%w: shared secret must be %d bytes", ErrKey, seedSize)
 	}
+	observeSharedSecret(sharedSecret)
 	seed, err := deriveSeedWithInfo(sharedSecret, versionSeedInfo(v3))
 	if err != nil {
 		return nil, err
@@ -620,6 +627,21 @@ func Zeroize(s *Session) {
 		s.Seed[i] = 0
 	}
 	s.Seed = nil
+}
+
+// observeSharedSecret, when a test has installed sharedSecretTrap, hands it the
+// established role's freshly created ML-KEM shared secret so the test can keep
+// the slice header (and a private copy proving the bytes were live) and check,
+// after the exchange, that the secret was erased in place while its copy did
+// not change — the same aliasing pin the rekey staged-secret tests use,
+// applied to the handshake's own KEM secret. Outside tests the trap is nil and
+// this costs one nil check per establish.
+var sharedSecretTrap func(secret []byte)
+
+func observeSharedSecret(secret []byte) {
+	if sharedSecretTrap != nil {
+		sharedSecretTrap(secret)
+	}
 }
 
 // IdentityFingerprint returns the out-of-band fingerprint for an Ed25519
@@ -714,8 +736,15 @@ func versionSeedInfo(v3 bool) string {
 	return sessionInfo
 }
 
+// deriveSeedWithInfo derives the session seed from the ML-KEM shared secret
+// under the version's HKDF info label. It CONSUMES sharedSecret: the secret's
+// only purpose is this derivation, so it is erased in place here, on both the
+// success and the failure path, before returning. The erase is in place (the
+// bytes the caller's slice header names) and idempotent, so a caller that
+// also holds its own erase for another window is safe.
 func deriveSeedWithInfo(sharedSecret []byte, info string) ([]byte, error) {
 	seed, err := hkdf.Key(sha512.New384, sharedSecret, nil, info, seedSize)
+	zeroizeKey(sharedSecret)
 	if err != nil {
 		return nil, fmt.Errorf("%w: hkdf: %v", ErrKey, err)
 	}

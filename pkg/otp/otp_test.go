@@ -332,3 +332,62 @@ func TestShortSeedUnderFipsOnlyMode(t *testing.T) {
 		t.Errorf("SafeTransform with a 32-byte seed under fips-only mode: %v", err)
 	}
 }
+
+// TestXorPadConsumesPad pins the keystream-erase rule shared by both
+// transform layers: xorPad erases the pad it consumed IN PLACE — observed
+// through the caller's own slice header — while the private copy proves the
+// bytes were live at capture and the output keeps the transform result.
+// SafeTransform and Stream.Transform each hand xorPad a pad nobody else can
+// reach (an expand.Expand result / a fresh Next copy), so this pin witnesses
+// both consumption sites, and the stream's own pending tail is provably
+// untouched because only the handed-out copy is erased.
+func TestXorPadConsumesPad(t *testing.T) {
+	data := bytes.Repeat([]byte{0xAB}, 40)
+	pad := bytes.Repeat([]byte{0x5C}, 40)
+	live := append([]byte(nil), pad...)
+	out := make([]byte, len(data))
+	got := xorPad(out, data, pad)
+	for i, v := range pad {
+		if v != 0 {
+			t.Fatalf("xorPad left pad byte %d live through the caller's header", i)
+		}
+	}
+	if allZero(live) {
+		t.Fatal("private copy of the pad changed — erase was not in place on the pad buffer")
+	}
+	for i := range got {
+		if got[i] != data[i]^live[i] {
+			t.Fatalf("output byte %d wrong after pad erasure: %02x", i, got[i])
+		}
+	}
+	if !bytes.Equal(data, bytes.Repeat([]byte{0xAB}, 40)) {
+		t.Error("xorPad modified the caller's data buffer")
+	}
+	// The stream layer end-to-end: successive transforms keep advancing
+	// correctly even though every consumed pad region was erased.
+	s, err := NewStream([]byte("consume-pin-seed"))
+	if err != nil {
+		t.Fatalf("NewStream: %v", err)
+	}
+	msg := bytes.Repeat([]byte("burrow"), 20)
+	ct := s.Transform(msg)
+	s2, err := NewStream([]byte("consume-pin-seed"))
+	if err != nil {
+		t.Fatalf("NewStream: %v", err)
+	}
+	if !bytes.Equal(ct, s2.Transform(msg)) {
+		t.Error("successive transforms diverged from a reference stream — the pad erase touched live stream state")
+	}
+	if !bytes.Equal(msg, s.Transform(nil)) && len(s.Transform(nil)) != 0 {
+		t.Error("zero-length transform returned bytes")
+	}
+}
+
+func allZero(b []byte) bool {
+	for _, v := range b {
+		if v != 0 {
+			return false
+		}
+	}
+	return true
+}

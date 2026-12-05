@@ -203,25 +203,63 @@ func (k *Keystream) Snapshot() *Keystream {
 	return cp
 }
 
+// Release consumes a snapshot: it erases the captured seed, chaining state,
+// and pending pad block IN PLACE and drops the references, so a snapshot's
+// pad bytes do not outlive the staging attempt that created it. It is nil-safe
+// and idempotent, and it is meant for snapshots only: a live stream erased
+// here cannot keep generating, which is exactly what a spent snapshot is. A
+// Restore from a released snapshot finds nothing to copy — the stream lands on
+// the zero position rather than a half-restored one.
+func (k *Keystream) Release() {
+	if k == nil {
+		return
+	}
+	for _, b := range [][]byte{k.seed, k.info, k.prev, k.pending} {
+		for i := range b {
+			b[i] = 0
+		}
+	}
+	// nil drops, not empty ones: Restore copies field-by-field, and an
+	// empty-but-non-nil seed would demote a live stream past NewKeystream's
+	// zero-value check into ErrZeroKeystream instead of the honest zero state.
+	k.seed, k.info, k.prev, k.pending = nil, nil, nil, nil
+	k.counter = 0
+}
+
+// Released reports whether Release has consumed this snapshot: its captured
+// seed is gone, so a Restore from it is the documented no-op. A stream born
+// from NewKeystream always reports false until released.
+func (k *Keystream) Released() bool { return k != nil && k.seed == nil }
+
 // Restore rewinds the keystream to the position a Snapshot captured.
 func (k *Keystream) Restore(s *Keystream) {
 	if k == nil || s == nil {
 		return
 	}
+	// A released snapshot carries no seed — the only way a snapshot loses
+	// one — and restoring "from nothing" must not rewrite the live stream
+	// into a state it never held: the no-op leaves the stream running where
+	// it stands, which is never worse than a fabricated position.
+	if s.seed == nil {
+		return
+	}
 	k.counter = s.counter
 	k.buf = s.buf
-	k.seed = append([]byte(nil), s.seed...)
-	k.info = append([]byte(nil), s.info...)
-	if s.prev != nil {
-		k.prev = append([]byte(nil), s.prev...)
-	} else {
-		k.prev = nil
+	k.seed = cloneOrEmpty(s.seed)
+	k.info = cloneOrEmpty(s.info)
+	k.prev = cloneOrEmpty(s.prev)
+	k.pending = cloneOrEmpty(s.pending)
+}
+
+// cloneOrEmpty copies a keystream field, returning the nil that means
+// "carries no value" for both the nil and empty inputs, so Restore can never
+// demote the receiving stream's seed from nil to an empty non-nil slice (the
+// zero-value guard would then fire on a stream that is not a zero value).
+func cloneOrEmpty(src []byte) []byte {
+	if len(src) == 0 {
+		return nil
 	}
-	if s.pending != nil {
-		k.pending = append([]byte(nil), s.pending...)
-	} else {
-		k.pending = nil
-	}
+	return append([]byte(nil), src...)
 }
 
 // expand is the shared implementation. info is optional domain separation.

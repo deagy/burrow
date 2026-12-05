@@ -110,3 +110,88 @@ func TestSnapshotCounterRestored(t *testing.T) {
 		t.Fatalf("restored stream diverged from the pristine stream (%d bytes)", len(want))
 	}
 }
+
+// TestSnapshotReleaseErasesCapturedState pins that Release consumes a
+// snapshot: every secret-bearing field it captured (seed, info, chaining
+// state, pending pad block) is erased IN PLACE — observed through the slice
+// headers the snapshot captured them under — and dropped, so a spent
+// snapshot's keystream bytes do not outlive the staging attempt that created
+// it. The release is nil-safe and idempotent, and a Restore from a released
+// snapshot lands the stream on the zero position rather than a half-restored
+// one.
+func TestSnapshotReleaseErasesCapturedState(t *testing.T) {
+	seed := []byte("release-erasure-pin")
+	info := []byte("direction")
+	ks, err := NewKeystreamWithInfo(seed, info)
+	if err != nil {
+		t.Fatalf("NewKeystreamWithInfo: %v", err)
+	}
+	if _, err := ks.Next(BlockSize + 1); err != nil {
+		t.Fatalf("Next: %v", err)
+	}
+	snap := ks.Snapshot()
+	// Aliases into the snapshot's OWN captured buffers, plus private copies
+	// proving those bytes were live at capture time.
+	aliasSeed, aliasInfo, aliasPrev, aliasPending := snap.seed, snap.info, snap.prev, snap.pending
+	live := map[string][]byte{}
+	for name, b := range map[string][]byte{"seed": aliasSeed, "info": aliasInfo, "prev": aliasPrev, "pending": aliasPending} {
+		if len(b) == 0 {
+			t.Fatalf("snapshot field %s empty at capture", name)
+		}
+		live[name] = append([]byte(nil), b...)
+		if allZeroBytes(b) {
+			t.Fatalf("snapshot field %s zero at capture", name)
+		}
+	}
+	snap.Release()
+	for name, alias := range map[string][]byte{"seed": aliasSeed, "info": aliasInfo, "prev": aliasPrev, "pending": aliasPending} {
+		if !allZeroBytes(alias) {
+			t.Errorf("Release left snapshot field %s live through its own header", name)
+		}
+		if allZeroBytes(live[name]) {
+			t.Errorf("private copy of %s changed — the erase was not in place on the snapshot's buffers", name)
+		}
+	}
+	if snap.seed != nil || snap.info != nil || snap.prev != nil || snap.pending != nil || snap.counter != 0 {
+		t.Error("Release dropped some snapshot field but not all")
+	}
+	// Idempotent and nil-safe.
+	snap.Release()
+	var nilStream *Keystream
+	nilStream.Release()
+	// Restoring from a released snapshot is an honest no-op: it cannot
+	// fabricate a position it no longer describes, and it must not rewrite
+	// the live stream into a state it never held. The stream must keep
+	// counting exactly where it stood.
+	if _, err := ks.Next(8); err != nil {
+		t.Fatalf("Next: %v", err)
+	}
+	ks.Restore(snap)
+	after, err := ks.Next(8)
+	if err != nil {
+		t.Fatalf("live stream unusable after restoring a released snapshot: %v", err)
+	}
+	ref, err := NewKeystreamWithInfo(seed, info)
+	if err != nil {
+		t.Fatalf("reference NewKeystreamWithInfo: %v", err)
+	}
+	if _, err := ref.Next(41); err != nil {
+		t.Fatalf("reference Next: %v", err)
+	}
+	want, err := ref.Next(8)
+	if err != nil {
+		t.Fatalf("reference Next: %v", err)
+	}
+	if !bytes.Equal(after, want) {
+		t.Error("Restore of a released snapshot moved the live stream's position")
+	}
+}
+
+func allZeroBytes(b []byte) bool {
+	for _, v := range b {
+		if v != 0 {
+			return false
+		}
+	}
+	return true
+}

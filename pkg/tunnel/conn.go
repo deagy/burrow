@@ -1273,6 +1273,14 @@ func (c *Conn) Write(p []byte) (int, error) {
 			padSnap = stager.padSnapshot()
 		}
 	}
+	// The snapshot is staging state: once this write attempt is over —
+	// committed, rolled back, or abandoned on a seal error — nothing reads
+	// the captured pad position again, so its copies of the stream's seed,
+	// chaining state, and pending pad block must not outlive the attempt in
+	// heap memory. Release is nil-safe and idempotent, and the rollback path
+	// releases first: Restore copies OUT of the snapshot, so erasing it
+	// after the restore costs nothing.
+	defer padSnap.Release()
 	ct, commit, err := sealFrame(c, c.sendCipher, p, hdr[:])
 	if err != nil {
 		return 0, err

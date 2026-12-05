@@ -84,14 +84,12 @@ func (c *Conn) Handshake() error {
 
 	if c.isClient {
 		v3 := !legacy
-		key, err := c.handshakeKeyVersion(v3)
-		if err != nil {
-			return err
-		}
-		if v3 {
-			return c.handshakeClientV3(key)
-		}
-		return c.handshakeClientV2(key)
+		return c.withHandshakeKey(v3, func(key []byte) error {
+			if v3 {
+				return c.handshakeClientV3(key)
+			}
+			return c.handshakeClientV2(key)
+		})
 	}
 
 	// The server learns the version from the first byte BEFORE deriving any
@@ -102,28 +100,39 @@ func (c *Conn) Handshake() error {
 		return fmt.Errorf("%w: %v", ErrHandshake, err)
 	}
 	if first[0] == handshakeVersionV3 {
-		key, err := c.handshakeKeyVersion(true)
-		if err != nil {
-			return err
-		}
-		return c.handshakeServerV3(key)
+		return c.withHandshakeKey(true, func(key []byte) error {
+			return c.handshakeServerV3(key)
+		})
 	}
-	key, err := c.handshakeKeyVersion(false)
+	return c.withHandshakeKey(false, func(key []byte) error {
+		if !legacy {
+			return c.serverHandshakeVersionRefusal(key, first[0])
+		}
+		// Legacy v2 hello (the operator enabled the migration switch): the
+		// byte already consumed is the first byte of the fixed-width name
+		// field. Complete the field and run the unchanged v2 server flow.
+		var nameBuf [nameField]byte
+		nameBuf[0] = first[0]
+		if _, err := io.ReadFull(c.rw, nameBuf[1:]); err != nil {
+			return c.serverHandshakeFailure(key, err)
+		}
+		return c.handshakeServerV2(key, string(bytes.TrimRight(nameBuf[:], "\x00")))
+	})
+}
+
+// withHandshakeKey owns the key-confirmation key's lifetime for one
+// confirmation exchange: it derives the version's key, runs the flow with it,
+// and erases the derived buffer in place when the flow returns — the session
+// seed lives on, but the HMAC key derived from it (under the v2 or v3 label)
+// has no life after its exchange. run must not retain key past its return:
+// every flow here consumes the key synchronously.
+func (c *Conn) withHandshakeKey(v3 bool, run func(key []byte) error) error {
+	key, err := c.handshakeKeyVersion(v3)
 	if err != nil {
 		return err
 	}
-	if !legacy {
-		return c.serverHandshakeVersionRefusal(key, first[0])
-	}
-	// Legacy v2 hello (the operator enabled the migration switch): the byte
-	// already consumed is the first byte of the fixed-width name field.
-	// Complete the field and run the unchanged v2 server flow.
-	var nameBuf [nameField]byte
-	nameBuf[0] = first[0]
-	if _, err := io.ReadFull(c.rw, nameBuf[1:]); err != nil {
-		return c.serverHandshakeFailure(key, err)
-	}
-	return c.handshakeServerV2(key, string(bytes.TrimRight(nameBuf[:], "\x00")))
+	defer zeroize(key)
+	return run(key)
 }
 
 // handshakeClientV2 runs the pre-v3 client key-confirmation exchange: send
