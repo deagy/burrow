@@ -7,7 +7,8 @@
 # Job list (every vault-side gate the mirror can enforce, executed here):
 #   test        gofmt + go vet + citation grep + wire-freeze + staticcheck +
 #               golangci-lint + cross-build matrix + race suite + the
-#               reconnect/gap/admission -count=2 lane + make fips + fuzz
+#               reconnect/gap/admission + seedlayer -count=2 lanes + make
+#               fips + fuzz
 #               (the unrooted subset: the root-gated tests skip here, with the
 #               reason logged)
 #   root-axis   the rooted packages (`cmd/burrow`, `internal/iface`, `pkg/tun`,
@@ -278,6 +279,29 @@ jobs:
           for t in TestDuplicateReconnectChargesAndRetries TestEvidenceFailurePostRecordTruncatedRetries TestGapRepinReplacesMissingAndStaleException TestGapRepinNoOpWhenKernelHolds TestGapGuardBareHostArgument TestGapDialAddrLastKnownGood TestRootGapRepinAfterRouteFlush; do
             if ! grep -Eq "^=== RUN[[:space:]]+$t([[:space:]]|$)" <<<"$out"; then
               echo "reconnect/gap/admission guard: $t did not run (pattern mismatch or renamed suite)" >&2
+              exit 1
+            fi
+          done
+
+      - name: seedlayer suites (-count=2)
+        # Local law: pkg/seedlayer runs -count=2 (the repeat that caught the
+        # process-wide QKD key-id session surviving between passes). The whole
+        # package runs first — seedlayer is fast, and the whole-suite repeat
+        # is what makes the idempotence claim — then the four suites that were
+        # red on the second pass before the fix run again behind the
+        # exact-token guard style of the end-shape step: a renamed suite
+        # cannot vacuously pass.
+        run: |
+          set -euo pipefail
+          go test -race -count=2 -timeout 900s ./pkg/seedlayer/
+          # Anchor the pattern to full test names so a renamed suite cannot
+          # match and vacuously pass.
+          run_pattern='^(TestQKDSeedMock|TestQKDRequestMock|TestQKDRequestShortMaterial|TestRecordNoSeed)$'
+          out="$(go test -race -count=2 -v -timeout 900s -run "$run_pattern" ./pkg/seedlayer/ 2>&1)" || { echo "$out"; exit 1; }
+          echo "$out"
+          for t in TestQKDSeedMock TestQKDRequestMock TestQKDRequestShortMaterial TestRecordNoSeed; do
+            if ! grep -Eq "^=== RUN[[:space:]]+$t([[:space:]]|$)" <<<"$out"; then
+              echo "seedlayer guard: $t did not run (pattern mismatch or renamed suite)" >&2
               exit 1
             fi
           done
