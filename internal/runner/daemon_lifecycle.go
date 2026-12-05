@@ -684,12 +684,12 @@ func (r *DaemonRunner) drain(timeout time.Duration) {
 // (a v2 connection still blocked in auth) is closed directly.
 func (r *DaemonRunner) forceCloseAll() {
 	r.mu.Lock()
-	Conns := make([]io.Closer, 0, len(r.Conns))
+	conns := make([]io.Closer, 0, len(r.Conns))
 	for _, c := range r.Conns {
-		Conns = append(Conns, c)
+		conns = append(conns, c)
 	}
 	r.mu.Unlock()
-	for _, c := range Conns {
+	for _, c := range conns {
 		if tc, ok := c.(*tunnel.Conn); ok {
 			_ = tc.CloseTransport()
 		} else {

@@ -294,8 +294,8 @@ func (r *DaemonRunner) StartStatusSocket(meta StatusMeta) (func(), error) {
 	if r.StatusSocket == "" {
 		return func() {}, nil
 	}
-	Ctx, cancel := context.WithCancel(context.Background())
-	shutdown, err := ServeStatusSocket(Ctx, r.StatusSocket, func() StatusSnapshot {
+	ctx, cancel := context.WithCancel(context.Background())
+	shutdown, err := ServeStatusSocket(ctx, r.StatusSocket, func() StatusSnapshot {
 		return r.BuildStatusSnapshot(meta)
 	}, r.Logf)
 	if err != nil {
@@ -320,7 +320,7 @@ var ErrStatusSocketNotSocket = errors.New("status socket path exists and is not 
 // existing path is probed by dialing (a live listener means another daemon owns
 // the socket and startup fails; a stale socket file is removed; any other
 // existing object is refused rather than deleted), and the bound socket is
-// chmod'ed to 0600. On Ctx cancellation, or when the returned shutdown function
+// chmod'ed to 0600. On ctx cancellation, or when the returned shutdown function
 // runs, the listener is closed and the file removed.
 //
 // Ownership: every removal of the path is ownership-aware and

@@ -123,17 +123,17 @@ func ServeDaemonAuth(ctx context.Context, addr string, pool []string, policy, ne
 	// Load the server identity seed before anything binds: a missing or
 	// malformed key is a startup failure, never a half-bound listener. The
 	// fingerprint is identity, not secret, so it is logged once here.
-	var ServerKeySeed, serverPub []byte
+	var serverKeySeed, serverPub []byte
 	seedBytes, ok := auditedSeed[serverKeyFile]
 	if ok {
 		var err error
-		ServerKeySeed, serverPub, err = LoadServerKeySeedBytes(serverKeyFile, seedBytes)
+		serverKeySeed, serverPub, err = LoadServerKeySeedBytes(serverKeyFile, seedBytes)
 		if err != nil {
 			return err
 		}
 	} else {
 		var err error
-		ServerKeySeed, serverPub, err = LoadServerKeySeed(serverKeyFile)
+		serverKeySeed, serverPub, err = LoadServerKeySeed(serverKeyFile)
 		if err != nil {
 			return err
 		}
@@ -155,7 +155,7 @@ func ServeDaemonAuth(ctx context.Context, addr string, pool []string, policy, ne
 		}
 	}
 
-	runner := &DaemonRunner{
+	r := &DaemonRunner{
 		Registry:      daemon.NewRegistry(maxClients),
 		MaxClients:    maxClients,
 		Conns:         make(map[string]io.Closer),
@@ -165,7 +165,7 @@ func ServeDaemonAuth(ctx context.Context, addr string, pool []string, policy, ne
 		ReadTimeout:   readTimeout,
 		WriteTimeout:  writeTimeout,
 		KeyRing:       NewKeyRingHolder(keyRing, clientKeyFile, ringSHA),
-		ServerKeySeed: ServerKeySeed,
+		ServerKeySeed: serverKeySeed,
 		AuthTimeout:   authTimeout,
 		Admission:     NewHandshakeAdmission(maxClients),
 		StdioMulti:    stdioMulti,
@@ -203,7 +203,7 @@ func ServeDaemonAuth(ctx context.Context, addr string, pool []string, policy, ne
 		}
 		// The same gate every daemon path and every key-ring reload runs: every
 		// pinned assignment must be deliverable before the device opens.
-		if err := runner.CheckAssignments(keyRing); err != nil {
+		if err := r.CheckAssignments(keyRing); err != nil {
 			return err
 		}
 		// Steps 2-4: open the device, run --up-cmd, build the packet server.
@@ -212,19 +212,19 @@ func ServeDaemonAuth(ctx context.Context, addr string, pool []string, policy, ne
 			return err
 		}
 		if tf.UpCmd != "" {
-			if err := RunHook(runner.Log, "up", tf.UpCmd, dev.Name()); err != nil {
+			if err := RunHook(r.Log, "up", tf.UpCmd, dev.Name()); err != nil {
 				if cerr := dev.Close(); cerr != nil { // log, never drop
-					runner.Logf("tun close: err=%v\n", cerr)
+					r.Logf("tun close: err=%v\n", cerr)
 				}
 				return err
 			}
 		}
-		pw = NewPlaneWatch(cancel, runner.Logf)
-		runner.PacketSrv = packet.NewServer(dev, packet.ServerOptions{
+		pw = NewPlaneWatch(cancel, r.Logf)
+		r.PacketSrv = packet.NewServer(dev, packet.ServerOptions{
 			QueueSize:    tf.Queue,
 			OnPlaneDeath: pw.OnPlaneDeath,
 			OnSpoofed: func(clientID, src, assigned string) {
-				runner.Logf("spoofed source dropped: client=%s src=%s assigned=%s\n", clientID, src, assigned)
+				r.Logf("spoofed source dropped: client=%s src=%s assigned=%s\n", clientID, src, assigned)
 			},
 			ClientToClient: clientToClient,
 		})
@@ -233,10 +233,10 @@ func ServeDaemonAuth(ctx context.Context, addr string, pool []string, policy, ne
 		// never blocks shutdown.
 		defer func() {
 			if tf.DownCmd != "" {
-				_ = RunHook(runner.Log, "down", tf.DownCmd, dev.Name())
+				_ = RunHook(r.Log, "down", tf.DownCmd, dev.Name())
 			}
-			if cerr := runner.PacketSrv.Close(); cerr != nil { // the plane's close errors surface here
-				runner.Logf("packet server close: err=%v\n", cerr)
+			if cerr := r.PacketSrv.Close(); cerr != nil { // the plane's close errors surface here
+				r.Logf("packet server close: err=%v\n", cerr)
 			}
 		}()
 	}
@@ -250,7 +250,7 @@ func ServeDaemonAuth(ctx context.Context, addr string, pool []string, policy, ne
 	// keeps the running ring on any failure, stops when ctx is cancelled),
 	// emits the idle-timeout startup warning, and binds the status socket
 	// before the listener serves (CLI contract).
-	statusShutdown, err := StartDaemonServices(ctx, runner, lf, StatusMeta{
+	statusShutdown, err := StartDaemonServices(ctx, r, lf, StatusMeta{
 		Listening:   listening,
 		Fingerprint: serverKeyFingerprint,
 		MaxClients:  maxClients,
@@ -266,21 +266,21 @@ func ServeDaemonAuth(ctx context.Context, addr string, pool []string, policy, ne
 	serve := func() error {
 		banner := func(_ string) {
 			if len(pool) > 0 {
-				runner.Logf("daemon serving pool %s [tcp] policy=%s max_clients=%d handshake=v2%s\n",
+				r.Logf("daemon serving pool %s [tcp] policy=%s max_clients=%d handshake=v2%s\n",
 					strings.Join(pool, ","), policy, maxClients, BuildStampSuffix())
 			} else {
-				runner.Logf("daemon serving on %s [%s] policy=%s max_clients=%d handshake=v2%s\n",
+				r.Logf("daemon serving on %s [%s] policy=%s max_clients=%d handshake=v2%s\n",
 					addr, netName, policy, maxClients, BuildStampSuffix())
 			}
 		}
 		if len(pool) > 0 {
-			return tunnel.ServeRawPoolContext(ctx, "tcp", pool, runner.HandlerAuth, banner)
+			return tunnel.ServeRawPoolContext(ctx, "tcp", pool, r.HandlerAuth, banner)
 		}
-		return tunnel.ServeRawContext(ctx, netName, addr, runner.HandlerAuth, banner)
+		return tunnel.ServeRawContext(ctx, netName, addr, r.HandlerAuth, banner)
 	}
 	// pw.err is the terminal-cause hook, so a dead server plane
 	// still returns its cause after the orderly-looking drain.
-	return RunDaemonLifecycle(ctx, runner, shutdownTimeout, serve, pw.Err)
+	return RunDaemonLifecycle(ctx, r, shutdownTimeout, serve, pw.Err)
 }
 
 // reasonHelloDeadline is the per-connection refusal reason logged when the

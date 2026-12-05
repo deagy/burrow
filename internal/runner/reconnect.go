@@ -181,8 +181,8 @@ type ReconnectPolicy struct {
 
 // newReconnectPolicy builds the engine for a budget of n (0 = disabled)
 // writing its lines to log.
-func NewReconnectPolicy(n int, Log io.Writer) *ReconnectPolicy {
-	return &ReconnectPolicy{budget: n, Log: Log, jitter: cryptoJitter, now: time.Now}
+func NewReconnectPolicy(n int, log io.Writer) *ReconnectPolicy {
+	return &ReconnectPolicy{budget: n, Log: log, jitter: cryptoJitter, now: time.Now}
 }
 
 // withJitter replaces the jitter drawer (test seam) and returns the policy.

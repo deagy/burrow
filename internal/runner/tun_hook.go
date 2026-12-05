@@ -156,9 +156,9 @@ func RunHook(logw io.Writer, hook, cmd, tunName string) error {
 }
 
 func runHookTimeout(logw io.Writer, hook, cmd, tunName string, timeout time.Duration) error {
-	Ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	c := exec.CommandContext(Ctx, "/bin/sh", "-c", cmd)
+	c := exec.CommandContext(ctx, "/bin/sh", "-c", cmd)
 	c.Env = append(os.Environ(), "BURROW_TUN_NAME="+tunName)
 	// Hook output goes to the daemon's writer (the locked writer in the daemon
 	// path), never raw os.Stderr, so it cannot interleave with other log lines
@@ -189,7 +189,7 @@ func runHookTimeout(logw io.Writer, hook, cmd, tunName string, timeout time.Dura
 	}
 	_, _ = fmt.Fprintf(logw, "hook=%s tun=%s exit=%d duration=%s\n", hook, tunName, code, time.Since(start).Round(time.Millisecond))
 	if err != nil {
-		if Ctx.Err() != nil {
+		if ctx.Err() != nil {
 			return fmt.Errorf("%s hook timed out after %s", hook, timeout)
 		}
 		return fmt.Errorf("%s hook failed: %w", hook, err)

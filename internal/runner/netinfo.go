@@ -193,11 +193,11 @@ func DecodeNetinfo(r io.Reader) (NetinfoRecord, error) {
 // advertising 1420). The daemon's packet-mode startup pre-binds the same
 // bound; this guard makes the record itself the last line of defence for
 // every caller, including the conf path.
-func WriteNetinfoRecord(c *tunnel.Conn, ip, ip6 netip.Addr, Prefix, Prefix6, Mtu int) error {
-	if Mtu < 1 || Mtu > 65535 {
-		return fmt.Errorf("%w: %d", errNetinfoMTU, Mtu)
+func WriteNetinfoRecord(c *tunnel.Conn, ip, ip6 netip.Addr, prefix, prefix6, mtu int) error {
+	if mtu < 1 || mtu > 65535 {
+		return fmt.Errorf("%w: %d", errNetinfoMTU, mtu)
 	}
-	rec := NetinfoRecord{Version: netinfoVersion, TunIP: ip, Tun6: ip6, Prefix: Prefix, Prefix6: Prefix6, Mtu: Mtu, Reserved: 0}
+	rec := NetinfoRecord{Version: netinfoVersion, TunIP: ip, Tun6: ip6, Prefix: prefix, Prefix6: prefix6, Mtu: mtu, Reserved: 0}
 	_, err := c.Write(encodeNetinfo(rec))
 	return err
 }
