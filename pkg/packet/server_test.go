@@ -339,13 +339,13 @@ func TestServerDemux(t *testing.T) {
 }
 
 // TestServerClientToClient pins the ruling-D1 bridge switch: with the switch
-// off (the default), a peer-addressed packet is dropped on the sending
-// session's Dropped counter and the destination receives nothing; with it on,
-// the packet is forwarded straight into the destination's queue. Distinct
-// witnesses in both directions: the off-case is a queue-silence + drop-counter
-// pair, the on-case is an exact-frame delivery.
+// off (the default), an alice->bob packet is written to the server TUN like
+// any other routed packet (host netfilter/routing decides) — bob's session
+// queue stays silent; with it on (the opt-in), the packet is pushed straight
+// into bob's queue with nothing written to the TUN. Two distinct witnesses,
+// one per case, and the same frame in both.
 func TestServerClientToClient(t *testing.T) {
-	t.Run("off (default) drops on the sender, peer receives nothing", func(t *testing.T) {
+	t.Run("off (default) writes the packet to the TUN, bob's queue stays silent", func(t *testing.T) {
 		f := newFakeTUN()
 		srv := NewServer(f, ServerOptions{}) // ClientToClient defaults to false
 		defer func() { _ = srv.Close() }()
@@ -355,18 +355,25 @@ func TestServerClientToClient(t *testing.T) {
 		as, _ := srv.Register("alice", mustIP("10.0.0.2"), netip.Addr{}, aSrv)
 		bs, _ := srv.Register("bob", mustIP("10.0.0.3"), netip.Addr{}, bSrv)
 
-		// alice -> bob (peer-addressed). Off: no delivery to bob.
+		// alice -> bob (peer-addressed). Off: no delivery to bob, the packet
+		// rides the TUN instead.
 		writeClient(t, aCli, mkPktSrc(mustIP("10.0.0.2"), mustIP("10.0.0.3")))
-		poll(t, func() bool { return int(as.Stats().Dropped) == 1 })
-		if int(bs.Stats().Sent) != 0 {
-			t.Errorf("bob sent %d packets with the switch off, want 0", bs.Stats().Sent)
+		got := f.readPacket(t)
+		if !bytes.Equal(mkPktSrc(mustIP("10.0.0.2"), mustIP("10.0.0.3")), got) {
+			t.Fatalf("TUN did not receive alice's peer-addressed packet: %v", got)
 		}
-		if int(bs.Stats().Recv) != 0 { // bob's downlink queue got nothing
-			t.Errorf("bob recv %d packets with the switch off, want 0", bs.Stats().Recv)
+		poll(t, func() bool { return int(as.Stats().Recv) == 1 })
+		// Bob's queue never took the packet: no Sent, Recv, or Dropped, and
+		// the sending session kept zero Dropped (the TUN write succeeded).
+		if s := bs.Stats(); s.Sent != 0 || s.Recv != 0 || s.Dropped != 0 {
+			t.Errorf("bob's counters = %+v with the switch off, want all zero", s)
+		}
+		if s := as.Stats(); s.Dropped != 0 {
+			t.Errorf("alice's Dropped = %d with the switch off, want 0", s.Dropped)
 		}
 	})
 
-	t.Run("on forwards the exact frame to the peer", func(t *testing.T) {
+	t.Run("on (opt-in) forwards the frame to bob's queue, TUN stays silent", func(t *testing.T) {
 		f := newFakeTUN()
 		srv := NewServer(f, ServerOptions{ClientToClient: true})
 		defer func() { _ = srv.Close() }()
@@ -384,6 +391,11 @@ func TestServerClientToClient(t *testing.T) {
 		}
 		poll(t, func() bool { return int(bs.Stats().Sent) == 1 })
 		poll(t, func() bool { return int(as.Stats().Recv) == 1 })
+		select {
+		case pkt := <-f.toOS:
+			t.Errorf("TUN sink saw %v with the switch on, want silence", pkt)
+		default:
+		}
 	})
 }
 

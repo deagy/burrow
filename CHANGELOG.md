@@ -14,12 +14,11 @@ it; there are no known deployed peers to migrate.
 
 - **Client-to-client bridge flag, default off.** `--client-to-client` (flag
   path) and `[Daemon] client_to_client` (conf path) gate the client-to-client
-  bridge, per ruling D1: off (the default), a peer-addressed packet is dropped
-  on the sending session's `dropped` counter instead of being forwarded — no
-  wire change, so a client cannot reach another client without the operator
-  opting in. The flag is refused without `--daemon`; the conf key is a
-  `[Daemon]`-only key, refused on a client conf, and flag/conf must be equal
-  when both are present.
+  bridge, per ruling D1: off (the default), a peer-addressed packet is written
+  to the server TUN like any other routed packet, so host netfilter/routing
+  decides — no queue push, no wire change. The flag is refused without
+  `--daemon`; the conf key is a `[Daemon]`-only key, refused on a client conf,
+  and flag/conf must be equal when both are present.
 
 ### Phase AA
 

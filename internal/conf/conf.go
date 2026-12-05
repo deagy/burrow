@@ -101,7 +101,8 @@ type Daemon struct {
 	// refuses it rather than accepting an inert flag.
 	StatusSocket string
 	// ClientToClient, when true, forwards peer-addressed packets straight to
-	// the destination client's queue instead of dropping them. It is a
+	// the destination client's queue instead of writing them to the server
+	// TUN (the off path, so netfilter/routing decides). It is a
 	// server-side knob (the daemon serves many clients; a one-shot serve has
 	// no second peer to reach), so the flag is refused without --daemon and
 	// the conf key is a [Daemon]-only key. Default false per ruling D1.

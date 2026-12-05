@@ -64,7 +64,7 @@ changes nothing.`,
 	}
 	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "print the resolved command sequence without opening a device or running any command")
 	cmd.Flags().IntVar(&reconnect, "reconnect", 0, "after a failure end, establish up to N fresh sessions with 1s..30s jittered backoff; 0 ends the process on the first failure (client conf)")
-	cmd.Flags().BoolVar(&clientToClient, "client-to-client", false, "forward client-to-client packets straight to the peer's queue instead of dropping them ([Daemon] conf)")
+	cmd.Flags().BoolVar(&clientToClient, "client-to-client", false, "forward client-to-client packets straight to the peer's queue instead of writing them to the server TUN ([Daemon] conf)")
 	return cmd
 }
 

@@ -347,7 +347,7 @@ connection to it receives one JSON status document and EOF. It requires --daemon
 	fl.IntVar(&df.MaxClients, "max-clients", 64, "maximum concurrent sessions in daemon mode (0 = unlimited)")
 	fl.DurationVar(&df.ShutdownTimeout, "shutdown-timeout", 10*time.Second, "how long the daemon waits for the active sessions to drain before it force-closes them")
 	fl.StringVar(&df.StatusSocket, "status-socket", "", "path of the Unix control socket that answers burrow status (requires --daemon)")
-	fl.BoolVar(&df.ClientToClient, "client-to-client", false, "forward client-to-client packets straight to the peer's queue instead of dropping them (requires --daemon)")
+	fl.BoolVar(&df.ClientToClient, "client-to-client", false, "forward client-to-client packets straight to the peer's queue instead of writing them to the server TUN (requires --daemon)")
 	fl.StringVar(&af.ClientKeyFile, "client-key-file", "", "path to clients.json key ring (required with --daemon)")
 	fl.StringVar(&af.ServerKeyFile, "server-key-file", "", "path to the 32-byte Ed25519 server identity seed for --daemon (required)")
 	fl.StringVar(&tf.Name, "tun", "", "enable the packet plane on a TUN device with this name (--daemon)")

@@ -61,11 +61,12 @@ type ServerOptions struct {
 	// happens regardless. It runs on the session's read pump, so the same
 	// no-teardown-from-callback rule applies.
 	OnSpoofed func(clientID, src, assigned string)
-	// ClientToClient, when true, forwards peer-addressed packets straight
-	// into the destination client's bounded queue — today's direct bridge.
-	// When false (the default, per ruling D1), a client-to-client packet is
-	// dropped and counted on the sending session's Dropped instead, so a
-	// peer cannot reach another peer without the operator opting in.
+	// ClientToClient, when true (the default is false, per ruling D1),
+	// forwards peer-addressed packets straight into the destination client's
+	// bounded queue. When false, a peer-addressed packet is written to the
+	// server TUN like any other routed packet — host netfilter/routing then
+	// decides; no queue push, and the sending session's Dropped is untouched
+	// while the write succeeds.
 	ClientToClient bool
 }
 
@@ -263,8 +264,8 @@ type Server struct {
 	tunSent    atomic.Int64
 	tunDropped atomic.Int64
 	// clientToClient is the D1 bridge switch (default off): when false, a
-	// peer-addressed packet is dropped on the sending session instead of
-	// being pushed to the peer's queue.
+	// peer-addressed packet is written to the TUN like any other routed
+	// packet, not pushed to the peer's queue.
 	clientToClient bool
 }
 
@@ -873,15 +874,7 @@ func (c *client) route(s *Server, pkt []byte) (keepGoing bool) {
 		}
 		return true
 	}
-	if other != nil && other != c {
-		if !s.clientToClient {
-			// Ruling D1: with the switch off (the default), a client-to-client
-			// packet is dropped on the sending session's Dropped counter — the
-			// peer cannot reach the peer without the operator opting in. The
-			// same is true for v6.
-			c.dropped.Add(1)
-			return true
-		}
+	if other != nil && other != c && s.clientToClient {
 		// Forward through the destination's bounded queue,
 		// exactly like the TUN path, instead of writing into its stream from
 		// inside this pump. A direct WritePacket takes the peer's stream
@@ -895,10 +888,12 @@ func (c *client) route(s *Server, pkt []byte) (keepGoing bool) {
 		s.push(other, pkt)
 		return true
 	}
-	// Own address or unroutable (either family): uplink to the TUN — but
-	// only while this session still owns its claim. A session detached and
-	// superseded by a newer generation must not keep injecting packets
-	// that carry the new generation's address onto the host network.
+	// Own address, unroutable, or — with the switch off (the D1 default) —
+	// a peer-addressed packet: uplink to the TUN like any other routed
+	// packet, where host netfilter/routing decides. Only while this
+	// session still owns its claim. A session detached and superseded by a
+	// newer generation must not keep injecting packets that carry the new
+	// generation's address onto the host network.
 	if !s.owns(c) {
 		c.dropped.Add(1)
 		return true

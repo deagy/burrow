@@ -84,10 +84,10 @@ new default behavior:
 
 `--client-to-client` (flag path) and `[Daemon] client_to_client` (conf path) are
 new and additive — nothing breaks. Default is off (ruling D1): a client-to-client
-packet is dropped on the sending session's `dropped` counter, so a peer cannot
-reach another peer without the operator opting in. When the switch is on, the
-packet is forwarded straight into the destination client's bounded queue, the
-same path a TUN-routed packet takes.
+packet is written to the server TUN like any other routed packet, so host
+netfilter/routing decides — the peer is never reached without the operator
+opting in. When the switch is on, the packet is forwarded straight into the
+destination client's bounded queue, the same path a TUN-routed packet takes.
 
 - The switch is refused without `--daemon` on the flag path — the bridge only
   reaches a second peer, which only a daemon serves — and the conf key is a
@@ -96,5 +96,6 @@ same path a TUN-routed packet takes.
   before anything starts; an unset flag leaves the conf's own value.
 - An out-of-set value (`client_to_client = maybe`) refuses at conf load; an
   explicit `true`/`false` loads.
-- Drops with the switch off are counted per session and end no session, same
-  accounting as any other drop.
+- The off path carries the same accounting as any other routed packet: a
+  failed TUN write increments the sending session's `dropped`; a successful
+  write is not counted at all and ends no session.
