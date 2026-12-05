@@ -955,6 +955,35 @@ func TestAfterSessionSignalWithErrorEmitsOneLine(t *testing.T) {
 	}
 }
 
+// TestSignalDuringBackoffExitsZeroWithoutAnotherAttempt pins the loop's
+// signal-during-backoff row: when the operator's stop lands while the loop is
+// waiting out a reconnect delay, the process exits 0 and no further attempt is
+// charged — the interrupted wait neither consumes budget nor schedules another
+// session. The context is cancelled before the wait is entered, which is the
+// shape a signal produces mid-backoff; the wait then returns immediately and
+// deterministically, with no timing dependence on the jittered delay.
+//
+// Mutation: return the attempt error (exit 1) on the interrupted wait, or
+// record the scheduled attempt before the wait returns, and this test reddens.
+func TestSignalDuringBackoffExitsZeroWithoutAnotherAttempt(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel() // the stop signal arrives during the backoff wait
+	loop := NewReconnectLoop(ctx, NewReconnectPolicy(3, io.Discard), "alice", io.Discard)
+	err, retry := loop.AfterSession(SessionOutcome{
+		Err:   errors.New("dial tcp 127.0.0.1:7: connect: connection refused"),
+		Stage: StageDial,
+	})
+	if err != nil {
+		t.Errorf("signal during backoff: err = %v, want nil (exit 0)", err)
+	}
+	if retry {
+		t.Error("signal during backoff: retry = true, want no further attempt")
+	}
+	if loop.attempt != 0 {
+		t.Errorf("signal during backoff charged attempt %d, want 0 (nothing scheduled)", loop.attempt)
+	}
+}
+
 // TestStdoutSentinelIsTerminalRow pins the terminal stdout row: a sentinel-wrapped
 // stdout write failure is the only shape that ends the budget, and a raw transport
 // EPIPE (a genuine transport write failure, never wrapped) classifies on its own
