@@ -10,8 +10,11 @@
 #               reconnect/gap/admission -count=2 lane + make fips + fuzz
 #               (the unrooted subset: the root-gated tests skip here, with the
 #               reason logged)
-#   root-axis   the rooted trio (`cmd/burrow`, `pkg/tun`, `pkg/packet` under
-#               sudo) with BURROW_REQUIRE_ROOT=1, so the root axis FAILS when it
+#   root-axis   the rooted packages (`cmd/burrow`, `internal/iface`, `pkg/tun`,
+#               `pkg/packet` under sudo; iface joined when the gap-repin root
+#               scenario moved there with the December decomposition — without
+#               it that test would run its root path nowhere in CI) with
+#               BURROW_REQUIRE_ROOT=1, so the root axis FAILS when it
 #               did not run instead of skipping green: non-execution must be
 #               red.
 # Honest exceptions (vault-side, not mirror-enforced): `make traceability`
@@ -260,14 +263,17 @@ jobs:
       - name: reconnect/gap/admission suites (-count=2)
         # Local law: the reconnect/gap-redial/admission suites run -count=2
         # (the repeat that found AA's only real race), never once per package.
-        # Bounded to ./cmd/burrow/ with the exact-token guard style
-        # of the end-shape step: a renamed suite cannot vacuously pass.
+        # Exact-token guard style of the end-shape step: a renamed suite
+        # cannot vacuously pass. The gap-repin suites moved to the iface
+        # engine package with the December decomposition; the mirror caught
+        # this step still pinned to the old home, so the pattern now spans
+        # both packages the guarded names live in.
         run: |
           set -euo pipefail
           # Anchor the pattern to full test names so a renamed suite cannot
           # match and vacuously pass.
           run_pattern='^(TestDuplicateReconnectChargesAndRetries|TestEvidenceFailurePostRecordTruncatedRetries|TestGapRepinReplacesMissingAndStaleException|TestGapRepinNoOpWhenKernelHolds|TestGapGuardBareHostArgument|TestGapDialAddrLastKnownGood|TestRootGapRepinAfterRouteFlush)$'
-          out="$(go test -race -count=2 -v -timeout 900s -run "$run_pattern" ./cmd/burrow/ 2>&1)" || { echo "$out"; exit 1; }
+          out="$(go test -race -count=2 -v -timeout 900s -run "$run_pattern" ./cmd/burrow/ ./internal/iface/ 2>&1)" || { echo "$out"; exit 1; }
           echo "$out"
           for t in TestDuplicateReconnectChargesAndRetries TestEvidenceFailurePostRecordTruncatedRetries TestGapRepinReplacesMissingAndStaleException TestGapRepinNoOpWhenKernelHolds TestGapGuardBareHostArgument TestGapDialAddrLastKnownGood TestRootGapRepinAfterRouteFlush; do
             if ! grep -Eq "^=== RUN[[:space:]]+$t([[:space:]]|$)" <<<"$out"; then
@@ -295,7 +301,10 @@ jobs:
           # Anchor the pattern to full test names so a renamed suite (even to a
           # superset of the pattern) cannot match and vacuously pass.
           run_pattern='^(TestClientSessionEndClasses|TestSessionEndClassificationMatrix|TestRekeySuccessRequiresCommit|TestStdioDialExitClasses)$'
-          out="$(go test -race -count=20 -v -run "$run_pattern" ./cmd/burrow/ ./pkg/tunnel/ 2>&1)" || { echo "$out"; exit 1; }
+          # The two session-end suites live in internal/runner since the
+          # December decomposition moved them out of the binary package;
+          # the pattern spans every package the guarded names live in.
+          out="$(go test -race -count=20 -v -run "$run_pattern" ./cmd/burrow/ ./internal/runner/ ./pkg/tunnel/ 2>&1)" || { echo "$out"; exit 1; }
           echo "$out"
           # Guard: every expected test must have started, matched as an exact
           # token, in the verbose output. A missing or renamed name exits
@@ -374,4 +383,4 @@ jobs:
         # suite that silently never ran cannot report green.
         run: |
           sudo -n env PATH="$PATH" BURROW_REQUIRE_ROOT=1 \
-            go test -race -timeout 900s -count=1 ./cmd/burrow/ ./pkg/tun/ ./pkg/packet/
+            go test -race -timeout 900s -count=1 ./cmd/burrow/ ./internal/iface/ ./pkg/tun/ ./pkg/packet/
