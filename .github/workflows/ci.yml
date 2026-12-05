@@ -133,7 +133,7 @@ jobs:
         # past this bound.
         run: |
           set -euo pipefail
-          BASE=1d4e1433
+          BASE=fbd4812f
           N=40
           depth="$(git rev-list --count "$BASE"..HEAD 2>/dev/null)" || { echo "BASE $BASE is not an ancestor of HEAD" >&2; exit 1; }
           if [ "$depth" -gt "$N" ]; then
@@ -145,11 +145,11 @@ jobs:
       - name: wire-freeze (pkg/ wire packages)
         # The wire packages must not change without an explicit, justified
         # phase-spec exception. This job runs on the module mirror, so BASE
-        # pins the mirror ref of the last accepted landing (1d4e1433 = the
-        # AC landing tip on deagy/burrow main) - each phase advances
+        # pins the mirror ref of the last accepted landing (fbd4812f = the
+        # AD landing tip on deagy/burrow main) - each phase advances
         # this pin to the previous landing in the landing that starts it,
         # the way the AC landing advanced it to the AB tip.
-        # JUSTIFIED lists the files the AC and AD phase specs justified.
+        # JUSTIFIED lists the files the AC, AD, and AE phase specs justified.
         # AC's set (unchanged claim): acceptance-side guards, observer timing,
         # secret erasure, library-edge honesty, and their tests - frame bytes,
         # AAD derivation, the netinfo record, and the status schema are
@@ -165,14 +165,25 @@ jobs:
         # dispatch, status and stdio wiring, package moves and pool-wrapper
         # removal, the keeper-fd ownership fix, accept-retry counters, and their
         # tests and
-        # fuzz corpora. A landing that touches ANY wire file outside this list
+        # fuzz corpora. AE's set (the AE-era phase spec, first ruling: protocol
+        # v3 is this landing's sanctioned wire exception — transcript-bound
+        # client auth plus a server liveness nonce, version byte 0x03, v2
+        # admitted only behind the LegacyV2 conf key): the byte-level claim is
+        # that the v2 profile stays frozen, pinned by ZERO deleted lines in
+        # frame_prefix_golden_test.go and handshake_goldens_test.go across the
+        # whole fbd4812f..HEAD range (v3 adds pinned-hex goldens, additions
+        # only) with the legacy path split out byte-identical; the seedlayer
+        # entries are the session-scoped QKD fix and the publish-helper fold
+        # (no wire bytes — the seed profile goldens are untouched). A landing
+        # that touches ANY wire file outside this list
         # turns this step red until it is justified in the phase spec and this
         # pin advances in the same landing.
         run: |
           set -euo pipefail
-          make wire-freeze BASE=1d4e1433 JUSTIFIED="\
+          make wire-freeze BASE=fbd4812f JUSTIFIED="\
             pkg/auth/auth.go pkg/auth/auth_test.go pkg/auth/pubkey.go \
-            pkg/auth/wire_constants_test.go pkg/etsi/etsi.go pkg/etsi/etsi_test.go \
+            pkg/auth/pubkey_test.go pkg/auth/wire_constants_test.go \
+            pkg/etsi/etsi.go pkg/etsi/etsi_test.go \
             pkg/expand/fuzz_expand_test.go pkg/expand/inventory_test.go \
             pkg/expand/keystream_snapshot_test.go \
             pkg/expand/testdata/fuzz/FuzzExpand/0704316fce155e48 \
@@ -227,6 +238,9 @@ jobs:
             pkg/packet/testdata/fuzz/FuzzPacketRoute/seed_v4_16byte_boundary \
             pkg/packet/testdata/fuzz/FuzzPacketRoute/seed_v4_golden \
             pkg/packet/testdata/fuzz/FuzzPacketRoute/seed_v6_golden \
+            pkg/seedlayer/pqc.go pkg/seedlayer/qkd.go pkg/seedlayer/qkd_test.go \
+            pkg/seedlayer/secretfile.go pkg/seedlayer/secretfile_test.go \
+            pkg/seedlayer/seedlayer_test.go \
             pkg/seedlayer/wire_constants_test.go pkg/tun/tun_linux.go pkg/tun/tun_test.go \
             pkg/tunnel/conn.go pkg/tunnel/conn_test.go pkg/tunnel/conn_unix_test.go \
             pkg/tunnel/endpoint.go pkg/tunnel/handshake.go pkg/tunnel/handshake_goldens_test.go \
