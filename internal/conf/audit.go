@@ -13,6 +13,8 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+
+	"github.com/deagy/burrow/internal/plat"
 )
 
 const maxAnchorBytes = 1 << 20
@@ -40,7 +42,7 @@ type governanceFile struct {
 // a false must be failed closed on by the caller, never
 // skipped as if it were compliant.
 func governanceFromInfo(path string, info os.FileInfo) (governanceFile, bool) {
-	owner, ok := fileOwnerUID(info)
+	owner, ok := plat.FileOwnerUID(info)
 	if !ok {
 		return governanceFile{Path: path}, false
 	}
@@ -315,7 +317,7 @@ func auditTrustAnchors(root bool, paths ...string) (warnings []string, refusal e
 // non-regular file out of the governance verdict entirely. The bytes are read
 // under maxAnchorBytes and returned to the caller, who parses exactly those.
 func openAnchorFile(path string) (governanceFile, []byte, error) {
-	f, err := os.OpenFile(path, os.O_RDONLY|oNoFollow|oNonblock, 0)
+	f, err := os.OpenFile(path, os.O_RDONLY|plat.NoFollow|plat.Nonblock, 0)
 	if err != nil {
 		return governanceFile{}, nil, err
 	}

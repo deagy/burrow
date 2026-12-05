@@ -11,6 +11,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/deagy/burrow/internal/plat"
 	"github.com/deagy/burrow/pkg/tunnel"
 )
 
@@ -222,7 +223,7 @@ func OpenEvidenceFile(path string, appendMode bool) (*os.File, error) {
 	if appendMode {
 		mode |= os.O_APPEND
 	}
-	f, err := os.OpenFile(path, mode|oNoFollow, 0o600)
+	f, err := os.OpenFile(path, mode|plat.NoFollow, 0o600)
 	if err != nil {
 		if errors.Is(err, syscall.ELOOP) {
 			return nil, fmt.Errorf("burrow: evidence file %s is a symlink; refusing to follow it", path)
@@ -244,7 +245,7 @@ func OpenEvidenceFile(path string, appendMode bool) (*os.File, error) {
 		_ = f.Close()
 		return nil, fmt.Errorf("burrow: evidence file %s is not a regular file; refusing to write through a special file", path)
 	}
-	if nlink := fileNlink(st); nlink > 1 {
+	if nlink := plat.FileNlink(st); nlink > 1 {
 		_ = f.Close()
 		return nil, fmt.Errorf("burrow: evidence file %s has %d hard links; refusing to write through an aliased file", path, nlink)
 	}

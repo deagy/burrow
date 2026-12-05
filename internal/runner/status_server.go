@@ -30,6 +30,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/deagy/burrow/internal/plat"
 	"github.com/deagy/burrow/pkg/auth"
 	"github.com/deagy/burrow/pkg/packet"
 	"github.com/deagy/burrow/pkg/tunnel"
@@ -314,11 +315,6 @@ func (r *DaemonRunner) StartStatusSocket(meta StatusMeta) (func(), error) {
 // delete, so it refuses and names it and the operator clears the path.
 var ErrStatusSocketNotSocket = errors.New("status socket path exists and is not a socket")
 
-// errUnprovableIdentity names a file-identity comparison that cannot be
-// proven on this platform — the status-socket ownership check fails closed
-// on it instead of silently treating every path as foreign.
-var errUnprovableIdentity = errors.New("file identity unprovable on this platform")
-
 // ServeStatusSocket binds path and answers every connection with one status
 // document. The path is checked against sun_path before it is touched, an
 // existing path is probed by dialing (a live listener means another daemon owns
@@ -371,7 +367,7 @@ func ServeStatusSocket(ctx context.Context, path string, snapshot func() StatusS
 			// another dial error — EACCES, resource pressure — can
 			// come from a LIVE daemon we merely failed to reach, and removing its
 			// socket would silently split status traffic.
-			if !isConnectionRefused(err) {
+			if !plat.IsConnectionRefused(err) {
 				return nil, fmt.Errorf("status socket %q: %w", path, err)
 			}
 			stale = true
@@ -557,7 +553,7 @@ func StatusLockPath(path string) string {
 // refuses with the pinned "held by another status-socket owner" error.
 func acquireStatusLock(path string) (*os.File, error) {
 	lockPath := StatusLockPath(path)
-	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR|oNoFollow, 0o600)
+	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR|plat.NoFollow, 0o600)
 	if err != nil {
 		return nil, fmt.Errorf("status socket %q: %w", path, err)
 	}
@@ -583,9 +579,9 @@ func removeSocketPathIfOurs(path string, owner os.FileInfo, logf func(string, ..
 	if err != nil {
 		return nil // already gone: the ownership-aware cleanup does nothing
 	}
-	// Identity compare (st_dev/st_ino) is platform metadata: statowner_unix
-	// proves it; statowner_other can never prove it and leaves the path.
-	same, err := sameFileIdentity(cur, owner)
+	// Identity compare (st_dev/st_ino) is platform metadata: plat's unix
+	// seam proves it; its non-unix seam can never prove it and leaves the path.
+	same, err := plat.SameFileIdentity(cur, owner)
 	if err != nil {
 		logf("status socket %q: %v; leaving path alone\n", path, err)
 		return nil

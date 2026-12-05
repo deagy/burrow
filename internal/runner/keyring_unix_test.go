@@ -161,11 +161,3 @@ func TestEvidenceFileRefusesHardlink(t *testing.T) {
 		t.Errorf("single-link truncate open left %q (err %v), want an empty file", raw, err)
 	}
 }
-
-// TestNoFollowConstIsPortable keeps the build-tag seam honest: the unix
-// constant is the real O_NOFOLLOW and the fallback is 0.
-func TestNoFollowConstIsPortable(t *testing.T) {
-	if oNoFollow != syscall.O_NOFOLLOW {
-		t.Errorf("oNoFollow = %v, want syscall.O_NOFOLLOW on unix", oNoFollow)
-	}
-}
