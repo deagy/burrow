@@ -109,13 +109,17 @@ jobs:
 
       - name: wire-freeze BASE ancestor check
         # The BASE pinned in the wire-freeze step must be an ancestor of
-        # HEAD within a bounded number of commits: an ancestor that is more
-        # than 5 commits back has let the wire freeze's cut point drift, and
-        # a non-ancestor means the pin is stale or wrong, not "just old".
+        # HEAD within a bounded number of commits: a non-ancestor means the
+        # pin is stale or wrong, not "just old"; a depth beyond N means the
+        # cut point drifted across more than one landing. N is sized to one
+        # full phase landing: the subtree split replays every vault commit
+        # that touched the module, so a phase of AD's size (17 tracks) lands
+        # as ~32 split commits. Bump N only when a phase legitimately grows
+        # past this bound.
         run: |
           set -euo pipefail
-          BASE=67645d8
-          N=5
+          BASE=1d4e1433
+          N=40
           depth="$(git rev-list --count "$BASE"..HEAD 2>/dev/null)" || { echo "BASE $BASE is not an ancestor of HEAD" >&2; exit 1; }
           if [ "$depth" -gt "$N" ]; then
             echo "BASE $BASE is $depth commits behind HEAD (> $N); the wire-freeze cut point has drifted" >&2
@@ -126,9 +130,10 @@ jobs:
       - name: wire-freeze (pkg/ wire packages)
         # The wire packages must not change without an explicit, justified
         # phase-spec exception. This job runs on the module mirror, so BASE
-        # pins the mirror ref of the last accepted landing (67645d8 = the
-        # AB landing tip on deagy/burrow main) - each phase advances
-        # this pin to the previous landing in the landing that starts it.
+        # pins the mirror ref of the last accepted landing (1d4e1433 = the
+        # AC landing tip on deagy/burrow main) - each phase advances
+        # this pin to the previous landing in the landing that starts it,
+        # the way the AC landing advanced it to the AB tip.
         # JUSTIFIED lists the files the AC and AD phase specs justified.
         # AC's set (unchanged claim): acceptance-side guards, observer timing,
         # secret erasure, library-edge honesty, and their tests - frame bytes,
@@ -138,16 +143,18 @@ jobs:
         # byte-level claim is pinned by ZERO deleted lines in
         # frame_prefix_golden_test.go and handshake_goldens_test.go (AD only
         # ADDED pinned-hex witnesses), green at the phase gate x2 fresh plus
-        # fuzz. The path-level freeze below is coarser, so every AD-touched
-        # path is listed: D1 client-to-client dispatch and D3/D4 status and
-        # stdio wiring, D5/D6 package moves and pool-wrapper removal, the
+        # fuzz. The path-level freeze below is coarser, so every path this
+        # landing touches under the wire packages is listed (the pre-AD
+        # tree-sync commits in this landing touched no pkg/ production files
+        # beyond AD's own set): D1 client-to-client dispatch and D3/D4 status
+        # and stdio wiring, D5/D6 package moves and pool-wrapper removal, the
         # keeper-fd ownership fix, accept-retry counters, and their tests and
         # fuzz corpora. A landing that touches ANY wire file outside this list
         # turns this step red until it is justified in the phase spec and this
         # pin advances in the same landing.
         run: |
           set -euo pipefail
-          make wire-freeze BASE=67645d8 JUSTIFIED="\
+          make wire-freeze BASE=1d4e1433 JUSTIFIED="\
             pkg/auth/auth.go pkg/auth/auth_test.go pkg/auth/pubkey.go \
             pkg/auth/wire_constants_test.go pkg/etsi/etsi.go pkg/etsi/etsi_test.go \
             pkg/expand/fuzz_expand_test.go pkg/expand/inventory_test.go \
@@ -211,6 +218,7 @@ jobs:
             pkg/tunnel/portpool.go pkg/tunnel/raw.go pkg/tunnel/rekey.go \
             pkg/tunnel/rekey_guards_test.go pkg/tunnel/rekey_test.go pkg/tunnel/serve.go \
             pkg/tunnel/serve_test.go"
+
 
 
       - name: golangci-lint
