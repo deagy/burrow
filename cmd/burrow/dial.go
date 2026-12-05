@@ -271,9 +271,15 @@ func dialAuthSession(loop *runner.ReconnectLoop, relay *runner.StdioRelay, packe
 		_, _ = fmt.Fprintf(stderr, "dialing %s [%s] policy=%s auth=mlkem-1024 client=%s\n", addr, netName, policy, clientID)
 	}
 	if err := c.Handshake(); err != nil {
-		// A signal racing a handshake failure still records the cause: the
-		// existing classifier then ranks the signal over the failure, but
-		// the exit report and the one-line refusal can name what happened.
+		// A signal racing a handshake failure is a clean local close: the
+		// process must exit 0 and the socket the signal tore down must not
+		// surface as a session error. The cause is named on stderr instead,
+		// exactly as the engine's signal row prints it, so an operator with
+		// the engine off still sees what was in flight.
+		if ctx.Err() != nil {
+			_, _ = fmt.Fprintf(stderr, "dial: stopped by signal; last session error: %s\n", err)
+			return out
+		}
 		out.Err = fmt.Errorf("handshake: %w", err)
 		return out
 	}

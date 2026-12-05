@@ -1740,11 +1740,12 @@ func indexLine(lines []string, want string) int {
 	return -1
 }
 
-// TestDialAuthSignalRacedHandshakeRecordsCause pins the M5 record site in
-// dialAuthSession: a signal racing a handshake failure must still record the
-// cause on out.Err (the classifier ranks signal over failure afterwards, but
-// the recorded cause is what the exit report and the one-line refusal name).
-func TestDialAuthSignalRacedHandshakeRecordsCause(t *testing.T) {
+// TestDialAuthSignalRacedHandshakeCleanExit pins the clean-stop contract on
+// the authenticated path: a signal racing the tunnel handshake keeps the exit-0
+// class (the socket the signal tore down must not surface as a session error),
+// while the cause is still named on stderr for an operator with the reconnect
+// engine off.
+func TestDialAuthSignalRacedHandshakeCleanExit(t *testing.T) {
 	dir := t.TempDir()
 	alice := makeTestIdentity(t, dir, "alice")
 	clientsPath := filepath.Join(dir, "clients.json")
@@ -1782,11 +1783,12 @@ func TestDialAuthSignalRacedHandshakeRecordsCause(t *testing.T) {
 		<-ctx.Done()
 	}()
 	loop := runner.NewReconnectLoop(ctx, &runner.ReconnectPolicy{}, "alice", io.Discard)
+	var stderr bytes.Buffer
 	done := make(chan runner.SessionOutcome, 1)
 	go func() {
 		done <- dialAuthSession(loop, nil, false, alice.seed, nil, nil, ctx, addr, nil,
 			5*time.Second, "aesgcm", "tcp", 1400, 0, 0, "alice", 5*time.Second,
-			&conf.Tun{}, &conf.Lifecycle{}, strings.NewReader(""), io.Discard, io.Discard)
+			&conf.Tun{}, &conf.Lifecycle{}, strings.NewReader(""), io.Discard, &stderr)
 	}()
 	<-accepted
 	time.Sleep(300 * time.Millisecond) // let the client reach the stalled handshake
@@ -1796,8 +1798,11 @@ func TestDialAuthSignalRacedHandshakeRecordsCause(t *testing.T) {
 		if !out.Signal {
 			t.Errorf("a signal racing the handshake was not classified as a signal: %+v", out)
 		}
-		if out.Err == nil || !strings.Contains(out.Err.Error(), "handshake:") {
-			t.Errorf("signal-raced handshake failure recorded out.Err = %v, want a handshake-cause record", out.Err)
+		if out.Err != nil {
+			t.Errorf("a signal-raced handshake must not surface the write errno as the exit error: %v", out.Err)
+		}
+		if !strings.Contains(stderr.String(), "last session error: ") {
+			t.Errorf("signal-raced handshake printed no named cause line; log = %q", stderr.String())
 		}
 	case <-time.After(4 * time.Second):
 		t.Fatal("dialAuthSession did not end after cancellation during the handshake")
