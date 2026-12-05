@@ -127,18 +127,91 @@ jobs:
         # The wire packages must not change without an explicit, justified
         # phase-spec exception. This job runs on the module mirror, so BASE
         # pins the mirror ref of the last accepted landing (67645d8 = the
-        # AB landing tip on deagy/burrow main) — each phase advances
+        # AB landing tip on deagy/burrow main) - each phase advances
         # this pin to the previous landing in the landing that starts it.
-        # JUSTIFIED lists exactly the files the phase spec for AC justified:
-        # acceptance-side guards, observer timing, secret erasure, library-edge
-        # honesty, and their tests — frame bytes, AAD derivation, the netinfo
-        # record, and the status schema are unchanged, pinned independently by
-        # the frozen full-frame goldens. A landing that touches ANY wire file
-        # outside this list turns this step red until it is justified in the
-        # phase spec and this pin advances in the same landing.
+        # JUSTIFIED lists the files the AC and AD phase specs justified.
+        # AC's set (unchanged claim): acceptance-side guards, observer timing,
+        # secret erasure, library-edge honesty, and their tests - frame bytes,
+        # AAD derivation, the netinfo record, and the status schema are
+        # unchanged, pinned independently by the frozen full-frame goldens.
+        # AD's set (SPEC-AD, ruling "this phase touches no wire bytes"): the
+        # byte-level claim is pinned by ZERO deleted lines in
+        # frame_prefix_golden_test.go and handshake_goldens_test.go (AD only
+        # ADDED pinned-hex witnesses), green at the phase gate x2 fresh plus
+        # fuzz. The path-level freeze below is coarser, so every AD-touched
+        # path is listed: D1 client-to-client dispatch and D3/D4 status and
+        # stdio wiring, D5/D6 package moves and pool-wrapper removal, the
+        # keeper-fd ownership fix, accept-retry counters, and their tests and
+        # fuzz corpora. A landing that touches ANY wire file outside this list
+        # turns this step red until it is justified in the phase spec and this
+        # pin advances in the same landing.
         run: |
           set -euo pipefail
-          make wire-freeze BASE=67645d8 JUSTIFIED="pkg/auth/auth.go pkg/auth/auth_test.go pkg/packet/client_test.go pkg/packet/frame.go pkg/packet/ingress_test.go pkg/packet/server.go pkg/tunnel/conn.go pkg/tunnel/conn_unix_test.go pkg/tunnel/handshake.go pkg/tunnel/library_edge_test.go pkg/tunnel/library_edge_unix_test.go"
+          make wire-freeze BASE=67645d8 JUSTIFIED="\
+            pkg/auth/auth.go pkg/auth/auth_test.go pkg/auth/pubkey.go \
+            pkg/auth/wire_constants_test.go pkg/etsi/etsi.go pkg/etsi/etsi_test.go \
+            pkg/expand/fuzz_expand_test.go pkg/expand/inventory_test.go \
+            pkg/expand/keystream_snapshot_test.go \
+            pkg/expand/testdata/fuzz/FuzzExpand/0704316fce155e48 \
+            pkg/expand/testdata/fuzz/FuzzExpand/08a7e238c4236d2c \
+            pkg/expand/testdata/fuzz/FuzzExpand/09036809744efb1d \
+            pkg/expand/testdata/fuzz/FuzzExpand/09813fa5d4b9d617 \
+            pkg/expand/testdata/fuzz/FuzzExpand/0cc4354aeef64253 \
+            pkg/expand/testdata/fuzz/FuzzExpand/13e0c8482c5d3458 \
+            pkg/expand/testdata/fuzz/FuzzExpand/31418014ae130922 \
+            pkg/expand/testdata/fuzz/FuzzExpand/324c8e677c101191 \
+            pkg/expand/testdata/fuzz/FuzzExpand/48f8da576a6b89e1 \
+            pkg/expand/testdata/fuzz/FuzzExpand/4a977ce8c5a5697b \
+            pkg/expand/testdata/fuzz/FuzzExpand/4cfc243d42e0e605 \
+            pkg/expand/testdata/fuzz/FuzzExpand/529657ce26cac209 \
+            pkg/expand/testdata/fuzz/FuzzExpand/59ef93e8e80b457e \
+            pkg/expand/testdata/fuzz/FuzzExpand/5a2b76b5f2b5d282 \
+            pkg/expand/testdata/fuzz/FuzzExpand/5adb67a94210ae3b \
+            pkg/expand/testdata/fuzz/FuzzExpand/5bb72310b2765b78 \
+            pkg/expand/testdata/fuzz/FuzzExpand/5c53b5050a5780cd \
+            pkg/expand/testdata/fuzz/FuzzExpand/5fe1d963036d2dd6 \
+            pkg/expand/testdata/fuzz/FuzzExpand/6780e032d4851ecf \
+            pkg/expand/testdata/fuzz/FuzzExpand/6ba898dd1bd6b78a \
+            pkg/expand/testdata/fuzz/FuzzExpand/7fcbe053f8c865e5 \
+            pkg/expand/testdata/fuzz/FuzzExpand/8abef6a397f8ad6c \
+            pkg/expand/testdata/fuzz/FuzzExpand/993869f52724f27b \
+            pkg/expand/testdata/fuzz/FuzzExpand/9a35bd0f6280f523 \
+            pkg/expand/testdata/fuzz/FuzzExpand/b35eeb92eabe4b42 \
+            pkg/expand/testdata/fuzz/FuzzExpand/baaf58bf6b520710 \
+            pkg/expand/testdata/fuzz/FuzzExpand/bc1f30748ba73c04 \
+            pkg/expand/testdata/fuzz/FuzzExpand/cae71013d0ab877e \
+            pkg/expand/testdata/fuzz/FuzzExpand/cf2b0ed7f029421a \
+            pkg/expand/testdata/fuzz/FuzzExpand/d050d177dbbcf179 \
+            pkg/expand/testdata/fuzz/FuzzExpand/d5263444d0c48e47 \
+            pkg/expand/testdata/fuzz/FuzzExpand/d6112aa0e576fd83 \
+            pkg/expand/testdata/fuzz/FuzzExpand/d6aa74b95ecf8106 \
+            pkg/expand/testdata/fuzz/FuzzExpand/dd7ae760c75092e2 \
+            pkg/expand/testdata/fuzz/FuzzExpand/e09aae4e5c1cdd90 \
+            pkg/expand/testdata/fuzz/FuzzExpand/e2fae7374bdd9153 \
+            pkg/expand/testdata/fuzz/FuzzExpand/efd11bd083a2431f \
+            pkg/expand/testdata/fuzz/FuzzExpand/f969ccc20973bb46 \
+            pkg/expand/testdata/fuzz/FuzzExpand/fc36fdd9a4cd472e pkg/packet/client_test.go \
+            pkg/packet/frame.go pkg/packet/frame_prefix_golden_test.go \
+            pkg/packet/fuzz_packet_route_test.go pkg/packet/ingress_test.go \
+            pkg/packet/ipv4_parse_test.go pkg/packet/ipv6_test.go \
+            pkg/packet/link_scope_scope_test.go pkg/packet/mtu_boundary_test.go pkg/packet/server.go \
+            pkg/packet/server_test.go pkg/packet/testdata/fuzz/FuzzPacketRoute/582528ddfad69eb5 \
+            pkg/packet/testdata/fuzz/FuzzPacketRoute/ec72f669d648d8d9 \
+            pkg/packet/testdata/fuzz/FuzzPacketRoute/f1f8360168a00a64 \
+            pkg/packet/testdata/fuzz/FuzzPacketRoute/fb5317ecce56275a \
+            pkg/packet/testdata/fuzz/FuzzPacketRoute/seed_empty \
+            pkg/packet/testdata/fuzz/FuzzPacketRoute/seed_nibble4_1byte \
+            pkg/packet/testdata/fuzz/FuzzPacketRoute/seed_v4_16byte_boundary \
+            pkg/packet/testdata/fuzz/FuzzPacketRoute/seed_v4_golden \
+            pkg/packet/testdata/fuzz/FuzzPacketRoute/seed_v6_golden \
+            pkg/seedlayer/wire_constants_test.go pkg/tun/tun_linux.go pkg/tun/tun_test.go \
+            pkg/tunnel/conn.go pkg/tunnel/conn_test.go pkg/tunnel/conn_unix_test.go \
+            pkg/tunnel/endpoint.go pkg/tunnel/handshake.go pkg/tunnel/handshake_goldens_test.go \
+            pkg/tunnel/library_edge_test.go pkg/tunnel/library_edge_unix_test.go \
+            pkg/tunnel/portpool.go pkg/tunnel/raw.go pkg/tunnel/rekey.go \
+            pkg/tunnel/rekey_guards_test.go pkg/tunnel/rekey_test.go pkg/tunnel/serve.go \
+            pkg/tunnel/serve_test.go"
+
 
       - name: golangci-lint
         # The documented gate's static half (gofmt/vet/staticcheck/golangci
