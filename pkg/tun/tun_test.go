@@ -672,12 +672,22 @@ func TestDeviceFdNotInheritedByChild(t *testing.T) {
 	if err != nil {
 		t.Fatalf("dup device fd: %v", err)
 	}
-	defer func() { _ = syscall.Close(inherited) }()
 	if _, _, e := syscall.RawSyscall(syscall.SYS_FCNTL, uintptr(inherited), uintptr(syscall.F_SETFD), uintptr(syscall.FD_CLOEXEC)); e != 0 {
 		t.Fatalf("set CLOEXEC on parent-side dup: %v", e)
 	}
 
-	identities := childFdIdentities(t, []*os.File{os.NewFile(uintptr(inherited), "dup-device")})
+	// Single owner of the dup'd fd: the os.NewFile wrapper, closed
+	// explicitly below. os.NewFile documents that its finalizer may close
+	// the descriptor at an arbitrary later GC ("Do not close the returned
+	// descriptor; that could cause a later close of f to close an unrelated
+	// descriptor"), so closing the raw number while the wrapper is alive is
+	// a deferred double close — the finalizer's close lands on whatever fd
+	// recycled the number, which is how a full-package run killed unrelated
+	// fds (a pump fd, a netlink socket, the /proc/self/fd dir fd) with
+	// EBADF. An explicit Close makes the finalizer a no-op.
+	dupFile := os.NewFile(uintptr(inherited), "dup-device")
+	defer func() { _ = dupFile.Close() }()
+	identities := childFdIdentities(t, []*os.File{dupFile})
 
 	dev_, ino := fdTargetIdentity(t, fd)
 	hits := 0
@@ -1065,12 +1075,17 @@ func TestKeeperFdNotInheritedByChild(t *testing.T) {
 	if err != nil {
 		t.Fatalf("dup keeper fd: %v", err)
 	}
-	defer func() { _ = syscall.Close(inherited) }()
 	if _, _, e := syscall.RawSyscall(syscall.SYS_FCNTL, uintptr(inherited), uintptr(syscall.F_SETFD), uintptr(syscall.FD_CLOEXEC)); e != 0 {
 		t.Fatalf("set CLOEXEC on parent-side dup: %v", e)
 	}
 
-	identities := childFdIdentities(t, []*os.File{os.NewFile(uintptr(inherited), "dup-keeper")})
+	// Same single-owner rule as TestDeviceFdNotInheritedByChild: the
+	// os.NewFile wrapper owns the parent-side dup and is closed explicitly;
+	// the raw number must not be closed alongside it, or the wrapper's GC
+	// finalizer later closes a recycled fd.
+	dupFile := os.NewFile(uintptr(inherited), "dup-keeper")
+	defer func() { _ = dupFile.Close() }()
+	identities := childFdIdentities(t, []*os.File{dupFile})
 
 	kdev, kino := fdTargetIdentity(t, keeper)
 	hits := 0
@@ -1092,7 +1107,13 @@ func TestKeeperFdNotInheritedByChild(t *testing.T) {
 // survive a closing Close (Close takes d.keeper under the same lock; a StopIO
 // racing it must close the dup it made). The test loops the two calls past the
 // race many times and asserts the device ends with no keeper surviving: the
-// post-condition is a stable /proc/self/fd count and dev.keeper == -1.
+// post-condition is dev.keeper == -1 and the process fd table back at its
+// pre-open baseline — the baseline is taken BEFORE the device is opened, so a
+// clean single-close teardown (pump and keeper both retired) returns the count
+// to exactly that number. A keeper that leaks lands one ABOVE the baseline; a
+// double close lands one BELOW it (it killed a recycled number). Sampling the
+// baseline after the open inverts both cases: the leak passes and the clean
+// release fails.
 func TestStopIOCloseRaceLeavesNoKeeper(t *testing.T) {
 	// Resolve fd count once per iteration as the baseline.
 	countFds := func() int {
@@ -1105,8 +1126,8 @@ func TestStopIOCloseRaceLeavesNoKeeper(t *testing.T) {
 	deadline := time.Now().Add(30 * time.Second)
 	for i := 0; i < 200 && time.Now().Before(deadline); i++ {
 		name := fmt.Sprintf("brw-leak-%d", i%10)
-		dev := openReal(t, name) // self-cleans via cleanup Close
 		target := countFds()
+		dev := openReal(t, name) // self-cleans via cleanup Close
 
 		stopDone := make(chan error, 1)
 		go func() { stopDone <- dev.StopIO() }()
@@ -1132,7 +1153,7 @@ func TestStopIOCloseRaceLeavesNoKeeper(t *testing.T) {
 			t.Errorf("keeper leaked after Close: fd %d survived", keeper)
 		}
 		if got := countFds(); got != target {
-			t.Errorf("fd count drifted across StopIO/Close race: before=%d after=%d (leaked duplicate?)", target, got)
+			t.Errorf("fd count drifted across StopIO/Close race: baseline=%d after=%d (> baseline: leaked keeper duplicate; < baseline: double close of a recycled fd)", target, got)
 		}
 	}
 }
