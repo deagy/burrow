@@ -1222,9 +1222,9 @@ func TestSIGHUPRegistrationSites(t *testing.T) {
 		// sites the review flagged. Deliberate change from the
 		// earlier pin of one site per daemon path; the daemon paths are
 		// pinned to the constructor by the runner.StartDaemonServices map below.
-		// The package split moved the constructor to internal/runner/
-		// daemon_run.go; this pin tracks the move.
-		"internal/runner/daemon_run.go:StartDaemonServices": 1,
+		// The lifecycle split moved the constructor to internal/runner/
+		// daemon_lifecycle.go; this pin tracks the move.
+		"internal/runner/daemon_lifecycle.go:StartDaemonServices": 1,
 	}
 	if fmt.Sprint(calls) != fmt.Sprint(want) {
 		gotLines := make([]string, 0, len(calls))

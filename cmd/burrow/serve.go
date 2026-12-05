@@ -2,8 +2,8 @@ package main
 
 // serve.go is the one-shot listening side of the tunnel. It handles exactly
 // one connection and exits; the long-lived daemon serving loops live in
-// internal/runner/daemon_run.go, and the same-package dial split lives in
-// dial.go.
+// internal/runner/daemon_run.go and internal/runner/daemon_lifecycle.go, and
+// the same-package dial split lives in dial.go.
 //
 // serve documents itself below; the shared end-classification helpers it
 // uses (runner.Completion, iface.CloseLogged) come from internal/runner and
