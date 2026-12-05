@@ -293,7 +293,7 @@ func TestAuthTamperedCiphertext(t *testing.T) {
 		done <- struct{}{}
 	}()
 
-	if err := writeAll(clientConn, []byte{versionV2, byte(len(clientID))}); err != nil {
+	if err := writeAll(clientConn, []byte{versionV3, byte(len(clientID))}); err != nil {
 		t.Fatalf("write header: %v", err)
 	}
 	if err := writeAll(clientConn, []byte(clientID)); err != nil {
@@ -311,6 +311,10 @@ func TestAuthTamperedCiphertext(t *testing.T) {
 	if _, err := io.ReadFull(clientConn, challenge); err != nil {
 		t.Fatalf("read challenge: %v", err)
 	}
+	identityElement := make([]byte, serverPublicKeySize)
+	if _, err := io.ReadFull(clientConn, identityElement); err != nil {
+		t.Fatalf("read server identity element: %v", err)
+	}
 
 	ek, err := mlkem.NewEncapsulationKey1024(kemPublicKey)
 	if err != nil {
@@ -318,7 +322,7 @@ func TestAuthTamperedCiphertext(t *testing.T) {
 	}
 	_, ciphertext := ek.Encapsulate()
 	signature := ed25519.Sign(ed25519.NewKeyFromSeed(clientSeed),
-		transcript(modeStdio, challenge, clientID, kemPublicKey, ciphertext))
+		transcriptHashV3(modeStdio, challenge, clientID, kemPublicKey, ciphertext, identityElement))
 
 	tampered := append([]byte(nil), ciphertext...)
 	tampered[len(tampered)-1] ^= 0x01
@@ -352,9 +356,10 @@ func TestAuthProtocol(t *testing.T) {
 		name  string
 		input []byte
 	}{
-		{"wrong version", []byte{0x03, 0x01, 'a'}},
-		{"zero ID length", []byte{versionV2, 0x00}},
-		{"ID length 65", []byte{versionV2, 0x41}},
+		{"version 0x01", []byte{0x01, 0x01, 'a'}},
+		{"version 0x04", []byte{0x04, 0x01, 'a'}},
+		{"zero ID length", []byte{versionV3, 0x00}},
+		{"ID length 65", []byte{versionV3, 0x41}},
 	}
 	for _, c := range cases {
 		_, err := ServerEstablish(context.Background(), bytes.NewBuffer(c.input), cfg)
@@ -572,6 +577,10 @@ func TestAuthSessionMetadata(t *testing.T) {
 		"ServerIdentityFingerprint",
 		"ServerIdentityVerified",
 		"ServerKeyFingerprint",
+		// Version is the exchange version the session completed under
+		// (2 behind the LegacyV2 migration switch, 3 otherwise): operator
+		// metadata, not secret material.
+		"Version",
 	}
 
 	for _, side := range []struct {
@@ -705,8 +714,14 @@ func manualExchange(t *testing.T, ring *KeyRing, clientID string, clientSeed []b
 	return clientSession, serverSession, clientErr, serverErr
 }
 
+// clientManual is the manual v3 client half used by manualExchange. wireMode
+// is the mode byte actually written; signMode is the mode mixed into the
+// signature, so tests can prove the mode is bound by making the two differ.
+// The v3 step-2 identity element is consumed from the wire (and re-signed
+// over): these tests pin transcript binding, so the proof bytes are read and
+// ignored rather than verified.
 func clientManual(rw io.ReadWriter, clientID string, clientSeed []byte, wireMode, signMode byte) (*Session, error) {
-	if err := writeAll(rw, []byte{versionV2, byte(len(clientID))}); err != nil {
+	if err := writeAll(rw, []byte{versionV3, byte(len(clientID))}); err != nil {
 		return nil, err
 	}
 	if err := writeAll(rw, []byte(clientID)); err != nil {
@@ -724,6 +739,10 @@ func clientManual(rw io.ReadWriter, clientID string, clientSeed []byte, wireMode
 	if _, err := io.ReadFull(rw, challenge); err != nil {
 		return nil, err
 	}
+	identityElement := make([]byte, serverPublicKeySize)
+	if _, err := io.ReadFull(rw, identityElement); err != nil {
+		return nil, err
+	}
 
 	ek, err := mlkem.NewEncapsulationKey1024(kemPublicKey)
 	if err != nil {
@@ -732,7 +751,7 @@ func clientManual(rw io.ReadWriter, clientID string, clientSeed []byte, wireMode
 	sharedSecret, kemCiphertext := ek.Encapsulate()
 
 	privateKey := ed25519.NewKeyFromSeed(clientSeed)
-	signature := ed25519.Sign(privateKey, transcript(signMode, challenge, clientID, kemPublicKey, kemCiphertext))
+	signature := ed25519.Sign(privateKey, transcriptHashV3(signMode, challenge, clientID, kemPublicKey, kemCiphertext, identityElement))
 	if err := writeAll(rw, kemCiphertext); err != nil {
 		return nil, err
 	}
@@ -748,7 +767,7 @@ func clientManual(rw io.ReadWriter, clientID string, clientSeed []byte, wireMode
 		return nil, err
 	}
 
-	seed, err := deriveSeed(sharedSecret)
+	seed, err := deriveSeedWithInfo(sharedSecret, sessionInfoV3)
 	if err != nil {
 		return nil, err
 	}
@@ -760,6 +779,7 @@ func clientManual(rw io.ReadWriter, clientID string, clientSeed []byte, wireMode
 		Method:               methodMLKEM1024,
 		ServerKeyFingerprint: fingerprint(kemPublicKey),
 		Mode:                 mode,
+		Version:              3,
 	}, nil
 }
 
@@ -936,11 +956,14 @@ func TestKeyRingDuplicateTunIP(t *testing.T) {
 // --- Server identity ---
 
 // serverProofBytes builds the canonical 96-byte identity proof
-// (public key || signature over serverTranscript) signed by seed.
+// (public key || signature over the v3 server transcript hash) signed by
+// seed. The proof signs for its OWN public key as the identity element: a
+// server presents exactly this element in step 2, which is what makes the
+// client's proof-key/presented-element equality check pass.
 func serverProofBytes(seed []byte, mode byte, challenge []byte, clientID string, kemPublicKey, kemCiphertext []byte) []byte {
 	sk := ed25519.NewKeyFromSeed(seed)
 	pk := sk.Public().(ed25519.PublicKey)
-	sig := ed25519.Sign(sk, serverTranscript(mode, challenge, clientID, kemPublicKey, kemCiphertext))
+	sig := ed25519.Sign(sk, serverTranscriptHashV3(mode, challenge, clientID, kemPublicKey, kemCiphertext, pk))
 	out := make([]byte, 0, identityProofSize)
 	out = append(out, pk...)
 	out = append(out, sig...)
@@ -948,13 +971,18 @@ func serverProofBytes(seed []byte, mode byte, challenge []byte, clientID string,
 }
 
 // dialProof runs ClientEstablish against a scripted server that completes the
-// v2 exchange with a valid client signature, then writes exactly the bytes
-// returned by build (nil or empty = no proof bytes at all) and closes the
-// connection. This lets tests present any proof shape to the client: valid,
-// tampered, truncated, or absent.
-func dialProof(t *testing.T, clientSeed, pin []byte, build func(kemPublicKey, challenge, kemCiphertext []byte) []byte) (*Session, error) {
+// v3 exchange with a valid client signature — the script presents the fixed
+// identity element `present` in step 2 and requires the client signature to
+// verify over the v3 transcript hash binding it — then writes exactly the
+// bytes returned by build (nil or empty = no proof bytes at all) and closes
+// the connection. This lets tests present any proof shape to the client:
+// valid, tampered, truncated, or absent, against a chosen presented element.
+func dialProof(t *testing.T, clientSeed, pin, present []byte, build func(kemPublicKey, challenge, kemCiphertext, presented []byte) []byte) (*Session, error) {
 	t.Helper()
 	const clientID = "alice"
+	if len(present) != serverPublicKeySize {
+		t.Fatalf("presented identity element must be %d bytes", serverPublicKeySize)
+	}
 
 	clientConn, serverConn := net.Pipe()
 	t.Cleanup(func() { _ = clientConn.Close() })
@@ -1007,20 +1035,32 @@ func dialProof(t *testing.T, clientSeed, pin []byte, build func(kemPublicKey, ch
 	if err := writeAll(serverConn, challenge); err != nil {
 		t.Fatalf("write challenge: %v", err)
 	}
-
-	kemCiphertext := make([]byte, kemCiphertextSize)
-	if _, err := io.ReadFull(serverConn, kemCiphertext); err != nil {
-		t.Fatalf("read ciphertext: %v", err)
-	}
-	clientSig := make([]byte, signatureSize)
-	if _, err := io.ReadFull(serverConn, clientSig); err != nil {
-		t.Fatalf("read client signature: %v", err)
-	}
-	if !ed25519.Verify(publicFromSeed(clientSeed), transcript(mb[0], challenge, clientID, kemPublicKey, kemCiphertext), clientSig) {
-		t.Fatal("scripted server: client signature must verify")
+	if err := writeAll(serverConn, present); err != nil {
+		t.Fatalf("write presented identity element: %v", err)
 	}
 
-	out := build(kemPublicKey, challenge, kemCiphertext)
+	// A v3 client that rejects the presented identity element refuses the
+	// session BEFORE writing ciphertext or signature (the point of binding:
+	// a client never signs for an identity it did not choose). Read the
+	// ciphertext and signature only when they are coming, so a mismatch
+	// witness does not park the script waiting for bytes the honest client
+	// correctly never sent.
+	var kemCiphertext []byte
+	if len(present) == serverPublicKeySize && (len(pin) == 0 || bytes.Equal(pin, present)) {
+		kemCiphertext = make([]byte, kemCiphertextSize)
+		if _, err := io.ReadFull(serverConn, kemCiphertext); err != nil {
+			t.Fatalf("read ciphertext: %v", err)
+		}
+		clientSig := make([]byte, signatureSize)
+		if _, err := io.ReadFull(serverConn, clientSig); err != nil {
+			t.Fatalf("read client signature: %v", err)
+		}
+		if !ed25519.Verify(publicFromSeed(clientSeed), transcriptHashV3(mb[0], challenge, clientID, kemPublicKey, kemCiphertext, present), clientSig) {
+			t.Fatal("scripted server: client signature must verify over the v3 transcript hash")
+		}
+	}
+
+	out := build(kemPublicKey, challenge, kemCiphertext, present)
 	if len(out) > 0 {
 		if err := writeAll(serverConn, out); err != nil {
 			t.Fatalf("write proof bytes: %v", err)
@@ -1056,11 +1096,17 @@ func TestServerIdentityProof(t *testing.T) {
 		_, serverErr = ServerEstablish(context.Background(), rec, ServerConfig{
 			KeyRing:              ring,
 			ServerPrivateKeySeed: serverSeed,
+			// This test drives the manual v2 client script below: it pins the
+			// legacy v2 proof layout (write trace kem, challenge, proof — no
+			// step-2 identity element) as the migration witness. The v3
+			// proof trace and golden proof bytes are pinned by
+			// TestServerIdentityProofV3.
+			AllowLegacyV2: true,
 		})
 		close(done)
 	}()
 
-	// Manual client side of the exchange.
+	// Manual client side of the exchange (v2 layout: the legacy witness).
 	if err := writeAll(clientConn, []byte{versionV2, byte(len(clientID))}); err != nil {
 		t.Fatalf("write header: %v", err)
 	}
@@ -1142,6 +1188,128 @@ func TestServerIdentityProof(t *testing.T) {
 	}
 }
 
+// TestServerIdentityProofV3 pins that the v3 ServerEstablish writes exactly
+// kemPK || challenge || identity element on the wire before the proof, that
+// the proof is the 96-byte serverPK || signature over the v3 server
+// transcript HASH (domain tag burrow:auth:v3:server, identity element
+// included), and that the client-side exchange completes against that
+// element. Together with the v2 witness above it pins both migration-era
+// layouts byte-for-byte.
+//
+// Mutation demonstrated red: dropping the identity element from the step-2
+// write, from the proof signature image, or from the client's signature
+// image turns this test red.
+func TestServerIdentityProofV3(t *testing.T) {
+	const clientID = "alice"
+	clientSeed := bytes.Repeat([]byte{0xC1}, ed25519.SeedSize)
+	serverSeed := bytes.Repeat([]byte{0xC2}, ed25519.SeedSize)
+	serverPK := publicFromSeed(serverSeed)
+
+	ring, err := NewKeyRing([]Entry{{ID: clientID, PublicKey: publicFromSeed(clientSeed)}})
+	if err != nil {
+		t.Fatalf("NewKeyRing: %v", err)
+	}
+
+	clientConn, serverConn := net.Pipe()
+	t.Cleanup(func() { _ = clientConn.Close() })
+	t.Cleanup(func() { _ = serverConn.Close() })
+
+	rec := &recordingConn{rw: serverConn}
+	var serverErr error
+	done := make(chan struct{})
+	go func() {
+		_, serverErr = ServerEstablish(context.Background(), rec, ServerConfig{
+			KeyRing:              ring,
+			ServerPrivateKeySeed: serverSeed,
+		})
+		close(done)
+	}()
+
+	if err := writeAll(clientConn, []byte{versionV3, byte(len(clientID))}); err != nil {
+		t.Fatalf("write header: %v", err)
+	}
+	if err := writeAll(clientConn, []byte(clientID)); err != nil {
+		t.Fatalf("write client ID: %v", err)
+	}
+	if err := writeAll(clientConn, []byte{modeStdio}); err != nil {
+		t.Fatalf("write mode: %v", err)
+	}
+	kemPublicKey := make([]byte, kemPublicKeySize)
+	if _, err := io.ReadFull(clientConn, kemPublicKey); err != nil {
+		t.Fatalf("read server public key: %v", err)
+	}
+	challenge := make([]byte, challengeSize)
+	if _, err := io.ReadFull(clientConn, challenge); err != nil {
+		t.Fatalf("read challenge: %v", err)
+	}
+	identityElement := make([]byte, serverPublicKeySize)
+	if _, err := io.ReadFull(clientConn, identityElement); err != nil {
+		t.Fatalf("read server identity element: %v", err)
+	}
+	// The presented element is the server's long-lived identity key.
+	if !bytes.Equal(identityElement, serverPK) {
+		t.Fatalf("presented identity element = %x, want %x", identityElement, serverPK)
+	}
+	ek, err := mlkem.NewEncapsulationKey1024(kemPublicKey)
+	if err != nil {
+		t.Fatalf("parse server key: %v", err)
+	}
+	_, kemCiphertext := ek.Encapsulate()
+	if err := writeAll(clientConn, kemCiphertext); err != nil {
+		t.Fatalf("write ciphertext: %v", err)
+	}
+	clientSig := ed25519.Sign(ed25519.NewKeyFromSeed(clientSeed),
+		transcriptHashV3(modeStdio, challenge, clientID, kemPublicKey, kemCiphertext, identityElement))
+	if err := writeAll(clientConn, clientSig); err != nil {
+		t.Fatalf("write client signature: %v", err)
+	}
+
+	proof := make([]byte, identityProofSize)
+	if _, err := io.ReadFull(clientConn, proof); err != nil {
+		t.Fatalf("read proof: %v", err)
+	}
+	awaitJoin(t, "ServerEstablish that must write the v3 identity proof", done, func() {
+		_ = clientConn.Close()
+		_ = serverConn.Close()
+	})
+	if serverErr != nil {
+		t.Fatalf("ServerEstablish: %v", serverErr)
+	}
+
+	// v3 write trace: kemPK, challenge, identity element, proof.
+	wantWrites := []int{kemPublicKeySize, challengeSize, serverPublicKeySize, identityProofSize}
+	if !slices.Equal(rec.writes, wantWrites) {
+		t.Fatalf("server write trace = %v, want %v", rec.writes, wantWrites)
+	}
+	recorded := rec.out.Bytes()
+	recPK := recorded[:kemPublicKeySize]
+	recChallenge := recorded[kemPublicKeySize : kemPublicKeySize+challengeSize]
+	recElement := recorded[kemPublicKeySize+challengeSize : kemPublicKeySize+challengeSize+serverPublicKeySize]
+	recProof := recorded[kemPublicKeySize+challengeSize+serverPublicKeySize:]
+	if !bytes.Equal(recPK, kemPublicKey) || !bytes.Equal(recChallenge, challenge) {
+		t.Error("recorded kem key/challenge differ from the bytes the client read")
+	}
+	if !bytes.Equal(recElement, serverPK) {
+		t.Error("recorded identity element differs from the server identity key")
+	}
+	if !bytes.Equal(recProof, proof) {
+		t.Error("recorded proof bytes differ from the bytes the client read")
+	}
+
+	expectedSig := ed25519.Sign(ed25519.NewKeyFromSeed(serverSeed),
+		serverTranscriptHashV3(modeStdio, recChallenge, clientID, recPK, kemCiphertext, serverPK))
+	if got := proof[:serverPublicKeySize]; !bytes.Equal(got, serverPK) {
+		t.Errorf("proof key prefix = %x, want server identity key %x", got, serverPK)
+	}
+	want := append(append([]byte(nil), serverPK...), expectedSig...)
+	if !bytes.Equal(proof, want) {
+		t.Errorf("golden v3 proof bytes mismatch:\n got %x\nwant %x", proof, want)
+	}
+	if len(proof) != 96 {
+		t.Errorf("proof length = %d, want 96", len(proof))
+	}
+}
+
 // TestServerIdentityNoProofOnReject pins that unknown IDs and bad client
 // signatures close with zero proof bytes on the stream.
 func TestServerIdentityNoProofOnReject(t *testing.T) {
@@ -1180,7 +1348,7 @@ func TestServerIdentityNoProofOnReject(t *testing.T) {
 				close(done)
 			}()
 
-			if err := writeAll(clientConn, []byte{versionV2, byte(len(c.clientID))}); err != nil {
+			if err := writeAll(clientConn, []byte{versionV3, byte(len(c.clientID))}); err != nil {
 				t.Fatalf("write header: %v", err)
 			}
 			if err := writeAll(clientConn, []byte(c.clientID)); err != nil {
@@ -1197,6 +1365,10 @@ func TestServerIdentityNoProofOnReject(t *testing.T) {
 			if _, err := io.ReadFull(clientConn, challenge); err != nil {
 				t.Fatalf("read challenge: %v", err)
 			}
+			identityElement := make([]byte, serverPublicKeySize)
+			if _, err := io.ReadFull(clientConn, identityElement); err != nil {
+				t.Fatalf("read server identity element: %v", err)
+			}
 			ek, err := mlkem.NewEncapsulationKey1024(kemPublicKey)
 			if err != nil {
 				t.Fatalf("parse server key: %v", err)
@@ -1206,7 +1378,7 @@ func TestServerIdentityNoProofOnReject(t *testing.T) {
 				t.Fatalf("write ciphertext: %v", err)
 			}
 			sig := ed25519.Sign(ed25519.NewKeyFromSeed(c.signSeed),
-				transcript(modeStdio, challenge, c.clientID, kemPublicKey, kemCiphertext))
+				transcriptHashV3(modeStdio, challenge, c.clientID, kemPublicKey, kemCiphertext, identityElement))
 			if err := writeAll(clientConn, sig); err != nil {
 				t.Fatalf("write client signature: %v", err)
 			}
@@ -1222,14 +1394,14 @@ func TestServerIdentityNoProofOnReject(t *testing.T) {
 				t.Errorf("client-side rejection must not wrap ErrServerIdentity: %v", serverErr)
 			}
 
-			// Zero proof bytes: the server wrote the kem key and challenge
-			// and nothing else.
-			wantWrites := []int{kemPublicKeySize, challengeSize}
+			// Zero proof bytes: the server wrote the kem key, the challenge,
+			// and the v3 identity element, and nothing else.
+			wantWrites := []int{kemPublicKeySize, challengeSize, serverPublicKeySize}
 			if !slices.Equal(rec.writes, wantWrites) {
 				t.Errorf("server write trace = %v, want %v (zero proof bytes)", rec.writes, wantWrites)
 			}
-			if n := rec.out.Len(); n != kemPublicKeySize+challengeSize {
-				t.Errorf("server wrote %d bytes, want %d (kem key + challenge only)", n, kemPublicKeySize+challengeSize)
+			if n := rec.out.Len(); n != kemPublicKeySize+challengeSize+serverPublicKeySize {
+				t.Errorf("server wrote %d bytes, want %d (kem key + challenge + identity element only)", n, kemPublicKeySize+challengeSize+serverPublicKeySize)
 			}
 		})
 	}
@@ -1246,42 +1418,50 @@ func TestServerIdentityVerify(t *testing.T) {
 	serverPK := publicFromSeed(serverSeed)
 
 	const clientID = "alice"
-	fullProof := func(kemPublicKey, challenge, kemCiphertext []byte) []byte {
+	fullProof := func(kemPublicKey, challenge, kemCiphertext, presented []byte) []byte {
 		return serverProofBytes(serverSeed, modeStdio, challenge, clientID, kemPublicKey, kemCiphertext)
 	}
-	truncate := func(n int) func([]byte, []byte, []byte) []byte {
-		return func(kemPublicKey, challenge, kemCiphertext []byte) []byte {
-			return fullProof(kemPublicKey, challenge, kemCiphertext)[:n]
+	truncate := func(n int) func([]byte, []byte, []byte, []byte) []byte {
+		return func(kemPublicKey, challenge, kemCiphertext, presented []byte) []byte {
+			return fullProof(kemPublicKey, challenge, kemCiphertext, presented)[:n]
 		}
 	}
-	flip := func(idx int) func([]byte, []byte, []byte) []byte {
-		return func(kemPublicKey, challenge, kemCiphertext []byte) []byte {
-			p := fullProof(kemPublicKey, challenge, kemCiphertext)
+	flip := func(idx int) func([]byte, []byte, []byte, []byte) []byte {
+		return func(kemPublicKey, challenge, kemCiphertext, presented []byte) []byte {
+			p := fullProof(kemPublicKey, challenge, kemCiphertext, presented)
 			p[idx] ^= 0x01
 			return p
 		}
 	}
+	// The v3 client additionally requires the proof key to equal the element
+	// it signed for in step 2, so a byte-flipped proof key is refused on that
+	// binding even when unpinned verification would otherwise be reachable.
+	flippedProofPK := append([]byte(nil), serverPK...)
+	flippedProofPK[0] ^= 0x01
+	keyBindingErr := "auth: server identity proof key " + fingerprintOf(flippedProofPK) +
+		" differs from the presented element " + fingerprintOf(serverPK)
 
 	cases := []struct {
 		name    string
 		pin     []byte
-		build   func(kemPublicKey, challenge, kemCiphertext []byte) []byte
+		present []byte
+		build   func(kemPublicKey, challenge, kemCiphertext, presented []byte) []byte
 		wantErr string // "" means the proof must be accepted
 	}{
-		{"valid unpinned", nil, fullProof, ""},
-		{"valid pinned", serverPK, fullProof, ""},
-		{"clean EOF", nil, func([]byte, []byte, []byte) []byte { return nil }, "auth: server closed before identity proof"},
-		{"truncated 0 of 96", nil, truncate(0), "auth: server closed before identity proof"},
-		{"truncated 1 of 96", nil, truncate(1), "auth: server identity proof truncated (got 1 of 96 bytes)"},
-		{"truncated 31 of 96", nil, truncate(31), "auth: server identity proof truncated (got 31 of 96 bytes)"},
-		{"truncated 32 of 96", nil, truncate(32), "auth: server identity proof truncated (got 32 of 96 bytes)"},
-		{"truncated 95 of 96", nil, truncate(95), "auth: server identity proof truncated (got 95 of 96 bytes)"},
-		{"flipped signature byte", nil, flip(serverPublicKeySize), "auth: server identity signature invalid"},
-		{"swapped key byte unpinned", nil, flip(0), "auth: server identity signature invalid"},
+		{"valid unpinned", nil, serverPK, fullProof, ""},
+		{"valid pinned", serverPK, serverPK, fullProof, ""},
+		{"clean EOF", nil, serverPK, func([]byte, []byte, []byte, []byte) []byte { return nil }, "auth: server closed before identity proof"},
+		{"truncated 0 of 96", nil, serverPK, truncate(0), "auth: server closed before identity proof"},
+		{"truncated 1 of 96", nil, serverPK, truncate(1), "auth: server identity proof truncated (got 1 of 96 bytes)"},
+		{"truncated 31 of 96", nil, serverPK, truncate(31), "auth: server identity proof truncated (got 31 of 96 bytes)"},
+		{"truncated 32 of 96", nil, serverPK, truncate(32), "auth: server identity proof truncated (got 32 of 96 bytes)"},
+		{"truncated 95 of 96", nil, serverPK, truncate(95), "auth: server identity proof truncated (got 95 of 96 bytes)"},
+		{"flipped signature byte", nil, serverPK, flip(serverPublicKeySize), "auth: server identity signature invalid"},
+		{"swapped key byte unpinned", nil, serverPK, flip(0), keyBindingErr},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			sess, err := dialProof(t, clientSeed, c.pin, c.build)
+			sess, err := dialProof(t, clientSeed, c.pin, c.present, c.build)
 
 			if c.wantErr == "" {
 				if err != nil || sess == nil {
@@ -1320,46 +1500,43 @@ func TestServerIdentityVerify(t *testing.T) {
 // TestServerIdentityMismatch pins that pinned mode compares keys before
 // signatures, and the message names both fingerprints.
 func TestServerIdentityMismatch(t *testing.T) {
-	const clientID = "alice"
 	clientSeed := bytes.Repeat([]byte{0xE4}, ed25519.SeedSize)
 	serverSeed := bytes.Repeat([]byte{0xE5}, ed25519.SeedSize)
 	otherSeed := bytes.Repeat([]byte{0xE6}, ed25519.SeedSize)
 	serverPK := publicFromSeed(serverSeed)
 	otherPK := publicFromSeed(otherSeed)
 
-	tamperKey := func(p []byte) []byte {
-		p[0] ^= 0x01
-		return p
-	}
 	flippedPK := append([]byte(nil), serverPK...)
 	flippedPK[0] ^= 0x01
 
 	cases := []struct {
 		name            string
-		build           func(kemPublicKey, challenge, kemCiphertext []byte) []byte
+		present         []byte
+		build           func(kemPublicKey, challenge, kemCiphertext, presented []byte) []byte
 		wantPresentedFP string
 	}{
 		{
-			// A different key with a valid signature is still a mismatch.
-			name: "valid signature under foreign key",
-			build: func(kemPublicKey, challenge, kemCiphertext []byte) []byte {
-				return serverProofBytes(otherSeed, modeStdio, challenge, clientID, kemPublicKey, kemCiphertext)
-			},
+			// v3 binding makes this a step-2 refusal: the element presented
+			// before the client signs already differs from the pin, so the
+			// client never signs and never receives a proof — the scripted
+			// proof under the foreign key is therefore not sent at all.
+			name:            "valid signature under foreign key",
+			present:         otherPK,
+			build:           func(kemPublicKey, challenge, kemCiphertext, presented []byte) []byte { return nil },
 			wantPresentedFP: fingerprintOf(otherPK),
 		},
 		{
 			// A byte-flipped presented key: key comparison must fire before
-			// the signature check.
-			name: "swapped key byte pinned",
-			build: func(kemPublicKey, challenge, kemCiphertext []byte) []byte {
-				return tamperKey(serverProofBytes(serverSeed, modeStdio, challenge, clientID, kemPublicKey, kemCiphertext))
-			},
+			// any signature is exchanged.
+			name:            "swapped key byte pinned",
+			present:         flippedPK,
+			build:           func(kemPublicKey, challenge, kemCiphertext, presented []byte) []byte { return nil },
 			wantPresentedFP: fingerprintOf(flippedPK),
 		},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			sess, err := dialProof(t, clientSeed, serverPK, c.build)
+			sess, err := dialProof(t, clientSeed, serverPK, c.present, c.build)
 			if sess != nil {
 				t.Error("a pinned mismatch must not return a session")
 			}
@@ -1419,7 +1596,7 @@ func TestServerIdentityUnpinned(t *testing.T) {
 
 	// Wire discipline: identical per-field framing in both modes.
 	wantClientWrites := []int{2, len("alice"), 1, kemPublicKeySize, signatureSize}
-	wantServerWrites := []int{kemPublicKeySize, challengeSize, identityProofSize}
+	wantServerWrites := []int{kemPublicKeySize, challengeSize, serverPublicKeySize, identityProofSize}
 	if !slices.Equal(cRecP.writes, wantClientWrites) {
 		t.Errorf("pinned client write trace = %v, want %v", cRecP.writes, wantClientWrites)
 	}
@@ -1498,4 +1675,360 @@ func TestZeroizePrivateKey(t *testing.T) {
 	if subtle.ConstantTimeCompare(k, keeplist) == 1 {
 		t.Error("private key was not erased")
 	}
+}
+
+// exchangeWithKnobs runs one full client/server exchange with the client
+// forced to v2 (clientLegacy) and the server's migration switch set
+// (serverLegacy). It returns both sessions and both errors; the pipes are
+// unclogged after the first side returns so a refusing side never parks.
+func exchangeWithKnobs(t *testing.T, clientLegacy, serverLegacy bool) (*Session, *Session, error, error) {
+	t.Helper()
+	seed := bytes.Repeat([]byte{0x77}, ed25519.SeedSize)
+	ring, err := NewKeyRing([]Entry{{ID: "alice", PublicKey: publicFromSeed(seed)}})
+	if err != nil {
+		t.Fatalf("NewKeyRing: %v", err)
+	}
+	clientConn, serverConn := net.Pipe()
+	t.Cleanup(func() { _ = clientConn.Close() })
+	t.Cleanup(func() { _ = serverConn.Close() })
+
+	var (
+		cs, ss *Session
+		ce, se error
+	)
+	done := make(chan error, 2)
+	go func() {
+		cs, ce = ClientEstablish(context.Background(), clientConn, ClientConfig{
+			ClientID:       "alice",
+			PrivateKeySeed: seed,
+			legacyV2Client: clientLegacy,
+		})
+		done <- ce
+	}()
+	go func() {
+		ss, se = ServerEstablish(context.Background(), serverConn, ServerConfig{
+			KeyRing:              ring,
+			ServerPrivateKeySeed: newServerKeySeed(t),
+			AllowLegacyV2:        serverLegacy,
+		})
+		done <- se
+	}()
+	unclog := func() {
+		_ = clientConn.Close()
+		_ = serverConn.Close()
+	}
+	_ = awaitJoin(t, "auth exchange (client or server establish)", done, unclog)
+	unclog()
+	_ = awaitJoin(t, "auth exchange (second side)", done, unclog)
+	return cs, ss, ce, se
+}
+
+// TestAuthVersionMatrix pins the whole version policy of the auth intake in
+// one table: v3 is the default and always works; v2 is admitted only behind
+// the migration switch; a v2 hello against a default server is refused with
+// a line naming the version byte and the LegacyV2 key; and a v3 client is
+// never downgraded by the switch. There is no negotiation — the first wire
+// byte declares the version, and each accepted side reports the version it
+// actually ran in Session.Version.
+func TestAuthVersionMatrix(t *testing.T) {
+	cases := []struct {
+		name         string
+		clientLegacy bool
+		serverLegacy bool
+		wantOK       bool
+		wantVersion  int
+	}{
+		{"v3 client, default server", false, false, true, 3},
+		{"v3 client, LegacyV2 server", false, true, true, 3},
+		{"v2 client, LegacyV2 server", true, true, true, 2},
+		{"v2 client, default server", true, false, false, 0},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			cs, ss, ce, se := exchangeWithKnobs(t, c.clientLegacy, c.serverLegacy)
+			if !c.wantOK {
+				if ce == nil || se == nil {
+					t.Fatalf("refusal expected: client=%v server=%v", ce, se)
+				}
+				// The server-side refusal names the rejected version byte
+				// and the exact conf key an operator must set to open the
+				// migration window; the client cannot even start (it sees
+				// the close), so only the server line carries the guidance.
+				if !strings.Contains(se.Error(), "0x02") || !strings.Contains(se.Error(), "LegacyV2") {
+					t.Errorf("server refusal = %q, must name version 0x02 and LegacyV2", se)
+				}
+				if !errors.Is(se, ErrProtocol) {
+					t.Errorf("server refusal must wrap ErrProtocol, got %v", se)
+				}
+				return
+			}
+			if ce != nil || se != nil {
+				t.Fatalf("accepted exchange failed: client=%v server=%v", ce, se)
+			}
+			if cs.Version != c.wantVersion || ss.Version != c.wantVersion {
+				t.Errorf("session versions = %d/%d, want %d/%d", cs.Version, ss.Version, c.wantVersion, c.wantVersion)
+			}
+			if !bytes.Equal(cs.Seed, ss.Seed) {
+				t.Error("client and server must derive the same seed")
+			}
+		})
+	}
+}
+
+// manualV2Client is the pre-v3 client oracle half: it reads the v2 step-2
+// layout (kemPK || challenge, no identity element), signs the unhashed v2
+// transcript, and consumes the 96-byte proof without verifying it. It is the
+// honest-but-relayed client of the relay test: it signs whatever fields the
+// relay places on its stream.
+func manualV2Client(rw io.ReadWriter, clientID string, clientSeed []byte) (*Session, error) {
+	kemPublicKey := make([]byte, kemPublicKeySize)
+	if _, err := io.ReadFull(rw, kemPublicKey); err != nil {
+		return nil, err
+	}
+	challenge := make([]byte, challengeSize)
+	if _, err := io.ReadFull(rw, challenge); err != nil {
+		return nil, err
+	}
+	ek, err := mlkem.NewEncapsulationKey1024(kemPublicKey)
+	if err != nil {
+		return nil, err
+	}
+	sharedSecret, kemCiphertext := ek.Encapsulate()
+	signature := ed25519.Sign(ed25519.NewKeyFromSeed(clientSeed),
+		transcript(modeStdio, challenge, clientID, kemPublicKey, kemCiphertext))
+	if err := writeAll(rw, kemCiphertext); err != nil {
+		return nil, err
+	}
+	if err := writeAll(rw, signature); err != nil {
+		return nil, err
+	}
+	proof := make([]byte, identityProofSize)
+	if _, err := io.ReadFull(rw, proof); err != nil {
+		return nil, err
+	}
+	seed, err := deriveSeedWithInfo(sharedSecret, sessionInfo)
+	if err != nil {
+		return nil, err
+	}
+	return &Session{
+		ClientID:                  clientID,
+		Seed:                      seed,
+		Method:                    methodMLKEM1024,
+		ServerKeyFingerprint:      fingerprint(kemPublicKey),
+		Mode:                      "stdio",
+		ServerIdentityFingerprint: fingerprint(proof[:serverPublicKeySize]),
+		Version:                   2,
+	}, nil
+}
+
+// TestAuthRelayIdentityBinding is the unknown-key-share relay witness.
+//
+// A man in the middle M sits between an honest client "alice" and a victim
+// server S2 with its own identity key. M opens a session to S2 announcing
+// alice, and relays S2's ephemeral key and challenge verbatim to alice, so
+// her ciphertext and signature are exactly what S2 expects — except that the
+// identity she signs FOR is M's, chosen by M alone. In v2 nothing binds it,
+// so S2 completes a session bound to alice's key while alice completed one
+// bound to M's key: both honest, neither talking to the other. v3 binds the
+// server identity element presented before the client signs into the client
+// transcript, so S2's verification — over its OWN element — fails.
+//
+// Mutation demonstrated red: removing the identity element from
+// transcriptHashV3 turns the v3 subtest green like the v2 subtest (and the
+// v3 goldens red).
+func TestAuthRelayIdentityBinding(t *testing.T) {
+	aliceSeed := bytes.Repeat([]byte{0xA1}, ed25519.SeedSize)
+	s2Seed := bytes.Repeat([]byte{0xB2}, ed25519.SeedSize)
+	mSeed := bytes.Repeat([]byte{0xC3}, ed25519.SeedSize)
+	s2PK := publicFromSeed(s2Seed)
+	mPK := publicFromSeed(mSeed)
+
+	ring, err := NewKeyRing([]Entry{{ID: "alice", PublicKey: publicFromSeed(aliceSeed)}})
+	if err != nil {
+		t.Fatalf("NewKeyRing: %v", err)
+	}
+
+	// v3Client drives the honest client through the real v3 client half;
+	// the v2 oracle is the pre-v3 twin. Both sign whatever step-2 fields
+	// the relay puts on their stream.
+	t.Run("v2 relay: victim server accepts the bound-to-attacker client", func(t *testing.T) {
+		clientSide, relayClient := net.Pipe()
+		relayServer, serverSide := net.Pipe()
+		t.Cleanup(func() { _ = clientSide.Close() })
+		t.Cleanup(func() { _ = relayClient.Close() })
+		t.Cleanup(func() { _ = relayServer.Close() })
+		t.Cleanup(func() { _ = serverSide.Close() })
+
+		go func() {
+			// M announces alice to S2 (v2 hello).
+			_ = writeAll(relayServer, []byte{versionV2, byte(len("alice"))})
+			_ = writeAll(relayServer, []byte("alice"))
+			_ = writeAll(relayServer, []byte{modeStdio})
+			kemPK := make([]byte, kemPublicKeySize)
+			if _, err := io.ReadFull(relayServer, kemPK); err != nil {
+				return
+			}
+			challenge := make([]byte, challengeSize)
+			if _, err := io.ReadFull(relayServer, challenge); err != nil {
+				return
+			}
+			// Relay S2's ephemeral material verbatim to alice — v2 has no
+			// identity element to choose.
+			_ = writeAll(relayClient, kemPK)
+			_ = writeAll(relayClient, challenge)
+			ct := make([]byte, kemCiphertextSize)
+			if _, err := io.ReadFull(relayClient, ct); err != nil {
+				return
+			}
+			sig := make([]byte, signatureSize)
+			if _, err := io.ReadFull(relayClient, sig); err != nil {
+				return
+			}
+			_ = writeAll(relayServer, ct)
+			_ = writeAll(relayServer, sig)
+			proof := make([]byte, identityProofSize)
+			if _, err := io.ReadFull(relayServer, proof); err != nil {
+				return
+			}
+			// Even S2's real proof is relays forward: in v2 nothing
+			// prevents M from handing alice the victim's own proof, so
+			// BOTH ends end up key-confirming each other without alice
+			// ever having chosen S2.
+			_ = writeAll(relayClient, proof)
+		}()
+
+		var ss *Session
+		var se error
+		done := make(chan struct{})
+		go func() {
+			ss, se = ServerEstablish(context.Background(), serverSide, ServerConfig{
+				KeyRing:              ring,
+				ServerPrivateKeySeed: s2Seed,
+				AllowLegacyV2:        true,
+			})
+			close(done)
+		}()
+		cs, ce := manualV2Client(clientSide, "alice", aliceSeed)
+		awaitJoin(t, "relay: victim server", done, func() {
+			_ = clientSide.Close()
+			_ = relayClient.Close()
+			_ = relayServer.Close()
+			_ = serverSide.Close()
+		})
+		if ce != nil {
+			t.Fatalf("honest client oracle: %v", ce)
+		}
+		// The exposure: S2 ACCEPTED a session it believes is bound to
+		// alice, while alice signed for M's identity. Both sides are
+		// honest; neither ever spoke to the other.
+		if se != nil || ss == nil {
+			t.Fatalf("v2 relay must complete on the victim server (exposure witness), got %v", se)
+		}
+		if ss.ClientID != "alice" || ss.Version != 2 {
+			t.Errorf("victim session = %s v%d, want alice v2", ss.ClientID, ss.Version)
+		}
+		if cs.ServerIdentityFingerprint != fingerprintOf(s2PK) {
+			t.Errorf("the relayed proof should leave the client confirming S2's key, got %s", cs.ServerIdentityFingerprint)
+		}
+		// The exposure, stated plainly: alice walked into this exchange
+		// intending to talk to M and walks out sharing a session key with
+		// S2 — a server she never chose — while S2 records an authenticated
+		// session for alice, who never chose S2.
+		t.Logf("UKS exposure under v2: victim session client=%s v%d, relayed client confirms fingerprint of S2", ss.ClientID, ss.Version)
+		if !bytes.Equal(cs.Seed, ss.Seed) {
+			t.Error("relay relays verbatim: both sides derive the same seed (the attack is real, not a key mismatch artifact)")
+		}
+	})
+
+	t.Run("v3 relay: identity binding makes the victim server refuse", func(t *testing.T) {
+		clientSide, relayClient := net.Pipe()
+		relayServer, serverSide := net.Pipe()
+		t.Cleanup(func() { _ = clientSide.Close() })
+		t.Cleanup(func() { _ = relayClient.Close() })
+		t.Cleanup(func() { _ = relayServer.Close() })
+		t.Cleanup(func() { _ = serverSide.Close() })
+
+		go func() {
+			// M announces alice to S2 (v3 hello).
+			_ = writeAll(relayServer, []byte{versionV3, byte(len("alice"))})
+			_ = writeAll(relayServer, []byte("alice"))
+			_ = writeAll(relayServer, []byte{modeStdio})
+			kemPK := make([]byte, kemPublicKeySize)
+			if _, err := io.ReadFull(relayServer, kemPK); err != nil {
+				return
+			}
+			challenge := make([]byte, challengeSize)
+			if _, err := io.ReadFull(relayServer, challenge); err != nil {
+				return
+			}
+			s2Element := make([]byte, serverPublicKeySize)
+			if _, err := io.ReadFull(relayServer, s2Element); err != nil {
+				return
+			}
+			// Swallow the oracle's own hello: M announced alice to S2 with
+			// M's bytes, so the client's hello is M's to discard. The
+			// oracle writes it (2 + 5 + 1 bytes) before reading step 2.
+			if _, err := io.CopyN(io.Discard, relayClient, 2+int64(len("alice"))+1); err != nil {
+				return
+			}
+			// The attack: relay everything verbatim EXCEPT the identity
+			// element — M presents its own key to alice.
+			_ = writeAll(relayClient, kemPK)
+			_ = writeAll(relayClient, challenge)
+			_ = writeAll(relayClient, mPK)
+			ct := make([]byte, kemCiphertextSize)
+			if _, err := io.ReadFull(relayClient, ct); err != nil {
+				return
+			}
+			sig := make([]byte, signatureSize)
+			if _, err := io.ReadFull(relayClient, sig); err != nil {
+				return
+			}
+			_ = writeAll(relayServer, ct)
+			_ = writeAll(relayServer, sig)
+			// v3: S2 must fail verification and never write a proof.
+		}()
+
+		var ss *Session
+		var se error
+		done := make(chan struct{})
+		go func() {
+			ss, se = ServerEstablish(context.Background(), serverSide, ServerConfig{
+				KeyRing:              ring,
+				ServerPrivateKeySeed: s2Seed,
+			})
+			close(done)
+		}()
+		oracle := make(chan error, 1)
+		go func() {
+			// The honest v3 client: she signs for the element M presents
+			// (M's own key) and then waits for a proof from the victim
+			// server that the refusal correctly means never comes.
+			_, err := clientManual(clientSide, "alice", aliceSeed, modeStdio, modeStdio)
+			oracle <- err
+		}()
+		awaitJoin(t, "relay: victim server (v3)", done, func() {
+			_ = clientSide.Close()
+			_ = relayClient.Close()
+			_ = relayServer.Close()
+			_ = serverSide.Close()
+		})
+		if se == nil {
+			t.Fatalf("v3 relay must be refused by the victim server, got session %s v%d", ss.ClientID, ss.Version)
+		}
+		if !errors.Is(se, ErrIdentity) {
+			t.Errorf("victim error = %v, must wrap ErrIdentity (client signature binds M's element, not S2's)", se)
+		}
+		if ss != nil {
+			t.Error("refused relay must not return a session")
+		}
+		// The victim never wrote a proof, so the honest client's session
+		// dies with the closed relay rather than completing on a borrowed
+		// signature.
+		_ = clientSide.Close()
+		_ = relayClient.Close()
+		if err := <-oracle; err == nil {
+			t.Error("client oracle must not complete behind a refused relay")
+		}
+	})
 }

@@ -224,11 +224,12 @@ func TestKeyRingRejectsDegenerateKeys(t *testing.T) {
 
 // TestClientEstablishRejectsForgedIdentity drives the wire intake: a
 // man-in-the-middle relays a real handshake but replaces the server identity
-// proof with a small-order identity-point key (canonical and non-canonical
-// encodings) and the universal forgery. Before the intake check existed the
-// client would have
+// element and proof with a small-order identity-point key (canonical and
+// non-canonical encodings) and the universal forgery. Before the intake
+// check existed the client would have
 // accepted it (the forgery verifies against that key for any transcript);
-// the intake check must reject every encoding of it instead.
+// the intake check must reject every encoding of it instead. In v3 the
+// rejection fires at the step-2 element — before the client signs anything.
 func TestClientEstablishRejectsForgedIdentity(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
@@ -270,8 +271,10 @@ func testForgedIdentity(t *testing.T, keyHex string) {
 	forgedProof = append(forgedProof, sig...)
 
 	// Relay: client -> server verbatim; server -> client verbatim up to the
-	// challenge, then the forged proof in place of the real one. The exchange
-	// is lockstep with fixed-size fields, so byte offsets are exact.
+	// challenge, then the forged key in place of the v3 step-2 identity
+	// element (and the forged proof behind it, which the client correctly
+	// never reaches). The exchange is lockstep with fixed-size fields, so
+	// byte offsets are exact.
 	go func() {
 		_, _ = io.Copy(relaySrv, relayCli)
 	}()
@@ -283,11 +286,19 @@ func testForgedIdentity(t *testing.T, keyHex string) {
 		if _, err := relayCli.Write(hdr); err != nil {
 			return
 		}
-		real := make([]byte, identityProofSize)
+		// Swallow the real 32-byte element, present the forged key instead.
+		real := make([]byte, serverPublicKeySize)
 		if _, err := io.ReadFull(relaySrv, real); err != nil {
 			return
 		}
-		_, _ = relayCli.Write(forgedProof)
+		if _, err := relayCli.Write(mustHexKey(t, keyHex)); err != nil {
+			return
+		}
+		tail := make([]byte, signatureSize)
+		if _, err := io.ReadFull(relaySrv, tail); err != nil {
+			return
+		}
+		_, _ = relayCli.Write(forgedProof[serverPublicKeySize:])
 	}()
 
 	clientErr := make(chan error, 1)
@@ -301,12 +312,17 @@ func testForgedIdentity(t *testing.T, keyHex string) {
 		})
 		clientErr <- err
 	}()
-	if _, err := ServerEstablish(context.Background(), serverConn, ServerConfig{
-		KeyRing:              ring,
-		ServerPrivateKeySeed: serverSeed,
-	}); err != nil {
-		t.Fatalf("ServerEstablish behind the relay: %v", err)
-	}
+	// The v3 client refuses the forged element in step 2, BEFORE it signs or
+	// sends ciphertext, so the server behind the relay never completes; run
+	// it in the background and reap it once the pipes close.
+	serverDone := make(chan struct{})
+	go func() {
+		defer close(serverDone)
+		_, _ = ServerEstablish(context.Background(), serverConn, ServerConfig{
+			KeyRing:              ring,
+			ServerPrivateKeySeed: serverSeed,
+		})
+	}()
 	err = awaitJoin(t, "ClientEstablish behind the forging relay", clientErr, func() {
 		_ = clientConn.Close()
 		_ = relayCli.Close()
@@ -316,7 +332,13 @@ func testForgedIdentity(t *testing.T, keyHex string) {
 	if err == nil {
 		t.Fatalf("the client accepted the small-order server key %s and its forged signature", keyHex)
 	}
-	if !strings.Contains(err.Error(), "identity key rejected") {
-		t.Errorf("client error = %v, want the presented-key rejection", err)
+	if !strings.Contains(err.Error(), "identity element rejected") {
+		t.Errorf("client error = %v, want the presented-element rejection", err)
 	}
+	// The client is done; nothing else on this relay can move again.
+	_ = clientConn.Close()
+	_ = relayCli.Close()
+	_ = relaySrv.Close()
+	_ = serverConn.Close()
+	awaitJoin(t, "ServerEstablish behind the forging relay", serverDone, nil)
 }

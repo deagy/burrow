@@ -1,4 +1,6 @@
-// Package auth implements the Burrow v2 identity and session-seed exchange.
+// Package auth implements the Burrow v3 identity and session-seed exchange,
+// with the legacy v2 exchange reachable only behind the server's AllowLegacyV2
+// migration switch.
 //
 // The exchange authenticates the client with an Ed25519 challenge-response
 // signature and derives a fresh 32-byte session seed from an ephemeral
@@ -7,9 +9,13 @@
 //
 // The server proves its identity in turn: after verifying the client it sends
 // a 96-byte proof (long-lived Ed25519 public key plus a signature over the
-// full v2 transcript under a server-specific domain tag). A client configured
-// with a pinned server public key refuses any session whose proof does not
-// carry that exact key with a valid signature.
+// full transcript hash under a server-specific domain tag). A client
+// configured with a pinned server public key refuses any session whose proof
+// does not carry that exact key with a valid signature. In v3 the client's
+// own signature is additionally bound to a transcript hash that includes the
+// server identity element, so a client's proof-of-possession cannot be
+// carried onto a different server identity — the exposure that made v2
+// unknown-key-share susceptible.
 //
 // Every field is fixed-width and read/written directly on the stream, which
 // keeps the stream aligned for the tunnel handshake that follows.
@@ -34,7 +40,39 @@ import (
 )
 
 const (
-	// Protocol version byte for v2 session establishment.
+	// Protocol version byte for v3 session establishment. The first byte of
+	// the client hello declares the version; there is no negotiation.
+	//
+	// The v3 wire is the v2 field layout with exactly two changes:
+	//
+	//   - Step 2 grows: the server appends its long-lived Ed25519 identity
+	//     public key after the challenge, fixed-width and in this order:
+	//     kemPublicKey[1568] || challenge[32] || serverIdentityPublicKey[32].
+	//   - Step 4 changes what the client signs. The v2 signature covered the
+	//     concatenation burrow:auth:v2 || mode || challenge || clientID ||
+	//     kemPublicKey || kemCiphertext — no server identity at all, which
+	//     left the client's proof-of-possession valid at ANY server (an
+	//     unknown-key-share exposure). The v3 signature covers the SHA-384
+	//     digest of burrow:auth:v3:transcript || mode || challenge ||
+	//     clientID || kemPublicKey || kemCiphertext ||
+	//     serverIdentityPublicKey — a transcript hash that includes the
+	//     server identity element the client was presented on this
+	//     connection. The 96-byte proof keeps its layout (identity public key
+	//     || 64-byte signature over the server-tagged v3 transcript hash),
+	//     and the client additionally requires the proof's key to equal the
+	//     element it signed for, so the identity a client bound is exactly
+	//     the identity the server proved.
+	//
+	// The server identity proof signature also moves to the SHA-384 digest of
+	// its server-tagged v3 transcript (same field order plus the identity
+	// element, tag burrow:auth:v3:server), and the session seed derives under
+	// the info label burrow:session:v3, so v2 and v3 sessions can never share
+	// a handshake key or seed from the same shared secret.
+	versionV3 = 0x03
+
+	// Protocol version byte for v2 session establishment. v2 remains on the
+	// wire only behind the server-side AllowLegacyV2 migration switch (the
+	// LegacyV2 conf key); its byte layout is unchanged and stays golden-pinned.
 	versionV2 = 0x02
 
 	// Mode bytes selecting the v2 data plane in the hello.
@@ -59,6 +97,14 @@ const (
 	authInfo       = "burrow:auth:v2"
 	serverAuthInfo = "burrow:auth:v2:server"
 	sessionInfo    = "burrow:session:v2"
+
+	// v3 domain-separation labels. Every v3 signature covers the SHA-384
+	// digest of a transcript tagged with one of the first two; the session
+	// seed derives under the third, so a shared secret never yields the same
+	// seed under both versions.
+	authInfoV3       = "burrow:auth:v3:transcript"
+	serverAuthInfoV3 = "burrow:auth:v3:server"
+	sessionInfoV3    = "burrow:session:v3"
 
 	// Method names the auth and seed exchange used by a session.
 	methodMLKEM1024 = "mlkem-1024"
@@ -128,6 +174,12 @@ type Session struct {
 	Mode                      string // "stdio" or "packet"
 	ServerIdentityFingerprint string // SHA-384 hex of the presented server identity public key
 	ServerIdentityVerified    bool   // client side: pinned key matched and signature verified
+	// Version is the exchange version the session completed under: 3 for the
+	// current protocol, 2 for a session admitted through the legacy
+	// migration path. Operators log it; a 2 on a server that did not opt into
+	// the migration switch is a bug, and the migration switch's own
+	// per-connection line names it.
+	Version int
 }
 
 // ClientConfig configures the client side of the exchange.
@@ -137,6 +189,13 @@ type ClientConfig struct {
 	Mode            string // "stdio" or "packet" (empty = stdio)
 	ServerPublicKey []byte // 32-byte pinned server identity public key (nil = unpinned)
 	Timeout         time.Duration
+
+	// legacyV2Client drives the client half as a pre-v3 (v2) client: version
+	// byte 0x02, the v2 step-2 layout, and the v2 unhashed transcript
+	// signature. It is exercised only by same-package tests that pin the v2
+	// wire from the client side while deployments migrate to v3; every
+	// production client speaks v3.
+	legacyV2Client bool
 }
 
 // ServerConfig configures the server side of the exchange.
@@ -145,6 +204,16 @@ type ServerConfig struct {
 	Plane                string // "stdio" or "packet" (empty = stdio)
 	ServerPrivateKeySeed []byte // 32 bytes, Ed25519 seed of the server identity key (required)
 	Timeout              time.Duration
+
+	// AllowLegacyV2 admits v2 clients alongside v3 clients (the migration
+	// path the operator enables with the LegacyV2 conf key). Default false: a
+	// v2 hello is refused with an error naming the version and the upgrade
+	// path, fail-closed. When true, a v2 session completes over the unchanged
+	// v2 wire — and the caller is responsible for surfacing that a session
+	// ran at Version 2 (the daemon logs it per connection; the switch itself
+	// warns at startup). There is no negotiation: the first byte declares the
+	// version, and a v3 client always runs v3 whether or not this is set.
+	AllowLegacyV2 bool
 }
 
 // ClientEstablish performs the client side of the v2 exchange.
@@ -175,8 +244,14 @@ func ClientEstablish(ctx context.Context, rw io.ReadWriter, cfg ClientConfig) (*
 	clearDeadline := applyDeadline(rw, cfg.Timeout)
 	defer clearDeadline()
 
+	v3 := !cfg.legacyV2Client
+	versionByte := byte(versionV3)
+	if !v3 {
+		versionByte = versionV2
+	}
+
 	// Step 1: version, idLen, clientID, mode.
-	if err := writeAll(rw, []byte{versionV2, byte(len(cfg.ClientID))}); err != nil {
+	if err := writeAll(rw, []byte{versionByte, byte(len(cfg.ClientID))}); err != nil {
 		return nil, fmt.Errorf("auth: write header: %w", err)
 	}
 	if err := writeAll(rw, []byte(cfg.ClientID)); err != nil {
@@ -188,7 +263,10 @@ func ClientEstablish(ctx context.Context, rw io.ReadWriter, cfg ClientConfig) (*
 		return nil, fmt.Errorf("auth: write mode: %w", err)
 	}
 
-	// Step 2: read the ephemeral server public key and the challenge.
+	// Step 2: read the ephemeral server public key and the challenge. In v3
+	// the server also presents its long-lived identity element here, fixed
+	// width, after the challenge: the client binds it into its signature so
+	// the signature cannot be replayed onto a different server identity.
 	kemPublicKey := make([]byte, kemPublicKeySize)
 	if _, err := io.ReadFull(rw, kemPublicKey); err != nil {
 		return nil, fmt.Errorf("auth: read server public key: %w", err)
@@ -196,6 +274,25 @@ func ClientEstablish(ctx context.Context, rw io.ReadWriter, cfg ClientConfig) (*
 	challenge := make([]byte, challengeSize)
 	if _, err := io.ReadFull(rw, challenge); err != nil {
 		return nil, fmt.Errorf("auth: read challenge: %w", err)
+	}
+	var presentedIdentity []byte
+	if v3 {
+		presentedIdentity = make([]byte, serverPublicKeySize)
+		if _, err := io.ReadFull(rw, presentedIdentity); err != nil {
+			return nil, fmt.Errorf("auth: read server identity element: %w", err)
+		}
+		// The element is the identity the client is about to sign for. In
+		// pinned mode a mismatch here is decisive, and refusing before the
+		// signature (rather than after the proof) keeps a wrong server from
+		// ever receiving a bound signature. Validate first: the identity
+		// element accepts R=identity, S=0 for ANY message.
+		if err := ValidatePublicKey(ed25519.PublicKey(presentedIdentity)); err != nil {
+			return nil, proofErrorf("auth: presented server identity element rejected: %v", err)
+		}
+		if len(cfg.ServerPublicKey) > 0 && !bytes.Equal(presentedIdentity, cfg.ServerPublicKey) {
+			return nil, proofErrorf("auth: server identity mismatch: pinned %s, presented %s",
+				IdentityFingerprint(cfg.ServerPublicKey), IdentityFingerprint(presentedIdentity))
+		}
 	}
 
 	// Step 3: encapsulate to the server's ephemeral key.
@@ -214,9 +311,19 @@ func ClientEstablish(ctx context.Context, rw io.ReadWriter, cfg ClientConfig) (*
 		return nil, fmt.Errorf("%w: ciphertext must be %d bytes", ErrKey, kemCiphertextSize)
 	}
 
-	// Step 4: sign the transcript with the client's Ed25519 private key.
+	// Step 4: sign the transcript with the client's Ed25519 private key. The
+	// v2 signature message is the unhashed v2 transcript; the v3 signature
+	// message is the transcript hash that includes the server identity
+	// element presented in step 2 — the unknown-key-share fix described on
+	// the versionV3 constant.
 	privateKey := ed25519.NewKeyFromSeed(cfg.PrivateKeySeed)
-	signature := ed25519.Sign(privateKey, transcript(modeByte, challenge, cfg.ClientID, kemPublicKey, kemCiphertext))
+	var signatureMsg []byte
+	if v3 {
+		signatureMsg = transcriptHashV3(modeByte, challenge, cfg.ClientID, kemPublicKey, kemCiphertext, presentedIdentity)
+	} else {
+		signatureMsg = transcript(modeByte, challenge, cfg.ClientID, kemPublicKey, kemCiphertext)
+	}
+	signature := ed25519.Sign(privateKey, signatureMsg)
 	zeroizeKey(privateKey)
 	if len(signature) != signatureSize {
 		return nil, fmt.Errorf("%w: signature must be %d bytes", ErrKey, signatureSize)
@@ -251,6 +358,15 @@ func ClientEstablish(ctx context.Context, rw io.ReadWriter, cfg ClientConfig) (*
 		return nil, proofErrorf("auth: presented server identity key rejected: %v", err)
 	}
 
+	// v3 additionally requires the proof key to be the exact element the
+	// client bound its signature to in step 2: the identity the client signed
+	// for is the identity the server proved. A proof under any other key is
+	// refused even if its own signature is self-consistent.
+	if v3 && !bytes.Equal(serverPublicKey, presentedIdentity) {
+		return nil, proofErrorf("auth: server identity proof key %s differs from the presented element %s",
+			IdentityFingerprint(serverPublicKey), IdentityFingerprint(presentedIdentity))
+	}
+
 	// Pinned mode compares keys before signatures: a different key with a
 	// valid signature is still a mismatch. Unpinned mode falls through to
 	// self-consistency verification against the presented key.
@@ -262,16 +378,26 @@ func ClientEstablish(ctx context.Context, rw io.ReadWriter, cfg ClientConfig) (*
 		}
 		serverIdentityVerified = true
 	}
-	if !ed25519.Verify(ed25519.PublicKey(serverPublicKey), serverTranscript(modeByte, challenge, cfg.ClientID, kemPublicKey, kemCiphertext), serverSignature) {
+	var serverSignatureMsg []byte
+	if v3 {
+		serverSignatureMsg = serverTranscriptHashV3(modeByte, challenge, cfg.ClientID, kemPublicKey, kemCiphertext, presentedIdentity)
+	} else {
+		serverSignatureMsg = serverTranscript(modeByte, challenge, cfg.ClientID, kemPublicKey, kemCiphertext)
+	}
+	if !ed25519.Verify(ed25519.PublicKey(serverPublicKey), serverSignatureMsg, serverSignature) {
 		return nil, proofErrorf("auth: server identity signature invalid")
 	}
 
 	// Step 7: derive the same session seed as the server.
-	seed, err := deriveSeed(sharedSecret)
+	seed, err := deriveSeedWithInfo(sharedSecret, versionSeedInfo(v3))
 	if err != nil {
 		return nil, err
 	}
 
+	version := 2
+	if v3 {
+		version = 3
+	}
 	return &Session{
 		ClientID:                  cfg.ClientID,
 		Seed:                      seed,
@@ -280,6 +406,7 @@ func ClientEstablish(ctx context.Context, rw io.ReadWriter, cfg ClientConfig) (*
 		Mode:                      mode,
 		ServerIdentityFingerprint: IdentityFingerprint(serverPublicKey),
 		ServerIdentityVerified:    serverIdentityVerified,
+		Version:                   version,
 	}, nil
 }
 
@@ -315,8 +442,20 @@ func ServerEstablish(ctx context.Context, rw io.ReadWriter, cfg ServerConfig) (*
 	if _, err := io.ReadFull(rw, header[:]); err != nil {
 		return nil, fmt.Errorf("auth: read header: %w", err)
 	}
-	if header[0] != versionV2 {
-		return nil, fmt.Errorf("%w: version 0x%02x, want 0x%02x", ErrProtocol, header[0], versionV2)
+	// The first byte declares the version; there is no negotiation. v3 is the
+	// current protocol. v2 is admitted only when the caller enabled the
+	// migration switch (the operator's LegacyV2 conf key), and the refusal
+	// line names the version, the fix, and the key.
+	v3 := false
+	switch header[0] {
+	case versionV3:
+		v3 = true
+	case versionV2:
+		if !cfg.AllowLegacyV2 {
+			return nil, fmt.Errorf("%w: version 0x%02x is legacy v2: upgrade the client to v3, or set LegacyV2 = true on this server to admit v2 during migration", ErrProtocol, header[0])
+		}
+	default:
+		return nil, fmt.Errorf("%w: version 0x%02x, want 0x%02x", ErrProtocol, header[0], versionV3)
 	}
 	idLen := int(header[1])
 	if idLen < minClientIDLen || idLen > maxClientIDLen {
@@ -338,7 +477,9 @@ func ServerEstablish(ctx context.Context, rw io.ReadWriter, cfg ServerConfig) (*
 	}
 
 	// Step 2: generate an ephemeral ML-KEM keypair and send the public key plus
-	// a fresh random challenge.
+	// a fresh random challenge. In v3 the server also presents its long-lived
+	// identity element after the challenge, so the client can bind its
+	// signature to this exact server identity.
 	dk, err := mlkem.GenerateKey1024()
 	if err != nil {
 		return nil, fmt.Errorf("%w: generate ephemeral key: %v", ErrKey, err)
@@ -351,11 +492,20 @@ func ServerEstablish(ctx context.Context, rw io.ReadWriter, cfg ServerConfig) (*
 	if _, err := rand.Read(challenge); err != nil {
 		return nil, fmt.Errorf("%w: generate challenge: %v", ErrKey, err)
 	}
+	// The identity keypair is derived once here: v3 needs the public element
+	// for step 2, and both versions use the same key for the proof signature.
+	serverPrivateKey := ed25519.NewKeyFromSeed(cfg.ServerPrivateKeySeed)
+	serverIdentityPublicKey := serverPrivateKey.Public().(ed25519.PublicKey)
 	if err := writeAll(rw, kemPublicKey); err != nil {
 		return nil, fmt.Errorf("auth: write server public key: %w", err)
 	}
 	if err := writeAll(rw, challenge); err != nil {
 		return nil, fmt.Errorf("auth: write challenge: %w", err)
+	}
+	if v3 {
+		if err := writeAll(rw, serverIdentityPublicKey); err != nil {
+			return nil, fmt.Errorf("auth: write server identity element: %w", err)
+		}
 	}
 
 	// Step 3: read ciphertext and signature. Consume both before identity checks.
@@ -377,17 +527,29 @@ func ServerEstablish(ctx context.Context, rw io.ReadWriter, cfg ServerConfig) (*
 		return nil, fmt.Errorf("%w: client public key must be %d bytes", ErrKey, ed25519.PublicKeySize)
 	}
 
-	// Step 5: verify the signature over the transcript.
-	if !ed25519.Verify(publicKey, transcript(modeByte[0], challenge, string(clientID), kemPublicKey, kemCiphertext), signature) {
+	// Step 5: verify the signature over the transcript. A v3 client signed
+	// the transcript hash including the identity element THIS server
+	// presented, so a signature relayed from a session with a different
+	// server identity fails here — the server-side half of the
+	// unknown-key-share closure.
+	var clientSignatureMsg []byte
+	if v3 {
+		clientSignatureMsg = transcriptHashV3(modeByte[0], challenge, string(clientID), kemPublicKey, kemCiphertext, serverIdentityPublicKey)
+	} else {
+		clientSignatureMsg = transcript(modeByte[0], challenge, string(clientID), kemPublicKey, kemCiphertext)
+	}
+	if !ed25519.Verify(publicKey, clientSignatureMsg, signature) {
 		return nil, fmt.Errorf("%w: signature verification failed", ErrIdentity)
 	}
 
 	// Step 5a: prove the server's identity to the client. Written only after
 	// client verification passes: 32-byte identity public key plus a 64-byte
 	// signature over the server-domain-tagged transcript.
-	serverPrivateKey := ed25519.NewKeyFromSeed(cfg.ServerPrivateKeySeed)
-	serverIdentityPublicKey := serverPrivateKey.Public().(ed25519.PublicKey)
-	serverSignature := ed25519.Sign(serverPrivateKey, serverTranscript(modeByte[0], challenge, string(clientID), kemPublicKey, kemCiphertext))
+	serverSignatureMsg := serverTranscript(modeByte[0], challenge, string(clientID), kemPublicKey, kemCiphertext)
+	if v3 {
+		serverSignatureMsg = serverTranscriptHashV3(modeByte[0], challenge, string(clientID), kemPublicKey, kemCiphertext, serverIdentityPublicKey)
+	}
+	serverSignature := ed25519.Sign(serverPrivateKey, serverSignatureMsg)
 	zeroizeKey(serverPrivateKey)
 	proof := make([]byte, 0, identityProofSize)
 	proof = append(proof, serverIdentityPublicKey...)
@@ -414,17 +576,22 @@ func ServerEstablish(ctx context.Context, rw io.ReadWriter, cfg ServerConfig) (*
 	if len(sharedSecret) != seedSize {
 		return nil, fmt.Errorf("%w: shared secret must be %d bytes", ErrKey, seedSize)
 	}
-	seed, err := deriveSeed(sharedSecret)
+	seed, err := deriveSeedWithInfo(sharedSecret, versionSeedInfo(v3))
 	if err != nil {
 		return nil, err
 	}
 
+	version := 2
+	if v3 {
+		version = 3
+	}
 	return &Session{
 		ClientID:             string(clientID),
 		Seed:                 seed,
 		Method:               methodMLKEM1024,
 		ServerKeyFingerprint: fingerprint(kemPublicKey),
 		Mode:                 mode,
+		Version:              version,
 		// The server has no pin to compare against; it reports its own
 		// identity fingerprint for logging. Verification is a client-side
 		// notion only.
@@ -487,8 +654,68 @@ func serverTranscript(mode byte, challenge []byte, clientID string, kemPublicKey
 	return msg
 }
 
-func deriveSeed(sharedSecret []byte) ([]byte, error) {
-	seed, err := hkdf.Key(sha512.New384, sharedSecret, nil, sessionInfo, seedSize)
+// transcriptMessageV3 is the byte image the v3 transcript hash digests: the v2
+// field order with the server identity element appended and the v3 client tag
+// prepended. The element is fixed-width (32 bytes, read from the stream before
+// any signing), so concatenation stays unambiguous without a length prefix —
+// the same fixed-width discipline as every other field on this wire.
+func transcriptMessageV3(mode byte, challenge []byte, clientID string, kemPublicKey, kemCiphertext, serverIdentityPublicKey []byte) []byte {
+	msg := make([]byte, 0, len(authInfoV3)+1+len(challenge)+len(clientID)+len(kemPublicKey)+len(kemCiphertext)+len(serverIdentityPublicKey))
+	msg = append(msg, authInfoV3...)
+	msg = append(msg, mode)
+	msg = append(msg, challenge...)
+	msg = append(msg, clientID...)
+	msg = append(msg, kemPublicKey...)
+	msg = append(msg, kemCiphertext...)
+	msg = append(msg, serverIdentityPublicKey...)
+	return msg
+}
+
+// transcriptHashV3 is the v3 client signature message: the SHA-384 digest of
+// transcriptMessageV3. Because the digest covers the server identity element,
+// the client's proof-of-possession is valid ONLY in a session with that
+// identity — the v2 unknown-key-share exposure (a signature good at any
+// server) is closed by construction.
+func transcriptHashV3(mode byte, challenge []byte, clientID string, kemPublicKey, kemCiphertext, serverIdentityPublicKey []byte) []byte {
+	sum := sha512.Sum384(transcriptMessageV3(mode, challenge, clientID, kemPublicKey, kemCiphertext, serverIdentityPublicKey))
+	return sum[:]
+}
+
+// serverTranscriptMessageV3 is the v3 server proof signature image: the same
+// field order as transcriptMessageV3 under the server domain tag, so the two
+// v3 signatures still cannot stand in for each other.
+func serverTranscriptMessageV3(mode byte, challenge []byte, clientID string, kemPublicKey, kemCiphertext, serverIdentityPublicKey []byte) []byte {
+	msg := make([]byte, 0, len(serverAuthInfoV3)+1+len(challenge)+len(clientID)+len(kemPublicKey)+len(kemCiphertext)+len(serverIdentityPublicKey))
+	msg = append(msg, serverAuthInfoV3...)
+	msg = append(msg, mode)
+	msg = append(msg, challenge...)
+	msg = append(msg, clientID...)
+	msg = append(msg, kemPublicKey...)
+	msg = append(msg, kemCiphertext...)
+	msg = append(msg, serverIdentityPublicKey...)
+	return msg
+}
+
+// serverTranscriptHashV3 is the v3 server proof signature message: the SHA-384
+// digest of serverTranscriptMessageV3. The identity element here is the
+// server's own; the client has already required the proof key to equal the
+// element it signed for, so both sides derive the same image.
+func serverTranscriptHashV3(mode byte, challenge []byte, clientID string, kemPublicKey, kemCiphertext, serverIdentityPublicKey []byte) []byte {
+	sum := sha512.Sum384(serverTranscriptMessageV3(mode, challenge, clientID, kemPublicKey, kemCiphertext, serverIdentityPublicKey))
+	return sum[:]
+}
+
+// versionSeedInfo maps the exchange version to its session-seed HKDF info
+// label, so the same shared secret derives different seeds under v2 and v3.
+func versionSeedInfo(v3 bool) string {
+	if v3 {
+		return sessionInfoV3
+	}
+	return sessionInfo
+}
+
+func deriveSeedWithInfo(sharedSecret []byte, info string) ([]byte, error) {
+	seed, err := hkdf.Key(sha512.New384, sharedSecret, nil, info, seedSize)
 	if err != nil {
 		return nil, fmt.Errorf("%w: hkdf: %v", ErrKey, err)
 	}
