@@ -59,12 +59,12 @@ jobs:
         # file declares `go 1.27`, and `go-version-file` therefore installs the
         # newest published patch (run 44749059264 got 1.27.4), whose stdlib
         # export data is version 5 — too new for the export-data reader inside
-        # the pinned staticcheck 2026.2.1, so `make lint` died with
+        # the staticcheck linter pinned via golangci-lint, so `make lint` died with
         # `internal error in importing "internal/byteorder" … export data
         # version 5 is greater than maximum supported version 4` before it read
         # a single project file. 1.27.1 is the toolchain the local orchestrator
         # gate runs, so a lint-tool pin cannot expire just
-        # because Go shipped a patch. Bumping this and bumping the lint pins
+        # because Go shipped a patch. Bumping this and the golangci-lint pin
         # below are one edit; a newer Go that outruns staticcheck's reader
         # fails loudly here rather than silently drifting.
         uses: actions/setup-go@v5
@@ -107,6 +107,22 @@ jobs:
           fi
           echo "citation grep: clean"
 
+      - name: wire-freeze BASE ancestor check
+        # The BASE pinned in the wire-freeze step must be an ancestor of
+        # HEAD within a bounded number of commits: an ancestor that is more
+        # than 5 commits back has let the wire freeze's cut point drift, and
+        # a non-ancestor means the pin is stale or wrong, not "just old".
+        run: |
+          set -euo pipefail
+          BASE=67645d8
+          N=5
+          depth="$(git rev-list --count "$BASE"..HEAD 2>/dev/null)" || { echo "BASE $BASE is not an ancestor of HEAD" >&2; exit 1; }
+          if [ "$depth" -gt "$N" ]; then
+            echo "BASE $BASE is $depth commits behind HEAD (> $N); the wire-freeze cut point has drifted" >&2
+            exit 1
+          fi
+          echo "wire-freeze BASE $BASE is $depth commits behind HEAD (<= $N)"
+
       - name: wire-freeze (pkg/ wire packages)
         # The wire packages must not change without an explicit, justified
         # phase-spec exception. This job runs on the module mirror, so BASE
@@ -124,14 +140,15 @@ jobs:
           set -euo pipefail
           make wire-freeze BASE=67645d8 JUSTIFIED="pkg/auth/auth.go pkg/auth/auth_test.go pkg/packet/client_test.go pkg/packet/frame.go pkg/packet/ingress_test.go pkg/packet/server.go pkg/tunnel/conn.go pkg/tunnel/conn_unix_test.go pkg/tunnel/handshake.go pkg/tunnel/library_edge_test.go pkg/tunnel/library_edge_unix_test.go"
 
-      - name: staticcheck + golangci-lint
+      - name: golangci-lint
         # The documented gate's static half (gofmt/vet/staticcheck/golangci
         # clean) previously ran in no job at all, which is how two live
-        # errcheck reports sat unnoticed at HEAD. Versions are
-        # pinned here — the same versions the local gate runs — and CI calls
-        # `make lint`, so the gate command list and this job are one text.
+        # errcheck reports sat unnoticed at HEAD. Versions are pinned here —
+        # the same versions the local gate runs — and CI calls `make lint`,
+        # so the gate command list and this job are one text. golangci-lint
+        # enables staticcheck via .golangci.yml, so a separate staticcheck
+        # install is not needed.
         run: |
-          go install honnef.co/go/tools/cmd/staticcheck@2026.2.1
           go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.13.2
           echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
           make lint

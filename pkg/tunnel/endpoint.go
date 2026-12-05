@@ -32,12 +32,6 @@ func ListenContext(ctx context.Context, network, addr, policyName string, seed [
 	return newConnFromNet(nc, policyName, seed, false)
 }
 
-// Listen accepts one connection on addr over the "tcp" network, applies
-// policyName and seed, and returns a server-side Conn (isClient = false).
-func Listen(addr, policyName string, seed []byte) (*Conn, error) {
-	return ListenContext(context.Background(), "tcp", addr, policyName, seed)
-}
-
 // ListenUnix accepts one connection on addr over the "unix" network, applies
 // policyName and seed, and returns a server-side Conn (isClient = false).
 func ListenUnix(addr, policyName string, seed []byte) (*Conn, error) {

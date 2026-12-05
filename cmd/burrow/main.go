@@ -190,7 +190,7 @@ func newRootCommand(ctx context.Context, stdin io.Reader, stdout, stderr io.Writ
 	root.Flags().Bool("version", false, "version for burrow")
 	root.SetOut(stderr)
 	root.SetErr(stderr)
-	// The default runner.Completion command would add a tenth subcommand to the
+	// Cobra's default completion command would add a tenth subcommand to the
 	// tree; the documented structure is the nine commands named in the
 	// usage line above.
 	root.CompletionOptions.DisableDefaultCmd = true

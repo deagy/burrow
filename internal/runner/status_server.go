@@ -333,7 +333,7 @@ var errUnprovableIdentity = errors.New("file identity unprovable on this platfor
 // and a shutdown removes the path only while the path still names its own
 // socket. A live daemon's socket therefore survives a concurrent, overlapping
 // start or stop, even when the dial probe failed to see the listener.
-func ServeStatusSocket(Ctx context.Context, path string, snapshot func() StatusSnapshot, logf func(string, ...any)) (func(), error) {
+func ServeStatusSocket(ctx context.Context, path string, snapshot func() StatusSnapshot, logf func(string, ...any)) (func(), error) {
 	if logf == nil {
 		logf = func(string, ...any) {}
 	}
@@ -451,13 +451,13 @@ func ServeStatusSocket(Ctx context.Context, path string, snapshot func() StatusS
 	loopDone := make(chan struct{})
 	watcherDone := make(chan struct{})
 
-	// The watcher owns closing the listener, so both shutdown paths (Ctx done
+	// The watcher owns closing the listener, so both shutdown paths (ctx done
 	// and the explicit shutdown) take one code path and the accept loop always
 	// unblocks on a closed listener.
 	go func() {
 		defer close(watcherDone)
 		select {
-		case <-Ctx.Done():
+		case <-ctx.Done():
 		case <-stop:
 		}
 		_ = ln.Close()
@@ -465,7 +465,7 @@ func ServeStatusSocket(Ctx context.Context, path string, snapshot func() StatusS
 
 	go func() {
 		defer close(loopDone)
-		acceptLoop(Ctx, ln, snapshot, logf)
+		acceptLoop(ctx, ln, snapshot, logf)
 	}()
 
 	var once sync.Once
@@ -497,13 +497,13 @@ const (
 // or the context is cancelled — the two shutdown paths. Any other accept
 // error is logged once per distinct reason and retried with capped
 // exponential backoff; recovery serves exactly like the healthy path.
-func acceptLoop(Ctx context.Context, ln net.Listener, snapshot func() StatusSnapshot, logf func(string, ...any)) {
+func acceptLoop(ctx context.Context, ln net.Listener, snapshot func() StatusSnapshot, logf func(string, ...any)) {
 	backoff := acceptRetryStart
 	seen := map[string]bool{}
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
-			if Ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
+			if ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
 				return
 			}
 			reason := acceptReason(err)
@@ -513,7 +513,7 @@ func acceptLoop(Ctx context.Context, ln net.Listener, snapshot func() StatusSnap
 			}
 			t := time.NewTimer(backoff)
 			select {
-			case <-Ctx.Done():
+			case <-ctx.Done():
 				t.Stop()
 				return
 			case <-t.C:

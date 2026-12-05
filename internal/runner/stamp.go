@@ -67,7 +67,7 @@ func BuildStampSuffix() string {
 // transport died with no authenticated EOF frame) or a recorded lifecycle
 // reason still exits non-zero, and the local teardown a signal itself causes
 // stays class 3 (nil).
-func Completion(Ctx context.Context, forwardDone <-chan struct{}, forwardErr *error, copyErr error,
+func Completion(ctx context.Context, forwardDone <-chan struct{}, forwardErr *error, copyErr error,
 	clientID string, reasonFn func() string, stderr io.Writer) error {
 	classify := func(withForwarder bool) error {
 		reason := ""
@@ -83,7 +83,7 @@ func Completion(Ctx context.Context, forwardDone <-chan struct{}, forwardErr *er
 		if withForwarder {
 			ferr = errors.Join(*forwardErr, copyErr)
 		}
-		return ClientSessionEnd(clientID, reason, Ctx.Err(), ferr, stderr)
+		return ClientSessionEnd(clientID, reason, ctx.Err(), ferr, stderr)
 	}
 	select {
 	case <-forwardDone:
@@ -93,7 +93,7 @@ func Completion(Ctx context.Context, forwardDone <-chan struct{}, forwardErr *er
 	select {
 	case <-forwardDone:
 		return classify(true)
-	case <-Ctx.Done():
+	case <-ctx.Done():
 		// A forwarder that finished alongside the cancellation is still the
 		// truer witness: its error is the end it published, the copy
 		// side only shows what the cancel interrupted.
@@ -175,8 +175,8 @@ func evictField(reason string) string {
 // plain carries no protection at all. The ruled wording is the PRD's own
 // qualification: CNSA 2.0 key-establishment/symmetric, partial — HMAC-SHA256
 // KDF/MAC and Ed25519 signatures are outside the CNSA 2.0 claim.
-func ComplianceProfile(Policy string) string {
-	switch Policy {
+func ComplianceProfile(policy string) string {
+	switch policy {
 	case "aesgcm":
 		return "CNSA 2.0 key-establishment/symmetric (partial: HMAC-SHA256 KDF/MAC, Ed25519)"
 	case "otp":

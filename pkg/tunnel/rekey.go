@@ -99,9 +99,10 @@ const (
 	rekeyRoleResponder byte = 0x01
 )
 
-// Rekey state machine states. Only one exchange is in flight per Conn, and
-// only the client (initiator) starts one; the server expresses need with a
-// 0x03 ask and the CLI drives Rekey from a single serialized goroutine.
+// Rekey state machine states. Only one exchange is in flight per Conn; either
+// side may initiate (the responder expresses need with a 0x03 ask and the CLI
+// drives Rekey from a single serialized goroutine), and simultaneous initiation
+// by both sides terminates the session.
 const (
 	rekeyStateIdle = iota
 	rekeyStateInitSent
@@ -472,8 +473,8 @@ func (c *Conn) SetOnRekeyAsk(fn func()) {
 	c.rekeyMu.Unlock()
 }
 
-// RekeyAsk sends a 0x03 rekey-ask control frame (the server's way of
-// expressing "rotate now"; the client remains the only initiator).
+// RekeyAsk sends a 0x03 rekey-ask control frame (either side's way of
+// expressing "rotate now").
 func (c *Conn) RekeyAsk() error {
 	return c.sendEmptyControl(context.Background(), opRekeyAsk)
 }

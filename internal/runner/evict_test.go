@@ -13,8 +13,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/deagy/burrow/internal/daemon"
 	"github.com/deagy/burrow/pkg/auth"
-	"github.com/deagy/burrow/pkg/daemon"
 )
 
 // blockingCloser is a tracked transport whose Close parks — the stalled-peer

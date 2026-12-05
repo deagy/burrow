@@ -540,11 +540,11 @@ func reconnectEnd(o SessionOutcome) (state string, retry bool) {
 // during the backoff interrupts the wait immediately and the process exits 0
 // (a signal during backoff is a clean local close). The engine never sleeps — this is the only wait in the loop, and
 // it holds no lock and charges nothing, so an interrupted wait costs no attempt.
-func reconnectWait(Ctx context.Context, d time.Duration) error {
+func reconnectWait(ctx context.Context, d time.Duration) error {
 	if d <= 0 {
 		select {
-		case <-Ctx.Done():
-			return Ctx.Err()
+		case <-ctx.Done():
+			return ctx.Err()
 		default:
 			return nil
 		}
@@ -552,8 +552,8 @@ func reconnectWait(Ctx context.Context, d time.Duration) error {
 	t := time.NewTimer(d)
 	defer t.Stop()
 	select {
-	case <-Ctx.Done():
-		return Ctx.Err()
+	case <-ctx.Done():
+		return ctx.Err()
 	case <-t.C:
 		return nil
 	}
@@ -586,8 +586,8 @@ type ReconnectLoop struct {
 
 // newReconnectLoop builds the driver for one policy. A disabled policy is fine:
 // the loop then runs exactly one session and returns its error.
-func NewReconnectLoop(Ctx context.Context, rp *ReconnectPolicy, clientID string, Log io.Writer) *ReconnectLoop {
-	return &ReconnectLoop{Ctx: Ctx, RP: rp, clientID: clientID, Log: Log}
+func NewReconnectLoop(ctx context.Context, rp *ReconnectPolicy, clientID string, log io.Writer) *ReconnectLoop {
+	return &ReconnectLoop{Ctx: ctx, RP: rp, clientID: clientID, Log: log}
 }
 
 // active is the session body's report that the session reached the active state
@@ -698,8 +698,8 @@ type StdioRelay struct {
 	closed  bool           // relay stopped (process end)
 }
 
-func NewStdioRelay(Stdin io.Reader, stderr io.Writer, clientID string) *StdioRelay {
-	r := &StdioRelay{Stdin: Stdin, stderr: stderr, clientID: clientID}
+func NewStdioRelay(stdin io.Reader, stderr io.Writer, clientID string) *StdioRelay {
+	r := &StdioRelay{Stdin: stdin, stderr: stderr, clientID: clientID}
 	r.cond = sync.NewCond(&r.mu)
 	go r.loop()
 	return r

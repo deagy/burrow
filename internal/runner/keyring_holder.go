@@ -235,14 +235,14 @@ var DaemonSignalWatcher SignalWatcher = osSignalWatcher{}
 // the conf-path server) and nothing else: that set is pinned, and a
 // non-daemon command never reaches this function, so it keeps Go's default
 // disposition where SIGHUP terminates.
-func (r *DaemonRunner) watchKeyRingReload(Ctx context.Context) {
-	r.watchKeyRingReloadWith(Ctx, DaemonSignalWatcher)
+func (r *DaemonRunner) watchKeyRingReload(ctx context.Context) {
+	r.watchKeyRingReloadWith(ctx, DaemonSignalWatcher)
 }
 
 // watchKeyRingReloadWith is the injectable form. The returned channel closes
 // after the loop returns and Stop has run, which is how a test confirms the
 // handler was uninstalled.
-func (r *DaemonRunner) watchKeyRingReloadWith(Ctx context.Context, w SignalWatcher) <-chan struct{} {
+func (r *DaemonRunner) watchKeyRingReloadWith(ctx context.Context, w SignalWatcher) <-chan struct{} {
 	ch := make(chan os.Signal, 1)
 	w.Watch(ch, syscall.SIGHUP)
 	done := make(chan struct{})
@@ -251,7 +251,7 @@ func (r *DaemonRunner) watchKeyRingReloadWith(Ctx context.Context, w SignalWatch
 		defer w.Stop(ch)
 		for {
 			select {
-			case <-Ctx.Done():
+			case <-ctx.Done():
 				return
 			case <-ch:
 				// Drain-and-reload: a signal that arrives while a reload is

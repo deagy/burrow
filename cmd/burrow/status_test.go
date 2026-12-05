@@ -21,7 +21,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/deagy/burrow/pkg/daemon"
+	"github.com/deagy/burrow/internal/daemon"
 	"github.com/deagy/burrow/pkg/packet"
 )
 

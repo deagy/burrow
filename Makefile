@@ -6,7 +6,8 @@
 #
 #   make test     go test -race ./...
 #   make vet      go vet ./...
-#   make fmt      gofmt -l . (list unformatted) + gofmt -w . (write in place)
+#   make fmt-check gofmt -l . (exit 1 on drift; nothing is written)
+#   make fmt      gofmt -w . (write in place; the fix, not the gate)
 #   make fuzz     go test -fuzz=FuzzExpand -fuzztime=10s ./pkg/expand
 #                 go test -fuzz=FuzzPacketRoute -fuzztime=10s ./pkg/packet
 #                 go test -fuzz=FuzzTunnelRoundTrip -fuzztime=10s ./pkg/tunnel
@@ -40,14 +41,16 @@
 #                 32-bit arm/386 alignment targets.
 #   make wire-freeze
 #                 wire freeze: fails if any pkg/ wire package changed under the
-#                 given BASE (defaults to the current branch base); only docs
-#                 may ride a phase.
+#                 given BASE (required; no branch-base default is implemented);
+#                 only docs may ride a phase. The gate runs against the
+#                 published mirror's CI context, where BASE names the phase
+#                 base and the diff is cut from it.
 #
 # `go` / `gofmt` are assumed on PATH. Only the Cobra dependency is external.
 
-.PHONY: all build dist test vet fmt fuzz cross lint fips wire-freeze
+.PHONY: all build dist test vet fmt fmt-check fuzz cross lint fips wire-freeze
 
-all: vet test fmt
+all: vet test fmt-check
 
 # Build identity. VERSION is the git description (tag, or short commit with
 # -dirty when the tree has uncommitted changes); COMMIT is the short commit
@@ -79,7 +82,7 @@ test: traceability
 # does not carry; there the check skips with an explicit line instead of
 # pretending it ran.
 traceability:
-	@if [ -f ../burrow-specs/TRACEABILITY.md ]; then ./scripts/traceability-check.sh; else echo "traceability-check: skipped (no adjacent burrow-specs vault)"; fi
+	@if [ -f ../burrow-specs/TRACEABILITY.md ]; then ./scripts/traceability-check.py; else echo "traceability-check: skipped (no adjacent burrow-specs vault)"; fi
 
 vet:
 	go vet ./...
@@ -89,11 +92,12 @@ vet:
 # are pinned by version in .github/workflows/ci.yml; local runs should use the
 # same pins.
 lint:
-	staticcheck ./...
 	golangci-lint run ./...
 
+fmt-check:
+	@out=$$(gofmt -l .); if [ -n "$$out" ]; then echo "gofmt: unformatted files:"; echo "$$out"; exit 1; fi; echo "gofmt: clean"
+
 fmt:
-	gofmt -l .
 	gofmt -w .
 
 # fips runs the tunnel, auth and expand suites in FIPS 140-only mode, the

@@ -18,9 +18,9 @@ import (
 	"time"
 
 	"github.com/deagy/burrow/internal/conf"
+	"github.com/deagy/burrow/internal/daemon"
 	"github.com/deagy/burrow/internal/runner"
 	"github.com/deagy/burrow/pkg/auth"
-	"github.com/deagy/burrow/pkg/daemon"
 	"github.com/deagy/burrow/pkg/packet"
 	"github.com/deagy/burrow/pkg/tunnel"
 )

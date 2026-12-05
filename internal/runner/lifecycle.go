@@ -271,12 +271,12 @@ func teardownFreeParts(err, ctxErr error) error {
 	return err
 }
 
-func StartClientLifecycle(Ctx context.Context, cancel context.CancelFunc, c *tunnel.Conn, Lf *conf.Lifecycle, clientID string, logw io.Writer) *ClientLifecycle {
+func StartClientLifecycle(ctx context.Context, cancel context.CancelFunc, c *tunnel.Conn, lf *conf.Lifecycle, clientID string, logw io.Writer) *ClientLifecycle {
 	// A zero dead-timeout (unset or explicitly zero) derives 3x the effective
 	// keepalive; with keepalive off it stays off.
-	dead := Lf.DeadTimeout
-	if dead == 0 && Lf.Keepalive > 0 {
-		dead = 3 * Lf.Keepalive
+	dead := lf.DeadTimeout
+	if dead == 0 && lf.Keepalive > 0 {
+		dead = 3 * lf.Keepalive
 	}
 
 	// The ask callback fires on the reader goroutine and must not block: the
@@ -298,13 +298,13 @@ func StartClientLifecycle(Ctx context.Context, cancel context.CancelFunc, c *tun
 	sessionStart := time.Now()
 
 	var keepTicker, rekeyTicker, checkTicker *time.Ticker
-	if Lf.Keepalive > 0 {
-		keepTicker = time.NewTicker(Lf.Keepalive)
+	if lf.Keepalive > 0 {
+		keepTicker = time.NewTicker(lf.Keepalive)
 	}
-	if Lf.Rekey > 0 {
-		rekeyTicker = time.NewTicker(Lf.Rekey)
+	if lf.Rekey > 0 {
+		rekeyTicker = time.NewTicker(lf.Rekey)
 	}
-	if dead > 0 && Lf.Keepalive == 0 {
+	if dead > 0 && lf.Keepalive == 0 {
 		interval := dead / 3
 		if interval < minMonitorTick {
 			interval = minMonitorTick
@@ -342,7 +342,7 @@ func StartClientLifecycle(Ctx context.Context, cancel context.CancelFunc, c *tun
 		// A terminal error closes the Conn: fail closed, never retry.
 		doRekey := func(reason string) (fatal bool) {
 			start := time.Now()
-			rctx, rcancel := context.WithTimeout(Ctx, rekeyRequestTimeout)
+			rctx, rcancel := context.WithTimeout(ctx, rekeyRequestTimeout)
 			err := c.Rekey(rctx)
 			rcancel()
 			switch {
@@ -351,7 +351,7 @@ func StartClientLifecycle(Ctx context.Context, cancel context.CancelFunc, c *tun
 					clientID, c.KeyEpoch(), reason, time.Since(start).Round(time.Millisecond))
 				return false
 			case softRekeyErr(err):
-				return Ctx.Err() != nil
+				return ctx.Err() != nil
 			default:
 				// Log first: stop() releases the session and the CLI can
 				// return while this goroutine is still running, so the
@@ -386,7 +386,7 @@ func StartClientLifecycle(Ctx context.Context, cancel context.CancelFunc, c *tun
 		}
 		for {
 			select {
-			case <-Ctx.Done():
+			case <-ctx.Done():
 				return
 			case <-ask:
 				if doRekey("ask") {
@@ -405,7 +405,7 @@ func StartClientLifecycle(Ctx context.Context, cancel context.CancelFunc, c *tun
 			case <-keepTick:
 				// A dropped ping (write contention or a dying transport) is
 				// not an error here: the liveness check below decides death.
-				_ = c.Ping(Ctx)
+				_ = c.Ping(ctx)
 				if c.FramesSinceKey() > rekeyFrameLimit {
 					if doRekey("frames") {
 						return
@@ -429,13 +429,13 @@ func StartClientLifecycle(Ctx context.Context, cancel context.CancelFunc, c *tun
 // enough for the ask, the 2x eviction, and the idle eviction to be timely.
 // Production hour-scale policies therefore tick at 15s exactly; short test
 // scales tick at their threshold, floored to keep the loop from spinning.
-func monitorTick(Lf *conf.Lifecycle) time.Duration {
+func monitorTick(lf *conf.Lifecycle) time.Duration {
 	tick := monitorTickCeiling
-	if Lf.RekeyMax > 0 && Lf.RekeyMax < tick {
-		tick = Lf.RekeyMax
+	if lf.RekeyMax > 0 && lf.RekeyMax < tick {
+		tick = lf.RekeyMax
 	}
-	if Lf.IdleTimeout > 0 && Lf.IdleTimeout < tick {
-		tick = Lf.IdleTimeout
+	if lf.IdleTimeout > 0 && lf.IdleTimeout < tick {
+		tick = lf.IdleTimeout
 	}
 	if tick < minMonitorTick {
 		tick = minMonitorTick
@@ -492,7 +492,8 @@ func (k *keyClock) age(now time.Time) time.Duration {
 // session idles past --idle-timeout (state=idle-timeout), and records the
 // rekey the exchange completes after one of its asks.
 //
-// The daemon never calls Rekey itself: the client is the only initiator.
+// Either side may initiate a rekey; simultaneous initiation terminates the
+// session.
 type sessionMonitor struct {
 	cancel context.CancelFunc
 	done   chan struct{}
@@ -556,15 +557,16 @@ func (m *sessionMonitor) stop() {
 // startSessionMonitor watches one v2 daemon session on a session-scoped
 // context: a policy eviction cancels that context and closes the Conn, so
 // the session's completion path returns promptly and the close line carries
-// the eviction state. The daemon never calls Rekey itself: the client is the
-// only initiator.
-func startSessionMonitor(Ctx context.Context, cancel context.CancelFunc, logf func(format string, args ...any), c *tunnel.Conn, id, clientID string, Lf *conf.Lifecycle) *sessionMonitor {
+// the eviction state. Either side may initiate a rekey; the daemon asks
+// (RekeyAsk) and the client answers, and simultaneous initiation terminates
+// the session.
+func startSessionMonitor(ctx context.Context, cancel context.CancelFunc, logf func(format string, args ...any), c *tunnel.Conn, id, clientID string, lf *conf.Lifecycle) *sessionMonitor {
 	m := &sessionMonitor{cancel: cancel, done: make(chan struct{})}
 	sessionStart := time.Now()
 
 	go func() {
 		defer close(m.done)
-		ticker := time.NewTicker(monitorTick(Lf))
+		ticker := time.NewTicker(monitorTick(lf))
 		defer ticker.Stop()
 
 		// One ask is outstanding at a time: it is answered when the epoch
@@ -576,7 +578,7 @@ func startSessionMonitor(Ctx context.Context, cancel context.CancelFunc, logf fu
 
 		for {
 			select {
-			case <-Ctx.Done():
+			case <-ctx.Done():
 				return
 			case <-ticker.C:
 			}
@@ -593,7 +595,7 @@ func startSessionMonitor(Ctx context.Context, cancel context.CancelFunc, logf fu
 			}
 
 			age := clock.age(time.Now())
-			if Lf.RekeyMax > 0 && age > 2*Lf.RekeyMax {
+			if lf.RekeyMax > 0 && age > 2*lf.RekeyMax {
 				m.setReason("rekey-timeout")
 				cancel()
 				// An eviction close error is logged on its own line
@@ -611,7 +613,7 @@ func startSessionMonitor(Ctx context.Context, cancel context.CancelFunc, logf fu
 				})
 				return
 			}
-			if Lf.RekeyMax > 0 && !askPending && (age > Lf.RekeyMax || c.FramesSinceKey() > rekeyFrameLimit) {
+			if lf.RekeyMax > 0 && !askPending && (age > lf.RekeyMax || c.FramesSinceKey() > rekeyFrameLimit) {
 				if err := c.RekeyAsk(); err == nil {
 					askPending = true
 					askAt = time.Now()
@@ -621,7 +623,7 @@ func startSessionMonitor(Ctx context.Context, cancel context.CancelFunc, logf fu
 					logf("session=%s client=%s rekey-ask: err=%v\n", id, clientID, err)
 				}
 			}
-			if Lf.IdleTimeout > 0 && idleAge(c, sessionStart) > Lf.IdleTimeout {
+			if lf.IdleTimeout > 0 && idleAge(c, sessionStart) > lf.IdleTimeout {
 				m.setReason("idle-timeout")
 				cancel()
 				// Dispatched close, same as the rekey-timeout eviction

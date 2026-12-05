@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# traceability-check.sh — refuses stale citations in TRACEABILITY.md.
+# traceability-check.py — refuses stale citations in TRACEABILITY.md.
 #
 # The matrix cites module file paths and test function names in backticks.
 # Those citations rot silently when code moves or a test is renamed: the

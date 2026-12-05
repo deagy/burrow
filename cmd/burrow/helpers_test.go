@@ -16,9 +16,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/deagy/burrow/internal/daemon"
 	"github.com/deagy/burrow/internal/runner"
 	"github.com/deagy/burrow/pkg/auth"
-	"github.com/deagy/burrow/pkg/daemon"
 )
 
 // helpers_test.go holds the test helpers shared by every suite in this package:

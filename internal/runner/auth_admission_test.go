@@ -5,7 +5,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/deagy/burrow/pkg/daemon"
+	"github.com/deagy/burrow/internal/daemon"
 )
 
 // TestHandshakeAdmissionBudget pins the semaphore sizing formula and its

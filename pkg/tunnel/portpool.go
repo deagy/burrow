@@ -229,11 +229,6 @@ func ListenPoolContext(ctx context.Context, network string, addresses []string,
 	return newConnFromNet(nc, policyName, seed, false)
 }
 
-// ListenPool is the TCP background-context convenience form of ListenPoolContext.
-func ListenPool(addresses []string, policyName string, seed []byte) (*Conn, error) {
-	return ListenPoolContext(context.Background(), "tcp", addresses, policyName, seed)
-}
-
 // DialPoolContext selects one pool member uniformly at random, then tries the
 // other members in shuffled order if the selected dial fails. Each member is
 // tried at most once; the caller's context bounds the whole attempt.
@@ -264,9 +259,4 @@ func DialPoolContext(ctx context.Context, network string, addresses []string,
 		}
 	}
 	return nil, fmt.Errorf("tunnel: pool dial failed: %w", lastErr)
-}
-
-// DialPool is the TCP background-context convenience form of DialPoolContext.
-func DialPool(addresses []string, policyName string, seed []byte) (*Conn, error) {
-	return DialPoolContext(context.Background(), "tcp", addresses, policyName, seed)
 }

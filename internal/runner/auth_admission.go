@@ -77,8 +77,8 @@ type handshakeAdmission struct {
 // newHandshakeAdmission builds the budget for a daemon with the given
 // maxClients, sized max(2*maxClients, handshakeAdmissionFloor). maxClients of
 // 0 (unlimited registry) yields the floor.
-func NewHandshakeAdmission(MaxClients int) *handshakeAdmission {
-	limit := 2 * MaxClients
+func NewHandshakeAdmission(maxClients int) *handshakeAdmission {
+	limit := 2 * maxClients
 	if limit < handshakeAdmissionFloor {
 		limit = handshakeAdmissionFloor
 	}
@@ -190,10 +190,10 @@ const refusalLogQueue = 64
 // daemon-services goroutine with the daemon's own lifetime: a blocked sink
 // parks HERE, off every handler's path, instead of parking one handler per
 // refused connection on the shared log writer.
-func drainRefusalLogs(Ctx context.Context, r *DaemonRunner) {
+func drainRefusalLogs(ctx context.Context, r *DaemonRunner) {
 	for {
 		select {
-		case <-Ctx.Done():
+		case <-ctx.Done():
 			return
 		case line := <-r.refuseCh:
 			r.Logf("%s", line)

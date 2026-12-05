@@ -1,13 +1,13 @@
 package main
 
-// serve.go is the one-shot listening side of the tunnel, split out of
-// main.go (the same-package daemon and dial splits live in
-// daemon_run.go and dial.go). serve handles exactly one connection and
-// exits; the long-lived daemon serving loops are in daemon_run.go.
+// serve.go is the one-shot listening side of the tunnel. It handles exactly
+// one connection and exits; the long-lived daemon serving loops live in
+// internal/runner/daemon_run.go, and the same-package dial split lives in
+// dial.go.
 //
 // serve documents itself below; the shared end-classification helpers it
-// uses (runner.Completion, iface.CloseLogged) stay in main.go because every tunnel
-// side uses them.
+// uses (runner.Completion, iface.CloseLogged) come from internal/runner and
+// internal/iface, not main.go.
 
 import (
 	"context"

@@ -27,8 +27,8 @@ import (
 	"time"
 
 	"github.com/deagy/burrow/internal/conf"
+	"github.com/deagy/burrow/internal/daemon"
 	"github.com/deagy/burrow/pkg/auth"
-	"github.com/deagy/burrow/pkg/daemon"
 	"github.com/deagy/burrow/pkg/packet"
 	"github.com/deagy/burrow/pkg/seedlayer"
 	"github.com/deagy/burrow/pkg/tunnel"
@@ -191,10 +191,10 @@ func newStdinHub(r io.Reader) *stdinHub {
 // parks before the Read, so bytes a client sent before any session existed
 // wait in the descriptor for the first session to claim them — exactly what
 // the old shared-descriptor reader did by construction.
-func (h *stdinHub) run(Ctx context.Context) {
+func (h *stdinHub) run(ctx context.Context) {
 	buf := make([]byte, 4096)
 	for {
-		if !h.waitSubscriber(Ctx) {
+		if !h.waitSubscriber(ctx) {
 			h.closeAll()
 			return
 		}
@@ -213,17 +213,17 @@ func (h *stdinHub) run(Ctx context.Context) {
 
 // waitSubscriber parks until at least one live subscriber exists. It reports
 // false when the hub is closing or ctx ended instead, which retires the loop.
-func (h *stdinHub) waitSubscriber(Ctx context.Context) bool {
+func (h *stdinHub) waitSubscriber(ctx context.Context) bool {
 	h.mu.Lock()
-	for len(h.subs) == 0 && !h.closed && Ctx.Err() == nil {
+	for len(h.subs) == 0 && !h.closed && ctx.Err() == nil {
 		h.mu.Unlock()
 		select {
 		case <-h.wake:
-		case <-Ctx.Done():
+		case <-ctx.Done():
 		}
 		h.mu.Lock()
 	}
-	ok := len(h.subs) > 0 && !h.closed && Ctx.Err() == nil
+	ok := len(h.subs) > 0 && !h.closed && ctx.Err() == nil
 	h.mu.Unlock()
 	return ok
 }
@@ -293,8 +293,8 @@ func (h *stdinHub) removeAtLocked(idx int) {
 // func. The forwarder reads through the subscriber; detach removes it from the
 // hub (and ends its delivery) and must be deferred by the forwarder so an ended
 // session stops receiving the shared stream immediately.
-func (h *stdinHub) subscribe(Ctx context.Context) (*stdinHubSub, func()) {
-	sub := &stdinHubSub{Ctx: Ctx, ch: make(chan []byte, 64), eof: make(chan struct{}), gone: make(chan struct{})}
+func (h *stdinHub) subscribe(ctx context.Context) (*stdinHubSub, func()) {
+	sub := &stdinHubSub{Ctx: ctx, ch: make(chan []byte, 64), eof: make(chan struct{}), gone: make(chan struct{})}
 	if h == nil {
 		sub.hub = nil
 		return sub, func() {}
@@ -601,9 +601,9 @@ type DaemonRunner struct {
 // binds or mutates. what names the mode in the error ("--tun" on the flag
 // path, "up" on the conf path), keeping both messages byte-identical to
 // their original text.
-func RequireRingTunIPs(KeyRing *auth.KeyRing, what string) error {
-	for _, id := range KeyRing.IDs() {
-		if _, ok := KeyRing.TunIP(id); !ok {
+func RequireRingTunIPs(keyRing *auth.KeyRing, what string) error {
+	for _, id := range keyRing.IDs() {
+		if _, ok := keyRing.TunIP(id); !ok {
 			return fmt.Errorf("burrow: %s requires a tun_ip for every key ring entry; %q has none", what, id)
 		}
 	}
@@ -631,48 +631,48 @@ func RequireRingTunIPs(KeyRing *auth.KeyRing, what string) error {
 // meta is the mode-specific status metadata: a v1 daemon has no identity key
 // and no key ring, so its document reports an empty fingerprint and a null
 // keyring; the v2 paths carry the server key fingerprint.
-func StartDaemonServices(Ctx context.Context, runner *DaemonRunner, Lf *conf.Lifecycle, meta StatusMeta) (func(), error) {
+func StartDaemonServices(ctx context.Context, rd *DaemonRunner, lf *conf.Lifecycle, meta StatusMeta) (func(), error) {
 	// Termination-owner wiring. The session-work context (forceCtx) and the
 	// reload-watcher lifetime (termCtx) are created here, where every daemon
 	// path passes, so neither up.go nor the flag path needs to know about them;
 	// runDaemonLifecycle cancels them. Both derive from a Background base, NOT
 	// the daemon ctx: they must survive drain START and end only at force-close
 	// (forceCtx) / final teardown (termCtx).
-	runner.forceCtx, runner.forceCancel = context.WithCancel(context.Background())
-	runner.termCtx, runner.termCancel = context.WithCancel(context.Background())
-	// The single daemon-owned stdin reader. It reads runner.stdin and
+	rd.forceCtx, rd.forceCancel = context.WithCancel(context.Background())
+	rd.termCtx, rd.termCancel = context.WithCancel(context.Background())
+	// The single daemon-owned stdin reader. It reads rd.stdin and
 	// hands chunks to cancellable per-session subscribers, so an ended session
 	// neither parks on the shared descriptor nor steals the next session's
 	// bytes. Its lifetime is the daemon's: it retires when stdin reaches EOF or
 	// the process exits.
-	if runner.Stdin != nil {
-		runner.hub = newStdinHub(runner.Stdin)
-		go runner.hub.run(Ctx)
+	if rd.Stdin != nil {
+		rd.hub = newStdinHub(rd.Stdin)
+		go rd.hub.run(ctx)
 	}
 	// The bounded overload-refusal log queue: handlers never block
 	// on the shared log writer for a refusal line; one drainer writes them, and
 	// a full queue drops rather than growing.
-	runner.refuseCh = make(chan string, refusalLogQueue)
-	go drainRefusalLogs(Ctx, runner)
+	rd.refuseCh = make(chan string, refusalLogQueue)
+	go drainRefusalLogs(ctx, rd)
 	// The SIGHUP reload watcher (reloads from the ring path, swaps the holder on
 	// success, keeps the running ring on any failure). Its lifetime is the
 	// teardown context, not the daemon context: a SIGHUP that lands during the
 	// drain window is consumed, never terminating.
-	runner.watchKeyRingReload(runner.termCtx)
-	if Lf != nil && Lf.IdleSet && Lf.IdleTimeout > 0 && Lf.IdleTimeout < 3*defaultClientKeepalive {
-		runner.Logf("warning: --idle-timeout=%s is below 3x the default client --keepalive (30s); a default-rate keepalive client can be evicted as idle\n",
-			Lf.IdleTimeout)
+	rd.watchKeyRingReload(rd.termCtx)
+	if lf != nil && lf.IdleSet && lf.IdleTimeout > 0 && lf.IdleTimeout < 3*defaultClientKeepalive {
+		rd.Logf("warning: --idle-timeout=%s is below 3x the default client --keepalive (30s); a default-rate keepalive client can be evicted as idle\n",
+			lf.IdleTimeout)
 	}
-	statusShutdown, err := runner.StartStatusSocket(meta)
+	statusShutdown, err := rd.StartStatusSocket(meta)
 	if err != nil {
 		// The status bind is the last startup step: a failure must not orphan
 		// the SIGHUP watcher (termCtx) or the session-work context (forceCtx)
 		// the startup just installed. Cancel both before propagating.
-		if runner.termCancel != nil {
-			runner.termCancel()
+		if rd.termCancel != nil {
+			rd.termCancel()
 		}
-		if runner.forceCancel != nil {
-			runner.forceCancel()
+		if rd.forceCancel != nil {
+			rd.forceCancel()
 		}
 		return nil, err
 	}
@@ -696,7 +696,7 @@ func StartDaemonServices(Ctx context.Context, runner *DaemonRunner, Lf *conf.Lif
 // outranks the swallowed serve error, because the plane death is what brought
 // the daemon down even though the cancellation made the shutdown look
 // orderly. The v1 path has no plane and passes nil.
-func RunDaemonLifecycle(Ctx context.Context, runner *DaemonRunner, shutdownTimeout time.Duration, serve func() error, planeCause func() error) error {
+func RunDaemonLifecycle(ctx context.Context, rd *DaemonRunner, shutdownTimeout time.Duration, serve func() error, planeCause func() error) error {
 	// Termination-owner teardown: forceCtx and termCtx were created in
 	// startDaemonServices and are released here as the very last act of the
 	// lifecycle. forceCancel is also fired earlier (by drain, at force-close) to
@@ -705,11 +705,11 @@ func RunDaemonLifecycle(Ctx context.Context, runner *DaemonRunner, shutdownTimeo
 	// paths that never drain (the serve loop returned on its own). termCtx is
 	// cancelled last-of-the-defers so SIGHUP stays consumed until teardown is
 	// genuinely over.
-	if runner.termCancel != nil {
-		defer runner.termCancel()
+	if rd.termCancel != nil {
+		defer rd.termCancel()
 	}
-	if runner.forceCancel != nil {
-		defer runner.forceCancel()
+	if rd.forceCancel != nil {
+		defer rd.forceCancel()
 	}
 
 	// The serve loop owns the listeners and returns when the context is
@@ -725,19 +725,19 @@ func RunDaemonLifecycle(Ctx context.Context, runner *DaemonRunner, shutdownTimeo
 	select {
 	case serveErr = <-serveErrCh:
 		served = true
-	case <-Ctx.Done():
+	case <-ctx.Done():
 	}
 
 	// Stop accepting new sessions: a connection that arrives after the
 	// shutdown started is refused instead of opening a session that would
 	// never be drained. The active sessions are not cut short here: a client
 	// that is still talking gets the whole shutdown window to finish.
-	runner.stopAccepting()
-	if Ctx.Err() != nil {
+	rd.stopAccepting()
+	if ctx.Err() != nil {
 		// The shutdown path: mark the sessions draining and wait for them.
-		runner.Registry.SetDraining()
-		runner.logDraining()
-		runner.drain(shutdownTimeout)
+		rd.Registry.SetDraining()
+		rd.logDraining()
+		rd.drain(shutdownTimeout)
 	}
 
 	if !served {
@@ -751,7 +751,7 @@ func RunDaemonLifecycle(Ctx context.Context, runner *DaemonRunner, shutdownTimeo
 			return fmt.Errorf("server TUN plane stopped: %w", pe)
 		}
 	}
-	if serveErr != nil && Ctx.Err() == nil {
+	if serveErr != nil && ctx.Err() == nil {
 		return serveErr
 	}
 	return nil
@@ -760,19 +760,19 @@ func RunDaemonLifecycle(Ctx context.Context, runner *DaemonRunner, shutdownTimeo
 // serveDaemonAuth runs the authenticated daemon: it loads the pinned key
 // ring, accepts raw connections, authenticates each one, then wraps the
 // authenticated stream in the tunnel Conn and serves it like a daemon session.
-func ServeDaemonAuth(Ctx context.Context, addr string, pool []string, Policy, netName string, Mtu int,
-	ReadTimeout, WriteTimeout time.Duration, clientKeyFile, serverKeyFile string, AuthTimeout time.Duration,
-	EvidenceFile string, MaxClients int, shutdownTimeout time.Duration, StatusSocket string, tf *conf.Tun, Lf *conf.Lifecycle, Stdin io.Reader, Stdout, stderr io.Writer, clientToClient, stdioMulti bool) error {
+func ServeDaemonAuth(ctx context.Context, addr string, pool []string, policy, netName string, mtu int,
+	readTimeout, writeTimeout time.Duration, clientKeyFile, serverKeyFile string, authTimeout time.Duration,
+	evidenceFile string, maxClients int, shutdownTimeout time.Duration, statusSocket string, tf *conf.Tun, lf *conf.Lifecycle, stdin io.Reader, stdout, stderr io.Writer, clientToClient, stdioMulti bool) error {
 	// The daemon owns a cancellation of its own: a server plane death
 	// cancels this context so the normal drain sequence runs, while signals
 	// cancel the parent and take the same path.
-	Ctx, cancel := context.WithCancel(Ctx)
+	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	// Backstop: a daemon with --auth-timeout 0 has no bound on a stalled
 	// pre-auth handshake. The CLI validator already refuses the flag path; this
 	// also covers the conf path and any future caller. (The conf `up` path
 	// coerces 0 to a default before reaching here, so it never trips.)
-	if AuthTimeout == 0 {
+	if authTimeout == 0 {
 		return errors.New(AuthTimeoutZeroDaemonMsg)
 	}
 	// Trust-anchor governance at the point of use: the daemon authenticates
@@ -788,20 +788,20 @@ func ServeDaemonAuth(Ctx context.Context, addr string, pool []string, Policy, ne
 	if err != nil {
 		return err
 	}
-	var KeyRing *auth.KeyRing
+	var keyRing *auth.KeyRing
 	var ringSHA string
 	ringBytes, ok := auditedRing[clientKeyFile]
 	if ok {
 		// The audited bytes are the exact bytes the daemon parses.
 		var err error
-		KeyRing, ringSHA, err = LoadKeyRingHashedBytes(clientKeyFile, ringBytes)
+		keyRing, ringSHA, err = LoadKeyRingHashedBytes(clientKeyFile, ringBytes)
 		if err != nil {
 			return err
 		}
 	} else {
 		// The audit skips missing files; the loader reports the absence.
 		var err error
-		KeyRing, ringSHA, err = LoadKeyRingHashed(clientKeyFile)
+		keyRing, ringSHA, err = LoadKeyRingHashed(clientKeyFile)
 		if err != nil {
 			return err
 		}
@@ -829,7 +829,7 @@ func ServeDaemonAuth(Ctx context.Context, addr string, pool []string, Policy, ne
 	packetMode := tf != nil && tf.Name != ""
 	if packetMode {
 		// Step 1: every client needs a tun_ip, checked before anything binds.
-		if err := RequireRingTunIPs(KeyRing, "--tun"); err != nil {
+		if err := RequireRingTunIPs(keyRing, "--tun"); err != nil {
 			return err
 		}
 	}
@@ -842,26 +842,26 @@ func ServeDaemonAuth(Ctx context.Context, addr string, pool []string, Policy, ne
 	}
 
 	runner := &DaemonRunner{
-		Registry:      daemon.NewRegistry(MaxClients),
-		MaxClients:    MaxClients,
+		Registry:      daemon.NewRegistry(maxClients),
+		MaxClients:    maxClients,
 		Conns:         make(map[string]io.Closer),
 		handshakes:    make(map[string]struct{}),
-		Policy:        Policy,
-		Mtu:           Mtu,
-		ReadTimeout:   ReadTimeout,
-		WriteTimeout:  WriteTimeout,
-		KeyRing:       NewKeyRingHolder(KeyRing, clientKeyFile, ringSHA),
+		Policy:        policy,
+		Mtu:           mtu,
+		ReadTimeout:   readTimeout,
+		WriteTimeout:  writeTimeout,
+		KeyRing:       NewKeyRingHolder(keyRing, clientKeyFile, ringSHA),
 		ServerKeySeed: ServerKeySeed,
-		AuthTimeout:   AuthTimeout,
-		Admission:     NewHandshakeAdmission(MaxClients),
+		AuthTimeout:   authTimeout,
+		Admission:     NewHandshakeAdmission(maxClients),
 		StdioMulti:    stdioMulti,
-		EvidenceFile:  EvidenceFile,
-		Lf:            Lf,
-		StatusSocket:  StatusSocket,
+		EvidenceFile:  evidenceFile,
+		Lf:            lf,
+		StatusSocket:  statusSocket,
 		StartedAt:     time.Now(),
-		Ctx:           Ctx,
-		Stdin:         &lockedReader{r: Stdin},
-		Stdout:        &lockedWriter{w: Stdout},
+		Ctx:           ctx,
+		Stdin:         &lockedReader{r: stdin},
+		Stdout:        &lockedWriter{w: stdout},
 		Log:           &lockedWriter{w: stderr},
 	}
 
@@ -877,15 +877,15 @@ func ServeDaemonAuth(Ctx context.Context, addr string, pool []string, Policy, ne
 		// assignment.go); the wording stays the flag path's own because it names
 		// the flag the operator typed. The per-session transport-cap check below
 		// still bounds MTU against MaxFrame and overhead.
-		if err := conf.ValidateDeviceMTU(Mtu, false); err != nil {
+		if err := conf.ValidateDeviceMTU(mtu, false); err != nil {
 			if errors.Is(err, conf.ErrMTURange) {
-				return fmt.Errorf("burrow: --mtu %d out of 1..65535 for --tun (the netinfo MTU field is 16-bit)", Mtu)
+				return fmt.Errorf("burrow: --mtu %d out of 1..65535 for --tun (the netinfo MTU field is 16-bit)", mtu)
 			}
-			return fmt.Errorf("burrow: --mtu %d is unusable for --tun: %w", Mtu, err)
+			return fmt.Errorf("burrow: --mtu %d is unusable for --tun: %w", mtu, err)
 		}
 		// The same gate every daemon path and every key-ring reload runs: every
 		// pinned assignment must be deliverable before the device opens.
-		if err := runner.CheckAssignments(KeyRing); err != nil {
+		if err := runner.CheckAssignments(keyRing); err != nil {
 			return err
 		}
 		// Steps 2-4: open the device, run --up-cmd, build the packet server.
@@ -932,10 +932,10 @@ func ServeDaemonAuth(Ctx context.Context, addr string, pool []string, Policy, ne
 	// keeps the running ring on any failure, stops when ctx is cancelled),
 	// emits the idle-timeout startup warning, and binds the status socket
 	// before the listener serves (CLI contract).
-	statusShutdown, err := StartDaemonServices(Ctx, runner, Lf, StatusMeta{
+	statusShutdown, err := StartDaemonServices(ctx, runner, lf, StatusMeta{
 		Listening:   listening,
 		Fingerprint: serverKeyFingerprint,
-		MaxClients:  MaxClients,
+		MaxClients:  maxClients,
 	})
 	if err != nil {
 		return err
@@ -949,20 +949,20 @@ func ServeDaemonAuth(Ctx context.Context, addr string, pool []string, Policy, ne
 		banner := func(_ string) {
 			if len(pool) > 0 {
 				runner.Logf("daemon serving pool %s [tcp] policy=%s max_clients=%d handshake=v2%s\n",
-					strings.Join(pool, ","), Policy, MaxClients, BuildStampSuffix())
+					strings.Join(pool, ","), policy, maxClients, BuildStampSuffix())
 			} else {
 				runner.Logf("daemon serving on %s [%s] policy=%s max_clients=%d handshake=v2%s\n",
-					addr, netName, Policy, MaxClients, BuildStampSuffix())
+					addr, netName, policy, maxClients, BuildStampSuffix())
 			}
 		}
 		if len(pool) > 0 {
-			return tunnel.ServeRawPoolContext(Ctx, "tcp", pool, runner.HandlerAuth, banner)
+			return tunnel.ServeRawPoolContext(ctx, "tcp", pool, runner.HandlerAuth, banner)
 		}
-		return tunnel.ServeRawContext(Ctx, netName, addr, runner.HandlerAuth, banner)
+		return tunnel.ServeRawContext(ctx, netName, addr, runner.HandlerAuth, banner)
 	}
 	// pw.err is the terminal-cause hook, so a dead server plane
 	// still returns its cause after the orderly-looking drain.
-	return RunDaemonLifecycle(Ctx, runner, shutdownTimeout, serve, pw.Err)
+	return RunDaemonLifecycle(ctx, runner, shutdownTimeout, serve, pw.Err)
 }
 
 // helloConn applies the hello deadline in the auth exchange. The client's

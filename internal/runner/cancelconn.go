@@ -23,10 +23,10 @@ import (
 // session that owns the socket afterwards (deadlines of its own) never has
 // them overwritten by a late cancellation. If ctx is already cancelled the
 // deadline is set before returning.
-func InterruptOnContext(Ctx context.Context, c net.Conn) (stop func()) {
+func InterruptOnContext(ctx context.Context, c net.Conn) (stop func()) {
 	deadline := func() { _ = c.SetDeadline(time.Now()) }
 	select {
-	case <-Ctx.Done():
+	case <-ctx.Done():
 		deadline()
 		return func() {}
 	default:
@@ -34,7 +34,7 @@ func InterruptOnContext(Ctx context.Context, c net.Conn) (stop func()) {
 	done := make(chan struct{})
 	go func() {
 		select {
-		case <-Ctx.Done():
+		case <-ctx.Done():
 			// Give stop a chance to win before interrupting: once stop has
 			// run, the socket belongs to its session again, and a stale
 			// deadline stamped here would poison deadlines the session set
@@ -76,9 +76,9 @@ type transportCloser interface {
 // attempt budget. Binding the watcher to the session that owns the transport
 // makes its lifetime the session's. If ctx is already cancelled the transport
 // is closed before returning.
-func CloseTransportOnContext(Ctx context.Context, c transportCloser) (stop func()) {
+func CloseTransportOnContext(ctx context.Context, c transportCloser) (stop func()) {
 	select {
-	case <-Ctx.Done():
+	case <-ctx.Done():
 		_ = c.CloseTransport()
 		return func() {}
 	default:
@@ -86,7 +86,7 @@ func CloseTransportOnContext(Ctx context.Context, c transportCloser) (stop func(
 	done := make(chan struct{})
 	go func() {
 		select {
-		case <-Ctx.Done():
+		case <-ctx.Done():
 			// Give stop a chance to win first: once the session has ended, its
 			// transport is already closed by the session's own teardown, and a
 			// late force-close is at best redundant.

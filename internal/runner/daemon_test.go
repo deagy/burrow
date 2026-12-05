@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/deagy/burrow/pkg/daemon"
+	"github.com/deagy/burrow/internal/daemon"
 )
 
 // errPlaneBoom is the injected TUN read failure for the plane-watcher tests.
