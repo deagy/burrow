@@ -15,14 +15,31 @@
 # the package directory of the row's implemented-in file. It does NOT prove
 # that a test asserts what the row claims — that is a human review, not a
 # grep. Rows tagged #manual are honestly unverified by this gate.
+#
+# Two tiers of row, by design:
+#   - NAMED_COVER_ROWS (the six rows closed by ruling D4) must carry a NAMED
+#     covering test: at least one backticked Test*/Fuzz* function, existing in
+#     the package directory of one of the row's implemented-in files. A row
+#     whose only evidence is a dash or a file-level pointer is a failure for
+#     these rows, and deleting or renaming one of their mapped tests reddens
+#     the gate.
+#   - Every other row keeps the documented existence-only fallback: a
+#     file-level witness, a gate command, a doc path, or #manual is accepted,
+#     and any test it does name must exist.
 import os, re, sys
+
+# The six rows closed by ruling D4 (per-row test-or-rescope): each must cite a
+# NAMED covering test that exists in the package directory of one of the row's
+# implemented-in files. Keep this list in sync with those rows; a row leaves
+# the list only when the matrix is restructured.
+NAMED_COVER_ROWS = {"D6", "G3", "G4", "T6", "U4", "Y7"}
 
 script_dir = os.path.dirname(os.path.abspath(__file__))
 module_dir = os.path.dirname(script_dir)
 vault_root = os.path.dirname(os.path.dirname(module_dir))
 spec = os.path.join(vault_root, "04-projects", "burrow-specs", "TRACEABILITY.md")
 
-print("traceability-check: grep-level existence check — proves cited files exist and cited tests exist in the cited package; does NOT prove a test asserts its row's claim (human review). Rows tagged #manual are unverified by this gate.")
+print("traceability-check: grep-level existence check — proves cited files exist and cited tests exist in the cited package; does NOT prove a test asserts its row's claim (human review). Rows tagged #manual are unverified by this gate. Named-cover rows (a mapped covering test is required): " + ", ".join(sorted(NAMED_COVER_ROWS)) + ".")
 
 if not os.path.isfile(spec):
     print(f"traceability-check: missing {spec}", file=sys.stderr)
@@ -102,6 +119,25 @@ for line in text.splitlines():
             if not found:
                 print(f"stale test citation: {t}", file=sys.stderr)
                 stale = 1
+
+# Named-cover rows: the six mapped rows must carry at least one named test
+# citation (the loop above already proved any cited test exists in the right
+# package). A dash marker or a file-level-only cell does not count for these
+# rows; deleting or renaming their mapped test reddens this gate.
+row_key_re = re.compile(r"^\|\s*\[([A-Za-z0-9_-]+)\]\(")
+for line in text.splitlines():
+    m = row_key_re.match(line)
+    if not m or m.group(1) not in NAMED_COVER_ROWS:
+        continue
+    row_id = m.group(1)
+    # Second table column = the covered-by cell (criterion cell contains no pipe).
+    cell = line.split("|", 2)[2]
+    if re.match(r"\s*—", cell):
+        print(f"named-cover row {row_id}: empty (dash) — a named covering test is required", file=sys.stderr)
+        stale = 1
+    elif not re.findall(r"`(?:Test|Fuzz)[A-Za-z0-9_]+`", cell):
+        print(f"named-cover row {row_id}: no named covering test — a named Test*/Fuzz* citation is required", file=sys.stderr)
+        stale = 1
 
 if stale:
     print("traceability-check: FAIL (stale citations listed above)", file=sys.stderr)
