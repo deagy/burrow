@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -4023,4 +4024,232 @@ func TestCloseTransportRecordsCloseError(t *testing.T) {
 	if err := c.Close(); !errors.Is(err, injected) {
 		t.Fatalf("Close after CloseTransport = %v, want %v (the recorded physical-close error, not nil)", err, injected)
 	}
+}
+
+// TestHandshakeVersionMatrix pins the tunnel key-confirmation version policy
+// end to end, mirroring the auth intake matrix: v3 is the default on both
+// ends; a pre-v3 (v2) hello against a default server is refused with an
+// error naming the observed hello byte and the LegacyV2 migration key, and
+// the refused v2 client terminates on its own ErrHandshake instead of
+// parking; both ends legacied complete the unchanged pre-v3 exchange; and
+// the server's first-byte dispatch means a v3 client is accepted even when
+// the switch is on (dual-accept, never a downgrade — the version comes from
+// the wire, not from the switch).
+func TestHandshakeVersionMatrix(t *testing.T) {
+	cases := []struct {
+		name         string
+		clientLegacy bool
+		serverLegacy bool
+		wantOK       bool
+	}{
+		{"v3 client, default server", false, false, true},
+		{"v3 client, LegacyV2 server", false, true, true},
+		{"v2 client, LegacyV2 server", true, true, true},
+		{"v2 client, default server", true, false, false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			c1, c2 := newPair(t, "otp")
+			if c.clientLegacy {
+				c1.SetLegacyV2Handshake(true)
+			}
+			if c.serverLegacy {
+				c2.SetLegacyV2Handshake(true)
+			}
+			clientDone := make(chan error, 1)
+			serverDone := make(chan error, 1)
+			go func() { clientDone <- c1.Handshake() }()
+			go func() { serverDone <- c2.Handshake() }()
+			clientErr := <-clientDone
+			serverErr := <-serverDone
+			if !c.wantOK {
+				if serverErr == nil || clientErr == nil {
+					t.Fatalf("refusal expected: client=%v server=%v", clientErr, serverErr)
+				}
+				// The server-side refusal is the operator-facing line.
+				// The v2 tunnel hello has no version byte — the observed
+				// byte is the first byte of the peer's name field ('o' of
+				// "otp") — so the line must name the observed byte, say
+				// the hello is not v3, and name the exact switch that
+				// admits it.
+				if !strings.Contains(serverErr.Error(), "0x6f") ||
+					!strings.Contains(serverErr.Error(), "is not v3") ||
+					!strings.Contains(serverErr.Error(), "LegacyV2") {
+					t.Errorf("server refusal = %q, must name the observed hello byte and the LegacyV2 switch", serverErr)
+				}
+				if !errors.Is(serverErr, ErrHandshake) {
+					t.Errorf("server refusal must wrap ErrHandshake, got %v", serverErr)
+				}
+				// The refused v2 client terminates through the v2 failure
+				// dance on its own ErrHandshake rather than parking.
+				if !errors.Is(clientErr, ErrHandshake) {
+					t.Errorf("refused client = %v, want ErrHandshake", clientErr)
+				}
+				return
+			}
+			if clientErr != nil || serverErr != nil {
+				t.Fatalf("accepted handshake failed: client=%v server=%v", clientErr, serverErr)
+			}
+			// Data flows on every accepted combination.
+			payload := []byte("matrix")
+			readErr := make(chan error, 1)
+			go func() {
+				buf := make([]byte, len(payload))
+				if _, err := io.ReadFull(c2, buf); err != nil {
+					readErr <- err
+					return
+				}
+				if !bytes.Equal(buf, payload) {
+					readErr <- fmt.Errorf("payload = %q, want %q", buf, payload)
+					return
+				}
+				readErr <- nil
+			}()
+			if _, err := c1.Write(payload); err != nil {
+				t.Fatalf("data write after handshake: %v", err)
+			}
+			if err := <-readErr; err != nil {
+				t.Fatalf("data read after handshake: %v", err)
+			}
+		})
+	}
+}
+
+// v3ScriptServer answers a v3 client hello with a scripted server nonce and
+// an otherwise fully valid reply (correct mac2V3 over the scripted nonce,
+// correct final MAC over whatever status the client actually sent). It
+// exists to pin the liveness control: the ONLY anomaly on the wire is the
+// server nonce, so a client that accepts the reply accepted a stale nonce.
+// serverNonce == nil means "echo the client's own nonce back".
+func v3ScriptServer(rw io.ReadWriter, seed, serverNonce []byte) error {
+	key, err := expand.ExpandWithInfo(seed, []byte(handshakeInfoV3), macSize)
+	if err != nil {
+		return err
+	}
+	var v [1]byte
+	if _, err := io.ReadFull(rw, v[:]); err != nil {
+		return err
+	}
+	if v[0] != handshakeVersionV3 {
+		return fmt.Errorf("script: client hello version 0x%02x is not v3", v[0])
+	}
+	name, err := readName(rw)
+	if err != nil {
+		return err
+	}
+	var clientNonce [nonceSize]byte
+	if _, err := io.ReadFull(rw, clientNonce[:]); err != nil {
+		return err
+	}
+	var mac1 [macSize]byte
+	if _, err := io.ReadFull(rw, mac1[:]); err != nil {
+		return err
+	}
+	if serverNonce == nil {
+		serverNonce = clientNonce[:]
+	}
+	mac2 := hmacSHA256(key, mac2InputV3(mac1[:], name, serverNonce))
+	if _, err := rw.Write([]byte{handshakeVersionV3}); err != nil {
+		return err
+	}
+	if err := writeName(rw, name); err != nil {
+		return err
+	}
+	if _, err := rw.Write(serverNonce); err != nil {
+		return err
+	}
+	if _, err := rw.Write(mac2); err != nil {
+		return err
+	}
+	if err := flushWriter(rw); err != nil {
+		return err
+	}
+	var status [1]byte
+	if _, err := io.ReadFull(rw, status[:]); err != nil {
+		return err
+	}
+	var statusMAC [macSize]byte
+	if _, err := io.ReadFull(rw, statusMAC[:]); err != nil {
+		return err
+	}
+	final := handshakeOK
+	finalMAC := handshakeFinalMAC(key, final, status[0], statusMAC[:], mac1[:], mac2, name, name)
+	if _, err := rw.Write([]byte{final}); err != nil {
+		return err
+	}
+	if _, err := rw.Write(finalMAC); err != nil {
+		return err
+	}
+	if err := flushWriter(rw); err != nil {
+		return err
+	}
+	var ack [1]byte
+	if _, err := io.ReadFull(rw, ack[:]); err != nil {
+		return err
+	}
+	var ackMAC [macSize]byte
+	if _, err := io.ReadFull(rw, ackMAC[:]); err != nil {
+		return err
+	}
+	return nil
+}
+
+func flushWriter(rw io.ReadWriter) error {
+	if hf, ok := rw.(interface{ Flush() error }); ok {
+		return hf.Flush()
+	}
+	return nil
+}
+
+// TestHandshakeV3ServerNonceLiveness pins the v3 replay control: the client
+// refuses a server reply whose liveness nonce is all-zero or its own nonce
+// echoed back — the two shapes a replayed or stalled handshake carries —
+// even when every other field of the reply (including mac2V3 over the stale
+// nonce) is perfectly valid. The refusal is ErrHandshake on both shapes.
+//
+// Mutation demonstrated red: dropping the !isZeroNonce(serverNonce) and
+// !bytes.Equal(serverNonce, nonce) conjuncts from handshakeClientV3 turns
+// both subtests red: the client would accept a replayed confirmation.
+func TestHandshakeV3ServerNonceLiveness(t *testing.T) {
+	seed := []byte("tunnel-suite-seed")
+	// newClientSideConn wires a v3 client Conn onto one fresh pipe end and
+	// returns the raw other end for the script.
+	newClientSideConn := func(t *testing.T) (*Conn, io.ReadWriter) {
+		t.Helper()
+		l, r := net.Pipe()
+		t.Cleanup(func() { _ = l.Close() })
+		t.Cleanup(func() { _ = r.Close() })
+		cipher, err := NewPolicy().MakeFor("otp", seed, true)
+		if err != nil {
+			t.Fatalf("MakeFor: %v", err)
+		}
+		c, err := NewConn(l, cipher, true)
+		if err != nil {
+			t.Fatalf("NewConn: %v", err)
+		}
+		c.SetSeed(seed)
+		return c, r
+	}
+	t.Run("zero server nonce refused", func(t *testing.T) {
+		c1, raw := newClientSideConn(t)
+		errOut := make(chan error, 1)
+		go func() { errOut <- v3ScriptServer(raw, seed, make([]byte, nonceSize)) }()
+		if err := c1.Handshake(); !errors.Is(err, ErrHandshake) {
+			t.Fatalf("client handshake = %v, want ErrHandshake on all-zero server nonce", err)
+		}
+		if err := <-errOut; err != nil {
+			t.Fatalf("script: %v", err)
+		}
+	})
+	t.Run("echoed client nonce refused", func(t *testing.T) {
+		c1, raw := newClientSideConn(t)
+		errOut := make(chan error, 1)
+		go func() { errOut <- v3ScriptServer(raw, seed, nil) }()
+		if err := c1.Handshake(); !errors.Is(err, ErrHandshake) {
+			t.Fatalf("client handshake = %v, want ErrHandshake on echoed client nonce", err)
+		}
+		if err := <-errOut; err != nil {
+			t.Fatalf("script: %v", err)
+		}
+	})
 }

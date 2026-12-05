@@ -189,16 +189,19 @@ func (s *frameSink) Next(d time.Duration) (rawFrame, error) {
 	}
 }
 
-// rawHandshakeInitiator performs the client side of the tunnel handshake
+// rawHandshakeInitiator performs the client side of the v3 tunnel handshake
 // against a real server Conn, using the aesgcm policy name and the seed's
-// handshake key. It exists so tests can place a raw pipe end where the
+// v3 handshake key. It exists so tests can place a raw pipe end where the
 // initiator would be.
 func rawHandshakeInitiator(w io.ReadWriter, seed []byte) error {
-	key, err := expand.ExpandWithInfo(seed, []byte(handshakeInfo), macSize)
+	key, err := expand.ExpandWithInfo(seed, []byte(handshakeInfoV3), macSize)
 	if err != nil {
 		return err
 	}
 	name := "aesgcm"
+	if _, err := w.Write([]byte{handshakeVersionV3}); err != nil {
+		return err
+	}
 	if _, err := w.Write(nameFieldBytes(name)); err != nil {
 		return err
 	}
@@ -218,8 +221,16 @@ func rawHandshakeInitiator(w io.ReadWriter, seed []byte) error {
 			return err
 		}
 	}
+	var serverVersion [1]byte
+	if _, err := io.ReadFull(w, serverVersion[:]); err != nil {
+		return err
+	}
 	var serverName [nameField]byte
 	if _, err := io.ReadFull(w, serverName[:]); err != nil {
+		return err
+	}
+	serverNonce := make([]byte, nonceSize)
+	if _, err := io.ReadFull(w, serverNonce); err != nil {
 		return err
 	}
 	var mac2 [macSize]byte
@@ -227,7 +238,9 @@ func rawHandshakeInitiator(w io.ReadWriter, seed []byte) error {
 		return err
 	}
 	serverNameS := string(bytes.TrimRight(serverName[:], "\x00"))
-	if serverNameS != name || !hmac.Equal(mac2[:], hmacSHA256(key, mac2Input(mac1, serverNameS))) {
+	if serverVersion[0] != handshakeVersionV3 || serverNameS != name ||
+		isZeroNonce(serverNonce) || bytes.Equal(serverNonce, nonce) ||
+		!hmac.Equal(mac2[:], hmacSHA256(key, mac2InputV3(mac1, serverNameS, serverNonce))) {
 		return errors.New("raw initiator: server fields invalid")
 	}
 	status := handshakeOK

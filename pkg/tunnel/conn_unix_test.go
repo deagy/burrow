@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/hmac"
+	"crypto/rand"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -271,14 +272,20 @@ func TestCloseBoundedWithParkedWriter(t *testing.T) {
 // how the peer died, publishes that death to parked control ops, and refuses
 // to keep decoding a stream whose frame it already half-consumed.
 
-// rawHandshakeResponder plays the server half of the wire handshake against
-// rawHandshakeInitiator and then goes silent: the peer beyond it never reads
-// or writes again, so control ops park exactly as they do against a wedged
-// process.
+// rawHandshakeResponder plays the v3 server half of the wire handshake and
+// then goes silent: the peer beyond it never reads or writes again, so
+// control ops park exactly as they do against a wedged process.
 func rawHandshakeResponder(rw io.ReadWriter, seed []byte) error {
-	key, err := expand.ExpandWithInfo(seed, []byte(handshakeInfo), macSize)
+	key, err := expand.ExpandWithInfo(seed, []byte(handshakeInfoV3), macSize)
 	if err != nil {
 		return err
+	}
+	var clientVersion [1]byte
+	if _, err := io.ReadFull(rw, clientVersion[:]); err != nil {
+		return err
+	}
+	if clientVersion[0] != handshakeVersionV3 {
+		return fmt.Errorf("raw responder: client version 0x%02x is not v3", clientVersion[0])
 	}
 	nameField, err := readName(rw)
 	if err != nil {
@@ -292,8 +299,18 @@ func rawHandshakeResponder(rw io.ReadWriter, seed []byte) error {
 	if _, err := io.ReadFull(rw, mac1[:]); err != nil {
 		return err
 	}
-	mac2 := hmacSHA256(key, mac2Input(mac1[:], nameField))
+	serverNonce := make([]byte, nonceSize)
+	if _, err := rand.Read(serverNonce); err != nil {
+		return err
+	}
+	mac2 := hmacSHA256(key, mac2InputV3(mac1[:], nameField, serverNonce))
+	if _, err := rw.Write([]byte{handshakeVersionV3}); err != nil {
+		return err
+	}
 	if err := writeName(rw, nameField); err != nil {
+		return err
+	}
+	if _, err := rw.Write(serverNonce); err != nil {
 		return err
 	}
 	if _, err := rw.Write(mac2); err != nil {

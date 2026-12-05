@@ -125,6 +125,34 @@ const (
 	defaultSealCap = uint64(1) << 31
 	// handshakeInfo domain-separates the handshake MAC key from the data keys.
 	handshakeInfo = "tunnel:handshake:v1"
+	// handshakeVersionV3 is the first byte of the v3 tunnel handshake in BOTH
+	// directions: the client opens with it, and the server's reply repeats it
+	// (the client refuses any other value). A v2 hello instead begins with the
+	// first byte of the fixed-width policy name field — no policy name starts
+	// with 0x03 — so the very first byte declares the version and there is no
+	// negotiation. A server runs the v2 flow only when the operator enabled
+	// the LegacyV2 migration switch; otherwise it refuses 0x02 naming the
+	// version and that key.
+	//
+	// The v3 wire is the v2 field layout with exactly two changes, mirroring
+	// the auth-side fix for the same exposure:
+	//
+	//   - The server's reply grows: [version][name][serverNonce][mac2V3].
+	//     serverNonce is a fresh 32-byte server liveness nonce, and mac2V3 =
+	//     HMAC(key3, mac1 || serverName || serverNonce) binds it. The client
+	//     requires the nonce to be non-zero and different from its own.
+	//   - The confirmation key derives under handshakeInfoV3, so a v2 and a
+	//     v3 handshake over the same seed never share a MAC key.
+	//
+	// The status/final/ack frames keep their v2 constructors and bind the
+	// server nonce transitively through mac2V3. The data cipher derivation is
+	// unchanged (seed-only): replay of a whole captured handshake dies at the
+	// MAC gate because the session seed is fresh per auth session, and the
+	// explicit nonce check gives the client a positive liveness witness.
+	handshakeVersionV3 = 0x03
+	// handshakeInfoV3 domain-separates the v3 handshake MAC key from the v2
+	// handshake key and the data keys.
+	handshakeInfoV3 = "burrow:handshake:v3"
 )
 
 // Conn is an encrypted, framed connection over any io.ReadWriter.
@@ -299,6 +327,15 @@ type Conn struct {
 	// every new epoch through it, so replacing a constructor in the Policy
 	// afterwards cannot change what a live session rotates to.
 	roleCtor roleCtor
+
+	// legacyV2Handshake, when set, makes this Conn run the pre-v3 (v2)
+	// handshake: as client it omits the version byte and the server nonce,
+	// as server it admits a v2 hello instead of refusing it. The daemon sets
+	// it ONLY for sessions whose auth exchange completed at Version 2 — the
+	// operator's LegacyV2 migration switch — so a v3-authenticated session
+	// can never silently downgrade its tunnel handshake. Guarded by configMu
+	// like the rest of the pre-handshake configuration.
+	legacyV2Handshake bool
 }
 
 // Overhead reports the session cipher's per-frame byte overhead, cached when the
@@ -434,6 +471,23 @@ func (c *Conn) SetWriteTimeout(d time.Duration) {
 // seedValue returns a copy of the session seed: every caller keeps the bytes
 // for as long as it needs them, while SetSeed replacement may erase the owned
 // array at any time afterwards.
+// SetLegacyV2Handshake selects the pre-v3 (v2) tunnel handshake for this
+// Conn. It is the transport half of the LegacyV2 migration switch: the daemon
+// sets it on a session ONLY when the auth exchange completed at Version 2, so
+// a session that authenticated under v3 always confirms its keys under v3.
+// Call it after construction and before Handshake.
+func (c *Conn) SetLegacyV2Handshake(allow bool) {
+	c.configMu.Lock()
+	c.legacyV2Handshake = allow
+	c.configMu.Unlock()
+}
+
+func (c *Conn) legacyV2Value() bool {
+	c.configMu.RLock()
+	defer c.configMu.RUnlock()
+	return c.legacyV2Handshake
+}
+
 func (c *Conn) seedValue() []byte {
 	c.configMu.RLock()
 	defer c.configMu.RUnlock()

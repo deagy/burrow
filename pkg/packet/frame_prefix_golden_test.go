@@ -54,3 +54,35 @@ func (rw *recordingWriter) Read(p []byte) (int, error) {
 	rw.buf = rw.buf[n:]
 	return n, nil
 }
+
+// TestFramePrefixV3EraUnchanged pins, at the v3 protocol bump, that the
+// packet codec's frame image is byte-for-byte the pre-v3 image: the v3
+// change lives entirely in the auth intake and the tunnel key-confirmation
+// handshake, and the length-prefix framing above the tunnel stream is
+// deliberately untouched. If a future change re-frames packets for a v4,
+// this pin turns red with the pair of version-tagged goldens, making the
+// codec's version stance explicit rather than accidental.
+//
+// Mutation demonstrated red: changing framePrefixLen, the prefix endianness,
+// or introducing any per-frame version byte turns this pin red against HEAD.
+func TestFramePrefixV3EraUnchanged(t *testing.T) {
+	// Two back-to-back frames of distinct lengths: the pin covers the
+	// prefix value for both, and the framing boundary between frames.
+	short := []byte{0x45, 0x00}
+	long := make([]byte, 1500)
+	for i := range long {
+		long[i] = byte(i)
+	}
+	rec := &recordingWriter{}
+	st := NewStream(rec)
+	if err := st.WritePacket(short); err != nil {
+		t.Fatalf("WritePacket short: %v", err)
+	}
+	if err := st.WritePacket(long); err != nil {
+		t.Fatalf("WritePacket long: %v", err)
+	}
+	want := "00024500" + "05dc" + hex.EncodeToString(long)
+	if got := hex.EncodeToString(rec.buf); got != want {
+		t.Fatalf("v3-era frame image = %s…, want %s…", got[:24], want[:24])
+	}
+}

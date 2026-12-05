@@ -19,12 +19,20 @@ import (
 )
 
 // Handshake performs mutual key confirmation with a symmetric fixed-width name
-// exchange. The client (isClient) sends [name][nonce][mac1]; the server replies
-// with its own [name][mac2 = HMAC(key, mac1 || serverName)]. The client then
-// sends an authenticated status, the server sends an authenticated final status,
-// and the client sends an authenticated ack. Both ends prove they can derive the
-// shared keystream from the seed and compare the advertised name to the cipher
-// actually installed, returning ErrHandshake on a policy mismatch.
+// exchange. The current protocol (v3) prefixes both directions with the
+// version byte 0x03 and adds a server liveness nonce to the server's reply:
+// the client sends [0x03][name][nonce][mac1]; the server replies with
+// [0x03][name][serverNonce][mac2V3 = HMAC(key3, mac1 || serverName ||
+// serverNonce)] and the client requires the nonce to be fresh (non-zero and
+// different from its own). The client then sends an authenticated status, the
+// server sends an authenticated final status, and the client sends an
+// authenticated ack. Both ends prove they can derive the shared keystream from
+// the seed and compare the advertised name to the cipher actually installed,
+// returning ErrHandshake on a policy mismatch, a stale nonce, or any failed
+// confirmation MAC. The server runs the byte-identical pre-v3 (v2) flow only
+// for a session the operator admitted through the LegacyV2 migration switch
+// (SetLegacyV2Handshake); a v2 hello meets a v3-only server is refused with an
+// error naming the version and that key.
 func (c *Conn) Handshake() error {
 	// Serialize the exchange against Read/Write/CloseWrite. Both direction
 	// locks and the send slot are held while the handshake reads and writes,
@@ -72,92 +80,200 @@ func (c *Conn) Handshake() error {
 		}()
 	}
 
-	key, err := c.handshakeKey()
+	legacy := c.legacyV2Value()
+
+	if c.isClient {
+		v3 := !legacy
+		key, err := c.handshakeKeyVersion(v3)
+		if err != nil {
+			return err
+		}
+		if v3 {
+			return c.handshakeClientV3(key)
+		}
+		return c.handshakeClientV2(key)
+	}
+
+	// The server learns the version from the first byte BEFORE deriving any
+	// key: v2 and v3 confirm under different keys, so nothing on the stream
+	// can be interpreted until the version is known.
+	var first [1]byte
+	if _, err := io.ReadFull(c.rw, first[:]); err != nil {
+		return fmt.Errorf("%w: %v", ErrHandshake, err)
+	}
+	if first[0] == handshakeVersionV3 {
+		key, err := c.handshakeKeyVersion(true)
+		if err != nil {
+			return err
+		}
+		return c.handshakeServerV3(key)
+	}
+	key, err := c.handshakeKeyVersion(false)
 	if err != nil {
 		return err
 	}
-	if c.isClient {
-		if err := writeName(c.rw, c.cipherName); err != nil {
-			return err
-		}
-		nonce := make([]byte, nonceSize)
-		if _, err := rand.Read(nonce); err != nil {
-			return err
-		}
-		if _, err := c.rw.Write(nonce); err != nil {
-			return err
-		}
-		mac1 := hmacSHA256(key, macInput(c.cipherName, nonce))
-		if _, err := c.rw.Write(mac1); err != nil {
-			return err
-		}
-		if err := c.rw.Flush(); err != nil {
-			return err
-		}
-		// Read BOTH server fields before checking, so a policy mismatch still
-		// consumes the server's name/mac2 frame and leaves the stream aligned.
-		serverName, err := readName(c.rw)
-		if err != nil {
-			return c.clientHandshakeFieldsFailure(key, mac1)
-		}
-		var mac2 [macSize]byte
-		if _, err := io.ReadFull(c.rw, mac2[:]); err != nil {
-			return c.clientHandshakeFieldsFailure(key, mac1)
-		}
-		clientOK := hmac.Equal(mac2[:], hmacSHA256(key, mac2Input(mac1, serverName))) &&
-			serverName == c.cipherName
-		status := handshakeOK
-		if !clientOK {
-			status = handshakeFail
-		}
-		statusMAC := handshakeStatusMAC(key, status, c.cipherName, serverName, mac1, mac2[:])
-		if _, err := c.rw.Write([]byte{status}); err != nil {
-			return err
-		}
-		if _, err := c.rw.Write(statusMAC); err != nil {
-			return err
-		}
-		if err := c.rw.Flush(); err != nil {
-			return err
-		}
-		var final [1]byte
-		if _, err := io.ReadFull(c.rw, final[:]); err != nil {
-			return c.clientHandshakeFinalFailure(key, mac1, status, statusMAC, mac2[:], serverName)
-		}
-		var finalMAC [macSize]byte
-		if _, err := io.ReadFull(c.rw, finalMAC[:]); err != nil {
-			return c.clientHandshakeFinalFailure(key, mac1, status, statusMAC, mac2[:], serverName)
-		}
-		expectedFinalMAC := handshakeFinalMAC(key, final[0], status, statusMAC, mac1, mac2[:],
-			c.cipherName, serverName)
-		finalOK := clientOK && final[0] == handshakeOK &&
-			hmac.Equal(finalMAC[:], expectedFinalMAC)
-		ack := handshakeOK
-		if !finalOK {
-			ack = handshakeFail
-		}
-		ackMAC := handshakeAckMAC(key, ack, finalMAC[:], statusMAC, mac1, mac2[:],
-			c.cipherName, serverName)
-		if _, err := c.rw.Write([]byte{ack}); err != nil {
-			return err
-		}
-		if _, err := c.rw.Write(ackMAC); err != nil {
-			return err
-		}
-		if err := c.rw.Flush(); err != nil {
-			return err
-		}
-		if !finalOK {
-			return ErrHandshake
-		}
-		c.markHandshakeDone()
-		return nil
+	if !legacy {
+		return c.serverHandshakeVersionRefusal(key, first[0])
 	}
-
-	name, err := readName(c.rw)
-	if err != nil {
+	// Legacy v2 hello (the operator enabled the migration switch): the byte
+	// already consumed is the first byte of the fixed-width name field.
+	// Complete the field and run the unchanged v2 server flow.
+	var nameBuf [nameField]byte
+	nameBuf[0] = first[0]
+	if _, err := io.ReadFull(c.rw, nameBuf[1:]); err != nil {
 		return c.serverHandshakeFailure(key, err)
 	}
+	return c.handshakeServerV2(key, string(bytes.TrimRight(nameBuf[:], "\x00")))
+}
+
+// handshakeClientV2 runs the pre-v3 client key-confirmation exchange: send
+// [name][nonce][mac1], read [name][mac2], then the authenticated
+// status/final/ack chain. This is the migration path (LegacyV2); the current
+// protocol is handshakeClientV3.
+func (c *Conn) handshakeClientV2(key []byte) error {
+	if err := writeName(c.rw, c.cipherName); err != nil {
+		return err
+	}
+	nonce := make([]byte, nonceSize)
+	if _, err := rand.Read(nonce); err != nil {
+		return err
+	}
+	if _, err := c.rw.Write(nonce); err != nil {
+		return err
+	}
+	mac1 := hmacSHA256(key, macInput(c.cipherName, nonce))
+	if _, err := c.rw.Write(mac1); err != nil {
+		return err
+	}
+	if err := c.rw.Flush(); err != nil {
+		return err
+	}
+	// Read BOTH server fields before checking, so a policy mismatch still
+	// consumes the server's name/mac2 frame and leaves the stream aligned.
+	serverName, err := readName(c.rw)
+	if err != nil {
+		return c.clientHandshakeFieldsFailure(key, mac1)
+	}
+	var mac2 [macSize]byte
+	if _, err := io.ReadFull(c.rw, mac2[:]); err != nil {
+		return c.clientHandshakeFieldsFailure(key, mac1)
+	}
+	clientOK := hmac.Equal(mac2[:], hmacSHA256(key, mac2Input(mac1, serverName))) &&
+		serverName == c.cipherName
+	return c.clientFinalize(key, mac1, mac2[:], serverName, clientOK)
+}
+
+// handshakeClientV3 runs the current client key-confirmation exchange:
+// [0x03][name][nonce][mac1] out, [0x03][name][serverNonce][mac2V3] back. The
+// server's reply carries a fresh liveness nonce; the client requires it to be
+// non-zero, different from its own nonce, and bound into mac2V3, so a reply
+// copied off the wire (the whole-session replay the v2 docs called a missing
+// control) fails the gate instead of looking alive.
+func (c *Conn) handshakeClientV3(key []byte) error {
+	if _, err := c.rw.Write([]byte{handshakeVersionV3}); err != nil {
+		return err
+	}
+	if err := writeName(c.rw, c.cipherName); err != nil {
+		return err
+	}
+	nonce := make([]byte, nonceSize)
+	if _, err := rand.Read(nonce); err != nil {
+		return err
+	}
+	if _, err := c.rw.Write(nonce); err != nil {
+		return err
+	}
+	mac1 := hmacSHA256(key, macInput(c.cipherName, nonce))
+	if _, err := c.rw.Write(mac1); err != nil {
+		return err
+	}
+	if err := c.rw.Flush(); err != nil {
+		return err
+	}
+	// Read ALL FOUR server fields before checking, so a policy mismatch or a
+	// replayed nonce still consumes the server's whole reply and leaves the
+	// stream aligned for the failure chain.
+	var serverVersion [1]byte
+	if _, err := io.ReadFull(c.rw, serverVersion[:]); err != nil {
+		return c.clientHandshakeFieldsFailure(key, mac1)
+	}
+	serverName, err := readName(c.rw)
+	if err != nil {
+		return c.clientHandshakeFieldsFailure(key, mac1)
+	}
+	serverNonce := make([]byte, nonceSize)
+	if _, err := io.ReadFull(c.rw, serverNonce); err != nil {
+		return c.clientHandshakeFieldsFailure(key, mac1)
+	}
+	var mac2 [macSize]byte
+	if _, err := io.ReadFull(c.rw, mac2[:]); err != nil {
+		return c.clientHandshakeFieldsFailure(key, mac1)
+	}
+	clientOK := serverVersion[0] == handshakeVersionV3 &&
+		serverName == c.cipherName &&
+		!isZeroNonce(serverNonce) && !bytes.Equal(serverNonce, nonce) &&
+		hmac.Equal(mac2[:], hmacSHA256(key, mac2InputV3(mac1, serverName, serverNonce)))
+	return c.clientFinalize(key, mac1, mac2[:], serverName, clientOK)
+}
+
+// clientFinalize runs the authenticated status/final/ack chain shared by both
+// client versions: it declares the client's own view (status), verifies the
+// server's authenticated final view, and answers with an authenticated ack so
+// a corrupted final fails on both ends. mac2 is the server's confirmation MAC
+// as read (v2 mac2 or v3 mac2V3); the chain binds it without re-deriving it.
+func (c *Conn) clientFinalize(key, mac1, mac2 []byte, serverName string, clientOK bool) error {
+	status := handshakeOK
+	if !clientOK {
+		status = handshakeFail
+	}
+	statusMAC := handshakeStatusMAC(key, status, c.cipherName, serverName, mac1, mac2)
+	if _, err := c.rw.Write([]byte{status}); err != nil {
+		return err
+	}
+	if _, err := c.rw.Write(statusMAC); err != nil {
+		return err
+	}
+	if err := c.rw.Flush(); err != nil {
+		return err
+	}
+	var final [1]byte
+	if _, err := io.ReadFull(c.rw, final[:]); err != nil {
+		return c.clientHandshakeFinalFailure(key, mac1, status, statusMAC, mac2, serverName)
+	}
+	var finalMAC [macSize]byte
+	if _, err := io.ReadFull(c.rw, finalMAC[:]); err != nil {
+		return c.clientHandshakeFinalFailure(key, mac1, status, statusMAC, mac2, serverName)
+	}
+	expectedFinalMAC := handshakeFinalMAC(key, final[0], status, statusMAC, mac1, mac2,
+		c.cipherName, serverName)
+	finalOK := clientOK && final[0] == handshakeOK &&
+		hmac.Equal(finalMAC[:], expectedFinalMAC)
+	ack := handshakeOK
+	if !finalOK {
+		ack = handshakeFail
+	}
+	ackMAC := handshakeAckMAC(key, ack, finalMAC[:], statusMAC, mac1, mac2,
+		c.cipherName, serverName)
+	if _, err := c.rw.Write([]byte{ack}); err != nil {
+		return err
+	}
+	if _, err := c.rw.Write(ackMAC); err != nil {
+		return err
+	}
+	if err := c.rw.Flush(); err != nil {
+		return err
+	}
+	if !finalOK {
+		return ErrHandshake
+	}
+	c.markHandshakeDone()
+	return nil
+}
+
+// handshakeServerV2 runs the pre-v3 server key-confirmation flow for a hello
+// already identified as v2: name is the reconstructed fixed-width name field.
+// The wire and MAC layout are byte-identical to the historical server flow.
+func (c *Conn) handshakeServerV2(key []byte, name string) error {
 	var nonce [nonceSize]byte
 	if _, err := io.ReadFull(c.rw, nonce[:]); err != nil {
 		return c.serverHandshakeFailure(key, err)
@@ -178,6 +294,58 @@ func (c *Conn) Handshake() error {
 	if err := c.rw.Flush(); err != nil {
 		return err
 	}
+	return c.serverFinalize(key, name, nonce[:], mac1[:], mac2)
+}
+
+// handshakeServerV3 runs the current server key-confirmation flow for a hello
+// already identified as v3. It mirrors handshakeServerV2 with the two v3
+// changes: the reply repeats the version byte and carries a fresh liveness
+// nonce bound into mac2V3.
+func (c *Conn) handshakeServerV3(key []byte) error {
+	name, err := readName(c.rw)
+	if err != nil {
+		return c.serverHandshakeFailureV3(key, err)
+	}
+	var nonce [nonceSize]byte
+	if _, err := io.ReadFull(c.rw, nonce[:]); err != nil {
+		return c.serverHandshakeFailureV3(key, err)
+	}
+	var mac1 [macSize]byte
+	if _, err := io.ReadFull(c.rw, mac1[:]); err != nil {
+		return c.serverHandshakeFailureV3(key, err)
+	}
+	// Fresh server liveness nonce, written BEFORE mac1 is checked (same
+	// no-parking rule as v2): the client is blocked reading the reply.
+	serverNonce := make([]byte, nonceSize)
+	if _, err := rand.Read(serverNonce); err != nil {
+		return err
+	}
+	mac2 := hmacSHA256(key, mac2InputV3(mac1[:], c.cipherName, serverNonce))
+	if _, err := c.rw.Write([]byte{handshakeVersionV3}); err != nil {
+		return err
+	}
+	if err := writeName(c.rw, c.cipherName); err != nil {
+		return err
+	}
+	if _, err := c.rw.Write(serverNonce); err != nil {
+		return err
+	}
+	if _, err := c.rw.Write(mac2); err != nil {
+		return err
+	}
+	if err := c.rw.Flush(); err != nil {
+		return err
+	}
+	return c.serverFinalize(key, name, nonce[:], mac1[:], mac2)
+}
+
+// serverFinalize runs the server half shared by both versions: read the
+// client's authenticated status, verify everything the server can see
+// (mac1 over the advertised name and client nonce, the name, the status MAC),
+// answer with an authenticated final status, and require an authenticated ack
+// so a corrupted final fails on both ends. mac2 is the confirmation MAC the
+// server already wrote (v2 mac2 or v3 mac2V3).
+func (c *Conn) serverFinalize(key []byte, name string, clientNonce, mac1, mac2 []byte) error {
 	// Read the client's authenticated status before the server's own check.
 	var clientStatus [1]byte
 	if _, err := io.ReadFull(c.rw, clientStatus[:]); err != nil {
@@ -187,17 +355,17 @@ func (c *Conn) Handshake() error {
 	if _, err := io.ReadFull(c.rw, clientStatusMAC[:]); err != nil {
 		return fmt.Errorf("%w: %v", ErrHandshake, err)
 	}
-	serverOK := hmac.Equal(hmacSHA256(key, macInput(name, nonce[:])), mac1[:]) &&
+	serverOK := hmac.Equal(hmacSHA256(key, macInput(name, clientNonce)), mac1) &&
 		name == c.cipherName
 	statusOK := hmac.Equal(clientStatusMAC[:], handshakeStatusMAC(key, clientStatus[0],
-		name, c.cipherName, mac1[:], mac2))
+		name, c.cipherName, mac1, mac2))
 	finalOK := serverOK && clientStatus[0] == handshakeOK && statusOK
 	final := handshakeOK
 	if !finalOK {
 		final = handshakeFail
 	}
 	finalMAC := handshakeFinalMAC(key, final, clientStatus[0], clientStatusMAC[:],
-		mac1[:], mac2, name, c.cipherName)
+		mac1, mac2, name, c.cipherName)
 	if _, err := c.rw.Write([]byte{final}); err != nil {
 		return err
 	}
@@ -219,7 +387,7 @@ func (c *Conn) Handshake() error {
 	}
 	ackOK := ack[0] == handshakeOK &&
 		hmac.Equal(ackMAC[:], handshakeAckMAC(key, ack[0], finalMAC,
-			clientStatusMAC[:], mac1[:], mac2, name, c.cipherName))
+			clientStatusMAC[:], mac1, mac2, name, c.cipherName))
 	if !finalOK || !ackOK {
 		return ErrHandshake
 	}
@@ -331,11 +499,95 @@ func (c *Conn) serverHandshakeFailure(key []byte, cause error) error {
 	return fmt.Errorf("%w: %v", ErrHandshake, cause)
 }
 
-// handshakeKey derives the key-confirmation key. plain ignores the seed
+// serverHandshakeFailureV3 is the v3 twin of serverHandshakeFailure: it answers
+// with the v3 reply shape ([version][name][serverNonce][mac2V3] over an
+// absent mac1) and then completes the status/final/ack reads so a corrupted or
+// truncated v3 client handshake cannot leave the peer parked on a generic
+// io.ReadWriter. The returned error is ErrHandshake wrapped with the read cause.
+func (c *Conn) serverHandshakeFailureV3(key []byte, cause error) error {
+	serverName := c.cipherName
+	serverNonce := make([]byte, nonceSize)
+	if _, err := rand.Read(serverNonce); err != nil {
+		return errors.Join(fmt.Errorf("%w: %v", ErrHandshake, cause), err)
+	}
+	mac2 := hmacSHA256(key, mac2InputV3(nil, serverName, serverNonce))
+	if _, err := c.rw.Write([]byte{handshakeVersionV3}); err != nil {
+		return fmt.Errorf("%w: %v", ErrHandshake, cause)
+	}
+	if err := writeName(c.rw, serverName); err != nil {
+		return fmt.Errorf("%w: %v", ErrHandshake, cause)
+	}
+	if _, err := c.rw.Write(serverNonce); err != nil {
+		return fmt.Errorf("%w: %v", ErrHandshake, cause)
+	}
+	if _, err := c.rw.Write(mac2); err != nil {
+		return fmt.Errorf("%w: %v", ErrHandshake, cause)
+	}
+	if err := c.rw.Flush(); err != nil {
+		return fmt.Errorf("%w: %v", ErrHandshake, cause)
+	}
+	var clientStatus [1]byte
+	if _, err := io.ReadFull(c.rw, clientStatus[:]); err != nil {
+		return fmt.Errorf("%w: %v", ErrHandshake, cause)
+	}
+	var clientStatusMAC [macSize]byte
+	if _, err := io.ReadFull(c.rw, clientStatusMAC[:]); err != nil {
+		return fmt.Errorf("%w: %v", ErrHandshake, cause)
+	}
+	final := handshakeFail
+	finalMAC := handshakeFinalMAC(key, final, clientStatus[0], clientStatusMAC[:],
+		nil, mac2, "", serverName)
+	if _, err := c.rw.Write([]byte{final}); err != nil {
+		return fmt.Errorf("%w: %v", ErrHandshake, cause)
+	}
+	if _, err := c.rw.Write(finalMAC); err != nil {
+		return fmt.Errorf("%w: %v", ErrHandshake, cause)
+	}
+	if err := c.rw.Flush(); err != nil {
+		return fmt.Errorf("%w: %v", ErrHandshake, cause)
+	}
+	var ack [1]byte
+	if _, err := io.ReadFull(c.rw, ack[:]); err != nil {
+		return fmt.Errorf("%w: %v", ErrHandshake, cause)
+	}
+	var ackMAC [macSize]byte
+	if _, err := io.ReadFull(c.rw, ackMAC[:]); err != nil {
+		return fmt.Errorf("%w: %v", ErrHandshake, cause)
+	}
+	return fmt.Errorf("%w: %v", ErrHandshake, cause)
+}
+
+// serverHandshakeVersionRefusal refuses a hello that does not begin with the
+// v3 version byte while the migration switch is off. The refusal line names
+// the observed version and the LegacyV2 key so an operator hitting it with an
+// old peer sees the exact remedy. Before returning it, the server runs the v2
+// failure dance (name/mac2 out, status/final/ack through) so the v2 client it
+// is refusing terminates on its own ErrHandshake instead of parking on the
+// name/mac2 reply it is owed; the dance's transport error is secondary — the
+// session dies on the refusal either way — so the named refusal is what the
+// caller receives.
+func (c *Conn) serverHandshakeVersionRefusal(key []byte, version byte) error {
+	refusal := fmt.Errorf("%w: handshake version 0x%02x is not v3: upgrade the peer to v3, or set LegacyV2 = true on this server to admit v2 handshakes during migration",
+		ErrHandshake, version)
+	// The v2 hello carries no version byte: the refused byte is the first
+	// byte of the peer's fixed-width name field, and a real v2 client is
+	// mid-hello, blocked writing the rest. Drain the remaining 79 hello
+	// bytes so the failure dance below can rendezvous instead of
+	// deadlocking against a peer that is writing, not reading. A peer that
+	// sends nothing at all only costs the handshake deadline — the session
+	// dies on the refusal either way.
+	_, _ = io.CopyN(io.Discard, c.rw, int64(nameField-1+nonceSize+macSize))
+	_ = c.serverHandshakeFailure(key, refusal)
+	return refusal
+}
+
+// handshakeKeyVersion derives the key-confirmation key. plain ignores the seed
 // entirely, so it always uses a fixed 32-byte zero MAC key (empty or non-empty
 // seed); otp and aesgcm require a non-empty seed and use a domain-separated
-// derivation so the MAC key is independent of the OTP pads and AES key.
-func (c *Conn) handshakeKey() ([]byte, error) {
+// derivation so the MAC key is independent of the OTP pads and AES key — and,
+// across v2 and v3, independent per protocol version, so one seed cannot
+// confirm keys under both versions with the same key.
+func (c *Conn) handshakeKeyVersion(v3 bool) ([]byte, error) {
 	if c.cipherName == "plain" {
 		return make([]byte, macSize), nil
 	}
@@ -343,7 +595,11 @@ func (c *Conn) handshakeKey() ([]byte, error) {
 	if len(seed) == 0 {
 		return nil, fmt.Errorf("tunnel: handshake needs a seed for policy %q", c.cipherName)
 	}
-	return expand.ExpandWithInfo(seed, []byte(handshakeInfo), macSize)
+	info := handshakeInfo
+	if v3 {
+		info = handshakeInfoV3
+	}
+	return expand.ExpandWithInfo(seed, []byte(info), macSize)
 }
 
 func hmacSHA256(key, msg []byte) []byte {
@@ -365,6 +621,31 @@ func mac2Input(mac1 []byte, name string) []byte {
 	out := make([]byte, 0, len(mac1)+len(name))
 	out = append(out, mac1...)
 	return append(out, name...)
+}
+
+// mac2InputV3 is the v3 twin: it additionally binds the server's fresh
+// liveness nonce, so the client's confirmation of the server is valid only for
+// THIS handshake. The nonce flows into the status/final/ack chain through
+// mac2V3 itself — those constructors take the server confirmation MAC
+// unchanged — so v3 keeps the pinned v2 chain layout while every later frame
+// commits to the nonce too.
+func mac2InputV3(mac1 []byte, name string, serverNonce []byte) []byte {
+	out := make([]byte, 0, len(mac1)+len(name)+len(serverNonce))
+	out = append(out, mac1...)
+	out = append(out, name...)
+	return append(out, serverNonce...)
+}
+
+// isZeroNonce reports the all-zero server nonce, the field a non-implementing
+// or replaying peer leaves unset. A real server nonce is 32 random bytes; the
+// all-zero value is refused so a missing nonce never passes as fresh.
+func isZeroNonce(nonce []byte) bool {
+	for _, b := range nonce {
+		if b != 0 {
+			return false
+		}
+	}
+	return true
 }
 
 // nameFieldBytes pads a policy name into the fixed-width handshake field. The

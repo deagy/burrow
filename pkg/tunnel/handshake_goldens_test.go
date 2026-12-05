@@ -1,8 +1,11 @@
 package tunnel
 
 import (
+	"crypto/hmac"
 	"encoding/hex"
 	"testing"
+
+	"github.com/deagy/burrow/pkg/expand"
 )
 
 // handshakeGoldenInputs returns the fixed, reproducible inputs every golden
@@ -252,6 +255,121 @@ func TestHandshakeMACFieldBinding(t *testing.T) {
 		mut := "aesgcn"
 		if hex.EncodeToString(handshakeAckMAC(in.key, in.ack, in.finalMAC, in.clientStatusMAC, in.mac1, in.mac2, in.clientName, mut)) == ackMAC {
 			t.Fatal("handshakeAckMAC did not change when the server name changed")
+		}
+	})
+}
+
+// fixedV3ServerNonce is the fixed 32-byte server liveness nonce used by the
+// v3 goldens below: distinct from every fixedHandshakeInputs() field so a
+// mutant that swaps the client nonce and the server nonce in mac2InputV3
+// turns the pin red.
+func fixedV3ServerNonce() []byte {
+	n := make([]byte, nonceSize)
+	for i := range n {
+		n[i] = byte(0x80 + i)
+	}
+	return n
+}
+
+// TestHandshakeV3MACGoldens pins the v3 additions to the same fixed-input
+// discipline as TestHandshakeMACGoldens: the mac2InputV3 field image
+// (mac1 || serverName || serverNonce), the v3 handshake key derivation
+// (expand under the burrow:handshake:v3 info label), the HMAC a v3 server
+// writes as mac2V3, and the version byte. The status/final/ack constructors
+// are deliberately NOT re-pinned here: v3 reuses them unchanged, and they
+// bind the server nonce transitively through mac2V3 — the v2 goldens above
+// already pin them to the byte.
+//
+// Mutation demonstrated red: dropping the server nonce from mac2InputV3,
+// reordering its fields, bumping the burrow:handshake:v3 label, or reusing
+// the v2 handshake key for v3 turns this pin red against HEAD.
+func TestHandshakeV3MACGoldens(t *testing.T) {
+	in := fixedHandshakeInputs()
+	serverNonce := fixedV3ServerNonce()
+
+	if handshakeVersionV3 != 0x03 {
+		t.Fatalf("handshakeVersionV3 = 0x%02x, want 0x03", handshakeVersionV3)
+	}
+
+	wantImg := "b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd061657367636d808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f"
+	if got := hex.EncodeToString(mac2InputV3(in.mac1, in.serverName, serverNonce)); got != wantImg {
+		t.Fatalf("mac2InputV3 hex = %s, want %s", got, wantImg)
+	}
+
+	// The key pin uses seed == fixedHandshakeInputs().key (bytes 1..32):
+	// key3 is what both real ends derive, and pinning it separately from
+	// key2 is what proves a v2 and v3 handshake over one seed disagree.
+	key3, err := expand.ExpandWithInfo(in.key, []byte(handshakeInfoV3), macSize)
+	if err != nil {
+		t.Fatalf("v3 handshake key: %v", err)
+	}
+	const wantKey3 = "b46760875aa6b323ab0eee8d8b3972fb32034ddf12a63dbe0111587ffa8ac42c"
+	if got := hex.EncodeToString(key3); got != wantKey3 {
+		t.Fatalf("v3 handshake key hex = %s, want %s", got, wantKey3)
+	}
+	key2, err := expand.ExpandWithInfo(in.key, []byte(handshakeInfo), macSize)
+	if err != nil {
+		t.Fatalf("v2 handshake key: %v", err)
+	}
+	const wantKey2 = "1dbc63e566eebe0a32bf42fc48648036df0986e0cfef7d4091fce22b1feecac4"
+	if got := hex.EncodeToString(key2); got != wantKey2 {
+		t.Fatalf("v2 handshake key hex = %s, want %s", got, wantKey2)
+	}
+	if hmac.Equal(key2, key3) {
+		t.Fatal("v2 and v3 handshake keys collide: the version labels do not separate")
+	}
+
+	const wantMac2V3 = "1469331b6dd48d0b070643d2a72dff2e439532f05bc87e90b39072f14feab685"
+	if got := hex.EncodeToString(hmacSHA256(key3, mac2InputV3(in.mac1, in.serverName, serverNonce))); got != wantMac2V3 {
+		t.Fatalf("mac2V3 hex = %s, want %s", got, wantMac2V3)
+	}
+}
+
+// TestHandshakeV3FieldBinding pins that mac2InputV3 binds each of its three
+// fields in its own subtest, so a field-drop mutant reddens exactly its
+// subtest. The server-nonce cases are the ones that give the v3 liveness
+// control its teeth: drop the nonce and the pin below (and the relay test)
+// go red while every v2 golden stays green.
+func TestHandshakeV3FieldBinding(t *testing.T) {
+	in := fixedHandshakeInputs()
+	serverNonce := fixedV3ServerNonce()
+	base := hex.EncodeToString(mac2InputV3(in.mac1, in.serverName, serverNonce))
+
+	t.Run("mac2InputV3 binds mac1", func(t *testing.T) {
+		mut := append([]byte(nil), in.mac1...)
+		mut[0] ^= 0xff
+		if hex.EncodeToString(mac2InputV3(mut, in.serverName, serverNonce)) == base {
+			t.Fatal("mac2InputV3 did not change when mac1 changed")
+		}
+	})
+	t.Run("mac2InputV3 binds name", func(t *testing.T) {
+		if hex.EncodeToString(mac2InputV3(in.mac1, "aesgcn", serverNonce)) == base {
+			t.Fatal("mac2InputV3 did not change when the name changed")
+		}
+	})
+	t.Run("mac2InputV3 binds serverNonce", func(t *testing.T) {
+		mut := append([]byte(nil), serverNonce...)
+		mut[0] ^= 0xff
+		if hex.EncodeToString(mac2InputV3(in.mac1, in.serverName, mut)) == base {
+			t.Fatal("mac2InputV3 did not change when the server nonce changed")
+		}
+	})
+	t.Run("mac2InputV3 orders mac1 before serverNonce", func(t *testing.T) {
+		// Same multiset of bytes, different order: the concatenation must be
+		// positional, not a set union.
+		swapped := hex.EncodeToString(mac2InputV3(serverNonce, in.serverName, in.mac1))
+		if swapped == base {
+			t.Fatal("mac2InputV3 is insensitive to field order")
+		}
+	})
+	t.Run("isZeroNonce accepts only all-zero", func(t *testing.T) {
+		if !isZeroNonce(make([]byte, nonceSize)) {
+			t.Fatal("isZeroNonce must accept the all-zero nonce")
+		}
+		mut := make([]byte, nonceSize)
+		mut[nonceSize-1] = 1
+		if isZeroNonce(mut) {
+			t.Fatal("isZeroNonce must reject a single set byte")
 		}
 	})
 }
