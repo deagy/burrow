@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/deagy/burrow/internal/daemon"
+	"github.com/deagy/burrow/internal/testutil"
 	"github.com/deagy/burrow/pkg/auth"
 )
 
@@ -131,6 +132,12 @@ func TestEvictDispatchKeepsReloadPrompt(t *testing.T) {
 	writeClientsFile(t, clients, bob)
 
 	start := time.Now()
+	// Goroutine baseline before the pass dispatches anything: the eviction
+	// pass runs `go forceCloseSession` per victim, and every dispatch must
+	// retire with its close. Checked at the end of the test, after the last
+	// dispatched close lands — a dispatch that outlives its session is this
+	// suite's leak class seen from the goroutine side.
+	mark := testutil.Mark()
 	r.ReloadKeyRing()
 	if d := time.Since(start); d > time.Second {
 		t.Errorf("reloadKeyRing took %v with a parked victim: the pass is not dispatched", d)
@@ -203,6 +210,11 @@ func TestEvictDispatchKeepsReloadPrompt(t *testing.T) {
 			return false
 		}
 	})
+	// Every dispatched close has landed, so every dispatch goroutine is on
+	// its way out. The settle gives it a bounded window and, when a dispatch
+	// stays parked past the session it served, names the surplus with a full
+	// stack dump.
+	testutil.CheckSince(t, mark, 5*time.Second, 2)
 }
 
 // TestEvictRotationAndRecheckReasons is the white-box matrix over the
@@ -264,17 +276,22 @@ func TestEvictRotationAndRecheckReasons(t *testing.T) {
 	if got := r.evictReason("sd"); got != "key removed from ring" {
 		t.Errorf("removed session reason = %q, want %q", got, "key removed from ring")
 	}
-	// Actions: alice untouched; carol cancelled and closed; dave cancelled
-	// and his RAW socket closed — his peer sees the socket death immediately.
+	// Actions: carol cancelled and closed; dave cancelled and his RAW socket
+	// closed — his peer sees the socket death immediately. The positive
+	// verdicts are polled, not slept on: the eviction pass dispatches its
+	// closes, so the wait is for dispatched work to land.
+	waitFor(t, time.Second, "the rotated session's release", func() bool {
+		return c.firedNow() && rotatedT.count() > 0
+	})
+	waitFor(t, time.Second, "the removed session's hook cancellation", func() bool {
+		return d.firedNow()
+	})
+	// Quiescence window for the negative pin: a transport wrongly closed or a
+	// hook wrongly cancelled during the pass lands inside it, so "alice
+	// untouched" is a checked silence rather than an instant's luck.
 	time.Sleep(100 * time.Millisecond)
 	if keptT.count() != 0 || a.firedNow() {
 		t.Errorf("retained session was acted on: closes=%d cancelled=%v", keptT.count(), a.firedNow())
-	}
-	if !c.firedNow() || rotatedT.count() == 0 {
-		t.Errorf("rotated session not released: cancelled=%v closes=%d", c.firedNow(), rotatedT.count())
-	}
-	if !d.firedNow() {
-		t.Error("removed session's hook was not cancelled")
 	}
 	_ = davePeer.SetReadDeadline(time.Now().Add(2 * time.Second))
 	if n, err := davePeer.Read(make([]byte, 1)); err == nil {

@@ -10,6 +10,7 @@ import (
 	"github.com/deagy/burrow/internal/conf"
 	"github.com/deagy/burrow/internal/iface"
 	"github.com/deagy/burrow/internal/runner"
+	"github.com/deagy/burrow/internal/testutil"
 	"github.com/deagy/burrow/pkg/auth"
 	"github.com/deagy/burrow/pkg/tunnel"
 	"io"
@@ -18,7 +19,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -429,20 +429,20 @@ func TestTransportWatchersRetireWithSessions(t *testing.T) {
 	const sessions = 50
 	ctx := context.Background() // never cancelled: the reconnect loop's reality
 
-	before := runtime.NumGoroutine()
-	stops := make([]func(), 0, sessions)
-	for i := 0; i < sessions; i++ {
-		tr := &countingTransport{closes: make(chan struct{}, 1)}
-		stops = append(stops, runner.CloseTransportOnContext(ctx, tr))
-	}
-	for _, stop := range stops {
-		stop()
-	}
-	// Give the scheduler a moment, then require the count back at baseline.
-	// The bound is generous on purpose: unrelated runtime goroutines may come
-	// and go, but 50 parked watchers never leave on their own.
-	waitFor(t, 5*time.Second, "all 50 watchers to retire", func() bool {
-		return runtime.NumGoroutine() <= before+sessions/5
+	// The settle bound is generous on purpose (it lives in the helper's slack
+	// argument): unrelated runtime goroutines come and go under the slack,
+	// while 50 parked watchers never leave on their own. The bound is also
+	// what reddens the check — a leaked watcher is a surplus past it, not a
+	// silent pass.
+	testutil.Check(t, 5*time.Second, sessions/5, func() {
+		stops := make([]func(), 0, sessions)
+		for i := 0; i < sessions; i++ {
+			tr := &countingTransport{closes: make(chan struct{}, 1)}
+			stops = append(stops, runner.CloseTransportOnContext(ctx, tr))
+		}
+		for _, stop := range stops {
+			stop()
+		}
 	})
 
 	// The cancellation half still works: a watcher armed on a live ctx closes

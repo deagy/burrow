@@ -5,11 +5,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/deagy/burrow/internal/testutil"
 	"io"
 	"log"
 	"net"
 	"os"
-	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -436,7 +436,7 @@ func cancellationClosesBacklog(t *testing.T, raw, pool bool) {
 
 	// Goroutine headroom is captured before anything starts; unrelated test
 	// residue gets slack, a parked acceptLoop does not fit under it.
-	base := runtime.NumGoroutine()
+	base := testutil.Mark()
 
 	ctx, cancel := context.WithCancel(context.Background())
 	serveErr := make(chan error, 1)
@@ -522,28 +522,10 @@ func cancellationClosesBacklog(t *testing.T, raw, pool bool) {
 	}
 
 	// The accept goroutines must not outlive the loop they fed: a parked
-	// sender holding a socket is the same leak seen from inside.
-	waitGoroutinesBackTo(t, base+3)
-}
-
-// waitGoroutinesBackTo gives the runtime a bounded window to prove that the
-// goroutines the serve loop started are gone, and dumps every stack when
-// they are not.
-func waitGoroutinesBackTo(t *testing.T, ceiling int) {
-	t.Helper()
-	deadline := time.Now().Add(rawPeerWait)
-	for {
-		n := runtime.NumGoroutine()
-		if n <= ceiling {
-			return
-		}
-		if time.Now().After(deadline) {
-			buf := make([]byte, 1<<20)
-			size := runtime.Stack(buf, true)
-			t.Fatalf("%d goroutines still live (ceiling %d):\n%s", n, ceiling, buf[:size])
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
+	// sender holding a socket is the same leak seen from inside. The shared
+	// settle helper gives the runtime a bounded window and dumps every stack
+	// when the surplus survives it.
+	testutil.CheckSince(t, base, rawPeerWait, 3)
 }
 
 // tempAcceptErr is an accept error in the retryable class reported through the

@@ -16,6 +16,7 @@ import (
 	"github.com/deagy/burrow/internal/conf"
 	"github.com/deagy/burrow/internal/iface"
 	"github.com/deagy/burrow/internal/runner"
+	"github.com/deagy/burrow/internal/testutil"
 	"github.com/deagy/burrow/pkg/auth"
 	"github.com/deagy/burrow/pkg/packet"
 	"github.com/deagy/burrow/pkg/seedlayer"
@@ -31,6 +32,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -114,9 +116,6 @@ func runRoundTripPolicy(t *testing.T, policy string, mtu int, payload, seed stri
 		serveDone <- run(args, strings.NewReader(payload), io.Discard, os.Stderr)
 	}()
 
-	// Give serve time to create the socket file before dial connects.
-	time.Sleep(50 * time.Millisecond)
-
 	dialDone := make(chan error, 1)
 	go func() {
 		args := []string{"dial", "--addr", sock, "--policy", policy, "--net", "unix"}
@@ -126,7 +125,8 @@ func runRoundTripPolicy(t *testing.T, policy string, mtu int, payload, seed stri
 		if mtu > 0 {
 			args = append(args, "--mtu", itoa(mtu))
 		}
-		dialDone <- run(args, strings.NewReader(""), &served, os.Stderr)
+		dialDone <- dialAfterBind(3*time.Second, args,
+			func() io.Reader { return strings.NewReader("") }, &served, os.Stderr)
 	}()
 
 	for name, ch := range map[string]chan error{"serve": serveDone, "dial": dialDone} {
@@ -204,14 +204,12 @@ func TestRunPropagatesForwarderError(t *testing.T) {
 			failingReader{err: wantErr}, io.Discard, os.Stderr,
 		)
 	}()
-	time.Sleep(50 * time.Millisecond)
 
 	dialDone := make(chan error, 1)
 	go func() {
-		dialDone <- run(
+		dialDone <- dialAfterBind(3*time.Second,
 			[]string{"dial", "--addr", sock, "--policy", "plain", "--net", "unix"},
-			strings.NewReader(""), io.Discard, os.Stderr,
-		)
+			func() io.Reader { return strings.NewReader("") }, io.Discard, os.Stderr)
 	}()
 
 	for name, ch := range map[string]chan error{"serve": serveDone, "dial": dialDone} {
@@ -415,16 +413,30 @@ func TestRunContextCancelForwarder(t *testing.T) {
 			strings.NewReader(""), io.Discard, os.Stderr,
 		)
 	}()
-	time.Sleep(50 * time.Millisecond)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
-	defer cancel()
-
-	err := runContext(
-		ctx,
-		[]string{"dial", "--addr", sock, "--policy", "plain", "--net", "unix"},
-		blockingReader{done: make(chan struct{})}, io.Discard, os.Stderr,
-	)
+	// Retry the whole dial run while its connect never lands on a live
+	// session: every attempt carries its own 100 ms budget and a
+	// never-landed attempt consumes nothing server-side. Once the connect
+	// lands for real, that run IS the scenario under test, and its result
+	// goes straight to the check below.
+	var err error
+	dialDeadline := time.Now().Add(5 * time.Second)
+	for {
+		dctx, dcancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+		err = runContext(
+			dctx,
+			[]string{"dial", "--addr", sock, "--policy", "plain", "--net", "unix"},
+			blockingReader{done: make(chan struct{})}, io.Discard, os.Stderr,
+		)
+		dcancel()
+		if err == nil || !connectNeverLanded(err) {
+			break
+		}
+		if time.Now().After(dialDeadline) {
+			t.Fatalf("dial never reached the unix socket within 5s: %v", err)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 	if err != nil {
 		t.Fatalf("runContext cancellation = %v, want nil", err)
 	}
@@ -708,7 +720,6 @@ func runRoundTripTCP(t *testing.T, policy, payload, seed string) string {
 		}
 		serveDone <- run(args, strings.NewReader(payload), io.Discard, os.Stderr)
 	}()
-	time.Sleep(100 * time.Millisecond)
 
 	dialDone := make(chan error, 1)
 	go func() {
@@ -716,7 +727,8 @@ func runRoundTripTCP(t *testing.T, policy, payload, seed string) string {
 		if seed != "" {
 			args = append(args, "--seed", seed)
 		}
-		dialDone <- run(args, strings.NewReader(""), &served, os.Stderr)
+		dialDone <- dialAfterBind(3*time.Second, args,
+			func() io.Reader { return strings.NewReader("") }, &served, os.Stderr)
 	}()
 
 	for name, ch := range map[string]chan error{"serve": serveDone, "dial": dialDone} {
@@ -759,14 +771,11 @@ func TestRunSeedFileEndToEnd(t *testing.T) {
 			strings.NewReader(payload), io.Discard, os.Stderr,
 		)
 	}()
-	time.Sleep(50 * time.Millisecond)
-
 	dialDone := make(chan error, 1)
 	go func() {
-		dialDone <- run(
+		dialDone <- dialAfterBind(3*time.Second,
 			[]string{"dial", "--addr", sock, "--policy", "otp", "--net", "unix", "--seed-file", seedFile},
-			strings.NewReader(""), &served, os.Stderr,
-		)
+			func() io.Reader { return strings.NewReader("") }, &served, os.Stderr)
 	}()
 
 	for name, ch := range map[string]chan error{"serve": serveDone, "dial": dialDone} {
@@ -871,14 +880,11 @@ func TestRunPortPoolRoundTrip(t *testing.T) {
 			strings.NewReader(payload), io.Discard, os.Stderr,
 		)
 	}()
-	time.Sleep(100 * time.Millisecond)
-
 	dialDone := make(chan error, 1)
 	go func() {
-		dialDone <- run(
+		dialDone <- dialAfterBind(3*time.Second,
 			[]string{"dial", "--ports", pool, "--policy", "plain"},
-			strings.NewReader(""), &served, os.Stderr,
-		)
+			func() io.Reader { return strings.NewReader("") }, &served, os.Stderr)
 	}()
 
 	for name, ch := range map[string]chan error{"serve": serveDone, "dial": dialDone} {
@@ -1012,14 +1018,11 @@ func TestCobraServe(t *testing.T) {
 			strings.NewReader(payload), io.Discard, os.Stderr,
 		)
 	}()
-	time.Sleep(100 * time.Millisecond)
-
 	dialDone := make(chan error, 1)
 	go func() {
-		dialDone <- run(
+		dialDone <- dialAfterBind(3*time.Second,
 			[]string{"dial", "--addr", addr, "--net", "tcp", "--policy", "otp", "--seed-file", seedFile},
-			strings.NewReader(""), &served, os.Stderr,
-		)
+			func() io.Reader { return strings.NewReader("") }, &served, os.Stderr)
 	}()
 
 	for name, ch := range map[string]chan error{"serve": serveDone, "dial": dialDone} {
@@ -1051,14 +1054,11 @@ func TestCobraDial(t *testing.T) {
 			strings.NewReader(payload), io.Discard, os.Stderr,
 		)
 	}()
-	time.Sleep(100 * time.Millisecond)
-
 	dialDone := make(chan error, 1)
 	go func() {
-		dialDone <- run(
+		dialDone <- dialAfterBind(3*time.Second,
 			[]string{"dial", "--addr", addr, "--net", "tcp", "--policy", "plain"},
-			strings.NewReader(""), &served, os.Stderr,
-		)
+			func() io.Reader { return strings.NewReader("") }, &served, os.Stderr)
 	}()
 
 	for name, ch := range map[string]chan error{"serve": serveDone, "dial": dialDone} {
@@ -1905,6 +1905,85 @@ func waitFor(t *testing.T, timeout time.Duration, what string, cond func() bool)
 	t.Fatalf("timed out after %s waiting for %s", timeout, what)
 }
 
+// connectNeverLanded reports the errors a dial gets back when its connect
+// never reached a live session — the only outcomes a one-shot `serve` retry
+// may safely re-attempt, because none of them consumed the session:
+//
+//   - a refused connect (TCP) or a missing/refused socket path (unix): the
+//     serve side has not bound its listener yet;
+//   - an EPIPE/ECONNRESET death inside the handshake: the connect landed in
+//     the brief window where a just-closed listener's port still answers
+//     loopback connects. Such a connection is an orphan — no future
+//     listener ever accepts it — and the kernel kills it mid-handshake.
+//     This is why a mere bind-then-dial is not enough: the readiness probe
+//     must survive past that window too.
+//
+// Anything else is a real session outcome: the exchange reached the serve
+// side and failed there, or succeeded.
+func connectNeverLanded(err error) bool {
+	return errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, os.ErrNotExist) ||
+		errors.Is(err, syscall.EPIPE) || errors.Is(err, syscall.ECONNRESET)
+}
+
+// dialAfterBind runs a one-shot `dial` and retries the whole run while its
+// connect never lands, replacing the fixed sleep-then-connect the round-trip
+// helpers used to carry. Past the bound the last non-landing error comes
+// back wrapped, so the caller's existing error check fails the test naming
+// the bound instead of silently passing.
+func dialAfterBind(timeout time.Duration, args []string, stdin func() io.Reader, stdout, stderr io.Writer) error {
+	deadline := time.Now().Add(timeout)
+	for {
+		err := run(args, stdin(), stdout, stderr)
+		if err == nil || !connectNeverLanded(err) {
+			return err
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("dial never reached its listener within %s: %w", timeout, err)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// teeWriter mirrors everything written to it into a safeBuffer so a start
+// helper can gate on a pinned readiness line while the caller keeps its own
+// writer. The mirror is written first, so the readiness gate never lags the
+// caller's view of the log.
+type teeWriter struct {
+	mu     sync.Mutex
+	dst    io.Writer
+	mirror *safeBuffer
+}
+
+func (w *teeWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	_, _ = w.mirror.Write(p)
+	return w.dst.Write(p)
+}
+
+// waitDaemonBanner blocks until the daemon's serving banner is visible or the
+// daemon has returned. The banner prints only after the listener is bound
+// (that order is itself pinned by the bind-failure test), so it is the
+// readiness gate the raw dials need, in place of a fixed sleep. A daemon that
+// exits early — a bind failure under test — returns here at once so the
+// caller's own assertions see its no-banner exit instead of a timeout.
+func waitDaemonBanner(t *testing.T, exited <-chan struct{}, log *safeBuffer) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		if strings.Contains(log.String(), "daemon serving") {
+			return
+		}
+		select {
+		case <-exited:
+			return
+		default:
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("timed out after 10s waiting for the daemon serving banner:\n%s", log.String())
+}
+
 // freeDaemonAddr returns a 127.0.0.1 address for the daemon tests.
 //
 // Unlike freeTCPAddr it waits until the port really refuses connections. A
@@ -2202,12 +2281,19 @@ func startAuthDaemonStdin(t *testing.T, ctx context.Context, addr, clientsPath s
 		full = append(full, "--server-key-file", sk.seedPath)
 	}
 	full = append(full, args...)
+	// Gate on the daemon's own serving banner instead of sleeping a guess:
+	// the banner prints only after the listener is bound, which is exactly the
+	// readiness a plain raw dial needs. The daemon's stderr is mirrored into a
+	// readable buffer while the caller's writer still sees every byte.
+	dlog := &safeBuffer{}
+	tee := &teeWriter{dst: stderr, mirror: dlog}
 	done := make(chan error, 1)
+	exited := make(chan struct{})
 	go func() {
-		done <- runContext(ctx, full, stdin, stdout, stderr)
+		defer close(exited)
+		done <- runContext(ctx, full, stdin, stdout, tee)
 	}()
-	// Give the daemon a moment to bind before a plain raw dial that does not retry.
-	time.Sleep(100 * time.Millisecond)
+	waitDaemonBanner(t, exited, dlog)
 	return done
 }
 
@@ -4439,10 +4525,17 @@ func TestInterruptOnContextRetirement(t *testing.T) {
 	ctx2, cancel2 := context.WithCancel(context.Background())
 	c, d := net.Pipe()
 	defer func() { _ = c.Close(); _ = d.Close() }()
+	// The retirement path must retire the watcher goroutine with it. Settled
+	// here, BEFORE cancel2: a watcher that ignored stop() would die only with
+	// the cancellation, and the leak would pass unseen.
+	mark := testutil.Mark()
 	stop2 := runner.InterruptOnContext(ctx2, c)
 	stop2()
 	stop2() // retiring twice is a no-op
+	testutil.CheckSince(t, mark, 2*time.Second, 1)
 	cancel2()
+	// Window for the late cancellation to behave the way a live watcher would:
+	// a stale deadline stamped after retirement shows up as the read dying.
 	time.Sleep(50 * time.Millisecond)
 	readerDone := make(chan error, 1)
 	go func() {
@@ -4483,7 +4576,6 @@ func TestPacketDaemonPlaneCloseErrorLogged(t *testing.T) {
 	defer cancel()
 	stderr := &safeBuffer{}
 	done := startPacketDaemon(t, ctx, addr, clients, nil, stderr)
-	time.Sleep(200 * time.Millisecond)
 	cancel()
 	if err := waitDaemonExit(t, done); err != nil {
 		t.Fatalf("a logged close error must not change the exit status: %v", err)
