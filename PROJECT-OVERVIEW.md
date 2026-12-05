@@ -1,6 +1,7 @@
 # burrow — Project Overview
 
-Module `github.com/deagy/burrow` · Go 1.27 · library packages under `pkg/` stdlib-only; `cmd/burrow` uses
+Module `github.com/deagy/burrow` · Go 1.27 · library packages under `pkg/` stdlib-only
+except seedlayer's in-module `internal/secretfile` publish-helper import; `cmd/burrow` uses
 Cobra (a CLI-only dependency exception) · no external dependencies in the library packages.
 
 `burrow` is two things:
@@ -21,10 +22,13 @@ tunnel is stateful per connection: the `otp` policy advances a continuous pad, a
 
 ## Packages
 
-The module splits into three layers. The library packages (`pkg/*`) are stdlib-only and
-carry the wire format, the session machinery, and the deterministic key material. The
+The module splits into three layers. The library packages (`pkg/*`) take no
+external dependencies and carry the wire format, the session machinery, and the
+deterministic key material; their only in-module import is seedlayer's
+`internal/secretfile` publish helper. The
 internal support packages (`internal/*`) hold the CLI's session lifecycle, network
-configuration, governance audits, and the status-socket plumbing. The CLI (`cmd/burrow`)
+configuration, governance audits, the platform seams the audits share, the atomic
+publish helper, and the status-socket plumbing. The CLI (`cmd/burrow`)
 is a Cobra tree that composes the two. See each subsection below for the package's
 files; the `internal/*` subsections list the moved-file inventory from the slim-down
 stages.
@@ -221,9 +225,11 @@ plain `io.ReadWriter` values.
 `internal/conf/*.go`. The wg-quick-style INI conf parser and its governance audits,
 split out of the CLI during stage 2a. Files moved from `cmd/burrow`: `conf.go` (moved in
 the earlier stages), `audit.go` (from `cmd/burrow/conf_audit.go`, plus `audit_test.go`,
-`audit_unix_test.go`), `nofollow_other.go`, `nofollow_unix.go`, `statowner_other.go`,
-`statowner_unix.go` (moved out of the CLI), and `conf.go` (`checkKeys`, `LoadClientConf`,
-`LoadServerConf`, `ValidateLifecycle`, `ValidateDeviceMTU`). The `cmd/burrow/conf_compat.go`
+`audit_unix_test.go`), and `conf.go` (`checkKeys`, `LoadClientConf`, `LoadServerConf`,
+`ValidateLifecycle`, `ValidateDeviceMTU`). The open-flag and stat-metadata build-tag
+pairs `audit.go` used to carry (`nofollow_other.go`, `nofollow_unix.go`,
+`statowner_other.go`, `statowner_unix.go`) now live in `internal/plat` (below), shared
+with the runner's governance opens. The `cmd/burrow/conf_compat.go`
 file is a thin CLI-side import shim over the package.
 
 ### `internal/iface` — the network-configuration route engine
@@ -253,7 +259,44 @@ network-info record codec), `reconnect.go` (the bounded reconnect), `keyring_hol
 `*_test.go` files plus `classify_matrix_test.go`, `identity_helpers_test.go`,
 `runner_helpers_test.go`, `plane_watch_test.go`, `status_server_test.go`,
 `tun_hook_unix_test.go`, `keyring_unix_test.go`, `daemon_unix_test.go`. The
-`cmd/burrow/runner_compat.go` file is a thin CLI-side import shim.
+`cmd/burrow/runner_compat.go` file is a thin CLI-side import shim. The platform seams
+this package used to carry (`nofollow_unix.go`/`nofollow_other.go`,
+`statowner_unix.go`/`statowner_other.go`) now live in `internal/plat` (below).
+
+### `internal/plat` — platform seams for file governance
+
+`internal/plat/*.go`. One implementation per platform fact Burrow's file governance
+asks about, replacing the near-clone build-tag pairs `internal/conf` and
+`internal/runner` each carried: `nofollow_unix.go`/`nofollow_other.go` (`NoFollow`,
+`Nonblock` — the open flags that refuse trailing symlinks and wedging FIFOs, zero off
+unix where the caller's regular-file fstat is the remaining guard) and
+`statowner_unix.go`/`statowner_other.go` (`FileOwnerUID`, `SameFileIdentity` — the
+`st_dev`/`st_ino` ownership proof, failing closed on `ErrUnprovableIdentity` from
+`plat.go` — `FileNlink`, `IsConnectionRefused`). Users: the conf trust-anchor audit,
+the runner evidence-file and status-lock opens, and the ownership-aware status-socket
+cleanup. The seam constants are pinned next to them (`nofollow_unix_test.go`,
+`nofollow_other_test.go`); the behavioral refusal witnesses stay with their callers
+(`TestEvidenceFileRefusesSymlink`, `TestEvidenceFileRefusesHardlink` in
+`internal/runner`, `TestAnchorSymlinkRefused` in `internal/conf`).
+
+### `internal/secretfile` — the atomic publish helper
+
+`internal/secretfile/secretfile.go`. The single implementation of the atomic publish
+the keygens and seed writers publish through, folded from the drifting near-clone
+copies `cmd/burrow/secretfile.go` and `pkg/seedlayer/secretfile.go` each carried:
+bytes go to a 0600 sibling temp and are fsynced, a mode looser than 0600 is applied
+by fchmod on the temp's own descriptor before it closes, the publish is
+`os.Rename` with force or an `os.Link` refuse without it (the target is never created
+twice, never truncated in place, and a symlink at the path is replaced, not
+followed), and the published inode must be the inode that was written.
+`WriteSecret` pins the secret mode (0600); `Write` publishes a non-secret mode (the
+0644 public-key targets). Users: `burrow keygen`, `identity-keygen` and
+`server-keygen` (with the `keypair.go` staged restore), the `seed-source` seed sink,
+and seedlayer's PQC keygen and encap. The unix suite
+`internal/secretfile/secretfile_unix_test.go` pins the refuse, the force replace,
+the mode at publish (asserted via stat), fchmod-before-close under a swapped temp
+name, the identity refusal, and that a failed publish leaves the old file intact
+with no artifact behind.
 
 ### `cmd/burrow` — stdio and packet-plane CLI on Cobra
 
@@ -264,10 +307,10 @@ one-shot listening side), `dial.go` (the connecting side — the legacy stdio di
 authenticated dial — and the client packet plane), `up.go` (`burrow up` / `burrow down`),
 `status.go` (`burrow status`), `seed_source.go` (`seed-source`), `keygen.go`, `identity_keygen.go`,
 `server_keygen.go` (the three generators), `helpers_test.go`, `status_unix_test.go`,
-`main_linux_test.go`, `main_unix_test.go`, `main_test.go`, `secretfile.go`, `keypair.go`,
+`main_linux_test.go`, `main_unix_test.go`, `main_test.go`, `keypair.go`,
 `client_to_client_test.go`, `dial_test.go`, `keygen_test.go`, `identity_keygen_test.go` (in
 `helpers_test.go`), `seed_source_test.go`, `server_identity_test.go`, `status_test.go`, `up_test.go`
-(the root-gated up-flow test), `writeconf_test.go`, `seed_source_unix_test.go`, `secretfile_unix_test.go`
+(the root-gated up-flow test), `writeconf_test.go`, `seed_source_unix_test.go`
 — each with its own `*_test.go`. The daemon runtime, the client-side session machinery and the
 packet-plane helpers live in the `internal/` support packages (listed above), not in this package.
 The `etsi` package backs `seed-source`. The CLI is a Cobra tree
@@ -362,7 +405,8 @@ verbatim).
   runs in a goroutine and `io.Copy(stdout, conn)` in the main path. Forwarder and
   `CloseWrite` errors are returned rather than discarded.
 - Cobra is a deliberate **CLI-only dependency exception**; the library packages
-  (`expand`, `otp`, `tunnel`, `seedlayer`, `tun`, `packet`) remain stdlib-only.
+  (`expand`, `otp`, `tunnel`, `seedlayer`, `tun`, `packet`) carry no external
+  dependencies.
 
 ## The `Cipher` policy model
 
