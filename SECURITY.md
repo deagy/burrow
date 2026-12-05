@@ -75,10 +75,14 @@ handling as any other issue, with the fix landing on the current tip.
   tunnel boundary.
 - Side-channel resistance on general-purpose hardware; nothing here has been
   evaluated against local cache or power measurement.
-- Replay of a *whole, fresh* session over the legacy static-seed one-shot
-  handshake: that handshake carries no server liveness nonce (`pkg/tunnel/
-  handshake.go`), so a whole captured session can be replayed against a peer
-  that has gone away and returned; the missing control is a server liveness
-  nonce, not forward secrecy. Authenticated sessions (the v2 identity
-  exchange) are not covered here. A long-lived server identity key is a
-  rotation responsibility of the operator (see `USAGE.md`).
+- Replay of a whole, captured handshake over the static-seed one-shot
+  handshake: the v3 tunnel handshake carries a server liveness nonce bound
+  into its confirmation MAC, and the client refuses an all-zero or
+  self-echoed nonce (`pkg/tunnel/handshake.go`), so a recorded handshake
+  confirmation replayed against a peer that has gone away and returned
+  fails on the stale nonce. The pre-v3 (v2) handshake — reachable only
+  while a daemon runs with `LegacyV2 = true` during migration — has no such
+  nonce and keeps the old replay exposure: the missing control there is a
+  server liveness nonce, not forward secrecy. Authenticated sessions (the
+  identity exchange) are not covered here. A long-lived server identity key
+  is a rotation responsibility of the operator (see `USAGE.md`).

@@ -6,9 +6,36 @@ source vault (`04-projects/burrow-specs/`).
 
 ## Unreleased
 
-burrow is pre-1.0 (see `SECURITY.md`). The authenticated wire format changed in
-this cycle, so a build from before it does not interoperate with a build after
-it; there are no known deployed peers to migrate.
+burrow is pre-1.0 (see `SECURITY.md`). The wire changed again in this cycle
+(protocol v3, below), so a build from before it does not interoperate with a
+build after it; `[Daemon] LegacyV2` runs a counted migration window for
+pre-v3 clients.
+
+### Phase AE
+
+- **Protocol v3 on both stages.** The auth intake and the tunnel
+  key-confirmation handshake now run at wire version 3 (first byte `0x03`).
+  The data-plane framing is untouched; this is intake and key-confirmation
+  only. See "Protocol v3" in `UPGRADING.md` for the operator path.
+- **Unknown-key-share closed at auth (v3 auth).** Auth step 2 now presents
+  the server's long-lived identity element before the client signs, and the
+  client's signature is over a SHA-384 transcript hash that includes it; the
+  proof must carry that exact key. A relay can no longer talk a client into
+  a session with a server neither side chose (`TestAuthRelayIdentityBinding`
+  demonstrates the v2 exposure and the v3 refusal). The client validates the
+  presented element and refuses a pin mismatch before it signs anything.
+- **Server liveness nonce (v3 handshake).** The handshake server reply
+  carries a fresh 32-byte nonce bound into its confirmation MAC, and the
+  client refuses an all-zero or self-echoed nonce — the replay control
+  `SECURITY.md` previously named as missing is now present and pinned.
+- **`LegacyV2` migration switch (conf-only, daemon).** `[Daemon] LegacyV2 =
+  true` admits pre-v3 clients: the auth intake accepts the `0x02` hello and
+  the matching session confirms under the unchanged pre-v3 handshake.
+  Default false, fail-closed — a v2 hello is refused with a line naming the
+  version and the key. While on: one startup warning, one
+  `handshake=legacy-v2` line per legacy session, and the sessions run
+  without the v3 protections. No flag equivalent (the flag path is
+  v3-only); no negotiation; a v3 client never downgrades.
 
 ### Phase AD
 

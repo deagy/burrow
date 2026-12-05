@@ -298,6 +298,16 @@ the mode at publish (asserted via stat), fchmod-before-close under a swapped tem
 name, the identity refusal, and that a failed publish leaves the old file intact
 with no artifact behind.
 
+### `internal/testutil` — shared test-support helpers
+
+`internal/testutil/settle.go`. The single goroutine-settle helper the leak
+witnesses share: `Mark` snapshots the live goroutine count, `Settle` waits a
+bounded window for the count to fall back within a slack of a baseline, and
+`Check`/`CheckSince` fail the test with a full stack dump when it does not.
+Stdlib-only (`runtime.NumGoroutine` behind a bounded retry loop); no external
+leak-detection dependency. Test-consumed only — every importer is a `_test.go`
+file.
+
 ### `cmd/burrow` — stdio and packet-plane CLI on Cobra
 
 One package, split by ownership so the CLI is thin and the support packages carry the

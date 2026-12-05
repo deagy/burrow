@@ -5,6 +5,40 @@ who runs a tunnel today and is planning the upgrade. The burrow security posture
 is pre-1.0: a build from before an incompatible cycle does not interoperate
 with a build after it — restart the whole path, not one end.
 
+## Protocol v3: auth intake and handshake (wire version byte 0x03)
+
+The auth intake and the tunnel key-confirmation handshake both moved to
+protocol version 3. This is a wire change on both sides:
+
+- The auth hello's first byte is `0x03`, and the auth step-2 reply gained a
+  32-byte server identity element right after the challenge. The client now
+  signs a transcript hash that **includes that element**, so its proof of
+  possession is valid only in a session with that exact server identity —
+  this closes the v2 unknown-key-share exposure (a relay could previously
+  complete a session between a client and a server that never chose each
+  other; `TestAuthRelayIdentityBinding` shows the v2 exposure and the v3
+  refusal). The server's proof signs over the same bound material.
+- The tunnel handshake hello is prefixed `0x03` and the server reply carries
+  a fresh 32-byte liveness nonce bound into its confirmation MAC. The client
+  refuses an all-zero or self-echoed nonce, which is the replay control
+  `SECURITY.md` previously listed as missing.
+
+**Mixed versions do not interoperate by default**: a pre-v3 client hitting a
+current daemon is refused on both stages, and the refusal lines name the
+observed version and the exact remedy. There is no negotiation — the first
+wire byte declares the version.
+
+**Migration window**: set `[Daemon] LegacyV2 = true` in the daemon conf to
+admit pre-v3 clients while the fleet upgrades. It is conf-only (no flag; the
+flag path stays v3-only) so it is visible in the conf document you audit.
+While it is on, the daemon logs one startup warning and one
+`handshake=legacy-v2 client=...` line per legacy session — set the key back
+to `false` when that line stops appearing. Every session admitted through
+the window runs without the v3 protections (no transcript binding, no
+liveness nonce), so the switch is a deliberate, countable exposure, not a
+steady state. Clients need no per-session action: a v3 client always speaks
+v3, even to a legacy-window server.
+
 ## Sequence-bound v2 frames (aesgcm)
 
 A v2 authenticated session now derives implicit per-direction sequence numbers

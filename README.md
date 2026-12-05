@@ -8,7 +8,7 @@ The encryption, handshake and wire formats are in `pkg/tunnel`; the seed→bytes
 is in `pkg/expand` (below).
 
 The library packages (`pkg/expand`, `pkg/otp`, `pkg/tunnel`, `internal/daemon`, `pkg/seedlayer`, `pkg/etsi`, `pkg/auth`, `pkg/tun`, `pkg/packet`) and the
-internal support packages (`internal/conf`, `internal/iface`, `internal/runner`) are stdlib-only.
+internal support packages (`internal/conf`, `internal/iface`, `internal/runner`, `internal/plat`, `internal/secretfile`, `internal/testutil`) are stdlib-only.
 The CLI (`cmd/burrow`) uses Cobra, a deliberate CLI-only dependency exception.
 
 This README covers the `burrow` tunnel/VPN product end to end. The library packages live under `pkg/` —
