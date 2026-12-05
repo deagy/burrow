@@ -940,6 +940,49 @@ func TestServeContextOnListeningNotFiredOnBindFailure(t *testing.T) {
 	}
 }
 
+// TestServePoolContextOnListeningNotFiredOnBindFailure pins the pool-path
+// invariant: OnListening fires only once every listener actually bound. When
+// one member is taken, the pool bind fails and the hook must NOT fire — a
+// banner on a failed pool bind would claim the daemon is serving when it is
+// not. One free member + one occupied address.
+func TestServePoolContextOnListeningNotFiredOnBindFailure(t *testing.T) {
+	addrs := serveFreeAddresses(t, 2)
+	l, err := net.Listen("tcp", addrs[1])
+	if err != nil {
+		t.Fatalf("listen %s: %v", addrs[1], err)
+	}
+	defer l.Close()
+	var fired atomic.Int32
+	hook := func(string) { fired.Add(1) }
+	err = ServePoolContext(context.Background(), "tcp", addrs, "plain", nil, func(*Conn) error { return nil }, hook)
+	if err == nil {
+		t.Fatal("ServePoolContext on a taken member returned nil, want a bind error")
+	}
+	if fired.Load() != 0 {
+		t.Fatalf("OnListening hook fired %d times, want 0 on bind failure", fired.Load())
+	}
+}
+
+// TestServeRawPoolContextOnListeningNotFiredOnBindFailure pins the same
+// invariant for the raw pool helper: hook never fires on a bind failure.
+func TestServeRawPoolContextOnListeningNotFiredOnBindFailure(t *testing.T) {
+	addrs := serveFreeAddresses(t, 2)
+	l, err := net.Listen("tcp", addrs[1])
+	if err != nil {
+		t.Fatalf("listen %s: %v", addrs[1], err)
+	}
+	defer l.Close()
+	var fired atomic.Int32
+	hook := func(string) { fired.Add(1) }
+	err = ServeRawPoolContext(context.Background(), "tcp", addrs, func(net.Conn) error { return nil }, hook)
+	if err == nil {
+		t.Fatal("ServeRawPoolContext on a taken member returned nil, want a bind error")
+	}
+	if fired.Load() != 0 {
+		t.Fatalf("OnListening hook fired %d times, want 0 on bind failure", fired.Load())
+	}
+}
+
 // TestServeRawContextOnListeningFiresAfterBind pins the same fix for the raw
 // serve helper (the daemon path): the hook fires after the bind.
 func TestServeRawContextOnListeningFiresAfterBind(t *testing.T) {

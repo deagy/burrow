@@ -2439,6 +2439,91 @@ esac
 
 // TestUpIPv6V4EndpointUnguarded asserts the documented limitation: a v4 endpoint
 // applies the v6 default unguarded — no `ip -6 route get`, no endpoint /128.
+// TestUpIPv6PolicyTablePin pins the production v6 policy-table wiring end to
+// end: the up path, NOT the helper, installs the endpoint pin inside the
+// owning table when the pre-session lookup names one. The ip shim answers the
+// endpoint probe with a policy-table selection (via/dropped shape, table 100)
+// and the selection probes as if the tunnel won; the recorder's applied-command
+// list must carry the in-table pin with its gateway (table 100). Deleting the
+// production call (installV6EndpointPolicyTablePin inside upClientSession)
+// drops the line and turns this test red.
+func TestUpIPv6PolicyTablePin(t *testing.T) {
+	dir := t.TempDir()
+	ipShimPath := filepath.Join(dir, "ip")
+	shim := `echo "$*" >> "` + dir + `/probe.log"
+case "$*" in
+  *"route get ::1"*) echo "::1 via 2001:db8::1 dev ep0 table 100 metric 1024" ;;
+  *"route get 2001:db8::1"*|*"route get fc00::1"*) echo "2001:db8::1 dev cli0 metric 1024" ;;
+  *) echo "2001:db8:: dev eth6-test metric 1024" ;;
+esac
+`
+	if err := os.WriteFile(ipShimPath, []byte("#!/bin/sh\n"+shim), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	alice := makeTestIdentity(t, dir, "alice")
+	clients := filepath.Join(dir, "clients.json")
+	writeTunClientsDual(t, clients, []testIdentity{alice}, []string{"10.77.0.2"}, []string{"fd00::2"})
+	installFakeTuns(t, newFakeTun("srv0"), newFakeTun("cli0"))
+
+	daemonCtx, daemonCancel := context.WithCancel(context.Background())
+	defer daemonCancel()
+	addr := reserveAddrOn(t, "::1", dualStackUpPortBase) // [::1]:port — an IPv6 literal endpoint
+	sk := makeTestServerKey(t, dir)
+	sc, err := conf.LoadServerConf(sWriteServerConf(t, dir, addr, clients, sk.seedPath, "Address6 = fd00::1/64"))
+	if err != nil {
+		t.Fatalf("load server conf: %v", err)
+	}
+	daemonDone := startConfServer(t, daemonCtx, sc, addr)
+
+	confPath := writeUpClientConf(t, dir, addr, alice.seedPath, sk.pubPath,
+		"AllowedIPs = 10.77.0.0/24", "AllowedIPs6 = ::/0")
+	cc, err := conf.LoadClientConf(confPath)
+	if err != nil {
+		t.Fatalf("load client conf: %v", err)
+	}
+
+	rec := iface.NewRecorderRunner(os.Stdout)
+	op := &tunOpener{dev: openTunFake(t, "cli0")}
+	stderr := &safeBuffer{}
+	done, cancel := runUpClientAsync(daemonCtx, cc, stderr, rec, op)
+	// Wait for the whole plan and the probe log (same discipline as
+	// TestUpIPv6Guard); the cancel must not land mid-probe.
+	waitFor(t, 5*time.Second, "the table-100 v6 plan", func() bool {
+		if rec.ApplyCount() < 8 {
+			return false
+		}
+		log, err := os.ReadFile(filepath.Join(dir, "probe.log"))
+		return err == nil && strings.Contains(string(log), "route get fc00::1")
+	})
+	cancel()
+	if err := awaitDone(t, "up client", done); err != nil {
+		t.Fatalf("up client exit: %v", err)
+	}
+
+	// The production v6 policy-table install must appear in the applied-command
+	// list: the pin inside the owning table, carrying the gateway. Deleting the
+	// production call drops this line (TestUpIPv6PolicyTablePin is the wiring
+	// pin for that call).
+	want := "ip -6 route replace ::1/128 via 2001:db8::1 dev ep0 table 100"
+	found := false
+	for _, c := range cmdLines(rec.Commands()) {
+		if c == want {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Errorf("applied commands missing the in-table pin %q:\n%v", want, cmdLines(rec.Commands()))
+	}
+
+	daemonCancel()
+	if err := waitDaemonExit(t, daemonDone); err != nil {
+		t.Fatalf("daemon exit: %v", err)
+	}
+}
+
 func TestUpIPv6V4EndpointUnguarded(t *testing.T) {
 	dir := t.TempDir()
 	// The v6 default is still selection-verified after apply: the shim answers

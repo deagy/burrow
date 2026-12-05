@@ -997,6 +997,32 @@ func assertNoSeedLeak(t *testing.T, name string, b, seed []byte) {
 	}
 }
 
+// readBounded reads from r within d; on timeout it fails the test with a
+// parked-read message instead of hanging. Same shape as readWithin in
+// daemon_unix_test.go, but returns bytes instead of a string.
+func readBounded(t *testing.T, r io.Reader, d time.Duration, what string, buf []byte) (int, error) {
+	t.Helper()
+	type res struct {
+		n   int
+		err error
+	}
+	ch := make(chan res, 1)
+	go func() {
+		n, err := r.Read(buf)
+		ch <- res{n, err}
+	}()
+	select {
+	case got := <-ch:
+		if got.n == 0 && got.err != nil {
+			return 0, got.err
+		}
+		return got.n, got.err
+	case <-time.After(d):
+		t.Fatalf("%s: parked for %s (bounded read)", what, d)
+		return 0, nil
+	}
+}
+
 // TestStdioRelayWriteErrorAdvancesConsumedBytes pins AC-AD8 (H6): a write that
 // fails after consuming bytes must not re-deliver them. 64 KiB queued as one
 // chunk, consumer reads 32 KiB, Detach closes the pipe mid-write, and the
@@ -1021,7 +1047,7 @@ func TestStdioRelayWriteErrorAdvancesConsumedBytes(t *testing.T) {
 	prA, pwA := io.Pipe()
 	r.Attach(pwA)
 	buf := make([]byte, 32*1024)
-	n, err := prA.Read(buf)
+	n, err := readBounded(t, prA, 5*time.Second, "session A read", buf)
 	if err != nil {
 		t.Fatalf("session A read: %v", err)
 	}
@@ -1035,7 +1061,7 @@ func TestStdioRelayWriteErrorAdvancesConsumedBytes(t *testing.T) {
 	got := make([]byte, 0, 32*1024)
 	rest := make([]byte, 32*1024)
 	for len(got) < 32*1024 {
-		m, err := prB.Read(rest)
+		m, err := readBounded(t, prB, 5*time.Second, "session B read", rest)
 		if err != nil {
 			t.Fatalf("session B read: %v (got %d of %d bytes)", err, len(got), 32*1024)
 		}
