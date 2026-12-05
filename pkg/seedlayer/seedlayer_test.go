@@ -158,7 +158,7 @@ func TestRecordFields(t *testing.T) {
 func TestRecordNoSeed(t *testing.T) {
 	material := bytes.Repeat([]byte{0xDE, 0xAD, 0xBE, 0xEF}, 8)
 	kme := &mockKME{material: material}
-	seed, err := QKDSeed(context.Background(), QKDConfig{
+	seed, err := NewSession().QKDSeed(context.Background(), QKDConfig{
 		KeyID: "record-key-1",
 		SAEID: "sae-record-1",
 	}, kme)

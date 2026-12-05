@@ -49,7 +49,8 @@ func TestQKDSeedMock(t *testing.T) {
 	key := bytes.Repeat([]byte{0xA5}, SeedLen)
 	kme := &mockKME{material: key}
 
-	seed, err := QKDSeed(context.Background(), QKDConfig{
+	session := NewSession()
+	seed, err := session.QKDSeed(context.Background(), QKDConfig{
 		KeyID: "kme-key-mock-1",
 		SAEID: "sae-mock-1",
 	}, kme)
@@ -128,9 +129,13 @@ func TestQKDKeyReuse(t *testing.T) {
 func TestQKDFetchError(t *testing.T) {
 	kme := &mockKME{err: errors.New("kme pool empty")}
 
-	seed, err := QKDSeed(context.Background(), QKDConfig{KeyID: "err-key-1"}, kme)
+	session := NewSession()
+	seed, err := session.QKDSeed(context.Background(), QKDConfig{KeyID: "err-key-1"}, kme)
 	if err == nil {
 		t.Fatal("expected an error when the kme fails")
+	}
+	if !strings.Contains(err.Error(), "pool empty") {
+		t.Fatalf("the kme failure must reach the caller, not a different rejection: %v", err)
 	}
 	if seed != nil {
 		t.Fatalf("expected no seed, got %+v", seed)
@@ -142,7 +147,7 @@ func TestQKDFetchError(t *testing.T) {
 func TestQKDEmptyKeyID(t *testing.T) {
 	kme := &mockKME{material: bytes.Repeat([]byte{0x22}, SeedLen)}
 
-	if _, err := QKDSeed(context.Background(), QKDConfig{}, kme); err == nil {
+	if _, err := NewSession().QKDSeed(context.Background(), QKDConfig{}, kme); err == nil {
 		t.Fatal("expected an error for an empty key id")
 	}
 	if got := kme.callCount(); got != 0 {
@@ -152,11 +157,11 @@ func TestQKDEmptyKeyID(t *testing.T) {
 
 // TestQKDNilKME pins that a missing KME client is an error.
 func TestQKDNilKME(t *testing.T) {
-	if _, err := QKDSeed(context.Background(), QKDConfig{KeyID: "nil-kme-1"}, nil); err == nil {
+	if _, err := NewSession().QKDSeed(context.Background(), QKDConfig{KeyID: "nil-kme-1"}, nil); err == nil {
 		t.Fatal("expected an error for a nil kme")
 	}
 	var typed *mockKME
-	if _, err := QKDSeed(context.Background(), QKDConfig{KeyID: "nil-kme-2"}, typed); err == nil {
+	if _, err := NewSession().QKDSeed(context.Background(), QKDConfig{KeyID: "nil-kme-2"}, typed); err == nil {
 		t.Fatal("expected an error for a typed nil kme")
 	}
 }
@@ -166,7 +171,7 @@ func TestQKDNilKME(t *testing.T) {
 func TestQKDShortMaterial(t *testing.T) {
 	kme := &mockKME{material: bytes.Repeat([]byte{0x33}, 16)}
 
-	seed, err := QKDSeed(context.Background(), QKDConfig{KeyID: "short-key-1"}, kme)
+	seed, err := NewSession().QKDSeed(context.Background(), QKDConfig{KeyID: "short-key-1"}, kme)
 	if err == nil {
 		t.Fatal("expected an error for key material shorter than 32 bytes")
 	}
@@ -234,7 +239,7 @@ func TestQKDRequestMock(t *testing.T) {
 	keyID := "6f1c2f3e-4a5b-4c6d-8e9f-0a1b2c3d4e5f"
 	r := &mockRequester{material: material, keyID: keyID}
 
-	seed, err := QKDRequest(context.Background(), QKDConfig{SAEID: "sae-mock-a"}, r)
+	seed, err := NewSession().QKDRequest(context.Background(), QKDConfig{SAEID: "sae-mock-a"}, r)
 	if err != nil {
 		t.Fatalf("QKDRequest: %v", err)
 	}
@@ -297,13 +302,42 @@ func TestQKDRequestKeyReuse(t *testing.T) {
 	}
 }
 
+// TestQKDSessionsDoNotShareKeyIDs pins the other half of the one-key-per-
+// session rule: the guard is scoped to a session, not to the process. The
+// same key id claimed by two different sessions is accepted on both paths —
+// a QKD pool recycles its key labels across sessions, and a process-wide
+// guard (the shape this replaces) made every session after the first fail.
+func TestQKDSessionsDoNotShareKeyIDs(t *testing.T) {
+	key := bytes.Repeat([]byte{0x77}, SeedLen)
+	cfg := QKDConfig{KeyID: "shared-across-sessions-1"}
+
+	if _, err := NewSession().QKDSeed(context.Background(), cfg, &mockKME{material: key}); err != nil {
+		t.Fatalf("first session QKDSeed: %v", err)
+	}
+	second := NewSession()
+	if _, err := second.QKDSeed(context.Background(), cfg, &mockKME{material: key}); err != nil {
+		t.Fatalf("second session QKDSeed with the same key id: %v", err)
+	}
+	if _, err := second.QKDSeed(context.Background(), cfg, &mockKME{material: key}); err == nil {
+		t.Fatal("the same session must still reject its own reused key id")
+	}
+
+	minted := "33333333-4444-5555-6666-777777777777"
+	if _, err := NewSession().QKDRequest(context.Background(), QKDConfig{}, &mockRequester{material: key, keyID: minted}); err != nil {
+		t.Fatalf("first session QKDRequest: %v", err)
+	}
+	if _, err := NewSession().QKDRequest(context.Background(), QKDConfig{}, &mockRequester{material: key, keyID: minted}); err != nil {
+		t.Fatalf("second session QKDRequest with the same key id: %v", err)
+	}
+}
+
 // TestQKDRequestNilRequester pins that a missing requester is an error.
 func TestQKDRequestNilRequester(t *testing.T) {
-	if _, err := QKDRequest(context.Background(), QKDConfig{}, nil); err == nil {
+	if _, err := NewSession().QKDRequest(context.Background(), QKDConfig{}, nil); err == nil {
 		t.Fatal("expected an error for a nil requester")
 	}
 	var typed *mockRequester
-	if _, err := QKDRequest(context.Background(), QKDConfig{}, typed); err == nil {
+	if _, err := NewSession().QKDRequest(context.Background(), QKDConfig{}, typed); err == nil {
 		t.Fatal("expected an error for a typed nil requester")
 	}
 }
@@ -313,7 +347,7 @@ func TestQKDRequestNilRequester(t *testing.T) {
 func TestQKDRequestShortMaterial(t *testing.T) {
 	r := &mockRequester{material: bytes.Repeat([]byte{0x55}, 16), keyID: "22222222-3333-4444-5555-666666666666"}
 
-	seed, err := QKDRequest(context.Background(), QKDConfig{}, r)
+	seed, err := NewSession().QKDRequest(context.Background(), QKDConfig{}, r)
 	if err == nil {
 		t.Fatal("expected an error for key material shorter than 32 bytes")
 	}
@@ -330,7 +364,7 @@ func TestQKDRequestShortMaterial(t *testing.T) {
 func TestQKDRequestEmptyKeyID(t *testing.T) {
 	r := &mockRequester{material: bytes.Repeat([]byte{0x66}, SeedLen), keyID: ""}
 
-	seed, err := QKDRequest(context.Background(), QKDConfig{}, r)
+	seed, err := NewSession().QKDRequest(context.Background(), QKDConfig{}, r)
 	if err == nil {
 		t.Fatal("expected an error for an empty key id")
 	}
@@ -344,7 +378,7 @@ func TestQKDRequestEmptyKeyID(t *testing.T) {
 func TestQKDRequestTransportError(t *testing.T) {
 	r := &mockRequester{err: errors.New("kme pool empty")}
 
-	seed, err := QKDRequest(context.Background(), QKDConfig{}, r)
+	seed, err := NewSession().QKDRequest(context.Background(), QKDConfig{}, r)
 	if err == nil {
 		t.Fatal("expected an error when the kme fails")
 	}
@@ -357,7 +391,7 @@ func TestQKDRequestTransportError(t *testing.T) {
 func TestQKDRequestTimeout(t *testing.T) {
 	r := &mockRequester{block: true}
 
-	seed, err := QKDRequest(context.Background(), QKDConfig{Timeout: 50 * time.Millisecond}, r)
+	seed, err := NewSession().QKDRequest(context.Background(), QKDConfig{Timeout: 50 * time.Millisecond}, r)
 	if err == nil {
 		t.Fatal("expected an error when the request times out")
 	}

@@ -1191,8 +1191,9 @@ reg.SetDraining()                       // mark every active session draining
 ### seedlayer
 
 ```go
-seed, err := seedlayer.QKDRequest(ctx, cfg, requester)
-seed, err := seedlayer.QKDSeed(ctx, cfg, kme)
+session := seedlayer.NewSession() // one key id per session; create one per tunnel session
+seed, err := session.QKDRequest(ctx, cfg, requester)
+seed, err := session.QKDSeed(ctx, cfg, kme)
 seed, err := seedlayer.PQCSeed(ctx, pqcCfg)
 seed, err := seedlayer.HybridSeed(ctx, hybridCfg, qkdSeed, pqcSeed)
 ```

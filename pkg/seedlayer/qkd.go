@@ -47,6 +47,11 @@ type Requester interface {
 // second fetch of the same key ID before the KME is contacted. One pool
 // invocation serves one session; a loop that serves several sessions creates
 // one Session per session.
+//
+// Session is the only QKD entry point. The package deliberately keeps no
+// process-wide default session: the single-use rule is per tunnel session,
+// not per process, and a QKD pool recycles its key labels across sessions,
+// so a process-wide guard would refuse legitimate later sessions.
 type Session struct {
 	mu       sync.Mutex
 	usedKeys map[string]struct{}
@@ -57,11 +62,6 @@ func NewSession() *Session {
 	return &Session{usedKeys: make(map[string]struct{})}
 }
 
-// defaultSession backs the package-level QKDSeed. It is process-wide, so a
-// key ID is fetched at most once per process unless the caller drives its own
-// Session.
-var defaultSession = NewSession()
-
 // QKDSeed fetches QKD key material for cfg.KeyID from kme and returns the
 // seed it produces.
 //
@@ -70,17 +70,10 @@ var defaultSession = NewSession()
 // KME, or key material that is too short all return an error and no seed.
 // There is no silent fallback to another source.
 //
-// The key ID is claimed for the package-level session before the fetch, so a
-// failed fetch does not hand the same key ID out twice.
-func QKDSeed(ctx context.Context, cfg QKDConfig, kme KME) (*Seed, error) {
-	return defaultSession.QKDSeed(ctx, cfg, kme)
-}
-
-// QKDSeed fetches QKD key material for cfg.KeyID from kme and returns the
-// seed it produces.
-//
-// It is the session-scoped form of the package-level QKDSeed: the key ID is
-// claimed for this session, so fetching it twice is rejected.
+// The key ID is claimed for this session before the fetch, so fetching the
+// same ID twice is rejected and a failed fetch does not hand the same key ID
+// out twice. A nil session is a caller error, not a silent global: create one
+// with NewSession.
 func (s *Session) QKDSeed(ctx context.Context, cfg QKDConfig, kme KME) (*Seed, error) {
 	// Validate before any network call.
 	if err := checkEndpoint(cfg); err != nil {
@@ -96,7 +89,7 @@ func (s *Session) QKDSeed(ctx context.Context, cfg QKDConfig, kme KME) (*Seed, e
 		ctx = context.Background()
 	}
 	if s == nil {
-		s = defaultSession
+		return nil, fmt.Errorf("seedlayer: qkd fetch requires a session; create one with NewSession")
 	}
 	if err := s.claim(cfg.KeyID); err != nil {
 		return nil, err
@@ -129,24 +122,16 @@ func (s *Session) QKDSeed(ctx context.Context, cfg QKDConfig, kme KME) (*Seed, e
 // seed it produces.
 //
 // The KME assigns the key ID, so nothing is claimed before the request: once
-// the KME answers, the returned key ID is claimed for the package-level
-// session and the material is normalized with deriveSeedBytes (SHA-384),
-// which uses exactly-32-byte material as it stands so the request path and
-// the fetch path derive the same seed from the same key.
+// the KME answers, the returned key ID is claimed for this session and the
+// material is normalized with deriveSeedBytes (SHA-384), which uses
+// exactly-32-byte material as it stands so the request path and the fetch
+// path derive the same seed from the same key. A second request that returns
+// the same ID is rejected.
 //
 // The request fails closed: a nil Requester, a transport error, an empty key
 // ID, and key material that is too short all return an error and no seed.
-// There is no silent fallback to another source.
-func QKDRequest(ctx context.Context, cfg QKDConfig, r Requester) (*Seed, error) {
-	return defaultSession.QKDRequest(ctx, cfg, r)
-}
-
-// QKDRequest asks the key management entity to mint a key and returns the
-// seed it produces.
-//
-// It is the session-scoped form of the package-level QKDRequest: the key ID
-// the KME assigned is claimed for this session, so a second request that
-// returns the same ID is rejected.
+// There is no silent fallback to another source. A nil session is a caller
+// error, not a silent global: create one with NewSession.
 func (s *Session) QKDRequest(ctx context.Context, cfg QKDConfig, r Requester) (*Seed, error) {
 	// Validate before any network call.
 	if err := checkEndpoint(cfg); err != nil {
@@ -159,7 +144,7 @@ func (s *Session) QKDRequest(ctx context.Context, cfg QKDConfig, r Requester) (*
 		ctx = context.Background()
 	}
 	if s == nil {
-		s = defaultSession
+		return nil, fmt.Errorf("seedlayer: qkd request requires a session; create one with NewSession")
 	}
 	if cfg.Timeout > 0 {
 		var cancel context.CancelFunc
