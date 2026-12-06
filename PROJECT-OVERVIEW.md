@@ -11,7 +11,7 @@ Cobra (a CLI-only dependency exception) · no external dependencies in the libra
 2. A **framed, pluggably-encrypted point-to-point stream tunnel** (`tunnel`, with a
    `cmd/burrow` stdio forwarder).
 3. A **packet data plane** (the `tun` and `packet` packages) that carries IPv4 and IPv6 packets from a
-   Linux TUN interface through the authenticated v2 tunnel.
+   Linux TUN interface through the authenticated v3 tunnel.
 
 For how to run the CLI end to end, see [`USAGE.md`](./USAGE.md).
 
@@ -87,7 +87,7 @@ Raw-connection helpers — `ServeRawContext`, `ServeRawPoolContext`,
 `Conn` is built, plus `Conn.Overhead()` so the CLI can validate `--mtu` after the session
 cipher exists. The raw helpers and `Conn.Overhead()` are in `pkg/tunnel/raw.go` and
 `pkg/tunnel/conn.go`; the `auth` package is in `pkg/auth/auth.go` and `pkg/auth/keyring.go`, and the
-v2 CLI wiring is complete. Raw serve pools are
+v3 CLI wiring (auth intake, key-confirmation handshake, LegacyV2 migration switch) is complete. Raw serve pools are
 capped at 16 members and raw dial pools at 64.
 
 ### `daemon` — session registry for the multi-session daemon
@@ -138,10 +138,16 @@ the two packages stay decoupled.
 ### `auth` — client and server identity and per-session seed
 
 `pkg/auth/*.go`. A stdlib-only package (`crypto/ed25519`, `crypto/hkdf`, `crypto/mlkem`) for
-v2 session establishment. The client proves its identity with an Ed25519 challenge-response
+v3 session establishment: the auth hello's first byte is `0x03` (the v2 byte `0x02` is admitted
+only behind the daemon's `[Daemon] LegacyV2` migration window), the client's signature covers the
+SHA-384 digest of a transcript that includes the server's presented identity element — closing the
+v2 unknown-key-share exposure — and both sides confirm and derive per protocol version. The client
+proves its identity with an Ed25519 challenge-response
 signature over the transcript; the server sends an ephemeral ML-KEM-1024 encapsulation key
 and a 32-byte challenge, the client encapsulates and signs, and both derive a fresh 32-byte
-seed with HKDF-SHA-384 (info `burrow:session:v2`). The server discards its ephemeral keypair
+seed with HKDF-SHA-384 (info `burrow:session:v3`; a LegacyV2 session derives under
+`burrow:session:v2`, and the domain separation means one shared secret never yields the same
+seed under both versions). The server discards its ephemeral keypair
 per session, so two sessions never share a seed.
 
 - `Session` — `ClientID`, `Seed` (32 bytes), `Method` (`"mlkem-1024"`), and
@@ -149,15 +155,18 @@ per session, so two sessions never share a seed.
   The server-identity work adds `ServerIdentityFingerprint` (SHA-384 hex of the presented server identity
   key) and `ServerIdentityVerified` (`true` only when a configured pin matched and the
   signature verified; the server side always reports `false` with its own fingerprint).
-- Packet-plane extensions: the v2 hello carries a 1-byte mode (`0x00` stdio, `0x01` packet) bound
+- Packet-plane extensions: the auth hello carries a 1-byte mode (`0x00` stdio, `0x01` packet; the field is shared by both protocol versions) bound
   into the signature transcript; `ServerConfig.Plane` and `ClientConfig.Mode` select the
   plane, and a mismatch fails closed with `ErrProtocol`. Key ring entries gain an optional
   IPv4 `tun_ip` (`Entry.TunIP`); `LoadKeyRing` rejects non-IPv4, non-canonical, and
   duplicate values.
 - Server-identity extensions: `ServerConfig.ServerPrivateKeySeed` (required
   32-byte Ed25519 seed) makes `ServerEstablish` write a 96-byte proof — identity public
-  key plus an Ed25519 signature over the domain-tagged `serverTranscript`
-  (`"burrow:auth:v2:server"`) — only after the client's signature verifies;
+  key plus an Ed25519 signature over the SHA-384 digest of the domain-tagged v3
+  transcript (`"burrow:auth:v3:server"`; a LegacyV2 session keeps the v2 shape,
+  `"burrow:auth:v2:server"`) — only after the client's signature verifies; the client
+  additionally requires the proof's key to equal the identity element it signed for, so
+  the identity the client bound is exactly the identity the server proved.
   `ClientConfig.ServerPublicKey` (optional pin) makes `ClientEstablish` verify that proof
   before returning a `Session`: key-equality-before-signature in pinned mode, and
   `ErrServerIdentity` (`auth: server identity mismatch: ...`, `... signature invalid`,
@@ -188,7 +197,7 @@ lists has its live sessions force-closed (`state=evicted reason=key removed from
 ring`). Server identity
 authentication verifies the pinned server proof before any session state exists; unpinned clients get self-consistency plus the
 fingerprint log line only. The package is in `pkg/auth/auth.go` and `pkg/auth/keyring.go`, and
-the v2 CLI wiring is complete.
+the v3 CLI wiring (auth intake, key-confirmation handshake, LegacyV2 migration switch) is complete.
 
 ### `tun` — Linux TUN device
 
@@ -379,14 +388,15 @@ verbatim).
   answers a dial is a live daemon and startup fails `status socket %q already in use`,
   anything else at that path is a stale file it removes and re-binds; paths over 108
   bytes are rejected with a clear message), and every connection gets exactly one
-  newline-terminated `version: 1` JSON document and EOF — a read, never a mutation.
+  newline-terminated `version: 2` JSON document and EOF — a read, never a mutation.
   The socket runs on its own context so it keeps answering with `state=draining` rows
   through the drain window, and is closed and unlinked when the daemon exits. The
   document joins `daemon.Registry` (`Count`, `Get` — identity, state, timing) with a
   cmd-local live-session tracker (plane, packet counters, rekey epoch), which is why
   the join lives in `cmd/burrow` and the frozen packages stay untouched. Its
   `handshake` field is the constant `"v2"` since the flag and the mode it used
-  to select were removed (schema `version: 1` and the field set are unchanged). `SIGHUP` is
+  to select were removed — the value names the daemon's authenticated-session mode, not the
+  wire protocol (sessions speak v3). `SIGHUP` is
   installed by the two daemon paths only — `serve --daemon` and the `up` server conf
   (a grep-driven test pins the sites and
   confines the `syscall.SIGHUP` symbol to `internal/runner/keyring_holder.go`) — and re-reads the client
@@ -563,19 +573,22 @@ The chronological per-phase build ledger lives in `CHANGELOG.md` (one entry per
 phase, each pointing back at its spec); the full record is not repeated here. Current state:
 
 - **Current phase.** burrow ships the tunnel, the authenticated daemon, the packet plane
-  (IPv4+IPv6), the `up`/`down` automated interface setup, and the status socket. The wire format is frozen.
+  (IPv4+IPv6), the `up`/`down` automated interface setup, and the status socket. The wire format
+  is frozen at v3 for this cycle: changes land only in a deliberate incompatible cycle (Phase AE
+  was one) that ships an upgrade note and a migration switch.
 - **Layout.** `pkg/` (library), `internal/` (conf/iface/runner/daemon), `cmd/burrow` (CLI).
   See `CHANGELOG.md` for the dated per-phase record of what shipped when and which
   specs each phase closed.
 - **Verification.** `gofmt` clean, `go vet` clean, `go test -race -count=1 ./...` green,
-  `make fuzz` green (six targets), the CI wire-freeze gate and citation-grep gate clean.
+  `make fuzz` green (nine targets), the CI wire-freeze gate and citation-grep gate clean.
   The per-phase history of gate runs is in `CHANGELOG.md`.
 
 ### Known limits (not bugs, by design)
 
 - **One key per seed — per session, and now per epoch.** `aesgcm` derives its AES key
   from the seed only, so a frame captured in one session decrypts in another on the same
-  seed (no forward secrecy). v2 sessions carry a fresh ephemeral ML-KEM-1024 seed, and
+  seed (no forward secrecy). Sessions carry a fresh ephemeral ML-KEM-1024 seed (v3 and
+  LegacyV2 alike), and
   session rekeying rotates it: one key per epoch, rekeyed hourly or at 2^28 frames by default, so
   the per-frame random 96-bit nonces stay far inside their birthday bound within any one
   key window. A captured frame still decrypts in another session that shares a seed.
@@ -597,7 +610,7 @@ phase, each pointing back at its spec); the full record is not repeated here. Cu
   authentication transcript presents the client identity before the session's
   cipher is in force, so an on-path observer learns which client is
   connecting (identity disclosure, and the ID-enumeration timing behaviour
-  unchanged since it was first recorded). The wire format is frozen for
+  unchanged since it was first recorded). The wire format is frozen at v3 for this cycle for
   compatibility, so this is accepted risk, not a defect: the ID is not a
   secret — authentication rests on the ring signature, and no forged ID
   authenticates without the key. Privacy against a path observer is the

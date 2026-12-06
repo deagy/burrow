@@ -50,6 +50,17 @@ killed. Frame bytes are unchanged, so a frozen wire freeze still holds — but
 session continuity across an upgrade does not. During upgrade, restart the
 server and every client together; a mixed fleet will be refused, not patched up.
 
+## Status document v2
+
+The status document moved to `version: 2`: the version-1 fields are
+byte-identical and in the same order, and three refusal counters are appended
+after `sessions` — `refusals` (every connection the daemon turned away:
+pre-auth budget and hello-deadline refusals), `refusals_dropped` (refusal lines
+that did not reach the refuse queue), and `accept_retries` (temporary accept
+retries across the serve loops). `--json` consumers that tolerate added fields
+keep working; table mode refuses a document whose `version` is neither `1` nor
+`2`. If you pinned the v1 summary-line shape, re-pin against a current build.
+
 ## Status document v1
 
 The status socket stays at `version: 1` — the document shape, the field set, and

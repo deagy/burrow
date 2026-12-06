@@ -25,9 +25,12 @@ The threat model is an on-path attacker on the transport and an untrusted peer
 identity. Within that:
 
 - **Crypto.** AES-256-GCM data plane with per-direction keys, ephemeral
-  ML-KEM-1024 key exchange, Ed25519 identities on both sides. Library packages
-  use the standard library only; `make fips` gates that the `aesgcm` policy
-  stays operable under `GODEBUG=fips140=only`.
+  ML-KEM-1024 key exchange, Ed25519 identities on both sides. A v3 session
+  re-keys its data cipher to keys extracted with the handshake nonces as salt
+  (`pkg/tunnel/datakey_v3.go`), so a frame recorded from one session on a
+  static seed fails authentication in the next session on that seed. Library
+  packages use the standard library only; `make fips` gates that the `aesgcm`
+  policy stays operable under `GODEBUG=fips140=only`.
 - **Fail closed by default.** An unknown client id, a bad signature, a tampered
   ciphertext, a malformed field, an unexpected frame from either direction, and
   a peer that dies without an authenticated close all end the session with a
@@ -83,6 +86,12 @@ handling as any other issue, with the fix landing on the current tip.
   fails on the stale nonce. The pre-v3 (v2) handshake — reachable only
   while a daemon runs with `LegacyV2 = true` during migration — has no such
   nonce and keeps the old replay exposure: the missing control there is a
-  server liveness nonce, not forward secrecy. Authenticated sessions (the
-  identity exchange) are not covered here. A long-lived server identity key
+  server liveness nonce, not forward secrecy. The v3 data stream is bound to
+  the same exchange: at key confirmation both sides re-key to data keys whose
+  HKDF root is extracted with the handshake nonces as salt, so frames (or an
+  `otp` pad) recorded from one session on a static seed fail to open in a
+  later session on that seed — the cross-session splice stays accepted design
+  only for v2/`LegacyV2` sessions (`TestAEADCrossSessionReplay` pins both
+  directions). Authenticated sessions (the identity exchange) are not covered
+  here. A long-lived server identity key
   is a rotation responsibility of the operator (see `USAGE.md`).
