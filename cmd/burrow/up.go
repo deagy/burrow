@@ -179,7 +179,7 @@ func runUp(ctx context.Context, stdin io.Reader, path string, dryRun bool, rc ru
 		// verdict comes from the snapshot's fstat: metadata that the
 		// open descriptor cannot provide REFUSES instead of passing.
 		if !dryRun {
-			warns, refusal := conf.AuditConfSnapshot(snap.Gov, snap.GovErr, os.Geteuid() == 0,
+			warns, refusal := conf.ConfGovernanceAudit(snap.Gov, snap.GovErr, os.Geteuid() == 0,
 				cc.Tun.UpCmd != "" || cc.Tun.DownCmd != "",
 				[]string{cc.Auth.IdentityFile})
 			if refusal != nil {
@@ -228,7 +228,7 @@ func runUp(ctx context.Context, stdin io.Reader, path string, dryRun bool, rc ru
 			return err
 		}
 		if !dryRun {
-			warns, refusal := conf.AuditConfSnapshot(snap.Gov, snap.GovErr, os.Geteuid() == 0,
+			warns, refusal := conf.ConfGovernanceAudit(snap.Gov, snap.GovErr, os.Geteuid() == 0,
 				sc.Tun.UpCmd != "" || sc.Tun.DownCmd != "",
 				[]string{sc.Auth.ServerKeyFile})
 			if refusal != nil {

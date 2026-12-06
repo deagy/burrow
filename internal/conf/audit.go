@@ -416,6 +416,15 @@ var PrivateSeedAudit = auditPrivateSeeds
 // PrivateSeedAuditBytes is the byte-bound form of the private-seed seam.
 var PrivateSeedAuditBytes = AuditPrivateSeedsBytes
 
+// ConfGovernanceAudit is the call-site seam for AuditConfSnapshot: the up
+// entry routes the conf's governance verdict through it, before any device,
+// command, hook, or listener is touched. Tests capture the audit (or install
+// a synthetic refusal) through the seam; off root the real audit is a no-op,
+// so the seam is the only witness a root-free test has that the gate's refusal
+// return actually aborts the up flow. The root end-to-end refusal is pinned
+// against the real function by BURROW_REQUIRE_ROOT.
+var ConfGovernanceAudit = AuditConfSnapshot
+
 // lockedWriter serializes writes; mirrors the cmd-side daemon writer.
 type lockedWriter struct {
 	mu sync.Mutex
