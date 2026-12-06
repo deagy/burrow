@@ -1,0 +1,2 @@
+go test fuzz v1
+[]byte("{\"keys\":[{\"key_ID\":\"not-a-uuid\",\"key\":\"paWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaU=\"}]}")

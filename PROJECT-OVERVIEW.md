@@ -521,13 +521,15 @@ go test -race ./...     # full suite under the race detector
 go vet ./...            # static analysis
 gofmt -l .              # list unformatted files (empty == clean)
 make lint               # staticcheck + golangci-lint (the static half of the gate)
-make fuzz               # six fuzz targets: FuzzExpand (./pkg/expand), FuzzPacketRoute
+make fuzz               # nine fuzz targets: FuzzExpand (./pkg/expand), FuzzPacketRoute
                         # (./pkg/packet), FuzzTunnelRoundTrip and FuzzControlFrame (./pkg/tunnel),
-                        # FuzzConf (internal/conf), and FuzzHybridSeed (./pkg/seedlayer)
+                        # FuzzConf (internal/conf), FuzzHybridSeed (./pkg/seedlayer),
+                        # FuzzNetinfoRecord (internal/runner), FuzzKeyRing (./pkg/auth),
+                        # and FuzzETSIKeyResponse (./pkg/etsi)
 ```
 
 The fuzz target set and corpus are generated claims. The tree holds a
-seed corpus of 428 files (pinned by TestFuzzSurface), and that test re-counts
+seed corpus of 451 files (pinned by TestFuzzSurface), and that test re-counts
 the Makefile, the tree and `testdata/fuzz/` on every run, failing if any of
 them — or this file, or README.md — disagrees.
 
@@ -552,7 +554,7 @@ everywhere, the semantics are proven on linux/amd64."
 | `test` | `go test -race ./...` |
 | `vet` | `go vet ./...` |
 | `fmt` | `gofmt -l .` then `gofmt -w .` |
-| `fuzz` | six fuzz targets, 10 s each: `FuzzExpand` (./pkg/expand), `FuzzPacketRoute` (./pkg/packet), `FuzzTunnelRoundTrip` and `FuzzControlFrame` (`./pkg/tunnel`), `FuzzConf` (`internal/conf`, added during post-review hardening), `FuzzHybridSeed` (`./pkg/seedlayer`) |
+| `fuzz` | nine fuzz targets, 10 s each: `FuzzExpand` (./pkg/expand), `FuzzPacketRoute` (./pkg/packet), `FuzzTunnelRoundTrip` and `FuzzControlFrame` (`./pkg/tunnel`), `FuzzConf` (`internal/conf`, added during post-review hardening), `FuzzHybridSeed` (`./pkg/seedlayer`), `FuzzNetinfoRecord` (`internal/runner`), `FuzzKeyRing` (`./pkg/auth`) and `FuzzETSIKeyResponse` (`./pkg/etsi`) |
 | `lint` | `staticcheck ./...` then `golangci-lint run ./...` (added during the consolidated-review verification lane so CI and the local gate run one command list) |
 
 ## Status

@@ -14,6 +14,9 @@
 #                 go test -fuzz=FuzzControlFrame -fuzztime=10s ./pkg/tunnel
 #                 go test -fuzz=FuzzConf -fuzztime=10s ./internal/conf
 #                 go test -fuzz=FuzzHybridSeed -fuzztime=10s ./pkg/seedlayer
+#                 go test -fuzz=FuzzNetinfoRecord -fuzztime=10s ./internal/runner
+#                 go test -fuzz=FuzzKeyRing -fuzztime=10s ./pkg/auth
+#                 go test -fuzz=FuzzETSIKeyResponse -fuzztime=10s ./pkg/etsi
 #                 Every target seeds from its committed corpus under
 #                 testdata/fuzz/<Target>/, so runs deepen the
 #                 same corpus instead of starting cold.
@@ -118,6 +121,9 @@ fuzz:
 	go test -fuzz=FuzzControlFrame -fuzztime=10s ./pkg/tunnel
 	go test -fuzz=FuzzConf -fuzztime=10s ./internal/conf
 	go test -fuzz=FuzzHybridSeed -fuzztime=10s ./pkg/seedlayer
+	go test -fuzz=FuzzNetinfoRecord -fuzztime=10s ./internal/runner
+	go test -fuzz=FuzzKeyRing -fuzztime=10s ./pkg/auth
+	go test -fuzz=FuzzETSIKeyResponse -fuzztime=10s ./pkg/etsi
 
 # Portability matrix. `go build` proves the shipped CLI compiles
 # per target; `go vet` additionally type-checks the test files, which is how
