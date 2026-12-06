@@ -89,9 +89,12 @@ const downEndpointResolveTimeout = 5 * time.Second
 // and the metric-9100 delete then takes the exception. Reversing the two would
 // let the wildcard delete the exception and leave the pin behind.
 //
-// A DNS endpoint is resolved to name the legs `up` pinned (every leg the deny
-// set would swallow, the same set the gap guard pins); a resolution failure is
-// returned as note and costs only the endpoint routes — the prefix denies are
+// A DNS endpoint is resolved to name the legs `up` can pin: the pre-dial
+// install pins every leg the deny set would swallow, and a live session then
+// narrows that set to the address its socket carried, so the resolved legs are
+// a superset of what any one run leaves behind — and an absent leg is exactly
+// the benign class `down` already tolerates. A resolution failure is returned
+// as note and costs only the endpoint routes; the prefix denies are
 // conf-derived and still get deleted.
 func DownClientRoutes(path string) (cmds [][]string, note string) {
 	cc, err := conf.LoadClientConf(path)
@@ -400,7 +403,12 @@ func UpServer(ctx context.Context, stdin io.Reader, sc *conf.Server, stdout, std
 	// whose teardown could not finish must not exit 0 silently.
 	defer func() {
 		if sc.Tun.DownCmd != "" && setupDone {
-			_ = runner.RunHook(stderr, "down", sc.Tun.DownCmd, name)
+			// The hook's own pinned line names a failure; on an otherwise-
+			// clean run the failure reaches the exit like every other
+			// teardown step here, instead of being discarded.
+			if err := runner.RunHook(stderr, "down", sc.Tun.DownCmd, name); err != nil && retErr == nil {
+				retErr = fmt.Errorf("up: down hook: %w", err)
+			}
 		}
 		UndoTeardown(stderr, undoWalk, &retErr)
 		if lerr := linkDown(run, name); lerr != nil {

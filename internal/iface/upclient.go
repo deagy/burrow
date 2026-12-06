@@ -583,13 +583,6 @@ func upClientSession(loop *runner.ReconnectLoop, ctx context.Context, cc *conf.C
 		}
 	}
 
-	// The endpoint host the retained coverage resolves and pins (the same
-	// derivation the pre-dial install uses).
-	endpointHost := ep.Host
-	if endpointHost == "" {
-		endpointHost = ep.Addr
-	}
-
 	if dryRun {
 		summary := fmt.Sprintf("up[dry-run]: tun=%s address=%s/32 mtu=%d prefix=%s routes=%s",
 			name, assigned, mtu, prefixStr, strings.Join(routeStrs, ","))
@@ -607,7 +600,7 @@ func upClientSession(loop *runner.ReconnectLoop, ctx context.Context, cc *conf.C
 		// appear here precisely because this session's record delivered
 		// IPv6 — the same rule that put them off the pre-dial install.
 		if gap != nil {
-			if gerr := gap.ensureSession(ctx, routes, sessionRoutes6, endpointIP, endpointHost); gerr != nil {
+			if gerr := gap.ensureSession(ctx, routes, sessionRoutes6, endpointIP); gerr != nil {
 				// A mid-session widen failure is a degradation, not a death:
 				// one named warning, the session continues, and the next attempt
 				// retries the widen (coverage is monotonic).
@@ -680,8 +673,15 @@ func upClientSession(loop *runner.ReconnectLoop, ctx context.Context, cc *conf.C
 			// The link still exists here — the forwarder only
 			// stopped packet I/O — so the hook sees the live interface, and
 			// the undo walk below deletes real routes rather than the ghost
-			// of an interface closed at pump end.
-			_ = runner.RunHook(stderr, "down", cc.Tun.DownCmd, name)
+			// of an interface closed at pump end. A hook that fails is a
+			// teardown that did not finish: the pinned hook=down line already
+			// names it, so nothing new is logged — but on a session that
+			// otherwise ended clean the failure becomes the session's cause
+			// instead of being discarded.
+			if err := runner.RunHook(stderr, "down", cc.Tun.DownCmd, name); err != nil && out.Err == nil {
+				out.Err = fmt.Errorf("up: down hook: %w", err)
+				out.Stage = runner.StageLocal
+			}
 		}
 		before := out.Err
 		UndoTeardown(stderr, undoWalk, &out.Err)
@@ -737,7 +737,7 @@ func upClientSession(loop *runner.ReconnectLoop, ctx context.Context, cc *conf.C
 	// session is covered even when conf-level coverage was empty or the DNS
 	// endpoint resolved elsewhere.
 	if gap != nil {
-		if gerr := gap.ensureSession(ctx, routes, sessionRoutes6, endpointIP, endpointHost); gerr != nil {
+		if gerr := gap.ensureSession(ctx, routes, sessionRoutes6, endpointIP); gerr != nil {
 			// A mid-session widen failure is a degradation, not a death:
 			// one named warning, the session continues, and the next attempt
 			// retries the widen (coverage is monotonic).

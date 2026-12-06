@@ -218,6 +218,12 @@ func gapDenyCmd(p netip.Prefix) netcmd {
 // coverage fails closed: an endpoint the deny would swallow and that cannot
 // even be looked up cannot redial. Dry-run performs no DNS and pins literals
 // only.
+//
+// This fan-out is the PRE-DIAL candidate set, the only set that can be
+// derived before a socket exists. It is not what a live session keeps: once a
+// session authenticates, ensureSession narrows the retained exception set to
+// the one address that socket actually carried and prunes the legs the session
+// never used.
 func (g *gapGuard) endpointAddrs(ctx context.Context, host string) ([]netip.Addr, error) {
 	if host == "" {
 		return nil, nil
@@ -684,29 +690,30 @@ func (g *gapGuard) install(ctx context.Context, allowed4 []netip.Prefix, endpoin
 // ensureSession widens coverage to the route set one session actually applied
 // — the fallback prefixes a conf with no AllowedIPs derives from the server's
 // record, and the IPv6 denies that follow the record's IPv6 delivery — and
-// pins the endpoint's resolved legs that the widened coverage would swallow:
-// every address the endpoint host resolves to (a dual-stack name gets its v4
-// AND its v6 leg pinned, each in its own family), plus the address this
-// session's socket actually carried, which covers a DNS endpoint whose
-// resolution changed between sessions. Already installed coverage and pins
-// are skipped, so the common path adds no commands. A resolver failure here
-// degrades to the socket-carried address alone rather than ending a healthy
-// session: previously pinned legs stay pinned, and the redial's own dial
-// resolution is the authority that fails if DNS is truly down.
-// The failure mode is deliberately a warning at the call site, not a terminal
+// pins the ONE endpoint address that matters once a session is up: the address
+// this session's authenticated socket actually carried. The gap dials that
+// address (lastGood), so it is the only leg the retained exception set has to
+// keep reachable; the endpoint's other resolved legs are candidates the pre-dial
+// install could not narrow any further, and ensureSession PRUNES the ones no
+// session put a socket on (pruneStalePins). A dual-stack endpoint therefore
+// holds both families only when its sessions actually used both: each session
+// pins its own socket address, each in its own family, and an already-pinned
+// current address adds no command. A resolver failure is irrelevant here
+// precisely because nothing resolves any more — the socket address is carried
+// by the session, not looked up. Already installed coverage and pins are
+// skipped, so the common path adds no commands.
+// The widen failure is deliberately a warning at the call site, not a terminal
 // end: the session continues, and the next attempt re-runs the widen — the
 // coverage is monotonic (installed denies are kept, pinned addresses stay
-// pinned), so retrying cannot double-install.
-func (g *gapGuard) ensureSession(ctx context.Context, routes4, routes6 []netip.Prefix, endpointIP, endpointHost string) error {
+// pinned), so retrying cannot double-install. The prune is best-effort by the
+// same rule: a failed delete is named and never ends a healthy session.
+func (g *gapGuard) ensureSession(ctx context.Context, routes4, routes6 []netip.Prefix, endpointIP string) error {
 	requested := expandGapCoverage(routes4, routes6)
 	if len(requested) == 0 {
 		return nil
 	}
-	addrs, err := g.endpointAddrs(ctx, endpointHost)
-	if err != nil {
-		g.warnf("up: gap coverage: endpoint %q unresolved (%v): pinning the session's socket address only\n", endpointHost, err)
-		addrs = nil
-	}
+	var addrs []netip.Addr
+	var socket netip.Addr
 	if a, err := netip.ParseAddr(endpointIP); err == nil {
 		a = a.Unmap()
 		// Unmapped, so a v4-mapped socket address is pinned as the v4 /32
@@ -715,8 +722,44 @@ func (g *gapGuard) ensureSession(ctx context.Context, routes4, routes6 []netip.P
 		// The address this session actually dialled is the last-known-good one
 		// the gap dials from: it is the one the exception set definitely holds.
 		g.lastGood = a
+		socket = a
 	} else if endpointIP != "" {
-		g.warnf("up: gap coverage: session socket address %q unparseable (%v): pinning endpoint resolution only\n", endpointIP, err)
+		g.warnf("up: gap coverage: session socket address %q unparseable (%v): no session pin installed\n", endpointIP, err)
 	}
-	return g.installGapCoverage(ctx, requested, addrs)
+	if err := g.installGapCoverage(ctx, requested, addrs); err != nil {
+		return err
+	}
+	g.pruneStalePins(socket)
+	return nil
+}
+
+// pruneStalePins removes the endpoint exceptions this guard holds for every
+// address other than keep — the pre-dial fan-out's legs the sessions never put
+// a socket on, and a previous session's socket address after a redial landed on
+// another one. Without it the exception set only ever grows: every resolution
+// leg and every failover adds a /32 the redial (which dials lastGood) never
+// uses, and none of them leaves until the loop ends. The delete is the bare
+// undo form (prefix and gap metric, no via/dev), applied through the runner so
+// it is logged like every other command. It is best-effort: a failure names
+// itself on one gap line and the address stays in the bookkeeping, so the
+// retained undo walk keeps owning a route the kernel still holds.
+func (g *gapGuard) pruneStalePins(keep netip.Addr) {
+	if g == nil || !keep.IsValid() {
+		return
+	}
+	kept := g.pinnedAddrs[:0]
+	for _, a := range g.pinnedAddrs {
+		if a == keep {
+			kept = append(kept, a)
+			continue
+		}
+		_, del := endpointException(a, EgressRoute{})
+		if err := g.run.Apply(del); err != nil {
+			g.logGapLine("up: gap coverage: stale exception for %s not removed: %v", a.String(), err)
+			kept = append(kept, a)
+			continue
+		}
+		delete(g.pinned, a.String())
+	}
+	g.pinnedAddrs = kept
 }

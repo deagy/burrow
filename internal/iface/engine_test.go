@@ -58,7 +58,9 @@ func newTestGap(t *testing.T) (*gapGuard, *RecorderRunner) {
 			return "default dev eth-test metric 100\n", nil
 		}
 		// An exact-prefix show reads as held iff the recorder applied a
-		// metric-9100 exception for that prefix.
+		// metric-9100 exception for that prefix — and the LAST such command
+		// wins, so a delete (a gap prune, an undo walk) reads as gone the way
+		// a kernel's table would after it.
 		prefix := ""
 		for i, f := range argv {
 			if f == "exact" && i+1 < len(argv) {
@@ -68,6 +70,7 @@ func newTestGap(t *testing.T) (*gapGuard, *RecorderRunner) {
 		if prefix == "" {
 			return "", nil
 		}
+		held, dev := false, "eth-test"
 		for _, c := range rec.Commands() {
 			hasPrefix, hasMetric9100 := false, false
 			for _, tok := range c {
@@ -81,25 +84,49 @@ func newTestGap(t *testing.T) (*gapGuard, *RecorderRunner) {
 			if !hasPrefix || !hasMetric9100 {
 				continue
 			}
-			dev := "eth-test"
+			// The bare undo form names no dev; the installed shape does.
 			for i, tok := range c {
 				if tok == "dev" && i+1 < len(c) {
 					dev = c[i+1]
 				}
 			}
-			return fmt.Sprintf("%s dev %s metric 9100\n", prefix, dev), nil
+			held = !cmdHas(c, "del")
 		}
-		return "", nil
+		if !held {
+			return "", nil
+		}
+		return fmt.Sprintf("%s dev %s metric 9100\n", prefix, dev), nil
 	}
 	return g, rec
 }
 
-func TestGapCoveragePinsEachResolvedFamilyLeg(t *testing.T) {
+// cmdHas reports whether argv contains token.
+func cmdHas(argv []string, token string) bool {
+	for _, a := range argv {
+		if a == token {
+			return true
+		}
+	}
+	return false
+}
+
+// TestGapCoverageSessionPinsSocketAddressOnly pins the family rule of the
+// per-session widen: the pre-dial install fans the endpoint's resolved legs out
+// (every candidate the deny would swallow), but a session pins ONLY the address
+// its own socket carried, in that address's family. A dual-stack name therefore
+// gains no v6 exception from a v4 session — the gap dials the socket address
+// (lastGood), never a leg no socket used — while the v6 deny halves the record
+// delivered still install, each in its own family.
+//
+// Mutation this catches: restore the fan-out in ensureSession (pin every
+// address endpointAddrs returns) — the v6 leg is pinned by the v4 session and
+// the "no v6 pin" assertion fails.
+func TestGapCoverageSessionPinsSocketAddressOnly(t *testing.T) {
 	// A dual-stack endpoint name is one dial but two addresses, and the deny
 	// set covers each leg only in its own family: the IPv4 deny swallows the
 	// v4 leg (pinned at install, `ip route`), and the IPv6 deny — which the
-	// delivered session brings — swallows the v6 leg (pinned when it arrives,
-	// `ip -6 route`). Each leg's exception carries its own family's probe.
+	// delivered session brings — covers the v6 leg's family, into which the
+	// v4 socket address never routes.
 	g, rec := newTestGap(t)
 	g.lookup = func(context.Context, string) ([]net.IPAddr, error) {
 		return []net.IPAddr{
@@ -120,19 +147,128 @@ func TestGapCoveragePinsEachResolvedFamilyLeg(t *testing.T) {
 	if got := cmdLines(rec.Commands()); !equalLines(got, want) {
 		t.Fatalf("install over a dual-stack name:\n got %q\nwant %q", got, want)
 	}
-	if err := g.ensureSession(ctx, nil, []netip.Prefix{netip.MustParsePrefix("::/0")}, "203.0.113.7", "srv.example:12345"); err != nil {
+	// The session's socket carried the v4 leg.
+	if err := g.ensureSession(ctx, nil, []netip.Prefix{netip.MustParsePrefix("::/0")}, "203.0.113.7"); err != nil {
 		t.Fatalf("ensureSession: %v", err)
 	}
 	want2 := []string{
-		// The v6 leg, now that IPv6 coverage exists, pinned in its own
-		// family; the already-pinned v4 leg adds nothing.
-		"ip -6 -o route get 2001:db8::7",
-		"ip -6 route replace 2001:db8::7/128 dev eth-test metric 9100",
+		// The widening adds the v6 deny halves and nothing else: the v4 pin
+		// is already held, and the v6 leg gets no exception because no
+		// socket ever carried it.
 		"ip -6 route replace blackhole ::/1 metric 9100",
 		"ip -6 route replace blackhole 8000::/1 metric 9100",
 	}
 	if got := cmdLines(rec.Commands())[len(want):]; !equalLines(got, want2) {
 		t.Errorf("session widening over a dual-stack name:\n got %q\nwant %q", got, want2)
+	}
+	if got := g.pinnedAddrs; len(got) != 1 || got[0].String() != "203.0.113.7" {
+		t.Errorf("pinnedAddrs = %v, want only the socket address 203.0.113.7", got)
+	}
+}
+
+// TestGapCoverageSessionPrunesUnusedLeg pins the prune half of the same ruling:
+// the pre-dial install pins every leg the deny would swallow, and once a
+// session authenticates on one of them, the leg it did NOT use is deleted at
+// the gap metric. A stale pin from an earlier session is removed the same way
+// when the socket address changes, and the current address, already pinned, is
+// never re-added.
+//
+// Mutation this catches: drop pruneStalePins (or make it delete the keep
+// address) — the stale /32 survives the session, or the live pin is deleted.
+func TestGapCoverageSessionPrunesUnusedLeg(t *testing.T) {
+	const real, unused = "203.0.113.7", "10.9.9.9"
+	g, rec := newTestGap(t)
+	g.lookup = func(context.Context, string) ([]net.IPAddr, error) {
+		return []net.IPAddr{
+			{IP: net.ParseIP(real)},
+			{IP: net.ParseIP(unused)},
+		}, nil
+	}
+	ctx := context.Background()
+	// Pre-dial fan-out: both v4 legs are under the deny, so both are pinned.
+	if err := g.install(ctx, []netip.Prefix{netip.MustParsePrefix("0.0.0.0/0")}, "srv.example:12345"); err != nil {
+		t.Fatalf("install: %v", err)
+	}
+	// The session authenticates over `real`: no new pin is installed (the
+	// socket address is already pinned) and the unused leg is deleted.
+	if err := g.ensureSession(ctx, []netip.Prefix{netip.MustParsePrefix("0.0.0.0/0")}, nil, real); err != nil {
+		t.Fatalf("ensureSession: %v", err)
+	}
+	got := cmdLines(rec.Commands())
+	if last := got[len(got)-1]; last != "ip route del "+unused+"/32 metric 9100" {
+		t.Errorf("the session must prune the leg it never dialled; last command %q in\n got %q", last, got)
+	}
+	if n := countApplyContaining(rec, "route", "replace", unused+"/32"); n != 1 {
+		t.Errorf("the unused leg was installed %d times, want only the pre-dial pin\n got %q", n, got)
+	}
+	if recHasApply(rec, "route", "del", real+"/32", "metric", "9100") {
+		t.Errorf("the session deleted the socket address it pinned: %q", got)
+	}
+	if pins := g.pinnedAddrs; len(pins) != 1 || pins[0].String() != real {
+		t.Errorf("pinnedAddrs = %v, want only %s", pins, real)
+	}
+
+	// A second session whose socket lands on the other leg: that leg is pinned
+	// first (its exception was just pruned, so the kernel is asked again), and
+	// only then is the previous session's pin deleted.
+	if err := g.ensureSession(ctx, []netip.Prefix{netip.MustParsePrefix("0.0.0.0/0")}, nil, unused); err != nil {
+		t.Fatalf("ensureSession (failover): %v", err)
+	}
+	got = cmdLines(rec.Commands())
+	if !recHasApply(rec, "route", "replace", unused+"/32", "dev", "eth-test", "metric", "9100") {
+		t.Errorf("failover leg was not pinned: %q", got)
+	}
+	if last := got[len(got)-1]; last != "ip route del "+real+"/32 metric 9100" {
+		t.Errorf("the stale pin must be deleted after the new leg is pinned; last command %q in\n got %q", last, got)
+	}
+	if pins := g.pinnedAddrs; len(pins) != 1 || pins[0].String() != unused {
+		t.Errorf("pinnedAddrs after failover = %v, want only %s", pins, unused)
+	}
+
+	// The already-pinned current address adds no command at all.
+	before := rec.ApplyCount()
+	if err := g.ensureSession(ctx, []netip.Prefix{netip.MustParsePrefix("0.0.0.0/0")}, nil, unused); err != nil {
+		t.Fatalf("ensureSession (same leg): %v", err)
+	}
+	if got := rec.ApplyCount() - before; got != 0 {
+		t.Errorf("the common path applied %d commands, want 0", got)
+	}
+}
+
+// TestGapCoveragePruneFailureIsNotFatal pins the best-effort half: when the
+// kernel refuses the stale exception delete, the failure is named on one gap
+// line, the address stays in the retained bookkeeping (so the loop's undo walk
+// still owns it), and a healthy session is never ended by it.
+//
+// Mutation this catches: return the delete error from ensureSession (the
+// session dies over a cleanup that is nobody's emergency), or drop the address
+// from pinnedAddrs anyway (the retained walk stops owning a live route).
+func TestGapCoveragePruneFailureIsNotFatal(t *testing.T) {
+	const real, unused = "203.0.113.7", "10.9.9.9"
+	g, rec := newTestGap(t)
+	var buf strings.Builder
+	g.SetStderr(&buf)
+	g.lookup = func(context.Context, string) ([]net.IPAddr, error) {
+		return []net.IPAddr{
+			{IP: net.ParseIP(real)},
+			{IP: net.ParseIP(unused)},
+		}, nil
+	}
+	ctx := context.Background()
+	if err := g.install(ctx, []netip.Prefix{netip.MustParsePrefix("0.0.0.0/0")}, "srv.example:12345"); err != nil {
+		t.Fatalf("install: %v", err)
+	}
+	// The delete of the unused leg is the only command the session run
+	// applies; make that one fail.
+	rec.QueueErr(rec.ApplyCount(), errors.New("netconf: ip exit=2: RTNETLINK answers: Operation not permitted"))
+	if err := g.ensureSession(ctx, []netip.Prefix{netip.MustParsePrefix("0.0.0.0/0")}, nil, real); err != nil {
+		t.Fatalf("ensureSession must survive a failed prune, got %v", err)
+	}
+	if !strings.Contains(buf.String(), "up: gap coverage: stale exception for "+unused+" not removed:") {
+		t.Errorf("stderr = %q, want the named removal failure", buf.String())
+	}
+	if !g.pinned[unused] {
+		t.Errorf("the address whose delete failed must stay in the retained bookkeeping")
 	}
 }
 
@@ -147,7 +283,7 @@ func TestGapCoverageUnmapsV4MappedEndpoint(t *testing.T) {
 	if err := g.install(ctx, []netip.Prefix{netip.MustParsePrefix("0.0.0.0/0")}, "[::ffff:203.0.113.7]:12345"); err != nil {
 		t.Fatalf("install: %v", err)
 	}
-	if err := g.ensureSession(ctx, nil, nil, "::ffff:203.0.113.7", ""); err != nil {
+	if err := g.ensureSession(ctx, nil, nil, "::ffff:203.0.113.7"); err != nil {
 		t.Fatalf("ensureSession: %v", err)
 	}
 	want := []string{
@@ -180,7 +316,7 @@ func TestGapWidenFailureDegradesAndRetries(t *testing.T) {
 	}
 	// The address is blackholed by the v4 deny halves, so the pin actually
 	// runs and the resolver failure surfaces as the widen's own error.
-	err := g.ensureSession(ctx, []netip.Prefix{netip.MustParsePrefix("0.0.0.0/0")}, nil, "203.0.113.7", "203.0.113.7")
+	err := g.ensureSession(ctx, []netip.Prefix{netip.MustParsePrefix("0.0.0.0/0")}, nil, "203.0.113.7")
 	if err == nil {
 		t.Fatal("ensureSession must surface the widen failure")
 	}
@@ -198,7 +334,7 @@ func TestGapWidenFailureDegradesAndRetries(t *testing.T) {
 	g.resolve = func(context.Context, string) (EgressRoute, error) {
 		return EgressRoute{Dev: "eth-test"}, nil
 	}
-	if err := g.ensureSession(ctx, []netip.Prefix{netip.MustParsePrefix("0.0.0.0/0")}, nil, "203.0.113.7", "203.0.113.7"); err != nil {
+	if err := g.ensureSession(ctx, []netip.Prefix{netip.MustParsePrefix("0.0.0.0/0")}, nil, "203.0.113.7"); err != nil {
 		t.Fatalf("retry ensureSession: %v", err)
 	}
 	if !g.denied["0.0.0.0/1"] || !g.denied["128.0.0.0/1"] {
@@ -556,31 +692,61 @@ esac
 	}
 }
 
-// TestEnsureSessionAnnouncesUnresolved pins the consequence-named line when
-// the endpoint's resolution fails mid-session. It must stay visible so the
-// degradation to socket-address-only pinning can be diagnosed.
+// TestEnsureSessionNeverResolves pins the ruling that a live session asks no
+// resolver: the address it pins is the one its authenticated socket carried, so
+// a blackholed DNS name (the deny set can swallow the resolver too) can neither
+// degrade nor delay the widen. The only address a session cannot pin is one that
+// is not an address at all — a unix-domain transport — and that is named on one
+// line while the deny coverage still installs.
 //
-// Production mutation this test catches: restore the bare `addrs = nil`
-// discard (no log) — the warning assertion fails.
-func TestEnsureSessionAnnouncesUnresolved(t *testing.T) {
-	g, _ := newTestGap(t)
+// Production mutation this test catches: restore the resolver call in
+// ensureSession — the failing lookup below logs the old degradation warning and
+// the "no warnings" assertion fails.
+func TestEnsureSessionNeverResolves(t *testing.T) {
+	g, rec := newTestGap(t)
 	var buf strings.Builder
 	g.warn = func(format string, args ...any) {
 		_, _ = fmt.Fprintf(&buf, format, args...)
 	}
 	g.lookup = func(context.Context, string) ([]net.IPAddr, error) {
-		return nil, errors.New("dns blackholed")
+		return nil, errors.New("a live session must not consult the resolver")
 	}
 	ctx := context.Background()
-	err := g.ensureSession(ctx, nil, []netip.Prefix{netip.MustParsePrefix("0.0.0.0/0")}, "203.0.113.7", "srv.example:12345")
-	if err != nil {
+	if err := g.ensureSession(ctx, []netip.Prefix{netip.MustParsePrefix("0.0.0.0/0")}, nil, "203.0.113.7"); err != nil {
 		t.Fatalf("ensureSession: %v", err)
 	}
-	got := buf.String()
-	for _, want := range []string{"srv.example:12345", "unresolved", "socket address only"} {
-		if !strings.Contains(got, want) {
-			t.Errorf("warning %q missing %q", got, want)
-		}
+	want := []string{
+		"ip -o route get 203.0.113.7",
+		"ip route replace 203.0.113.7/32 dev eth-test metric 9100",
+		"ip route replace blackhole 0.0.0.0/1 metric 9100",
+		"ip route replace blackhole 128.0.0.0/1 metric 9100",
+	}
+	if got := cmdLines(rec.Commands()); !equalLines(got, want) {
+		t.Errorf("session pin from the socket address alone:\n got %q\nwant %q", got, want)
+	}
+	if got := buf.String(); got != "" {
+		t.Errorf("warnings = %q, want none: nothing resolves mid-session", got)
+	}
+
+	// A session whose transport carries no host address installs the coverage
+	// and pins nothing, and names why on one line.
+	g2, rec2 := newTestGap(t)
+	var buf2 strings.Builder
+	g2.warn = func(format string, args ...any) {
+		_, _ = fmt.Fprintf(&buf2, format, args...)
+	}
+	if err := g2.ensureSession(ctx, []netip.Prefix{netip.MustParsePrefix("0.0.0.0/0")}, nil, "not-an-address"); err != nil {
+		t.Fatalf("ensureSession (no socket address): %v", err)
+	}
+	want2 := []string{
+		"ip route replace blackhole 0.0.0.0/1 metric 9100",
+		"ip route replace blackhole 128.0.0.0/1 metric 9100",
+	}
+	if got := cmdLines(rec2.Commands()); !equalLines(got, want2) {
+		t.Errorf("coverage without a session pin:\n got %q\nwant %q", got, want2)
+	}
+	if got := buf2.String(); !strings.Contains(got, "not-an-address") || !strings.Contains(got, "unparseable") {
+		t.Errorf("warning = %q, want the unparseable socket address named", got)
 	}
 }
 
@@ -762,6 +928,28 @@ func recHasApply(r *RecorderRunner, tokens ...string) bool {
 		}
 	}
 	return false
+}
+
+// countApplyContaining counts the recorded commands carrying the wanted token
+// sequence (a contiguous slice of the command's argv).
+func countApplyContaining(r *RecorderRunner, tokens ...string) int {
+	n := 0
+	for _, argv := range r.Commands() {
+		for i := 0; i+len(tokens) <= len(argv); i++ {
+			match := true
+			for j, tok := range tokens {
+				if argv[i+j] != tok {
+					match = false
+					break
+				}
+			}
+			if match {
+				n++
+				break
+			}
+		}
+	}
+	return n
 }
 
 const rootPolicyTableNetnsEnv = "BURROW_TEST_ROOT_POLICY_TABLE"
