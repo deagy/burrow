@@ -3,15 +3,19 @@ package runner
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/deagy/burrow/internal/conf"
 	"github.com/deagy/burrow/internal/daemon"
 )
 
@@ -110,5 +114,109 @@ func TestStartDaemonServicesLegacyV2Warning(t *testing.T) {
 				t.Errorf("startup warning present = %v, want %v; log = %q", got, tc.want, buf.String())
 			}
 		})
+	}
+}
+
+// TestRunDaemonLifecycleLogsServeErrorDuringShutdown pins the shutdown-truth
+// line: a serve error that lands while the shutdown is already running used
+// to vanish (the orderly cancellation returned nil with no trace). It is now
+// logged flat, and the shutdown's exit verdict stays nil.
+func TestRunDaemonLifecycleLogsServeErrorDuringShutdown(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel() // the shutdown already started before serve failed
+	var buf safeBuffer
+	rd := &DaemonRunner{
+		Registry: daemon.NewRegistry(0),
+		Log:      NewLockedWriter(&buf),
+	}
+	boom := errors.New("serve boom")
+	if err := RunDaemonLifecycle(ctx, rd, 100*time.Millisecond, func() error { return boom }, nil); err != nil {
+		t.Fatalf("a shutdown-time serve error changed the exit verdict: %v", err)
+	}
+	want := "daemon: serve error during shutdown: err=serve boom"
+	if !logHasLine(buf.String(), want) {
+		t.Errorf("log missing %q:\n%s", want, buf.String())
+	}
+}
+
+// TestRunDaemonLifecycleLogsServeReturnExpiry pins the other silent gap: when
+// the serve loop never reports back, the wait expiry now emits the pinned
+// line naming the bound (5s), and the return value is unchanged (nil — the
+// cancellation, not the missing report, owns the verdict).
+func TestRunDaemonLifecycleLogsServeReturnExpiry(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	block := make(chan struct{})
+	defer close(block)
+	var buf safeBuffer
+	rd := &DaemonRunner{
+		Registry: daemon.NewRegistry(0),
+		Log:      NewLockedWriter(&buf),
+	}
+	start := time.Now()
+	if err := RunDaemonLifecycle(ctx, rd, 100*time.Millisecond, func() error {
+		<-block
+		return nil
+	}, nil); err != nil {
+		t.Fatalf("serve-return expiry changed the exit verdict: %v", err)
+	}
+	want := "daemon: serve loop did not return within 5s"
+	if !logHasLine(buf.String(), want) {
+		t.Errorf("log missing %q:\n%s", want, buf.String())
+	}
+	if elapsed := time.Since(start); elapsed < serveReturnWait {
+		t.Errorf("returned in %s, before the %s wait could expire", elapsed, serveReturnWait)
+	}
+}
+
+// TestServeDaemonRefusesAnchorsTheAuditSkipped pins the fail-closed startup
+// rule at the flag-path daemon: when governance reports an anchor as not
+// read (the audit's missing verdict) while the file is in fact present — the
+// window where a file appears between audit and load — the daemon must
+// refuse with fs.ErrNotExist exactly as the conf-path up does, NOT fall back
+// to re-loading the path ungoverned.
+func TestServeDaemonRefusesAnchorsTheAuditSkipped(t *testing.T) {
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	clients := filepath.Join(dir, "clients.json")
+	writeClientsFile(t, clients, alice)
+	seedPath := filepath.Join(dir, "server.seed")
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(seedPath, priv.Seed(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// The injected verdict: both audits skip every path (empty audited map,
+	// no refusal) although both files exist.
+	skipAll := func(bool, ...string) ([]string, map[string][]byte, error) {
+		return nil, map[string][]byte{}, nil
+	}
+	oldRing, oldSeed := conf.TrustAnchorAuditBytes, conf.PrivateSeedAuditBytes
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	serve := func() error {
+		return ServeDaemonAuth(ctx, "127.0.0.1:9", nil, "aesgcm", "tcp", 1420,
+			time.Second, time.Second, clients, seedPath, time.Second,
+			"", 4, time.Second, "", nil, nil, strings.NewReader(""), io.Discard, io.Discard, false, false)
+	}
+
+	conf.TrustAnchorAuditBytes = skipAll
+	t.Cleanup(func() { conf.TrustAnchorAuditBytes = oldRing })
+	err = serve()
+	conf.TrustAnchorAuditBytes = oldRing
+	if !errors.Is(err, fs.ErrNotExist) || !strings.Contains(err.Error(), "auth: read key ring") {
+		t.Fatalf("ring skip err = %v, want a refusal wrapping fs.ErrNotExist at the key ring", err)
+	}
+
+	conf.PrivateSeedAuditBytes = skipAll
+	t.Cleanup(func() { conf.PrivateSeedAuditBytes = oldSeed })
+	err = serve()
+	conf.PrivateSeedAuditBytes = oldSeed
+	if !errors.Is(err, fs.ErrNotExist) || !strings.Contains(err.Error(), "server key file") {
+		t.Fatalf("seed skip err = %v, want a refusal wrapping fs.ErrNotExist at the server key file", err)
 	}
 }

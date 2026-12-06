@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"net/netip"
 	"strings"
@@ -105,38 +106,32 @@ func ServeDaemonAuth(ctx context.Context, addr string, pool []string, policy, ne
 	var keyRing *auth.KeyRing
 	var ringSHA string
 	ringBytes, ok := auditedRing[clientKeyFile]
-	if ok {
-		// The audited bytes are the exact bytes the daemon parses.
-		var err error
-		keyRing, ringSHA, err = LoadKeyRingHashedBytes(clientKeyFile, ringBytes)
-		if err != nil {
-			return err
-		}
-	} else {
-		// The audit skips missing files; the loader reports the absence.
-		var err error
-		keyRing, ringSHA, err = LoadKeyRingHashed(clientKeyFile)
-		if err != nil {
-			return err
-		}
+	if !ok {
+		// The audit skips missing files, so an absent verdict means the file
+		// was not there when governance ran. Fail closed exactly as the
+		// conf-path up does (engine.go): re-loading by name here would let a
+		// file planted between the audit and the load through the
+		// owner/mode/parent-dir checks, governed by nothing.
+		return fmt.Errorf("auth: read key ring: %w", fs.ErrNotExist)
+	}
+	// The audited bytes are the exact bytes the daemon parses.
+	keyRing, ringSHA, err = LoadKeyRingHashedBytes(clientKeyFile, ringBytes)
+	if err != nil {
+		return err
 	}
 	// Load the server identity seed before anything binds: a missing or
 	// malformed key is a startup failure, never a half-bound listener. The
 	// fingerprint is identity, not secret, so it is logged once here.
 	var serverKeySeed, serverPub []byte
 	seedBytes, ok := auditedSeed[serverKeyFile]
-	if ok {
-		var err error
-		serverKeySeed, serverPub, err = LoadServerKeySeedBytes(serverKeyFile, seedBytes)
-		if err != nil {
-			return err
-		}
-	} else {
-		var err error
-		serverKeySeed, serverPub, err = LoadServerKeySeed(serverKeyFile)
-		if err != nil {
-			return err
-		}
+	if !ok {
+		// Same fail-closed rule as the ring above: an absent verdict is a
+		// refusal, never an un-governed reload by name.
+		return fmt.Errorf("server key file %s: %w", serverKeyFile, fs.ErrNotExist)
+	}
+	serverKeySeed, serverPub, err = LoadServerKeySeedBytes(serverKeyFile, seedBytes)
+	if err != nil {
+		return err
 	}
 	serverKeyFingerprint := auth.IdentityFingerprint(serverPub)
 	_, _ = fmt.Fprintf(stderr, "daemon server-key fingerprint=%s\n", serverKeyFingerprint)

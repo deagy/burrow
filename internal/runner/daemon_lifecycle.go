@@ -413,7 +413,17 @@ func RunDaemonLifecycle(ctx context.Context, rd *DaemonRunner, shutdownTimeout t
 		select {
 		case serveErr = <-serveErrCh:
 		case <-time.After(serveReturnWait):
+			// The serve loop never reported back: say so on the daemon log
+			// instead of leaving the shutdown silent (the exit code is
+			// unchanged — this is the visibility, not the verdict).
+			rd.Logf("daemon: serve loop did not return within %s\n", serveReturnWait)
 		}
+	}
+	if serveErr != nil && ctx.Err() != nil {
+		// A serve error concurrent with the shutdown used to be dropped with
+		// no trace: the orderly cancellation made the run look clean. Report
+		// it (flat, one line) while keeping the shutdown's exit verdict.
+		rd.Logf("daemon: serve error during shutdown: err=%s\n", flatErr(serveErr))
 	}
 	if planeCause != nil {
 		if pe := planeCause(); pe != nil {
