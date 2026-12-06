@@ -1555,6 +1555,311 @@ func TestServerIdentityMismatch(t *testing.T) {
 	}
 }
 
+// dialProofRecording is dialProof with the client stream wrapped in a
+// recordingConn, so a test can read exactly which bytes the client put on the
+// wire before it returned. Same scripted server, same flow.
+func dialProofRecording(t *testing.T, clientSeed, pin, present []byte, build func(kemPublicKey, challenge, kemCiphertext, presented []byte) []byte) (*Session, []int, int, error) {
+	t.Helper()
+	const clientID = "alice"
+	if len(present) != serverPublicKeySize {
+		t.Fatalf("presented identity element must be %d bytes", serverPublicKeySize)
+	}
+
+	clientConn, serverConn := net.Pipe()
+	t.Cleanup(func() { _ = clientConn.Close() })
+	t.Cleanup(func() { _ = serverConn.Close() })
+
+	rec := &recordingConn{rw: clientConn}
+	var (
+		sess *Session
+		cerr error
+	)
+	done := make(chan struct{})
+	go func() {
+		sess, cerr = ClientEstablish(context.Background(), rec, ClientConfig{
+			ClientID:        clientID,
+			PrivateKeySeed:  clientSeed,
+			ServerPublicKey: pin,
+		})
+		close(done)
+	}()
+
+	var header [2]byte
+	if _, err := io.ReadFull(serverConn, header[:]); err != nil {
+		t.Fatalf("scripted server read header: %v", err)
+	}
+	idBuf := make([]byte, header[1])
+	if _, err := io.ReadFull(serverConn, idBuf); err != nil {
+		t.Fatalf("scripted server read client ID: %v", err)
+	}
+	var mb [1]byte
+	if _, err := io.ReadFull(serverConn, mb[:]); err != nil {
+		t.Fatalf("scripted server read mode: %v", err)
+	}
+
+	dk, err := mlkem.GenerateKey1024()
+	if err != nil {
+		t.Fatalf("generate scripted KEM key: %v", err)
+	}
+	kemPublicKey := dk.EncapsulationKey().Bytes()
+	challenge := make([]byte, challengeSize)
+	if _, err := rand.Read(challenge); err != nil {
+		t.Fatalf("generate challenge: %v", err)
+	}
+	if err := writeAll(serverConn, kemPublicKey); err != nil {
+		t.Fatalf("write kem public key: %v", err)
+	}
+	if err := writeAll(serverConn, challenge); err != nil {
+		t.Fatalf("write challenge: %v", err)
+	}
+	if err := writeAll(serverConn, present); err != nil {
+		t.Fatalf("write presented identity element: %v", err)
+	}
+
+	var kemCiphertext []byte
+	if len(pin) == 0 || bytes.Equal(pin, present) {
+		kemCiphertext = make([]byte, kemCiphertextSize)
+		if _, err := io.ReadFull(serverConn, kemCiphertext); err != nil {
+			t.Fatalf("read ciphertext: %v", err)
+		}
+		clientSig := make([]byte, signatureSize)
+		if _, err := io.ReadFull(serverConn, clientSig); err != nil {
+			t.Fatalf("read client signature: %v", err)
+		}
+	}
+
+	out := build(kemPublicKey, challenge, kemCiphertext, present)
+	if len(out) > 0 {
+		if err := writeAll(serverConn, out); err != nil {
+			t.Fatalf("write proof bytes: %v", err)
+		}
+	}
+	_ = serverConn.Close()
+	awaitJoin(t, "ClientEstablish against a scripted server (recording)", done, func() { _ = clientConn.Close() })
+	return sess, slices.Clone(rec.writes), rec.out.Len(), cerr
+}
+
+// dialV2Proof drives the test-only legacyV2Client against a scripted v2 server
+// (step-2 layout with NO identity element, signature over the unhashed v2
+// transcript) and returns the bytes the client wrote before it returned. It is
+// the client-side counterpart to TestServerIdentityProof's manual script, with
+// the client's own write trace captured and a chosen proof fed back at step 6.
+func dialV2Proof(t *testing.T, clientSeed, pin []byte, build func(kemPublicKey, challenge, kemCiphertext []byte) []byte) (*Session, []int, int, error) {
+	t.Helper()
+	const clientID = "alice"
+
+	clientConn, serverConn := net.Pipe()
+	t.Cleanup(func() { _ = clientConn.Close() })
+	t.Cleanup(func() { _ = serverConn.Close() })
+
+	rec := &recordingConn{rw: clientConn}
+	var (
+		sess *Session
+		cerr error
+	)
+	done := make(chan struct{})
+	go func() {
+		sess, cerr = ClientEstablish(context.Background(), rec, ClientConfig{
+			ClientID:        clientID,
+			PrivateKeySeed:  clientSeed,
+			ServerPublicKey: pin,
+			legacyV2Client:  true,
+		})
+		close(done)
+	}()
+
+	var header [2]byte
+	if _, err := io.ReadFull(serverConn, header[:]); err != nil {
+		t.Fatalf("scripted v2 server read header: %v", err)
+	}
+	if header[0] != versionV2 {
+		t.Fatalf("legacy v2 client sent version 0x%02x, want 0x%02x", header[0], versionV2)
+	}
+	idBuf := make([]byte, header[1])
+	if _, err := io.ReadFull(serverConn, idBuf); err != nil {
+		t.Fatalf("scripted v2 server read client ID: %v", err)
+	}
+	var mb [1]byte
+	if _, err := io.ReadFull(serverConn, mb[:]); err != nil {
+		t.Fatalf("scripted v2 server read mode: %v", err)
+	}
+	if string(idBuf) != clientID || mb[0] != modeStdio {
+		t.Fatalf("unexpected v2 hello: id %q mode 0x%02x", idBuf, mb[0])
+	}
+
+	dk, err := mlkem.GenerateKey1024()
+	if err != nil {
+		t.Fatalf("generate scripted KEM key: %v", err)
+	}
+	kemPublicKey := dk.EncapsulationKey().Bytes()
+	challenge := make([]byte, challengeSize)
+	if _, err := rand.Read(challenge); err != nil {
+		t.Fatalf("generate challenge: %v", err)
+	}
+	if err := writeAll(serverConn, kemPublicKey); err != nil {
+		t.Fatalf("write kem public key: %v", err)
+	}
+	if err := writeAll(serverConn, challenge); err != nil {
+		t.Fatalf("write challenge: %v", err)
+	}
+
+	// A v2 client has no step-2 identity element to reject, so it always signs
+	// and always writes the ciphertext before reading the step-6 proof.
+	kemCiphertext := make([]byte, kemCiphertextSize)
+	if _, err := io.ReadFull(serverConn, kemCiphertext); err != nil {
+		t.Fatalf("read ciphertext: %v", err)
+	}
+	clientSig := make([]byte, signatureSize)
+	if _, err := io.ReadFull(serverConn, clientSig); err != nil {
+		t.Fatalf("read client signature: %v", err)
+	}
+	if !ed25519.Verify(publicFromSeed(clientSeed), transcript(mb[0], challenge, clientID, kemPublicKey, kemCiphertext), clientSig) {
+		t.Fatal("scripted v2 server: client signature must verify over the v2 transcript")
+	}
+
+	out := build(kemPublicKey, challenge, kemCiphertext)
+	if len(out) > 0 {
+		if err := writeAll(serverConn, out); err != nil {
+			t.Fatalf("write proof bytes: %v", err)
+		}
+	}
+	_ = serverConn.Close()
+	awaitJoin(t, "legacy v2 ClientEstablish against a scripted server", done, func() { _ = clientConn.Close() })
+	return sess, slices.Clone(rec.writes), rec.out.Len(), cerr
+}
+
+// v2ProofUnderKey builds the canonical 96-byte v2 identity proof
+// (public key || signature over the unhashed v2 server transcript) under seed's
+// key. The proof is self-consistent: it verifies under its own key, so on the
+// legacy v2 path the only thing standing between it and a completed session is
+// the pinned key comparison at step 6.
+func v2ProofUnderKey(seed []byte, mode byte, challenge []byte, clientID string, kemPublicKey, kemCiphertext []byte) []byte {
+	sk := ed25519.NewKeyFromSeed(seed)
+	pk := sk.Public().(ed25519.PublicKey)
+	sig := ed25519.Sign(sk, serverTranscript(mode, challenge, clientID, kemPublicKey, kemCiphertext))
+	out := make([]byte, 0, identityProofSize)
+	out = append(out, pk...)
+	out = append(out, sig...)
+	return out
+}
+
+// TestServerIdentityStep6PinnedWitness closes the mutation gap where the pinned
+// key comparison in ClientEstablish step 6 can be deleted with the whole module
+// green:
+//
+//   - v3 pinned: a foreign identity element is refused at step 2 (the v3
+//     binding refuses BEFORE the client signs), so the write trace stops at the
+//     hello with no signature and no ciphertext. This documents that v3 never
+//     signs for an unchosen identity; step 6's pinned compare is shadowed in v3
+//     by the step-2 element check.
+//   - v2 pinned (the load-bearing case): the v2 client has no step-2 element
+//     and no proof-key/presented-element binding, so step 6's pinned compare is
+//     the ONLY guard. A VALID confirmation built under a FOREIGN key (self-
+//     consistent, would pass signature verification) must be refused with the
+//     mismatch message; the client had already written the signature by then.
+//   - v2 low-order intake: a non-canonical (identity-element) proof key at step
+//     6 is refused at intake, before any comparison against it.
+//
+// Mutation: deleting the pinned compare at auth.go:383-386 (the
+// `if len(cfg.ServerPublicKey) > 0 { if !bytes.Equal(serverPublicKey,
+// cfg.ServerPublicKey) { ... } }` guard in ClientEstablish step 6) -> the v2
+// foreign-key confirmation verifies self-consistently and returns a Session ->
+// subtest v2-pinned-foreign-key red (and v2-low-order-key-red is independent,
+// naming the ValidatePublicKey intake at auth.go:365).
+func TestServerIdentityStep6PinnedWitness(t *testing.T) {
+	clientSeed := bytes.Repeat([]byte{0xF3}, ed25519.SeedSize)
+	serverSeed := bytes.Repeat([]byte{0xF4}, ed25519.SeedSize)
+	foreignSeed := bytes.Repeat([]byte{0xF5}, ed25519.SeedSize)
+	serverPK := publicFromSeed(serverSeed)
+	foreignPK := publicFromSeed(foreignSeed)
+
+	t.Run("v3-pinned-foreign-element-writes-no-signature", func(t *testing.T) {
+		sess, writes, total, err := dialProofRecording(t, clientSeed, serverPK, foreignPK,
+			func(kemPublicKey, challenge, kemCiphertext, presented []byte) []byte { return nil })
+		if sess != nil {
+			t.Error("a pinned mismatch must not return a session")
+		}
+		if err == nil {
+			t.Fatal("error = nil, want identity mismatch")
+		}
+		want := "auth: server identity mismatch: pinned " + fingerprintOf(serverPK) + ", presented " + fingerprintOf(foreignPK)
+		if err.Error() != want {
+			t.Errorf("error = %q, want %q", err.Error(), want)
+		}
+		if !errors.Is(err, ErrServerIdentity) {
+			t.Errorf("error = %v, must wrap ErrServerIdentity", err)
+		}
+		// The client refused at step 2, before step 5's writes: only the hello
+		// (version+idLen, id, mode) reached the wire — no ciphertext, no
+		// signature.
+		wantWrites := []int{2, len("alice"), 1}
+		if !slices.Equal(writes, wantWrites) {
+			t.Errorf("client write trace = %v, want %v (no ciphertext/signature before refusal)", writes, wantWrites)
+		}
+		if total != 2+len("alice")+1 {
+			t.Errorf("client wrote %d bytes, want %d (signature must not be sent)", total, 2+len("alice")+1)
+		}
+	})
+
+	t.Run("v2-pinned-foreign-key", func(t *testing.T) {
+		const clientID = "alice"
+		sess, writes, total, err := dialV2Proof(t, clientSeed, serverPK,
+			func(kemPublicKey, challenge, kemCiphertext []byte) []byte {
+				return v2ProofUnderKey(foreignSeed, modeStdio, challenge, clientID, kemPublicKey, kemCiphertext)
+			})
+		if sess != nil {
+			t.Error("a pinned foreign-key confirmation must not return a session")
+		}
+		if err == nil {
+			t.Fatal("error = nil, want identity mismatch (step-6 pinned compare is the only guard on the v2 path)")
+		}
+		want := "auth: server identity mismatch: pinned " + fingerprintOf(serverPK) + ", presented " + fingerprintOf(foreignPK)
+		if err.Error() != want {
+			t.Errorf("error = %q, want %q", err.Error(), want)
+		}
+		if !errors.Is(err, ErrServerIdentity) {
+			t.Errorf("error = %v, must wrap ErrServerIdentity", err)
+		}
+		// The v2 client signs before reading the proof, so the signature WAS
+		// written; the session dies at step 6 and the trace stops there.
+		wantWrites := []int{2, len("alice"), 1, kemCiphertextSize, signatureSize}
+		if !slices.Equal(writes, wantWrites) {
+			t.Errorf("client write trace = %v, want %v (ciphertext+signature sent, then step-6 refusal)", writes, wantWrites)
+		}
+		wantTotal := 2 + len("alice") + 1 + kemCiphertextSize + signatureSize
+		if total != wantTotal {
+			t.Errorf("client wrote %d bytes, want %d", total, wantTotal)
+		}
+	})
+
+	t.Run("v2-low-order-key-intake", func(t *testing.T) {
+		// The identity element (y=1: 0x01 then 31 zero bytes) verifies
+		// R=identity, S=0 for any message, so the step-6 intake check refuses it
+		// before any comparison is made against it. The signature bytes are
+		// irrelevant because the refusal happens at the key check.
+		degenerate := make([]byte, serverPublicKeySize)
+		degenerate[0] = 0x01
+		sess, _, _, err := dialV2Proof(t, clientSeed, serverPK,
+			func(kemPublicKey, challenge, kemCiphertext []byte) []byte {
+				out := make([]byte, identityProofSize)
+				copy(out, degenerate)
+				return out
+			})
+		if sess != nil {
+			t.Error("a degenerate step-6 proof key must not return a session")
+		}
+		if err == nil {
+			t.Fatal("error = nil, want degenerate-key refusal")
+		}
+		if !strings.Contains(err.Error(), "presented server identity key rejected") {
+			t.Errorf("error = %q, want the step-6 intake refusal to name the rejected key", err)
+		}
+		if !errors.Is(err, ErrServerIdentity) {
+			t.Errorf("error = %v, must wrap ErrServerIdentity", err)
+		}
+	})
+}
+
 // TestServerIdentityUnpinned pins that unpinned mode verifies
 // self-consistency, sets ServerIdentityVerified=false, and produces
 // byte-identical wire traffic to pinned mode (same per-field write framing
