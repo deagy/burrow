@@ -1402,6 +1402,109 @@ func TestUpServerUndoIncompleteExitsNonZero(t *testing.T) {
 	}
 }
 
+// startUpServerConfDaemon boots the conf-path server plane (iface.UpServer) on
+// a recorder runner and a fake device, waits for the serving line, and returns
+// the exit channel plus the stderr buffer. Step order on the recorder is the
+// one TestUpServerUndoIncompleteExitsNonZero pins: addr add (0), link up (1),
+// undo addr del (2), teardown link down (3).
+func startUpServerConfDaemon(t *testing.T, ctx context.Context, dir string, rec iface.NetconfRunner, dev *fakeTun) (<-chan error, *safeBuffer) {
+	t.Helper()
+	alice := makeTestIdentity(t, dir, "alice")
+	clients := filepath.Join(dir, "clients.json")
+	writeTunClients(t, clients, []testIdentity{alice}, []string{"10.77.0.2"})
+	addr := reserveAddr(t, ifaceConfigPortBase)
+	sk := makeTestServerKey(t, dir)
+	confPath := writeUpServerConf(t, dir, addr, clients, sk.seedPath)
+	sc, err := conf.LoadServerConf(confPath)
+	if err != nil {
+		t.Fatalf("load server conf: %v", err)
+	}
+	op := &tunOpener{dev: dev}
+	stderr := &safeBuffer{}
+	done := make(chan error, 1)
+	go func() {
+		done <- iface.UpServer(ctx, strings.NewReader(""), sc, io.Discard, stderr, rec, op.open, false)
+	}()
+	waitFor(t, 5*time.Second, "the daemon serving line", func() bool {
+		return strings.Contains(stderr.String(), "daemon serving on "+addr)
+	})
+	return done, stderr
+}
+
+// TestUpServerLinkDownFailureExitsNonZero pins the exit-promotion mirror of
+// the client plane's rule: a daemon plane whose teardown link-down fails for
+// a real reason on an otherwise-clean run must exit non-zero carrying the
+// cleanup error, and must log the same line shape the client plane logs.
+func TestUpServerLinkDownFailureExitsNonZero(t *testing.T) {
+	dir := t.TempDir()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	rec := iface.NewRecorderRunner(io.Discard)
+	// Step 3 is the teardown link down; a real failure (not the gone-device
+	// class) must reach the exit.
+	rec.QueueErr(3, errEPerm)
+	done, stderr := startUpServerConfDaemon(t, ctx, dir, rec, newFakeTun("srv0"))
+	cancel()
+	exit := awaitDone(t, "up server", done)
+
+	if exit == nil {
+		t.Fatalf("clean run with a failing teardown link down exited 0:\n%s", stderr.String())
+	}
+	if !strings.Contains(exit.Error(), "up: link down:") || !strings.Contains(exit.Error(), errEPerm.Error()) {
+		t.Errorf("exit = %v, want it to carry %q and the cleanup cause", exit, "up: link down:")
+	}
+	want := "up: link down: err=" + errEPerm.Error()
+	if !strings.Contains(stderr.String(), want) {
+		t.Errorf("stderr must carry the link-down line %q:\n%s", want, stderr.String())
+	}
+}
+
+// TestUpServerLinkDownGoneDeviceStaysBenign is the benign half: the kernel
+// saying the device is gone is the goal state the teardown was reaching for —
+// the line is still logged, but the exit status stays unchanged.
+func TestUpServerLinkDownGoneDeviceStaysBenign(t *testing.T) {
+	dir := t.TempDir()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	rec := iface.NewRecorderRunner(io.Discard)
+	rec.QueueErr(3, errGoneDevice)
+	done, stderr := startUpServerConfDaemon(t, ctx, dir, rec, newFakeTun("srv0"))
+	cancel()
+	if exit := awaitDone(t, "up server", done); exit != nil {
+		t.Fatalf("the gone-device class changed the exit status: %v", exit)
+	}
+	want := "up: link down: err=" + errGoneDevice.Error()
+	if !strings.Contains(stderr.String(), want) {
+		t.Errorf("stderr must still log the link-down answer %q:\n%s", want, stderr.String())
+	}
+}
+
+// TestUpServerPacketCloseFailureExitsNonZero pins the promotion for the
+// packet server's Close (which carries the device close failure): on a clean
+// run it is logged in its existing line shape AND reaches the exit status.
+func TestUpServerPacketCloseFailureExitsNonZero(t *testing.T) {
+	dir := t.TempDir()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	rec := iface.NewRecorderRunner(io.Discard)
+	srv := newFakeTun("srv0")
+	sentinel := errors.New("boom-srvclose")
+	srv.closeErr = sentinel
+	done, stderr := startUpServerConfDaemon(t, ctx, dir, rec, srv)
+	cancel()
+	exit := awaitDone(t, "up server", done)
+
+	if exit == nil {
+		t.Fatalf("clean run with a failing packet server close exited 0:\n%s", stderr.String())
+	}
+	if !strings.Contains(exit.Error(), sentinel.Error()) {
+		t.Errorf("exit = %v, want it to carry the close cause %q", exit, sentinel.Error())
+	}
+	if !strings.Contains(stderr.String(), "up: packet server close: err=") {
+		t.Errorf("stderr must carry the packet-close line:\n%s", stderr.String())
+	}
+}
+
 // errGoneDevice and errEPerm are the two undo failure classes as the production
 // iface.ExecRunner words them: the kernel saying the interface is gone (which the
 // teardown wanted anyway) and a real failure the operator must act on.

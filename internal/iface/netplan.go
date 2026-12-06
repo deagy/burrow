@@ -365,9 +365,10 @@ func applyPlan(run NetconfRunner, undo *undoStack, plan []netcmd) error {
 // name — destruction of the interface goes through the device's own
 // descriptor-derived identity at close (deleteLink by ifindex), never a
 // by-name `ip link del` that could kill a renamed or recreated interface
-// wearing the old name. Its error is returned so the client flow can fold a
-// clean-session teardown failure into the exit status; the server flow keeps
-// the logged-and-ignored contract.
+// wearing the old name. Its error is returned so both flows can fold a
+// clean-session teardown failure into the exit status; the gone-device class
+// stays benign there (LinkNotPresent), everything else must not exit 0
+// silently.
 func linkDown(run NetconfRunner, name string) error {
 	return run.Apply([]string{"ip", "link", "set", name, "down"})
 }

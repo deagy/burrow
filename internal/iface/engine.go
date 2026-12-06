@@ -394,19 +394,37 @@ func UpServer(ctx context.Context, stdin io.Reader, sc *conf.Server, stdout, std
 	undoWalk := NewUndoStack(run)
 	// Deferred LIFO teardown: DownCmd first, then the undo walk (addr del,
 	// link down; the server applies no routes), then the packet server,
-	// which closes the device. Teardown errors are logged and never fatal.
+	// which closes the device. Teardown failures are logged and, on an
+	// otherwise-clean run, promoted into the exit status — the client
+	// plane's rule (see upclient.go's deferred teardown): a successful run
+	// whose teardown could not finish must not exit 0 silently.
 	defer func() {
 		if sc.Tun.DownCmd != "" && setupDone {
 			_ = runner.RunHook(stderr, "down", sc.Tun.DownCmd, name)
 		}
 		UndoTeardown(stderr, undoWalk, &retErr)
-		_ = linkDown(run, name)
+		if lerr := linkDown(run, name); lerr != nil {
+			_, _ = fmt.Fprintf(stderr, "up: link down: err=%v\n", lerr)
+			// The interface being gone is the goal state the teardown was
+			// reaching for — the same benign class the undo walk exempts —
+			// so it is neither a failure nor a cause. Any other link-down
+			// error on an otherwise-clean run must reach the exit.
+			if !LinkNotPresent(lerr) && retErr == nil {
+				retErr = fmt.Errorf("up: link down: %w", lerr)
+			}
+		}
 		if packetSrv != nil {
 			if cerr := packetSrv.Close(); cerr != nil { // no silent teardown errors
 				_, _ = fmt.Fprintf(stderr, "up: packet server close: err=%v\n", cerr)
+				if retErr == nil {
+					retErr = fmt.Errorf("up: packet server close: %w", cerr)
+				}
 			}
 		} else if cerr := dev.Close(); cerr != nil {
 			_, _ = fmt.Fprintf(stderr, "up: tun close: err=%v\n", cerr)
+			if retErr == nil {
+				retErr = fmt.Errorf("up: tun close: %w", cerr)
+			}
 		}
 	}()
 
