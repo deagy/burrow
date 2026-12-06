@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -80,8 +81,11 @@ install: the per-session endpoint pin and the retained gap exception and
 blackhole halves at the gap metric. It is idempotent by construction: a
 missing interface (burrow owns the TUN fd, and closing it destroyed the device
 with its addresses and routes when the process ended) or an absent route logs
-a notice and still exits 0. down runs no other commands and never contacts
-the daemon.`,
+a notice and still exits 0. A teardown command that fails for any other reason
+(no permission, no ip on PATH, a rejected or timed-out command) is named on
+stderr, adds the line "down: incomplete teardown", and exits non-zero: the
+routes it could not delete are still in the table. down runs no other commands
+and never contacts the daemon.`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return runDown(args[0], stderr, iface.NewExecRunner(stderr))
@@ -252,10 +256,16 @@ func runUp(ctx context.Context, stdin io.Reader, path string, dryRun bool, rc ru
 
 // runDown tears down the interface of a burrow conf: it runs ip link set
 // <tun> down, then deletes the non-TUN routes the conf's up can install. A
-// teardown whose every failure is of the gone-device class is a complete
-// teardown. The exit status is 0 in every case, per the down contract: down is
-// what a unit's ExecStopPost runs after a kill -9, and a teardown that exits
-// non-zero on an already-clean host teaches the supervisor to ignore it.
+// teardown whose every failure is of the gone-object class (the interface is
+// absent, a route is not in the table) is a COMPLETE teardown and exits 0:
+// down is what a unit's ExecStopPost runs after a kill -9, and a teardown that
+// exited non-zero on an already-clean host would teach the supervisor to
+// ignore it. Any other failure — EPERM without CAP_NET_ADMIN, an `ip` missing
+// from PATH, a netlink rejection, a command timeout — means work the operator
+// still has to do: the halves are still in the table and the host is still
+// losing traffic. Those are collected and reported: one summary line names the
+// teardown as incomplete and the command exits non-zero, carrying every real
+// cause, so a script wrapping down can branch.
 func runDown(path string, stderr io.Writer, run iface.NetconfRunner) error {
 	mode, err := confModeOf(path)
 	if err != nil {
@@ -275,18 +285,22 @@ func runDown(path string, stderr io.Writer, run iface.NetconfRunner) error {
 	if err != nil {
 		return err
 	}
+	// realErr joins every non-benign teardown failure. The absent-object
+	// classes are not in it: they are the state the teardown was reaching for.
+	var realErr error
 	if err := run.Apply([]string{"ip", "link", "set", tunName, "down"}); err != nil {
 		if iface.LinkNotPresent(err) {
 			_, _ = fmt.Fprintf(stderr, "down: interface %s not present\n", tunName)
 		} else {
 			_, _ = fmt.Fprintf(stderr, "down: ip link set %s down failed: %v\n", tunName, err)
+			realErr = errors.Join(realErr, fmt.Errorf("down: ip link set %s down: %w", tunName, err))
 		}
 	}
 	// The routes outside the device go last: they are the ones a process death
 	// strands, and the link-down above never touches them. A [Daemon] conf
 	// installs no non-TUN route, so the server path stays one command.
 	if mode != confModeClient {
-		return nil
+		return downResult(stderr, realErr)
 	}
 	cmds, note := iface.DownClientRoutes(path)
 	if note != "" {
@@ -298,7 +312,20 @@ func runDown(path string, stderr io.Writer, run iface.NetconfRunner) error {
 				continue
 			}
 			_, _ = fmt.Fprintf(stderr, "down: %s failed: %v\n", iface.ShlexJoin(c), err)
+			realErr = errors.Join(realErr, fmt.Errorf("down: %s: %w", iface.ShlexJoin(c), err))
 		}
 	}
-	return nil
+	return downResult(stderr, realErr)
+}
+
+// downResult closes out a teardown: a run with no real failure is complete and
+// exits 0, and anything else names the incomplete teardown on one summary line
+// (the per-command lines above stay byte-identical) and returns the joined
+// causes so the exit status says the host is not clean.
+func downResult(stderr io.Writer, realErr error) error {
+	if realErr == nil {
+		return nil
+	}
+	_, _ = fmt.Fprintln(stderr, "down: incomplete teardown")
+	return realErr
 }

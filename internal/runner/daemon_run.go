@@ -77,7 +77,7 @@ func RequireRingTunIPs(keyRing *auth.KeyRing, what string) error {
 // authenticated stream in the tunnel Conn and serves it like a daemon session.
 func ServeDaemonAuth(ctx context.Context, addr string, pool []string, policy, netName string, mtu int,
 	readTimeout, writeTimeout time.Duration, clientKeyFile, serverKeyFile string, authTimeout time.Duration,
-	evidenceFile string, maxClients int, shutdownTimeout time.Duration, statusSocket string, tf *conf.Tun, lf *conf.Lifecycle, stdin io.Reader, stdout, stderr io.Writer, clientToClient, stdioMulti bool) error {
+	evidenceFile string, maxClients int, shutdownTimeout time.Duration, statusSocket string, tf *conf.Tun, lf *conf.Lifecycle, stdin io.Reader, stdout, stderr io.Writer, clientToClient, stdioMulti bool) (retErr error) {
 	// The daemon owns a cancellation of its own: a server plane death
 	// cancels this context so the normal drain sequence runs, while signals
 	// cancel the parent and take the same path.
@@ -224,11 +224,18 @@ func ServeDaemonAuth(ctx context.Context, addr string, pool []string, policy, ne
 			ClientToClient: clientToClient,
 		})
 		// Step 9 tail: after the sessions drain, run --down-cmd, then close
-		// the server, which closes the TUN. A down-hook failure is logged and
-		// never blocks shutdown.
+		// the server, which closes the TUN. A down-hook failure never delays or
+		// blocks the shutdown — the close below always runs — but it is a
+		// teardown that did not finish, so on a plane that otherwise ended clean
+		// it becomes the daemon's exit cause, exactly like the conf-path up
+		// server's down hook (engine.go). It never masks a real plane cause:
+		// with a cause already recorded, the hook's own pinned line is all the
+		// operator gets, and that cause is what the process exits with.
 		defer func() {
 			if tf.DownCmd != "" {
-				_ = RunHook(r.Log, "down", tf.DownCmd, dev.Name())
+				if herr := RunHook(r.Log, "down", tf.DownCmd, dev.Name()); herr != nil && retErr == nil {
+					retErr = fmt.Errorf("burrow: down hook: %w", herr)
+				}
 			}
 			if cerr := r.PacketSrv.Close(); cerr != nil { // the plane's close errors surface here
 				r.Logf("packet server close: err=%v\n", cerr)

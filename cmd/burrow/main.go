@@ -132,7 +132,8 @@ legacy seed (--seed, --seed-file, or SEED_ENV) is rejected with authenticated
 sessions because the session seed comes from the exchange. Without --daemon,
 serve and dial stay one-shot stdio tunnels built from the shared legacy seed;
 their default policy is aesgcm, and an explicit otp warns that the seed file is
-single-use per pad.
+single-use per pad; a v3 session re-keys its pad from the handshake nonces, so
+this applies only to v2/LegacyV2 sessions.
 
 Examples:
   burrow serve --addr 127.0.0.1:9000 --policy aesgcm --seed-file seed.bin
@@ -623,7 +624,16 @@ func runTunnel(ctx context.Context, mode string, shared *conf.Tunnel, ep *conf.E
 			// single-use per pad: two sessions on one pad are two-time-pad on the
 			// same key material. The one-shot default moved to aesgcm for exactly
 			// this reason, so an explicit otp says out loud what it costs.
-			_, _ = fmt.Fprint(stderr, "warning: policy \"otp\" reuses the same keystream pad on every run against this seed; the seed file is single-use per pad: derive a fresh seed for each session (\"burrow seed-source\")\n")
+			//
+			// The cost is a v2/LegacyV2 fact. Since the v3 data-key binding (see
+			// pkg/tunnel/datakey_v3.go), a v3 session expands its pads from a root
+			// salted with both handshake nonces, so the pads differ per session
+			// even when the seed never changes; only a session that negotiated
+			// v2 or LegacyV2 still derives its pad from the seed alone. The
+			// warning therefore names the reuse and says which sessions it
+			// applies to, so an operator on v3 is not told to chase a risk the
+			// handshake already closed.
+			_, _ = fmt.Fprint(stderr, "warning: policy \"otp\" reuses the same keystream pad on every run against this seed; the seed file is single-use per pad: derive a fresh seed for each session (\"burrow seed-source\"); a v3 session re-keys its pad from the handshake nonces, so this applies only to v2/LegacyV2 sessions\n")
 		}
 	}
 

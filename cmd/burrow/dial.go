@@ -326,6 +326,14 @@ func dialAuthSession(loop *runner.ReconnectLoop, relay *runner.StdioRelay, packe
 		out.Stage = runner.StageSession
 		out.Err = runPacketClient(sctx, c, mtu, tf, stderr, sess.ClientID, lc)
 		out.Reason = lc.Reason()
+		// A --down-cmd that failed while the session itself ended clean is a
+		// local teardown fault, not something a redial can repair: it is
+		// terminal and exits 1. When the lifecycle recorded its own reason (a
+		// rekey or liveness death), that reason stays the classification and the
+		// hook failure only rides inside the error.
+		if out.Reason == "" && errors.Is(out.Err, errDownHook) {
+			out.Stage = runner.StageLocal
+		}
 		return out
 	}
 
@@ -486,6 +494,13 @@ func dial(ctx context.Context, addr string, pool []string, dialTimeout time.Dura
 	return runner.Completion(ctx, forwardDone, &forwardErr, copyErr, "", nil, stderr)
 }
 
+// errDownHook marks a session whose own end was clean but whose --down-cmd
+// failed. The fault is local teardown, not a transport event, so the reconnect
+// trigger table must read it as a terminal local end (exit 1) rather than
+// classifying a clean close with a broken cleanup as a server refusal or a
+// truncation and burning a budget attempt on it.
+var errDownHook = errors.New("down hook")
+
 // runPacketClient is the client packet plane: open the TUN, run --up-cmd, move
 // packets until the session ends, run --down-cmd, then close both ends. It
 // never touches stdin or stdout. The lifecycle carries the end
@@ -509,12 +524,23 @@ func runPacketClient(ctx context.Context, c *tunnel.Conn, mtu int, tf *conf.Tun,
 	// (runner.IoStopCloser), so --down-cmd runs while the interface still exists and
 	// the device close below is the destroy.
 	ferr := packet.ForwardClient(ctx, runner.IoStopCloser{TunDevice: dev}, st)
+	// A failing down hook is a teardown that did not finish: the state the
+	// operator's script owns was never cleaned. Its pinned line keeps its
+	// bytes and the failure joins the session's end, so it reaches the exit
+	// instead of vanishing into a `_ =`.
+	var hookErr error
 	if tf.DownCmd != "" {
-		_ = runner.RunHook(stderr, "down", tf.DownCmd, dev.Name())
+		if err := runner.RunHook(stderr, "down", tf.DownCmd, dev.Name()); err != nil {
+			hookErr = fmt.Errorf("burrow: %w: %w", errDownHook, err)
+		}
 	}
 	if cerr := dev.Close(); cerr != nil { // log, never drop (idempotent re-close after ForwardClient)
 		_, _ = fmt.Fprintf(stderr, "burrow: tun close: err=%v\n", cerr)
 	}
 	iface.CloseLogged(c, stderr)
-	return runner.ClientSessionEnd(clientID, lc.Reason(), ctx.Err(), ferr, stderr)
+	end := runner.ClientSessionEnd(clientID, lc.Reason(), ctx.Err(), ferr, stderr)
+	if hookErr != nil {
+		return errors.Join(end, hookErr)
+	}
+	return end
 }

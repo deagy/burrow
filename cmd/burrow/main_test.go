@@ -3431,7 +3431,7 @@ func TestTunHookLifecycle(t *testing.T) {
 		}
 	})
 
-	t.Run("down failure never wedges shutdown", func(t *testing.T) {
+	t.Run("down failure exits non-zero without wedging", func(t *testing.T) {
 		srv := newFakeTun("srv0")
 		installFakeTuns(t, srv)
 		down := script("downfail.sh", "exit 3")
@@ -3442,8 +3442,12 @@ func TestTunHookLifecycle(t *testing.T) {
 		done := startPacketDaemon(t, ctx, addr, clients, []string{"--down-cmd", down}, stderr)
 		waitFor(t, 5*time.Second, "the daemon banner", func() bool { return strings.Contains(stderr.String(), "daemon serving") })
 		cancel()
-		if err := waitDaemonExit(t, done); err != nil {
-			t.Fatalf("daemon exit: %v", err)
+		// The teardown still completes (the daemon returns, the device closes),
+		// but a hook that failed is a teardown that did not finish, so the
+		// orderly shutdown no longer exits 0: the exit names the hook.
+		err := waitDaemonExit(t, done)
+		if err == nil || !strings.Contains(err.Error(), "down hook") {
+			t.Fatalf("daemon exit = %v, want a non-zero cause naming the down hook", err)
 		}
 		if !strings.Contains(stderr.String(), "hook=down tun=srv0 exit=3") || !srv.isClosed() {
 			t.Fatalf("down failure log = %q closed=%v", stderr.String(), srv.isClosed())
@@ -5794,13 +5798,20 @@ func TestOneShotDefaultPolicyIsAesgcm(t *testing.T) {
 
 // TestExplicitOtpWarnsSeedIsSingleUse pins the warning: an explicit
 // --policy otp on the one-shot path names the pad-reuse trap and the fix,
-// before the session runs, without changing the exit behavior.
+// before the session runs, without changing the exit behavior — and names the
+// one class of session the trap does NOT apply to, now that the v3 handshake
+// re-keys the pad from its nonces (pkg/tunnel/datakey_v3.go).
+//
+// Mutation: drop the v3/LegacyV2 qualification from the warning (or move it
+// ahead of the pinned substrings) → the tail assertion fails, or a pinned
+// substring stops matching.
 func TestExplicitOtpWarnsSeedIsSingleUse(t *testing.T) {
 	log := runDialDead(t, "--seed", fullSeed, "--policy", "otp")
 	for _, want := range []string{
 		"policy \"otp\" reuses the same keystream pad on every run against this seed",
 		"the seed file is single-use per pad",
 		"burrow seed-source",
+		"a v3 session re-keys its pad from the handshake nonces, so this applies only to v2/LegacyV2 sessions",
 	} {
 		if !strings.Contains(log, want) {
 			t.Errorf("otp warning missing %q:\n%s", want, log)

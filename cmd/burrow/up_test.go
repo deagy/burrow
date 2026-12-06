@@ -1282,6 +1282,59 @@ func TestUpClientDownHookSeesLiveInterface(t *testing.T) {
 	}
 }
 
+// TestUpClientDownHookFailureEndsSession pins the exit contract for a failing
+// --down-cmd on the conf path: the hook's own pinned line still names it, the
+// teardown still completes (the device is destroyed and the undo walk runs), but
+// the session no longer reports clean. A hook that failed is state the
+// operator's script never cleaned up, and `up` must say so in its exit status.
+//
+// Mutation this catches: discard the hook error again (`_ =`) — the client
+// exits clean after a failed teardown and the first assertion fails.
+func TestUpClientDownHookFailureEndsSession(t *testing.T) {
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	clients := filepath.Join(dir, "clients.json")
+	writeTunClients(t, clients, []testIdentity{alice}, []string{"10.77.0.2"})
+	sk := makeTestServerKey(t, dir)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	addr := reserveAddr(t, stateIdentityPortBase)
+	endCmd := make(chan string, 1)
+	exitClassServer(t, ctx, addr, clients, sk, endCmd)
+
+	confPath := writeUpClientConf(t, dir, addr, alice.seedPath, sk.pubPath,
+		"AllowedIPs = 10.77.0.0/24", "DownCmd = /bin/false")
+	cc, err := conf.LoadClientConf(confPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	dev := newFakeTun("cli0")
+	stderr := &safeBuffer{}
+	rec := iface.NewRecorderRunner(io.Discard)
+	op := &tunOpener{dev: dev}
+	done, clientCancel := runUpClientAsync(ctx, cc, stderr, rec, op)
+	defer clientCancel()
+	waitFor(t, 5*time.Second, "netinfo (session established)", func() bool {
+		return strings.Contains(stderr.String(), "netinfo client=alice")
+	})
+	// The peer ends the session cleanly: without the failing hook this run
+	// would exit 0, which is exactly what the ruling changed.
+	endCmd <- "eof"
+	err = awaitDone(t, "up client", done)
+	if err == nil || !strings.Contains(err.Error(), "down hook") {
+		t.Fatalf("up client exit = %v, want a non-zero end naming the down hook", err)
+	}
+	log := stderr.String()
+	if !strings.Contains(log, "hook=down tun=cli0 exit=1") {
+		t.Errorf("stderr = %q, want the pinned hook line naming the failure", log)
+	}
+	if !dev.isClosed() {
+		t.Error("a failing hook must not skip the rest of the teardown")
+	}
+}
+
 // TestUpClientNoDownHookAfterEarlyApplyFailure pins the counterpart rule:
 // when the first plan command fails after the session was established, the
 // up/setup phase never completed, and running --down-cmd would tear down
@@ -1334,8 +1387,9 @@ func TestUpClientNoDownHookAfterEarlyApplyFailure(t *testing.T) {
 
 // TestDownDistinguishesIpFailure is the down-error bullet: a teardown command
 // that fails for a reason OTHER than a missing device must say so instead of
-// mislabelling every failure as "not present". The exit stays 0 either way,
-// per the down contract.
+// mislabelling every failure as "not present", and it must say the teardown is
+// incomplete and exit non-zero — the route or link that could not be deleted is
+// still in the table, and a wrapper needs the status to branch on it.
 func TestDownDistinguishesIpFailure(t *testing.T) {
 	dir := t.TempDir()
 	alice := makeTestIdentity(t, dir, "alice")
@@ -1345,15 +1399,76 @@ func TestDownDistinguishesIpFailure(t *testing.T) {
 	rec := iface.NewRecorderRunner(io.Discard)
 	rec.QueueErr(0, errors.New("netconf: ip exit=2: RTNETLINK answers: Operation not permitted"))
 	stderr := &bytes.Buffer{}
-	if err := runDown(confPath, stderr, rec); err != nil {
-		t.Fatalf("down must still exit 0 when ip fails, got %v", err)
+	err := runDown(confPath, stderr, rec)
+	if err == nil || !strings.Contains(err.Error(), "Operation not permitted") {
+		t.Fatalf("down err = %v, want a non-zero exit carrying the real ip cause", err)
 	}
 	got := stderr.String()
 	if !strings.Contains(got, "down: ip link set cli0 down failed: netconf: ip exit=2: RTNETLINK answers: Operation not permitted\n") {
 		t.Errorf("stderr = %q, want the named ip failure", got)
 	}
+	if !strings.Contains(got, "down: incomplete teardown\n") {
+		t.Errorf("stderr = %q, want the incomplete-teardown summary line", got)
+	}
 	if strings.Contains(got, "not present") {
 		t.Errorf("stderr = %q, must not claim the interface is absent", got)
+	}
+}
+
+// TestDownAbsentIsComplete pins the exit half of the idempotent contract that
+// survives the ruling: a teardown that finds the objects already gone — no
+// interface, no route — achieved its goal and exits 0 with no incomplete line,
+// because `down` is what an ExecStopPost runs after a kill -9.
+//
+// Mutation this catches: report the absent classes through the aggregate (every
+// post-kill teardown exits non-zero) or drop the gone-object branches.
+func TestDownAbsentIsComplete(t *testing.T) {
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	sk := makeTestServerKey(t, dir)
+	confPath := writeUpClientConf(t, dir, "127.0.0.1:20852", alice.seedPath, sk.pubPath)
+
+	gone := errors.New("netconf: ip exit=2: Cannot find device \"cli0\"")
+	rec := iface.NewRecorderRunner(io.Discard)
+	rec.QueueErr(0, gone)
+	stderr := &bytes.Buffer{}
+	if err := runDown(confPath, stderr, rec); err != nil {
+		t.Fatalf("down with only absent objects: %v, want exit 0", err)
+	}
+	if got := stderr.String(); !strings.Contains(got, "down: interface cli0 not present\n") || strings.Contains(got, "incomplete") {
+		t.Errorf("stderr = %q, want the gone-interface notice and no incomplete line", got)
+	}
+}
+
+// TestDownEveryRealFailureIsCollected pins that one summary line covers a
+// teardown with several real failures, and that each cause survives in the
+// returned error: an operator running `burrow down` in a script needs the
+// status to be wrong in no direction — neither clean when the table still
+// carries routes, nor vague about which command failed.
+//
+// Mutation this catches: return on the first failure (the second command's
+// failure is lost, so the reported set of leftovers is incomplete).
+func TestDownEveryRealFailureIsCollected(t *testing.T) {
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	sk := makeTestServerKey(t, dir)
+	confPath := writeReconnectClientConf(t, dir, "127.0.0.1:20853", alice.seedPath, sk.pubPath)
+
+	rec := iface.NewRecorderRunner(io.Discard)
+	rec.QueueErr(0, errors.New("link busy"))
+	rec.QueueErr(1, errors.New("pin busy"))
+	stderr := &bytes.Buffer{}
+	err := runDown(confPath, stderr, rec)
+	if err == nil {
+		t.Fatal("down must exit non-zero when teardown commands fail")
+	}
+	for _, want := range []string{"link busy", "pin busy"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("err = %v, want it to carry %q", err, want)
+		}
+	}
+	if got := strings.Count(stderr.String(), "down: incomplete teardown"); got != 1 {
+		t.Errorf("stderr = %q, want exactly one summary line, got %d", stderr.String(), got)
 	}
 }
 
@@ -3900,8 +4015,8 @@ func TestDownCleanupBenignWhenAbsent(t *testing.T) {
 // TestDownCleanupRealFailureVisible pins the other half: a route deletion
 // that fails for a reason that stays visible (here, EPERM on the metric-9100
 // exception delete) must be named on stderr and must not hide behind the
-// benign class. down still exits 0 — a teardown that exits non-zero on an
-// already-unclean host teaches the supervisor to ignore it.
+// benign class — and because the exception is still in the table, the teardown
+// is incomplete, so `down` says so and exits non-zero.
 func TestDownCleanupRealFailureVisible(t *testing.T) {
 	dir := t.TempDir()
 	alice := makeTestIdentity(t, dir, "alice")
@@ -3913,12 +4028,16 @@ func TestDownCleanupRealFailureVisible(t *testing.T) {
 	// Step 2 is the metric-9100 exception delete; the rest succeed.
 	rec.QueueErr(2, permErr)
 	stderr := &bytes.Buffer{}
-	if err := runDown(confPath, stderr, rec); err != nil {
-		t.Fatalf("down with a named failure must still exit 0, got %v", err)
+	err := runDown(confPath, stderr, rec)
+	if err == nil || !strings.Contains(err.Error(), "ip route del 127.0.0.1/32 metric 9100") {
+		t.Fatalf("down with a named failure must exit non-zero carrying the failed command, got %v", err)
 	}
 	got := stderr.String()
 	if !strings.Contains(got, "down: ip route del 127.0.0.1/32 metric 9100 failed: netconf: ip exit=2: RTNETLINK answers: Operation not permitted") {
 		t.Errorf("stderr = %q, want the named metric-9100 exception failure", got)
+	}
+	if !strings.Contains(got, "down: incomplete teardown\n") {
+		t.Errorf("stderr = %q, want the incomplete-teardown summary line", got)
 	}
 	if strings.Contains(got, "not present") {
 		t.Errorf("stderr = %q, must not claim the route is absent", got)

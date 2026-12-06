@@ -5,9 +5,12 @@ package runner
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"github.com/deagy/burrow/internal/conf"
 	"github.com/deagy/burrow/internal/daemon"
 	"github.com/deagy/burrow/pkg/auth"
 	"github.com/deagy/burrow/pkg/packet"
@@ -18,6 +21,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1257,4 +1261,116 @@ func TestAdmitSessionDeletesReservation(t *testing.T) {
 	if r.reserveClientSlot("c") {
 		t.Fatal("reserve C at full daemon: must return false")
 	}
+}
+
+// blockingReadTun is a TUN device whose every read parks until the device is
+// closed: the server plane stays alive for the whole run, so the daemon's exit
+// cause is whatever its own teardown produced rather than a plane death.
+type blockingReadTun struct {
+	name   string
+	once   sync.Once
+	closed chan struct{}
+}
+
+func (d *blockingReadTun) Name() string { return d.name }
+
+func (d *blockingReadTun) Read([]byte) (int, error) {
+	<-d.closed
+	return 0, io.EOF
+}
+
+func (d *blockingReadTun) Write(p []byte) (int, error) { return len(p), nil }
+
+func (d *blockingReadTun) Close() error {
+	d.once.Do(func() { close(d.closed) })
+	return nil
+}
+
+// serveWithDownHook runs the flag-path packet daemon with the given --down-cmd
+// through an orderly context-cancel shutdown and returns the device, the log,
+// and the daemon's exit error. No client connects and the fake plane never
+// dies, so the teardown is the only thing that can make the run non-clean.
+func serveWithDownHook(t *testing.T, downCmd string) (dev *blockingReadTun, log string, err error) {
+	t.Helper()
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	clients := filepath.Join(dir, "clients.json")
+	writeTunClients(t, clients, []testIdentity{alice}, []string{"10.77.0.2"})
+	seedPath := filepath.Join(dir, "server.seed")
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(seedPath, priv.Seed(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	dev = &blockingReadTun{name: "srv0", closed: make(chan struct{})}
+	old := OpenTun
+	OpenTun = func(string) (TunDevice, error) { return dev, nil }
+	t.Cleanup(func() { OpenTun = old })
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	if err := ln.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	logged := &safeBuffer{}
+	done := make(chan error, 1)
+	go func() {
+		done <- ServeDaemonAuth(ctx, addr, nil, "aesgcm", "tcp", 1420,
+			time.Second, time.Second, clients, seedPath, time.Second,
+			"", 4, time.Second, "", &conf.Tun{Name: "srv0", DownCmd: downCmd}, nil,
+			strings.NewReader(""), io.Discard, logged, false, false)
+	}()
+	waitFor(t, 5*time.Second, "the daemon banner", func() bool {
+		return strings.Contains(logged.String(), "daemon serving on "+addr)
+	})
+	cancel()
+	select {
+	case err := <-done:
+		return dev, logged.String(), err
+	case <-time.After(15 * time.Second):
+		t.Fatalf("daemon did not return after cancel:\n%s", logged.String())
+		return dev, logged.String(), nil
+	}
+}
+
+// TestServeDaemonDownHookFailureExitsNonZero pins the serve plane's share of the
+// down-hook ruling: a --down-cmd that fails on a daemon that otherwise shut down
+// cleanly is a teardown that did not finish, so the process exits non-zero naming
+// the hook. The shutdown itself is never delayed or blocked — the device still
+// closes — and a working hook still exits clean.
+//
+// Mutation: restore the `_ = RunHook(...)` discard in daemon_run.go → the failing
+// hook returns a nil exit error and the first assertion fails (green with the bug).
+func TestServeDaemonDownHookFailureExitsNonZero(t *testing.T) {
+	t.Run("failing hook on a clean shutdown exits non-zero", func(t *testing.T) {
+		dev, log, err := serveWithDownHook(t, "/bin/false")
+		if err == nil || !strings.Contains(err.Error(), "down hook") {
+			t.Fatalf("daemon exit = %v, want a non-zero cause naming the down hook\nlog:\n%s", err, log)
+		}
+		if !strings.Contains(log, "hook=down tun=srv0 exit=1") {
+			t.Errorf("log = %q, want the pinned hook line naming the failure", log)
+		}
+		select {
+		case <-dev.closed:
+		default:
+			t.Error("the failing hook must not block the rest of the shutdown: the device is still open")
+		}
+	})
+	t.Run("working hook on a clean shutdown exits 0", func(t *testing.T) {
+		_, log, err := serveWithDownHook(t, "/bin/true")
+		if err != nil {
+			t.Fatalf("daemon exit = %v, want 0 for a clean shutdown with a working hook\nlog:\n%s", err, log)
+		}
+		if !strings.Contains(log, "hook=down tun=srv0 exit=0") {
+			t.Errorf("log = %q, want the pinned hook line for the successful hook", log)
+		}
+	})
 }
