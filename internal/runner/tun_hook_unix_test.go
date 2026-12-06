@@ -58,6 +58,46 @@ func TestHookKilledAsGroupOnTimeout(t *testing.T) {
 	}
 }
 
+// TestHookTimeoutLineCarriesReason pins the timeout reason: a hook killed by
+// its deadline logs the pinned line plus reason=timeout at line end, so the
+// 30s timeout is distinguishable from a signal death or a non-zero exit,
+// while a non-timeout failure keeps the pinned default form byte-identically.
+func TestHookTimeoutLineCarriesReason(t *testing.T) {
+	var buf bytes.Buffer
+	logw := NewLockedWriter(&buf)
+	err := runHookTimeout(logw, "down", "sleep 5", "wtun", 100*time.Millisecond)
+	if err == nil || !strings.Contains(err.Error(), "timed out") {
+		t.Fatalf("runHookTimeout err = %v, want a timeout", err)
+	}
+	found := false
+	for _, line := range strings.Split(buf.String(), "\n") {
+		if !strings.HasPrefix(line, "hook=down tun=wtun exit=-1 duration=") {
+			continue
+		}
+		found = true
+		if !strings.HasSuffix(line, " reason=timeout") {
+			t.Errorf("timeout line %q must end with the reason field", line)
+		}
+	}
+	if !found {
+		t.Fatalf("no hook summary line in output:\n%s", buf.String())
+	}
+
+	// The non-timeout failure class: a plain non-zero exit carries no
+	// reason field (the pinned form is unchanged).
+	buf.Reset()
+	if err := runHookTimeout(logw, "down", "exit 3", "wtun", 5*time.Second); err == nil {
+		t.Fatal("expected an error for a non-zero hook exit")
+	}
+	out := buf.String()
+	if strings.Contains(out, "reason=") {
+		t.Errorf("a non-timeout failure must keep the pinned line without a reason field:\n%s", out)
+	}
+	if !strings.Contains(out, "hook=down tun=wtun exit=3 duration=") {
+		t.Errorf("non-timeout line missing from output:\n%s", out)
+	}
+}
+
 // TestHookOutputGoesThroughWriter pins that a hook's stdout and stderr land
 // on the daemon's writer (not raw os.Stderr), alongside the pinned one-line
 // hook summary.

@@ -187,7 +187,15 @@ func runHookTimeout(logw io.Writer, hook, cmd, tunName string, timeout time.Dura
 			code = ee.ExitCode()
 		}
 	}
-	_, _ = fmt.Fprintf(logw, "hook=%s tun=%s exit=%d duration=%s\n", hook, tunName, code, time.Since(start).Round(time.Millisecond))
+	// exit=-1 alone conflates a timeout kill with a signal death or an
+	// unresolvable exit; a hook whose own deadline fired appends
+	// reason=timeout at line end (the pinned default form, including every
+	// non-timeout failure, stays byte-identical).
+	line := fmt.Sprintf("hook=%s tun=%s exit=%d duration=%s", hook, tunName, code, time.Since(start).Round(time.Millisecond))
+	if err != nil && ctx.Err() != nil {
+		line += " reason=timeout"
+	}
+	_, _ = fmt.Fprintln(logw, line)
 	if err != nil {
 		if ctx.Err() != nil {
 			return fmt.Errorf("%s hook timed out after %s", hook, timeout)

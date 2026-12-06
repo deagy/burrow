@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"errors"
 	"reflect"
+	"strings"
 	"testing"
+	"time"
 )
 
 // applySeq applies each argv in seq to r in order. It is a helper for pinning
@@ -208,6 +210,52 @@ func TestExecRunnerRealApply(t *testing.T) {
 	const wantLine = `netconf cmd="sh -c 'echo hello; exit 3'" exit=3 output: hello`
 	if got := buf.String(); got != wantLine+"\n" {
 		t.Fatalf("log = %q, want %q", got, wantLine+"\n")
+	}
+}
+
+// TestExecRunnerTimeoutAppendsReasonAndDuration pins the timeout form: a
+// command killed by its timeout logs the pinned base line plus reason=timeout
+// and a measured duration, so exit=-1 stops conflating a hang with a signal
+// kill or an exec failure. The duration must reflect the timeout, not the
+// command's nominal length.
+func TestExecRunnerTimeoutAppendsReasonAndDuration(t *testing.T) {
+	var buf bytes.Buffer
+	r := NewExecRunner(&buf)
+	r.timeout = 100 * time.Millisecond
+
+	err := r.Apply([]string{"sh", "-c", "exec sleep 5"})
+	if err == nil {
+		t.Fatal("expected an error when the command outlives its timeout")
+	}
+	line := strings.TrimSuffix(buf.String(), "\n")
+	const wantPrefix = `netconf cmd="sh -c 'exec sleep 5'" exit=-1 reason=timeout duration=`
+	if !strings.HasPrefix(line, wantPrefix) {
+		t.Fatalf("log = %q, want prefix %q", line, wantPrefix)
+	}
+	d, derr := time.ParseDuration(strings.TrimPrefix(line, wantPrefix))
+	if derr != nil {
+		t.Fatalf("duration field %q does not parse: %v", strings.TrimPrefix(line, wantPrefix), derr)
+	}
+	if d < 50*time.Millisecond || d > 4*time.Second {
+		t.Errorf("duration = %s, want ~the 100ms timeout (proving the kill, not the sleep, was measured)", d)
+	}
+}
+
+// TestExecRunnerSignaledAppendsReason pins the signal form: a command that
+// dies on a signal (here, its own SIGTERM) logs reason=signaled — the other
+// exit=-1 class the bare line conflated.
+func TestExecRunnerSignaledAppendsReason(t *testing.T) {
+	var buf bytes.Buffer
+	r := NewExecRunner(&buf)
+
+	err := r.Apply([]string{"sh", "-c", "kill -TERM $$"})
+	if err == nil {
+		t.Fatal("expected an error when the command dies on a signal")
+	}
+	const wantPrefix = `netconf cmd="sh -c 'kill -TERM $$'" exit=-1 reason=signaled duration=`
+	line := strings.TrimSuffix(buf.String(), "\n")
+	if !strings.HasPrefix(line, wantPrefix) {
+		t.Fatalf("log = %q, want prefix %q", line, wantPrefix)
 	}
 }
 

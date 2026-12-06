@@ -111,11 +111,22 @@ func (r *execRunner) Apply(argv []string) error {
 	c.Stdout = &out
 	c.Stderr = &out
 
-	_ = time.Now()
+	start := time.Now()
 	runErr := c.Run()
 	code, _ := netconfExitCode(runErr)
 
-	r.Log(argv, code, firstLine(out.bytes()))
+	// The pinned default form is emitted byte-identically; the two classes
+	// that surface as exit=-1 without a reported exit code append a reason
+	// (and the bounded run duration) so a timeout, a signal kill, and an
+	// exec failure stop conflating on the line.
+	line := cmdLogLine(argv, code, firstLine(out.bytes()))
+	if reason := netconfFailureReason(runErr, ctx.Err()); reason != "" {
+		line += " reason=" + reason
+		if d := time.Since(start).Round(time.Millisecond); d > 0 {
+			line += " duration=" + d.String()
+		}
+	}
+	_, _ = fmt.Fprintln(r.logw, line)
 	if runErr != nil {
 		if line := firstLine(out.bytes()); line != "" {
 			return fmt.Errorf("netconf: %s exit=%d: %s", prog, code, line)
@@ -164,6 +175,33 @@ func netconfExitCode(err error) (int, error) {
 		return ee.ExitCode(), err
 	}
 	return -1, err
+}
+
+// netconfFailureReason names the two classes that exit=-1 otherwise conflates
+// on the log line: the command was killed by its timeout (reason=timeout) or
+// died on a signal (reason=signaled). Every other line — success, a normal
+// non-zero exit whose code is already printed, and the not-found-on-PATH exec
+// failure the returned error already names — keeps the pinned default form
+// byte-identically, so reason= appears ONLY on those two classes.
+//
+// The deadline kill surfaces as a signal death (os/exec answers "signal:
+// killed" as an ExitError, not the context error, for this runner shape), so
+// the context verdict — ctxErr, read after the run — discriminates the
+// timeout; the errors.Is check covers forms where the context error does
+// surface on the error itself. A signaled death with a live context is the
+// other class.
+func netconfFailureReason(runErr, ctxErr error) string {
+	if runErr == nil {
+		return ""
+	}
+	if ctxErr != nil || errors.Is(runErr, context.DeadlineExceeded) {
+		return "timeout"
+	}
+	var ee *exec.ExitError
+	if errors.As(runErr, &ee) && ee.ExitCode() == -1 {
+		return "signaled"
+	}
+	return ""
 }
 
 // RecorderRunner is a test NetconfRunner. It records every argv it is applied
