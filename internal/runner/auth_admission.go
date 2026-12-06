@@ -144,13 +144,23 @@ func (h *handshakeAdmission) acquireMeasured(remote string) (release func(), ok 
 				<-h.sem
 				h.held.Add(-1)
 				h.perSrcMu.Lock()
+				// A bucket drained back to zero is deleted, never kept at
+				// zero: the map is bounded by the LIVE pre-auth population,
+				// not by the number of distinct sources the daemon has ever
+				// seen (a long-lived flood would otherwise grow it forever).
 				h.perSrc[key]--
+				if h.perSrc[key] == 0 {
+					delete(h.perSrc, key)
+				}
 				h.perSrcMu.Unlock()
 			})
 		}, true, pending, ""
 	default:
 		h.perSrcMu.Lock()
 		h.perSrc[key]--
+		if h.perSrc[key] == 0 {
+			delete(h.perSrc, key)
+		}
 		h.perSrcMu.Unlock()
 		pending = len(h.sem)
 		return nil, false, pending, "budget"

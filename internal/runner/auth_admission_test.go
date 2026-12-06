@@ -129,6 +129,57 @@ func TestHandshakeAdmissionPerSourceCap(t *testing.T) {
 	}
 }
 
+// TestHandshakeAdmissionPerSourceMapDoesNotLeak pins the map-hygiene rule:
+// both decrement sites delete a bucket whose count reaches zero, so the
+// per-source map is bounded by the LIVE pre-auth population, not by every
+// address the daemon has ever admitted. Before the fix each distinct source
+// left a permanent zero-count key and a long-lived daemon grew the map
+// without bound.
+func TestHandshakeAdmissionPerSourceMapDoesNotLeak(t *testing.T) {
+	h := NewHandshakeAdmission(1) // global limit 64, per-source cap 4
+
+	// The release site: acquire+release from far more distinct sources than
+	// the budget, sequentially so every acquire has headroom.
+	const n = 200
+	for i := 0; i < n; i++ {
+		rel, ok := h.acquire(fmt.Sprintf("10.5.%d.%d:7", i/256, i%256))
+		if !ok {
+			t.Fatalf("acquire %d refused with headroom", i)
+		}
+		rel()
+	}
+	h.perSrcMu.Lock()
+	live := len(h.perSrc)
+	h.perSrcMu.Unlock()
+	if live != 0 {
+		t.Fatalf("perSrc holds %d keys after acquire+release of %d distinct sources, want 0", live, n)
+	}
+
+	// The budget-refusal site: the default branch's decrement reaches zero
+	// too (no other slot from that source is held) and must delete.
+	var releases []func()
+	for i := 0; i < h.limit; i++ {
+		rel, ok := h.acquire(fmt.Sprintf("10.6.%d.%d:7", i/256, i%256))
+		if !ok {
+			t.Fatalf("fill acquire %d refused with headroom", i)
+		}
+		releases = append(releases, rel)
+	}
+	if rel, ok := h.acquire("192.0.2.99:7"); ok {
+		rel()
+		t.Fatal("acquire past the global budget succeeded")
+	}
+	for _, rel := range releases {
+		rel()
+	}
+	h.perSrcMu.Lock()
+	live = len(h.perSrc)
+	h.perSrcMu.Unlock()
+	if live != 0 {
+		t.Errorf("perSrc holds %d keys after the budget refusal and all releases, want 0", live)
+	}
+}
+
 // TestHandshakeAdmissionGlobalBudgetStillEnforced is the fairness control:
 // a source over the per-source cap is refused WITHOUT consuming a global
 // slot, so the global budget is only spent by sources that made it in.
