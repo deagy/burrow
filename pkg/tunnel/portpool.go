@@ -235,6 +235,13 @@ func ListenPoolContext(ctx context.Context, network string, addresses []string,
 //
 // The order comes from poolDialOrder, the same order the raw pool dialer uses,
 // so a framed and a raw session against one pool fall back the same way.
+//
+// When no member dials, every member's failure is reported, each named by its
+// address: the terminal error keeps the "tunnel: pool dial failed: " prefix and
+// joins the causes with the LAST member's failure first, so errors.Is against
+// that failure — the one the old error carried — still matches. Cancellation is
+// reported the way ListenPoolContext reports it, wrapping the context error and
+// naming how far the attempt got.
 func DialPoolContext(ctx context.Context, network string, addresses []string,
 	policyName string, seed []byte) (*Conn, error) {
 	if err := validatePool(addresses, network); err != nil {
@@ -245,18 +252,32 @@ func DialPoolContext(ctx context.Context, network string, addresses []string,
 		return nil, err
 	}
 
-	var lastErr error
+	// causes holds every member failure in the order the members were tried,
+	// so the last entry is the last cause and the rest are the earlier ones.
+	// Overwriting a single lastErr dropped every cause but the final one, and
+	// a member that failed early is exactly the evidence an operator needs to
+	// tell "one port is wrong" from "the whole pool is down".
+	var (
+		causes    []error
+		attempted int
+	)
 	for _, idx := range order {
 		addr := addresses[idx]
 		d := net.Dialer{Timeout: dialAttemptTimeout}
 		nc, err := d.DialContext(ctx, network, addr)
+		attempted++
 		if err == nil {
 			return newConnFromNet(nc, policyName, seed, true)
 		}
-		lastErr = err
+		cause := fmt.Errorf("%s: %w", addr, err)
+		causes = append(causes, cause)
 		if ctx.Err() != nil {
-			return nil, ctx.Err()
+			return nil, fmt.Errorf("tunnel: pool dial cancelled after %d/%d members: %w: %w",
+				attempted, len(addresses), ctx.Err(), cause)
 		}
 	}
-	return nil, fmt.Errorf("tunnel: pool dial failed: %w", lastErr)
+
+	last := causes[len(causes)-1]
+	joined := errors.Join(append([]error{last}, causes[:len(causes)-1]...)...)
+	return nil, fmt.Errorf("tunnel: pool dial failed: %w", joined)
 }

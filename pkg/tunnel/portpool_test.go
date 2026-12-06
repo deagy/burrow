@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -928,5 +929,107 @@ func TestDialPoolFallbackShuffledReachesLiveMember(t *testing.T) {
 	if got := live.acceptsWithin(t, trials, 2*time.Second); got != trials {
 		t.Fatalf("live member accepted %d connections in %d dials, want %d: each member is tried at most once",
 			got, trials, trials)
+	}
+}
+
+// TestDialPoolDeadFirstStillDialsLive puts the dead member at the head of a
+// two-member pool and requires the dial to reach the live member every time.
+// The shuffle decides which member is tried first, so the trials cover both
+// orders; either way the survivor is the live member and exactly one
+// connection lands, which is the at-most-once rule seen from the server side.
+func TestDialPoolDeadFirstStillDialsLive(t *testing.T) {
+	ctx := context.Background()
+	const trials = 8
+
+	dead := deadPoolAddresses(t, 1)
+	live := startCountingListener(t, "127.0.0.1:0")
+	addrs := append(append([]string{}, dead...), live.addr)
+
+	for trial := 0; trial < trials; trial++ {
+		client, err := DialPoolContext(ctx, "tcp", addrs, "plain", nil)
+		if err != nil {
+			t.Fatalf("trial %d: DialPoolContext with a dead first member: %v", trial, err)
+		}
+		_ = client.Close()
+	}
+
+	if got := live.acceptsWithin(t, trials, 2*time.Second); got != trials {
+		t.Fatalf("live member accepted %d connections in %d dials, want %d", got, trials, trials)
+	}
+}
+
+// TestDialPoolExhaustedReportsEveryMemberCause pins what a fully failed pool
+// attempt reports. A single lastErr made the error describe only whichever
+// member the shuffle happened to try last, so an operator could not tell one
+// wrong port from a whole pool down, and the address that failed first
+// disappeared from the message entirely. Every member's cause must be present,
+// each named by its own address, the terminal line must keep its prefix, and
+// errors.Is must still find the LAST member's error identity — the one the old
+// single-cause error carried — because the joined error puts that cause first.
+func TestDialPoolExhaustedReportsEveryMemberCause(t *testing.T) {
+	addrs := deadPoolAddresses(t, 2)
+
+	client, err := DialPoolContext(context.Background(), "tcp", addrs, "plain", nil)
+	if client != nil {
+		_ = client.Close()
+		t.Fatalf("DialPoolContext returned a conn for a fully dead pool: %v", client)
+	}
+	if err == nil {
+		t.Fatal("DialPoolContext returned nil error for a fully dead pool")
+	}
+
+	msg := err.Error()
+	const prefix = "tunnel: pool dial failed: "
+	if !strings.HasPrefix(msg, prefix) {
+		t.Fatalf("error = %q, want the %q prefix", msg, prefix)
+	}
+	for _, addr := range addrs {
+		if !strings.Contains(msg, addr) {
+			t.Errorf("error = %q, must name every member; %s is missing", msg, addr)
+		}
+	}
+	// The last cause leads the joined error, so the first reported member is
+	// one of the pool's own addresses rather than a bare transport error.
+	first := strings.SplitN(strings.TrimPrefix(msg, prefix), "\n", 2)[0]
+	if !strings.HasPrefix(first, addrs[0]) && !strings.HasPrefix(first, addrs[1]) {
+		t.Errorf("first reported cause = %q, want it to open with the address that failed", first)
+	}
+	// Every dead loopback member fails the same way, so this is the last
+	// member's error identity, and it must survive the join: callers branch on
+	// the underlying failure, exactly as they did on the single wrapped error.
+	if !errors.Is(err, syscall.ECONNREFUSED) {
+		t.Errorf("errors.Is(err, syscall.ECONNREFUSED) = false for %q, want the last member's cause reachable", msg)
+	}
+}
+
+// TestDialPoolCancelNamesPoolAndWrapsContext pins the cancellation shape
+// against its sibling ListenPoolContext: a cancelled attempt says the pool was
+// cancelled and how far it got, wraps the context error so callers can branch
+// on it, and still names the member whose dial the cancellation ended. Before,
+// a bare ctx.Err() came back with no mention of the pool at all — the same
+// cancellation looked like a failed dial of an unknown address in the logs.
+func TestDialPoolCancelNamesPoolAndWrapsContext(t *testing.T) {
+	addrs := deadPoolAddresses(t, 2)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	client, err := DialPoolContext(ctx, "tcp", addrs, "plain", nil)
+	if client != nil {
+		_ = client.Close()
+		t.Fatal("cancelled pool dial returned a conn")
+	}
+	if err == nil {
+		t.Fatal("cancelled pool dial returned nil error")
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Errorf("errors.Is(err, context.Canceled) = false for %q, want the context error wrapped", err)
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, "tunnel: pool dial cancelled after 1/2 members") {
+		t.Errorf("error = %q, want it to name the pool and the 1/2 members attempted", msg)
+	}
+	if !strings.Contains(msg, addrs[0]) && !strings.Contains(msg, addrs[1]) {
+		t.Errorf("error = %q, want it to also carry the member error that was in flight", msg)
 	}
 }
