@@ -1300,6 +1300,12 @@ type fakeOpts struct {
 	duplicateReply bool    // write the REPLY frame twice, back-to-back
 	derivedSeed    []byte  // if set, use this seed instead of the handshake seed for the INIT read and REPLY seal
 	captureNewSeed *[]byte // if set, write the rekey-derived new seed here
+	// holdConfirm, when non-nil, makes the fake pause before reading the
+	// initiator's CONFIRM frame until the channel is closed. On a synchronous
+	// net.Pipe this parks the initiator's Rekey goroutine in the CONFIRM write
+	// (it holds no publication lock there), widening the reply-set-but-not-yet-
+	// committed window so a killer can deterministically land inside it.
+	holdConfirm chan struct{}
 }
 
 // serveFakeInitiator runs the initiator side of a rekey exchange against a
@@ -1406,6 +1412,13 @@ func serveFakeInitiator(rw net.Conn, seed []byte, opts fakeOpts) error {
 		if _, err := rw.Write(append(rhdr[:], dupCT...)); err != nil {
 			return err
 		}
+	}
+
+	// Widen the reply-set-but-not-yet-committed window when the caller wants to
+	// race the commit: park here (CONFIRM unread, the initiator blocked writing
+	// it) until released.
+	if opts.holdConfirm != nil {
+		<-opts.holdConfirm
 	}
 
 	// Read and verify CONFIRM (sealed under the OLD initiator key, bridging).
@@ -1773,6 +1786,116 @@ func TestRekeyFrameCountsSurviveDirectionSwitches(t *testing.T) {
 	cleanup() // the fake drains until the transport ends
 	if err := <-driveErr; err != nil {
 		t.Fatalf("fake initiator: %v", err)
+	}
+}
+
+// TestRekeyConfirmResetsWindowBeforePublish pins the post-conditions of the
+// responder's CONFIRM adoption in handleRekeyConfirm: the receive window is
+// reset BEFORE the new epoch is published, both inside the same rekeyMu
+// critical section. Two consequences:
+//
+//   - Static (deterministic): after the exchange settles, KeyEpoch has advanced
+//     exactly once (== round+1 for the (round+1)-th rekey) and the new key
+//     window holds no old-key frames — FramesOpenedSinceKey == 0, because INIT,
+//     CONFIRM, and any earlier frames were opened under a prior key and must not
+//     be billed to the new window.
+//   - Ordering (the load-bearing witness): the instant an observer can read the
+//     new epoch — which it does under rekeyMu, exactly as KeyEpoch and the CLI's
+//     rekey-urgency poll do — the new window must ALREADY be reset. A concurrent
+//     poller therefore must never sample a freshly-advanced epoch together with a
+//     non-zero open-count while no post-adoption frame has been opened (the test
+//     opens none during the exchange, so a non-zero count can only be a leaked
+//     old-key open).
+//
+// Mutation: two reorders of handleRekeyConfirm (rekey.go:1384-1387) break this.
+// (a) Publishing the epoch first and running resetRecvKeyStats AFTER
+// c.rekeyMu.Unlock() opens a publish-vs-reset gap: the concurrent pollers, by
+// contending on statsMu, stall that late reset behind a poller's statsMu hold, so
+// one of them reads the new epoch (rekeyMu, free) while the old-key opens have not
+// yet been wiped -> a non-zero FramesOpenedSinceKey at the advanced epoch -> red
+// (reliably under -race, the validation mode). (b) Dropping resetRecvKeyStats
+// altogether (or moving it outside the section so it does not run before the
+// epoch becomes observable) leaves the old-key opens in the new window -> the
+// static FramesOpenedSinceKey == 0 assertion fails on round 0, deterministically
+// even without -race.
+func TestRekeyConfirmResetsWindowBeforePublish(t *testing.T) {
+	c1, c2 := newPair(t, "aesgcm")
+	handshake(t, c1, c2)
+	// Both sides read during the exchange: the initiator's reader must deliver
+	// REPLY to Rekey, and the responder's reader dispatches INIT/CONFIRM inline.
+	pumpReads(c1, make(chan pumpResult, 1))
+	pumpReads(c2, make(chan pumpResult, 1))
+
+	// Many independent adoptions so the publish-vs-reset gap, which is a few
+	// instructions wide, is caught within the run instead of by luck on a
+	// single round. Each round advances the epoch by exactly one.
+	const rounds = 40
+	for round := 0; round < rounds; round++ {
+		wantEpoch := uint32(round + 1)
+
+		// Observers hammer the adoption instant: each, the first time it can read
+		// the freshly-published epoch, immediately reads the open window (both
+		// under their own locks, so this stays race-clean under -race). Correct
+		// code can only ever read 0 there; a reorder leaks the stale count. The
+		// several concurrent pollers are deliberate: their contention on statsMu
+		// stalls a published-then-unlocked reset behind a poller's statsMu hold,
+		// widening the publish-vs-reset gap so the leak is caught every run rather
+		// than by luck.
+		const pollers = 6
+		violated := make(chan uint64, pollers) // buffered so observers never block
+		stop := make(chan struct{})
+		var wg sync.WaitGroup
+		for p := 0; p < pollers; p++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for {
+					select {
+					case <-stop:
+						return
+					default:
+					}
+					if c2.KeyEpoch() == wantEpoch {
+						if n := c2.FramesOpenedSinceKey(); n != 0 {
+							select {
+							case violated <- n:
+							default:
+							}
+						}
+						return
+					}
+					runtime.Gosched()
+				}
+			}()
+		}
+
+		if err := c1.Rekey(context.Background()); err != nil {
+			close(stop)
+			t.Fatalf("round %d: Rekey: %v", round, err)
+		}
+		deadline := time.Now().Add(5 * time.Second)
+		for c2.KeyEpoch() != wantEpoch {
+			if time.Now().After(deadline) {
+				close(stop)
+				t.Fatalf("round %d: responder never adopted epoch %d", round, wantEpoch)
+			}
+			time.Sleep(time.Millisecond)
+		}
+		close(stop)
+		wg.Wait()
+		select {
+		case n := <-violated:
+			t.Fatalf("round %d: observer read epoch %d while the receive window still held %d frame(s) — reset did not precede the publish (old-key opens leaked into the new window)", round, wantEpoch, n)
+		default:
+		}
+
+		// Static post-conditions, deterministic on every round.
+		if got := c2.FramesOpenedSinceKey(); got != 0 {
+			t.Fatalf("round %d: after adoption FramesOpenedSinceKey = %d, want 0 (old-key opens must not survive into the new window)", round, got)
+		}
+		if got := c2.KeyEpoch(); got != wantEpoch {
+			t.Fatalf("round %d: KeyEpoch = %d, want %d (the epoch must advance exactly once per adoption)", round, got, wantEpoch)
+		}
 	}
 }
 

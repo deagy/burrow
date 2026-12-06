@@ -1879,15 +1879,24 @@ func TestVolumeRekeyAskIndependentOfKeepalive(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestRekeySuccessRequiresCommit(t *testing.T) {
-	// The window this pin exists for: REPLY has been dispatched (the
-	// initiator's reader has claimed it), CONFIRM is being written, and the
-	// commit lock has not been taken yet. A killer that OBSERVES st.replied
-	// under the publication lock and then kills hammers exactly that window.
-	// The ASSERTION is a deterministic invariant that holds on every landing
-	// position — success only ever with the epoch advanced — so the test is
-	// red pre-fix on any round where the kill lands inside the window
-	// (Rekey returned nil while the commit was lost), and can only ever be
-	// green post-fix.
+	// The window this pin exists for: REPLY has been fully published (st.handoff
+	// and st.newSeed are set together under the publication lock) and the
+	// exchange is still reserved (c.rekeyCtx == st), but the epoch commit has not
+	// run yet. The fake responder holds CONFIRM unread so the initiator's Rekey
+	// goroutine parks in the CONFIRM write — holding no publication lock — inside
+	// that window, and a killer deterministically steals the reservation (clears
+	// c.rekeyCtx, records no fatal) while it is parked. The ASSERTION is
+	// deterministic: when the reservation is stolen before the commit, Rekey must
+	// fail with the "reservation lost" sentinel and must NOT advance the epoch —
+	// success is a condition of the commit actually winning the reservation.
+	// CONFIRM-unread is what makes the landing position deterministic rather than
+	// a race.
+	//
+	// Mutation: replacing `published := c.rekeyCtx == st` (rekey.go:943) with a
+	// value that ignores the reservation check — e.g. `published := true` — lets
+	// the commit publish the epoch and return nil even though the reservation was
+	// stolen, so every round reports success with the epoch advanced ->
+	// TestRekeySuccessRequiresCommit red on round 0.
 	seed := []byte("tunnel-suite-seed")
 	for round := 0; round < 60; round++ {
 		l, r := net.Pipe()
@@ -1896,13 +1905,22 @@ func TestRekeySuccessRequiresCommit(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		// holdConfirm parks the fake responder before it reads CONFIRM, so the
+		// initiator's Rekey goroutine blocks in the CONFIRM write (holding no
+		// publication lock). By then REPLY has landed (st.replied) and the
+		// exchange is still reserved (c.rekeyCtx == st) but the epoch is not
+		// yet committed — exactly the window the published-guard at rekey.go:943
+		// protects. The reservation is then stolen deterministically inside that
+		// window while Rekey is parked.
+		holdConfirm := make(chan struct{})
+		claimed := make(chan struct{})
 		peerDone := make(chan struct{})
 		go func() {
 			defer close(peerDone)
 			if err := rawHandshakeInitiator(r, seed); err != nil {
 				return
 			}
-			_ = serveFakeInitiator(r, seed, fakeOpts{})
+			_ = serveFakeInitiator(r, seed, fakeOpts{holdConfirm: holdConfirm})
 		}()
 		if err := c1.Handshake(); err != nil {
 			t.Fatal(err)
@@ -1911,17 +1929,38 @@ func TestRekeySuccessRequiresCommit(t *testing.T) {
 
 		roundDone := make(chan struct{})
 		killerDone := make(chan struct{})
+		// stolenInside records the killer landing strictly inside the commit
+		// window: REPLY fully published (st.handoff set under the publication
+		// lock together with st.newSeed), CONFIRM parked in its write, the epoch
+		// not yet committed (c.rekeyCtx still == st). The steal is landed
+		// ATOMICALLY under the publication lock by clearing c.rekeyCtx, so Rekey's
+		// commit can no longer read `c.rekeyCtx == st`. Observing st.handoff (not
+		// the earlier st.replied) guarantees the REPLY worker already published a
+		// valid st.newSeed, so Rekey proceeds past proof-key derivation instead of
+		// tripping the worker's detach/erase branch. Crucially the steal records NO
+		// fatal error and does NOT close the transport: that keeps Rekey's earlier
+		// `c.fatal()` check (rekey.go:883) from short-circuiting before the CONFIRM
+		// write, which is what forces execution all the way down to the
+		// published-guard we are pinning. With the reservation gone and no fatal
+		// set, the correct commit path falls to the `!published` branch and returns
+		// the "reservation lost" sentinel without advancing the epoch — a mutant
+		// that publishes anyway (`published := true`) instead advances the epoch and
+		// returns nil.
+		stolenInside := false
 		go func() {
 			defer close(killerDone)
 			for {
 				c1.rekeyMu.Lock()
 				st := c1.rekeyCtx
-				claimed := st != nil && st.replied
-				c1.rekeyMu.Unlock()
-				if claimed {
-					_ = c1.kill(errors.New("session death inside the commit window"))
+				if st != nil && st.handoff {
+					c1.rekeyCtx = nil
+					c1.rekeyState = rekeyStateIdle
+					stolenInside = true
+					c1.rekeyMu.Unlock()
+					close(claimed)
 					return
 				}
+				c1.rekeyMu.Unlock()
 				select {
 				case <-roundDone:
 					return
@@ -1930,23 +1969,50 @@ func TestRekeySuccessRequiresCommit(t *testing.T) {
 				runtime.Gosched()
 			}
 		}()
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		err = c1.Rekey(ctx)
-		cancel()
+		rekeyResult := make(chan error, 1)
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			rekeyResult <- c1.Rekey(ctx)
+		}()
+
+		// Let the reservation be stolen, then release CONFIRM so the commit
+		// block runs against a reservation Rekey no longer owns.
+		select {
+		case <-claimed:
+		case <-time.After(5 * time.Second):
+			_ = r.Close()
+			t.Fatalf("round %d: reservation never entered the commit window (REPLY not dispatched)", round)
+		}
+		close(holdConfirm)
+		select {
+		case err = <-rekeyResult:
+		case <-time.After(5 * time.Second):
+			_ = r.Close()
+			t.Fatalf("round %d: Rekey did not return after the reservation was stolen", round)
+		}
 		close(roundDone)
 		<-killerDone
 
 		epoch := c1.KeyEpoch()
-		if err == nil {
-			if epoch != 1 {
-				t.Fatalf("round %d: Rekey reported success but epoch = %d (reservation lost before commit)", round, epoch)
-			}
-		} else if epoch != 0 {
-			t.Fatalf("round %d: failed Rekey = %v published epoch %d", round, err, epoch)
+		if !stolenInside {
+			t.Fatalf("round %d: the reservation was never observed inside the commit window (holdConfirm failed to widen it)", round)
 		}
-		_ = c1.CloseTransport()
-		<-peerDone
+		// The steal beat the commit. Reporting success — which a mutant that
+		// publishes anyway AND returns nil does — would let the CLI log rekeys=
+		// against a key that never rotated.
+		if err == nil {
+			t.Fatalf("round %d: Rekey reported success though the reservation was stolen before the commit (epoch=%d)", round, epoch)
+		}
+		if !strings.Contains(err.Error(), "reservation lost") {
+			t.Fatalf("round %d: Rekey error = %v, want the !published 'reservation lost' commit failure", round, err)
+		}
+		if epoch != 0 {
+			t.Fatalf("round %d: stolen-before-commit round advanced the epoch to %d (commit published over a lost reservation)", round, epoch)
+		}
 		_ = r.Close()
+		<-peerDone
+		_ = c1.CloseTransport()
 	}
 }
 

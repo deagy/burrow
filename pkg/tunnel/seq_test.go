@@ -280,6 +280,78 @@ func TestFailedWriteBurnsNoSeq(t *testing.T) {
 	}
 }
 
+// TestPostEOFSendDoesNotTruncateCleanSession pins the `!c.eofSeen.Load()`
+// conjunct of the write-side terminal-death guards (conn.go:1365, 1371, 1491,
+// 1508). Once the peer has sent an authenticated EOF frame, the session has
+// ended CLEANLY: the read side already returned io.EOF with no ErrTruncated, and
+// eofSeen is set. A later local send that then trips a transport death (here a
+// 0-byte write to the peer's closed transport, io.ErrClosedPipe) must NOT be
+// reclassified as a send-side death — killTerminalWrite records
+// Join(ErrTruncated, cause, "died on write") — because that would retroactively
+// turn a clean end into truncation. The eofSeen conjunct routes such a write to
+// transportState instead, leaving fatal and streamEnd at the clean verdict.
+//
+// The witness is deterministic: only the peer closed the transport, so
+// c.isClosed() is false, making the eofSeen conjunct (not the closed check) the
+// sole guard against killTerminalWrite on this path; and the net.Pipe close
+// forces the 0-byte branch (conn.go:1371).
+//
+// Mutation: deleting `&& !c.eofSeen.Load()` from the n==0 data-write guard
+// (conn.go:1371) sends a post-EOF send failure through killTerminalWrite ->
+// Write returns ErrTruncated and the clean session's fatal/streamEnd are stamped
+// "died on write" -> TestPostEOFSendDoesNotTruncateCleanSession red. (The sibling
+// conjuncts at 1365/1491/1508 guard the other post-EOF send shapes with the same
+// clause.)
+func TestPostEOFSendDoesNotTruncateCleanSession(t *testing.T) {
+	c1, c2 := newPair(t, "aesgcm")
+	handshake(t, c1, c2)
+
+	// Peer signals a clean tunnel-layer EOF. net.Pipe is synchronous, so the
+	// EOF-frame write blocks until c1 reads it: drive the read concurrently.
+	readErr := make(chan error, 1)
+	go func() {
+		_, err := c1.Read(make([]byte, 16))
+		readErr <- err
+	}()
+	if err := c2.CloseWrite(); err != nil {
+		t.Fatalf("peer CloseWrite: %v", err)
+	}
+	err := <-readErr
+	// A clean EOF is io.EOF, never ErrTruncated.
+	if !errors.Is(err, io.EOF) {
+		t.Fatalf("Read after clean peer EOF = %v, want io.EOF", err)
+	}
+	if errors.Is(err, ErrTruncated) {
+		t.Fatalf("clean EOF classified as ErrTruncated: %v", err)
+	}
+	if !c1.eofSeen.Load() {
+		t.Fatal("eofSeen not set after the authenticated EOF frame")
+	}
+
+	// Now the peer drops the transport. c1 is NOT locally closed, so a send
+	// failure from here trips the write-side terminal-death guard with eofSeen
+	// already true.
+	_ = c2.CloseTransport()
+
+	if _, err := c1.Write([]byte("post-eof")); err != nil {
+		if errors.Is(err, ErrTruncated) {
+			t.Fatalf("post-EOF Write = %v, want the raw transport cause and NOT ErrTruncated "+
+				"(a clean EOF-ended session must not be reclassified as a send-side death)", err)
+		}
+	}
+	// The failed send must not have killed the session or stamped a truncation.
+	if f := c1.fatal(); f != nil {
+		t.Fatalf("post-EOF Write killed the clean session: fatal = %v", f)
+	}
+	if se := c1.streamEnd.Load(); se != nil && errors.Is(*se, ErrTruncated) {
+		t.Fatalf("post-EOF Write recorded a truncation on a clean session: streamEnd = %v", *se)
+	}
+	// A later read still reports the clean end, not the write-side death.
+	if _, err := c1.Read(make([]byte, 16)); errors.Is(err, ErrTruncated) {
+		t.Fatalf("Read after a post-EOF send failure = %v, must stay the clean EOF verdict (no ErrTruncated)", err)
+	}
+}
+
 // --- keepalive-0 client rekeys on volume ---
 
 // TestKeepaliveZeroClientRekeysOnVolume
