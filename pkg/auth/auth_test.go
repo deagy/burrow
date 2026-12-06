@@ -2117,6 +2117,158 @@ func TestEstablishErasesMLKEMSharedSecret(t *testing.T) {
 	}
 }
 
+// TestEstablishErasesMLKEMSharedSecretOnProofFailure runs the client role
+// against a scripted server that rejects the exchange AFTER the client has
+// encapsulated, and pins that the shared secret is gone when ClientEstablish
+// returns the failure: deriveSeedWithInfo only ever sees the secret on the
+// success path, so every proof failure used to return with the client's copy
+// of the session secret still live. The alias the trap captured is all zero,
+// the private copy proves it was live at capture, and the failure is the exact
+// proof error the shape is meant to produce.
+//
+// Both cases are pinned runs that disagree on the server identity AFTER the
+// pin was checked against the presented element, because that is the only way
+// an identity disagreement reaches the secret at all: a pin that differs from
+// the element presented in step 2 is refused before the client encapsulates,
+// where there is no secret to erase (that witness is TestServerIdentityMismatch).
+func TestEstablishErasesMLKEMSharedSecretOnProofFailure(t *testing.T) {
+	const clientID = "alice" // dialProof's scripted client ID
+	clientSeed := bytes.Repeat([]byte{0x22}, ed25519.SeedSize)
+	serverSeed := bytes.Repeat([]byte{0x23}, ed25519.SeedSize)
+	serverPK := publicFromSeed(serverSeed)
+
+	flippedProofPK := append([]byte(nil), serverPK...)
+	flippedProofPK[0] ^= 0x01
+
+	fullProof := func(kemPublicKey, challenge, kemCiphertext, presented []byte) []byte {
+		return serverProofBytes(serverSeed, modeStdio, challenge, clientID, kemPublicKey, kemCiphertext)
+	}
+	flip := func(idx int) func([]byte, []byte, []byte, []byte) []byte {
+		return func(kemPublicKey, challenge, kemCiphertext, presented []byte) []byte {
+			p := fullProof(kemPublicKey, challenge, kemCiphertext, presented)
+			p[idx] ^= 0x01
+			return p
+		}
+	}
+
+	cases := []struct {
+		name    string
+		build   func(kemPublicKey, challenge, kemCiphertext, presented []byte) []byte
+		wantErr string
+	}{
+		{
+			name:    "pinned identity mismatch",
+			build:   flip(0),
+			wantErr: "auth: server identity proof key " + fingerprintOf(flippedProofPK) + " differs from the presented element " + fingerprintOf(serverPK),
+		},
+		{
+			name:    "bad signature",
+			build:   flip(serverPublicKeySize),
+			wantErr: "auth: server identity signature invalid",
+		},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			var alias, live []byte
+			sharedSecretTrap = func(secret []byte) {
+				alias = secret
+				live = append([]byte(nil), secret...)
+			}
+			t.Cleanup(func() { sharedSecretTrap = nil })
+
+			sess, err := dialProof(t, clientSeed, serverPK, serverPK, c.build)
+			if sess != nil {
+				t.Error("a failed proof must not return a session")
+			}
+			if err == nil {
+				t.Fatalf("error = nil, want %q", c.wantErr)
+			}
+			if err.Error() != c.wantErr {
+				t.Errorf("error = %q, want %q", err.Error(), c.wantErr)
+			}
+			if !errors.Is(err, ErrServerIdentity) {
+				t.Errorf("error = %v, must wrap ErrServerIdentity", err)
+			}
+			if alias == nil {
+				t.Fatal("trap never saw the client's shared secret — the run failed before encapsulation")
+			}
+			if !allZero(alias) {
+				t.Error("shared secret still live through its own header after ClientEstablish failed")
+			}
+			if allZero(live) {
+				t.Error("private copy of the shared secret changed — the erase was not in place on the secret buffer")
+			}
+		})
+	}
+}
+
+// TestServerEstablishErasesIdentityKeyOnFailure runs the server role to a
+// rejection that happens after the identity key has been derived — an unknown
+// client ID and a client signature that does not verify — and pins that the
+// derived Ed25519 private key is erased on the way out. The eager erase in
+// ServerEstablish sits after the proof signature, so a client rejected before
+// that point used to leave a full live copy of the daemon's identity private
+// key behind on every attempt, which is exactly the copy an attacker who later
+// wins a memory read is after.
+func TestServerEstablishErasesIdentityKeyOnFailure(t *testing.T) {
+	ringSeed := bytes.Repeat([]byte{0x32}, ed25519.SeedSize)
+	serverSeed := newServerKeySeed(t)
+
+	cases := []struct {
+		name       string
+		ringID     string
+		clientID   string
+		clientSeed []byte
+	}{
+		{
+			// Rejected at the key-ring lookup: the server never signs.
+			name:       "unknown client ID",
+			ringID:     "bob",
+			clientID:   "alice",
+			clientSeed: ringSeed,
+		},
+		{
+			// Rejected at signature verification: the server never signs.
+			name:       "client signature under another key",
+			ringID:     "alice",
+			clientID:   "alice",
+			clientSeed: bytes.Repeat([]byte{0x33}, ed25519.SeedSize),
+		},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			var alias, live []byte
+			serverIdentityKeyTrap = func(key []byte) {
+				alias = key
+				live = append([]byte(nil), key...)
+			}
+			t.Cleanup(func() { serverIdentityKeyTrap = nil })
+
+			_, _, _, _, clientErr, serverErr := roundTripIdentity(t, c.ringID, ringSeed, c.clientID, c.clientSeed, serverSeed, nil)
+			if serverErr == nil {
+				t.Fatal("ServerEstablish must reject the client")
+			}
+			if !errors.Is(serverErr, ErrIdentity) {
+				t.Errorf("server error = %v, must wrap ErrIdentity", serverErr)
+			}
+			if clientErr == nil {
+				t.Error("the rejected client must not return a session")
+			}
+			if alias == nil {
+				t.Fatal("trap never saw the server identity private key — the run failed before the key was derived")
+			}
+			if !allZero(alias) {
+				t.Error("identity private key still live through its own header after ServerEstablish failed")
+			}
+			if allZero(live) {
+				t.Error("private copy of the identity key changed — the erase was not in place on the derived key")
+			}
+		})
+	}
+}
+
 func allZero(b []byte) bool {
 	for _, v := range b {
 		if v != 0 {

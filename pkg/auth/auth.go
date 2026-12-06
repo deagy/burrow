@@ -304,6 +304,13 @@ func ClientEstablish(ctx context.Context, rw io.ReadWriter, cfg ClientConfig) (*
 		return nil, fmt.Errorf("%w: parse server public key: %v", ErrKey, err)
 	}
 	sharedSecret, kemCiphertext := ek.Encapsulate()
+	// From here this defer owns the secret, not just the derivation: the
+	// length checks, the writes, and the whole identity-proof block below
+	// return on paths that used to leave the encapsulated secret live in a
+	// buffer nobody erased. deriveSeedWithInfo still consumes it on the way to
+	// a session (its erase is in place and idempotent), so the deferred sweep
+	// is a no-op there and the only erase everywhere else.
+	defer zeroizeKey(sharedSecret)
 	if len(sharedSecret) != seedSize {
 		return nil, fmt.Errorf("%w: shared secret must be %d bytes", ErrKey, seedSize)
 	}
@@ -496,6 +503,15 @@ func ServerEstablish(ctx context.Context, rw io.ReadWriter, cfg ServerConfig) (*
 	// The identity keypair is derived once here: v3 needs the public element
 	// for step 2, and both versions use the same key for the proof signature.
 	serverPrivateKey := ed25519.NewKeyFromSeed(cfg.ServerPrivateKeySeed)
+	// The key is this function's to erase from the moment it exists. The
+	// explicit erase after signing below stays (it puts the bytes back at zero
+	// as soon as the last use passes); this defer is what covers the paths
+	// that never reach the signing at all — every write, read, lookup, and
+	// verification failure between here and there used to return with a live
+	// copy of the daemon's identity key on the heap. Double erase is safe:
+	// zeroizeKey is in place and idempotent.
+	defer zeroizeKey(serverPrivateKey)
+	observeServerIdentityKey(serverPrivateKey)
 	serverIdentityPublicKey := serverPrivateKey.Public().(ed25519.PublicKey)
 	if err := writeAll(rw, kemPublicKey); err != nil {
 		return nil, fmt.Errorf("auth: write server public key: %w", err)
@@ -609,8 +625,11 @@ func ServerEstablish(ctx context.Context, rw io.ReadWriter, cfg ServerConfig) (*
 
 // zeroizeKey clears an Ed25519 private key (including every derived byte) in
 // place. The signing keys are transient derived copies of the caller's seed,
-// never returned, and the exchange zeroizes them before returning — the
-// seed's own lifetime is owned by its caller, not by the exchange.
+// never returned, and each exchange role holds a deferred call of this over its
+// derived key, so they are erased before returning on the success path and on
+// every failure path alike — the seed's own lifetime is owned by its caller,
+// not by the exchange. The erase is in place and idempotent, so a role may also
+// erase eagerly at the key's last use and keep the defer behind it.
 func zeroizeKey(k []byte) {
 	for i := range k {
 		k[i] = 0
@@ -641,6 +660,20 @@ var sharedSecretTrap func(secret []byte)
 func observeSharedSecret(secret []byte) {
 	if sharedSecretTrap != nil {
 		sharedSecretTrap(secret)
+	}
+}
+
+// serverIdentityKeyTrap, when a test has installed it, hands it the server
+// role's freshly derived Ed25519 identity private key so the test can keep the
+// slice header (and a private copy proving the bytes were live) and check,
+// after the exchange returns — including a rejected exchange that never signed
+// anything — that the derived key was erased in place. Outside tests the trap
+// is nil and this costs one nil check per establish.
+var serverIdentityKeyTrap func(key []byte)
+
+func observeServerIdentityKey(key []byte) {
+	if serverIdentityKeyTrap != nil {
+		serverIdentityKeyTrap(key)
 	}
 }
 

@@ -595,12 +595,21 @@ func (c *Conn) serverHandshakeVersionRefusal(key []byte, version byte) error {
 // seed); otp and aesgcm require a non-empty seed and use a domain-separated
 // derivation so the MAC key is independent of the OTP pads and AES key — and,
 // across v2 and v3, independent per protocol version, so one seed cannot
-// confirm keys under both versions with the same key.
+// confirm keys under both versions with the same key. It derives from the copy
+// seedValue hands out and erases that copy on the way out, on every path; the
+// key it returns is a separate buffer the caller owns (see withHandshakeKey).
 func (c *Conn) handshakeKeyVersion(v3 bool) ([]byte, error) {
 	if c.cipherName == "plain" {
 		return make([]byte, macSize), nil
 	}
 	seed := c.seedValue()
+	// seedValue hands out a copy, so this call owns it and no one else can
+	// erase it: the derived key below is a fresh buffer, and this is the only
+	// path that can put the copy's bytes back at zero. Without it the copy
+	// survives to the end of the goroutine's frame — including the seed-less
+	// policy error below and the derivation's own failure — outliving the
+	// SetSeed(nil) that clears the Conn's owned copy.
+	defer zeroize(seed)
 	if len(seed) == 0 {
 		return nil, fmt.Errorf("tunnel: handshake needs a seed for policy %q", c.cipherName)
 	}
