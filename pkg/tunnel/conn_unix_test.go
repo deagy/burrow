@@ -393,15 +393,27 @@ func tcpClientConn(t *testing.T, addr string, seed []byte) (*Conn, net.Conn) {
 	if err != nil {
 		t.Fatalf("dial: %v", err)
 	}
-	if err := rawHandshakeInitiator(nc, seed); err != nil {
+	root, err := rawHandshakeInitiator(nc, seed)
+	if err != nil {
 		_ = nc.Close()
 		t.Fatalf("raw initiator: %v", err)
 	}
-	c1, err := NewConnWithPolicy(nc, NewPolicy(), "aesgcm", seed, true)
+	// The wire handshake just completed is a v3 handshake, so the peer bound its
+	// data keys to that exchange's nonces and will not accept seed-only frames.
+	// This Conn joins an already-established session, so it is built on the same
+	// bound root rather than on the seed (which stays the session's seed for
+	// rekey derivation and secret erasure).
+	bound, err := NewPolicy().MakeFor("aesgcm", root, true)
 	if err != nil {
 		_ = nc.Close()
-		t.Fatalf("NewConnWithPolicy: %v", err)
+		t.Fatalf("MakeFor: %v", err)
 	}
+	c1, err := NewConn(nc, bound, true)
+	if err != nil {
+		_ = nc.Close()
+		t.Fatalf("NewConn: %v", err)
+	}
+	c1.SetSeed(seed)
 	return c1, nc
 }
 
@@ -1724,7 +1736,10 @@ func TestControlPumpSurvivesIdleAndStrayData(t *testing.T) {
 		t.Fatal(err)
 	}
 	hsErr := make(chan error, 1)
-	go func() { hsErr <- rawHandshakeInitiator(l, seed) }()
+	go func() {
+		_, err := rawHandshakeInitiator(l, seed)
+		hsErr <- err
+	}()
 	if err := c2.Handshake(); err != nil {
 		t.Fatal(err)
 	}
@@ -1743,7 +1758,10 @@ func TestControlPumpSurvivesIdleAndStrayData(t *testing.T) {
 		_, err := c2.Read(make([]byte, 64))
 		readerDone <- err
 	}()
-	eofFrame, err := craftControlFrameAt(opEOF, nil, seed, 0)
+	// The frames this raw peer sends ride the session's epoch-0 keys, which
+	// the v3 handshake bound to its nonces (epoch0Root), not the seed.
+	root := epoch0Root(t, c2)
+	eofFrame, err := craftControlFrameAt(opEOF, nil, root, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1768,7 +1786,7 @@ func TestControlPumpSurvivesIdleAndStrayData(t *testing.T) {
 	// A stray DATA frame after the stream ended must be dropped, not fatal,
 	// and must not retire the pump either: the write only completes if the
 	// pump is still consuming.
-	stray, err := craftControlFrameAt(opData, []byte("post-EOF"), seed, 1)
+	stray, err := craftControlFrameAt(opData, []byte("post-EOF"), root, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1778,7 +1796,7 @@ func TestControlPumpSurvivesIdleAndStrayData(t *testing.T) {
 
 	// Then a real keepalive probe: the pump answers it with a PONG if — and
 	// only if — it survived both states above.
-	ping, err := craftControlFrameAt(opPing, nil, seed, 2)
+	ping, err := craftControlFrameAt(opPing, nil, root, 2)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1917,10 +1935,11 @@ func TestRekeySuccessRequiresCommit(t *testing.T) {
 		peerDone := make(chan struct{})
 		go func() {
 			defer close(peerDone)
-			if err := rawHandshakeInitiator(r, seed); err != nil {
+			root, err := rawHandshakeInitiator(r, seed)
+			if err != nil {
 				return
 			}
-			_ = serveFakeInitiator(r, seed, fakeOpts{holdConfirm: holdConfirm})
+			_ = serveFakeInitiator(r, root, fakeOpts{holdConfirm: holdConfirm})
 		}()
 		if err := c1.Handshake(); err != nil {
 			t.Fatal(err)
@@ -2188,7 +2207,8 @@ func TestRekeyReplyClaimsUnderLock(t *testing.T) {
 	// detector is the second verifier for this pair of tests).
 	c2, frames, w, cleanup := serverFacingFakeInitiator(t, seed)
 	defer cleanup()
-	reply, err := craftControlFrame(opRekey, bytes.Repeat([]byte{0x01}, rekeyMsgReplySize), seed)
+	reply, err := craftControlFrame(opRekey, bytes.Repeat([]byte{0x01}, rekeyMsgReplySize),
+		epoch0Root(t, c2))
 	if err != nil {
 		t.Fatal(err)
 	}

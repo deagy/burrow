@@ -193,98 +193,110 @@ func (s *frameSink) Next(d time.Duration) (rawFrame, error) {
 // against a real server Conn, using the aesgcm policy name and the seed's
 // v3 handshake key. It exists so tests can place a raw pipe end where the
 // initiator would be.
-func rawHandshakeInitiator(w io.ReadWriter, seed []byte) error {
+//
+// It returns the session's epoch-0 DATA ROOT (see epoch0Root): because a v3
+// handshake binds the data keys to the exchange's nonces, the seed is no
+// longer what the session's frames are sealed under, and a raw initiator that
+// keeps sending frames after the handshake must use this root.
+func rawHandshakeInitiator(w io.ReadWriter, seed []byte) ([]byte, error) {
 	key, err := expand.ExpandWithInfo(seed, []byte(handshakeInfoV3), macSize)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	name := "aesgcm"
 	if _, err := w.Write([]byte{handshakeVersionV3}); err != nil {
-		return err
+		return nil, err
 	}
 	if _, err := w.Write(nameFieldBytes(name)); err != nil {
-		return err
+		return nil, err
 	}
 	nonce := make([]byte, nonceSize)
 	if _, err := rand.Read(nonce); err != nil {
-		return err
+		return nil, err
 	}
 	if _, err := w.Write(nonce); err != nil {
-		return err
+		return nil, err
 	}
 	mac1 := hmacSHA256(key, macInput(name, nonce))
 	if _, err := w.Write(mac1); err != nil {
-		return err
+		return nil, err
 	}
 	if hf, ok := w.(interface{ Flush() error }); ok {
 		if err := hf.Flush(); err != nil {
-			return err
+			return nil, err
 		}
 	}
 	var serverVersion [1]byte
 	if _, err := io.ReadFull(w, serverVersion[:]); err != nil {
-		return err
+		return nil, err
 	}
 	var serverName [nameField]byte
 	if _, err := io.ReadFull(w, serverName[:]); err != nil {
-		return err
+		return nil, err
 	}
 	serverNonce := make([]byte, nonceSize)
 	if _, err := io.ReadFull(w, serverNonce); err != nil {
-		return err
+		return nil, err
 	}
 	var mac2 [macSize]byte
 	if _, err := io.ReadFull(w, mac2[:]); err != nil {
-		return err
+		return nil, err
 	}
 	serverNameS := string(bytes.TrimRight(serverName[:], "\x00"))
 	if serverVersion[0] != handshakeVersionV3 || serverNameS != name ||
 		isZeroNonce(serverNonce) || bytes.Equal(serverNonce, nonce) ||
 		!hmac.Equal(mac2[:], hmacSHA256(key, mac2InputV3(mac1, serverNameS, serverNonce))) {
-		return errors.New("raw initiator: server fields invalid")
+		return nil, errors.New("raw initiator: server fields invalid")
 	}
 	status := handshakeOK
 	statusMAC := handshakeStatusMAC(key, status, name, serverNameS, mac1, mac2[:])
 	if _, err := w.Write([]byte{status}); err != nil {
-		return err
+		return nil, err
 	}
 	if _, err := w.Write(statusMAC); err != nil {
-		return err
+		return nil, err
 	}
 	if hf, ok := w.(interface{ Flush() error }); ok {
 		if err := hf.Flush(); err != nil {
-			return err
+			return nil, err
 		}
 	}
 	var final [1]byte
 	if _, err := io.ReadFull(w, final[:]); err != nil {
-		return err
+		return nil, err
 	}
 	var finalMAC [macSize]byte
 	if _, err := io.ReadFull(w, finalMAC[:]); err != nil {
-		return err
+		return nil, err
 	}
 	if final[0] != handshakeOK {
-		return errors.New("raw initiator: server reported failure")
+		return nil, errors.New("raw initiator: server reported failure")
 	}
 	want := handshakeFinalMAC(key, final[0], status, statusMAC, mac1, mac2[:], name, serverNameS)
 	if !hmac.Equal(finalMAC[:], want) {
-		return errors.New("raw initiator: final MAC mismatch")
+		return nil, errors.New("raw initiator: final MAC mismatch")
 	}
 	ack := handshakeOK
 	ackMAC := handshakeAckMAC(key, ack, finalMAC[:], statusMAC, mac1, mac2[:], name, serverNameS)
 	if _, err := w.Write([]byte{ack}); err != nil {
-		return err
+		return nil, err
 	}
 	if _, err := w.Write(ackMAC); err != nil {
-		return err
+		return nil, err
 	}
 	if hf, ok := w.(interface{ Flush() error }); ok {
 		if err := hf.Flush(); err != nil {
-			return err
+			return nil, err
 		}
 	}
-	return nil
+
+	// The handshake succeeded under these nonces, so the session's data keys
+	// are the nonce-bound ones: hand the caller the root they expand from.
+	root, err := dataKeySeedV3(seed, nonce, serverNonce)
+	if err != nil {
+		return nil, err
+	}
+	return root, nil
 }
 
 // productionSeal seals one raw-frame body under the production header +
@@ -328,6 +340,27 @@ func newRecvClone(c Cipher) Cipher { return c }
 // initiator does not commit (it is the wire, not the Conn).
 func sealRawAt(cipher Cipher, hdr, pt []byte, seq uint64) ([]byte, error) {
 	return cipher.Encrypt(pt, seqAAD(hdr, seq))
+}
+
+// epoch0Root returns the root a live Conn's epoch-0 data keys actually expand
+// from. A v3-bound session derives it as HKDF-Extract(salt = handshake
+// nonces, IKM = seed) (see dataKeySeedV3); an unbound session — v2/LegacyV2,
+// "plain", or a custom cipher — expands from the raw seed, so this returns the
+// seed. Raw-frame crafters and openers take a "seed" argument: for a bound
+// session that argument must be this root, because after owner ruling
+// 2026-12-06 the seed alone no longer determines a v3 session's key pair.
+func epoch0Root(t *testing.T, c *Conn) []byte {
+	t.Helper()
+	seed := c.seedValue()
+	cl, srv := c.v3Nonces.client, c.v3Nonces.server
+	if cl == nil || srv == nil {
+		return seed
+	}
+	root, err := dataKeySeedV3(seed, cl, srv)
+	if err != nil {
+		t.Fatalf("epoch0Root: %v", err)
+	}
+	return root
 }
 
 // craftRekeyInit seals a raw INIT (opRekey, subtype 0) at the given epoch
@@ -618,6 +651,15 @@ func TestRekeySequence(t *testing.T) {
 	c2.SetSeed(seed)
 
 	handshake(t, c1, c2)
+	// The v3 handshake swapped both ends to keys bound to its nonces, so the
+	// test's own openers must expand the same root the Conns switched to — the
+	// seed alone no longer determines the session's key pair.
+	if cipherR, err = p.MakeFor("aesgcm", epoch0Root(t, c2), false); err != nil {
+		t.Fatal(err)
+	}
+	if cipherL, err = p.MakeFor("aesgcm", epoch0Root(t, c1), true); err != nil {
+		t.Fatal(err)
+	}
 	csSink, scSink := newFrameSink(), newFrameSink()
 	tapA.in, tapA.out = csSink, scSink
 	tapA.beginFrames()
@@ -807,7 +849,7 @@ func TestRekeyStaleEpoch(t *testing.T) {
 	seed := []byte("tunnel-suite-seed")
 	for _, ep := range []uint32{1, 99} {
 		c2, frames, w, cleanup := serverFacingFakeInitiator(t, seed)
-		raw, _, _, err := craftRekeyInit(ep, seed)
+		raw, _, _, err := craftRekeyInit(ep, epoch0Root(t, c2))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -830,11 +872,12 @@ func TestRekeyDuplicateInit(t *testing.T) {
 	c2, frames, w, cleanup := serverFacingFakeInitiator(t, seed)
 	defer cleanup()
 
-	raw1, _, _, err := craftRekeyInit(0, seed)
+	root := epoch0Root(t, c2)
+	raw1, _, _, err := craftRekeyInit(0, root)
 	if err != nil {
 		t.Fatal(err)
 	}
-	raw2, _, _, err := craftRekeyInitAt(0, seed, 1)
+	raw2, _, _, err := craftRekeyInitAt(0, root, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -876,10 +919,11 @@ func TestRekeyBadProof(t *testing.T) {
 		t.Fatal(err)
 	}
 	go func() {
-		if err := rawHandshakeInitiator(r, seed); err != nil {
+		root, err := rawHandshakeInitiator(r, seed)
+		if err != nil {
 			return
 		}
-		_ = serveFakeInitiator(r, seed, fakeOpts{corruptReplyCT: true})
+		_ = serveFakeInitiator(r, root, fakeOpts{corruptReplyCT: true})
 	}()
 	if err := c1.Handshake(); err != nil {
 		t.Fatalf("server handshake: %v", err)
@@ -918,7 +962,8 @@ func TestRekeyWrongProofI(t *testing.T) {
 	defer cleanup()
 
 	fakeDone := make(chan error, 1)
-	go func() { fakeDone <- driveFakeRekeyInitiator(w, seed, true) }()
+	root := epoch0Root(t, c2)
+	go func() { fakeDone <- driveFakeRekeyInitiator(w, root, true) }()
 
 	select {
 	case res := <-frames:
@@ -952,16 +997,17 @@ func TestRekeyWrongProofI(t *testing.T) {
 // names the fake, not production), then writes CONFIRM — flipping one proofI
 // byte when flipProofI — and finally reports how the transport ended: a nil
 // return means the real Conn closed it, which is the fail-closed outcome.
-func driveFakeRekeyInitiator(rw net.Conn, seed []byte, flipProofI bool) error {
+func driveFakeRekeyInitiator(rw net.Conn, dataRoot []byte, flipProofI bool) error {
 	p := NewPolicy()
 	// The fake plays the client role on the wire, so the client-role cipher
 	// seals its frames on the c2s stream and opens the server's replies on
-	// the s2c stream.
-	cipher, err := p.MakeFor("aesgcm", seed, true)
+	// the s2c stream. dataRoot is the session's epoch-0 data root (epoch0Root),
+	// which for a v3 session is the handshake-bound root, not the seed.
+	cipher, err := p.MakeFor("aesgcm", dataRoot, true)
 	if err != nil {
 		return err
 	}
-	initFrame, dk, initPT, err := craftRekeyInit(0, seed)
+	initFrame, dk, initPT, err := craftRekeyInit(0, dataRoot)
 	if err != nil {
 		return err
 	}
@@ -1238,8 +1284,16 @@ func serverFacingFakeInitiator(t *testing.T, seed []byte) (*Conn, chan pumpResul
 		t.Fatal(err)
 	}
 	hs := make(chan error, 1)
-	go func() { hs <- rawHandshakeInitiator(l, seed) }()
-	go func() { _ = c2.Handshake() }()
+	go func() {
+		_, err := rawHandshakeInitiator(l, seed)
+		hs <- err
+	}()
+	// The server handshake is awaited too: every caller of this helper goes on
+	// to craft frames under the session's epoch-0 keys, and a v3 session only
+	// binds those keys once its own side of the handshake has returned. Reading
+	// the recorded nonces (epoch0Root) before that would race the swap.
+	c2hs := make(chan error, 1)
+	go func() { c2hs <- c2.Handshake() }()
 	hsStart := time.Now()
 	select {
 	case err := <-hs:
@@ -1255,6 +1309,9 @@ func serverFacingFakeInitiator(t *testing.T, seed []byte) (*Conn, chan pumpResul
 		n := runtime.Stack(buf, true)
 		t.Fatalf("raw handshake made no progress in %s (elapsed %s)\n%s",
 			rawPeerWait, time.Since(hsStart), buf[:n])
+	}
+	if err := <-c2hs; err != nil {
+		t.Fatalf("server handshake: %v", err)
 	}
 	frames := make(chan pumpResult, 1)
 	go func() {
@@ -1312,13 +1369,17 @@ type fakeOpts struct {
 // real server Conn on rw (already handshaken): it reads INIT, encapsulates,
 // writes REPLY, then reads and verifies CONFIRM. Corruption options inject
 // the proof and binder failures. It returns the terminal error (nil on success).
-func serveFakeInitiator(rw net.Conn, seed []byte, opts fakeOpts) error {
+//
+// dataRoot is the session's epoch-0 data root (rawHandshakeInitiator returns
+// it): the frames it opens and seals ride the handshake-bound keys, not the
+// seed, for a v3 session.
+func serveFakeInitiator(rw net.Conn, dataRoot []byte, opts fakeOpts) error {
 	p := NewPolicy()
 	// The real Conn here is the exchange initiator but the SERVER half of the
 	// session, so its INIT and CONFIRM arrive on the s2c stream and its REPLY
 	// is expected on the c2s stream: the client-role cipher seals REPLY with
 	// the c2s key and opens the server's frames with the s2c key.
-	useSeed := seed
+	useSeed := dataRoot
 	if opts.derivedSeed != nil {
 		useSeed = opts.derivedSeed
 	}
@@ -1545,14 +1606,18 @@ func TestRekeyResponderWriteFailureRace(t *testing.T) {
 	confirmPayload := make([]byte, rekeyMsgConfirmSize)
 	confirmPayload[0] = rekeySubConfirm
 	confirmPayload[4] = 1 // claims the next epoch
-	confirm, err := craftControlFrameAt(opRekey, confirmPayload, seed, 1)
-	if err != nil {
-		t.Fatal(err)
-	}
 
 	for i := 0; i < rounds; i++ {
 		c2, frames, w, cleanup := serverFacingFakeInitiator(t, seed)
-		initFrame, _, _, err := craftRekeyInit(0, seed)
+		// Both frames ride the round's own session keys, which a v3 handshake
+		// binds to that session's nonces, so they are crafted per round.
+		root := epoch0Root(t, c2)
+		confirm, err := craftControlFrameAt(opRekey, confirmPayload, root, 1)
+		if err != nil {
+			cleanup()
+			t.Fatal(err)
+		}
+		initFrame, _, _, err := craftRekeyInit(0, root)
 		if err != nil {
 			cleanup()
 			t.Fatal(err)
@@ -1614,7 +1679,8 @@ func TestRekeyResponderWrongProofAfterWriteFailure(t *testing.T) {
 	c2, frames, w, cleanup := serverFacingFakeInitiator(t, seed)
 	defer cleanup()
 
-	initFrame, _, _, err := craftRekeyInit(0, seed)
+	root := epoch0Root(t, c2)
+	initFrame, _, _, err := craftRekeyInit(0, root)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1625,7 +1691,7 @@ func TestRekeyResponderWrongProofAfterWriteFailure(t *testing.T) {
 	// the responder cannot verify follows it, then the transport dies.
 	confirmPayload := bytes.Repeat([]byte{0x7f}, rekeyMsgConfirmSize)
 	confirmPayload[0] = rekeySubConfirm
-	confirm, err := craftControlFrameAt(opRekey, confirmPayload, seed, 1)
+	confirm, err := craftControlFrameAt(opRekey, confirmPayload, root, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1652,7 +1718,7 @@ func TestRekeyResponderWrongProofAfterWriteFailure(t *testing.T) {
 	c3, frames3, w3, cleanup3 := serverFacingFakeInitiator(t, seed)
 	defer cleanup3()
 
-	initFrame2, _, _, err := craftRekeyInit(0, seed)
+	initFrame2, _, _, err := craftRekeyInit(0, epoch0Root(t, c3))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1687,7 +1753,7 @@ func TestRekeyResponderWrongProofAfterWriteFailure(t *testing.T) {
 	wrongProof := make([]byte, rekeyMsgConfirmSize)
 	wrongProof[0] = rekeySubConfirm
 	wrongProof[4] = 1 // the epoch the responder staged
-	confirm2, err := craftControlFrameAt(opRekey, wrongProof, seed, 1)
+	confirm2, err := craftControlFrameAt(opRekey, wrongProof, epoch0Root(t, c3), 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1729,7 +1795,8 @@ func TestRekeyFrameCountsSurviveDirectionSwitches(t *testing.T) {
 
 	replyRead := make(chan struct{})
 	driveErr := make(chan error, 1)
-	go func() { driveErr <- driveGapInitiator(l, seed, replyRead) }()
+	root := epoch0Root(t, c2)
+	go func() { driveErr <- driveGapInitiator(l, root, replyRead) }()
 
 	select {
 	case <-replyRead:
@@ -1903,13 +1970,14 @@ func TestRekeyConfirmResetsWindowBeforePublish(t *testing.T) {
 // waits for replyRead, then reads one frame the responder must have sealed
 // under the NEW key, verifies it, and only then sends CONFIRM. This pins the
 // window to exact wire order.
-func driveGapInitiator(rw net.Conn, seed []byte, replyRead chan struct{}) error {
+// dataRoot is the session's epoch-0 data root (epoch0Root), not the seed.
+func driveGapInitiator(rw net.Conn, dataRoot []byte, replyRead chan struct{}) error {
 	p := NewPolicy()
-	cipher, err := p.MakeFor("aesgcm", seed, true)
+	cipher, err := p.MakeFor("aesgcm", dataRoot, true)
 	if err != nil {
 		return err
 	}
-	initFrame, dk, initPT, err := craftRekeyInit(0, seed)
+	initFrame, dk, initPT, err := craftRekeyInit(0, dataRoot)
 	if err != nil {
 		return err
 	}
@@ -2047,8 +2115,11 @@ func TestRekeyUsesPinnedRegistryKey(t *testing.T) {
 		t.Fatal(err)
 	}
 	handshake(t, c1, c2)
-	if got := built.Load(); got != 2 {
-		t.Fatalf("constructor calls after construction = %d, want 2", got)
+	// Two constructions at construction plus one per side for the v3 data-key
+	// binding (bindDataKeysV3 rebuilds through the captured constructor, so a
+	// custom policy is bound too rather than silently skipped).
+	if got := built.Load(); got != 4 {
+		t.Fatalf("constructor calls after handshake = %d, want 4 (two constructions + two v3 bindings)", got)
 	}
 
 	pumpReads(c1, make(chan pumpResult, 1))
@@ -2142,11 +2213,12 @@ func TestRekeyUsesPinnedRegistryKey(t *testing.T) {
 			t.Fatalf("%s cipher after rekey is %T, want *pinnedCipher: rekey resolved the policy through cipher.Name() instead of the pinned registry key", tc.side, tc.cipher)
 		}
 	}
-	// Six constructions total: two at construction (one per Conn) and four
-	// through the pinned key during the exchange (the initiator derives its
-	// recv and send ciphers, the responder derives both when it seals REPLY).
-	if got := built.Load(); got != 6 {
-		t.Fatalf("constructor calls after rekey = %d, want 6 (two constructions + four rebuilds, all through the pinned key)", got)
+	// Eight constructions total: two at construction (one per Conn), two for
+	// the v3 data-key binding, and four through the pinned key during the
+	// exchange (the initiator derives its recv and send ciphers, the responder
+	// derives both when it seals REPLY).
+	if got := built.Load(); got != 8 {
+		t.Fatalf("constructor calls after rekey = %d, want 8 (two constructions + two v3 bindings + four rebuilds, all through the pinned key)", got)
 	}
 }
 

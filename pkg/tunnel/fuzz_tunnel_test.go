@@ -155,10 +155,10 @@ func FuzzControlFrame(f *testing.F) {
 
 	f.Fuzz(func(t *testing.T, op byte, payload []byte) {
 		seed := []byte("fuzz-control-frame-seed")
-		_, frames, w, cleanup := serverFacingFakeInitiator(t, seed)
+		c2, frames, w, cleanup := serverFacingFakeInitiator(t, seed)
 		defer cleanup()
 
-		raw, err := craftControlFrame(op, payload, seed)
+		raw, err := craftControlFrame(op, payload, epoch0Root(t, c2))
 		if err != nil {
 			return // cipher build failed: no session to test
 		}

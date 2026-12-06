@@ -1664,31 +1664,252 @@ func TestFrameOverheadCached(t *testing.T) {
 	}
 }
 
-// TestAEADCrossSessionReplay pins the documented one-key-per-seed behavior: a
-// frame encrypted under one aesgcm instance decrypts under a fresh opposite-role
-// instance on the same seed, because each direction key is a pure function of
-// the seed (no session binding).
-func TestAEADCrossSessionReplay(t *testing.T) {
-	pt := []byte("session A payload")
-	cA, err := NewPolicy().Make("aesgcm", []byte("tunnel-unit-seed"))
-	if err != nil {
-		t.Fatalf("Make: %v", err)
+// wireRecorder captures exactly the bytes the Conn it wraps puts on the
+// transport while armed. Recording is armed only AFTER the handshake, so the
+// captured bytes are precisely the session's C2S data frames — what an
+// on-path attacker would splice into a later session. It is not a net.Conn,
+// so the wrapped Conn keeps deadline-free (net.Pipe) behavior, but it does
+// expose Close so Conn.CloseTransport reaches the real pipe end.
+type wireRecorder struct {
+	net.Conn
+	armed bool
+	rec   bytes.Buffer
+}
+
+func (w *wireRecorder) Write(p []byte) (int, error) {
+	n, err := w.Conn.Write(p)
+	if w.armed {
+		w.rec.Write(p[:n])
 	}
-	ct, err := cA.Encrypt(pt, nil)
+	return n, err
+}
+
+// recordSessionFrames runs one full session (handshake + client→server
+// payloads) on seed and returns the exact C2S data-frame bytes the client put
+// on the wire. The server side verifies the plaintext while draining, so the
+// recording can only come from a working session. legacy selects the v2
+// handshake.
+func recordSessionFrames(t *testing.T, policy string, seed []byte, legacy bool, payloads ...[]byte) []byte {
+	t.Helper()
+	l, r := net.Pipe()
+	rec := &wireRecorder{Conn: l}
+	p := NewPolicy()
+	cl, err := p.MakeFor(policy, seed, true)
 	if err != nil {
-		t.Fatalf("Encrypt: %v", err)
+		t.Fatalf("MakeFor client: %v", err)
 	}
-	cB, err := NewPolicy().MakeFor("aesgcm", []byte("tunnel-unit-seed"), false)
+	srv, err := p.MakeFor(policy, seed, false)
+	if err != nil {
+		t.Fatalf("MakeFor server: %v", err)
+	}
+	c1, err := NewConn(rec, cl, true)
+	if err != nil {
+		t.Fatalf("NewConn client: %v", err)
+	}
+	c1.SetSeed(seed)
+	c2, err := NewConn(r, srv, false)
+	if err != nil {
+		t.Fatalf("NewConn server: %v", err)
+	}
+	c2.SetSeed(seed)
+	if legacy {
+		c1.SetLegacyV2Handshake(true)
+		c2.SetLegacyV2Handshake(true)
+	}
+	handshake(t, c1, c2)
+	rec.armed = true
+	want := make([]byte, 0, 1024)
+	for _, pl := range payloads {
+		want = append(want, pl...)
+	}
+	sink := make(chan []byte, 1)
+	go func() {
+		got := make([]byte, 0, 1024)
+		buf := make([]byte, 512)
+		for {
+			n, err := c2.Read(buf)
+			if n > 0 {
+				got = append(got, buf[:n]...)
+			}
+			if err != nil {
+				sink <- got
+				return
+			}
+		}
+	}()
+	for _, pl := range payloads {
+		if _, err := c1.Write(pl); err != nil {
+			t.Fatalf("session A Write: %v", err)
+		}
+	}
+	rec.armed = false
+	_ = c1.CloseTransport() // ends the sink with whatever the server verified
+	got := <-sink
+	_ = c2.CloseTransport()
+	if !bytes.Equal(got, want) {
+		t.Fatalf("session A server saw %q, want %q", got, want)
+	}
+	return append([]byte(nil), rec.rec.Bytes()...)
+}
+
+// newHandshakedConn builds one side of a fresh handshake-complete session on
+// seed (v3, or v2 when legacy) over the given transport end.
+func newHandshakedConn(t *testing.T, rw io.ReadWriter, policy string, seed []byte,
+	isClient, legacy bool) *Conn {
+	t.Helper()
+	cipher, err := NewPolicy().MakeFor(policy, seed, isClient)
 	if err != nil {
 		t.Fatalf("MakeFor: %v", err)
 	}
-	got, err := cB.Decrypt(ct, nil)
+	c, err := NewConn(rw, cipher, isClient)
 	if err != nil {
-		t.Fatalf("Decrypt on fresh instance: %v", err)
+		t.Fatalf("NewConn: %v", err)
 	}
-	if !bytes.Equal(got, pt) {
-		t.Fatalf("cross-session decrypt = %q, want %q", got, pt)
+	c.SetSeed(seed)
+	if legacy {
+		c.SetLegacyV2Handshake(true)
 	}
+	return c
+}
+
+// TestAEADCrossSessionReplay pins the cross-session splice posture on a STATIC
+// seed — the same seed file used for two consecutive sessions, no rekey — at
+// Conn level with real handshakes.
+//
+// v3 (owner ruling 2026-12-06, closing paladin M-1): the data keys are bound
+// to the handshake nonces (HKDF-Extract(salt = clientNonce || serverNonce,
+// seed) + per-direction expand), so a frame recorded from session A must FAIL
+// authentication in a fresh session B on the same seed: B's Read hits
+// authDeath (ErrAuthFailed, session killed). Before the ruling the splice was
+// accepted design — that is now only the v2/LegacyV2 posture, which the
+// second subtest keeps pinned as the byte-compat witness.
+//
+// Mutation: removing the bindDataKeysV3 call from the v3 handshake flows
+// (session keys back to seed-only) turns the v3 subtest green-when-it-must-be-
+// red (the splice is accepted again); reverting the derivation to Expand(seed,
+// info) turns TestV3DataKeyDerivationGoldens red; dropping or reordering the
+// salt in the extract turns the same goldens red.
+func TestAEADCrossSessionReplay(t *testing.T) {
+	seed := []byte("tunnel-unit-seed")
+	payloads := [][]byte{[]byte("session A frame 0"), []byte("session A frame 1")}
+	want := append(append([]byte(nil), payloads[0]...), payloads[1]...)
+
+	t.Run("v3 rejects frames recorded on the same static seed", func(t *testing.T) {
+		frames := recordSessionFrames(t, "aesgcm", seed, false, payloads...)
+		if len(frames) == 0 {
+			t.Fatal("no C2S frames recorded")
+		}
+		lB, rB := net.Pipe()
+		cB1 := newHandshakedConn(t, lB, "aesgcm", seed, true, false)
+		cB2 := newHandshakedConn(t, rB, "aesgcm", seed, false, false)
+		handshake(t, cB1, cB2)
+		// The splice: A's frames enter B's server read path in place of B's
+		// own client traffic (the attacker drops the live frames).
+		go func() { _, _ = lB.Write(frames) }()
+		_, err := cB2.Read(make([]byte, 512))
+		if !errors.Is(err, ErrAuthFailed) {
+			t.Fatalf("session B Read(injected) = %v, want ErrAuthFailed", err)
+		}
+		if f := cB2.fatal(); !errors.Is(f, ErrAuthFailed) {
+			t.Fatalf("session B fatal = %v, want the authDeath kill", f)
+		}
+		_ = cB1.CloseTransport()
+		_ = cB2.CloseTransport()
+	})
+
+	t.Run("LegacyV2 still splices byte-compat witness", func(t *testing.T) {
+		frames := recordSessionFrames(t, "aesgcm", seed, true, payloads...)
+		lB, rB := net.Pipe()
+		cB1 := newHandshakedConn(t, lB, "aesgcm", seed, true, true)
+		cB2 := newHandshakedConn(t, rB, "aesgcm", seed, false, true)
+		handshake(t, cB1, cB2)
+		go func() {
+			for len(frames) > 0 {
+				n, err := lB.Write(frames)
+				if err != nil {
+					return
+				}
+				frames = frames[n:]
+			}
+		}()
+		got := make([]byte, 0, len(want))
+		buf := make([]byte, 512)
+		for len(got) < len(want) {
+			n, err := cB2.Read(buf)
+			if err != nil {
+				t.Fatalf("LegacyV2 splice Read = %v, want the spliced plaintext", err)
+			}
+			got = append(got, buf[:n]...)
+		}
+		if !bytes.Equal(got, want) {
+			t.Fatalf("LegacyV2 splice = %q, want %q", got, want)
+		}
+		_ = cB1.CloseTransport()
+		_ = cB2.CloseTransport()
+	})
+
+	t.Run("v2 static constructors stay seed-only", func(t *testing.T) {
+		// The pre-ruling cipher-level pin: without any handshake, a frame
+		// encrypted under one aesgcm instance still decrypts under a fresh
+		// opposite-role instance on the same seed. The nonce binding lives in
+		// the v3 handshake's cipher swap, so direct constructor users (v2 and
+		// static callers) keep this behavior byte-identically.
+		pt := []byte("session A payload")
+		cA, err := NewPolicy().Make("aesgcm", seed)
+		if err != nil {
+			t.Fatalf("Make: %v", err)
+		}
+		ct, err := cA.Encrypt(pt, nil)
+		if err != nil {
+			t.Fatalf("Encrypt: %v", err)
+		}
+		cB, err := NewPolicy().MakeFor("aesgcm", seed, false)
+		if err != nil {
+			t.Fatalf("MakeFor: %v", err)
+		}
+		got, err := cB.Decrypt(ct, nil)
+		if err != nil {
+			t.Fatalf("Decrypt on fresh instance: %v", err)
+		}
+		if !bytes.Equal(got, pt) {
+			t.Fatalf("cross-session decrypt = %q, want %q", got, pt)
+		}
+	})
+}
+
+// TestOTPCrossSessionPadDivergence pins the otp half of owner ruling
+// 2026-12-06 (paladin M-1): with two sessions on one static seed, the v3
+// handshake's nonce-bound pads no longer repeat across sessions — the
+// seed-as-two-time-pad reuse is gone. otp has no integrity, so the splice
+// cannot authDeath; the witness is that the spliced ciphertext opens to
+// DIFFERENT plaintext in the new session (different pad), while the same
+// session still round-trips (asserted inside recordSessionFrames).
+//
+// Mutation: dropping the salt (or the whole bindDataKeysV3 swap) makes both
+// sessions expand seed-only pads again, and the divergence assertion goes red.
+func TestOTPCrossSessionPadDivergence(t *testing.T) {
+	seed := []byte("tunnel-unit-seed")
+	payload := bytes.Repeat([]byte("A"), 32)
+	frames := recordSessionFrames(t, "otp", seed, false, payload)
+	lB, rB := net.Pipe()
+	cB1 := newHandshakedConn(t, lB, "otp", seed, true, false)
+	cB2 := newHandshakedConn(t, rB, "otp", seed, false, false)
+	handshake(t, cB1, cB2)
+	go func() { _, _ = lB.Write(frames) }()
+	got := make([]byte, 0, len(payload))
+	buf := make([]byte, 512)
+	for len(got) < len(payload) {
+		n, err := cB2.Read(buf)
+		if err != nil {
+			t.Fatalf("spliced otp Read = %v", err)
+		}
+		got = append(got, buf[:n]...)
+	}
+	if bytes.Equal(got[:len(payload)], payload) {
+		t.Fatal("otp pads repeated across v3 sessions on the same static seed: two-time-pad is back")
+	}
+	_ = cB1.CloseTransport()
+	_ = cB2.CloseTransport()
 }
 
 // TestCloseIdempotentTCP verifies Close() returns nil on a second call over a

@@ -35,10 +35,47 @@ func NewOTP(seed []byte) (Cipher, error) {
 // uses the s2c pad and Decrypt uses the c2s pad. Each instance owns its own
 // streams, so one instance backs exactly one Conn; do not share it across both
 // ends of a pair.
+//
+// Because the pads are a pure function of the seed, sessions built directly on
+// one seed (v2/LegacyV2, static callers) reuse the SAME pads across sessions —
+// the seed-as-two-time-pad posture this constructor documents. A tunnel
+// handshake completing at v3 replaces the Conn's cipher with NewOTPV3's
+// nonce-bound pads, so each session's pads are unique even on a static seed.
 func NewOTPWithRole(seed []byte, isClient bool) (Cipher, error) {
 	if len(seed) == 0 {
 		return nil, fmt.Errorf("tunnel: otp seed must not be empty")
 	}
+	return newOTPFromSeed(seed, isClient)
+}
+
+// NewOTPV3 constructs the OTP policy for one side of a session whose tunnel
+// handshake completed at v3, with pads expanded from
+// HKDF-Extract(salt = clientNonce || serverNonce, IKM = seed) under the same
+// per-direction infos. On a static seed the pads no longer repeat across
+// sessions, which removes the two-time-pad reuse paladin M-1 named. Role
+// semantics match NewOTPWithRole. Conn calls the same derivation through
+// bindDataKeysV3; this constructor is the explicit form for callers that hold
+// the nonces.
+func NewOTPV3(seed []byte, isClient bool, clientNonce, serverNonce []byte) (Cipher, error) {
+	if len(seed) == 0 {
+		return nil, fmt.Errorf("tunnel: otp seed must not be empty")
+	}
+	if err := checkV3Nonces(clientNonce, serverNonce); err != nil {
+		return nil, err
+	}
+	root, err := dataKeySeedV3(seed, clientNonce, serverNonce)
+	if err != nil {
+		return nil, fmt.Errorf("tunnel: otp v3 data-key extract: %w", err)
+	}
+	defer zeroize(root)
+	return newOTPFromSeed(root, isClient)
+}
+
+// newOTPFromSeed builds the two directional pad streams from whatever root the
+// caller's derivation produced (raw seed for v2/static, the nonce-salted
+// extract for v3). The root is expanded, never erased here; its owner holds
+// the erase duty.
+func newOTPFromSeed(seed []byte, isClient bool) (Cipher, error) {
 	encInfo := otpC2SInfo
 	decInfo := otpS2CInfo
 	if !isClient {

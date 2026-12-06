@@ -70,14 +70,18 @@ var (
 // failed write burns no sequence number), the receive side only after a
 // successful open.
 //
-// Honest bound for the legacy static-seed path: the counters order and
+// Honest bound for the v2/LegacyV2 static-seed path: the counters order and
 // de-duplicate frames WITHIN one key window of one connection. On a seed that
-// never rekeys, every session derives the same key pair, so frames from
-// another session on the same seed still splice in wherever their sequence
+// never rekeys, every v2 session derives the same key pair, so frames from
+// another v2 session on the same seed still splice in wherever their sequence
 // position happens to coincide — the per-connection counter cannot see other
 // sessions' usage, and the real per-key budget there is the random-nonce
 // birthday bound (~2^32 frames per key across ALL sessions on the seed).
-// Rekey is what turns the per-epoch counter into the operative budget.
+// Rekey is what turns the per-epoch counter into the operative budget. A v3
+// handshake closes the cross-session splice by construction: at handshake
+// completion the Conn swaps in the nonce-bound key pair (see dataKeySeedV3 /
+// bindDataKeysV3), so a frame recorded from another session on the same static
+// seed fails authentication outright instead of splicing in.
 type aesGCMCipher struct {
 	enc cipher.AEAD // seals this side's outgoing frames
 	dec cipher.AEAD // opens the peer's incoming frames
@@ -107,19 +111,59 @@ func NewAESGCM(seed []byte) (Cipher, error) {
 // key pair from the same seed, so a frame travels only in the direction its
 // key was derived for.
 //
-// Each key is a pure function of the seed, so every session on a seed shares
-// the same key pair — a frame captured in one session still replays (decrypts
-// cleanly) in another session on the same seed, within its own direction and
-// at a matching sequence position. This is not forward secrecy (the keys never
-// depend on a per-connection value); per-frame randomness is inside ct, so the
-// only nonce-reuse bound is ~2^32 frames/key (~64 PiB at 16 MiB frames). A
-// per-connection rekey is a deliberate design decision; each rekey builds a
-// fresh instance, so the implicit sequence counters restart at zero together
-// on both ends at the exchange's frame boundary.
+// Each key is a pure function of the seed, so every SESSION built directly on
+// a seed shares the same key pair — a frame captured in one session still
+// replays (decrypts cleanly) in another session on the same seed, within its
+// own direction and at a matching sequence position. This is the v2/LegacyV2
+// posture and the posture of direct constructor use (static and test callers);
+// a tunnel handshake that completes at v3 replaces the Conn's session cipher
+// with the nonce-bound pair from NewAESGCMV3 (see bindDataKeysV3), which
+// removes exactly this cross-session identity on a static seed. This is not
+// forward secrecy (the keys never depend on a per-connection value);
+// per-frame randomness is inside ct, so the only nonce-reuse bound is ~2^32
+// frames/key (~64 PiB at 16 MiB frames). A per-connection rekey is a
+// deliberate design decision; each rekey builds a fresh instance, so the
+// implicit sequence counters restart at zero together on both ends at the
+// exchange's frame boundary.
 func NewAESGCMWithRole(seed []byte, isClient bool) (Cipher, error) {
 	if len(seed) == 0 {
 		return nil, fmt.Errorf("tunnel: aesgcm seed must not be empty")
 	}
+	return newAESGCMFromSeed(seed, isClient)
+}
+
+// NewAESGCMV3 constructs the aesgcm policy for one side of a session whose
+// tunnel handshake completed at v3, bound to that handshake's nonces. The
+// direction keys expand from HKDF-Extract(salt = clientNonce || serverNonce,
+// IKM = seed) under the same per-direction infos, so every v3 session on a
+// static seed gets a unique key pair and frames recorded from another session
+// on that seed fail authentication instead of splicing in (owner ruling
+// 2026-12-06, paladin M-1). Role semantics match NewAESGCMWithRole; the seed
+// and nonce requirements match the handshake's (non-empty seed, two
+// nonceSize-byte nonces in client-first order). Conn calls the same derivation
+// through bindDataKeysV3; this constructor is the explicit form for callers
+// that hold the nonces.
+func NewAESGCMV3(seed []byte, isClient bool, clientNonce, serverNonce []byte) (Cipher, error) {
+	if len(seed) == 0 {
+		return nil, fmt.Errorf("tunnel: aesgcm seed must not be empty")
+	}
+	if err := checkV3Nonces(clientNonce, serverNonce); err != nil {
+		return nil, err
+	}
+	root, err := dataKeySeedV3(seed, clientNonce, serverNonce)
+	if err != nil {
+		return nil, fmt.Errorf("tunnel: aesgcm v3 data-key extract: %w", err)
+	}
+	defer zeroize(root)
+	return newAESGCMFromSeed(root, isClient)
+}
+
+// newAESGCMFromSeed builds the per-direction AEADs from whatever root the
+// caller's derivation produced: the raw seed for v2/static callers, the
+// nonce-salted extract for v3. The root is expanded, never erased here,
+// because its owner holds the erase duty (the v3 path zeroes its extract
+// locally; v2 hands the caller's seed slice back untouched).
+func newAESGCMFromSeed(seed []byte, isClient bool) (Cipher, error) {
 	encInfo := aeadC2SInfo
 	decInfo := aeadS2CInfo
 	if !isClient {

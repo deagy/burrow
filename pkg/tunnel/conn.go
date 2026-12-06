@@ -47,10 +47,12 @@ var (
 	// the random-nonce collision risk and the per-key usage bound stop being
 	// theoretical: sealing is fail-closed, no frame goes out over the cap.
 	// The counter is per key window per direction and resets at the send
-	// switch. Honest scope note: on the legacy static-seed path (no rekey)
-	// every session on the seed shares one key, so this counter bounds only
-	// one connection's slice of the key's life; the cross-session budget is
-	// the ~2^32 random-nonce birthday bound documented on the aesgcm policy.
+	// switch. Honest scope note: on the v2/LegacyV2 static-seed path (no
+	// rekey) every session on the seed shares one key, so this counter bounds
+	// only one connection's slice of the key's life; the cross-session budget
+	// there is the ~2^32 random-nonce birthday bound documented on the aesgcm
+	// policy. A v3 session on a static seed owns its own nonce-bound key pair
+	// (see bindDataKeysV3), so its counter IS the whole per-session budget.
 	ErrKeyExhausted = errors.New("tunnel: key seal budget exhausted")
 )
 
@@ -145,10 +147,16 @@ const (
 	//     v3 handshake over the same seed never share a MAC key.
 	//
 	// The status/final/ack frames keep their v2 constructors and bind the
-	// server nonce transitively through mac2V3. The data cipher derivation is
-	// unchanged (seed-only): replay of a whole captured handshake dies at the
-	// MAC gate because the session seed is fresh per auth session, and the
-	// explicit nonce check gives the client a positive liveness witness.
+	// server nonce transitively through mac2V3. On confirmation success BOTH
+	// ends also re-key the data cipher to keys bound to this exchange's
+	// nonces (owner ruling 2026-12-06, paladin M-1): the session's direction
+	// keys/pads expand from HKDF-Extract(salt = clientNonce || serverNonce,
+	// IKM = seed) instead of the raw seed (see dataKeySeedV3 /
+	// bindDataKeysV3), so a frame recorded from another session on a STATIC
+	// seed no longer opens here and static otp stops repeating its pads.
+	// Replay of a whole captured handshake still dies at the MAC gate, and the
+	// explicit nonce check gives the client a positive liveness witness. The
+	// v2 data cipher derivation stays seed-only and byte-identical.
 	handshakeVersionV3 = 0x03
 	// handshakeInfoV3 domain-separates the v3 handshake MAC key from the v2
 	// handshake key and the data keys.
@@ -327,6 +335,16 @@ type Conn struct {
 	// every new epoch through it, so replacing a constructor in the Policy
 	// afterwards cannot change what a live session rotates to.
 	roleCtor roleCtor
+
+	// v3Nonces holds the two handshake nonces that bound this session's
+	// epoch-0 data keys, recorded by bindDataKeysV3 and nil when the session
+	// is not bound (v2/LegacyV2, "plain", or a custom cipher the policy cannot
+	// rebuild). Both nonces travel on the wire in the clear, so this is public
+	// session data, not key material: it carries no zeroization duty. It is
+	// retained because the seed alone no longer determines a v3 session's key
+	// pair, and an observer that must reproduce those bytes (today, the
+	// package's own raw-peer tests) otherwise has nowhere to read them from.
+	v3Nonces struct{ client, server []byte }
 
 	// legacyV2Handshake, when set, makes this Conn run the pre-v3 (v2)
 	// handshake: as client it omits the version byte and the server nonce,

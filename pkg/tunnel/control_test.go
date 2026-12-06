@@ -263,7 +263,7 @@ func TestUnknownOpcodeProtocol(t *testing.T) {
 	c2, frames, w, cleanup := serverFacingFakeInitiator(t, seed)
 	defer cleanup()
 
-	raw, err := craftControlFrame(0x06, []byte("whatever"), seed)
+	raw, err := craftControlFrame(0x06, []byte("whatever"), epoch0Root(t, c2))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -286,11 +286,11 @@ func TestUnknownOpcodeProtocol(t *testing.T) {
 
 func TestControlFrameBadLength(t *testing.T) {
 	seed := []byte("tunnel-suite-seed")
-	_, frames, w, cleanup := serverFacingFakeInitiator(t, seed)
+	c2, frames, w, cleanup := serverFacingFakeInitiator(t, seed)
 	defer cleanup()
 
 	// A ping claiming a NON-empty sealed payload violates the opEOF pattern.
-	raw, err := craftControlFrame(opPing, []byte("nope"), seed)
+	raw, err := craftControlFrame(opPing, []byte("nope"), epoch0Root(t, c2))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -305,11 +305,11 @@ func TestControlFrameBadLength(t *testing.T) {
 
 func TestRekeyUnknownSubtype(t *testing.T) {
 	seed := []byte("tunnel-suite-seed")
-	_, frames, w, cleanup := serverFacingFakeInitiator(t, seed)
+	c2, frames, w, cleanup := serverFacingFakeInitiator(t, seed)
 	defer cleanup()
 
 	payload := []byte{9} // unknown rekey subtype
-	raw, err := craftControlFrame(opRekey, payload, seed)
+	raw, err := craftControlFrame(opRekey, payload, epoch0Root(t, c2))
 	if err != nil {
 		t.Fatal(err)
 	}

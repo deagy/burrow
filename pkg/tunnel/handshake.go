@@ -177,7 +177,9 @@ func (c *Conn) handshakeClientV2(key []byte) error {
 // server's reply carries a fresh liveness nonce; the client requires it to be
 // non-zero, different from its own nonce, and bound into mac2V3, so a reply
 // copied off the wire (the whole-session replay the v2 docs called a missing
-// control) fails the gate instead of looking alive.
+// control) fails the gate instead of looking alive. On success the session's
+// data keys are re-derived bound to the two nonces this exchange just proved
+// fresh (bindDataKeysV3), so the exchange buys more than liveness.
 func (c *Conn) handshakeClientV3(key []byte) error {
 	if _, err := c.rw.Write([]byte{handshakeVersionV3}); err != nil {
 		return err
@@ -222,7 +224,14 @@ func (c *Conn) handshakeClientV3(key []byte) error {
 		serverName == c.cipherName &&
 		!isZeroNonce(serverNonce) && !bytes.Equal(serverNonce, nonce) &&
 		hmac.Equal(mac2[:], hmacSHA256(key, mac2InputV3(mac1, serverName, serverNonce)))
-	return c.clientFinalize(key, mac1, mac2[:], serverName, clientOK)
+	if err := c.clientFinalize(key, mac1, mac2[:], serverName, clientOK); err != nil {
+		return err
+	}
+	// Confirmation succeeded: both nonces are this session's fresh values, so
+	// swap the data cipher to the nonce-bound keys (owner ruling 2026-12-06).
+	// Still under the handshake's direction locks, before any frame has been
+	// sealed or opened, so the swap is invisible on the wire.
+	return c.bindDataKeysV3(nonce, serverNonce)
 }
 
 // clientFinalize runs the authenticated status/final/ack chain shared by both
@@ -309,7 +318,8 @@ func (c *Conn) handshakeServerV2(key []byte, name string) error {
 // handshakeServerV3 runs the current server key-confirmation flow for a hello
 // already identified as v3. It mirrors handshakeServerV2 with the two v3
 // changes: the reply repeats the version byte and carries a fresh liveness
-// nonce bound into mac2V3.
+// nonce bound into mac2V3. On success it re-keys the data cipher to the same
+// nonce-bound keys the client derived (bindDataKeysV3).
 func (c *Conn) handshakeServerV3(key []byte) error {
 	name, err := readName(c.rw)
 	if err != nil {
@@ -345,7 +355,13 @@ func (c *Conn) handshakeServerV3(key []byte) error {
 	if err := c.rw.Flush(); err != nil {
 		return err
 	}
-	return c.serverFinalize(key, name, nonce[:], mac1[:], mac2)
+	if err := c.serverFinalize(key, name, nonce[:], mac1[:], mac2); err != nil {
+		return err
+	}
+	// Confirmation succeeded under these exact nonces: swap the data cipher to
+	// the nonce-bound keys, mirroring the client's own swap (owner ruling
+	// 2026-12-06). Same ownership argument as handshakeClientV3.
+	return c.bindDataKeysV3(nonce[:], serverNonce)
 }
 
 // serverFinalize runs the server half shared by both versions: read the

@@ -31,11 +31,12 @@ func rawReplyPayload(epoch uint32) []byte {
 
 // rawReplyFrame seals a REPLY payload the same way the real send path seals
 // frames: client-role cipher, opRekey, 9-byte header, and a seq AAD at the
-// given implicit position.
-func rawReplyFrame(t *testing.T, seed []byte, epoch uint32, seq uint64) []byte {
+// given implicit position. root is the session's epoch-0 data root
+// (epoch0Root): for a v3 session the frames ride the handshake-bound keys.
+func rawReplyFrame(t *testing.T, root []byte, epoch uint32, seq uint64) []byte {
 	t.Helper()
 	p := NewPolicy()
-	cipher, err := p.MakeFor("aesgcm", seed, true)
+	cipher, err := p.MakeFor("aesgcm", root, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -77,17 +78,18 @@ func TestRekeyReplyEpochMismatch(t *testing.T) {
 			}
 			var captured []byte
 			go func() {
-				if err := rawHandshakeInitiator(r, seed); err != nil {
+				root, err := rawHandshakeInitiator(r, seed)
+				if err != nil {
 					return
 				}
 				// Exchange 1: good. The real Conn commits epoch 1. The fake
 				// may fail to open the exchange-1 CONFIRM — sealed under the
 				// new key, which the fake's seed-based cipher cannot open —
 				// but the real Conn's side is unaffected, so carry on.
-				_ = serveFakeInitiator(r, seed, fakeOpts{captureNewSeed: &captured})
+				_ = serveFakeInitiator(r, root, fakeOpts{captureNewSeed: &captured})
 				// Exchange 2: same fake, now speaking the epoch-1 seed — it
 				// carries the mismatched REPLY epoch.
-				_ = serveFakeInitiator(r, seed, fakeOpts{
+				_ = serveFakeInitiator(r, root, fakeOpts{
 					setReplyEpoch: true,
 					replyEpoch:    tc.replyEpoch,
 					derivedSeed:   captured,
@@ -166,13 +168,14 @@ func TestRekeyDuplicateReply(t *testing.T) {
 		t.Fatal(err)
 	}
 	go func() {
-		if err := rawHandshakeInitiator(r, seed); err != nil {
+		root, err := rawHandshakeInitiator(r, seed)
+		if err != nil {
 			return
 		}
 		// One well-formed REPLY (epoch 0), a re-sealed copy of the same frame
 		// at the next sequence position, with no read of the CONFIRM in
 		// between: the second frame is dispatched against a live claim.
-		_ = serveFakeInitiator(r, seed, fakeOpts{duplicateReply: true})
+		_ = serveFakeInitiator(r, root, fakeOpts{duplicateReply: true})
 	}()
 	if err := c1.Handshake(); err != nil {
 		t.Fatalf("server handshake: %v", err)
@@ -220,11 +223,12 @@ func TestRekeyReplyOutsideAwaitConfirm(t *testing.T) {
 	c2, frames, w, cleanup := serverFacingFakeInitiator(t, seed)
 	defer cleanup()
 	recvBefore := c2.recvCipher
+	root := epoch0Root(t, c2)
 
 	go func() {
 		// The raw pipe is the rekey INITIATOR's plumbing: send a well-formed
 		// INIT at epoch 0. The real Conn enters AwaitConfirm mid-exchange.
-		initFrame, _, _, err := craftRekeyInit(0, seed)
+		initFrame, _, _, err := craftRekeyInit(0, root)
 		if err != nil {
 			return
 		}
@@ -233,7 +237,7 @@ func TestRekeyReplyOutsideAwaitConfirm(t *testing.T) {
 		}
 		// The reader is now dispatching the INIT and parked on the next frame;
 		// deliver the rogue REPLY at position 1 (after the INIT frame).
-		if _, err := w.Write(rawReplyFrame(t, seed, 0, 1)); err != nil {
+		if _, err := w.Write(rawReplyFrame(t, root, 0, 1)); err != nil {
 			return
 		}
 		// Drain whatever the session sends; the kill closes the transport.
@@ -265,12 +269,13 @@ func TestRekeyReplyWithNoPendingExchange(t *testing.T) {
 	c1, frames, l, cleanup := serverFacingFakeInitiator(t, seed)
 	defer cleanup()
 	recvBefore := c1.recvCipher
+	root := epoch0Root(t, c1)
 
 	go func() {
 		defer func() { _ = l.Close() }()
 		// The raw pipe is the tunnel-handshake initiator: no rekey INIT goes
 		// out; only a rogue REPLY frame travels the wire.
-		if _, err := l.Write(rawReplyFrame(t, seed, 0, 0)); err != nil {
+		if _, err := l.Write(rawReplyFrame(t, root, 0, 0)); err != nil {
 			return
 		}
 		_, _ = io.Copy(io.Discard, l)
