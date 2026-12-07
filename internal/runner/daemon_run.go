@@ -297,6 +297,20 @@ const reasonStdioSingle = "stdio-single-session"
 // handlerAuth runs one v2 session on a raw connection. The raw connection is
 // tracked before auth so a drain can force-close a connection blocked in the
 // exchange; after auth the tracked closer is replaced by the session Conn.
+//
+// What follows is the session's phase ladder: each phase is a named method on
+// this receiver, in the order the phases have always run — admission and
+// reservation (acquireAdmission), the authenticated exchange with its LegacyV2
+// witness (establishAuthSession), the tunnel Conn and its transport bounds
+// (newSessionConn), the packet plane's reserve-before-decide open
+// (openPacketSession), registry admission with the evidence record
+// (admitAndRecordSession), activation (activatePacketSession), publishing the
+// session active (publishActiveSession), and the serve handoff that owns the
+// close line (servePacketSession / serveStdioSession). Only the eviction-hook
+// registration between the exchange and the Conn stays inline here: its
+// defers — the session-context cancel and the hook untrack — must be
+// registered at this scope, and the untrack is pinned to run after every
+// close line the serve handoff writes.
 func (r *DaemonRunner) HandlerAuth(nc net.Conn) error {
 	if !r.begin() {
 		_ = nc.Close()
@@ -308,45 +322,20 @@ func (r *DaemonRunner) HandlerAuth(nc net.Conn) error {
 	// shake and auth exchange included, as the close-line contract defines it.
 	started := time.Now()
 
-	id := newDaemonSessionID()
-	remote := ""
-	if ra := nc.RemoteAddr(); ra != nil {
-		remote = ra.String()
-	}
-	// Pre-auth admission gate: take a handshake slot BEFORE any keygen
-	// (auth.ServerEstablish below). If the budget is full, refuse now — log the
-	// counted overloaded= line, close, and return without spending a keygen.
-	// The slot is released the moment the session is admitted to the registry
-	// (maxClients then bounds it); every early return path releases via the
-	// deferred call.
-	releaseHandshake, ok, pending, reason := r.Admission.acquireMeasured(remote)
+	// Admission phase: the session id, the pre-auth handshake slot, and the
+	// stdio tenancy gate. A refusal closes its own socket and logs its own
+	// reason inside the phase; the handler retires without spending a keygen.
+	// The handshake slot is released by the deferred call on every early path,
+	// and early by admitAndRecordSession once the registry bounds the session.
+	id, remote, releaseHandshake, releaseStdio, ok := r.acquireAdmission(nc)
+	defer releaseHandshake()
 	if !ok {
-		_ = nc.Close()
-		r.logOverloaded(id, remote, pending, r.Admission.Limit(), reason)
 		return nil
 	}
-	defer releaseHandshake()
-	// Stdio single-session gate (per the 2026-12 review ruling on stdio
-	// tenancy): with --stdio-multi unset, a
-	// second concurrent stdio session is refused with a stated reason
-	// BEFORE the keygen/handshake below, so a flooding second client costs
-	// no keygen and no session slot. Track is deliberately NOT taken — a
-	// refused connection retires as a plain closed socket. Packet sessions
-	// never reach the gate.
-	if r.PacketSrv == nil && !r.StdioMulti {
-		if !r.acquireStdioSession() {
-			_ = nc.Close()
-			r.logRefusal(id, remote, reasonStdioSingle)
-			return nil
-		}
-		defer r.releaseStdioSession()
+	if releaseStdio != nil {
+		defer releaseStdio()
 	}
-	r.track(id, nc)
 
-	plane := ""
-	if r.PacketSrv != nil {
-		plane = "packet"
-	}
 	// One key-ring snapshot for this session's whole life: the auth exchange
 	// and the tun_ip/tun6_ip lookups in openPacketSession below read the same
 	// generation, so a reload landing mid-session cannot split the session
@@ -358,32 +347,9 @@ func (r *DaemonRunner) HandlerAuth(nc net.Conn) error {
 	// window, by design).
 	hw := &helloConn{Conn: nc, window: time.Now().Add(helloWindow), authTimeout: r.AuthTimeout}
 	defer hw.clear()
-	sess, err := auth.ServerEstablish(r.Ctx, hw, auth.ServerConfig{
-		KeyRing:              ring,
-		Timeout:              0, // the deadlines are the helloConn's concern
-		Plane:                plane,
-		ServerPrivateKeySeed: r.ServerKeySeed,
-		AllowLegacyV2:        r.LegacyV2,
-	})
+	sess, legacyHandshake, err := r.establishAuthSession(hw, ring, id, remote)
 	if err != nil {
-		r.untrack(id)
-		if hw.timedOut {
-			// The hello window expired: a client that sent nothing (or
-			// nothing valid) inside the window. Refused with its reason.
-			r.logRefusal(id, remote, reasonHelloDeadline)
-			return err
-		}
-		r.Logf("session=%s remote=%s policy=%s state=rejected err=%v\n", id, remote, r.Policy, err)
 		return err
-	}
-	// Migration witness: only the LegacyV2 switch can admit an auth session
-	// at version 2, and that session must confirm its keys under the same
-	// pre-v3 handshake. One named line per legacy session lets the operator
-	// count the remaining v2 clients and close the switch when it stops
-	// printing. Captured before auth.Zeroize below.
-	legacyHandshake := sess.Version == 2
-	if legacyHandshake {
-		r.Logf("session=%s remote=%s policy=%s handshake=legacy-v2 client=%s\n", id, remote, r.Policy, sess.ClientID)
 	}
 
 	// The eviction hook registers NOW, at auth
@@ -424,31 +390,8 @@ func (r *DaemonRunner) HandlerAuth(nc net.Conn) error {
 	// ordinary close path writes the state=evicted line naming the reason.
 	r.RecheckRingAfterRegister(id, sess.ClientID, authKey)
 
-	c, err := tunnel.NewConnWithPolicy(nc, tunnel.NewPolicy(), r.Policy, sess.Seed, false)
-	// Copy the seed into the cipher before zeroizing the auth session.
-	auth.Zeroize(sess)
+	c, err := r.newSessionConn(nc, sess, id, remote, legacyHandshake)
 	if err != nil {
-		r.untrack(id)
-		r.Logf("session=%s remote=%s policy=%s state=rejected err=%v\n", id, remote, r.Policy, err)
-		return err
-	}
-	// A version-2 auth session confirms its keys with the matching pre-v3
-	// tunnel handshake; a version-3 session never sees this knob, so the
-	// transport can never downgrade a v3-authenticated session.
-	if legacyHandshake {
-		c.SetLegacyV2Handshake(true)
-	}
-
-	maxMTU := tunnel.MaxFrame - c.Overhead()
-	if r.PacketSrv != nil {
-		maxMTU -= 2 // the packet codec's 2-byte length prefix
-	}
-	if r.Mtu > maxMTU {
-		err := fmt.Errorf("burrow: --mtu %d exceeds %d for policy %q (MaxFrame %d - overhead %d)",
-			r.Mtu, maxMTU, r.Policy, tunnel.MaxFrame, c.Overhead())
-		err = errors.Join(err, c.Close()) // a failed close is logged, not dropped
-		r.untrack(id)
-		r.Logf("session=%s remote=%s policy=%s state=rejected err=%v\n", id, remote, r.Policy, err)
 		return err
 	}
 
@@ -470,6 +413,180 @@ func (r *DaemonRunner) HandlerAuth(nc net.Conn) error {
 		}
 	}
 
+	if err := r.admitAndRecordSession(id, remote, sess, c, ss, releaseHandshake); err != nil {
+		return err
+	}
+
+	// Every admission decision has passed — capacity holds
+	// the registry slot, the address claim survived, the evidence is
+	// written — so the session Activates NOW, as the last step before it is
+	// published active. Before this point the session could not have
+	// forwarded a single packet; activation failure (the plane closed under
+	// it) is disposed of exactly like the admission failures above.
+	if ss != nil {
+		if err := r.activatePacketSession(ss, stream, c, id, remote, sess, authKey); err != nil {
+			return err
+		}
+	}
+
+	r.publishActiveSession(id, remote, sess, c, ss)
+
+	// The lifecycle monitor runs for v2 daemon sessions only, and only when a
+	// policy is configured. It owns the session-scoped context: an eviction
+	// cancels it and closes the Conn, and the close line carries the eviction
+	// state. It joins at session end like the other per-session goroutines;
+	// a plain v1 session never starts one. The eviction hook already registered
+	// at auth success and its untrack defer was registered there, still after
+	// every close line below.
+	var mon *sessionMonitor
+	if r.Lf != nil && (r.Lf.RekeyMax > 0 || r.Lf.IdleTimeout > 0) {
+		mon = startSessionMonitor(sctx, cancelSession, r.Logf, c, id, sess.ClientID, r.Lf)
+	}
+
+	if ss != nil {
+		return r.servePacketSession(ss, stream, ew, c, mon, sctx, sess, id, started)
+	}
+	return r.serveStdioSession(c, binder, sctx, mon, sess, id, started)
+}
+
+// acquireAdmission is the handler's admission phase: the session identity and
+// the two gates that refuse a connection before any keygen is spent. It
+// reports ok=false after closing and logging the refusal — the counted
+// overloaded= line for a full handshake budget, the stated reason for a second
+// concurrent stdio session — and the caller retires nil.
+//
+// On success it returns the session id, the peer string, and the two releases
+// the caller defers for the handler's whole life: releaseHandshake is the
+// pre-auth handshake slot (released early once the registry admits the
+// session, idempotent with the deferred call), and releaseStdio, when non-nil,
+// is the stdio tenancy claim. The raw connection is tracked here, before auth,
+// so a drain can force-close a connection blocked in the exchange.
+func (r *DaemonRunner) acquireAdmission(nc net.Conn) (id, remote string, releaseHandshake func(), releaseStdio func(), ok bool) {
+	id = newDaemonSessionID()
+	if ra := nc.RemoteAddr(); ra != nil {
+		remote = ra.String()
+	}
+	// Pre-auth admission gate: take a handshake slot BEFORE any keygen
+	// (auth.ServerEstablish below). If the budget is full, refuse now — log the
+	// counted overloaded= line, close, and return without spending a keygen.
+	// The slot is released the moment the session is admitted to the registry
+	// (maxClients then bounds it); every early return path releases via the
+	// deferred call.
+	releaseHandshake, ok, pending, reason := r.Admission.acquireMeasured(remote)
+	if !ok {
+		_ = nc.Close()
+		r.logOverloaded(id, remote, pending, r.Admission.Limit(), reason)
+		// No slot was taken, so there is nothing for the caller to release.
+		return id, remote, func() {}, nil, false
+	}
+	// Stdio single-session gate (per the 2026-12 review ruling on stdio
+	// tenancy): with --stdio-multi unset, a
+	// second concurrent stdio session is refused with a stated reason
+	// BEFORE the keygen/handshake below, so a flooding second client costs
+	// no keygen and no session slot. Track is deliberately NOT taken — a
+	// refused connection retires as a plain closed socket. Packet sessions
+	// never reach the gate.
+	if r.PacketSrv == nil && !r.StdioMulti {
+		if !r.acquireStdioSession() {
+			_ = nc.Close()
+			r.logRefusal(id, remote, reasonStdioSingle)
+			return id, remote, releaseHandshake, nil, false
+		}
+		releaseStdio = r.releaseStdioSession
+	}
+	r.track(id, nc)
+	return id, remote, releaseHandshake, releaseStdio, true
+}
+
+// establishAuthSession is the authenticated exchange: the ML-KEM server side of
+// the v2 session over the hello-windowed connection, reading the session's
+// key-ring snapshot. A failure is reported and logged here — the hello-deadline
+// refusal when the window expired before a complete hello, the rejected line
+// for every other exchange failure — and the caller retires the same error.
+//
+// The bool it returns reports the LegacyV2 migration witness: an auth session
+// admitted at version 2 can only have come from the LegacyV2 switch, and it
+// must confirm its keys under the matching pre-v3 handshake. The flag is
+// captured before auth.Zeroize runs in newSessionConn.
+func (r *DaemonRunner) establishAuthSession(hw *helloConn, ring *auth.KeyRing, id, remote string) (*auth.Session, bool, error) {
+	plane := ""
+	if r.PacketSrv != nil {
+		plane = "packet"
+	}
+	sess, err := auth.ServerEstablish(r.Ctx, hw, auth.ServerConfig{
+		KeyRing:              ring,
+		Timeout:              0, // the deadlines are the helloConn's concern
+		Plane:                plane,
+		ServerPrivateKeySeed: r.ServerKeySeed,
+		AllowLegacyV2:        r.LegacyV2,
+	})
+	if err != nil {
+		r.untrack(id)
+		if hw.timedOut {
+			// The hello window expired: a client that sent nothing (or
+			// nothing valid) inside the window. Refused with its reason.
+			r.logRefusal(id, remote, reasonHelloDeadline)
+			return nil, false, err
+		}
+		r.Logf("session=%s remote=%s policy=%s state=rejected err=%v\n", id, remote, r.Policy, err)
+		return nil, false, err
+	}
+	// Migration witness: only the LegacyV2 switch can admit an auth session
+	// at version 2, and that session must confirm its keys under the same
+	// pre-v3 handshake. One named line per legacy session lets the operator
+	// count the remaining v2 clients and close the switch when it stops
+	// printing. Captured before auth.Zeroize below.
+	legacyHandshake := sess.Version == 2
+	if legacyHandshake {
+		r.Logf("session=%s remote=%s policy=%s handshake=legacy-v2 client=%s\n", id, remote, r.Policy, sess.ClientID)
+	}
+	return sess, legacyHandshake, nil
+}
+
+// newSessionConn is the tunnel transport of an authenticated session: the Conn
+// built from the session seed, the legacy-handshake knob for a witnessed v2
+// session, and the MTU bound the transport's actual overhead imposes. The auth
+// session is zeroized as soon as the seed is in the cipher. A failure closes
+// the transport and logs the rejected line here; the caller retires the error.
+func (r *DaemonRunner) newSessionConn(nc net.Conn, sess *auth.Session, id, remote string, legacyHandshake bool) (*tunnel.Conn, error) {
+	c, err := tunnel.NewConnWithPolicy(nc, tunnel.NewPolicy(), r.Policy, sess.Seed, false)
+	// Copy the seed into the cipher before zeroizing the auth session.
+	auth.Zeroize(sess)
+	if err != nil {
+		r.untrack(id)
+		r.Logf("session=%s remote=%s policy=%s state=rejected err=%v\n", id, remote, r.Policy, err)
+		return nil, err
+	}
+	// A version-2 auth session confirms its keys with the matching pre-v3
+	// tunnel handshake; a version-3 session never sees this knob, so the
+	// transport can never downgrade a v3-authenticated session.
+	if legacyHandshake {
+		c.SetLegacyV2Handshake(true)
+	}
+
+	maxMTU := tunnel.MaxFrame - c.Overhead()
+	if r.PacketSrv != nil {
+		maxMTU -= 2 // the packet codec's 2-byte length prefix
+	}
+	if r.Mtu > maxMTU {
+		err := fmt.Errorf("burrow: --mtu %d exceeds %d for policy %q (MaxFrame %d - overhead %d)",
+			r.Mtu, maxMTU, r.Policy, tunnel.MaxFrame, c.Overhead())
+		err = errors.Join(err, c.Close()) // a failed close is logged, not dropped
+		r.untrack(id)
+		r.Logf("session=%s remote=%s policy=%s state=rejected err=%v\n", id, remote, r.Policy, err)
+		return nil, err
+	}
+	return c, nil
+}
+
+// admitAndRecordSession is the authoritative admission decision and its
+// provenance record: the registry slot the reservation was holding, the
+// hand-over that frees the pre-auth handshake slot, and the session evidence
+// line. Every refusal is disposed of here — the reservation given back, the
+// address claim released, the transport closed RAW so a client holding its
+// assignment record sees a truncation and retries — and the caller retires the
+// error. It returns nil once the session is admitted and recorded.
+func (r *DaemonRunner) admitAndRecordSession(id, remote string, sess *auth.Session, c *tunnel.Conn, ss *packet.ServerSession, releaseHandshake func()) error {
 	session := &daemon.Session{
 		ID:         id,
 		RemoteAddr: remote,
@@ -539,37 +656,30 @@ func (r *DaemonRunner) HandlerAuth(nc net.Conn) error {
 			id, sess.ClientID, r.Policy, sess.ServerKeyFingerprint, err)
 		return err
 	}
+	return nil
+}
 
-	// Every admission decision has passed — capacity holds
-	// the registry slot, the address claim survived, the evidence is
-	// written — so the session Activates NOW, as the last step before it is
-	// published active. Before this point the session could not have
-	// forwarded a single packet; activation failure (the plane closed under
-	// it) is disposed of exactly like the admission failures above.
-	if ss != nil {
-		// The last revocation decision lands here — after
-		// admission, before the plane starts. A key-ring reload that removed
-		// or rotated this client between the auth-time re-check and now would
-		// otherwise hand a revoked client a live session. The re-check
-		// records the reason and releases the transport; the session is given
-		// up without ever forwarding a packet, with the same evicted line a
-		// pre-admission eviction writes.
-		r.RecheckRingAfterRegister(id, sess.ClientID, authKey)
-		if reason := r.evictReason(id); reason != "" {
-			// An assignment-change eviction closes raw: the client is still
-			// authorized and must see a truncation and reconnect at the new
-			// address, not an authenticated EOF it would exit 0 on. Removal and
-			// rotation keep the authenticated EOF.
-			if reason == evictCloseReasonAssignment {
-				aerr := errors.Join(errors.New("burrow: evicted before activation"), c.CloseTransport())
-				r.Registry.Remove(id)
-				ss.Release()
-				r.untrack(id)
-				r.Logf("session=%s client=%s remote=%s plane=packets state=evicted err=%s reason=%s\n",
-					id, sess.ClientID, remote, flatErr(aerr), reason)
-				return aerr
-			}
-			aerr := errors.Join(errors.New("burrow: evicted before activation"), c.Close()) // a failed close is logged, not dropped
+// activatePacketSession is the packet plane's last gate and its start: the
+// final revocation re-check (after admission, before the plane runs) and the
+// Activate that begins the pumps. A session given up here never forwarded a
+// packet, and is disposed of with the same close lines an admitted session's
+// eviction or stop writes; the caller retires the error.
+func (r *DaemonRunner) activatePacketSession(ss *packet.ServerSession, stream *packet.Stream, c *tunnel.Conn, id, remote string, sess *auth.Session, authKey []byte) error {
+	// The last revocation decision lands here — after
+	// admission, before the plane starts. A key-ring reload that removed
+	// or rotated this client between the auth-time re-check and now would
+	// otherwise hand a revoked client a live session. The re-check
+	// records the reason and releases the transport; the session is given
+	// up without ever forwarding a packet, with the same evicted line a
+	// pre-admission eviction writes.
+	r.RecheckRingAfterRegister(id, sess.ClientID, authKey)
+	if reason := r.evictReason(id); reason != "" {
+		// An assignment-change eviction closes raw: the client is still
+		// authorized and must see a truncation and reconnect at the new
+		// address, not an authenticated EOF it would exit 0 on. Removal and
+		// rotation keep the authenticated EOF.
+		if reason == evictCloseReasonAssignment {
+			aerr := errors.Join(errors.New("burrow: evicted before activation"), c.CloseTransport())
 			r.Registry.Remove(id)
 			ss.Release()
 			r.untrack(id)
@@ -577,21 +687,35 @@ func (r *DaemonRunner) HandlerAuth(nc net.Conn) error {
 				id, sess.ClientID, remote, flatErr(aerr), reason)
 			return aerr
 		}
-		if aerr := ss.Activate(stream); aerr != nil {
-			r.Registry.Remove(id)
-			ss.Release()
-			// Raw close, as for the evidence failure above: an Activate
-			// failure (the plane closed under the session) is transient and
-			// post-record, so the client must see a truncation and retry
-			// rather than an authenticated EOF it would exit 0 on.
-			aerr = errors.Join(aerr, c.CloseTransport()) // a failed close is logged, not dropped
-			r.untrack(id)
-			r.Logf("session=%s client=%s policy=%s auth=mlkem-1024 fingerprint=%s state=stopped err=%v\n",
-				id, sess.ClientID, r.Policy, sess.ServerKeyFingerprint, aerr)
-			return aerr
-		}
+		aerr := errors.Join(errors.New("burrow: evicted before activation"), c.Close()) // a failed close is logged, not dropped
+		r.Registry.Remove(id)
+		ss.Release()
+		r.untrack(id)
+		r.Logf("session=%s client=%s remote=%s plane=packets state=evicted err=%s reason=%s\n",
+			id, sess.ClientID, remote, flatErr(aerr), reason)
+		return aerr
 	}
+	if aerr := ss.Activate(stream); aerr != nil {
+		r.Registry.Remove(id)
+		ss.Release()
+		// Raw close, as for the evidence failure above: an Activate
+		// failure (the plane closed under the session) is transient and
+		// post-record, so the client must see a truncation and retry
+		// rather than an authenticated EOF it would exit 0 on.
+		aerr = errors.Join(aerr, c.CloseTransport()) // a failed close is logged, not dropped
+		r.untrack(id)
+		r.Logf("session=%s client=%s policy=%s auth=mlkem-1024 fingerprint=%s state=stopped err=%v\n",
+			id, sess.ClientID, r.Policy, sess.ServerKeyFingerprint, aerr)
+		return aerr
+	}
+	return nil
+}
 
+// publishActiveSession hands the admitted session over to the operator-visible
+// surface: the tracked raw connection becomes the session Conn, the eviction
+// hook learns how to release the address claims, the status tracker pairs the
+// id with its plane and live counters, and the active line is written.
+func (r *DaemonRunner) publishActiveSession(id, remote string, sess *auth.Session, c *tunnel.Conn, ss *packet.ServerSession) {
 	// The tracked raw connection is now owned by the session Conn.
 	r.track(id, c)
 	// Wire the eviction hook's claim-release seam the instant the packet
@@ -620,95 +744,97 @@ func (r *DaemonRunner) HandlerAuth(nc net.Conn) error {
 	}
 	r.Logf("session=%s client=%s remote=%s policy=%s auth=mlkem-1024 fingerprint=%s state=active\n",
 		id, sess.ClientID, remote, r.Policy, sess.ServerKeyFingerprint)
+}
 
-	// The lifecycle monitor runs for v2 daemon sessions only, and only when a
-	// policy is configured. It owns the session-scoped context: an eviction
-	// cancels it and closes the Conn, and the close line carries the eviction
-	// state. It joins at session end like the other per-session goroutines;
-	// a plain v1 session never starts one. The eviction hook already registered
-	// at auth success and its untrack defer was
-	// registered there, still after every close line below.
-	var mon *sessionMonitor
-	if r.Lf != nil && (r.Lf.RekeyMax > 0 || r.Lf.IdleTimeout > 0) {
-		mon = startSessionMonitor(sctx, cancelSession, r.Logf, c, id, sess.ClientID, r.Lf)
-	}
-
-	if ss != nil {
-		// Step 8: block until the stream ends, the packet session dies with
-		// its own reason (a dead stream closes ss.Done), ctx is cancelled,
-		// drain force-closes the Conn, or the monitor evicts the session; then
-		// detach and log the counters.
+// servePacketSession is the packet plane's serve handoff: it blocks until the
+// stream ends, the session dies with its own reason, the context is cancelled,
+// the drain force-closes the Conn, or the monitor evicts the session; then it
+// retires the session and writes the close line with the final counters. It
+// always returns nil: the close line is the per-session contract, so the serve
+// loop must not double-report the end as a raw session failure.
+func (r *DaemonRunner) servePacketSession(ss *packet.ServerSession, stream *packet.Stream, ew *endRW, c *tunnel.Conn, mon *sessionMonitor, sctx context.Context, sess *auth.Session, id string, started time.Time) error {
+	// Step 8: block until the stream ends, the packet session dies with
+	// its own reason (a dead stream closes ss.Done), ctx is cancelled,
+	// drain force-closes the Conn, or the monitor evicts the session; then
+	// detach and log the counters.
+	select {
+	case <-ew.done:
+		// The raw read ending and the session recording why it ended are the
+		// same event observed at two layers, and this handler can win the
+		// race. Detach ends the session, and an end recorded without a cause
+		// is a CLEAN end — so a stream that died mid-frame would reach its
+		// close line as an unremarkable stop. The decoded session owns the
+		// end reason, so the raw end does not get to close the book first:
+		// wait for the pump to record the truth. The wait is bounded because
+		// a pump parked routing one last packet (a device write that will not
+		// return) must not hold the session open past its own end.
 		select {
-		case <-ew.done:
-			// The raw read ending and the session recording why it ended are the
-			// same event observed at two layers, and this handler can win the
-			// race. Detach ends the session, and an end recorded without a cause
-			// is a CLEAN end — so a stream that died mid-frame would reach its
-			// close line as an unremarkable stop. The decoded session owns the
-			// end reason, so the raw end does not get to close the book first:
-			// wait for the pump to record the truth. The wait is bounded because
-			// a pump parked routing one last packet (a device write that will not
-			// return) must not hold the session open past its own end.
-			select {
-			case <-ss.Done():
-			case <-time.After(endReasonGrace):
-			}
 		case <-ss.Done():
-		case <-sctx.Done():
+		case <-time.After(endReasonGrace):
 		}
-		state := "stopped"
-		if mon != nil {
-			// The monitor may be parked in a blocking rekey-ask (a
-			// control write on a backpressured peer that observes no context),
-			// which would deadlock this join. stop() interrupts the transport
-			// first ONLY when the monitor is actually parked, then joins.
-			mon.stopWithInterrupt(c.CloseTransport)
-			if s := mon.stopReason(); s != "" {
-				state = s
-			}
-		}
-		// A key-ring eviction overrides the close state (the
-		// operator's removal is the truthful reason when both fire in the
-		// same window) and appends its reason at line end; a session that was
-		// evicted keeps this line byte-identical (the append idiom).
-		evict := r.evictReason(id)
-		if evict != "" {
-			state = evictCloseState
-		}
-		// An assignment-change eviction's contract is the raw-close class on
-		// BOTH retire paths: the client must observe truncation and redial at
-		// its new address, never a clean EOF it would exit 0 on. The inline
-		// hook cancel wakes THIS handler while the dispatched force-close is
-		// still queued, so under load the handler used to win and its
-		// authenticated Close reached the wire first — the client exited 0
-		// and never redialed. Interrupting the transport here (idempotent
-		// against the dispatcher's) retires the EOF for this reason on every
-		// path; Close then reports the remembered first close error as usual.
-		if evict == evictCloseReasonAssignment {
-			_ = c.CloseTransport()
-		}
-		ss.Detach()
-		// The session-end Close reports the FIRST close-path error,
-		// including one remembered from an earlier eviction or drain Close,
-		// so a close failure can no longer vanish; it appends at line end.
-		cerr := c.Close()
-		// The completion point. Detach revoked routing and stopped
-		// the pumps; the Close above is what unblocks a read pump parked on
-		// the stream. Wait joins both pumps, behind which the send queue was
-		// retired — every accepted push has reached its one final
-		// disposition (sent or dropped) — so the snapshot below is the final
-		// one and the close line cannot omit a late disposition.
-		ss.Wait()
-		st := ss.Stats()
-		r.UntrackSession(id)
-		r.untrack(id)
-		r.Registry.Remove(id)
-		r.Logf("session=%s client=%s plane=packets sent=%d recv=%d dropped=%d state=%s rekeys=%d duration=%ds%s%s%s%s%s\n",
-			id, sess.ClientID, st.Sent, st.Recv, st.Dropped, state, c.KeyEpoch(), int64(time.Since(started).Seconds()), truncatedField(ew.ReadErr()), closeErrField(cerr), streamErrField(ss.Err()), spoofedField(st.Spoofed), evictField(evict))
-		return nil
+	case <-ss.Done():
+	case <-sctx.Done():
 	}
+	state := "stopped"
+	if mon != nil {
+		// The monitor may be parked in a blocking rekey-ask (a
+		// control write on a backpressured peer that observes no context),
+		// which would deadlock this join. stop() interrupts the transport
+		// first ONLY when the monitor is actually parked, then joins.
+		mon.stopWithInterrupt(c.CloseTransport)
+		if s := mon.stopReason(); s != "" {
+			state = s
+		}
+	}
+	// A key-ring eviction overrides the close state (the
+	// operator's removal is the truthful reason when both fire in the
+	// same window) and appends its reason at line end; a session that was
+	// evicted keeps this line byte-identical (the append idiom).
+	evict := r.evictReason(id)
+	if evict != "" {
+		state = evictCloseState
+	}
+	// An assignment-change eviction's contract is the raw-close class on
+	// BOTH retire paths: the client must observe truncation and redial at
+	// its new address, never a clean EOF it would exit 0 on. The inline
+	// hook cancel wakes THIS handler while the dispatched force-close is
+	// still queued, so under load the handler used to win and its
+	// authenticated Close reached the wire first — the client exited 0
+	// and never redialed. Interrupting the transport here (idempotent
+	// against the dispatcher's) retires the EOF for this reason on every
+	// path; Close then reports the remembered first close error as usual.
+	if evict == evictCloseReasonAssignment {
+		_ = c.CloseTransport()
+	}
+	ss.Detach()
+	// The session-end Close reports the FIRST close-path error,
+	// including one remembered from an earlier eviction or drain Close,
+	// so a close failure can no longer vanish; it appends at line end.
+	cerr := c.Close()
+	// The completion point. Detach revoked routing and stopped
+	// the pumps; the Close above is what unblocks a read pump parked on
+	// the stream. Wait joins both pumps, behind which the send queue was
+	// retired — every accepted push has reached its one final
+	// disposition (sent or dropped) — so the snapshot below is the final
+	// one and the close line cannot omit a late disposition.
+	ss.Wait()
+	st := ss.Stats()
+	r.UntrackSession(id)
+	r.untrack(id)
+	r.Registry.Remove(id)
+	r.Logf("session=%s client=%s plane=packets sent=%d recv=%d dropped=%d state=%s rekeys=%d duration=%ds%s%s%s%s%s\n",
+		id, sess.ClientID, st.Sent, st.Recv, st.Dropped, state, c.KeyEpoch(), int64(time.Since(started).Seconds()), truncatedField(ew.ReadErr()), closeErrField(cerr), streamErrField(ss.Err()), spoofedField(st.Spoofed), evictField(evict))
+	// The pinned close line is the one per-session contract on both planes;
+	// the handler has already reported the end, so the serve loop must not
+	// double-report it as a raw session failure.
+	return nil
+}
 
-	err = r.runSession(c, binder, sctx, id)
+// serveStdioSession is the stdio plane's serve handoff: run the session, join
+// the lifecycle monitor, and write the close line. It always returns nil for
+// the same reason servePacketSession does.
+func (r *DaemonRunner) serveStdioSession(c *tunnel.Conn, binder []byte, sctx context.Context, mon *sessionMonitor, sess *auth.Session, id string, started time.Time) error {
+	err := r.runSession(c, binder, sctx, id)
 	state := "stopped"
 	if mon != nil {
 		// Same bounded join as the packet path — a monitor parked in a
