@@ -147,155 +147,84 @@ func dialAuthSession(loop *runner.ReconnectLoop, relay *runner.StdioRelay, packe
 	// this path's process context is cancelled only by SIGINT/SIGTERM.
 	defer func() { out.Signal = ctx.Err() != nil }()
 
-	out.Stage = runner.StageDial
-	var nc net.Conn
-	if len(pool) > 0 {
-		// Bound the pool attempt only; the session itself keeps the caller's
-		// context, so --dial-timeout cannot tear down the tunnel mid-stream.
-		dctx := ctx
-		var cancel context.CancelFunc
-		if dialTimeout > 0 {
-			dctx, cancel = context.WithTimeout(ctx, dialTimeout)
-			defer cancel()
-		}
-		var err error
-		nc, err = tunnel.DialRawPoolContext(dctx, "tcp", pool, dialTimeout)
-		if err != nil {
-			out.Err = err
-			return out
-		}
-	} else {
-		var err error
-		switch netName {
-		case "tcp", "unix":
-			nc, err = tunnel.DialRawContext(ctx, netName, addr, dialTimeout)
-		default:
-			out.Stage = runner.StageLocal
-			out.Err = fmt.Errorf("burrow: --net %q (want tcp or unix)", netName)
-			return out
-		}
-		if err != nil {
-			out.Err = err
-			return out
-		}
-	}
-
-	out.Stage = runner.StageAuth
-	// Bind cancellation to the raw socket for the FULL auth exchange.
-	// Before this, the cancellation-close was installed only after the tunnel
-	// handshake started, so a stalled or silent server left auth.ClientEstablish
-	// in its synchronous reads bounded only by --auth-timeout (which 0 disables),
-	// and SIGINT could not end the process until the exchange timed out on its
-	// own. stopAuthCancel retires the watcher the moment the exchange ends, so
-	// the session's own deadline management below is never overwritten by a
-	// late cancellation.
-	stopAuthCancel := runner.InterruptOnContext(ctx, nc)
-	sess, err := auth.ClientEstablish(ctx, nc, auth.ClientConfig{
-		ClientID:        clientID,
-		PrivateKeySeed:  identitySeed,
-		Timeout:         authTimeout,
-		Mode:            map[bool]string{true: "packet", false: ""}[packetMode],
-		ServerPublicKey: serverPublicKey,
-	})
-	stopAuthCancel()
-	if err != nil {
-		_ = nc.Close()
-		out.Err = fmt.Errorf("auth: %w", err)
+	// --net is validated before anything dials, exactly as the inline switch
+	// refused it: a local refusal, zero bytes on the wire.
+	if len(pool) == 0 && netName != "tcp" && netName != "unix" {
+		out.Stage = runner.StageLocal
+		out.Err = fmt.Errorf("burrow: --net %q (want tcp or unix)", netName)
 		return out
 	}
-	// One session line, exactly, on every v2 client path: the proof was
-	// verified before the tunnel handshake. The fingerprint is identity; no raw
-	// key or seed is ever logged.
-	iface.ClientIdentityLog(stderr, sess)
 
-	// The session's identity is now this process's pin as well. A later attempt
-	// that presents a different server is refused here, before the tunnel
-	// handshake, as a local (terminal) end: the operator's config did not
-	// change between attempts, so a new identity means the endpoint is not the
-	// machine the first session talked to, and reconnecting onto it would send
-	// the client's whole traffic to a stranger.
-	if seenFingerprint != nil {
-		if *seenFingerprint != "" && sess.ServerIdentityFingerprint != *seenFingerprint {
-			first := *seenFingerprint
-			_ = nc.Close()
-			out.Stage = runner.StageLocal
-			out.Err = fmt.Errorf("burrow: server identity changed between sessions: first session saw %s, this attempt presented %s",
-				first, sess.ServerIdentityFingerprint)
-			return out
-		}
-		*seenFingerprint = sess.ServerIdentityFingerprint
-	}
-
-	out.Stage = runner.StageDial
-	c, err := tunnel.NewConnWithPolicy(nc, tunnel.NewPolicy(), policy, sess.Seed, true)
-	auth.Zeroize(sess)
-	if err != nil {
-		_ = nc.Close()
-		out.Err = err
+	// Dial, auth, identity log, cross-session pin, tunnel handshake, and the
+	// rekey binder are the shared establish sequence (iface.EstablishClientSession),
+	// consumed here with the flag path's shape: the auth-cancel binding and the
+	// cross-session fingerprint pin are flag-path-only (the asymmetry is
+	// intentional — the up path pins per-attempt through [Server].ServerKey, so
+	// a changed identity fails auth outright there and needs no in-process pin).
+	c, stopCancel, sessClientID, ok := iface.EstablishClientSession(iface.EstablishSpec{
+		Ctx: ctx,
+		Dial: func(dctx context.Context) (net.Conn, error) {
+			if len(pool) > 0 {
+				// Bound the pool attempt only; the session itself keeps the caller's
+				// context, so --dial-timeout cannot tear down the tunnel mid-stream.
+				pctx := dctx
+				var cancel context.CancelFunc
+				if dialTimeout > 0 {
+					pctx, cancel = context.WithTimeout(dctx, dialTimeout)
+					defer cancel()
+				}
+				return tunnel.DialRawPoolContext(pctx, "tcp", pool, dialTimeout)
+			}
+			return tunnel.DialRawContext(dctx, netName, addr, dialTimeout)
+		},
+		// Bind cancellation to the raw socket for the FULL auth exchange:
+		// a stalled or silent server must not leave auth.ClientEstablish in
+		// its synchronous reads bounded only by --auth-timeout (which 0
+		// disables), and SIGINT must be able to end the process.
+		InterruptAuth:   true,
+		ClientID:        clientID,
+		IdentitySeed:    identitySeed,
+		ServerPublicKey: serverPublicKey,
+		AuthTimeout:     authTimeout,
+		Mode:            map[bool]string{true: "packet", false: ""}[packetMode],
+		Policy:          policy,
+		Net:             netName,
+		Addr:            addr,
+		Pool:            pool,
+		ReadTimeout:     readTimeout,
+		WriteTimeout:    writeTimeout,
+		ValidateConn: func(c *tunnel.Conn) error {
+			maxMTU := tunnel.MaxFrame - c.Overhead()
+			if packetMode {
+				maxMTU -= 2 // the packet codec's 2-byte length prefix
+			}
+			if mtu > maxMTU {
+				return fmt.Errorf("burrow: --mtu %d exceeds %d for policy %q (MaxFrame %d - overhead %d)",
+					mtu, maxMTU, policy, tunnel.MaxFrame, c.Overhead())
+			}
+			return nil
+		},
+		// The identity the FIRST session verifies is this process's pin for
+		// every later attempt; see dialAuth for why it is TOFU for
+		// --insecure-unpinned.
+		SeenFingerprint:     seenFingerprint,
+		SignalHandshakeLine: "dial: stopped by signal; last session error: ",
+		Stderr:              stderr,
+	}, &out)
+	if !ok {
 		return out
 	}
 	// The session's own close, in the same position the pre-reconnect
 	// function-level defer held: after the pumps and the end classification,
-	// once per session.
+	// once per session. The cancellation watcher is deferred after it, so it
+	// retires first at session end, exactly as the inline defers ordered them.
 	defer iface.CloseLogged(c, stderr)
-	c.SetReadTimeout(readTimeout)
-	c.SetWriteTimeout(writeTimeout)
-
-	maxMTU := tunnel.MaxFrame - c.Overhead()
-	if packetMode {
-		maxMTU -= 2 // the packet codec's 2-byte length prefix
-	}
-	if mtu > maxMTU {
-		out.Stage = runner.StageLocal
-		out.Err = fmt.Errorf("burrow: --mtu %d exceeds %d for policy %q (MaxFrame %d - overhead %d)",
-			mtu, maxMTU, policy, tunnel.MaxFrame, c.Overhead())
-		return out
-	}
-
-	// Start the cancellation path before Handshake so a signal can force-close
-	// the transport and unblock a stuck handshake. stop is deferred alongside
-	// the session's own teardown: the watcher then lives exactly as long as the
-	// session that owns the transport, instead of parking on a process context
-	// that a reconnect loop never cancels until the process itself ends.
-	stopCancel := runner.CloseTransportOnContext(ctx, c)
 	defer stopCancel()
 
-	if len(pool) > 0 {
-		selected := ""
-		if ra := c.RemoteAddr(); ra != nil {
-			selected = ra.String()
-		}
-		_, _ = fmt.Fprintf(stderr, "dialing pool %s [tcp] selected %s policy=%s auth=mlkem-1024 client=%s\n",
-			strings.Join(pool, ","), selected, policy, clientID)
-	} else {
-		_, _ = fmt.Fprintf(stderr, "dialing %s [%s] policy=%s auth=mlkem-1024 client=%s\n", addr, netName, policy, clientID)
-	}
-	if err := c.Handshake(); err != nil {
-		// A signal racing a handshake failure is a clean local close: the
-		// process must exit 0 and the socket the signal tore down must not
-		// surface as a session error. The cause is named on stderr instead,
-		// exactly as the engine's signal row prints it, so an operator with
-		// the engine off still sees what was in flight.
-		if ctx.Err() != nil {
-			_, _ = fmt.Fprintf(stderr, "dial: stopped by signal; last session error: %s\n", err)
-			return out
-		}
-		out.Err = fmt.Errorf("handshake: %w", err)
-		return out
-	}
-	c.SetSeed(nil)
-
-	// The client composes the same rekey binder as the daemon from the auth
-	// session fields, and sets it before any user traffic. The client
-	// lifecycle goroutine (pings, timer/ask/frame rekeys, dead timeout) then
-	// owns every tunnel control call for this session. A policy-driven death
-	// cancels the session context and closes the Conn, releasing a forwarder
-	// that is blocked on a still-open local stdin.
-	if err := c.SetRekeyBinder(runner.ComposeRekeyBinder(sess.ServerKeyFingerprint, sess.ClientID, sess.Mode)); err != nil {
-		out.Stage = runner.StageLocal
-		out.Err = fmt.Errorf("rekey binder: %w", err)
-		return out
-	}
+	// The client lifecycle goroutine (pings, timer/ask/frame rekeys, dead
+	// timeout) now owns every tunnel control call for this session. A
+	// policy-driven death cancels the session context and closes the Conn,
+	// releasing a forwarder that is blocked on a still-open local stdin.
 	// The server writes the network-info record as its first downlink frame.
 	// Read it before the lifecycle monitor and the packet forwarder start so
 	// the packet stream sees only framed packets. A decode error ends the dial.
@@ -304,9 +233,10 @@ func dialAuthSession(loop *runner.ReconnectLoop, relay *runner.StdioRelay, packe
 	var rec runner.NetinfoRecord
 	if packetMode {
 		out.Stage = runner.StageRecord
-		rec, err = runner.DecodeNetinfo(c)
-		if err != nil {
-			out.Err = err
+		var rerr error
+		rec, rerr = runner.DecodeNetinfo(c)
+		if rerr != nil {
+			out.Err = rerr
 			return out
 		}
 		_, _ = fmt.Fprint(stderr, iface.FormatNetinfoLine(clientID, rec))
@@ -315,7 +245,7 @@ func dialAuthSession(loop *runner.ReconnectLoop, relay *runner.StdioRelay, packe
 	defer cancelSession()
 	lc := &runner.ClientLifecycle{}
 	if lf != nil {
-		lc = runner.StartClientLifecycle(sctx, cancelSession, c, lf, sess.ClientID, stderr)
+		lc = runner.StartClientLifecycle(sctx, cancelSession, c, lf, sessClientID, stderr)
 	}
 	defer lc.Stop()
 
@@ -324,7 +254,7 @@ func dialAuthSession(loop *runner.ReconnectLoop, relay *runner.StdioRelay, packe
 		// plane is about to run: that is what the pinned ok line reports.
 		loop.Active(rec)
 		out.Stage = runner.StageSession
-		out.Err = runPacketClient(sctx, c, mtu, tf, stderr, sess.ClientID, lc)
+		out.Err = runPacketClient(sctx, c, mtu, tf, stderr, sessClientID, lc)
 		out.Reason = lc.Reason()
 		// A --down-cmd that failed while the session itself ended clean is a
 		// local teardown fault, not something a redial can repair: it is
@@ -398,7 +328,7 @@ func dialAuthSession(loop *runner.ReconnectLoop, relay *runner.StdioRelay, packe
 	// The reason rides as a thunk so runner.Completion reads it after its wait
 	// wakes — a lifecycle failure recorded while the peer had already
 	// half-closed must still decide the exit, not just the log line.
-	out.Err = runner.Completion(sctx, forwardDone, &forwardErr, copyErr, sess.ClientID, lc.Reason, stderr)
+	out.Err = runner.Completion(sctx, forwardDone, &forwardErr, copyErr, sessClientID, lc.Reason, stderr)
 	out.Reason = lc.Reason()
 	return out
 }

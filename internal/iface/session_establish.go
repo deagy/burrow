@@ -1,0 +1,231 @@
+package iface
+
+// session_establish.go holds the client-session establish sequence the two v2
+// client paths share: the flag-path dial (cmd/burrow/dial.go) and the conf-path
+// up client (upclient.go) both dial the raw socket, run the auth exchange,
+// write the one server-identity line, build the tunnel Conn, write the dial
+// line, run the tunnel handshake, and install the rekey binder — in this order,
+// with byte-identical operator-visible lines. Extracting the sequence once
+// means a session-lifecycle fix (auth logging, handshake teardown, binder
+// wiring) lands once instead of twice. It lives here rather than in
+// internal/runner because runner is imported by this package (the identity and
+// close-logging helpers live here too), and cmd/burrow already imports iface —
+// the seam adds no new import anywhere.
+//
+// What stays per-path on purpose: the dial mechanism itself (the conf path
+// dials through the gap guard's last-known-good rewrite and takes the conf's
+// dial-timeout default; the flag path honours --net), the auth-cancel binding
+// (flag path only), the cross-session fingerprint pin (flag path only — see
+// EstablishSpec.SeenFingerprint), the --mtu budget validation (flag path only,
+// via ValidateConn), the handshake-signal notice (flag path only), and every
+// stage after establish (record handling, netconf, pumps, close
+// classification).
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"net"
+	"strings"
+	"time"
+
+	"github.com/deagy/burrow/internal/runner"
+	"github.com/deagy/burrow/pkg/auth"
+	"github.com/deagy/burrow/pkg/tunnel"
+)
+
+// EstablishSpec configures one client-session establish sequence.
+type EstablishSpec struct {
+	// Ctx is the session's process context (cancelled only by SIGINT/SIGTERM).
+	Ctx context.Context
+	// Dial opens the raw control socket. Pool attempts bound themselves (the
+	// session itself keeps Ctx, so a dial timeout cannot tear down the tunnel
+	// mid-stream); the returned conn is owned by the establish sequence from
+	// here on and is closed on every failure path.
+	Dial func(ctx context.Context) (net.Conn, error)
+	// InterruptAuth binds Ctx cancellation to the raw socket for the FULL auth
+	// exchange (the flag path's behavior; before it existed, a stalled or
+	// silent server left ClientEstablish in its synchronous reads bounded only
+	// by AuthTimeout, which 0 disables, and SIGINT could not end the process
+	// until the exchange timed out on its own). The watcher is retired the
+	// moment the exchange ends, so the session's own deadline management is
+	// never overwritten by a late cancellation. The conf path does not set it.
+	InterruptAuth bool
+	ClientID      string
+	IdentitySeed  []byte
+	// ServerPublicKey is the pinned server key (nil for the flag path's
+	// --insecure-unpinned opt-out; the conf path always pins).
+	ServerPublicKey []byte
+	AuthTimeout     time.Duration
+	// Mode is the auth plane: "packet" or "" for stdio.
+	Mode   string
+	Policy string
+	// Net and Addr fill the non-pool dial line; Pool fills the pool dial line.
+	// The dial line prints the configured endpoint, not the dial address the
+	// conf path actually used (the gap guard's rewrite is not an operator-
+	// visible dial-line change).
+	Net          string
+	Addr         string
+	Pool         []string
+	ReadTimeout  time.Duration
+	WriteTimeout time.Duration
+	// ValidateConn runs against the fresh Conn after the timeouts are set and
+	// before the dial line prints and the handshake starts, so a refusal never
+	// prints a dial line and never completes a handshake. A failure ends the
+	// session as a local (terminal) stage. The flag path uses it for the
+	// --mtu budget; nil means nothing to validate.
+	ValidateConn func(c *tunnel.Conn) error
+	// SeenFingerprint is the flag path's cross-session pin: the identity the
+	// FIRST session verifies is the pin for every later attempt of the process,
+	// and an attempt presenting a different server ends the client instead of
+	// tunnelling onto a different machine. It is the trust-on-first-use rule
+	// for --insecure-unpinned, where the process otherwise has nothing tying
+	// attempt N+1 to attempt 1.
+	//
+	// The conf path passes nil, and the asymmetry is INTENTIONAL (owner
+	// ruling): every conf-path attempt already pins and verifies through the
+	// required [Server].ServerKey, so a changed identity fails auth outright
+	// there and no in-process pin is needed. Do not "symmetrise" this by
+	// passing a non-nil pointer from the up path.
+	SeenFingerprint *string
+	// SignalHandshakeLine, when non-empty, is the prefix of the stderr line
+	// naming the last session error when a signal races the tunnel handshake
+	// (the flag path's "dial: stopped by signal; last session error: "). The
+	// end is a clean local close either way; the conf path prints nothing.
+	SignalHandshakeLine string
+	Stderr              io.Writer
+}
+
+// EstablishClientSession runs the shared establish sequence and records the
+// session's end into out (stage plus error) when it fails. ok=false means the
+// caller returns its outcome immediately: out.Err names the failure, or out.Err
+// is nil for the signal-stopped handshake (a clean local close). ok=true hands
+// back the established Conn plus its cancellation watcher and the identity the
+// server echoed; the caller owns closing the Conn and calling stopCancel.
+// Every log line, error string, and close ordering is what the two call sites
+// produced inline before this seam existed.
+func EstablishClientSession(spec EstablishSpec, out *runner.SessionOutcome) (c *tunnel.Conn, stopCancel func(), clientID string, ok bool) {
+	out.Stage = runner.StageDial
+	nc, err := spec.Dial(spec.Ctx)
+	if err != nil {
+		out.Err = err
+		return nil, nil, "", false
+	}
+
+	out.Stage = runner.StageAuth
+	var stopAuthCancel func()
+	if spec.InterruptAuth {
+		stopAuthCancel = runner.InterruptOnContext(spec.Ctx, nc)
+	}
+	sess, err := auth.ClientEstablish(spec.Ctx, nc, auth.ClientConfig{
+		ClientID:        spec.ClientID,
+		PrivateKeySeed:  spec.IdentitySeed,
+		Timeout:         spec.AuthTimeout,
+		Mode:            spec.Mode,
+		ServerPublicKey: spec.ServerPublicKey,
+	})
+	if stopAuthCancel != nil {
+		stopAuthCancel()
+	}
+	if err != nil {
+		_ = nc.Close()
+		out.Err = fmt.Errorf("auth: %w", err)
+		return nil, nil, "", false
+	}
+	// One session line, exactly, on every v2 client path: the proof was
+	// verified before the tunnel handshake. The fingerprint is identity; no raw
+	// key or seed is ever logged.
+	ClientIdentityLog(spec.Stderr, sess)
+
+	// The session's identity is now this process's pin as well (flag path
+	// only). A later attempt that presents a different server is refused here,
+	// before the tunnel handshake, as a local (terminal) end: the operator's
+	// config did not change between attempts, so a new identity means the
+	// endpoint is not the machine the first session talked to, and reconnecting
+	// onto it would send the client's whole traffic to a stranger.
+	if spec.SeenFingerprint != nil {
+		if *spec.SeenFingerprint != "" && sess.ServerIdentityFingerprint != *spec.SeenFingerprint {
+			first := *spec.SeenFingerprint
+			_ = nc.Close()
+			out.Stage = runner.StageLocal
+			out.Err = fmt.Errorf("burrow: server identity changed between sessions: first session saw %s, this attempt presented %s",
+				first, sess.ServerIdentityFingerprint)
+			return nil, nil, "", false
+		}
+		*spec.SeenFingerprint = sess.ServerIdentityFingerprint
+	}
+
+	out.Stage = runner.StageDial
+	c, err = tunnel.NewConnWithPolicy(nc, tunnel.NewPolicy(), spec.Policy, sess.Seed, true)
+	auth.Zeroize(sess)
+	if err != nil {
+		_ = nc.Close()
+		out.Err = err
+		return nil, nil, "", false
+	}
+	clientID = sess.ClientID
+	c.SetReadTimeout(spec.ReadTimeout)
+	c.SetWriteTimeout(spec.WriteTimeout)
+
+	if spec.ValidateConn != nil {
+		if verr := spec.ValidateConn(c); verr != nil {
+			// The watcher below is not installed yet: the close is the only
+			// teardown this early refusal needs, exactly as the inline code
+			// deferred only the session close at this point.
+			CloseLogged(c, spec.Stderr)
+			out.Stage = runner.StageLocal
+			out.Err = verr
+			return nil, nil, "", false
+		}
+	}
+
+	// Start the cancellation path before Handshake so a signal can force-close
+	// the transport and unblock a stuck handshake. The stop is owned by the
+	// caller's session teardown: the watcher must live exactly as long as the
+	// session that owns the transport, instead of parking on a process context
+	// that a reconnect loop never cancels until the process itself ends.
+	stopCancel = runner.CloseTransportOnContext(spec.Ctx, c)
+
+	if len(spec.Pool) > 0 {
+		selected := ""
+		if ra := c.RemoteAddr(); ra != nil {
+			selected = ra.String()
+		}
+		_, _ = fmt.Fprintf(spec.Stderr, "dialing pool %s [tcp] selected %s policy=%s auth=mlkem-1024 client=%s\n",
+			strings.Join(spec.Pool, ","), selected, spec.Policy, spec.ClientID)
+	} else {
+		_, _ = fmt.Fprintf(spec.Stderr, "dialing %s [%s] policy=%s auth=mlkem-1024 client=%s\n",
+			spec.Addr, spec.Net, spec.Policy, spec.ClientID)
+	}
+	if herr := c.Handshake(); herr != nil {
+		// A signal racing a handshake failure is a clean local close: the
+		// process must exit 0 and the socket the signal tore down must not
+		// surface as a session error. The flag path names the cause on stderr
+		// instead, exactly as the engine's signal row prints it, so an
+		// operator with the engine off still sees what was in flight.
+		if spec.Ctx.Err() != nil {
+			if spec.SignalHandshakeLine != "" {
+				_, _ = fmt.Fprintf(spec.Stderr, "%s%s\n", spec.SignalHandshakeLine, herr)
+			}
+			stopCancel()
+			CloseLogged(c, spec.Stderr)
+			return nil, nil, "", false // out.Err stays nil: clean local close
+		}
+		stopCancel()
+		CloseLogged(c, spec.Stderr)
+		out.Err = fmt.Errorf("handshake: %w", herr)
+		return nil, nil, "", false
+	}
+	c.SetSeed(nil)
+
+	// The client composes the same rekey binder as the daemon from the auth
+	// session fields, and sets it before any user traffic.
+	if berr := c.SetRekeyBinder(runner.ComposeRekeyBinder(sess.ServerKeyFingerprint, sess.ClientID, sess.Mode)); berr != nil {
+		stopCancel()
+		CloseLogged(c, spec.Stderr)
+		out.Stage = runner.StageLocal
+		out.Err = fmt.Errorf("rekey binder: %w", berr)
+		return nil, nil, "", false
+	}
+	return c, stopCancel, clientID, true
+}

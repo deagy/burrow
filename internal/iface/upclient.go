@@ -1,8 +1,9 @@
 package iface
 
 // upclient.go holds the client side of the up flow: the UpClient entry point,
-// the reconnecting client session loop, and the endpoint dial helpers the
-// session drives.
+// the reconnecting client session loop (one session per loop attempt, driven
+// phase by phase through upSession), and the endpoint dial helpers the session
+// drives.
 
 import (
 	"context"
@@ -154,6 +155,83 @@ func UpClient(ctx context.Context, cc *conf.Client, stdout, stderr io.Writer,
 	}
 }
 
+// upSession carries one conf-path client session across its phase functions.
+// upClientSession drives every phase in order — auth-timeout coercion, dial +
+// auth + handshake (through the shared establish seam, session_establish.go),
+// the network-info record, the device plan, the device open and apply, the up
+// hook, and the packet pump — and defers s.teardown once the device exists.
+// Fields fill phase by phase; out accumulates the session end exactly the way
+// the single inline function recorded it, so the trigger table reads the same
+// outcome. The decomposition moves code along the phase comments the inline
+// body already carried; no line, command, exit classification, or defer order
+// changed.
+type upSession struct {
+	loop          *runner.ReconnectLoop
+	ctx           context.Context
+	cc            *conf.Client
+	ep            *conf.Endpoint
+	pool          []string
+	identitySeed  []byte
+	serverKey     []byte
+	run           NetconfRunner
+	openDev       func(string) (runner.TunDevice, error)
+	resolveEgress egressResolver
+	gap           *gapGuard
+	dryRun        bool
+	stdout        io.Writer
+	stderr        io.Writer
+
+	// out is the session end the reconnect trigger table reads. The outer
+	// deferred copy in upClientSession reads it back last, after teardown has
+	// had its say, mirroring the named return the inline body carried.
+	out runner.SessionOutcome
+
+	// Teardown state, filled by the device phase and read by s.teardown at
+	// session end: the opened device, its real name, the LIFO undo stack,
+	// whether the up/setup phase completed (the down hook's gate), and the
+	// pump's lifecycle plus its session cancel.
+	dev           runner.TunDevice
+	name          string
+	undoWalk      *undoStack
+	setupDone     bool
+	lc            *runner.ClientLifecycle
+	cancelSession context.CancelFunc
+}
+
+// upPlan is the resolved device plan the plan phase hands the device phase:
+// the validated record fields, the route sets, the endpoint-guard inputs, the
+// probed egress routes, and the apply/undo command list.
+type upPlan struct {
+	// name is the conf's device name: the plan is built and the dry-run
+	// summary printed with it; the live path re-reads the opened device's
+	// name for teardown (the inline name variable).
+	name      string
+	assigned  netip.Addr
+	mtu       int
+	routes    []netip.Prefix
+	routeStrs []string
+	// routes6 is the session's v6 route set (nil when the record carries no
+	// v6 assignment), mirrored into the retained gap coverage.
+	routes6 []netip.Prefix
+	// endpointIP/guard4/ep6/needsGuard are the endpoint-guard inputs: the
+	// address the session socket carries, the v4 pin's address, the endpoint's
+	// v6 family when it has one, and whether a route would carry the endpoint
+	// into the tunnel.
+	endpointIP string
+	guard4     string
+	ep6        netip.Addr
+	needsGuard bool
+	// needsDefault/needsDefault6 record an emitted default in each family
+	// (the split-half routes and the selection probe).
+	needsDefault  bool
+	needsDefault6 bool
+	// egress/egress6 are the pre-session egress routes probed before the
+	// device opened, one per family, feeding the endpoint pins' via/dev.
+	egress  EgressRoute
+	egress6 EgressRoute
+	cmds    []netcmd
+}
+
 // upClientSession runs exactly one conf-path client session — dial, auth,
 // tunnel handshake, network-info record, device plan, lifecycle, packet
 // plane — and reports how it ended in the terms the reconnect trigger table
@@ -167,9 +245,20 @@ func upClientSession(loop *runner.ReconnectLoop, ctx context.Context, cc *conf.C
 	pool []string, identitySeed, serverPublicKey []byte, run NetconfRunner,
 	openDev func(string) (runner.TunDevice, error), resolveEgress egressResolver,
 	gap *gapGuard, dryRun bool, stdout, stderr io.Writer) (out runner.SessionOutcome) {
+	s := &upSession{
+		loop: loop, ctx: ctx, cc: cc, ep: ep, pool: pool,
+		identitySeed: identitySeed, serverKey: serverPublicKey,
+		run: run, openDev: openDev, resolveEgress: resolveEgress,
+		gap: gap, dryRun: dryRun, stdout: stdout, stderr: stderr,
+	}
 	// An operator signal outranks every other end observation:
-	// this path's process context is cancelled only by SIGINT/SIGTERM.
-	defer func() { out.Signal = ctx.Err() != nil }()
+	// this path's process context is cancelled only by SIGINT/SIGTERM. The
+	// session end is read back from s.out last — after the deferred teardown
+	// has amended it — exactly where the inline named return was set.
+	defer func() {
+		out = s.out
+		out.Signal = ctx.Err() != nil
+	}()
 
 	// The conf format carries no auth-timeout key, so an unset (zero) value
 	// takes the flag default rather than "disabled", matching the flags. The
@@ -177,126 +266,245 @@ func upClientSession(loop *runner.ReconnectLoop, ctx context.Context, cc *conf.C
 	// so later session attempts stop re-deriving it. It is done before the
 	// dial: the notice must land regardless of whether the session gets to
 	// the handshake.
-	authTimeout := cc.Shared.AuthTimeout
-	if authTimeout == 0 && !cc.Shared.AuthTimeoutSet {
-		_, _ = fmt.Fprintln(stderr, "up: auth-timeout unset; defaulting to 10s (the flag path treats --auth-timeout 0 as disabled)")
-		authTimeout = upAuthTimeout
-		cc.Shared.AuthTimeout = upAuthTimeout
-	}
+	authTimeout := s.coerceAuthTimeout()
 
-	// Step 2: dial and run the v2 handshake with plane=packet. The session
-	// keeps the caller's context; only a pool attempt is bounded by the dial
-	// timeout, exactly like the flag path. The conf's endpoint string is
-	// replaced by the last-known-good address while the gap coverage is
-	// retained: during the gap the retained deny swallows the resolver's own
-	// query, and these are the one addresses the guard's exceptions keep
-	// reachable.
-	out.Stage = runner.StageDial
-	if line := gap.dialCompanion(ep.Addr, pool); line != "" {
-		_, _ = fmt.Fprintln(stderr, line)
-	}
-	nc, err := dialUpConn(ctx, cc.Shared.Net, gap.dialAddr(ep.Addr), cc.Shared.DialTimeout, gap.dialPoolAddr(pool))
-	if err != nil {
-		out.Err = err
+	// Step 2: dial and run the v2 handshake with plane=packet through the
+	// shared establish seam (dial, auth, identity log, tunnel handshake, rekey
+	// binder — session_establish.go). The conf path passes no SeenFingerprint:
+	// it pins and verifies every attempt through the required
+	// [Server].ServerKey, so the flag path's cross-session pin has nothing
+	// extra to enforce here (the asymmetry is intentional).
+	c, stopCancel, ok := s.establish(authTimeout)
+	if !ok {
 		return out
 	}
-	out.Stage = runner.StageAuth
-	sess, err := auth.ClientEstablish(ctx, nc, auth.ClientConfig{
-		ClientID:        cc.Auth.ClientID,
-		PrivateKeySeed:  identitySeed,
-		Timeout:         authTimeout,
-		Mode:            "packet",
-		ServerPublicKey: serverPublicKey,
-	})
-	if err != nil {
-		_ = nc.Close()
-		out.Err = fmt.Errorf("auth: %w", err)
-		return out
-	}
-	// The conf path always pins, so this reports verified; the same exact line
-	// form is shared with the flag path (one line per session, fingerprint only).
-	ClientIdentityLog(stderr, sess)
-	out.Stage = runner.StageDial
-	c, err := tunnel.NewConnWithPolicy(nc, tunnel.NewPolicy(), cc.Shared.Policy, sess.Seed, true)
-	auth.Zeroize(sess)
-	if err != nil {
-		_ = nc.Close()
-		out.Err = err
-		return out
-	}
-	// The session's own close, in the position the pre-reconnect function-level
-	// defer held: after the pumps and classification, once per session.
-	defer CloseLogged(c, stderr)
-	c.SetReadTimeout(cc.Shared.ReadTimeout)
-	c.SetWriteTimeout(cc.Shared.WriteTimeout)
-
-	// Start the cancellation path before Handshake so a signal can
-	// force-close the transport and unblock a stuck handshake. stop is deferred
-	// with this session's own teardown so the watcher ends with the session:
-	// a reconnect loop's process context is not cancelled between attempts, so
-	// a watcher that only watches ctx leaks one goroutine per attempt.
-	stopCancel := runner.CloseTransportOnContext(ctx, c)
-	defer stopCancel()
-
-	if len(pool) > 0 {
-		selected := ""
-		if ra := c.RemoteAddr(); ra != nil {
-			selected = ra.String()
-		}
-		_, _ = fmt.Fprintf(stderr, "dialing pool %s [tcp] selected %s policy=%s auth=mlkem-1024 client=%s\n",
-			strings.Join(pool, ","), selected, cc.Shared.Policy, cc.Auth.ClientID)
-	} else {
-		_, _ = fmt.Fprintf(stderr, "dialing %s [%s] policy=%s auth=mlkem-1024 client=%s\n",
-			ep.Addr, cc.Shared.Net, cc.Shared.Policy, cc.Auth.ClientID)
-	}
-	if err := c.Handshake(); err != nil {
-		if ctx.Err() != nil {
-			return out // a signal during the handshake is a clean local close
-		}
-		out.Err = fmt.Errorf("handshake: %w", err)
-		return out
-	}
-	c.SetSeed(nil)
-	if err := c.SetRekeyBinder(runner.ComposeRekeyBinder(sess.ServerKeyFingerprint, sess.ClientID, sess.Mode)); err != nil {
-		out.Stage = runner.StageLocal
-		out.Err = fmt.Errorf("rekey binder: %w", err)
-		return out
-	}
+	defer CloseLogged(c, stderr) // the session's own close: after pumps and classification, once per session
+	defer stopCancel()           // the cancellation watcher ends with the session that owns the transport
 
 	// Step 3: read and validate the network-info record, then resolve the
 	// device configuration from it. Reconnect: every session configures itself
 	// from the record its own server just wrote.
-	out.Stage = runner.StageRecord
+	rec, ok := s.readRecord(c)
+	if !ok {
+		return out
+	}
+	p, ok := s.buildPlan(c, rec)
+	if !ok {
+		return out
+	}
+	if dryRun {
+		s.dryRunPreview(rec, p)
+		return out // clean: dry-run ends 0 with its pinned lines unchanged
+	}
+
+	// Step 5: open the device, then register the per-session LIFO teardown
+	// (step 9) before anything can fail: DownCmd first, then the undo walk
+	// (route del per added route in reverse, addr del), then ip link set
+	// down last, then device close. Teardown errors are logged by the
+	// runner and the hook logger and never fatal. The DownCmd hook runs only
+	// when the UpCmd phase was reached and succeeded, matching the
+	// single-session semantics. Reconnect: this teardown is also the
+	// rollback — the dead
+	// session's undo walk completes here, before the loop's next dial, and
+	// the next session reopens the device and reconfigures it from its own
+	// fresh record.
+	dev, err := OpenDevice(ctx, openDev, cc.Tun.Name, gap != nil)
+	if err != nil {
+		s.out.Err = err
+		return out
+	}
+	s.dev = dev
+	s.name = dev.Name()
+	// setupDone records that the up/setup phase was reached AND completed:
+	// the plan applied and, when configured, --up-cmd succeeded. --down-cmd
+	// is the counterpart of that phase and runs only after it:
+	// a setup that failed partway (say the first ip command) never reached
+	// the phase, and running the down hook for it tore down state the
+	// operator's script had never brought up.
+	s.undoWalk = NewUndoStack(run)
+	// The endpoint pin is a route on the physical egress: if an uplink change
+	// (or an external down) flushes it before teardown, ESRCH on its delete is
+	// the achieved state, not a failure. Only the physical-egress pin is
+	// exempt — live-TUN addr/route ops and link ops still count.
+	if p.needsGuard {
+		s.undoWalk.SetPhysicalEgress(p.egress.Dev)
+	}
+	// The endpoint pin's next hop is dropped by the policy table's local/
+	// connected shape: install the same pin inside the table that served the
+	// lookup, so the endpoint resolution — and the next redial — goes
+	// through it. A failure degrades to the on-link pin and the warning.
+	if p.needsGuard && p.egress.Table != "" && p.egress.Table != "main" {
+		_ = installPolicyTablePin(run, s.undoWalk, p.guard4, p.egress, stderr)
+	}
+	// The v6 mirror of the v4 fix (H2): a policy-table v6 egress resolves the
+	// endpoint on-link without the in-table pin, and the on-link /128 then
+	// falls into the tunnel's own default — self-consumption black-hole with
+	// a clean exit=0. Install the pin inside the owning table with the gateway
+	// when the lookup came from one, else warn. The main-table v6 path keeps
+	// today's exact commands.
+	installV6EndpointPolicyTablePin(run, s.undoWalk, p.ep6.String(), p.egress6, stderr)
+	// The teardown defers registered here run before the outcome read-back
+	// above and after the session close and cancellation watcher registered
+	// earlier — the same LIFO order the inline defers held.
+	defer s.teardown()
+
+	if err := applyPlan(run, s.undoWalk, p.cmds); err != nil {
+		s.out.Err = err
+		return out
+	}
+
+	// The halves beat a pre-existing default on prefix length in theory; the
+	// probe confirms it in fact. A lost selection is a half-applied tunnel
+	// that silently carries nothing, so it aborts the session through the same
+	// deferred teardown — nothing is left applied, and the run ends non-zero.
+	if p.needsDefault || p.needsDefault6 {
+		if verr := VerifyDefaultSelection(ctx, resolveEgress, s.name, p.needsDefault, p.needsDefault6); verr != nil {
+			s.out.Err = verr
+			return out
+		}
+	}
+
+	// Retained deny coverage widens to what THIS session actually routed (the
+	// fallback prefixes a conf without AllowedIPs derives from the record) and
+	// re-pins the address this session's socket carries, so the gap after this
+	// session is covered even when conf-level coverage was empty or the DNS
+	// endpoint resolved elsewhere.
+	if gap != nil {
+		if gerr := gap.ensureSession(ctx, p.routes, p.routes6, p.endpointIP); gerr != nil {
+			// A mid-session widen failure is a degradation, not a death:
+			// one named warning, the session continues, and the next attempt
+			// retries the widen (coverage is monotonic).
+			_, _ = fmt.Fprintf(stderr, "up: gap coverage: session widen: %v\n", gerr)
+		}
+	}
+
+	// Step 7: the UpCmd hook after the device state is applied and before
+	// traffic; a failure unwinds through the deferred teardown.
+	if cc.Tun.UpCmd != "" {
+		if err := runner.RunHook(stderr, "up", cc.Tun.UpCmd, s.name); err != nil {
+			s.out.Err = err
+			return out
+		}
+	}
+	s.setupDone = true
+
+	// Step 8: the client lifecycle and the packet forwarder, to
+	// session end. The lifecycle's recorded reason classifies the exit:
+	// a rekey failure or liveness timeout ends non-zero naming the reason,
+	// truncation ends non-zero with state=truncated, and a clean end — or a
+	// user cancel whose transport teardown races the forwarder — ends 0.
+	s.runPump(c, rec, p.mtu)
+	return out
+}
+
+// coerceAuthTimeout is the auth-timeout coercion phase (it runs before the
+// dial so the notice lands whatever the session does): the conf format carries
+// no auth-timeout key, so an unset (zero) value takes the flag default rather
+// than "disabled", matching the flags. The rewrite is logged once and the
+// coerced value replaces the conf field, so later session attempts stop
+// re-deriving it.
+func (s *upSession) coerceAuthTimeout() time.Duration {
+	authTimeout := s.cc.Shared.AuthTimeout
+	if authTimeout == 0 && !s.cc.Shared.AuthTimeoutSet {
+		_, _ = fmt.Fprintln(s.stderr, "up: auth-timeout unset; defaulting to 10s (the flag path treats --auth-timeout 0 as disabled)")
+		authTimeout = upAuthTimeout
+		s.cc.Shared.AuthTimeout = upAuthTimeout
+	}
+	return authTimeout
+}
+
+// dial is the dial phase: the session keeps the caller's context; only a pool
+// attempt is bounded by the dial timeout, exactly like the flag path. The
+// conf's endpoint string is replaced by the last-known-good address while the
+// gap coverage is retained: during the gap the retained deny swallows the
+// resolver's own query, and these are the one addresses the guard's exceptions
+// keep reachable. The companion line names the rewrite before the dial line
+// the establish seam prints.
+func (s *upSession) dial(ctx context.Context) (net.Conn, error) {
+	if line := s.gap.dialCompanion(s.ep.Addr, s.pool); line != "" {
+		_, _ = fmt.Fprintln(s.stderr, line)
+	}
+	return dialUpConn(ctx, s.cc.Shared.Net, s.gap.dialAddr(s.ep.Addr), s.cc.Shared.DialTimeout, s.gap.dialPoolAddr(s.pool))
+}
+
+// establish runs the dial and the shared establish sequence
+// (EstablishClientSession) with the conf path's shape: always-pinned auth,
+// plane=packet, no flag-path extras. The returned Conn is established with
+// its rekey binder installed; ok=false means out names the session end and
+// the caller returns it.
+func (s *upSession) establish(authTimeout time.Duration) (c *tunnel.Conn, stopCancel func(), ok bool) {
+	c, stopCancel, _, ok = EstablishClientSession(EstablishSpec{
+		Ctx:             s.ctx,
+		Dial:            s.dial,
+		ClientID:        s.cc.Auth.ClientID,
+		IdentitySeed:    s.identitySeed,
+		ServerPublicKey: s.serverKey,
+		AuthTimeout:     authTimeout,
+		Mode:            "packet",
+		Policy:          s.cc.Shared.Policy,
+		Net:             s.cc.Shared.Net,
+		Addr:            s.ep.Addr,
+		Pool:            s.pool,
+		ReadTimeout:     s.cc.Shared.ReadTimeout,
+		WriteTimeout:    s.cc.Shared.WriteTimeout,
+		Stderr:          s.stderr,
+	}, &s.out)
+	if !ok {
+		return nil, nil, false
+	}
+	return c, stopCancel, true
+}
+
+// readRecord is the record phase: the server writes the network-info record as
+// its first downlink frame; it is read before the lifecycle monitor and the
+// packet forwarder start so the packet stream sees only framed packets. A
+// decode error ends the session. Reconnect: every session consumes the record
+// its own server just wrote.
+func (s *upSession) readRecord(c *tunnel.Conn) (runner.NetinfoRecord, bool) {
+	s.out.Stage = runner.StageRecord
 	rec, err := runner.DecodeNetinfo(c)
 	if err != nil {
-		out.Err = err
-		return out
+		s.out.Err = err
+		return runner.NetinfoRecord{}, false
 	}
-	out.Stage = runner.StageLocal
-	prefixStr := "none"
-	if rec.Prefix > 0 {
-		prefixStr = strconv.Itoa(rec.Prefix)
-	}
-	_, _ = fmt.Fprint(stderr, FormatNetinfoLine(cc.Auth.ClientID, rec))
+	// Everything from here to the pump is local resolution and local
+	// commands: a refusal here is a conf-vs-record disagreement, terminal.
+	s.out.Stage = runner.StageLocal
+	_, _ = fmt.Fprint(s.stderr, FormatNetinfoLine(s.cc.Auth.ClientID, rec))
+	return rec, true
+}
 
+// buildPlan is the plan phase: validate the record against the conf (the v4
+// and v6 mismatch rules, the MTU budget and floors — all before any command
+// runs), resolve the route sets, compute the endpoint guard, probe the
+// pre-session egress (step 4, through the runner so it is logged and printed
+// in dry-run), and build the apply/undo plan (step 6): address, link, each
+// AllowedIPs route in conf order with the endpoint /32 inserted ahead of the
+// first route that would carry the endpoint with it, then for the default
+// route the endpoint /32 via the pre-session egress and finally default dev
+// tun, mirrored for v6 when the record carries an IPv6 assignment.
+func (s *upSession) buildPlan(c *tunnel.Conn, rec runner.NetinfoRecord) (upPlan, bool) {
+	var p upPlan
+	p.name = s.cc.Tun.Name
 	assigned := rec.TunIP
-	if cc.AddressSet && cc.Address.Compare(assigned) != 0 {
-		out.Err = fmt.Errorf("address mismatch: conf %s, server assigned %s", cc.Address, assigned)
-		return out
+	p.assigned = assigned
+	if s.cc.AddressSet && s.cc.Address.Compare(assigned) != 0 {
+		s.out.Err = fmt.Errorf("address mismatch: conf %s, server assigned %s", s.cc.Address, assigned)
+		return p, false
 	}
 	// The v6 mismatch rules, evaluated before any command runs (this is above
 	// the egress probe and the apply plan). conf Address6 set but the record
 	// carries no v6 assignment fails closed (no silent v6-off); a set-but-
 	// different assignment uses the same message shape as v4. A record that
 	// carries v6 while the conf is silent applies v6 anyway (server knows best).
-	if cc.Address6Set {
+	if s.cc.Address6Set {
 		if !rec.Tun6.IsValid() {
-			out.Err = fmt.Errorf("up: conf sets Address6 but server assigned no IPv6")
-			return out
+			s.out.Err = fmt.Errorf("up: conf sets Address6 but server assigned no IPv6")
+			return p, false
 		}
-		if cc.Address6.Compare(rec.Tun6) != 0 {
-			out.Err = fmt.Errorf("address mismatch: conf %s, server assigned %s", cc.Address6, rec.Tun6)
-			return out
+		if s.cc.Address6.Compare(rec.Tun6) != 0 {
+			s.out.Err = fmt.Errorf("address mismatch: conf %s, server assigned %s", s.cc.Address6, rec.Tun6)
+			return p, false
 		}
 	}
 	// An explicit AllowedIPs6 is a v6 policy promise, and the whole v6 block
@@ -305,16 +513,17 @@ func upClientSession(loop *runner.ReconnectLoop, ctx context.Context, cc *conf.C
 	// promised routes in silence and leave every v6 flow on the physical
 	// default in cleartext. Fail closed on the same pre-command boundary as
 	// Address6: nothing has run yet here, so the refusal mutates nothing.
-	if cc.AllowedIPs6 != nil && !rec.Tun6.IsValid() {
-		out.Err = fmt.Errorf("up: conf sets AllowedIPs6 but server assigned no IPv6")
-		return out
+	if s.cc.AllowedIPs6 != nil && !rec.Tun6.IsValid() {
+		s.out.Err = fmt.Errorf("up: conf sets AllowedIPs6 but server assigned no IPv6")
+		return p, false
 	}
 	mtu := rec.Mtu
+	p.mtu = mtu
 	maxMTU := tunnel.MaxFrame - c.Overhead() - 2 // the packet codec's 2-byte length prefix
 	if mtu > maxMTU {
-		out.Err = fmt.Errorf("burrow: assigned mtu %d exceeds %d for policy %q (MaxFrame %d - overhead %d)",
-			mtu, maxMTU, cc.Shared.Policy, tunnel.MaxFrame, c.Overhead())
-		return out
+		s.out.Err = fmt.Errorf("burrow: assigned mtu %d exceeds %d for policy %q (MaxFrame %d - overhead %d)",
+			mtu, maxMTU, s.cc.Shared.Policy, tunnel.MaxFrame, c.Overhead())
+		return p, false
 	}
 	// The record's MTU is the MTU this client is about to put on its own
 	// device, so the floors the server applies to its device apply here too,
@@ -325,32 +534,35 @@ func upClientSession(loop *runner.ReconnectLoop, ctx context.Context, cc *conf.C
 	// means the client exits non-zero with the cause instead of quietly coming
 	// up with half the assignment applied.
 	if err := conf.ValidateDeviceMTU(rec.Mtu, rec.Tun6.IsValid()); err != nil {
-		out.Err = fmt.Errorf("up: server-assigned device MTU is unusable: %w", err)
-		return out
+		s.out.Err = fmt.Errorf("up: server-assigned device MTU is unusable: %w", err)
+		return p, false
 	}
-	routes := cc.AllowedIPs
+	routes := s.cc.AllowedIPs
 	if routes == nil {
 		routes = []netip.Prefix{v4FallbackPrefix(assigned, rec.Prefix)}
 	}
+	p.routes = routes
 	routeStrs := make([]string, 0, len(routes))
 	needsDefault := false
-	for _, p := range routes {
-		routeStrs = append(routeStrs, p.String())
-		if p.String() == defaultRouteCIDR {
+	for _, r := range routes {
+		routeStrs = append(routeStrs, r.String())
+		if r.String() == defaultRouteCIDR {
 			needsDefault = true
 		}
 	}
+	p.routeStrs = routeStrs
+	p.needsDefault = needsDefault
 
 	// The endpoint address the default-route guard pins a /32 for:
 	// the address the session socket ACTUALLY carries —
-	// c.RemoteAddr() — not the conf string: a port pool dials a selected
+	// s.c.RemoteAddr() — not the conf string: a port pool dials a selected
 	// port and a DNS endpoint resolves, and the /32 must name the address
 	// the kernel routes the transport to, in the family the socket really
 	// uses. Without a host:port remote address (a unix-domain transport) the
 	// historic conf-string rule applies unchanged.
-	endpoint := ep.Addr
+	endpoint := s.ep.Addr
 	if endpoint == "" {
-		endpoint = pool[0]
+		endpoint = s.pool[0]
 	}
 	endpointIP := ""
 	var herr error
@@ -362,6 +574,7 @@ func upClientSession(loop *runner.ReconnectLoop, ctx context.Context, cc *conf.C
 	if endpointIP == "" {
 		endpointIP, _, herr = net.SplitHostPort(endpoint)
 	}
+	p.endpointIP = endpointIP
 	// The route guard fires whenever a route this client is about to
 	// install would carry the endpoint into the tunnel — not only for the
 	// literal 0.0.0.0/0. A split default (0.0.0.0/1 plus 128.0.0.0/1, the
@@ -379,13 +592,15 @@ func upClientSession(loop *runner.ReconnectLoop, ctx context.Context, cc *conf.C
 	// it (unchanged behaviour, and unchanged refusal of a non host:port
 	// endpoint).
 	ep4, ep6 := endpointFamilies(endpointIP)
+	p.ep6 = ep6
 	literalEndpoint := ep4.IsValid() || ep6.IsValid()
 	needsGuard := (ep4.IsValid() && (needsDefault || routeSetCarries(routes, ep4))) ||
 		(!literalEndpoint && needsDefault)
 	if needsGuard && herr != nil {
-		out.Err = fmt.Errorf("up: endpoint %q is not host:port", endpoint)
-		return out
+		s.out.Err = fmt.Errorf("up: endpoint %q is not host:port", endpoint)
+		return p, false
 	}
+	p.needsGuard = needsGuard
 	// guard4 is the address the v4 guard probes and pins: the parsed,
 	// unmapped IPv4 when the endpoint is an IP literal (an IPv4-mapped v6
 	// literal is an IPv4 endpoint wearing v6 syntax and must be formatted
@@ -394,10 +609,7 @@ func upClientSession(loop *runner.ReconnectLoop, ctx context.Context, cc *conf.C
 	if ep4.IsValid() {
 		guard4 = ep4.String()
 	}
-
-	// Device name: the conf name in dry-run (no device opens), the opened
-	// device's name in the live path.
-	name := cc.Tun.Name
+	p.guard4 = guard4
 
 	// Step 4: resolve the pre-session egress before the device opens, for every
 	// route set that needs the endpoint pinned. The probe goes through the
@@ -407,23 +619,23 @@ func upClientSession(loop *runner.ReconnectLoop, ctx context.Context, cc *conf.C
 	var egress EgressRoute
 	// egress6 carries the v6 pre-session egress, captured by pinEndpoint6 when
 	// the v6 endpoint pin is built (or the main-table case below). Kept at
-	// function scope so the policy-table pin can be installed after the device
+	// plan scope so the policy-table pin can be installed after the device
 	// opens, before the plan applies — the v4 shape, mirrored.
 	var egress6 EgressRoute
 	if needsGuard {
 		host := guard4
-		if err := run.Apply([]string{"ip", "-o", "route", "get", host}); err != nil {
-			out.Err = fmt.Errorf("up: egress lookup for %s failed: %w", host, err)
-			return out
+		if err := s.run.Apply([]string{"ip", "-o", "route", "get", host}); err != nil {
+			s.out.Err = fmt.Errorf("up: egress lookup for %s failed: %w", host, err)
+			return p, false
 		}
-		if dryRun {
+		if s.dryRun {
 			egress = EgressRoute{Dev: dryRunEgressPlaceholder}
 		} else {
 			var rerr error
-			egress, rerr = resolveEgress(ctx, host)
+			egress, rerr = s.resolveEgress(s.ctx, host)
 			if rerr != nil {
-				out.Err = rerr
-				return out
+				s.out.Err = rerr
+				return p, false
 			}
 		}
 	}
@@ -432,6 +644,10 @@ func upClientSession(loop *runner.ReconnectLoop, ctx context.Context, cc *conf.C
 	// conf order with the endpoint /32 inserted ahead of the first route that
 	// would carry the endpoint with it, then for the default route the endpoint
 	// /32 via the pre-session egress and finally default dev tun.
+	// The device name: the conf name in dry-run (no device opens), the opened
+	// device's name in the live path — the plan itself is built with the conf
+	// name the inline body used.
+	name := p.name
 	plan := []netcmd{
 		{
 			apply: []string{"ip", "addr", "add", assigned.String() + "/32", "dev", name},
@@ -454,19 +670,19 @@ func upClientSession(loop *runner.ReconnectLoop, ctx context.Context, cc *conf.C
 		return append(dst, netcmd{apply: apply, undo: undo})
 	}
 	pinned := false
-	for _, p := range routes {
-		if p.String() == defaultRouteCIDR {
+	for _, r := range routes {
+		if r.String() == defaultRouteCIDR {
 			continue // emitted last, as `default`
 		}
 		// The pin must exist before the route that swallows the endpoint does,
 		// or the endpoint's own traffic is already inside the tunnel.
-		if needsGuard && !pinned && p.Contains(ep4) {
+		if needsGuard && !pinned && r.Contains(ep4) {
 			plan = pinEndpoint(plan)
 			pinned = true
 		}
 		plan = append(plan, netcmd{
-			apply: []string{"ip", "route", "add", p.String(), "dev", name},
-			undo:  []string{"ip", "route", "del", p.String(), "dev", name},
+			apply: []string{"ip", "route", "add", r.String(), "dev", name},
+			undo:  []string{"ip", "route", "del", r.String(), "dev", name},
 		})
 	}
 	if needsDefault {
@@ -494,7 +710,7 @@ func upClientSession(loop *runner.ReconnectLoop, ctx context.Context, cc *conf.C
 	needsDefault6 := false
 	var sessionRoutes6 []netip.Prefix
 	if rec.Tun6.IsValid() {
-		routes6 := cc.AllowedIPs6
+		routes6 := s.cc.AllowedIPs6
 		if routes6 == nil {
 			routes6 = []netip.Prefix{v6FallbackPrefix(rec.Tun6, rec.Prefix6)}
 		}
@@ -504,8 +720,9 @@ func upClientSession(loop *runner.ReconnectLoop, ctx context.Context, cc *conf.C
 			undo:  []string{"ip", "-6", "addr", "del", tun6CIDR, "dev", name},
 		})
 		sessionRoutes6 = routes6
-		for _, p := range routes6 {
-			if p.String() == defaultRoute6CIDR {
+		p.routes6 = sessionRoutes6
+		for _, r := range routes6 {
+			if r.String() == defaultRoute6CIDR {
 				needsDefault6 = true
 				break
 			}
@@ -529,9 +746,9 @@ func upClientSession(loop *runner.ReconnectLoop, ctx context.Context, cc *conf.C
 				apply: []string{"ip", "-6", "-o", "route", "get", guard6},
 			})
 			egress6 = EgressRoute{Dev: dryRunEgressPlaceholder}
-			if !dryRun {
+			if !s.dryRun {
 				var rerr error
-				egress6, rerr = resolveEgress(ctx, guard6)
+				egress6, rerr = s.resolveEgress(s.ctx, guard6)
 				if rerr != nil {
 					return nil, rerr
 				}
@@ -547,30 +764,30 @@ func upClientSession(loop *runner.ReconnectLoop, ctx context.Context, cc *conf.C
 			return append(dst, netcmd{apply: apply, undo: undo}), nil
 		}
 		pinned6 := false
-		for _, p := range routes6 {
-			if p.String() == defaultRoute6CIDR {
+		for _, r := range routes6 {
+			if r.String() == defaultRoute6CIDR {
 				continue // emitted last, as the v6 default
 			}
-			if needsGuard6 && !pinned6 && p.Contains(ep6) {
+			if needsGuard6 && !pinned6 && r.Contains(ep6) {
 				next, perr := pinEndpoint6(plan)
 				if perr != nil {
-					out.Err = perr
-					return out
+					s.out.Err = perr
+					return p, false
 				}
 				plan = next
 				pinned6 = true
 			}
 			plan = append(plan, netcmd{
-				apply: []string{"ip", "-6", "route", "add", p.String(), "dev", name},
-				undo:  []string{"ip", "-6", "route", "del", p.String(), "dev", name},
+				apply: []string{"ip", "-6", "route", "add", r.String(), "dev", name},
+				undo:  []string{"ip", "-6", "route", "del", r.String(), "dev", name},
 			})
 		}
 		if needsDefault6 {
 			if needsGuard6 && !pinned6 {
 				next, perr := pinEndpoint6(plan)
 				if perr != nil {
-					out.Err = perr
-					return out
+					s.out.Err = perr
+					return p, false
 				}
 				plan = next
 			}
@@ -582,204 +799,130 @@ func upClientSession(loop *runner.ReconnectLoop, ctx context.Context, cc *conf.C
 			}
 		}
 	}
+	p.needsDefault6 = needsDefault6
+	p.egress = egress
+	p.egress6 = egress6
+	p.cmds = plan
+	return p, true
+}
 
-	if dryRun {
-		summary := fmt.Sprintf("up[dry-run]: tun=%s address=%s/32 mtu=%d prefix=%s routes=%s",
-			name, assigned, mtu, prefixStr, strings.Join(routeStrs, ","))
-		if rec.Tun6.IsValid() {
-			prefix6 := "none"
-			if rec.Prefix6 > 0 {
-				prefix6 = strconv.Itoa(rec.Prefix6)
-			}
-			summary += fmt.Sprintf(" ip6=%s prefix6=%s", rec.Tun6.String(), prefix6)
-		}
-		_, _ = fmt.Fprintln(stdout, summary)
-		printDryRunPlan(stdout, plan)
-		// The preview completes the picture the live path will retain: the
-		// coverage this session's record-driven routes widen. IPv6 denies
-		// appear here precisely because this session's record delivered
-		// IPv6 — the same rule that put them off the pre-dial install.
-		if gap != nil {
-			if gerr := gap.ensureSession(ctx, routes, sessionRoutes6, endpointIP); gerr != nil {
-				// A mid-session widen failure is a degradation, not a death:
-				// one named warning, the session continues, and the next attempt
-				// retries the widen (coverage is monotonic).
-				_, _ = fmt.Fprintf(stderr, "up: gap coverage: session widen: %v\n", gerr)
-			}
-		}
-		return out // clean: dry-run ends 0 with its pinned lines unchanged
+// dryRunPreview prints the dry-run summary and plan and previews the
+// retained coverage the live path would widen; the session ends clean.
+func (s *upSession) dryRunPreview(rec runner.NetinfoRecord, p upPlan) {
+	prefixStr := "none"
+	if rec.Prefix > 0 {
+		prefixStr = strconv.Itoa(rec.Prefix)
 	}
-
-	// Step 5: open the device, then register the per-session LIFO teardown
-	// (step 9) before anything can fail: DownCmd first, then the undo walk
-	// (route del per added route in reverse, addr del), then ip link set
-	// down last, then device close. Teardown errors are logged by the
-	// runner and the hook logger and never fatal. The DownCmd hook runs only
-	// when the UpCmd phase was reached and succeeded, matching the
-	// single-session semantics. Reconnect: this teardown is also the
-	// rollback — the dead
-	// session's undo walk completes here, before the loop's next dial, and
-	// the next session reopens the device and reconfigures it from its own
-	// fresh record.
-	dev, err := OpenDevice(ctx, openDev, cc.Tun.Name, gap != nil)
-	if err != nil {
-		out.Err = err
-		return out
+	summary := fmt.Sprintf("up[dry-run]: tun=%s address=%s/32 mtu=%d prefix=%s routes=%s",
+		p.name, p.assigned, p.mtu, prefixStr, strings.Join(p.routeStrs, ","))
+	if rec.Tun6.IsValid() {
+		prefix6 := "none"
+		if rec.Prefix6 > 0 {
+			prefix6 = strconv.Itoa(rec.Prefix6)
+		}
+		summary += fmt.Sprintf(" ip6=%s prefix6=%s", rec.Tun6.String(), prefix6)
 	}
-	name = dev.Name()
-	// setupDone records that the up/setup phase was reached AND completed:
-	// the plan applied and, when configured, --up-cmd succeeded. --down-cmd
-	// is the counterpart of that phase and runs only after it:
-	// a setup that failed partway (say the first ip command) never reached
-	// the phase, and running the down hook for it tore down state the
-	// operator's script had never brought up.
-	setupDone := false
-	undoWalk := NewUndoStack(run)
-	// The endpoint pin is a route on the physical egress: if an uplink change
-	// (or an external down) flushes it before teardown, ESRCH on its delete is
-	// the achieved state, not a failure. Only the physical-egress pin is
-	// exempt — live-TUN addr/route ops and link ops still count.
-	if needsGuard {
-		undoWalk.SetPhysicalEgress(egress.Dev)
-	}
-	// The endpoint pin's next hop is dropped by the policy table's local/
-	// connected shape: install the same pin inside the table that served the
-	// lookup, so the endpoint resolution — and the next redial — goes
-	// through it. A failure degrades to the on-link pin and the warning.
-	if needsGuard && !dryRun && egress.Table != "" && egress.Table != "main" {
-		_ = installPolicyTablePin(run, undoWalk, guard4, egress, stderr)
-	}
-	// The v6 mirror of the v4 fix (H2): a policy-table v6 egress resolves the
-	// endpoint on-link without the in-table pin, and the on-link /128 then
-	// falls into the tunnel's own default — self-consumption black-hole with
-	// a clean exit=0. Install the pin inside the owning table with the gateway
-	// when the lookup came from one, else warn. The main-table v6 path keeps
-	// today's exact commands.
-	if !dryRun {
-		installV6EndpointPolicyTablePin(run, undoWalk, ep6.String(), egress6, stderr)
-	}
-	var lc *runner.ClientLifecycle
-	var cancelSession context.CancelFunc
-	defer func() {
-		// The same order the pre-reconnect defers held at return: lifecycle
-		// stop, session cancel, down hook, undo walk, link down, device close.
-		if lc != nil {
-			lc.Stop()
-		}
-		if cancelSession != nil {
-			cancelSession()
-		}
-		if cc.Tun.DownCmd != "" && setupDone {
-			// The link still exists here — the forwarder only
-			// stopped packet I/O — so the hook sees the live interface, and
-			// the undo walk below deletes real routes rather than the ghost
-			// of an interface closed at pump end. A hook that fails is a
-			// teardown that did not finish: the pinned hook=down line already
-			// names it, so nothing new is logged — but on a session that
-			// otherwise ended clean the failure becomes the session's cause
-			// instead of being discarded.
-			if err := runner.RunHook(stderr, "down", cc.Tun.DownCmd, name); err != nil && out.Err == nil {
-				out.Err = fmt.Errorf("up: down hook: %w", err)
-				out.Stage = runner.StageLocal
-			}
-		}
-		before := out.Err
-		UndoTeardown(stderr, undoWalk, &out.Err)
-		if before == nil && out.Err != nil {
-			// A teardown that could not finish is a local, operator-visible
-			// failure: never retried, exactly as a one-shot up treated it.
-			out.Stage = runner.StageLocal
-		}
-		// Teardown failures are logged, and when the session itself ended
-		// cleanly they reach the exit status as the session's cause — a
-		// successful session whose teardown could not finish must not exit
-		// 0 silently. A session that already failed keeps its own cause:
-		// the last cause is the session's failure, not the cleanup's.
-		if err := linkDown(run, name); err != nil {
-			_, _ = fmt.Fprintf(stderr, "up: link down: err=%v\n", err)
-			// The interface is already gone — the same class the undo walk
-			// treats as benign (the device deletes the link at close) — so
-			// the link-down answer is neither a failure nor a cause. Any
-			// other link-down error on a clean session must reach the exit.
-			if !LinkNotPresent(err) && out.Err == nil {
-				out.Err = fmt.Errorf("up: link down: %w", err)
-				out.Stage = runner.StageLocal
-			}
-		}
-		if cerr := dev.Close(); cerr != nil { // a dropped close error surfaces
-			_, _ = fmt.Fprintf(stderr, "up: tun close: err=%v\n", cerr)
-			if out.Err == nil {
-				out.Err = fmt.Errorf("up: tun close: %w", cerr)
-				out.Stage = runner.StageLocal
-			}
-		}
-	}()
-
-	if err := applyPlan(run, undoWalk, plan); err != nil {
-		out.Err = err
-		return out
-	}
-
-	// The halves beat a pre-existing default on prefix length in theory; the
-	// probe confirms it in fact. A lost selection is a half-applied tunnel
-	// that silently carries nothing, so it aborts the session through the same
-	// deferred teardown — nothing is left applied, and the run ends non-zero.
-	if needsDefault || needsDefault6 {
-		if verr := VerifyDefaultSelection(ctx, resolveEgress, name, needsDefault, needsDefault6); verr != nil {
-			out.Err = verr
-			return out
-		}
-	}
-
-	// Retained deny coverage widens to what THIS session actually routed (the
-	// fallback prefixes a conf without AllowedIPs derives from the record) and
-	// re-pins the address this session's socket carries, so the gap after this
-	// session is covered even when conf-level coverage was empty or the DNS
-	// endpoint resolved elsewhere.
-	if gap != nil {
-		if gerr := gap.ensureSession(ctx, routes, sessionRoutes6, endpointIP); gerr != nil {
+	_, _ = fmt.Fprintln(s.stdout, summary)
+	printDryRunPlan(s.stdout, p.cmds)
+	// The preview completes the picture the live path will retain: the
+	// coverage this session's record-driven routes widen. IPv6 denies
+	// appear here precisely because this session's record delivered
+	// IPv6 — the same rule that put them off the pre-dial install.
+	if s.gap != nil {
+		if gerr := s.gap.ensureSession(s.ctx, p.routes, p.routes6, p.endpointIP); gerr != nil {
 			// A mid-session widen failure is a degradation, not a death:
 			// one named warning, the session continues, and the next attempt
 			// retries the widen (coverage is monotonic).
-			_, _ = fmt.Fprintf(stderr, "up: gap coverage: session widen: %v\n", gerr)
+			_, _ = fmt.Fprintf(s.stderr, "up: gap coverage: session widen: %v\n", gerr)
 		}
 	}
+}
 
-	// Step 7: the UpCmd hook after the device state is applied and before
-	// traffic; a failure unwinds through the deferred teardown.
-	if cc.Tun.UpCmd != "" {
-		if err := runner.RunHook(stderr, "up", cc.Tun.UpCmd, name); err != nil {
-			out.Err = err
-			return out
+// teardown is the per-session LIFO undo (step 9) the deferred chain held:
+// lifecycle stop, session cancel, down hook against the live interface, the
+// undo walk, link down, device close. It amends s.out exactly where the
+// inline defer amended the named return: a teardown that could not finish on
+// an otherwise-clean session becomes the session's terminal local cause.
+func (s *upSession) teardown() {
+	// The same order the pre-reconnect defers held at return: lifecycle
+	// stop, session cancel, down hook, undo walk, link down, device close.
+	if s.lc != nil {
+		s.lc.Stop()
+	}
+	if s.cancelSession != nil {
+		s.cancelSession()
+	}
+	if s.cc.Tun.DownCmd != "" && s.setupDone {
+		// The link still exists here — the forwarder only
+		// stopped packet I/O — so the hook sees the live interface, and
+		// the undo walk below deletes real routes rather than the ghost
+		// of an interface closed at pump end. A hook that fails is a
+		// teardown that did not finish: the pinned hook=down line already
+		// names it, so nothing new is logged — but on a session that
+		// otherwise ended clean the failure becomes the session's cause
+		// instead of being discarded.
+		if err := runner.RunHook(s.stderr, "down", s.cc.Tun.DownCmd, s.name); err != nil && s.out.Err == nil {
+			s.out.Err = fmt.Errorf("up: down hook: %w", err)
+			s.out.Stage = runner.StageLocal
 		}
 	}
-	setupDone = true
+	before := s.out.Err
+	UndoTeardown(s.stderr, s.undoWalk, &s.out.Err)
+	if before == nil && s.out.Err != nil {
+		// A teardown that could not finish is a local, operator-visible
+		// failure: never retried, exactly as a one-shot up treated it.
+		s.out.Stage = runner.StageLocal
+	}
+	// Teardown failures are logged, and when the session itself ended
+	// cleanly they reach the exit status as the session's cause — a
+	// successful session whose teardown could not finish must not exit
+	// 0 silently. A session that already failed keeps its own cause:
+	// the last cause is the session's failure, not the cleanup's.
+	if err := linkDown(s.run, s.name); err != nil {
+		_, _ = fmt.Fprintf(s.stderr, "up: link down: err=%v\n", err)
+		// The interface is already gone — the same class the undo walk
+		// treats as benign (the device deletes the link at close) — so
+		// the link-down answer is neither a failure nor a cause. Any
+		// other link-down error on a clean session must reach the exit.
+		if !LinkNotPresent(err) && s.out.Err == nil {
+			s.out.Err = fmt.Errorf("up: link down: %w", err)
+			s.out.Stage = runner.StageLocal
+		}
+	}
+	if cerr := s.dev.Close(); cerr != nil { // a dropped close error surfaces
+		_, _ = fmt.Fprintf(s.stderr, "up: tun close: err=%v\n", cerr)
+		if s.out.Err == nil {
+			s.out.Err = fmt.Errorf("up: tun close: %w", cerr)
+			s.out.Stage = runner.StageLocal
+		}
+	}
+}
 
-	// Step 8: the client lifecycle and the packet forwarder, to
-	// session end. The lifecycle's recorded reason classifies the exit:
-	// a rekey failure or liveness timeout ends non-zero naming the reason,
-	// truncation ends non-zero with state=truncated, and a clean end — or a
-	// user cancel whose transport teardown races the forwarder — ends 0.
-	sctx, cancel := context.WithCancel(ctx)
-	cancelSession = cancel
-	lc = runner.StartClientLifecycle(sctx, cancelSession, c, cc.Life, cc.Auth.ClientID, stderr)
+// runPump is the pump phase (step 8): the client lifecycle owns the session's
+// tunnel control calls, the session is announced active from THIS session's
+// record, and the packet forwarder runs to session end. The lifecycle's
+// recorded reason and the forwarder's end classify the outcome exactly as the
+// inline tail did.
+func (s *upSession) runPump(c *tunnel.Conn, rec runner.NetinfoRecord, mtu int) {
+	sctx, cancel := context.WithCancel(s.ctx)
+	s.cancelSession = cancel
+	s.lc = runner.StartClientLifecycle(sctx, s.cancelSession, c, s.cc.Life, s.cc.Auth.ClientID, s.stderr)
 
 	// The session is active the moment its device is configured from THIS
 	// session's record and its plane is about to run: the pinned reconnect ok
 	// line reports the addresses of this record, never ones kept from a
 	// previous session.
-	loop.Active(rec)
-	out.Stage = runner.StageSession
+	s.loop.Active(rec)
+	s.out.Stage = runner.StageSession
 	st := packet.NewStream(c)
 	st.SetMTU(mtu)
 	// The forwarder's close stops packet I/O but keeps the link
 	// (runner.IoStopCloser), so the session teardown can run --down-cmd and the
 	// route/address undo against a live interface before the device close
 	// destroys it.
-	ferr := packet.ForwardClient(sctx, runner.IoStopCloser{TunDevice: dev}, st)
-	out.Err = runner.ClientSessionEnd(cc.Auth.ClientID, lc.Reason(), sctx.Err(), ferr, stderr)
-	out.Reason = lc.Reason()
-	return out
+	ferr := packet.ForwardClient(sctx, runner.IoStopCloser{TunDevice: s.dev}, st)
+	s.out.Err = runner.ClientSessionEnd(s.cc.Auth.ClientID, s.lc.Reason(), sctx.Err(), ferr, s.stderr)
+	s.out.Reason = s.lc.Reason()
 }
 
 // dialUpConn dials the conf's endpoint or port pool with the same raw-dial
