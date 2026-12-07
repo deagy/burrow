@@ -530,7 +530,7 @@ Use the `Makefile` or the Go toolchain directly:
 go test -race ./...     # full suite under the race detector
 go vet ./...            # static analysis
 gofmt -l .              # list unformatted files (empty == clean)
-make lint               # staticcheck + golangci-lint (the static half of the gate)
+make lint               # golangci-lint with staticcheck enabled inside it per .golangci.yml (the static half of the gate)
 make fuzz               # nine fuzz targets: FuzzExpand (./pkg/expand), FuzzPacketRoute
                         # (./pkg/packet), FuzzTunnelRoundTrip and FuzzControlFrame (./pkg/tunnel),
                         # FuzzConf (internal/conf), FuzzHybridSeed (./pkg/seedlayer),
@@ -565,7 +565,7 @@ everywhere, the semantics are proven on linux/amd64."
 | `vet` | `go vet ./...` |
 | `fmt` | `gofmt -l .` then `gofmt -w .` |
 | `fuzz` | nine fuzz targets, 10 s each: `FuzzExpand` (./pkg/expand), `FuzzPacketRoute` (./pkg/packet), `FuzzTunnelRoundTrip` and `FuzzControlFrame` (`./pkg/tunnel`), `FuzzConf` (`internal/conf`, added during post-review hardening), `FuzzHybridSeed` (`./pkg/seedlayer`), `FuzzNetinfoRecord` (`internal/runner`), `FuzzKeyRing` (`./pkg/auth`) and `FuzzETSIKeyResponse` (`./pkg/etsi`) |
-| `lint` | `staticcheck ./...` then `golangci-lint run ./...` (added during the consolidated-review verification lane so CI and the local gate run one command list) |
+| `lint` | `golangci-lint run ./...` with staticcheck enabled inside it per `.golangci.yml`; the standalone staticcheck binary was removed from the gate (`ci.yml` documents it) so CI and the local gate run one command |
 
 ## Status
 

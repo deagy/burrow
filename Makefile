@@ -91,9 +91,9 @@ vet:
 	go vet ./...
 
 # lint is the gate's static half, in one place so CI and the orchestrator
-# gate run literally the same commands. Both tools
-# are pinned by version in .github/workflows/ci.yml; local runs should use the
-# same pins.
+# gate run literally the same command: golangci-lint, with staticcheck
+# enabled inside it per .golangci.yml (the standalone staticcheck binary was
+# removed from the gate; ci.yml carries the version pin).
 lint:
 	golangci-lint run ./...
 

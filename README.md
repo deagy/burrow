@@ -211,7 +211,7 @@ b, _ := expand.Expand([]byte("seed"), 32)
 ```
 go vet ./...
 go test -race ./...
-make lint   # staticcheck ./... + golangci-lint run ./... (the static half of the gate)
+make lint   # golangci-lint run ./... — staticcheck runs inside it per .golangci.yml (the static half of the gate)
 make fips   # GODEBUG=fips140=only go test -race ./pkg/tunnel/ ./pkg/auth/ ./pkg/expand/
             # — the aesgcm policy must run under FIPS 140-only mode, not merely claim to
 make fuzz   # nine fuzz targets: FuzzExpand (./pkg/expand), FuzzPacketRoute (./pkg/packet),
