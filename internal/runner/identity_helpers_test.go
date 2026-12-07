@@ -1,19 +1,19 @@
-// Test-only helpers duplicated from the cmd/burrow package for the moved unit tests.
+// Test-only identity fixtures for the runner suite. The generators live in
+// internal/testutil (the single source of truth); this file is the package-local
+// view that keeps the suite's lowercase field reads (alice.seedPath, id.pubHex,
+// rotCarol.id = ...) and helper names working against that shared source.
 
 package runner
 
 import (
-	"crypto/ed25519"
-	"crypto/rand"
-	"crypto/sha256"
-	"encoding/hex"
-	"encoding/json"
-	"os"
-	"path/filepath"
 	"testing"
+
+	"github.com/deagy/burrow/internal/testutil"
 )
 
-// testIdentity is an Ed25519 client identity materialized as a seed file.
+// testIdentity is the internal/runner view of the shared testutil identity
+// fixture. Its fields mirror testutil.Identity so the suites that read an
+// identity's fields directly keep compiling unchanged.
 type testIdentity struct {
 	id       string
 	seed     []byte
@@ -21,96 +21,45 @@ type testIdentity struct {
 	pubHex   string
 }
 
+// toTestutilIDs maps the package-local view onto the shared fixture type.
+func toTestutilIDs(ids []testIdentity) []testutil.Identity {
+	out := make([]testutil.Identity, len(ids))
+	for i, x := range ids {
+		out[i] = testutil.Identity{ID: x.id, Seed: x.seed, SeedPath: x.seedPath, PubHex: x.pubHex}
+	}
+	return out
+}
+
 // makeTestIdentity generates an Ed25519 identity and writes its private seed to
 // a temp file. The public key hex is returned for the key ring.
 func makeTestIdentity(t *testing.T, dir, id string) testIdentity {
 	t.Helper()
-	seed := make([]byte, ed25519.SeedSize)
-	if _, err := rand.Read(seed); err != nil {
-		t.Fatalf("generate identity seed: %v", err)
-	}
-	privateKey := ed25519.NewKeyFromSeed(seed)
-	publicKey := privateKey.Public().(ed25519.PublicKey)
-	seedPath := filepath.Join(dir, id+".key")
-	if err := os.WriteFile(seedPath, seed, 0o600); err != nil {
-		t.Fatalf("write identity seed: %v", err)
-	}
-	return testIdentity{
-		id:       id,
-		seed:     seed,
-		seedPath: seedPath,
-		pubHex:   hex.EncodeToString(publicKey),
-	}
+	ti := testutil.MakeIdentity(t, dir, id)
+	return testIdentity{id: ti.ID, seed: ti.Seed, seedPath: ti.SeedPath, pubHex: ti.PubHex}
 }
 
 // writeClientsFile writes the server key ring in the clients.json format.
 func writeClientsFile(t *testing.T, path string, ids ...testIdentity) {
 	t.Helper()
-	type entry struct {
-		ID        string `json:"id"`
-		PublicKey string `json:"public_key"`
-	}
-	file := struct {
-		Clients []entry `json:"clients"`
-	}{Clients: make([]entry, 0, len(ids))}
-	for _, id := range ids {
-		file.Clients = append(file.Clients, entry{ID: id.id, PublicKey: id.pubHex})
-	}
-	data, err := json.Marshal(file)
-	if err != nil {
-		t.Fatalf("encode clients file: %v", err)
-	}
-	if err := os.WriteFile(path, data, 0o600); err != nil {
-		t.Fatalf("write clients file: %v", err)
-	}
+	testutil.WriteClientsFile(t, path, toTestutilIDs(ids)...)
 }
 
 // identityPub returns the public key of a test identity.
 func identityPub(t *testing.T, id testIdentity) []byte {
 	t.Helper()
-	key, err := hex.DecodeString(id.pubHex)
-	if err != nil {
-		t.Fatalf("decode %s public key: %v", id.id, err)
-	}
-	return key
+	return testutil.IdentityPub(t, testutil.Identity{ID: id.id, Seed: id.seed, SeedPath: id.seedPath, PubHex: id.pubHex})
 }
 
 // sha256HexFile reports the sha256 hex of a file's raw bytes: the value the
 // key ring reports as its accepted-bytes hash.
 func sha256HexFile(t *testing.T, path string) string {
 	t.Helper()
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatalf("read %s: %v", path, err)
-	}
-	sum := sha256.Sum256(raw)
-	return hex.EncodeToString(sum[:])
+	return testutil.Sha256HexFile(t, path)
 }
 
 // writeTunClients writes the server key ring in the clients.json format,
 // pinning each client to the given IPv4 address.
 func writeTunClients(t *testing.T, path string, ids []testIdentity, ips []string) {
 	t.Helper()
-	type entry struct {
-		ID        string `json:"id"`
-		PublicKey string `json:"public_key"`
-		TunIP     string `json:"tun_ip,omitempty"`
-	}
-	file := struct {
-		Clients []entry `json:"clients"`
-	}{}
-	for i, id := range ids {
-		e := entry{ID: id.id, PublicKey: id.pubHex}
-		if i < len(ips) {
-			e.TunIP = ips[i]
-		}
-		file.Clients = append(file.Clients, e)
-	}
-	data, err := json.Marshal(file)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(path, data, 0o600); err != nil {
-		t.Fatal(err)
-	}
+	testutil.WriteTunClients(t, path, toTestutilIDs(ids), ips)
 }

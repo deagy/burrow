@@ -49,27 +49,102 @@ func (o *tunOpener) open(name string) (runner.TunDevice, error) {
 	return o.dev, nil
 }
 
+// upConfSpec describes one `burrow up` test conf so the six writers in this file
+// share a single renderer. The [Interface] block emits Tun, then ifaceExtra
+// (fixed leading lines such as a server's Address or a reconnect client's
+// AllowedIPs), then the caller-supplied ifaceLines, then ifaceTail (fixed
+// trailing [Interface] lines such as a root server's MTU). When tunnelReconnect
+// is non-zero a [Tunnel] Reconnect block precedes the role section. roleClient
+// writes [Server] Endpoint/ClientID/IdentityFile/ServerKey from
+// identityFile+serverKey; roleServer writes [Daemon]
+// Listen/ClientKeyFile/ServerKeyFile, then a shutdownTimeout line when
+// non-empty, then daemonLines. Each writer keeps its own fileName so the bytes
+// on disk are identical to the hand-rolled writers these replace (the conf
+// bytes feed pinned netconf-log assertions, so they must not drift).
+type upConfSpec struct {
+	fileName        string
+	tun             string
+	ifaceExtra      []string
+	ifaceLines      []string
+	ifaceTail       []string
+	tunnelReconnect int
+	role            string
+	addr            string
+	identityFile    string // client: pinned identity seed
+	serverKey       string // client: pinned server public key file
+	clientsFile     string // server: ClientKeyFile
+	serverKeyFile   string // server: ServerKeyFile (raw seed)
+	shutdownTimeout string // server: emit "ShutdownTimeout = X" when non-empty
+	daemonLines     []string
+}
+
+const (
+	roleClient = "client"
+	roleServer = "server"
+)
+
+// renderUpConf builds the conf bytes for spec.
+func renderUpConf(s upConfSpec) string {
+	var b strings.Builder
+	b.WriteString("[Interface]\nTun = " + s.tun + "\n")
+	for _, l := range s.ifaceExtra {
+		b.WriteString(l + "\n")
+	}
+	for _, l := range s.ifaceLines {
+		b.WriteString(l + "\n")
+	}
+	for _, l := range s.ifaceTail {
+		b.WriteString(l + "\n")
+	}
+	if s.tunnelReconnect != 0 {
+		fmt.Fprintf(&b, "[Tunnel]\nReconnect = %d\n", s.tunnelReconnect)
+	}
+	switch s.role {
+	case roleClient:
+		b.WriteString("[Server]\n")
+		fmt.Fprintf(&b, "Endpoint = %s\n", s.addr)
+		b.WriteString("ClientID = alice\n")
+		fmt.Fprintf(&b, "IdentityFile = %s\n", s.identityFile)
+		fmt.Fprintf(&b, "ServerKey = %s\n", s.serverKey)
+	case roleServer:
+		b.WriteString("[Daemon]\n")
+		fmt.Fprintf(&b, "Listen = %s\n", s.addr)
+		fmt.Fprintf(&b, "ClientKeyFile = %s\n", s.clientsFile)
+		fmt.Fprintf(&b, "ServerKeyFile = %s\n", s.serverKeyFile)
+		if s.shutdownTimeout != "" {
+			fmt.Fprintf(&b, "ShutdownTimeout = %s\n", s.shutdownTimeout)
+		}
+		for _, l := range s.daemonLines {
+			b.WriteString(l + "\n")
+		}
+	}
+	return b.String()
+}
+
+// writeUpConfFile writes spec's bytes to dir/fileName and returns the path.
+func writeUpConfFile(t *testing.T, dir string, s upConfSpec) string {
+	t.Helper()
+	p := filepath.Join(dir, s.fileName)
+	if err := os.WriteFile(p, []byte(renderUpConf(s)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
 // writeUpClientConf writes a client conf (with a pinned [Server].ServerKey)
 // and returns its path. serverKeyPath is the raw public key file the client
 // pins; it must match the daemon the test pairs this conf with.
 func writeUpClientConf(t *testing.T, dir, addr, identityFile, serverKeyPath string, ifaceLines ...string) string {
 	t.Helper()
-	p := filepath.Join(dir, fmt.Sprintf("client-%d.conf", atomic.AddInt32(&upConfSeq, 1)))
-	var b strings.Builder
-	b.WriteString("[Interface]\n")
-	b.WriteString("Tun = cli0\n")
-	for _, l := range ifaceLines {
-		b.WriteString(l + "\n")
-	}
-	b.WriteString("[Server]\n")
-	fmt.Fprintf(&b, "Endpoint = %s\n", addr)
-	b.WriteString("ClientID = alice\n")
-	fmt.Fprintf(&b, "IdentityFile = %s\n", identityFile)
-	fmt.Fprintf(&b, "ServerKey = %s\n", serverKeyPath)
-	if err := os.WriteFile(p, []byte(b.String()), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	return p
+	return writeUpConfFile(t, dir, upConfSpec{
+		fileName:     fmt.Sprintf("client-%d.conf", atomic.AddInt32(&upConfSeq, 1)),
+		tun:          "cli0",
+		ifaceLines:   ifaceLines,
+		role:         roleClient,
+		addr:         addr,
+		identityFile: identityFile,
+		serverKey:    serverKeyPath,
+	})
 }
 
 var upConfSeq int32
@@ -79,15 +154,16 @@ var upConfSeq int32
 // proofs with; it must match the ServerKey the paired client pins.
 func writeUpServerConf(t *testing.T, dir, addr, clientsPath, serverKeyFilePath string, daemonLines ...string) string {
 	t.Helper()
-	p := filepath.Join(dir, fmt.Sprintf("server-%d.conf", atomic.AddInt32(&upConfSeq, 1)))
-	var b strings.Builder
-	b.WriteString("[Interface]\n")
-	b.WriteString("Tun = srv0\n")
-	b.WriteString("Address = 10.77.0.1/24\n")
-	b.WriteString("[Daemon]\n")
-	fmt.Fprintf(&b, "Listen = %s\n", addr)
-	fmt.Fprintf(&b, "ClientKeyFile = %s\n", clientsPath)
-	fmt.Fprintf(&b, "ServerKeyFile = %s\n", serverKeyFilePath)
+	s := upConfSpec{
+		fileName:      fmt.Sprintf("server-%d.conf", atomic.AddInt32(&upConfSeq, 1)),
+		tun:           "srv0",
+		ifaceExtra:    []string{"Address = 10.77.0.1/24"},
+		role:          roleServer,
+		addr:          addr,
+		clientsFile:   clientsPath,
+		serverKeyFile: serverKeyFilePath,
+		daemonLines:   daemonLines,
+	}
 	// The drain-window fix made this real: a live session now rides
 	// the full [Daemon].ShutdownTimeout before the force-close, where the
 	// pre-fix daemon exited the instant cancel landed. These suites are not
@@ -98,15 +174,9 @@ func writeUpServerConf(t *testing.T, dir, addr, clientsPath, serverKeyFilePath s
 	// needs a different window passes its own ShutdownTimeout line, which
 	// suppresses this default.
 	if !hasDaemonKey(daemonLines, "ShutdownTimeout") {
-		b.WriteString("ShutdownTimeout = 1s\n")
+		s.shutdownTimeout = "1s"
 	}
-	for _, l := range daemonLines {
-		b.WriteString(l + "\n")
-	}
-	if err := os.WriteFile(p, []byte(b.String()), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	return p
+	return writeUpConfFile(t, dir, s)
 }
 
 // hasDaemonKey reports whether a caller-supplied [Daemon] line already sets
@@ -3564,61 +3634,46 @@ func mustLoadClient(t *testing.T, path string) *conf.Client {
 // device names, which the shared up_test.go writers cannot request.
 func writeRootServerConf(t *testing.T, dir, tunName, addr, cidr, clientsPath, serverKeyFilePath string, ifaceLines ...string) string {
 	t.Helper()
-	p := filepath.Join(dir, fmt.Sprintf("root-server-%d.conf", atomic.AddInt32(&upConfSeq, 1)))
-	var b strings.Builder
-	b.WriteString("[Interface]\nTun = " + tunName + "\nAddress = " + cidr + "\n")
-	for _, l := range ifaceLines {
-		b.WriteString(l + "\n")
-	}
-	b.WriteString("MTU = 1420\n[Daemon]\n")
-	fmt.Fprintf(&b, "Listen = %s\n", addr)
-	fmt.Fprintf(&b, "ClientKeyFile = %s\n", clientsPath)
-	fmt.Fprintf(&b, "ServerKeyFile = %s\n", serverKeyFilePath)
-	if err := os.WriteFile(p, []byte(b.String()), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	return p
+	return writeUpConfFile(t, dir, upConfSpec{
+		fileName:      fmt.Sprintf("root-server-%d.conf", atomic.AddInt32(&upConfSeq, 1)),
+		tun:           tunName,
+		ifaceExtra:    []string{"Address = " + cidr},
+		ifaceLines:    ifaceLines,
+		ifaceTail:     []string{"MTU = 1420"},
+		role:          roleServer,
+		addr:          addr,
+		clientsFile:   clientsPath,
+		serverKeyFile: serverKeyFilePath,
+	})
 }
 
 func writeRootClientConf(t *testing.T, dir, tunName, addr, identityFile, serverKeyPath string, ifaceLines ...string) string {
 	t.Helper()
-	p := filepath.Join(dir, fmt.Sprintf("root-client-%d.conf", atomic.AddInt32(&upConfSeq, 1)))
-	var b strings.Builder
-	b.WriteString("[Interface]\nTun = " + tunName + "\n")
-	for _, l := range ifaceLines {
-		b.WriteString(l + "\n")
-	}
-	b.WriteString("[Server]\n")
-	fmt.Fprintf(&b, "Endpoint = %s\n", addr)
-	b.WriteString("ClientID = alice\n")
-	fmt.Fprintf(&b, "IdentityFile = %s\n", identityFile)
-	fmt.Fprintf(&b, "ServerKey = %s\n", serverKeyPath)
-	if err := os.WriteFile(p, []byte(b.String()), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	return p
+	return writeUpConfFile(t, dir, upConfSpec{
+		fileName:     fmt.Sprintf("root-client-%d.conf", atomic.AddInt32(&upConfSeq, 1)),
+		tun:          tunName,
+		ifaceLines:   ifaceLines,
+		role:         roleClient,
+		addr:         addr,
+		identityFile: identityFile,
+		serverKey:    serverKeyPath,
+	})
 }
 
 // writeRootGapClientConf writes a root client conf with a [Tunnel] reconnect
 // budget — the retained deny coverage exists exactly while the loop does.
 func writeRootGapClientConf(t *testing.T, dir, tunName, addr, identityFile, serverKeyPath string, ifaceLines ...string) string {
 	t.Helper()
-	p := filepath.Join(dir, fmt.Sprintf("root-gap-client-%d.conf", atomic.AddInt32(&upConfSeq, 1)))
-	var b strings.Builder
-	b.WriteString("[Interface]\nTun = " + tunName + "\n")
-	for _, l := range ifaceLines {
-		b.WriteString(l + "\n")
-	}
-	b.WriteString("[Tunnel]\nReconnect = 5\n")
-	b.WriteString("[Server]\n")
-	fmt.Fprintf(&b, "Endpoint = %s\n", addr)
-	b.WriteString("ClientID = alice\n")
-	fmt.Fprintf(&b, "IdentityFile = %s\n", identityFile)
-	fmt.Fprintf(&b, "ServerKey = %s\n", serverKeyPath)
-	if err := os.WriteFile(p, []byte(b.String()), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	return p
+	return writeUpConfFile(t, dir, upConfSpec{
+		fileName:        fmt.Sprintf("root-gap-client-%d.conf", atomic.AddInt32(&upConfSeq, 1)),
+		tun:             tunName,
+		ifaceLines:      ifaceLines,
+		tunnelReconnect: 5,
+		role:            roleClient,
+		addr:            addr,
+		identityFile:    identityFile,
+		serverKey:       serverKeyPath,
+	})
 }
 
 // TestUpRootGapCoverageAndSelection is the root-gated proof of the two kernel
@@ -3938,19 +3993,16 @@ func TestUpRootKill9DownUpConverges(t *testing.T) {
 // contract exists for, so the down-cleanup list can carry real gap denies.
 func writeReconnectClientConf(t *testing.T, dir, addr, identityFile, serverKeyPath string) string {
 	t.Helper()
-	p := filepath.Join(dir, "reconnect-client-conf.conf")
-	var b strings.Builder
-	b.WriteString("[Interface]\nTun = cli0\nAllowedIPs = 0.0.0.0/0\n")
-	b.WriteString("[Tunnel]\nReconnect = 5\n")
-	b.WriteString("[Server]\n")
-	fmt.Fprintf(&b, "Endpoint = %s\n", addr)
-	b.WriteString("ClientID = alice\n")
-	fmt.Fprintf(&b, "IdentityFile = %s\n", identityFile)
-	fmt.Fprintf(&b, "ServerKey = %s\n", serverKeyPath)
-	if err := os.WriteFile(p, []byte(b.String()), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	return p
+	return writeUpConfFile(t, dir, upConfSpec{
+		fileName:        "reconnect-client-conf.conf",
+		tun:             "cli0",
+		ifaceExtra:      []string{"AllowedIPs = 0.0.0.0/0"},
+		tunnelReconnect: 5,
+		role:            roleClient,
+		addr:            addr,
+		identityFile:    identityFile,
+		serverKey:       serverKeyPath,
+	})
 }
 
 // TestDownCleanupExactCommandOrder pins the exact ordered deletion list of a

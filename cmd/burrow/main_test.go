@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
-	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
@@ -2210,7 +2209,10 @@ func TestServeDaemonLogs(t *testing.T) {
 
 // --- v2 authenticated CLI ---
 
-// testIdentity is an Ed25519 client identity materialized as a seed file.
+// testIdentity is the cmd/burrow view of the shared testutil identity fixture
+// (internal/testutil). Its fields mirror testutil.Identity so the suites that
+// read an identity's fields directly (alice.seedPath, id.pubHex, ...) keep
+// compiling unchanged; the generators now live once in the shared package.
 type testIdentity struct {
 	id       string
 	seed     []byte
@@ -2218,48 +2220,27 @@ type testIdentity struct {
 	pubHex   string
 }
 
+// toTestutilIDs maps the package-local view onto the shared fixture type.
+func toTestutilIDs(ids []testIdentity) []testutil.Identity {
+	out := make([]testutil.Identity, len(ids))
+	for i, x := range ids {
+		out[i] = testutil.Identity{ID: x.id, Seed: x.seed, SeedPath: x.seedPath, PubHex: x.pubHex}
+	}
+	return out
+}
+
 // makeTestIdentity generates an Ed25519 identity and writes its private seed to
 // a temp file. The public key hex is returned for the key ring.
 func makeTestIdentity(t *testing.T, dir, id string) testIdentity {
 	t.Helper()
-	seed := make([]byte, ed25519.SeedSize)
-	if _, err := rand.Read(seed); err != nil {
-		t.Fatalf("generate identity seed: %v", err)
-	}
-	privateKey := ed25519.NewKeyFromSeed(seed)
-	publicKey := privateKey.Public().(ed25519.PublicKey)
-	seedPath := filepath.Join(dir, id+".key")
-	if err := os.WriteFile(seedPath, seed, 0o600); err != nil {
-		t.Fatalf("write identity seed: %v", err)
-	}
-	return testIdentity{
-		id:       id,
-		seed:     seed,
-		seedPath: seedPath,
-		pubHex:   hex.EncodeToString(publicKey),
-	}
+	ti := testutil.MakeIdentity(t, dir, id)
+	return testIdentity{id: ti.ID, seed: ti.Seed, seedPath: ti.SeedPath, pubHex: ti.PubHex}
 }
 
 // writeClientsFile writes the server key ring in the clients.json format.
 func writeClientsFile(t *testing.T, path string, ids ...testIdentity) {
 	t.Helper()
-	type entry struct {
-		ID        string `json:"id"`
-		PublicKey string `json:"public_key"`
-	}
-	file := struct {
-		Clients []entry `json:"clients"`
-	}{Clients: make([]entry, 0, len(ids))}
-	for _, id := range ids {
-		file.Clients = append(file.Clients, entry{ID: id.id, PublicKey: id.pubHex})
-	}
-	data, err := json.Marshal(file)
-	if err != nil {
-		t.Fatalf("encode clients file: %v", err)
-	}
-	if err := os.WriteFile(path, data, 0o600); err != nil {
-		t.Fatalf("write clients file: %v", err)
-	}
+	testutil.WriteClientsFile(t, path, toTestutilIDs(ids)...)
 }
 
 // startAuthDaemon runs `serve --daemon` in the background with
@@ -2950,28 +2931,7 @@ func ipv6PacketSrc(src, dst, payload string) []byte {
 // writeTunClients writes a key ring whose entries carry tun_ip values.
 func writeTunClients(t *testing.T, path string, ids []testIdentity, ips []string) {
 	t.Helper()
-	type entry struct {
-		ID        string `json:"id"`
-		PublicKey string `json:"public_key"`
-		TunIP     string `json:"tun_ip,omitempty"`
-	}
-	file := struct {
-		Clients []entry `json:"clients"`
-	}{}
-	for i, id := range ids {
-		e := entry{ID: id.id, PublicKey: id.pubHex}
-		if i < len(ips) {
-			e.TunIP = ips[i]
-		}
-		file.Clients = append(file.Clients, e)
-	}
-	data, err := json.Marshal(file)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(path, data, 0o600); err != nil {
-		t.Fatal(err)
-	}
+	testutil.WriteTunClients(t, path, toTestutilIDs(ids), ips)
 }
 
 // dialModeConn is dialAuthConn with an explicit auth mode.
