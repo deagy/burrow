@@ -555,9 +555,11 @@ func (m *sessionMonitor) stop() {
 }
 
 // startSessionMonitor watches one v2 daemon session on a session-scoped
-// context: a policy eviction cancels that context and closes the Conn, so
-// the session's completion path returns promptly and the close line carries
-// the eviction state. Either side may initiate a rekey; the daemon asks
+// context: a policy eviction retires the Conn raw first (suppressing the
+// authenticated EOF frame) and then cancels that context, so the session's
+// completion path returns promptly, the close line carries the eviction
+// state, and a reconnecting client observes truncation rather than a clean
+// end it would exit 0 on. Either side may initiate a rekey; the daemon asks
 // (RekeyAsk) and the client answers, and simultaneous initiation terminates
 // the session.
 func startSessionMonitor(ctx context.Context, cancel context.CancelFunc, logf func(format string, args ...any), c *tunnel.Conn, id, clientID string, lf *conf.Lifecycle) *sessionMonitor {
@@ -597,20 +599,18 @@ func startSessionMonitor(ctx context.Context, cancel context.CancelFunc, logf fu
 			age := clock.age(time.Now())
 			if lf.RekeyMax > 0 && age > 2*lf.RekeyMax {
 				m.setReason("rekey-timeout")
+				// Retire the transport RAW before cancelling: a health-timeout
+				// eviction is not an instruction, so the authenticated EOF frame
+				// must not reach the wire. The mark lets the graceful writers the
+				// cancellation wakes — the session handler's own Close and the
+				// stdio forwarder's CloseWrite — observe it and stay silent, so a
+				// still-authorized reconnecting client sees truncation and redials
+				// instead of a clean EOF it would exit 0 on. CloseTransport writes
+				// no EOF frame and waits on no send slot, so it is safe inline on
+				// this monitor goroutine; its error is best-effort, as on every
+				// other kill path.
+				_ = c.CloseTransport()
 				cancel()
-				// An eviction close error is logged on its own line
-				// (the close itself stays best-effort); a clean close adds
-				// nothing, so every pinned session line stays byte-identical.
-				// The close is DISPATCHED, not
-				// run inline — a writer parked on a backpressured peer used to
-				// block this goroutine, and with it m.stop() and the handler's
-				// close line. The close deadline bounds Close itself; this dispatch keeps the
-				// monitor prompt independent of that. The close-err line may
-				// now land after the session's own close line; its wording is
-				// unchanged.
-				dispatchMonitorClose(c, func(cerr error) {
-					logf("session=%s client=%s state=rekey-timeout close-err=%v\n", id, clientID, cerr)
-				})
 				return
 			}
 			if lf.RekeyMax > 0 && !askPending && (age > lf.RekeyMax || c.FramesSinceKey() > rekeyFrameLimit) {
@@ -625,31 +625,14 @@ func startSessionMonitor(ctx context.Context, cancel context.CancelFunc, logf fu
 			}
 			if lf.IdleTimeout > 0 && idleAge(c, sessionStart) > lf.IdleTimeout {
 				m.setReason("idle-timeout")
+				// Raw retirement before cancellation, as in the rekey-timeout
+				// eviction above: the EOF frame is suppressed so a reconnecting
+				// client redials instead of exiting 0 on a clean close.
+				_ = c.CloseTransport()
 				cancel()
-				// Dispatched close, same as the rekey-timeout eviction
-				// above (close-err wording unchanged).
-				dispatchMonitorClose(c, func(cerr error) {
-					logf("session=%s client=%s state=idle-timeout close-err=%v\n", id, clientID, cerr)
-				})
 				return
 			}
 		}
 	}()
 	return m
-}
-
-// dispatchMonitorClose releases a monitored session's Conn on its own
-// goroutine: the eviction close must never run on the monitor
-// goroutine, because a writer parked on a backpressured peer
-// would block the monitor and, through m.stop()'s join, the handler's close
-// line too. The close-reporting contract is preserved verbatim: the close is best-effort,
-// a failing close is reported on its own dedicated line, and a clean close
-// adds nothing. The goroutine is bounded: tunnel.Conn.Close is bounded
-// end-to-end by the close deadline, and one such goroutine exists at most per session.
-func dispatchMonitorClose(c *tunnel.Conn, reportCloseErr func(error)) {
-	go func() {
-		if cerr := c.Close(); cerr != nil {
-			reportCloseErr(cerr)
-		}
-	}()
 }

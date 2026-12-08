@@ -2074,6 +2074,121 @@ func TestEvictAssignmentChangeReconnectsClient(t *testing.T) {
 	}
 }
 
+// TestEvictIdleTimeoutReconnectsClient is the health-timeout eviction proof end
+// to end: a client with a reconnect budget, idle-evicted by the daemon's real
+// --idle-timeout timer, redials, and its second session authenticates. The
+// eviction retires the transport raw — no authenticated EOF frame — so the
+// client observes truncation and reconnects instead of exiting 0 and dropping
+// its kill-switch routes. A health timeout is not an instruction, so the
+// evicted close line stays byte-identical: the raw retirement adds no
+// dispatched close-err line, and the handler's own close reports no error.
+//
+// The observation gate is the precondition itself: session 1's netinfo line
+// (client side) and its daemon active line (server side) must both surface
+// before the eviction wait, so the eviction fires against a provably
+// authenticated session rather than a dial still establishing.
+//
+// Mutation: retire the eviction with the graceful EOF-frame Close instead of
+// the raw CloseTransport — the client sees the clean authenticated end and
+// exits 0 before redialing (red: the fail-fast loop below fires with the dial
+// ended, never logs the reconnect attempt).
+func TestEvictIdleTimeoutReconnectsClient(t *testing.T) {
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	clients := filepath.Join(dir, "clients.json")
+	writeTunClients(t, clients, []testIdentity{alice}, []string{"10.77.0.2"})
+	srv, cli := newFakeTun("srv0"), newFakeTun("cli0")
+	installFakeTuns(t, srv, cli)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	addr := reserveAddr(t, afPortBase)
+	dstderr := &safeBuffer{}
+	daemonDone := startPacketDaemon(t, ctx, addr, clients, []string{"--idle-timeout", "2s"}, dstderr)
+	waitFor(t, 5*time.Second, "the serving line", func() bool {
+		return strings.Contains(dstderr.String(), "daemon serving on "+addr)
+	})
+
+	// The client dials for real with a reconnect budget. Packet mode forwards
+	// no stdin: after the handshake the session sends nothing but its default
+	// 30s keepalive, so the 2s idle timer is the eviction trigger.
+	dialCtx, dialCancel := context.WithCancel(context.Background())
+	cstderr := &safeBuffer{}
+	cdone := make(chan error, 1)
+	go func() {
+		cdone <- runContext(dialCtx, []string{"dial", "--addr", addr, "--net", "tcp",
+			"--client-id", "alice", "--identity-file", alice.seedPath,
+			"--tun", "cli0", "--reconnect", "2", "--insecure-unpinned"},
+			strings.NewReader("never-read"), io.Discard, cstderr)
+	}()
+	defer dialCancel()
+	waitFor(t, 5*time.Second, "session 1's netinfo line", func() bool {
+		return strings.Contains(cstderr.String(), "netinfo client=alice ip=10.77.0.2 prefix=none mtu=1420 ip6=none prefix6=none\n")
+	})
+	waitFor(t, 5*time.Second, "session 1's daemon active line", func() bool {
+		return strings.Contains(dstderr.String(), "state=active")
+	})
+
+	// The idle timer evicts session 1 raw: the close line names idle-timeout,
+	// and the raw retirement leaves no dispatched close-err line anywhere.
+	waitFor(t, 10*time.Second, "the idle-timeout evicted close line", func() bool {
+		return strings.Contains(dstderr.String(), "state=idle-timeout")
+	})
+	if s := dstderr.String(); strings.Contains(s, "close-err") {
+		t.Errorf("the raw retirement must not log a dispatched close-err line:\n%s", s)
+	}
+
+	// The client redials: session 2 authenticates and consumes a fresh record,
+	// which is what the reconnect ok line reports. The wait is inlined (rather
+	// than waitFor) so a timeout carries both buffers, and it fails FAST when
+	// the dial ends before redialing: an exit here means the eviction reached
+	// the client as a clean EOF it would exit 0 on, which is a different
+	// defect from a stalled reconnect and is only diagnosable from the daemon's
+	// close lines next to the client's.
+	{
+		deadline := time.Now().Add(15 * time.Second)
+		for !strings.Contains(cstderr.String(), "reconnect ok attempt=1/2 session=") {
+			select {
+			case err := <-cdone:
+				t.Fatalf("the idle-evicted dial ended (exit %v) before redialing\n--- client stderr ---\n%s\n--- daemon stderr ---\n%s",
+					err, cstderr.String(), dstderr.String())
+			default:
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("timed out after 15s waiting for the reconnect ok line\n--- client stderr ---\n%s\n--- daemon stderr ---\n%s",
+					cstderr.String(), dstderr.String())
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+	if !strings.Contains(cstderr.String(), "reconnect attempt=1/2 in=") {
+		t.Errorf("the reconnecting client never logged the scheduled attempt:\n%s", cstderr.String())
+	}
+
+	// The second authenticated session observed on the daemon: a second active
+	// line carrying a distinct session id.
+	waitFor(t, 10*time.Second, "the second authenticated session", func() bool {
+		seen := make(map[string]bool)
+		for _, line := range strings.Split(dstderr.String(), "\n") {
+			if strings.Contains(line, "state=active") {
+				seen[strings.TrimPrefix(strings.Split(line, " ")[0], "session=")] = true
+			}
+		}
+		return len(seen) >= 2
+	})
+
+	dialCancel()
+	select {
+	case <-cdone:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("client never exited; log:\n%s", cstderr.String())
+	}
+	cancel()
+	if err := waitDaemonExit(t, daemonDone); err != nil {
+		t.Fatalf("daemon exit: %v", err)
+	}
+}
+
 // TestEvictAssignmentChangeReassignsTunIP is the assignment-change wiring
 // witness: a real daemon, alice active on 10.77.0.2, the ring rewritten keeping
 // alice's key but moving her address to 10.77.0.9, and a reload. The pinned

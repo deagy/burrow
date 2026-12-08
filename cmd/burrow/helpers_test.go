@@ -53,6 +53,7 @@ const (
 	opsIdentityPortBase      = 22000 // build identity, identity pinning, anchor governance
 	exitHonestyPortBase      = 23100 // exit-shape honesty suites
 	admissionOrderPortBase   = 23200 // admission-order suites
+	afPortBase               = 23300 // health-timeout eviction reconnect suite
 )
 
 // reserveCounter drives reserveAddr. One counter serves every range: the ranges

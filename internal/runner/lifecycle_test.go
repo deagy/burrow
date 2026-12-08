@@ -71,6 +71,130 @@ func TestRekeyAskFailureLogged(t *testing.T) {
 	}
 }
 
+// newEvictionWitnessPair builds a handshaked plain-policy Conn pair over an
+// unbuffered pipe: the client side reads its stream, the server side is the
+// monitored session a daemon handler owns. A raw transport death over this
+// pair is the shape a real socket eviction produces — the peer's socket dies
+// with no EOF frame, and the reader's io.EOF at a frame boundary is exactly
+// what the tunnel classifies as truncation.
+func newEvictionWitnessPair(t *testing.T) (client, server *tunnel.Conn) {
+	t.Helper()
+	ia, ib := net.Pipe()
+	ic, err := tunnel.NewConnWithPolicy(ia, tunnel.NewPolicy(), "plain", nil, true)
+	if err != nil {
+		t.Fatalf("client conn: %v", err)
+	}
+	rc, err := tunnel.NewConnWithPolicy(ib, tunnel.NewPolicy(), "plain", nil, false)
+	if err != nil {
+		_ = ia.Close()
+		t.Fatalf("server conn: %v", err)
+	}
+	t.Cleanup(func() { _ = ia.Close(); _ = ib.Close() })
+	done := make(chan error, 1)
+	go func() { done <- ic.Handshake() }()
+	if err := rc.Handshake(); err != nil {
+		<-done
+		t.Fatalf("server handshake: %v", err)
+	}
+	if err := <-done; err != nil {
+		t.Fatalf("client handshake: %v", err)
+	}
+	return ic, rc
+}
+
+// evictHealthTimeoutWitness drives one health-timeout eviction over a live
+// handshaked session and reads the session end the way the packet client path
+// reads it: one ReadPacket blocks across control frames until the stream ends,
+// and the pump's rule maps a clean io.EOF to a nil outcome while every other
+// end is fatal. The witness then feeds that outcome to the reconnect trigger
+// table, which is the decision that tells a still-authorized client to redial.
+//
+// The proof shape this inverts: a health-timeout eviction used to reach the
+// client as a clean authenticated EOF (server reason=idle-timeout, client
+// read=io.EOF, outcome.Err=nil, retry=false) — the client exited 0 and dropped
+// its kill-switch routes. Raw retirement before cancellation must turn every
+// part of that shape: the reason stays named, the client read is the
+// truncation class, the outcome is non-nil, and the table retries.
+func evictHealthTimeoutWitness(t *testing.T, lf *conf.Lifecycle, wantReason string) {
+	t.Helper()
+	client, server := newEvictionWitnessPair(t)
+
+	sctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	logged := &safeBuffer{}
+	logf := func(format string, args ...any) { _, _ = fmt.Fprintf(logged, format, args...) }
+	m := startSessionMonitor(sctx, cancel, logf, server, "sess1", "alice", lf)
+	defer m.stop()
+
+	readErr := make(chan error, 1)
+	go func() {
+		_, err := packet.NewStream(client).ReadPacket(make([]byte, 256))
+		readErr <- err
+	}()
+
+	waitFor(t, 5*time.Second, "the health-timeout eviction", func() bool {
+		return m.stopReason() != ""
+	})
+	if got := m.stopReason(); got != wantReason {
+		t.Fatalf("eviction reason = %q, want %q", got, wantReason)
+	}
+	m.stop()
+
+	var readErrVal error
+	select {
+	case readErrVal = <-readErr:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the evicted client's stream read never ended")
+	}
+
+	// The pump's rule verbatim (pkg/packet's stream-to-device pump): a clean
+	// EOF is the nil outcome a reconnect table reads as "the server closed the
+	// session — an instruction"; every other end is fatal.
+	outcomeErr := readErrVal
+	if readErrVal == io.EOF {
+		outcomeErr = nil
+	}
+	if outcomeErr == nil {
+		t.Fatal("the evicted client's outcome.Err = nil (clean EOF end), want the truncation class: the eviction must retire the session raw, not as an instruction")
+	}
+	if !errors.Is(outcomeErr, tunnel.ErrTruncated) {
+		t.Fatalf("the evicted client's outcome.Err lost the truncation class: %v", outcomeErr)
+	}
+	o := SessionOutcome{Err: outcomeErr, Stage: StageSession}
+	state, retry := reconnectEnd(o)
+	if !retry {
+		t.Fatalf("reconnectEnd(%+v) retry = false, want true: a health-timeout eviction must not end a reconnecting client at exit 0", o)
+	}
+	if state != "truncated" {
+		t.Errorf("reconnectEnd state = %q, want truncated", state)
+	}
+
+	// The graceful writers observe the mark: the session handler's own Close
+	// runs after the eviction and must report the local sentinel instead of
+	// writing an EOF frame the client could read as a clean end.
+	if err := server.Close(); !errors.Is(err, tunnel.ErrTransportClosed) {
+		t.Errorf("the handler's Close after a raw eviction = %v, want tunnel.ErrTransportClosed (the EOF write must stay silent)", err)
+	}
+}
+
+// TestHealthTimeoutEvictionsRetireRawForReconnectingClient is the reconnect-
+// decision witness for both health-timeout evictions: idle-timeout and
+// rekey-timeout retire the transport raw BEFORE cancelling, so the client's
+// stream read is the truncation class, the outcome is non-nil, and the trigger
+// table retries instead of exiting 0 on a clean close.
+//
+// Mutation: retire an eviction with the graceful EOF-frame Close instead of
+// the raw CloseTransport — the client reads io.EOF, the outcome is nil, and
+// the table returns retry=false (the pre-fix shape, seen red here).
+func TestHealthTimeoutEvictionsRetireRawForReconnectingClient(t *testing.T) {
+	t.Run("idle-timeout", func(t *testing.T) {
+		evictHealthTimeoutWitness(t, &conf.Lifecycle{IdleTimeout: 40 * time.Millisecond}, "idle-timeout")
+	})
+	t.Run("rekey-timeout", func(t *testing.T) {
+		evictHealthTimeoutWitness(t, &conf.Lifecycle{RekeyMax: 40 * time.Millisecond}, "rekey-timeout")
+	})
+}
+
 // TestClientSessionEndClasses is the end-class table: every end class maps to its
 // documented exit outcome (nil error ⇒ exit 0; non-nil ⇒ non-zero, compared
 // against the exact full text — a reason or state token that grows a suffix
