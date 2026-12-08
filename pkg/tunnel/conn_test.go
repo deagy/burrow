@@ -4000,6 +4000,66 @@ func TestReadPartialFrameAtTransportCloseIsTruncated(t *testing.T) {
 	}
 }
 
+// TestReadDeliversBufferedTailBeforeStickyVerdict pins the buffered-tail
+// delivery in Read's end-of-stream fast path: a terminal death published by
+// the WRITE side (killTerminalWrite) can leave authenticated plaintext
+// buffered — the caller's last Read consumed only part of a frame — and the
+// next Read must deliver that tail before the sticky verdict, so no read
+// strands bytes the peer already sent and authenticated. The drain skips the
+// post-EOF pump (which holds readMu for its whole life and drops every DATA
+// frame, so c.buf is empty there), so it never delays teardown.
+//
+// Mutation demonstrated red: removing the pre-EOF drain from the fast path
+// (returning the sticky verdict without consulting c.buf, the pre-fix shape)
+// strands the buffered tail: the tail Read below returns ErrTruncated with 0
+// bytes and this test goes red on the byte count.
+func TestReadDeliversBufferedTailBeforeStickyVerdict(t *testing.T) {
+	c1, c2 := newPair(t, "aesgcm")
+	defer func() { _ = c1.CloseTransport(); _ = c2.CloseTransport() }()
+	handshake(t, c1, c2)
+
+	// The peer sends one 100-byte frame; c1 consumes only the first 10 bytes,
+	// so 90 authenticated bytes stay buffered in c1. net.Pipe is synchronous:
+	// the write runs concurrently with the read that consumes it.
+	payload := bytes.Repeat([]byte("T"), 100)
+	wdone := make(chan error, 1)
+	go func() {
+		_, werr := c2.Write(payload)
+		wdone <- werr
+	}()
+	n, err := c1.Read(make([]byte, 10))
+	if err != nil {
+		t.Fatalf("first Read: %v", err)
+	}
+	if n != 10 {
+		t.Fatalf("first Read delivered %d bytes, want 10", n)
+	}
+	if err := <-wdone; err != nil {
+		t.Fatalf("peer write: %v", err)
+	}
+
+	// The peer drops the transport WITHOUT an EOF frame. c1's next send fails
+	// on the dead pipe (0 bytes, io.ErrClosedPipe — a terminal transport
+	// death) and killTerminalWrite publishes the terminal sticky, while c1.buf
+	// still holds the authenticated tail.
+	_ = c2.CloseTransport()
+	if _, werr := c1.Write([]byte("x")); werr == nil {
+		t.Fatal("Write on the peer-closed transport returned nil")
+	}
+
+	// The buffered tail is delivered BEFORE the sticky verdict.
+	n, err = c1.Read(make([]byte, 128))
+	if err != nil {
+		t.Fatalf("tail Read = %v, want the buffered plaintext with no error", err)
+	}
+	if n != 90 {
+		t.Fatalf("tail Read delivered %d bytes, want the 90-byte authenticated remainder", n)
+	}
+	if _, err := c1.Read(make([]byte, 128)); !errors.Is(err, ErrTruncated) {
+		t.Fatalf("Read after the tail = %v, want ErrTruncated", err)
+	}
+}
+
 // TestControlPumpAnswersPingAfterEOFFrame proves the half-closed stream keeps
 // dispatching control frames: after the authenticated EOF frame ended the
 // DATA stream and the user Read stopped, a ping is still received (refreshing
@@ -4052,6 +4112,66 @@ func TestControlPumpAnswersPingAfterEOFFrame(t *testing.T) {
 	}
 	if frame[8] != opPong {
 		t.Fatalf("post-EOF answer opcode = 0x%02x, want opPong 0x%02x", frame[8], opPong)
+	}
+}
+
+// TestPostEOFPumpKillsUnrecordedFramingError pins the pump's kill branch for
+// framing violations no death site recorded: after the authenticated EOF frame
+// ended the DATA stream, a forged frame reaching the control pump (here an
+// unknown opcode) breaks the frame contract, and the pump must kill the
+// session — recording the fatal and making Close report it — instead of
+// exiting silently behind the sticky io.EOF. The death sites that already
+// recorded a terminal (drain failures, protocol kills, auth death, transport
+// deaths) keep their first-wins classification and are untouched by this
+// branch; this witness pins the unrecorded shape only.
+//
+// Mutation demonstrated red: deleting the kill branch (letting the pump exit
+// silently on any error, the pre-fix shape) leaves the session alive behind
+// the sticky io.EOF: fatal stays nil, the poll below times out, and Close
+// reports a clean end instead of the protocol violation.
+func TestPostEOFPumpKillsUnrecordedFramingError(t *testing.T) {
+	c1, c2 := newPair(t, "aesgcm")
+	defer func() { _ = c1.CloseTransport(); _ = c2.CloseTransport() }()
+	handshake(t, c1, c2)
+
+	// The peer signals a clean tunnel-layer EOF; c1's Read returns io.EOF and
+	// hands the frame reader to the control pump. net.Pipe is synchronous, so
+	// the EOF-frame write runs concurrently with the read that consumes it.
+	cwdone := make(chan error, 1)
+	go func() { cwdone <- c2.CloseWrite() }()
+	if _, err := c1.Read(make([]byte, 8)); err != io.EOF {
+		t.Fatalf("Read after EOF frame = %v, want io.EOF", err)
+	}
+	if err := <-cwdone; err != nil {
+		t.Fatalf("CloseWrite: %v", err)
+	}
+
+	// The pump now owns c1's frame reader. The peer forges a frame no death
+	// site records: an unknown opcode (0xFF) with a zero-length body, so the
+	// body drain succeeds and the unknown-opcode ErrProtocol stays unrecorded
+	// — no drainFailure, no kill, no streamEnd at the read site.
+	var forged [9]byte
+	binary.BigEndian.PutUint64(forged[:8], 0)
+	forged[8] = 0xFF
+	if _, werr := c2.raw.Write(forged[:]); werr != nil {
+		t.Fatalf("inject forged frame: %v", werr)
+	}
+
+	// The pump must record the violation as the session's fatal instead of
+	// exiting silently behind the sticky io.EOF.
+	deadline := time.Now().Add(2 * time.Second)
+	for c1.fatal() == nil {
+		if time.Now().After(deadline) {
+			t.Fatal("post-EOF pump exited silently on an unrecorded framing error: fatal never recorded")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if f := c1.fatal(); !errors.Is(f, ErrProtocol) {
+		t.Fatalf("post-EOF framing kill = %v, want ErrProtocol", f)
+	}
+	// The recorded death outranks the clean end: Close reports it.
+	if err := c1.Close(); !errors.Is(err, ErrProtocol) {
+		t.Fatalf("Close after the post-EOF framing kill = %v, want ErrProtocol", err)
 	}
 }
 

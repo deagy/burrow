@@ -2357,3 +2357,96 @@ func TestCloseTransportErasesOwnedSessionSeed(t *testing.T) {
 		t.Fatalf("second CloseTransport: %v", err)
 	}
 }
+
+// --- control-write deadline: the earliest applicable bound wins -------------
+
+// TestControlWriteDeadlineTakesEarliestBound pins controlWriteDeadline's
+// earliest-wins rule: the socket write deadline is the EARLIEST of the ctx
+// deadline and now plus the effective write bound, so a configured write
+// timeout bounds the control write even when the exchange ctx allows a longer
+// wait. A deadline-less ctx with no configured bound stays zero (the write is
+// unbounded by design).
+//
+// Mutation demonstrated red: restoring the pre-fix shape — the ctx deadline
+// wins whenever it exists, even when the configured write bound is tighter —
+// makes case 1 return the ~5s-out ctx deadline instead of the ~100ms bound,
+// and this test goes red: the configured write timeout would no longer reach
+// the socket write, and a stalled peer would park the control write for the
+// whole ctx window.
+func TestControlWriteDeadlineTakesEarliestBound(t *testing.T) {
+	c1, c2 := newPair(t, "aesgcm")
+	defer func() { _ = c1.CloseTransport(); _ = c2.CloseTransport() }()
+
+	// Case 1: a loose ctx deadline (5s) against a tight configured bound
+	// (100ms): the bound is the earliest, so it must win.
+	ctxLong, cancelLong := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancelLong()
+	now := time.Now()
+	d := c1.controlWriteDeadline(ctxLong, 100*time.Millisecond)
+	if d.IsZero() {
+		t.Fatal("deadline is zero: the configured bound never reached the socket write")
+	}
+	if !d.Before(ctxDeadline(ctxLong)) {
+		t.Fatalf("deadline %v is not earlier than the ctx deadline %v: the tighter bound must win",
+			d, ctxDeadline(ctxLong))
+	}
+	if d.Sub(now) > 250*time.Millisecond {
+		t.Fatalf("deadline sits %v out, past the 100ms configured bound window", d.Sub(now))
+	}
+
+	// Case 2: a tight ctx deadline (50ms) against a loose bound (10s): the
+	// ctx deadline is the earliest, so it must win exactly.
+	ctxShort, cancelShort := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancelShort()
+	d = c1.controlWriteDeadline(ctxShort, 10*time.Second)
+	if !d.Equal(ctxDeadline(ctxShort)) {
+		t.Fatalf("deadline %v != ctx deadline %v: the earlier ctx deadline must win",
+			d, ctxDeadline(ctxShort))
+	}
+
+	// Case 3: no ctx deadline, configured bound 100ms: now+bound.
+	now = time.Now()
+	d = c1.controlWriteDeadline(context.Background(), 100*time.Millisecond)
+	if !d.After(now.Add(50*time.Millisecond)) || !d.Before(now.Add(300*time.Millisecond)) {
+		t.Fatalf("deadline %v is not ~now+100ms without a ctx deadline", d)
+	}
+
+	// Case 4: no ctx deadline, no bound: zero (the write stays unbounded).
+	if d := c1.controlWriteDeadline(context.Background(), 0); !d.IsZero() {
+		t.Fatalf("deadline %v is not zero for an unbounded write", d)
+	}
+}
+
+// TestRekeyWriteDeadlineBoundsStalledPeer drives the same rule through a real
+// exchange: the peer never reads again, so the client's INIT write parks on
+// the synchronous pipe unless a deadline bounds it. With a configured write
+// timeout of 100ms and a 5s exchange ctx, the write must die at the bound —
+// not at the ctx window.
+//
+// Mutation demonstrated red: restoring the pre-fix controlWriteDeadline (the
+// ctx deadline wins even when the configured bound is tighter) parks the INIT
+// write for the whole 5s ctx window; the 3s wait below expires and this test
+// goes red before the exchange ever returns.
+func TestRekeyWriteDeadlineBoundsStalledPeer(t *testing.T) {
+	c1, c2 := newPair(t, "aesgcm")
+	defer func() { _ = c1.CloseTransport(); _ = c2.CloseTransport() }()
+	handshake(t, c1, c2)
+
+	// The server side never reads again: its end of the synchronous pipe is
+	// parked, so the client's INIT write can only end on a deadline.
+	c1.SetWriteTimeout(100 * time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	rekeyDone := make(chan error, 1)
+	go func() { rekeyDone <- c1.Rekey(ctx) }()
+	select {
+	case err := <-rekeyDone:
+		if err == nil {
+			t.Fatal("rekey on a stalled peer returned nil; the INIT write must be bounded")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("rekey write parked past the configured write bound (3s elapsed) with a 5s ctx: " +
+			"the configured bound never reached the socket write")
+	}
+}

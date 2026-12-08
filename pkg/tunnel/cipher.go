@@ -169,6 +169,23 @@ func (p *Policy) lookupFor(name string, isClient bool) (roleCtor, error) {
 	return func(seed []byte, _ bool) (Cipher, error) { return ctor(seed) }, nil
 }
 
+// builtInPolicyCipher reports whether cipher is one of the policies this
+// package's own constructors build ("plain", "otp", "aesgcm"). The low-level
+// NewConn wraps whatever cipher its caller supplied, so a caller can hand a
+// Conn a cipher that ADVERTISES a built-in name while being its own type.
+// The type identity is what separates a genuine built-in — safe to rebuild
+// through the registry, same implementation, new derivation — from a
+// caller-supplied cipher whose name merely collides: rebuilding that one
+// through its name would silently substitute the built-in for the caller's
+// implementation, so the rebuild paths refuse it instead.
+func builtInPolicyCipher(cipher Cipher) bool {
+	switch cipher.(type) {
+	case *aesGCMCipher, *otpCipher, *plainCipher:
+		return true
+	}
+	return false
+}
+
 // Names reports the registered policy names, sorted.
 func (p *Policy) Names() []string {
 	p.mu.RLock()

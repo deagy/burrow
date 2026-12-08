@@ -90,9 +90,9 @@ func checkV3Nonces(clientNonce, serverNonce []byte) error {
 //
 //   - "plain" derives no keys from the seed (its handshake MAC is the fixed
 //     all-zero key), so there is nothing to bind.
-//   - A Conn built by the low-level NewConn around a cipher that its policy
-//     registry does not know cannot be rebuilt from any derivation, so it
-//     keeps the epoch-0 cipher its caller supplied.
+//   - A Conn built by the low-level NewConn around a caller-supplied cipher
+//     that its policy registry does not know cannot be rebuilt from any
+//     derivation, so it keeps the epoch-0 cipher its caller supplied.
 //
 // Both are symmetric per configuration (they follow from how the Conn was
 // built, not from anything observed on the wire), which is why the handshake
@@ -100,14 +100,31 @@ func checkV3Nonces(clientNonce, serverNonce []byte) error {
 // A custom third-party policy registered in the session's Policy IS bound: the
 // constructor captured at construction receives the bound root exactly like the
 // built-ins do (verified by TestRekeyUsesPinnedRegistryKey, which counts the
-// extra construction). A rebuildable key-bearing policy whose Conn was never
-// given a seed fails the handshake instead of skipping: silently keeping the
-// seed-only keys would drop the binding without telling either side.
+// extra construction). A caller-supplied cipher that ADVERTISES a name the
+// registry knows has no rebuild path: rebuilding through the name would
+// silently substitute the built-in implementation for the caller's cipher, so
+// the binding refuses that shape with a clear error instead. A rebuildable
+// key-bearing policy whose Conn was never given a seed fails the handshake
+// instead of skipping: silently keeping the seed-only keys would drop the
+// binding without telling either side.
 func (c *Conn) bindDataKeysV3(clientNonce, serverNonce []byte) error {
 	if c.cipherName == "plain" {
 		return nil
 	}
 	if !c.rebuildable() {
+		// A caller-supplied cipher has no rebuild path. If the registry knows
+		// its name, rebuilding through it would silently substitute the
+		// built-in for the caller's implementation: refuse the binding
+		// clearly instead. If the registry does not know the name, there is
+		// nothing to substitute: the session keeps the epoch-0 cipher its
+		// caller supplied (the documented skip above).
+		p := c.policy
+		if p == nil {
+			p = NewPolicy()
+		}
+		if _, err := p.lookupFor(c.policyName, c.isClient); err == nil {
+			return fmt.Errorf("tunnel: v3 data-key binding refuses to substitute caller-supplied cipher %q with the registry built-in", c.policyName)
+		}
 		return nil
 	}
 	if err := checkV3Nonces(clientNonce, serverNonce); err != nil {
@@ -142,17 +159,17 @@ func (c *Conn) bindDataKeysV3(clientNonce, serverNonce []byte) error {
 
 // rebuildable reports whether the session's epoch-0 cipher can be rebuilt from
 // a freshly derived root: either the constructor captured at construction
-// (which covers custom registered policies) or a name the session's policy
-// registry still resolves. A low-level NewConn wrapping an unregistered cipher
-// returns false, which bindDataKeysV3 reads as "no binding for this session".
+// (NewConnWithPolicy pins the resolved registry entry, covering custom
+// registered policies) or the cipher is one of this package's own built-in
+// policies, whose registry constructor rebuilds the same implementation under
+// a new derivation. A caller-supplied cipher — any other Cipher the low-level
+// NewConn wrapped — has no rebuild path: resolving its NAME through the
+// registry would silently substitute the built-in for the caller's
+// implementation, so rebuildable reports false and bindDataKeysV3 refuses or
+// skips instead.
 func (c *Conn) rebuildable() bool {
 	if c.roleCtor != nil {
 		return true
 	}
-	p := c.policy
-	if p == nil {
-		p = NewPolicy()
-	}
-	_, err := p.lookupFor(c.policyName, c.isClient)
-	return err == nil
+	return builtInPolicyCipher(c.sendCipher)
 }

@@ -416,17 +416,24 @@ func (c *Conn) writeControlAt(deadline time.Time, op byte, payload []byte) error
 }
 
 // controlWriteDeadline returns the socket write deadline for a control write:
-// the ctx deadline when it exists, otherwise now plus the effective write
-// bound from controlSendBounds (zero for a transport without deadlines, so
-// the write stays as long as the caller's ctx allows).
+// the EARLIEST applicable absolute deadline. The ctx deadline when it exists,
+// and now plus the effective write bound from controlSendBounds whenever that
+// bound is tighter — a configured write timeout must bound the socket write
+// even when the exchange ctx allows a longer wait, or a stalled peer parks the
+// write for the whole ctx window instead of the configured bound. Zero when
+// neither applies (a transport without deadlines, or an unbounded write), so
+// the write stays as long as the caller's ctx allows.
 func (c *Conn) controlWriteDeadline(ctx context.Context, writeBound time.Duration) time.Time {
+	var earliest time.Time
 	if d := ctxDeadline(ctx); !d.IsZero() {
-		return d
+		earliest = d
 	}
-	if c.nc == nil || writeBound <= 0 {
-		return time.Time{}
+	if c.nc != nil && writeBound > 0 {
+		if bound := time.Now().Add(writeBound); earliest.IsZero() || bound.Before(earliest) {
+			earliest = bound
+		}
 	}
-	return time.Now().Add(writeBound)
+	return earliest
 }
 
 // ctxDeadline returns ctx's deadline, or the zero time when ctx has none.
@@ -439,11 +446,17 @@ func ctxDeadline(ctx context.Context) time.Time {
 // session's policy name and role. A Conn built by NewConnWithPolicy rebuilds
 // through the constructor captured at construction,
 // so a later Register under the same name cannot change
-// what a live session rotates to; the low-level NewConn keeps the registry
-// lookup (built-in policies only, with the epoch-0 cipher's own name).
+// what a live session rotates to. A low-level NewConn rebuilds only when the
+// epoch-0 cipher is one of the package's own built-in policies: rebuilding a
+// caller-supplied cipher through its NAME would silently substitute the
+// registry built-in for the caller's implementation, so that shape fails
+// clearly instead — the same rule as the v3 data-key binding.
 func (c *Conn) makeSessionCipher(seed []byte) (Cipher, error) {
 	if c.roleCtor != nil {
 		return c.roleCtor(seed, c.isClient)
+	}
+	if !builtInPolicyCipher(c.sendCipher) {
+		return nil, fmt.Errorf("tunnel: cannot rebuild caller-supplied cipher %q: the session has no rebuild path for it", c.policyName)
 	}
 	p := c.policy
 	if p == nil {

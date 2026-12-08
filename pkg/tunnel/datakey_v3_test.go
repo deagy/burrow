@@ -4,6 +4,8 @@ import (
 	"crypto/aes"
 	"crypto/cipher"
 	"encoding/hex"
+	"net"
+	"strings"
 	"testing"
 
 	"github.com/deagy/burrow/pkg/expand"
@@ -181,4 +183,85 @@ func TestV3DataKeyConstructorsMatchGoldens(t *testing.T) {
 			t.Fatalf("otp c2s pad = %x, want golden %x", got, pad)
 		}
 	})
+}
+
+// shadowAEAD is a caller-supplied cipher of its OWN type that ADVERTISES the
+// built-in "aesgcm" name: Name() reports the name the registry knows, while
+// the underlying implementation belongs to the caller. A low-level NewConn
+// wraps it as the epoch-0 cipher, so the session carries no captured
+// constructor and no built-in type identity: rebuilding it through its NAME
+// would silently substitute the registry built-in for the caller's cipher.
+type shadowAEAD struct{ inner *aesGCMCipher }
+
+func (s *shadowAEAD) Name() string { return "aesgcm" }
+
+func (s *shadowAEAD) Encrypt(pt, aad []byte) ([]byte, error) { return s.inner.Encrypt(pt, aad) }
+
+func (s *shadowAEAD) Decrypt(ct, aad []byte) ([]byte, error) { return s.inner.Decrypt(ct, aad) }
+
+func (s *shadowAEAD) Overhead() int { return s.inner.Overhead() }
+
+// TestV3BindingRefusesNameOnlySubstitution pins the v3 data-key binding's
+// refusal of name-only substitution: both ends are low-level NewConn sessions
+// whose epoch-0 cipher is a caller-supplied type advertising "aesgcm". The
+// registry resolves that name, so a name-only rebuild would silently
+// substitute the built-in implementation for the caller's cipher; the binding
+// must refuse that shape with a clear error on BOTH ends instead of swapping
+// the ciphers behind the caller's back. The skip for a name the registry does
+// NOT know (no substitution possible) and the binding of genuine built-ins
+// are covered by the existing suite and stay untouched.
+//
+// Mutation demonstrated red: restoring the pre-fix rebuildable() (any name the
+// registry resolves counts as rebuildable) makes both ends bind through
+// MakeFor("aesgcm"), substituting the built-in cipher for the caller-supplied
+// one: the handshake SUCCEEDS and this test goes red on the nil-error
+// assertion.
+func TestV3BindingRefusesNameOnlySubstitution(t *testing.T) {
+	seed := []byte("name-only-substitution-seed")
+	l, r := net.Pipe()
+	defer func() { _ = l.Close(); _ = r.Close() }()
+	cipherL, err := NewAESGCMWithRole(seed, true)
+	if err != nil {
+		t.Fatalf("NewAESGCMWithRole client: %v", err)
+	}
+	innerL, ok := cipherL.(*aesGCMCipher)
+	if !ok {
+		t.Fatalf("client built-in cipher is %T, want *aesGCMCipher", cipherL)
+	}
+	cipherR, err := NewAESGCMWithRole(seed, false)
+	if err != nil {
+		t.Fatalf("NewAESGCMWithRole server: %v", err)
+	}
+	innerR, ok := cipherR.(*aesGCMCipher)
+	if !ok {
+		t.Fatalf("server built-in cipher is %T, want *aesGCMCipher", cipherR)
+	}
+	c1, err := NewConn(l, &shadowAEAD{inner: innerL}, true)
+	if err != nil {
+		t.Fatalf("NewConn client: %v", err)
+	}
+	c1.SetSeed(seed)
+	c2, err := NewConn(r, &shadowAEAD{inner: innerR}, false)
+	if err != nil {
+		t.Fatalf("NewConn server: %v", err)
+	}
+	c2.SetSeed(seed)
+
+	// Both ends run the full wire exchange, then refuse the binding locally:
+	// neither handshake may succeed.
+	errs := make(chan error, 2)
+	go func() { errs <- c1.Handshake() }()
+	go func() { errs <- c2.Handshake() }()
+	clientErr := <-errs
+	serverErr := <-errs
+	if clientErr == nil || serverErr == nil {
+		t.Fatalf("v3 handshake succeeded despite caller-supplied ciphers advertising a "+
+			"registry name: client=%v server=%v", clientErr, serverErr)
+	}
+	if !strings.Contains(clientErr.Error(), "substitute") {
+		t.Fatalf("client handshake error = %v, want the binding's substitution refusal", clientErr)
+	}
+	if !strings.Contains(serverErr.Error(), "substitute") {
+		t.Fatalf("server handshake error = %v, want the binding's substitution refusal", serverErr)
+	}
 }

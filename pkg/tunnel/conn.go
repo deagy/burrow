@@ -223,10 +223,14 @@ type Conn struct {
 	// classification). Read keeps returning it after the first sighting.
 	// Published with a first-wins CAS so the classification of a racing
 	// death and teardown is decided exactly once, and Read may repeat the
-	// decision before taking readMu — which is safe for the same reason as
-	// eofSeen: every publish site runs either on a Read that had already
-	// drained c.buf, or on the post-EOF pump, after which c.buf is no
-	// longer user-visible. No decision ever strands buffered plaintext.
+	// decision before taking readMu. The publish sites are the read path
+	// (which only reaches them with c.buf empty), the post-EOF pump (which
+	// drops every DATA frame, so c.buf stays empty), and the write path's
+	// terminal death (killTerminalWrite), which can publish while c.buf
+	// still holds authenticated plaintext — so Read delivers that buffered
+	// tail before returning the sticky verdict, and no decision ever strands
+	// buffered plaintext. The drain never delays teardown: it skips the
+	// post-EOF pump, which holds readMu for its whole life, exactly there.
 	streamEnd atomic.Pointer[error]
 	// pumpStarted guards the once-only control pump (guarded by readMu, the
 	// only lock held when it is checked and set).
@@ -903,7 +907,9 @@ func (c *Conn) authDeath(err error, eofPosition bool) error {
 // an error. io.EOF means the peer sent an authenticated EOF frame: a transport
 // close without one is ErrTruncated (strict close semantics). Once the EOF
 // frame was seen, a background pump keeps reading and dispatching control
-// frames until the transport closes, so a half-closed session stays alive.
+// frames until the transport closes, so a half-closed session stays alive. A
+// terminal death delivers any still-buffered authenticated plaintext before the
+// sticky error, so no read strands bytes the peer already sent.
 func (c *Conn) Read(p []byte) (int, error) {
 	// Admission happens BEFORE the direction mutex, in the Conn's single lock
 	// order (handshakeMu → readMu → send slot): a data op never holds a
@@ -923,6 +929,26 @@ func (c *Conn) Read(p []byte) (int, error) {
 	// on a socket that is not whole. Skipping markUserTraffic here is
 	// deliberate: an end-of-stream poll is not traffic.
 	if se := c.streamEnd.Load(); se != nil {
+		// A terminal death published by the WRITE side (killTerminalWrite)
+		// can leave authenticated plaintext buffered: the caller's last Read
+		// may have consumed only part of a frame before the death. Deliver
+		// that tail before the sticky verdict — the bytes are already
+		// authenticated and paid for. The drain runs only when the read pump
+		// never started: post-EOF the pump holds readMu for its whole life
+		// and drops every DATA frame, so c.buf is empty there and blocking on
+		// readMu would delay teardown for nothing. Pre-EOF no pump exists, so
+		// the drain waits behind concurrent readers alone and never delays
+		// teardown.
+		if !c.eofSeen.Load() {
+			c.readMu.Lock()
+			if len(c.buf) > 0 {
+				n := copy(p, c.buf)
+				c.buf = c.buf[n:]
+				c.readMu.Unlock()
+				return n, nil
+			}
+			c.readMu.Unlock()
+		}
 		return 0, *se // sticky: the first classification is the last verdict
 	}
 	if c.eofSeen.Load() {
@@ -998,13 +1024,17 @@ func (c *Conn) startControlPump() {
 // half-closed session rides — retiring the pump there would stop answering
 // keepalives) and a DATA frame the peer sends after
 // we declared the stream finished (dropped: the sticky io.EOF is the
-// contract). It exits when the transport actually closes; the close itself is
-// published by whoever killed the session (or by the host's Close), never by
-// the pump — a peer closing the socket after its EOF frame is the normal end
-// of a half-closed session and must not turn the host's own Close into a
-// transport-death close (a pinned packet-plane close line covers exactly this);
-// after the pump exits a caller's Read resumes under readMu and keeps
-// returning the sticky terminal status.
+// contract). An unrecorded framing violation (a forged or desynchronized frame
+// reaching the pump) kills the session instead of exiting silently, so the
+// fatal is recorded and Close reports non-nil; deaths already recorded by
+// kill, drainFailure, authDeath, or noteReadFailure keep their first-wins
+// classification and exit through the default branch. It exits when the
+// transport actually closes; the close itself is published by whoever killed
+// the session (or by the host's Close), never by the pump — a peer closing the
+// socket after its EOF frame is the normal end of a half-closed session and
+// must not turn the host's own Close into a transport-death close (a pinned
+// packet-plane close line covers exactly this); after the pump exits a caller's
+// Read resumes under readMu and keeps returning the sticky terminal status.
 func (c *Conn) controlPump() {
 	c.readMu.Lock()
 	defer c.readMu.Unlock()
@@ -1022,6 +1052,19 @@ func (c *Conn) controlPump() {
 			// A header deadline, consumed nothing, nothing terminal recorded:
 			// a timer, not an error. Retry the read.
 			continue
+		case c.fatal() == nil && c.streamEnd.Load() == nil && !c.isClosed() &&
+			(errors.Is(err, ErrProtocol) || errors.Is(err, ErrFrameTooLarge)):
+			// An unrecorded framing violation reached the pump: the frame
+			// contract broke (unknown opcode, malformed EOF or control frame,
+			// oversized length) and nothing terminal has been recorded yet.
+			// The stream is forged or desynchronized, so kill the session:
+			// the fatal is recorded and Close reports it, instead of the pump
+			// exiting silently behind a sticky io.EOF. Deaths that were
+			// already recorded (drain failures, protocol kills, auth death,
+			// transport deaths) fall through to the default branch and keep
+			// their first-wins classification.
+			_ = c.kill(err)
+			return
 		default:
 			// Death ends the pump silently, exactly as before: a client that
 			// sent its EOF frame and then closed the socket is the NORMAL
