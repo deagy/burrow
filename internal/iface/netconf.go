@@ -75,6 +75,19 @@ func cmdLogLine(argv []string, exitCode int, firstOutputLine string) string {
 type execRunner struct {
 	logw    io.Writer
 	timeout time.Duration
+	// now is the elapsed-time clock seam used for the logged duration: nil
+	// means time.Now, and NewExecRunner leaves it nil. In-package tests may
+	// set it — a frozen clock makes the rounded-zero duration case
+	// deterministic instead of racing wall time.
+	now func() time.Time
+}
+
+// clock reads the runner's elapsed-time seam, defaulting to time.Now.
+func (r *execRunner) clock() time.Time {
+	if r.now != nil {
+		return r.now()
+	}
+	return time.Now()
 }
 
 // NewExecRunner returns an execRunner that logs to w and bounds each command by
@@ -111,20 +124,19 @@ func (r *execRunner) Apply(argv []string) error {
 	c.Stdout = &out
 	c.Stderr = &out
 
-	start := time.Now()
+	start := r.clock()
 	runErr := c.Run()
 	code, _ := netconfExitCode(runErr)
 
 	// The pinned default form is emitted byte-identically; the two classes
-	// that surface as exit=-1 without a reported exit code append a reason
-	// (and the bounded run duration) so a timeout, a signal kill, and an
-	// exec failure stop conflating on the line.
+	// that surface as exit=-1 without a reported exit code append a reason and
+	// the bounded run duration — always paired, so duration= is present even
+	// when it rounds to zero (duration=0s) and the two classes never differ
+	// in field shape on the line.
 	line := cmdLogLine(argv, code, firstLine(out.bytes()))
 	if reason := netconfFailureReason(runErr, ctx.Err()); reason != "" {
 		line += " reason=" + reason
-		if d := time.Since(start).Round(time.Millisecond); d > 0 {
-			line += " duration=" + d.String()
-		}
+		line += " duration=" + r.clock().Sub(start).Round(time.Millisecond).String()
 	}
 	_, _ = fmt.Fprintln(r.logw, line)
 	if runErr != nil {

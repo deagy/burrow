@@ -259,6 +259,27 @@ func TestExecRunnerSignaledAppendsReason(t *testing.T) {
 	}
 }
 
+// TestExecRunnerSignaledFrozenClockPinsZeroDuration pins the rounded-zero case
+// deterministically: with a frozen clock the measured elapsed time is exactly
+// zero, and the line must still carry the field as duration=0s. Before this
+// fix a fast enough command dropped duration= entirely, so the companion
+// signal test passed only on shells slow enough to round above zero.
+func TestExecRunnerSignaledFrozenClockPinsZeroDuration(t *testing.T) {
+	var buf bytes.Buffer
+	r := NewExecRunner(&buf)
+	frozen := time.Date(2026, time.December, 8, 12, 0, 0, 0, time.UTC)
+	r.now = func() time.Time { return frozen }
+
+	err := r.Apply([]string{"sh", "-c", "kill -TERM $$"})
+	if err == nil {
+		t.Fatal("expected an error when the command dies on a signal")
+	}
+	const want = `netconf cmd="sh -c 'kill -TERM $$'" exit=-1 reason=signaled duration=0s`
+	if got := strings.TrimSuffix(buf.String(), "\n"); got != want {
+		t.Fatalf("log = %q, want %q", got, want)
+	}
+}
+
 // TestDryRunPrinterEmitsLinesMutatesNothing pins the dry-run output and that a
 // dry-run apply never executes (a missing binary still returns nil).
 func TestDryRunPrinterEmitsLinesMutatesNothing(t *testing.T) {
