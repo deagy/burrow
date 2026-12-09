@@ -1136,6 +1136,10 @@ func TestInterClientDeliveryStillCounted(t *testing.T) {
 		t.Fatalf("bob did not receive the direct forward: %v", got)
 	}
 	poll(t, func() bool { return bs.Stats().Sent == 1 })
+	// The server-wide pushed counter is bumped after the queue handoff, so the
+	// destination's per-client sent can lead it under load; gate on the
+	// server-wide counter observing the forward before asserting its exact value.
+	poll(t, func() bool { return srv.Stats().Sent == 1 })
 	if s := srv.Stats(); s.Sent != 1 {
 		t.Fatalf("server-wide pushed count = %d, want 1 (the inter-client forward)", s.Sent)
 	}

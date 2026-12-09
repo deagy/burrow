@@ -32,6 +32,12 @@ func Mark() int {
 // process's goroutine count to return to the count recorded before action
 // ran, plus slack.
 //
+// The baseline is taken only after the count has quiesced: a goroutine that is
+// mid-retirement still counts, so a bare point-in-time read can record an
+// inflated baseline, and that goroutine's retirement during the wait below then
+// cancels a real surplus and turns a leak green. Quiescing first means the
+// baseline carries no retiring goroutine whose drop could mask the leak.
+//
 // Slack is the honest headroom for unrelated runtime and harness goroutines
 // that come and go while tests run; a leaked watcher parked forever does not
 // fit under any slack and outlives every bound. Settle returns nil once the
@@ -39,11 +45,50 @@ func Mark() int {
 // carrying a full dump of every live goroutine's stack when the bound
 // expires, so the leak names itself instead of merely failing a count.
 func Settle(bound time.Duration, slack int, action func()) error {
-	before := runtime.NumGoroutine()
+	before := quiesce(bound)
 	if action != nil {
 		action()
 	}
 	return settleFrom(before, bound, slack)
+}
+
+// quiescePollInterval is how often the quiesce gate re-reads the count while
+// it waits for the count to hold steady. Two back-to-back reads can agree while
+// a goroutine is still mid-retirement: it exits a moment later and its drop
+// then cancels a real surplus inside the settle wait below. Spacing the reads
+// and requiring the count to hold for a sustained window means a retiring
+// goroutine exits inside the window, the count changes, and the stability
+// requirement resets — so the baseline never carries a goroutine whose drop
+// could mask the leak.
+const quiescePollInterval = 20 * time.Millisecond
+
+// quiesceStableWindow is how long the count must hold unchanged before quiesce
+// accepts it as the baseline. It is long enough that a goroutine mid-retirement
+// at baseline time completes its exit inside the window and is observed as a
+// count change, not folded into the baseline.
+const quiesceStableWindow = 3 * quiescePollInterval
+
+// quiesce polls the goroutine count until it holds unchanged for a sustained
+// window — no goroutine is mid-retirement — or the bound expires, and returns
+// the settled count. It is the observation gate Settle uses before recording
+// its baseline.
+func quiesce(bound time.Duration) int {
+	deadline := time.Now().Add(bound)
+	prev := runtime.NumGoroutine()
+	stableSince := time.Now()
+	for {
+		time.Sleep(quiescePollInterval)
+		n := runtime.NumGoroutine()
+		if n != prev {
+			prev = n
+			stableSince = time.Now()
+		} else if time.Now().After(stableSince.Add(quiesceStableWindow)) {
+			return n
+		}
+		if time.Now().After(deadline) {
+			return n
+		}
+	}
 }
 
 // Check is the t-bound form of Settle. A settle failure reports through

@@ -20,14 +20,36 @@ func TestSettleGreenOnCleanAction(t *testing.T) {
 
 // TestSettleRedOnLeakingAction pins the fail path and its witness: a goroutine
 // parked for the whole bound reddens Settle, and the error names the surplus
-// and carries the stack dump that identifies it. The leaked goroutine is
-// released before the test returns so the suite leaves no residue of its own.
+// and carries the stack dump that identifies it.
+//
+// The leak's release is observation-gated on the way out. A bare deferred close
+// releases the leaker but leaves its retirement to scheduling luck: under -race
+// the released-but-not-yet-retired leaker can still be in flight when the next
+// run of this package takes its baseline, and that retiring leaker's goroutine
+// drop then cancels the next run's leak surplus, turning this red witness green.
+// The leaker now closes retired when it is released, and this test waits for
+// that signal under a bounded deadline, so each run leaves no mid-retirement
+// goroutine behind for its neighbour's baseline to catch.
 func TestSettleRedOnLeakingAction(t *testing.T) {
 	parked := make(chan struct{})
-	defer close(parked) // release the leak so the next run of this package is clean
+	retired := make(chan struct{})
+
+	defer func() {
+		close(parked)
+		select {
+		case <-retired:
+		case <-time.After(2 * time.Second):
+			// The leaker retires promptly once released; a timeout here would be
+			// unexpected, but the Settle assertions below are this test's point,
+			// so a slow retirement does not redden the run.
+		}
+	}()
 
 	err := Settle(150*time.Millisecond, 0, func() {
-		go func() { <-parked }()
+		go func() {
+			<-parked
+			close(retired)
+		}()
 	})
 	if err == nil {
 		t.Fatal("Settle on a leaked goroutine = nil, want the surplus named")
