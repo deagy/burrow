@@ -447,15 +447,16 @@ func ctxDeadline(ctx context.Context) time.Time {
 // through the constructor captured at construction,
 // so a later Register under the same name cannot change
 // what a live session rotates to. A low-level NewConn rebuilds only when the
-// epoch-0 cipher is one of the package's own built-in policies: rebuilding a
-// caller-supplied cipher through its NAME would silently substitute the
-// registry built-in for the caller's implementation, so that shape fails
-// clearly instead — the same rule as the v3 data-key binding.
+// epoch-0 cipher was one of the package's own built-in policies (the identity
+// captured at construction): rebuilding a caller-supplied cipher through its
+// NAME would silently substitute the registry built-in for the caller's
+// implementation, so that shape fails clearly instead — the same rule as the
+// v3 data-key binding.
 func (c *Conn) makeSessionCipher(seed []byte) (Cipher, error) {
 	if c.roleCtor != nil {
 		return c.roleCtor(seed, c.isClient)
 	}
-	if !builtInPolicyCipher(c.sendCipher) {
+	if !c.epochBuiltIn {
 		return nil, fmt.Errorf("tunnel: cannot rebuild caller-supplied cipher %q: the session has no rebuild path for it", c.policyName)
 	}
 	p := c.policy

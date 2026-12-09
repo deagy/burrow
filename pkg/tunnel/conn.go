@@ -340,6 +340,16 @@ type Conn struct {
 	// afterwards cannot change what a live session rotates to.
 	roleCtor roleCtor
 
+	// epochBuiltIn records whether the epoch-0 cipher the low-level NewConn
+	// wrapped is one of the package's own built-in policies ("plain", "otp",
+	// "aesgcm"). The identity is captured at construction and never changes:
+	// later rekey swaps replace sendCipher/recvCipher with freshly built
+	// ciphers, and the rebuild paths (bindDataKeysV3, makeSessionCipher)
+	// decide from the epoch-0 shape the session was built from. Reading the
+	// mutable sendCipher instead would race the rekey writers, which switch
+	// it under the send slot from their own goroutines.
+	epochBuiltIn bool
+
 	// v3Nonces holds the two handshake nonces that bound this session's
 	// epoch-0 data keys, recorded by bindDataKeysV3 and nil when the session
 	// is not bound (v2/LegacyV2, "plain", or a custom cipher the policy cannot
@@ -420,6 +430,11 @@ func NewConn(rw io.ReadWriter, cipher Cipher, isClient bool) (*Conn, error) {
 		conn.nc = nc
 	}
 	conn.frameOverhead = cipher.Overhead()
+	// Capture the epoch-0 built-in identity at construction: the rebuild paths
+	// decide from this immutable field instead of reading the mutable
+	// sendCipher, which rekey writers switch under the send slot from their
+	// own goroutines.
+	conn.epochBuiltIn = builtInPolicyCipher(cipher)
 	return conn, nil
 }
 

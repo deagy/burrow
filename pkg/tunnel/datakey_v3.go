@@ -160,16 +160,16 @@ func (c *Conn) bindDataKeysV3(clientNonce, serverNonce []byte) error {
 // rebuildable reports whether the session's epoch-0 cipher can be rebuilt from
 // a freshly derived root: either the constructor captured at construction
 // (NewConnWithPolicy pins the resolved registry entry, covering custom
-// registered policies) or the cipher is one of this package's own built-in
-// policies, whose registry constructor rebuilds the same implementation under
-// a new derivation. A caller-supplied cipher — any other Cipher the low-level
-// NewConn wrapped — has no rebuild path: resolving its NAME through the
-// registry would silently substitute the built-in for the caller's
-// implementation, so rebuildable reports false and bindDataKeysV3 refuses or
-// skips instead.
+// registered policies) or the epoch-0 cipher was one of this package's own
+// built-in policies (captured at construction as epochBuiltIn), whose registry
+// constructor rebuilds the same implementation under a new derivation. A
+// caller-supplied cipher — any other Cipher the low-level NewConn wrapped —
+// has no rebuild path: resolving its NAME through the registry would silently
+// substitute the built-in for the caller's implementation, so rebuildable
+// reports false and bindDataKeysV3 refuses or skips instead.
 func (c *Conn) rebuildable() bool {
 	if c.roleCtor != nil {
 		return true
 	}
-	return builtInPolicyCipher(c.sendCipher)
+	return c.epochBuiltIn
 }
