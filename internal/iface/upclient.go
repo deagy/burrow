@@ -243,8 +243,10 @@ func (o endpointPinOwnership) showArgv() []string {
 // exactRouteLine is one parsed line of `ip [-6] -o route show exact <prefix>`:
 // a route type (blackhole, unreachable, prohibit — typ set, the prefix is the
 // second field), or a normal route carrying its next hop, device, and metric
-// (the kernel omits the metric field at metric 0).
+// (the kernel omits the metric field at metric 0). prefix is the line's own
+// prefix, parsed so the caller can check it against the queried destination.
 type exactRouteLine struct {
+	prefix netip.Prefix
 	typ    string
 	via    string
 	dev    string
@@ -252,12 +254,29 @@ type exactRouteLine struct {
 }
 
 // parseExactRoutes parses exact-route output into its lines. Lines the parser
-// cannot make sense of are skipped.
-func parseExactRoutes(out string) []exactRouteLine {
+// cannot make sense of are skipped. Two kernel facts gate which lines count as
+// answers to `route show exact <dest>`: the output prints ONLY routes at the
+// queried prefix (a line at any other prefix is not an answer to this query —
+// and a `route get` answer, which the shimmed test harness conflates with it,
+// can name a different prefix), and route-table output never carries the
+// route-get-only fields src/uid/cache (a line carrying any of them is a
+// lookup answer, not a route-table line). dest is the queried prefix in
+// canonical form; an unparseable dest gates nothing but still skips the
+// route-get-field lines.
+func parseExactRoutes(out string, dest string) []exactRouteLine {
+	var destPrefix netip.Prefix
+	if p, err := netip.ParsePrefix(dest); err == nil {
+		destPrefix = p
+	}
 	var lines []exactRouteLine
 	for _, line := range strings.Split(out, "\n") {
 		fields := strings.Fields(line)
 		if len(fields) == 0 {
+			continue
+		}
+		// Route-get-only fields: route-table output never prints them, so a
+		// line carrying one is a lookup answer, not a route-table line.
+		if hasRouteGetField(fields) {
 			continue
 		}
 		r := exactRouteLine{}
@@ -270,11 +289,16 @@ func parseExactRoutes(out string) []exactRouteLine {
 			prefixTok = fields[1]
 		}
 		// The kernel prints the prefix bare (no /len) in exact-route output:
-		// a prefix parses as a prefix, a bare address parses as an address.
-		if _, err := netip.ParsePrefix(prefixTok); err != nil {
-			if _, aerr := netip.ParseAddr(prefixTok); aerr != nil {
-				continue
-			}
+		// a prefix parses as a prefix, a bare address parses as an address
+		// whose host-length prefix is the line's route.
+		linePrefix, ok := parseRoutePrefix(prefixTok)
+		if !ok {
+			continue
+		}
+		r.prefix = linePrefix
+		// Only lines at the queried prefix answer the exact query.
+		if destPrefix.IsValid() && linePrefix != destPrefix {
+			continue
 		}
 		for i, f := range fields {
 			switch f {
@@ -299,6 +323,47 @@ func parseExactRoutes(out string) []exactRouteLine {
 	return lines
 }
 
+// hasRouteGetField reports whether the line's fields carry a route-get-only
+// field: `ip route show` output never prints src, uid, or cache, so a line
+// carrying any of them is a route-get lookup answer, not a route-table line.
+// The src/uid checks are pair-aware — route-get prints `src <addr>` and
+// `uid <n>` — so a device merely named "src" (printed as `dev src`) does not
+// trip the gate.
+func hasRouteGetField(fields []string) bool {
+	for i, f := range fields {
+		switch f {
+		case "cache":
+			return true
+		case "src":
+			if i+1 < len(fields) {
+				if _, err := netip.ParseAddr(fields[i+1]); err == nil {
+					return true
+				}
+			}
+		case "uid":
+			if i+1 < len(fields) {
+				if _, err := strconv.Atoi(fields[i+1]); err == nil {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// parseRoutePrefix parses a route line's prefix token: the kernel prints the
+// prefix bare (no /len) in exact-route output, so a prefix parses as a prefix
+// and a bare address parses as the host-length prefix of that address.
+func parseRoutePrefix(tok string) (netip.Prefix, bool) {
+	if p, err := netip.ParsePrefix(tok); err == nil {
+		return p, true
+	}
+	if a, err := netip.ParseAddr(tok); err == nil {
+		return netip.PrefixFrom(a, a.BitLen()), true
+	}
+	return netip.Prefix{}, false
+}
+
 // operatorRouteSuitable reports whether exact-route output already holds a
 // route that reaches the endpoint and that Burrow may leave in place: a normal
 // route (not a type route — a blackhole carries nothing), with a device (an
@@ -306,8 +371,8 @@ func parseExactRoutes(out string) []exactRouteLine {
 // metric. A suitable operator route — or a predecessor's leftover pin, which
 // the kernel cannot tell apart from one — makes the endpoint reachable without
 // Burrow's pin, so the plan leaves it alone and registers no undo for it.
-func operatorRouteSuitable(out string) bool {
-	for _, r := range parseExactRoutes(out) {
+func operatorRouteSuitable(out string, dest string) bool {
+	for _, r := range parseExactRoutes(out, dest) {
 		if r.typ == "" && r.dev != "" && r.metric != gapDenyMetricValue {
 			return true
 		}
@@ -324,7 +389,7 @@ func operatorRouteSuitable(out string) bool {
 // the kernel prints type routes bare), or ("", nil) when nothing was
 // destroyed.
 func priorStateRestore(out string, v6 bool, dest string) (string, []string) {
-	for _, r := range parseExactRoutes(out) {
+	for _, r := range parseExactRoutes(out, dest) {
 		if r.typ != "" && r.metric == 0 {
 			argv := []string{"ip"}
 			if v6 {
@@ -339,8 +404,8 @@ func priorStateRestore(out string, v6 bool, dest string) (string, []string) {
 // priorTypeHeld reports whether exact-route output still holds a metric-0
 // route of the given type: the saved prior state intact — the replace never
 // destroyed it, or it came back — so no restore is owed.
-func priorTypeHeld(out string, typ string) bool {
-	for _, r := range parseExactRoutes(out) {
+func priorTypeHeld(out string, typ string, dest string) bool {
+	for _, r := range parseExactRoutes(out, dest) {
 		if r.typ == typ && r.metric == 0 {
 			return true
 		}
@@ -378,7 +443,7 @@ func (s *upSession) recordPinOwnership(dest string, v6 bool, via, dev string, un
 // reaches first); every other matching line is foreign, and when it is the
 // first match the undo must not run.
 func undoWouldDeleteForeign(out string, o endpointPinOwnership) bool {
-	for _, r := range parseExactRoutes(out) {
+	for _, r := range parseExactRoutes(out, o.dest) {
 		if r.typ != "" {
 			continue // a delete naming no type never matches a type route
 		}
@@ -890,7 +955,7 @@ func (s *upSession) buildPlan(c *tunnel.Conn, rec runner.NetinfoRecord) (upPlan,
 			if out, err := defaultRouteShow(s.ctx, []string{"ip", "-o", "route", "show", "exact", dest}); err == nil {
 				probed = true
 				prior = out
-				if operatorRouteSuitable(out) {
+				if operatorRouteSuitable(out, dest) {
 					_, _ = fmt.Fprintf(s.stderr, "up: endpoint pin: operator route to %s already reaches the endpoint; left in place, no undo registered\n", guard4)
 					return dst
 				}
@@ -1015,7 +1080,7 @@ func (s *upSession) buildPlan(c *tunnel.Conn, rec runner.NetinfoRecord) (upPlan,
 				if out, err := defaultRouteShow(s.ctx, []string{"ip", "-6", "-o", "route", "show", "exact", dest}); err == nil {
 					probed = true
 					prior = out
-					if operatorRouteSuitable(out) {
+					if operatorRouteSuitable(out, dest) {
 						_, _ = fmt.Fprintf(s.stderr, "up: endpoint pin: operator route to %s already reaches the endpoint; left in place, no undo registered\n", guard6)
 						return dst, nil
 					}
@@ -1151,7 +1216,7 @@ func (s *upSession) teardown() {
 			}
 			continue // never restore over a foreign route
 		}
-		if o.restore != nil && !priorTypeHeld(out, o.priorTyp) {
+		if o.restore != nil && !priorTypeHeld(out, o.priorTyp, o.dest) {
 			restores = append(restores, o.restore)
 		}
 	}

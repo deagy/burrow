@@ -10,6 +10,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net/netip"
 	"os"
 	"os/exec"
 	"strings"
@@ -20,7 +21,10 @@ import (
 // TestParseExactRoutes pins the exact-route parser against the lines the ip
 // binary prints: normal routes (metric field omitted at metric 0), type routes
 // carrying their prefix second, and lines the parser cannot make sense of
-// skipped.
+// skipped. Two kernel facts gate the lines: only lines at the queried prefix
+// answer `route show exact <dest>`, and route-table output never carries the
+// route-get-only fields src/uid/cache — a line carrying one is a lookup
+// answer, not a route-table line.
 func TestParseExactRoutes(t *testing.T) {
 	out := strings.Join([]string{
 		"192.0.2.30 via 10.99.0.1 dev ep0",
@@ -29,9 +33,9 @@ func TestParseExactRoutes(t *testing.T) {
 		"unreachable 192.0.2.32 dev ep0",
 		"garbage",
 	}, "\n")
-	lines := parseExactRoutes(out)
-	if len(lines) != 4 {
-		t.Fatalf("parseExactRoutes = %d lines, want 4 (garbage skipped): %+v", len(lines), lines)
+	lines := parseExactRoutes(out, "192.0.2.30/32")
+	if len(lines) != 2 {
+		t.Fatalf("parseExactRoutes = %d lines, want 2 (other-prefix and garbage lines skipped): %+v", len(lines), lines)
 	}
 	if lines[0].via != "10.99.0.1" || lines[0].dev != "ep0" || lines[0].metric != 0 {
 		t.Errorf("metric-0 line = %+v", lines[0])
@@ -39,8 +43,30 @@ func TestParseExactRoutes(t *testing.T) {
 	if lines[1].metric != 50 {
 		t.Errorf("metric-50 line = %+v", lines[1])
 	}
-	if lines[2].typ != "blackhole" || lines[3].typ != "unreachable" {
-		t.Errorf("type lines = %+v", lines)
+	if lines[0].prefix != netip.MustParsePrefix("192.0.2.30/32") {
+		t.Errorf("bare-address line prefix = %v, want the host-length prefix", lines[0].prefix)
+	}
+	// The prefix gate: lines at the queried prefix parse, type routes carry
+	// their prefix second, and lines at any other prefix are not answers.
+	all := parseExactRoutes(out, "")
+	if len(all) != 4 {
+		t.Fatalf("parseExactRoutes with no dest = %d lines, want 4 (garbage skipped): %+v", len(all), all)
+	}
+	if all[2].typ != "blackhole" || all[3].typ != "unreachable" {
+		t.Errorf("type lines = %+v", all)
+	}
+	if all[2].prefix != netip.MustParsePrefix("192.0.2.31/32") {
+		t.Errorf("type line prefix = %v, want 192.0.2.31/32", all[2].prefix)
+	}
+	gated := parseExactRoutes("blackhole 192.0.2.31\nunreachable 192.0.2.32 dev ep0\n", "192.0.2.31/32")
+	if len(gated) != 1 || gated[0].typ != "blackhole" {
+		t.Errorf("prefix-gated parse = %+v, want only the blackhole at the queried prefix", gated)
+	}
+	// The route-get-field gate: a line carrying src/uid/cache is a lookup
+	// answer, not a route-table line, even at the queried prefix.
+	routeGet := parseExactRoutes("192.0.2.30 dev eth-test scope link src 192.0.2.30\n", "192.0.2.30/32")
+	if len(routeGet) != 0 {
+		t.Errorf("route-get-shaped line parsed = %+v, want skipped", routeGet)
 	}
 }
 
@@ -49,8 +75,10 @@ func TestParseExactRoutes(t *testing.T) {
 // the endpoint reachable without Burrow's pin, so the plan registers no undo.
 // A type route (a blackhole carries nothing), a device-less route, and the
 // guard's own metric-9100 coverage are all unsuitable: the pin must be
-// installed over them.
+// installed over them. A route-get-shaped answer (a line carrying src) is not
+// a route-table line at all: the pin installs.
 func TestOperatorRouteSuitable(t *testing.T) {
+	const dest = "192.0.2.30/32"
 	suitable := []string{
 		"192.0.2.30 via 10.99.0.1 dev operator-eth\n",
 		"192.0.2.30 dev operator-eth metric 50\n",
@@ -59,7 +87,7 @@ func TestOperatorRouteSuitable(t *testing.T) {
 		"blackhole 192.0.2.30 metric 9100\n192.0.2.30 dev operator-eth\n",
 	}
 	for _, out := range suitable {
-		if !operatorRouteSuitable(out) {
+		if !operatorRouteSuitable(out, dest) {
 			t.Errorf("operatorRouteSuitable(%q) = false, want true", out)
 		}
 	}
@@ -69,9 +97,14 @@ func TestOperatorRouteSuitable(t *testing.T) {
 		"192.0.2.30 metric 9100\n",           // an on-link coverage-only shape
 		"blackhole 192.0.2.30\n",             // a type route carries nothing
 		"192.0.2.30 via 10.99.0.1\n",         // no device: no egress to carry traffic
+		// A route-get-shaped answer: route-table output never carries src, so
+		// this line is a lookup answer, not a route at the destination.
+		"192.0.2.30 dev operator-eth scope link src 192.0.2.30\n",
+		// A line at another prefix is not an answer to the exact query.
+		"198.51.100.9 dev operator-eth\n",
 	}
 	for _, out := range unsuitable {
-		if operatorRouteSuitable(out) {
+		if operatorRouteSuitable(out, dest) {
 			t.Errorf("operatorRouteSuitable(%q) = true, want false", out)
 		}
 	}
@@ -111,13 +144,13 @@ func TestPriorStateRestoreAndHeld(t *testing.T) {
 		t.Errorf("metric-50 type route = %q %v, want (\"\", nil)", typ, restore)
 	}
 	// Held: the saved type still at metric 0.
-	if !priorTypeHeld("blackhole 192.0.2.31\n", "blackhole") {
+	if !priorTypeHeld("blackhole 192.0.2.31\n", "blackhole", "192.0.2.31/32") {
 		t.Errorf("held metric-0 type route must read held")
 	}
-	if priorTypeHeld("blackhole 192.0.2.31 metric 50\n", "blackhole") {
+	if priorTypeHeld("blackhole 192.0.2.31 metric 50\n", "blackhole", "192.0.2.31/32") {
 		t.Errorf("metric-50 type route must not read as the saved prior state")
 	}
-	if priorTypeHeld("192.0.2.30 dev ep0\n", "blackhole") {
+	if priorTypeHeld("192.0.2.30 dev ep0\n", "blackhole", "192.0.2.30/32") {
 		t.Errorf("a normal route must not read as the saved prior type")
 	}
 }
@@ -353,7 +386,7 @@ func runRootEndpointPinOwnershipScenario(t *testing.T) {
 	if err != nil {
 		t.Fatalf("exact-route read for %s: %v\n%s", endpoint, err, out)
 	}
-	if !operatorRouteSuitable(out) {
+	if !operatorRouteSuitable(out, endpoint+"/32") {
 		t.Errorf("operator route at %s read unsuitable: %q (want the pin left in place, no undo)", endpoint, out)
 	}
 
@@ -388,7 +421,7 @@ func runRootEndpointPinOwnershipScenario(t *testing.T) {
 	if undoWouldDeleteForeign(out, own) {
 		t.Fatalf("teardown would skip the undo: %q (Burrow owns the replacement)", out)
 	}
-	if priorTypeHeld(out, own.priorTyp) {
+	if priorTypeHeld(out, own.priorTyp, own.dest) {
 		t.Fatalf("prior state reads held: %q (the replace destroyed it, the restore is owed)", out)
 	}
 	if failed, _ := walk.Undo(); failed > 0 {
