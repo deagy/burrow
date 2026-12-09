@@ -186,7 +186,14 @@ jobs:
         # binding refusal change BEHAVIOR ONLY in the listed tunnel files,
         # and the one packet entry is a test-side observation gate — zero
         # golden deletions, the freeze seen clean at the AF phase gate with a
-        # red non-vacuous control. A landing that touches ANY wire file outside this list
+        # red non-vacuous control. The same range also carries the post-AE
+        # hygiene landing (auth secret erasure on failure paths, port-pool
+        # dial causes, rekey-commitment and pinned-identity witnesses, the
+        # netinfo/keyring/KME fuzz targets): their production touches are all
+        # paths the AC/AD/AE sets already justify, and their only new wire
+        # files are the fuzz targets, corpora, and guard-test files appended
+        # below — additions only, zero golden deletions across the whole
+        # range. A landing that touches ANY wire file outside this list
         # turns this step red until it is justified in the phase spec and this
         # pin advances in the same landing.
         run: |
@@ -263,7 +270,28 @@ jobs:
             pkg/tunnel/library_edge_test.go pkg/tunnel/library_edge_unix_test.go \
             pkg/tunnel/otp.go pkg/tunnel/portpool.go pkg/tunnel/raw.go pkg/tunnel/rekey.go \
             pkg/tunnel/rekey_guards_test.go pkg/tunnel/rekey_test.go pkg/tunnel/serve.go \
-            pkg/tunnel/serve_test.go"
+            pkg/tunnel/serve_test.go \
+            pkg/auth/fuzz_keyring_test.go \
+            pkg/auth/testdata/fuzz/FuzzKeyRing/02e5c5f007386ce578a8195b50f6bae7 \
+            pkg/auth/testdata/fuzz/FuzzKeyRing/3e21b5115e8cb8375900b08a98292e01 \
+            pkg/auth/testdata/fuzz/FuzzKeyRing/4e8cc2b9473bf7b3fc75477db369ba35 \
+            pkg/auth/testdata/fuzz/FuzzKeyRing/61eecbf30eaa96c99d1ff6d90fbff6f7 \
+            pkg/auth/testdata/fuzz/FuzzKeyRing/85d982ede7f23320366a4fedeb6db034 \
+            pkg/auth/testdata/fuzz/FuzzKeyRing/a264e64cbcd0a32b4be88110b410d3d0 \
+            pkg/auth/testdata/fuzz/FuzzKeyRing/dab881c4bfedc6825a801926aee71270 \
+            pkg/auth/testdata/fuzz/FuzzKeyRing/f720891d25220c760892a75cfdb44d1c \
+            pkg/auth/testdata/fuzz/FuzzKeyRing/fde036df6e3c4c4148670211c88edf66 \
+            pkg/etsi/fuzz_keyresponse_test.go \
+            pkg/etsi/testdata/fuzz/FuzzETSIKeyResponse/44136fa355b3678a1146ad16f7e8649e \
+            pkg/etsi/testdata/fuzz/FuzzETSIKeyResponse/5a28c9764a8561564f38d713ef6adc5d \
+            pkg/etsi/testdata/fuzz/FuzzETSIKeyResponse/70211896458af9fdf30273b09f1abbf7 \
+            pkg/etsi/testdata/fuzz/FuzzETSIKeyResponse/9315db68698a2e37d06daa1b4910e415 \
+            pkg/etsi/testdata/fuzz/FuzzETSIKeyResponse/9638d11914735d0072002dd4d67c734a \
+            pkg/etsi/testdata/fuzz/FuzzETSIKeyResponse/a34cdd4d4b8e52bcc87fac87c11f6f04 \
+            pkg/etsi/testdata/fuzz/FuzzETSIKeyResponse/eaaa30f051ae273750d09a034a6e59c5 \
+            pkg/etsi/testdata/fuzz/FuzzETSIKeyResponse/f2922cac457d90ea4f79d7f3c67e6639 \
+            pkg/tunnel/control_test.go pkg/tunnel/fuzz_tunnel_test.go \
+            pkg/tunnel/portpool_test.go pkg/tunnel/seq_test.go"
 
 
 
