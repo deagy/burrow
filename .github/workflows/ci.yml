@@ -133,7 +133,7 @@ jobs:
         # past this bound.
         run: |
           set -euo pipefail
-          BASE=fbd4812f
+          BASE=c0b0ee2c
           N=40
           depth="$(git rev-list --count "$BASE"..HEAD 2>/dev/null)" || { echo "BASE $BASE is not an ancestor of HEAD" >&2; exit 1; }
           if [ "$depth" -gt "$N" ]; then
@@ -145,8 +145,9 @@ jobs:
       - name: wire-freeze (pkg/ wire packages)
         # The wire packages must not change without an explicit, justified
         # phase-spec exception. This job runs on the module mirror, so BASE
-        # pins the mirror ref of the last accepted landing (fbd4812f = the
-        # AD landing tip on deagy/burrow main) - each phase advances
+        # pins the mirror ref of the last accepted landing (c0b0ee2c = the
+        # AE landing tip on deagy/burrow main, advanced from fbd4812f by the
+        # AF landing) - each phase advances
         # this pin to the previous landing in the landing that starts it,
         # the way the AC landing advanced it to the AB tip.
         # JUSTIFIED lists the files the AC, AD, and AE phase specs justified.
@@ -179,12 +180,18 @@ jobs:
         # at last use (pad-snapshot release, key consumption, core-dump
         # posture) with no wire-byte change — pinned by the same zero-deletion
         # golden law above and the full v2/v3 handshake goldens staying
-        # byte-exact. A landing that touches ANY wire file outside this list
+        # byte-exact. AF's set (the AF-era phase spec, ruling: the wire is
+        # fully frozen this phase): the earliest-of control-write bound, the
+        # post-EOF framing kill, the cipher-identity rebuild and the v3
+        # binding refusal change BEHAVIOR ONLY in the listed tunnel files,
+        # and the one packet entry is a test-side observation gate — zero
+        # golden deletions, the freeze seen clean at the AF phase gate with a
+        # red non-vacuous control. A landing that touches ANY wire file outside this list
         # turns this step red until it is justified in the phase spec and this
         # pin advances in the same landing.
         run: |
           set -euo pipefail
-          make wire-freeze BASE=fbd4812f JUSTIFIED="\
+          make wire-freeze BASE=c0b0ee2c JUSTIFIED="\
             pkg/auth/auth.go pkg/auth/auth_test.go pkg/auth/pubkey.go \
             pkg/auth/pubkey_test.go pkg/auth/wire_constants_test.go \
             pkg/etsi/etsi.go pkg/etsi/etsi_test.go \
@@ -249,8 +256,9 @@ jobs:
             pkg/seedlayer/secretfile.go pkg/seedlayer/secretfile_test.go \
             pkg/seedlayer/seedlayer_test.go \
             pkg/seedlayer/wire_constants_test.go pkg/tun/tun_linux.go pkg/tun/tun_test.go \
-            pkg/tunnel/ab_lane_test.go pkg/tunnel/aesgcm.go \
+            pkg/tunnel/ab_lane_test.go pkg/tunnel/aesgcm.go pkg/tunnel/cipher.go \
             pkg/tunnel/conn.go pkg/tunnel/conn_test.go pkg/tunnel/conn_unix_test.go \
+            pkg/tunnel/datakey_v3.go pkg/tunnel/datakey_v3_test.go \
             pkg/tunnel/endpoint.go pkg/tunnel/handshake.go pkg/tunnel/handshake_goldens_test.go \
             pkg/tunnel/library_edge_test.go pkg/tunnel/library_edge_unix_test.go \
             pkg/tunnel/otp.go pkg/tunnel/portpool.go pkg/tunnel/raw.go pkg/tunnel/rekey.go \
