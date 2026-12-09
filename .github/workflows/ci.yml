@@ -406,7 +406,7 @@ jobs:
         run: make fuzz
 
   root-axis:
-    name: rooted trio (TUN + real ip) — red if it did not run
+    name: rooted packages (TUN + real ip) — red if it did not run
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:

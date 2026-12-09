@@ -238,39 +238,71 @@ the earlier stages), `audit.go` (from `cmd/burrow/conf_audit.go`, plus `audit_te
 `ValidateLifecycle`, `ValidateDeviceMTU`). The open-flag and stat-metadata build-tag
 pairs `audit.go` used to carry (`nofollow_other.go`, `nofollow_unix.go`,
 `statowner_other.go`, `statowner_unix.go`) now live in `internal/plat` (below), shared
-with the runner's governance opens. The `cmd/burrow/conf_compat.go`
-file is a thin CLI-side import shim over the package.
+with the runner's governance opens. The CLI imports the package directly — there is no
+shim file; `cmd/burrow` reads `conf.Tun`/`conf.Lifecycle` and the audit entry points
+from it.
 
 ### `internal/iface` — the network-configuration route engine
 
 `internal/iface/*.go`. The `up`/`down` route-configuration engine, split out of the CLI
-during stage 3. Files moved from `cmd/burrow`: `engine.go` (from the `up`/`down`
-route-planning code; `up.go` keeps only the CLI surface), `netconf.go` (the network-
-configuration command runner with LIFO rollback), `helpers.go` (shared netinfo/identity
-helpers), `netconf_test.go`, `root_helpers_test.go`, `fallback_test.go`, and the root-gated
-`up_gap_reach_test.go` / `up_root_undo_test.go` / `gap_family_test.go` /
-`gapredial_admission_test.go` / `up_policy_table_pin_test.go` /
-`up_root_policy_table_test.go` / `up_root_repin_test.go`. The `cmd/burrow/iface_compat.go`
-file is a thin CLI-side import shim.
+during stage 3 and decomposed further since. Files moved from `cmd/burrow`: `engine.go`
+(the engine core — the conf-mode up/down entry points and their teardown; `up.go` keeps
+only the CLI surface), `netconf.go` (the network-configuration command runner with LIFO
+rollback), `helpers.go` (the identity and close-logging helpers shared with the runner
+imports). Decomposed out of `engine.go` in the December split: `netplan.go` (the netplan
+machinery the engine applies around a session — egress-route parsing, the policy-table
+endpoint pin, the command plan and its apply/undo walk, the device open, and the
+post-apply default-route selection verification), `gapguard.go` (the default-route guard
+that keeps the endpoint reachable and the tunnel's prefixes blackholed across the whole
+reconnect gap — retained deny coverage, endpoint pins re-derived from kernel truth, and
+the family-aware coverage), `session_establish.go` (the client-session establish sequence
+the flag-path dial and the conf-path up client share — dial, auth exchange, the server-
+identity line, the tunnel Conn, the dial line, the tunnel handshake, and the rekey
+binder, in that order, with byte-identical operator-visible lines), and `upclient.go`
+(the client side of the up flow: the `UpClient` entry point and the reconnecting session
+loop). Tests: `engine_test.go`, `netconf_test.go`, `fallback_test.go` (the pushed-prefix
+floor rule), `gapguard_test.go` (the LPM derivation, the policy-rule ambiguity warning,
+and the pre-dial endpoint re-resolution), `upclient_test.go` (the endpoint-pin ownership
+machinery), and `root_helpers_test.go` — the fail-closed root gate
+(`rootAxisEnv = "BURROW_REQUIRE_ROOT"`) the two root-gated netns scenarios in
+`engine_test.go` (gap-repin and root-undo) run through. The CLI imports the package
+directly — there is no shim file.
 
 ### `internal/runner` — the daemon runtime and session machinery
 
 `internal/runner/*.go`. The session/daemon lifecycle cluster, split out of the CLI during
-stage 2b (~1857 LOC of daemon_run.go). Files moved from `cmd/burrow`: `daemon_run.go` (the
-daemon runtime — `DaemonRunner`, `StartDaemonServices`, `RunDaemonLifecycle`,
-`ServeDaemonAuth`, `HandlerAuth`, `runSession`, session admission, packet-plane session
-setup), `assignment.go`, `auth_admission.go`, `cancelconn.go`, `evict.go`, `lifecycle.go`
-(the rekey/keepalive/idle CLI layer and its session goroutines), `netinfo.go` (the
-network-info record codec), `reconnect.go` (the bounded reconnect), `keyring_holder.go`
-(the SIGHUP-reloadable client key ring), `tun_hook.go` (the TUN device seam and
-`--up-cmd`/`--down-cmd` hooks), `server_keygen.go`, `stamp.go`, `client_to_client.go`,
-`status_server.go` (the status-socket document build and serve), `compat.go`, and their
-`*_test.go` files plus `classify_matrix_test.go`, `identity_helpers_test.go`,
-`runner_helpers_test.go`, `plane_watch_test.go`, `status_server_test.go`,
-`tun_hook_unix_test.go`, `keyring_unix_test.go`, `daemon_unix_test.go`. The
-`cmd/burrow/runner_compat.go` file is a thin CLI-side import shim. The platform seams
-this package used to carry (`nofollow_unix.go`/`nofollow_other.go`,
-`statowner_unix.go`/`statowner_other.go`) now live in `internal/plat` (below).
+stage 2b; `daemon_run.go` was later decomposed further (the lifecycle pieces and the
+stream plumbing moved out into their own files). Files moved from `cmd/burrow`:
+`daemon_run.go` (the daemon runtime — `ServeDaemonAuth`, `HandlerAuth`, `runSession`,
+session admission, packet-plane session setup), `daemon_lifecycle.go` (the runner state
+and its counters, the plane watcher that turns a TUN plane death into an orderly
+non-zero stop, `startDaemonServices` — the single SIGHUP-watcher install site — and
+`RunDaemonLifecycle`, the single serve-loop/drain implementation every daemon entry
+point calls), `streams.go` (the locked stdio wrappers, the stdin hub that fans one input
+stream out to per-session subscribers, and the hello-window connection wrapper that
+bounds the version/hello exchange), `assignment.go`, `auth_admission.go`, `cancelconn.go`,
+`evict.go`, `lifecycle.go` (the rekey/keepalive/idle CLI layer and its session
+goroutines), `netinfo.go` (the network-info record codec), `reconnect.go` (the bounded
+reconnect), `keyring_holder.go` (the SIGHUP-reloadable client key ring), `tun_hook.go`
+(the TUN device seam and `--up-cmd`/`--down-cmd` hooks), `server_keygen.go`, `stamp.go`,
+`client_to_client.go`, `status_server.go` (the status-socket document build and serve),
+and the platform seams `hookproc_unix.go`/`hookproc_other.go` (hook process-group attr
+and group kill), `status_flock_unix.go`/`status_flock_other.go` (the status-socket
+exclusive flock), `status_umask_unix.go`/`status_umask_other.go` (socket-mode hide and
+restore around the bind window). `compat.go` is the runner-side seam the split created:
+it re-exports the conf constants the tun-hook validator and reconnect loop share
+(`reconnectBudgetMax = conf.ReconnectBudgetMax`, `tunNameRE = conf.TunNameRE`) — not a
+CLI shim; the CLI imports this package directly. Tests: `assignment_test.go`,
+`auth_admission_test.go`, `daemon_test.go` (pins the plane-watcher wiring),
+`daemon_unix_test.go` (the session-end classification contract table
+`TestSessionEndClassificationMatrix` plus the unix daemon witnesses), `evict_test.go`,
+`fuzz_netinfo_test.go`, `identity_helpers_test.go` (the package-local view of the shared
+`internal/testutil` identity fixtures), `keyring_unix_test.go`, `lifecycle_test.go`,
+`netinfo_test.go`, `netinfo_validation_test.go`, `reconnect_test.go`,
+`runner_helpers_test.go`, `stamp_test.go`, `status_server_test.go`, `tun_hook_test.go`,
+`tun_hook_unix_test.go`. The platform seams this package used to carry
+(`nofollow_unix.go`/`nofollow_other.go`, `statowner_unix.go`/`statowner_other.go`) now
+live in `internal/plat` (below).
 
 ### `internal/plat` — platform seams for file governance
 
@@ -287,6 +319,18 @@ cleanup. The seam constants are pinned next to them (`nofollow_unix_test.go`,
 `nofollow_other_test.go`); the behavioral refusal witnesses stay with their callers
 (`TestEvidenceFileRefusesSymlink`, `TestEvidenceFileRefusesHardlink` in
 `internal/runner`, `TestAnchorSymlinkRefused` in `internal/conf`).
+
+The package also carries the startup core-dump suppression seam: `coredump.go` (the
+`CoreDumpPosture` contract and the one outcome line —
+`core-dump suppression: PR_SET_DUMPABLE=%s RLIMIT_CORE=%s` — every call site prints
+byte-identically), `coredump_linux.go`/`coredump_other.go` (`SuppressCoreDump`:
+`PR_SET_DUMPABLE=0` via prctl plus the `RLIMIT_CORE` soft limit lowered to zero; a
+no-op off linux that renders as unsupported rather than implying a guard), and
+`coredump_test.go` (the real posture read back through `PR_GET_DUMPABLE` and
+`getrlimit`). Best-effort by contract: a kernel that refuses the posture leaves the
+process running and says so on the line. User: `cmd/burrow`'s `installCoreDumpPosture`,
+called once by every secret-holding command before it touches keys or sockets — the
+daemon, both dial paths, and the up client.
 
 ### `internal/secretfile` — the atomic publish helper
 
@@ -309,13 +353,18 @@ with no artifact behind.
 
 ### `internal/testutil` — shared test-support helpers
 
-`internal/testutil/settle.go`. The single goroutine-settle helper the leak
-witnesses share: `Mark` snapshots the live goroutine count, `Settle` waits a
+`internal/testutil/*.go`. Two fixtures, both production-compiled but test-consumed —
+every importer is a `_test.go` file. `settle.go`: the single goroutine-settle helper the
+leak witnesses share: `Mark` snapshots the live goroutine count, `Settle` waits a
 bounded window for the count to fall back within a slack of a baseline, and
-`Check`/`CheckSince` fail the test with a full stack dump when it does not.
-Stdlib-only (`runtime.NumGoroutine` behind a bounded retry loop); no external
-leak-detection dependency. Test-consumed only — every importer is a `_test.go`
-file.
+`Check`/`CheckSince` fail the test with a full stack dump when it does not. Stdlib-only
+(`runtime.NumGoroutine` behind a bounded retry loop); no external leak-detection
+dependency. `identity.go`: the shared Ed25519 client identity and clients.json key-ring
+helpers `cmd/burrow` and `internal/runner` both need — folded from the byte-for-byte
+duplicates the two packages carried (`MakeIdentity`, `WriteClientsFile`,
+`WriteTunClients`, `IdentityPub`, `Sha256HexFile`); the consuming packages read the
+exported fields through a thin per-package view type rather than copying the fixtures
+again.
 
 ### `cmd/burrow` — stdio and packet-plane CLI on Cobra
 
@@ -329,7 +378,9 @@ authenticated dial — and the client packet plane), `up.go` (`burrow up` / `bur
 `main_linux_test.go`, `main_unix_test.go`, `main_test.go`, `keypair.go`,
 `client_to_client_test.go`, `dial_test.go`, `keygen_test.go`, `identity_keygen_test.go` (in
 `helpers_test.go`), `seed_source_test.go`, `server_identity_test.go`, `status_test.go`, `up_test.go`
-(the root-gated up-flow test), `writeconf_test.go`, `seed_source_unix_test.go`
+(the root-gated up-flow test), `writeconf_test.go`, `seed_source_unix_test.go`,
+`conf_governance_up_test.go`, `coredump_test.go` (the posture installed by
+`installCoreDumpPosture`)
 — each with its own `*_test.go`. The daemon runtime, the client-side session machinery and the
 packet-plane helpers live in the `internal/` support packages (listed above), not in this package.
 The `etsi` package backs `seed-source`. The CLI is a Cobra tree
@@ -411,9 +462,12 @@ verbatim).
   with `duration=%ds`.
 - `seed-source` flags: `--source qkd|pqc|hybrid`, `--out`, `--evidence-file`, plus the QKD
   (`--kme-url`, `--sae`, `--peer-sae`, `--key-id`, `--kme-ca`, `--kme-cert`, `--kme-key`,
-  `--insecure-http`, `--timeout`) and
+  `--kme-system-roots`, `--insecure-http`, `--timeout`) and
   PQC (`--role`, `--public-key-file`, `--private-key-file`, `--ciphertext-file`,
-  `--fingerprint`, `--kem`) and hybrid (`--hash`) flags.
+  `--fingerprint`, `--kem`) and hybrid (`--hash`) flags. `--kme-ca` is required for an
+  https KME URL unless `--kme-system-roots` is set; the two must not be combined — the
+  system trust store is an explicit opt-in, not a default, and a pinned CA plus the
+  opt-in is a contradiction the operator must resolve.
 - A port pool is TCP-only: `--net unix` with `--ports` is rejected, and `--addr` plus
   `--ports` is mutually exclusive.
 - `otp`/`aesgcm` require a non-empty seed; `plain` does not.
@@ -493,34 +547,67 @@ EOF  frame:  [8-byte big-endian length = cipher.Overhead()][0x01 opEOF][ct of em
 
 ## Handshake
 
-The handshake is a symmetric fixed-width name exchange with authenticated status and
-acknowledgment messages:
+The handshake is a mutual key confirmation over a symmetric fixed-width name exchange
+with authenticated status and acknowledgment messages. The current protocol is **v3**:
+both directions open with the version byte `0x03`, and the server's reply carries a
+fresh liveness nonce bound into the confirmation MAC:
 
 ```
-Client -> Server: [8B client name][32B nonce][32B mac1 = HMAC(key, name || nonce)]
-Server -> Client: [8B server name][32B mac2 = HMAC(key, mac1 || server name)]
+Client -> Server: [1B 0x03][8B client name][32B client nonce][32B mac1 = HMAC(key, name || nonce)]
+Server -> Client: [1B 0x03][8B server name][32B server nonce][32B mac2V3 = HMAC(key, mac1 || server name || server nonce)]
 Client -> Server: [1B client status][32B status MAC]
 Server -> Client: [1B final status][32B final MAC]
 Client -> Server: [1B ack status][32B ack MAC]
 ```
 
+The first byte declares the version; nothing negotiates it. The client opens with
+`0x03` and the server's reply repeats it (the client refuses any other value). A
+pre-v3 (v2) hello instead begins with the first byte of the fixed-width policy name
+field — no policy name starts with `0x03` — so that byte is unambiguous. The server
+learns the version from it *before deriving any key* (v2 and v3 confirm under
+different keys), and runs the byte-identical v2 flow — no version byte, no server
+nonce, `mac2 = HMAC(key, mac1 || server name)` — only when the operator enabled the
+`LegacyV2` migration switch (`[Daemon] LegacyV2 = true`, default false, fail-closed;
+the daemon sets `SetLegacyV2Handshake` on a session only when its auth exchange
+completed at Version 2, so a v3-authenticated session can never be downgraded). A v2
+hello meeting a v3-only server is refused with `handshake version 0x%02x is not v3:
+upgrade the peer to v3, or set LegacyV2 = true on this server to admit v2 handshakes
+during migration` — after running the v2 failure dance, so the refused client
+terminates on its own `ErrHandshake` instead of parking on the reply it is owed.
+
 Names are 8-byte fixed-width fields padded with zero bytes, so a corrupted name byte is a
-name mismatch rather than a malformed-length deadlock. The status MAC binds the status,
-`mac1`, `mac2`, and both names; the final MAC binds the final status, client status,
-status MAC, `mac1`, `mac2`, and names; the ack MAC binds the ack, final MAC, status MAC,
-`mac1`, `mac2`, and names. Both sides compare the advertised name to the cipher they
-installed and return `ErrHandshake` on a policy mismatch. A corrupted client status, final
-status, or final MAC makes both ends fail; the server waits for the client's authenticated
-ack before declaring success. A corrupted ack can make the server fail while the client
-returns `nil` (low residual). On a malformed/truncated client field read, the server writes
-its fields and a failure final/status, reads the client status/ack, and returns
-`ErrHandshake`. The handshake key is `expand.ExpandWithInfo(seed, "tunnel:handshake:v1", 32)`
-for `otp`/`aesgcm`, domain-separated from the OTP pads and AES key. `plain` ignores the seed
-and always uses a fixed zero MAC key, so two `plain` peers with different seeds still
-handshake; `otp`/`aesgcm` require a seed. `Handshake` is bounded by a configurable timeout
-(default 10 s) on a `net.Conn`, and `CloseTransport` force-closes the transport to unblock
-it. This fixed-width-name handshake revision is incompatible with peers that predate it; there is no version
-negotiation.
+name mismatch rather than a malformed-length deadlock. The server writes its fresh
+liveness nonce before checking the client's `mac1` (the no-parking rule both versions
+share). The client requires the server nonce to be non-zero and different from its own:
+a reply copied off the wire — the whole-session replay — fails the gate instead of
+looking alive. On confirmation success BOTH ends re-key the data cipher to keys bound
+to this exchange's nonces (`bindDataKeysV3`): the direction keys and pads expand from
+`HKDF-Extract(salt = clientNonce || serverNonce, IKM = seed)` instead of the raw seed,
+so a frame recorded from another session on a static seed no longer opens here and
+static `otp` stops repeating its pads. The binding refuses to substitute a
+caller-supplied cipher with the registry built-in. The status/final/ack frames keep
+their v2 constructors and bind the server nonce transitively through `mac2V3`: the
+status MAC binds the status, `mac1`, `mac2V3`, and both names; the final MAC binds the
+final status, client status, status MAC, `mac1`, `mac2V3`, and names; the ack MAC
+binds the ack, final MAC, status MAC, `mac1`, `mac2V3`, and names. Both sides compare
+the advertised name to the cipher they installed and return `ErrHandshake` on a policy
+mismatch. A corrupted client status, final status, or final MAC makes both ends fail;
+the server waits for the client's authenticated ack before declaring success. A
+corrupted ack can make the server fail while the client returns `nil` (low residual).
+On a malformed/truncated client field read, the server writes its fields and a failure
+final/status, reads the client status/ack, and returns `ErrHandshake`. The confirmation
+key is `expand.ExpandWithInfo(seed, "burrow:handshake:v3", 32)` for v3 and
+`expand.ExpandWithInfo(seed, "tunnel:handshake:v1", 32)` for the LegacyV2 path —
+domain-separated from the OTP pads and AES key, and independent per protocol version,
+so one seed cannot confirm keys under both versions with the same key. `plain` ignores
+the seed and always uses a fixed zero MAC key in both versions, so two `plain` peers
+with different seeds still handshake; `otp`/`aesgcm` require a seed. The v2 data-cipher
+derivation stays seed-only and byte-identical. Replay of a whole captured handshake
+still dies at the MAC gate, and the nonce check gives the client a positive liveness
+witness. `Handshake` is bounded by a configurable timeout (default 10 s) on a
+`net.Conn`, and `CloseTransport` force-closes the transport to unblock it. This
+fixed-width-name handshake revision is incompatible with peers that predate it; the
+version byte makes that boundary explicit rather than negotiated.
 
 ## Build / test / lint
 
@@ -545,27 +632,37 @@ them — or this file, or README.md — disagrees.
 
 **What the platform matrix actually proves.** Behavior is *tested* on exactly
 one platform: linux/amd64 (ubuntu-latest). That single runner executes the
-race suite, the fuzz targets, and the rooted trio (`cmd/burrow`, `pkg/tun`,
-`pkg/packet` under sudo with `BURROW_REQUIRE_ROOT=1`, which turns
-non-execution red). Every other platform entry proves *compilation and vet
-only*: `make cross` builds windows/386, windows/amd64, and windows/arm64 (vet
-runs on the first two) and builds — never tests — linux/ppc64le, s390x, arm,
-and 386. `pkg/tun` is linux-only by build tags, and the TUN ABI fixture
-(`pkg/tun/tun_abi_test.go`) pins the per-target `TUNSETIFF` constant and
-netlink byte order statically on the native runner rather than executing on
-each target. Read "portability matrix" as "the code compiles and vets
-everywhere, the semantics are proven on linux/amd64."
+race suite, the fuzz targets, and the rooted quartet (`cmd/burrow`,
+`internal/iface`, `pkg/tun`, `pkg/packet` under sudo with
+`BURROW_REQUIRE_ROOT=1`, which turns non-execution red; `internal/iface` joined
+when the gap-repin root scenario moved there with the December decomposition —
+without it that test would run its root path nowhere in CI). Every other
+platform entry proves *compilation and vet only*: `make cross` builds
+windows/386, windows/amd64, and windows/arm64 (vet runs on the first two) and
+builds — never tests — linux/ppc64le, s390x, mips64le, arm, and 386. `pkg/tun` is
+linux-only by build tags, and the TUN ABI fixture (`pkg/tun/tun_abi_test.go`)
+pins the per-target `TUNSETIFF` constant and netlink byte order statically on
+the native runner rather than executing on each target. Read "portability
+matrix" as "the code compiles and vets everywhere, the semantics are proven on
+linux/amd64."
 
 ### Makefile targets
 
 | Target | Command(s) |
 |---|---|
-| `all` | `vet test fmt` (in order) |
-| `test` | `go test -race ./...` |
+| `all` | `vet test fmt-check` (in order) |
+| `build` | `go build -trimpath -ldflags "$(LDFLAGS)" -o burrow ./cmd/burrow`; `VERSION` (git description) and `COMMIT` (short sha) are stamped into the binary through `main.version`/`main.commit` |
+| `test` | depends on `traceability`, then `go test -race ./...` |
 | `vet` | `go vet ./...` |
-| `fmt` | `gofmt -l .` then `gofmt -w .` |
+| `fmt` | `gofmt -w .` — the writing half |
+| `fmt-check` | `gofmt -l .`; exits 1 listing any unformatted file — the gate half `all` runs |
 | `fuzz` | nine fuzz targets, 10 s each: `FuzzExpand` (./pkg/expand), `FuzzPacketRoute` (./pkg/packet), `FuzzTunnelRoundTrip` and `FuzzControlFrame` (`./pkg/tunnel`), `FuzzConf` (`internal/conf`, added during post-review hardening), `FuzzHybridSeed` (`./pkg/seedlayer`), `FuzzNetinfoRecord` (`internal/runner`), `FuzzKeyRing` (`./pkg/auth`) and `FuzzETSIKeyResponse` (`./pkg/etsi`) |
 | `lint` | `golangci-lint run ./...` with staticcheck enabled inside it per `.golangci.yml`; the standalone staticcheck binary was removed from the gate (`ci.yml` documents it) so CI and the local gate run one command |
+| `fips` | `GODEBUG=fips140=only go test -race ./pkg/tunnel/ ./pkg/auth/ ./pkg/expand/` — FIPS 140-only mode; `cipher.NewGCM` (caller-supplied IV) is refused outright in this mode, so a revert fails the aesgcm suites here, and auth/expand are locked into the posture |
+| `dist` | three `CGO_ENABLED=0` stamped builds: `dist/burrow-$(VERSION)-linux-amd64`, `-linux-arm64`, `-windows-amd64.exe` |
+| `cross` | depends on `traceability`; builds windows/386, windows/amd64, windows/arm64 (vet on the first two), and linux/ppc64le, s390x, mips64le, arm, 386 — builds, never tests |
+| `wire-freeze` | requires `BASE` (no branch-base default); fails if any wire package (`pkg/tunnel pkg/auth pkg/packet pkg/seedlayer pkg/tun pkg/otp pkg/etsi pkg/expand`) changed under `BASE..HEAD` — only docs may ride a phase; intentional changes are justified via `JUSTIFIED` |
+| `traceability` | re-resolves every file and test citation in the review matrix against the live tree (`./scripts/traceability-check.py`); skips with an explicit line when no adjacent `burrow-specs` vault is present (the published mirror does not carry the matrix) |
 
 ## Status
 
@@ -573,10 +670,17 @@ The chronological per-phase build ledger lives in `CHANGELOG.md` (one entry per
 phase, each pointing back at its spec); the full record is not repeated here. Current state:
 
 - **Current phase.** burrow ships the tunnel, the authenticated daemon, the packet plane
-  (IPv4+IPv6), the `up`/`down` automated interface setup, and the status socket. The wire format
-  is frozen at v3 for this cycle: changes land only in a deliberate incompatible cycle (Phase AE
-  was one) that ships an upgrade note and a migration switch.
-- **Layout.** `pkg/` (library), `internal/` (conf/iface/runner/daemon), `cmd/burrow` (CLI).
+  (IPv4+IPv6), the `up`/`down` automated interface setup, and the status socket. Phase AF
+  landed 2026-12-08 (AF1–AF7; the phase closed 2026-12-09) as a behavior-only round:
+  health-timeout eviction retires a session raw (the client observes a truncation and
+  reconnects per its posture or exits non-zero, instead of the old clean EOF), netconf
+  lines always carry their duration, `down` tears endpoint pins down by resolved address
+  with the blackhole halves first, and v3 refuses cipher substitution at the data-key
+  binding. The wire format stays frozen at v3 for this cycle — no byte-format change
+  anywhere in Phase AF — and changes land only in a deliberate incompatible cycle (Phase
+  AE was one) that ships an upgrade note and a migration switch. The Phase AF entry is
+  recorded in the `CHANGELOG.md` ledger.
+- **Layout.** `pkg/` (library), `internal/` (conf/iface/runner/daemon/plat/secretfile/testutil), `cmd/burrow` (CLI).
   See `CHANGELOG.md` for the dated per-phase record of what shipped when and which
   specs each phase closed.
 - **Verification.** `gofmt` clean, `go vet` clean, `go test -race -count=1 ./...` green,

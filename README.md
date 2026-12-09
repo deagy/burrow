@@ -54,11 +54,13 @@ down. The `serve`/`dial` flag path stays hands-off. See "Automated VPN: up and d
 
 `burrow server-keygen --out /etc/burrow/server.key` mints the server identity and
 `burrow serve --daemon --server-key-file /etc/burrow/server.key` uses it:
-the daemon signs each v2 session's transcript with its long-lived Ed25519 key,
+the daemon signs each session's transcript with its long-lived Ed25519 key,
 and a client that pins the public key — `burrow dial ... --server-key
 /etc/burrow/server.key.pub`, or `ServerKey` in the conf — verifies that proof before the
 tunnel handshake and fails closed with `auth: server identity mismatch` on the wrong
-server. See the "Server identity" section of `USAGE.md`.
+server. Sessions speak protocol v3 by default on both stages; pre-v3 sessions run
+only inside the `[Daemon] LegacyV2` migration window. See the "Server identity"
+section of `USAGE.md`.
 
 IPv6 is live on the packet plane: the key ring gains an optional `tun6_ip` per
 client, the network-info record is a 28-byte v2 message carrying the v6 assignment and the
@@ -117,7 +119,7 @@ with the same semantics as a data write — with no deadline configured the wait
 and the write are unbounded. The internal 200 ms bound belongs to `Close`'s
 graceful half only; a standalone `CloseWrite` never uses it.
 
-## The seed-expand library (`pkg/expand`)
+## The seed-expansion library (`pkg/expand`)
 
 The `pkg/expand` package is the burrow module's stdlib-only seed→bytes core.
 It exists for callers that want a deterministic pseudo-random byte stream from
@@ -224,7 +226,8 @@ make fuzz   # nine fuzz targets: FuzzExpand (./pkg/expand), FuzzPacketRoute (./p
 
 CI (`.github/workflows/ci.yml`) runs `gofmt`, `go vet`, `make lint`, the
 cross-build matrix, the race suite and `make fuzz` on every push and pull
-request, plus a `root-axis` job that runs the rooted trio under
+request, plus a `root-axis` job that runs the four root-axis packages
+(`cmd/burrow`, `internal/iface`, `pkg/tun`, `pkg/packet`) under
 `BURROW_REQUIRE_ROOT=1` so the root axis fails when it did not run instead of
 skipping green.
 

@@ -20,6 +20,11 @@ func Decrypt(seed, ciphertext []byte) []byte
 func NewStream(seed []byte) (*Stream, error)
 func NewStreamWithInfo(seed, info []byte) (*Stream, error)
 func (s *Stream) Transform(data []byte) []byte
+func (s *Stream) Snapshot() *expand.Keystream     // captures the stream's position
+func (s *Stream) Restore(snap *expand.Keystream)  // rewinds to a prior Snapshot
+
+// A zero-value Stream holds no keystream; Transform panics with it.
+var ErrZeroStream = errors.New("otp: zero-value Stream: create it with NewStream")
 ```
 
 All transforms return a new slice and leave their inputs unchanged. `Transform`,
@@ -32,8 +37,13 @@ also return an error:
 - `NewStreamWithInfo(seed, info)` → streams a pad derived from `(seed, info)`, so
   separate `info` domains produce independent pads
 
-`Stream.Transform` panics only if its keystream fails, which is unreachable once
-the seed is validated at construction.
+`Stream.Transform` panics if the stream was never constructed: a zero-value `Stream`
+(`var s otp.Stream`) holds no keystream and panics with `ErrZeroStream`, which names the
+mistake rather than reporting a keystream error from a stream the caller can see is empty.
+The seed is validated at construction, so past a constructed stream the keystream failure
+path is unreachable. `Snapshot`/`Restore` capture and rewind the stream's position; the
+tunnel's write path uses them to stage a stateful pad across a seal and roll it back when
+a frame fails to reach the wire.
 
 ## Algorithm
 

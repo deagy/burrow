@@ -2,8 +2,8 @@
 type: usage-guide
 project: burrow
 created: 2026-11-16
-updated: 2026-12-06
-status: current through protocol v3 (Phase AE)
+updated: 2026-12-09
+status: current through Phase AF
 tags: ["#burrow", "#usage", "#cli", "#qkd", "#pqc", "#tunnel"]
 ---
 
@@ -1069,6 +1069,7 @@ Exactly one key is requested and exactly one key must come back. A count other t
 | `--peer-sae` | peer SAE ID, named in the URL path |
 | `--key-id` | key ID to fetch; empty asks the KME to mint a new key |
 | `--kme-ca` | PEM file with the CA that signs the KME certificate |
+| `--kme-system-roots` | verify the https KME against the operating system trust store instead of a pinned `--kme-ca` (explicit opt-in; not combined with `--kme-ca`) |
 | `--kme-cert` | PEM client certificate |
 | `--kme-key` | PEM private key for the client certificate |
 | `--insecure-http` | allow a cleartext `http://` KME endpoint (lab only; off by default) |

@@ -74,7 +74,8 @@ Three policies, all registered by `NewPolicy()`:
 | `aesgcm` | `NewAESGCM(seed)` | AES-256-GCM, random 12-byte nonce + 16-byte tag; `seed` must be non-empty | 28 |
 
 `plain`/`otp` add no bytes and ignore `aad`; `aesgcm` expands by 28 bytes and
-authenticates the 9-byte frame header as AAD.
+authenticates a 17-byte AAD: the 9-byte frame header followed by the direction's 8-byte
+big-endian sequence counter (`seqAAD`).
 
 `otp` is stateful and **role-aware**: the client's `Encrypt` advances the `tunnel:otp:c2s`
 pad and its `Decrypt` advances the `tunnel:otp:s2c` pad; the server uses the opposite
@@ -126,8 +127,9 @@ PONG      frame:  [len = cipher.Overhead()]            [0x05 opPong]    [ct of e
   expanding `aesgcm` policy too.
 - For `plain`/`otp` the overhead is 0, so the EOF frame is `[00×8][0x01]` (9 bytes total).
   For `aesgcm` the overhead is 28, so the EOF frame is 37 bytes total.
-- The opcode lives in the clear (the 9th header byte). For `aesgcm` the whole 9-byte header
-  is the GCM AAD, so flipping the opcode (`opData`↔`opEOF`) changes the authenticated AAD and
+- The opcode lives in the clear (the 9th header byte). For `aesgcm` the AAD is the 9-byte
+  header followed by the direction's 8-byte big-endian sequence counter (17 bytes;
+  `seqAAD`), so flipping the opcode (`opData`↔`opEOF`) changes the authenticated AAD and
   `Decrypt` fails with `ErrAuthFailed` instead of returning garbled plaintext.
 - The EOF frame is an authenticated empty-plaintext frame, not an unauthenticated sentinel.
   A forged `[0, opEOF]` under `aesgcm` is rejected as `ErrProtocol`/`ErrAuthFailed`. The
@@ -137,13 +139,26 @@ PONG      frame:  [len = cipher.Overhead()]            [0x05 opPong]    [ct of e
 - The opcode is still cleartext for `plain`/`otp`; those policies have no key material to
   authenticate it.
 
-### Opcode authentication (aesgcm)
+### Opcode and sequence authentication (aesgcm)
 
-`Write` builds the 9-byte header (`length = len(pt) + cipher.Overhead()`, `opData`) and passes
-it as `aad` to `Encrypt`; `readFrame` passes the freshly-read header to `Decrypt`. Because the
-length and opcode are authenticated, an on-path attacker cannot silently rewrite the frame
-type without `aesgcm`'s tag failing to verify. `writeControlEOF` uses the same mechanism for
-the EOF frame.
+`Write` builds the 9-byte header (`length = len(pt) + cipher.Overhead()`, `opData`) and
+`sealFrame` passes the header followed by the direction's 8-byte big-endian sequence
+counter as `aad` to `Encrypt` (`seqAAD`); `readFrame`/`openFrame` passes the freshly-read
+header plus the current receive sequence to `Decrypt`. Because the length, opcode, and
+sequence position are authenticated, an on-path attacker cannot silently rewrite the frame
+type or splice a frame at another sequence position without `aesgcm`'s tag failing to
+verify — a dropped, reordered, or same-direction-replayed frame opens at the wrong position
+and fails, so an attacker who deletes the tail data frames and forwards the genuine EOF can
+no longer present an authenticated stream end. `writeControlEOF` uses the same mechanism
+for the EOF frame.
+
+The sequence counters are the `Conn`'s own, one per direction, and never appear in the
+frame itself. They advance on an exact invariant: the send side advances only after the
+assembled frame has fully reached the wire (`writeRawFrame` commits only on a full-length
+write; a failed write burns no sequence number, and a zero-progress write stays retryable
+at the same position), the receive side only after a successful open. Each rekey rebuilds
+the cipher instance, so both counters restart at zero together on both ends at the
+exchange's frame boundary.
 
 ## Control plane: rekey and keepalive
 
@@ -268,63 +283,109 @@ invents a liveness timeout against a healthy peer.
 ## Handshake
 
 `Handshake()` performs **mutual key confirmation** with a symmetric fixed-width name
-exchange and authenticated status/ack messages.
+exchange and authenticated status/ack messages. The current protocol is **v3**: both
+directions begin with the version byte `0x03`, and the server's reply carries a fresh
+32-byte liveness nonce. The pre-v3 (v2) exchange runs only as the **LegacyV2** migration
+path (`SetLegacyV2Handshake`), described below.
 
-1. Client writes the policy name (`writeName`, an 8-byte fixed-width field padded with
-   zero bytes), then a 32-byte random `nonce`, then `mac1 = HMAC(key, name || nonce)`, and
-   flushes.
-2. Server reads name/nonce/mac1, writes its own fixed-width policy name, then
-   `mac2 = HMAC(key, mac1 || serverName)`, and flushes.
-3. Client reads **both** server fields before checking: it verifies `mac2` and compares the
-   server name to its installed cipher, then writes `[status][statusMAC]` (`0x00` success,
-   `0x01` failure) and flushes. `statusMAC` binds the status, `mac1`, `mac2`, and both names.
-4. Server reads the client's status and `statusMAC`, verifies `mac1`, the advertised name,
-   and the status MAC, then writes `[final status][finalMAC]`. The final status is success
-   only when both sides verified; `finalMAC` binds the final status, client status,
-   `statusMAC`, `mac1`, `mac2`, and both names.
-5. Client reads the final status and `finalMAC`, verifies it, then writes
-   `[ack status][ackMAC]`. The ack is success only when the client's final verification
-   succeeds; `ackMAC` binds the ack, `finalMAC`, `statusMAC`, `mac1`, `mac2`, and names.
-6. Server reads and verifies the ack, and returns `nil` only when its final status and the
-   client ack are both success. The client returns `nil` only when its final verification
-   succeeds.
+1. Client writes `[0x03][name][nonce][mac1]` — the version byte first, then the policy
+   name as an 8-byte fixed-width field padded with zero bytes, a 32-byte random client
+   `nonce`, and `mac1 = HMAC(key3, name || nonce)`, and flushes.
+2. Server reads the first byte **before deriving any key** (v2 and v3 confirm under
+   different keys, so nothing on the stream can be interpreted until the version is
+   known), reads name/nonce/mac1, generates a fresh 32-byte `serverNonce`, and writes
+   `[0x03][name][serverNonce][mac2V3]`, where
+   `mac2V3 = HMAC(key3, mac1 || serverName || serverNonce)`, before it checks `mac1` —
+   the same no-parking rule as v2 — and flushes.
+3. Client reads **all four** server fields before checking: it verifies the reply's
+   version byte is `0x03`, the server name matches its installed cipher, the server nonce
+   is neither all-zero nor equal to its own nonce, and `mac2V3`; then writes
+   `[status][statusMAC]` (`0x00` success, `0x01` failure) and flushes.
+4. The authenticated **status/final/ack chain is shared by both versions** and keeps its
+   v2 constructors: the server verifies `mac1`, the advertised name, and the status MAC,
+   then writes `[final status][finalMAC]`; the client verifies the final status and MAC,
+   then writes `[ack status][ackMAC]`; the server verifies the ack, and both ends return
+   `nil` only when every verification on their side succeeded. `statusMAC` binds the
+   status, `mac1`, `mac2`, and both names; `finalMAC` binds the final status, client
+   status, `statusMAC`, `mac1`, `mac2`, and both names; `ackMAC` binds the ack,
+   `finalMAC`, `statusMAC`, `mac1`, `mac2`, and names. The server nonce enters the chain
+   transitively through `mac2V3` itself, so every later field commits to it.
+5. On confirmation success **both ends** swap the data cipher to keys bound to this
+   exchange's two nonces (`bindDataKeysV3`) while the handshake still holds both direction
+   locks, before any frame has been sealed or opened — the swap is invisible on the wire.
 
-Both ends return `ErrHandshake` when either side's verification fails. A corrupted client
-name/nonce, client status, final status, or final MAC makes both ends fail instead of letting
-one side accept while the other rejects. A corrupted client ack can make the server fail
-while the client returns `nil`; this is the remaining low residual. The fixed-width name
-removes the length-prefix decode path, so a corrupted name byte is a name mismatch rather
-than a malformed-length deadlock. On a malformed/truncated client field read, the server
-writes its fields and a failure final/status, reads the client status/ack, and returns
+The binding makes every v3 session's key pair unique even when the seed never changes: the
+session's direction keys and pads expand from
+`root = HKDF-Extract(salt = clientNonce || serverNonce, IKM = seed)` (client nonce first —
+the order is protocol) under the existing per-direction labels (`tunnel:aesgcm:c2s`,
+`tunnel:aesgcm:s2c`, `tunnel:otp:c2s`, `tunnel:otp:s2c`), so a frame recorded from another
+session on a static seed fails authentication outright instead of splicing in, and static
+otp's pads no longer repeat across sessions (owner ruling 2026-12-06). `plain` skips the
+binding (it derives no keys from the seed); a caller-supplied cipher the policy registry
+does not know keeps its epoch-0 cipher; a caller-supplied cipher that ADVERTISES a name the
+registry knows is refused with a clear error rather than silently substituted with the
+built-in; a rebuildable key-bearing policy whose `Conn` was never given a seed fails the
+handshake instead of skipping the binding.
+
+Both ends return `ErrHandshake` when either side's verification fails. The v3 client
+refuses a reply whose version byte is not `0x03`, whose name does not match, whose server
+nonce is all-zero (the field a non-implementing or replaying peer leaves unset) or
+self-echoed, or whose `mac2V3` fails — a reply copied off the wire fails the gate instead
+of looking alive. A corrupted client name/nonce, client status, final status, or final MAC
+makes both ends fail instead of letting one side accept while the other rejects. A
+corrupted client ack can make the server fail while the client returns `nil`; this is the
+remaining low residual. The fixed-width name removes the length-prefix decode path, so a
+corrupted name byte is a name mismatch rather than a malformed-length deadlock. On a
+malformed/truncated client field read, the server writes its reply (the v3 shape over an
+absent `mac1`) and a failure final/status, reads the client status/ack, and returns
 `ErrHandshake`; the client also sends a failure status/ack on its own read failure.
 
-Writing the server's name and `mac2` before the server checks the client keeps the client
-from blocking, and reading both server fields before the client checks leaves the stream
-aligned. This handshake is a wire revision: fixed-width names plus status/final/ack
-MACs are incompatible with peers that predate it, and the project has no version negotiation.
+Writing the server's reply before the server checks the client keeps the client from
+blocking, and reading all server fields before the client checks leaves the stream aligned.
+There is **no negotiation**: the very first byte declares the version — the client opens
+with `0x03`, the server's reply repeats it, and a v2 hello instead begins with the first
+byte of the fixed-width name field (no policy name starts with `0x03`). A server runs the
+byte-identical v2 flow only when the operator enabled the LegacyV2 migration switch
+(`SetLegacyV2Handshake(true)` — the daemon sets it on a session only when the auth
+exchange completed at Version 2); otherwise it drains the v2 hello, runs the v2 failure
+dance so the refused peer terminates on its own `ErrHandshake` instead of parking, and
+refuses naming the observed version and that key — the error line points at the remedy:
+upgrade the peer to v3, or set `LegacyV2 = true` on the server during migration.
+
+**LegacyV2 path.** With the migration switch on, the client runs the pre-v3 exchange:
+`[name][nonce][mac1]` out (no version byte), the server replies `[name][mac2]` with
+`mac2 = HMAC(key2, mac1 || serverName)` and issues no challenge of its own, then the same
+status/final/ack chain runs. The v2 data keys stay seed-only and byte-identical — no nonce
+binding — so the v2 wire and golden freeze are untouched. A v2 hello meeting a v3-only
+server is refused as above.
 
 `Handshake` has a configurable timeout (`SetHandshakeTimeout`, default 10 s) applied as read
 and write deadlines when the underlying connection is a `net.Conn`; the deadlines are cleared
 on exit. `CloseTransport` can force-close the transport to unblock a stuck handshake.
 
-The handshake key is domain-separated:
-`expand.ExpandWithInfo(seed, []byte("tunnel:handshake:v1"), 32)` for `otp`/`aesgcm`, so it
-differs from both OTP direction pads and the AES key. `plain` ignores the seed entirely and
-always uses a fixed 32-byte zero MAC key, whether the seed is empty or non-empty; `otp` and
-`aesgcm` require a non-empty seed. Two `plain` peers with different seeds therefore still
-handshake successfully.
+The handshake key is domain-separated per protocol version:
+`expand.ExpandWithInfo(seed, []byte("burrow:handshake:v3"), 32)` for v3 and
+`expand.ExpandWithInfo(seed, []byte("tunnel:handshake:v1"), 32)` for LegacyV2, so one seed
+cannot confirm keys under both versions with the same key, and the MAC key differs from
+both OTP direction pads and the AES key. `plain` ignores the seed entirely and always uses
+a fixed 32-byte zero MAC key, whether the seed is empty or non-empty; `otp` and `aesgcm`
+require a non-empty seed. Two `plain` peers with different seeds therefore still handshake
+successfully.
 
-The 32-byte handshake `nonce` provides freshness and key confirmation; it is **not** the
+The 32-byte handshake nonces provide freshness and key confirmation; they are **not** the
 per-frame nonce. `name` is bound into `mac1` (via `macInput`) so an attacker can't downgrade
-the policy by rewriting the advertised name. Freshness, qualified: in the fixed-seed
-path only the **client** contributes a fresh nonce — the server answers with a MAC over the
-shared seed and the two nonces, but issues no challenge of its own and keeps no remembered
-state. So `Handshake()` success on a fixed-seed connection proves the peer holds the seed
-and saw this exchange's server nonce; it does **not** by itself prove the client is live
-*now* from the server's side (a recorded initiator stream can complete the handshake until
-the record keys expire). Where liveness of the initiator matters, run the v2 authenticated
-plane (`auth` + daemon), which supplies server-side freshness, or treat the first
-application-data frame under the new keys as the liveness signal.
+the policy by rewriting the advertised name. Under v3 the server issues its own fresh
+liveness nonce, so `Handshake()` success proves the peer was live at handshake time from
+both sides, and the nonce-bound data keys make that proof operative for the whole session.
+LegacyV2 keeps the v2 residual: in the fixed-seed path only the **client** contributes a
+fresh nonce — the server answers with a MAC over the shared seed that binds the client's
+nonce, but issues no challenge of its own and keeps no remembered state. So a LegacyV2
+`Handshake()` success on a fixed-seed connection proves the peer holds the seed and saw
+this exchange's client nonce; it does **not** by itself prove the client is live *now* from
+the server's side (a recorded initiator stream can complete the handshake until the record
+keys expire). Where liveness of the initiator matters under LegacyV2, run the v2
+authenticated plane (`auth` + daemon), which supplies server-side freshness, or treat the
+first application-data frame under the new keys as the liveness signal.
 
 ## Close / CloseWrite / EOF
 
@@ -372,9 +433,13 @@ application-data frame under the new keys as the liveness signal.
   must be flushed separately; the `Conn` does not manage it.
 - **Half-close over `net.Pipe`.** `net.Pipe` has no `CloseWrite`, so the tunnel-layer `EOF`
   frame is the only way to half-close. `CloseWrite` blocks until the peer reads the EOF frame;
-  on a synchronous pipe with a vanished reader this can hang, so when the underlying conn is a
-  `net.Conn` the write is bounded by `closeWriteTimeout` (200 ms) and the deadline is cleared
-  on every exit path.
+  on a synchronous pipe with a vanished reader this can hang — a `net.Pipe` transport has no
+  deadline support, so nothing bounds it there. Over a `net.Conn` a standalone `CloseWrite`
+  honors the configured per-frame write deadline (`SetWriteTimeout`) with the same semantics
+  as a data write — with no deadline configured the wait and the write are unbounded — and
+  the socket deadline is cleared on every exit path. The internal 200 ms `closeWriteTimeout`
+  bounds only `Close`'s graceful half (socket deadline, send-slot wait, and EOF write); a
+  standalone `CloseWrite` never uses it.
 
 `EOF` is deliberately distinct from an empty `DATA` frame: `Write(nil)` emits a real
 length-0 `opData` frame (read back as `(0, nil)`), while `CloseWrite` emits the `opEOF` frame
@@ -470,8 +535,10 @@ v2 auth exchange on a `net.Conn` before building a `Conn`. The helpers are in
 `tunnel/raw.go`, `Conn.Overhead()` is in `tunnel/conn.go`, and the v2 CLI wiring is complete.
 
 ```go
-func ServeRawContext(ctx context.Context, network, addr string, handler func(net.Conn) error) error
-func ServeRawPoolContext(ctx context.Context, network string, addresses []string, handler func(net.Conn) error) error
+func ServeRawContext(ctx context.Context, network, addr string, handler func(net.Conn) error,
+    onListening ...func(addr string)) error
+func ServeRawPoolContext(ctx context.Context, network string, addresses []string, handler func(net.Conn) error,
+    onListening ...func(addr string)) error
 func DialRawContext(ctx context.Context, network, addr string, timeout time.Duration) (net.Conn, error)
 func DialRawPoolContext(ctx context.Context, network string, addresses []string, timeout time.Duration) (net.Conn, error)
 ```
@@ -481,6 +548,9 @@ func DialRawPoolContext(ctx context.Context, network string, addresses []string,
   The handler owns the raw connection; the loop closes it when the handler returns.
 - **`ServeRawPoolContext`** keeps every pool listener open and accepts from any member;
   the pool is capped at 16 members.
+- **`onListening` hooks.** The variadic `onListening ...func(addr string)` parameters fire
+  after the listener (or pool) has actually bound, so callers can announce a successful
+  serve without lying about a failed bind.
 - **`DialRawContext`** uses a `net.Dialer` bounded by `timeout` and returns the raw
   connection.
 - **`DialRawPoolContext`** selects a member with `crypto/rand` and tries each member at
@@ -544,8 +614,10 @@ func ServeContext(ctx context.Context, network, addr, policyName string, seed []
 func ServePoolContext(ctx context.Context, network string, addresses []string, policyName string, seed []byte, handler func(*Conn) error) error
 
 // Raw helpers
-func ServeRawContext(ctx context.Context, network, addr string, handler func(net.Conn) error) error
-func ServeRawPoolContext(ctx context.Context, network string, addresses []string, handler func(net.Conn) error) error
+func ServeRawContext(ctx context.Context, network, addr string, handler func(net.Conn) error,
+    onListening ...func(addr string)) error
+func ServeRawPoolContext(ctx context.Context, network string, addresses []string, handler func(net.Conn) error,
+    onListening ...func(addr string)) error
 func DialRawContext(ctx context.Context, network, addr string, timeout time.Duration) (net.Conn, error)
 func DialRawPoolContext(ctx context.Context, network string, addresses []string, timeout time.Duration) (net.Conn, error)
 
@@ -560,7 +632,26 @@ var ErrWriteAfterEOF  = errors.New("tunnel: write after EOF")
 var ErrTransportClosed = errors.New("tunnel: transport closed")
 var ErrTruncated = errors.New("tunnel: stream truncated: transport ended without EOF frame")
 var ErrCloseGraceTimeout = errors.New("tunnel: graceful close timed out; transport physically closed")
+var ErrKeyExhausted = errors.New("tunnel: key seal budget exhausted")
+var ErrRekeyBeforeHandshake = errors.New("tunnel: rekey requires a completed handshake")
+var ErrRekeyInProgress = errors.New("tunnel: rekey already in progress")
+var ErrServePolicyRefused = errors.New("tunnel: serve policy refused")
 ```
+
+`ErrKeyExhausted` is fail-closed: each key window carries a hard seal budget of
+`defaultSealCap = 2^31` frames per direction, charged before every seal attempt — every
+`Encrypt` on the send path, data frame, control frame, EOF frame, failed or zero-progress
+write alike, consumes one unit — and once it is spent sealing stops and the session dies
+naming the exhaustion instead of running past the ~2^32 random-nonce bound the `aesgcm`
+policy documents. The two rekey errors are **soft pre-send rejects** —
+`ErrRekeyBeforeHandshake` (no completed handshake yet: there is no session key to rotate)
+and `ErrRekeyInProgress` (another exchange holds the one rekey slot; the slot owner's
+exchange continues untouched) — the session is untouched and the caller simply lost the
+race; their message text is a pinned contract the CLI's rekey loop keys on, so a reword is
+a deliberate, tested change, never an accident that flips a soft reject into a session
+death. `ErrServePolicyRefused` marks a serve configuration the library refuses at
+configuration time, before any listener binds and before a handshake byte is written —
+e.g. fixed-seed `otp` on a shared serve listener — not a runtime failure.
 
 ### Rekey and keepalive signatures
 
@@ -595,7 +686,7 @@ import (
 	"net"
 	"testing"
 
-	"burrow/tunnel"
+	"github.com/deagy/burrow/pkg/tunnel"
 )
 
 func TestExample(t *testing.T) {

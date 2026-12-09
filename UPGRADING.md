@@ -22,6 +22,11 @@ protocol version 3. This is a wire change on both sides:
   a fresh 32-byte liveness nonce bound into its confirmation MAC. The client
   refuses an all-zero or self-echoed nonce, which is the replay control
   `SECURITY.md` previously listed as missing.
+- **Cipher substitution refused at the v3 binding.** The binding refuses a
+  silent name-only cipher substitution: a caller-supplied cipher advertising
+  a registry-known name fails the handshake clearly instead of being silently
+  rebuilt as the built-in, and the same rule holds on rekey. Genuine built-ins
+  and unresolved-name skips are unchanged.
 
 **Mixed versions do not interoperate by default**: a pre-v3 client hitting a
 current daemon is refused on both stages, and the refusal lines name the
@@ -38,6 +43,37 @@ the window runs without the v3 protections (no transcript binding, no
 liveness nonce), so the switch is a deliberate, countable exposure, not a
 steady state. Clients need no per-session action: a v3 client always speaks
 v3, even to a legacy-window server.
+
+**Amendment (2026-12-06): data keys bound to the handshake nonces.** The v3
+aesgcm data keys and otp pads now derive from a nonce-salted extract of the
+session seed (both handshake nonces, client nonce first): every session on one
+static seed derives fresh keys and pads, and frames recorded from one session
+are refused in a later session on that seed. v2 and `LegacyV2` stay
+byte-identical. A v3 build from before the amendment does not interoperate
+with one after it — restart both ends together, as at any version boundary.
+
+## Exit-code contract
+
+Two changes in this cycle reshape how a session end reaches the exit code —
+both breaking for anything that read "exit 0" as "everything was fine":
+
+- **Teardown and down-hook failures promote the exit.** A clean session end
+  whose teardown could not finish — a failing `--down-cmd`/`DownCmd` hook, a
+  teardown command that could not complete — exits non-zero carrying that
+  cause, on every plane, including the `up` server conf and the `serve`
+  daemon. The teardown still completes; only the exit changes. `down` alone
+  keeps its `ExecStopPost` contract: a teardown whose every failure is a
+  gone-device or gone-route class is complete and exits 0, and any other
+  failure (no permission, no `ip` on PATH, a rejected or timed-out command)
+  adds `down: incomplete teardown` and exits non-zero. Scripts wrapping
+  `down` can now branch on the exit status.
+- **Health-timeout eviction is no longer a clean end.** A client evicted for
+  its idle or rekey health timeout observes a truncation instead of a clean
+  EOF: it exits non-zero or reconnects per its `--reconnect` posture. Under
+  systemd, the shipped `Restart=on-failure` unit now restarts a client evicted
+  for a health timeout — previously that end exited 0 and the unit left the
+  client stopped with its tunnel lost. Revocation and shutdown keep their
+  intentional EOF and exit 0.
 
 ## Sequence-bound v2 frames (aesgcm)
 
@@ -58,17 +94,14 @@ after `sessions` — `refusals` (every connection the daemon turned away:
 pre-auth budget and hello-deadline refusals), `refusals_dropped` (refusal lines
 that did not reach the refuse queue), and `accept_retries` (temporary accept
 retries across the serve loops). `--json` consumers that tolerate added fields
-keep working; table mode refuses a document whose `version` is neither `1` nor
-`2`. If you pinned the v1 summary-line shape, re-pin against a current build.
+keep working; table mode refuses a document whose `version` is not `2`. If you
+pinned the v1 summary-line shape, re-pin against a current build.
 
-## Status document v1
-
-The status socket stays at `version: 1` — the document shape, the field set, and
-the pinned summary line are unchanged, so `burrow status --json` consumers keep
-working. One new refusal: table mode (`burrow status` without `--json`) now
-refuses a document whose `version` is not `1`; `--json` still passes bytes
-through verbatim. If your monitoring parses table output, treat the refusal as
-the alert, not a rendering glitch.
+**History:** before this move the socket stayed at `version: 1`, and table mode
+refused a document whose `version` was not `1`. If your monitoring parses table
+output, treat a version refusal as the alert, not a rendering glitch — the
+error names the refused version and the expected one. `--json` has passed bytes
+through verbatim across the move, so those consumers keep working.
 
 ## Conf renames and refusals
 

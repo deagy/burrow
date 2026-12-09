@@ -1,8 +1,10 @@
 # Changelog
 
-What changed, written for the person operating burrow. This file starts with
-Phase Z; everything before it is in the git log and the per-phase specs in the
-source vault (`04-projects/burrow-specs/`).
+What changed, written for the person operating burrow. This file walks
+newest-first: the recent phases at the top, down through Phase AD and Phase AA
+to the Phase Z era under the generic Wire change / Added / Changed / Fixed
+headings. Everything before Phase Z is in the git log and the per-phase specs
+in the source vault (`04-projects/burrow-specs/`).
 
 ## Unreleased
 
@@ -10,6 +12,92 @@ burrow is pre-1.0 (see `SECURITY.md`). The wire changed again in this cycle
 (protocol v3, below), so a build from before it does not interoperate with a
 build after it; `[Daemon] LegacyV2` runs a counted migration window for
 pre-v3 clients.
+
+### Phase AF
+
+- **Health-timeout eviction is no longer a clean instruction.** A session the
+  daemon evicts for its idle or rekey health timeout is retired raw: no
+  authenticated EOF frame is written, so the client observes a truncation and
+  either reconnects per its reconnect posture or exits non-zero — instead of
+  the clean EOF and exit 0 that used to drop its kill-switch routes with the
+  tunnel still lost. Revocation and shutdown keep their intentional EOF, and
+  the evicted close line stays byte-identical. No wire byte-format change in
+  this phase.
+- **Netconf lines always carry their duration.** The `duration=` field is
+  appended whenever a netconf line carries a `reason=`, including the
+  zero-elapsed case (`duration=0s`).
+- **Endpoint pins torn down by resolved address, blackholes first.** `down`
+  deletes the blackhole halves before resolving the endpoint, then applies the
+  same containment predicate `up` used, computed from the resolved address —
+  a hostname endpoint behind a split default converges after a hard kill, and
+  a DNS rotation after the kill cannot strand pins. Re-pin keeps a correct
+  non-default egress (derived excluding Burrow-owned routes, so the operator's
+  own route survives), and reconnect re-resolves the endpoint when resolution
+  is possible, falling back to the last-good address when it is not.
+- **v3 cipher substitution refused, rekey control writes bounded, post-EOF
+  framing violations fatal, buffered tail delivered.** The v3 binding refuses
+  a silent name-only cipher substitution — a caller-supplied cipher without a
+  rebuild path fails the binding clearly, same rule on rekey. The initiator's
+  rekey INIT and CONFIRM writes arm the earlier of the context deadline and
+  the configured write bound, so a configured `--write-timeout` actually
+  bounds them. A framing violation on the post-EOF control pump kills the
+  session with the fatal recorded instead of exiting silently behind the
+  sticky EOF. `Read` delivers the still-buffered authenticated tail before
+  returning the sticky error instead of stranding it.
+- **Docs and tests only.** AF6 aligned `USAGE.md` with the landed behavior;
+  AF7 observation-gated two load-window test witnesses. No production code
+  changed.
+
+### Post-AE hardening
+
+The batch that landed between the AE landing and Phase AF (2026-12-05/06),
+recorded here because each is operator-visible:
+
+- **Teardown and down-hook failures exit non-zero.** A teardown command that
+  fails for a real reason — no permission, no `ip` on PATH, a rejected or
+  timed-out command — is named on stderr, adds `down: incomplete teardown`,
+  and exits non-zero; a teardown whose every failure is a gone-device or
+  gone-route class is still complete and exits 0 (the `ExecStopPost`
+  contract). A failing `--down-cmd` hook on an otherwise-clean session end is
+  a terminal local fault that exits 1 instead of a clean end, and the daemon's
+  orderly shutdown with a failing down hook exits non-zero. The teardown still
+  completes in every case.
+- **v3 data keys and pads bound to the handshake nonces.** The v3 aesgcm data
+  keys and otp pads derive from a nonce-salted extract of the session seed
+  (both handshake nonces, client nonce first), so two sessions on one static
+  seed no longer share keys or pads, and frames recorded from one session are
+  refused in a later session on that seed. v2 and `LegacyV2` stay
+  byte-identical. A v3 build from before this change does not interoperate
+  with one after it.
+- **Core dumps refused at startup; session secrets erased at last use.** On
+  Linux the daemon, both dial paths, and the up client make the process
+  non-dumpable and lower the core-file soft limit to zero at startup —
+  best-effort, each refusal logged but never fatal, with one outcome line per
+  started process naming both controls and their results. Every secret the
+  handshake and record layer derive is consumed by its last use and erased in
+  place.
+- **Shutdown serve errors logged; audit-skipped anchors refused.** A serve
+  error concurrent with shutdown, or a serve loop that never returned within
+  the shutdown wait, is now logged on the daemon log — visibility only, the
+  exit verdict is unchanged. An anchor the governance audit skipped is
+  refused at startup with the not-exist error instead of being re-loaded by
+  name: a file planted between the audit and the load no longer gets trusted.
+- **Gap pins narrowed to the socket-carried address; unused legs pruned.**
+  Once a session authenticates, the retained gap exception keeps only the
+  endpoint address that session's socket actually carried and prunes the
+  endpoint's other resolved legs no session used — a dual-stack endpoint holds
+  both families only when its sessions actually used both. Pruning is
+  best-effort: a failed delete is named and never ends a healthy session.
+- **Server-plane teardown failures promoted like the client twin.** A
+  successful server-plane `up` run whose teardown could not finish — a
+  link-down failure (other than the benign gone-interface class), a
+  packet-server close error, a TUN close error — now reaches the exit status
+  instead of exiting 0 silently.
+- **Timeout and signal kills named on netconf and hook lines.** A netconf
+  command killed by its deadline logs `reason=timeout` with a bounded
+  `duration=`, and a signaled death logs `reason=signaled` — the two classes
+  that used to conflate as bare `exit=-1`. A hook whose own deadline fired
+  appends `reason=timeout`. Every other line stays byte-identical.
 
 ### Phase AE
 
@@ -36,6 +124,13 @@ pre-v3 clients.
   `handshake=legacy-v2` line per legacy session, and the sessions run
   without the v3 protections. No flag equivalent (the flag path is
   v3-only); no negotiation; a v3 client never downgrades.
+- **Amendment (2026-12-06): v3 data keys bound to the handshake nonces.**
+  The v3 aesgcm data keys and otp pads now derive from a nonce-salted extract
+  of the session seed, so every session on one static seed derives fresh keys
+  and pads — recorded frames no longer splice across sessions on one seed.
+  v2 and `LegacyV2` stay byte-identical. A v3 build from before the amendment
+  does not interoperate with one after it (entry in the post-AE hardening
+  batch above).
 
 ### Phase AD
 
@@ -54,6 +149,13 @@ pre-v3 clients.
   decides — no queue push, no wire change. The flag is refused without
   `--daemon`; the conf key is a `[Daemon]`-only key, refused on a client conf,
   and flag/conf must be equal when both are present.
+- **Status document moved to version 2.** The status socket writes
+  `version: 2`: the version-1 fields are byte-identical and in the same
+  order, and three counters are appended after `sessions` — `refusals` (every
+  connection the daemon turned away), `refusals_dropped` (refusal lines that
+  did not reach the refuse queue), and `accept_retries` (temporary accept
+  retries across the serve loops). Table mode refuses a document whose
+  `version` is not `2`; `--json` still passes bytes through verbatim.
 
 ### Phase AA
 
@@ -217,4 +319,5 @@ reconnectable subset:
 | `evicted` | the daemon closed the session (key removed or rotated on reload) |
 
 An end the table does not name is terminal: the process exits non-zero with the
-cause, and a clean end or an operator signal exits 0.
+cause, and a clean end or an operator signal exits 0 — unless a teardown
+command or a down-hook failure promotes it to non-zero carrying that cause.
