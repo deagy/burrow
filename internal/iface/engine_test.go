@@ -52,9 +52,9 @@ func newTestGap(t *testing.T) (*gapGuard, *RecorderRunner) {
 	}
 	g := newGapGuard(rec, resolve, false)
 	g.show = func(_ context.Context, argv []string) (string, error) {
-		// The main-table default is a canned physical route: no real kernel.
+		// The main table is a canned physical default: no real kernel.
 		joined := strings.Join(argv, " ")
-		if strings.Contains(joined, "show table main default") {
+		if strings.Contains(joined, "show table main") {
 			return "default dev eth-test metric 100\n", nil
 		}
 		// An exact-prefix show reads as held iff the recorder applied a
@@ -401,7 +401,7 @@ func TestGapRepinReplacesMissingAndStaleException(t *testing.T) {
 	addrs := []netip.Addr{netip.MustParseAddr("203.0.113.7"), netip.MustParseAddr("198.51.100.9")}
 	show := func(_ context.Context, argv []string) (string, error) {
 		joined := strings.Join(argv, " ")
-		if strings.Contains(joined, "show table main default") {
+		if strings.Contains(joined, "show table main") {
 			return "default via 192.0.2.1 dev new-eth\n", nil
 		}
 		// kernelException's exact-prefix show: no answer for .7 (missing),
@@ -462,7 +462,7 @@ func TestGapRepinNoOpWhenKernelHolds(t *testing.T) {
 	g := newGapGuard(rec, resolve, false)
 	g.show = func(_ context.Context, argv []string) (string, error) {
 		joined := strings.Join(argv, " ")
-		if strings.Contains(joined, "show table main default") {
+		if strings.Contains(joined, "show table main") {
 			return "default dev eth-test metric 100\n", nil
 		}
 		return "203.0.113.7 dev eth-test metric 9100\n", nil
@@ -492,65 +492,6 @@ func TestGapDialAddrLastKnownGood(t *testing.T) {
 	g.lastGood = netip.MustParseAddr("198.51.100.9")
 	if got := g.dialAddr("203.0.113.7:443"); got != "198.51.100.9:443" {
 		t.Errorf("lastGood: dialAddr = %q, want %q", got, "198.51.100.9:443")
-	}
-}
-
-// TestParseMainDefaultTable pins the main-table default parser against the
-// lines the ip binary prints — including a via and a missing-dev case.
-func TestParseMainDefaultTable(t *testing.T) {
-	cases := []struct {
-		name    string
-		input   string
-		want    EgressRoute
-		wantErr bool
-	}{
-		{
-			name:  "dev only",
-			input: "default dev eth-test metric 100\n",
-			want:  EgressRoute{Dev: "eth-test"},
-		},
-		{
-			name:  "dev with via",
-			input: "default via 192.0.2.1 dev eth-test metric 100\n",
-			want:  EgressRoute{Dev: "eth-test", Via: "192.0.2.1"},
-		},
-		{
-			name:  "ipv6",
-			input: "default via fe80::1 dev eth-test metric 100\n",
-			want:  EgressRoute{Dev: "eth-test", Via: "fe80::1"},
-		},
-		{
-			name:    "no default",
-			input:   "10.0.0.0/8 dev tunnel0 metric 100\n",
-			wantErr: true,
-		},
-		{
-			name:    "empty",
-			input:   "",
-			wantErr: true,
-		},
-		{
-			name:    "default without dev",
-			input:   "default via 192.0.2.1\n",
-			wantErr: true,
-		},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			got, err := parseMainDefault(tc.input)
-			if tc.wantErr {
-				if err == nil {
-					t.Errorf("parseMainDefault(%q) = %+v, want an error", tc.input, got)
-				}
-				return
-			}
-			if err != nil {
-				t.Fatalf("parseMainDefault(%q): %v", tc.input, err)
-			}
-			if got != tc.want {
-				t.Errorf("parseMainDefault(%q) = %+v, want %+v", tc.input, got, tc.want)
-			}
-		})
 	}
 }
 

@@ -14,6 +14,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -108,6 +109,12 @@ func UpClient(ctx context.Context, cc *conf.Client, stdout, stderr io.Writer,
 	// (so the pre-first-session window is covered too), survives each session
 	// undo untouched, and is removed only when the loop truly ends. One-shot
 	// runs keep their historical command list untouched.
+	// The conf names the endpoint host:port; the gap's install and its
+	// pre-dial re-resolution both care about the host alone.
+	endpointName := ep.Host
+	if endpointName == "" {
+		endpointName = ep.Addr
+	}
 	var gap *gapGuard
 	if rp.Enabled() {
 		gap = newGapGuard(run, resolveEgress, dryRun)
@@ -120,10 +127,6 @@ func UpClient(ctx context.Context, cc *conf.Client, stdout, stderr io.Writer,
 				}
 			}
 		}()
-		endpointName := ep.Host
-		if endpointName == "" {
-			endpointName = ep.Addr
-		}
 		if err := gap.install(ctx, cc.AllowedIPs, endpointName); err != nil {
 			return err
 		}
@@ -131,14 +134,21 @@ func UpClient(ctx context.Context, cc *conf.Client, stdout, stderr io.Writer,
 
 	attempt := 0
 	for {
-		// Before every redial (never the first session): re-derive the
-		// endpoint exception from the kernel and replace it when missing or
-		// stale. An uplink change flushes the route and the in-memory record
-		// would keep claiming it — every redial would then be swallowed by
-		// the gap's own blackhole until the budget ran out. A re-pin failure
-		// is logged and does not stop the dial: the dial itself is the honest
+		// Before every redial (never the first session): re-resolve the
+		// hostname endpoint so the exception set follows a DNS rotation —
+		// the fresh exception is installed before the dial dials the newly
+		// resolved address, and a failed lookup falls back to the cached
+		// last-known-good — then re-derive the endpoint exception from the
+		// kernel and replace it when missing or stale. An uplink change
+		// flushes the route and the in-memory record would keep claiming it
+		// — every redial would then be swallowed by the gap's own blackhole
+		// until the budget ran out. A re-resolution or re-pin failure is
+		// logged and does not stop the dial: the dial itself is the honest
 		// failure signal and the attempt carries it.
 		if attempt > 0 && gap != nil {
+			if err := gap.reresolveEndpoint(ctx, endpointName); err != nil {
+				_, _ = fmt.Fprintf(stderr, "up: gap coverage: endpoint re-resolution: %v\n", err)
+			}
 			if err := gap.repinEndpoints(ctx); err != nil {
 				_, _ = fmt.Fprintf(stderr, "up: gap coverage: redial re-pin: %v\n", err)
 			}
@@ -196,6 +206,218 @@ type upSession struct {
 	setupDone     bool
 	lc            *runner.ClientLifecycle
 	cancelSession context.CancelFunc
+
+	// pinOwnerships is the endpoint-pin state the teardown's ownership rule
+	// reads: one entry per family whose session pin was installed, carrying
+	// the undo argv, the replacement's shape, and the saved prior state's
+	// restore argv. Filled by the plan phase, consumed by teardown.
+	pinOwnerships []endpointPinOwnership
+}
+
+// endpointPinOwnership is one family's endpoint-pin state for the teardown
+// ownership rule: the undo argv the walk would run to remove the replacement,
+// the replacement's shape (next hop and device) the kernel route must still
+// carry for Burrow to own it, and the restore argv that re-adds the prior
+// state the replace destroyed (nil when nothing was saved). dest is the pin's
+// prefix, exactly as the commands name it.
+type endpointPinOwnership struct {
+	dest     string
+	v6       bool
+	via      string
+	dev      string
+	undo     []string
+	priorTyp string   // the destroyed prior state's route type ("" = none saved)
+	restore  []string // argv re-adding the prior state (nil = none owed)
+}
+
+// showArgv is the read-only kernel query the ownership rule runs against the
+// pin's prefix: the exact-route lines at it, in the pin's family.
+func (o endpointPinOwnership) showArgv() []string {
+	argv := []string{"ip"}
+	if o.v6 {
+		argv = append(argv, "-6")
+	}
+	return append(argv, "-o", "route", "show", "exact", o.dest)
+}
+
+// exactRouteLine is one parsed line of `ip [-6] -o route show exact <prefix>`:
+// a route type (blackhole, unreachable, prohibit — typ set, the prefix is the
+// second field), or a normal route carrying its next hop, device, and metric
+// (the kernel omits the metric field at metric 0).
+type exactRouteLine struct {
+	typ    string
+	via    string
+	dev    string
+	metric int
+}
+
+// parseExactRoutes parses exact-route output into its lines. Lines the parser
+// cannot make sense of are skipped.
+func parseExactRoutes(out string) []exactRouteLine {
+	var lines []exactRouteLine
+	for _, line := range strings.Split(out, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) == 0 {
+			continue
+		}
+		r := exactRouteLine{}
+		prefixTok := fields[0]
+		if prefixTok == "blackhole" || prefixTok == "unreachable" || prefixTok == "prohibit" {
+			if len(fields) < 2 {
+				continue
+			}
+			r.typ = prefixTok
+			prefixTok = fields[1]
+		}
+		// The kernel prints the prefix bare (no /len) in exact-route output:
+		// a prefix parses as a prefix, a bare address parses as an address.
+		if _, err := netip.ParsePrefix(prefixTok); err != nil {
+			if _, aerr := netip.ParseAddr(prefixTok); aerr != nil {
+				continue
+			}
+		}
+		for i, f := range fields {
+			switch f {
+			case "via":
+				if i+1 < len(fields) {
+					r.via = fields[i+1]
+				}
+			case "dev":
+				if i+1 < len(fields) {
+					r.dev = fields[i+1]
+				}
+			case "metric":
+				if i+1 < len(fields) {
+					if m, err := strconv.Atoi(fields[i+1]); err == nil {
+						r.metric = m
+					}
+				}
+			}
+		}
+		lines = append(lines, r)
+	}
+	return lines
+}
+
+// operatorRouteSuitable reports whether exact-route output already holds a
+// route that reaches the endpoint and that Burrow may leave in place: a normal
+// route (not a type route — a blackhole carries nothing), with a device (an
+// egress that can carry traffic), and not Burrow's own gap coverage at the gap
+// metric. A suitable operator route — or a predecessor's leftover pin, which
+// the kernel cannot tell apart from one — makes the endpoint reachable without
+// Burrow's pin, so the plan leaves it alone and registers no undo for it.
+func operatorRouteSuitable(out string) bool {
+	for _, r := range parseExactRoutes(out) {
+		if r.typ == "" && r.dev != "" && r.metric != gapDenyMetricValue {
+			return true
+		}
+	}
+	return false
+}
+
+// priorStateRestore scans exact-route output for the prior state a metric-0
+// replace destroys: a metric-0 type route at the prefix (a blackhole the
+// operator put there — the metric-0 replace overwrote it; routes at any other
+// metric coexist with the pin and are never destroyed, and a normal prior
+// route is suitable and never replaced at all). It returns the prior route's
+// type and the argv that re-adds it (the prefix in the pin's canonical form —
+// the kernel prints type routes bare), or ("", nil) when nothing was
+// destroyed.
+func priorStateRestore(out string, v6 bool, dest string) (string, []string) {
+	for _, r := range parseExactRoutes(out) {
+		if r.typ != "" && r.metric == 0 {
+			argv := []string{"ip"}
+			if v6 {
+				argv = append(argv, "-6")
+			}
+			return r.typ, append(argv, "route", "add", r.typ, dest)
+		}
+	}
+	return "", nil
+}
+
+// priorTypeHeld reports whether exact-route output still holds a metric-0
+// route of the given type: the saved prior state intact — the replace never
+// destroyed it, or it came back — so no restore is owed.
+func priorTypeHeld(out string, typ string) bool {
+	for _, r := range parseExactRoutes(out) {
+		if r.typ == typ && r.metric == 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// recordPinOwnership builds the ownership record for an installed pin: the
+// undo argv, the replacement's shape, and — when the plan-time read saw a
+// metric-0 type route the replace destroyed — the prior state's type and its
+// restore argv. An unreadable plan-time read records the undo and shape only;
+// the teardown rule re-reads the kernel either way.
+func (s *upSession) recordPinOwnership(dest string, v6 bool, via, dev string, undo []string, prior string, probed bool) endpointPinOwnership {
+	o := endpointPinOwnership{dest: dest, v6: v6, via: via, dev: dev, undo: undo}
+	if probed {
+		if typ, restore := priorStateRestore(prior, v6, dest); typ != "" {
+			o.priorTyp = typ
+			o.restore = restore
+		}
+	}
+	return o
+}
+
+// undoWouldDeleteForeign reports whether the pin's undo argv, run against the
+// kernel's current exact-route lines, would delete a route Burrow does not
+// own. The kernel matches a delete on the fields it names and ignores the
+// metric it does not, deleting the FIRST matching line: the pin's undo names
+// the prefix and (for an off-link replacement) the next hop and device, so a
+// blackhole (a type route) never matches it, a via-named undo matches only an
+// exact-shape line, and an on-link undo matches any line on the device.
+// Burrow owns its gap coverage (metric 9100 — an early delete is the same
+// teardown outcome) and its metric-0 replacement (the exact shape it
+// installed — a same-shape foreign route is indistinguishable in the kernel,
+// a documented limitation, and a foreign twin at another metric the undo
+// reaches first); every other matching line is foreign, and when it is the
+// first match the undo must not run.
+func undoWouldDeleteForeign(out string, o endpointPinOwnership) bool {
+	for _, r := range parseExactRoutes(out) {
+		if r.typ != "" {
+			continue // a delete naming no type never matches a type route
+		}
+		if r.dev != o.dev {
+			continue
+		}
+		if o.via != "" && r.via != o.via {
+			continue // the undo names the via: only an exact-shape line matches
+		}
+		// First matching line decides.
+		if r.metric == gapDenyMetricValue {
+			return false // Burrow's gap coverage, deleted early is the same outcome
+		}
+		if r.metric != 0 {
+			return true // a foreign route at another metric the undo would reach
+		}
+		if r.via == o.via {
+			return false // Burrow's replacement (or an indistinguishable twin)
+		}
+		return true // an on-link undo reached a foreign via-shaped metric-0 line
+	}
+	return false // nothing matches: the delete is ESRCH-benign
+}
+
+// dropUndoCmd removes the first recorded undo command equal to argv from the
+// walk, reporting whether it was found. The ownership rule needs it: a pin
+// whose replacement has been taken over by a foreign route must not run its
+// delete. It reaches into the stack's records directly because the stack's own
+// file is outside this lane's scope.
+func dropUndoCmd(walk *undoStack, argv []string) bool {
+	walk.mu.Lock()
+	defer walk.mu.Unlock()
+	for i, c := range walk.cmds {
+		if slices.Equal(c, argv) {
+			walk.cmds = slices.Delete(walk.cmds, i, i+1)
+			return true
+		}
+	}
+	return false
 }
 
 // upPlan is the resolved device plan the plan phase hands the device phase:
@@ -656,17 +878,38 @@ func (s *upSession) buildPlan(c *tunnel.Conn, rec runner.NetinfoRecord) (upPlan,
 		{apply: []string{"ip", "link", "set", name, "up", "mtu", strconv.Itoa(mtu)}},
 	}
 	pinEndpoint := func(dst []netcmd) []netcmd {
+		dest := guard4 + "/32"
+		// The ownership rule reads the kernel before anything runs: the same
+		// destination alone is no collision — a suitable operator route already
+		// reaches the endpoint, so the pin is redundant. Leave it in place and
+		// register no undo for it. A failed or dry-run read falls through to
+		// the historic install.
+		var prior string
+		probed := false
+		if !s.dryRun {
+			if out, err := defaultRouteShow(s.ctx, []string{"ip", "-o", "route", "show", "exact", dest}); err == nil {
+				probed = true
+				prior = out
+				if operatorRouteSuitable(out) {
+					_, _ = fmt.Fprintf(s.stderr, "up: endpoint pin: operator route to %s already reaches the endpoint; left in place, no undo registered\n", guard4)
+					return dst
+				}
+			}
+		}
 		// Reproduce the kernel's next hop when the endpoint is
 		// off-link; without the via the /32 lands as on-link and the
 		// transport loses its route out of the tunnel.
-		apply := []string{"ip", "route", "replace", guard4 + "/32"}
-		undo := []string{"ip", "route", "del", guard4 + "/32"}
+		apply := []string{"ip", "route", "replace", dest}
+		undo := []string{"ip", "route", "del", dest}
 		if egress.Via != "" {
 			apply = append(apply, "via", egress.Via)
 			undo = append(undo, "via", egress.Via)
 		}
 		apply = append(apply, "dev", egress.Dev)
 		undo = append(undo, "dev", egress.Dev)
+		if !s.dryRun {
+			s.pinOwnerships = append(s.pinOwnerships, s.recordPinOwnership(dest, false, egress.Via, egress.Dev, undo, prior, probed))
+		}
 		return append(dst, netcmd{apply: apply, undo: undo})
 	}
 	pinned := false
@@ -761,6 +1004,26 @@ func (s *upSession) buildPlan(c *tunnel.Conn, rec runner.NetinfoRecord) (upPlan,
 			}
 			apply = append(apply, "dev", egress6.Dev)
 			undo = append(undo, "dev", egress6.Dev)
+			// The v4 ownership rule, mirrored: a suitable operator route at
+			// the endpoint /128 is left in place with no undo registered; when
+			// the pin is installed, its undo and shape are recorded for the
+			// teardown rule.
+			dest := guard6 + "/128"
+			var prior string
+			probed := false
+			if !s.dryRun {
+				if out, err := defaultRouteShow(s.ctx, []string{"ip", "-6", "-o", "route", "show", "exact", dest}); err == nil {
+					probed = true
+					prior = out
+					if operatorRouteSuitable(out) {
+						_, _ = fmt.Fprintf(s.stderr, "up: endpoint pin: operator route to %s already reaches the endpoint; left in place, no undo registered\n", guard6)
+						return dst, nil
+					}
+				}
+			}
+			if !s.dryRun {
+				s.pinOwnerships = append(s.pinOwnerships, s.recordPinOwnership(dest, true, egress6.Via, egress6.Dev, undo, prior, probed))
+			}
 			return append(dst, netcmd{apply: apply, undo: undo}), nil
 		}
 		pinned6 := false
@@ -867,11 +1130,50 @@ func (s *upSession) teardown() {
 		}
 	}
 	before := s.out.Err
+	// The endpoint-pin ownership rule runs before the undo walk: the kernel
+	// delete the walk would run matches on the fields it names and ignores the
+	// metric it does not, so a pin whose replacement a foreign route has taken
+	// over must not run its delete — the foreign route is left in place and
+	// the undo entry dropped. The saved prior state is restored only while
+	// Burrow still owns the replacement and the destroyed prior state is still
+	// owed (a type route the kernel still holds was never destroyed).
+	var restores [][]string
+	for _, o := range s.pinOwnerships {
+		out, err := defaultRouteShow(s.ctx, o.showArgv())
+		if err != nil {
+			// Unreadable: the undo stands — a missing route answers the
+			// delete ESRCH, the state the walk was trying to reach.
+			continue
+		}
+		if undoWouldDeleteForeign(out, o) {
+			if dropUndoCmd(s.undoWalk, o.undo) {
+				_, _ = fmt.Fprintf(s.stderr, "up: endpoint pin: foreign route at %s left in place; undo skipped\n", o.dest)
+			}
+			continue // never restore over a foreign route
+		}
+		if o.restore != nil && !priorTypeHeld(out, o.priorTyp) {
+			restores = append(restores, o.restore)
+		}
+	}
 	UndoTeardown(s.stderr, s.undoWalk, &s.out.Err)
 	if before == nil && s.out.Err != nil {
 		// A teardown that could not finish is a local, operator-visible
 		// failure: never retried, exactly as a one-shot up treated it.
 		s.out.Stage = runner.StageLocal
+	}
+	// The owed prior states run after the walk: the walk's delete removed
+	// Burrow's replacement, and the re-add puts the kernel back to the state
+	// the plan found. A restore failure is a teardown that did not finish —
+	// on a clean session it becomes the session's cause, like the link-down
+	// answer below.
+	for _, argv := range restores {
+		if err := s.run.Apply(argv); err != nil {
+			_, _ = fmt.Fprintf(s.stderr, "up: endpoint pin restore: err=%v\n", err)
+			if s.out.Err == nil {
+				s.out.Err = fmt.Errorf("up: endpoint pin restore: %w", err)
+				s.out.Stage = runner.StageLocal
+			}
+		}
 	}
 	// Teardown failures are logged, and when the session itself ended
 	// cleanly they reach the exit status as the session's cause — a

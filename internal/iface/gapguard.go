@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/exec"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -26,6 +27,10 @@ import (
 // removes it, and the endpoint exception (a /32 or /128, so longer than every
 // deny prefix) beats the deny on prefix length regardless of metric.
 const GapDenyMetric = "9100"
+
+// gapDenyMetricValue is GapDenyMetric's numeric form: the main-table parser
+// reads metrics as numbers so the LPM tie-break can order them.
+const gapDenyMetricValue = 9100
 
 // egressResolver looks up the pre-session egress route (device plus, for an
 // off-link target, next hop) for the default-route guard. A resolver error is
@@ -116,9 +121,11 @@ type gapGuard struct {
 	pinnedAddrs []netip.Addr
 	pinned      map[string]bool
 	// lastGood is the address the most recent session's socket actually
-	// carried (or, before any session, the address install resolved): the one
-	// address the exception set definitely covers. The gap dials it instead of
-	// re-resolving, because the gap's own deny swallows the resolver.
+	// carried (or, before any session, the address install resolved), and
+	// after a pre-dial re-resolution the first address the fresh lookup
+	// answered: the one address the exception set definitely covers. The gap
+	// dials it instead of resolving at dial time, because the gap's own deny
+	// swallows the resolver.
 	lastGood netip.Addr
 	// stderr is the operator-facing writer the adoption/replacement lines go
 	// to; nil keeps install silent.
@@ -333,8 +340,10 @@ func (g *gapGuard) pinEndpoint(ctx context.Context, addr netip.Addr) error {
 
 // defaultRouteShow is the production kernel-read seam: it runs a read-only
 // iproute2 command and returns its output. Unlike the flows' mutating commands
-// it is not logged through the runner — it changes nothing.
-func defaultRouteShow(ctx context.Context, argv []string) (string, error) {
+// it is not logged through the runner — it changes nothing. It is a variable
+// so the endpoint-pin ownership rule's reads can be pinned in tests without a
+// kernel.
+var defaultRouteShow = func(ctx context.Context, argv []string) (string, error) {
 	path, err := exec.LookPath(argv[0])
 	if err != nil {
 		return "", errors.New(`up: "ip" not found on PATH`)
@@ -352,59 +361,164 @@ func defaultRouteShow(ctx context.Context, argv []string) (string, error) {
 	return string(out.bytes()), nil
 }
 
-// parseMainDefault extracts the physical egress (next hop and device) from the
-// main table's default-route line: `ip -o route show table main default`.
-// Inside the gap this is the only way to ask the question — `ip route get` is
-// answered by the guard's own metric-9100 blackhole, which is exactly what
-// makes the endpoint look unreachable.
-func parseMainDefault(out string) (EgressRoute, error) {
+// mainRoute is one parsed line of `ip -o route show table main`: the route's
+// prefix (a literal CIDR, or `default` expanded to the family's whole space),
+// its next hop and device, and its metric (the kernel omits the field at
+// metric 0, so an absent field parses as 0).
+type mainRoute struct {
+	prefix netip.Prefix
+	via    string
+	dev    string
+	metric int
+}
+
+// parseMainRoutes parses the output of `ip -o route show table main` (the v6
+// mirror with `-6`) into its route lines. A line whose first field is a route
+// type (blackhole, unreachable, prohibit) carries its prefix as the second
+// field; every other line carries the prefix first. Lines the parser cannot
+// make sense of are skipped.
+func parseMainRoutes(out string, v6 bool) []mainRoute {
+	whole := defaultRouteCIDR
+	if v6 {
+		whole = defaultRoute6CIDR
+	}
+	var routes []mainRoute
 	for _, line := range strings.Split(out, "\n") {
 		fields := strings.Fields(line)
-		if len(fields) == 0 || fields[0] != "default" {
+		if len(fields) == 0 {
 			continue
 		}
-		r := EgressRoute{}
+		r := mainRoute{}
+		prefixTok := fields[0]
+		if prefixTok == "blackhole" || prefixTok == "unreachable" || prefixTok == "prohibit" {
+			if len(fields) < 2 {
+				continue
+			}
+			prefixTok = fields[1]
+		}
+		if prefixTok == "default" {
+			prefixTok = whole
+		}
+		prefix, err := netip.ParsePrefix(prefixTok)
+		if err != nil {
+			continue
+		}
+		r.prefix = prefix
 		for i, f := range fields {
 			switch f {
-			case "dev":
-				if i+1 < len(fields) {
-					r.Dev = fields[i+1]
-				}
 			case "via":
 				if i+1 < len(fields) {
-					r.Via = fields[i+1]
+					r.via = fields[i+1]
+				}
+			case "dev":
+				if i+1 < len(fields) {
+					r.dev = fields[i+1]
+				}
+			case "metric":
+				if i+1 < len(fields) {
+					if m, err := strconv.Atoi(fields[i+1]); err == nil {
+						r.metric = m
+					}
 				}
 			}
 		}
-		if r.Dev != "" {
-			return r, nil
-		}
+		routes = append(routes, r)
 	}
-	return EgressRoute{}, errors.New("no default route with a dev field in table main")
+	return routes
 }
 
-// wantEgress reads the main table's default and returns the egress the
-// exception must point at for addr — the same question repinEndpoints asks,
-// so install and re-pin validate a pre-existing exception against exactly the
-// same answer. A dry-run or an unreadable table is not an error here: the
-// caller falls back to the in-memory record.
+// lpmWinner returns the main-table egress the exception must point at for addr:
+// the longest-prefix route covering it, with the winner's next hop and device
+// kept verbatim. Burrow-owned routes are excluded from the candidates — every
+// route the gap guard itself installs (the deny halves and the endpoint
+// exceptions) carries the gap metric, and consulting them would let the guard's
+// own coverage answer the question about its own coverage. Ties on prefix
+// length break on the lowest metric, then on kernel order. A route without a
+// device cannot carry traffic and never wins.
+func lpmWinner(routes []mainRoute, addr netip.Addr) (EgressRoute, bool) {
+	best := EgressRoute{}
+	bestLen, bestMetric := -1, 0
+	found := false
+	for _, r := range routes {
+		if r.metric == gapDenyMetricValue || r.dev == "" || !r.prefix.Contains(addr) {
+			continue
+		}
+		if !found || r.prefix.Bits() > bestLen || (r.prefix.Bits() == bestLen && r.metric < bestMetric) {
+			best, bestLen, bestMetric, found = EgressRoute{Dev: r.dev, Via: r.via}, r.prefix.Bits(), r.metric, true
+		}
+	}
+	return best, found
+}
+
+// wantEgress reads the main table and returns the egress the exception must
+// point at for addr — the longest-prefix match over the table's routes, minus
+// the guard's own metric-9100 routes, so a static operator route or a second
+// NIC answers the question instead of the default. This is the same question
+// repinEndpoints asks, so install and re-pin validate a pre-existing exception
+// against exactly the same answer. A dry-run or an unreadable table is not an
+// error here: the caller falls back to the in-memory record.
 func (g *gapGuard) wantEgress(ctx context.Context, a netip.Addr) (EgressRoute, error) {
 	if g.dryRun || g.show == nil {
 		return EgressRoute{}, errors.New("dry-run or no kernel read")
 	}
-	argv := []string{"ip", "-o", "route", "show", "table", "main", "default"}
+	argv := []string{"ip", "-o", "route", "show", "table", "main"}
 	if a.Is6() {
-		argv = []string{"ip", "-6", "-o", "route", "show", "table", "main", "default"}
+		argv = []string{"ip", "-6", "-o", "route", "show", "table", "main"}
 	}
 	out, err := g.show(ctx, argv)
 	if err != nil {
-		return EgressRoute{}, fmt.Errorf("up: gap coverage: main-table default lookup: %w", err)
+		return EgressRoute{}, fmt.Errorf("up: gap coverage: main-table lookup: %w", err)
 	}
-	want, err := parseMainDefault(out)
-	if err != nil {
-		return EgressRoute{}, fmt.Errorf("up: gap coverage: %w", err)
+	want, ok := lpmWinner(parseMainRoutes(out, a.Is6()), a)
+	if !ok {
+		return EgressRoute{}, fmt.Errorf("up: gap coverage: no main-table route covers %s", a)
 	}
+	g.warnPolicyRuleAmbiguity(ctx, a)
 	return want, nil
+}
+
+// policyRuleWarned dedupes the policy-rule ambiguity warning per endpoint
+// address, the one-per-key shape the policy-table drop warning follows.
+var policyRuleWarned = map[string]bool{}
+
+// warnPolicyRuleAmbiguity warns — once per address — when a policy rule ahead
+// of main could route addr through a table the main-table derivation never
+// sees: the re-pin's answer is then the main table's best guess, not the
+// kernel's lookup, and the operator should know the exception may follow the
+// wrong path. The standard local/main/default trio never warns: the local rule
+// falls through for a remote endpoint, and main and default are consulted at
+// or after the priorities the derivation assumes. The rule list is a
+// best-effort read: an unreadable one warns nothing.
+func (g *gapGuard) warnPolicyRuleAmbiguity(ctx context.Context, a netip.Addr) {
+	if g.show == nil || policyRuleWarned[a.String()] {
+		return
+	}
+	out, err := g.show(ctx, []string{"ip", "-o", "rule", "show"})
+	if err != nil {
+		return
+	}
+	for _, line := range strings.Split(out, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 2 || !strings.HasSuffix(fields[0], ":") {
+			continue
+		}
+		prio, perr := strconv.Atoi(strings.TrimSuffix(fields[0], ":"))
+		if perr != nil || prio >= 32766 {
+			continue // main (and default) are consulted after these priorities
+		}
+		table := ""
+		for i, f := range fields {
+			if f == "lookup" && i+1 < len(fields) {
+				table = fields[i+1]
+			}
+		}
+		if table == "" || table == "main" || table == "local" {
+			continue
+		}
+		policyRuleWarned[a.String()] = true
+		g.warnf("up: gap coverage: policy rules may change the route answer for %s: the re-pin derives the exception from the main table only\n", a.String())
+		return
+	}
 }
 
 // kernelException reads the kernel's gap exception for addr: whether a host
@@ -503,6 +617,90 @@ func (g *gapGuard) repinEndpoints(ctx context.Context) error {
 	return errors.Join(errs...)
 }
 
+// reresolveEndpoint re-resolves a hostname endpoint before a redial so the
+// retained exception set follows the endpoint's current addresses: a DNS
+// rotation moves the server, and the cached last-known-good would keep every
+// redial on the old address for the whole reconnect budget. Resolution is
+// attempted through the guard's lookup seam — the deny halves blackhole the
+// resolver's own query only when they cover the resolver's path, and a failed
+// lookup is not fatal here: the cached last-known-good stands in, exactly the
+// dial the gap has always made (the dial companion line names it). Every fresh
+// address the installed coverage swallows gets its exception derived from the
+// main-table truth and installed BEFORE the dial returns — the same gap-safe
+// derivation repinEndpoints uses, never the pre-dial probe-and-resolve path
+// whose `ip route get` the guard's own blackhole answers. Literal endpoints and
+// dry-run need no resolution and change nothing.
+func (g *gapGuard) reresolveEndpoint(ctx context.Context, host string) error {
+	if g == nil || g.dryRun || host == "" || g.show == nil {
+		return nil
+	}
+	name := host
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		name = h
+	}
+	if _, err := netip.ParseAddr(name); err == nil {
+		// A literal endpoint is already the address the dial carries.
+		return nil
+	}
+	addrs, err := g.endpointAddrs(ctx, host)
+	if err != nil || len(addrs) == 0 {
+		// The resolver is unreachable under coverage (or answers nothing):
+		// the cached address stands in and the attempt proceeds as before.
+		return nil
+	}
+	var errs []error
+	for _, a := range addrs {
+		if !routeSetCarries(g.covered, a) {
+			// Outside the installed coverage the address is not swallowed by
+			// the deny, so it needs no exception to stay reachable.
+			continue
+		}
+		want, werr := g.wantEgress(ctx, a)
+		if werr != nil {
+			errs = append(errs, werr)
+			continue
+		}
+		have, held, kerr := g.kernelException(ctx, a)
+		if kerr != nil {
+			errs = append(errs, fmt.Errorf("up: gap coverage: exception lookup for %s: %w", a, kerr))
+			continue
+		}
+		if held && have == want {
+			// The kernel already holds exactly the exception this address
+			// needs. An address this guard has no undo entry for yet (a
+			// predecessor's route, or a leg the pre-dial install pinned) is
+			// adopted so the retained walk still owns it at loop end.
+			if !g.pinned[a.String()] {
+				_, del := endpointException(a, have)
+				g.stack.Push(del)
+				g.pinned[a.String()] = true
+				g.pinnedAddrs = append(g.pinnedAddrs, a)
+				g.logGapLine("up: gap coverage: adopting pre-existing exception for %s via %s dev %s", a.String(), have.Via, have.Dev)
+			}
+			continue
+		}
+		apply, _ := endpointException(a, want)
+		if err := g.run.Apply(apply); err != nil {
+			errs = append(errs, fmt.Errorf("up: %s: %w", ShlexJoin(apply), err))
+			continue
+		}
+		if held {
+			g.logGapLine("up: gap coverage: replacing stale exception for %s (was via %s dev %s)", a.String(), have.Via, have.Dev)
+		}
+		if !g.pinned[a.String()] {
+			_, del := endpointException(a, want)
+			g.stack.Push(del)
+			g.pinned[a.String()] = true
+			g.pinnedAddrs = append(g.pinnedAddrs, a)
+		}
+	}
+	// The dial target follows the fresh resolution: the first leg the resolver
+	// answers is the one the exception set now carries and the dial dials
+	// (dialAddr rewrites the endpoint to lastGood).
+	g.lastGood = addrs[0]
+	return errors.Join(errs...)
+}
+
 // warnf emits one gap-guard warning through the guard's writer.
 func (g *gapGuard) warnf(format string, args ...any) {
 	if g == nil || g.warn == nil {
@@ -514,9 +712,9 @@ func (g *gapGuard) warnf(format string, args ...any) {
 // dialAddr is the address one attempt should dial: the conf endpoint while no
 // gap coverage exists or nothing is known good, otherwise the last-known-good
 // address carrying the conf's port. During the gap the deny halves swallow the
-// resolver's own query, so a fresh resolution fails the attempt for a reason
-// the coverage itself created; the last-known-good address is by construction
-// the one the exception set keeps reachable.
+// resolver's own query, so the dial itself never resolves; the last-known-good
+// address is by construction the one the exception set keeps reachable, and the
+// pre-dial re-resolution seam (reresolveEndpoint) refreshes it before the dial.
 func (g *gapGuard) dialAddr(addr string) string {
 	if g == nil || !g.lastGood.IsValid() {
 		return addr
@@ -698,9 +896,11 @@ func (g *gapGuard) install(ctx context.Context, allowed4 []netip.Prefix, endpoin
 // session put a socket on (pruneStalePins). A dual-stack endpoint therefore
 // holds both families only when its sessions actually used both: each session
 // pins its own socket address, each in its own family, and an already-pinned
-// current address adds no command. A resolver failure is irrelevant here
-// precisely because nothing resolves any more — the socket address is carried
-// by the session, not looked up. Already installed coverage and pins are
+// current address adds no command. The resolver is never consulted HERE — the
+// socket address is carried by the session, not looked up — while the
+// reconnect loop's pre-dial seam re-resolves a hostname endpoint before every
+// redial and falls back to the cached address when the lookup fails
+// (reresolveEndpoint). Already installed coverage and pins are
 // skipped, so the common path adds no commands.
 // The widen failure is deliberately a warning at the call site, not a terminal
 // end: the session continues, and the next attempt re-runs the widen — the
