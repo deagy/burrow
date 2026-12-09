@@ -302,19 +302,32 @@ func runDown(path string, stderr io.Writer, run iface.NetconfRunner) error {
 	if mode != confModeClient {
 		return downResult(stderr, realErr)
 	}
-	cmds, note := iface.DownClientRoutes(path)
+	// The route teardown is two phases in order: the gap blackholes FIRST —
+	// after a hard kill they can block the endpoint resolution, so the deletes
+	// that unblock it precede the resolution itself — then the endpoint pins,
+	// resolved now (blackholes gone) and deleted per the address the resolver
+	// answers.
+	applyRouteDeletes := func(cmds [][]string) {
+		for _, c := range cmds {
+			if err := run.Apply(c); err != nil {
+				if iface.RouteNotPresent(err) {
+					continue
+				}
+				_, _ = fmt.Fprintf(stderr, "down: %s failed: %v\n", iface.ShlexJoin(c), err)
+				realErr = errors.Join(realErr, fmt.Errorf("down: %s: %w", iface.ShlexJoin(c), err))
+			}
+		}
+	}
+	cmds, note := iface.DownBlackholeRoutes(path)
 	if note != "" {
 		_, _ = fmt.Fprintf(stderr, "down: %s\n", note)
 	}
-	for _, c := range cmds {
-		if err := run.Apply(c); err != nil {
-			if iface.RouteNotPresent(err) {
-				continue
-			}
-			_, _ = fmt.Fprintf(stderr, "down: %s failed: %v\n", iface.ShlexJoin(c), err)
-			realErr = errors.Join(realErr, fmt.Errorf("down: %s: %w", iface.ShlexJoin(c), err))
-		}
+	applyRouteDeletes(cmds)
+	cmds, note = iface.DownEndpointPins(path)
+	if note != "" {
+		_, _ = fmt.Fprintf(stderr, "down: %s\n", note)
 	}
+	applyRouteDeletes(cmds)
 	return downResult(stderr, realErr)
 }
 

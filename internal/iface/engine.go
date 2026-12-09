@@ -71,35 +71,95 @@ func UndoTeardown(stderr io.Writer, walk *undoStack, retErr *error) {
 
 const downEndpointResolveTimeout = 5 * time.Second
 
-// DownClientRoutes derives from the conf alone every route `up` can install
-// OUTSIDE the TUN device: the per-session endpoint pin (metric 0, on the
-// physical egress), the retained gap exception for the endpoint at the gap
-// metric, and the retained gap blackhole halves for the conf's protected
-// prefixes. None of them lives on the TUN, so none of them dies with it: a
+// downEndpointLookup is the resolver seam for the down endpoint phase: the
+// production value is the system resolver, and the variable lets the unit pins
+// answer a hostname without DNS. It mirrors the gap guard's lookup field — the
+// same resolver question, asked by the teardown half instead of the install
+// half.
+var downEndpointLookup = func(ctx context.Context, host string) ([]net.IPAddr, error) {
+	return net.DefaultResolver.LookupIPAddr(ctx, host)
+}
+
+// DownBlackholeRoutes derives from the conf alone the gap-blackhole deletes for
+// the conf's protected prefixes: conf-derived only — no DNS, no kernel read —
+// and teardown applies them FIRST. After a hard kill the blackholes can block
+// the endpoint resolution (the resolver's own server sits inside the denied
+// space), so the deletes that unblock resolution precede the resolution
+// itself. None of them lives on the TUN, so none of them dies with it: a
 // SIGKILL, the OOM killer, or a panic strands them, and every later `up` then
 // failed its first route apply with EEXIST while the host stayed blackholed.
 // Deleting them here is what makes `down` the documented kill -9 recovery.
+func DownBlackholeRoutes(path string) (cmds [][]string, note string) {
+	cc, err := conf.LoadClientConf(path)
+	if err != nil {
+		return nil, fmt.Sprintf("route cleanup skipped, conf unreadable: %v", err)
+	}
+	for _, p := range expandGapCoverage(cc.AllowedIPs, cc.AllowedIPs6) {
+		deny := []string{"ip", "route", "del", "blackhole", p.String(), "metric", GapDenyMetric}
+		if p.Addr().Is6() {
+			deny = []string{"ip", "-6", "route", "del", "blackhole", p.String(), "metric", GapDenyMetric}
+		}
+		cmds = append(cmds, deny)
+	}
+	return cmds, ""
+}
+
+// DownEndpointPins derives the endpoint-pin deletes `up` can install OUTSIDE
+// the TUN device: the per-session endpoint pin (metric 0, on the physical
+// egress) and the retained gap exception for the endpoint at the gap metric.
+// The caller applies the blackhole deletes FIRST (DownBlackholeRoutes), then
+// calls this phase: the endpoint hostname is resolved HERE — after the
+// blackholes are gone — because a hard kill can leave the resolver inside the
+// denied space.
 //
-// The deletions deliberately carry no `via`/`dev`: down cannot know the egress
-// the pin was installed through, and the kernel matches a route delete on
-// prefix and priority alone, so the bare form removes whatever shape `up`
-// wrote. The pin delete carries no metric either — priority 0 is the kernel's
-// wildcard — which is why it goes FIRST, ahead of the explicit-metric exception
-// delete: the wildcard removes the lowest-priority match (the metric-0 pin),
-// and the metric-9100 delete then takes the exception. Reversing the two would
-// let the wildcard delete the exception and leave the pin behind.
+// The containment predicate is evaluated per RESOLVED address, never on the
+// bare hostname: `up` pins the address its socket actually carried, and a
+// split default (0.0.0.0/1 plus 128.0.0.0/1) covers every address without
+// ever naming 0.0.0.0/0, so a literal-only check let `up` pin and `down` leave
+// the endpoint /32 behind (M3). Each resolved address gets the same test the
+// install used — the family's literal default or a route set that carries the
+// address — and an address the predicate refuses loses no route, because the
+// guard never installed one there.
+//
+// Within one address the bare delete goes FIRST, ahead of the explicit-metric
+// exception delete: the kernel matches a bare delete on prefix and priority
+// alone and removes the lowest-priority match (the metric-0 pin), and the
+// metric-9100 delete then takes the exception. Reversing the two would let the
+// wildcard delete the exception and leave the pin behind.
+//
+// The bare delete carries an ownership gate: it names no type, device, or next
+// hop, so it reaches whatever line sits at the lowest metric — and a foreign
+// operator route at another metric must survive, the same ownership rule the
+// in-process undo walk applies to the standalone teardown. Metric 9100 is
+// Burrow's gap coverage and metric 0 is Burrow's replacement slot (or a
+// foreign same-shape twin the kernel cannot tell apart — the documented
+// indistinguishability); every other metric is foreign and the bare delete is
+// withheld from it. The exception delete needs no gate: metric 9100 is
+// Burrow's exclusive marker.
 //
 // A DNS endpoint is resolved to name the legs `up` can pin: the pre-dial
 // install pins every leg the deny set would swallow, and a live session then
 // narrows that set to the address its socket carried, so the resolved legs are
 // a superset of what any one run leaves behind — and an absent leg is exactly
-// the benign class `down` already tolerates. A resolution failure is returned
-// as note and costs only the endpoint routes; the prefix denies are
-// conf-derived and still get deleted.
-func DownClientRoutes(path string) (cmds [][]string, note string) {
+// the benign class `down` already tolerates. For a DNS name the kernel is also
+// read for the installed addresses: the metric-9100 marker lines name them, so
+// a post-kill DNS rotation cannot strand the exception at the address the name
+// used to resolve to. Marker-driven deletes are ownership-gated by the marker
+// itself and carry no predicate. A literal endpoint cannot rotate, so no kernel
+// read happens for it. A rotation away from a literal-default endpoint can
+// leave a metric-0 pin at the stale address: no marker names a metric-0 line,
+// and a bare delete there could reach a foreign route, so the stale pin stays
+// documented rather than deleted.
+//
+// A resolution failure costs the fresh pins and falls back to the owned-route
+// markers: the note names the failure and the markers still get deleted, never
+// a silent skip.
+func DownEndpointPins(path string) (cmds [][]string, note string) {
 	cc, err := conf.LoadClientConf(path)
 	if err != nil {
-		return nil, fmt.Sprintf("route cleanup skipped, conf unreadable: %v", err)
+		// The blackhole phase already reported the unreadable conf; this phase
+		// stays silent so the note prints exactly once.
+		return nil, ""
 	}
 	// The same endpoint-name derivation UpClient hands the retained coverage,
 	// with the port stripped before anything resolves it (the host:port form is
@@ -111,65 +171,204 @@ func DownClientRoutes(path string) (cmds [][]string, note string) {
 	if h, _, perr := net.SplitHostPort(host); perr == nil {
 		host = h
 	}
-	if host != "" {
-		// The installs in `up` are gated by the route guard; the deletes must
-		// be emitted under the same predicate or `down` removes routes the
-		// same run never installed (M2). The conf is the only input available
-		// here — the same derivation the install uses, minus the
-		// session-socket-resolved endpoint. A conf with no explicit
-		// AllowedIPs cannot be re-derived (the fallback prefix depends on the
-		// record's pushed prefix), so the predicate is computed on the
-		// explicit sets only.
-		ep4, ep6 := endpointFamilies(host)
-		literalEndpoint := ep4.IsValid() || ep6.IsValid()
-		needsDefault := false
-		for _, p := range cc.AllowedIPs {
-			if p.String() == defaultRouteCIDR {
-				needsDefault = true
-				break
-			}
-		}
-		needsGuard := (ep4.IsValid() && (needsDefault || routeSetCarries(cc.AllowedIPs, ep4))) ||
-			(!literalEndpoint && needsDefault)
-		needsDefault6 := false
-		for _, p := range cc.AllowedIPs6 {
-			if p.String() == defaultRoute6CIDR {
-				needsDefault6 = true
-				break
-			}
-		}
-		needsGuard6 := ep6.IsValid() && (needsDefault6 || routeSetCarries(cc.AllowedIPs6, ep6))
-
-		addrs, aerr := downEndpointAddrs(host)
-		if aerr != nil {
-			note = fmt.Sprintf("endpoint %q unresolved: %v; endpoint routes not cleared", host, aerr)
-		}
-		for _, a := range addrs {
-			if a.Is6() {
-				if !needsGuard6 {
-					continue
-				}
-				pin := []string{"ip", "-6", "route", "del", a.String() + "/128"}
-				cmds = append(cmds, pin)
-				cmds = append(cmds, append(append([]string{}, pin...), "metric", GapDenyMetric))
-				continue
-			}
-			if !needsGuard {
-				continue
-			}
-			pin := []string{"ip", "route", "del", a.String() + "/32"}
-			cmds = append(cmds, pin)
-			cmds = append(cmds, append(append([]string{}, pin...), "metric", GapDenyMetric))
+	if host == "" {
+		return nil, ""
+	}
+	// The conf is the only input available here for the predicate's default
+	// halves — the same derivation the install uses, minus the
+	// session-socket-resolved endpoint. A conf with no explicit AllowedIPs
+	// cannot be re-derived (the fallback prefix depends on the record's pushed
+	// prefix), so the predicate is computed on the explicit sets only.
+	needsDefault := false
+	for _, p := range cc.AllowedIPs {
+		if p.String() == defaultRouteCIDR {
+			needsDefault = true
+			break
 		}
 	}
-	for _, p := range expandGapCoverage(cc.AllowedIPs, cc.AllowedIPs6) {
-		deny := []string{"ip", "route", "del", "blackhole", p.String(), "metric", GapDenyMetric}
-		if p.Addr().Is6() {
-			deny = []string{"ip", "-6", "route", "del", "blackhole", p.String(), "metric", GapDenyMetric}
+	needsDefault6 := false
+	for _, p := range cc.AllowedIPs6 {
+		if p.String() == defaultRoute6CIDR {
+			needsDefault6 = true
+			break
 		}
-		cmds = append(cmds, deny)
+	}
+
+	addrs, aerr := downEndpointAddrs(host)
+	markers := downMarkerEndpointAddrs(context.Background(), host)
+	if aerr != nil {
+		note = fmt.Sprintf("endpoint %q unresolved: %v; endpoint pins not re-derived, owned-route markers deleted instead", host, aerr)
+		for _, a := range markers {
+			cmds = append(cmds, endpointPinDelete(a, false))
+		}
+		return cmds, note
+	}
+	seen := map[string]bool{}
+	for _, a := range addrs {
+		// The per-address predicate mirrors the install: the v4 guard fires on
+		// the v4 literal default or a v4 route set carrying the resolved
+		// address; the v6 guard on its own mirror (no bare-name fallback — the
+		// install's v6 guard has none either).
+		guard := needsDefault || routeSetCarries(cc.AllowedIPs, a)
+		if a.Is6() {
+			guard = needsDefault6 || routeSetCarries(cc.AllowedIPs6, a)
+		}
+		if !guard {
+			continue
+		}
+		seen[a.String()] = true
+		// The bare delete carries the ownership gate; the exception delete is
+		// Burrow's marker and always goes.
+		if downBareDelOwned(context.Background(), a) {
+			cmds = append(cmds, endpointPinDelete(a, true))
+		}
+		cmds = append(cmds, endpointPinDelete(a, false))
+	}
+	// The markers the fresh resolution did not cover: installed addresses a
+	// rotation moved away from. The marker is the ownership proof — no
+	// predicate here.
+	for _, a := range markers {
+		if seen[a.String()] {
+			continue
+		}
+		cmds = append(cmds, endpointPinDelete(a, false))
 	}
 	return cmds, note
+}
+
+// endpointPinDelete builds one endpoint-address delete: the bare form (no
+// metric — the kernel's wildcard priority, so it removes the metric-0 pin
+// first) or the exception form at the gap metric. A v6 address takes the -6
+// family and the /128 host prefix.
+func endpointPinDelete(a netip.Addr, bare bool) []string {
+	del := []string{"ip"}
+	bits := "/32"
+	if a.Is6() {
+		del = append(del, "-6")
+		bits = "/128"
+	}
+	del = append(del, "route", "del", a.String()+bits)
+	if !bare {
+		del = append(del, "metric", GapDenyMetric)
+	}
+	return del
+}
+
+// downMarkerEndpointAddrs reads the kernel's main tables for the endpoint
+// addresses Burrow's own routes name: a literal endpoint cannot rotate, so
+// only the DNS-name form reaches the kernel, and the metric-9100 lines (the
+// exclusive Burrow marker) name the installed exception addresses — including
+// the stale ones a post-kill DNS rotation moved away from. An unreadable read
+// contributes nothing: the fresh resolution still covers the current address.
+func downMarkerEndpointAddrs(ctx context.Context, host string) []netip.Addr {
+	if _, err := netip.ParseAddr(host); err == nil {
+		return nil
+	}
+	var out []netip.Addr
+	seen := map[string]bool{}
+	for _, v6 := range []bool{false, true} {
+		argv := []string{"ip", "-o", "route", "show", "table", "main"}
+		if v6 {
+			argv = []string{"ip", "-6", "-o", "route", "show", "table", "main"}
+		}
+		outStr, err := defaultRouteShow(ctx, argv)
+		if err != nil {
+			continue
+		}
+		for _, a := range downMarkerAddrs(outStr, v6) {
+			if !seen[a.String()] {
+				seen[a.String()] = true
+				out = append(out, a)
+			}
+		}
+	}
+	return out
+}
+
+// downMarkerAddrs extracts the endpoint addresses named by Burrow-owned route
+// markers in `ip -o route show table main` output: host routes at the gap
+// metric. The kernel renders a host route bare (no /32 — the host length is
+// the address's own), so both the bare-address and the addr/bits forms count;
+// a prefix at any other length is deny or transport coverage, never an endpoint
+// marker. Type routes (blackhole/unreachable/prohibit) name a type in field 0
+// and are deny coverage; `default` names the whole space. This parser is
+// separate from parseMainRoutes on purpose: that parser answers the
+// longest-prefix-match question and skips bare host-route lines, which are
+// exactly the lines the markers print.
+func downMarkerAddrs(out string, v6 bool) []netip.Addr {
+	hostBits := 32
+	if v6 {
+		hostBits = 128
+	}
+	var addrs []netip.Addr
+	for _, line := range strings.Split(out, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			continue
+		}
+		if fields[0] == "blackhole" || fields[0] == "unreachable" || fields[0] == "prohibit" || fields[0] == "default" {
+			continue
+		}
+		metric := -1
+		for i, f := range fields {
+			if f == "metric" && i+1 < len(fields) {
+				if m, err := strconv.Atoi(fields[i+1]); err == nil {
+					metric = m
+				}
+			}
+		}
+		if metric != gapDenyMetricValue {
+			continue
+		}
+		var a netip.Addr
+		if p, err := netip.ParsePrefix(fields[0]); err == nil {
+			if p.Bits() == hostBits {
+				a = p.Addr()
+			}
+		} else if addr, err := netip.ParseAddr(fields[0]); err == nil {
+			a = addr
+		}
+		if !a.IsValid() || a.Is6() != v6 {
+			continue
+		}
+		addrs = append(addrs, a)
+	}
+	return addrs
+}
+
+// downBareDelOwned reports whether the bare endpoint delete at addr would reach
+// a Burrow-owned line, mirroring the ownership rule's teardown gate for the
+// standalone down: the kernel matches a bare delete on prefix and priority
+// alone — no type, device, or next hop named — and removes the lowest metric's
+// line, type routes included. Metric 9100 is Burrow's gap coverage and metric
+// 0 is Burrow's replacement slot (or a foreign same-shape twin the kernel
+// cannot tell apart — the documented indistinguishability); every other metric
+// is a foreign route the delete must leave alone, and the bare delete is
+// withheld from it. With no matching line the delete answers ESRCH — the
+// benign absent class — and goes; an unreadable read falls through to the
+// historic delete (best effort: the alternative is stranding Burrow's own pin
+// whenever the read fails).
+func downBareDelOwned(ctx context.Context, addr netip.Addr) bool {
+	dest := addr.String() + "/32"
+	argv := []string{"ip", "-o", "route", "show", "exact", dest}
+	if addr.Is6() {
+		dest = addr.String() + "/128"
+		argv = []string{"ip", "-6", "-o", "route", "show", "exact", dest}
+	}
+	out, err := defaultRouteShow(ctx, argv)
+	if err != nil {
+		return true
+	}
+	lowest := -1
+	for _, r := range parseExactRoutes(out, dest) {
+		if lowest < 0 || r.metric < lowest {
+			lowest = r.metric
+		}
+	}
+	if lowest < 0 {
+		return true
+	}
+	return lowest == 0 || lowest == gapDenyMetricValue
 }
 
 // downEndpointAddrs names the addresses the conf's endpoint pins were installed
@@ -181,7 +380,7 @@ func downEndpointAddrs(host string) ([]netip.Addr, error) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), downEndpointResolveTimeout)
 	defer cancel()
-	ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+	ips, err := downEndpointLookup(ctx, host)
 	if err != nil {
 		return nil, err
 	}

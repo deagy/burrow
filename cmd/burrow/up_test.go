@@ -3988,6 +3988,334 @@ func TestUpRootKill9DownUpConverges(t *testing.T) {
 	}
 }
 
+// hostnameKill9NetnsEnv marks the re-executed child that runs the hostname
+// endpoint kill-9 scenario inside a fresh network + mount namespace
+// (unshare --net --mount): the test's hosts file is bind-mounted onto
+// /etc/hosts there, so the endpoint name resolves through a file the test
+// controls and can rotate mid-test — the DNS-rotation case the marker-driven
+// teardown exists for. Same capture-by-env pattern as the gap-repin precedent
+// in internal/iface.
+const hostnameKill9NetnsEnv = "BURROW_TEST_HOSTNAME_KILL9_NETNS"
+
+// The child captures the parent's fixtures by env: every file and the built
+// binary live in the shared temp dir, and the namespace sees them as-is.
+const (
+	hostnameNetnsDirEnv     = "BURROW_HOSTNAME_KILL9_DIR"
+	hostnameNetnsBinEnv     = "BURROW_HOSTNAME_KILL9_BIN"
+	hostnameNetnsAddrEnv    = "BURROW_HOSTNAME_KILL9_ADDR"
+	hostnameNetnsSrvConfEnv = "BURROW_HOSTNAME_KILL9_SRVCONF"
+	hostnameNetnsCliConfEnv = "BURROW_HOSTNAME_KILL9_CLICONF"
+	hostnameNetnsHostsEnv   = "BURROW_HOSTNAME_KILL9_HOSTS"
+)
+
+const (
+	af4SrvName     = "burrow-q-af4-s"
+	af4CliName     = "burrow-q-af4-c"
+	af4SrvCIDR     = "10.80.0.1/24"
+	af4CliIP       = "10.81.0.2"
+	af4EndpointKey = "burrow-af4.test"
+	// af4StaleAddr is what the endpoint key resolves to while the daemon
+	// listens on it; af4RotatedAddr is what the same key resolves to after the
+	// hosts file is rewritten — the address the stranded pins name.
+	af4StaleAddr   = "127.0.0.1"
+	af4RotatedAddr = "203.0.113.9"
+)
+
+// TestUpRootHostnameKill9RotateDownConverges is the rooted proof of the
+// hostname-endpoint teardown fix: a DNS-name endpoint under a split default
+// (0.0.0.0/1 + 128.0.0.0/1) — the guard fires through the halves carrying the
+// resolved endpoint, never through a literal default — is pinned by `up` at the
+// address its socket resolved to; a hard kill strands the endpoint exception
+// and the retained blackholes; a DNS rotation moves the name to a new address;
+// and `down` must still delete the endpoint route: the blackholes go first
+// (they can block the endpoint resolution), then the name resolves to its NEW
+// address, and the metric-9100 markers name the OLD address, so the stranded
+// exception cannot survive the rotation. The second `up` then converges — the
+// documented kill -9 recovery.
+//
+// The scenario runs in a fresh network + mount namespace: the test's hosts file
+// is bind-mounted onto /etc/hosts, so the endpoint name resolves through a file
+// the test rotates mid-run, and every route the test reads is private to the
+// namespace (they die with it).
+func TestUpRootHostnameKill9RotateDownConverges(t *testing.T) {
+	if os.Getenv(hostnameKill9NetnsEnv) == "1" {
+		runHostnameKill9RotateScenario(t)
+		return
+	}
+	requireRootAxis(t)
+	probe, err := tun.Open("burrow-q-af4p")
+	if err != nil {
+		skipOrFatalOnOpenFailure(t, "root probe tun.Open burrow-q-af4p", err)
+	}
+	_ = probe.Close()
+	for _, name := range []string{"unshare", "mount", "ip"} {
+		if _, err := exec.LookPath(name); err != nil {
+			if requireRootRequested() {
+				t.Fatalf("%s=1 but the root axis could not run: no %s binary: %v", rootAxisEnv, name, err)
+			}
+			t.Skipf("root axis: no %s binary: %v", name, err)
+		}
+	}
+
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	clients := filepath.Join(dir, "clients.json")
+	writeTunClients(t, clients, []testIdentity{alice}, []string{af4CliIP})
+	sk := makeTestServerKey(t, dir)
+
+	// New base for the hostname kill-9 root suite: 23510.
+	addr := reserveAddr(t, 23510)
+	_, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		t.Fatalf("split endpoint %q: %v", addr, err)
+	}
+
+	// The hosts file the namespace bind-mounts onto /etc/hosts: the endpoint key
+	// resolves to the loopback address the daemon listens on.
+	hosts := filepath.Join(dir, "hosts")
+	writeHostnameHosts(t, hosts, af4StaleAddr)
+
+	srvConf := writeRootServerConf(t, dir, af4SrvName, addr, af4SrvCIDR, clients, sk.seedPath)
+	cliConf := writeRootHostnameSplitClientConf(t, dir, af4CliName, af4EndpointKey+":"+port, alice.seedPath, sk.pubPath)
+
+	bin := buildBurrowBinary(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "unshare", "--net", "--mount", os.Args[0],
+		"-test.run", "^"+t.Name()+"$", "-test.count", "1", "-test.timeout", "110s")
+	cmd.Env = append(os.Environ(),
+		hostnameKill9NetnsEnv+"=1",
+		hostnameNetnsDirEnv+"="+dir,
+		hostnameNetnsBinEnv+"="+bin,
+		hostnameNetnsAddrEnv+"="+addr,
+		hostnameNetnsSrvConfEnv+"="+srvConf,
+		hostnameNetnsCliConfEnv+"="+cliConf,
+		hostnameNetnsHostsEnv+"="+hosts,
+	)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("hostname kill-9 netns child failed: %v\n%s", err, out)
+	}
+}
+
+// writeHostnameHosts writes the hosts file the kill-9 namespace bind-mounts
+// onto /etc/hosts: one entry mapping the endpoint key to addr. Rewriting the
+// same path keeps the inode, so the bind mount shows the rotated bytes.
+func writeHostnameHosts(t *testing.T, path, addr string) {
+	t.Helper()
+	if err := os.WriteFile(path, []byte(addr+"\t"+af4EndpointKey+"\n"), 0o644); err != nil {
+		t.Fatalf("write hosts fixture: %v", err)
+	}
+}
+
+// writeRootHostnameSplitClientConf writes a root client conf with a DNS-name
+// endpoint and the split default — the fixture the hostname teardown fix exists
+// for: the guard fires through the two /1 halves carrying the resolved endpoint
+// address, never through a literal default, so a literal-only teardown check let
+// `up` pin the endpoint and `down` leave its /32 behind.
+func writeRootHostnameSplitClientConf(t *testing.T, dir, tunName, endpoint, identityFile, serverKeyPath string) string {
+	t.Helper()
+	return writeUpConfFile(t, dir, upConfSpec{
+		fileName:        fmt.Sprintf("root-hostname-split-client-%d.conf", atomic.AddInt32(&upConfSeq, 1)),
+		tun:             tunName,
+		ifaceLines:      []string{"AllowedIPs = 0.0.0.0/1, 128.0.0.0/1"},
+		tunnelReconnect: 5,
+		role:            roleClient,
+		addr:            endpoint,
+		identityFile:    identityFile,
+		serverKey:       serverKeyPath,
+	})
+}
+
+// runHostnameKill9RotateScenario runs inside the unshared network + mount
+// namespace: the hosts fixture is bind-mounted onto /etc/hosts, the daemon
+// listens on the namespace's own loopback, and every route read is private to
+// the namespace.
+func runHostnameKill9RotateScenario(t *testing.T) {
+	t.Helper()
+	dir := os.Getenv(hostnameNetnsDirEnv)
+	bin := os.Getenv(hostnameNetnsBinEnv)
+	addr := os.Getenv(hostnameNetnsAddrEnv)
+	srvConf := os.Getenv(hostnameNetnsSrvConfEnv)
+	cliConf := os.Getenv(hostnameNetnsCliConfEnv)
+	hosts := os.Getenv(hostnameNetnsHostsEnv)
+	for _, kv := range [][2]string{
+		{"dir", dir}, {"bin", bin}, {"addr", addr},
+		{"srvConf", srvConf}, {"cliConf", cliConf}, {"hosts", hosts},
+	} {
+		if kv[1] == "" {
+			t.Fatalf("hostname kill-9 netns child: missing %s fixture env", kv[0])
+		}
+	}
+
+	// The namespace is private: lo comes up (the kernel gives it the loopback
+	// address), and the hosts fixture replaces /etc/hosts so the endpoint key
+	// resolves through the file the test rotates.
+	if out, err := exec.Command("ip", "link", "set", "lo", "up").CombinedOutput(); err != nil {
+		t.Fatalf("ip link set lo up: %v\n%s", err, out)
+	}
+	if out, err := exec.Command("mount", "--bind", hosts, "/etc/hosts").CombinedOutput(); err != nil {
+		t.Fatalf("mount --bind hosts onto /etc/hosts: %v\n%s", err, out)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// Phase 1: the daemon runs in-process; in this namespace 127.0.0.1 is the
+	// namespace's own loopback.
+	dctx, daemonCancel := context.WithCancel(ctx)
+	srvOut := &safeBuffer{}
+	srvDone := make(chan error, 1)
+	go func() {
+		srvDone <- iface.UpServer(dctx, strings.NewReader(""), mustLoadServer(t, srvConf), io.Discard, srvOut, iface.NewExecRunner(srvOut), runner.OpenTunDevice, false)
+	}()
+	waitFor(t, 5*time.Second, "the daemon serving line", func() bool {
+		return strings.Contains(srvOut.String(), "daemon serving on "+addr+" [tcp]")
+	})
+
+	// Phase 1: the client is a real subprocess, killed with SIGKILL.
+	cmd := exec.Command(bin, "up", cliConf)
+	var firstErr bytes.Buffer
+	cmd.Stdout = io.Discard
+	cmd.Stderr = &firstErr
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start client: %v", err)
+	}
+	waitFor(t, 15*time.Second, "the tunnel owning the default", func() bool {
+		out, err := rootIP(t, "-4", "route", "get", "8.8.8.8")
+		return err == nil && strings.Contains(out, "dev "+af4CliName)
+	})
+	if err := cmd.Process.Kill(); err != nil {
+		t.Fatalf("SIGKILL: %v", err)
+	}
+	_, _ = cmd.Process.Wait()
+
+	// The device dies with the process; the endpoint exception and the retained
+	// blackholes do NOT (they live on the physical egress and the main table).
+	waitFor(t, 10*time.Second, "the destroyed client device", func() bool {
+		_, err := rootAddrShow(t, af4CliName)
+		return err != nil
+	})
+	out, err := rootIP(t, "-4", "route", "show")
+	if err != nil {
+		t.Fatalf("route show: %v", err)
+	}
+	// The hard kill strands the endpoint exception at the address the key
+	// resolved to, plus the two blackhole halves: the static claim the teardown
+	// order exists for (the blackholes can block the endpoint resolution).
+	if !hostnameMarkerHeld(out, af4StaleAddr) {
+		t.Fatalf("endpoint exception stranded after SIGKILL is missing:\n%s", out)
+	}
+	if !hostnameBlackholesHeld(out) {
+		t.Fatalf("retained blackholes stranded after SIGKILL are missing:\n%s", out)
+	}
+
+	// Phase 2: the DNS rotation. The same inode is rewritten (the bind mount
+	// shows the new bytes), so the key now resolves to a fresh address while the
+	// stranded exception still sits at the old one.
+	writeHostnameHosts(t, hosts, af4RotatedAddr)
+
+	// Phase 2: down deletes the stranded routes. The blackholes go first (they
+	// can block the resolution), then the key resolves to its NEW address, and
+	// the metric-9100 markers name the OLD address — the exception cannot
+	// survive the rotation. Exit 0: every failure here is of the gone-object
+	// class (the device is absent, the fresh-address deletes answer ESRCH).
+	down := exec.Command(bin, "down", cliConf)
+	var downErr bytes.Buffer
+	down.Stderr = &downErr
+	if err := down.Run(); err != nil {
+		t.Fatalf("down: %v\n%s", err, downErr.String())
+	}
+	out, err = rootIP(t, "-4", "route", "show")
+	if err != nil {
+		t.Fatalf("route show after down: %v", err)
+	}
+	if hostnameMarkerHeld(out, af4StaleAddr) {
+		t.Errorf("endpoint exception survived down after the DNS rotation:\n%s", out)
+	}
+	if hostnameBlackholesHeld(out) {
+		t.Errorf("blackhole coverage survived down:\n%s", out)
+	}
+	// Documented limitation: the metric-0 session pin at the stale address has
+	// no marker (metric 0 is not Burrow's exclusive marker) and a bare delete
+	// there could reach a foreign operator route, so the stale pin stays rather
+	// than being deleted (engine.go DownEndpointPins). It is pinned here so the
+	// limitation stays observable; the next `up` reuses it as the endpoint route
+	// — the ownership rule reads a suitable prior pin as already reaching the
+	// endpoint and registers no undo for it.
+	if !hostnamePinHeld(out, af4StaleAddr) {
+		t.Errorf("the stale metric-0 endpoint pin unexpectedly vanished (documented limitation moved):\n%s", out)
+	}
+
+	// Phase 3: restore the key and the second up must converge — the documented
+	// kill -9 recovery.
+	writeHostnameHosts(t, hosts, af4StaleAddr)
+	second := exec.Command(bin, "up", cliConf)
+	var secondErr bytes.Buffer
+	second.Stdout = io.Discard
+	second.Stderr = &secondErr
+	if err := second.Start(); err != nil {
+		t.Fatalf("start second client: %v", err)
+	}
+	waitFor(t, 15*time.Second, "the second tunnel owning the default", func() bool {
+		out, err := rootIP(t, "-4", "route", "get", "8.8.8.8")
+		return err == nil && strings.Contains(out, "dev "+af4CliName)
+	})
+	// Clean end via SIGINT — the convergence proof is the tunnel coming back,
+	// so the exit code here is not pinned.
+	_ = second.Process.Signal(syscall.SIGINT)
+	done := make(chan error, 1)
+	go func() { done <- second.Wait() }()
+	select {
+	case <-done:
+	case <-time.After(15 * time.Second):
+		_ = second.Process.Kill()
+		t.Fatalf("second client did not exit on SIGINT\noutput:\n%s", secondErr.String())
+	}
+	daemonCancel()
+	if err := waitDaemonExit(t, srvDone); err != nil {
+		t.Fatalf("daemon exit: %v", err)
+	}
+}
+
+// hostnameMarkerHeld reports whether the route output holds a Burrow marker
+// line (the endpoint address at the gap metric) naming addr. A host route
+// renders bare (no /32), so the line is identified by the address and the gap
+// metric, not by prefix syntax.
+func hostnameMarkerHeld(routes, addr string) bool {
+	for _, line := range strings.Split(routes, "\n") {
+		if strings.Contains(line, addr) && strings.Contains(line, "metric "+iface.GapDenyMetric) {
+			return true
+		}
+	}
+	return false
+}
+
+// hostnameBlackholesHeld reports whether the retained deny coverage (the two
+// /1 halves at the gap metric) is still in the table.
+func hostnameBlackholesHeld(routes string) bool {
+	return strings.Contains(routes, "blackhole 0.0.0.0/1 metric "+iface.GapDenyMetric) &&
+		strings.Contains(routes, "blackhole 128.0.0.0/1 metric "+iface.GapDenyMetric)
+}
+
+// hostnamePinHeld reports whether a metric-0 endpoint pin line naming addr is
+// still in the table. The kernel renders the metric-0 line without its metric
+// field, so a metriced line at the same address is coverage or exception, not
+// the pin.
+func hostnamePinHeld(routes, addr string) bool {
+	for _, line := range strings.Split(routes, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) == 0 || fields[0] != addr {
+			continue
+		}
+		if strings.Contains(line, "metric ") {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
 // writeReconnectClientConf writes a client conf with a [Tunnel] Reconnect
 // budget and AllowedIPs = 0.0.0.0/0 — the exact fixture the retained-coverage
 // contract exists for, so the down-cleanup list can carry real gap denies.
@@ -4006,12 +4334,15 @@ func writeReconnectClientConf(t *testing.T, dir, addr, identityFile, serverKeyPa
 }
 
 // TestDownCleanupExactCommandOrder pins the exact ordered deletion list of a
-// reconnect client conf: the link down first, then the endpoint pin (bare,
+// reconnect client conf: the link down first, then the retained blackhole
+// halves, each in its own family's invocation, then the endpoint pin (bare,
 // priority 0 — the kernel wildcard) and the metric-9100 exception in the
-// pin's family, then the retained blackhole halves, each in its own family's
-// invocation. The bare pin delete goes first on purpose: the kernel's
-// wildcard priority removes the lowest-priority match (the metric-0 pin),
-// and the explicit-metric exception delete then takes the retained exception —
+// pin's family. The blackholes go before the endpoint deletes on purpose:
+// after a hard kill they can block the endpoint resolution, so the deletes
+// that unblock it precede the resolution the endpoint deletes ride on. Within
+// one address the bare pin delete goes first: the kernel's wildcard priority
+// removes the lowest-priority match (the metric-0 pin), and the
+// explicit-metric exception delete then takes the retained exception —
 // reversed, the wildcard would eat the exception and leave the pin behind.
 func TestDownCleanupExactCommandOrder(t *testing.T) {
 	dir := t.TempDir()
@@ -4025,10 +4356,10 @@ func TestDownCleanupExactCommandOrder(t *testing.T) {
 	}
 	want := []string{
 		"ip link set cli0 down",
-		"ip route del 127.0.0.1/32",
-		"ip route del 127.0.0.1/32 metric 9100",
 		"ip route del blackhole 0.0.0.0/1 metric 9100",
 		"ip route del blackhole 128.0.0.0/1 metric 9100",
+		"ip route del 127.0.0.1/32",
+		"ip route del 127.0.0.1/32 metric 9100",
 	}
 	if got := cmdLines(rec.Commands()); !equalLines(got, want) {
 		t.Errorf("down cleanup command order:\n got %q\nwant %q", got, want)
@@ -4077,8 +4408,9 @@ func TestDownCleanupRealFailureVisible(t *testing.T) {
 
 	rec := iface.NewRecorderRunner(io.Discard)
 	permErr := errors.New("netconf: ip exit=2: RTNETLINK answers: Operation not permitted")
-	// Step 2 is the metric-9100 exception delete; the rest succeed.
-	rec.QueueErr(2, permErr)
+	// Index 4 is the metric-9100 exception delete (link down, then the two
+	// blackhole halves, then the endpoint pin's bare delete); the rest succeed.
+	rec.QueueErr(4, permErr)
 	stderr := &bytes.Buffer{}
 	err := runDown(confPath, stderr, rec)
 	if err == nil || !strings.Contains(err.Error(), "ip route del 127.0.0.1/32 metric 9100") {
@@ -5140,10 +5472,10 @@ func TestDownRouteGuardSymmetry(t *testing.T) {
 		}
 		want := []string{
 			"ip link set cli0 down",
-			"ip route del 127.0.0.1/32",
-			"ip route del 127.0.0.1/32 metric 9100",
 			"ip route del blackhole 0.0.0.0/1 metric 9100",
 			"ip route del blackhole 128.0.0.0/1 metric 9100",
+			"ip route del 127.0.0.1/32",
+			"ip route del 127.0.0.1/32 metric 9100",
 		}
 		if got := cmdLines(rec.Commands()); !equalLines(got, want) {
 			t.Errorf("guard-true down:\n got %v\nwant %v", got, want)
@@ -5250,11 +5582,11 @@ func TestDownRouteGuardSymmetry(t *testing.T) {
 		}
 		want := []string{
 			"ip link set cli0 down",
-			"ip -6 route del ::1/128",
-			"ip -6 route del ::1/128 metric 9100",
 			"ip route del blackhole 10.77.0.0/24 metric 9100",
 			"ip -6 route del blackhole ::/1 metric 9100",
 			"ip -6 route del blackhole 8000::/1 metric 9100",
+			"ip -6 route del ::1/128",
+			"ip -6 route del ::1/128 metric 9100",
 		}
 		if got := cmdLines(rec.Commands()); !equalLines(got, want) {
 			t.Errorf("guard-true down:\n got %v\nwant %v", got, want)

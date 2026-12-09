@@ -1656,3 +1656,225 @@ func TestUpServerConfPolicyGate(t *testing.T) {
 		})
 	}
 }
+
+// writeDownTestClientConf writes a minimal client conf for the down-phase
+// unit pins: [Interface] with the route set and [Server] with the endpoint.
+// The identity file is a real temp file so the conf loads clean.
+func writeDownTestClientConf(t *testing.T, dir, endpoint, allowedIPs string) string {
+	t.Helper()
+	idPath := filepath.Join(dir, "id.key")
+	if err := os.WriteFile(idPath, []byte("test identity\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	skPath := filepath.Join(dir, "server.key")
+	if err := os.WriteFile(skPath, []byte("test server key\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	p := filepath.Join(dir, "down-test.conf")
+	var b strings.Builder
+	b.WriteString("[Interface]\nTun = cli0\n")
+	if allowedIPs != "" {
+		b.WriteString("AllowedIPs = " + allowedIPs + "\n")
+	}
+	b.WriteString("[Server]\n")
+	b.WriteString("Endpoint = " + endpoint + "\n")
+	b.WriteString("ClientID = alice\n")
+	b.WriteString("IdentityFile = " + idPath + "\n")
+	b.WriteString("ServerKey = " + skPath + "\n")
+	if err := os.WriteFile(p, []byte(b.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+// stubDownSeams replaces the resolver and the kernel-read seams for the
+// duration of the test and restores both afterwards. The show stub answers
+// the main-table read with `mainTable` and the exact-prefix read with
+// `exactOut`.
+func stubDownSeams(t *testing.T, resolve func(context.Context, string) ([]net.IPAddr, error), mainTable, exactOut string) {
+	t.Helper()
+	savedLookup, savedShow := downEndpointLookup, defaultRouteShow
+	t.Cleanup(func() {
+		downEndpointLookup = savedLookup
+		defaultRouteShow = savedShow
+	})
+	downEndpointLookup = resolve
+	defaultRouteShow = func(_ context.Context, argv []string) (string, error) {
+		joined := strings.Join(argv, " ")
+		if strings.Contains(joined, "show table main") {
+			return mainTable, nil
+		}
+		if strings.Contains(joined, "show exact") {
+			return exactOut, nil
+		}
+		return "", nil
+	}
+}
+
+// TestDownEndpointPinsHostnameSplitDefault pins the M3 fix at the unit level:
+// a hostname endpoint behind the split default (0.0.0.0/1 + 128.0.0.0/1 —
+// never the literal 0.0.0.0/0) must have its endpoint /32 deleted, because
+// `up` pinned the address the resolver answered and the split halves carry
+// every address. The predicate is evaluated per RESOLVED address, never on
+// the bare hostname: a literal-only check let `up` install and `down` leave
+// the pin behind. The blackhole phase is conf-derived and separate — no DNS,
+// no kernel read — and teardown applies it first (the blackholes can block
+// the post-kill resolution).
+//
+// Mutation: compute the predicate on the hostname instead of the resolved
+// address and this test goes red (no endpoint deletes emitted).
+func TestDownEndpointPinsHostnameSplitDefault(t *testing.T) {
+	dir := t.TempDir()
+	confPath := writeDownTestClientConf(t, dir, "vpn.example.test:51820", "0.0.0.0/1, 128.0.0.0/1")
+
+	stubDownSeams(t,
+		func(_ context.Context, host string) ([]net.IPAddr, error) {
+			if host != "vpn.example.test" {
+				t.Errorf("resolved host = %q, want vpn.example.test (port stripped)", host)
+			}
+			return []net.IPAddr{{IP: net.IPv4(203, 0, 113, 7)}}, nil
+		},
+		"", // clean main table: no markers, only the fresh resolution
+		"", // exact read empty: no line at the pin's prefix → the bare delete goes
+	)
+
+	bhCmds, bhNote := DownBlackholeRoutes(confPath)
+	if bhNote != "" {
+		t.Errorf("blackhole note = %q, want empty", bhNote)
+	}
+	wantBH := []string{
+		"ip route del blackhole 0.0.0.0/1 metric 9100",
+		"ip route del blackhole 128.0.0.0/1 metric 9100",
+	}
+	if got := cmdLines(bhCmds); !equalLines(got, wantBH) {
+		t.Errorf("blackhole deletes:\n got %q\nwant %q", got, wantBH)
+	}
+
+	cmds, note := DownEndpointPins(confPath)
+	if note != "" {
+		t.Errorf("endpoint note = %q, want empty", note)
+	}
+	want := []string{
+		"ip route del 203.0.113.7/32",
+		"ip route del 203.0.113.7/32 metric 9100",
+	}
+	if got := cmdLines(cmds); !equalLines(got, want) {
+		t.Errorf("endpoint deletes:\n got %q\nwant %q", got, want)
+	}
+}
+
+// TestDownEndpointPinsResolveFailureFallsBackToOwnedMarkers pins the
+// resolution-failure fallback: the note names the failure verbatim and the
+// owned-route markers still get deleted — never a silent skip. The marker
+// line is the kernel's bare host-route rendering at the gap metric; the
+// marker-driven delete is the metric-9100 form only (the marker is the
+// ownership proof, no bare wildcard at it).
+func TestDownEndpointPinsResolveFailureFallsBackToOwnedMarkers(t *testing.T) {
+	dir := t.TempDir()
+	confPath := writeDownTestClientConf(t, dir, "vpn.example.test:51820", "0.0.0.0/1, 128.0.0.0/1")
+
+	lookupErr := errors.New("dial tcp: lookup vpn.example.test: i/o timeout")
+	stubDownSeams(t,
+		func(_ context.Context, host string) ([]net.IPAddr, error) {
+			return nil, lookupErr
+		},
+		"203.0.113.7 dev lo scope link metric 9100\n", // the stale installed exception
+		"",
+	)
+
+	cmds, note := DownEndpointPins(confPath)
+	want := fmt.Sprintf("endpoint %q unresolved: %v; endpoint pins not re-derived, owned-route markers deleted instead", "vpn.example.test", lookupErr)
+	if note != want {
+		t.Errorf("note = %q,\nwant %q", note, want)
+	}
+	wantCmds := []string{"ip route del 203.0.113.7/32 metric 9100"}
+	if got := cmdLines(cmds); !equalLines(got, wantCmds) {
+		t.Errorf("marker deletes:\n got %q\nwant %q", got, wantCmds)
+	}
+}
+
+// TestDownEndpointPinsDNSRotationDeletesStaleMarker pins the post-kill DNS
+// rotation: the resolver answers the NEW address while the kernel's main
+// table still carries the metric-9100 exception at the address the name used
+// to resolve to. The fresh resolution deletes the new address's pin under
+// the predicate; the stale marker is deleted by the marker itself (the
+// metric-9100 form only — a bare wildcard at it could reach a foreign
+// route). The endpoint /32 is never stranded.
+//
+// Mutation: drop the owned-route marker fallback and this test goes red (the
+// stale exception survives).
+func TestDownEndpointPinsDNSRotationDeletesStaleMarker(t *testing.T) {
+	dir := t.TempDir()
+	confPath := writeDownTestClientConf(t, dir, "vpn.example.test:51820", "0.0.0.0/1, 128.0.0.0/1")
+
+	stubDownSeams(t,
+		func(_ context.Context, host string) ([]net.IPAddr, error) {
+			// The rotation: the name now answers a different address.
+			return []net.IPAddr{{IP: net.IPv4(203, 0, 113, 9)}}, nil
+		},
+		"203.0.113.7 dev lo scope link metric 9100\n", // the stale installed exception
+		"", // the new address has no line → the bare delete goes
+	)
+
+	cmds, note := DownEndpointPins(confPath)
+	if note != "" {
+		t.Errorf("note = %q, want empty", note)
+	}
+	want := []string{
+		"ip route del 203.0.113.9/32",
+		"ip route del 203.0.113.9/32 metric 9100",
+		"ip route del 203.0.113.7/32 metric 9100",
+	}
+	if got := cmdLines(cmds); !equalLines(got, want) {
+		t.Errorf("rotation deletes:\n got %q\nwant %q", got, want)
+	}
+}
+
+// TestDownEndpointPinsBareDelOwnershipGate pins the ownership rule on the
+// standalone down: the bare pin delete carries no type, device, or next hop,
+// so it reaches whatever line sits at the lowest metric — a foreign operator
+// route at another metric must survive, while Burrow's own metric-0 pin (or
+// the absent class) gets the delete. The metric-9100 exception delete needs
+// no gate: the marker is Burrow's exclusive ownership proof.
+func TestDownEndpointPinsBareDelOwnershipGate(t *testing.T) {
+	t.Run("foreign metric: bare delete withheld, exception delete still goes", func(t *testing.T) {
+		dir := t.TempDir()
+		confPath := writeDownTestClientConf(t, dir, "203.0.113.7:51820", "0.0.0.0/1, 128.0.0.0/1")
+		stubDownSeams(t,
+			func(_ context.Context, host string) ([]net.IPAddr, error) {
+				t.Errorf("a literal endpoint must not resolve (host = %q)", host)
+				return nil, errors.New("must not be called")
+			},
+			"",
+			"203.0.113.7 dev eth0 metric 50\n", // the foreign operator route
+		)
+		cmds, note := DownEndpointPins(confPath)
+		if note != "" {
+			t.Errorf("note = %q, want empty", note)
+		}
+		want := []string{"ip route del 203.0.113.7/32 metric 9100"}
+		if got := cmdLines(cmds); !equalLines(got, want) {
+			t.Errorf("foreign-metric deletes:\n got %q\nwant %q", got, want)
+		}
+	})
+
+	t.Run("metric 0: Burrow's own pin, bare delete goes", func(t *testing.T) {
+		dir := t.TempDir()
+		confPath := writeDownTestClientConf(t, dir, "203.0.113.7:51820", "0.0.0.0/1, 128.0.0.0/1")
+		stubDownSeams(t,
+			func(_ context.Context, host string) ([]net.IPAddr, error) {
+				return nil, errors.New("must not be called")
+			},
+			"",
+			"203.0.113.7 dev lo scope link\n", // metric 0: the kernel omits the field
+		)
+		cmds, _ := DownEndpointPins(confPath)
+		want := []string{
+			"ip route del 203.0.113.7/32",
+			"ip route del 203.0.113.7/32 metric 9100",
+		}
+		if got := cmdLines(cmds); !equalLines(got, want) {
+			t.Errorf("metric-0 deletes:\n got %q\nwant %q", got, want)
+		}
+	})
+}
