@@ -133,7 +133,7 @@ jobs:
         # past this bound.
         run: |
           set -euo pipefail
-          BASE=c0b0ee2c
+          BASE=cdb0ee2c
           N=40
           depth="$(git rev-list --count "$BASE"..HEAD 2>/dev/null)" || { echo "BASE $BASE is not an ancestor of HEAD" >&2; exit 1; }
           if [ "$depth" -gt "$N" ]; then
@@ -145,7 +145,7 @@ jobs:
       - name: wire-freeze (pkg/ wire packages)
         # The wire packages must not change without an explicit, justified
         # phase-spec exception. This job runs on the module mirror, so BASE
-        # pins the mirror ref of the last accepted landing (c0b0ee2c = the
+        # pins the mirror ref of the last accepted landing (cdb0ee2c = the
         # AE landing tip on deagy/burrow main, advanced from fbd4812f by the
         # AF landing) - each phase advances
         # this pin to the previous landing in the landing that starts it,
@@ -191,7 +191,7 @@ jobs:
         # pin advances in the same landing.
         run: |
           set -euo pipefail
-          make wire-freeze BASE=c0b0ee2c JUSTIFIED="\
+          make wire-freeze BASE=cdb0ee2c JUSTIFIED="\
             pkg/auth/auth.go pkg/auth/auth_test.go pkg/auth/pubkey.go \
             pkg/auth/pubkey_test.go pkg/auth/wire_constants_test.go \
             pkg/etsi/etsi.go pkg/etsi/etsi_test.go \
