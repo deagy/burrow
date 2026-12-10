@@ -17,9 +17,11 @@ import (
 // target is refused without force and left byte-identical, replaced with it;
 // the published mode is exactly the requested one (asserted by stat) with no
 // write-then-chmod window; a failed publish leaves the old file intact and
-// no artifact behind; a symlink destination is replaced rather than followed;
-// the mode is set through the temp's own descriptor before that descriptor
-// closes; and the published path must hold the very inode that was written.
+// no artifact behind; a failed publish names the target path the operator
+// typed and never the hidden temp file's name; a symlink destination is
+// replaced rather than followed; the mode is set through the temp's own
+// descriptor before that descriptor closes; and the published path must hold
+// the very inode that was written.
 // These tests are the merged former cmd/burrow/secretfile_unix_test.go and
 // pkg/seedlayer/secretfile_test.go, which mirrored each other per copy.
 
@@ -101,9 +103,26 @@ func swapTempWithSymlink(t *testing.T, bystander string) func(tmpName, path stri
 	}
 }
 
+// assertPublishErrorNamesTarget pins contract §8 on a publish-failure message:
+// the message names the target path the operator typed and never echoes the
+// hidden temp file's name.
+func assertPublishErrorNamesTarget(t *testing.T, err error, path, tmpName string) {
+	t.Helper()
+	msg := err.Error()
+	if !strings.Contains(msg, path) {
+		t.Errorf("publish failure does not name the target path %q: %v", path, err)
+	}
+	if strings.Contains(msg, tmpName) {
+		t.Errorf("publish failure leaks the hidden temp file name %q: %v", tmpName, err)
+	}
+}
+
 // TestWriteSecretFileRefusesExisting pins the no-force refuse: an existing
-// target is refused with an error naming the path and wrapping fs.ErrExist, the
-// target keeps its exact bytes and inode, and no temp artifact survives.
+// target is refused with an error naming the path and wrapping fs.ErrExist,
+// the target keeps its exact bytes and inode, no temp artifact survives, and
+// the refusal never echoes the hidden temp file's name. Mutation named:
+// reverting the refusal to echo the temp name turns the temp-name assertion
+// red.
 func TestWriteSecretFileRefusesExisting(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "secret")
@@ -112,6 +131,9 @@ func TestWriteSecretFileRefusesExisting(t *testing.T) {
 		t.Fatal(err)
 	}
 	before := inodeOf(t, path)
+
+	var tmpName string
+	setPublishHook(t, func(name, _ string) { tmpName = name })
 
 	err := WriteSecret(path, []byte("new secret"), false)
 	if err == nil {
@@ -122,6 +144,9 @@ func TestWriteSecretFileRefusesExisting(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), path) {
 		t.Errorf("refusal does not name the path %q: %v", path, err)
+	}
+	if strings.Contains(err.Error(), tmpName) {
+		t.Errorf("refusal leaks the hidden temp file name %q: %v", tmpName, err)
 	}
 	got, err := os.ReadFile(path)
 	if err != nil {
@@ -251,6 +276,67 @@ func TestWriteSecretFileFailedPublishLeavesOldFileIntact(t *testing.T) {
 	}
 }
 
+// TestWriteSecretPublishFailureNamesTarget pins contract §8 on the two publish
+// primitives' failure paths: in both modes a failed publish reports the target
+// path the operator typed and never the hidden temp file's name (the raw
+// syscall cause carries the temp name in its os.LinkError text), and the
+// underlying cause still unwraps. The rename subtest fails the force rename(2)
+// path (the hook swaps the temp name for a directory, so rename onto the
+// existing target fails); the link subtest fails the non-force link(2) path
+// (the hook removes the temp name, so link fails). Mutations named: reverting
+// either publish site to the plain %w wrap (the old text that leaked the temp
+// name) turns the temp-name assertion red in the matching subtest; severing
+// the path framing and the cause wrap turns the naming and unwrap assertions
+// red.
+func TestWriteSecretPublishFailureNamesTarget(t *testing.T) {
+	t.Run("rename", func(t *testing.T) {
+		dir := t.TempDir()
+		path := filepath.Join(dir, "secret")
+		if err := os.WriteFile(path, []byte("old"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		var tmpName string
+		setPublishHook(t, func(name, _ string) {
+			tmpName = name
+			if err := os.Remove(name); err != nil {
+				t.Errorf("remove temp: %v", err)
+				return
+			}
+			if err := os.Mkdir(name, 0o700); err != nil {
+				t.Errorf("swap temp for dir: %v", err)
+			}
+		})
+		err := WriteSecret(path, []byte("new"), true)
+		if err == nil {
+			t.Fatal("rename onto the target failed to report an error")
+		}
+		assertPublishErrorNamesTarget(t, err, path, tmpName)
+		if !errors.Is(err, syscall.ENOTDIR) {
+			t.Errorf("rename failure does not unwrap to syscall.ENOTDIR: %v", err)
+		}
+	})
+
+	t.Run("link", func(t *testing.T) {
+		dir := t.TempDir()
+		path := filepath.Join(dir, "secret")
+		var tmpName string
+		setPublishHook(t, func(name, _ string) {
+			tmpName = name
+			if err := os.Remove(name); err != nil {
+				t.Errorf("remove temp: %v", err)
+			}
+		})
+		err := WriteSecret(path, []byte("new"), false)
+		if err == nil {
+			t.Fatal("link onto a fresh target failed to report an error")
+		}
+		assertPublishErrorNamesTarget(t, err, path, tmpName)
+		if !errors.Is(err, fs.ErrNotExist) {
+			t.Errorf("link failure does not unwrap to fs.ErrNotExist: %v", err)
+		}
+	})
+}
+
 // TestWriteSecretFileSymlinkReplaced pins that force replaces a symlink
 // destination instead of writing through it: the link is gone, the bytes are a
 // regular file at the target name, and the link's referent is untouched.
@@ -328,11 +414,27 @@ func TestWriteSecretFileSymlinkRefused(t *testing.T) {
 }
 
 // TestWriteSecretFileMissingDir pins that a missing parent directory fails fast
-// and leaves nothing behind.
+// and leaves nothing behind: the error names the target directory and never
+// the hidden temp file's name, and still unwraps to fs.ErrNotExist. Mutations
+// named: reverting the create-temp site to the plain %w wrap turns the
+// temp-name assertion red (the cause's PathError prints the temp path);
+// severing the directory framing and the cause wrap turns the naming and
+// unwrap assertions red.
 func TestWriteSecretFileMissingDir(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "missing", "secret")
-	if err := WriteSecret(path, []byte("x"), false); err == nil {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "missing", "secret")
+	err := WriteSecret(path, []byte("x"), false)
+	if err == nil {
 		t.Fatal("expected an error writing into a missing directory")
+	}
+	if !strings.Contains(err.Error(), filepath.Dir(path)) {
+		t.Errorf("error does not name the target directory %q: %v", filepath.Dir(path), err)
+	}
+	if strings.Contains(err.Error(), ".tmp") {
+		t.Errorf("create-temp failure leaks the hidden temp file name: %v", err)
+	}
+	if !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("create-temp failure does not unwrap to fs.ErrNotExist: %v", err)
 	}
 }
 

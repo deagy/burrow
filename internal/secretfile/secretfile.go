@@ -76,7 +76,7 @@ func Write(path string, data []byte, mode fs.FileMode, force bool) error {
 	dir := filepath.Dir(path)
 	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp")
 	if err != nil {
-		return fmt.Errorf("create temporary file in %s: %w", dir, err)
+		return fmt.Errorf("create temporary file in %s: %w", dir, targetCause(err))
 	}
 	tmpName := tmp.Name()
 	// Once the temp exists, every early return removes it: a failed write never
@@ -90,11 +90,11 @@ func Write(path string, data []byte, mode fs.FileMode, force bool) error {
 
 	if _, err := tmp.Write(data); err != nil {
 		_ = tmp.Close()
-		return fmt.Errorf("write %s: %w", path, err)
+		return fmt.Errorf("write %s: %w", path, targetCause(err))
 	}
 	if err := tmp.Sync(); err != nil {
 		_ = tmp.Close()
-		return fmt.Errorf("sync %s: %w", path, err)
+		return fmt.Errorf("sync %s: %w", path, targetCause(err))
 	}
 	// Widen the temp to the requested mode through its own descriptor, before
 	// the fd closes and long before the file is visible at path. For secrets
@@ -102,17 +102,17 @@ func Write(path string, data []byte, mode fs.FileMode, force bool) error {
 	if mode != 0o600 {
 		if err := tmp.Chmod(mode); err != nil {
 			_ = tmp.Close()
-			return fmt.Errorf("set mode of %s: %w", path, err)
+			return fmt.Errorf("set mode of %s: %w", path, targetCause(err))
 		}
 	}
 	// Identity of the inode everything below must end up publishing.
 	written, err := tmp.Stat()
 	if err != nil {
 		_ = tmp.Close()
-		return fmt.Errorf("identify temporary file %s: %w", tmpName, err)
+		return fmt.Errorf("identify %s: %w", path, targetCause(err))
 	}
 	if err := tmp.Close(); err != nil {
-		return fmt.Errorf("close %s: %w", path, err)
+		return fmt.Errorf("close %s: %w", path, targetCause(err))
 	}
 	if publishTestHook != nil {
 		publishTestHook(tmpName, path)
@@ -122,7 +122,7 @@ func Write(path string, data []byte, mode fs.FileMode, force bool) error {
 		// rename(2) is atomic within a directory and replaces an existing
 		// path, including a symlink, without following it.
 		if err := os.Rename(tmpName, path); err != nil {
-			return fmt.Errorf("publish %s: %w", path, err)
+			return fmt.Errorf("publish %s: %w", path, targetCause(err))
 		}
 		published = true
 		return verifyPublishedIdentity(path, written)
@@ -134,13 +134,13 @@ func Write(path string, data []byte, mode fs.FileMode, force bool) error {
 		if errors.Is(err, fs.ErrExist) {
 			return fmt.Errorf("%s already exists: %w", path, fs.ErrExist)
 		}
-		return fmt.Errorf("publish %s: %w", path, err)
+		return fmt.Errorf("publish %s: %w", path, targetCause(err))
 	}
 	published = true
 	// The target now shares the temp's inode; drop the temp name. The content
 	// and mode are already those of the final file.
 	if err := os.Remove(tmpName); err != nil {
-		return fmt.Errorf("remove temporary file %s: %w", tmpName, err)
+		return fmt.Errorf("publish %s: %w", path, targetCause(err))
 	}
 	return verifyPublishedIdentity(path, written)
 }
@@ -160,6 +160,41 @@ func verifyPublishedIdentity(path string, written os.FileInfo) error {
 	}
 	return nil
 }
+
+// targetCause returns cause in a form whose printed text never echoes the
+// hidden temp file's name. The temp's syscall errors carry that name in their
+// own text — os.LinkError prints "op old -> new" with old being the temp, and
+// fs.PathError prints "op path" with path being the temp — while contract §8
+// requires file errors to name the target path the operator typed, never the
+// temp file. The returned error prints "<op>: <reason>" instead and keeps the
+// original as its unwrap target, so errors.Is/errors.As still traverse to the
+// syscall cause unchanged.
+func targetCause(cause error) error {
+	var linkErr *os.LinkError
+	var pathErr *fs.PathError
+	switch {
+	case errors.As(cause, &linkErr):
+		return &causeText{op: linkErr.Op, reason: linkErr.Err, cause: cause}
+	case errors.As(cause, &pathErr):
+		return &causeText{op: pathErr.Op, reason: pathErr.Err, cause: cause}
+	default:
+		return cause
+	}
+}
+
+// causeText prints a syscall cause as "<op>: <reason>" without the temp file's
+// name that fs.PathError and os.LinkError carry, and Unwrap hands back the
+// original error so errors.Is/errors.As traverse through it to the syscall
+// cause.
+type causeText struct {
+	op     string
+	reason error
+	cause  error
+}
+
+func (e *causeText) Error() string { return fmt.Sprintf("%s: %s", e.op, e.reason) }
+
+func (e *causeText) Unwrap() error { return e.cause }
 
 // publishTestHook, when non-nil, runs once per publish between closing the
 // temp and the publish primitive. Tests use it to stage the symlink-swap race
