@@ -521,7 +521,19 @@ func UpServer(ctx context.Context, stdin io.Reader, sc *conf.Server, stdout, std
 	}
 	ringBytes, ok := audited[sc.Auth.ClientKeyFile]
 	if !ok {
-		return fmt.Errorf("auth: read key ring: %w", fs.ErrNotExist)
+		// The audit skips a path it could not read, so an absent verdict
+		// means the audited read failed (or, for a synthetic verdict, simply
+		// skipped). Report the audited read's OWN failure — wrapped, naming
+		// the path — instead of synthesising fs.ErrNotExist, which would tell
+		// the operator "file does not exist" for a permission or I/O error.
+		// When no failure was recorded (a synthetic
+		// verdict that skipped without reading), fall back to fs.ErrNotExist,
+		// keeping the fail-closed posture.
+		cause := conf.AuditReadFailure(sc.Auth.ClientKeyFile)
+		if cause == nil {
+			cause = fs.ErrNotExist
+		}
+		return fmt.Errorf("auth: read key ring: %w", cause)
 	}
 	keyRing, ringSHA, err := runner.LoadKeyRingHashedBytes(sc.Auth.ClientKeyFile, ringBytes)
 	if err != nil {
@@ -552,7 +564,15 @@ func UpServer(ctx context.Context, stdin io.Reader, sc *conf.Server, stdout, std
 	}
 	seedBytes, ok := auditedSeed[sc.Auth.ServerKeyFile]
 	if !ok {
-		return fmt.Errorf("server key file %s: %w", sc.Auth.ServerKeyFile, fs.ErrNotExist)
+		// Same propagation as the ring above: report the audited read's own
+		// failure (wrapped, naming the path) instead of synthesising
+		// fs.ErrNotExist, falling back to it only when no failure was
+		// recorded.
+		cause := conf.AuditReadFailure(sc.Auth.ServerKeyFile)
+		if cause == nil {
+			cause = fs.ErrNotExist
+		}
+		return fmt.Errorf("server key file %s: %w", sc.Auth.ServerKeyFile, cause)
 	}
 	serverKeySeed, serverPub, err := runner.LoadServerKeySeedBytes(sc.Auth.ServerKeyFile, seedBytes)
 	if err != nil {

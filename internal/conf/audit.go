@@ -204,6 +204,55 @@ var errAnchorGovernance = errors.New("trust anchor writable outside root")
 // of blocking on an open() of the wrong type.
 var ErrAnchorNotRegular = errors.New("trust anchor is not a regular file")
 
+// auditReadFailures records, per path, the failure the audited read itself
+// hit — the error openAnchorFile returned — so a consumer whose map entry is
+// absent can report the failure that actually happened instead of
+// synthesising fs.ErrNotExist. The pre-fix audit dropped every ordinary
+// failure (a permission error, an I/O error, a not-found open error) and the
+// callers then reported "file does not exist" for every absent entry, losing
+// both the cause and the path. Keyed by path; the mutex serialises the
+// record, the read-back, and the clear. A record is overwritten
+// on each failed audit and dropped on each successful audit, so a consumer
+// reading right after its own audit call sees exactly that read's outcome —
+// never a stale failure from an earlier audit of the same path.
+var (
+	auditReadFailuresMu sync.Mutex
+	auditReadFailures   = make(map[string]error)
+)
+
+// recordAuditReadFailure records err as the audited-read failure for path.
+// Every failure openAnchorFile returns is recorded BEFORE the audit's
+// per-error branching decides whether to skip or refuse, so the recorded
+// failure is the audited read's own error on every branch.
+func recordAuditReadFailure(path string, err error) {
+	auditReadFailuresMu.Lock()
+	defer auditReadFailuresMu.Unlock()
+	auditReadFailures[path] = err
+}
+
+// clearAuditReadFailure drops path's recorded failure: a path that audits
+// successfully has no failure to report, and a stale record from an earlier
+// failed audit must not survive into a later consumer's read-back.
+func clearAuditReadFailure(path string) {
+	auditReadFailuresMu.Lock()
+	defer auditReadFailuresMu.Unlock()
+	delete(auditReadFailures, path)
+}
+
+// AuditReadFailure returns the failure the audited read recorded for path, or
+// nil when the path carries no recorded failure. Consumers of the audited
+// bytes call it when their map entry is absent: the returned error is the
+// audited read's own failure (a PathError naming the path), which they wrap
+// and report instead of synthesising fs.ErrNotExist. A nil return means no
+// failure was recorded for the path — a synthetic audit verdict that skipped
+// without reading — and the consumer then falls back to fs.ErrNotExist,
+// keeping the fail-closed posture.
+func AuditReadFailure(path string) error {
+	auditReadFailuresMu.Lock()
+	defer auditReadFailuresMu.Unlock()
+	return auditReadFailures[path]
+}
+
 // parentDirAudit refuses a world-writable parent directory at a point of
 // use: a root-run flow authenticating against (or loading) a file it opened
 // earlier is one link away from an attacker who can replace that file by
@@ -252,6 +301,11 @@ func AuditTrustAnchorsBytes(root bool, paths ...string) (warnings []string, audi
 		}
 		f, data, err := openAnchorFile(p)
 		if err != nil {
+			// Record the failure BEFORE the branching below decides whether
+			// to skip or refuse: every absent entry a consumer sees is then
+			// reported from the audited read's own error, never from a second,
+			// unaudited observation of the path.
+			recordAuditReadFailure(p, err)
 			if errors.Is(err, fs.ErrNotExist) {
 				continue
 			}
@@ -259,7 +313,7 @@ func AuditTrustAnchorsBytes(root bool, paths ...string) (warnings []string, audi
 				return nil, nil, fmt.Errorf("burrow: trust anchor %s: %w; refusing to assume it is safe (%w)", p, err, errAnchorGovernance)
 			}
 			if root {
-				return nil, nil, fmt.Errorf("burrow: trust anchor %s: file metadata unavailable; refusing to assume it is safe (%w; %v)", p, errAnchorGovernance, err)
+				return nil, nil, fmt.Errorf("burrow: trust anchor %s: file metadata unavailable; refusing to assume it is safe (%w; %w)", p, errAnchorGovernance, err)
 			}
 			continue
 		}
@@ -267,6 +321,9 @@ func AuditTrustAnchorsBytes(root bool, paths ...string) (warnings []string, audi
 			return nil, nil, fmt.Errorf("burrow: trust anchor %s: %w (%w)", p, perr, errAnchorGovernance)
 		}
 		audited[p] = data
+		// The read succeeded: drop any record from an earlier failed audit so
+		// a consumer never sees a stale failure for a path that now audits clean.
+		clearAuditReadFailure(p)
 		if !root {
 			continue
 		}
@@ -352,6 +409,11 @@ func AuditPrivateSeedsBytes(root bool, paths ...string) (warnings []string, audi
 		}
 		f, data, err := openAnchorFile(p)
 		if err != nil {
+			// Record the failure BEFORE the branching below decides whether
+			// to skip or refuse, exactly as the trust-anchor loop does: every
+			// absent entry a consumer sees is then reported from the audited
+			// read's own error, never from a second, unaudited observation.
+			recordAuditReadFailure(p, err)
 			if errors.Is(err, fs.ErrNotExist) {
 				continue
 			}
@@ -359,7 +421,7 @@ func AuditPrivateSeedsBytes(root bool, paths ...string) (warnings []string, audi
 				return nil, nil, fmt.Errorf("burrow: private seed %s: %w; refusing to use it (%w)", p, err, errAnchorGovernance)
 			}
 			if root {
-				return nil, nil, fmt.Errorf("burrow: private seed %s: file metadata unavailable; refusing to assume it is safe (%w; %v)", p, errAnchorGovernance, err)
+				return nil, nil, fmt.Errorf("burrow: private seed %s: file metadata unavailable; refusing to assume it is safe (%w; %w)", p, errAnchorGovernance, err)
 			}
 			continue
 		}
@@ -367,6 +429,9 @@ func AuditPrivateSeedsBytes(root bool, paths ...string) (warnings []string, audi
 			return nil, nil, fmt.Errorf("burrow: private seed %s: %w (%w)", p, perr, errAnchorGovernance)
 		}
 		audited[p] = data
+		// The read succeeded: drop any record from an earlier failed audit so
+		// a consumer never sees a stale failure for a path that now audits clean.
+		clearAuditReadFailure(p)
 		if !root {
 			continue
 		}

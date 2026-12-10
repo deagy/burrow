@@ -99,35 +99,60 @@ func ServeDaemonAuth(ctx context.Context, addr string, pool []string, policy, ne
 	if err != nil {
 		return err
 	}
-	auditedSeed, err := conf.AuditPrivateSeedsForRunBytes(stderr, serverKeyFile)
-	if err != nil {
-		return err
-	}
 	var keyRing *auth.KeyRing
 	var ringSHA string
 	ringBytes, ok := auditedRing[clientKeyFile]
 	if !ok {
-		// The audit skips missing files, so an absent verdict means the file
-		// was not there when governance ran. Fail closed exactly as the
-		// conf-path up does (engine.go): re-loading by name here would let a
-		// file planted between the audit and the load through the
-		// owner/mode/parent-dir checks, governed by nothing.
-		return fmt.Errorf("auth: read key ring: %w", fs.ErrNotExist)
+		// The audit skips a path it could not read, so an absent verdict
+		// means the audited read failed (or, for a synthetic verdict, simply
+		// skipped). Report the audited read's OWN failure — wrapped, naming
+		// the path — instead of synthesising fs.ErrNotExist, which would tell
+		// the operator "file does not exist" for a permission or I/O error.
+		// Re-loading by name here would let a file
+		// planted between the audit and the load through the owner/mode/
+		// parent-dir checks, governed by nothing. When no failure was
+		// recorded (a synthetic verdict that skipped without reading), fall
+		// back to fs.ErrNotExist, keeping the fail-closed posture exactly as
+		// the conf-path up does (engine.go).
+		cause := conf.AuditReadFailure(clientKeyFile)
+		if cause == nil {
+			cause = fs.ErrNotExist
+		}
+		return fmt.Errorf("auth: read key ring: %w", cause)
+	}
+	// The ring size is checked inside the audited-read consumer BEFORE any
+	// seed work: an oversize ring the audit read is refused by name here, so
+	// a seed refusal can never mask a ring refusal that is already known at
+	// this point. The refusal text and behaviour are
+	// auth.CheckKeyRingBytes' own — path, byte count, cap — unchanged.
+	if err := auth.CheckKeyRingBytes(clientKeyFile, ringBytes); err != nil {
+		return err
 	}
 	// The audited bytes are the exact bytes the daemon parses.
 	keyRing, ringSHA, err = LoadKeyRingHashedBytes(clientKeyFile, ringBytes)
 	if err != nil {
 		return err
 	}
-	// Load the server identity seed before anything binds: a missing or
-	// malformed key is a startup failure, never a half-bound listener. The
-	// fingerprint is identity, not secret, so it is logged once here.
+	// Load the server identity seed AFTER the ring is accepted: a missing or
+	// malformed key is a startup failure, never a half-bound listener, and
+	// the ring's own refusals land first so neither failure can mask the
+	// other. The fingerprint is identity, not secret, so it is logged once
+	// here.
+	auditedSeed, err := conf.AuditPrivateSeedsForRunBytes(stderr, serverKeyFile)
+	if err != nil {
+		return err
+	}
 	var serverKeySeed, serverPub []byte
 	seedBytes, ok := auditedSeed[serverKeyFile]
 	if !ok {
-		// Same fail-closed rule as the ring above: an absent verdict is a
-		// refusal, never an un-governed reload by name.
-		return fmt.Errorf("server key file %s: %w", serverKeyFile, fs.ErrNotExist)
+		// Same fail-closed rule and same propagation as the ring above: an
+		// absent verdict reports the audited read's own failure, falling back
+		// to fs.ErrNotExist only when no failure was recorded.
+		cause := conf.AuditReadFailure(serverKeyFile)
+		if cause == nil {
+			cause = fs.ErrNotExist
+		}
+		return fmt.Errorf("server key file %s: %w", serverKeyFile, cause)
 	}
 	serverKeySeed, serverPub, err = LoadServerKeySeedBytes(serverKeyFile, seedBytes)
 	if err != nil {

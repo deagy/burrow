@@ -108,16 +108,21 @@ func (r *DaemonRunner) ReloadKeyRing() {
 		r.Logf("daemon keyring reload failed path=%s: %v\n", path, refusal)
 		return
 	}
-	// The audit SKIPS a missing path (an optional anchor may simply not
-	// exist); the key ring may not. A reload of a vanished ring fails with
-	// the same wrapped read error auth.LoadKeyRing gives, so the pinned
-	// failure line keeps naming open/no-such-file instead of parsing empty
-	// bytes as JSON. The bounded read runs here too: an oversize ring the
-	// audit skipped is refused by name — path, byte count, cap — and the
-	// refusal passes through unwrapped so the failure line names all three.
+	// The audit SKIPS a path it could not read; the key ring may not. A
+	// reload of a failed ring reports the audited read's OWN failure — the
+	// error the audit hit on this very path — instead of reopening the path
+	// unaudited to produce a diagnostic: a reopen can observe a second,
+	// different file state than the failure that actually happened. The
+	// wrapped text stays exactly the way auth.LoadKeyRing
+	// wraps its read, so a vanished ring names the same open/no-such-file
+	// text on reload as everywhere else, and an oversize refusal passes
+	// through unwrapped so the failure line names path, byte count, and cap.
+	// When no failure was recorded for the path — a synthetic audit verdict
+	// that skipped without reading — the consumer fails closed with
+	// fs.ErrNotExist rather than reopening.
 	data, ok := audited[path]
 	if !ok {
-		_, err := auth.ReadKeyRingBounded(path)
+		err := conf.AuditReadFailure(path)
 		if err == nil {
 			err = os.ErrNotExist
 		}
