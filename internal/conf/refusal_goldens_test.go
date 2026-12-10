@@ -16,8 +16,12 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/deagy/burrow/pkg/auth"
 )
 
 // readGolden reads a golden file under testdata/goldens/ and returns its exact
@@ -180,45 +184,96 @@ func TestGoldenInsecureUnpinnedRefusal(t *testing.T) {
 	}
 }
 
-// TestGoldenV1RingRefusal pins the v1-ring load refusal (AGA5). conf
-// does NOT emit this text today, and neither does
-// pkg/auth: the v1 ring is today's accepted schema (LoadKeyRing/ParseKeyRing,
-// pkg/auth/keyring.go:97-171, load it; the PRD §4.4 matrix's pre-AG column says
-// "loads"). The emitting code arrives in AGA5 (the ring-load path in pkg/auth).
-// The golden pins the literal the PRD §4.4 matrix commits AG-activate to emit
-// (prd-pq-authentication-v4-2026-12-09.md:258), naming the client, the expected
-// algorithm, and the expected size.
+// admitsOnlyRe extracts the algorithm suite a ring-parser refusal names as the
+// only one the build admits; wantBytesRe extracts the expected bundle size a
+// parser refusal names. Both figures appear only in text the parser produces.
+var (
+	admitsOnlyRe = regexp.MustCompile(`admits only "([^"]+)"`)
+	wantBytesRe  = regexp.MustCompile(`want (\d+)`)
+)
+
+// groupThousands renders n with thousands separators, matching the figure
+// style the goldens commit to (2624 -> "2,624").
+func groupThousands(n int) string {
+	digits := strconv.Itoa(n)
+	if len(digits) <= 3 {
+		return digits
+	}
+	first := len(digits) % 3
+	if first == 0 {
+		first = 3
+	}
+	out := make([]byte, 0, len(digits)+len(digits)/3)
+	out = append(out, digits[:first]...)
+	for i := first; i < len(digits); i += 3 {
+		out = append(out, ',')
+		out = append(out, digits[i:i+3]...)
+	}
+	return string(out)
+}
+
+// TestGoldenV1RingRefusal pins the v1-ring load refusal. No production code
+// prints this text today: the v1 ring is the schema the current build loads,
+// and the refusal is committed wording the product requirements document's
+// compatibility matrix commits a later build to emit at load time.
+//
+// The golden is bound to production rather than to a literal in this test: its
+// two figures — the expected algorithm suite and the expected bundle size — are
+// the same figures the ring parser enforces today, printed in its own refusal
+// lines. The test drives the parser, extracts both figures from the real
+// refusals, reconstructs the golden from them, and compares byte for byte. A
+// change to either figure in the parser reddens this test.
 func TestGoldenV1RingRefusal(t *testing.T) {
-	// Committed literal, PRD §4.4 matrix, AG-activate column (prd:258).
+	// Committed wording, product requirements document compatibility matrix.
 	want := "client \"<id>\": v1 ring — expected alg \"ml-dsa-87+ed25519\", expected 2,624-byte bundle, got <size>-byte key"
 	got := readGolden(t, "v1-ring-refusal.txt")
 	if got != want {
 		t.Errorf("golden v1-ring-refusal.txt =\n  %q\nwant\n  %q", got, want)
 	}
-	// The refusal names the client, the expected algorithm, and the
-	// expected size.
-	for _, frag := range []string{
-		"client \"<id>\"",
-		"expected alg \"ml-dsa-87+ed25519\"",
-		"expected 2,624-byte bundle",
-		"got <size>-byte key",
-	} {
-		if !strings.Contains(got, frag) {
-			t.Errorf("golden missing committed fragment %q", frag)
+
+	// Drive the real parser: an entry whose algorithm is not the admitted suite
+	// is refused with a line naming the suite the build admits.
+	_, err := auth.ParseKeyRingV2([]byte(`{"clients":[{"id":"link","alg":"wrong-suite","public_key":"aabb"}]}`))
+	if err == nil {
+		t.Fatal("ParseKeyRingV2 with an unadmitted algorithm = nil, want refusal")
+	}
+	m := admitsOnlyRe.FindStringSubmatch(err.Error())
+	if m == nil {
+		t.Fatalf("parser refusal %q does not name the admitted algorithm suite", err)
+	}
+	suite := m[1]
+
+	// With the admitted suite, a bundle of the wrong width is refused with a
+	// line naming the expected bundle size.
+	doc := fmt.Sprintf(`{"clients":[{"id":"link","alg":%q,"public_key":"aabb"}]}`, suite)
+	if _, err := auth.ParseKeyRingV2([]byte(doc)); err == nil {
+		t.Fatal("ParseKeyRingV2 with an undersized bundle = nil, want refusal")
+	} else {
+		m = wantBytesRe.FindStringSubmatch(err.Error())
+		if m == nil {
+			t.Fatalf("parser refusal %q does not name the expected bundle size", err)
 		}
+	}
+	bundle, convErr := strconv.Atoi(m[1])
+	if convErr != nil {
+		t.Fatalf("parse expected bundle size %q: %v", m[1], convErr)
+	}
+
+	// The golden's figures must be the figures production enforces.
+	bound := fmt.Sprintf("client \"<id>\": v1 ring — expected alg %q, expected %s-byte bundle, got <size>-byte key", suite, groupThousands(bundle))
+	if got != bound {
+		t.Errorf("golden v1-ring-refusal.txt =\n  %q\nwant the figures production enforces\n  %q", got, bound)
 	}
 }
 
-// TestGoldenOversizeRingRefusal pins the oversize-ring refusal (AGP6's
-// bounded-read ruling; AGA5). conf does NOT emit this
-// text today: the ring is read unbounded (pkg/auth/keyring.go:98 os.ReadFile;
-// internal/runner/status_server.go:262), so no size refusal exists. maxAnchorBytes
-// (audit.go:20) is enforced today only on the anchor path (audit.go:319-341). The
-// bounded read arrives in AGP6 (a named function both processes and the preflight
-// call, emitting burrow's refusal before the parser sees the bytes), and the
-// load refusal in AGA5. The golden's wording is owed by AGP6/AGA5: no spec
-// commits it, so the golden composes one naming the byte count and the cap, with
-// the cap figure equal to the enforced constant maxAnchorBytes (1 << 20 = 1048576).
+// TestGoldenOversizeRingRefusal pins the oversize-ring refusal. The golden
+// pins the committed wording; the cap figure it names is bound to the enforced
+// cap constant — the conf-side cap and the bounded reader's cap must be the
+// same number, and the golden's figure must match that number by reference,
+// not by a literal of its own. The prefix is pinned as burrow's, a genuine
+// ownership pin. TestOversizeRefusalGoldenBoundToEmitter drives one real
+// oversize read through the bounded reader and links the golden to the text
+// the reader actually produces.
 func TestGoldenOversizeRingRefusal(t *testing.T) {
 	want := "burrow: key ring <path>: <size> bytes, cap 1048576 bytes"
 	got := readGolden(t, "oversize-ring-refusal.txt")
@@ -232,16 +287,25 @@ func TestGoldenOversizeRingRefusal(t *testing.T) {
 	if !strings.Contains(got, "cap ") {
 		t.Errorf("golden missing the cap")
 	}
-	// The cap is the enforced constant, not a literal in the text.
-	if maxAnchorBytes != 1048576 {
-		t.Errorf("maxAnchorBytes = %d, want 1048576 (1 << 20)", maxAnchorBytes)
+	// The cap is the enforced constant in both packages that own a cap, not a
+	// literal pinned against a literal: halving either cap constant reddens
+	// this cross-reference.
+	if maxAnchorBytes != auth.MaxKeyRingBytes {
+		t.Errorf("maxAnchorBytes = %d, want %d (the bounded reader's cap constant)", maxAnchorBytes, auth.MaxKeyRingBytes)
 	}
 	if !strings.Contains(got, fmt.Sprintf("cap %d bytes", maxAnchorBytes)) {
-		t.Errorf("golden cap figure does not match maxAnchorBytes (%d)", maxAnchorBytes)
+		t.Errorf("golden cap figure does not match the enforced cap constant (%d)", maxAnchorBytes)
 	}
 	// The refusal is burrow's to emit, so the prefix is burrow's.
 	if !strings.HasPrefix(got, "burrow:") {
 		t.Errorf("golden prefix = %q, want \"burrow:\" (the refusal is burrow's, not conf's)", got)
+	}
+	// One real oversize read through the bounded reader: the refusal text it
+	// produces, with the read's path and byte count substituted into the
+	// golden's placeholders, must equal the golden byte for byte.
+	oversize, produced := oversizeRefusal(t)
+	if substituted := substituteGoldenPlaceholders(produced, oversize); got != substituted {
+		t.Errorf("produced refusal after substitution =\n  %q\nwant golden\n  %q", substituted, got)
 	}
 }
 
