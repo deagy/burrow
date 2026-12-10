@@ -810,9 +810,9 @@ func TestKeyRingReloadDroppedClientEvicted(t *testing.T) {
 }
 
 // TestKeyRingReloadFailureMatrix pins the failure matrix: truncated JSON, a duplicate
-// tun_ip, and a missing file each log the exact failure line, keep the old
-// ring authenticating, keep the daemon alive and the reported hash unchanged;
-// then a fixed file plus a reload succeeds.
+// tun_ip, a missing file, and an oversize ring at the cap and at cap+2 each log the
+// exact failure line, keep the old ring authenticating, keep the daemon alive and
+// the reported hash unchanged; then a fixed file plus a reload succeeds.
 func TestKeyRingReloadFailureMatrix(t *testing.T) {
 	fw := useFakeSignalWatcher(t)
 	dir := t.TempDir()
@@ -908,6 +908,39 @@ func TestKeyRingReloadFailureMatrix(t *testing.T) {
 		checkFailedReload(t, fmt.Sprintf("daemon keyring reload failed path=%s: %v", clients, err))
 	})
 
+	// The oversize arms: a ring at the cap and at cap+2 is refused by
+	// the size gate rather than by the parser. The refusal is logged with the
+	// path, observed byte count and cap spelled out and unwrapped; the old
+	// generation stays live — the status document still reports the old sha and
+	// client count, and alice still authenticates against the retained ring.
+	padRing := func(n int) []byte {
+		padded := append([]byte(nil), valid...)
+		for len(padded) < n {
+			padded = append(padded, ' ')
+		}
+		return padded
+	}
+	oversizeLine := func(observed int) string {
+		return fmt.Sprintf("daemon keyring reload failed path=%s: %v", clients,
+			&auth.ErrKeyRingOversize{Path: clients, Bytes: observed, Cap: auth.MaxKeyRingBytes})
+	}
+
+	t.Run("oversize at cap", func(t *testing.T) {
+		if err := os.WriteFile(clients, padRing(auth.MaxKeyRingBytes), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		checkFailedReload(t, oversizeLine(auth.MaxKeyRingBytes))
+	})
+
+	t.Run("oversize at cap+2", func(t *testing.T) {
+		if err := os.WriteFile(clients, padRing(auth.MaxKeyRingBytes+2), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		// The reload audit reads at most cap+1 bytes, so the refusal names the
+		// cap+1 figure for a cap+2 file.
+		checkFailedReload(t, oversizeLine(auth.MaxKeyRingBytes+1))
+	})
+
 	t.Run("fixed file reloads", func(t *testing.T) {
 		writeClientsFile(t, clients, alice, bob)
 		newSHA := sha256HexFile(t, clients)
@@ -926,6 +959,76 @@ func TestKeyRingReloadFailureMatrix(t *testing.T) {
 		}
 		_ = c.Close()
 	})
+
+	cancel()
+	if err := waitDaemonExit(t, done); err != nil {
+		t.Fatalf("daemon exit: %v", err)
+	}
+}
+
+// TestFlagReloadRefusesOversizeRingAndRetainsGeneration pins the flag-path
+// daemon's oversize reload refusal end to end: a ring rewritten past the
+// cap is refused by the size gate rather than by the parser — the bytes are
+// valid JSON padded with trailing whitespace, which encoding/json would accept,
+// so only the cap can refuse them — and the refusal is logged unwrapped with
+// the operator-visible figures (path, observed byte count, cap). The previous
+// generation stays live: the status document still reports the old sha and the
+// original client count, and a fresh client authentication still succeeds
+// against the retained ring.
+func TestFlagReloadRefusesOversizeRingAndRetainsGeneration(t *testing.T) {
+	fw := useFakeSignalWatcher(t)
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	clients := filepath.Join(dir, "clients.json")
+	writeClientsFile(t, clients, alice)
+	valid, err := os.ReadFile(clients)
+	if err != nil {
+		t.Fatalf("read ring: %v", err)
+	}
+	sk := makeTestServerKey(t, dir)
+	oldSHA := sha256HexFile(t, clients)
+
+	addr := reserveAddr(t, statusControlPortBase)
+	sock := statusSocketPath(t, "oversize-retained.sock")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	dstderr := &safeBuffer{}
+	done := startAuthDaemonStdin(t, ctx, addr, clients,
+		[]string{"--server-key-file", sk.seedPath, "--status-socket", sock},
+		strings.NewReader(""), io.Discard, dstderr)
+	waitFor(t, 5*time.Second, "the serving line", func() bool {
+		return strings.Contains(dstderr.String(), "daemon serving on "+addr)
+	})
+
+	// The ring rewrite: the valid document padded with trailing whitespace to
+	// exactly cap+1 bytes. The reload audit reads at most cap+1 bytes, so the
+	// refusal names the cap+1 figure.
+	oversize := append([]byte(nil), valid...)
+	oversize = append(oversize, bytes.Repeat([]byte{' '}, auth.MaxKeyRingBytes+1-len(oversize))...)
+	if err := os.WriteFile(clients, oversize, 0o600); err != nil {
+		t.Fatalf("write oversize ring: %v", err)
+	}
+	want := fmt.Sprintf("daemon keyring reload failed path=%s: %v", clients,
+		&auth.ErrKeyRingOversize{Path: clients, Bytes: auth.MaxKeyRingBytes + 1, Cap: auth.MaxKeyRingBytes})
+
+	fw.fire(t)
+	waitFor(t, 5*time.Second, "the exact oversize refusal line (unwrapped: path, byte count, cap)", func() bool {
+		return logHasLine(dstderr.String(), want)
+	})
+
+	// The refused reload kept the previous generation: the document still
+	// reports the old bytes and the original client count.
+	snap := parseStatusDocument(t, dialStatusDocument(t, sock))
+	if snap.KeyRing == nil || snap.KeyRing.SHA256 != oldSHA || snap.KeyRing.Clients != 1 {
+		t.Errorf("after a refused oversize reload keyring = %+v, want the retained generation sha256=%s clients=1", snap.KeyRing, oldSHA)
+	}
+
+	// A fresh authentication against the retained generation still succeeds.
+	c, err := dialModeConn(t, ctx, addr, alice, "")
+	if err != nil {
+		t.Fatalf("alice authentication after refused oversize reload: %v", err)
+	}
+	_ = c.Close()
 
 	cancel()
 	if err := waitDaemonExit(t, done); err != nil {
