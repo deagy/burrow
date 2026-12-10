@@ -169,9 +169,18 @@ fuzz:
 WIRE_PKGS := pkg/tunnel pkg/auth pkg/packet pkg/seedlayer pkg/tun pkg/otp pkg/etsi pkg/expand
 
 wire-freeze:
-	@base=$${BASE:?usage: make wire-freeze BASE=<phase-base>}; \
-	just=""; for f in $${JUSTIFIED:-}; do just="$$just -e $$f"; done; \
-	out="$$(git diff --name-only $$base..HEAD -- $(WIRE_PKGS) | { if [ -n "$$just" ]; then eval grep -vxF $$just; else cat; fi; } || true)"; \
+	@set -e; base=$${BASE:?usage: make wire-freeze BASE=<phase-base>}; \
+	touched="$$(git diff --name-only $$base..HEAD -- $(WIRE_PKGS))"; \
+	filter="$$(mktemp)"; trap 'rm -f "$$filter"' EXIT; \
+	for f in $${JUSTIFIED:-}; do printf '%s\n' "$$f" >> "$$filter"; done; \
+	if [ -s "$$filter" ]; then \
+	  out="$$(printf '%s\n' "$$touched" | grep -vxF -f "$$filter" || true)"; \
+	  matched="$$(printf '%s\n' "$$touched" | grep -cxF -f "$$filter" || true)"; \
+	else out="$$touched"; matched=0; fi; \
+	if [ -n "$$touched" ] && [ -z "$$out" ] && [ "$$matched" = "0" ]; then \
+	  echo "wire-freeze: the justified list matched none of the touched files, yet nothing was reported — the filter did not do the work, so this step cannot be trusted"; \
+	  exit 1; \
+	fi; \
 	if [ -n "$$out" ]; then \
 	  echo "wire freeze violated: wire packages touched under $$base..HEAD:"; \
 	  echo "$$out"; \
