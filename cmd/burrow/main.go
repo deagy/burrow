@@ -2,7 +2,7 @@
 // between stdio and an encrypted tunnel connection. Run one side as
 // `burrow serve` and the other as `burrow dial` with the same policy and seed.
 //
-// The command is a Cobra tree with nine subcommands:
+// The command is a Cobra tree with eleven subcommands:
 //
 //	burrow serve          run the listening side of the tunnel
 //	burrow dial           run the connecting side of the tunnel
@@ -15,6 +15,8 @@
 //	                      pqc source
 //	burrow identity-keygen generate an Ed25519 client identity for v2 auth
 //	burrow server-keygen  generate an Ed25519 server identity keypair for v2 auth
+//	burrow preflight      validate a client key ring the way the daemon loads it
+//	burrow export         export a client's public bundle from its master seed
 package main
 
 import (
@@ -180,7 +182,7 @@ func newRootCommand(ctx context.Context, stdin io.Reader, stdout, stderr io.Writ
 				_, err := fmt.Fprintf(stdout, "burrow version %s\n", versionString())
 				return err
 			}
-			return fmt.Errorf("usage: burrow <serve|dial|up|down|status|seed-source|keygen|identity-keygen|server-keygen> " +
+			return fmt.Errorf("usage: burrow <serve|dial|up|down|status|seed-source|keygen|identity-keygen|server-keygen|preflight|export> " +
 				"(--addr ADDR | --ports P1,P2,... --host HOST) --policy " +
 				"[--seed HEX | --seed-file PATH | SEED_ENV] [--mtu N] [--net tcp|unix] " +
 				"[--read-timeout D] [--write-timeout D] [--dial-timeout D] " +
@@ -192,9 +194,9 @@ func newRootCommand(ctx context.Context, stdin io.Reader, stdout, stderr io.Writ
 	root.Flags().Bool("version", false, "version for burrow")
 	root.SetOut(stderr)
 	root.SetErr(stderr)
-	// Cobra's default completion command would add a tenth subcommand to the
-	// tree; the documented structure is the nine commands named in the
-	// usage line above.
+	// Cobra's default completion command would add a subcommand beyond the
+	// documented tree; the documented structure is the eleven commands named
+	// in the usage line above.
 	root.CompletionOptions.DisableDefaultCmd = true
 
 	fl := root.PersistentFlags()
@@ -220,11 +222,14 @@ func newRootCommand(ctx context.Context, stdin io.Reader, stdout, stderr io.Writ
 		newKeygenCommand(stderr),
 		newIdentityKeygenCommand(stderr),
 		newServerKeygenCommand(stderr),
+		newPreflightCommand(stdout),
+		newExportCommand(stdout, stderr),
 	)
 
 	// The conf-driven and non-tunnel commands must not silently accept the
 	// root persistent tunnel flags: up/down read a conf file, status reads a
-	// socket, and the keygens write a key file — none of them honor --policy,
+	// socket, preflight reads a key ring, export derives a bundle from a seed
+	// file, and the keygens write a key file — none of them honor --policy,
 	// --seed, --mtu, or the rest, so a handed flag would be silently ignored
 	// and misleading. Reject them instead. serve/dial/seed-source keep their
 	// flags (they actually use them).
@@ -235,7 +240,7 @@ func newRootCommand(ctx context.Context, stdin io.Reader, stdout, stderr io.Writ
 			c.PersistentPreRunE = func(cmd *cobra.Command, args []string) error {
 				return rejectRootPersistentFlags(cmd, name, true)
 			}
-		case "status", "identity-keygen", "server-keygen", "keygen":
+		case "status", "identity-keygen", "server-keygen", "keygen", "preflight", "export":
 			name := c.Name()
 			c.PersistentPreRunE = func(cmd *cobra.Command, args []string) error {
 				return rejectRootPersistentFlags(cmd, name, false)
@@ -265,12 +270,15 @@ var rootPersistentFlagConf = map[string]string{
 // rejectRootPersistentFlags refuses a command that was handed a root persistent
 // flag it silently ignores. The error names each offending flag and, for the
 // conf-driven commands (up/down), the conf key that replaces it. For status and
-// the keygens the flags have no conf equivalent and are simply not used.
-// Mutation: remove the gate wiring above and this never fires.
+// the keygens the flags have no conf equivalent and are simply not used. A flag
+// the command defines itself is not silently ignored — it is the command's own
+// input (export's --seed-file is its seed file, not the root tunnel seed flag)
+// — so only a handed flag with no local definition is refused. Mutation: remove
+// the gate wiring above and this never fires.
 func rejectRootPersistentFlags(cmd *cobra.Command, name string, confDriven bool) error {
 	var set []string
 	for _, flag := range rootPersistentFlagNames {
-		if cmd.Flags().Changed(flag) {
+		if cmd.Flags().Changed(flag) && cmd.LocalFlags().Lookup(flag) == nil {
 			set = append(set, flag)
 		}
 	}

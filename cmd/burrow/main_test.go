@@ -1492,6 +1492,25 @@ func TestCobraHelp(t *testing.T) {
 	}
 }
 
+// TestRootUsageNamesPreflightAndExport pins the dispatch half of the two
+// key-ring commands: the usage line an operator sees on a bare invocation
+// names them beside the existing commands, and the bare invocation exits
+// nonzero. Mutation: drop either name from the usage line and this goes red.
+func TestRootUsageNamesPreflightAndExport(t *testing.T) {
+	err := run([]string{}, strings.NewReader(""), io.Discard, io.Discard)
+	if err == nil {
+		t.Fatal("bare burrow invocation: want usage error, got nil")
+	}
+	if exitCode(err) != 1 {
+		t.Errorf("exitCode = %d, want 1", exitCode(err))
+	}
+	for _, want := range []string{"preflight", "export"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("usage line missing %q: %s", want, err.Error())
+		}
+	}
+}
+
 // TestCobraExistingFlags checks that the serve and dial flags still validate
 // the way they did before the Cobra restructure.
 func TestCobraExistingFlags(t *testing.T) {
