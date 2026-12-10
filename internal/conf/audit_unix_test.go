@@ -292,6 +292,6 @@ func TestTrustAnchorAuditModeTable(t *testing.T) {
 	}
 }
 
-// TestConfGovernanceWritabilityMatrix pins (AC-AD7): a root-owned loose conf
+// TestConfGovernanceWritabilityMatrix pins a root-owned loose conf
 // refuses at the audit (root axis) with the verbatim refusal text, regardless
 // of hooks; a non-root caller is a no-op; a tight conf does not refuse.

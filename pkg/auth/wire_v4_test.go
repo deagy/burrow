@@ -1,4 +1,4 @@
-// Tests for the inert v4 wire codec (Phase AG-prepare track AGP3).
+// Tests for the inert v4 wire codec.
 //
 // Every layout, length, and literal here comes from
 // PRDs/pq-wire-contract-2026-12-09.md — §1 (suite flags), §2 (K = 2624,
@@ -34,8 +34,8 @@ import (
 const (
 	v4Suite01PinnedTotal    = 12555 // §6: suite 0x01 pinned  = 12555+n
 	v4Suite01PresentedTotal = 17803 // §6: suite 0x01 presented = 17803+n
-	v4Suite02PinnedTotal    = 12619 // §6: suite 0x02 pinned  = 12619+n (Phase AH)
-	v4Suite02PresentedTotal = 17867 // §6: suite 0x02 presented = 17867+n (Phase AH)
+	v4Suite02PinnedTotal    = 12619 // §6: suite 0x02 pinned  = 12619+n (0x02 only)
+	v4Suite02PresentedTotal = 17867 // §6: suite 0x02 presented = 17867+n (0x02 only)
 
 	// v4Suite02Delta is why 0x02 costs exactly 64 more bytes than 0x01:
 	// X = 32 (xPub field) appears in flight 2 AND flight 3, so 2×32 = 64.
@@ -359,7 +359,7 @@ func TestV4FlightGoldens(t *testing.T) {
 }
 
 // TestV4GoldenFileSet fails if any expected golden file is missing —
-// the deletion guard required by AC-AGP3.
+// the deletion guard this phase requires.
 func TestV4GoldenFileSet(t *testing.T) {
 	for _, file := range v4GoldenFiles {
 		if _, err := os.Stat(filepath.Join(v4GoldenDir, file)); err != nil {
@@ -627,7 +627,7 @@ func mustV4Encode(t *testing.T, encode func() ([]byte, error)) []byte {
 // encoded suite-0x01 session equals the contract literals (asserted as
 // constants in this test source) plus n. The suite-0x02 literals are
 // pinned with the +64 = 2×X arithmetic cross-check; suite 0x02 itself is
-// Phase AH, so the codec refuses it by name.
+// a later phase, so the codec refuses it by name.
 func TestV4HandshakeByteTotals(t *testing.T) {
 	kemPub := v4Fill(0x10, kemPublicKeySize)
 	kemCT := v4Fill(0x30, kemCiphertextSize)
@@ -674,7 +674,7 @@ func TestV4HandshakeByteTotals(t *testing.T) {
 		}
 	})
 	t.Run("suite 0x02 literals pinned with +64 arithmetic", func(t *testing.T) {
-		// Contract §6 pins suite 0x02 (hybrid, Phase AH) totals. The codec
+		// Contract §6 pins suite 0x02 (hybrid) totals. The codec
 		// does not encode 0x02 yet, so these literals are asserted as
 		// contract constants against the 0x01 totals: 0x02 = 0x01 + 64,
 		// where 64 = 2×X (X = 32 xPub field in flights 2 and 3).

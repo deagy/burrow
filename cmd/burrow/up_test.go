@@ -5387,7 +5387,7 @@ func TestUpClientCleanEndWithPhysicalPinGone(t *testing.T) {
 	}
 }
 
-// TestDownRouteGuardSymmetry pins the AC-AD17 down-route finality rule:
+// TestDownRouteGuardSymmetry pins the down-route finality rule:
 // `up`'s guard install (the per-endpoint /32|/128 the route guard emits ahead
 // of the first route that carries the endpoint) and `down`'s cleanup (the
 // per-endpoint pin deletes) must agree per address family — a guard-false

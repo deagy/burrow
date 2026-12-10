@@ -1052,7 +1052,7 @@ func readBounded(t *testing.T, r io.Reader, d time.Duration, what string, buf []
 	}
 }
 
-// TestStdioRelayWriteErrorAdvancesConsumedBytes pins AC-AD8 (H6): a write that
+// TestStdioRelayWriteErrorAdvancesConsumedBytes pins a write that
 // fails after consuming bytes must not re-deliver them. 64 KiB queued as one
 // chunk, consumer reads 32 KiB, Detach closes the pipe mid-write, and the
 // re-attached session must receive ONLY the undelivered tail.

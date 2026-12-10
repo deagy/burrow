@@ -34,7 +34,7 @@ func setV6(b []byte, a netip.Addr) {
 	copy(b[8:24], oct[:])
 }
 
-// TestNetinfoAddressValidationMatrix pins (AC-AD13): the client-side netinfo
+// TestNetinfoAddressValidationMatrix pins the client-side netinfo
 // decoder refuses loopback/link-local/multicast/unspecified addresses for
 // both families and IPv4-mapped forms, while keeping the benign and
 // gateway-IP-as-address cases decodable — the pushed prefix is a hint, not

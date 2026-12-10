@@ -1,4 +1,4 @@
-// v4 wire codec — Phase AG-prepare track AGP3.
+// v4 wire codec for handshake version 0x04.
 //
 // This file implements the byte layouts of the v4 handshake as defined in
 // PRDs/pq-wire-contract-2026-12-09.md (§1 suites, §2 key material sizes,
@@ -40,9 +40,9 @@ const (
 	//     server's identity bundle in step 2; the server echo may clear it
 	//     when it refuses omission, and a clear bit means the bundle was
 	//     presented (or the client holds no pin).
-	//   bit4 0x10 rekey chaining demand — suite 0x02 only, Phase AH; refused
-	//     by name against suite 0x01.
-	//   bit6 0x40 QKD demand — Phase AJ; refused by name, not implemented.
+	//   bit4 0x10 rekey chaining demand — suite 0x02 only, refused by name
+	//     against suite 0x01 because hybrid suites arrive in a later phase.
+	//   bit6 0x40 QKD demand — refused by name, not yet implemented.
 	//   bit5 0x20 reserved, MUST be zero; a hello carrying it is refused.
 	suiteFlagPresentationRequest = 0x80
 	suiteFlagChainingRequest     = 0x10
