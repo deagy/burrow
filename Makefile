@@ -137,17 +137,24 @@ fips:
 
 # fips-artifact asserts the shipped binary rather than the test process: it
 # builds the CLI with the module pin, then reads the build settings the
-# toolchain recorded inside the artifact. A plain go build records none of the
-# three, so running the same checks against an unpinned build fails -- that is
-# the negative control that makes this step evidence rather than ceremony.
+# toolchain recorded inside the artifact. The toolchain records the module with
+# its hash appended (v1.26.0-<hash>), so the check anchors the field on the
+# pinned version optionally followed by a hex hash: a plain substring match
+# would also accept a value that continues past the hash, and an auditor
+# comparing the artifact against the quoted setting should see the form the
+# toolchain really writes. A plain go build records none of the three, so
+# running the same checks against an unpinned build fails -- that is the
+# negative control that makes this step evidence rather than ceremony.
 fips-artifact:
 	@tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
 	GOFIPS140=$(FIPS_MODULE) go build -trimpath -o "$$tmp/burrow-fips" ./cmd/burrow; \
 	out=$$(go version -m "$$tmp/burrow-fips"); \
-	for want in "GOFIPS140=$(FIPS_MODULE)" "-tags=$(FIPS_TAG)" "DefaultGODEBUG=fips140=on"; do \
+	module_re=$$(printf '%s\n' '$(FIPS_MODULE)' | sed 's/[.]/\\./g'); \
+	printf '%s\n' "$$out" | grep -qE "GOFIPS140=$$module_re(-[0-9a-f]+)?$$" || { echo "fips-artifact: artifact does not record GOFIPS140=$(FIPS_MODULE), optionally with its module hash appended; recorded settings:"; printf '%s\n' "$$out" | grep -e GOFIPS140 -e tags -e GODEBUG; exit 1; }; \
+	for want in "-tags=$(FIPS_TAG)" "DefaultGODEBUG=fips140=on"; do \
 		printf '%s\n' "$$out" | grep -qF -- "$$want" || { echo "fips-artifact: artifact does not record '$$want'; recorded settings:"; printf '%s\n' "$$out" | grep -e GOFIPS140 -e tags -e GODEBUG; exit 1; }; \
 	done; \
-	echo "fips-artifact: artifact records the pinned module $(FIPS_MODULE)"; \
+	echo "fips-artifact: artifact records the pinned module $(FIPS_MODULE) (the toolchain appends the module hash)"; \
 	printf '%s\n' "$$out" | grep -e GOFIPS140 -e tags -e GODEBUG
 
 fuzz:
