@@ -130,7 +130,7 @@ jobs:
           # legitimately exit non-zero (no matches / nothing left after the
           # allowlist), and under pipefail that must not abort the step — the
           # -n check below is the verdict, not the pipeline's exit status.
-          out="$(grep -rEn "\\b(SPEC-[A-Z]+|AC-[A-Z][A-Z0-9]*(-[A-Z0-9]+)?|AC-[A-Z][A-Z0-9]*(-[A-Z0-9]+)*[a-z]|Phase [A-Z][A-Za-z0-9]*(-[A-Z0-9]+)?|[A-Z]{2}-[A-Z][0-9]+|PQR-[0-9]+|R[0-9]+-[0-9]+|R[0-9]+\\b|L[0-9]+-[0-9]+|L-[a-z]+-[0-9]+|D-[A-Z]+[0-9]+|D[0-9]+\\b)\\b|aa[A-Z][a-z]" \
+          out="$(grep -rEn "\\b(SPEC-[A-Z]+|AC-[A-Z][A-Z0-9]*(-[A-Z0-9]+)?|AC-[A-Z][A-Z0-9]*(-[A-Z0-9]+)*[a-z]|Phase [A-Z][A-Za-z0-9]*(-[A-Za-z0-9]+)?|[A-Z]{2}-[A-Z][0-9]+|PQR-[0-9]+|R[0-9]+-[0-9]+|R[0-9]+\\b|L[0-9]+-[0-9]+|L-[a-z]+-[0-9]+|D-[A-Z]+[0-9]+|D[0-9]+\\b)\\b|aa[A-Z][a-z]" \
             --include='*.go' --include='Makefile' --include='*.yml' . \
             | grep -vE "(SHA-256|SHA-384|ML-KEM-1024|X\.509|TLS 1\.2|P-256|RFC 3339|IPv4|IPv6|C2S|S2C|MTU 65535|TUNSETIFF|TUNGETIFF)")" || true
           if [ -n "$out" ]; then
