@@ -1904,6 +1904,23 @@ func waitFor(t *testing.T, timeout time.Duration, what string, cond func() bool)
 	t.Fatalf("timed out after %s waiting for %s", timeout, what)
 }
 
+// waitForLog is waitFor for a condition that reads a session's captured log. It
+// differs in one deliberate way: the timeout reports the log it gave up on. A
+// lifecycle or reconnect row that never lands is an ordering question, and the
+// rows that did land are the answer, so a failure that names only the missing
+// row sends the next reader back to a soak.
+func waitForLog(t *testing.T, timeout time.Duration, what string, log fmt.Stringer, cond func(string) bool) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if cond(log.String()) {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("timed out after %s waiting for %s; log:\n%s", timeout, what, log.String())
+}
+
 // connectNeverLanded reports the errors a dial gets back when its connect
 // never reached a live session — the only outcomes a one-shot `serve` retry
 // may safely re-attempt, because none of them consumed the session:
