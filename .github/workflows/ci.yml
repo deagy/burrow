@@ -230,6 +230,10 @@ jobs:
             pkg/auth/testdata/goldens/01-presented-c2s-3.hex \
             pkg/auth/testdata/goldens/01-presented-s2c-2.hex \
             pkg/auth/testdata/goldens/01-presented-s2c-4.hex \
+            pkg/auth/testdata/kat/mldsa87-deterministic.sig.hex \
+            pkg/auth/kat_ed25519_test.go pkg/auth/kat_identity_split_test.go \
+            pkg/auth/kat_mldsa_test.go pkg/auth/kat_session_seed_test.go \
+            pkg/auth/kat_v3_transcript_test.go \
             pkg/etsi/etsi.go pkg/etsi/etsi_test.go \
             pkg/expand/expand.go pkg/expand/fuzz_expand_test.go \
             pkg/expand/inventory_test.go \
