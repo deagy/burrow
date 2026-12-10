@@ -1,0 +1,1 @@
+burrow: key ring <path>: <size> bytes, cap 1048576 bytes

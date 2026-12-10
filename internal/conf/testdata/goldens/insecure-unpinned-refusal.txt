@@ -1,0 +1,1 @@
+conf: <path>: [Server].ServerKey is required; set [Server] InsecureUnpinned = true to admit a dial without a pin
