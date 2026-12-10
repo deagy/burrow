@@ -1976,6 +1976,13 @@ func TestRetireSettlesBacklogOffAdmissionLock(t *testing.T) {
 	pw.release <- struct{}{}
 	_ = cliB.Close()
 	b.Wait()
+	// Wait joins the pump group only. The terminal write's disposition is
+	// counted inside that pump and can still be in flight when this read runs,
+	// so gate on the total reaching 4 before asserting its exact value.
+	poll(t, func() bool {
+		st := b.Stats()
+		return st.Sent+st.Dropped >= 4
+	})
 	if st := b.Stats(); st.Sent+st.Dropped != 4 {
 		t.Fatalf("sent=%d dropped=%d, want 4 dispositions for the 4 pushes issued", st.Sent, st.Dropped)
 	}
