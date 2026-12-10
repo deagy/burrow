@@ -16,6 +16,7 @@
 #                 go test -fuzz=FuzzHybridSeed -fuzztime=10s ./pkg/seedlayer
 #                 go test -fuzz=FuzzNetinfoRecord -fuzztime=10s ./internal/runner
 #                 go test -fuzz=FuzzKeyRing -fuzztime=10s ./pkg/auth
+#                 go test -fuzz=FuzzWireV4 -fuzztime=10s ./pkg/auth
 #                 go test -fuzz=FuzzETSIKeyResponse -fuzztime=10s ./pkg/etsi
 #                 Every target seeds from its committed corpus under
 #                 testdata/fuzz/<Target>/, so runs deepen the
