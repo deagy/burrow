@@ -6,9 +6,9 @@ import (
 	"crypto/ed25519"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/netip"
-	"os"
 	"sort"
 	"strings"
 )
@@ -78,11 +78,13 @@ func NewKeyRing(entries []Entry) (*KeyRing, error) {
 	return &KeyRing{byID: byID, ids: ids, tunIPByID: tunIPByID, tun6ByID: tun6ByID}, nil
 }
 
-// LoadKeyRing reads and validates the clients.json key ring at path. It is a
-// thin wrapper over ParseKeyRing so a caller that already holds the bytes can
-// validate exactly those bytes (the daemon's startup and reload hash the file
-// once and parse the same buffer, so the reported sha256 can never describe
-// bytes other than the ring it validated).
+// LoadKeyRing reads and validates the clients.json key ring at path. The read
+// is bounded: a ring at or over MaxKeyRingBytes is refused by name (path, byte
+// count, cap) before any parser sees bytes, and an oversize file is never
+// truncated into a parse. It is a thin wrapper over ParseKeyRing so a caller
+// that already holds the bytes can validate exactly those bytes (the daemon's
+// startup and reload hash the file once and parse the same buffer, so the
+// reported sha256 can never describe bytes other than the ring it validated).
 //
 // Expected format:
 //
@@ -95,8 +97,14 @@ func NewKeyRing(entries []Entry) (*KeyRing, error) {
 // link-local, or multicast), and its own uniqueness check: an IPv4 and an IPv6
 // address never collide with each other.
 func LoadKeyRing(path string) (*KeyRing, error) {
-	data, err := os.ReadFile(path)
+	data, err := ReadKeyRingBounded(path)
 	if err != nil {
+		var oversize *ErrKeyRingOversize
+		if errors.As(err, &oversize) {
+			// The bounded read's refusal already names path, byte count and
+			// cap; wrapping it would bury the figures behind the read wording.
+			return nil, err
+		}
 		return nil, fmt.Errorf("auth: read key ring: %w", err)
 	}
 	return ParseKeyRing(data)
@@ -108,6 +116,11 @@ func LoadKeyRing(path string) (*KeyRing, error) {
 // byte-slice entry point the daemon uses so the bytes it hashes are the bytes it
 // validates.
 //
+// A document whose entries carry the v2 ring schema's "alg" key is refused by
+// name before the strict walker runs: this build admits v1 rings only, and the
+// v2 schema is parsed (ParseKeyRingV2) but not loaded until the ring schema
+// admission step (D-PQ10).
+//
 // Parsing is strict: an unknown field is refused, and a repeated key
 // or a key that differs from a known one only in case is refused, so what a
 // reviewer or grep reads in the file is exactly what the daemon authenticates.
@@ -115,6 +128,9 @@ func LoadKeyRing(path string) (*KeyRing, error) {
 // ("Public_Key", "ID", a second "clients" array) silently win, so the appended
 // attacker key authenticated while the listed one was reviewed.
 func ParseKeyRing(data []byte) (*KeyRing, error) {
+	if ClassifyKeyRing(data) == RingShapeV2 {
+		return nil, fmt.Errorf("auth: parse key ring: v2 ring schema document; this build admits v1 rings only")
+	}
 	if err := checkRingKeys(data); err != nil {
 		return nil, fmt.Errorf("auth: parse key ring: %v", err)
 	}
@@ -410,4 +426,320 @@ func (k *KeyRing) IDs() []string {
 	}
 	out := append([]string(nil), k.ids...)
 	return out
+}
+
+// RingShape is the shape classifier's verdict on a key-ring document.
+type RingShape int
+
+const (
+	// RingShapeMalformed is a document that is not a ring document at all:
+	// unreadable JSON, a non-object top level, keys the ring format does not
+	// name, or entries that are not objects.
+	RingShapeMalformed RingShape = iota
+	// RingShapeV1 is the schema this build loads today: entries carrying id,
+	// public_key, and optionally tun_ip/tun6_ip, with no "alg" key.
+	RingShapeV1
+	// RingShapeV2 is the schema defined for the next admission step: entries
+	// that carry the "alg" key naming the identity suite. Recognized but not
+	// loaded by this build (ParseKeyRingV2 parses it; ParseKeyRing refuses it
+	// by name until the ring schema admission step).
+	RingShapeV2
+)
+
+// String names the shape for logs and reports: "malformed", "v1", or "v2".
+func (s RingShape) String() string {
+	switch s {
+	case RingShapeMalformed:
+		return "malformed"
+	case RingShapeV1:
+		return "v1"
+	case RingShapeV2:
+		return "v2"
+	}
+	return fmt.Sprintf("RingShape(%d)", int(s))
+}
+
+// ClassifyKeyRing reports the shape of a key-ring document without refusing
+// it: v1 documents classify positively, v2 documents (entries carrying the
+// "alg" key) classify positively, and everything else — garbage, truncated
+// text that never established a ring structure — classifies malformed. The
+// classifier never panics and never refuses; loadability is the parser's
+// concern, not this one's.
+//
+// Shape is decided by field presence and absence, the way the ring schema
+// defines it: a top-level null or an empty object decodes to the empty ring
+// today and classifies v1; a "clients" array whose entries carry "alg" is v2
+// even if the document is truncated after the "alg" key was seen (a
+// recognizable v2 header, not malformed); an entry-level key the schema does
+// not name does not change the shape — it is a load refusal, not a shape
+// verdict.
+func ClassifyKeyRing(data []byte) RingShape {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	tok, err := dec.Token()
+	if err != nil {
+		return RingShapeMalformed
+	}
+	delim, isDelim := tok.(json.Delim)
+	if !isDelim {
+		if tok == nil {
+			// A top-level null decodes to the empty ring today.
+			return RingShapeV1
+		}
+		return RingShapeMalformed
+	}
+	if delim != '{' {
+		return RingShapeMalformed
+	}
+	sawClients := false
+	sawV2 := false
+	for dec.More() {
+		keyTok, err := dec.Token()
+		if err != nil {
+			return shapeAfterTruncation(sawV2)
+		}
+		key, _ := keyTok.(string)
+		if key != "clients" {
+			return RingShapeMalformed
+		}
+		sawClients = true
+		valTok, err := dec.Token()
+		if err != nil {
+			return shapeAfterTruncation(sawV2)
+		}
+		valDelim, isValDelim := valTok.(json.Delim)
+		if !isValDelim {
+			if valTok == nil {
+				// "clients": null decodes to the empty ring today.
+				return RingShapeV1
+			}
+			return RingShapeMalformed
+		}
+		if valDelim != '[' {
+			return RingShapeMalformed
+		}
+		for dec.More() {
+			elemTok, err := dec.Token()
+			if err != nil {
+				return shapeAfterTruncation(sawV2)
+			}
+			elemDelim, isElemDelim := elemTok.(json.Delim)
+			if !isElemDelim {
+				return RingShapeMalformed
+			}
+			if elemDelim != '{' {
+				return RingShapeMalformed
+			}
+			for dec.More() {
+				entryKeyTok, err := dec.Token()
+				if err != nil {
+					return shapeAfterTruncation(sawV2)
+				}
+				entryKey, _ := entryKeyTok.(string)
+				if entryKey == "alg" {
+					sawV2 = true
+				}
+				if err := skipRingValue(dec); err != nil {
+					return shapeAfterTruncation(sawV2)
+				}
+			}
+			if _, err := dec.Token(); err != nil {
+				return shapeAfterTruncation(sawV2)
+			}
+		}
+		if _, err := dec.Token(); err != nil {
+			return shapeAfterTruncation(sawV2)
+		}
+	}
+	if _, err := dec.Token(); err != nil {
+		return shapeAfterTruncation(sawV2)
+	}
+	if !sawClients {
+		// An empty object decodes to the empty ring today.
+		return RingShapeV1
+	}
+	if sawV2 {
+		return RingShapeV2
+	}
+	return RingShapeV1
+}
+
+// shapeAfterTruncation resolves a walk that died mid-document: a v2 header
+// whose "alg" key was already seen stays v2 (recognizable, truncated), one
+// that never saw it is malformed.
+func shapeAfterTruncation(sawV2 bool) RingShape {
+	if sawV2 {
+		return RingShapeV2
+	}
+	return RingShapeMalformed
+}
+
+// ringV2Suite is the only algorithm a v2 ring entry may name in this build.
+const ringV2Suite = "ml-dsa-87+ed25519"
+
+var (
+	ringV2ClientSchema = &ringObjectSchema{fields: map[string]ringValueSchema{
+		"id":         {},
+		"alg":        {},
+		"public_key": {},
+		"tun_ip":     {},
+		"tun6_ip":    {},
+	}}
+	ringV2TopSchema = &ringObjectSchema{fields: map[string]ringValueSchema{
+		"clients": {list: ringV2ClientSchema},
+	}}
+)
+
+// ringV2Entry is one client identity in a v2 ring: the suite name, the decoded
+// public bundle, and the optional TUN addresses.
+type ringV2Entry struct {
+	alg    string
+	bundle []byte
+	tunIP  netip.Addr
+	tun6IP netip.Addr
+}
+
+// KeyRingV2 holds validated v2 ring entries. Its fields are unexported. It is
+// parsed but not loaded by this build: the daemon's load path still admits v1
+// rings only until the ring schema admission step (D-PQ10).
+type KeyRingV2 struct {
+	byID      map[string]ringV2Entry
+	ids       []string
+	tunIPByID map[string]netip.Addr
+	tun6ByID  map[string]netip.Addr
+}
+
+// ParseKeyRingV2 validates a v2 ring document held in data. It applies the
+// same strictness as ParseKeyRing — unknown fields refused, repeated keys and
+// case variants refused, trailing bytes refused, TUN addresses canonical and
+// deliverable, IDs unique — plus the v2 schema's own rules: every entry must
+// name "alg", and this build admits only "ml-dsa-87+ed25519"; every public key
+// must be the 2,624-byte bundle in hex.
+func ParseKeyRingV2(data []byte) (*KeyRingV2, error) {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	if err := walkRingValue(dec, ringValueSchema{obj: ringV2TopSchema}); err != nil {
+		return nil, fmt.Errorf("auth: parse key ring v2: %v", err)
+	}
+	var file struct {
+		Clients []struct {
+			ID        string `json:"id"`
+			Alg       string `json:"alg"`
+			PublicKey string `json:"public_key"`
+			TunIP     string `json:"tun_ip,omitempty"`
+			Tun6IP    string `json:"tun6_ip,omitempty"`
+		} `json:"clients"`
+	}
+	dec = json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&file); err != nil {
+		return nil, fmt.Errorf("auth: parse key ring v2: %w", err)
+	}
+	if off := dec.InputOffset(); off < int64(len(data)) {
+		if rest := bytes.TrimLeft(data[off:], " \t\r\n"); len(rest) > 0 {
+			return nil, fmt.Errorf("auth: parse key ring v2: invalid character %q after top-level value", rest[0])
+		}
+	}
+
+	byID := make(map[string]ringV2Entry, len(file.Clients))
+	ids := make([]string, 0, len(file.Clients))
+	tunIPByID := make(map[string]netip.Addr, len(file.Clients))
+	tun6ByID := make(map[string]netip.Addr, len(file.Clients))
+	seenIP := make(map[string]string, len(file.Clients))
+	seen6 := make(map[string]string, len(file.Clients))
+	for _, c := range file.Clients {
+		if !validClientID(c.ID) {
+			return nil, fmt.Errorf("auth: v2 key ring ID %q must be 1..64 bytes", c.ID)
+		}
+		if c.Alg == "" {
+			return nil, fmt.Errorf("auth: v2 key ring entry %q: missing required \"alg\"; this build admits only %q", c.ID, ringV2Suite)
+		}
+		if c.Alg != ringV2Suite {
+			return nil, fmt.Errorf("auth: v2 key ring entry %q: unknown algorithm %q; this build admits only %q", c.ID, c.Alg, ringV2Suite)
+		}
+		raw, err := hex.DecodeString(c.PublicKey)
+		if err != nil {
+			return nil, fmt.Errorf("auth: v2 decode public key for %q: %w", c.ID, err)
+		}
+		if len(raw) != bundleSize {
+			return nil, fmt.Errorf("auth: v2 public key for %q is %d bytes, want %d", c.ID, len(raw), bundleSize)
+		}
+		var tunIP netip.Addr
+		if c.TunIP != "" {
+			tunIP, err = parseTunIP(c.TunIP)
+			if err != nil {
+				return nil, fmt.Errorf("auth: v2 key ring %q: %w", c.ID, err)
+			}
+		}
+		var tun6IP netip.Addr
+		if c.Tun6IP != "" {
+			tun6IP, err = parseTun6IP(c.Tun6IP)
+			if err != nil {
+				return nil, fmt.Errorf("auth: v2 key ring %q: %w", c.ID, err)
+			}
+		}
+		if _, exists := byID[c.ID]; exists {
+			return nil, fmt.Errorf("auth: v2 duplicate key ring ID %q", c.ID)
+		}
+		if tunIP.IsValid() {
+			key := tunIP.String()
+			if other, ok := seenIP[key]; ok {
+				return nil, fmt.Errorf("auth: v2 duplicate key ring tun_ip %s (%q and %q)", tunIP, other, c.ID)
+			}
+			seenIP[key] = c.ID
+			tunIPByID[c.ID] = tunIP
+		}
+		if tun6IP.IsValid() {
+			key := tun6IP.String()
+			if other, ok := seen6[key]; ok {
+				return nil, fmt.Errorf("auth: v2 duplicate key ring tun6_ip %s (%q and %q)", tun6IP, other, c.ID)
+			}
+			seen6[key] = c.ID
+			tun6ByID[c.ID] = tun6IP
+		}
+		byID[c.ID] = ringV2Entry{alg: c.Alg, bundle: append([]byte(nil), raw...), tunIP: tunIP, tun6IP: tun6IP}
+		ids = append(ids, c.ID)
+	}
+	sort.Strings(ids)
+	return &KeyRingV2{byID: byID, ids: ids, tunIPByID: tunIPByID, tun6ByID: tun6ByID}, nil
+}
+
+// IDs returns the client IDs in sorted order.
+func (k *KeyRingV2) IDs() []string {
+	if k == nil {
+		return nil
+	}
+	out := append([]string(nil), k.ids...)
+	return out
+}
+
+// Bundle returns a copy of the pinned public bundle for id.
+func (k *KeyRingV2) Bundle(id string) ([]byte, bool) {
+	if k == nil {
+		return nil, false
+	}
+	e, ok := k.byID[id]
+	if !ok {
+		return nil, false
+	}
+	return append([]byte(nil), e.bundle...), true
+}
+
+// TunIP returns the assigned TUN IPv4 for id. The bool reports whether the
+// entry carried a tun_ip.
+func (k *KeyRingV2) TunIP(id string) (netip.Addr, bool) {
+	if k == nil {
+		return netip.Addr{}, false
+	}
+	ip, ok := k.tunIPByID[id]
+	return ip, ok
+}
+
+// Tun6IP returns the assigned TUN IPv6 for id. The bool reports whether the
+// entry carried a tun6_ip.
+func (k *KeyRingV2) Tun6IP(id string) (netip.Addr, bool) {
+	if k == nil {
+		return netip.Addr{}, false
+	}
+	ip, ok := k.tun6ByID[id]
+	return ip, ok
 }

@@ -18,6 +18,7 @@ package runner
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/signal"
@@ -111,17 +112,22 @@ func (r *DaemonRunner) ReloadKeyRing() {
 	// exist); the key ring may not. A reload of a vanished ring fails with
 	// the same wrapped read error auth.LoadKeyRing gives, so the pinned
 	// failure line keeps naming open/no-such-file instead of parsing empty
-	// bytes as JSON.
+	// bytes as JSON. The bounded read runs here too: an oversize ring the
+	// audit skipped is refused by name — path, byte count, cap — and the
+	// refusal passes through unwrapped so the failure line names all three.
 	data, ok := audited[path]
 	if !ok {
-		_, err := os.ReadFile(path)
+		_, err := auth.ReadKeyRingBounded(path)
 		if err == nil {
 			err = os.ErrNotExist
 		}
-		// Wrapped exactly as auth.LoadKeyRing (and the retired
-		// loadKeyRingHashed) wrap their read, so a vanished ring names the
-		// same open/no-such-file text on reload as everywhere else.
-		err = fmt.Errorf("auth: read key ring: %w", err)
+		var oversize *auth.ErrKeyRingOversize
+		if !errors.As(err, &oversize) {
+			// Wrapped exactly as auth.LoadKeyRing (and the retired
+			// loadKeyRingHashed) wrap their read, so a vanished ring names the
+			// same open/no-such-file text on reload as everywhere else.
+			err = fmt.Errorf("auth: read key ring: %w", err)
+		}
 		r.Logf("daemon keyring reload failed path=%s: %v\n", path, err)
 		return
 	}

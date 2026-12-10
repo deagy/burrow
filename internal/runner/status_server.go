@@ -252,15 +252,23 @@ func (r *DaemonRunner) BuildStatusSnapshot(meta StatusMeta) StatusSnapshot {
 // LoadKeyRingHashed loads the client key ring at path and reports the sha256
 // hex of the raw bytes it loaded, so the status document and the startup Log can
 // name the exact bytes the daemon is running. This is
-// a SINGLE read: the bytes are read once, hashed, and the SAME buffer is parsed
-// through auth.ParseKeyRing, so the reported hash can never describe bytes other
-// than the ring the daemon validated (a concurrent editor between a read-for-
-// parse and a read-for-hash used to make that possible). The read failure is
+// a SINGLE read: the bytes are read once under the byte cap, hashed, and the
+// SAME buffer is parsed through auth.ParseKeyRing, so the reported hash can
+// never describe bytes other than the ring the daemon validated (a concurrent
+// editor between a read-for-parse and a read-for-hash used to make that
+// possible). A ring at or over auth.MaxKeyRingBytes is refused by name — path,
+// byte count, cap — before any parser sees bytes; other read failures are
 // wrapped exactly as auth.LoadKeyRing wraps its own, so a missing or unreadable
 // file reads the same here as on reload.
 func LoadKeyRingHashed(path string) (*auth.KeyRing, string, error) {
-	raw, err := os.ReadFile(path)
+	raw, err := auth.ReadKeyRingBounded(path)
 	if err != nil {
+		var oversize *auth.ErrKeyRingOversize
+		if errors.As(err, &oversize) {
+			// The bounded read's refusal already names path, byte count and
+			// cap; wrapping it would bury the figures behind the read wording.
+			return nil, "", err
+		}
 		return nil, "", fmt.Errorf("auth: read key ring: %w", err)
 	}
 	return LoadKeyRingHashedBytes(path, raw)
@@ -269,8 +277,14 @@ func LoadKeyRingHashed(path string) (*auth.KeyRing, string, error) {
 // LoadKeyRingHashedBytes parses exactly the audited bytes and reports the
 // sha256 hex of those same bytes — the load the daemon consumes after
 // trustAnchorAudit, so the reported hash can never describe bytes other than
-// the ring the daemon validated.
+// the ring the daemon validated. The byte cap is enforced here too, before the
+// parser sees the bytes: the audited bytes arrive from a cap-plus-one read that
+// sizes nothing, so this is where an audited ring at or over the cap is named
+// and refused rather than parsed or truncated.
 func LoadKeyRingHashedBytes(path string, raw []byte) (*auth.KeyRing, string, error) {
+	if err := auth.CheckKeyRingBytes(path, raw); err != nil {
+		return nil, "", err
+	}
 	ring, err := auth.ParseKeyRing(raw)
 	if err != nil {
 		return nil, "", err

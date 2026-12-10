@@ -357,6 +357,7 @@ jobs:
             pkg/auth/testdata/fuzz/FuzzWireV4/serverfinal-truncated.txt \
             pkg/auth/testdata/fuzz/FuzzWireV4/serverfinal-valid-omitted.txt \
             pkg/auth/testdata/fuzz/FuzzWireV4/serverfinal-valid-presented.txt \
+            pkg/auth/load.go pkg/auth/load_test.go pkg/auth/keyring.go \
             pkg/tunnel/portpool_test.go pkg/tunnel/seq_test.go"
 
 
