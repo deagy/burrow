@@ -175,7 +175,7 @@ func (r *DaemonRunner) BuildStatusSnapshot(meta StatusMeta) StatusSnapshot {
 		// Every daemon is an authenticated one now; the field stays in
 		// the document (schema version 1, same field set) as a constant so
 		// consumers keep parsing it.
-		Handshake:     "v2",
+		Handshake:     "v4",
 		Policy:        r.Policy,
 		MaxClients:    meta.MaxClients,
 		Clients:       r.Registry.Count(),

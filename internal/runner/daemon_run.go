@@ -142,7 +142,7 @@ func ServeDaemonAuth(ctx context.Context, addr string, pool []string, policy, ne
 	if err != nil {
 		return err
 	}
-	var serverKeySeed, serverPub []byte
+	var serverKeySeed, serverBundle []byte
 	seedBytes, ok := auditedSeed[serverKeyFile]
 	if !ok {
 		// Same fail-closed rule and same propagation as the ring above: an
@@ -154,11 +154,11 @@ func ServeDaemonAuth(ctx context.Context, addr string, pool []string, policy, ne
 		}
 		return fmt.Errorf("server key file %s: %w", serverKeyFile, cause)
 	}
-	serverKeySeed, serverPub, err = LoadServerKeySeedBytes(serverKeyFile, seedBytes)
+	serverKeySeed, serverBundle, err = LoadServerKeySeedBytes(serverKeyFile, seedBytes)
 	if err != nil {
 		return err
 	}
-	serverKeyFingerprint := auth.IdentityFingerprint(serverPub)
+	serverKeyFingerprint := auth.IdentityFingerprint(serverBundle)
 	_, _ = fmt.Fprintf(stderr, "daemon server-key fingerprint=%s\n", serverKeyFingerprint)
 	packetMode := tf != nil && tf.Name != ""
 	if packetMode {
@@ -189,18 +189,14 @@ func ServeDaemonAuth(ctx context.Context, addr string, pool []string, policy, ne
 		AuthTimeout:   authTimeout,
 		Admission:     NewHandshakeAdmission(maxClients),
 		StdioMulti:    stdioMulti,
-		// The flag path never opens the pre-v3 migration window: the
-		// LegacyV2 switch is conf-only, so it is visible in the conf
-		// document an operator audits. See DaemonRunner.LegacyV2.
-		LegacyV2:     false,
-		EvidenceFile: evidenceFile,
-		Lf:           lf,
-		StatusSocket: statusSocket,
-		StartedAt:    time.Now(),
-		Ctx:          ctx,
-		Stdin:        &lockedReader{r: stdin},
-		Stdout:       &lockedWriter{w: stdout},
-		Log:          &lockedWriter{w: stderr},
+		EvidenceFile:  evidenceFile,
+		Lf:            lf,
+		StatusSocket:  statusSocket,
+		StartedAt:     time.Now(),
+		Ctx:           ctx,
+		Stdin:         &lockedReader{r: stdin},
+		Stdout:        &lockedWriter{w: stdout},
+		Log:           &lockedWriter{w: stderr},
 	}
 
 	// pw records a server TUN plane death. Non-packet modes
@@ -293,10 +289,10 @@ func ServeDaemonAuth(ctx context.Context, addr string, pool []string, policy, ne
 	serve := func() error {
 		banner := func(_ string) {
 			if len(pool) > 0 {
-				r.Logf("daemon serving pool %s [tcp] policy=%s max_clients=%d handshake=v2%s\n",
+				r.Logf("daemon serving pool %s [tcp] policy=%s max_clients=%d handshake=v4%s\n",
 					strings.Join(pool, ","), policy, maxClients, BuildStampSuffix())
 			} else {
-				r.Logf("daemon serving on %s [%s] policy=%s max_clients=%d handshake=v2%s\n",
+				r.Logf("daemon serving on %s [%s] policy=%s max_clients=%d handshake=v4%s\n",
 					addr, netName, policy, maxClients, BuildStampSuffix())
 			}
 		}
@@ -325,8 +321,9 @@ const reasonStdioSingle = "stdio-single-session"
 //
 // What follows is the session's phase ladder: each phase is a named method on
 // this receiver, in the order the phases have always run — admission and
-// reservation (acquireAdmission), the authenticated exchange with its LegacyV2
-// witness (establishAuthSession), the tunnel Conn and its transport bounds
+// reservation (acquireAdmission), the authenticated exchange with its
+// by-name version/suite refusal accounting (establishAuthSession), the tunnel
+// Conn and its transport bounds
 // (newSessionConn), the packet plane's reserve-before-decide open
 // (openPacketSession), registry admission with the evidence record
 // (admitAndRecordSession), activation (activatePacketSession), publishing the
@@ -372,7 +369,7 @@ func (r *DaemonRunner) HandlerAuth(nc net.Conn) error {
 	// window, by design).
 	hw := &helloConn{Conn: nc, window: time.Now().Add(helloWindow), authTimeout: r.AuthTimeout}
 	defer hw.clear()
-	sess, legacyHandshake, err := r.establishAuthSession(hw, ring, id, remote)
+	sess, err := r.establishAuthSession(hw, ring, id, remote)
 	if err != nil {
 		return err
 	}
@@ -415,7 +412,7 @@ func (r *DaemonRunner) HandlerAuth(nc net.Conn) error {
 	// ordinary close path writes the state=evicted line naming the reason.
 	r.RecheckRingAfterRegister(id, sess.ClientID, authKey)
 
-	c, err := r.newSessionConn(nc, sess, id, remote, legacyHandshake)
+	c, err := r.newSessionConn(nc, sess, id, remote)
 	if err != nil {
 		return err
 	}
@@ -523,17 +520,15 @@ func (r *DaemonRunner) acquireAdmission(nc net.Conn) (id, remote string, release
 	return id, remote, releaseHandshake, releaseStdio, true
 }
 
-// establishAuthSession is the authenticated exchange: the ML-KEM server side of
-// the v2 session over the hello-windowed connection, reading the session's
+// establishAuthSession is the authenticated exchange: the ML-KEM server side
+// of the v4 session over the hello-windowed connection, reading the session's
 // key-ring snapshot. A failure is reported and logged here — the hello-deadline
-// refusal when the window expired before a complete hello, the rejected line
-// for every other exchange failure — and the caller retires the same error.
-//
-// The bool it returns reports the LegacyV2 migration witness: an auth session
-// admitted at version 2 can only have come from the LegacyV2 switch, and it
-// must confirm its keys under the matching pre-v3 handshake. The flag is
-// captured before auth.Zeroize runs in newSessionConn.
-func (r *DaemonRunner) establishAuthSession(hw *helloConn, ring *auth.KeyRing, id, remote string) (*auth.Session, bool, error) {
+// refusal when the window expired before a complete hello, one aggregated line
+// per (source, reason) for the by-name version/suite refusals (a stale peer
+// retries on its whole reconnect budget: repetition is the normal case), the
+// rejected line for every other exchange failure — and the caller retires the
+// same error.
+func (r *DaemonRunner) establishAuthSession(hw *helloConn, ring *auth.KeyRing, id, remote string) (*auth.Session, error) {
 	plane := ""
 	if r.PacketSrv != nil {
 		plane = "packet"
@@ -544,7 +539,6 @@ func (r *DaemonRunner) establishAuthSession(hw *helloConn, ring *auth.KeyRing, i
 		Timeout:              0, // the deadlines are the helloConn's concern
 		Plane:                plane,
 		ServerPrivateKeySeed: r.ServerKeySeed,
-		AllowLegacyV2:        r.LegacyV2,
 	})
 	if err != nil {
 		r.untrack(id)
@@ -552,29 +546,36 @@ func (r *DaemonRunner) establishAuthSession(hw *helloConn, ring *auth.KeyRing, i
 			// The hello window expired: a client that sent nothing (or
 			// nothing valid) inside the window. Refused with its reason.
 			r.logRefusal(id, remote, reasonHelloDeadline)
-			return nil, false, err
+			return nil, err
 		}
-		r.Logf("session=%s remote=%s policy=%s state=rejected err=%v\n", id, remote, r.Policy, err)
-		return nil, false, err
+		// The two named pre-key-work refusals (a hello whose version byte
+		// is not v4, a suite this build will not run): aggregate them by
+		// (source bucket, refusal subject) instead of one line per retry —
+		// a stale peer retries on its whole reconnect budget, and repetition
+		// is the normal case. Every other exchange failure keeps its
+		// per-connection rejected line: those carry per-session detail.
+		var versionErr *auth.ErrProtocolVersion
+		var suiteErr *auth.ErrSuiteFIPS
+		switch {
+		case errors.As(err, &versionErr):
+			r.noteVersionedRefusal(remote, fmt.Sprintf("version=%d", versionErr.Version))
+		case errors.As(err, &suiteErr):
+			r.noteVersionedRefusal(remote, fmt.Sprintf("suite=0x%02x", suiteErr.Suite))
+		default:
+			r.Logf("session=%s remote=%s policy=%s state=rejected err=%v\n", id, remote, r.Policy, err)
+		}
+		return nil, err
 	}
-	// Migration witness: only the LegacyV2 switch can admit an auth session
-	// at version 2, and that session must confirm its keys under the same
-	// pre-v3 handshake. One named line per legacy session lets the operator
-	// count the remaining v2 clients and close the switch when it stops
-	// printing. Captured before auth.Zeroize below.
-	legacyHandshake := sess.Version == 2
-	if legacyHandshake {
-		r.Logf("session=%s remote=%s policy=%s handshake=legacy-v2 client=%s\n", id, remote, r.Policy, sess.ClientID)
-	}
-	return sess, legacyHandshake, nil
+	return sess, nil
 }
 
 // newSessionConn is the tunnel transport of an authenticated session: the Conn
-// built from the session seed, the legacy-handshake knob for a witnessed v2
-// session, and the MTU bound the transport's actual overhead imposes. The auth
-// session is zeroized as soon as the seed is in the cipher. A failure closes
-// the transport and logs the rejected line here; the caller retires the error.
-func (r *DaemonRunner) newSessionConn(nc net.Conn, sess *auth.Session, id, remote string, legacyHandshake bool) (*tunnel.Conn, error) {
+// built from the session seed, the v4 hello byte that declares the session kind
+// on the wire, and the MTU bound the transport's actual overhead imposes. The
+// auth session is zeroized as soon as the seed is in the cipher. A failure
+// closes the transport and logs the rejected line here; the caller retires the
+// error.
+func (r *DaemonRunner) newSessionConn(nc net.Conn, sess *auth.Session, id, remote string) (*tunnel.Conn, error) {
 	c, err := tunnel.NewConnWithPolicy(nc, tunnel.NewPolicy(), r.Policy, sess.Seed, false)
 	// Copy the seed into the cipher before zeroizing the auth session.
 	auth.Zeroize(sess)
@@ -583,12 +584,10 @@ func (r *DaemonRunner) newSessionConn(nc net.Conn, sess *auth.Session, id, remot
 		r.Logf("session=%s remote=%s policy=%s state=rejected err=%v\n", id, remote, r.Policy, err)
 		return nil, err
 	}
-	// A version-2 auth session confirms its keys with the matching pre-v3
-	// tunnel handshake; a version-3 session never sees this knob, so the
-	// transport can never downgrade a v3-authenticated session.
-	if legacyHandshake {
-		c.SetLegacyV2Handshake(true)
-	}
+	// Every authenticated daemon session speaks the v4 tunnel hello in both
+	// directions (the data-key derivation is unchanged); the one-shot stdio
+	// pair never traverses this path and keeps its own hello.
+	c.SetHandshakeV4(true)
 
 	maxMTU := tunnel.MaxFrame - c.Overhead()
 	if r.PacketSrv != nil {

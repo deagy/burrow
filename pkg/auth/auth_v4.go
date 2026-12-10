@@ -4,11 +4,10 @@
 // drivers, the signature pair over the contract §4 transcript, the v4 identity
 // derivation under the contract §2 split labels, and the v4 session-seed label.
 //
-// The client half runs only behind the unexported v4Client knob (a same-package
-// test switch modelled on ClientConfig.legacyV2Client); production clients keep
-// speaking v3. The server half accepts version byte 0x04 alongside 0x03 and
-// looks each client up in the v2-schema ring (KeyRingV2), whose entries carry
-// the full 2,624-byte identity bundle.
+// The client half is the only client half: ClientEstablish always drives the
+// v4 flights. The server half admits version byte 0x04 and looks each client
+// up in the v2-schema ring (KeyRingV2), whose entries carry the full
+// 2,624-byte identity bundle.
 //
 // Ordering follows contract §3's normative flight order and the §4 rule that a
 // signature covers only bytes already transmitted: flight 3 is read whole
@@ -43,7 +42,7 @@ import (
 // The v4 domain-separation labels (contract §4/§5). Both signatures cover one
 // identical transcript string under one of the first two tags; the session
 // seed derives under the third, so a shared secret never yields the same seed
-// under v2, v3, and v4 alike.
+// under the v3 and v4 labels alike.
 const (
 	authInfoV4Client = "burrow:auth:v4:client"
 	authInfoV4Server = "burrow:auth:v4:server"
@@ -228,12 +227,15 @@ func v4IdentityBinding(bundle []byte, presented bool) []byte {
 // clientEstablishV4 performs the v4 client half for suite 0x01. The caller
 // (ClientEstablish) has already validated the config and applied the deadline.
 func clientEstablishV4(rw io.ReadWriter, cfg ClientConfig, modeByte byte, mode string) (*Session, error) {
-	pinned := len(cfg.v4ServerBundle) > 0
+	fullPin := len(cfg.v4ServerBundle) > 0
+	elementPin := len(cfg.ServerPublicKey) > 0
 
 	// Step 1: hello. Bit 7 rides the hello exactly when the client holds a
-	// pin and asks for omission (contract §1).
+	// FULL-bundle pin and asks for omission (contract §1). An element pin
+	// never asks for omission: the bundle must travel for the element to be
+	// checked against it.
 	suiteFlags := byte(suiteIDMLKEM1024)
-	if pinned {
+	if fullPin {
 		suiteFlags |= suiteFlagPresentationRequest
 	}
 	flight1, err := encodeV4Hello(v4Hello{SuiteFlags: suiteFlags, ClientID: []byte(cfg.ClientID), Mode: mode})
@@ -271,11 +273,16 @@ func clientEstablishV4(rw io.ReadWriter, cfg ClientConfig, modeByte byte, mode s
 	presented := reply.SuiteFlagsEcho&suiteFlagPresentationRequest == 0
 
 	// The echo may clear bit 7 only when it refused the omission or the
-	// client held no pin. An omitted bundle with no pin leaves nothing to
-	// verify against, so that combination is refused here — before the client
-	// ever spends a signature on it (contract §1).
-	if !presented && !pinned {
+	// client held no pin. An omitted bundle leaves nothing to verify against
+	// for any client that holds a pin — full-bundle or element — and for an
+	// unpinned client there is nothing to bind at all, so both combinations
+	// are refused here, before the client ever spends a signature on them
+	// (contract §1).
+	if !presented && !fullPin && !elementPin {
 		return nil, proofErrorf("auth: v4 server omitted its identity bundle (echo 0x%02x) but this client holds no pin to bind", reply.SuiteFlagsEcho)
+	}
+	if !presented && elementPin {
+		return nil, proofErrorf("auth: v4 server omitted its identity bundle (echo 0x%02x) but this client pinned an Ed25519 element the presentation must be checked against", reply.SuiteFlagsEcho)
 	}
 
 	// The identity the client binds is the presented bundle in presented mode
@@ -283,12 +290,18 @@ func clientEstablishV4(rw io.ReadWriter, cfg ClientConfig, modeByte byte, mode s
 	// bundle, never with the fingerprint — the fingerprint is a label (contract
 	// §2). The presented bundle is the one intake an on-path attacker controls
 	// outright, so it is compared to the pin and then validated as key material
-	// before anything is verified against it.
+	// before anything is verified against it. An element pin checks the
+	// presented bundle's Ed25519 half — the key a pre-v4 fingerprint pin named
+	// — and binds the full presented bundle for verification either way.
 	identityBundle := cfg.v4ServerBundle
 	if presented {
-		if pinned && !bytes.Equal(reply.ServerBundle, cfg.v4ServerBundle) {
+		if fullPin && !bytes.Equal(reply.ServerBundle, cfg.v4ServerBundle) {
 			return nil, proofErrorf("auth: server identity mismatch: pinned %s, presented %s",
 				IdentityFingerprint(cfg.v4ServerBundle), IdentityFingerprint(reply.ServerBundle))
+		}
+		if elementPin && !bytes.Equal(reply.ServerBundle[mlDSAPubKeySize:], cfg.ServerPublicKey) {
+			return nil, proofErrorf("auth: server identity element mismatch: pinned %s, presented %s",
+				IdentityFingerprint(cfg.ServerPublicKey), IdentityFingerprint(reply.ServerBundle[mlDSAPubKeySize:]))
 		}
 		identityBundle = reply.ServerBundle
 	}
@@ -394,7 +407,7 @@ func clientEstablishV4(rw io.ReadWriter, cfg ClientConfig, modeByte byte, mode s
 		ServerKeyFingerprint:      fingerprint(reply.KemPublicKey),
 		Mode:                      mode,
 		ServerIdentityFingerprint: IdentityFingerprint(identityBundle),
-		ServerIdentityVerified:    pinned,
+		ServerIdentityVerified:    fullPin || elementPin,
 		Version:                   4,
 	}, nil
 }
@@ -403,6 +416,19 @@ func clientEstablishV4(rw io.ReadWriter, cfg ClientConfig, modeByte byte, mode s
 // (ServerEstablish) has already validated the config, consumed the version
 // byte, and applied the deadline; rw starts at the hello's second byte.
 func serverEstablishV4(rw io.ReadWriter, cfg ServerConfig, suiteFlags byte) (*Session, error) {
+	// The suite field, not the version byte, is what a suite refusal names.
+	// Validate it before reading the rest of the hello or doing any key work:
+	// a fips140-only build asked for suite 0x02 writes the contract §8
+	// cleartext reason on the stream first — the same emission shape the
+	// version refusal takes — then the caller closes (contract §1, §8).
+	if err := validateV4SuiteFlags(suiteFlags); err != nil {
+		var suiteFIPS *ErrSuiteFIPS
+		if errors.As(err, &suiteFIPS) {
+			_, _ = rw.Write([]byte(suiteFIPS.WireReason()))
+		}
+		return nil, err
+	}
+
 	// Step 1: assemble the hello starting from the suite-flag byte the
 	// version dispatch already consumed, then read the ID length, the ID, and
 	// the mode. The suite field, not the version byte, is what a refusal

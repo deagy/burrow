@@ -30,16 +30,17 @@ import (
 // key, and the SHA-384 fingerprint that must appear in the logs.
 type testServerKey struct {
 	seedPath    string // 32 raw seed bytes, the --server-key-file value
-	pubPath     string // 32 raw public bytes, the --server-key / ServerKey value
+	pubPath     string // 32 raw element bytes, the --server-key / ServerKey value
 	seed        []byte // the raw seed itself, for low-level ServerEstablish sites
-	pub         []byte
-	fingerprint string // hex SHA-384 of pub
+	pub         []byte // the Ed25519 element the pinned client compares against
+	fingerprint string // hex SHA-384 of the presented v4 bundle
 }
 
-// makeTestServerKey mints a fresh 32-byte Ed25519 server identity into dir,
-// writes the seed (0600) and the raw public key (0644), and returns everything
-// the test needs to serve with it or pin it. The fingerprint is the value the
-// daemon and client logs must carry.
+// makeTestServerKey mints a fresh 32-byte Ed25519 server master seed into dir,
+// writes the seed (0600) and the derived v4 identity element (0644) exactly as
+// server-keygen does, and returns everything the test needs to serve with it or
+// pin it. The fingerprint is the SHA-384 of the whole bundle the daemon
+// presents — the value the daemon and client logs must carry.
 func makeTestServerKey(t *testing.T, dir string) testServerKey {
 	t.Helper()
 	if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -49,9 +50,11 @@ func makeTestServerKey(t *testing.T, dir string) testServerKey {
 	if _, err := rand.Read(seed); err != nil {
 		t.Fatalf("generate server seed: %v", err)
 	}
-	privateKey := ed25519.NewKeyFromSeed(seed)
-	pub := make([]byte, ed25519.PublicKeySize)
-	copy(pub, privateKey.Public().(ed25519.PublicKey))
+	bundle, err := auth.ExportClientBundle(seed)
+	if err != nil {
+		t.Fatalf("derive server bundle: %v", err)
+	}
+	pub := append([]byte(nil), bundle[len(bundle)-ed25519.PublicKeySize:]...)
 
 	seedPath := filepath.Join(dir, "server.key")
 	if err := os.WriteFile(seedPath, seed, 0o600); err != nil {
@@ -66,7 +69,7 @@ func makeTestServerKey(t *testing.T, dir string) testServerKey {
 		pubPath:     pubPath,
 		seed:        seed,
 		pub:         pub,
-		fingerprint: auth.IdentityFingerprint(pub),
+		fingerprint: auth.IdentityFingerprint(bundle),
 	}
 }
 
@@ -146,7 +149,7 @@ func TestServerKeyFlagRequiresAuthenticatedSession(t *testing.T) {
 	}
 }
 
-// TestServerIdentityStdioMode drives a full CLI stdio v2 session with a pinned
+// TestServerIdentityStdioMode drives a full CLI stdio session with a pinned
 // client: the daemon logs its server-key fingerprint at startup, the client
 // logs exactly one verified identity line with that fingerprint, and neither
 // log leaks the seed.
@@ -241,10 +244,10 @@ func TestServerIdentityUnpinned(t *testing.T) {
 	}
 }
 
-// attackerV2Server accepts one v2 client and runs auth.ServerEstablish signed
+// attackerServer accepts one client and runs auth.ServerEstablish signed
 // by seed, then holds the session open so a pinned client that rejects the
 // proof fails at ClientEstablish (before the tunnel handshake).
-func attackerV2Server(t *testing.T, ctx context.Context, addr, clientsPath string, seed []byte) {
+func attackerServer(t *testing.T, ctx context.Context, addr, clientsPath string, seed []byte) {
 	t.Helper()
 	keyRing, err := auth.LoadKeyRing(clientsPath)
 	if err != nil {
@@ -267,6 +270,7 @@ func attackerV2Server(t *testing.T, ctx context.Context, addr, clientsPath strin
 			defer func() { _ = nc.Close() }()
 			sess, err := auth.ServerEstablish(ctx, nc, auth.ServerConfig{
 				KeyRing:              keyRing,
+				KeyRingV2:            keyRing.KeyRingV2(),
 				Timeout:              5 * time.Second,
 				ServerPrivateKeySeed: seed,
 			})
@@ -293,7 +297,7 @@ func TestServerIdentityPinnedRejectsAttacker(t *testing.T) {
 	addr := reserveAddr(t, serverIdentityPortBase)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	attackerV2Server(t, ctx, addr, clients, attacker.seed)
+	attackerServer(t, ctx, addr, clients, attacker.seed)
 
 	// The pinned client expects victim.pub, but the attacker signs with its own
 	// key: ClientEstablish must fail with an identity mismatch.
@@ -304,8 +308,8 @@ func TestServerIdentityPinnedRejectsAttacker(t *testing.T) {
 	if err == nil {
 		t.Fatalf("pinned client accepted an attacker proof")
 	}
-	if !strings.Contains(err.Error(), "server identity mismatch") {
-		t.Fatalf("err = %v, want it to name a server identity mismatch", err)
+	if !strings.Contains(err.Error(), "server identity element mismatch") {
+		t.Fatalf("err = %v, want it to name a server identity element mismatch", err)
 	}
 	// A rejected session never establishes, so it logs no identity line.
 	if identityLineRe.MatchString(cstderr.String()) {
@@ -323,7 +327,7 @@ func TestServerIdentityUnpinnedAcceptsAttacker(t *testing.T) {
 	addr := reserveAddr(t, serverIdentityPortBase)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	attackerV2Server(t, ctx, addr, clients, attacker.seed)
+	attackerServer(t, ctx, addr, clients, attacker.seed)
 
 	cstderr := &safeBuffer{}
 	cdone := make(chan error, 1)
@@ -445,9 +449,9 @@ func assertNoSeedLeakBytes(t *testing.T, name string, log, seed []byte) {
 }
 
 // TestLoadServerKeySeedBytesNoDerivedCopy: the loader must return exactly the
-// audited seed bytes (aliased, never a derived copy) and the public key
-// derived from it — the transient 64-byte private key is zeroized in-function
-// and never returned.
+// audited seed bytes (aliased, never a derived copy) and the v4 public bundle
+// derived from the same seed — whose Ed25519 element is what server-keygen
+// writes to the .pub file and what a pinned client compares against.
 func TestLoadServerKeySeedBytesNoDerivedCopy(t *testing.T) {
 	dir := t.TempDir()
 	sk := makeTestServerKey(t, dir)
@@ -455,14 +459,17 @@ func TestLoadServerKeySeedBytesNoDerivedCopy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	seedOut, pub, err := runner.LoadServerKeySeedBytes(sk.seedPath, seedBytes)
+	seedOut, bundle, err := runner.LoadServerKeySeedBytes(sk.seedPath, seedBytes)
 	if err != nil {
 		t.Fatalf("runner.LoadServerKeySeedBytes: %v", err)
 	}
 	if &seedOut[0] != &seedBytes[0] {
 		t.Error("loader returned an unrelated slice instead of the audited seed bytes")
 	}
-	if len(pub) != ed25519.PublicKeySize {
-		t.Errorf("derived pub len = %d, want %d", len(pub), ed25519.PublicKeySize)
+	if len(bundle) != 2592+ed25519.PublicKeySize {
+		t.Errorf("bundle len = %d, want %d", len(bundle), 2592+ed25519.PublicKeySize)
+	}
+	if string(bundle[len(bundle)-ed25519.PublicKeySize:]) != string(sk.pub) {
+		t.Error("bundle element differs from the element server-keygen writes")
 	}
 }

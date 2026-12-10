@@ -2243,7 +2243,7 @@ func TestServeDaemonLogs(t *testing.T) {
 	assertNoSeedLeak(t, "daemon log", stderr.Bytes(), alice.seed)
 }
 
-// --- v2 authenticated CLI ---
+// --- authenticated CLI ---
 
 // testIdentity is the cmd/burrow view of the shared testutil identity fixture
 // (internal/testutil). Its fields mirror testutil.Identity so the suites that
@@ -2290,7 +2290,7 @@ func startAuthDaemonStdin(t *testing.T, ctx context.Context, addr, clientsPath s
 		"serve", "--daemon", "--addr", addr, "--net", "tcp",
 		"--client-key-file", clientsPath,
 	}
-	// v2 serve requires a server key. Callers that pin a specific identity (the
+	// serve requires a server key. Callers that pin a specific identity (the
 	// up flows) pass --server-key-file in args; otherwise mint a throwaway so
 	// the unpinned path stays exercised.
 	if !containsFlag(args, "--server-key-file") {
@@ -2330,7 +2330,7 @@ func containsFlag(args []string, flag string) bool {
 	return false
 }
 
-// dialAuthConn connects to a v2 daemon, runs the auth exchange and the tunnel
+// dialAuthConn connects to a daemon, runs the auth exchange and the tunnel
 // handshake, and returns the session Conn. Dial errors are retried while the
 // daemon is still binding; auth/handshake errors are returned.
 func dialAuthConn(t *testing.T, ctx context.Context, addr string, id testIdentity) (*tunnel.Conn, error) {
@@ -2360,6 +2360,7 @@ func dialAuthConn(t *testing.T, ctx context.Context, addr string, id testIdentit
 			_ = nc.Close()
 			return nil, err
 		}
+		c.SetHandshakeV4(true)
 		if err := c.Handshake(); err != nil {
 			_ = c.Close()
 			return nil, err
@@ -2380,7 +2381,7 @@ func dialAuthOK(t *testing.T, ctx context.Context, addr string, id testIdentity)
 }
 
 // TestServeDaemonAuthMultiClient serves three authenticated clients in a row
-// and checks that the v2 daemon is still up afterwards.
+// and checks that the daemon is still up afterwards.
 func TestServeDaemonAuthMultiClient(t *testing.T) {
 	dir := t.TempDir()
 	ids := []testIdentity{
@@ -2528,7 +2529,7 @@ func TestServeDaemonAuthMaxClients(t *testing.T) {
 }
 
 // TestDialAuthRoundTrip runs the CLI authenticated dial side against a
-// v2 daemon and checks that its stdin payload reaches the daemon's stdout.
+// daemon and checks that its stdin payload reaches the daemon's stdout.
 func TestDialAuthRoundTrip(t *testing.T) {
 	dir := t.TempDir()
 	alice := makeTestIdentity(t, dir, "alice")
@@ -2543,7 +2544,7 @@ func TestDialAuthRoundTrip(t *testing.T) {
 	stderr := &safeBuffer{}
 	done := startAuthDaemon(t, ctx, addr, clientsPath, nil, stdout, stderr)
 
-	payload := "v2-dial-round-trip"
+	payload := "dial-round-trip"
 	dialDone := make(chan error, 1)
 	go func() {
 		dialDone <- runContext(ctx, []string{
@@ -2552,17 +2553,17 @@ func TestDialAuthRoundTrip(t *testing.T) {
 		}, strings.NewReader(payload), stdout, stderr)
 	}()
 
-	waitFor(t, 10*time.Second, "the daemon to serve the v2 dial payload", func() bool {
+	waitFor(t, 10*time.Second, "the daemon to serve the dial payload", func() bool {
 		return strings.Contains(stdout.String(), payload)
 	})
 
 	select {
 	case err := <-dialDone:
 		if err != nil {
-			t.Fatalf("v2 dial exit: %v", err)
+			t.Fatalf("dial exit: %v", err)
 		}
 	case <-time.After(10 * time.Second):
-		t.Fatal("the v2 dial did not exit after the payload was delivered")
+		t.Fatal("the dial did not exit after the payload was delivered")
 	}
 
 	cancel()
@@ -2571,7 +2572,7 @@ func TestDialAuthRoundTrip(t *testing.T) {
 	}
 }
 
-// TestServeDaemonAuthLogs checks the v2 session lifecycle log names the client,
+// TestServeDaemonAuthLogs checks the session lifecycle log names the client,
 // auth method, and fingerprint, and never carries the identity seed.
 func TestServeDaemonAuthLogs(t *testing.T) {
 	dir := t.TempDir()
@@ -2594,7 +2595,7 @@ func TestServeDaemonAuthLogs(t *testing.T) {
 	if err := c.CloseWrite(); err != nil {
 		t.Fatalf("close write: %v", err)
 	}
-	waitFor(t, 5*time.Second, "the daemon to log the v2 session lifecycle", func() bool {
+	waitFor(t, 5*time.Second, "the daemon to log the session lifecycle", func() bool {
 		log := stderr.String()
 		return strings.Contains(log, "state=active") && strings.Contains(log, "state=stopped")
 	})
@@ -2608,29 +2609,29 @@ func TestServeDaemonAuthLogs(t *testing.T) {
 	log := stderr.String()
 	id := sessionIDFromLog(log)
 	if id == "" {
-		t.Fatalf("the v2 session log names no session: %q", log)
+		t.Fatalf("the session log names no session: %q", log)
 	}
 	if !strings.Contains(log, "session="+id+" client="+alice.id) {
-		t.Errorf("the v2 start line misses the session id or the client ID: %q", log)
+		t.Errorf("the start line misses the session id or the client ID: %q", log)
 	}
 	if !strings.Contains(log, "auth=mlkem-1024") {
-		t.Errorf("the v2 log misses auth=mlkem-1024: %q", log)
+		t.Errorf("the log misses auth=mlkem-1024: %q", log)
 	}
 	if !strings.Contains(log, "fingerprint=") {
-		t.Errorf("the v2 log misses the server key fingerprint: %q", log)
+		t.Errorf("the log misses the server key fingerprint: %q", log)
 	}
 	if !strings.Contains(log, "state=active") || !strings.Contains(log, "state=stopped") {
-		t.Errorf("the v2 log misses the lifecycle states: %q", log)
+		t.Errorf("the log misses the lifecycle states: %q", log)
 	}
 	if !strings.Contains(log, "session="+id+" client="+alice.id) ||
 		!strings.Contains(log, "state=stopped") {
-		t.Errorf("the v2 stop line misses the session id or the client ID: %q", log)
+		t.Errorf("the stop line misses the session id or the client ID: %q", log)
 	}
 
-	assertNoSeedLeak(t, "v2 daemon log", stderr.Bytes(), alice.seed)
+	assertNoSeedLeak(t, "daemon log", stderr.Bytes(), alice.seed)
 }
 
-// TestSessionRecordNoSeed checks that an authenticated v2 session appends a
+// TestSessionRecordNoSeed checks that an authenticated session appends a
 // provenance record with client ID, fingerprint, and session ID, and no seed.
 func TestSessionRecordNoSeed(t *testing.T) {
 	dir := t.TempDir()
@@ -2704,7 +2705,7 @@ func TestSessionRecordNoSeed(t *testing.T) {
 	}
 }
 
-// TestHandshakeV2PolicyDowngrade checks that v2 with an explicit otp/plain policy
+// TestPolicyDowngradeRequiresExperimental checks an explicit otp/plain policy
 // needs --experimental.
 // TestPolicyDowngradeRequiresExperimental pins the policy gate of an
 // authenticated daemon: an explicit otp/plain downgrade needs the experimental
@@ -2997,6 +2998,7 @@ func dialModeConn(t *testing.T, ctx context.Context, addr string, id testIdentit
 			_ = nc.Close()
 			return nil, err
 		}
+		c.SetHandshakeV4(true)
 		if err := c.Handshake(); err != nil {
 			_ = c.Close()
 			return nil, err
@@ -3456,12 +3458,12 @@ func TestTunHookLifecycle(t *testing.T) {
 // Session rekey and keepalive (CLI lifecycle layer)
 // ---------------------------------------------------------------------------
 
-// startHalfOpenV2Server accepts one v2 client, completes auth and the tunnel
+// startHalfOpenServer accepts one v4 client, completes auth and the tunnel
 // handshake, then holds the connection open without reading or writing any
 // more: pings from the client land in the socket buffer unanswered, so the
 // session looks alive at the TCP layer and dead at the burrow layer. The
 // returned function blocks until ctx is cancelled and the session ends.
-func startHalfOpenV2Server(t *testing.T, ctx context.Context, addr, clientsPath string) {
+func startHalfOpenServer(t *testing.T, ctx context.Context, addr, clientsPath string) {
 	t.Helper()
 	keyRing, err := auth.LoadKeyRing(clientsPath)
 	if err != nil {
@@ -3483,7 +3485,7 @@ func startHalfOpenV2Server(t *testing.T, ctx context.Context, addr, clientsPath 
 		}
 		go func() {
 			defer func() { _ = nc.Close() }()
-			sess, err := auth.ServerEstablish(ctx, nc, auth.ServerConfig{KeyRing: keyRing, Timeout: 5 * time.Second, ServerPrivateKeySeed: sk.seed})
+			sess, err := auth.ServerEstablish(ctx, nc, auth.ServerConfig{KeyRing: keyRing, KeyRingV2: keyRing.KeyRingV2(), Timeout: 5 * time.Second, ServerPrivateKeySeed: sk.seed})
 			if err != nil {
 				return
 			}
@@ -3492,6 +3494,7 @@ func startHalfOpenV2Server(t *testing.T, ctx context.Context, addr, clientsPath 
 			if err != nil {
 				return
 			}
+			c.SetHandshakeV4(true)
 			if err := c.Handshake(); err != nil {
 				return
 			}
@@ -3502,9 +3505,9 @@ func startHalfOpenV2Server(t *testing.T, ctx context.Context, addr, clientsPath 
 	}()
 }
 
-// runDialV2 runs a v2 dial session in the background with a stdin that never
+// runDialSession runs a dial session in the background with a stdin that never
 // ends, so the client lives until its ctx is cancelled or the session dies.
-func runDialV2(ctx context.Context, addr string, id testIdentity, extra []string, stderr io.Writer) <-chan error {
+func runDialSession(ctx context.Context, addr string, id testIdentity, extra []string, stderr io.Writer) <-chan error {
 	done := make(chan error, 1)
 	args := append([]string{
 		"dial", "--addr", addr,
@@ -3642,7 +3645,7 @@ func TestDaemonRekeyAskAndEviction(t *testing.T) {
 	clientsPath := filepath.Join(dir, "clients.json")
 	writeClientsFile(t, clientsPath, alice)
 
-	// Step A: a raw v2 client (no binder, no lifecycle loop) never rekeys.
+	// Step A: a raw client (no binder, no lifecycle loop) never rekeys.
 	ctxA, cancelA := context.WithCancel(context.Background())
 	defer cancelA()
 	addrA := reserveAddr(t, rekeyNetinfoPortBase)
@@ -3670,7 +3673,7 @@ func TestDaemonRekeyAskAndEviction(t *testing.T) {
 	stderrB := &safeBuffer{}
 	doneB := startAuthDaemonStdin(t, ctxB, addrB, clientsPath, []string{"--rekey-max", "150ms"}, daemonStdin(ctxB), &safeBuffer{}, stderrB)
 	cliLog := &safeBuffer{}
-	clientDone := runDialV2(ctxB, addrB, alice, []string{"--rekey", "0", "--keepalive", "300ms", "--dead-timeout", "0"}, cliLog)
+	clientDone := runDialSession(ctxB, addrB, alice, []string{"--rekey", "0", "--keepalive", "300ms", "--dead-timeout", "0"}, cliLog)
 
 	waitFor(t, 5*time.Second, "the ask-driven client rekey", func() bool {
 		return strings.Contains(cliLog.String(), "client=alice rekey epoch=1 reason=ask duration=")
@@ -3738,7 +3741,7 @@ func TestIdleTimeoutEviction(t *testing.T) {
 	stderrB := &safeBuffer{}
 	doneB := startAuthDaemonStdin(t, ctxB, addrB, clientsPath, []string{"--idle-timeout", "300ms"}, daemonStdin(ctxB), &safeBuffer{}, stderrB)
 	cliLog := &safeBuffer{}
-	clientDone := runDialV2(ctxB, addrB, alice, []string{"--rekey", "0", "--keepalive", "80ms", "--dead-timeout", "0"}, cliLog)
+	clientDone := runDialSession(ctxB, addrB, alice, []string{"--rekey", "0", "--keepalive", "80ms", "--dead-timeout", "0"}, cliLog)
 	waitFor(t, 5*time.Second, "the active session", func() bool {
 		return strings.Contains(stderrB.String(), "state=active")
 	})
@@ -3771,10 +3774,10 @@ func TestDeadTunnelDetection(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	addr := reserveAddr(t, rekeyNetinfoPortBase)
-	startHalfOpenV2Server(t, ctx, addr, clientsPath)
+	startHalfOpenServer(t, ctx, addr, clientsPath)
 
 	cliLog := &safeBuffer{}
-	clientDone := runDialV2(ctx, addr, alice, []string{"--rekey", "0", "--keepalive", "60ms", "--dead-timeout", "250ms"}, cliLog)
+	clientDone := runDialSession(ctx, addr, alice, []string{"--rekey", "0", "--keepalive", "60ms", "--dead-timeout", "250ms"}, cliLog)
 	var derr error
 	select {
 	case derr = <-clientDone:
@@ -3801,7 +3804,7 @@ func TestRekeyLogs(t *testing.T) {
 	stderr := &safeBuffer{}
 	done := startAuthDaemonStdin(t, ctx, addr, clientsPath, nil, daemonStdin(ctx), &safeBuffer{}, stderr)
 	cliLog := &safeBuffer{}
-	clientDone := runDialV2(ctx, addr, alice, []string{"--rekey", "200ms", "--keepalive", "0", "--dead-timeout", "0"}, cliLog)
+	clientDone := runDialSession(ctx, addr, alice, []string{"--rekey", "200ms", "--keepalive", "0", "--dead-timeout", "0"}, cliLog)
 
 	waitFor(t, 5*time.Second, "the first timer rekey on the client", func() bool {
 		return strings.Contains(cliLog.String(), "rekey epoch=1 reason=timer duration=")
@@ -3839,7 +3842,7 @@ func TestRekeyLogs(t *testing.T) {
 }
 
 // TestTunRekeyUnderTraffic drives a mid-session rekey across the packet
-// plane: a v2 client keeps its TUN busy while a 200ms --rekey timer rotates the
+// plane: a client keeps its TUN busy while a 200ms --rekey timer rotates the
 // session keys underneath the running stream. It asserts the rekey contract for the packet
 // plane: packets crossing the rekey window are forwarded byte-for-byte or
 // counted as queue drops (never corrupted, reordered, or silently lost), the
@@ -5000,7 +5003,7 @@ func exitClassServer(t *testing.T, ctx context.Context, addr, clientsPath string
 		if err != nil {
 			return
 		}
-		sess, err := auth.ServerEstablish(ctx, nc, auth.ServerConfig{KeyRing: keyRing, Timeout: 5 * time.Second, ServerPrivateKeySeed: sk.seed, Plane: "packet"})
+		sess, err := auth.ServerEstablish(ctx, nc, auth.ServerConfig{KeyRing: keyRing, KeyRingV2: keyRing.KeyRingV2(), Timeout: 5 * time.Second, ServerPrivateKeySeed: sk.seed, Plane: "packet"})
 		if err != nil {
 			return
 		}
@@ -5009,6 +5012,7 @@ func exitClassServer(t *testing.T, ctx context.Context, addr, clientsPath string
 		if err != nil {
 			return
 		}
+		c.SetHandshakeV4(true)
 		if err := c.Handshake(); err != nil {
 			return
 		}
@@ -5164,7 +5168,7 @@ func stdioExitServer(t *testing.T, ctx context.Context, addr, clientsPath string
 			return
 		}
 		sess, err := auth.ServerEstablish(ctx, nc, auth.ServerConfig{
-			KeyRing: keyRing, Timeout: 5 * time.Second, ServerPrivateKeySeed: sk.seed, Plane: "",
+			KeyRing: keyRing, KeyRingV2: keyRing.KeyRingV2(), Timeout: 5 * time.Second, ServerPrivateKeySeed: sk.seed, Plane: "",
 		})
 		if err != nil {
 			return
@@ -5174,6 +5178,7 @@ func stdioExitServer(t *testing.T, ctx context.Context, addr, clientsPath string
 		if err != nil {
 			return
 		}
+		c.SetHandshakeV4(true)
 		if err := c.Handshake(); err != nil {
 			return
 		}
@@ -5567,8 +5572,8 @@ func TestVersionFlagOmitsAbsentCommit(t *testing.T) {
 
 // TestDaemonServingLinesCarryStampAtLineEnd pins both startup lines byte for
 // byte with the stamp at the very end of the line: the documented prefix —
-// address, transport, policy, max_clients, handshake=v2 — is unchanged, and
-// removing the append (or moving it before handshake=v2) reddens this test.
+// address, transport, policy, max_clients, handshake=v4 — is unchanged, and
+// removing the append (or moving it before handshake=v4) reddens this test.
 func TestDaemonServingLinesCarryStampAtLineEnd(t *testing.T) {
 	dir := t.TempDir()
 	alice := makeTestIdentity(t, dir, "alice")
@@ -5597,7 +5602,7 @@ func TestDaemonServingLinesCarryStampAtLineEnd(t *testing.T) {
 		if err := waitDaemonExit(t, done); err != nil {
 			t.Fatalf("daemon exit: %v", err)
 		}
-		want := "daemon serving on " + addr + " [tcp] policy=aesgcm max_clients=64 handshake=v2" + stamp
+		want := "daemon serving on " + addr + " [tcp] policy=aesgcm max_clients=64 handshake=v4" + stamp
 		assertLineEndsWith(t, stderr.String(), want)
 	})
 
@@ -5623,7 +5628,7 @@ func TestDaemonServingLinesCarryStampAtLineEnd(t *testing.T) {
 		if err := waitDaemonExit(t, done); err != nil {
 			t.Fatalf("daemon exit: %v", err)
 		}
-		want := "daemon serving pool 127.0.0.1:" + port + " [tcp] policy=aesgcm max_clients=64 handshake=v2" + stamp
+		want := "daemon serving pool 127.0.0.1:" + port + " [tcp] policy=aesgcm max_clients=64 handshake=v4" + stamp
 		assertLineEndsWith(t, stderr.String(), want)
 	})
 }
@@ -5676,7 +5681,7 @@ func TestUpServingLineCarriesStampAtLineEnd(t *testing.T) {
 	if err := waitDaemonExit(t, done); err != nil {
 		t.Fatalf("iface.UpServer exit: %v", err)
 	}
-	want := "daemon serving on " + addr + " [tcp] policy=aesgcm max_clients=64 handshake=v2" + " version=9.9.9-test commit=deadbee"
+	want := "daemon serving on " + addr + " [tcp] policy=aesgcm max_clients=64 handshake=v4" + " version=9.9.9-test commit=deadbee"
 	assertLineEndsWith(t, stderr.String(), want)
 }
 
@@ -5813,10 +5818,10 @@ func TestOneShotDefaultPolicyIsAesgcm(t *testing.T) {
 // TestExplicitOtpWarnsSeedIsSingleUse pins the warning: an explicit
 // --policy otp on the one-shot path names the pad-reuse trap and the fix,
 // before the session runs, without changing the exit behavior — and names the
-// one class of session the trap does NOT apply to, now that the v3 handshake
-// re-keys the pad from its nonces (pkg/tunnel/datakey_v3.go).
+// handshake property that closes the trap for every session this build can
+// open (pkg/tunnel/datakey_v3.go applies to both hello versions).
 //
-// Mutation: drop the v3/LegacyV2 qualification from the warning (or move it
+// Mutation: drop the nonce-rekey qualification from the warning (or move it
 // ahead of the pinned substrings) → the tail assertion fails, or a pinned
 // substring stops matching.
 func TestExplicitOtpWarnsSeedIsSingleUse(t *testing.T) {
@@ -5825,7 +5830,7 @@ func TestExplicitOtpWarnsSeedIsSingleUse(t *testing.T) {
 		"policy \"otp\" reuses the same keystream pad on every run against this seed",
 		"the seed file is single-use per pad",
 		"burrow seed-source",
-		"a v3 session re-keys its pad from the handshake nonces, so this applies only to v2/LegacyV2 sessions",
+		"every handshake in this build re-keys its pad from the handshake nonces, so sessions against one seed get distinct pads",
 	} {
 		if !strings.Contains(log, want) {
 			t.Errorf("otp warning missing %q:\n%s", want, log)
@@ -6338,7 +6343,7 @@ func (r *pacedReader) Read(p []byte) (int, error) {
 	return n, nil
 }
 
-// TestHalfClosedStdioTransfer is the half-close proof: a v2 stdio session in
+// TestHalfClosedStdioTransfer is the half-close proof: a stdio session in
 // which the daemon's stdin is an immediate EOF — the systemd
 // StandardInput=null shape — moves 1 MiB from the client's stdin to the
 // daemon's stdout byte-exactly and both sides exit 0. The daemon's early EOF
@@ -6419,7 +6424,7 @@ func TestHalfClosedStdioTransfer(t *testing.T) {
 // golden-byte cases live in internal/runner.
 
 // TestNetinfoWireOrder asserts the record is the first framed payload the
-// client reads on a packet-mode v2 session. The loopback-daemon subtest runs a
+// client reads on a packet-mode session. The loopback-daemon subtest runs a
 // real session; the spy subtest pins the raw frame sequence on the transport.
 func TestNetinfoWireOrder(t *testing.T) {
 	t.Run("loopback daemon session", func(t *testing.T) {
@@ -6698,9 +6703,9 @@ func TestTunFlagPathLogsNetinfo(t *testing.T) {
 		addr := reserveAddr(t, ifaceConfigPortBase)
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
-		// A v2 server that writes the record with Prefix 24 (the conf-path
+		// A server that writes the record with Prefix 24 (the conf-path
 		// shape) and then holds the session open.
-		startNetinfoV2Server(t, ctx, addr, clients, 24, 1420, true)
+		startNetinfoServer(t, ctx, addr, clients, 24, 1420, true)
 
 		// The fixture server pins its own throwaway identity; this test
 		// asserts the Prefix-24 record renders as decimal, so identity is
@@ -6728,12 +6733,12 @@ func TestTunFlagPathLogsNetinfo(t *testing.T) {
 	})
 }
 
-// startNetinfoV2Server accepts v2 packet clients, completes auth and the
+// startNetinfoServer accepts packet clients, completes auth and the
 // tunnel handshake, then either writes the network-info record with the given
 // Prefix and MTU (the conf-server shape the flag-path daemon cannot produce)
 // or closes without writing one (sendRecord=false: the server-died-before-
 // assignment shape). With a record it holds the session open.
-func startNetinfoV2Server(t *testing.T, ctx context.Context, addr, clientsPath string, Prefix, Mtu int, sendRecord bool) {
+func startNetinfoServer(t *testing.T, ctx context.Context, addr, clientsPath string, Prefix, Mtu int, sendRecord bool) {
 	t.Helper()
 	keyRing, err := auth.LoadKeyRing(clientsPath)
 	if err != nil {
@@ -6756,7 +6761,7 @@ func startNetinfoV2Server(t *testing.T, ctx context.Context, addr, clientsPath s
 			}
 			go func() {
 				defer func() { _ = nc.Close() }()
-				sess, err := auth.ServerEstablish(ctx, nc, auth.ServerConfig{KeyRing: keyRing, Timeout: 5 * time.Second, Plane: "packet", ServerPrivateKeySeed: sk.seed})
+				sess, err := auth.ServerEstablish(ctx, nc, auth.ServerConfig{KeyRing: keyRing, KeyRingV2: keyRing.KeyRingV2(), Timeout: 5 * time.Second, Plane: "packet", ServerPrivateKeySeed: sk.seed})
 				if err != nil {
 					return
 				}
@@ -6766,6 +6771,7 @@ func startNetinfoV2Server(t *testing.T, ctx context.Context, addr, clientsPath s
 				if err != nil {
 					return
 				}
+				c.SetHandshakeV4(true)
 				if err := c.Handshake(); err != nil {
 					return
 				}
@@ -6784,7 +6790,7 @@ func startNetinfoV2Server(t *testing.T, ctx context.Context, addr, clientsPath s
 	}()
 }
 
-// TestStdioNoNetinfoRecord asserts stdio-plane v2 sessions carry no record:
+// TestStdioNoNetinfoRecord asserts stdio-plane sessions carry no record:
 // the downlink is exactly the daemon's stdin bytes (no 28-byte record Prefix)
 // and the uplink is exactly what the client wrote.
 func TestStdioNoNetinfoRecord(t *testing.T) {
@@ -6847,7 +6853,7 @@ func TestNetinfoRejectPathsE2E(t *testing.T) {
 		addr := reserveAddr(t, ifaceConfigPortBase)
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
-		startNetinfoV2Server(t, ctx, addr, clients, 0, 1420, false)
+		startNetinfoServer(t, ctx, addr, clients, 0, 1420, false)
 
 		// This fixture server pins its own throwaway identity; the test
 		// asserts the EOF->"closed before assignment" mapping, so identity is

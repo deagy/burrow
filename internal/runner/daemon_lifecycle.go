@@ -100,9 +100,9 @@ type DaemonRunner struct {
 
 	mu sync.Mutex
 	// conns tracks the closable transport of every session. v1 sessions track a
-	// *tunnel.Conn; v2 sessions track the raw net.Conn during auth and replace it
+	// *tunnel.Conn; sessions track the raw net.Conn during auth and replace it
 	// with the session Conn once auth succeeds. The interface lets the drain path
-	// force-close a connection blocked in the v2 auth exchange.
+	// force-close a connection blocked in the auth exchange.
 	Conns map[string]io.Closer
 	// handshakes records the ids whose tunnel handshake has COMPLETED. The
 	// evictor reads it to choose the right release for a session it is killing:
@@ -129,7 +129,7 @@ type DaemonRunner struct {
 	ReadTimeout  time.Duration
 	WriteTimeout time.Duration
 
-	// v2 daemon state: the pinned key-ring holder (ring, path, and
+	// daemon state: the pinned key-ring holder (ring, path, and
 	// accepted-bytes hash as one swap unit, see keyring_holder.go), the
 	// auth-exchange timeout, and the optional per-session evidence file.
 	// Every read of the ring goes through the holder's Snapshot, so a reload
@@ -152,6 +152,13 @@ type DaemonRunner struct {
 	// (refusal evidence must never become a new unbounded resource). nil on a
 	// hand-built runner, which then logs inline as before.
 	refuseCh chan string
+	// refusalEvents carries the counted by-name version/suite refusals (a
+	// pre-v4 hello, a suite this build will not run) to the same single
+	// drainer as refuseCh. The drainer aggregates the events and emits one
+	// summary line per (source, reason) when the daemon retires, so a
+	// retrying stale peer costs one line, not one line per retry. nil on a
+	// hand-built runner, which then logs inline as before.
+	refusalEvents chan refusalEvent
 	// refusals counts every connection this daemon turned away: the
 	// pre-auth budget refusals and the hello-deadline refusals. The counts
 	// are surfaced in the status document (refusals / refusals_dropped),
@@ -167,21 +174,12 @@ type DaemonRunner struct {
 	// the same stdout — a stated-contract single-writer line, not ambient
 	// sharing. Packet sessions never reach the gate.
 	StdioMulti bool
-	// LegacyV2 is the daemon-side migration switch (the conf
-	// [Daemon].LegacyV2 key). When true the daemon admits auth sessions that
-	// hello at version 0x02 and runs their tunnel handshake under the
-	// pre-v3 layout, one line is logged at startup and one per legacy
-	// session; every other session runs v3. Default false: a v2 hello is
-	// refused, naming the version and this key. The flag path never sets
-	// it — the switch is deliberately conf-only so it is visible in the
-	// conf document an operator audits.
-	LegacyV2 bool
 	// stdioActive counts live stdio sessions: the single-session gate takes
 	// one slot per admitted stdio session in handlerAuth and releases it when
 	// the session returns.
 	stdioActive atomic.Int32
-	// lf carries the v2 lifecycle policy (--rekey-max, --idle-timeout).
-	// Every v2 session monitor reads it; v1 sessions never see it.
+	// lf carries the lifecycle policy (--rekey-max, --idle-timeout).
+	// Every daemon session monitor reads it; v1 sessions never see it.
 	Lf *conf.Lifecycle
 	// prefix is the interface prefix the session's network-info record
 	// carries: the conf path's [Interface].Address prefix on a `up`-started
@@ -315,6 +313,7 @@ func StartDaemonServices(ctx context.Context, rd *DaemonRunner, lf *conf.Lifecyc
 	// on the shared log writer for a refusal line; one drainer writes them, and
 	// a full queue drops rather than growing.
 	rd.refuseCh = make(chan string, refusalLogQueue)
+	rd.refusalEvents = make(chan refusalEvent, refusalLogQueue)
 	go drainRefusalLogs(ctx, rd)
 	// The SIGHUP reload watcher (reloads from the ring path, swaps the holder on
 	// success, keeps the running ring on any failure). Its lifetime is the
@@ -324,13 +323,6 @@ func StartDaemonServices(ctx context.Context, rd *DaemonRunner, lf *conf.Lifecyc
 	if lf != nil && lf.IdleSet && lf.IdleTimeout > 0 && lf.IdleTimeout < 3*defaultClientKeepalive {
 		rd.Logf("warning: --idle-timeout=%s is below 3x the default client --keepalive (30s); a default-rate keepalive client can be evicted as idle\n",
 			lf.IdleTimeout)
-	}
-	if rd.LegacyV2 {
-		// The migration switch is a deliberate exposure of the pre-v3
-		// intake (no server identity in the client transcript): say so once
-		// at startup, and point at the per-session line that counts what
-		// still uses it.
-		rd.Logf("warning: LegacyV2 = true admits pre-v3 (version 0x02) auth and handshakes; each legacy session logs handshake=legacy-v2 — set LegacyV2 = false when none remain\n")
 	}
 	statusShutdown, err := rd.StartStatusSocket(meta)
 	if err != nil {

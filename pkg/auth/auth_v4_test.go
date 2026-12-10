@@ -9,6 +9,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"crypto/fips140"
 	"crypto/hkdf"
 	"crypto/sha512"
 	"errors"
@@ -114,7 +115,6 @@ func runV4Exchange(t *testing.T, cRec, sRec io.ReadWriter, unclog func(), ring *
 		clientSession, clientErr = ClientEstablish(context.Background(), cRec, ClientConfig{
 			ClientID:       clientID,
 			PrivateKeySeed: clientSeed,
-			v4Client:       true,
 			v4ServerBundle: pin,
 		})
 		done <- clientErr
@@ -637,10 +637,14 @@ func TestV4MembershipOracleIndistinguishable(t *testing.T) {
 }
 
 // TestV4Suite02RefusalGolden pins the exact refusal text for suite 0x02 to the
-// golden file, following the refusal-golden convention. The other three v4
-// refusals (chaining, QKD, reserved) are named in wire tests and belong to
-// later tracks.
+// golden file, following the refusal-golden convention. Under a fips140-only
+// runtime the same request is refused naming the mode instead (the FIPS
+// refusal is pinned by TestSuiteFIPSRefusalGoldenBoundToEmitter); this arm
+// covers the non-enforced runtime where 0x02 is simply not implemented.
 func TestV4Suite02RefusalGolden(t *testing.T) {
+	if fips140.Enforced() {
+		t.Skip("fips140-only runtime refuses 0x02 naming the mode; see TestSuiteFIPSRefusalGoldenBoundToEmitter")
+	}
 	cfg := ServerConfig{KeyRing: emptyRingV1(t), ServerPrivateKeySeed: newServerKeySeed(t)}
 
 	hello := []byte{versionV4, 0x02, byte(v4FixtureIDLen)}
@@ -681,7 +685,6 @@ func TestV4PlaneMismatchRefuses(t *testing.T) {
 		_, clientErr = ClientEstablish(context.Background(), clientConn, ClientConfig{
 			ClientID:       v4FixtureClientIDStr,
 			PrivateKeySeed: clientSeed,
-			v4Client:       true,
 			v4ServerBundle: serverBundle,
 		})
 		done <- clientErr
@@ -711,17 +714,19 @@ func TestV4PlaneMismatchRefuses(t *testing.T) {
 	}
 }
 
-// TestV4LegacyV3StillDefault pins that the knob is the only door: with
-// v4Client unset the very same config still speaks v3, so production clients
-// are byte-identical while the v4 path exists.
-func TestV4LegacyV3StillDefault(t *testing.T) {
+// TestV4IsTheOnlyClientPath pins that the client half speaks exactly one wire
+// version: a plain ClientEstablish carries version 0x04, the exchange
+// completes, and both roles report session version 4. There is no knob left
+// that could put an old version byte on the wire.
+func TestV4IsTheOnlyClientPath(t *testing.T) {
+	katSkipIfMLDSAUnavailable(t)
 	seed := bytes.Repeat([]byte{0xAB}, ed25519.SeedSize)
 
-	client, server, clientErr, serverErr := roundTrip(t, v4FixtureClientIDStr, seed, v4FixtureClientIDStr, seed)
+	client, server, _, _, clientErr, serverErr := roundTripV4(t, v4FixtureClientIDStr, seed, seed, nil)
 	if clientErr != nil || serverErr != nil {
-		t.Fatalf("v3 round trip failed: client %v, server %v", clientErr, serverErr)
+		t.Fatalf("v4 round trip failed: client %v, server %v", clientErr, serverErr)
 	}
-	if client.Version != 3 || server.Version != 3 {
-		t.Errorf("default versions = %d/%d, want 3/3 (v4 rides the knob only)", client.Version, server.Version)
+	if client.Version != 4 || server.Version != 4 {
+		t.Errorf("versions = %d/%d, want 4/4", client.Version, server.Version)
 	}
 }

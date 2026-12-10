@@ -574,11 +574,11 @@ func UpServer(ctx context.Context, stdin io.Reader, sc *conf.Server, stdout, std
 		}
 		return fmt.Errorf("server key file %s: %w", sc.Auth.ServerKeyFile, cause)
 	}
-	serverKeySeed, serverPub, err := runner.LoadServerKeySeedBytes(sc.Auth.ServerKeyFile, seedBytes)
+	serverKeySeed, serverBundle, err := runner.LoadServerKeySeedBytes(sc.Auth.ServerKeyFile, seedBytes)
 	if err != nil {
 		return err
 	}
-	serverKeyFingerprint := auth.IdentityFingerprint(serverPub)
+	serverKeyFingerprint := auth.IdentityFingerprint(serverBundle)
 	_, _ = fmt.Fprintf(stderr, "daemon server-key fingerprint=%s\n", serverKeyFingerprint)
 
 	addrStr := sc.Address.String()
@@ -709,7 +709,6 @@ func UpServer(ctx context.Context, stdin io.Reader, sc *conf.Server, stdout, std
 		Prefix6:       prefix6,
 		PacketSrv:     packetSrv,
 		StatusSocket:  sc.Daemon.StatusSocket,
-		LegacyV2:      sc.Daemon.LegacyV2,
 		StartedAt:     time.Now(),
 		Ctx:           ctx,
 		Stdin:         runner.NewLockedReader(stdin),
@@ -744,10 +743,10 @@ func UpServer(ctx context.Context, stdin io.Reader, sc *conf.Server, stdout, std
 	serve := func() error {
 		banner := func(_ string) {
 			if len(pool) > 0 {
-				dr.Logf("daemon serving pool %s [tcp] policy=%s max_clients=%d handshake=v2%s\n",
+				dr.Logf("daemon serving pool %s [tcp] policy=%s max_clients=%d handshake=v4%s\n",
 					strings.Join(pool, ","), sc.Shared.Policy, sc.Daemon.MaxClients, runner.BuildStampSuffix())
 			} else {
-				dr.Logf("daemon serving on %s [%s] policy=%s max_clients=%d handshake=v2%s\n",
+				dr.Logf("daemon serving on %s [%s] policy=%s max_clients=%d handshake=v4%s\n",
 					ep.Addr, sc.Shared.Net, sc.Shared.Policy, sc.Daemon.MaxClients, runner.BuildStampSuffix())
 			}
 		}

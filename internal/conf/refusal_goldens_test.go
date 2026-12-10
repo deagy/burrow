@@ -36,16 +36,13 @@ func readGolden(t *testing.T, name string) string {
 	return strings.TrimRight(string(data), " \t\r\n")
 }
 
-// TestGoldenStaleLegacyV2KeyRefusal pins the stale-LegacyV2 key refusal at load
-// (AGA2). conf does NOT emit this text today:
-// legacyv2 is a valid [Daemon] key today (daemonKeys, conf.go:734-739; parsed at
-// conf.go:1283-1292), so a conf writing it loads fine — TestConfDaemonLegacyV2
-// pins today's acceptance. AGA2 deletes the key from the table and registers the
-// retired-key note in retiredKeys, the sanctioned hint-table region conf.go:367-
-// 382 that AGA2's grep gate excludes; at that point
-// checkKeys (conf.go:372-386) emits this text through the existing machinery.
-// The note wording is owed by AGA2: no spec commits it, so the golden composes
-// one in the style of the existing daemon/handshake note (conf.go:392-394).
+// TestGoldenStaleLegacyV2KeyRefusal pins the stale-LegacyV2 key refusal at load.
+// The key is retired: it is absent from daemonKeys and registered in
+// retiredKeys (the sanctioned hint-table region), so a conf writing it is
+// refused by checkKeys through the retiredKeyNote hint.
+// TestConfDaemonLegacyV2Refused pins the refusal acceptance;
+// TestLegacyV2KeyRefusalGoldenBoundToEmitter binds the golden to the text the
+// loader actually produces.
 func TestGoldenStaleLegacyV2KeyRefusal(t *testing.T) {
 	want := "conf: <path>:<line>: unknown key LegacyV2 in [Daemon] (retired: the LegacyV2 handshake window was removed when the post-quantum v4 handshake became the only one; delete the key)"
 	got := readGolden(t, "stale-legacyv2-key.txt")
@@ -58,10 +55,11 @@ func TestGoldenStaleLegacyV2KeyRefusal(t *testing.T) {
 			t.Errorf("golden missing committed fragment %q", frag)
 		}
 	}
-	// The note is not registered yet: retiredKeyNote declines to hint for
-	// legacyv2 until AGA2 adds the daemon/legacyv2 entry.
-	if note := retiredKeyNote("Daemon", "legacyv2"); note != "" {
-		t.Errorf("retiredKeyNote(Daemon, legacyv2) = %q, want \"\" until AGA2 registers the note", note)
+	// The note is registered: retiredKeyNote hints for legacyv2 with the
+	// golden's note wording.
+	note := "retired: the LegacyV2 handshake window was removed when the post-quantum v4 handshake became the only one; delete the key"
+	if got := retiredKeyNote("Daemon", "legacyv2"); got != note {
+		t.Errorf("retiredKeyNote(Daemon, legacyv2) = %q, want the registered note", got)
 	}
 }
 
@@ -90,28 +88,25 @@ func TestRetiredKeyNoteMachineryRealPath(t *testing.T) {
 		t.Errorf("retiredKeyNote(Server, endpoint) = %q, want \"\" (live keys carry no note)", got)
 	}
 
-	// AGA2's future daemon table: daemonKeys minus legacyv2. A stale LegacyV2
-	// key is refused and named, with no did-you-mean candidate — the retired
-	// note, not a suggestion, is the only hint AGA2 can attach.
-	futureDaemon := map[string]bool{}
-	for k := range daemonKeys {
-		if k != "legacyv2" {
-			futureDaemon[k] = true
-		}
-	}
+	// The real daemon table after the key's retirement: a stale LegacyV2 key
+	// is refused, named, and carries the retired note — not a did-you-mean
+	// suggestion, because no live key is within the typo bound.
 	sec := &IniSection{Name: "Daemon", Line: 1, Keys: []iniKey{{Key: "LegacyV2", Value: "true", Line: 5}}}
-	err := checkKeys("future.conf", sec, futureDaemon, "Daemon")
+	err := checkKeys("real.conf", sec, daemonKeys, "Daemon")
 	if err == nil || !strings.Contains(err.Error(), "unknown key LegacyV2 in [Daemon]") {
-		t.Fatalf("checkKeys with AGA2 future daemon table = %v, want unknown key LegacyV2 in [Daemon]", err)
+		t.Fatalf("checkKeys with the real daemon table = %v, want unknown key LegacyV2 in [Daemon]", err)
 	}
-	if strings.Contains(err.Error(), "retired:") || strings.Contains(err.Error(), "did you mean") {
-		t.Errorf("refusal carries a hint before AGA2 registers daemon/legacyv2: %v", err)
+	if !strings.Contains(err.Error(), retiredKeyNote("Daemon", "legacyv2")) {
+		t.Errorf("refusal does not carry the registered retired note: %v", err)
 	}
-	if cand := closestKey("legacyv2", futureDaemon); cand != "" {
-		t.Errorf("closestKey(legacyv2, AGA2 future daemon table) = %q, want \"\" (no key within the typo bound)", cand)
+	if strings.Contains(err.Error(), "did you mean") {
+		t.Errorf("refusal carries a did-you-mean suggestion beside the retired note: %v", err)
 	}
-	if cand := closestKey("legacyv3", futureDaemon); cand != "" {
-		t.Errorf("closestKey(legacyv3, AGA2 future daemon table) = %q, want \"\" (no key within the typo bound)", cand)
+	if cand := closestKey("legacyv2", daemonKeys); cand != "" {
+		t.Errorf("closestKey(legacyv2, daemon table) = %q, want \"\" (no key within the typo bound)", cand)
+	}
+	if cand := closestKey("legacyv3", daemonKeys); cand != "" {
+		t.Errorf("closestKey(legacyv3, daemon table) = %q, want \"\" (no key within the typo bound)", cand)
 	}
 
 	// AGA6's future server table: serverKeys plus InsecureUnpinned and the

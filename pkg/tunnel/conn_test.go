@@ -1691,9 +1691,8 @@ func (w *wireRecorder) Write(p []byte) (int, error) {
 // recordSessionFrames runs one full session (handshake + client→server
 // payloads) on seed and returns the exact C2S data-frame bytes the client put
 // on the wire. The server side verifies the plaintext while draining, so the
-// recording can only come from a working session. legacy selects the v2
-// handshake.
-func recordSessionFrames(t *testing.T, policy string, seed []byte, legacy bool, payloads ...[]byte) []byte {
+// recording can only come from a working session.
+func recordSessionFrames(t *testing.T, policy string, seed []byte, payloads ...[]byte) []byte {
 	t.Helper()
 	l, r := net.Pipe()
 	rec := &wireRecorder{Conn: l}
@@ -1716,10 +1715,6 @@ func recordSessionFrames(t *testing.T, policy string, seed []byte, legacy bool, 
 		t.Fatalf("NewConn server: %v", err)
 	}
 	c2.SetSeed(seed)
-	if legacy {
-		c1.SetLegacyV2Handshake(true)
-		c2.SetLegacyV2Handshake(true)
-	}
 	handshake(t, c1, c2)
 	rec.armed = true
 	want := make([]byte, 0, 1024)
@@ -1757,9 +1752,9 @@ func recordSessionFrames(t *testing.T, policy string, seed []byte, legacy bool, 
 }
 
 // newHandshakedConn builds one side of a fresh handshake-complete session on
-// seed (v3, or v2 when legacy) over the given transport end.
+// seed over the given transport end.
 func newHandshakedConn(t *testing.T, rw io.ReadWriter, policy string, seed []byte,
-	isClient, legacy bool) *Conn {
+	isClient bool) *Conn {
 	t.Helper()
 	cipher, err := NewPolicy().MakeFor(policy, seed, isClient)
 	if err != nil {
@@ -1770,9 +1765,6 @@ func newHandshakedConn(t *testing.T, rw io.ReadWriter, policy string, seed []byt
 		t.Fatalf("NewConn: %v", err)
 	}
 	c.SetSeed(seed)
-	if legacy {
-		c.SetLegacyV2Handshake(true)
-	}
 	return c
 }
 
@@ -1780,32 +1772,31 @@ func newHandshakedConn(t *testing.T, rw io.ReadWriter, policy string, seed []byt
 // seed — the same seed file used for two consecutive sessions, no rekey — at
 // Conn level with real handshakes.
 //
-// v3 (owner ruling 2026-12-06, closing paladin M-1): the data keys are bound
-// to the handshake nonces (HKDF-Extract(salt = clientNonce || serverNonce,
-// seed) + per-direction expand), so a frame recorded from session A must FAIL
-// authentication in a fresh session B on the same seed: B's Read hits
-// authDeath (ErrAuthFailed, session killed). Before the ruling the splice was
-// accepted design — that is now only the v2/LegacyV2 posture, which the
-// second subtest keeps pinned as the byte-compat witness.
+// The handshake-bound data keys (HKDF-Extract(salt = clientNonce ||
+// serverNonce, seed) + per-direction expand, owner ruling 2026-12-06 closing
+// paladin M-1) mean a frame recorded from session A must FAIL authentication
+// in a fresh session B on the same seed: B's Read hits authDeath
+// (ErrAuthFailed, session killed). Sessions that never run the handshake —
+// ciphers built directly on a seed — keep the seed-only keys and the splice
+// posture; the third subtest pins that byte-compat witness.
 //
-// Mutation: removing the bindDataKeysV3 call from the v3 handshake flows
-// (session keys back to seed-only) turns the v3 subtest green-when-it-must-be-
-// red (the splice is accepted again); reverting the derivation to Expand(seed,
-// info) turns TestV3DataKeyDerivationGoldens red; dropping or reordering the
-// salt in the extract turns the same goldens red.
+// Mutation: removing the bindDataKeysV3 call from the handshake flows
+// (session keys back to seed-only) turns the first subtest green-when-it-must-
+// be-red (the splice is accepted again); reverting the derivation to
+// Expand(seed, info) turns TestV3DataKeyDerivationGoldens red; dropping or
+// reordering the salt in the extract turns the same goldens red.
 func TestAEADCrossSessionReplay(t *testing.T) {
 	seed := []byte("tunnel-unit-seed")
 	payloads := [][]byte{[]byte("session A frame 0"), []byte("session A frame 1")}
-	want := append(append([]byte(nil), payloads[0]...), payloads[1]...)
 
-	t.Run("v3 rejects frames recorded on the same static seed", func(t *testing.T) {
-		frames := recordSessionFrames(t, "aesgcm", seed, false, payloads...)
+	t.Run("handshake-bound sessions reject frames recorded on the same static seed", func(t *testing.T) {
+		frames := recordSessionFrames(t, "aesgcm", seed, payloads...)
 		if len(frames) == 0 {
 			t.Fatal("no C2S frames recorded")
 		}
 		lB, rB := net.Pipe()
-		cB1 := newHandshakedConn(t, lB, "aesgcm", seed, true, false)
-		cB2 := newHandshakedConn(t, rB, "aesgcm", seed, false, false)
+		cB1 := newHandshakedConn(t, lB, "aesgcm", seed, true)
+		cB2 := newHandshakedConn(t, rB, "aesgcm", seed, false)
 		handshake(t, cB1, cB2)
 		// The splice: A's frames enter B's server read path in place of B's
 		// own client traffic (the attacker drops the live frames).
@@ -1821,43 +1812,12 @@ func TestAEADCrossSessionReplay(t *testing.T) {
 		_ = cB2.CloseTransport()
 	})
 
-	t.Run("LegacyV2 still splices byte-compat witness", func(t *testing.T) {
-		frames := recordSessionFrames(t, "aesgcm", seed, true, payloads...)
-		lB, rB := net.Pipe()
-		cB1 := newHandshakedConn(t, lB, "aesgcm", seed, true, true)
-		cB2 := newHandshakedConn(t, rB, "aesgcm", seed, false, true)
-		handshake(t, cB1, cB2)
-		go func() {
-			for len(frames) > 0 {
-				n, err := lB.Write(frames)
-				if err != nil {
-					return
-				}
-				frames = frames[n:]
-			}
-		}()
-		got := make([]byte, 0, len(want))
-		buf := make([]byte, 512)
-		for len(got) < len(want) {
-			n, err := cB2.Read(buf)
-			if err != nil {
-				t.Fatalf("LegacyV2 splice Read = %v, want the spliced plaintext", err)
-			}
-			got = append(got, buf[:n]...)
-		}
-		if !bytes.Equal(got, want) {
-			t.Fatalf("LegacyV2 splice = %q, want %q", got, want)
-		}
-		_ = cB1.CloseTransport()
-		_ = cB2.CloseTransport()
-	})
-
-	t.Run("v2 static constructors stay seed-only", func(t *testing.T) {
-		// The pre-ruling cipher-level pin: without any handshake, a frame
+	t.Run("static constructors stay seed-only", func(t *testing.T) {
+		// The cipher-level byte-compat witness: without any handshake, a frame
 		// encrypted under one aesgcm instance still decrypts under a fresh
 		// opposite-role instance on the same seed. The nonce binding lives in
-		// the v3 handshake's cipher swap, so direct constructor users (v2 and
-		// static callers) keep this behavior byte-identically.
+		// the handshake's cipher swap, so sessions built directly on a seed
+		// keep this behavior byte-identically.
 		pt := []byte("session A payload")
 		cA, err := NewPolicy().Make("aesgcm", seed)
 		if err != nil {
@@ -1894,10 +1854,10 @@ func TestAEADCrossSessionReplay(t *testing.T) {
 func TestOTPCrossSessionPadDivergence(t *testing.T) {
 	seed := []byte("tunnel-unit-seed")
 	payload := bytes.Repeat([]byte("A"), 32)
-	frames := recordSessionFrames(t, "otp", seed, false, payload)
+	frames := recordSessionFrames(t, "otp", seed, payload)
 	lB, rB := net.Pipe()
-	cB1 := newHandshakedConn(t, lB, "otp", seed, true, false)
-	cB2 := newHandshakedConn(t, rB, "otp", seed, false, false)
+	cB1 := newHandshakedConn(t, lB, "otp", seed, true)
+	cB2 := newHandshakedConn(t, rB, "otp", seed, false)
 	handshake(t, cB1, cB2)
 	go func() { _, _ = lB.Write(frames) }()
 	got := make([]byte, 0, len(payload))
@@ -4371,35 +4331,34 @@ func TestCloseTransportRecordsCloseError(t *testing.T) {
 	}
 }
 
-// TestHandshakeVersionMatrix pins the tunnel key-confirmation version policy
-// end to end, mirroring the auth intake matrix: v3 is the default on both
-// ends; a pre-v3 (v2) hello against a default server is refused with an
-// error naming the observed hello byte and the LegacyV2 migration key, and
-// the refused v2 client terminates on its own ErrHandshake instead of
-// parking; both ends legacied complete the unchanged pre-v3 exchange; and
-// the server's first-byte dispatch means a v3 client is accepted even when
-// the switch is on (dual-accept, never a downgrade — the version comes from
-// the wire, not from the switch).
+// TestHandshakeVersionMatrix pins the tunnel hello version policy end to end,
+// mirroring the auth intake matrix: each session kind speaks exactly one hello
+// byte, chosen by SetHandshakeV4 and never negotiated — an authenticated daemon
+// session sends 0x04 and requires 0x04 back; a one-shot stdio session sends
+// 0x03 and requires 0x03. A server refuses a hello whose version byte is not
+// the one its session kind speaks, with an error naming the observed hello byte
+// and the required version, and the refused client terminates on its own
+// ErrHandshake instead of parking; accepted pairs carry data afterwards.
 func TestHandshakeVersionMatrix(t *testing.T) {
 	cases := []struct {
-		name         string
-		clientLegacy bool
-		serverLegacy bool
-		wantOK       bool
+		name     string
+		clientV4 bool
+		serverV4 bool
+		wantOK   bool
 	}{
-		{"v3 client, default server", false, false, true},
-		{"v3 client, LegacyV2 server", false, true, true},
-		{"v2 client, LegacyV2 server", true, true, true},
-		{"v2 client, default server", true, false, false},
+		{"v3 client, one-shot server", false, false, true},
+		{"v4 client, daemon server", true, true, true},
+		{"v4 client, one-shot server", true, false, false},
+		{"v3 client, daemon server", false, true, false},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			c1, c2 := newPair(t, "otp")
-			if c.clientLegacy {
-				c1.SetLegacyV2Handshake(true)
+			if c.clientV4 {
+				c1.SetHandshakeV4(true)
 			}
-			if c.serverLegacy {
-				c2.SetLegacyV2Handshake(true)
+			if c.serverV4 {
+				c2.SetHandshakeV4(true)
 			}
 			clientDone := make(chan error, 1)
 			serverDone := make(chan error, 1)
@@ -4411,22 +4370,31 @@ func TestHandshakeVersionMatrix(t *testing.T) {
 				if serverErr == nil || clientErr == nil {
 					t.Fatalf("refusal expected: client=%v server=%v", clientErr, serverErr)
 				}
-				// The server-side refusal is the operator-facing line.
-				// The v2 tunnel hello has no version byte — the observed
-				// byte is the first byte of the peer's name field ('o' of
-				// "otp") — so the line must name the observed byte, say
-				// the hello is not v3, and name the exact switch that
-				// admits it.
-				if !strings.Contains(serverErr.Error(), "0x6f") ||
-					!strings.Contains(serverErr.Error(), "is not v3") ||
-					!strings.Contains(serverErr.Error(), "LegacyV2") {
-					t.Errorf("server refusal = %q, must name the observed hello byte and the LegacyV2 switch", serverErr)
+				// The server-side refusal is the operator-facing line: it
+				// must name the observed hello byte and the version this
+				// server's session kind requires — no migration key exists
+				// any more, so the remedy is upgrading the peer.
+				var want byte = handshakeVersionV3
+				if c.serverV4 {
+					want = handshakeVersionV4
+				}
+				observed := "0x03"
+				if c.clientV4 {
+					observed = "0x04"
+				}
+				if !strings.Contains(serverErr.Error(), observed) ||
+					!strings.Contains(serverErr.Error(), fmt.Sprintf("is not v%d", want)) {
+					t.Errorf("server refusal = %q, must name the observed hello byte %s and the required v%d",
+						serverErr, observed, want)
+				}
+				if !strings.Contains(serverErr.Error(), "upgrade the peer") {
+					t.Errorf("server refusal = %q, must state the remedy", serverErr)
 				}
 				if !errors.Is(serverErr, ErrHandshake) {
 					t.Errorf("server refusal must wrap ErrHandshake, got %v", serverErr)
 				}
-				// The refused v2 client terminates through the v2 failure
-				// dance on its own ErrHandshake rather than parking.
+				// The refused client terminates on its own ErrHandshake
+				// rather than parking on the reply it is owed.
 				if !errors.Is(clientErr, ErrHandshake) {
 					t.Errorf("refused client = %v, want ErrHandshake", clientErr)
 				}
@@ -4456,6 +4424,72 @@ func TestHandshakeVersionMatrix(t *testing.T) {
 			if err := <-readErr; err != nil {
 				t.Fatalf("data read after handshake: %v", err)
 			}
+		})
+	}
+}
+
+// TestHandshakeVersionBytesOnWire pins the hello bytes at the wire level, not
+// just in the error texts: the authenticated daemon pair (SetHandshakeV4 on
+// both ends) puts 0x04 as the first byte of the client hello AND of the server
+// reply, while the one-shot default pair still speaks 0x03 in both directions.
+// The version byte declares the session kind and is never negotiated, so both
+// directions must carry it from the wire itself.
+func TestHandshakeVersionBytesOnWire(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		v4   bool
+		want byte
+	}{
+		{"one-shot pair speaks v3 hello", false, handshakeVersionV3},
+		{"daemon pair speaks v4 hello", true, handshakeVersionV4},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			l, r := net.Pipe()
+			clRec := &wireRecorder{Conn: l}
+			srvRec := &wireRecorder{Conn: r}
+			seed := []byte("tunnel-suite-seed")
+			p := NewPolicy()
+			clCipher, err := p.MakeFor("aesgcm", seed, true)
+			if err != nil {
+				t.Fatalf("MakeFor client: %v", err)
+			}
+			srvCipher, err := p.MakeFor("aesgcm", seed, false)
+			if err != nil {
+				t.Fatalf("MakeFor server: %v", err)
+			}
+			c1, err := NewConn(clRec, clCipher, true)
+			if err != nil {
+				t.Fatalf("NewConn client: %v", err)
+			}
+			c1.SetSeed(seed)
+			c1.SetHandshakeV4(tc.v4)
+			c2, err := NewConn(srvRec, srvCipher, false)
+			if err != nil {
+				t.Fatalf("NewConn server: %v", err)
+			}
+			c2.SetSeed(seed)
+			c2.SetHandshakeV4(tc.v4)
+			// Record from the first byte of the exchange.
+			clRec.armed = true
+			srvRec.armed = true
+			clientDone := make(chan error, 1)
+			serverDone := make(chan error, 1)
+			go func() { clientDone <- c1.Handshake() }()
+			go func() { serverDone <- c2.Handshake() }()
+			if err := <-clientDone; err != nil {
+				t.Fatalf("client Handshake: %v", err)
+			}
+			if err := <-serverDone; err != nil {
+				t.Fatalf("server Handshake: %v", err)
+			}
+			if clRec.rec.Len() == 0 || clRec.rec.Bytes()[0] != tc.want {
+				t.Errorf("client hello first byte = %v, want 0x%02x", clRec.rec.Bytes(), tc.want)
+			}
+			if srvRec.rec.Len() == 0 || srvRec.rec.Bytes()[0] != tc.want {
+				t.Errorf("server reply first byte = %v, want 0x%02x", srvRec.rec.Bytes(), tc.want)
+			}
+			_ = c1.CloseTransport()
+			_ = c2.CloseTransport()
 		})
 	}
 }
@@ -4553,7 +4587,7 @@ func flushWriter(rw io.ReadWriter) error {
 // nonce) is perfectly valid. The refusal is ErrHandshake on both shapes.
 //
 // Mutation demonstrated red: dropping the !isZeroNonce(serverNonce) and
-// !bytes.Equal(serverNonce, nonce) conjuncts from handshakeClientV3 turns
+// !bytes.Equal(serverNonce, nonce) conjuncts from handshakeClient turns
 // both subtests red: the client would accept a replayed confirmation.
 func TestHandshakeV3ServerNonceLiveness(t *testing.T) {
 	seed := []byte("tunnel-suite-seed")

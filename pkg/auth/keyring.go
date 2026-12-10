@@ -31,9 +31,9 @@ type Entry struct {
 }
 
 // KeyRing holds validated client identities. Its fields are unexported. The
-// ring stores each client's full identity bundle; v3 admission reads the
-// Ed25519 component via Lookup, v4 admission reads the whole bundle via
-// Bundle.
+// ring stores each client's full identity bundle; admission reads the whole
+// bundle via Bundle, and component-level consumers (eviction, pins) compare
+// the Ed25519 component via Lookup.
 type KeyRing struct {
 	byID      map[string][]byte
 	ids       []string
@@ -504,9 +504,9 @@ func (k *KeyRing) Tun6IP(id string) (netip.Addr, bool) {
 }
 
 // Lookup returns a copy of the Ed25519 component of the pinned identity
-// bundle for id: the last ed25519.PublicKeySize bytes of the bundle. v3
-// admission authenticates against this component; v4 admission reads the
-// whole bundle through Bundle.
+// bundle for id: the last ed25519.PublicKeySize bytes of the bundle.
+// Component-level consumers (eviction, pins) compare against this component;
+// admission reads the whole bundle through Bundle.
 func (k *KeyRing) Lookup(id string) (ed25519.PublicKey, bool) {
 	if k == nil {
 		return nil, false
@@ -532,8 +532,7 @@ func (k *KeyRing) Bundle(id string) ([]byte, bool) {
 }
 
 // KeyRingV2 returns the same entries in the v2 ring representation. The
-// daemon loads one ring and serves both admission versions from it: v3
-// admission runs on the Ed25519 component, v4 admission on the full bundle.
+// daemon loads one ring; the flight path consults ServerConfig.KeyRingV2.
 func (k *KeyRing) KeyRingV2() *KeyRingV2 {
 	if k == nil {
 		return nil

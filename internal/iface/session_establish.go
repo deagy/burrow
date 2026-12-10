@@ -157,6 +157,11 @@ func EstablishClientSession(spec EstablishSpec, out *runner.SessionOutcome) (c *
 
 	out.Stage = runner.StageDial
 	c, err = tunnel.NewConnWithPolicy(nc, tunnel.NewPolicy(), spec.Policy, sess.Seed, true)
+	// An authenticated session established over the v4 flights is a v4 session
+	// end to end: its tunnel hello carries the v4 byte, which the daemon's
+	// tunnel server requires and the one-shot stdio server (v3 hello only)
+	// refuses. The data keys are unchanged from v3 (contract §5).
+	c.SetHandshakeV4(true)
 	auth.Zeroize(sess)
 	if err != nil {
 		_ = nc.Close()

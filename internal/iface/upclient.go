@@ -555,7 +555,7 @@ func upClientSession(loop *runner.ReconnectLoop, ctx context.Context, cc *conf.C
 	// the handshake.
 	authTimeout := s.coerceAuthTimeout()
 
-	// Step 2: dial and run the v2 handshake with plane=packet through the
+	// Step 2: dial and run the v4 handshake with plane=packet through the
 	// shared establish seam (dial, auth, identity log, tunnel handshake, rekey
 	// binder — session_establish.go). The conf path passes no SeenFingerprint:
 	// it pins and verifies every attempt through the required

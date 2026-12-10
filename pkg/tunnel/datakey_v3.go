@@ -3,9 +3,10 @@ package tunnel
 // V3 data-key binding (owner ruling 2026-12-06, closing paladin M-1 from the
 // 2026-12-05 deep review).
 //
-// The v2/LegacyV2 data keys are a pure function of the session seed, so on a
-// static seed (the CLI's --seed file path, which has no single-use rule) every
-// session derives the SAME key pair: frames recorded from one session splice
+// The seed-only data keys of sessions built directly on a seed are a pure
+// function of the session seed, so on a static seed (the CLI's --seed file
+// path, which has no single-use rule) every such session derives the SAME key
+// pair: frames recorded from one session splice
 // into a later session on the same seed wherever their sequence positions
 // coincide, and the otp policy degenerates into a two-time-pad across sessions.
 // The v3 tunnel handshake already exchanges fresh 32-byte nonces from both
@@ -34,10 +35,12 @@ package tunnel
 // across the stack, auth's session-seed derivation (auth.go sessionInfoV3,
 // rooted at the ML-KEM shared secret, a different input entirely).
 //
-// The binding applies only when the tunnel handshake completed at v3. v2 and
-// LegacyV2 sessions keep the byte-identical seed-only derivation, so the v2
-// wire/golden freeze is untouched. v3 is untagged (no released version pins
-// the old v3 data keys), so the change carries no compatibility cost.
+// The binding applies when the tunnel handshake completes (v3 or v4 hello —
+// they share this derivation). Sessions that never complete a handshake keep
+// the byte-identical seed-only derivation, so the pre-handshake
+// wire/golden freeze is untouched. The binding is untagged (no released
+// version pins the old v3 data keys), so the change carries no compatibility
+// cost.
 
 import (
 	"crypto/hkdf"

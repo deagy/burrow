@@ -114,6 +114,7 @@ func dialAuthConnRaw(t *testing.T, ctx context.Context, addr string, id testIden
 			_ = nc.Close()
 			t.Fatalf("new conn: %v", err)
 		}
+		c.SetHandshakeV4(true)
 		if err := c.Handshake(); err != nil {
 			_ = c.Close()
 			t.Fatalf("handshake: %v", err)

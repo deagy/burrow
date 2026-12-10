@@ -1,0 +1,145 @@
+// Refusal-text goldens bound to their real emitters: each golden file in
+// testdata/goldens/ is compared byte-for-byte against the text the shipped
+// code actually writes on the wire or returns, following the emitter-link
+// precedent (internal/conf/refusal_emitter_link_test.go). Changing one word of
+// an emitted refusal without touching its golden makes this test red.
+package auth
+
+import (
+	"bytes"
+	"context"
+	"crypto/fips140"
+	"errors"
+	"testing"
+)
+
+// assertShortASCIIReason pins the contract §8 rule shared by both wire-visible
+// refusal reasons: at most 32 bytes of printable ASCII.
+func assertShortASCIIReason(t *testing.T, what string, text string) {
+	t.Helper()
+	if len(text) > 32 {
+		t.Errorf("%s: reason is %d bytes, want ≤32", what, len(text))
+	}
+	for i := 0; i < len(text); i++ {
+		if text[i] < 0x20 || text[i] > 0x7E {
+			t.Errorf("%s: byte %d is %q, want printable ASCII (0x20..0x7E)", what, i, text[i])
+		}
+	}
+}
+
+// scriptedWire feeds a canned hello to the server while capturing everything
+// the server writes back, so the refusal bytes can be inspected byte for byte.
+type scriptedWire struct {
+	r *bytes.Reader
+	w bytes.Buffer
+}
+
+func (s *scriptedWire) Read(p []byte) (int, error)  { return s.r.Read(p) }
+func (s *scriptedWire) Write(p []byte) (int, error) { return s.w.Write(p) }
+
+// TestProtocolVersionRefusalGoldenBoundToEmitter drives the real
+// ServerEstablish with a scripted pre-v4 (version 0x03) hello and binds both
+// halves of the contract §8 refusal: the typed error text equals the golden
+// byte for byte, and the ≤32-byte cleartext reason is written to the wire
+// before any key work.
+func TestProtocolVersionRefusalGoldenBoundToEmitter(t *testing.T) {
+	golden := readV4Golden(t, "protocol-v4-refusal.txt")
+
+	hello := []byte{versionV3, suiteIDMLKEM1024, byte(v4FixtureIDLen)}
+	hello = append(hello, v4FixtureClientIDStr...)
+	hello = append(hello, modeStdio)
+
+	wire := &scriptedWire{r: bytes.NewReader(hello)}
+	cfg := ServerConfig{KeyRing: emptyRingV1(t), ServerPrivateKeySeed: newServerKeySeed(t)}
+	_, err := ServerEstablish(context.Background(), wire, cfg)
+
+	if err == nil {
+		t.Fatal("ServerEstablish accepted a version 0x03 hello, want refusal")
+	}
+	var versionErr *ErrProtocolVersion
+	if !errors.As(err, &versionErr) {
+		t.Fatalf("error = %v (%T), want *ErrProtocolVersion", err, err)
+	}
+	if versionErr.Version != versionV3 {
+		t.Errorf("version = 0x%02x, want 0x%02x as observed", versionErr.Version, versionV3)
+	}
+	if !errors.Is(err, ErrProtocol) {
+		t.Errorf("error = %v, must wrap ErrProtocol", err)
+	}
+	if got := err.Error(); got != golden {
+		t.Errorf("error text =\n%q\nwant golden\n%q", got, golden)
+	}
+	assertShortASCIIReason(t, "error text", err.Error())
+
+	written := wire.w.String()
+	if written != golden {
+		t.Errorf("wire bytes =\n%q\nwant golden cleartext\n%q", written, golden)
+	}
+	assertShortASCIIReason(t, "wire reason", written)
+}
+
+// TestSuiteFIPSRefusalGoldenBoundToEmitter binds the fips140-only refusal of
+// suite 0x02 to its golden: under enforced FIPS mode the real server refuses
+// by name AND names the mode, writes the ≤32-byte contract §8 reason on the
+// wire, and never falls back. The fipsOnlyMode var is overridden and restored
+// (the pkg/expand precedent); under a non-enforced runtime the same request
+// stays the plain not-implemented refusal (TestV4Suite02RefusalGolden).
+func TestSuiteFIPSRefusalGoldenBoundToEmitter(t *testing.T) {
+	saved := fipsOnlyMode
+	t.Cleanup(func() { fipsOnlyMode = saved })
+	fipsOnlyMode = func() bool { return true }
+
+	golden := readV4Golden(t, "suite-0x02-not-in-fips-refusal.txt")
+
+	hello := []byte{versionV4, 0x02, byte(v4FixtureIDLen)}
+	hello = append(hello, v4FixtureClientIDStr...)
+	hello = append(hello, modeStdio)
+
+	wire := &scriptedWire{r: bytes.NewReader(hello)}
+	cfg := ServerConfig{KeyRing: emptyRingV1(t), ServerPrivateKeySeed: newServerKeySeed(t)}
+	_, err := ServerEstablish(context.Background(), wire, cfg)
+
+	if err == nil {
+		t.Fatal("fips140-only server accepted suite 0x02, want refusal")
+	}
+	var suiteErr *ErrSuiteFIPS
+	if !errors.As(err, &suiteErr) {
+		t.Fatalf("error = %v (%T), want *ErrSuiteFIPS", err, err)
+	}
+	if suiteErr.Suite != 0x02 {
+		t.Errorf("suite = 0x%02x, want 0x02 as observed", suiteErr.Suite)
+	}
+	if !errors.Is(err, ErrProtocol) {
+		t.Errorf("error = %v, must wrap ErrProtocol", err)
+	}
+	msg := err.Error()
+	if !bytes.Contains([]byte(msg), []byte("fips140-only mode")) {
+		t.Errorf("error = %q, want it to name the fips140-only mode", msg)
+	}
+	if !bytes.Contains([]byte(msg), []byte("suite 0x02")) {
+		t.Errorf("error = %q, want it to name suite 0x02", msg)
+	}
+	if got := suiteErr.WireReason(); got != golden {
+		t.Errorf("wire reason =\n%q\nwant golden\n%q", got, golden)
+	}
+	assertShortASCIIReason(t, "wire reason", suiteErr.WireReason())
+
+	written := wire.w.String()
+	if written != golden {
+		t.Errorf("wire bytes =\n%q\nwant golden cleartext\n%q", written, golden)
+	}
+	assertShortASCIIReason(t, "wire reason bytes", written)
+
+	// Real-mode arm: under the unforced runtime the suite is still refused,
+	// but with the plain not-implemented text (no mode claim).
+	if !fips140.Enforced() {
+		fipsOnlyMode = saved
+		_, err2 := ServerEstablish(context.Background(), bytes.NewBuffer(hello), cfg)
+		if err2 == nil {
+			t.Fatal("non-enforced server accepted suite 0x02, want refusal")
+		}
+		if got, want := err2.Error(), readV4Golden(t, "v4-suite-refusal.txt"); got != want {
+			t.Errorf("non-enforced refusal =\n%q\nwant golden\n%q", got, want)
+		}
+	}
+}

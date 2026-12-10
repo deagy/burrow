@@ -125,7 +125,7 @@ func cannedStatusSnapshot() runner.StatusSnapshot {
 		Version:       runner.StatusVersion,
 		Fingerprint:   strings.Repeat("ab", 48),
 		Listening:     "127.0.0.1:20600",
-		Handshake:     "v2",
+		Handshake:     "v4",
 		Policy:        "aesgcm",
 		MaxClients:    64,
 		Clients:       2,
@@ -398,7 +398,7 @@ func TestStatusDocumentGolden(t *testing.T) {
 	}
 	want := `{"version":2,` +
 		`"fingerprint":"` + strings.Repeat("ef", 48) + `",` +
-		`"listening":"127.0.0.1:20601","handshake":"v2","policy":"aesgcm",` +
+		`"listening":"127.0.0.1:20601","handshake":"v4","policy":"aesgcm",` +
 		`"maxClients":64,"clients":4,"startedAt":"<TIME>","uptimeSeconds":<UP>,` +
 		`"keyring":{"path":"` + clients + `","clients":2,"sha256":"` + ringSHA + `"},` +
 		`"sessions":[` +
@@ -444,7 +444,7 @@ func TestStatusDocumentGolden(t *testing.T) {
 		if err != nil {
 			t.Fatalf("encode snapshot: %v", err)
 		}
-		bwant := `{"version":2,"fingerprint":"","listening":"127.0.0.1:20602","handshake":"v2","policy":"plain",` +
+		bwant := `{"version":2,"fingerprint":"","listening":"127.0.0.1:20602","handshake":"v4","policy":"plain",` +
 			`"maxClients":0,"clients":0,"startedAt":"<TIME>","uptimeSeconds":<UP>,` +
 			`"keyring":null,"sessions":[],"refusals":0,"refusals_dropped":0,"accept_retries":<RETRIES>}`
 		if got := normalizeStatusDocument(braw); got != bwant {
@@ -467,7 +467,7 @@ func TestStatusCommandGolden(t *testing.T) {
 			t.Fatalf("status: %v (stderr %s)", err, stderr.String())
 		}
 		want := "" +
-			"burrow daemon 127.0.0.1:20600 handshake=v2 policy=aesgcm clients=2/64 uptime=1h16m7s fingerprint=" + strings.Repeat("ab", 48) + "\n" +
+			"burrow daemon 127.0.0.1:20600 handshake=v4 policy=aesgcm clients=2/64 uptime=1h16m7s fingerprint=" + strings.Repeat("ab", 48) + "\n" +
 			"keyring: /etc/burrow/clients.json (5 clients, sha256 " + strings.Repeat("cd", 32) + ")\n" +
 			"CLIENT  ID  PLANE    STATE   REMOTE             AGE   REKEYS  SENT  RECV  DROPPED\n" +
 			"alice   s3  packets  active  203.0.113.7:52112  2m3s  1       120   98    2\n" +
@@ -494,7 +494,7 @@ func TestStatusCommandGolden(t *testing.T) {
 			t.Fatalf("status: %v (stderr %s)", err, stderr.String())
 		}
 		want := "" +
-			"burrow daemon 127.0.0.1:20600 handshake=v2 policy=plain clients=2/0 uptime=1h16m7s fingerprint=\n" +
+			"burrow daemon 127.0.0.1:20600 handshake=v4 policy=plain clients=2/0 uptime=1h16m7s fingerprint=\n" +
 			"keyring: none\n" +
 			"CLIENT  ID  PLANE  STATE  REMOTE  AGE  REKEYS  SENT  RECV  DROPPED\n"
 		if stdout.String() != want {
@@ -786,7 +786,7 @@ func TestStatusDaemonFlagLifecycle(t *testing.T) {
 
 		// A raw client the test owns stays connected across the cancel, so the
 		// daemon really sits in the drain window until the timeout force-closes
-		// the session (the TestServeDaemonShutdown precedent, v2 shape).
+		// the session (the TestServeDaemonShutdown precedent).
 		c, err := dialAuthConn(t, ctx, addr, alice)
 		if err != nil {
 			t.Fatalf("dial alice: %v", err)
@@ -826,7 +826,7 @@ func TestStatusDaemonFlagLifecycle(t *testing.T) {
 	})
 }
 
-// TestStatusEndToEndStdio drives a real loopback daemon and a real v2 stdio
+// TestStatusEndToEndStdio drives a real loopback daemon and a real stdio
 // client, and watches them through `burrow status`: the row appears with the
 // joined registry and tracker data, its age advances, the close line carries
 // duration, and the row is gone once the client exits.
@@ -873,8 +873,8 @@ func TestStatusEndToEndStdio(t *testing.T) {
 		t.Fatalf("status --json: %v", err)
 	}
 	snap := parseStatusDocument(t, jsonOut.Bytes())
-	if snap.Handshake != "v2" || snap.Policy != "aesgcm" || snap.MaxClients != 64 {
-		t.Errorf("document summary = %+v, want v2/aesgcm/64", snap)
+	if snap.Handshake != "v4" || snap.Policy != "aesgcm" || snap.MaxClients != 64 {
+		t.Errorf("document summary = %+v, want v4/aesgcm/64", snap)
 	}
 	if snap.Listening != addr {
 		t.Errorf("listening = %q, want %q", snap.Listening, addr)
@@ -1024,7 +1024,7 @@ func TestStatusEndToEndPacketCounters(t *testing.T) {
 // close line and the packet close line both end with duration=<n>s. (The
 // v1 daemon close line went away with the v1 daemon.)
 func TestCloseLinesCarryDuration(t *testing.T) {
-	t.Run("v2 daemon stdio", func(t *testing.T) {
+	t.Run("daemon stdio", func(t *testing.T) {
 		dir := t.TempDir()
 		alice := makeTestIdentity(t, dir, "alice")
 		clients := filepath.Join(dir, "clients.json")
@@ -1138,8 +1138,8 @@ func TestStatusConfPathSocket(t *testing.T) {
 			t.Errorf("socket mode = %o, want 600", perm)
 		}
 		snap := parseStatusDocument(t, dialStatusDocument(t, sock))
-		if snap.Handshake != "v2" || snap.Policy != "aesgcm" || snap.Listening != addr {
-			t.Errorf("conf-path document = %+v, want v2/aesgcm/%s", snap, addr)
+		if snap.Handshake != "v4" || snap.Policy != "aesgcm" || snap.Listening != addr {
+			t.Errorf("conf-path document = %+v, want v4/aesgcm/%s", snap, addr)
 		}
 		if snap.Fingerprint != sk.fingerprint {
 			t.Errorf("fingerprint = %q, want %q", snap.Fingerprint, sk.fingerprint)

@@ -26,8 +26,8 @@ var testMLDSAPub = sync.OnceValue(func() []byte {
 
 // testBundleOf wraps an Ed25519 public key in a valid v2 identity bundle:
 // the shared ML-DSA-87 public half followed by the given Ed25519 key. Ring
-// fixtures use it so v3 admission (which verifies against the Ed25519
-// component) and v4 intake (which validates both halves) both accept.
+// fixtures use it so component lookups (which read the Ed25519
+// component) and ring intake (which validates both halves) both accept.
 func testBundleOf(edPub ed25519.PublicKey) []byte {
 	return append(append([]byte(nil), testMLDSAPub()...), edPub...)
 }

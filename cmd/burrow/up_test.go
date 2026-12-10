@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -375,10 +376,10 @@ func TestUpServerLoopback(t *testing.T) {
 		done <- iface.UpServer(ctx, strings.NewReader(""), sc, io.Discard, stderr, rec, op.open, false)
 	}()
 	waitFor(t, 5*time.Second, "the daemon serving line", func() bool {
-		return strings.Contains(stderr.String(), "daemon serving on "+addr+" [tcp] policy=aesgcm max_clients=64 handshake=v2")
+		return strings.Contains(stderr.String(), "daemon serving on "+addr+" [tcp] policy=aesgcm max_clients=64 handshake=v4")
 	})
 
-	// Two packet-plane clients complete the v2 handshake and consume the
+	// Two packet-plane clients complete the v4 handshake and consume the
 	// network-info record, proving the conf-path serve loop matches the flag
 	// path end to end.
 	for i, id := range []testIdentity{alice, bob} {
@@ -460,7 +461,7 @@ func TestUpServerCapacityRefusesBeforeAssignment(t *testing.T) {
 		done <- iface.UpServer(ctx, strings.NewReader(""), sc, io.Discard, dstderr, rec, op.open, false)
 	}()
 	waitFor(t, 5*time.Second, "the serving line with the conf cap", func() bool {
-		return strings.Contains(dstderr.String(), "policy=aesgcm max_clients=1 handshake=v2")
+		return strings.Contains(dstderr.String(), "policy=aesgcm max_clients=1 handshake=v4")
 	})
 
 	// The admitted client still receives her record on the conf path: the gate
@@ -668,7 +669,7 @@ func TestUpServerRefusesUndeliverableAssignment(t *testing.T) {
 	}
 }
 
-// startRecordServer authenticates v2 packet clients against the ring at
+// startRecordServer authenticates packet clients against the ring at
 // clientsPath, writes one crafted assignment record, and holds the session
 // open. It is the shape no current server produces on its own: the record the
 // client must judge for itself, including an assignment whose MTU cannot carry
@@ -696,7 +697,7 @@ func startRecordServer(t *testing.T, ctx context.Context, addr, clientsPath stri
 			go func() {
 				defer func() { _ = nc.Close() }()
 				sess, err := auth.ServerEstablish(ctx, nc, auth.ServerConfig{
-					KeyRing: keyRing, Timeout: 5 * time.Second, Plane: "packet", ServerPrivateKeySeed: sk.seed,
+					KeyRing: keyRing, KeyRingV2: keyRing.KeyRingV2(), Timeout: 5 * time.Second, Plane: "packet", ServerPrivateKeySeed: sk.seed,
 				})
 				if err != nil {
 					return
@@ -706,6 +707,7 @@ func startRecordServer(t *testing.T, ctx context.Context, addr, clientsPath stri
 				if err != nil {
 					return
 				}
+				c.SetHandshakeV4(true)
 				if err := c.Handshake(); err != nil {
 					return
 				}
@@ -1218,7 +1220,7 @@ func TestUpLifecycleKeys(t *testing.T) {
 	defer cancel()
 	addr := reserveAddr(t, ifaceConfigPortBase)
 	// A conf RekeyMax at ms scale drives the rekey monitor unchanged: a raw
-	// v2 client that never rekeys is evicted at 2x rekey-max with
+	// client that never rekeys is evicted at 2x rekey-max with
 	// state=rekey-timeout, exactly as on the flag path.
 	sk := makeTestServerKey(t, dir)
 	confPath := writeUpServerConf(t, dir, addr, clients, sk.seedPath, "RekeyMax = 150ms")
@@ -2196,7 +2198,7 @@ func writeTunClientsDual(t *testing.T, path string, ids []testIdentity, ips, ips
 		Clients []entry `json:"clients"`
 	}{}
 	for i, id := range ids {
-		e := entry{ID: id.id, Alg: auth.RingV2Algorithm, PublicKey: testutil.BundleHex(t, testutil.Identity{ID: id.id, PubHex: id.pubHex})}
+		e := entry{ID: id.id, Alg: auth.RingV2Algorithm, PublicKey: hex.EncodeToString(testutil.IdentityBundle(t, testutil.Identity{ID: id.id, Seed: id.seed}))}
 		if i < len(ips) {
 			e.TunIP = ips[i]
 		}

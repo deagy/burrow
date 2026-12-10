@@ -343,12 +343,12 @@ func sealRawAt(cipher Cipher, hdr, pt []byte, seq uint64) ([]byte, error) {
 }
 
 // epoch0Root returns the root a live Conn's epoch-0 data keys actually expand
-// from. A v3-bound session derives it as HKDF-Extract(salt = handshake
-// nonces, IKM = seed) (see dataKeySeedV3); an unbound session — v2/LegacyV2,
-// "plain", or a custom cipher — expands from the raw seed, so this returns the
-// seed. Raw-frame crafters and openers take a "seed" argument: for a bound
-// session that argument must be this root, because after owner ruling
-// 2026-12-06 the seed alone no longer determines a v3 session's key pair.
+// from. A handshake-bound session derives it as HKDF-Extract(salt = handshake
+// nonces, IKM = seed) (see dataKeySeedV3); an unbound session — "plain", or a
+// custom cipher — expands from the raw seed, so this returns the seed.
+// Raw-frame crafters and openers take a "seed" argument: for a bound session
+// that argument must be this root, because after owner ruling 2026-12-06 the
+// seed alone no longer determines a handshake session's key pair.
 func epoch0Root(t *testing.T, c *Conn) []byte {
 	t.Helper()
 	seed := c.seedValue()

@@ -19,9 +19,9 @@ import (
 	"testing"
 )
 
-// TestServerKeygen checks the server key files: a 32-byte 0600 seed, a raw
-// 32-byte 0644 public key at the default <out>.pub path, a fingerprint-only log
-// line, and the --force overwrite guard.
+// TestServerKeygen checks the server key files: a 32-byte 0600 master seed, the
+// derived v4 identity element as 32 raw 0644 bytes at the default <out>.pub
+// path, a bundle-fingerprint-only log line, and the --force overwrite guard.
 func TestServerKeygen(t *testing.T) {
 	dir := t.TempDir()
 	seedPath := filepath.Join(dir, "server.key")
@@ -51,12 +51,18 @@ func TestServerKeygen(t *testing.T) {
 	}
 	assertMode(t, publicPath, 0o644)
 
-	wantPublic := ed25519.NewKeyFromSeed(seed).Public().(ed25519.PublicKey)
+	// The .pub file carries the Ed25519 element of the bundle the daemon
+	// will present: the last 32 bytes of auth.ExportClientBundle(seed).
+	bundle, err := auth.ExportClientBundle(seed)
+	if err != nil {
+		t.Fatalf("derive bundle: %v", err)
+	}
+	wantPublic := bundle[len(bundle)-ed25519.PublicKeySize:]
 	if string(publicKey) != string(wantPublic) {
 		t.Errorf("public key does not match the seed: got %x, want %x", publicKey, wantPublic)
 	}
 
-	wantFingerprint := sum384Hex(publicKey)
+	wantFingerprint := sum384Hex(bundle)
 	logged := stderr.String()
 	m := regexp.MustCompile(`(?m)^server-key fingerprint=([0-9a-f]{96})\n$`).FindStringSubmatch(logged)
 	if m == nil {
@@ -98,7 +104,11 @@ func TestServerKeygen(t *testing.T) {
 	assertMode(t, seedPath, 0o600)
 	publicKey = readSeedFile(t, publicPath)
 	assertMode(t, publicPath, 0o644)
-	wantPublic = ed25519.NewKeyFromSeed(seed).Public().(ed25519.PublicKey)
+	bundle, err = auth.ExportClientBundle(seed)
+	if err != nil {
+		t.Fatalf("derive rewritten bundle: %v", err)
+	}
+	wantPublic = bundle[len(bundle)-ed25519.PublicKeySize:]
 	if string(publicKey) != string(wantPublic) {
 		t.Errorf("rewritten public key does not match the seed: got %x, want %x", publicKey, wantPublic)
 	}
@@ -133,15 +143,15 @@ func TestServerKeyLoad(t *testing.T) {
 	onDiskSeed := readSeedFile(t, seedPath)
 	onDiskPublic := readSeedFile(t, publicPath)
 
-	seed, pub, err := runner.LoadServerKeySeed(seedPath)
+	seed, bundle, err := runner.LoadServerKeySeed(seedPath)
 	if err != nil {
 		t.Fatalf("runner.LoadServerKeySeed: %v", err)
 	}
 	if string(seed) != string(onDiskSeed) {
 		t.Errorf("loaded seed = %x, want %x", seed, onDiskSeed)
 	}
-	if string(pub) != string(onDiskPublic) {
-		t.Errorf("loaded public key = %x, want %x", pub, onDiskPublic)
+	if string(bundle[len(bundle)-len(onDiskPublic):]) != string(onDiskPublic) {
+		t.Errorf("loaded bundle element = %x, want %x", bundle[len(bundle)-len(onDiskPublic):], onDiskPublic)
 	}
 
 	loadedPublic, err := loadServerPublicKey(publicPath)
@@ -231,7 +241,7 @@ func TestIdentityKeygenForceGuard(t *testing.T) {
 
 	// The fingerprint the existing identity prints, derived from its on-disk
 	// master seed: the guard's refusal must name this value — the SHA-384 of
-	// the published v2 identity bundle.
+	// the published v4 identity bundle.
 	bundle, err := auth.ExportClientBundle(firstSeed)
 	if err != nil {
 		t.Fatalf("derive identity bundle: %v", err)
@@ -1351,14 +1361,14 @@ func keysOf(m map[string]string) []string {
 	return out
 }
 
-// TestIdentityKeygenPublishesV2BundleRoundTrip is the end-to-end pin for the
-// published identity: the .pub file is exactly the hex of the v2 bundle derived
+// TestIdentityKeygenPublishesV4BundleRoundTrip is the end-to-end pin for the
+// published identity: the .pub file is exactly the hex of the v4 bundle derived
 // from the seed the command just wrote (contract §2), and a one-entry ring
 // built around that hex loads through the real loader with both admission halves
 // usable — the Ed25519 component verifies a signature from the seed's derived
-// Ed25519 key (version-3 admission) and the full bundle is what the v4 seam
+// Ed25519 key (the v4 binder half) and the full bundle is what the v4 seam
 // hands out.
-func TestIdentityKeygenPublishesV2BundleRoundTrip(t *testing.T) {
+func TestIdentityKeygenPublishesV4BundleRoundTrip(t *testing.T) {
 	dir := t.TempDir()
 	seedPath := filepath.Join(dir, "alice.key")
 	publicPath := filepath.Join(dir, "alice.pub")
@@ -1406,7 +1416,7 @@ func TestIdentityKeygenPublishesV2BundleRoundTrip(t *testing.T) {
 	if want := bundle[auth.IdentityBundleSize-ed25519.PublicKeySize:]; !bytes.Equal(edHalf, want) {
 		t.Error("the ring's Ed25519 component is not the bundle's Ed25519 half")
 	}
-	// Version-3 admission signature: the derived Ed25519 key signs, the ring's
+	// The v4 binder's Ed25519 half: the derived Ed25519 key signs, the ring's
 	// component verifies. The derivation mirrors contract §2's identity split
 	// (the same label and hash the auth package uses); the split constants are
 	// unexported, so the test reproduces them rather than widening the surface.
@@ -1414,8 +1424,8 @@ func TestIdentityKeygenPublishesV2BundleRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("derive Ed25519 identity seed: %v", err)
 	}
-	sig := ed25519.Sign(ed25519.NewKeyFromSeed(edSeed), []byte("v3 transcript"))
-	if !ed25519.Verify(edHalf, []byte("v3 transcript"), sig) {
+	sig := ed25519.Sign(ed25519.NewKeyFromSeed(edSeed), []byte("binder transcript"))
+	if !ed25519.Verify(edHalf, []byte("binder transcript"), sig) {
 		t.Error("the ring's Ed25519 component does not verify the derived key's signature")
 	}
 	v2 := ring.KeyRingV2()
@@ -1546,12 +1556,14 @@ func TestLoadServerPublicKeyRejectsDegenerate(t *testing.T) {
 			}
 		})
 	}
-	// A real key still loads unchanged.
-	_, pub, err := runner.LoadServerKeySeed(write("server.seed",
+	// A real key still loads unchanged: the .pub file carries the 32-byte
+	// Ed25519 element (the bundle tail), exactly as server-keygen writes it.
+	_, bundle, err := runner.LoadServerKeySeed(write("server.seed",
 		"1111111111111111111111111111111111111111111111111111111111111111"))
 	if err != nil {
 		t.Fatalf("runner.LoadServerKeySeed: %v", err)
 	}
+	pub := bundle[len(bundle)-ed25519.PublicKeySize:]
 	pinned, err := loadServerPublicKey(write("server.pub", hex.EncodeToString(pub)))
 	if err != nil {
 		t.Fatalf("loadServerPublicKey: %v", err)

@@ -21,12 +21,15 @@ type serverKeygenOptions struct {
 	force         bool
 }
 
-const serverKeygenLong = `server-keygen generates the Ed25519 server identity for the v2 handshake.
+const serverKeygenLong = `server-keygen generates the Ed25519 server identity for the v4 handshake.
 
-The private seed is written with mode 0600 and is exactly 32 bytes. The public
-key is written as 32 raw bytes with mode 0644, by default alongside the seed as
-<out>.pub; the operator pins that public key on the client with --server-key (or
-[Server].ServerKey). The SHA-384 fingerprint is printed to stderr. The seed
+The private master seed is written with mode 0600 and is exactly 32 bytes. The
+v4 public bundle (ML-DSA-87 pubkey || Ed25519 element, derived from the seed)
+is what the daemon presents and what clients verify; the .pub file holds the
+bundle's 32-byte Ed25519 element with mode 0644, by default alongside the seed
+as <out>.pub. The operator pins that element on the client with --server-key
+(or [Server].ServerKey). The SHA-384 fingerprint of the whole bundle is printed
+to stderr — the same value the daemon logs and the client verifies. The seed
 itself is never printed.
 
 Existing files are refused unless --force is given; both targets are checked
@@ -55,7 +58,7 @@ func newServerKeygenCommand(stderr io.Writer) *cobra.Command {
 
 	fl := cmd.Flags()
 	fl.StringVar(&opts.out, "out", "", "path of the 32-byte Ed25519 private seed to write (required; mode 0600)")
-	fl.StringVar(&opts.publicKeyFile, "public-key-file", "", "path of the raw 32-byte public key to write (default: <out>.pub; mode 0644)")
+	fl.StringVar(&opts.publicKeyFile, "public-key-file", "", "path of the 32-byte server identity element to write (default: <out>.pub; mode 0644)")
 	fl.BoolVar(&opts.force, "force", false, "overwrite existing key files")
 
 	_ = cmd.MarkFlagRequired("out")
@@ -114,14 +117,20 @@ func runServerKeygen(opts *serverKeygenOptions, stderr io.Writer) error {
 	if _, err := rand.Read(seed); err != nil {
 		return fmt.Errorf("burrow: generate server key seed: %w", err)
 	}
-	privateKey := ed25519.NewKeyFromSeed(seed)
-	publicKey := privateKey.Public().(ed25519.PublicKey)
-	// A degenerate generated key (astronomically unlikely, but intake
+	// The bundle is the identity the daemon will present; the .pub file is
+	// the element a client pins (the element pin compares against the same
+	// last 32 bytes of the presented bundle).
+	bundle, err := auth.ExportClientBundle(seed)
+	if err != nil {
+		return fmt.Errorf("burrow: derive server identity: %w", err)
+	}
+	publicKey := bundle[len(bundle)-ed25519.PublicKeySize:]
+	// A degenerate derived element (astronomically unlikely, but intake
 	// policy is intake policy) never leaves the generator.
-	if err := auth.ValidatePublicKey(publicKey); err != nil {
+	if err := auth.ValidatePublicKey(ed25519.PublicKey(publicKey)); err != nil {
 		return fmt.Errorf("burrow: generated server key: %w", err)
 	}
-	fingerprint := auth.IdentityFingerprint(publicKey)
+	fingerprint := auth.IdentityFingerprint(bundle)
 
 	// The writes are atomic and mode-safe: the seed lands at 0600 with no
 	// write-then-chmod window, and an existing target is replaced only under
@@ -147,9 +156,10 @@ func runServerKeygen(opts *serverKeygenOptions, stderr io.Writer) error {
 	return nil
 }
 
-// loadServerPublicKey reads the client's pinned server public key: a file
-// holding exactly the 32 raw Ed25519 public key bytes written by
-// server-keygen. Public keys are not secret, so there is no mode rule.
+// loadServerPublicKey reads the client's pinned server identity element: a
+// file holding exactly the 32 raw Ed25519 element bytes written by
+// server-keygen (the last 32 bytes of the bundle the server presents). Public
+// material is not secret, so there is no mode rule.
 func loadServerPublicKey(path string) ([]byte, error) {
 	pub, err := os.ReadFile(path)
 	if err != nil {

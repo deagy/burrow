@@ -247,12 +247,15 @@ func TestDialTunPinnedMatrix(t *testing.T) {
 	}
 
 	// (b) wrong pin: the proof is rejected at ClientEstablish, before any
-	// session, with the byte-identical mismatch line naming both fingerprints.
+	// session. --server-key carries the 32-byte Ed25519 element, so the pin
+	// compares against the presented bundle's element half and the refusal
+	// names the element mismatch line with both element fingerprints.
 	wstderr := &safeBuffer{}
 	werr := runContext(ctx, []string{"dial", "--addr", addr, "--net", "tcp",
 		"--client-id", "alice", "--identity-file", alice.seedPath, "--tun", "cli0", "--server-key", wrong.pubPath},
 		strings.NewReader("never-read"), io.Discard, wstderr)
-	want := "auth: server identity mismatch: pinned " + wrong.fingerprint + ", presented " + sk.fingerprint
+	want := "auth: server identity element mismatch: pinned " +
+		auth.IdentityFingerprint(wrong.pub) + ", presented " + auth.IdentityFingerprint(sk.pub)
 	if werr == nil || !strings.Contains(werr.Error(), want) {
 		t.Fatalf("wrong-pin dial err = %v, want it to contain the byte-identical line %q", werr, want)
 	}
@@ -730,7 +733,7 @@ func TestReconnectFlagIsDocumented(t *testing.T) {
 
 // rekeyFatalPeer authenticates one stdio-plane client, completes the tunnel
 // handshake, then drains the raw socket without answering a single burrow frame
-// (burrow layer dead, TCP alive) — the startHalfOpenV2Server shape — while
+// (burrow layer dead, TCP alive) — the startHalfOpenServer shape — while
 // counting the client's REKEY frames (opcode 0x02, the 9-byte header is
 // plaintext). On the truncate command it kills the raw transport with no EOF
 // frame, which fails the parked rekey exchange terminally instead of letting it
@@ -756,7 +759,7 @@ func rekeyFatalPeer(t *testing.T, ctx context.Context, addr, clientsPath string,
 			return
 		}
 		sess, err := auth.ServerEstablish(ctx, nc, auth.ServerConfig{
-			KeyRing: keyRing, Timeout: 5 * time.Second, ServerPrivateKeySeed: sk.seed, Plane: "",
+			KeyRing: keyRing, KeyRingV2: keyRing.KeyRingV2(), Timeout: 5 * time.Second, ServerPrivateKeySeed: sk.seed, Plane: "",
 		})
 		if err != nil {
 			_ = nc.Close()
@@ -768,6 +771,7 @@ func rekeyFatalPeer(t *testing.T, ctx context.Context, addr, clientsPath string,
 			_ = nc.Close()
 			return
 		}
+		c.SetHandshakeV4(true)
 		if err := c.Handshake(); err != nil {
 			_ = nc.Close()
 			return
@@ -984,7 +988,7 @@ func (s *respawnServer) session(nc net.Conn) {
 		sk = s.sk2
 	}
 	sess, err := auth.ServerEstablish(s.ctx, nc, auth.ServerConfig{
-		KeyRing: keyRing, Timeout: 5 * time.Second, ServerPrivateKeySeed: sk.seed, Plane: s.plane,
+		KeyRing: keyRing, KeyRingV2: keyRing.KeyRingV2(), Timeout: 5 * time.Second, ServerPrivateKeySeed: sk.seed, Plane: s.plane,
 	})
 	if err != nil {
 		_ = nc.Close() // the admission refusal the "rejected" trigger row reads
@@ -996,6 +1000,7 @@ func (s *respawnServer) session(nc net.Conn) {
 		_ = nc.Close()
 		return
 	}
+	c.SetHandshakeV4(true)
 	if err := c.Handshake(); err != nil {
 		_ = nc.Close()
 		return
@@ -1801,6 +1806,7 @@ func TestDialAuthSignalRacedHandshakeCleanExit(t *testing.T) {
 		close(accepted)
 		_, err = auth.ServerEstablish(ctx, nc, auth.ServerConfig{
 			KeyRing:              keyRing,
+			KeyRingV2:            keyRing.KeyRingV2(),
 			Timeout:              5 * time.Second,
 			ServerPrivateKeySeed: sk.seed,
 		})

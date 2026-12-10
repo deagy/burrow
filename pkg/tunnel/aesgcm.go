@@ -70,13 +70,14 @@ var (
 // failed write burns no sequence number), the receive side only after a
 // successful open.
 //
-// Honest bound for the v2/LegacyV2 static-seed path: the counters order and
+// Honest bound for the unbound static-seed path: the counters order and
 // de-duplicate frames WITHIN one key window of one connection. On a seed that
-// never rekeys, every v2 session derives the same key pair, so frames from
-// another v2 session on the same seed still splice in wherever their sequence
-// position happens to coincide — the per-connection counter cannot see other
-// sessions' usage, and the real per-key budget there is the random-nonce
-// birthday bound (~2^32 frames per key across ALL sessions on the seed).
+// never rekeys, every session built directly on the same seed derives the same
+// key pair, so frames from another session on the same seed still splice in
+// wherever their sequence position happens to coincide — the per-connection
+// counter cannot see other sessions' usage, and the real per-key budget there
+// is the random-nonce birthday bound (~2^32 frames per key across ALL sessions
+// on the seed).
 // Rekey is what turns the per-epoch counter into the operative budget. A v3
 // handshake closes the cross-session splice by construction: at handshake
 // completion the Conn swaps in the nonce-bound key pair (see dataKeySeedV3 /
@@ -114,9 +115,9 @@ func NewAESGCM(seed []byte) (Cipher, error) {
 // Each key is a pure function of the seed, so every SESSION built directly on
 // a seed shares the same key pair — a frame captured in one session still
 // replays (decrypts cleanly) in another session on the same seed, within its
-// own direction and at a matching sequence position. This is the v2/LegacyV2
-// posture and the posture of direct constructor use (static and test callers);
-// a tunnel handshake that completes at v3 replaces the Conn's session cipher
+// own direction and at a matching sequence position. This is the posture of
+// sessions built directly on a seed (static and test callers);
+// a tunnel handshake that completes replaces the Conn's session cipher
 // with the nonce-bound pair from NewAESGCMV3 (see bindDataKeysV3), which
 // removes exactly this cross-session identity on a static seed. This is not
 // forward secrecy (the keys never depend on a per-connection value);

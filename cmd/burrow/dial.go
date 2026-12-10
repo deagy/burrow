@@ -1,8 +1,8 @@
 package main
 
 // dial.go is the connecting side of the tunnel, split out of main.go
-// (file move only, same package): the v1 one-shot dial, the v2
-// authenticated dial, and the client packet plane. iface.ClientIdentityLog and
+// (file move only, same package): the v1 one-shot dial, the authenticated
+// dial, and the client packet plane. iface.ClientIdentityLog and
 // iface.FormatNetinfoLine live here too because the flag-path dial is their
 // primary user and the conf-path `up` client (up.go) calls the same two
 // helpers, so both client paths emit byte-identical lines.
@@ -27,7 +27,7 @@ import (
 	"github.com/deagy/burrow/pkg/tunnel"
 )
 
-// dialAuth runs the v2 connecting side: raw dial, Ed25519/ML-KEM auth exchange,
+// dialAuth runs the authenticated connecting side: raw dial, Ed25519/ML-KEM auth exchange,
 // then the existing tunnel handshake and stdio forwarding over the derived seed.
 //
 // reconnect is the bounded-reconnect budget (--reconnect, 0 = off).

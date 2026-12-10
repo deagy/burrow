@@ -37,9 +37,9 @@ func NewOTP(seed []byte) (Cipher, error) {
 // ends of a pair.
 //
 // Because the pads are a pure function of the seed, sessions built directly on
-// one seed (v2/LegacyV2, static callers) reuse the SAME pads across sessions —
+// one seed (static callers) reuse the SAME pads across sessions —
 // the seed-as-two-time-pad posture this constructor documents. A tunnel
-// handshake completing at v3 replaces the Conn's cipher with NewOTPV3's
+// handshake completing replaces the Conn's cipher with NewOTPV3's
 // nonce-bound pads, so each session's pads are unique even on a static seed.
 func NewOTPWithRole(seed []byte, isClient bool) (Cipher, error) {
 	if len(seed) == 0 {

@@ -27,12 +27,13 @@ import (
 	"github.com/deagy/burrow/pkg/auth"
 )
 
-// ringMLDSAPub is the process-wide fixed ML-DSA-87 public half for key-ring
-// fixtures: every fixture bundle shares it, so key generation runs once per
-// test binary. Ring fixtures live in the v2 schema (contract §2), the only
-// format this build loads; the Ed25519 component of each bundle is the
-// identity's own public key, so version-3 admission, which verifies against
-// that component, still accepts a client holding the seeded identity file.
+// ringMLDSAPub is the process-wide fixed ML-DSA-87 public half for GRAMMAR-ONLY
+// key-ring fixtures: every synthetic bundle shares it, so key generation runs
+// once per test binary. BundleHex stitches it to a raw public key purely so
+// reload/refusal fixtures can carry a well-formed-looking public_key without
+// paying a real ML-DSA key generation; it does not verify cryptographically,
+// so fixtures that authenticate live sessions must write IdentityBundle
+// instead (the real derived bundle from the identity's master seed).
 var ringMLDSAPub = sync.OnceValue(func() []byte {
 	priv, err := mldsa.NewPrivateKey(mldsa.MLDSA87(), bytes.Repeat([]byte{0x5A}, 32))
 	if err != nil {
@@ -50,7 +51,8 @@ type Identity struct {
 }
 
 // MakeIdentity generates an Ed25519 identity and writes its private seed to a
-// temp file. The public key hex is returned for the key ring.
+// temp file. PubHex carries the raw Ed25519 element for grammar-only fixtures;
+// key rings that admit live sessions use IdentityBundle (derived material).
 func MakeIdentity(t *testing.T, dir, id string) Identity {
 	t.Helper()
 	seed := make([]byte, ed25519.SeedSize)
@@ -84,7 +86,7 @@ func WriteClientsFile(t *testing.T, path string, ids ...Identity) {
 		Clients []entry `json:"clients"`
 	}{Clients: make([]entry, 0, len(ids))}
 	for _, id := range ids {
-		file.Clients = append(file.Clients, entry{ID: id.ID, Alg: auth.RingV2Algorithm, PublicKey: BundleHex(t, id)})
+		file.Clients = append(file.Clients, entry{ID: id.ID, Alg: auth.RingV2Algorithm, PublicKey: hex.EncodeToString(IdentityBundle(t, id))})
 	}
 	data, err := json.Marshal(file)
 	if err != nil {
@@ -109,7 +111,7 @@ func WriteTunClients(t *testing.T, path string, ids []Identity, ips []string) {
 		Clients []entry `json:"clients"`
 	}{}
 	for i, id := range ids {
-		e := entry{ID: id.ID, Alg: auth.RingV2Algorithm, PublicKey: BundleHex(t, id)}
+		e := entry{ID: id.ID, Alg: auth.RingV2Algorithm, PublicKey: hex.EncodeToString(IdentityBundle(t, id))}
 		if i < len(ips) {
 			e.TunIP = ips[i]
 		}
@@ -124,21 +126,39 @@ func WriteTunClients(t *testing.T, path string, ids []Identity, ips []string) {
 	}
 }
 
-// IdentityPub returns the public key bytes of an identity.
+// IdentityBundle returns the real v4 public bundle of an identity: the
+// ML-DSA-87 and Ed25519 halves derived from the identity's master seed, exactly
+// as the client presents them and as a v2-schema ring entry's public_key must
+// carry them. Key rings that admit live sessions must be written with this.
+func IdentityBundle(t *testing.T, id Identity) []byte {
+	t.Helper()
+	bundle, err := auth.ExportClientBundle(id.Seed)
+	if err != nil {
+		t.Fatalf("derive %s identity bundle: %v", id.ID, err)
+	}
+	return bundle
+}
+
+// IdentityPub returns the Ed25519 component the identity presents on the wire:
+// the derived element in the last 32 bytes of its bundle, the exact bytes
+// KeyRing.Lookup returns for the ring entry written from IdentityBundle.
 func IdentityPub(t *testing.T, id Identity) []byte {
 	t.Helper()
-	key, err := hex.DecodeString(id.PubHex)
+	bundle := IdentityBundle(t, id)
+	return bundle[len(bundle)-ed25519.PublicKeySize:]
+}
+
+// BundleHex returns a grammar-only synthetic bundle in hex: the shared ML-DSA-87
+// public half followed by the identity's raw public key. It satisfies the ring
+// entry format for reload and refusal fixtures that never authenticate a live
+// session; cryptographic admission requires IdentityBundle.
+func BundleHex(t *testing.T, id Identity) string {
+	t.Helper()
+	raw, err := hex.DecodeString(id.PubHex)
 	if err != nil {
 		t.Fatalf("decode %s public key: %v", id.ID, err)
 	}
-	return key
-}
-
-// BundleHex returns the v2 identity bundle of an identity in hex: the shared
-// ML-DSA-87 public half followed by the identity's own public key.
-func BundleHex(t *testing.T, id Identity) string {
-	t.Helper()
-	bundle := append(append([]byte(nil), ringMLDSAPub()...), IdentityPub(t, id)...)
+	bundle := append(append([]byte(nil), ringMLDSAPub()...), raw...)
 	return hex.EncodeToString(bundle)
 }
 

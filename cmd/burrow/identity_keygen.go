@@ -23,10 +23,10 @@ type identityKeygenOptions struct {
 	force         bool
 }
 
-const identityKeygenLong = `identity-keygen generates a client identity for the v2 handshake.
+const identityKeygenLong = `identity-keygen generates a client identity for the v4 handshake.
 
 The master seed is written with mode 0600 and is exactly 32 bytes. The public
-file carries the v2 identity bundle — the ML-DSA-87 public key followed by the
+file carries the v4 identity bundle — the ML-DSA-87 public key followed by the
 Ed25519 public key, 2,624 bytes in hex — with mode 0644; that hex is exactly
 the public_key value of a clients.json key ring entry (contract §2), the only
 ring format this build loads. The SHA-384 fingerprint of the identity bundle is
@@ -49,7 +49,7 @@ func newIdentityKeygenCommand(stderr io.Writer) *cobra.Command {
 
 	cmd := &cobra.Command{
 		Use:   "identity-keygen",
-		Short: "Generate a client identity for the v2 handshake",
+		Short: "Generate a client identity for the v4 handshake",
 		Long:  identityKeygenLong,
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -100,15 +100,15 @@ func runIdentityKeygen(opts *identityKeygenOptions, stderr io.Writer) error {
 	if _, err := rand.Read(seed); err != nil {
 		return fmt.Errorf("burrow: generate identity seed: %w", err)
 	}
-	// The published identity is the v2 bundle, derived from the master seed
+	// The published identity is the v4 bundle, derived from the master seed
 	// exactly as the v4 exchange derives it: the .pub hex is the public_key
-	// value of a v2 ring entry, byte for byte.
+	// value of a v2-schema ring entry, byte for byte.
 	bundle, err := auth.ExportClientBundle(seed)
 	if err != nil {
 		return err
 	}
 	// Never mint a degenerate identity (identity element / all-zero): the
-	// Ed25519 component is what version-3 admission verifies against.
+	// Ed25519 component is what the v4 binder signs with.
 	if err := auth.ValidatePublicKey(bundle[auth.IdentityBundleSize-ed25519.PublicKeySize:]); err != nil {
 		return fmt.Errorf("burrow: generated identity key: %w", err)
 	}
@@ -164,7 +164,7 @@ func identityOverwriteGuard(privatePath, publicPath string) error {
 }
 
 // existingIdentityFingerprint derives the SHA-384 fingerprint of the identity
-// whose 32-byte master seed sits at path: the fingerprint of the published v2
+// whose 32-byte master seed sits at path: the fingerprint of the published v4
 // bundle, the same value identity-keygen prints. It returns ok=false when the
 // file is not a readable 32-byte seed, so a guard refusal falls back to naming
 // the path alone rather than reporting a bogus fingerprint.

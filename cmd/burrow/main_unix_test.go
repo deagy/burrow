@@ -620,7 +620,7 @@ func logHasLine(log, want string) bool {
 	return false
 }
 
-// TestKeyRingReloadSuccess pins the reload-success path on a real loopback v2 packet daemon:
+// TestKeyRingReloadSuccess pins the reload-success path on a real loopback packet daemon:
 // the ring is edited on disk to add bob (alice's entry identical), a SIGHUP
 // through the daemon-mode wiring reloads it, the exact success line is
 // logged, alice's live session survives with moving counters, bob then
@@ -1835,8 +1835,9 @@ type parkedConn struct {
 	conn *tunnel.Conn
 }
 
-// establishParked dials, runs the real v2 client exchange, builds the tunnel
-// Conn, and deliberately does NOT handshake.
+// establishParked dials, runs the real v4 client exchange, builds the tunnel
+// Conn marked for the authenticated daemon session, and deliberately does NOT
+// handshake.
 func establishParked(t *testing.T, ctx context.Context, addr string, id testIdentity, mode string) *parkedConn {
 	t.Helper()
 	nc, err := (&net.Dialer{}).DialContext(ctx, "tcp", addr)
@@ -1856,6 +1857,7 @@ func establishParked(t *testing.T, ctx context.Context, addr string, id testIden
 		_ = nc.Close()
 		t.Fatalf("new conn: %v", err)
 	}
+	c.SetHandshakeV4(true)
 	return &parkedConn{conn: c}
 }
 
@@ -2881,7 +2883,7 @@ func TestAuditBytesMatchServerSeed(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	seedOut, pub, err := runner.LoadServerKeySeedBytes(sk.seedPath, auditedSeed)
+	seedOut, bundle, err := runner.LoadServerKeySeedBytes(sk.seedPath, auditedSeed)
 	if err != nil {
 		t.Fatalf("runner.LoadServerKeySeedBytes: %v", err)
 	}
@@ -2891,8 +2893,8 @@ func TestAuditBytesMatchServerSeed(t *testing.T) {
 	if subtle.ConstantTimeCompare(seedOut, otherSeed) == 1 {
 		t.Errorf("loaded seed is the swapped file's seed — loader reopened by path")
 	}
-	if len(pub) != 32 {
-		t.Errorf("derived pub length = %d", len(pub))
+	if len(bundle) != 2592+32 {
+		t.Errorf("bundle length = %d", len(bundle))
 	}
 }
 

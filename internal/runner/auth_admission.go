@@ -29,6 +29,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -196,18 +197,122 @@ func sourceKey(remote string) string {
 // the status document, only its log line is dropped.
 const refusalLogQueue = 64
 
+// refusalEvent is one counted refusal of a peer whose wire version or suite is
+// refused by name before any key work (a pre-v4 auth hello, a suite the build
+// will not run). Repetition is the normal case — a stale client retries on its
+// whole reconnect budget — so the events are not written as they arrive: they
+// are aggregated by (source bucket, refusal subject) and reported as exactly
+// one line per bucket when the daemon retires.
+type refusalEvent struct {
+	source  string // sourceKey(remote), the same bucket the per-source cap uses
+	subject string // what was refused, e.g. "version=3" or "suite=0x02"
+	at      time.Time
+}
+
+// refusalAggregate is the per-(source, subject) running total behind one line.
+type refusalAggregate struct {
+	count int
+	first time.Time
+	last  time.Time
+}
+
+// noteVersionedRefusal counts a by-name version/suite refusal and hands its
+// event to the bounded refusal queue off the handler's path — the same
+// delivery law as every other counted refusal: a full queue drops the event
+// (counted in refusals_dropped), it never parks the refusing handler. With no
+// queue (a hand-built runner) the event is written inline instead.
+func (r *DaemonRunner) noteVersionedRefusal(remote, subject string) {
+	r.refusals.Add(1)
+	if r.refusalEvents == nil {
+		now := time.Now().UTC().Format(time.RFC3339Nano)
+		r.Logf("peer %s refused x1, first=%s, last=%s\n", subject, now, now)
+		return
+	}
+	select {
+	case r.refusalEvents <- refusalEvent{source: sourceKey(remote), subject: subject, at: time.Now()}:
+	default:
+		r.refusalsDropped.Add(1)
+	}
+}
+
 // drainRefusalLogs is the single writer for queued refusal lines. It is a
 // daemon-services goroutine with the daemon's own lifetime: a blocked sink
 // parks HERE, off every handler's path, instead of parking one handler per
 // refused connection on the shared log writer.
+//
+// It is also the single writer over the version/suite refusal aggregates: as
+// the sole consumer of the event channel it owns the bucket map outright — no
+// lock — and when the daemon retires it emits exactly one aggregate line per
+// (source, subject) bucket, in and around the queued lines it still owes.
 func drainRefusalLogs(ctx context.Context, r *DaemonRunner) {
+	buckets := make(map[string]*refusalAggregate)
 	for {
 		select {
 		case <-ctx.Done():
+			// Retirement is a drain-then-flush: whatever the handlers already
+			// queued is consumed (non-blocking, so a racing late send after
+			// this drain is simply dropped under the same counted law) before
+			// the aggregate lines are written. A test that has observed every
+			// refusal on the wire and then cancels therefore always sees the
+			// full count on the line.
+			for draining := true; draining; {
+				draining = false
+				for done := false; !done; {
+					select {
+					case line := <-r.refuseCh:
+						draining = true
+						r.Logf("%s", line)
+					default:
+						done = true
+					}
+				}
+				for done := false; !done; {
+					select {
+					case ev := <-r.refusalEvents:
+						draining = true
+						agg := buckets[ev.source+"\x00"+ev.subject]
+						if agg == nil {
+							agg = &refusalAggregate{first: ev.at}
+							buckets[ev.source+"\x00"+ev.subject] = agg
+						}
+						agg.count++
+						agg.last = ev.at
+					default:
+						done = true
+					}
+				}
+			}
+			r.flushRefusalAggregates(buckets)
 			return
 		case line := <-r.refuseCh:
 			r.Logf("%s", line)
+		case ev := <-r.refusalEvents:
+			agg := buckets[ev.source+"\x00"+ev.subject]
+			if agg == nil {
+				agg = &refusalAggregate{first: ev.at}
+				buckets[ev.source+"\x00"+ev.subject] = agg
+			}
+			agg.count++
+			agg.last = ev.at
 		}
+	}
+}
+
+// flushRefusalAggregates writes the one-per-bucket summary lines at daemon
+// retirement. The refusals_dropped= field is the daemon's final drop counter:
+// summed x-counts equal the offered refusals only while it reads zero, so a
+// reader must check the field on the same line before trusting any sum — the
+// counter is never assumed.
+func (r *DaemonRunner) flushRefusalAggregates(buckets map[string]*refusalAggregate) {
+	dropped := r.refusalsDropped.Load()
+	for key, agg := range buckets {
+		sep := strings.IndexByte(key, '\x00')
+		subject := key[sep+1:]
+		r.Logf("peer %s refused x%d, first=%s, last=%s, refusals_dropped=%d\n",
+			subject, agg.count,
+			agg.first.UTC().Format(time.RFC3339Nano),
+			agg.last.UTC().Format(time.RFC3339Nano),
+			dropped)
 	}
 }
 

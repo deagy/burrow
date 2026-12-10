@@ -5,6 +5,7 @@ package runner
 
 import (
 	"bytes"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -49,6 +50,22 @@ func waitFor(t *testing.T, timeout time.Duration, what string, cond func() bool)
 		time.Sleep(5 * time.Millisecond)
 	}
 	t.Fatalf("timed out after %s waiting for %s", timeout, what)
+}
+
+// waitForLog polls cond against log.String() until it holds or the timeout
+// expires, then fails dumping the whole log — the same bounded-wait shape the
+// CLI tests use, so a log assertion never sleeps and never fails without
+// showing what it actually saw.
+func waitForLog(t *testing.T, timeout time.Duration, what string, log fmt.Stringer, cond func(string) bool) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if cond(log.String()) {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("timed out after %s waiting for %s; log:\n%s", timeout, what, log.String())
 }
 
 // writeConf writes content to a uniquely named file in a temp dir and returns

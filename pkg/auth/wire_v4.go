@@ -3,16 +3,12 @@
 // This file implements the byte layouts of the v4 handshake as defined in
 // PRDs/pq-wire-contract-2026-12-09.md (§1 suites, §2 key material sizes,
 // §3 flight layouts) for suite 0x01 only. Suite 0x02 (hybrid) and the QKD
-// demand bit belong to later phases and are refused by name.
+// demand bit belong to later phases and are refused by name; in a
+// fips140-only build the suite 0x02 refusal additionally names the mode
+// (contract §1), decided from crypto/fips140.Enforced once per decision.
 //
-// The codec itself is reachable only from tests in this package: its
-// identifiers are unexported, and the version acceptance switch in auth.go
-// still refuses version byte 0x04 by name, so nothing in the flight path
-// parses or emits these bytes today. The v4 key material does have a
-// production consumer: load.go's ExportClientBundle derives the client's
-// ML-DSA-87/Ed25519 identity bundle under the v4 domain-separation labels
-// (the offline export path). Wiring this codec into the flight path is
-// later work.
+// The codec is the live flight path's parser and encoder (auth_v4.go), and
+// the same material the golden-pinned KATs digest.
 //
 // Conventions mirror auth.go: every structural violation wraps ErrProtocol
 // with a named message; field reads take exact-length buffers and refuse
@@ -22,13 +18,13 @@
 package auth
 
 import (
+	"crypto/fips140"
 	"fmt"
 )
 
 const (
-	// versionV4 is the protocol version byte of the v4 handshake. It is NOT
-	// accepted by the flight path yet (see the version switch in auth.go);
-	// this constant exists so the codec and its tests can name it.
+	// versionV4 is the protocol version byte of the v4 handshake: the only
+	// version the flight path admits (contract §8).
 	versionV4 = 0x04
 
 	// suiteIDMask covers the suite id in bits 0-3 of the suite_flags byte.
@@ -37,6 +33,12 @@ const (
 	// suiteIDMLKEM1024 is the only suite v4 admits in this phase:
 	// ML-KEM-1024 + ML-DSA-87 & Ed25519 (contract §1).
 	suiteIDMLKEM1024 = 0x01
+
+	// suiteIDHybrid is suite 0x02, ML-KEM + X25519 (contract §1). It is not
+	// implemented, and a fips140-only build cannot operate it at all (the
+	// X25519 half is not an approved algorithm), so its refusal names the
+	// mode there.
+	suiteIDHybrid = 0x02
 
 	// suiteFlag bits (contract §1):
 	//   bit7 0x80 key-presentation-requested — the client asks for the
@@ -61,14 +63,51 @@ const (
 	sigPairSize = 4691
 )
 
+// fipsOnlyMode reports whether this build runs under GOFIPS140 enforcement
+// (crypto/fips140.Enforced). The supported suite set is derived from it, not
+// from a Go version string: the same binary refuses suite 0x02 only when the
+// process actually enforces FIPS mode. Tests may override it in-package to
+// pin both arms of the refusal.
+var fipsOnlyMode = fips140.Enforced
+
+// suiteFIPSRefusalText is the wire-visible ≤32-byte reason a v4 server writes
+// when a fips140-only build is asked for suite 0x02: the contract §8 shipped
+// text, pinned byte for byte by its golden. The typed error's Error carries
+// the fuller §1 sentence naming suite and mode.
+const suiteFIPSRefusalText = "burrow: suite 0x02 not in fips"
+
+// ErrSuiteFIPS reports suite 0x02 (hybrid ML-KEM + X25519) refused because
+// this build enforces FIPS mode: X25519 is not an approved algorithm there,
+// so the suite cannot operate and no fallback runs (contract §1). Unwrap ties
+// it to ErrProtocol; WireReason carries the exact contract §8 text written on
+// the stream.
+type ErrSuiteFIPS struct {
+	Suite byte
+}
+
+func (e *ErrSuiteFIPS) Error() string {
+	// Sprintf, not %w: wrapping is carried by Unwrap, and this renders the
+	// exact §1 sentence without vet's error-format complaint.
+	return fmt.Sprintf("%s: suite 0x%02x unavailable in fips140-only mode", ErrProtocol.Error(), e.Suite)
+}
+
+func (e *ErrSuiteFIPS) Unwrap() error { return ErrProtocol }
+
+func (e *ErrSuiteFIPS) WireReason() string { return suiteFIPSRefusalText }
+
 // validateV4SuiteFlags checks a suite_flags byte against the contract's
 // suite table. Suite ids other than 0x01, the reserved bit, the chaining
 // bit (against suite 0x01), and the QKD bit are all refused by name; the
-// presentation-request bit is allowed (it selects the presented mode).
+// presentation-request bit is allowed (it selects the presented mode). In a
+// fips140-only build, suite 0x02 is refused by a typed error naming the mode
+// before the generic not-implemented refusal.
 func validateV4SuiteFlags(flags byte) error {
 	switch suite := flags & suiteIDMask; suite {
 	case suiteIDMLKEM1024:
 	default:
+		if suite == suiteIDHybrid && fipsOnlyMode() {
+			return &ErrSuiteFIPS{Suite: suite}
+		}
 		return fmt.Errorf("%w: suite 0x%02x not implemented, want 0x%02x", ErrProtocol, suite, suiteIDMLKEM1024)
 	}
 	if flags&suiteFlagReservedMask != 0 {
