@@ -118,13 +118,19 @@ jobs:
         # matched none of them, and a phase keyword followed by a single letter
         # missed every multi-character phase tag. This comment stays free of the
         # tokens themselves because the module scans its own workflow files.
+        # One shape is knowingly NOT machine-checked here: a bare track tag (two to four
+        # capitals straight into digits) overlaps real vocabulary -- a cipher name or a
+        # suite size -- so that part of the law is held by review, not by this pattern. A
+        # numbered spec-section marker is likewise not machine-checked yet: roughly sixty
+        # shipped comments cite the byte authority by section, and whether those stay is an
+        # open owner ruling, so a check that refused them all would be a decision in disguise.
         run: |
           set -euo pipefail
           # The substitution carries `|| true`: on a clean module both greps
           # legitimately exit non-zero (no matches / nothing left after the
           # allowlist), and under pipefail that must not abort the step — the
           # -n check below is the verdict, not the pipeline's exit status.
-          out="$(grep -rEn "\\b(SPEC-[A-Z]+|AC-[A-Z][A-Z0-9]*(-[A-Z0-9]+)?|Phase [A-Z][A-Za-z0-9]*(-[A-Za-z0-9]+)?|[A-Z]{2}-[A-Z][0-9]+|R[0-9]+-[0-9]+|L[0-9]+-[0-9]+|L[a-z]+-[0-9]+|D[0-9]+|aa[A-Z]|§[A-Z][0-9])\\b" \
+          out="$(grep -rEn "\\b(SPEC-[A-Z]+|AC-[A-Z][A-Z0-9]*(-[A-Z0-9]+)?|AC-[A-Z][A-Z0-9]*(-[A-Z0-9]+)*[a-z]|Phase [A-Z][A-Za-z0-9]*(-[A-Z0-9]+)?|[A-Z]{2}-[A-Z][0-9]+|PQR-[0-9]+|R[0-9]+-[0-9]+|R[0-9]+\\b|L[0-9]+-[0-9]+|L-[a-z]+-[0-9]+|D-[A-Z]+[0-9]+|D[0-9]+\\b)\\b|aa[A-Z][a-z]" \
             --include='*.go' --include='Makefile' --include='*.yml' . \
             | grep -vE "(SHA-256|SHA-384|ML-KEM-1024|X\.509|TLS 1\.2|P-256|RFC 3339|IPv4|IPv6|C2S|S2C|MTU 65535|TUNSETIFF|TUNGETIFF)")" || true
           if [ -n "$out" ]; then
@@ -147,12 +153,31 @@ jobs:
           set -euo pipefail
           BASE=cdb0ee2c
           N=40
-          depth="$(git rev-list --count "$BASE"..HEAD 2>/dev/null)" || { echo "BASE $BASE is not an ancestor of HEAD" >&2; exit 1; }
+          git merge-base --is-ancestor "$BASE" HEAD || { echo "BASE $BASE is not an ancestor of HEAD" >&2; exit 1; }
+          depth="$(git rev-list --count "$BASE"..HEAD)"
           if [ "$depth" -gt "$N" ]; then
             echo "BASE $BASE is $depth commits behind HEAD (> $N); the wire-freeze cut point has drifted" >&2
             exit 1
           fi
           echo "wire-freeze BASE $BASE is $depth commits behind HEAD (<= $N)"
+
+      - name: wire goldens not deleted
+        # A content freeze can be satisfied by deleting the evidence, so a
+        # deletion under a wire package's testdata is its own failure: a golden
+        # is an assertion, not a file that may be refreshed away.
+        run: |
+          set -euo pipefail
+          BASE=cdb0ee2c
+          deleted="$(git diff --name-only --diff-filter=D "$BASE"..HEAD -- \
+            pkg/tunnel/testdata pkg/auth/testdata pkg/packet/testdata \
+            pkg/seedlayer/testdata pkg/tun/testdata pkg/otp/testdata \
+            pkg/etsi/testdata pkg/expand/testdata || true)"
+          if [ -n "$deleted" ]; then
+            echo "wire-package test fixtures deleted since $BASE:" >&2
+            echo "$deleted" >&2
+            exit 1
+          fi
+          echo "wire goldens: no deletions since $BASE"
 
       - name: wire-freeze (pkg/ wire packages)
         # The wire packages must not change without an explicit, justified
@@ -216,7 +241,7 @@ jobs:
         # error received from a channel, so five already-justified tunnel test files
         # and one already-justified packet test file were edited to inspect an error
         # the older linter let go unchecked, and pinning the FIPS module added a test
-        # under pkg/auth. The v4 wire codec written from the contract's §3 bytes is
+        # under pkg/auth. The v4 wire codec written from the contract's section 3 bytes is
         # new code beside the codec in use: the version switch still refuses the v4
         # flight path, so no handshake byte changes until the activation phase turns
         # it on. Its goldens are one file per fixture, so a justified change points at

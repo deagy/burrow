@@ -172,6 +172,11 @@ WIRE_PKGS := pkg/tunnel pkg/auth pkg/packet pkg/seedlayer pkg/tun pkg/otp pkg/et
 
 wire-freeze:
 	@set -e; base=$${BASE:?usage: make wire-freeze BASE=<phase-base>}; \
+	candidates="$$(git ls-files -- $(WIRE_PKGS))"; \
+	if [ -z "$$candidates" ]; then \
+	  echo "wire freeze: the wire-package pathspec matched no tracked files from $$(pwd) — an empty scan cannot report clean, run it from the module root"; \
+	  exit 1; \
+	fi; \
 	touched="$$(git diff --name-only $$base..HEAD -- $(WIRE_PKGS))"; \
 	filter="$$(mktemp)"; trap 'rm -f "$$filter"' EXIT; \
 	for f in $${JUSTIFIED:-}; do printf '%s\n' "$$f" >> "$$filter"; done; \
