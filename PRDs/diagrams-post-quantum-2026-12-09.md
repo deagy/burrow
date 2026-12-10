@@ -43,7 +43,7 @@ are read from source at HEAD 2026-12-09; everything else is proposed.
                                                and in every key file
 
  QKD              stdio one-shot path only      (unchanged)          joins the session IKM
-                  USAGE.md:105                                          [CLOSES the QKD gap]
+                  USAGE.md §"Where the seed can come from"                                          [CLOSES the QKD gap]
  ──────────────────────────────────────────────────────────────────────────────────────
                 └─ the only non-post-quantum row in the "today" column is identity ─┘
 ```
@@ -112,7 +112,7 @@ overhead and the tunnel handshake that follows are unchanged.
 Consequence to check in AG's closeout, not assume: `MaxHandshakes`, the handshake budget, and
 `--auth-timeout` were sized against v3-era payloads; re-check them against the contract §6 totals.
 
-Rekey is unaffected by AG (it carries no identity signature — `pkg/tunnel/rekey.go:84-85`), and suite
+Rekey is unaffected by AG (it carries no identity signature — `pkg/tunnel/rekey.go:80-83`), and suite
 `0x02` grows it by exactly 32 bytes per direction in AH (§4b).
 
 ## 4. Session seed derivation (Phase AH)
@@ -180,7 +180,7 @@ Three properties are routinely conflated and are kept apart here (contract §5; 
      suite 0x01:   1605 / 1637 / 37
      suite 0x02:   1637 / 1669 / 37      (+32 B of xPub per direction)
 
-   rekeyNonceSize = 32, not 16 (pkg/tunnel/rekey.go:69,84-85, pinned by TestRekeyMessageSizes)
+   rekeyNonceSize = 32, not 16 (pkg/tunnel/rekey.go:70,84-85, pinned by TestRekeyMessageSizes)
 
    suite 0x02 also carries the X25519 contribution in the rekey payload and erases the received
    ephemeral and the derived shared secret once the epoch key exists; the payload layout is open
@@ -222,7 +222,7 @@ that closes those sessions deliberately.
 ```
 
 The client reload control is distinct from SIGHUP, which keeps its teardown meaning on the client
-(ruling D-PQ13); daemon-side SIGHUP reloads only the ring today (`USAGE.md:320`) and AI extends it to the
+(ruling D-PQ13); daemon-side SIGHUP reloads only the ring today (`USAGE.md` §"Server identity") and AI extends it to the
 server signer, hot-swapped in place.
 
 ## 5b. QKD on the session path (Phase AJ)

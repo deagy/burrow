@@ -154,8 +154,8 @@ AH's obligations on top of the contract:
   KEM secret alone and does **not** chain the previous epoch's seed. Chaining it (contract §5) changes
   derivation semantics in `pkg/tunnel` even though no wire byte changes. Say so plainly in the
   closeout: this is not a no-op refactor.
-* **The rationale for hybrid rekey, stated correctly.** Rekey messages are already encrypted under
-  the current session key (`pkg/tunnel/rekey.go:75-83`), so a hybrid **first** handshake already
+* **The rationale for hybrid rekey, stated correctly.** Rekey messages are already sealed under the
+  session key in force (`pkg/tunnel/rekey.go:9-11`), so a hybrid **first** handshake already
   protects every later epoch from a passive recorder — "otherwise epoch N is weaker than epoch 0" is
   false as written. The real gain is recovery **after** a session-key leak, which the chaining above
   provides (review §5).
@@ -192,7 +192,7 @@ silently lost; each deferred item is named:
 | Replace ML-KEM with X25519 | Loses post-quantum confidentiality — a step back from the current posture |
 | Concatenate seeds after the fact (two HKDFs, XOR the outputs) | Two derivations to keep in sync and no single-extract binding; one IKM is simpler and standard |
 | TLS-style hybrid KeyShare in a negotiation | burrow has no negotiation by design (contract §1); a fixed suite byte buys the same safety for less surface |
-| Make the hybrid mandatory (D-AH1, as drafted in 0.1) | Rejected by ruling D-PQ9: the FIPS module refuses X25519 — `crypto/ecdh` `GenerateKey`, `NewPrivateKey` and `NewPublicKey` each return "use of X25519 is not allowed in FIPS 140-only mode" when `fips140only.Enforced()` (`$GOROOT/src/crypto/ecdh/x25519.go:37,69,86`), so a mandatory hybrid would fail the standing `make fips` gate |
+| Make the hybrid mandatory (D-AH1, as drafted in 0.1) | Rejected by ruling D-PQ9: the FIPS module refuses X25519 — `crypto/ecdh` `GenerateKey`, `NewPrivateKey` and `NewPublicKey` each return "use of X25519 is not allowed in FIPS 140-only mode" when `fips140only.Enforced()` (`$GOROOT/src/crypto/ecdh/x25519.go:38-40,50-52,70-72`), so a mandatory hybrid would fail the standing `make fips` gate |
 
 ## 5. Technical considerations
 
@@ -293,7 +293,7 @@ re-pointed at `0x01`. Each step is a config change, not a migration.
 | Hybrid partner | X25519 via `crypto/ecdh` | Classical, cheap, stdlib, well-characterised | Adds per-suite fields, one scalar multiply |
 | Suite posture | `0x02` is opt-in, `0x01` stays mandatory-operable (D-PQ9) | The FIPS module refuses X25519; a mandatory hybrid fails the standing gate | Two suites, two compliance claims, tested separately |
 | Combination point | One HKDF over a concatenated IKM, fixed order (contract §5) | Standard, single extract, keeps the AG salt binding | Fixed byte order becomes part of the spec |
-| Rekey | Hybrid too, same parameterized helper, plus previous-epoch chaining | Rekey messages are already encrypted under the current session key (`rekey.go:75-83`), so the gain is recovery after a session-key leak, not epoch-N-vs-epoch-0 strength | Derivation change in `pkg/tunnel`; no wire change |
+| Rekey | Hybrid too, same parameterized helper, plus previous-epoch chaining | Rekey messages are already sealed under the session key in force (`rekey.go:9-11`), so the gain is recovery after a session-key leak, not epoch-N-vs-epoch-0 strength | Derivation change in `pkg/tunnel`; no wire change |
 | Protocol version | Stay on v4, new suite `0x02` | The agility mechanism AG built is doing its job | Two suites to test, one version to document |
 | QKD role | Deferred to Phase AJ (D-PQ8) | No session-path QKD protocol exists (PQR-12); a two-ended design is its own phase | All QKD surface removed from this PRD (§4.3) |
 
@@ -332,11 +332,11 @@ re-pointed at `0x01`. Each step is a config change, not a migration.
 * `./pq-wire-contract-2026-12-09.md` §1–§7 — the frozen wire and derivation contract; every figure cited, never restated
 * `../../burrow-specs/REVIEW-PQ-2026-12-09.md` §0, §2 (PQR-04/05/06/12/16), §4 (PQR-13/21/22/28/32), §5, §10
 * `pkg/auth/auth.go:779` (the current single-IKM derivation); `:169-176,409-416` (ephemeral KEM fingerprint — PQR-28)
-* `pkg/tunnel/rekey.go:70,84-86` (`rekeyNonceSize` and the size formulas); `:75-83` (rekey messages encrypted under the current session key); `:1408-1422` (`deriveRekeySeed`, no previous-epoch chaining)
+* `pkg/tunnel/rekey.go:70,84-86` (`rekeyNonceSize` and the size formulas); `:9-11` (rekey messages sealed under the session key in force); `:1408-1422` (`deriveRekeySeed`, no previous-epoch chaining)
 * `pkg/tunnel/datakey_v3.go:19` (seed → data-key binding, unchanged by AH)
 * `internal/runner/stamp.go:172-187`, `internal/runner/daemon_run.go:628-639` (`runner.ComplianceProfile` production and reporting — PQR-13)
 * `pkg/packet/mtu_boundary_test.go` (bounded-read precedent — PQR-21)
-* `$GOROOT/src/crypto/ecdh/x25519.go:37,69,86` (X25519 refused under FIPS 140-only mode — PQR-04)
+* `$GOROOT/src/crypto/ecdh/x25519.go:38-40,50-52,70-72` (X25519 refused under FIPS 140-only mode — PQR-04)
 * `pkg/etsi/etsi.go:49-58` (the 32-byte ETSI key cap that made the old `QKDKeyMaxBytes` unreachable — deferred to AJ)
 * `PRDs/diagrams-post-quantum-2026-12-09.md` §4 derivation before/after
 

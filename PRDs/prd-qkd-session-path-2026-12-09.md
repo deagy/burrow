@@ -48,7 +48,7 @@ deriving from **different** IKMs, and the session fails to make sense rather tha
 
 Today the only QKD path is the one-shot `burrow seed-source` command
 (`cmd/burrow/seed_source.go:64,101-115`): an operator mints a key at one KME, fetches it at the other,
-and hands a seed file to `serve`/`dial` (`USAGE.md:105`). That path works because a human is the
+and hands a seed file to `serve`/`dial` (`USAGE.md` §"Where the seed can come from"). That path works because a human is the
 exchange. It does not scale to a daemon session, and it proves nothing about what a two-ended protocol
 would have to say: who fetches, who confirms, what happens when one end's KME is down.
 
@@ -58,7 +58,7 @@ Both are load-bearing in earlier phase documents and both are dead against the c
 
 1. **The 64 KiB key cap was unreachable — and the cap is ours, not ETSI's.** This adapter asks each KME for
    256 bits (`pkg/etsi/etsi.go:6` sends `{"size":256}`) and then rejects any decoded key that is not exactly 32
-   bytes (`KeySize`/`KeyLen`, `pkg/etsi/etsi.go:49-52`). ETSI GS QKD 014 does **not** cap a key at 32 bytes; the
+   bytes (`KeySize`/`KeyLen`, `pkg/etsi/etsi.go:49-55`). ETSI GS QKD 014 does **not** cap a key at 32 bytes; the
    32-byte figure is this implementation's choice, and calling it an ETSI limit is a doc-sweep failure. A proposed
    `QKDKeyMaxBytes = 64 KiB` could therefore never be reached by a key this adapter accepts. AJ designs intake
    against the real cap and drops the knob (§4.5), and any future wider key is a change **here**, with a named
@@ -166,7 +166,7 @@ does not have. The mode is strictly two-ended in the sense that matters — both
   byte-identical to one where QKD was never offered. Wire cost: **37 bytes**, in flight 3, asserted as a literal in a
   codec test; the §6 totals already carry the delta (cite, never restate).
 - **No sequence counter, so no window.** A replayed flight 3 already fails on the fresh ML-KEM ciphertext and the
-  challenge inside `T` (`pkg/auth/auth.go:491-501`), so a wire counter would add a synchronisation problem and an
+  challenge inside `T` (`pkg/auth/auth.go:491-501,717-727`), so a wire counter would add a synchronisation problem and an
   operator-tunable value without adding a defence. The earlier "bounded sequence-skew window, value left to the owner"
   is withdrawn, and with it the `ReconnectBudgetMax = 1000` precedent hunt. **D-AJ3 is re-scoped**, not closed: the
   values are **ruled** (charter **D-PQ16**, owner 2026-12-09): the KME **poll interval is 250 ms** and the **fetch deadline is 2 s**, both conf-bounded
@@ -209,7 +209,7 @@ traffic, counters incremented (R3, R5). The refusal names which end's key IDs di
 
 - KME unreachable, timeout, or non-200 at either end (the adapter already fails closed on all three,
   `pkg/etsi/etsi.go:13-15`);
-- key material not exactly 32 bytes (`ErrKeySize`) or seed material under 32 bytes (`ErrShortMaterial`,
+- key material not exactly 32 bytes (inline rejection at `pkg/etsi/etsi.go:654-655`) or seed material under 32 bytes (`ErrShortMaterial`,
   `pkg/seedlayer/seedlayer.go:64`);
 - key-ID mismatch between the ID the client signed and the material the server fetched;
 - reuse of a consumed key ID (local consumed-ID store);
@@ -235,11 +235,11 @@ posture before connecting, not after a refusal.
 ### 4.5 Key-size math: what 32 bytes add, what they cannot replace
 
 **The cap is real, fixed, and ours.** This adapter asks for 256 bits (`pkg/etsi/etsi.go:6`) and rejects any decoded
-key that is not exactly 32 bytes (`pkg/etsi/etsi.go:49-52`). It is **not** an ETSI GS QKD 014 limit — the standard
+key that is not exactly 32 bytes (`pkg/etsi/etsi.go:49-55`). It is **not** an ETSI GS QKD 014 limit — the standard
 does not fix a key at 256 bits — so the sentence 'the ETSI cap is a constant' is retired, and with it the implication
 that burrow could not accept a longer key if it wanted one. The old `QKDKeyMaxBytes` (64 KiB) was fiction because no
 key this adapter admits can reach it. AJ drops the knob: the cap is a constant in this implementation, a wider key is
-a named change here rather than a conf value, and a KME that answers with 33 bytes is refused by name (`ErrKeySize`).
+a named change here rather than a conf value, and a KME that answers with 33 bytes is refused with the byte count named (`pkg/etsi/etsi.go:654-655`).
 **No AC may attribute the cap to ETSI.**
 
 **What 32 bytes add.** An independent physical-layer entropy contributor to the session IKM. Mixed
@@ -314,7 +314,7 @@ The contract's treatment of AJ is thinner than its title suggests, and both halv
 | Risk | Mitigation |
 |---|---|
 | Simulated-peer tests prove the protocol but not the hardware | Stated as unproven at closeout (§2 Non-Goals); the `KME` interface keeps the vendor surface outside the proof |
-| Wire-field addition breaks wire-freeze | AJ fields land with a `JUSTIFIED` entry in the same landing (ci.yml convention, `Makefile:134,139`); non-QKD flights stay byte-identical and are frozen-tested |
+| Wire-field addition breaks wire-freeze | AJ fields land with a `JUSTIFIED` entry in the same landing (ci.yml convention, `Makefile:173-174`); non-QKD flights stay byte-identical and are frozen-tested |
 | Status schema churn across AG–AJ | Additive growth only; the version-bump question is D-AJ6, decided once, with the consumer contract PQR-29 demands |
 | Key-ID naming collapse (PQR-28) | One name for AJ's value, used in status, logs, and error text; named in the AC |
 
@@ -334,7 +334,7 @@ owner. **No ruling is invented here.**
 | D-AJ5 | Conf surface: reuse AH §4.3's retired names (`QKDSource`/`QKDFailMode`/`QKDKeyMaxBytes`, `--qkd-file`/`--qkd-api`/`--qkd-channel`)? | Reuse the names that still fit; **drop `QKDKeyMaxBytes`** (unreachable fiction, §4.5) | **RULED — owner 2026-12-09, adopted the recommendation** |
 | D-AJ6 | Status fields `qkd_channel`/`qkd_key_id`/`qkd_failures` (AH §4.3's retired list) and the schema-version question (`StatusVersion` is 2; additive growth precedent at `status_server.go:40-45`) | Add the three fields at daemon scope (PQR-29); version bump only if a field changes meaning | **RULED — owner 2026-12-09, adopted the recommendation** — additive at `StatusVersion = 2` |
 | D-AJ7 | Asymmetric operation: may a QKD-configured end talk to a non-QKD end in QKD mode? | No — one-sided request is a named refusal (§4.1); no silent downgrade | **RULED — owner 2026-12-09, adopted the recommendation** — **No** |
-| D-AJ8 | **New, from review.** Key confirmation proves locally that a session cannot establish on differing keys, but the far side sees only the generic `errHandshakeFailed` (`pkg/tunnel/handshake.go:29-31`), and `errPacket` runs server→client only. So 'the disagreeing end sees the truth' is not deliverable as written. Either carry `HMAC(k_qkd, T)` in flight 3 so both ends can name the disagreement, or drop the claim | Drop the claim for v1: the local failure is already fail-closed and named, and a new confirm field costs transcript bytes and a second confirmation path | **RULED — owner 2026-12-09, adopted the recommendation** — claim dropped; §4.4's wording and every AC are written to it |
+| D-AJ8 | **New, from review.** Key confirmation proves locally that a session cannot establish on differing keys, but the far side sees only the generic `ErrHandshake` (`pkg/tunnel/handshake.go:29-31`), and `errPacket` runs server→client only. So 'the disagreeing end sees the truth' is not deliverable as written. Either carry `HMAC(k_qkd, T)` in flight 3 so both ends can name the disagreement, or drop the claim | Drop the claim for v1: the local failure is already fail-closed and named, and a new confirm field costs transcript bytes and a second confirmation path | **RULED — owner 2026-12-09, adopted the recommendation** — claim dropped; §4.4's wording and every AC are written to it |
 
 ## 7. Acceptance criteria
 
@@ -347,7 +347,7 @@ Namespace note: `AC-AJ-n` (this PRD). `SPEC-AJ.md` owns `AC-AJ<n>` (no hyphen).
 | AC-AJ-3 | One key per session. A consumed key ID is refused; a replayed flight is refused on the fresh KEM key and challenge, not on a counter; the consumed-ID store's scope, bound, eviction rule and restart behaviour are each asserted | `TestQKDKeyNeverReusedAcrossSessions` (PQR-21); replay test; store tests at the bound and across a simulated restart; fetch-deadline test at the D-AJ3 value |
 | AC-AJ-4 | Key confirmation precedes traffic: the handshake proves both ends derived the same seed from the same key; a divergent key fails the handshake as a named confirmation failure. **Which cause each side can see is bounded by D-AJ8** — no AC may claim the far end names the disagreement unless D-AJ8 is ruled to carry a confirmation value | Handshake-level test with asymmetric key sets; asserts `handshake.go`'s MAC path fires, not a later frame error; asserts that what the far side observes is exactly what D-AJ8 decided |
 | AC-AJ-5 | Fail closed by default: every failure in §4.4 refuses the session with a named error, a log line carrying no key material, and a status counter. Aggregated per source and reason (R5, PQR-25) | Per-failure-mode test; log-line content assertion (no key material); refusal-aggregation test |
-| AC-AJ-6 | Key-size math enforced: a 33-byte KME answer is refused with `ErrKeySize`, sub-32-byte material with `ErrShortMaterial`; no knob above the cap exists anywhere, and no document calls the cap an ETSI limit | `ErrKeySize`/`ErrShortMaterial` tests; a conf gate that rejects any `QKDKeyMaxBytes`-shaped key; a doc-sweep grep for the retired ETSI attribution |
+| AC-AJ-6 | Key-size math enforced: a 33-byte KME answer is refused with the byte count named (inline rejection at `pkg/etsi/etsi.go:654-655`), sub-32-byte material with `ErrShortMaterial`; no knob above the cap exists anywhere, and no document calls the cap an ETSI limit | Key-size refusal test (byte count named) / `ErrShortMaterial` test; a conf gate that rejects any `QKDKeyMaxBytes`-shaped key; a doc-sweep grep for the retired ETSI attribution |
 | AC-AJ-7 | A simulated ETSI peer (httptest) drives mint, fetch, timeout, malformed-response, and mTLS-failure paths with zero hardware; the amended auth-flight codec has its own fuzz target with a seeded crasher per new refusal shape; a canary key never appears in any log | `pkg/etsi` httptest suite + `pkg/seedlayer` mock-KME suite; new `Fuzz*` target with `testdata/fuzz/<Target>/` seeds; canary test asserting the fixed key's hex and base64 absent from stdout/stderr/status (extends `assertNoKeyMaterialInErr`, `pkg/etsi/fuzz_keyresponse_test.go:38-41`) |
 | AC-AJ-8 | Status reports the QKD fields at daemon scope, including failure with zero sessions (PQR-29); old CLI against new daemon behaves per the declared consumer contract | Status-socket test; zero-session test; table-mode rendering test |
 | AC-AJ-9 | Non-QKD sessions are byte-identical to pre-AJ: wire-freeze proves no AJ bytes on a non-QKD flight; conf without QKD keys changes nothing | Wire-freeze clean run; byte-golden comparison against the pre-AJ tip |
@@ -378,19 +378,19 @@ Namespace note: `AC-AJ-n` (this PRD). `SPEC-AJ.md` owns `AC-AJ<n>` (no hyphen).
 * `../../burrow-specs/REVIEW-PQ-2026-12-09.md` — PQR-12 (`:215-225`), PQR-21, PQR-25, PQR-28
   (`:382-388`), PQR-29 (`:395-401`), PQR-30 (`:408-414`), PQR-32; §10 rulings.
 * `prd-post-quantum-program-2026-12-09.md` — charter: §3 (ordering, "AJ last" at `:162-165`), §6
-  (D-PQ8 at `:253`), T6 (`:112`), R3 (`:198-201`), R5 (`:212-215`).
+  (D-PQ8 at `:269`), T6 (`:112`), R3 (`:203-206`), R5 (`:217-222`).
 * `prd-hybrid-key-agreement-2026-12-09.md` — §4.3 (the surface AJ inherits: config names, status
   fields, retired AC-AH-6..9), §8–§9 (D-PQ8/D-PQ5 deferrals).
 * `pkg/etsi/etsi.go:1-22,51-58` — the ETSI GS QKD 014 v1.1.1 client; `KeySize = 256`, `KeyLen = 32`;
   fail-closed decode; mTLS. `pkg/etsi/fuzz_keyresponse_test.go:11` — fuzz coverage.
-* `pkg/seedlayer/qkd.go:12-31` — the `KME` interface and `Requester`; `seedlayer.go:10-11,49,64,153` —
+* `pkg/seedlayer/qkd.go:12-42` — the `KME` interface and `Requester`; `seedlayer.go:10-11,49,64,153` —
   the 32-byte seed law; `hybrid.go:54` — the mixing pattern AJ reuses.
 * `pkg/tunnel/handshake.go:22-33,223-234` — the existing mutual key-confirmation handshake AJ builds on.
 * `pkg/auth/auth.go:778-779` — the HKDF-SHA-512/384 derivation shape.
 * `internal/conf/conf.go:720-749,170-172` — the conf key-set pattern and the bounded-knob precedent.
 * `internal/runner/status_server.go:40-45` — status schema versioning (additive growth).
 * `cmd/burrow/seed_source.go:64,89-90,101-115` — the existing one-shot QKD seed path.
-* `USAGE.md:105` — serve/dial read seed files; authenticated sessions reject fixed seeds.
+* `USAGE.md` §"Where the seed can come from" — serve/dial read seed files; authenticated sessions reject fixed seeds.
 * `../../burrow-specs/SPEC-AJ.md` — the implementation spec (tracks AJ1–AJ6, gate AC).
 * `/tmp/opencode/phase-aj-research.md` — the evidence file: every `file:line` above, re-verified at
   draft time, with claim → source → what the source says.
@@ -399,6 +399,6 @@ Namespace note: `AC-AJ-n` (this PRD). `SPEC-AJ.md` owns `AC-AJ<n>` (no hyphen).
 
 | Date | Version | Change |
 |---|---|---|
-| 2026-12-09 | 0.2 | Remediated against adversarial review round 2. **One key, not two**: the two-key {k_A→B, k_B→A} model is withdrawn (four KME calls and two trusted key-management entities on one link is not a stronger position, and it doubles the asymmetric-failure surface PQR-12 names); the client mints, carries `qkd_key_id` in flight 3 under its signature, and the server fetches only after that signature verifies, witnessed by a mock-KME call counter. The wire section is now **in the contract** (§1.1 bit 6, §3.6, §4 transcript membership, §5 ordering, §6 +37 bytes), so the lane implements rather than amends. D-AJ1 and D-AJ2 recorded **RULED**. The sequence counter and its skew window are withdrawn — a replayed flight already fails on the fresh KEM key and challenge — and **D-AJ3 is re-scoped** to the KME poll interval and fetch deadline, which bound a real failure path. The 32-byte cap is re-attributed to this adapter (`pkg/etsi/etsi.go:6,49-52`), not to ETSI GS QKD 014; attributing it to ETSI is now a doc-sweep failure. **D-AJ8 added**: the far side sees only `errHandshakeFailed` (`pkg/tunnel/handshake.go:29-31`), so 'the disagreeing end sees the truth' is withdrawn unless a confirmation value is carried. Verification additions: auth-flight fuzz target with a seeded crasher per new refusal shape, a canary-key log test, the consumed-ID store's bound/eviction/restart edges, and the literal golden-deletion diff. No code written |
+| 2026-12-09 | 0.2 | Remediated against adversarial review round 2. **One key, not two**: the two-key {k_A→B, k_B→A} model is withdrawn (four KME calls and two trusted key-management entities on one link is not a stronger position, and it doubles the asymmetric-failure surface PQR-12 names); the client mints, carries `qkd_key_id` in flight 3 under its signature, and the server fetches only after that signature verifies, witnessed by a mock-KME call counter. The wire section is now **in the contract** (§1.1 bit 6, §3.6, §4 transcript membership, §5 ordering, §6 +37 bytes), so the lane implements rather than amends. D-AJ1 and D-AJ2 recorded **RULED**. The sequence counter and its skew window are withdrawn — a replayed flight already fails on the fresh KEM key and challenge — and **D-AJ3 is re-scoped** to the KME poll interval and fetch deadline, which bound a real failure path. The 32-byte cap is re-attributed to this adapter (`pkg/etsi/etsi.go:6,49-55`), not to ETSI GS QKD 014; attributing it to ETSI is now a doc-sweep failure. **D-AJ8 added**: the far side sees only `ErrHandshake` (`pkg/tunnel/handshake.go:29-31`), so 'the disagreeing end sees the truth' is withdrawn unless a confirmation value is carried. Verification additions: auth-flight fuzz target with a seeded crasher per new refusal shape, a canary-key log test, the consumed-ID store's bound/eviction/restart edges, and the literal golden-deletion diff. No code written |
 | 2026-12-09 | 0.1 | Phase AJ drafted from review findings PQR-12, PQR-21, PQR-28, PQR-29, PQR-30 per ruling D-PQ8. Two-ended mode, key-ID/sequence exchange, key confirmation through the existing handshake, fail-closed failure agreement, and the 32-byte key-size math specified normatively. Contract scope finding stated accurately (§4.6: §7 has a one-line AJ row; the contract's declared scope is AG–AI). Nine `OPEN — owner` decisions recorded in §6; no ruling invented. Charter names no AJ filename (`:36`), so the assigned name stands; no rename needed. Pre-review; no code written |
 | 2026-12-09 | 0.3 | Owner ruled `D-AJ3`–`D-AJ8` through charter **D-PQ16**: KME poll interval 250 ms and fetch deadline 2 s (both conf-bounded, both asserted as boundary tests, which is what makes `AC-AJ-3` falsifiable); fail-closed default with an explicit, status-visible named degrade; conf names reused with `QKDKeyMaxBytes` dropped; status fields added at `StatusVersion = 2` with the zero-session failure reported at daemon scope; asymmetric operation refused (**No** — a one-sided request is a named refusal); and the far-side key-confirmation claim **dropped for v1**, so §4.4 no longer promises that a disagreeing peer can name the cause and `HMAC(k_qkd, T)` in flight 3 stands as the named upgrade path. Aligned with `SPEC-AJ.md` and contract §3.6. **No code written** |

@@ -118,7 +118,7 @@ flight 3 into a drain on the KME. The ID is also a member of `T` (§4), so the s
 same bytes: the two ends cannot end up holding different keys without one of the four signatures failing.
 
 No replay counter rides the wire. A replayed flight 3 already fails on the fresh ML-KEM ciphertext and the challenge
-inside `T` (`pkg/auth/auth.go:491-501`), so a counter would add a synchronisation problem without adding a defence.
+inside `T` (`pkg/auth/auth.go:491-501,717-727`), so a counter would add a synchronisation problem without adding a defence.
 Replay of a **key ID** is instead a local-state property: each daemon keeps a bounded set of consumed IDs, and the AJ
 spec must state its scope, bound, eviction rule, and what it holds after a restart (empty-on-restart reopens a
 replay window; an unbounded in-memory set is a leak).
@@ -186,7 +186,7 @@ When Phase AJ is negotiated (bit 6, §3.6) one further input is appended **last*
 (charter `AC-PQ-13`), which is what makes the mixing observable rather than aspirational.
 
 `0x02` refuses hostile X25519 peers, but the reason the stdlib check suffices must be stated correctly.
-`crypto/ecdh` clamps the scalar (`e[0] &= 248`, `e[31] &= 127`, `e[31] |= 64`, `crypto/ecdh/x25519.go:94-96`), so the
+`crypto/ecdh` clamps the scalar (`e[0] &= 248`, `e[31] &= 127`, `e[31] |= 64`, `crypto/ecdh/x25519.go:95-97`), so the
 multiplier is always a multiple of 8, and every input of order dividing 8 on the curve or the twist maps to the
 identity, whose output is all zero (`:138-140`). `ecdh` refuses exactly that output (`:85-86`). There is therefore **no**
 low-order input that yields a nonzero, predictable shared secret: the earlier claim of "six of seven returning a nonzero
@@ -299,7 +299,7 @@ That is why AG-prepare may add a `internal/conf` hint-validation test while the 
 owned and pinned by AG-activate: a track that pins text another phase has not yet emitted is not landable, and moves to
 the phase that emits it. Anything wire-affecting outside the row stops and escalates rather than editing anyway.
 
-Byte goldens live in `pkg/*/testdata/goldens/*.hex`, inside `WIRE_PKGS` (`Makefile:134,139`), so
+Byte goldens live in `pkg/*/testdata/goldens/*.hex`, inside `WIRE_PKGS` (`Makefile:169,173-174`), so
 `make wire-freeze BASE=<main tip>` fails without a `JUSTIFIED` entry. Production signatures are randomized and are not
 byte goldens; only deterministic codec fixtures are (PQR-32).
 
