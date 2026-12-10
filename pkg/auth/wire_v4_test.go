@@ -734,12 +734,13 @@ func v4MaybeBundle(presented bool, bundle []byte) []byte {
 	return nil
 }
 
-// TestV4CodecInertFlightPathRefusesVersionByte proves the codec is inert:
-// the live v3 flight path (ServerEstablish) still refuses a v4 hello by
-// name at the version acceptance switch in auth.go. The hello below is in
-// full v4 format (version 0x04, suite-flag byte, ID length, ID, mode);
-// the flight path must reject it before any v4 field is interpreted.
-func TestV4CodecInertFlightPathRefusesVersionByte(t *testing.T) {
+// TestV4FlightPathRefusesUnknownSuiteByName proves the codec is wired into
+// the live flight path: ServerEstablish now accepts the v4 version byte and
+// runs the four-flight path, but the suite field is refused by name. The
+// hello below carries version 0x04 with an unknown suite-flag byte; the
+// refusal must come from validateV4SuiteFlags and name the suite, not the
+// version byte (§1, §3).
+func TestV4FlightPathRefusesUnknownSuiteByName(t *testing.T) {
 	ring, err := NewKeyRing([]Entry{{ID: "client-42", PublicKey: publicFromSeed(bytes.Repeat([]byte{0x88}, ed25519.SeedSize))}})
 	if err != nil {
 		t.Fatalf("NewKeyRing: %v", err)
@@ -752,13 +753,16 @@ func TestV4CodecInertFlightPathRefusesVersionByte(t *testing.T) {
 
 	_, err = ServerEstablish(context.Background(), bytes.NewBuffer(hello), cfg)
 	if err == nil {
-		t.Fatal("ServerEstablish accepted a v4 hello, want refusal")
+		t.Fatal("ServerEstablish accepted a v4 hello with an unknown suite, want refusal")
 	}
 	if !errors.Is(err, ErrProtocol) {
 		t.Errorf("error = %v, want ErrProtocol", err)
 	}
-	if !strings.Contains(err.Error(), "version 0x04") {
-		t.Errorf("error = %q, want it to name version 0x04", err.Error())
+	if !strings.Contains(err.Error(), "suite 0x04 not implemented") {
+		t.Errorf("error = %q, want it to name suite 0x04", err.Error())
+	}
+	if strings.Contains(err.Error(), "version 0x04") {
+		t.Errorf("error = %q, must name the suite, not the version byte", err.Error())
 	}
 }
 

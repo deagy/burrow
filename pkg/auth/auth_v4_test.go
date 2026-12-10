@@ -1,0 +1,727 @@
+// Flight-path tests for the v4 (post-quantum, suite 0x01) exchange: honest
+// round trips under both presentation modes, byte budgets (contract §6), the
+// session-seed label (§5), signature corruption per scheme, the membership
+// oracle's wire indistinguishability, presentation-bit enforcement (§1/§3),
+// and the suite refusal golden (§1).
+package auth
+
+import (
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"crypto/hkdf"
+	"crypto/sha512"
+	"errors"
+	"io"
+	"net"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"testing"
+)
+
+// v4FixtureClientIDStr is the string form of the shared v4 fixture client ID.
+var v4FixtureClientIDStr = string(v4FixtureClientID)
+
+// v4TestSeed derives a deterministic 32-byte master seed from b, so every v4
+// test identity is reproducible without touching the KAT vectors.
+func v4TestSeed(b byte) []byte {
+	return bytes.Repeat([]byte{b}, 32)
+}
+
+// v4BundleFor exports the public bundle derived from a master seed (§2).
+func v4BundleFor(t *testing.T, masterSeed []byte) []byte {
+	t.Helper()
+	bundle, err := ExportClientBundle(masterSeed)
+	if err != nil {
+		t.Fatalf("ExportClientBundle: %v", err)
+	}
+	return bundle
+}
+
+// v4RingOf builds an in-memory v2 ring from id→bundle pairs. The fields are
+// the same ones ParseKeyRingV2 populates; the server's v4 path only consults
+// Bundle().
+func v4RingOf(pairs map[string][]byte) *KeyRingV2 {
+	kr := &KeyRingV2{byID: make(map[string]ringV2Entry, len(pairs))}
+	for id, bundle := range pairs {
+		kr.byID[id] = ringV2Entry{alg: ringV2Suite, bundle: bundle}
+	}
+	ids := make([]string, 0, len(pairs))
+	for id := range pairs {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	kr.ids = ids
+	return kr
+}
+
+// emptyRingV1 returns the v1 ring ServerEstablish requires to be non-nil; the
+// v4 path never reads it.
+func emptyRingV1(t *testing.T) *KeyRing {
+	t.Helper()
+	ring, err := NewKeyRing(nil)
+	if err != nil {
+		t.Fatalf("NewKeyRing(nil): %v", err)
+	}
+	return ring
+}
+
+// roundTripV4 runs one v4 client and server exchange over net.Pipe with
+// recording streams on both ends. The client is always the v4 knob client;
+// pin is its full-bundle server pin (nil = unpinned, presentation expected).
+// The v1 ring is empty by design: only KeyRingV2 admits the client, which also
+// proves the v4 path never consults the v1 ring.
+func roundTripV4(t *testing.T, clientID string, clientSeed, serverSeed, pin []byte) (*Session, *Session, *recordingConn, *recordingConn, error, error) {
+	t.Helper()
+	return roundTripV4WithRing(t, v4RingOf(map[string][]byte{clientID: v4BundleFor(t, clientSeed)}), clientID, clientSeed, serverSeed, pin)
+}
+
+func roundTripV4WithRing(t *testing.T, ring *KeyRingV2, clientID string, clientSeed, serverSeed, pin []byte) (*Session, *Session, *recordingConn, *recordingConn, error, error) {
+	t.Helper()
+
+	clientConn, serverConn := net.Pipe()
+	t.Cleanup(func() { _ = clientConn.Close() })
+	t.Cleanup(func() { _ = serverConn.Close() })
+
+	cRec := &recordingConn{rw: clientConn}
+	sRec := &recordingConn{rw: serverConn}
+	unclog := func() {
+		_ = clientConn.Close()
+		_ = serverConn.Close()
+	}
+	clientSession, serverSession, clientErr, serverErr := runV4Exchange(t, cRec, sRec, unclog, ring, clientID, clientSeed, serverSeed, pin, "")
+	return clientSession, serverSession, cRec, sRec, clientErr, serverErr
+}
+
+// runV4Exchange drives one client and one server goroutine over the given
+// streams and waits for both to finish, unclogging a parked loser via unclog
+// (the awaitJoin discipline of the v3 helpers).
+func runV4Exchange(t *testing.T, cRec, sRec io.ReadWriter, unclog func(), ring *KeyRingV2, clientID string, clientSeed, serverSeed, pin []byte, serverPlane string) (*Session, *Session, error, error) {
+	t.Helper()
+
+	var (
+		clientSession *Session
+		serverSession *Session
+		clientErr     error
+		serverErr     error
+	)
+
+	done := make(chan error, 2)
+	go func() {
+		clientSession, clientErr = ClientEstablish(context.Background(), cRec, ClientConfig{
+			ClientID:       clientID,
+			PrivateKeySeed: clientSeed,
+			v4Client:       true,
+			v4ServerBundle: pin,
+		})
+		done <- clientErr
+	}()
+	go func() {
+		serverSession, serverErr = ServerEstablish(context.Background(), sRec, ServerConfig{
+			KeyRing:              emptyRingV1(t),
+			KeyRingV2:            ring,
+			ServerPrivateKeySeed: serverSeed,
+			Plane:                serverPlane,
+		})
+		done <- serverErr
+	}()
+	_ = awaitJoin(t, "v4 auth exchange (client or server establish)", done, unclog)
+	unclog()
+	_ = awaitJoin(t, "v4 auth exchange (second side)", done, unclog)
+
+	return clientSession, serverSession, clientErr, serverErr
+}
+
+// byteFlip is one XOR mutation applied at an offset inside a buffered flight.
+type byteFlip struct {
+	offset int
+	xor    byte
+}
+
+func flipBytes(buf []byte, flips []byteFlip) {
+	for _, f := range flips {
+		buf[f.offset] ^= f.xor
+	}
+}
+
+func writeAllPlain(w io.Writer, p []byte) error {
+	for len(p) > 0 {
+		n, err := w.Write(p)
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			return io.ErrShortWrite
+		}
+		p = p[n:]
+	}
+	return nil
+}
+
+// pumpFlip is a man-in-the-middle pipe pump: it forwards the first pre bytes
+// (after applying preFlips), then buffers the next total bytes as one whole
+// flight, applies totalFlips, forwards it, and then copies the rest of the
+// stream. A short final flight (ErrUnexpectedEOF) is forwarded unflipped so a
+// test that expects truncation still sees the same bytes on the wire.
+//
+// The pump must forward flight 2 (the pre phase of the server-to-client
+// direction) before it starts buffering flight 4, or the lockstep exchange
+// deadlocks on the unbuffered net.Pipe.
+func pumpFlip(dst io.Writer, src io.Reader, pre, total int, preFlips, totalFlips []byteFlip) {
+	preBuf := make([]byte, pre)
+	if n, err := io.ReadFull(src, preBuf); err != nil {
+		_, _ = dst.Write(preBuf[:n])
+		return
+	}
+	flipBytes(preBuf, preFlips)
+	if err := writeAllPlain(dst, preBuf); err != nil {
+		return
+	}
+	buf := make([]byte, total)
+	n, err := io.ReadFull(src, buf)
+	if err != nil {
+		if errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF) {
+			_, _ = dst.Write(buf[:n])
+		}
+		return
+	}
+	flipBytes(buf, totalFlips)
+	if err := writeAllPlain(dst, buf); err != nil {
+		return
+	}
+	_, _ = io.Copy(dst, src)
+}
+
+// v4Wire holds the two net.Pipe halves a mitm test splits.
+type v4Wire struct {
+	clientEnd net.Conn // handed to the client
+	toServer  net.Conn // pump reads client bytes here
+	fromSrc   net.Conn // pump writes toward the client here
+	serverEnd net.Conn // handed to the server
+}
+
+func newV4Wire(t *testing.T) v4Wire {
+	t.Helper()
+	clientEnd, toServer := net.Pipe()
+	fromSrc, serverEnd := net.Pipe()
+	cleanup := func() {
+		_ = clientEnd.Close()
+		_ = toServer.Close()
+		_ = fromSrc.Close()
+		_ = serverEnd.Close()
+	}
+	t.Cleanup(cleanup)
+	return v4Wire{clientEnd: clientEnd, toServer: toServer, fromSrc: fromSrc, serverEnd: serverEnd}
+}
+
+// closeAll releases any pump or endpoint parked on a read.
+func (w v4Wire) closeAll() {
+	_ = w.clientEnd.Close()
+	_ = w.toServer.Close()
+	_ = w.fromSrc.Close()
+	_ = w.serverEnd.Close()
+}
+
+// helloLen is the v4 hello size, 4 + n (§3), with n = len(v4FixtureClientIDStr).
+func v4HelloLen() int { return 4 + v4FixtureIDLen }
+
+// flight sizes for the fixture client ID under each presentation mode.
+func v4Flight2Len(presented bool) int {
+	if presented {
+		return 1 + kemPublicKeySize + challengeSize + bundleSize
+	}
+	return 1 + kemPublicKeySize + challengeSize
+}
+
+func v4Flight3Len() int { return kemCiphertextSize + sigPairSize }
+
+func v4Flight4Len(presented bool) int {
+	if presented {
+		return sigPairSize + bundleSize
+	}
+	return sigPairSize
+}
+
+// mitmRoundTripV4 runs a v4 exchange through two pumping goroutines. Either
+// direction may carry flips; nil flips forward the flights untouched.
+func mitmRoundTripV4(t *testing.T, wire v4Wire, ring *KeyRingV2, clientID string, clientSeed, serverSeed, pin []byte, c2sPre, c2sTotal []byteFlip, s2cPre, s2cTotal []byteFlip, pinPresented bool) (*Session, *Session, *recordingConn, *recordingConn, error, error) {
+	t.Helper()
+
+	cRec := &recordingConn{rw: wire.clientEnd}
+	sRec := &recordingConn{rw: wire.serverEnd}
+
+	// Pipe topology: clientEnd—pipe1—toServer and serverEnd—pipe2—fromSrc.
+	// The client speaks to clientEnd, the server to serverEnd; the c2s pump
+	// moves client bytes pipe1→pipe2 (read toServer, write fromSrc) and the
+	// s2c pump moves server bytes pipe2→pipe1 (read fromSrc, write toServer).
+	go pumpFlip(wire.fromSrc, wire.toServer, v4HelloLen(), v4Flight3Len(), c2sPre, c2sTotal)
+	go pumpFlip(wire.toServer, wire.fromSrc, v4Flight2Len(pinPresented), v4Flight4Len(pinPresented), s2cPre, s2cTotal)
+
+	clientSession, serverSession, clientErr, serverErr := runV4Exchange(t, cRec, sRec, wire.closeAll, ring, clientID, clientSeed, serverSeed, pin, "")
+	return clientSession, serverSession, cRec, sRec, clientErr, serverErr
+}
+
+// readV4Golden returns the exact text of a golden under testdata/goldens/,
+// trimmed of trailing whitespace, following the refusal-golden convention of
+// the preparation phase.
+func readV4Golden(t *testing.T, name string) string {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join("testdata", "goldens", name))
+	if err != nil {
+		t.Fatalf("read golden %s: %v", name, err)
+	}
+	return strings.TrimRight(string(data), " \t\r\n")
+}
+
+// TestV4RoundTripPinned pins the honest pinned exchange: both sides derive the
+// same seed under version 4, the client verifies the full bundle it pinned
+// (§2: the pin is the key, the fingerprint is a label), and the §6 pinned byte
+// budget holds exactly on the wire.
+func TestV4RoundTripPinned(t *testing.T) {
+	katSkipIfMLDSAUnavailable(t)
+	clientSeed := v4TestSeed(0x11)
+	serverSeed := v4TestSeed(0x99)
+	serverBundle := v4BundleFor(t, serverSeed)
+
+	client, server, cRec, sRec, clientErr, serverErr := roundTripV4(t, v4FixtureClientIDStr, clientSeed, serverSeed, serverBundle)
+	if clientErr != nil {
+		t.Fatalf("ClientEstablish: %v", clientErr)
+	}
+	if serverErr != nil {
+		t.Fatalf("ServerEstablish: %v", serverErr)
+	}
+	if client == nil || server == nil {
+		t.Fatal("both sides must return a session")
+	}
+	if client.Version != 4 || server.Version != 4 {
+		t.Errorf("versions = %d/%d, want 4/4", client.Version, server.Version)
+	}
+	if !bytes.Equal(client.Seed, server.Seed) {
+		t.Errorf("seeds differ: client %x, server %x", client.Seed, server.Seed)
+	}
+	if client.ClientID != v4FixtureClientIDStr || server.ClientID != v4FixtureClientIDStr {
+		t.Errorf("client IDs = %q/%q, want %q", client.ClientID, server.ClientID, v4FixtureClientIDStr)
+	}
+	if !client.ServerIdentityVerified {
+		t.Error("pinned client must report ServerIdentityVerified")
+	}
+	if server.ServerIdentityVerified {
+		t.Error("server never self-verifies; want ServerIdentityVerified false")
+	}
+	if want := IdentityFingerprint(serverBundle); client.ServerIdentityFingerprint != want {
+		t.Errorf("client ServerIdentityFingerprint = %q, want %q (fingerprint of the pinned bundle)", client.ServerIdentityFingerprint, want)
+	}
+	if client.Method != "mlkem-1024" || server.Method != "mlkem-1024" {
+		t.Errorf("methods = %q/%q, want %q", client.Method, server.Method, "mlkem-1024")
+	}
+	// §6: suite 0x01 pinned totals 12,555 + n bytes for the whole exchange.
+	clientBytes := cRec.out.Len()
+	serverBytes := sRec.out.Len()
+	if want := v4HelloLen() + v4Flight3Len(); clientBytes != want {
+		t.Errorf("client wrote %d bytes, want %d (hello + flight 3)", clientBytes, want)
+	}
+	if want := v4Flight2Len(false) + v4Flight4Len(false); serverBytes != want {
+		t.Errorf("server wrote %d bytes, want %d (flight 2 + flight 4, no bundle)", serverBytes, want)
+	}
+	if got, want := clientBytes+serverBytes, v4Suite01PinnedTotal+v4FixtureIDLen; got != want {
+		t.Errorf("pinned exchange = %d bytes, want %d (%d + n=%d, contract §6)", got, want, v4Suite01PinnedTotal, v4FixtureIDLen)
+	}
+}
+
+// TestV4RoundTripPresented pins the honest unpinned exchange: the server
+// presents its bundle (echo bit 7 clear, contract §3 †), the client binds the
+// presented bundle but does not claim verification, and the §6 presented byte
+// budget holds exactly.
+func TestV4RoundTripPresented(t *testing.T) {
+	katSkipIfMLDSAUnavailable(t)
+	clientSeed := v4TestSeed(0x22)
+	serverSeed := v4TestSeed(0x88)
+	serverBundle := v4BundleFor(t, serverSeed)
+
+	client, server, cRec, sRec, clientErr, serverErr := roundTripV4(t, v4FixtureClientIDStr, clientSeed, serverSeed, nil)
+	if clientErr != nil {
+		t.Fatalf("ClientEstablish: %v", clientErr)
+	}
+	if serverErr != nil {
+		t.Fatalf("ServerEstablish: %v", serverErr)
+	}
+	if client == nil || server == nil {
+		t.Fatal("both sides must return a session")
+	}
+	if client.Version != 4 || server.Version != 4 {
+		t.Errorf("versions = %d/%d, want 4/4", client.Version, server.Version)
+	}
+	if !bytes.Equal(client.Seed, server.Seed) {
+		t.Error("seeds differ between honest pinned peers")
+	}
+	if client.ServerIdentityVerified {
+		t.Error("unpinned client received a presented bundle it trusts nobody for; want ServerIdentityVerified false")
+	}
+	if want := IdentityFingerprint(serverBundle); client.ServerIdentityFingerprint != want {
+		t.Errorf("client ServerIdentityFingerprint = %q, want %q (fingerprint of the presented bundle)", client.ServerIdentityFingerprint, want)
+	}
+	clientBytes := cRec.out.Len()
+	serverBytes := sRec.out.Len()
+	if want := v4HelloLen() + v4Flight3Len(); clientBytes != want {
+		t.Errorf("client wrote %d bytes, want %d", clientBytes, want)
+	}
+	if want := v4Flight2Len(true) + v4Flight4Len(true); serverBytes != want {
+		t.Errorf("server wrote %d bytes, want %d (flight 2 + flight 4, both carrying the bundle)", serverBytes, want)
+	}
+	if got, want := clientBytes+serverBytes, v4Suite01PresentedTotal+v4FixtureIDLen; got != want {
+		t.Errorf("presented exchange = %d bytes, want %d (%d + n=%d, contract §6)", got, want, v4Suite01PresentedTotal, v4FixtureIDLen)
+	}
+}
+
+// TestV4SessionSeedUnderV4Label pins that both sides derive the session seed
+// from the ML-KEM secret under the v4 label burrow:session:v4 (§5), so a v3
+// and a v4 session over the same KEM secret can never share a key.
+func TestV4SessionSeedUnderV4Label(t *testing.T) {
+	katSkipIfMLDSAUnavailable(t)
+	var (
+		mu       sync.Mutex
+		captured [][]byte
+	)
+	previous := sharedSecretTrap
+	sharedSecretTrap = func(secret []byte) {
+		mu.Lock()
+		defer mu.Unlock()
+		captured = append(captured, append([]byte(nil), secret...))
+	}
+	t.Cleanup(func() { sharedSecretTrap = previous })
+
+	clientSeed := v4TestSeed(0x33)
+	serverSeed := v4TestSeed(0x77)
+	client, server, _, _, clientErr, serverErr := roundTripV4(t, v4FixtureClientIDStr, clientSeed, serverSeed, nil)
+	if clientErr != nil || serverErr != nil {
+		t.Fatalf("exchange failed: client %v, server %v", clientErr, serverErr)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(captured) != 2 {
+		t.Fatalf("sharedSecretTrap saw %d secrets, want 2 (one per side)", len(captured))
+	}
+	if !bytes.Equal(captured[0], captured[1]) {
+		t.Fatal("client and server observed different ML-KEM secrets")
+	}
+	wantSeed, err := hkdf.Key(sha512.New384, captured[0], nil, "burrow:session:v4", 32)
+	if err != nil {
+		t.Fatalf("hkdf: %v", err)
+	}
+	v3Seed, err := hkdf.Key(sha512.New384, captured[0], nil, sessionInfoV3, 32)
+	if err != nil {
+		t.Fatalf("hkdf: %v", err)
+	}
+	if bytes.Equal(wantSeed, v3Seed) {
+		t.Fatal("v3 and v4 labels must not derive the same seed for a fixture secret")
+	}
+	if !bytes.Equal(client.Seed, wantSeed) {
+		t.Errorf("client seed = %x, want %x (hkdf under %q)", client.Seed, wantSeed, "burrow:session:v4")
+	}
+	if !bytes.Equal(server.Seed, wantSeed) {
+		t.Errorf("server seed = %x, want %x (hkdf under %q)", server.Seed, wantSeed, "burrow:session:v4")
+	}
+}
+
+// TestV4CorruptClientSignatureRefuses corrupts one byte of the client's
+// ML-DSA-87 half of flight 3 on the wire. The server must refuse with
+// ErrIdentity naming the scheme, write zero flight-4 bytes (the rejected
+// client sees a close, not a proof), and the client must surface the refusal.
+func TestV4CorruptClientSignatureRefuses(t *testing.T) {
+	katSkipIfMLDSAUnavailable(t)
+	clientSeed := v4TestSeed(0x44)
+	serverSeed := v4TestSeed(0x66)
+	serverBundle := v4BundleFor(t, serverSeed)
+	wire := newV4Wire(t)
+
+	// Flight 3 layout: kemCT[1568] || ml-dsa sig[4627] || ed25519 sig[64].
+	mlOffset := kemCiphertextSize + 10
+	_, _, _, sRec, clientErr, serverErr := mitmRoundTripV4(t, wire,
+		v4RingOf(map[string][]byte{v4FixtureClientIDStr: v4BundleFor(t, clientSeed)}),
+		v4FixtureClientIDStr, clientSeed, serverSeed, serverBundle,
+		nil, []byteFlip{{offset: mlOffset, xor: 0xFF}},
+		nil, nil, false)
+
+	if !errors.Is(serverErr, ErrIdentity) {
+		t.Fatalf("server error = %v, want ErrIdentity", serverErr)
+	}
+	if !strings.Contains(serverErr.Error(), "ML-DSA-87") {
+		t.Errorf("server error = %q, want it to name the ML-DSA-87 scheme that failed", serverErr)
+	}
+	if strings.Contains(serverErr.Error(), "Ed25519") {
+		t.Errorf("server error = %q, must not blame Ed25519 for an ML-DSA corruption", serverErr)
+	}
+	if !errors.Is(clientErr, ErrProofRefused) {
+		t.Errorf("client error = %v, want ErrProofRefused (server closed before any proof)", clientErr)
+	}
+	if sRec.out.Len() != v4Flight2Len(false) {
+		t.Errorf("server wrote %d bytes, want exactly flight 2 (%d) with zero proof bytes", sRec.out.Len(), v4Flight2Len(false))
+	}
+}
+
+// TestV4CorruptServerSignatureNamesScheme corrupts each half of the server's
+// signature pair on the wire separately. The client must refuse with
+// ErrServerIdentity and name exactly the scheme whose half broke — proof that
+// neither verify result is discarded (both halves are load-bearing).
+func TestV4CorruptServerSignatureNamesScheme(t *testing.T) {
+	katSkipIfMLDSAUnavailable(t)
+	cases := []struct {
+		name   string
+		offset int
+		want   string
+		must   string
+	}{
+		{"ml-dsa half", 10, "ML-DSA-87", "Ed25519"},
+		{"ed25519 half", 4627 + 5, "Ed25519", "ML-DSA-87"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			clientSeed := v4TestSeed(0x55)
+			serverSeed := v4TestSeed(0x5A)
+			serverBundle := v4BundleFor(t, serverSeed)
+			wire := newV4Wire(t)
+
+			client, _, _, _, clientErr, serverErr := mitmRoundTripV4(t, wire,
+				v4RingOf(map[string][]byte{v4FixtureClientIDStr: v4BundleFor(t, clientSeed)}),
+				v4FixtureClientIDStr, clientSeed, serverSeed, serverBundle,
+				nil, nil,
+				nil, []byteFlip{{offset: c.offset, xor: 0xFF}}, false)
+
+			if clientErr == nil {
+				t.Fatal("client accepted a session on a corrupted server signature")
+			}
+			if client != nil {
+				t.Error("client must return a nil session on refusal")
+			}
+			if !errors.Is(clientErr, ErrServerIdentity) {
+				t.Errorf("client error = %v, want ErrServerIdentity", clientErr)
+			}
+			if !strings.Contains(clientErr.Error(), c.want) {
+				t.Errorf("client error = %q, want it to name %s", clientErr, c.want)
+			}
+			if serverErr != nil {
+				t.Logf("server completed or failed with: %v", serverErr)
+			}
+		})
+	}
+}
+
+// TestV4Flight4BundleMustMatchFlight2 corrupts the bundle the server repeats
+// in flight 4 (presented mode). The client must refuse the mismatch instead of
+// reporting a different identity than it verified in flight 2.
+func TestV4Flight4BundleMustMatchFlight2(t *testing.T) {
+	katSkipIfMLDSAUnavailable(t)
+	clientSeed := v4TestSeed(0x56)
+	serverSeed := v4TestSeed(0x57)
+	wire := newV4Wire(t)
+
+	// Presented mode: flight 4 = sigPair[4691] || bundle[2624].
+	client, _, _, _, clientErr, _ := mitmRoundTripV4(t, wire,
+		v4RingOf(map[string][]byte{v4FixtureClientIDStr: v4BundleFor(t, clientSeed)}),
+		v4FixtureClientIDStr, clientSeed, serverSeed, nil,
+		nil, nil,
+		nil, []byteFlip{{offset: sigPairSize + 10, xor: 0xFF}}, true)
+
+	if clientErr == nil || !errors.Is(clientErr, ErrServerIdentity) {
+		t.Fatalf("client error = %v, want ErrServerIdentity for a flight-4 bundle mismatch", clientErr)
+	}
+	if !strings.Contains(clientErr.Error(), "differs from the flight 2 presentation") {
+		t.Errorf("client error = %q, want it to name the flight-4/flight-2 bundle mismatch", clientErr)
+	}
+	if client != nil {
+		t.Error("client must return a nil session on bundle mismatch")
+	}
+}
+
+// TestV4PinnedClientRefusesForeignBundle lets a mitm clear the client's
+// presentation assertion so the server presents, but the client holds a pin
+// for a different server identity. The presented bundle must be refused against
+// the pin — the full bundle is compared, and a fingerprint is not a key.
+func TestV4PinnedClientRefusesForeignBundle(t *testing.T) {
+	katSkipIfMLDSAUnavailable(t)
+	clientSeed := v4TestSeed(0x61)
+	serverSeed := v4TestSeed(0x62)
+	foreignBundle := v4BundleFor(t, v4TestSeed(0x63))
+	wire := newV4Wire(t)
+
+	// Flip only bit 7 of the hello's suite-flag byte: the server now presents,
+	// and the client compares the presentation against its (foreign) pin.
+	client, _, _, _, clientErr, _ := mitmRoundTripV4(t, wire,
+		v4RingOf(map[string][]byte{v4FixtureClientIDStr: v4BundleFor(t, clientSeed)}),
+		v4FixtureClientIDStr, clientSeed, serverSeed, foreignBundle,
+		[]byteFlip{{offset: 1, xor: suiteFlagPresentationRequest}}, nil,
+		nil, nil, true)
+
+	if clientErr == nil || !errors.Is(clientErr, ErrServerIdentity) {
+		t.Fatalf("client error = %v, want ErrServerIdentity for a foreign presented bundle", clientErr)
+	}
+	if !strings.Contains(clientErr.Error(), "server identity mismatch") {
+		t.Errorf("client error = %q, want it to name the identity mismatch", clientErr)
+	}
+	if client != nil {
+		t.Error("client must return a nil session on identity mismatch")
+	}
+}
+
+// TestV4NoPinEchoBit7SetRefused corrupts the client's hello so the server
+// omits its bundle, while the client holds no pin. With nothing to bind the
+// transcript to, the client must refuse by naming the omission (§2) instead of
+// signing against a null identity.
+func TestV4NoPinEchoBit7SetRefused(t *testing.T) {
+	katSkipIfMLDSAUnavailable(t)
+	clientSeed := v4TestSeed(0x71)
+	serverSeed := v4TestSeed(0x72)
+	wire := newV4Wire(t)
+
+	// Set bit 7 on the client hello: the server omits; the unpinned client sees
+	// an echo with bit 7 set and no bundle anywhere.
+	client, _, _, _, clientErr, _ := mitmRoundTripV4(t, wire,
+		v4RingOf(map[string][]byte{v4FixtureClientIDStr: v4BundleFor(t, clientSeed)}),
+		v4FixtureClientIDStr, clientSeed, serverSeed, nil,
+		[]byteFlip{{offset: 1, xor: suiteFlagPresentationRequest}}, nil,
+		nil, nil, false)
+
+	if clientErr == nil || !errors.Is(clientErr, ErrServerIdentity) {
+		t.Fatalf("client error = %v, want ErrServerIdentity when the bundle is omitted with no pin", clientErr)
+	}
+	if !strings.Contains(clientErr.Error(), "omitted its identity bundle") {
+		t.Errorf("client error = %q, want it to name the omitted identity bundle", clientErr)
+	}
+	if client != nil {
+		t.Error("client must return a nil session when it holds no pin to bind")
+	}
+}
+
+// TestV4MembershipOracleIndistinguishable runs two rejections that must be
+// wire- and sentinel-identical from the client's seat: a client ID absent from
+// the ring, and a known ID whose signature pair fails. In both runs the server
+// consumes the whole flight before consulting the ring, writes only flight 2,
+// closes with zero proof bytes, and reports ErrIdentity (contract §4 oracle:
+// membership is not observable).
+func TestV4MembershipOracleIndistinguishable(t *testing.T) {
+	katSkipIfMLDSAUnavailable(t)
+	clientSeed := v4TestSeed(0x81)
+	serverSeed := v4TestSeed(0x82)
+	serverBundle := v4BundleFor(t, serverSeed)
+	ring := v4RingOf(map[string][]byte{v4FixtureClientIDStr: v4BundleFor(t, clientSeed)})
+
+	// Run A: the ring knows a different ID entirely.
+	wireA := newV4Wire(t)
+	_, _, _, sRecA, clientErrA, serverErrA := mitmRoundTripV4(t, wireA, ring,
+		"client-99", clientSeed, serverSeed, serverBundle,
+		nil, nil, nil, nil, false)
+
+	// Run B: the ring knows this ID; one ML-DSA signature byte is corrupt.
+	wireB := newV4Wire(t)
+	_, _, _, sRecB, clientErrB, serverErrB := mitmRoundTripV4(t, wireB, ring,
+		v4FixtureClientIDStr, clientSeed, serverSeed, serverBundle,
+		nil, []byteFlip{{offset: kemCiphertextSize + 10, xor: 0xFF}},
+		nil, nil, false)
+
+	if !errors.Is(serverErrA, ErrIdentity) {
+		t.Fatalf("unknown-ID run: server error = %v, want ErrIdentity", serverErrA)
+	}
+	if !errors.Is(serverErrB, ErrIdentity) {
+		t.Fatalf("bad-signature run: server error = %v, want ErrIdentity", serverErrB)
+	}
+	if !errors.Is(clientErrA, ErrProofRefused) || !errors.Is(clientErrB, ErrProofRefused) {
+		t.Errorf("client errors = %v / %v, want both ErrProofRefused (indistinguishable close)", clientErrA, clientErrB)
+	}
+	if sRecA.out.Len() != v4Flight2Len(false) || sRecB.out.Len() != sRecA.out.Len() {
+		t.Errorf("server wrote %d bytes (unknown ID) vs %d bytes (bad signature); want identical %d-byte flight-2-only responses",
+			sRecA.out.Len(), sRecB.out.Len(), v4Flight2Len(false))
+	}
+}
+
+// TestV4Suite02RefusalGolden pins the exact refusal text for suite 0x02 to the
+// golden file, following the refusal-golden convention. The other three v4
+// refusals (chaining, QKD, reserved) are named in wire tests and belong to
+// later tracks.
+func TestV4Suite02RefusalGolden(t *testing.T) {
+	cfg := ServerConfig{KeyRing: emptyRingV1(t), ServerPrivateKeySeed: newServerKeySeed(t)}
+
+	hello := []byte{versionV4, 0x02, byte(v4FixtureIDLen)}
+	hello = append(hello, v4FixtureClientIDStr...)
+	hello = append(hello, modeStdio)
+
+	_, err := ServerEstablish(context.Background(), bytes.NewBuffer(hello), cfg)
+	if err == nil {
+		t.Fatal("ServerEstablish accepted suite 0x02, want refusal")
+	}
+	if !errors.Is(err, ErrProtocol) {
+		t.Errorf("error = %v, want ErrProtocol", err)
+	}
+	if got, want := err.Error(), readV4Golden(t, "v4-suite-refusal.txt"); got != want {
+		t.Errorf("refusal text =\n%q\nwant golden\n%q", got, want)
+	}
+}
+
+// TestV4PlaneMismatchRefuses pins that a plane disagreement is refused after
+// the identity work (the client's signature still carries the mode byte into
+// the transcript, §4), surfacing as ErrProtocol naming both planes.
+func TestV4PlaneMismatchRefuses(t *testing.T) {
+	katSkipIfMLDSAUnavailable(t)
+	clientSeed := v4TestSeed(0x91)
+	serverSeed := v4TestSeed(0x92)
+	serverBundle := v4BundleFor(t, serverSeed)
+
+	clientConn, serverConn := net.Pipe()
+	t.Cleanup(func() { _ = clientConn.Close() })
+	t.Cleanup(func() { _ = serverConn.Close() })
+
+	var (
+		clientErr error
+		serverErr error
+	)
+	done := make(chan error, 2)
+	go func() {
+		_, clientErr = ClientEstablish(context.Background(), clientConn, ClientConfig{
+			ClientID:       v4FixtureClientIDStr,
+			PrivateKeySeed: clientSeed,
+			v4Client:       true,
+			v4ServerBundle: serverBundle,
+		})
+		done <- clientErr
+	}()
+	go func() {
+		_, serverErr = ServerEstablish(context.Background(), serverConn, ServerConfig{
+			KeyRing:              emptyRingV1(t),
+			KeyRingV2:            v4RingOf(map[string][]byte{v4FixtureClientIDStr: v4BundleFor(t, clientSeed)}),
+			ServerPrivateKeySeed: serverSeed,
+			Plane:                "packet",
+		})
+		done <- serverErr
+	}()
+	unclog := func() {
+		_ = clientConn.Close()
+		_ = serverConn.Close()
+	}
+	_ = awaitJoin(t, "v4 plane-mismatch exchange (first side)", done, unclog)
+	unclog()
+	_ = awaitJoin(t, "v4 plane-mismatch exchange (second side)", done, unclog)
+
+	if !errors.Is(serverErr, ErrProtocol) {
+		t.Fatalf("server error = %v, want ErrProtocol for the plane mismatch", serverErr)
+	}
+	if !strings.Contains(serverErr.Error(), "server plane") || !strings.Contains(serverErr.Error(), "client mode") {
+		t.Errorf("server error = %q, want it to name the server plane and client mode", serverErr)
+	}
+}
+
+// TestV4LegacyV3StillDefault pins that the knob is the only door: with
+// v4Client unset the very same config still speaks v3, so production clients
+// are byte-identical while the v4 path exists.
+func TestV4LegacyV3StillDefault(t *testing.T) {
+	seed := bytes.Repeat([]byte{0xAB}, ed25519.SeedSize)
+
+	client, server, clientErr, serverErr := roundTrip(t, v4FixtureClientIDStr, seed, v4FixtureClientIDStr, seed)
+	if clientErr != nil || serverErr != nil {
+		t.Fatalf("v3 round trip failed: client %v, server %v", clientErr, serverErr)
+	}
+	if client.Version != 3 || server.Version != 3 {
+		t.Errorf("default versions = %d/%d, want 3/3 (v4 rides the knob only)", client.Version, server.Version)
+	}
+}

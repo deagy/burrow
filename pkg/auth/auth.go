@@ -1,6 +1,10 @@
-// Package auth implements the Burrow v3 identity and session-seed exchange,
-// with the legacy v2 exchange reachable only behind the server's AllowLegacyV2
-// migration switch.
+// Package auth implements the Burrow v4 (post-quantum, suite 0x01) and v3
+// identity and session-seed exchanges, with the legacy v2 exchange reachable
+// only behind the server's AllowLegacyV2 migration switch. The v4 flights,
+// transcript, and derivation live in auth_v4.go against the byte contract in
+// PRDs/pq-wire-contract-2026-12-09.md; the server admits version byte 0x04
+// alongside 0x03, and the client half runs v4 only behind the unexported
+// v4Client test knob while production clients keep speaking v3.
 //
 // The exchange authenticates the client with an Ed25519 challenge-response
 // signature and derives a fresh 32-byte session seed from an ephemeral
@@ -184,10 +188,13 @@ type Session struct {
 
 // ClientConfig configures the client side of the exchange.
 type ClientConfig struct {
-	ClientID        string
-	PrivateKeySeed  []byte // 32 bytes, Ed25519 private seed
+	ClientID       string
+	PrivateKeySeed []byte // 32 bytes: Ed25519 private seed (v2/v3); identity master seed split per contract §2 (v4)
+	// ServerPublicKey is the v3 pin: a 32-byte pinned server identity
+	// public key (nil = unpinned). A v4 client pins the full bundle
+	// (v4ServerBundle) and must leave this empty.
+	ServerPublicKey []byte
 	Mode            string // "stdio" or "packet" (empty = stdio)
-	ServerPublicKey []byte // 32-byte pinned server identity public key (nil = unpinned)
 	Timeout         time.Duration
 
 	// legacyV2Client drives the client half as a pre-v3 (v2) client: version
@@ -196,11 +203,31 @@ type ClientConfig struct {
 	// wire from the client side while deployments migrate to v3; every
 	// production client speaks v3.
 	legacyV2Client bool
+
+	// v4Client drives the client half as a v4 (post-quantum, suite 0x01)
+	// client: version byte 0x04, the contract §3 four-flight exchange, and
+	// BOTH identity keys signing the contract §4 transcript, with
+	// PrivateKeySeed treated as the contract §2 identity master seed. It is
+	// exercised only by same-package tests that pin the v4 wire while
+	// deployments migrate; every production client speaks v3.
+	v4Client bool
+
+	// v4ServerBundle is the v4 pin: the client's full pinned 2,624-byte
+	// server identity bundle (nil = unpinned, which always runs presented
+	// mode). The bundle — never its fingerprint — is the verification key
+	// (contract §2).
+	v4ServerBundle []byte
 }
 
 // ServerConfig configures the server side of the exchange.
 type ServerConfig struct {
-	KeyRing              *KeyRing
+	KeyRing *KeyRing
+	// KeyRingV2 holds the v4 client identities: the v2-schema ring whose
+	// entries carry each client's full 2,624-byte identity bundle
+	// (contract §2). Only the v4 flight path consults it; nil means every
+	// v4 client is an unknown ID, refused with the same observable close a
+	// bad signature gets.
+	KeyRingV2            *KeyRingV2
 	Plane                string // "stdio" or "packet" (empty = stdio)
 	ServerPrivateKeySeed []byte // 32 bytes, Ed25519 seed of the server identity key (required)
 	Timeout              time.Duration
@@ -240,9 +267,23 @@ func ClientEstablish(ctx context.Context, rw io.ReadWriter, cfg ClientConfig) (*
 	if len(cfg.ServerPublicKey) != 0 && len(cfg.ServerPublicKey) != serverPublicKeySize {
 		return nil, fmt.Errorf("%w: server public key must be %d bytes", ErrConfig, serverPublicKeySize)
 	}
+	if cfg.v4Client {
+		if len(cfg.ServerPublicKey) != 0 {
+			return nil, fmt.Errorf("%w: v4 clients pin the full server bundle (v4ServerBundle), not ServerPublicKey", ErrConfig)
+		}
+		if len(cfg.v4ServerBundle) != 0 && len(cfg.v4ServerBundle) != bundleSize {
+			return nil, fmt.Errorf("%w: v4 server bundle must be %d bytes", ErrConfig, bundleSize)
+		}
+	}
 
 	clearDeadline := applyDeadline(rw, cfg.Timeout)
 	defer clearDeadline()
+
+	modeByte := wireMode(cfg.Mode)
+	mode, _ := decodeMode(modeByte)
+	if cfg.v4Client {
+		return clientEstablishV4(rw, cfg, modeByte, mode)
+	}
 
 	v3 := !cfg.legacyV2Client
 	versionByte := byte(versionV3)
@@ -257,8 +298,6 @@ func ClientEstablish(ctx context.Context, rw io.ReadWriter, cfg ClientConfig) (*
 	if err := writeAll(rw, []byte(cfg.ClientID)); err != nil {
 		return nil, fmt.Errorf("auth: write client ID: %w", err)
 	}
-	modeByte := wireMode(cfg.Mode)
-	mode, _ := decodeMode(modeByte)
 	if err := writeAll(rw, []byte{modeByte}); err != nil {
 		return nil, fmt.Errorf("auth: write mode: %w", err)
 	}
@@ -450,10 +489,11 @@ func ServerEstablish(ctx context.Context, rw io.ReadWriter, cfg ServerConfig) (*
 	if _, err := io.ReadFull(rw, header[:]); err != nil {
 		return nil, fmt.Errorf("auth: read header: %w", err)
 	}
-	// The first byte declares the version; there is no negotiation. v3 is the
-	// current protocol. v2 is admitted only when the caller enabled the
-	// migration switch (the operator's LegacyV2 conf key), and the refusal
-	// line names the version, the fix, and the key.
+	// The first byte declares the version; there is no negotiation. v4 is the
+	// current protocol and runs its own four-flight path. v3 is the protocol
+	// production clients still speak. v2 is admitted only when the caller
+	// enabled the migration switch (the operator's LegacyV2 conf key), and
+	// the refusal line names the version, the fix, and the key.
 	v3 := false
 	switch header[0] {
 	case versionV3:
@@ -462,6 +502,10 @@ func ServerEstablish(ctx context.Context, rw io.ReadWriter, cfg ServerConfig) (*
 		if !cfg.AllowLegacyV2 {
 			return nil, fmt.Errorf("%w: version 0x%02x is legacy v2: upgrade the client to v3, or set LegacyV2 = true on this server to admit v2 during migration", ErrProtocol, header[0])
 		}
+	case versionV4:
+		// The header's second byte is the v4 suite-flag byte; the four-flight
+		// path continues from there.
+		return serverEstablishV4(rw, cfg, header[1])
 	default:
 		return nil, fmt.Errorf("%w: version 0x%02x, want 0x%02x", ErrProtocol, header[0], versionV3)
 	}

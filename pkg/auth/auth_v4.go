@@ -1,0 +1,584 @@
+// auth_v4.go wires the post-quantum v4 handshake into the live flight path,
+// suite 0x01 only (ML-KEM-1024 + ML-DSA-87 & Ed25519, contract §1). The byte
+// layouts ride the codec in wire_v4.go untouched; this file adds the flight
+// drivers, the signature pair over the contract §4 transcript, the v4 identity
+// derivation under the contract §2 split labels, and the v4 session-seed label.
+//
+// The client half runs only behind the unexported v4Client knob (a same-package
+// test switch modelled on ClientConfig.legacyV2Client); production clients keep
+// speaking v3. The server half accepts version byte 0x04 alongside 0x03 and
+// looks each client up in the v2-schema ring (KeyRingV2), whose entries carry
+// the full 2,624-byte identity bundle.
+//
+// Ordering follows contract §3's normative flight order and the §4 rule that a
+// signature covers only bytes already transmitted: flight 3 is read whole
+// before any ring lookup or algorithm validation (the membership-oracle
+// posture the v3 path already has), so an unknown client ID and a bad
+// signature are indistinguishable on the wire — one sentinel, zero flight-4
+// bytes either way.
+//
+// Presentation (contract §1, §3 †/‡): suite_flags bit 7 on the hello asserts
+// the client holds a full pinned bundle and asks for omission; the echo may
+// clear bit 7 only when it refused the omission or the client held no pin. A
+// pinned client verifies with the FULL bundle, never with its fingerprint —
+// the fingerprint is a label (contract §2). The signed transcript binds the
+// presentation discriminator twice: suite_flags and suite_flags_echo both ride
+// T, and serverIdentityBinding is the full bundle when presented or
+// SHA-384(bundle) when omitted (contract §4).
+package auth
+
+import (
+	"bytes"
+	"crypto/ed25519"
+	"crypto/hkdf"
+	"crypto/mldsa"
+	"crypto/mlkem"
+	"crypto/rand"
+	"crypto/sha512"
+	"errors"
+	"fmt"
+	"io"
+)
+
+// The v4 domain-separation labels (contract §4/§5). Both signatures cover one
+// identical transcript string under one of the first two tags; the session
+// seed derives under the third, so a shared secret never yields the same seed
+// under v2, v3, and v4 alike.
+const (
+	authInfoV4Client = "burrow:auth:v4:client"
+	authInfoV4Server = "burrow:auth:v4:server"
+	sessionInfoV4    = "burrow:session:v4"
+)
+
+// v4Identity is one party's derived v4 signing material: the two identity
+// keys under the contract §2 split labels, and the public bundle their public
+// halves form (contract §2: ML-DSA-87 pubkey[2592] || Ed25519 pubkey[32]).
+type v4Identity struct {
+	mlDSA   *mldsa.PrivateKey
+	ed25519 ed25519.PrivateKey
+	bundle  []byte
+}
+
+// deriveV4Identity splits one 32-byte identity master seed into the ML-DSA-87
+// and Ed25519 identity seeds under the contract §2 labels (the same labels the
+// offline export in load.go uses), derives both private keys, and returns the
+// public bundle. The derived seeds are zeroed in place before it returns; the
+// caller owns the private key objects' lifetime (the Ed25519 private key is a
+// slice the caller can erase; crypto/mldsa keeps an internal copy of its seed
+// that it does not expose for zeroing — unreachable after the holder drops it).
+func deriveV4Identity(masterSeed []byte) (*v4Identity, error) {
+	mlSeed, err := hkdf.Key(sha512.New384, masterSeed, nil, identityMLDSASplitLabel, 32)
+	if err != nil {
+		return nil, fmt.Errorf("%w: derive ML-DSA identity seed: %v", ErrKey, err)
+	}
+	defer zeroizeKey(mlSeed)
+	edSeed, err := hkdf.Key(sha512.New384, masterSeed, nil, identityEd25519SplitLabel, 32)
+	if err != nil {
+		return nil, fmt.Errorf("%w: derive Ed25519 identity seed: %v", ErrKey, err)
+	}
+	defer zeroizeKey(edSeed)
+
+	mlPriv, err := mldsa.NewPrivateKey(mldsa.MLDSA87(), mlSeed)
+	if err != nil {
+		return nil, fmt.Errorf("%w: derive ML-DSA-87 private key: %v", ErrKey, err)
+	}
+	edPriv := ed25519.NewKeyFromSeed(edSeed)
+
+	bundle := make([]byte, 0, bundleSize)
+	bundle = append(bundle, mlPriv.Public().(*mldsa.PublicKey).Bytes()...)
+	bundle = append(bundle, edPriv.Public().(ed25519.PublicKey)...)
+	if len(bundle) != bundleSize {
+		return nil, fmt.Errorf("%w: v4 identity bundle is %d bytes, want %d", ErrKey, len(bundle), bundleSize)
+	}
+	return &v4Identity{mlDSA: mlPriv, ed25519: edPriv, bundle: bundle}, nil
+}
+
+// signPair signs one message with both identity keys and concatenates the
+// signature pair in the contract §2 order: ML-DSA-87 sig[4627] || Ed25519
+// sig[64]. Production signatures are randomized (contract §7).
+func (id *v4Identity) signPair(message []byte) ([]byte, error) {
+	mlSig, err := id.mlDSA.Sign(rand.Reader, message, nil)
+	if err != nil {
+		return nil, fmt.Errorf("%w: ML-DSA-87 signature: %v", ErrKey, err)
+	}
+	if len(mlSig) != mldsa.MLDSA87().SignatureSize() {
+		return nil, fmt.Errorf("%w: ML-DSA-87 signature is %d bytes, want %d", ErrKey, len(mlSig), mldsa.MLDSA87().SignatureSize())
+	}
+	edSig := ed25519.Sign(id.ed25519, message)
+	out := make([]byte, 0, sigPairSize)
+	out = append(out, mlSig...)
+	out = append(out, edSig...)
+	return out, nil
+}
+
+// validateV4MLDSAPub proves one 2,624-byte bundle's ML-DSA-87 half is usable
+// key material. The stdlib constructor only length-checks its input — it
+// accepts the all-zero encoding and hands it back unchanged — so the
+// degenerate encoding is refused here before the constructor runs; anything
+// the constructor does accept must round-trip through Bytes() unchanged. This
+// mirrors the ring loader's validateV2MLDSAPub policy for wire-supplied and
+// caller-supplied bundles alike.
+func validateV4MLDSAPub(bundle []byte) error {
+	mlPart := bundle[:mlDSAPubKeySize]
+	allZero := true
+	for _, b := range mlPart {
+		if b != 0 {
+			allZero = false
+			break
+		}
+	}
+	if allZero {
+		return errors.New("ML-DSA-87 component is the all-zero encoding; a degenerate key is not usable identity material")
+	}
+	pk, err := mldsa.NewPublicKey(mldsa.MLDSA87(), mlPart)
+	if err != nil {
+		return fmt.Errorf("ML-DSA-87 component: %w", err)
+	}
+	if !bytes.Equal(pk.Bytes(), mlPart) {
+		return errors.New("ML-DSA-87 component does not round-trip through the constructor")
+	}
+	return nil
+}
+
+// parseV4BundleKeys decodes one 2,624-byte identity bundle into its two public
+// verification keys: the ML-DSA-87 half through the stdlib constructor (after
+// the degenerate-encoding refusal above) and the Ed25519 half through
+// ValidatePublicKey, which refuses the small-order encodings an on-path
+// attacker can forge signatures under. Errors carry no sentinel: callers wrap
+// them in whichever sentinel the failure's audience needs (client-side refusal
+// vs server-side identity refusal).
+func parseV4BundleKeys(bundle []byte) (*mldsa.PublicKey, ed25519.PublicKey, error) {
+	if len(bundle) != bundleSize {
+		return nil, nil, fmt.Errorf("identity bundle is %d bytes, want %d", len(bundle), bundleSize)
+	}
+	if err := validateV4MLDSAPub(bundle); err != nil {
+		return nil, nil, err
+	}
+	mlPub, err := mldsa.NewPublicKey(mldsa.MLDSA87(), bundle[:mlDSAPubKeySize])
+	if err != nil {
+		return nil, nil, fmt.Errorf("ML-DSA-87 public key: %w", err)
+	}
+	edPub := ed25519.PublicKey(bundle[mlDSAPubKeySize:])
+	if err := ValidatePublicKey(edPub); err != nil {
+		return nil, nil, fmt.Errorf("Ed25519 public key: %w", err)
+	}
+	return mlPub, edPub, nil
+}
+
+// verifyV4SignaturePair checks one signature pair against both verification
+// keys over one message. It reports EACH scheme's verdict separately and never
+// short-circuits: contract §2 admits no either-or mode, so a build
+// that discards one verdict is caught by callers that require both, and by
+// tests that assert each scheme's verdict independently. The pair length is
+// the only structural failure; a wrong length is an error rather than a
+// verdict.
+func verifyV4SignaturePair(mlPub *mldsa.PublicKey, edPub ed25519.PublicKey, message, pair []byte) (mlDSAOK, edOK bool, err error) {
+	if len(pair) != sigPairSize {
+		return false, false, fmt.Errorf("%w: signature pair is %d bytes, want %d", ErrKey, len(pair), sigPairSize)
+	}
+	mlErr := mldsa.Verify(mlPub, message, pair[:mldsa.MLDSA87().SignatureSize()], nil)
+	edOK = ed25519.Verify(edPub, message, pair[mldsa.MLDSA87().SignatureSize():])
+	return mlErr == nil, edOK, nil
+}
+
+// v4TranscriptMessage builds the contract §4 transcript T for suite 0x01:
+//
+//	T = suite_flags ‖ suite_flags_echo ‖ mode ‖ clientID ‖ challenge
+//	  ‖ kemPub_server ‖ kemCT_client ‖ serverIdentityBinding
+//
+// No xPub (suite 0x01 only, X = 0), no qkd_key_id (added by a later QKD
+// phase), and explicitly not the tunnel nonces, the session seed, or
+// anything derived from either.
+// The presentation discriminator rides twice: suite_flags and
+// suite_flags_echo are both members, so an on-path attacker cannot flip any
+// bit without breaking both signatures (contract §1).
+func v4TranscriptMessage(suiteFlags, echo, mode byte, clientID string, challenge, kemPublicKey, kemCiphertext, serverIdentityBinding []byte) []byte {
+	msg := make([]byte, 0, 3+len(clientID)+len(challenge)+len(kemPublicKey)+len(kemCiphertext)+len(serverIdentityBinding))
+	msg = append(msg, suiteFlags, echo, mode)
+	msg = append(msg, clientID...)
+	msg = append(msg, challenge...)
+	msg = append(msg, kemPublicKey...)
+	msg = append(msg, kemCiphertext...)
+	msg = append(msg, serverIdentityBinding...)
+	return msg
+}
+
+// v4SignedMessage prefixes T with the role's domain tag (contract §4): both
+// peers sign one byte string, and the tags keep a client signature from
+// standing in for a server signature.
+func v4SignedMessage(tag string, transcript []byte) []byte {
+	msg := make([]byte, 0, len(tag)+len(transcript))
+	msg = append(msg, tag...)
+	return append(msg, transcript...)
+}
+
+// v4IdentityBinding is the transcript's serverIdentityBinding member
+// (contract §4): the full bundle when presentation is on, SHA-384(bundle)
+// when it is omitted. Binding the digest is what makes the pinned omission
+// safe — the client computes the digest from its own pin file, so a flipped
+// bit 7 cannot substitute a key without failing both signatures.
+func v4IdentityBinding(bundle []byte, presented bool) []byte {
+	if presented {
+		return bundle
+	}
+	sum := sha512.Sum384(bundle)
+	return sum[:]
+}
+
+// clientEstablishV4 performs the v4 client half for suite 0x01. The caller
+// (ClientEstablish) has already validated the config and applied the deadline.
+func clientEstablishV4(rw io.ReadWriter, cfg ClientConfig, modeByte byte, mode string) (*Session, error) {
+	pinned := len(cfg.v4ServerBundle) > 0
+
+	// Step 1: hello. Bit 7 rides the hello exactly when the client holds a
+	// pin and asks for omission (contract §1).
+	suiteFlags := byte(suiteIDMLKEM1024)
+	if pinned {
+		suiteFlags |= suiteFlagPresentationRequest
+	}
+	flight1, err := encodeV4Hello(v4Hello{SuiteFlags: suiteFlags, ClientID: []byte(cfg.ClientID), Mode: mode})
+	if err != nil {
+		return nil, fmt.Errorf("auth: encode v4 hello: %w", err)
+	}
+	if err := writeAll(rw, flight1); err != nil {
+		return nil, fmt.Errorf("auth: write v4 hello: %w", err)
+	}
+
+	// Step 2: read the reply. The echo's bit 7 decides whether the bundle
+	// travels (contract §3 †), so the echo byte is read first and the rest
+	// of the flight is sized from it; the assembled buffer goes to the codec
+	// parser untouched.
+	echo := make([]byte, 1)
+	if _, err := io.ReadFull(rw, echo); err != nil {
+		return nil, fmt.Errorf("auth: read v4 suite flags echo: %w", err)
+	}
+	rest := make([]byte, kemPublicKeySize+challengeSize)
+	if _, err := io.ReadFull(rw, rest); err != nil {
+		return nil, fmt.Errorf("auth: read v4 server reply: %w", err)
+	}
+	flight2 := append(echo, rest...)
+	if echo[0]&suiteFlagPresentationRequest == 0 {
+		bundle := make([]byte, bundleSize)
+		if _, err := io.ReadFull(rw, bundle); err != nil {
+			return nil, fmt.Errorf("auth: read v4 server bundle: %w", err)
+		}
+		flight2 = append(flight2, bundle...)
+	}
+	reply, err := parseV4ServerReply(flight2)
+	if err != nil {
+		return nil, err
+	}
+	presented := reply.SuiteFlagsEcho&suiteFlagPresentationRequest == 0
+
+	// The echo may clear bit 7 only when it refused the omission or the
+	// client held no pin. An omitted bundle with no pin leaves nothing to
+	// verify against, so that combination is refused here — before the client
+	// ever spends a signature on it (contract §1).
+	if !presented && !pinned {
+		return nil, proofErrorf("auth: v4 server omitted its identity bundle (echo 0x%02x) but this client holds no pin to bind", reply.SuiteFlagsEcho)
+	}
+
+	// The identity the client binds is the presented bundle in presented mode
+	// and its own pin in omitted mode. A pinned client verifies with the FULL
+	// bundle, never with the fingerprint — the fingerprint is a label (contract
+	// §2). The presented bundle is the one intake an on-path attacker controls
+	// outright, so it is compared to the pin and then validated as key material
+	// before anything is verified against it.
+	identityBundle := cfg.v4ServerBundle
+	if presented {
+		if pinned && !bytes.Equal(reply.ServerBundle, cfg.v4ServerBundle) {
+			return nil, proofErrorf("auth: server identity mismatch: pinned %s, presented %s",
+				IdentityFingerprint(cfg.v4ServerBundle), IdentityFingerprint(reply.ServerBundle))
+		}
+		identityBundle = reply.ServerBundle
+	}
+	mlPub, edPub, err := parseV4BundleKeys(identityBundle)
+	if err != nil {
+		return nil, proofErrorf("auth: server identity bundle rejected: %v", err)
+	}
+
+	// Step 3: encapsulate to the server's ephemeral key. The deferred sweep
+	// owns the secret on every path below, exactly as the v3 client does;
+	// deriveSeedWithInfo consumes it on the way to a session.
+	ek, err := mlkem.NewEncapsulationKey1024(reply.KemPublicKey)
+	if err != nil {
+		return nil, fmt.Errorf("%w: parse server public key: %v", ErrKey, err)
+	}
+	sharedSecret, kemCiphertext := ek.Encapsulate()
+	defer zeroizeKey(sharedSecret)
+	if len(sharedSecret) != seedSize {
+		return nil, fmt.Errorf("%w: shared secret must be %d bytes", ErrKey, seedSize)
+	}
+	if len(kemCiphertext) != kemCiphertextSize {
+		return nil, fmt.Errorf("%w: ciphertext must be %d bytes", ErrKey, kemCiphertextSize)
+	}
+	observeSharedSecret(sharedSecret)
+
+	// Step 4: sign the transcript with BOTH identity keys. The message is the
+	// client-tagged contract §4 string over the same T both peers build; the
+	// binding is the full bundle when presented, SHA-384 of the pin when
+	// omitted.
+	identity, err := deriveV4Identity(cfg.PrivateKeySeed)
+	if err != nil {
+		return nil, err
+	}
+	defer zeroizeKey(identity.ed25519)
+	transcript := v4TranscriptMessage(suiteFlags, reply.SuiteFlagsEcho, modeByte, cfg.ClientID, reply.Challenge, reply.KemPublicKey, kemCiphertext, v4IdentityBinding(identityBundle, presented))
+	clientSig, err := identity.signPair(v4SignedMessage(authInfoV4Client, transcript))
+	zeroizeKey(identity.ed25519)
+	if err != nil {
+		return nil, err
+	}
+
+	// Step 5: send ciphertext and signature pair as one flight.
+	flight3, err := encodeV4ClientReply(v4ClientReply{KemCiphertext: kemCiphertext, ClientSig: clientSig})
+	if err != nil {
+		return nil, fmt.Errorf("auth: encode v4 client reply: %w", err)
+	}
+	if err := writeAll(rw, flight3); err != nil {
+		return nil, fmt.Errorf("auth: write v4 client reply: %w", err)
+	}
+
+	// Step 6: read and verify the server's flight-4 signature before any
+	// session state exists. ‡ ties the bundle's presence to step 2: it travels
+	// twice or not at all, so the repeated bundle must equal the flight-2 one.
+	finalLen := sigPairSize
+	if presented {
+		finalLen += bundleSize
+	}
+	buffer := make([]byte, finalLen)
+	n, err := io.ReadFull(rw, buffer)
+	switch {
+	case err == nil:
+	case n == 0:
+		// Zero proof bytes arrived before the stream ended (clean EOF, or a
+		// closed pipe — the shape a rejection takes on net.Pipe and in the
+		// tunnel's teardown): the server refused without writing a proof.
+		return nil, proofErrorfWith([]error{ErrProofRefused}, "auth: server closed before identity proof")
+	default:
+		return nil, proofErrorfWith([]error{ErrProofTruncated}, "auth: server identity proof truncated (got %d of %d bytes)", n, finalLen)
+	}
+	final, err := parseV4ServerFinal(buffer, presented)
+	if err != nil {
+		return nil, err
+	}
+	if presented && !bytes.Equal(final.ServerBundle, reply.ServerBundle) {
+		return nil, proofErrorf("auth: server bundle repeated in flight 4 differs from the flight 2 presentation")
+	}
+
+	// Both signatures are load-bearing (contract §2): a session in
+	// which either scheme fails is refused, and the refusal names WHICH scheme
+	// failed.
+	serverMLOK, serverEdOK, err := verifyV4SignaturePair(mlPub, edPub, v4SignedMessage(authInfoV4Server, transcript), final.ServerSig)
+	if err != nil {
+		return nil, proofErrorf("auth: v4 server signature pair: %v", err)
+	}
+	if !serverMLOK {
+		return nil, proofErrorf("auth: server identity signature invalid (ML-DSA-87)")
+	}
+	if !serverEdOK {
+		return nil, proofErrorf("auth: server identity signature invalid (Ed25519)")
+	}
+
+	// Step 7: derive the session seed under the v4 label, so a shared secret
+	// never yields the same seed under v2, v3, or v4 (contract §5).
+	seed, err := deriveSeedWithInfo(sharedSecret, sessionInfoV4)
+	if err != nil {
+		return nil, err
+	}
+
+	return &Session{
+		ClientID:                  cfg.ClientID,
+		Seed:                      seed,
+		Method:                    methodMLKEM1024,
+		ServerKeyFingerprint:      fingerprint(reply.KemPublicKey),
+		Mode:                      mode,
+		ServerIdentityFingerprint: IdentityFingerprint(identityBundle),
+		ServerIdentityVerified:    pinned,
+		Version:                   4,
+	}, nil
+}
+
+// serverEstablishV4 performs the v4 server half for suite 0x01. The caller
+// (ServerEstablish) has already validated the config, consumed the version
+// byte, and applied the deadline; rw starts at the hello's second byte.
+func serverEstablishV4(rw io.ReadWriter, cfg ServerConfig, suiteFlags byte) (*Session, error) {
+	// Step 1: assemble the hello starting from the suite-flag byte the
+	// version dispatch already consumed, then read the ID length, the ID, and
+	// the mode. The suite field, not the version byte, is what a refusal
+	// names: suite 0x02, the reserved bit, the chaining demand, and the QKD
+	// demand are refused by validateV4SuiteFlags before any key material is
+	// generated (contract §1).
+	flight1 := append([]byte{versionV4}, suiteFlags)
+	var idLenByte [1]byte
+	if _, err := io.ReadFull(rw, idLenByte[:]); err != nil {
+		return nil, fmt.Errorf("auth: read v4 client ID length: %w", err)
+	}
+	idLen := idLenByte[0]
+	flight1 = append(flight1, idLen)
+	// The ID length bound is checked before the ID bytes are read, so a
+	// hostile length byte cannot make the server park on a long read; the
+	// codec re-checks it on the assembled buffer.
+	if int(idLen) < minClientIDLen || int(idLen) > maxClientIDLen {
+		return nil, fmt.Errorf("%w: client ID length %d, want 1..64", ErrProtocol, idLen)
+	}
+	clientID := make([]byte, idLen)
+	if _, err := io.ReadFull(rw, clientID); err != nil {
+		return nil, fmt.Errorf("auth: read client ID: %w", err)
+	}
+	var modeByte [1]byte
+	if _, err := io.ReadFull(rw, modeByte[:]); err != nil {
+		return nil, fmt.Errorf("auth: read mode: %w", err)
+	}
+	flight1 = append(flight1, clientID...)
+	flight1 = append(flight1, modeByte[0])
+	hello, err := parseV4Hello(flight1)
+	if err != nil {
+		return nil, err
+	}
+
+	// The server's identity is the contract §2 split of its master seed: both
+	// keys sign, and their public halves form the bundle the client binds.
+	identity, err := deriveV4Identity(cfg.ServerPrivateKeySeed)
+	if err != nil {
+		return nil, err
+	}
+	defer zeroizeKey(identity.ed25519)
+	observeServerIdentityKey(identity.ed25519)
+
+	// Step 2: presentation (contract §3 †). The bundle travels exactly when
+	// the client did not assert a pin; the echo keeps bit 7 as the hello
+	// carried it (bits 4/6/5 were refused by the parse, and clearing bit 7
+	// here would refuse an omission the build has no reason to refuse).
+	presented := hello.SuiteFlags&suiteFlagPresentationRequest == 0
+	echo := hello.SuiteFlags
+
+	dk, err := mlkem.GenerateKey1024()
+	if err != nil {
+		return nil, fmt.Errorf("%w: generate ephemeral key: %v", ErrKey, err)
+	}
+	kemPublicKey := dk.EncapsulationKey().Bytes()
+	if len(kemPublicKey) != kemPublicKeySize {
+		return nil, fmt.Errorf("%w: server public key must be %d bytes", ErrKey, kemPublicKeySize)
+	}
+	challenge := make([]byte, challengeSize)
+	if _, err := rand.Read(challenge); err != nil {
+		return nil, fmt.Errorf("%w: generate challenge: %v", ErrKey, err)
+	}
+	var replyBundle []byte
+	if presented {
+		replyBundle = identity.bundle
+	}
+	flight2, err := encodeV4ServerReply(v4ServerReply{SuiteFlagsEcho: echo, KemPublicKey: kemPublicKey, Challenge: challenge, ServerBundle: replyBundle})
+	if err != nil {
+		return nil, fmt.Errorf("auth: encode v4 server reply: %w", err)
+	}
+	if err := writeAll(rw, flight2); err != nil {
+		return nil, fmt.Errorf("auth: write v4 server reply: %w", err)
+	}
+
+	// Step 3: read the client's signature flight WHOLE before any ring lookup
+	// or algorithm validation. An early ring check would tell an
+	// unauthenticated peer which client IDs exist; reading first makes an
+	// unknown ID and a bad signature indistinguishable on the wire — one
+	// sentinel, zero flight-4 bytes either way (contract §8; v3 precedent).
+	buffer := make([]byte, kemCiphertextSize+sigPairSize)
+	if _, err := io.ReadFull(rw, buffer); err != nil {
+		return nil, fmt.Errorf("auth: read v4 client reply: %w", err)
+	}
+	clientReply, err := parseV4ClientReply(buffer)
+	if err != nil {
+		return nil, err
+	}
+
+	// Membership: the v2-schema ring carries each client's full bundle. A miss
+	// and a failed verification share the ErrIdentity sentinel and the same
+	// close shape. The stored bundle's keys are parsed and validated here —
+	// after the flight read — so no unauthenticated byte can make the server
+	// do key work.
+	clientBundle, ok := cfg.KeyRingV2.Bundle(string(hello.ClientID))
+	if !ok {
+		return nil, fmt.Errorf("%w: unknown client ID %q", ErrIdentity, string(hello.ClientID))
+	}
+	clientMLPub, clientEdPub, err := parseV4BundleKeys(clientBundle)
+	if err != nil {
+		return nil, fmt.Errorf("%w: stored client identity bundle: %v", ErrIdentity, err)
+	}
+
+	// Step 4: verify BOTH signatures over the client-tagged transcript. The
+	// binding is this server's own bundle or its digest, exactly as the client
+	// built it (contract §4). Each scheme's verdict is checked independently:
+	// discarding one would pass a session where that signature is broken
+	// (contract §2), and the refusal names WHICH scheme failed.
+	serverBinding := v4IdentityBinding(identity.bundle, presented)
+	transcript := v4TranscriptMessage(hello.SuiteFlags, echo, wireMode(hello.Mode), string(hello.ClientID), challenge, kemPublicKey, clientReply.KemCiphertext, serverBinding)
+	clientMLOK, clientEdOK, err := verifyV4SignaturePair(clientMLPub, clientEdPub, v4SignedMessage(authInfoV4Client, transcript), clientReply.ClientSig)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrIdentity, err)
+	}
+	switch {
+	case !clientMLOK && !clientEdOK:
+		return nil, fmt.Errorf("%w: client signature verification failed (ML-DSA-87, Ed25519)", ErrIdentity)
+	case !clientMLOK:
+		return nil, fmt.Errorf("%w: client signature verification failed (ML-DSA-87)", ErrIdentity)
+	case !clientEdOK:
+		return nil, fmt.Errorf("%w: client signature verification failed (Ed25519)", ErrIdentity)
+	}
+
+	// Step 4a: prove the server's identity to the client: the signature pair
+	// over the server-tagged transcript, then — per ‡ — the same bundle step 2
+	// presented, written only after both client signatures verified.
+	serverSig, err := identity.signPair(v4SignedMessage(authInfoV4Server, transcript))
+	if err != nil {
+		return nil, err
+	}
+	zeroizeKey(identity.ed25519)
+	flight4, err := encodeV4ServerFinal(v4ServerFinal{ServerSig: serverSig, ServerBundle: replyBundle}, presented)
+	if err != nil {
+		return nil, fmt.Errorf("auth: encode v4 server final: %w", err)
+	}
+	if err := writeAll(rw, flight4); err != nil {
+		return nil, fmt.Errorf("auth: write v4 server final: %w", err)
+	}
+
+	// Step 4b: enforce the server plane, checked after verification so an
+	// unknown key cannot probe it (the v3 ordering).
+	plane := cfg.Plane
+	if plane == "" {
+		plane = "stdio"
+	}
+	if plane != hello.Mode {
+		return nil, fmt.Errorf("%w: server plane %q, client mode %q", ErrProtocol, plane, hello.Mode)
+	}
+
+	// Step 5: decapsulate and derive the seed under the v4 label. The length
+	// checks between here and the derivation reject exactly the sizes that
+	// cannot carry a session secret, so the derivation is the secret's last
+	// use on every path that holds one.
+	sharedSecret, err := dk.Decapsulate(clientReply.KemCiphertext)
+	if err != nil {
+		return nil, fmt.Errorf("%w: decapsulate: %v", ErrKey, err)
+	}
+	if len(sharedSecret) != seedSize {
+		return nil, fmt.Errorf("%w: shared secret must be %d bytes", ErrKey, seedSize)
+	}
+	observeSharedSecret(sharedSecret)
+	seed, err := deriveSeedWithInfo(sharedSecret, sessionInfoV4)
+	if err != nil {
+		return nil, err
+	}
+
+	return &Session{
+		ClientID:             string(hello.ClientID),
+		Seed:                 seed,
+		Method:               methodMLKEM1024,
+		ServerKeyFingerprint: fingerprint(kemPublicKey),
+		Mode:                 hello.Mode,
+		Version:              4,
+		// The server has no pin to compare against; it reports its own
+		// bundle's fingerprint for logging. Verification is a client-side
+		// notion only.
+		ServerIdentityFingerprint: IdentityFingerprint(identity.bundle),
+		ServerIdentityVerified:    false,
+	}, nil
+}
