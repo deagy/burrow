@@ -148,11 +148,19 @@ jobs:
         # full phase landing: the subtree split replays every vault commit
         # that touched the module, so a phase of AD's size (17 tracks) lands
         # as ~32 split commits. Bump N only when a phase legitimately grows
-        # past this bound.
+        # past this bound, and record the measurement that forced the bump:
+        # this landing measures 43 split commits -- every vault commit in the
+        # range that touched this module, which the split replays one for one
+        # -- because the landing carries a track sequence and the whole
+        # remediation round that followed it, not because a previous landing
+        # was skipped (the pin below names it). The bound keeps its teeth at
+        # 56: a landing that silently carried two phases of this size would
+        # measure past it, and drift beyond one landing is what this check
+        # exists to catch.
         run: |
           set -euo pipefail
           BASE=fc06fb64
-          N=40
+          N=56
           git merge-base --is-ancestor "$BASE" HEAD || { echo "BASE $BASE is not an ancestor of HEAD" >&2; exit 1; }
           depth="$(git rev-list --count "$BASE"..HEAD)"
           if [ "$depth" -gt "$N" ]; then
