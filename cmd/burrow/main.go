@@ -15,7 +15,7 @@
 //	                      pqc source
 //	burrow identity-keygen generate an Ed25519 client identity for v2 auth
 //	burrow server-keygen  generate an Ed25519 server identity keypair for v2 auth
-//	burrow preflight      validate a client key ring the way the daemon loads it
+//	burrow preflight      validate a client key ring's shape, schema, and keys
 //	burrow export         export a client's public bundle from its master seed
 package main
 
