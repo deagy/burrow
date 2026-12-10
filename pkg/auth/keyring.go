@@ -9,9 +9,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/netip"
 	"sort"
 	"strings"
+	"unicode/utf8"
 )
 
 // Entry is one client identity in the key ring.
@@ -117,10 +119,16 @@ func LoadKeyRing(path string) (*KeyRing, error) {
 // byte-slice entry point the daemon uses so the bytes it hashes are the bytes it
 // validates.
 //
+// A document containing invalid UTF-8 anywhere is refused before any decode:
+// the decode substitutes invalid bytes inside string values, so an id carrying
+// them would otherwise be accepted as its substituted form.
+//
 // A document whose entries carry the v2 ring schema's "alg" key is refused by
-// name before the strict walker runs: this build admits v1 rings only, and the
-// v2 schema is parsed (ParseKeyRingV2) but not loaded until the ring schema
-// admission step.
+// name: this build admits v1 rings only, and the v2 schema is parsed
+// (ParseKeyRingV2) but not loaded until the ring schema admission step. A v2
+// document's own structural defects — repeated keys, trailing bytes, syntax
+// errors, incompleteness — are diagnosed before that version refusal, so the
+// operator sees the defect itself rather than the schema verdict.
 //
 // Parsing is strict: an unknown field is refused, and a repeated key
 // or a key that differs from a known one only in case is refused, so what a
@@ -129,7 +137,20 @@ func LoadKeyRing(path string) (*KeyRing, error) {
 // ("Public_Key", "ID", a second "clients" array) silently win, so the appended
 // attacker key authenticated while the listed one was reviewed.
 func ParseKeyRing(data []byte) (*KeyRing, error) {
+	// Invalid UTF-8 anywhere in the document is refused before any decode:
+	// the decode substitutes invalid bytes inside string values, so an id
+	// carrying them would otherwise be accepted as its substituted form.
+	if !utf8.Valid(data) {
+		return nil, fmt.Errorf("auth: parse key ring: document contains invalid UTF-8")
+	}
 	if ClassifyKeyRing(data) == RingShapeV2 {
+		// Structural errors are reported before the version gate, so a v2
+		// document's own defects — repeated keys, trailing bytes, syntax
+		// errors, incompleteness — are diagnosed instead of masked by the
+		// version rejection.
+		if err := checkRingV2Keys(data); err != nil {
+			return nil, fmt.Errorf("auth: parse key ring: %v", err)
+		}
 		return nil, fmt.Errorf("auth: parse key ring: v2 ring schema document; this build admits v1 rings only")
 	}
 	if err := checkRingKeys(data); err != nil {
@@ -314,6 +335,30 @@ func skipRingValue(dec *json.Decoder) error {
 	return nil
 }
 
+// checkRingV2Keys walks a v2-schema ring document token by token and reports
+// its structural defects before ParseKeyRing's version gate speaks: repeated
+// keys, unknown or case-variant keys, syntax errors, trailing bytes, and
+// incompleteness are named here rather than masked by the schema verdict.
+// Incomplete input is distinguished from invalid syntax: a walk that dies at
+// end-of-stream reports the incompleteness, and anything else surfaces the
+// decoder's own error text.
+func checkRingV2Keys(data []byte) error {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	if err := walkRingValue(dec, ringValueSchema{obj: ringV2TopSchema}); err != nil {
+		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+			return fmt.Errorf("ring document is incomplete: %w", err)
+		}
+		return err
+	}
+	if off := dec.InputOffset(); off < int64(len(data)) {
+		if rest := bytes.TrimLeft(data[off:], " \t\r\n"); len(rest) > 0 {
+			return fmt.Errorf("invalid character %q after top-level value", rest[0])
+		}
+	}
+	return nil
+}
+
 // parseTunIP parses a tun_ip string as a canonical IPv4 address. The address
 // must also be deliverable to a client through a tunnel device: the unspecified
 // address is not a host, the loopback range belongs to the host that owns it,
@@ -474,6 +519,13 @@ func (s RingShape) String() string {
 // recognizable v2 header, not malformed); an entry-level key the schema does
 // not name does not change the shape — it is a load refusal, not a shape
 // verdict.
+//
+// Schema evidence is kept separate from structural validity: once an entry has
+// supplied "alg", a later structural defect — a repeated "clients" key, a
+// scalar entry, an extra top-level key — does not erase the evidence. The
+// verdict stays the schema the evidence named, and the parser reports the
+// defect. A "clients": null value records no evidence but does not end the
+// walk either, so evidence in a later "clients" array still classifies v2.
 func ClassifyKeyRing(data []byte) RingShape {
 	dec := json.NewDecoder(bytes.NewReader(data))
 	tok, err := dec.Token()
@@ -500,6 +552,11 @@ func ClassifyKeyRing(data []byte) RingShape {
 		}
 		key, _ := keyTok.(string)
 		if key != "clients" {
+			// A top-level key the ring format does not name is a structural
+			// defect; evidence already gathered outranks it.
+			if sawV2 {
+				return RingShapeV2
+			}
 			return RingShapeMalformed
 		}
 		sawClients = true
@@ -510,12 +567,20 @@ func ClassifyKeyRing(data []byte) RingShape {
 		valDelim, isValDelim := valTok.(json.Delim)
 		if !isValDelim {
 			if valTok == nil {
-				// "clients": null decodes to the empty ring today.
-				return RingShapeV1
+				// "clients": null decodes to the empty ring today. It records
+				// no schema evidence, but it does not end the walk either: a
+				// later "clients" array may still carry "alg" evidence.
+				continue
+			}
+			if sawV2 {
+				return RingShapeV2
 			}
 			return RingShapeMalformed
 		}
 		if valDelim != '[' {
+			if sawV2 {
+				return RingShapeV2
+			}
 			return RingShapeMalformed
 		}
 		for dec.More() {
@@ -525,9 +590,15 @@ func ClassifyKeyRing(data []byte) RingShape {
 			}
 			elemDelim, isElemDelim := elemTok.(json.Delim)
 			if !isElemDelim {
+				if sawV2 {
+					return RingShapeV2
+				}
 				return RingShapeMalformed
 			}
 			if elemDelim != '{' {
+				if sawV2 {
+					return RingShapeV2
+				}
 				return RingShapeMalformed
 			}
 			for dec.More() {
@@ -564,9 +635,10 @@ func ClassifyKeyRing(data []byte) RingShape {
 	return RingShapeV1
 }
 
-// shapeAfterTruncation resolves a walk that died mid-document: a v2 header
-// whose "alg" key was already seen stays v2 (recognizable, truncated), one
-// that never saw it is malformed.
+// shapeAfterTruncation resolves a walk that died mid-document — whether from
+// incompleteness or from invalid syntax: a v2 header whose "alg" key was
+// already seen stays v2 (recognizable, truncated), one that never saw it is
+// malformed. Schema evidence outranks the defect that ended the walk.
 func shapeAfterTruncation(sawV2 bool) RingShape {
 	if sawV2 {
 		return RingShapeV2
@@ -625,6 +697,13 @@ type KeyRingV2 struct {
 // round-trip through Bytes(), and the ed25519 half must pass
 // ValidatePublicKey.
 func ParseKeyRingV2(data []byte) (*KeyRingV2, error) {
+	// Invalid UTF-8 anywhere in the document is refused before any decode,
+	// for the same reason ParseKeyRing refuses it: the decode substitutes
+	// invalid bytes inside string values, so an id carrying them would
+	// otherwise be accepted as its substituted form.
+	if !utf8.Valid(data) {
+		return nil, fmt.Errorf("auth: parse key ring v2: document contains invalid UTF-8")
+	}
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.UseNumber()
 	if err := walkRingValue(dec, ringValueSchema{obj: ringV2TopSchema}); err != nil {

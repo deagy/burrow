@@ -281,3 +281,104 @@ func TestKeyRingTun6(t *testing.T) {
 		t.Errorf("tun_ip error = %q, want it to contain %q", err, want)
 	}
 }
+
+// TestKeyRingShapeEvidenceSeparateFromStructure pins that schema evidence is
+// kept separate from structural validity: once an entry has supplied "alg", a
+// later structural defect does not erase the evidence, and the verdict stays
+// the schema the evidence named. The last two cases pin behavior that is
+// unchanged: a v1 document with a repeated "clients" key still classifies v1,
+// and a document that never established v2 evidence still classifies malformed.
+func TestKeyRingShapeEvidenceSeparateFromStructure(t *testing.T) {
+	v2Entry := `{"id":"laptop","alg":"ml-dsa-87+ed25519","public_key":"` + strings.Repeat("ab", bundleSize) + `"}`
+	cases := []struct {
+		name string
+		doc  string
+		want RingShape
+	}{
+		{"v2 evidence survives a second clients null", `{"clients":[` + v2Entry + `],"clients":null}`, RingShapeV2},
+		{"clients null before v2 evidence", `{"clients":null,"clients":[` + v2Entry + `]}`, RingShapeV2},
+		{"v2 evidence survives a scalar entry", `{"clients":[` + v2Entry + `,5]}`, RingShapeV2},
+		{"v2 evidence survives an extra top-level key", `{"clients":[` + v2Entry + `],"extra":1}`, RingShapeV2},
+		{"v1 document with a repeated clients key stays v1", `{"clients":[],"clients":[]}`, RingShapeV1},
+		{"no evidence stays malformed", `{"clients":[],"extra":1}`, RingShapeMalformed},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := ClassifyKeyRing([]byte(c.doc)); got != c.want {
+				t.Errorf("ClassifyKeyRing(%s) = %s, want %s", c.doc, got, c.want)
+			}
+		})
+	}
+}
+
+// TestParseKeyRingStructuralErrorsBeforeVersionGate pins that a v2 document's
+// own structural defects are diagnosed before the version gate speaks: the
+// defect text surfaces instead of the version refusal, and incomplete input is
+// distinguished from invalid syntax.
+func TestParseKeyRingStructuralErrorsBeforeVersionGate(t *testing.T) {
+	v2Entry := `{"id":"laptop","alg":"ml-dsa-87+ed25519","public_key":"` + strings.Repeat("ab", bundleSize) + `"}`
+	versionRefusal := "auth: parse key ring: v2 ring schema document; this build admits v1 rings only"
+	cases := []struct {
+		name string
+		doc  string
+		want string
+	}{
+		{"repeated clients key", `{"clients":[` + v2Entry + `],"clients":[]}`, `auth: parse key ring: duplicate key "clients"`},
+		{"trailing bytes", `{"clients":[` + v2Entry + `]}x`, `auth: parse key ring: invalid character 'x' after top-level value`},
+		{"incomplete document", `{"clients":[{"id":"l","alg":"ml-dsa-87+ed25519","public_key":"ab`, `auth: parse key ring: ring document is incomplete: unexpected EOF`},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			_, err := ParseKeyRing([]byte(c.doc))
+			if err == nil {
+				t.Fatalf("ParseKeyRing(%s) = nil, want error", c.doc)
+			}
+			if err.Error() != c.want {
+				t.Errorf("ParseKeyRing(%s) error = %q, want %q", c.doc, err.Error(), c.want)
+			}
+		})
+	}
+	t.Run("syntax error is not masked by the version refusal", func(t *testing.T) {
+		doc := `{"clients":[` + v2Entry + `],}`
+		_, err := ParseKeyRing([]byte(doc))
+		if err == nil {
+			t.Fatalf("ParseKeyRing(%s) = nil, want error", doc)
+		}
+		if err.Error() == versionRefusal {
+			t.Errorf("ParseKeyRing(%s) error = version refusal, want the syntax defect", doc)
+		}
+		if !strings.Contains(err.Error(), "invalid character") {
+			t.Errorf("ParseKeyRing(%s) error = %q, want it to name the syntax defect", doc, err.Error())
+		}
+	})
+}
+
+// TestKeyRingRefusesInvalidUTF8BeforeDecode pins that a document carrying
+// invalid UTF-8 is refused before any decode, so an id carrying invalid bytes
+// cannot be accepted as its substituted form. The control pins that a valid id
+// still loads.
+func TestKeyRingRefusesInvalidUTF8BeforeDecode(t *testing.T) {
+	pubHex := keyRingPubHex(0xAA)
+	bundleHex := strings.Repeat("ab", bundleSize)
+	badID := append([]byte(`{"clients":[{"id":"`), 0xff, 0xfe)
+	badID = append(badID, []byte(`","public_key":"`+pubHex+`"}]}`)...)
+	if _, err := ParseKeyRing(badID); err == nil || !strings.Contains(err.Error(), "invalid UTF-8") {
+		t.Errorf("ParseKeyRing on invalid UTF-8 id: err = %v, want the invalid UTF-8 refusal", err)
+	}
+	path := filepath.Join(t.TempDir(), "clients.json")
+	if err := os.WriteFile(path, badID, 0o600); err != nil {
+		t.Fatalf("write ring: %v", err)
+	}
+	if _, err := LoadKeyRing(path); err == nil || !strings.Contains(err.Error(), "invalid UTF-8") {
+		t.Errorf("LoadKeyRing on invalid UTF-8 id: err = %v, want the invalid UTF-8 refusal", err)
+	}
+	v2BadID := append([]byte(`{"clients":[{"id":"`), 0xff, 0xfe)
+	v2BadID = append(v2BadID, []byte(`","alg":"ml-dsa-87+ed25519","public_key":`+bundleHex+`"}]}`)...)
+	if _, err := ParseKeyRingV2(v2BadID); err == nil || !strings.Contains(err.Error(), "invalid UTF-8") {
+		t.Errorf("ParseKeyRingV2 on invalid UTF-8 id: err = %v, want the invalid UTF-8 refusal", err)
+	}
+	control := `{"clients":[{"id":"alice","public_key":"` + pubHex + `"}]}`
+	if _, err := ParseKeyRing([]byte(control)); err != nil {
+		t.Errorf("ParseKeyRing on valid id: unexpected error %v", err)
+	}
+}
