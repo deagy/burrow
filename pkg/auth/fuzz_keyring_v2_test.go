@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 // FuzzKeyRingV2 drives ParseKeyRingV2 over arbitrary bytes. The v2 ring
@@ -211,6 +212,17 @@ type oracleRawDocV2 struct {
 // constructor only length-checks its input, so the all-zero encoding is the
 // one degenerate case the oracle must refuse itself.
 func ringV2Oracle(data []byte) ([]ringV2OracleEntry, bool) {
+	// The parsers refuse a document that is not valid UTF-8 before they decode
+	// it, because the JSON decoder substitutes invalid bytes inside a string
+	// value and reports no error at all, so an id would be accepted already
+	// rewritten. The oracle applies the same predicate first: without it the
+	// two disagree in the direction this target asserts hardest — the seed
+	// `invalid-utf8-id` is exactly an accepted-id the parser refuses, and any
+	// mutation that drops a non-UTF-8 byte into a string produces it during a
+	// fuzzing run.
+	if !utf8.Valid(data) {
+		return nil, false
+	}
 	if !ringV2OracleShape(data) {
 		return nil, false
 	}

@@ -216,13 +216,13 @@ go test -race ./...
 make lint   # golangci-lint run ./... — staticcheck runs inside it per .golangci.yml (the static half of the gate)
 make fips   # GOFIPS140=$(FIPS_MODULE) GODEBUG=fips140=only go test -race ./pkg/tunnel/ ./pkg/auth/ ./pkg/expand/
             # — the aesgcm policy must run under FIPS 140-only mode, not merely claim to;
-            # GOFIPS140 selects the pinned module (v1.26.0, D-PQ17), GODEBUG makes it enforce
+            # GOFIPS140 selects the pinned module (v1.26.0), GODEBUG makes it enforce
 make fuzz   # eleven fuzz targets: FuzzExpand (./pkg/expand), FuzzPacketRoute (./pkg/packet),
             # FuzzTunnelRoundTrip and FuzzControlFrame (./pkg/tunnel), FuzzConf (internal/conf),
             # FuzzHybridSeed (./pkg/seedlayer), FuzzNetinfoRecord (internal/runner),
             # FuzzKeyRing, FuzzKeyRingV2 and FuzzWireV4 (./pkg/auth), FuzzETSIKeyResponse (./pkg/etsi).
             # Target count and corpus size are generated claims:
-            # seed corpus of 487 files (pinned by TestFuzzSurface)
+            # seed corpus of 488 files (pinned by TestFuzzSurface)
 ```
 
 CI (`.github/workflows/ci.yml`) runs `gofmt`, `go vet`, `make lint`, the
