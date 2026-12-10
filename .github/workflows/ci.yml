@@ -151,7 +151,7 @@ jobs:
         # past this bound.
         run: |
           set -euo pipefail
-          BASE=cdb0ee2c
+          BASE=fc06fb64
           N=40
           git merge-base --is-ancestor "$BASE" HEAD || { echo "BASE $BASE is not an ancestor of HEAD" >&2; exit 1; }
           depth="$(git rev-list --count "$BASE"..HEAD)"
@@ -167,7 +167,7 @@ jobs:
         # is an assertion, not a file that may be refreshed away.
         run: |
           set -euo pipefail
-          BASE=cdb0ee2c
+          BASE=fc06fb64
           deleted="$(git diff --name-only --diff-filter=D "$BASE"..HEAD -- \
             pkg/tunnel/testdata pkg/auth/testdata pkg/packet/testdata \
             pkg/seedlayer/testdata pkg/tun/testdata pkg/otp/testdata \
@@ -182,188 +182,60 @@ jobs:
       - name: wire-freeze (pkg/ wire packages)
         # The wire packages must not change without an explicit, justified
         # phase-spec exception. This job runs on the module mirror, so BASE
-        # pins the mirror ref of the last accepted landing (cdb0ee2c = the
-        # AE landing tip on deagy/burrow main, advanced from fbd4812f by the
-        # AF landing) - each phase advances
-        # this pin to the previous landing in the landing that starts it,
-        # the way the AC landing advanced it to the AB tip.
-        # JUSTIFIED lists the files the AC, AD, and AE phase specs justified.
-        # AC's set (unchanged claim): acceptance-side guards, observer timing,
-        # secret erasure, library-edge honesty, and their tests - frame bytes,
-        # AAD derivation, the netinfo record, and the status schema are
-        # unchanged, pinned independently by the frozen full-frame goldens.
-        # AD's set (the AD-era phase spec, ruling "this phase touches no
-        # wire bytes"): the byte-level claim is pinned by ZERO deleted lines in
-        # frame_prefix_golden_test.go and handshake_goldens_test.go (AD only
-        # ADDED pinned-hex witnesses), green at the phase gate x2 fresh plus
-        # fuzz. The path-level freeze below is coarser, so every path this
-        # landing touches under the wire packages is listed (the pre-AD
-        # tree-sync commits in this landing touched no pkg/ production files
-        # beyond AD's own set): the phase's rulings on client-to-client
-        # dispatch, status and stdio wiring, package moves and pool-wrapper
-        # removal, the keeper-fd ownership fix, accept-retry counters, and their
-        # tests and
-        # fuzz corpora. AE's set (the AE-era phase spec, first ruling: protocol
-        # v3 is this landing's sanctioned wire exception — transcript-bound
-        # client auth plus a server liveness nonce, version byte 0x03, v2
-        # admitted only behind the LegacyV2 conf key): the byte-level claim is
-        # that the v2 profile stays frozen, pinned by ZERO deleted lines in
-        # frame_prefix_golden_test.go and handshake_goldens_test.go across the
-        # whole fbd4812f..HEAD range (v3 adds pinned-hex goldens, additions
-        # only) with the legacy path split out byte-identical; the seedlayer
-        # entries are the session-scoped QKD fix and the publish-helper fold
-        # (no wire bytes — the seed profile goldens are untouched). AE's
-        # zeroization track adds the expand/otp/tunnel entries: secret-erasure
-        # at last use (pad-snapshot release, key consumption, core-dump
-        # posture) with no wire-byte change — pinned by the same zero-deletion
-        # golden law above and the full v2/v3 handshake goldens staying
-        # byte-exact. AF's set (the AF-era phase spec, ruling: the wire is
-        # fully frozen this phase): the earliest-of control-write bound, the
-        # post-EOF framing kill, the cipher-identity rebuild and the v3
-        # binding refusal change BEHAVIOR ONLY in the listed tunnel files,
-        # and the one packet entry is a test-side observation gate — zero
-        # golden deletions, the freeze seen clean at the AF phase gate with a
-        # red non-vacuous control. The same range also carries the post-AE
-        # hygiene landing (auth secret erasure on failure paths, port-pool
-        # dial causes, rekey-commitment and pinned-identity witnesses, the
-        # netinfo/keyring/KME fuzz targets): their production touches are all
-        # paths the AC/AD/AE sets already justify, and their only new wire
-        # files are the fuzz targets, corpora, and guard-test files appended
-        # below — additions only, zero golden deletions across the whole
-        # range. A landing that touches ANY wire file outside this list
-        # turns this step red until it is justified in the phase spec and this
-        # pin advances in the same landing. BASE itself stays at the range base this
-        # step has pinned since AC, so the check keeps covering every landing since
-        # then instead of only the newest one; what a landing extends is the set.
+        # pins the mirror ref of the previous accepted landing: fc06fb64 is
+        # the AF landing tip on deagy/burrow main, and the AF landing advanced
+        # this pin from cdb0ee2c to it. Each landing advances the pin to the
+        # landing before it, which is what keeps the depth bound above
+        # meaningful: the check covers this landing in full. Earlier landings
+        # stay enforced because each was gated against its own pin, and the
+        # byte claims they rest on are pinned by mechanisms that do not expire
+        # -- the zero-deletion step below, and the digest map that binds every
+        # committed golden and KAT fixture to the byte image it was blessed
+        # from.
         #
-        # AG-prepare's set, for a phase that changes no wire byte: raising the pinned
-        # golangci-lint to 2.16.0 pulled in an errcheck rule that flags a discarded
-        # error received from a channel, so five already-justified tunnel test files
-        # and one already-justified packet test file were edited to inspect an error
-        # the older linter let go unchecked, and pinning the FIPS module added a test
-        # under pkg/auth. The v4 wire codec written from the contract's section 3 bytes is
-        # new code beside the codec in use: the version switch still refuses the v4
-        # flight path, so no handshake byte changes until the activation phase turns
-        # it on. Its goldens are one file per fixture, so a justified change points at
-        # the exact byte image it touches.
+        # JUSTIFIED is the complete set of paths this landing touches under the
+        # wire packages, each with a reason that is a decision rather than an
+        # oversight:
+        #   - the v4 wire codec written from the byte contract, the key-ring
+        #     loader and their tests. This is new code beside the codec in use:
+        #     the version switch still refuses the v4 flight path, so no
+        #     handshake byte changes until the activation phase turns it on.
+        #   - golden and KAT fixtures, one file per byte image, added or bound
+        #     by digest and never edited in place, so a justified change points
+        #     at the exact file.
+        #   - fuzz targets and their committed seed corpora: additions only.
+        #   - test-only edits from raising the pinned linter, whose newer
+        #     errcheck rule flags a discarded error received from a channel:
+        #     five tunnel and two packet test files now inspect an error the
+        #     older linter let go unchecked, with the behavior under test
+        #     unchanged.
+        #   - one test file carrying an observation gate so a scheduling
+        #     artifact cannot read as a product failure, and two package
+        #     README files corrected by the documentation review.
+        # Zero golden deletions across the range, checked as its own step. A
+        # landing that touches ANY wire file outside this list turns this step
+        # red until the reason is recorded in the phase spec and the list
+        # advances in the same landing.
         run: |
           set -euo pipefail
-          make wire-freeze BASE=cdb0ee2c JUSTIFIED="\
-            pkg/auth/auth.go pkg/auth/auth_test.go pkg/auth/pubkey.go \
-            pkg/auth/fips_module_test.go pkg/auth/pubkey_test.go \
-            pkg/auth/wire_constants_test.go pkg/auth/wire_v4.go \
-            pkg/auth/wire_v4_test.go \
-            pkg/auth/testdata/goldens/01-pinned-c2s-1.hex \
-            pkg/auth/testdata/goldens/01-pinned-c2s-3.hex \
-            pkg/auth/testdata/goldens/01-pinned-s2c-2.hex \
-            pkg/auth/testdata/goldens/01-pinned-s2c-4.hex \
-            pkg/auth/testdata/goldens/01-presented-c2s-1.hex \
-            pkg/auth/testdata/goldens/01-presented-c2s-3.hex \
-            pkg/auth/testdata/goldens/01-presented-s2c-2.hex \
-            pkg/auth/testdata/goldens/01-presented-s2c-4.hex \
-            pkg/auth/testdata/kat/mldsa87-deterministic.sig.hex \
-            pkg/auth/kat_ed25519_test.go pkg/auth/kat_identity_split_test.go \
-            pkg/auth/kat_mldsa_test.go pkg/auth/kat_session_seed_test.go \
-            pkg/auth/kat_v3_transcript_test.go \
-            pkg/etsi/etsi.go pkg/etsi/etsi_test.go \
-            pkg/expand/expand.go pkg/expand/fuzz_expand_test.go \
-            pkg/expand/inventory_test.go \
-            pkg/expand/keystream_snapshot_test.go \
-            pkg/expand/testdata/fuzz/FuzzExpand/0704316fce155e48 \
-            pkg/expand/testdata/fuzz/FuzzExpand/08a7e238c4236d2c \
-            pkg/expand/testdata/fuzz/FuzzExpand/09036809744efb1d \
-            pkg/expand/testdata/fuzz/FuzzExpand/09813fa5d4b9d617 \
-            pkg/expand/testdata/fuzz/FuzzExpand/0cc4354aeef64253 \
-            pkg/expand/testdata/fuzz/FuzzExpand/13e0c8482c5d3458 \
-            pkg/expand/testdata/fuzz/FuzzExpand/31418014ae130922 \
-            pkg/expand/testdata/fuzz/FuzzExpand/324c8e677c101191 \
-            pkg/expand/testdata/fuzz/FuzzExpand/48f8da576a6b89e1 \
-            pkg/expand/testdata/fuzz/FuzzExpand/4a977ce8c5a5697b \
-            pkg/expand/testdata/fuzz/FuzzExpand/4cfc243d42e0e605 \
-            pkg/expand/testdata/fuzz/FuzzExpand/529657ce26cac209 \
-            pkg/expand/testdata/fuzz/FuzzExpand/59ef93e8e80b457e \
-            pkg/expand/testdata/fuzz/FuzzExpand/5a2b76b5f2b5d282 \
-            pkg/expand/testdata/fuzz/FuzzExpand/5adb67a94210ae3b \
-            pkg/expand/testdata/fuzz/FuzzExpand/5bb72310b2765b78 \
-            pkg/expand/testdata/fuzz/FuzzExpand/5c53b5050a5780cd \
-            pkg/expand/testdata/fuzz/FuzzExpand/5fe1d963036d2dd6 \
-            pkg/expand/testdata/fuzz/FuzzExpand/6780e032d4851ecf \
-            pkg/expand/testdata/fuzz/FuzzExpand/6ba898dd1bd6b78a \
-            pkg/expand/testdata/fuzz/FuzzExpand/7fcbe053f8c865e5 \
-            pkg/expand/testdata/fuzz/FuzzExpand/8abef6a397f8ad6c \
-            pkg/expand/testdata/fuzz/FuzzExpand/993869f52724f27b \
-            pkg/expand/testdata/fuzz/FuzzExpand/9a35bd0f6280f523 \
-            pkg/expand/testdata/fuzz/FuzzExpand/b35eeb92eabe4b42 \
-            pkg/expand/testdata/fuzz/FuzzExpand/baaf58bf6b520710 \
-            pkg/expand/testdata/fuzz/FuzzExpand/bc1f30748ba73c04 \
-            pkg/expand/testdata/fuzz/FuzzExpand/cae71013d0ab877e \
-            pkg/expand/testdata/fuzz/FuzzExpand/cf2b0ed7f029421a \
-            pkg/expand/testdata/fuzz/FuzzExpand/d050d177dbbcf179 \
-            pkg/expand/testdata/fuzz/FuzzExpand/d5263444d0c48e47 \
-            pkg/expand/testdata/fuzz/FuzzExpand/d6112aa0e576fd83 \
-            pkg/expand/testdata/fuzz/FuzzExpand/d6aa74b95ecf8106 \
-            pkg/expand/testdata/fuzz/FuzzExpand/dd7ae760c75092e2 \
-            pkg/expand/testdata/fuzz/FuzzExpand/e09aae4e5c1cdd90 \
-            pkg/expand/testdata/fuzz/FuzzExpand/e2fae7374bdd9153 \
-            pkg/expand/testdata/fuzz/FuzzExpand/efd11bd083a2431f \
-            pkg/expand/testdata/fuzz/FuzzExpand/f969ccc20973bb46 \
-            pkg/expand/testdata/fuzz/FuzzExpand/fc36fdd9a4cd472e \
-            pkg/otp/otp.go pkg/otp/otp_test.go \
-            pkg/packet/client_test.go \
-            pkg/packet/frame.go pkg/packet/frame_prefix_golden_test.go \
-            pkg/packet/frame_test.go \
-            pkg/packet/fuzz_packet_route_test.go pkg/packet/ingress_test.go \
-            pkg/packet/ipv4_parse_test.go pkg/packet/ipv6_test.go \
-            pkg/packet/link_scope_scope_test.go pkg/packet/mtu_boundary_test.go pkg/packet/server.go \
-            pkg/packet/server_test.go pkg/packet/testdata/fuzz/FuzzPacketRoute/582528ddfad69eb5 \
-            pkg/packet/testdata/fuzz/FuzzPacketRoute/ec72f669d648d8d9 \
-            pkg/packet/testdata/fuzz/FuzzPacketRoute/f1f8360168a00a64 \
-            pkg/packet/testdata/fuzz/FuzzPacketRoute/fb5317ecce56275a \
-            pkg/packet/testdata/fuzz/FuzzPacketRoute/seed_empty \
-            pkg/packet/testdata/fuzz/FuzzPacketRoute/seed_nibble4_1byte \
-            pkg/packet/testdata/fuzz/FuzzPacketRoute/seed_v4_16byte_boundary \
-            pkg/packet/testdata/fuzz/FuzzPacketRoute/seed_v4_golden \
-            pkg/packet/testdata/fuzz/FuzzPacketRoute/seed_v6_golden \
-            pkg/seedlayer/pqc.go pkg/seedlayer/qkd.go pkg/seedlayer/qkd_test.go \
-            pkg/seedlayer/secretfile.go pkg/seedlayer/secretfile_test.go \
-            pkg/seedlayer/seedlayer_test.go \
-            pkg/seedlayer/wire_constants_test.go pkg/tun/tun_linux.go pkg/tun/tun_test.go \
-            pkg/tunnel/ab_lane_test.go pkg/tunnel/aesgcm.go pkg/tunnel/cipher.go \
-            pkg/tunnel/conn.go pkg/tunnel/conn_test.go pkg/tunnel/conn_unix_test.go \
-            pkg/tunnel/datakey_v3.go pkg/tunnel/datakey_v3_test.go \
-            pkg/tunnel/endpoint.go pkg/tunnel/handshake.go pkg/tunnel/handshake_goldens_test.go \
-            pkg/tunnel/library_edge_test.go pkg/tunnel/library_edge_unix_test.go \
-            pkg/tunnel/otp.go pkg/tunnel/portpool.go pkg/tunnel/raw.go pkg/tunnel/rekey.go \
-            pkg/tunnel/rekey_guards_test.go pkg/tunnel/rekey_test.go pkg/tunnel/serve.go \
-            pkg/tunnel/serve_test.go \
-            pkg/auth/fuzz_keyring_test.go \
-            pkg/auth/testdata/fuzz/FuzzKeyRing/02e5c5f007386ce578a8195b50f6bae7 \
-            pkg/auth/testdata/fuzz/FuzzKeyRing/3e21b5115e8cb8375900b08a98292e01 \
-            pkg/auth/testdata/fuzz/FuzzKeyRing/4e8cc2b9473bf7b3fc75477db369ba35 \
-            pkg/auth/testdata/fuzz/FuzzKeyRing/61eecbf30eaa96c99d1ff6d90fbff6f7 \
-            pkg/auth/testdata/fuzz/FuzzKeyRing/85d982ede7f23320366a4fedeb6db034 \
-            pkg/auth/testdata/fuzz/FuzzKeyRing/a264e64cbcd0a32b4be88110b410d3d0 \
-            pkg/auth/testdata/fuzz/FuzzKeyRing/dab881c4bfedc6825a801926aee71270 \
-            pkg/auth/testdata/fuzz/FuzzKeyRing/f720891d25220c760892a75cfdb44d1c \
-            pkg/auth/testdata/fuzz/FuzzKeyRing/fde036df6e3c4c4148670211c88edf66 \
-            pkg/etsi/fuzz_keyresponse_test.go \
-            pkg/etsi/testdata/fuzz/FuzzETSIKeyResponse/44136fa355b3678a1146ad16f7e8649e \
-            pkg/etsi/testdata/fuzz/FuzzETSIKeyResponse/5a28c9764a8561564f38d713ef6adc5d \
-            pkg/etsi/testdata/fuzz/FuzzETSIKeyResponse/70211896458af9fdf30273b09f1abbf7 \
-            pkg/etsi/testdata/fuzz/FuzzETSIKeyResponse/9315db68698a2e37d06daa1b4910e415 \
-            pkg/etsi/testdata/fuzz/FuzzETSIKeyResponse/9638d11914735d0072002dd4d67c734a \
-            pkg/etsi/testdata/fuzz/FuzzETSIKeyResponse/a34cdd4d4b8e52bcc87fac87c11f6f04 \
-            pkg/etsi/testdata/fuzz/FuzzETSIKeyResponse/eaaa30f051ae273750d09a034a6e59c5 \
-            pkg/etsi/testdata/fuzz/FuzzETSIKeyResponse/f2922cac457d90ea4f79d7f3c67e6639 \
-            pkg/tunnel/control_test.go pkg/tunnel/fuzz_tunnel_test.go \
-            pkg/auth/fuzz_keyring_test.go \
-            pkg/auth/fuzz_wire_v4_test.go \
-            pkg/auth/testdata/fuzz/FuzzKeyRing/degenerate-identity-key.txt \
+          make wire-freeze BASE=fc06fb64 JUSTIFIED="\
+            pkg/auth/fips_module_test.go pkg/auth/fuzz_keyring_test.go pkg/auth/fuzz_keyring_v2_test.go \
+            pkg/auth/fuzz_wire_v4_test.go pkg/auth/kat_ed25519_test.go pkg/auth/kat_identity_split_test.go \
+            pkg/auth/kat_mldsa_test.go pkg/auth/kat_session_seed_test.go pkg/auth/kat_v3_transcript_test.go \
+            pkg/auth/keyring.go pkg/auth/keyring_test.go pkg/auth/keyring_v2_test.go pkg/auth/load.go \
+            pkg/auth/load_test.go pkg/auth/testdata/fuzz/FuzzKeyRing/degenerate-identity-key.txt \
             pkg/auth/testdata/fuzz/FuzzKeyRing/degenerate-zero-key.txt \
             pkg/auth/testdata/fuzz/FuzzKeyRing/v1-bundle-length-key.txt \
             pkg/auth/testdata/fuzz/FuzzKeyRing/v1-wrong-length-key.txt \
             pkg/auth/testdata/fuzz/FuzzKeyRing/v2-alg-bundle-length-key.txt \
             pkg/auth/testdata/fuzz/FuzzKeyRing/v2-alg-suite-field.txt \
+            pkg/auth/testdata/fuzz/FuzzKeyRingV2/accepted-v2-ring \
+            pkg/auth/testdata/fuzz/FuzzKeyRingV2/invalid-utf8-id \
+            pkg/auth/testdata/fuzz/FuzzKeyRingV2/truncated-bundle \
+            pkg/auth/testdata/fuzz/FuzzKeyRingV2/unknown-schema-field \
+            pkg/auth/testdata/fuzz/FuzzKeyRingV2/v1-shaped-ring \
+            pkg/auth/testdata/fuzz/FuzzKeyRingV2/wrong-width-half \
+            pkg/auth/testdata/fuzz/FuzzKeyRingV2/zero-ml-dsa-half \
             pkg/auth/testdata/fuzz/FuzzWireV4/clientreply-trailing-byte.txt \
             pkg/auth/testdata/fuzz/FuzzWireV4/clientreply-truncated.txt \
             pkg/auth/testdata/fuzz/FuzzWireV4/clientreply-valid.txt \
@@ -388,8 +260,16 @@ jobs:
             pkg/auth/testdata/fuzz/FuzzWireV4/serverfinal-truncated.txt \
             pkg/auth/testdata/fuzz/FuzzWireV4/serverfinal-valid-omitted.txt \
             pkg/auth/testdata/fuzz/FuzzWireV4/serverfinal-valid-presented.txt \
-            pkg/auth/load.go pkg/auth/load_test.go pkg/auth/keyring.go \
-            pkg/tunnel/portpool_test.go pkg/tunnel/seq_test.go"
+            pkg/auth/testdata/goldens/01-pinned-c2s-1.hex pkg/auth/testdata/goldens/01-pinned-c2s-3.hex \
+            pkg/auth/testdata/goldens/01-pinned-s2c-2.hex pkg/auth/testdata/goldens/01-pinned-s2c-4.hex \
+            pkg/auth/testdata/goldens/01-presented-c2s-1.hex \
+            pkg/auth/testdata/goldens/01-presented-c2s-3.hex \
+            pkg/auth/testdata/goldens/01-presented-s2c-2.hex \
+            pkg/auth/testdata/goldens/01-presented-s2c-4.hex \
+            pkg/auth/testdata/kat/mldsa87-deterministic.sig.hex pkg/auth/wire_v4.go pkg/auth/wire_v4_test.go \
+            pkg/otp/README.md pkg/packet/frame_test.go pkg/packet/server_test.go pkg/tunnel/README.md \
+            pkg/tunnel/conn_test.go pkg/tunnel/conn_unix_test.go pkg/tunnel/fuzz_tunnel_test.go \
+            pkg/tunnel/library_edge_unix_test.go pkg/tunnel/rekey_guards_test.go"
 
 
 
