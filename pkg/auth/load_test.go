@@ -3,8 +3,10 @@
 package auth
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"crypto/mldsa"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -25,9 +27,10 @@ func TestMaxKeyRingBytesPinned(t *testing.T) {
 	}
 }
 
-// capTestRing builds a v1 ring of n entries with unique IDs and valid,
-// distinct-from-zero seeds, so a padded file of an exact size parses as exactly
-// n clients.
+// capTestRing builds a v1-shaped ring of n entries with unique IDs and
+// valid, distinct-from-zero seeds. The bounded-read refusal arms never reach
+// the parser, so the document shape is immaterial there and this v1-sized
+// fixture keeps the padding arithmetic in a useful range.
 func capTestRing(n int) string {
 	var b strings.Builder
 	b.WriteString(`{"clients":[`)
@@ -36,6 +39,29 @@ func capTestRing(n int) string {
 			b.WriteString(",")
 		}
 		fmt.Fprintf(&b, `{"id":"c%05d","public_key":%q}`, i, hexKey(byte(i%250+1)))
+	}
+	b.WriteString("]}")
+	return b.String()
+}
+
+// testBundleHexFromSeed renders the hex of the v2 identity bundle derived
+// from a repeated seed byte: the ML-DSA-87 test public key followed by the
+// Ed25519 public key of that seed.
+func testBundleHexFromSeed(seed byte) string {
+	return hex.EncodeToString(testBundleFromSeed(bytes.Repeat([]byte{seed}, ed25519.SeedSize)))
+}
+
+// capTestRingV2 builds an admitted v2 ring of n entries with unique IDs and
+// valid identity bundles. Each entry is roughly 5.3KB of hex, so the count
+// that fits under the 1 MiB cap is bounded by the bundle, not by the ID.
+func capTestRingV2(n int) string {
+	var b strings.Builder
+	b.WriteString(`{"clients":[`)
+	for i := 0; i < n; i++ {
+		if i > 0 {
+			b.WriteString(",")
+		}
+		fmt.Fprintf(&b, `{"id":"c%05d","alg":%q,"public_key":%q}`, i, ringV2Suite, testBundleHexFromSeed(byte(i%250+1)))
 	}
 	b.WriteString("]}")
 	return b.String()
@@ -54,11 +80,14 @@ func padToSize(s string, target int) string {
 
 // TestReadKeyRingBoundedAcceptsUnderCap is the accepted arm of the ceiling at
 // real intake: a ring one byte under the cap loads through the same bounded
-// read and parser the daemon uses.
+// read and parser the daemon uses. v2 identity bundles are 2,624 bytes each
+// (5,248 hex chars per entry), so the admitted client count fits the ceiling
+// rather than the other way around.
 func TestReadKeyRingBoundedAcceptsUnderCap(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "clients.json")
-	file := padToSize(capTestRing(10000), MaxKeyRingBytes-1)
+	const clients = 190 // 190 v2 entries ≈ 1.01 MB, under the 1 MiB ceiling
+	file := padToSize(capTestRingV2(clients), MaxKeyRingBytes-1)
 	if err := os.WriteFile(path, []byte(file), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -73,8 +102,8 @@ func TestReadKeyRingBoundedAcceptsUnderCap(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ring at cap-1 refused at LoadKeyRing: %v", err)
 	}
-	if got := len(ring.IDs()); got != 10000 {
-		t.Fatalf("ring loaded %d clients, want 10000", got)
+	if got := len(ring.IDs()); got != clients {
+		t.Fatalf("ring loaded %d clients, want %d", got, clients)
 	}
 }
 
@@ -228,23 +257,30 @@ func TestClassifyKeyRing(t *testing.T) {
 	}
 }
 
-// TestParseKeyRingV1UnchangedAfterShapeGate proves the shape gate is inert for
-// v1: valid v1 rings still load, and the only behavior change is that a v2
-// document is refused by name instead of by the walker's unknown-key line.
-func TestParseKeyRingV1UnchangedAfterShapeGate(t *testing.T) {
-	ring, err := ParseKeyRing([]byte(`{"clients":[{"id":"alice","public_key":` + strconv.Quote(hexKey(0x42)) + `}]}`))
-	if err != nil {
-		t.Fatalf("valid v1 ring refused: %v", err)
-	}
-	if _, ok := ring.Lookup("alice"); !ok {
-		t.Fatal("v1 ring lost alice")
+// TestParseKeyRingV1RefusedAtLoad pins the load-path verdict per the ring
+// contract: a v1-shaped document is refused by name — client, expected
+// algorithm, expected bundle size, actual size — while a valid v2 document
+// loads through the same entry point, and a v1 document's own structural
+// defects (unknown or case-variant keys) keep their established walker
+// refusals ahead of the schema verdict.
+func TestParseKeyRingV1RefusedAtLoad(t *testing.T) {
+	_, err := ParseKeyRing([]byte(`{"clients":[{"id":"alice","public_key":` + strconv.Quote(hexKey(0x42)) + `}]}`))
+	want := `auth: parse key ring: client "alice": v1 ring — expected alg "ml-dsa-87+ed25519", expected 2,624-byte bundle, got 32-byte key`
+	if err == nil || err.Error() != want {
+		t.Fatalf("v1 document refusal %v, want %q", err, want)
 	}
 
-	v2Doc := v2RingJSON([]string{v2EntryJSON("laptop", strings.Repeat("ab", bundleSize), "10.66.0.2", "fd66::2")})
-	_, err = ParseKeyRing([]byte(v2Doc))
-	want := "auth: parse key ring: v2 ring schema document; this build admits v1 rings only"
-	if err == nil || err.Error() != want {
-		t.Fatalf("v2 document refusal %v, want %q", err, want)
+	v2Doc := v2RingJSON([]string{v2EntryJSON("laptop", testBundleHexFromSeed(0x42), "10.66.0.2", "fd66::2")})
+	ring, err := ParseKeyRing([]byte(v2Doc))
+	if err != nil {
+		t.Fatalf("valid v2 document refused: %v", err)
+	}
+	if _, ok := ring.Lookup("laptop"); !ok {
+		t.Fatal("v2 ring lost laptop")
+	}
+	bundle, ok := ring.Bundle("laptop")
+	if !ok || hex.EncodeToString(bundle) != testBundleHexFromSeed(0x42) {
+		t.Fatalf("v2 ring bundle for laptop = %x/%v, want the pinned bundle", bundle, ok)
 	}
 
 	// Unknown and case-variant keys inside a v1-shaped entry keep their
@@ -262,8 +298,9 @@ func TestParseKeyRingV1UnchangedAfterShapeGate(t *testing.T) {
 // TestParseKeyRingV2Schema pins the v2 schema parser under unit tests: a valid
 // two-client ring loads with sorted IDs, 2,624-byte bundles, and TUN
 // addresses; every schema violation refuses with a named, client-identifying
-// text. The load path stays inert — ParseKeyRing refuses v2 documents (the
-// gate above), this parser exists for the migration and preflight tooling.
+// text. The load path's ParseKeyRing admits exactly the documents this parser
+// accepts (it dispatches here for v2-shaped input), so these refusals are the
+// ones an operator sees at load.
 func TestParseKeyRingV2Schema(t *testing.T) {
 	fillHex := strings.Repeat("ab", bundleSize) // 5,248 hex chars -> 2,624 bytes
 	valid := v2RingJSON([]string{
@@ -526,7 +563,8 @@ func fortyClientV2Fixture() (ring string, hexTotal int) {
 
 // TestFortyClientV2Fixture runs the 40 single-key client fixture through the
 // real intake: the bounded read accepts it, the v2 parser validates it fully,
-// and the load path refuses it by name until the ring schema admission step.
+// and the load path now admits the document — the ring loads with sorted IDs
+// and full bundles.
 func TestFortyClientV2Fixture(t *testing.T) {
 	ringDoc, hexTotal := fortyClientV2Fixture()
 	if hexTotal != 209920 {
@@ -569,11 +607,16 @@ func TestFortyClientV2Fixture(t *testing.T) {
 			t.Fatalf("%s tun_ip %v (ok=%v)", id, ip, ok)
 		}
 	}
-	// Inert load path: the daemon still refuses the v2 document by name.
-	_, err = LoadKeyRing(path)
-	want := "auth: parse key ring: v2 ring schema document; this build admits v1 rings only"
-	if err == nil || err.Error() != want {
-		t.Fatalf("load path refusal %v, want %q", err, want)
+	// The load path admits the document: the daemon's ring carries all 40.
+	ring2, err := LoadKeyRing(path)
+	if err != nil {
+		t.Fatalf("load path refused the v2 fixture: %v", err)
+	}
+	if ids := ring2.IDs(); len(ids) != 40 {
+		t.Fatalf("load path loaded %d clients, want 40", len(ids))
+	}
+	if bundle, ok := ring2.Bundle("client-00"); !ok || len(bundle) != bundleSize {
+		t.Fatalf("load path bundle for client-00 %d bytes (ok=%v), want %d", len(bundle), ok, bundleSize)
 	}
 }
 
@@ -592,7 +635,7 @@ func fortyClientOverlapFixture() (ring string, hexTotal int) {
 
 // TestFortyClientOverlapFixture runs the 80-entry overlap fixture through the
 // real intake: bounded read accepts, v2 parser validates all 80, load path
-// refuses by name.
+// admits all 80 entries.
 func TestFortyClientOverlapFixture(t *testing.T) {
 	ringDoc, hexTotal := fortyClientOverlapFixture()
 	if hexTotal != 419840 {
@@ -618,10 +661,12 @@ func TestFortyClientOverlapFixture(t *testing.T) {
 	if ids := ring.IDs(); len(ids) != 80 {
 		t.Fatalf("overlap fixture parsed %d entries, want 80", len(ids))
 	}
-	_, err = LoadKeyRing(path)
-	want := "auth: parse key ring: v2 ring schema document; this build admits v1 rings only"
-	if err == nil || err.Error() != want {
-		t.Fatalf("load path refusal %v, want %q", err, want)
+	ring2, err := LoadKeyRing(path)
+	if err != nil {
+		t.Fatalf("load path refused the overlap fixture: %v", err)
+	}
+	if ids := ring2.IDs(); len(ids) != 80 {
+		t.Fatalf("load path loaded %d entries, want 80", len(ids))
 	}
 }
 
@@ -635,7 +680,10 @@ func TestFortyClientOverlapFixture(t *testing.T) {
 func TestRefusedReloadRetainsPreviousGeneration(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "clients.json")
-	good := `{"clients":[{"id":"alice","public_key":` + strconv.Quote(hexKey(0x42)) + `},{"id":"bob","public_key":` + strconv.Quote(hexKey(0x43)) + `}]}`
+	good := v2RingJSON([]string{
+		v2EntryJSON("alice", testBundleHexFromSeed(0x42), "", ""),
+		v2EntryJSON("bob", testBundleHexFromSeed(0x43), "", ""),
+	})
 	if err := os.WriteFile(path, []byte(good), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -658,7 +706,7 @@ func TestRefusedReloadRetainsPreviousGeneration(t *testing.T) {
 		t.Fatal("oversize ring loaded, want named refusal")
 	}
 
-	// Malformed and v2: nil ring, named or non-nil refusal.
+	// Malformed and v1: nil ring, named refusal.
 	malformedPath := filepath.Join(dir, "malformed.json")
 	if err := os.WriteFile(malformedPath, []byte("not json"), 0o600); err != nil {
 		t.Fatal(err)
@@ -666,13 +714,15 @@ func TestRefusedReloadRetainsPreviousGeneration(t *testing.T) {
 	if ring, err := LoadKeyRing(malformedPath); ring != nil || err == nil {
 		t.Fatalf("malformed ring: ring %v err %v, want nil ring and error", ring, err)
 	}
-	v2Path := filepath.Join(dir, "v2.json")
-	v2Doc := v2RingJSON([]string{v2EntryJSON("laptop", strings.Repeat("ab", bundleSize), "10.66.0.2", "fd66::2")})
-	if err := os.WriteFile(v2Path, []byte(v2Doc), 0o600); err != nil {
+	v1Path := filepath.Join(dir, "v1.json")
+	v1Doc := `{"clients":[{"id":"alice","public_key":` + strconv.Quote(hexKey(0x42)) + `}]}`
+	if err := os.WriteFile(v1Path, []byte(v1Doc), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if ring, err := LoadKeyRing(v2Path); ring != nil || err == nil {
-		t.Fatalf("v2 ring: ring %v err %v, want nil ring and named refusal", ring, err)
+	ring, err := LoadKeyRing(v1Path)
+	want := `auth: parse key ring: client "alice": v1 ring — expected alg "ml-dsa-87+ed25519", expected 2,624-byte bundle, got 32-byte key`
+	if ring != nil || err == nil || err.Error() != want {
+		t.Fatalf("v1 ring: ring %v err %v, want nil ring and refusal %q", ring, err, want)
 	}
 
 	// The previous generation is untouched: every refused intake left it whole.

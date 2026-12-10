@@ -194,7 +194,7 @@ func TestKeyRingRejectsDegenerateKeys(t *testing.T) {
 		"all zero":         make(ed25519.PublicKey, ed25519.PublicKeySize),
 	} {
 		t.Run(name, func(t *testing.T) {
-			_, err := NewKeyRing([]Entry{{ID: "alice", PublicKey: key}})
+			_, err := NewKeyRing([]Entry{{ID: "alice", Alg: ringV2Suite, PublicKey: testBundleOf(key)}})
 			if err == nil {
 				t.Fatal("NewKeyRing accepted a degenerate key")
 			}
@@ -202,8 +202,8 @@ func TestKeyRingRejectsDegenerateKeys(t *testing.T) {
 				t.Errorf("NewKeyRing error does not name the client: %v", err)
 			}
 			path := filepath.Join(t.TempDir(), "clients.json")
-			hexKey := hex.EncodeToString(key)
-			body := `{"clients":[{"id":"alice","public_key":"` + hexKey + `","tun_ip":"10.77.0.2"}]}`
+			hexKey := hex.EncodeToString(testBundleOf(key))
+			body := `{"clients":[{"id":"alice","alg":"` + ringV2Suite + `","public_key":"` + hexKey + `","tun_ip":"10.77.0.2"}]}`
 			if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
 				t.Fatal(err)
 			}
@@ -217,7 +217,7 @@ func TestKeyRingRejectsDegenerateKeys(t *testing.T) {
 		})
 	}
 	// A healthy ring still loads.
-	if _, err := NewKeyRing([]Entry{{ID: "alice", PublicKey: real}}); err != nil {
+	if _, err := NewKeyRing([]Entry{{ID: "alice", Alg: ringV2Suite, PublicKey: testBundleOf(real)}}); err != nil {
 		t.Fatalf("NewKeyRing rejected a real key: %v", err)
 	}
 }
@@ -250,7 +250,7 @@ func testForgedIdentity(t *testing.T, keyHex string) {
 	const clientID = "alice"
 	clientSeed := bytes.Repeat([]byte{0x44}, ed25519.SeedSize)
 	serverSeed := bytes.Repeat([]byte{0x55}, ed25519.SeedSize)
-	ring, err := NewKeyRing([]Entry{{ID: clientID, PublicKey: publicFromSeed(clientSeed)}})
+	ring, err := NewKeyRing([]Entry{{ID: clientID, Alg: ringV2Suite, PublicKey: testBundleFromSeed(clientSeed)}})
 	if err != nil {
 		t.Fatalf("NewKeyRing: %v", err)
 	}

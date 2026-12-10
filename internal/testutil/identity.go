@@ -12,15 +12,34 @@
 package testutil
 
 import (
+	"bytes"
 	"crypto/ed25519"
+	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
+
+	"github.com/deagy/burrow/pkg/auth"
 )
+
+// ringMLDSAPub is the process-wide fixed ML-DSA-87 public half for key-ring
+// fixtures: every fixture bundle shares it, so key generation runs once per
+// test binary. Ring fixtures live in the v2 schema (contract §2), the only
+// format this build loads; the Ed25519 component of each bundle is the
+// identity's own public key, so version-3 admission, which verifies against
+// that component, still accepts a client holding the seeded identity file.
+var ringMLDSAPub = sync.OnceValue(func() []byte {
+	priv, err := mldsa.NewPrivateKey(mldsa.MLDSA87(), bytes.Repeat([]byte{0x5A}, 32))
+	if err != nil {
+		panic(err)
+	}
+	return priv.Public().(*mldsa.PublicKey).Bytes()
+})
 
 // Identity is an Ed25519 client identity materialized as a seed file.
 type Identity struct {
@@ -52,18 +71,20 @@ func MakeIdentity(t *testing.T, dir, id string) Identity {
 	}
 }
 
-// WriteClientsFile writes the server key ring in the clients.json format.
+// WriteClientsFile writes the server key ring in the clients.json format:
+// v2 entries (contract §2) naming the suite and the identity bundle.
 func WriteClientsFile(t *testing.T, path string, ids ...Identity) {
 	t.Helper()
 	type entry struct {
 		ID        string `json:"id"`
+		Alg       string `json:"alg"`
 		PublicKey string `json:"public_key"`
 	}
 	file := struct {
 		Clients []entry `json:"clients"`
 	}{Clients: make([]entry, 0, len(ids))}
 	for _, id := range ids {
-		file.Clients = append(file.Clients, entry{ID: id.ID, PublicKey: id.PubHex})
+		file.Clients = append(file.Clients, entry{ID: id.ID, Alg: auth.RingV2Algorithm, PublicKey: BundleHex(t, id)})
 	}
 	data, err := json.Marshal(file)
 	if err != nil {
@@ -80,6 +101,7 @@ func WriteTunClients(t *testing.T, path string, ids []Identity, ips []string) {
 	t.Helper()
 	type entry struct {
 		ID        string `json:"id"`
+		Alg       string `json:"alg"`
 		PublicKey string `json:"public_key"`
 		TunIP     string `json:"tun_ip,omitempty"`
 	}
@@ -87,7 +109,7 @@ func WriteTunClients(t *testing.T, path string, ids []Identity, ips []string) {
 		Clients []entry `json:"clients"`
 	}{}
 	for i, id := range ids {
-		e := entry{ID: id.ID, PublicKey: id.PubHex}
+		e := entry{ID: id.ID, Alg: auth.RingV2Algorithm, PublicKey: BundleHex(t, id)}
 		if i < len(ips) {
 			e.TunIP = ips[i]
 		}
@@ -110,6 +132,14 @@ func IdentityPub(t *testing.T, id Identity) []byte {
 		t.Fatalf("decode %s public key: %v", id.ID, err)
 	}
 	return key
+}
+
+// BundleHex returns the v2 identity bundle of an identity in hex: the shared
+// ML-DSA-87 public half followed by the identity's own public key.
+func BundleHex(t *testing.T, id Identity) string {
+	t.Helper()
+	bundle := append(append([]byte(nil), ringMLDSAPub()...), IdentityPub(t, id)...)
+	return hex.EncodeToString(bundle)
 }
 
 // Sha256HexFile reports the sha256 hex of a file's raw bytes: the value the

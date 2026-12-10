@@ -3,20 +3,22 @@ package auth
 import (
 	"bytes"
 	"crypto/ed25519"
+	"crypto/mldsa"
 	"encoding/hex"
 	"encoding/json"
 	"net/netip"
 	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 // FuzzKeyRing drives ParseKeyRing over arbitrary bytes. The ring document is
 // attacker-influenced (it is loaded from a file the operator edits, and the
 // daemon hashes and parses the same bytes), so no input may panic, and a
 // document that PARSES must already satisfy every invariant NewKeyRing builds:
-// IDs unique and 1..64 bytes; every pinned key a legal length for the entry's
-// suite and non-degenerate; and the optional tun_ip / tun6_ip assignments
-// unique across the ring.
+// IDs unique and 1..64 bytes; every entry naming the admitted suite with a
+// legal, non-degenerate identity bundle; and the optional tun_ip / tun6_ip
+// assignments unique across the ring.
 //
 // Accept/reject is decided by an oracle built from the ring invariants,
 // independently of the parser: ringOracle walks the document's own JSON shape
@@ -28,16 +30,19 @@ import (
 // oracle-accept side is what distinguishes "correctly refused" from
 // "over-refused".
 //
+// The load path admits only the v2 ring schema: an entry must name the suite
+// field "alg" with the admitted value and carry the suite's bundle figure.
+// v1-shaped documents (entries without the suite field) are refused at load.
+// The seed corpus pins a representative of each shape, including the v2
+// grammar shapes (bundle-length key without the suite field, wrong-length key,
+// suite-labeled document) inherited from the schema track, so their verdicts
+// stay pinned here as admission moved.
+//
 // Mutation: dropping a NewKeyRing/ParseKeyRing guard — the duplicate-ID, the
-// key-length rule, the ValidatePublicKey degenerate-key intake, or the
-// duplicate tun_ip / tun6_ip checks — lets a ring that violates one of those
-// invariants parse to success, so the oracle-reject side (or the matching
-// assertion below) fails -> FuzzKeyRing red. The seed corpus pins a
-// representative of each shape, including the v2 ring-schema grammar shapes
-// (bundle-length key, wrong-length key, suite/kind field) the follow-on schema
-// track lands; the oracle decides those today (the schema does not name the
-// suite field yet, so they are refused) and the track flips admission here and
-// in the parser together without re-deriving the shapes.
+// key-length rule, the degenerate-key intake, or the duplicate tun_ip /
+// tun6_ip checks — lets a ring that violates one of those invariants parse to
+// success, so the oracle-reject side (or the matching assertion below) fails
+// -> FuzzKeyRing red.
 func FuzzKeyRing(f *testing.F) {
 	f.Add([]byte(`{"clients":[{"id":"alice","public_key":"` + hexKey(1) + `","tun_ip":"10.77.0.2","tun6_ip":"fd00::2"}]}`))
 	f.Add([]byte(`{"clients":[{"id":"alice","public_key":"` + hexKey(1) + `","tun_ip":"10.77.0.2"},{"id":"bob","public_key":"` + hexKey(2) + `","tun_ip":"10.77.0.3"}]}`))
@@ -48,10 +53,10 @@ func FuzzKeyRing(f *testing.F) {
 	f.Add([]byte(`{"clients":[{"id":"alice","pubkey":"` + hexKey(1) + `"}]}`))                                                                                             // unknown key
 	f.Add([]byte(`{"clients":[{"id":"","public_key":"` + hexKey(1) + `"}]}`))                                                                                              // empty id
 	f.Add([]byte(`{"clients":[{"id":"alice","public_key":"0abc"}]}`))                                                                                                      // odd-length hex
-	// v2 grammar shapes and wrong-length/degenerate keys: refused today (the
-	// schema does not name the suite field; the key-length rule refuses every
-	// length other than the suite's), pinned so the follow-on schema track
-	// inherits the shapes instead of re-deriving them.
+	// v2 grammar shapes and wrong-length/degenerate keys: documents without
+	// the suite field are refused at load (v1 shape), a suite-labeled entry
+	// with a wrong-length key is refused by the bundle rule, and degenerate
+	// keys are refused by intake — all pinned so the shapes stay covered.
 	f.Add([]byte(`{"clients":[{"id":"laptop","public_key":"` + strings.Repeat("ab", bundleSize) + `"}]}`)) // bundle-length key, no suite field
 	f.Add([]byte(`{"clients":[{"id":"laptop","public_key":"` + strings.Repeat("cd", 64) + `"}]}`))         // wrong-length key
 	f.Add([]byte(`{"clients":[{"id":"laptop","alg":"ml-dsa-87+ed25519","public_key":"` + hexKey(3) + `"}]}`))
@@ -119,21 +124,18 @@ func FuzzKeyRing(f *testing.F) {
 			if !ok {
 				t.Fatalf("Lookup(%q) failed for an id present in the ring", id)
 			}
-			// The legal stored key length is per suite: the v1 grammar admits
-			// Ed25519 keys of ed25519.PublicKeySize (32) bytes; the contract's
-			// bundle figure (pq-wire-contract-2026-12-09.md §2: the public
-			// bundle is the ML-DSA-87 pubkey[2592] || Ed25519 pubkey[32] =
-			// 2624 bytes) is what the v2 suite label's public_key carries when
-			// the v2 ring schema lands, so ringSuiteKeyLen carries it now and
-			// the assertion is the length the applicable rule gives.
-			want := ringSuiteKeyLen[e.suite]
-			if len(key) != want {
-				t.Fatalf("stored key for %q is %d bytes, want %d (suite %q rule)", id, len(key), want, e.suite)
+			// The admitted suite (pq-wire-contract-2026-12-09.md §2) stores the
+			// public bundle as ML-DSA-87 pubkey[2592] || Ed25519 pubkey[32] =
+			// 2,624 bytes. Lookup hands out the Ed25519 half (the admission
+			// half for pre-bundle sessions); Bundle hands out the full figure.
+			if len(key) != ed25519.PublicKeySize {
+				t.Fatalf("Lookup(%q) returned %d bytes, want %d (bundle Ed25519 half)", id, len(key), ed25519.PublicKeySize)
 			}
-			if e.suite == "ed25519" {
-				if verr := ValidatePublicKey(key); verr != nil {
-					t.Fatalf("ring accepted a degenerate key for %q: %v", id, verr)
-				}
+			if verr := ValidatePublicKey(key); verr != nil {
+				t.Fatalf("ring accepted a degenerate Ed25519 half for %q: %v", id, verr)
+			}
+			if bundle, ok := ring.Bundle(id); !ok || len(bundle) != bundleSize {
+				t.Fatalf("Bundle(%q) = %d bytes (ok=%v), want %d (suite bundle figure)", id, len(bundle), ok, bundleSize)
 			}
 			if ip, ok := ring.TunIP(id); ok && ip.IsValid() {
 				k := ip.String()
@@ -163,36 +165,23 @@ func FuzzKeyRing(f *testing.F) {
 	})
 }
 
-// ringOracleEntry is the oracle's view of one accepted ring entry: the ID, the
-// suite label its stored key must satisfy, and the optional tunnel assignments
-// in canonical form.
+// ringOracleEntry is the oracle's view of one accepted ring entry: the ID and
+// the optional tunnel assignments in canonical form. Every accepted entry
+// carries the admitted identity suite, so the entry does not restate it.
 type ringOracleEntry struct {
 	id     string
-	suite  string
 	tunIP  string // "" = unset
 	tun6IP string // "" = unset
-}
-
-// ringSuiteKeyLen maps a ring suite label to the legal stored public-key
-// length the suite carries. The v1 grammar admits one suite: Ed25519 keys of
-// ed25519.PublicKeySize (32) bytes. The v2 grammar's suite label
-// ml-dsa-87+ed25519 carries the contract's bundle figure (pq-wire-contract-
-// 2026-12-09.md §2: ML-DSA-87 pubkey[2592] || Ed25519 pubkey[32] = 2624
-// bytes) when the v2 ring schema lands; the map carries that figure now so
-// the length assertion is per suite and the follow-on track only flips
-// admission, not the rule.
-var ringSuiteKeyLen = map[string]int{
-	"ed25519":           ed25519.PublicKeySize,
-	"ml-dsa-87+ed25519": 2592 + 32,
 }
 
 // ringOracle classifies data against the ring schema contract and the ring
 // invariants, independently of ParseKeyRing: it walks the document's own JSON
 // shape (key strictness, structure) with its own schema constants, decodes the
 // entry field values with its own type rules, and checks each entry's
-// invariants (ID bounds, key length for the entry's suite, degenerate-key
-// intake, tunnel-address rules, uniqueness). It returns the accepted entries
-// and whether the document must parse with a nil error.
+// invariants (ID bounds, suite field, bundle length and content for the suite,
+// degenerate-key intake on the bundle's Ed25519 half, tunnel-address rules,
+// uniqueness). It returns the accepted entries and whether the document must
+// parse with a nil error.
 //
 // The oracle deliberately does NOT call ParseKeyRing, NewKeyRing or
 // ValidatePublicKey: agreement between the oracle's verdict and the parser's
@@ -200,6 +189,9 @@ var ringSuiteKeyLen = map[string]int{
 // refuses everything fails the oracle-accept side and one that accepts too
 // much fails the oracle-reject side.
 func ringOracle(data []byte) ([]ringOracleEntry, bool) {
+	if !utf8.Valid(data) {
+		return nil, false // invalid bytes are refused before any decode
+	}
 	if !ringOracleShape(data) {
 		return nil, false
 	}
@@ -220,6 +212,13 @@ func ringOracle(data []byte) ([]ringOracleEntry, bool) {
 			return nil, false
 		}
 		seenID[id] = true
+		// The load path admits only the v2 suite field: an entry must name it
+		// with exactly the admitted value. A missing, null, empty, or unknown
+		// alg is a refusal.
+		alg, ok := oracleStringValue(raw.Alg)
+		if !ok || alg != ringV2Suite {
+			return nil, false
+		}
 		keyHex, ok := oracleStringValue(raw.PublicKey)
 		if !ok {
 			return nil, false
@@ -228,12 +227,30 @@ func ringOracle(data []byte) ([]ringOracleEntry, bool) {
 		if err != nil {
 			return nil, false
 		}
-		// The v1 grammar admits no suite field yet, so every accepted entry
-		// carries the Ed25519 suite; the length rule is per suite.
-		if len(key) != ringSuiteKeyLen["ed25519"] {
+		if len(key) != bundleSize {
 			return nil, false
 		}
-		if oracleKeyDegenerate(key) {
+		// The suite's ML-DSA-87 half must not be the all-zero encoding, must
+		// decode, and must round-trip as a public key; the oracle checks it
+		// with the crypto package directly, staying independent of the
+		// parser's validation helper.
+		mlPart := key[:bundleSize-ed25519.PublicKeySize]
+		allZero := true
+		for _, b := range mlPart {
+			if b != 0 {
+				allZero = false
+				break
+			}
+		}
+		if allZero {
+			return nil, false
+		}
+		pk, err := mldsa.NewPublicKey(mldsa.MLDSA87(), mlPart)
+		if err != nil || !bytes.Equal(pk.Bytes(), mlPart) {
+			return nil, false
+		}
+		// The bundle's Ed25519 half must be a legal, non-degenerate public key.
+		if oracleKeyDegenerate(key[bundleSize-ed25519.PublicKeySize:]) {
 			return nil, false
 		}
 		var tunIP, tun6IP string
@@ -255,7 +272,7 @@ func ringOracle(data []byte) ([]ringOracleEntry, bool) {
 			}
 			seen6[tun6IP] = true
 		}
-		entries = append(entries, ringOracleEntry{id: id, suite: "ed25519", tunIP: tunIP, tun6IP: tun6IP})
+		entries = append(entries, ringOracleEntry{id: id, tunIP: tunIP, tun6IP: tun6IP})
 	}
 	return entries, true
 }
@@ -266,6 +283,7 @@ func ringOracle(data []byte) ([]ringOracleEntry, bool) {
 type oracleRawDoc struct {
 	Clients []struct {
 		ID        json.RawMessage `json:"id"`
+		Alg       json.RawMessage `json:"alg"`
 		PublicKey json.RawMessage `json:"public_key"`
 		TunIP     json.RawMessage `json:"tun_ip"`
 		Tun6IP    json.RawMessage `json:"tun6_ip"`
@@ -274,18 +292,16 @@ type oracleRawDoc struct {
 
 var (
 	oracleTopKeys   = []string{"clients"}
-	oracleEntryKeys = []string{"id", "public_key", "tun_ip", "tun6_ip"}
+	oracleEntryKeys = []string{"id", "alg", "public_key", "tun_ip", "tun6_ip"}
 )
 
 // ringOracleShape walks the document's key structure against the schema
 // contract with its own walker: the top object names exactly the "clients"
 // key, the clients list's elements are objects naming exactly the entry keys,
 // and a repeated key, a key that differs from a known one only in case, or a
-// key the schema does not name is refused. The v2 ring-schema grammar adds a
-// suite/kind field the contract does not name yet, so a document carrying it
-// is refused as an unknown key; the seed corpus pins those shapes for the
-// follow-on track. Value types are the decode's concern (oracleRawDoc above),
-// and trailing bytes are refused by the decode itself.
+// key the schema does not name is refused. Value types are the decode's
+// concern (oracleRawDoc above), and trailing bytes are refused by the decode
+// itself.
 func ringOracleShape(data []byte) bool {
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.UseNumber()

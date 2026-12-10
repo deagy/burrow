@@ -741,7 +741,7 @@ func v4MaybeBundle(presented bool, bundle []byte) []byte {
 // refusal must come from validateV4SuiteFlags and name the suite, not the
 // version byte (§1, §3).
 func TestV4FlightPathRefusesUnknownSuiteByName(t *testing.T) {
-	ring, err := NewKeyRing([]Entry{{ID: "client-42", PublicKey: publicFromSeed(bytes.Repeat([]byte{0x88}, ed25519.SeedSize))}})
+	ring, err := NewKeyRing([]Entry{{ID: "client-42", Alg: ringV2Suite, PublicKey: testBundleFromSeed(bytes.Repeat([]byte{0x88}, ed25519.SeedSize))}})
 	if err != nil {
 		t.Fatalf("NewKeyRing: %v", err)
 	}

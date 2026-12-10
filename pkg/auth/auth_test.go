@@ -12,6 +12,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/netip"
@@ -121,7 +122,7 @@ func awaitJoin[T any](t *testing.T, what string, done <-chan T, unclog func()) T
 func roundTripIdentity(t *testing.T, ringID string, ringSeed []byte, clientID string, clientSeed, serverSeed, pin []byte) (*Session, *Session, *recordingConn, *recordingConn, error, error) {
 	t.Helper()
 
-	ring, err := NewKeyRing([]Entry{{ID: ringID, PublicKey: publicFromSeed(ringSeed)}})
+	ring, err := NewKeyRing([]Entry{{ID: ringID, Alg: ringV2Suite, PublicKey: testBundleFromSeed(ringSeed)}})
 	if err != nil {
 		t.Fatalf("NewKeyRing: %v", err)
 	}
@@ -275,7 +276,7 @@ func TestAuthTamperedCiphertext(t *testing.T) {
 	clientSeed := bytes.Repeat([]byte{0x77}, ed25519.SeedSize)
 	clientID := "alice"
 
-	ring, err := NewKeyRing([]Entry{{ID: clientID, PublicKey: publicFromSeed(ringSeed)}})
+	ring, err := NewKeyRing([]Entry{{ID: clientID, Alg: ringV2Suite, PublicKey: testBundleFromSeed(ringSeed)}})
 	if err != nil {
 		t.Fatalf("NewKeyRing: %v", err)
 	}
@@ -347,7 +348,7 @@ func TestAuthTamperedCiphertext(t *testing.T) {
 // TestAuthProtocol pins that a wrong version or a client ID length outside
 // 1..64 fails with ErrProtocol.
 func TestAuthProtocol(t *testing.T) {
-	ring, err := NewKeyRing([]Entry{{ID: "alice", PublicKey: publicFromSeed(bytes.Repeat([]byte{0x88}, ed25519.SeedSize))}})
+	ring, err := NewKeyRing([]Entry{{ID: "alice", Alg: ringV2Suite, PublicKey: testBundleFromSeed(bytes.Repeat([]byte{0x88}, ed25519.SeedSize))}})
 	if err != nil {
 		t.Fatalf("NewKeyRing: %v", err)
 	}
@@ -439,9 +440,9 @@ func TestAuthNilInputs(t *testing.T) {
 func TestKeyRingLoad(t *testing.T) {
 	dir := t.TempDir()
 	pub := publicFromSeed(bytes.Repeat([]byte{0xAA}, ed25519.SeedSize))
-	pubHex := hex.EncodeToString(pub)
+	pubHex := hex.EncodeToString(testBundleFromSeed(bytes.Repeat([]byte{0xAA}, ed25519.SeedSize)))
 
-	valid := `{"clients":[{"id":"bob","public_key":"` + pubHex + `"},{"id":"alice","public_key":"` + pubHex + `"}]}`
+	valid := `{"clients":[{"id":"bob","alg":"` + ringV2Suite + `","public_key":"` + pubHex + `"},{"id":"alice","alg":"` + ringV2Suite + `","public_key":"` + pubHex + `"}]}`
 	path := filepath.Join(dir, "clients.json")
 	if err := os.WriteFile(path, []byte(valid), 0o600); err != nil {
 		t.Fatalf("write valid key ring: %v", err)
@@ -466,11 +467,11 @@ func TestKeyRingLoad(t *testing.T) {
 		body string
 	}{
 		{"invalid JSON", `not json`},
-		{"duplicate IDs", `{"clients":[{"id":"alice","public_key":"` + pubHex + `"},{"id":"alice","public_key":"` + pubHex + `"}]}`},
-		{"bad hex", `{"clients":[{"id":"alice","public_key":"zz"}]}`},
-		{"short key", `{"clients":[{"id":"alice","public_key":"` + hex.EncodeToString(pub[:31]) + `"}]}`},
-		{"empty ID", `{"clients":[{"id":"","public_key":"` + pubHex + `"}]}`},
-		{"long ID", `{"clients":[{"id":"` + string(bytes.Repeat([]byte{'a'}, 65)) + `","public_key":"` + pubHex + `"}]}`},
+		{"duplicate IDs", `{"clients":[{"id":"alice","alg":"` + ringV2Suite + `","public_key":"` + pubHex + `"},{"id":"alice","alg":"` + ringV2Suite + `","public_key":"` + pubHex + `"}]}`},
+		{"bad hex", `{"clients":[{"id":"alice","alg":"` + ringV2Suite + `","public_key":"zz"}]}`},
+		{"short key", `{"clients":[{"id":"alice","alg":"` + ringV2Suite + `","public_key":"` + hex.EncodeToString(pub[:31]) + `"}]}`},
+		{"empty ID", `{"clients":[{"id":"","alg":"` + ringV2Suite + `","public_key":"` + pubHex + `"}]}`},
+		{"long ID", `{"clients":[{"id":"` + string(bytes.Repeat([]byte{'a'}, 65)) + `","alg":"` + ringV2Suite + `","public_key":"` + pubHex + `"}]}`},
 	}
 	for _, c := range badCases {
 		badPath := filepath.Join(dir, c.name+".json")
@@ -482,13 +483,28 @@ func TestKeyRingLoad(t *testing.T) {
 		}
 	}
 
-	if _, err := NewKeyRing([]Entry{{ID: "alice", PublicKey: pub}, {ID: "alice", PublicKey: pub}}); err == nil {
+	bundle := testBundleFromSeed(bytes.Repeat([]byte{0xAA}, ed25519.SeedSize))
+	if _, err := NewKeyRing([]Entry{{ID: "alice", Alg: ringV2Suite, PublicKey: bundle}, {ID: "alice", Alg: ringV2Suite, PublicKey: bundle}}); err == nil {
 		t.Error("NewKeyRing must reject duplicate IDs")
 	}
-	if _, err := NewKeyRing([]Entry{{ID: "alice", PublicKey: pub[:31]}}); err == nil {
-		t.Error("NewKeyRing must reject a 31-byte public key")
+	// The intake refusals are pinned byte for byte: they name the client, the
+	// rejected value, and the one suite and bundle size this build admits.
+	if _, err := NewKeyRing([]Entry{{ID: "alice", Alg: ringV2Suite, PublicKey: bundle[:bundleSize-1]}}); err == nil {
+		t.Error("NewKeyRing must reject a short public key bundle")
+	} else if want := fmt.Sprintf("auth: key ring public key for %q must be %d bytes", "alice", bundleSize); err.Error() != want {
+		t.Errorf("short bundle error = %v, want %q", err, want)
 	}
-	if _, err := NewKeyRing([]Entry{{ID: "", PublicKey: pub}}); err == nil {
+	if _, err := NewKeyRing([]Entry{{ID: "alice", PublicKey: bundle}}); err == nil {
+		t.Error("NewKeyRing must reject an entry without an algorithm")
+	} else if want := fmt.Sprintf("auth: key ring entry %q: missing required %q; this build admits only %q", "alice", "alg", ringV2Suite); err.Error() != want {
+		t.Errorf("missing alg error = %v, want %q", err, want)
+	}
+	if _, err := NewKeyRing([]Entry{{ID: "alice", Alg: "ed25519", PublicKey: bundle}}); err == nil {
+		t.Error("NewKeyRing must reject an unknown algorithm")
+	} else if want := fmt.Sprintf("auth: key ring entry %q: unknown algorithm %q; this build admits only %q", "alice", "ed25519", ringV2Suite); err.Error() != want {
+		t.Errorf("unknown alg error = %v, want %q", err, want)
+	}
+	if _, err := NewKeyRing([]Entry{{ID: "", Alg: ringV2Suite, PublicKey: bundle}}); err == nil {
 		t.Error("NewKeyRing must reject an empty ID")
 	}
 }
@@ -788,7 +804,7 @@ func clientManual(rw io.ReadWriter, clientID string, clientSeed []byte, wireMode
 // transcript, so a tampered mode byte fails ErrIdentity.
 func TestAuthModeBinding(t *testing.T) {
 	seed := bytes.Repeat([]byte{0x51}, ed25519.SeedSize)
-	ring, err := NewKeyRing([]Entry{{ID: "alice", PublicKey: publicFromSeed(seed)}})
+	ring, err := NewKeyRing([]Entry{{ID: "alice", Alg: ringV2Suite, PublicKey: testBundleFromSeed(seed)}})
 	if err != nil {
 		t.Fatalf("NewKeyRing: %v", err)
 	}
@@ -820,7 +836,7 @@ func TestAuthModeBinding(t *testing.T) {
 // ErrProtocol with no seed.
 func TestAuthUnknownMode(t *testing.T) {
 	seed := bytes.Repeat([]byte{0x53}, ed25519.SeedSize)
-	ring, err := NewKeyRing([]Entry{{ID: "alice", PublicKey: publicFromSeed(seed)}})
+	ring, err := NewKeyRing([]Entry{{ID: "alice", Alg: ringV2Suite, PublicKey: testBundleFromSeed(seed)}})
 	if err != nil {
 		t.Fatalf("NewKeyRing: %v", err)
 	}
@@ -838,7 +854,7 @@ func TestAuthUnknownMode(t *testing.T) {
 // does not match the client mode fails ErrProtocol after auth (fail-closed).
 func TestAuthPlaneMismatch(t *testing.T) {
 	seed := bytes.Repeat([]byte{0x55}, ed25519.SeedSize)
-	ring, err := NewKeyRing([]Entry{{ID: "alice", PublicKey: publicFromSeed(seed)}})
+	ring, err := NewKeyRing([]Entry{{ID: "alice", Alg: ringV2Suite, PublicKey: testBundleFromSeed(seed)}})
 	if err != nil {
 		t.Fatalf("NewKeyRing: %v", err)
 	}
@@ -863,8 +879,7 @@ func TestAuthPlaneMismatch(t *testing.T) {
 // round-trip, absent tun_ip stays zero, and bad values are rejected.
 func TestKeyRingTunIP(t *testing.T) {
 	dir := t.TempDir()
-	pub := publicFromSeed(bytes.Repeat([]byte{0xAA}, ed25519.SeedSize))
-	pubHex := hex.EncodeToString(pub)
+	pubHex := hex.EncodeToString(testBundleFromSeed(bytes.Repeat([]byte{0xAA}, ed25519.SeedSize)))
 
 	write := func(name, body string) string {
 		p := filepath.Join(dir, name)
@@ -875,8 +890,8 @@ func TestKeyRingTunIP(t *testing.T) {
 	}
 
 	validPath := write("valid.json", `{"clients":[
-		{"id":"alice","public_key":"`+pubHex+`","tun_ip":"10.77.0.2"},
-		{"id":"bob","public_key":"`+pubHex+`","tun_ip":"10.77.0.3"}
+		{"id":"alice","alg":"ml-dsa-87+ed25519","public_key":"`+pubHex+`","tun_ip":"10.77.0.2"},
+		{"id":"bob","alg":"ml-dsa-87+ed25519","public_key":"`+pubHex+`","tun_ip":"10.77.0.3"}
 	]}`)
 	ring, err := LoadKeyRing(validPath)
 	if err != nil {
@@ -893,8 +908,8 @@ func TestKeyRingTunIP(t *testing.T) {
 	}
 
 	absentPath := write("absent.json", `{"clients":[
-		{"id":"alice","public_key":"`+pubHex+`"},
-		{"id":"bob","public_key":"`+pubHex+`","tun_ip":"10.77.0.9"}
+		{"id":"alice","alg":"ml-dsa-87+ed25519","public_key":"`+pubHex+`"},
+		{"id":"bob","alg":"ml-dsa-87+ed25519","public_key":"`+pubHex+`","tun_ip":"10.77.0.9"}
 	]}`)
 	ring, err = LoadKeyRing(absentPath)
 	if err != nil {
@@ -911,11 +926,11 @@ func TestKeyRingTunIP(t *testing.T) {
 		name string
 		body string
 	}{
-		{"ipv6", `{"clients":[{"id":"a","public_key":"` + pubHex + `","tun_ip":"2001:db8::1"}]}`},
-		{"garbage", `{"clients":[{"id":"a","public_key":"` + pubHex + `","tun_ip":"not-an-ip"}]}`},
-		{"out_of_range", `{"clients":[{"id":"a","public_key":"` + pubHex + `","tun_ip":"10.77.0.256"}]}`},
-		{"non_canonical", `{"clients":[{"id":"a","public_key":"` + pubHex + `","tun_ip":"010.77.0.2"}]}`},
-		{"cidr_form", `{"clients":[{"id":"a","public_key":"` + pubHex + `","tun_ip":"10.77.0.2/24"}]}`},
+		{"ipv6", `{"clients":[{"id":"a","alg":"ml-dsa-87+ed25519","public_key":"` + pubHex + `","tun_ip":"2001:db8::1"}]}`},
+		{"garbage", `{"clients":[{"id":"a","alg":"ml-dsa-87+ed25519","public_key":"` + pubHex + `","tun_ip":"not-an-ip"}]}`},
+		{"out_of_range", `{"clients":[{"id":"a","alg":"ml-dsa-87+ed25519","public_key":"` + pubHex + `","tun_ip":"10.77.0.256"}]}`},
+		{"non_canonical", `{"clients":[{"id":"a","alg":"ml-dsa-87+ed25519","public_key":"` + pubHex + `","tun_ip":"010.77.0.2"}]}`},
+		{"cidr_form", `{"clients":[{"id":"a","alg":"ml-dsa-87+ed25519","public_key":"` + pubHex + `","tun_ip":"10.77.0.2/24"}]}`},
 	}
 	for _, c := range badCases {
 		p := write(c.name+".json", c.body)
@@ -928,12 +943,12 @@ func TestKeyRingTunIP(t *testing.T) {
 // TestKeyRingDuplicateTunIP pins duplicate tun_ip rejection within a file, both
 // via NewKeyRing and via LoadKeyRing.
 func TestKeyRingDuplicateTunIP(t *testing.T) {
-	pub := publicFromSeed(bytes.Repeat([]byte{0xAB}, ed25519.SeedSize))
+	pub := testBundleFromSeed(bytes.Repeat([]byte{0xAB}, ed25519.SeedSize))
 	pubHex := hex.EncodeToString(pub)
 
 	ring, err := NewKeyRing([]Entry{
-		{ID: "alice", PublicKey: pub, TunIP: netip.MustParseAddr("10.77.0.2")},
-		{ID: "bob", PublicKey: pub, TunIP: netip.MustParseAddr("10.77.0.2")},
+		{ID: "alice", Alg: ringV2Suite, PublicKey: pub, TunIP: netip.MustParseAddr("10.77.0.2")},
+		{ID: "bob", Alg: ringV2Suite, PublicKey: pub, TunIP: netip.MustParseAddr("10.77.0.2")},
 	})
 	if err == nil {
 		t.Fatal("NewKeyRing must reject duplicate tun_ip")
@@ -943,8 +958,8 @@ func TestKeyRingDuplicateTunIP(t *testing.T) {
 	dir := t.TempDir()
 	p := filepath.Join(dir, "dup.json")
 	body := `{"clients":[
-		{"id":"alice","public_key":"` + pubHex + `","tun_ip":"10.77.0.2"},
-		{"id":"bob","public_key":"` + pubHex + `","tun_ip":"10.77.0.2"}
+		{"id":"alice","alg":"ml-dsa-87+ed25519","public_key":"` + pubHex + `","tun_ip":"10.77.0.2"},
+		{"id":"bob","alg":"ml-dsa-87+ed25519","public_key":"` + pubHex + `","tun_ip":"10.77.0.2"}
 	]}`
 	if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
 		t.Fatalf("write: %v", err)
@@ -1081,7 +1096,7 @@ func TestServerIdentityProof(t *testing.T) {
 	serverSeed := bytes.Repeat([]byte{0xD2}, ed25519.SeedSize)
 	serverPK := publicFromSeed(serverSeed)
 
-	ring, err := NewKeyRing([]Entry{{ID: clientID, PublicKey: publicFromSeed(clientSeed)}})
+	ring, err := NewKeyRing([]Entry{{ID: clientID, Alg: ringV2Suite, PublicKey: testBundleFromSeed(clientSeed)}})
 	if err != nil {
 		t.Fatalf("NewKeyRing: %v", err)
 	}
@@ -1206,7 +1221,7 @@ func TestServerIdentityProofV3(t *testing.T) {
 	serverSeed := bytes.Repeat([]byte{0xC2}, ed25519.SeedSize)
 	serverPK := publicFromSeed(serverSeed)
 
-	ring, err := NewKeyRing([]Entry{{ID: clientID, PublicKey: publicFromSeed(clientSeed)}})
+	ring, err := NewKeyRing([]Entry{{ID: clientID, Alg: ringV2Suite, PublicKey: testBundleFromSeed(clientSeed)}})
 	if err != nil {
 		t.Fatalf("NewKeyRing: %v", err)
 	}
@@ -1329,7 +1344,7 @@ func TestServerIdentityNoProofOnReject(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			ring, err := NewKeyRing([]Entry{{ID: "alice", PublicKey: publicFromSeed(ringSeed)}})
+			ring, err := NewKeyRing([]Entry{{ID: "alice", Alg: ringV2Suite, PublicKey: testBundleFromSeed(ringSeed)}})
 			if err != nil {
 				t.Fatalf("NewKeyRing: %v", err)
 			}
@@ -1990,7 +2005,7 @@ func TestZeroizePrivateKey(t *testing.T) {
 func exchangeWithKnobs(t *testing.T, clientLegacy, serverLegacy bool) (*Session, *Session, error, error) {
 	t.Helper()
 	seed := bytes.Repeat([]byte{0x77}, ed25519.SeedSize)
-	ring, err := NewKeyRing([]Entry{{ID: "alice", PublicKey: publicFromSeed(seed)}})
+	ring, err := NewKeyRing([]Entry{{ID: "alice", Alg: ringV2Suite, PublicKey: testBundleFromSeed(seed)}})
 	if err != nil {
 		t.Fatalf("NewKeyRing: %v", err)
 	}
@@ -2149,7 +2164,7 @@ func TestAuthRelayIdentityBinding(t *testing.T) {
 	s2PK := publicFromSeed(s2Seed)
 	mPK := publicFromSeed(mSeed)
 
-	ring, err := NewKeyRing([]Entry{{ID: "alice", PublicKey: publicFromSeed(aliceSeed)}})
+	ring, err := NewKeyRing([]Entry{{ID: "alice", Alg: ringV2Suite, PublicKey: testBundleFromSeed(aliceSeed)}})
 	if err != nil {
 		t.Fatalf("NewKeyRing: %v", err)
 	}

@@ -9,6 +9,7 @@ import (
 	"github.com/deagy/burrow/internal/conf"
 	"github.com/deagy/burrow/internal/iface"
 	"github.com/deagy/burrow/internal/runner"
+	"github.com/deagy/burrow/internal/testutil"
 	"github.com/deagy/burrow/pkg/auth"
 	"github.com/deagy/burrow/pkg/tun"
 	"github.com/deagy/burrow/pkg/tunnel"
@@ -2186,6 +2187,7 @@ func writeTunClientsDual(t *testing.T, path string, ids []testIdentity, ips, ips
 	t.Helper()
 	type entry struct {
 		ID        string `json:"id"`
+		Alg       string `json:"alg"`
 		PublicKey string `json:"public_key"`
 		TunIP     string `json:"tun_ip,omitempty"`
 		Tun6IP    string `json:"tun6_ip,omitempty"`
@@ -2194,7 +2196,7 @@ func writeTunClientsDual(t *testing.T, path string, ids []testIdentity, ips, ips
 		Clients []entry `json:"clients"`
 	}{}
 	for i, id := range ids {
-		e := entry{ID: id.id, PublicKey: id.pubHex}
+		e := entry{ID: id.id, Alg: auth.RingV2Algorithm, PublicKey: testutil.BundleHex(t, testutil.Identity{ID: id.id, PubHex: id.pubHex})}
 		if i < len(ips) {
 			e.TunIP = ips[i]
 		}

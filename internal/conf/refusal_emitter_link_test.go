@@ -1,11 +1,12 @@
 package conf
 
-// refusal_emitter_link_test.go links the committed oversize-ring refusal golden
-// to the refusal text the bounded reader actually produces. The golden and the
-// emitter's message were previously pinned as two independent literals, so
-// rewording either one stayed green. This file drives one real oversize read
-// through the bounded reader, substitutes the path and byte count the read saw
-// into the produced refusal, and compares it against the golden byte for byte.
+// refusal_emitter_link_test.go links the committed ring-refusal goldens to the
+// refusal text the production loaders actually produce. The goldens and the
+// emitters' messages were previously pinned as independent literals, so
+// rewording either one stayed green. Each arm drives one real load — an
+// oversize read through the bounded reader, a v1 ring through the daemon's own
+// loader — substitutes the concrete figures the load saw into the produced
+// refusal, and compares it against the golden byte for byte.
 
 import (
 	"errors"
@@ -64,6 +65,51 @@ func TestOversizeRefusalGoldenBoundToEmitter(t *testing.T) {
 	oversize, produced := oversizeRefusal(t)
 	got := readGolden(t, "oversize-ring-refusal.txt")
 	if substituted := substituteGoldenPlaceholders(produced, oversize); substituted != got {
+		t.Errorf("produced refusal after substitution =\n  %q\nwant golden\n  %q", substituted, got)
+	}
+}
+
+// v1RingRefusal drives one real load of a v1-shaped ring file through the
+// daemon's own loader and returns the produced refusal text with its concrete
+// client id and key size. The fixture names one client with a 32-byte key, the
+// exact figures the golden's placeholders stand for.
+func v1RingRefusal(t *testing.T) (produced, id, size string) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "clients.json")
+	doc := `{"clients":[{"id":"alice","public_key":"` + strings.Repeat("ab", 32) + `"}]}`
+	if err := os.WriteFile(path, []byte(doc), 0o600); err != nil {
+		t.Fatalf("write v1 ring file: %v", err)
+	}
+	_, err := auth.LoadKeyRing(path)
+	if err == nil {
+		t.Fatal("LoadKeyRing on a v1 ring = nil, want refusal")
+	}
+	const prefix = "auth: parse key ring: "
+	msg := err.Error()
+	if !strings.HasPrefix(msg, prefix) {
+		t.Fatalf("refusal %q lacks the load-path prefix %q", msg, prefix)
+	}
+	return strings.TrimPrefix(msg, prefix), "alice", "32"
+}
+
+// substituteV1GoldenPlaceholders replaces the refusal's concrete client id and
+// key size with the golden's placeholders, so the produced text can be
+// compared against the committed wording.
+func substituteV1GoldenPlaceholders(produced, id, size string) string {
+	produced = strings.ReplaceAll(produced, `"`+id+`"`, `"<id>"`)
+	produced = strings.Replace(produced, size+"-byte key", "<size>-byte key", 1)
+	return produced
+}
+
+// TestV1RingRefusalGoldenBoundToEmitter links the v1 refusal golden to the
+// emitter: the refusal text the daemon's loader produces for a v1-shaped ring,
+// with its client id and key size substituted into the golden's placeholders,
+// must equal the golden byte for byte. Rewording either side reddens this
+// test.
+func TestV1RingRefusalGoldenBoundToEmitter(t *testing.T) {
+	produced, id, size := v1RingRefusal(t)
+	got := readGolden(t, "v1-ring-refusal.txt")
+	if substituted := substituteV1GoldenPlaceholders(produced, id, size); substituted != got {
 		t.Errorf("produced refusal after substitution =\n  %q\nwant golden\n  %q", substituted, got)
 	}
 }

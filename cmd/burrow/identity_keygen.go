@@ -23,12 +23,14 @@ type identityKeygenOptions struct {
 	force         bool
 }
 
-const identityKeygenLong = `identity-keygen generates an Ed25519 client identity for the v2 handshake.
+const identityKeygenLong = `identity-keygen generates a client identity for the v2 handshake.
 
-The private seed is written with mode 0600 and is exactly 32 bytes. The public
-key is written as 64 hex characters with mode 0644; the operator adds that hex
-to the server's clients.json key ring. The SHA-384 fingerprint is printed to
-stderr. The seed itself is never printed.
+The master seed is written with mode 0600 and is exactly 32 bytes. The public
+file carries the v2 identity bundle — the ML-DSA-87 public key followed by the
+Ed25519 public key, 2,624 bytes in hex — with mode 0644; that hex is exactly
+the public_key value of a clients.json key ring entry (contract §2), the only
+ring format this build loads. The SHA-384 fingerprint of the identity bundle is
+printed to stderr. The seed itself is never printed.
 
 Existing files are refused unless --force is given; both targets are checked
 before anything is written, so a refused overwrite leaves no half-written
@@ -47,7 +49,7 @@ func newIdentityKeygenCommand(stderr io.Writer) *cobra.Command {
 
 	cmd := &cobra.Command{
 		Use:   "identity-keygen",
-		Short: "Generate an Ed25519 client identity",
+		Short: "Generate a client identity for the v2 handshake",
 		Long:  identityKeygenLong,
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -57,8 +59,8 @@ func newIdentityKeygenCommand(stderr io.Writer) *cobra.Command {
 
 	fl := cmd.Flags()
 	fl.StringVar(&opts.id, "id", "", "client identity (1..64 bytes; required)")
-	fl.StringVar(&opts.out, "out", "", "path of the 32-byte Ed25519 private seed to write (required; mode 0600)")
-	fl.StringVar(&opts.publicKeyFile, "public-key-file", "", "path of the public key hex to write (required; mode 0644)")
+	fl.StringVar(&opts.out, "out", "", "path of the 32-byte identity master seed to write (required; mode 0600)")
+	fl.StringVar(&opts.publicKeyFile, "public-key-file", "", "path of the identity bundle hex to write (required; mode 0644)")
 	fl.BoolVar(&opts.force, "force", false, "overwrite existing identity files")
 
 	_ = cmd.MarkFlagRequired("id")
@@ -98,13 +100,19 @@ func runIdentityKeygen(opts *identityKeygenOptions, stderr io.Writer) error {
 	if _, err := rand.Read(seed); err != nil {
 		return fmt.Errorf("burrow: generate identity seed: %w", err)
 	}
-	privateKey := ed25519.NewKeyFromSeed(seed)
-	publicKey := privateKey.Public().(ed25519.PublicKey)
-	// Never mint a degenerate identity (identity element / all-zero).
-	if err := auth.ValidatePublicKey(publicKey); err != nil {
+	// The published identity is the v2 bundle, derived from the master seed
+	// exactly as the v4 exchange derives it: the .pub hex is the public_key
+	// value of a v2 ring entry, byte for byte.
+	bundle, err := auth.ExportClientBundle(seed)
+	if err != nil {
+		return err
+	}
+	// Never mint a degenerate identity (identity element / all-zero): the
+	// Ed25519 component is what version-3 admission verifies against.
+	if err := auth.ValidatePublicKey(bundle[auth.IdentityBundleSize-ed25519.PublicKeySize:]); err != nil {
 		return fmt.Errorf("burrow: generated identity key: %w", err)
 	}
-	fingerprint := auth.IdentityFingerprint(publicKey)
+	fingerprint := auth.IdentityFingerprint(bundle)
 
 	// The writes are atomic and mode-safe: the seed lands at 0600 with no
 	// write-then-chmod window, and an existing target is replaced only under
@@ -122,7 +130,7 @@ func runIdentityKeygen(opts *identityKeygenOptions, stderr io.Writer) error {
 		return fmt.Errorf("burrow: write private seed: %w", err)
 	}
 
-	publicHex := []byte(hex.EncodeToString(publicKey))
+	publicHex := []byte(hex.EncodeToString(bundle))
 	if err := secretfile.Write(opts.publicKeyFile, publicHex, 0o644, opts.force); err != nil {
 		return staged.restore(fmt.Errorf("burrow: write public key: %w", err))
 	}
@@ -155,17 +163,21 @@ func identityOverwriteGuard(privatePath, publicPath string) error {
 	return nil
 }
 
-// existingIdentityFingerprint derives the SHA-384 fingerprint of the Ed25519
-// identity whose 32-byte seed sits at path. It returns ok=false when the file
-// is not a readable 32-byte seed, so a guard refusal falls back to naming the
-// path alone rather than reporting a bogus fingerprint.
+// existingIdentityFingerprint derives the SHA-384 fingerprint of the identity
+// whose 32-byte master seed sits at path: the fingerprint of the published v2
+// bundle, the same value identity-keygen prints. It returns ok=false when the
+// file is not a readable 32-byte seed, so a guard refusal falls back to naming
+// the path alone rather than reporting a bogus fingerprint.
 func existingIdentityFingerprint(path string) (string, bool) {
 	seed, err := os.ReadFile(path)
 	if err != nil || len(seed) != ed25519.SeedSize {
 		return "", false
 	}
-	pub := ed25519.NewKeyFromSeed(seed).Public().(ed25519.PublicKey)
-	return auth.IdentityFingerprint(pub), true
+	bundle, err := auth.ExportClientBundle(seed)
+	if err != nil {
+		return "", false
+	}
+	return auth.IdentityFingerprint(bundle), true
 }
 
 // validate checks the flags before any file is written.

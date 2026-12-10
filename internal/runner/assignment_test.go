@@ -1,7 +1,9 @@
 package runner
 
 import (
+	"bytes"
 	"crypto/ed25519"
+	"crypto/mldsa"
 	"errors"
 	"net/netip"
 	"strings"
@@ -30,6 +32,22 @@ func testKey(t *testing.T, seed byte) ed25519.PublicKey {
 	var s [ed25519.SeedSize]byte
 	s[0] = seed
 	return ed25519.NewKeyFromSeed(s[:]).Public().(ed25519.PublicKey)
+}
+
+// testBundleOf wraps an Ed25519 public key in a valid v2 identity bundle: a
+// deterministic ML-DSA-87 public key followed by the given Ed25519 key, the
+// layout the admission paths split on.
+func testBundleOf(t *testing.T, edPub ed25519.PublicKey) []byte {
+	t.Helper()
+	mlPriv, err := mldsa.NewPrivateKey(mldsa.MLDSA87(), bytes.Repeat([]byte{0x5A}, 32))
+	if err != nil {
+		t.Fatalf("derive ML-DSA test key: %v", err)
+	}
+	mlPub := mlPriv.Public().(*mldsa.PublicKey).Bytes()
+	bundle := make([]byte, 0, auth.IdentityBundleSize)
+	bundle = append(bundle, mlPub...)
+	bundle = append(bundle, edPub...)
+	return bundle
 }
 
 // TestDeviceMTULimits pins the accepted band and both floors. Each refusal
@@ -139,8 +157,8 @@ func TestCheckAssignmentsSweep(t *testing.T) {
 	pub := testKey(t, 1)
 	other := testKey(t, 2)
 	ring := ringOf(t, []auth.Entry{
-		{ID: "alice", PublicKey: pub, TunIP: netip.MustParseAddr("10.77.0.2")},
-		{ID: "bob", PublicKey: other, TunIP: netip.MustParseAddr("10.77.0.3"), Tun6IP: netip.MustParseAddr("fd00:b0::2")},
+		{ID: "alice", Alg: auth.RingV2Algorithm, PublicKey: testBundleOf(t, pub), TunIP: netip.MustParseAddr("10.77.0.2")},
+		{ID: "bob", Alg: auth.RingV2Algorithm, PublicKey: testBundleOf(t, other), TunIP: netip.MustParseAddr("10.77.0.3"), Tun6IP: netip.MustParseAddr("fd00:b0::2")},
 	})
 	dev4 := netip.MustParseAddr("10.77.0.1")
 	dev6 := netip.MustParseAddr("fd00:b0::1")
@@ -155,8 +173,8 @@ func TestCheckAssignmentsSweep(t *testing.T) {
 	}
 	// A collision anywhere in the ring is refused, and says which client.
 	clash := ringOf(t, []auth.Entry{
-		{ID: "alice", PublicKey: pub, TunIP: netip.MustParseAddr("10.77.0.2")},
-		{ID: "mallory", PublicKey: other, TunIP: netip.MustParseAddr("10.77.0.1")},
+		{ID: "alice", Alg: auth.RingV2Algorithm, PublicKey: testBundleOf(t, pub), TunIP: netip.MustParseAddr("10.77.0.2")},
+		{ID: "mallory", Alg: auth.RingV2Algorithm, PublicKey: testBundleOf(t, other), TunIP: netip.MustParseAddr("10.77.0.1")},
 	})
 	err := CheckAssignments(clash, 1420, false, dev4, dev6)
 	if err == nil {
@@ -172,7 +190,7 @@ func TestCheckAssignmentsSweep(t *testing.T) {
 // values a reload has no other way to be checked against.
 func TestRunnerCheckAssignmentsUsesDeviceState(t *testing.T) {
 	pub := testKey(t, 3)
-	ring := ringOf(t, []auth.Entry{{ID: "alice", PublicKey: pub, TunIP: netip.MustParseAddr("10.77.0.1")}})
+	ring := ringOf(t, []auth.Entry{{ID: "alice", Alg: auth.RingV2Algorithm, PublicKey: testBundleOf(t, pub), TunIP: netip.MustParseAddr("10.77.0.1")}})
 	r := &DaemonRunner{
 		Mtu:         1420,
 		DeviceAddr:  netip.MustParseAddr("10.77.0.1"),

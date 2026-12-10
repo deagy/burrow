@@ -3,17 +3,44 @@ package auth
 import (
 	"bytes"
 	"crypto/ed25519"
+	"crypto/mldsa"
 	"encoding/hex"
 	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 )
 
-// keyRingPubHex returns a deterministic public key hex string for fixtures.
+// testMLDSAPub is the process-wide fixed ML-DSA-87 public half used by ring
+// fixtures: every fixture bundle shares it, so key generation runs once per
+// test binary.
+var testMLDSAPub = sync.OnceValue(func() []byte {
+	priv, err := mldsa.NewPrivateKey(mldsa.MLDSA87(), bytes.Repeat([]byte{0x5A}, 32))
+	if err != nil {
+		panic(err)
+	}
+	return priv.Public().(*mldsa.PublicKey).Bytes()
+})
+
+// testBundleOf wraps an Ed25519 public key in a valid v2 identity bundle:
+// the shared ML-DSA-87 public half followed by the given Ed25519 key. Ring
+// fixtures use it so v3 admission (which verifies against the Ed25519
+// component) and v4 intake (which validates both halves) both accept.
+func testBundleOf(edPub ed25519.PublicKey) []byte {
+	return append(append([]byte(nil), testMLDSAPub()...), edPub...)
+}
+
+// testBundleFromSeed builds a valid v2 identity bundle whose Ed25519
+// component is the key for seed.
+func testBundleFromSeed(seed []byte) []byte {
+	return testBundleOf(publicFromSeed(seed))
+}
+
+// keyRingPubHex returns a deterministic identity bundle hex string for fixtures.
 func keyRingPubHex(b byte) string {
-	return hex.EncodeToString(publicFromSeed(bytes.Repeat([]byte{b}, ed25519.SeedSize)))
+	return hex.EncodeToString(testBundleFromSeed(bytes.Repeat([]byte{b}, ed25519.SeedSize)))
 }
 
 // TestKeyRingTun6Parse pins parse strictness: parseTun6IP accepts global
@@ -140,7 +167,7 @@ func TestKeyRingTunIPParse(t *testing.T) {
 	// wrapper intact: whatever path loads a ring refuses it whole.
 	dir := t.TempDir()
 	path := filepath.Join(dir, "clients.json")
-	body := `{"clients":[{"id":"alice","public_key":"` + keyRingPubHex(0xAA) + `","tun_ip":"127.0.0.1"}]}`
+	body := `{"clients":[{"id":"alice","alg":"ml-dsa-87+ed25519","public_key":"` + keyRingPubHex(0xAA) + `","tun_ip":"127.0.0.1"}]}`
 	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
 		t.Fatalf("write ring: %v", err)
 	}
@@ -169,10 +196,10 @@ func TestKeyRingTun6(t *testing.T) {
 
 	// Both fields set, plus a v6-only entry and a v4-only entry.
 	bothPath := write("both.json", `{"clients":[
-		{"id":"alice","public_key":"`+pubHex+`","tun_ip":"10.77.0.2","tun6_ip":"fd00::2"},
-		{"id":"bob","public_key":"`+pubHex+`","tun6_ip":"2001:db8::1"},
-		{"id":"carol","public_key":"`+pubHex+`","tun_ip":"10.77.0.3"},
-		{"id":"dave","public_key":"`+pubHex+`"}
+		{"id":"alice","alg":"ml-dsa-87+ed25519","public_key":"`+pubHex+`","tun_ip":"10.77.0.2","tun6_ip":"fd00::2"},
+		{"id":"bob","alg":"ml-dsa-87+ed25519","public_key":"`+pubHex+`","tun6_ip":"2001:db8::1"},
+		{"id":"carol","alg":"ml-dsa-87+ed25519","public_key":"`+pubHex+`","tun_ip":"10.77.0.3"},
+		{"id":"dave","alg":"ml-dsa-87+ed25519","public_key":"`+pubHex+`"}
 	]}`)
 	ring, err := LoadKeyRing(bothPath)
 	if err != nil {
@@ -206,8 +233,8 @@ func TestKeyRingTun6(t *testing.T) {
 
 	// Uniqueness: duplicate v6 across two IDs fails, naming both.
 	dup := []Entry{
-		{ID: "alice", PublicKey: publicFromSeed(bytes.Repeat([]byte{0xAB}, ed25519.SeedSize)), Tun6IP: netip.MustParseAddr("fd00::2")},
-		{ID: "bob", PublicKey: publicFromSeed(bytes.Repeat([]byte{0xAC}, ed25519.SeedSize)), Tun6IP: netip.MustParseAddr("fd00::2")},
+		{ID: "alice", Alg: ringV2Suite, PublicKey: testBundleFromSeed(bytes.Repeat([]byte{0xAB}, ed25519.SeedSize)), Tun6IP: netip.MustParseAddr("fd00::2")},
+		{ID: "bob", Alg: ringV2Suite, PublicKey: testBundleFromSeed(bytes.Repeat([]byte{0xAC}, ed25519.SeedSize)), Tun6IP: netip.MustParseAddr("fd00::2")},
 	}
 	if _, err := NewKeyRing(dup); err == nil {
 		t.Fatal("NewKeyRing must reject duplicate tun6_ip")
@@ -215,20 +242,20 @@ func TestKeyRingTun6(t *testing.T) {
 		t.Errorf("NewKeyRing duplicate tun6_ip error = %q, want %q", err, want)
 	}
 	dupPath := write("dup6.json", `{"clients":[
-		{"id":"alice","public_key":"`+pubHex+`","tun6_ip":"fd00::2"},
-		{"id":"bob","public_key":"`+pubHex+`","tun6_ip":"fd00::2"}
+		{"id":"alice","alg":"ml-dsa-87+ed25519","public_key":"`+pubHex+`","tun6_ip":"fd00::2"},
+		{"id":"bob","alg":"ml-dsa-87+ed25519","public_key":"`+pubHex+`","tun6_ip":"fd00::2"}
 	]}`)
 	if _, err := LoadKeyRing(dupPath); err == nil {
 		t.Error("LoadKeyRing must reject duplicate tun6_ip")
-	} else if want := `auth: duplicate key ring tun6_ip fd00::2 ("alice" and "bob")`; err.Error() != want {
+	} else if want := `auth: v2 duplicate key ring tun6_ip fd00::2 ("alice" and "bob")`; err.Error() != want {
 		t.Errorf("LoadKeyRing duplicate tun6_ip error = %q, want %q", err, want)
 	}
 
 	// Separate maps: an IPv4 and an IPv6 that share a suffix never collide, in
 	// either direction.
 	crossPath := write("cross.json", `{"clients":[
-		{"id":"alice","public_key":"`+pubHex+`","tun_ip":"10.0.0.2","tun6_ip":"fd00::3"},
-		{"id":"bob","public_key":"`+pubHex+`","tun_ip":"10.0.0.3","tun6_ip":"fd00::2"}
+		{"id":"alice","alg":"ml-dsa-87+ed25519","public_key":"`+pubHex+`","tun_ip":"10.0.0.2","tun6_ip":"fd00::3"},
+		{"id":"bob","alg":"ml-dsa-87+ed25519","public_key":"`+pubHex+`","tun_ip":"10.0.0.3","tun6_ip":"fd00::2"}
 	]}`)
 	ring, err = LoadKeyRing(crossPath)
 	if err != nil {
@@ -241,25 +268,25 @@ func TestKeyRingTun6(t *testing.T) {
 		t.Errorf("Tun6IP(bob) = %v/%v, want fd00::2/true", ip, ok)
 	}
 
-	// Rejected tun6_ip values surface through the existing LoadKeyRing error
-	// format: auth: key ring %q: %w.
+	// Rejected tun6_ip values surface through the load path's error format:
+	// auth: v2 key ring %q: %w.
 	badCases := []struct {
 		name string
 		body string
 		want string
 	}{
-		{"loopback", `{"clients":[{"id":"alice","public_key":"` + pubHex + `","tun6_ip":"::1"}]}`,
-			`auth: key ring "alice": tun6_ip "::1" is a loopback address`},
-		{"link_local", `{"clients":[{"id":"alice","public_key":"` + pubHex + `","tun6_ip":"fe80::1"}]}`,
-			`auth: key ring "alice": tun6_ip "fe80::1" is a link-local address`},
-		{"mapped", `{"clients":[{"id":"alice","public_key":"` + pubHex + `","tun6_ip":"::ffff:10.0.0.1"}]}`,
-			`auth: key ring "alice": tun6_ip "::ffff:10.0.0.1" is not an IPv6 address`},
-		{"non_canonical", `{"clients":[{"id":"alice","public_key":"` + pubHex + `","tun6_ip":"FD00::1"}]}`,
-			`auth: key ring "alice": tun6_ip "FD00::1" is not in canonical form`},
-		{"cidr_form", `{"clients":[{"id":"alice","public_key":"` + pubHex + `","tun6_ip":"2001:db8::1/64"}]}`,
-			`auth: key ring "alice": tun6_ip "2001:db8::1/64" is not a valid address`},
-		{"ipv4_in_tun6", `{"clients":[{"id":"alice","public_key":"` + pubHex + `","tun6_ip":"10.0.0.2"}]}`,
-			`auth: key ring "alice": tun6_ip "10.0.0.2" is not an IPv6 address`},
+		{"loopback", `{"clients":[{"id":"alice","alg":"ml-dsa-87+ed25519","public_key":"` + pubHex + `","tun6_ip":"::1"}]}`,
+			`auth: v2 key ring "alice": tun6_ip "::1" is a loopback address`},
+		{"link_local", `{"clients":[{"id":"alice","alg":"ml-dsa-87+ed25519","public_key":"` + pubHex + `","tun6_ip":"fe80::1"}]}`,
+			`auth: v2 key ring "alice": tun6_ip "fe80::1" is a link-local address`},
+		{"mapped", `{"clients":[{"id":"alice","alg":"ml-dsa-87+ed25519","public_key":"` + pubHex + `","tun6_ip":"::ffff:10.0.0.1"}]}`,
+			`auth: v2 key ring "alice": tun6_ip "::ffff:10.0.0.1" is not an IPv6 address`},
+		{"non_canonical", `{"clients":[{"id":"alice","alg":"ml-dsa-87+ed25519","public_key":"` + pubHex + `","tun6_ip":"FD00::1"}]}`,
+			`auth: v2 key ring "alice": tun6_ip "FD00::1" is not in canonical form`},
+		{"cidr_form", `{"clients":[{"id":"alice","alg":"ml-dsa-87+ed25519","public_key":"` + pubHex + `","tun6_ip":"2001:db8::1/64"}]}`,
+			`auth: v2 key ring "alice": tun6_ip "2001:db8::1/64" is not a valid address`},
+		{"ipv4_in_tun6", `{"clients":[{"id":"alice","alg":"ml-dsa-87+ed25519","public_key":"` + pubHex + `","tun6_ip":"10.0.0.2"}]}`,
+			`auth: v2 key ring "alice": tun6_ip "10.0.0.2" is not an IPv6 address`},
 	}
 	for _, c := range badCases {
 		p := write(c.name+".json", c.body)
@@ -274,10 +301,10 @@ func TestKeyRingTun6(t *testing.T) {
 	}
 
 	// A rejected tun6_ip must not change how a rejected tun_ip reports.
-	v4Path := write("v4-bad.json", `{"clients":[{"id":"alice","public_key":"`+pubHex+`","tun_ip":"2001:db8::1"}]}`)
+	v4Path := write("v4-bad.json", `{"clients":[{"id":"alice","alg":"ml-dsa-87+ed25519","public_key":"`+pubHex+`","tun_ip":"2001:db8::1"}]}`)
 	if _, err := LoadKeyRing(v4Path); err == nil {
 		t.Error("LoadKeyRing must still reject a non-IPv4 tun_ip")
-	} else if want := `auth: key ring "alice": tun_ip "2001:db8::1" is not an IPv4 address`; !strings.Contains(err.Error(), want) {
+	} else if want := `auth: v2 key ring "alice": tun_ip "2001:db8::1" is not an IPv4 address`; !strings.Contains(err.Error(), want) {
 		t.Errorf("tun_ip error = %q, want it to contain %q", err, want)
 	}
 }
@@ -311,21 +338,23 @@ func TestKeyRingShapeEvidenceSeparateFromStructure(t *testing.T) {
 	}
 }
 
-// TestParseKeyRingStructuralErrorsBeforeVersionGate pins that a v2 document's
-// own structural defects are diagnosed before the version gate speaks: the
-// defect text surfaces instead of the version refusal, and incomplete input is
-// distinguished from invalid syntax.
+// TestParseKeyRingStructuralErrorsBeforeVersionGate pins that a document's own
+// structural defects are diagnosed before any schema verdict speaks: the defect
+// text surfaces instead of the v1 refusal or a decode error, and incomplete
+// input is distinguished from invalid syntax.
 func TestParseKeyRingStructuralErrorsBeforeVersionGate(t *testing.T) {
 	v2Entry := `{"id":"laptop","alg":"ml-dsa-87+ed25519","public_key":"` + strings.Repeat("ab", bundleSize) + `"}`
-	versionRefusal := "auth: parse key ring: v2 ring schema document; this build admits v1 rings only"
+	v1Refusal := "v1 ring — expected alg"
 	cases := []struct {
 		name string
 		doc  string
 		want string
 	}{
-		{"repeated clients key", `{"clients":[` + v2Entry + `],"clients":[]}`, `auth: parse key ring: duplicate key "clients"`},
-		{"trailing bytes", `{"clients":[` + v2Entry + `]}x`, `auth: parse key ring: invalid character 'x' after top-level value`},
-		{"incomplete document", `{"clients":[{"id":"l","alg":"ml-dsa-87+ed25519","public_key":"ab`, `auth: parse key ring: ring document is incomplete: unexpected EOF`},
+		{"repeated clients key", `{"clients":[` + v2Entry + `],"clients":[]}`, `auth: parse key ring v2: duplicate key "clients"`},
+		{"trailing bytes", `{"clients":[` + v2Entry + `]}x`, `auth: parse key ring v2: invalid character 'x' after top-level value`},
+		{"incomplete document", `{"clients":[{"id":"l","alg":"ml-dsa-87+ed25519","public_key":"ab`, `auth: parse key ring v2: unexpected EOF`},
+		{"v1 document repeated clients key", `{"clients":[{"id":"a","public_key":"ab"}],"clients":[]}`, `auth: parse key ring: duplicate key "clients"`},
+		{"v1 document unknown key", `{"clients":[{"id":"a","bogus":1,"public_key":"ab"}]}`, `auth: parse key ring: unknown key "bogus"`},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -338,14 +367,14 @@ func TestParseKeyRingStructuralErrorsBeforeVersionGate(t *testing.T) {
 			}
 		})
 	}
-	t.Run("syntax error is not masked by the version refusal", func(t *testing.T) {
-		doc := `{"clients":[` + v2Entry + `],}`
+	t.Run("syntax error is not masked by the v1 refusal", func(t *testing.T) {
+		doc := `{"clients":[{"id":"a","public_key":"ab"}],}`
 		_, err := ParseKeyRing([]byte(doc))
 		if err == nil {
 			t.Fatalf("ParseKeyRing(%s) = nil, want error", doc)
 		}
-		if err.Error() == versionRefusal {
-			t.Errorf("ParseKeyRing(%s) error = version refusal, want the syntax defect", doc)
+		if strings.Contains(err.Error(), v1Refusal) {
+			t.Errorf("ParseKeyRing(%s) error = %q, want the syntax defect, not the version refusal", doc, err)
 		}
 		if !strings.Contains(err.Error(), "invalid character") {
 			t.Errorf("ParseKeyRing(%s) error = %q, want it to name the syntax defect", doc, err.Error())
@@ -361,7 +390,7 @@ func TestKeyRingRefusesInvalidUTF8BeforeDecode(t *testing.T) {
 	pubHex := keyRingPubHex(0xAA)
 	bundleHex := strings.Repeat("ab", bundleSize)
 	badID := append([]byte(`{"clients":[{"id":"`), 0xff, 0xfe)
-	badID = append(badID, []byte(`","public_key":"`+pubHex+`"}]}`)...)
+	badID = append(badID, []byte(`","alg":"ml-dsa-87+ed25519","public_key":"`+pubHex+`"}]}`)...)
 	if _, err := ParseKeyRing(badID); err == nil || !strings.Contains(err.Error(), "invalid UTF-8") {
 		t.Errorf("ParseKeyRing on invalid UTF-8 id: err = %v, want the invalid UTF-8 refusal", err)
 	}
@@ -377,7 +406,7 @@ func TestKeyRingRefusesInvalidUTF8BeforeDecode(t *testing.T) {
 	if _, err := ParseKeyRingV2(v2BadID); err == nil || !strings.Contains(err.Error(), "invalid UTF-8") {
 		t.Errorf("ParseKeyRingV2 on invalid UTF-8 id: err = %v, want the invalid UTF-8 refusal", err)
 	}
-	control := `{"clients":[{"id":"alice","public_key":"` + pubHex + `"}]}`
+	control := `{"clients":[{"id":"alice","alg":"ml-dsa-87+ed25519","public_key":"` + pubHex + `"}]}`
 	if _, err := ParseKeyRing([]byte(control)); err != nil {
 		t.Errorf("ParseKeyRing on valid id: unexpected error %v", err)
 	}

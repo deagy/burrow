@@ -5,6 +5,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
@@ -15,6 +16,7 @@ import (
 	"github.com/deagy/burrow/internal/daemon"
 	"github.com/deagy/burrow/internal/iface"
 	"github.com/deagy/burrow/internal/runner"
+	"github.com/deagy/burrow/internal/testutil"
 	"github.com/deagy/burrow/pkg/auth"
 	"github.com/deagy/burrow/pkg/tunnel"
 	"io"
@@ -885,8 +887,10 @@ func TestKeyRingReloadFailureMatrix(t *testing.T) {
 	})
 
 	t.Run("duplicate tun_ip", func(t *testing.T) {
-		bad := []byte(`{"clients":[{"id":"alice","public_key":"` + alice.pubHex +
-			`","tun_ip":"10.77.0.2"},{"id":"bob","public_key":"` + bob.pubHex +
+		bad := []byte(`{"clients":[{"id":"alice","alg":"` + auth.RingV2Algorithm + `","public_key":"` +
+			testutil.BundleHex(t, testutil.Identity{PubHex: alice.pubHex}) +
+			`","tun_ip":"10.77.0.2"},{"id":"bob","alg":"` + auth.RingV2Algorithm + `","public_key":"` +
+			testutil.BundleHex(t, testutil.Identity{PubHex: bob.pubHex}) +
 			`","tun_ip":"10.77.0.2"}]}`)
 		if err := os.WriteFile(clients, bad, 0o600); err != nil {
 			t.Fatal(err)
@@ -1377,41 +1381,47 @@ func TestSIGHUPRegistrationSites(t *testing.T) {
 //     ring whose entries lack tun_ip is refused on reload and the previously
 //     accepted ring keeps serving.
 
-// TestStrictRingParse pins the strict key grammar of ParseKeyRing.
+// TestStrictRingParse pins the strict key grammar of ParseKeyRing over the v2
+// schema (contract §2), the only format this build loads.
 // Before the strict parser, json.Unmarshal's leniency accepted every refusal below and let
 // the last duplicate silently win, so the "extra" attacker key authenticated
 // while the listed one was the one a reviewer saw.
 func TestStrictRingParse(t *testing.T) {
-	ok1 := `{"clients":[{"id":"alice","public_key":"` + strings.Repeat("aa", 32) + `"}]}`
+	// Valid identity bundles in hex: a real ML-DSA-87 public half and a fixed
+	// Ed25519 half, so every accepting case passes full entry validation.
+	key := testutil.BundleHex(t, testutil.Identity{PubHex: strings.Repeat("aa", ed25519.SeedSize)})
+	key2 := testutil.BundleHex(t, testutil.Identity{PubHex: strings.Repeat("bb", ed25519.SeedSize)})
+	alg := `,"alg":"` + auth.RingV2Algorithm + `"`
+	ok1 := `{"clients":[{"id":"alice"` + alg + `,"public_key":"` + key + `"}]}`
 	cases := []struct {
 		name    string
 		doc     string
 		wantErr string // substring; empty means the document must parse
 		ids     int
 	}{
-		{"minimal valid", `{"clients":[{"id":"alice","public_key":"` + strings.Repeat("aa", 32) + `"}]}`, "", 1},
+		{"minimal valid", ok1, "", 1},
 		{"empty clients", `{"clients":[]}`, "", 0},
 		{"omitted clients", `{}`, "", 0},
-		{"optional fields", `{"clients":[{"id":"alice","public_key":"` + strings.Repeat("aa", 32) +
+		{"optional fields", `{"clients":[{"id":"alice"` + alg + `,"public_key":"` + key +
 			`","tun_ip":"10.77.0.2","tun6_ip":"fc00::2"}]}`, "", 1},
-		{"duplicate top-level key", `{"clients":[],"clients":[{"id":"alice","public_key":"` + strings.Repeat("aa", 32) + `"}]}`,
+		{"duplicate top-level key", `{"clients":[],"clients":[{"id":"alice"` + alg + `,"public_key":"` + key + `"}]}`,
 			`duplicate key "clients"`, 0},
-		{"duplicate client key", `{"clients":[{"id":"alice","public_key":"` + strings.Repeat("aa", 32) + `","public_key":"` + strings.Repeat("bb", 32) + `"}]}`,
+		{"duplicate client key", `{"clients":[{"id":"alice"` + alg + `,"public_key":"` + key + `","public_key":"` + key2 + `"}]}`,
 			`duplicate key "public_key"`, 0},
-		{"duplicate id key", `{"clients":[{"id":"alice","id":"bob","public_key":"` + strings.Repeat("aa", 32) + `"}]}`,
+		{"duplicate id key", `{"clients":[{"id":"alice","id":"bob"` + alg + `,"public_key":"` + key + `"}]}`,
 			`duplicate key "id"`, 0},
-		{"case variant Public_Key", `{"clients":[{"id":"alice","Public_Key":"` + strings.Repeat("aa", 32) + `"}]}`,
+		{"case variant Public_Key", `{"clients":[{"id":"alice","Public_Key":"` + key + alg + `"}]}`,
 			`key "Public_Key" differs in case`, 0},
-		{"case variant ID", `{"clients":[{"ID":"alice","public_key":"` + strings.Repeat("aa", 32) + `"}]}`,
+		{"case variant ID", `{"clients":[{"ID":"alice"` + alg + `,"public_key":"` + key + `"}]}`,
 			`key "ID" differs in case`, 0},
-		{"case variant Clients", `{"Clients":[{"id":"alice","public_key":"` + strings.Repeat("aa", 32) + `"}]}`,
+		{"case variant Clients", `{"Clients":[{"id":"alice"` + alg + `,"public_key":"` + key + `"}]}`,
 			`key "Clients" differs in case`, 0},
-		{"case variant tun_ip", `{"clients":[{"id":"alice","public_key":"` + strings.Repeat("aa", 32) + `","Tun_IP":"10.77.0.2"}]}`,
+		{"case variant tun_ip", `{"clients":[{"id":"alice"` + alg + `,"public_key":"` + key + `","Tun_IP":"10.77.0.2"}]}`,
 			`key "Tun_IP" differs in case`, 0},
 		{"unknown top-level key", `{"clients":[],"admin":true}`, `unknown key "admin"`, 0},
-		{"unknown client key", `{"clients":[{"id":"alice","public_key":"` + strings.Repeat("aa", 32) + `","role":"admin"}]}`,
+		{"unknown client key", `{"clients":[{"id":"alice"` + alg + `,"public_key":"` + key + `","role":"admin"}]}`,
 			`unknown key "role"`, 0},
-		{"unknown and case variant both refused", `{"clients":[{"id":"alice","public_key":"` + strings.Repeat("aa", 32) + `","tun-ip":"x"}]}`,
+		{"unknown and case variant both refused", `{"clients":[{"id":"alice"` + alg + `,"public_key":"` + key + `","tun-ip":"x"}]}`,
 			`unknown key "tun-ip"`, 0},
 		{"trailing garbage", ok1 + ` x`, `after top-level value`, 0},
 		{"two top-level values", ok1 + ok1, `after top-level value`, 0},

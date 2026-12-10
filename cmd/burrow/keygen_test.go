@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"crypto/hkdf"
 	"crypto/sha512"
 	"encoding/hex"
 	"github.com/deagy/burrow/internal/runner"
+	"github.com/deagy/burrow/internal/testutil"
 	"github.com/deagy/burrow/pkg/auth"
 	"github.com/deagy/burrow/pkg/seedlayer"
 	"math/big"
@@ -228,11 +230,16 @@ func TestIdentityKeygenForceGuard(t *testing.T) {
 	assertMode(t, publicPath, 0o644)
 
 	// The fingerprint the existing identity prints, derived from its on-disk
-	// seed: the guard's refusal must name this value.
-	wantFP := sum384Hex(ed25519.NewKeyFromSeed(firstSeed).Public().(ed25519.PublicKey))
+	// master seed: the guard's refusal must name this value — the SHA-384 of
+	// the published v2 identity bundle.
+	bundle, err := auth.ExportClientBundle(firstSeed)
+	if err != nil {
+		t.Fatalf("derive identity bundle: %v", err)
+	}
+	wantFP := sum384Hex(bundle)
 
 	// A rerun without --force is refused and changes nothing.
-	err := runContext(context.Background(), []string{
+	err = runContext(context.Background(), []string{
 		"identity-keygen", "--id", "alice", "--out", seedPath, "--public-key-file", publicPath,
 	}, strings.NewReader(""), &safeBuffer{}, &safeBuffer{})
 	if err == nil {
@@ -271,9 +278,13 @@ func TestIdentityKeygenForceGuard(t *testing.T) {
 		t.Error("identity-keygen --force did not replace the public key")
 	}
 	assertMode(t, publicPath, 0o644)
-	wantHex := hex.EncodeToString(ed25519.NewKeyFromSeed(newSeed).Public().(ed25519.PublicKey))
+	forceBundle, err := auth.ExportClientBundle(newSeed)
+	if err != nil {
+		t.Fatalf("derive identity bundle: %v", err)
+	}
+	wantHex := hex.EncodeToString(forceBundle)
 	if string(newPub) != wantHex {
-		t.Errorf("the rewritten public key = %q, want the hex of the seed's public key %q", newPub, wantHex)
+		t.Errorf("the rewritten public key = %q, want the hex of the identity bundle (%d bytes) %q…", newPub, len(forceBundle), wantHex[:64])
 	}
 }
 
@@ -1340,6 +1351,80 @@ func keysOf(m map[string]string) []string {
 	return out
 }
 
+// TestIdentityKeygenPublishesV2BundleRoundTrip is the end-to-end pin for the
+// published identity: the .pub file is exactly the hex of the v2 bundle derived
+// from the seed the command just wrote (contract §2), and a one-entry ring
+// built around that hex loads through the real loader with both admission halves
+// usable — the Ed25519 component verifies a signature from the seed's derived
+// Ed25519 key (version-3 admission) and the full bundle is what the v4 seam
+// hands out.
+func TestIdentityKeygenPublishesV2BundleRoundTrip(t *testing.T) {
+	dir := t.TempDir()
+	seedPath := filepath.Join(dir, "alice.key")
+	publicPath := filepath.Join(dir, "alice.pub")
+
+	stderr := &safeBuffer{}
+	if err := runContext(context.Background(), []string{
+		"identity-keygen", "--id", "alice", "--out", seedPath, "--public-key-file", publicPath,
+	}, strings.NewReader(""), &safeBuffer{}, stderr); err != nil {
+		t.Fatalf("identity-keygen: %v", err)
+	}
+	masterSeed := readSeedFile(t, seedPath)
+	if len(masterSeed) != ed25519.SeedSize {
+		t.Fatalf("master seed is %d bytes, want %d", len(masterSeed), ed25519.SeedSize)
+	}
+	pubHex := string(readSeedFile(t, publicPath))
+
+	bundle, err := auth.ExportClientBundle(masterSeed)
+	if err != nil {
+		t.Fatalf("derive identity bundle: %v", err)
+	}
+	if want := hex.EncodeToString(bundle); pubHex != want {
+		t.Errorf("published .pub = %q…, want the derived bundle hex %q…", pubHex[:64], want[:64])
+	}
+	if len(pubHex) != 2*auth.IdentityBundleSize {
+		t.Errorf("published .pub is %d hex chars, want %d", len(pubHex), 2*auth.IdentityBundleSize)
+	}
+	if fp := "fingerprint=" + sum384Hex(bundle); !strings.Contains(stderr.String(), fp) {
+		t.Errorf("stderr misses the bundle fingerprint: %q", stderr.String())
+	}
+
+	// The published hex is a loadable v2 ring entry, both halves admitted.
+	ringPath := filepath.Join(dir, "clients.json")
+	doc := `{"clients":[{"id":"alice","alg":"` + auth.RingV2Algorithm + `","public_key":"` + pubHex + `"}]}`
+	if err := os.WriteFile(ringPath, []byte(doc), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ring, err := auth.LoadKeyRing(ringPath)
+	if err != nil {
+		t.Fatalf("LoadKeyRing on the published entry: %v", err)
+	}
+	edHalf, ok := ring.Lookup("alice")
+	if !ok {
+		t.Fatal("published identity vanished from the ring")
+	}
+	if want := bundle[auth.IdentityBundleSize-ed25519.PublicKeySize:]; !bytes.Equal(edHalf, want) {
+		t.Error("the ring's Ed25519 component is not the bundle's Ed25519 half")
+	}
+	// Version-3 admission signature: the derived Ed25519 key signs, the ring's
+	// component verifies. The derivation mirrors contract §2's identity split
+	// (the same label and hash the auth package uses); the split constants are
+	// unexported, so the test reproduces them rather than widening the surface.
+	edSeed, err := hkdf.Key(sha512.New384, masterSeed, nil, "burrow:identity:v4:ed25519", ed25519.SeedSize)
+	if err != nil {
+		t.Fatalf("derive Ed25519 identity seed: %v", err)
+	}
+	sig := ed25519.Sign(ed25519.NewKeyFromSeed(edSeed), []byte("v3 transcript"))
+	if !ed25519.Verify(edHalf, []byte("v3 transcript"), sig) {
+		t.Error("the ring's Ed25519 component does not verify the derived key's signature")
+	}
+	v2 := ring.KeyRingV2()
+	full, ok := v2.Bundle("alice")
+	if !ok || !bytes.Equal(full, bundle) {
+		t.Error("the v4 seam does not hand out the full published bundle")
+	}
+}
+
 // TestKeyRingRefusesNonCanonicalSmallOrder is the end-to-end consequence of
 // the fix: a clients.json entry carrying the identity point in a form the
 // old exact-match list missed (01…80, or unreduced p+1) — and an order-8
@@ -1361,7 +1446,8 @@ func TestKeyRingRefusesNonCanonicalSmallOrder(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			path := filepath.Join(dir, "clients-"+tc.name+".json")
-			body := `{"clients":[{"id":"alice","public_key":"` + tc.hexKey + `","tun_ip":"10.77.0.2"}]}`
+			body := `{"clients":[{"id":"alice","alg":"` + auth.RingV2Algorithm + `","public_key":"` +
+				testutil.BundleHex(t, testutil.Identity{PubHex: tc.hexKey}) + `","tun_ip":"10.77.0.2"}]}`
 			if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
 				t.Fatal(err)
 			}
@@ -1379,8 +1465,9 @@ func TestKeyRingRefusesNonCanonicalSmallOrder(t *testing.T) {
 	}
 	// A healthy ring still parses.
 	path := filepath.Join(dir, "clients-ok.json")
-	body := `{"clients":[{"id":"alice","public_key":"` + hex.EncodeToString(
-		ed25519.NewKeyFromSeed(bytes.Repeat([]byte{0x77}, ed25519.SeedSize)).Public().(ed25519.PublicKey)) + `","tun_ip":"10.77.0.2"}]}`
+	body := `{"clients":[{"id":"alice","alg":"` + auth.RingV2Algorithm + `","public_key":"` +
+		testutil.BundleHex(t, testutil.Identity{PubHex: hex.EncodeToString(
+			ed25519.NewKeyFromSeed(bytes.Repeat([]byte{0x77}, ed25519.SeedSize)).Public().(ed25519.PublicKey))}) + `","tun_ip":"10.77.0.2"}]}`
 	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
 		t.Fatal(err)
 	}

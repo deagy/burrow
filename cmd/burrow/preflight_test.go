@@ -1,11 +1,11 @@
 package main
 
-// preflight_test.go is the `burrow preflight` surface: the accepted v1 and v2
-// arms, the malformed refusal, the oversize refusal pinned verbatim (byte
-// count and cap, exactly one command prefix), the ceiling-minus-one arm, the
-// missing-file refusal, the read-only guarantee, and the dispatch gate that
-// refuses the root tunnel flags. Every fixture is deterministic: fixed key
-// seeds, fixed lengths, no wall-clock dependency.
+// preflight_test.go is the `burrow preflight` surface: the refused v1 arm,
+// the accepted v2 arm, the malformed refusal, the oversize refusal pinned
+// verbatim (byte count and cap, exactly one command prefix), the
+// ceiling-minus-one arm, the missing-file refusal, the read-only guarantee,
+// and the dispatch gate that refuses the root tunnel flags. Every fixture is
+// deterministic: fixed key seeds, fixed lengths, no wall-clock dependency.
 import (
 	"bytes"
 	"crypto/ed25519"
@@ -33,7 +33,8 @@ func preflightWriteRing(t *testing.T, dir, name, doc string) string {
 }
 
 // preflightV1RingDoc is the deterministic v1 fixture: two clients whose
-// public keys come from fixed 32-byte seeds.
+// public keys come from fixed 32-byte seeds. The load path refuses it at
+// parse, naming the first client.
 func preflightV1RingDoc() string {
 	alice := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{0x11}, ed25519.SeedSize)).Public().(ed25519.PublicKey)
 	bob := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{0x22}, ed25519.SeedSize)).Public().(ed25519.PublicKey)
@@ -50,46 +51,76 @@ func preflightV2RingDoc(t *testing.T) string {
 	if err != nil {
 		t.Fatalf("derive fixture bundle: %v", err)
 	}
-	if len(bundle) != 2624 {
-		t.Fatalf("fixture bundle %d bytes, want 2624", len(bundle))
+	if len(bundle) != auth.IdentityBundleSize {
+		t.Fatalf("fixture bundle %d bytes, want %d", len(bundle), auth.IdentityBundleSize)
 	}
-	return `{"clients":[{"id":"laptop","alg":"ml-dsa-87+ed25519","public_key":"` +
+	return `{"clients":[{"id":"laptop","alg":"` + auth.RingV2Algorithm + `","public_key":"` +
 		hex.EncodeToString(bundle) + `"}]}`
 }
 
-// TestPreflightAcceptsV1Ring pins the accepted v1 output exactly: the byte
-// count the bounded read saw, the shape, and the parser's verdict on the
-// bytes just read (entry count and sorted client ids). Mutation: drop the
-// parse call or change the report wording and this goes red.
-func TestPreflightAcceptsV1Ring(t *testing.T) {
+// TestPreflightRefusesV1Ring pins the refused v1 arm exactly: the shape line
+// is reported, then the load path's refusal is returned — it names the client,
+// the expected algorithm, and the expected bundle size — with exactly one
+// command prefix and a nonzero exit. An empty v1 document (no entry to name)
+// loads as an empty ring and reports so. Mutation: accept a classified v1
+// document, drop the refusal, or reword it and this goes red.
+func TestPreflightRefusesV1Ring(t *testing.T) {
 	dir := t.TempDir()
 	doc := preflightV1RingDoc()
 	path := preflightWriteRing(t, dir, "clients.json", doc)
 
 	var stdout, stderr bytes.Buffer
 	err := run([]string{"preflight", path}, strings.NewReader(""), &stdout, &stderr)
-	if err != nil {
-		t.Fatalf("preflight on a valid v1 ring: %v", err)
+	if err == nil {
+		t.Fatal("preflight on a v1 ring: want refusal, got nil")
 	}
-	if exitCode(err) != 0 {
-		t.Errorf("exitCode = %d, want 0", exitCode(err))
+	if exitCode(err) != 1 {
+		t.Errorf("exitCode = %d, want 1", exitCode(err))
 	}
-	want := fmt.Sprintf("burrow preflight: %s: %d bytes read, shape v1\n"+
-		"burrow preflight: %s: v1 ring parses: 2 clients, ids: alice, bob\n",
-		path, len(doc), path)
-	if stdout.String() != want {
-		t.Errorf("stdout =\n%q\nwant\n%q", stdout.String(), want)
+	// The shape line is reported before the refusal; the refusal itself is
+	// the load path's text verbatim, prefixed once.
+	if !strings.Contains(stdout.String(), fmt.Sprintf("burrow preflight: %s: %d bytes read, shape v1", path, len(doc))) {
+		t.Errorf("stdout missing the v1 shape line:\n%q", stdout.String())
+	}
+	// The refusal is derived from the parser itself so the pin cannot drift
+	// from the daemon's wording, and it names the client, the suite, and the
+	// bundle figures.
+	_, parseErr := auth.ParseKeyRing([]byte(doc))
+	if parseErr == nil {
+		t.Fatal("parser accepted the v1 fixture; fixture is wrong")
+	}
+	for _, want := range []string{`client "alice"`, auth.RingV2Algorithm, "2,624-byte bundle", "got 32-byte key"} {
+		if !strings.Contains(parseErr.Error(), want) {
+			t.Errorf("refusal = %v, want it to name %q", parseErr, want)
+		}
+	}
+	want := fmt.Sprintf("burrow: preflight %s: %v", path, parseErr)
+	if err.Error() != want {
+		t.Errorf("error = %q, want %q", err.Error(), want)
+	}
+	if strings.Count(err.Error(), "burrow:") != 1 {
+		t.Errorf("command prefix appears %d times, want exactly 1: %q", strings.Count(err.Error(), "burrow:"), err.Error())
 	}
 	if stderr.Len() != 0 {
 		t.Errorf("stderr = %q, want empty", stderr.String())
 	}
+
+	// The empty v1 document: no entry to name, so it loads as an empty ring.
+	emptyPath := preflightWriteRing(t, dir, "empty.json", `{"clients":[]}`)
+	var emptyStdout bytes.Buffer
+	if err := run([]string{"preflight", emptyPath}, strings.NewReader(""), &emptyStdout, io.Discard); err != nil {
+		t.Fatalf("preflight on an empty v1 document: %v", err)
+	}
+	if !strings.Contains(emptyStdout.String(), "v1 document loads as an empty ring") {
+		t.Errorf("stdout =\n%q\nwant the empty-ring report line", emptyStdout.String())
+	}
 }
 
-// TestPreflightAcceptsV2RingAndStatesV1Only pins the v2 arm: the document
-// parses today so an operator can validate a post-activation ring, and the
-// report states plainly that this build's daemon admits v1 rings only.
-// Mutation: drop the admission note or the v2 parse and this goes red.
-func TestPreflightAcceptsV2RingAndStatesV1Only(t *testing.T) {
+// TestPreflightAcceptsV2Ring pins the v2 arm: the document is the only ring
+// format this build's daemon loads, preflight parses it with the daemon's own
+// loader, and the report names the admitted clients. Mutation: drop the v2
+// parse or the report wording and this goes red.
+func TestPreflightAcceptsV2Ring(t *testing.T) {
 	dir := t.TempDir()
 	doc := preflightV2RingDoc(t)
 	path := preflightWriteRing(t, dir, "clients.json", doc)
@@ -100,7 +131,7 @@ func TestPreflightAcceptsV2RingAndStatesV1Only(t *testing.T) {
 		t.Fatalf("preflight on a valid v2 ring: %v", err)
 	}
 	want := fmt.Sprintf("burrow preflight: %s: %d bytes read, shape v2\n"+
-		"burrow preflight: %s: v2 ring parses: 1 clients, ids: laptop; this build's daemon admits v1 rings only\n",
+		"burrow preflight: %s: v2 ring parses: 1 clients, ids: laptop\n",
 		path, len(doc), path)
 	if stdout.String() != want {
 		t.Errorf("stdout =\n%q\nwant\n%q", stdout.String(), want)
@@ -192,9 +223,9 @@ func TestPreflightRefusesOversizeRingByName(t *testing.T) {
 // proven at the real intake, not only in the parser.
 func TestPreflightAcceptsRingOneByteUnderCap(t *testing.T) {
 	dir := t.TempDir()
-	doc := preflightV1RingDoc()
+	doc := preflightV2RingDoc(t)
 	// Trailing whitespace is tolerated by the parser, so the fixture pads to
-	// exactly ceiling-1 bytes and stays a valid v1 ring.
+	// exactly ceiling-1 bytes and stays a valid v2 ring.
 	pad := auth.MaxKeyRingBytes - 1 - len(doc)
 	if pad < 0 {
 		t.Fatalf("fixture %d bytes exceeds ceiling-1", len(doc))
@@ -206,8 +237,8 @@ func TestPreflightAcceptsRingOneByteUnderCap(t *testing.T) {
 	if err != nil {
 		t.Fatalf("preflight on a ceiling-1 ring: %v", err)
 	}
-	want := fmt.Sprintf("burrow preflight: %s: %d bytes read, shape v1\n"+
-		"burrow preflight: %s: v1 ring parses: 2 clients, ids: alice, bob\n",
+	want := fmt.Sprintf("burrow preflight: %s: %d bytes read, shape v2\n"+
+		"burrow preflight: %s: v2 ring parses: 1 clients, ids: laptop\n",
 		path, auth.MaxKeyRingBytes-1, path)
 	if stdout.String() != want {
 		t.Errorf("stdout =\n%q\nwant\n%q", stdout.String(), want)
@@ -239,7 +270,7 @@ func TestPreflightMissingRingNamesPath(t *testing.T) {
 // socket, no rename — and the ring file itself is untouched.
 func TestPreflightNeverMutates(t *testing.T) {
 	dir := t.TempDir()
-	doc := preflightV1RingDoc()
+	doc := preflightV2RingDoc(t)
 	path := preflightWriteRing(t, dir, "clients.json", doc)
 
 	var stdout bytes.Buffer
@@ -281,7 +312,7 @@ func TestPreflightNeverMutates(t *testing.T) {
 // for preflight and this goes red.
 func TestPreflightRejectsRootPersistentFlags(t *testing.T) {
 	dir := t.TempDir()
-	path := preflightWriteRing(t, dir, "clients.json", preflightV1RingDoc())
+	path := preflightWriteRing(t, dir, "clients.json", preflightV2RingDoc(t))
 
 	err := run([]string{"preflight", "--policy", "plain", path}, strings.NewReader(""), io.Discard, io.Discard)
 	if err == nil {

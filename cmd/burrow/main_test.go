@@ -2803,8 +2803,9 @@ func TestAuthFlagValidation(t *testing.T) {
 	}
 }
 
-// TestIdentityKeygen checks the keygen files: a 32-byte 0600 seed, a 64-hex
-// 0644 public key, and a logged fingerprint with no seed.
+// TestIdentityKeygen checks the keygen files: a 32-byte 0600 master seed, a
+// 5248-hex 0644 identity bundle (contract §2), and a logged fingerprint with
+// no seed.
 func TestIdentityKeygen(t *testing.T) {
 	dir := t.TempDir()
 	seedPath := filepath.Join(dir, "alice.key")
@@ -2825,8 +2826,8 @@ func TestIdentityKeygen(t *testing.T) {
 	assertMode(t, seedPath, 0o600)
 
 	publicHex := readSeedFile(t, publicPath)
-	if len(publicHex) != 64 {
-		t.Fatalf("public key is %d hex chars, want 64", len(publicHex))
+	if len(publicHex) != 2*auth.IdentityBundleSize {
+		t.Fatalf("public key is %d hex chars, want %d", len(publicHex), 2*auth.IdentityBundleSize)
 	}
 	if _, err := hex.DecodeString(string(publicHex)); err != nil {
 		t.Fatalf("public key is not hex: %v", err)

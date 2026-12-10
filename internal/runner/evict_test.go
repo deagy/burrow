@@ -574,12 +574,12 @@ func TestRingEvictReasonTable(t *testing.T) {
 		tun6    netip.Addr
 		want    string
 	}{
-		{"moved v4", ringOf(t, []auth.Entry{{ID: "alice", PublicKey: pub, TunIP: moved}}), pub, addr, netip.Addr{}, "assignment changed"},
-		{"moved v6", ringOf(t, []auth.Entry{{ID: "alice", PublicKey: pub, TunIP: addr, Tun6IP: v6Moved}}), pub, addr, v6, "assignment changed"},
-		{"unchanged", ringOf(t, []auth.Entry{{ID: "alice", PublicKey: pub, TunIP: addr, Tun6IP: v6}}), pub, addr, v6, ""},
-		{"vanished id", ringOf(t, []auth.Entry{{ID: "bob", PublicKey: pub, TunIP: addr}}), pub, addr, netip.Addr{}, "key removed from ring"},
-		{"rotated key", ringOf(t, []auth.Entry{{ID: "alice", PublicKey: otherPub, TunIP: addr}}), pub, addr, netip.Addr{}, "key rotated"},
-		{"zero-address stdio session", ringOf(t, []auth.Entry{{ID: "alice", PublicKey: pub}}), pub, netip.Addr{}, netip.Addr{}, ""},
+		{"moved v4", ringOf(t, []auth.Entry{{ID: "alice", Alg: auth.RingV2Algorithm, PublicKey: testBundleOf(t, pub), TunIP: moved}}), pub, addr, netip.Addr{}, "assignment changed"},
+		{"moved v6", ringOf(t, []auth.Entry{{ID: "alice", Alg: auth.RingV2Algorithm, PublicKey: testBundleOf(t, pub), TunIP: addr, Tun6IP: v6Moved}}), pub, addr, v6, "assignment changed"},
+		{"unchanged", ringOf(t, []auth.Entry{{ID: "alice", Alg: auth.RingV2Algorithm, PublicKey: testBundleOf(t, pub), TunIP: addr, Tun6IP: v6}}), pub, addr, v6, ""},
+		{"vanished id", ringOf(t, []auth.Entry{{ID: "bob", Alg: auth.RingV2Algorithm, PublicKey: testBundleOf(t, pub), TunIP: addr}}), pub, addr, netip.Addr{}, "key removed from ring"},
+		{"rotated key", ringOf(t, []auth.Entry{{ID: "alice", Alg: auth.RingV2Algorithm, PublicKey: testBundleOf(t, otherPub), TunIP: addr}}), pub, addr, netip.Addr{}, "key rotated"},
+		{"zero-address stdio session", ringOf(t, []auth.Entry{{ID: "alice", Alg: auth.RingV2Algorithm, PublicKey: testBundleOf(t, pub)}}), pub, netip.Addr{}, netip.Addr{}, ""},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

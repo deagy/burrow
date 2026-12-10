@@ -540,6 +540,7 @@ func (r *DaemonRunner) establishAuthSession(hw *helloConn, ring *auth.KeyRing, i
 	}
 	sess, err := auth.ServerEstablish(r.Ctx, hw, auth.ServerConfig{
 		KeyRing:              ring,
+		KeyRingV2:            ring.KeyRingV2(),
 		Timeout:              0, // the deadlines are the helloConn's concern
 		Plane:                plane,
 		ServerPrivateKeySeed: r.ServerKeySeed,
