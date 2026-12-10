@@ -30,14 +30,14 @@ func serverConf(dir, clients, seed string) *conf.Server {
 	}
 }
 
-// upServerUp runs UpServer with captured stdio and returns the caller-visible
-// error plus everything written to stdout/stderr before it. The failure must
+// upServerUp runs UpServer with captured stdio and returns everything written
+// to stdout and stderr, plus the caller-visible error last. The failure must
 // surface as the returned message alone — no partial device or log output.
-func upServerUp(sc *conf.Server) (error, string, string) {
+func upServerUp(sc *conf.Server) (stdout, stderr string, err error) {
 	var outBuf, errBuf strings.Builder
-	err := UpServer(context.Background(), strings.NewReader(""), sc, &outBuf, &errBuf,
+	err = UpServer(context.Background(), strings.NewReader(""), sc, &outBuf, &errBuf,
 		NewDryRunRunner(io.Discard), nil, true)
-	return err, outBuf.String(), errBuf.String()
+	return outBuf.String(), errBuf.String(), err
 }
 
 // TestUpServerReadFailurePropagatesPermission pins the refusal path for the
@@ -56,7 +56,7 @@ func TestUpServerReadFailurePropagatesPermission(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = os.Chmod(clients, 0o600) })
 
-	err, out, errs := upServerUp(serverConf(dir, clients, server.SeedPath))
+	out, errs, err := upServerUp(serverConf(dir, clients, server.SeedPath))
 	if err == nil {
 		t.Fatal("unreadable required key ring must fail up")
 	}
@@ -90,7 +90,7 @@ func TestUpServerReadFailureSeedPropagatesPermission(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = os.Chmod(server.SeedPath, 0o600) })
 
-	err, out, errs := upServerUp(serverConf(dir, clients, server.SeedPath))
+	out, errs, err := upServerUp(serverConf(dir, clients, server.SeedPath))
 	if err == nil {
 		t.Fatal("unreadable server key file must fail up")
 	}

@@ -126,7 +126,12 @@ func TestKeyRingSizeGateEnforcedAtBothLiveBoundaries(t *testing.T) {
 			// of refusing: cancel, join the daemon, and fail with the named
 			// message rather than hang.
 			cancel()
-			<-errCh
+			// Join the daemon before failing so the goroutine cannot outlive the
+			// test; its exit reason is logged because on this path the daemon
+			// served, so whatever it returned explains what happened instead.
+			if serr := <-errCh; serr != nil {
+				t.Logf("daemon exited after cancel with: %v", serr)
+			}
 			t.Fatal("cap-sized ring was never refused within 5s; the daemon served instead of refusing")
 		}
 	})
