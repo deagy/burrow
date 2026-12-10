@@ -1,5 +1,5 @@
 // load.go is the bounded key-ring read (the cap every ring intake enforces)
-// and the offline per-holder bundle export (track AGP6).
+// and the offline per-holder bundle export.
 //
 // The cap constant below REUSES THE VALUE of internal/conf's maxAnchorBytes
 // (1 << 20 = 1048576), the cap the trust-anchor audit reads under — it does
@@ -99,7 +99,7 @@ const (
 // ExportClientBundle derives one client's public bundle from its master seed,
 // entirely client-side: the master seed and the derived private material never
 // leave the caller's host, so a client's seed never reaches a daemon host
-// (PQR-03; migration is offline per holder). The bundle is the wire contract's
+// (migration is offline per holder). The bundle is the wire contract's
 // public material: ML-DSA-87 pubkey[2592] || Ed25519 pubkey[32] = 2624 bytes,
 // the exact bytes a v2 ring entry's public_key carries in hex. The seed
 // material and the Ed25519 private key this function allocates are zeroed in
