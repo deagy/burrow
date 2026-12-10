@@ -64,6 +64,8 @@ burrow
   up           Bring up a VPN from a conf file (client or daemon, foreground)
   down         Take the conf's TUN interface down
   status       Ask a running daemon who is connected (reads its status socket)
+  preflight    Validate a client key ring before a daemon loads it (read-only)
+  export       Export a client's public bundle from its master seed (offline)
 ```
 
 Help goes to stderr. `burrow --help` and `<command> --help` print the flags.

@@ -384,9 +384,10 @@ authenticated dial — and the client packet plane), `up.go` (`burrow up` / `bur
 — each with its own `*_test.go`. The daemon runtime, the client-side session machinery and the
 packet-plane helpers live in the `internal/` support packages (listed above), not in this package.
 The `etsi` package backs `seed-source`. The CLI is a Cobra tree
-with nine subcommands: `burrow serve`, `burrow dial`, `burrow seed-source`,
+with eleven subcommands: `burrow serve`, `burrow dial`, `burrow seed-source`,
 `burrow keygen`, `burrow identity-keygen`, `burrow server-keygen`,
-`burrow up`/`burrow down`, and `burrow status`. `serve` and `dial`
+`burrow up`/`burrow down`, `burrow status`, `burrow preflight`, and
+`burrow export`. `serve` and `dial`
 run one side of the tunnel with the same `--policy` and seed; `seed-source` derives a
 seed from QKD/PQC/hybrid material and writes a 0600 seed file plus an optional evidence
 record; `keygen` generates an ML-KEM-1024 keypair (private 0600, public 0644) and prints
