@@ -20,11 +20,17 @@ import (
 
 const exportBundleLong = `export derives one client's public bundle from its own master seed.
 
-The seed is read from --seed-file, a 32-byte file audited like the identity
-file the dial path reads: the audit's advisory warnings are rendered to
-stderr. The derivation is pure: the bundle is the client's public material —
-2,624 bytes, printed as 5,248 hex characters on stdout. The seed itself is
-never printed, and it is zeroed in place after the derivation.
+The seed is read from --seed-file, a 32-byte file governed the way the identity
+file the dial path reads is governed: it must be a regular file the caller can
+read, its directory must not be writable outside its owner, and when the process
+runs with root's privileges its mode must be neither writable nor readable
+outside the owner. Any of those failing refuses the export outright, naming the
+path, and nothing is written. Note the shape of that governance: a private seed
+that is too exposed is refused, never warned about, so a seed file that passes
+produces no output on stderr at all. The derivation is pure: the bundle is the
+client's public material -- 2,624 bytes, printed as 5,248 hex characters on
+stdout. The seed itself is never printed, and it is zeroed in place after the
+derivation.
 
 With --out (shorthand -o) the bundle hex is also written to a file (mode
 0644; an existing target is refused unless --force). The command is offline:
@@ -58,17 +64,21 @@ func newExportCommand(stdout, stderr io.Writer) *cobra.Command {
 }
 
 // runExportBundle reads the master seed through the private-seed audit the
-// daemon's run path and the dial path use for their private seeds — the
-// audit's advisory warnings are rendered to stderr, the same way those
-// callers render theirs — derives the public bundle, prints it as hex, and
-// zeroes the seed in place. The seed bytes never reach the output: mutation —
-// print or echo the seed anywhere in the output — turns the seed-absence
-// assertions red.
+// daemon's run path and the dial path use for their private seeds — the same
+// rendering call those callers use — derives the public bundle, prints it as
+// hex, and zeroes the seed in place. The seed bytes never reach the output:
+// mutation — print or echo the seed anywhere in the output — turns the
+// seed-absence assertions red.
 func runExportBundle(seedFile, outFile string, force bool, stdout, stderr io.Writer) error {
 	// The seed is private material, so it is read through the run-form
-	// private-seed audit: advisory warnings are rendered to stderr, a loose
-	// mode refuses on the privileged axis, and a missing file is named by
-	// the caller below.
+	// private-seed audit: a loose mode refuses on the privileged axis, a
+	// missing file is named by the caller below, and the warning list is
+	// rendered rather than dropped so the rendering matches the other two
+	// private-seed callers. That list is empty for this audit class by
+	// design — an over-exposed private seed is a refusal, not an advisory —
+	// so nothing here should read as a warning path that carries traffic.
+	// The seam is pinned with a synthetic warning (the command's own test),
+	// because a production run of this command never reaches that write.
 	audited, refusal := conf.AuditPrivateSeedsForRunBytes(stderr, seedFile)
 	if refusal != nil {
 		return refusal

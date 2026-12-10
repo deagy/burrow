@@ -200,12 +200,15 @@ func TestExportWritesBundleFile(t *testing.T) {
 	}
 }
 
-// TestExportRendersAuditWarningsOnStderr pins the audit-warning path: the
-// private-seed audit's advisory warnings are rendered to stderr, the way the
-// daemon's run path and the dial path render theirs. The test swaps the
-// audit seam so a warning comes back without depending on the file's real
-// mode. Mutation: discard the warnings (call the audit seam directly and
-// drop them) and this goes red.
+// TestExportRendersAuditWarningsOnStderr pins the plumbing that renders an
+// audit warning list to stderr, the way the daemon's run path and the dial path
+// render theirs. Read it as plumbing, not as observed operator output: the
+// private-seed class refuses an over-exposed seed instead of warning about one,
+// so a real run of this command never produces a warning line. The test
+// therefore swaps the audit seam to return a warning the production audit would
+// not produce, which is the only way to reach the write at all. Mutation:
+// discard the warnings (call the audit seam directly and drop them) and this
+// goes red.
 func TestExportRendersAuditWarningsOnStderr(t *testing.T) {
 	dir := t.TempDir()
 	seed := exportTestSeed()
