@@ -199,21 +199,37 @@ jobs:
         # paths the AC/AD/AE sets already justify, and their only new wire
         # files are the fuzz targets, corpora, and guard-test files appended
         # below — additions only, zero golden deletions across the whole
-        # AG-prepare's set (this phase's ruling: it changes no wire byte): raising
-        # the pinned golangci-lint to 2.16.0 pulls in an errcheck rule that flags a
-        # discarded error received from a channel, so five already-justified tunnel
-        # test files and one packet test file are edited to inspect an error the older
-        # linter let go unchecked. Every entry is a _test.go file; no wire image,
-        # length or ordering changed, which the AGP3 goldens and the
-        # zero-golden-deletion rule hold.
         # range. A landing that touches ANY wire file outside this list
         # turns this step red until it is justified in the phase spec and this
-        # pin advances in the same landing.
+        # pin advances in the same landing. BASE itself stays at the range base this
+        # step has pinned since AC, so the check keeps covering every landing since
+        # then instead of only the newest one; what a landing extends is the set.
+        #
+        # AG-prepare's set, for a phase that changes no wire byte: raising the pinned
+        # golangci-lint to 2.16.0 pulled in an errcheck rule that flags a discarded
+        # error received from a channel, so five already-justified tunnel test files
+        # and one already-justified packet test file were edited to inspect an error
+        # the older linter let go unchecked, and pinning the FIPS module added a test
+        # under pkg/auth. The v4 wire codec written from the contract's §3 bytes is
+        # new code beside the codec in use: the version switch still refuses the v4
+        # flight path, so no handshake byte changes until the activation phase turns
+        # it on. Its goldens are one file per fixture, so a justified change points at
+        # the exact byte image it touches.
         run: |
           set -euo pipefail
           make wire-freeze BASE=cdb0ee2c JUSTIFIED="\
             pkg/auth/auth.go pkg/auth/auth_test.go pkg/auth/pubkey.go \
-            pkg/auth/pubkey_test.go pkg/auth/wire_constants_test.go \
+            pkg/auth/fips_module_test.go pkg/auth/pubkey_test.go \
+            pkg/auth/wire_constants_test.go pkg/auth/wire_v4.go \
+            pkg/auth/wire_v4_test.go \
+            pkg/auth/testdata/goldens/01-pinned-c2s-1.hex \
+            pkg/auth/testdata/goldens/01-pinned-c2s-3.hex \
+            pkg/auth/testdata/goldens/01-pinned-s2c-2.hex \
+            pkg/auth/testdata/goldens/01-pinned-s2c-4.hex \
+            pkg/auth/testdata/goldens/01-presented-c2s-1.hex \
+            pkg/auth/testdata/goldens/01-presented-c2s-3.hex \
+            pkg/auth/testdata/goldens/01-presented-s2c-2.hex \
+            pkg/auth/testdata/goldens/01-presented-s2c-4.hex \
             pkg/etsi/etsi.go pkg/etsi/etsi_test.go \
             pkg/expand/expand.go pkg/expand/fuzz_expand_test.go \
             pkg/expand/inventory_test.go \
