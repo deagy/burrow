@@ -76,7 +76,10 @@ func Write(path string, data []byte, mode fs.FileMode, force bool) error {
 	dir := filepath.Dir(path)
 	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp")
 	if err != nil {
-		return fmt.Errorf("create temporary file in %s: %w", dir, targetCause(err))
+		// The refusal names the operator's target path, not the directory
+		// alone and never the hidden temp file's name: the target is what the
+		// operator typed.
+		return fmt.Errorf("create temporary file for %s: %w", path, targetCause(err))
 	}
 	tmpName := tmp.Name()
 	// Once the temp exists, every early return removes it: a failed write never
@@ -137,25 +140,45 @@ func Write(path string, data []byte, mode fs.FileMode, force bool) error {
 		return fmt.Errorf("publish %s: %w", path, targetCause(err))
 	}
 	published = true
+	if cleanupTestHook != nil {
+		cleanupTestHook(tmpName, path)
+	}
+	// The identity check runs immediately after the publish and before the
+	// temp-name cleanup: its outcome is the publish's verdict and must never
+	// be replaced or masked by a cleanup failure. A cleanup failure is
+	// reported alongside it (joined when the verification also failed) rather
+	// than discarding it.
+	verifyErr := verifyPublishedIdentity(path, written)
 	// The target now shares the temp's inode; drop the temp name. The content
 	// and mode are already those of the final file.
 	if err := os.Remove(tmpName); err != nil {
-		return fmt.Errorf("publish %s: %w", path, targetCause(err))
+		cleanupErr := fmt.Errorf("publish %s: temp cleanup failed: %w", path, targetCause(err))
+		if verifyErr != nil {
+			return errors.Join(verifyErr, cleanupErr)
+		}
+		return cleanupErr
 	}
-	return verifyPublishedIdentity(path, written)
+	return verifyErr
 }
 
 // verifyPublishedIdentity checks that the file now living at path is the inode
-// that was written and fsynced above. A mismatch means the temp name or the
-// target was swapped between the close and the publish, so what reached path is
-// not what this call wrote — the publish REFUSES rather than report success on
-// an attacker's file.
+// that was written and fsynced above. The entry at path is examined with Lstat,
+// not Stat: a symlink planted at path after the publish must be judged as the
+// symlink itself, never followed to whatever it points at — following would let
+// a symlink whose referent happens to share the written inode satisfy the
+// check. A mismatch means the temp name or the target was swapped between the
+// close and the publish, so what reached path is not what this call wrote — the
+// publish REFUSES rather than report success on an attacker's file.
 func verifyPublishedIdentity(path string, written os.FileInfo) error {
-	pub, err := os.Stat(path)
+	pub, err := os.Lstat(path)
 	if err != nil {
 		return fmt.Errorf("publish %s: verify: %w", path, err)
 	}
-	if !os.SameFile(written, pub) {
+	// A symlink at path is never the file that was written: reject it outright
+	// rather than letting it satisfy the check, whether its referent shares the
+	// written inode or the link's own inode number reuses the written file's
+	// after the temp name was removed. Judge the entry as it stands.
+	if pub.Mode()&os.ModeSymlink != 0 || !os.SameFile(written, pub) {
 		return fmt.Errorf("publish %s: the published file is not the file that was written", path)
 	}
 	return nil
@@ -202,3 +225,11 @@ func (e *causeText) Unwrap() error { return e.cause }
 // window the fchmod and identity controls are there to close. Production
 // leaves it nil.
 var publishTestHook func(tmpName, path string)
+
+// cleanupTestHook, when non-nil, runs once per non-force publish between the
+// publish primitive succeeding and the post-publish identity check and temp
+// cleanup. Tests use it to stage the post-publish window deterministically —
+// a cleanup that fails, or a publication target swapped after the link — at
+// the exact window those controls are there to guard. Production leaves it
+// nil.
+var cleanupTestHook func(tmpName, path string)
