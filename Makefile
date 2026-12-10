@@ -30,12 +30,19 @@
 #                 "staticcheck + golangci clean" half of the gate once existed only
 #                 as a manual act, ran nowhere automatically, and was already
 #                 false at HEAD.
-#   make fips     GODEBUG=fips140=only go test -race ./pkg/tunnel/ ./pkg/auth/ ./pkg/expand/
+#   make fips     GOFIPS140=$(FIPS_MODULE) GODEBUG=fips140=only go test -race
+#                 ./pkg/tunnel/ ./pkg/auth/ ./pkg/expand/
 #                 The aesgcm policy must stay operable in FIPS 140-only mode:
 #                 this target is the gate that keeps the arbitrary-IV GCM
 #                 construction (cipher.NewGCM, refused in that mode) from
 #                 coming back, and keeps the suite's seeds inside what the
-#                 FIPS 140 policy accepts.
+#                 FIPS 140 policy accepts. GOFIPS140 is not decoration:
+#                 enforcement selects no module, and the module the flag lands
+#                 on without it is the latest one, which is not a validated one.
+#   make fips-artifact
+#                 build ./cmd/burrow with GOFIPS140=$(FIPS_MODULE) and read the
+#                 settings the toolchain recorded inside the artifact, so a
+#                 binary that only claims the posture in prose fails here.
 #   make all      vet test fmt (in order)
 #   make cross    cross-compile/vet matrix: the Windows CLI
 #                 targets (386/amd64/arm64; windows/arm is not a Go platform)
@@ -51,7 +58,7 @@
 #
 # `go` / `gofmt` are assumed on PATH. Only the Cobra dependency is external.
 
-.PHONY: all build dist test vet fmt fmt-check fuzz cross lint fips wire-freeze
+.PHONY: all build dist test vet fmt fmt-check fuzz cross lint fips fips-artifact wire-freeze
 
 all: vet test fmt-check
 
@@ -66,6 +73,14 @@ all: vet test fmt-check
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 COMMIT ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo)
 LDFLAGS := -X main.version=$(VERSION) -X main.commit=$(COMMIT)
+
+# FIPS_MODULE names the Go FIPS 140 module the compliance posture runs in. It is
+# the build side's only copy of that version; pkg/auth asserts the same value
+# from the runtime and from the recorded build settings as a second, independent
+# witness, so a build that drops the pin disagrees with one of the two.
+# FIPS_TAG is the build tag that module's snapshot is compiled under.
+FIPS_MODULE ?= v1.26.0
+FIPS_TAG    := fips140v1.26
 
 build:
 	go build -trimpath -ldflags "$(LDFLAGS)" -o burrow ./cmd/burrow
@@ -103,16 +118,36 @@ fmt-check:
 fmt:
 	gofmt -w .
 
-# fips runs the tunnel, auth and expand suites in FIPS 140-only mode, the
-# strictest posture the Go module supports. The data cipher is the production
-# control under test: cipher.NewGCM (explicit caller-supplied IV) is refused
-# outright in this mode, so a revert fails the aesgcm suites here, not just a
-# compliance check. auth and expand are fips-neutral today (Ed25519/HKDF/HMAC
-# are all FIPS-approved), but running them here locks the posture: a future
-# non-approved primitive in either package fails this gate, not just a
-# compliance review.
+# fips runs the tunnel, auth and expand suites inside the pinned module, in
+# FIPS 140-only mode. The two settings are not the same control: GOFIPS140 picks
+# which module the binary uses, GODEBUG=fips140=only makes whichever module is
+# already selected refuse primitives outside its policy. Upstream documents the
+# enforcement flag as best-effort, meant for testing and assessment, so it is a
+# posture test; the module GOFIPS140 names is what a compliance claim rests on,
+# and the post-quantum signature this program ships is available in the pinned
+# module only. The data cipher is the production control under test:
+# cipher.NewGCM (explicit caller-supplied IV) is refused outright in this mode,
+# so a revert fails the aesgcm suites here, not just a compliance check. auth and
+# expand run here to lock the posture: a non-approved primitive in either package
+# fails this gate, and pkg/auth stops being policy-neutral the moment the v4
+# suites land in it.
 fips:
-	GODEBUG=fips140=only go test -race ./pkg/tunnel/ ./pkg/auth/ ./pkg/expand/
+	GOFIPS140=$(FIPS_MODULE) GODEBUG=fips140=only go test -race ./pkg/tunnel/ ./pkg/auth/ ./pkg/expand/
+
+# fips-artifact asserts the shipped binary rather than the test process: it
+# builds the CLI with the module pin, then reads the build settings the
+# toolchain recorded inside the artifact. A plain go build records none of the
+# three, so running the same checks against an unpinned build fails -- that is
+# the negative control that makes this step evidence rather than ceremony.
+fips-artifact:
+	@tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
+	GOFIPS140=$(FIPS_MODULE) go build -trimpath -o "$$tmp/burrow-fips" ./cmd/burrow; \
+	out=$$(go version -m "$$tmp/burrow-fips"); \
+	for want in "GOFIPS140=$(FIPS_MODULE)" "-tags=$(FIPS_TAG)" "DefaultGODEBUG=fips140=on"; do \
+		printf '%s\n' "$$out" | grep -qF -- "$$want" || { echo "fips-artifact: artifact does not record '$$want'; recorded settings:"; printf '%s\n' "$$out" | grep -e GOFIPS140 -e tags -e GODEBUG; exit 1; }; \
+	done; \
+	echo "fips-artifact: artifact records the pinned module $(FIPS_MODULE)"; \
+	printf '%s\n' "$$out" | grep -e GOFIPS140 -e tags -e GODEBUG
 
 fuzz:
 	go test -fuzz=FuzzExpand -fuzztime=10s ./pkg/expand

@@ -1,5 +1,5 @@
 # Explicit pin of the golangci-lint configuration that yields the gate's
-# 0-issue verdict. Pinned to the five linters golangci-lint 2.13.2 enables by
+# 0-issue verdict. Pinned to the five linters golangci-lint 2.16.0 enables by
 # default; do not add more here — that is a deliberate tightening, not a
 # documentation change.
 version: "2"

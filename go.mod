@@ -1,6 +1,6 @@
 module github.com/deagy/burrow
 
-go 1.27
+go 1.27.5
 
 require github.com/spf13/cobra v1.10.2
 
