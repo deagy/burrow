@@ -279,7 +279,10 @@ The auth flights, their field order, and the signed transcript are defined by **
   contract-§2 bundles is ≈ 209,920 B of hex before JSON overhead, and full overlap doubles it to
   ≈ 419,840 (PQR-27). Those are **hex-only** bounds and overstate what intake actually counts: a
   ring entry also carries its selector, algorithm, validity fields and TUN addresses, ≈ 10,680 B of
-  compact JSON per key and ≈ 21,291 B per overlap pair (AI PRD §4.1), so the enforceable ceiling is
+  compact JSON per key and ≈ 21,291 B per overlap pair (AI PRD §4.1) — **measured at implementation as 5,346 B and
+  10,693 B**, the program figures having counted the bundle hex twice, so the byte-derived headroom is 196 and 98
+  clients; what intake enforces is the 1 MiB byte cap with a refusal naming the count and the cap, and the
+  operational ceiling stays
   **96 single-key clients or 48 overlapping pairs** (ruling D-LC4, confirmed by the owner
   2026-12-09) — the one number the preflight and the refusal text print. AG states that maxima,
   runs the migration preflight **through the

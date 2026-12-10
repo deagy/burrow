@@ -177,8 +177,9 @@ keys (shape unchanged from v0.1: `clients[].keys[]` with `alg`, `public_key` as 
   reads it again). Routing ring and pin reads through a bounded read at the same cap, at a named call site
   that can emit burrow's own refusal, is work this phase does, not a gate it inherits. A client entry with both validity fields and both TUN addresses is
   ~10,680 bytes of compact JSON for one key and ~21,291 for a two-key overlap pair (the hex encoding of
-  the bundle is the bulk of it, 5,248 characters per key). That puts the real ceiling at **98 single-key
-  clients or 49 overlap pairs** per file; the documented, recommended ceilings are **96 and 48** (§9.1
+  the bundle is the bulk of it, 5,248 characters per key). AG-prepare measured the entry at 5,346 B and the pair at 10,693 B at the real
+  intake — the two figures quoted above double-count the bundle hex — which puts the byte-derived ceiling at **196
+  single-key clients or 98 overlap pairs** per file; the documented, recommended ceilings are **96 and 48** (§9.1
   D-LC4). Oversize is refused with a named error naming the byte count and the cap; it is never
   truncated and never parsed as a prefix.
 
