@@ -172,8 +172,13 @@ func TestCloseBoundedWithParkedWriter(t *testing.T) {
 	// transport), so the writer goroutine returns.
 	var writerReleased time.Duration
 	select {
-	case <-writeDone:
+	case err := <-writeDone:
 		writerReleased = time.Since(start)
+		// The writer was released because its socket write died with the
+		// transport, so a terminal error is expected here.
+		if err == nil {
+			t.Fatal("parked Write returned nil after Close: want the terminal error from the dead transport")
+		}
 	case <-time.After(2 * time.Second):
 		t.Fatalf("parked Write not released after Close: transport did not unblock the writer")
 	}
@@ -1435,11 +1440,17 @@ func TestCloseCompletionPublishedSeparately(t *testing.T) {
 		t.Fatal("CloseCompleted never fired after the closer returned")
 	}
 	select {
-	case <-first:
+	case err := <-first:
+		if err != nil {
+			t.Fatalf("first CloseTransport = %v, want idempotent nil", err)
+		}
 	default:
 		// first may legitimately still be returning; wait for it.
 		select {
-		case <-first:
+		case err := <-first:
+			if err != nil {
+				t.Fatalf("first CloseTransport = %v, want idempotent nil", err)
+			}
 		case <-time.After(rawPeerWait):
 			t.Fatal("first CloseTransport never returned")
 		}
@@ -2466,7 +2477,12 @@ func TestLivenessLoopTimesOutWithZeroWindowPeer(t *testing.T) {
 		t.Fatalf("Close behind parked writer took %s, want <= %s", el, closeWriteTimeout*4+time.Second)
 	}
 	select {
-	case <-writeDone:
+	case err := <-writeDone:
+		// Close killed the session behind the parked writer, so the writer's
+		// socket write died with it: a terminal error is expected here.
+		if err == nil {
+			t.Fatal("parked writer returned nil after Close: want the terminal error from the dead session")
+		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("parked writer not released after Close")
 	}
@@ -2517,7 +2533,12 @@ func TestCloseWriteBoundedBehindParkedWriter(t *testing.T) {
 	}
 	_ = c1.CloseTransport()
 	select {
-	case <-writeDone:
+	case err := <-writeDone:
+		// CloseTransport killed the transport, so the parked writer's socket
+		// write died with it: a terminal error is expected here.
+		if err == nil {
+			t.Fatal("parked writer returned nil after CloseTransport: want the terminal error from the dead transport")
+		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("CloseTransport did not release the parked writer")
 	}

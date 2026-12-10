@@ -93,8 +93,8 @@ func newEvictionWitnessPair(t *testing.T) (client, server *tunnel.Conn) {
 	done := make(chan error, 1)
 	go func() { done <- ic.Handshake() }()
 	if err := rc.Handshake(); err != nil {
-		<-done
-		t.Fatalf("server handshake: %v", err)
+		peerErr := <-done
+		t.Fatalf("server handshake: %v (peer handshake: %v)", err, peerErr)
 	}
 	if err := <-done; err != nil {
 		t.Fatalf("client handshake: %v", err)
@@ -434,7 +434,12 @@ func TestSoftRekeyErrAcceptsTheTunnelsOwnRejects(t *testing.T) {
 			t.Errorf("softRekeyErr(%v) = false, want true: losing the rekey race must not kill the session", err)
 		}
 		pcancel()
-		<-parked // the parked exchange retires with its ctx deadline
+		// The parked exchange retires with its ctx deadline. Checking the value
+		// is the point: a parked exchange that comes back with anything other
+		// than its own cancellation did not retire on the cancel — it died.
+		if err := <-parked; err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("parked exchange retired with %v after cancel, want a context error or nil", err)
+		}
 	})
 
 	t.Run("transport death stays terminal", func(t *testing.T) {

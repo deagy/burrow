@@ -139,13 +139,21 @@ func TestStandaloneCloseWriteFollowsDataWriteSemantics(t *testing.T) {
 	// Cleanup: release the parked writer so the process does not linger.
 	_ = c1.CloseTransport()
 	select {
-	case <-writeDone:
+	case err := <-writeDone:
+		// CloseTransport killed the transport, so the parked writer's socket
+		// write died with it: a terminal error is expected here.
+		if err == nil {
+			t.Fatal("parked writer returned nil after CloseTransport: want the terminal error from the dead transport")
+		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("CloseTransport did not release the parked writer")
 	}
 	// Drain the abandoned CloseWrite's eventual outcome so the process does not linger.
+	// The outcome is intentionally not pinned — the assertion is that it
+	// returned at all — so discard it explicitly rather than fail on it.
 	select {
-	case <-cwDone:
+	case err := <-cwDone:
+		_ = err
 	case <-time.After(2 * time.Second):
 		t.Fatal("abandoned CloseWrite never returned after CloseTransport")
 	}

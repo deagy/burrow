@@ -3782,7 +3782,9 @@ func TestUpRootGapCoverageAndSelection(t *testing.T) {
 	// Kill the daemon: the session ends and the loop re-dials into nothing —
 	// a long gap to observe.
 	daemonCancel()
-	<-srvDone
+	if err := <-srvDone; err != nil {
+		t.Logf("killed daemon exited with %v (tolerated: the kill is the point; the gap below is the assertion)", err)
+	}
 
 	// (2) The gap: after the session teardown destroyed the device and its
 	// routes, the retained blackholes are what the lookup finds — the probe
@@ -3977,7 +3979,10 @@ func TestUpRootKill9DownUpConverges(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { done <- second.Wait() }()
 	select {
-	case <-done:
+	case err := <-done:
+		if err != nil {
+			t.Logf("second client exited with %v (tolerated: the convergence proof is the tunnel coming back, not the exit code)", err)
+		}
 	case <-time.After(15 * time.Second):
 		_ = second.Process.Kill()
 		t.Fatalf("second client did not exit on SIGINT\noutput:\n%s", secondErr.String())
@@ -4267,7 +4272,10 @@ func runHostnameKill9RotateScenario(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { done <- second.Wait() }()
 	select {
-	case <-done:
+	case err := <-done:
+		if err != nil {
+			t.Logf("second client exited with %v (tolerated: the convergence proof is the tunnel coming back, not the exit code)", err)
+		}
 	case <-time.After(15 * time.Second):
 		_ = second.Process.Kill()
 		t.Fatalf("second client did not exit on SIGINT\noutput:\n%s", secondErr.String())

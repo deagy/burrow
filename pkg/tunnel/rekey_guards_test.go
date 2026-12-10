@@ -192,7 +192,12 @@ func TestRekeyDuplicateReply(t *testing.T) {
 	// session must die: the second REPLY is always a kill, just somewhere in
 	// the race.
 	select {
-	case <-errc:
+	case err := <-errc:
+		// The duplicate-REPLY kill races the Rekey commit, so Rekey may
+		// return an error or succeed — either outcome is valid by design
+		// (see the comment above). The session-death assertion below is the
+		// real check; consume the outcome here rather than ignore it.
+		_ = err
 	case <-time.After(5 * time.Second):
 		t.Fatal("Rekey hung on a duplicate REPLY")
 	}

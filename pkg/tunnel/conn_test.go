@@ -55,7 +55,11 @@ func handshake(t *testing.T, c1, c2 *Conn) {
 	done := make(chan error, 1)
 	go func() { done <- c1.Handshake() }()
 	if err := c2.Handshake(); err != nil {
-		<-done
+		// c2 failed first and this branch is already fatal; c1's outcome is
+		// irrelevant collateral — drain so the goroutine finishes cleanly.
+		if peerErr := <-done; peerErr != nil {
+			t.Logf("c1 handshake also failed: %v (this branch is already fatal)", peerErr)
+		}
 		t.Fatalf("handshake: %v", err)
 	}
 	if err := <-done; err != nil {

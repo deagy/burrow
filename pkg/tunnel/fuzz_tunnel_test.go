@@ -53,7 +53,11 @@ func FuzzTunnelRoundTrip(f *testing.F) {
 		h1 := make(chan error, 1)
 		go func() { h1 <- c1.Handshake() }()
 		if err := c2.Handshake(); err != nil {
-			<-h1
+			// A failed handshake is a valid skip point; c1's outcome is
+			// irrelevant here — drain so the goroutine finishes cleanly.
+			if peerErr := <-h1; peerErr != nil {
+				t.Logf("c1 handshake also failed: %v (a failed handshake is a skip point)", peerErr)
+			}
 			return
 		}
 		if err := <-h1; err != nil {

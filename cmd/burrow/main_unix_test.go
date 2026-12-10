@@ -1965,7 +1965,10 @@ func TestEvictKeyRotationReassignsTunIP(t *testing.T) {
 	}
 	alice2Cancel()
 	select {
-	case <-alice2Done:
+	case err := <-alice2Done:
+		if err != nil {
+			t.Logf("alice2 client exited with %v after cancel (tolerated: the assertion is that it exited)", err)
+		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("re-keyed dial never exited")
 	}
@@ -2064,7 +2067,10 @@ func TestEvictAssignmentChangeReconnectsClient(t *testing.T) {
 
 	dialCancel()
 	select {
-	case <-cdone:
+	case err := <-cdone:
+		if err != nil {
+			t.Logf("dial client exited with %v after cancel (tolerated: the assertion is that it exited)", err)
+		}
 	case <-time.After(10 * time.Second):
 		t.Fatalf("client never exited; log:\n%s", cstderr.String())
 	}
@@ -2179,7 +2185,10 @@ func TestEvictIdleTimeoutReconnectsClient(t *testing.T) {
 
 	dialCancel()
 	select {
-	case <-cdone:
+	case err := <-cdone:
+		if err != nil {
+			t.Logf("dial client exited with %v after cancel (tolerated: the assertion is that it exited)", err)
+		}
 	case <-time.After(10 * time.Second):
 		t.Fatalf("client never exited; log:\n%s", cstderr.String())
 	}
@@ -2313,7 +2322,10 @@ func TestEvictAssignmentChangeReassignsTunIP(t *testing.T) {
 	})
 	alice2Cancel()
 	select {
-	case <-alice2Done:
+	case err := <-alice2Done:
+		if err != nil {
+			t.Logf("alice2 client exited with %v after cancel (tolerated: the assertion is that it exited)", err)
+		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("re-evicted dial never exited")
 	}
@@ -2668,7 +2680,10 @@ func TestServerUpSIGHUPReloadsRingKeepsSessionAlive(t *testing.T) {
 	// The client is still alive: signal it cleanly and wait for its exit.
 	dialCancel()
 	select {
-	case <-cdone:
+	case err := <-cdone:
+		if err != nil {
+			t.Logf("client exited with %v after the clean signal (tolerated: the assertion is that it exited)", err)
+		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("client did not exit after the reload")
 	}
@@ -3290,14 +3305,20 @@ func TestUpServerAuditsServerKeyFile(t *testing.T) {
 	// serving, so the run is bounded by cancellation either way — the
 	// audited paths are what this test pins.
 	select {
-	case <-done:
+	case err := <-done:
+		if err != nil {
+			t.Logf("run ended on its own with %v (expected unprivileged: the device open fails the run)", err)
+		}
 		// Ended on its own (unprivileged: the device open fails the run).
 	case <-time.After(2 * time.Second):
 		// Rooted: the device opened and the server keeps serving; bound
 		// the run with cancellation.
 		cancel()
 		select {
-		case <-done:
+		case err := <-done:
+			if err != nil {
+				t.Logf("run exited with %v after cancel (tolerated: the audited paths above are the assertions)", err)
+			}
 		case <-time.After(15 * time.Second):
 			t.Fatal("the run did not exit after cancellation")
 		}

@@ -47,7 +47,9 @@ func writeThenRead(t *testing.T, a, b *Stream, pkt []byte) {
 	if !bytes.Equal(pkt, got) {
 		t.Fatalf("round trip mismatch: got %q want %q", got, pkt)
 	}
-	<-done
+	if err := <-done; err != nil {
+		t.Fatalf("write packet: %v", err)
+	}
 }
 
 func TestStreamCodec(t *testing.T) {

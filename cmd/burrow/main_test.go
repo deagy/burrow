@@ -3672,7 +3672,9 @@ func TestDaemonRekeyAskAndEviction(t *testing.T) {
 
 	cancelB()
 	_ = waitDaemonExit(t, doneB)
-	<-clientDone
+	if err := <-clientDone; err != nil {
+		t.Logf("--tun rekey client exited with %v (tolerated: the rekey and close lines above are the assertions)", err)
+	}
 	// Whichever close state won (a clean drain, or an eviction during a
 	// scheduling hiccup), the completed rekeys are counted on the close line.
 	if !regexp.MustCompile(`rekeys=[1-9]\d*`).MatchString(stderrB.String()) {
@@ -3729,7 +3731,9 @@ func TestIdleTimeoutEviction(t *testing.T) {
 	}
 	cancelB()
 	_ = waitDaemonExit(t, doneB)
-	<-clientDone
+	if err := <-clientDone; err != nil {
+		t.Logf("keepalive client exited with %v (tolerated: the survivor close line above is the assertion)", err)
+	}
 	if s := stderrB.String(); !strings.Contains(s, "state=stopped rekeys=0") {
 		t.Errorf("survivor close line = want state=stopped rekeys=0:\n%s", s)
 	}
@@ -3790,7 +3794,9 @@ func TestRekeyLogs(t *testing.T) {
 	// The client exits first, so the session ends as a clean stop.
 	cancel()
 	_ = waitDaemonExit(t, done)
-	<-clientDone
+	if err := <-clientDone; err != nil {
+		t.Logf("client exited with %v (tolerated: the daemon's close line below is the assertion)", err)
+	}
 
 	dlog := stderr.String()
 	re := regexp.MustCompile(`state=stopped rekeys=([1-9]\d*)`)
@@ -4176,7 +4182,10 @@ func TestDaemonRefusesExcessPreAuth(t *testing.T) {
 	}
 	cancel()
 	select {
-	case <-done:
+	case err := <-done:
+		if err != nil {
+			t.Logf("daemon exited with %v after cancel (tolerated: the assertion is that it exited at all)", err)
+		}
 	case <-time.After(8 * time.Second):
 		t.Errorf("daemon did not exit after closing sockets and cancelling")
 	}
@@ -4251,7 +4260,10 @@ func TestDaemonPerSourceCapAdmitsOtherSource(t *testing.T) {
 	}
 	cancel()
 	select {
-	case <-done:
+	case err := <-done:
+		if err != nil {
+			t.Logf("daemon exited with %v after cancel (tolerated: the assertion is that it exited at all)", err)
+		}
 	case <-time.After(8 * time.Second):
 		t.Errorf("daemon did not exit")
 	}
@@ -4301,7 +4313,10 @@ func TestDaemonHelloDeadlineRefusesWithDefaultAuthTimeout(t *testing.T) {
 	}
 	cancel()
 	select {
-	case <-done:
+	case err := <-done:
+		if err != nil {
+			t.Logf("daemon exited with %v after cancel (tolerated: the assertion is that it exited at all)", err)
+		}
 	case <-time.After(8 * time.Second):
 		t.Errorf("daemon did not exit")
 	}
@@ -5757,7 +5772,9 @@ func runDialSilent(t *testing.T, args ...string) string {
 		return strings.Contains(stderr.String(), "dialing "+addr)
 	})
 	cancel()
-	<-done
+	if err := <-done; err != nil {
+		t.Logf("cancelled dial exited with %v (tolerated: the caller cancels; the returned log is the assertion)", err)
+	}
 	return stderr.String()
 }
 
@@ -7540,7 +7557,10 @@ func TestDaemonStdioSingleSessionRefusesSecond(t *testing.T) {
 
 	cancel()
 	select {
-	case <-done:
+	case err := <-done:
+		if err != nil {
+			t.Logf("daemon exited with %v after cancel (tolerated: the assertion is that it exited at all)", err)
+		}
 	case <-time.After(8 * time.Second):
 		t.Errorf("daemon did not exit")
 	}
@@ -7584,7 +7604,10 @@ func TestDaemonStdioMultiAllowsTwoSessions(t *testing.T) {
 
 	cancel()
 	select {
-	case <-done:
+	case err := <-done:
+		if err != nil {
+			t.Logf("daemon exited with %v after cancel (tolerated: the assertion is that it exited at all)", err)
+		}
 	case <-time.After(8 * time.Second):
 		t.Errorf("daemon did not exit")
 	}

@@ -189,7 +189,9 @@ func TestServerIdentityStdioMode(t *testing.T) {
 	if err := waitDaemonExit(t, done); err != nil {
 		t.Fatalf("daemon exit: %v", err)
 	}
-	<-cdone
+	if err := <-cdone; err != nil {
+		t.Logf("client exited with %v (tolerated: the daemon exited cleanly and the log lines are the assertions)", err)
+	}
 
 	// No raw seed material in either log.
 	assertNoSeedLeak(t, "daemon log", []byte(dstderr.String()), alice.seed)
@@ -234,7 +236,9 @@ func TestServerIdentityUnpinned(t *testing.T) {
 	if err := waitDaemonExit(t, done); err != nil {
 		t.Fatalf("daemon exit: %v", err)
 	}
-	<-cdone
+	if err := <-cdone; err != nil {
+		t.Logf("client exited with %v (tolerated: the daemon exited cleanly and the log lines are the assertions)", err)
+	}
 }
 
 // attackerV2Server accepts one v2 client and runs auth.ServerEstablish signed
@@ -336,7 +340,9 @@ func TestServerIdentityUnpinnedAcceptsAttacker(t *testing.T) {
 		t.Errorf("client identity line = (%s, %s), want (unpinned, %s)", state, fp, attacker.fingerprint)
 	}
 	cancel()
-	<-cdone
+	if err := <-cdone; err != nil {
+		t.Logf("client exited with %v (tolerated: the identity line above is the assertion)", err)
+	}
 }
 
 // TestServerIdentityNoKeyMaterial confirms neither the daemon startup line nor
@@ -377,7 +383,9 @@ func TestServerIdentityNoKeyMaterial(t *testing.T) {
 	if err := waitDaemonExit(t, done); err != nil {
 		t.Fatalf("daemon exit: %v", err)
 	}
-	<-cdone
+	if err := <-cdone; err != nil {
+		t.Logf("client exited with %v (tolerated: the daemon exited cleanly and the log lines are the assertions)", err)
+	}
 }
 
 // TestConfServerIdentityKeys covers the server-identity conf keys: [Server].ServerKey

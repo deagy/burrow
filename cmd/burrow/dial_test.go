@@ -199,7 +199,13 @@ func TestDialTunInsecureUnpinnedLine(t *testing.T) {
 	if err := waitDaemonExit(t, done); err != nil {
 		t.Fatalf("daemon exit: %v", err)
 	}
-	<-cdone // the --tun client may exit with a TUN error once the line is logged
+	// The client's own exit status is not what this test pins — the identity
+	// line above is. The --tun client may exit with a TUN error once the line
+	// is logged, because TUN teardown races the session it is tearing down.
+	// Recorded rather than discarded so a red run here is readable at all.
+	if err := <-cdone; err != nil {
+		t.Logf("--tun client exited with %v (tolerated: the identity line is the assertion)", err)
+	}
 }
 
 // TestDialTunPinnedMatrix pins the full pin matrix on the packet plane against
@@ -255,7 +261,12 @@ func TestDialTunPinnedMatrix(t *testing.T) {
 	}
 
 	cancel()
-	<-cdone
+	// Same tolerance as the unpinned twin above: this test pins the identity
+	// line and the session, both asserted above, and the client's exit after
+	// cancel can carry a TUN error from the fake device closing under it.
+	if err := <-cdone; err != nil {
+		t.Logf("pinned --tun client exited with %v (tolerated: session and identity line are the assertions)", err)
+	}
 	if err := waitDaemonExit(t, done); err != nil {
 		t.Fatalf("daemon exit: %v", err)
 	}
