@@ -325,6 +325,38 @@ jobs:
             pkg/etsi/testdata/fuzz/FuzzETSIKeyResponse/eaaa30f051ae273750d09a034a6e59c5 \
             pkg/etsi/testdata/fuzz/FuzzETSIKeyResponse/f2922cac457d90ea4f79d7f3c67e6639 \
             pkg/tunnel/control_test.go pkg/tunnel/fuzz_tunnel_test.go \
+            pkg/auth/fuzz_keyring_test.go \
+            pkg/auth/fuzz_wire_v4_test.go \
+            pkg/auth/testdata/fuzz/FuzzKeyRing/degenerate-identity-key.txt \
+            pkg/auth/testdata/fuzz/FuzzKeyRing/degenerate-zero-key.txt \
+            pkg/auth/testdata/fuzz/FuzzKeyRing/v1-bundle-length-key.txt \
+            pkg/auth/testdata/fuzz/FuzzKeyRing/v1-wrong-length-key.txt \
+            pkg/auth/testdata/fuzz/FuzzKeyRing/v2-alg-bundle-length-key.txt \
+            pkg/auth/testdata/fuzz/FuzzKeyRing/v2-alg-suite-field.txt \
+            pkg/auth/testdata/fuzz/FuzzWireV4/clientreply-trailing-byte.txt \
+            pkg/auth/testdata/fuzz/FuzzWireV4/clientreply-truncated.txt \
+            pkg/auth/testdata/fuzz/FuzzWireV4/clientreply-valid.txt \
+            pkg/auth/testdata/fuzz/FuzzWireV4/hello-bad-version.txt \
+            pkg/auth/testdata/fuzz/FuzzWireV4/hello-chaining-bit.txt \
+            pkg/auth/testdata/fuzz/FuzzWireV4/hello-id-len-zero.txt \
+            pkg/auth/testdata/fuzz/FuzzWireV4/hello-qkd-bit.txt \
+            pkg/auth/testdata/fuzz/FuzzWireV4/hello-reserved-bit.txt \
+            pkg/auth/testdata/fuzz/FuzzWireV4/hello-trailing-byte.txt \
+            pkg/auth/testdata/fuzz/FuzzWireV4/hello-truncated.txt \
+            pkg/auth/testdata/fuzz/FuzzWireV4/hello-unknown-mode.txt \
+            pkg/auth/testdata/fuzz/FuzzWireV4/hello-unknown-suite.txt \
+            pkg/auth/testdata/fuzz/FuzzWireV4/hello-valid-pinned.txt \
+            pkg/auth/testdata/fuzz/FuzzWireV4/hello-valid-presented.txt \
+            pkg/auth/testdata/fuzz/FuzzWireV4/reply-bundle-extra-contradiction.txt \
+            pkg/auth/testdata/fuzz/FuzzWireV4/reply-bundle-missing-contradiction.txt \
+            pkg/auth/testdata/fuzz/FuzzWireV4/reply-trailing-byte.txt \
+            pkg/auth/testdata/fuzz/FuzzWireV4/reply-truncated.txt \
+            pkg/auth/testdata/fuzz/FuzzWireV4/reply-valid-pinned.txt \
+            pkg/auth/testdata/fuzz/FuzzWireV4/reply-valid-presented.txt \
+            pkg/auth/testdata/fuzz/FuzzWireV4/serverfinal-trailing-byte.txt \
+            pkg/auth/testdata/fuzz/FuzzWireV4/serverfinal-truncated.txt \
+            pkg/auth/testdata/fuzz/FuzzWireV4/serverfinal-valid-omitted.txt \
+            pkg/auth/testdata/fuzz/FuzzWireV4/serverfinal-valid-presented.txt \
             pkg/tunnel/portpool_test.go pkg/tunnel/seq_test.go"
 
 

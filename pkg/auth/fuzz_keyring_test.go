@@ -1,8 +1,12 @@
 package auth
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"encoding/hex"
+	"encoding/json"
+	"net/netip"
+	"strings"
 	"testing"
 )
 
@@ -10,15 +14,30 @@ import (
 // attacker-influenced (it is loaded from a file the operator edits, and the
 // daemon hashes and parses the same bytes), so no input may panic, and a
 // document that PARSES must already satisfy every invariant NewKeyRing builds:
-// IDs unique, sorted, and 1..64 bytes; every pinned key 32 bytes and
-// non-degenerate; and the optional tun_ip / tun6_ip assignments unique across
-// the ring.
+// IDs unique and 1..64 bytes; every pinned key a legal length for the entry's
+// suite and non-degenerate; and the optional tun_ip / tun6_ip assignments
+// unique across the ring.
+//
+// Accept/reject is decided by an oracle built from the ring invariants,
+// independently of the parser: ringOracle walks the document's own JSON shape
+// against the schema contract and checks the invariants itself, and the target
+// requires ParseKeyRing to AGREE with that classification in both directions —
+// a document the oracle accepts must parse with a nil error, a document the
+// oracle refuses must produce a non-nil error. The old defect treated ANY
+// error as a valid outcome, so a parser that refused everything passed; the
+// oracle-accept side is what distinguishes "correctly refused" from
+// "over-refused".
 //
 // Mutation: dropping a NewKeyRing/ParseKeyRing guard — the duplicate-ID, the
-// 32-byte key length, the ValidatePublicKey degenerate-key intake, or the
+// key-length rule, the ValidatePublicKey degenerate-key intake, or the
 // duplicate tun_ip / tun6_ip checks — lets a ring that violates one of those
-// invariants parse to success, so the matching assertion below fails ->
-// FuzzKeyRing red. The seed corpus pins a representative of each shape.
+// invariants parse to success, so the oracle-reject side (or the matching
+// assertion below) fails -> FuzzKeyRing red. The seed corpus pins a
+// representative of each shape, including the v2 ring-schema grammar shapes
+// (bundle-length key, wrong-length key, suite/kind field) the follow-on schema
+// track lands; the oracle decides those today (the schema does not name the
+// suite field yet, so they are refused) and the track flips admission here and
+// in the parser together without re-deriving the shapes.
 func FuzzKeyRing(f *testing.F) {
 	f.Add([]byte(`{"clients":[{"id":"alice","public_key":"` + hexKey(1) + `","tun_ip":"10.77.0.2","tun6_ip":"fd00::2"}]}`))
 	f.Add([]byte(`{"clients":[{"id":"alice","public_key":"` + hexKey(1) + `","tun_ip":"10.77.0.2"},{"id":"bob","public_key":"` + hexKey(2) + `","tun_ip":"10.77.0.3"}]}`))
@@ -29,11 +48,27 @@ func FuzzKeyRing(f *testing.F) {
 	f.Add([]byte(`{"clients":[{"id":"alice","pubkey":"` + hexKey(1) + `"}]}`))                                                                                             // unknown key
 	f.Add([]byte(`{"clients":[{"id":"","public_key":"` + hexKey(1) + `"}]}`))                                                                                              // empty id
 	f.Add([]byte(`{"clients":[{"id":"alice","public_key":"0abc"}]}`))                                                                                                      // odd-length hex
+	// v2 grammar shapes and wrong-length/degenerate keys: refused today (the
+	// schema does not name the suite field; the key-length rule refuses every
+	// length other than the suite's), pinned so the follow-on schema track
+	// inherits the shapes instead of re-deriving them.
+	f.Add([]byte(`{"clients":[{"id":"laptop","public_key":"` + strings.Repeat("ab", bundleSize) + `"}]}`)) // bundle-length key, no suite field
+	f.Add([]byte(`{"clients":[{"id":"laptop","public_key":"` + strings.Repeat("cd", 64) + `"}]}`))         // wrong-length key
+	f.Add([]byte(`{"clients":[{"id":"laptop","alg":"ml-dsa-87+ed25519","public_key":"` + hexKey(3) + `"}]}`))
+	f.Add([]byte(`{"clients":[{"id":"laptop","alg":"ml-dsa-87+ed25519","public_key":"` + strings.Repeat("ef", bundleSize) + `"}]}`))
+	f.Add([]byte(`{"clients":[{"id":"laptop","public_key":"` + strings.Repeat("00", 32) + `"}]}`))   // all-zero degenerate key
+	f.Add([]byte(`{"clients":[{"id":"laptop","public_key":"01` + strings.Repeat("00", 31) + `"}]}`)) // identity degenerate key
 
 	f.Fuzz(func(t *testing.T, data []byte) {
+		oracleEntries, accept := ringOracle(data)
 		ring, err := ParseKeyRing(data)
-		if err != nil {
-			return // refused — acceptable for any input
+		switch {
+		case accept && err != nil:
+			t.Fatalf("oracle accepts the document but ParseKeyRing refused it: %v", err)
+		case !accept && err == nil:
+			t.Fatalf("oracle refuses the document but ParseKeyRing accepted it")
+		case err != nil:
+			return // both sides refuse: agreement
 		}
 		if ring == nil {
 			t.Fatal("ParseKeyRing returned a nil ring with a nil error")
@@ -56,6 +91,19 @@ func FuzzKeyRing(f *testing.F) {
 		if len(ids) != len(ring.byID) {
 			t.Fatalf("IDs() length %d != byID length %d", len(ids), len(ring.byID))
 		}
+		if len(ids) != len(oracleEntries) {
+			t.Fatalf("ring holds %d entries, the oracle accepted %d", len(ids), len(oracleEntries))
+		}
+
+		oracleByID := make(map[string]ringOracleEntry, len(oracleEntries))
+		for _, e := range oracleEntries {
+			oracleByID[e.id] = e
+		}
+		for _, e := range oracleEntries {
+			if _, ok := ring.byID[e.id]; !ok {
+				t.Fatalf("oracle accepted entry %q, but the ring dropped it", e.id)
+			}
+		}
 
 		v4Seen := make(map[string]string, len(ids))
 		v6Seen := make(map[string]string, len(ids))
@@ -63,15 +111,29 @@ func FuzzKeyRing(f *testing.F) {
 			if !seen[id] {
 				t.Fatalf("byID key %q is missing from IDs()", id)
 			}
+			e, ok := oracleByID[id]
+			if !ok {
+				t.Fatalf("ring carries id %q the oracle did not accept", id)
+			}
 			key, ok := ring.Lookup(id)
 			if !ok {
 				t.Fatalf("Lookup(%q) failed for an id present in the ring", id)
 			}
-			if len(key) != ed25519.PublicKeySize {
-				t.Fatalf("stored key for %q is %d bytes, want %d", id, len(key), ed25519.PublicKeySize)
+			// The legal stored key length is per suite: the v1 grammar admits
+			// Ed25519 keys of ed25519.PublicKeySize (32) bytes; the contract's
+			// bundle figure (pq-wire-contract-2026-12-09.md §2: the public
+			// bundle is the ML-DSA-87 pubkey[2592] || Ed25519 pubkey[32] =
+			// 2624 bytes) is what the v2 suite label's public_key carries when
+			// the v2 ring schema lands, so ringSuiteKeyLen carries it now and
+			// the assertion is the length the applicable rule gives.
+			want := ringSuiteKeyLen[e.suite]
+			if len(key) != want {
+				t.Fatalf("stored key for %q is %d bytes, want %d (suite %q rule)", id, len(key), want, e.suite)
 			}
-			if verr := ValidatePublicKey(key); verr != nil {
-				t.Fatalf("ring accepted a degenerate key for %q: %v", id, verr)
+			if e.suite == "ed25519" {
+				if verr := ValidatePublicKey(key); verr != nil {
+					t.Fatalf("ring accepted a degenerate key for %q: %v", id, verr)
+				}
 			}
 			if ip, ok := ring.TunIP(id); ok && ip.IsValid() {
 				k := ip.String()
@@ -79,6 +141,11 @@ func FuzzKeyRing(f *testing.F) {
 					t.Fatalf("duplicate tun_ip %s (%q and %q)", k, other, id)
 				}
 				v4Seen[k] = id
+				if k != e.tunIP {
+					t.Fatalf("ring tun_ip %s for %q != oracle tun_ip %s", k, id, e.tunIP)
+				}
+			} else if e.tunIP != "" {
+				t.Fatalf("oracle entry %q carries tun_ip %s, but the ring dropped it", id, e.tunIP)
 			}
 			if ip6, ok := ring.Tun6IP(id); ok && ip6.IsValid() {
 				k := ip6.String()
@@ -86,9 +153,396 @@ func FuzzKeyRing(f *testing.F) {
 					t.Fatalf("duplicate tun6_ip %s (%q and %q)", k, other, id)
 				}
 				v6Seen[k] = id
+				if k != e.tun6IP {
+					t.Fatalf("ring tun6_ip %s for %q != oracle tun6_ip %s", k, id, e.tun6IP)
+				}
+			} else if e.tun6IP != "" {
+				t.Fatalf("oracle entry %q carries tun6_ip %s, but the ring dropped it", id, e.tun6IP)
 			}
 		}
 	})
+}
+
+// ringOracleEntry is the oracle's view of one accepted ring entry: the ID, the
+// suite label its stored key must satisfy, and the optional tunnel assignments
+// in canonical form.
+type ringOracleEntry struct {
+	id     string
+	suite  string
+	tunIP  string // "" = unset
+	tun6IP string // "" = unset
+}
+
+// ringSuiteKeyLen maps a ring suite label to the legal stored public-key
+// length the suite carries. The v1 grammar admits one suite: Ed25519 keys of
+// ed25519.PublicKeySize (32) bytes. The v2 grammar's suite label
+// ml-dsa-87+ed25519 carries the contract's bundle figure (pq-wire-contract-
+// 2026-12-09.md §2: ML-DSA-87 pubkey[2592] || Ed25519 pubkey[32] = 2624
+// bytes) when the v2 ring schema lands; the map carries that figure now so
+// the length assertion is per suite and the follow-on track only flips
+// admission, not the rule.
+var ringSuiteKeyLen = map[string]int{
+	"ed25519":           ed25519.PublicKeySize,
+	"ml-dsa-87+ed25519": 2592 + 32,
+}
+
+// ringOracle classifies data against the ring schema contract and the ring
+// invariants, independently of ParseKeyRing: it walks the document's own JSON
+// shape (key strictness, structure) with its own schema constants, decodes the
+// entry field values with its own type rules, and checks each entry's
+// invariants (ID bounds, key length for the entry's suite, degenerate-key
+// intake, tunnel-address rules, uniqueness). It returns the accepted entries
+// and whether the document must parse with a nil error.
+//
+// The oracle deliberately does NOT call ParseKeyRing, NewKeyRing or
+// ValidatePublicKey: agreement between the oracle's verdict and the parser's
+// outcome is what FuzzKeyRing asserts in both directions, so a parser that
+// refuses everything fails the oracle-accept side and one that accepts too
+// much fails the oracle-reject side.
+func ringOracle(data []byte) ([]ringOracleEntry, bool) {
+	if !ringOracleShape(data) {
+		return nil, false
+	}
+	var doc oracleRawDoc
+	if err := json.Unmarshal(data, &doc); err != nil {
+		return nil, false // a value type the schema's rules refuse
+	}
+	entries := make([]ringOracleEntry, 0, len(doc.Clients))
+	seenID := make(map[string]bool, len(doc.Clients))
+	seenIP := make(map[string]bool, len(doc.Clients))
+	seen6 := make(map[string]bool, len(doc.Clients))
+	for _, raw := range doc.Clients {
+		id, ok := oracleStringValue(raw.ID)
+		if !ok || len(id) < 1 || len(id) > 64 {
+			return nil, false
+		}
+		if seenID[id] {
+			return nil, false
+		}
+		seenID[id] = true
+		keyHex, ok := oracleStringValue(raw.PublicKey)
+		if !ok {
+			return nil, false
+		}
+		key, err := hex.DecodeString(keyHex)
+		if err != nil {
+			return nil, false
+		}
+		// The v1 grammar admits no suite field yet, so every accepted entry
+		// carries the Ed25519 suite; the length rule is per suite.
+		if len(key) != ringSuiteKeyLen["ed25519"] {
+			return nil, false
+		}
+		if oracleKeyDegenerate(key) {
+			return nil, false
+		}
+		var tunIP, tun6IP string
+		if v, ok := oracleStringValue(raw.TunIP); ok && v != "" {
+			if tunIP, ok = oracleTunIP(v); !ok {
+				return nil, false
+			}
+			if seenIP[tunIP] {
+				return nil, false
+			}
+			seenIP[tunIP] = true
+		}
+		if v, ok := oracleStringValue(raw.Tun6IP); ok && v != "" {
+			if tun6IP, ok = oracleTun6IP(v); !ok {
+				return nil, false
+			}
+			if seen6[tun6IP] {
+				return nil, false
+			}
+			seen6[tun6IP] = true
+		}
+		entries = append(entries, ringOracleEntry{id: id, suite: "ed25519", tunIP: tunIP, tun6IP: tun6IP})
+	}
+	return entries, true
+}
+
+// oracleRawDoc mirrors the ring document's shape for the oracle's own value
+// analysis: entry fields are captured raw so the oracle applies its own type
+// rules (string or null) instead of the decode's.
+type oracleRawDoc struct {
+	Clients []struct {
+		ID        json.RawMessage `json:"id"`
+		PublicKey json.RawMessage `json:"public_key"`
+		TunIP     json.RawMessage `json:"tun_ip"`
+		Tun6IP    json.RawMessage `json:"tun6_ip"`
+	} `json:"clients"`
+}
+
+var (
+	oracleTopKeys   = []string{"clients"}
+	oracleEntryKeys = []string{"id", "public_key", "tun_ip", "tun6_ip"}
+)
+
+// ringOracleShape walks the document's key structure against the schema
+// contract with its own walker: the top object names exactly the "clients"
+// key, the clients list's elements are objects naming exactly the entry keys,
+// and a repeated key, a key that differs from a known one only in case, or a
+// key the schema does not name is refused. The v2 ring-schema grammar adds a
+// suite/kind field the contract does not name yet, so a document carrying it
+// is refused as an unknown key; the seed corpus pins those shapes for the
+// follow-on track. Value types are the decode's concern (oracleRawDoc above),
+// and trailing bytes are refused by the decode itself.
+func ringOracleShape(data []byte) bool {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	tok, err := dec.Token()
+	if err != nil {
+		return false // EOF or syntax error
+	}
+	if tok == nil {
+		return true // top-level null: the decode gives the zero ring
+	}
+	delim, isDelim := tok.(json.Delim)
+	if !isDelim || delim != '{' {
+		return false // a top-level scalar or array: the decode type-errors
+	}
+	seen := make(map[string]bool)
+	for dec.More() {
+		keyTok, err := dec.Token()
+		if err != nil {
+			return false
+		}
+		key, _ := keyTok.(string)
+		if seen[key] {
+			return false // duplicate key
+		}
+		seen[key] = true
+		if key != "clients" {
+			for _, name := range oracleTopKeys {
+				if strings.EqualFold(name, key) {
+					return false // case variant
+				}
+			}
+			return false // unknown key
+		}
+		if !oracleWalkClients(dec) {
+			return false
+		}
+	}
+	_, err = dec.Token() // consume the closing brace
+	return err == nil
+}
+
+// oracleWalkClients walks the clients value: a list whose elements are objects
+// walked with the entry-key schema, a null (the decode gives no entries), or a
+// value the decode type-errors. Nested structures below an element are skipped
+// here; the decode's type rules refuse them.
+func oracleWalkClients(dec *json.Decoder) bool {
+	tok, err := dec.Token()
+	if err != nil {
+		return false
+	}
+	delim, isDelim := tok.(json.Delim)
+	if !isDelim {
+		return true // scalar or null: the decode's type rules decide
+	}
+	if delim != '[' {
+		return false // an object or other delimiter where the schema demands a list
+	}
+	for dec.More() {
+		elemTok, err := dec.Token()
+		if err != nil {
+			return false
+		}
+		if d, ok := elemTok.(json.Delim); ok {
+			if d != '{' {
+				if !oracleSkipValue(dec) {
+					return false
+				}
+				continue
+			}
+			if !oracleWalkEntry(dec) {
+				return false
+			}
+			continue
+		}
+		// A literal (null, true, false, number, string): skipped here; a null
+		// element decodes to the zero entry (empty ID, refused), the others
+		// type-error in the decode.
+	}
+	_, err = dec.Token() // consume the closing bracket
+	return err == nil
+}
+
+// oracleWalkEntry walks one entry object: keys must be named by the schema,
+// unique, and exact-case; the values are ungoverned here (the decode's type
+// rules decide them in oracleRawDoc).
+func oracleWalkEntry(dec *json.Decoder) bool {
+	seen := make(map[string]bool)
+	for dec.More() {
+		keyTok, err := dec.Token()
+		if err != nil {
+			return false
+		}
+		key, _ := keyTok.(string)
+		if seen[key] {
+			return false // duplicate key
+		}
+		seen[key] = true
+		known := false
+		for _, name := range oracleEntryKeys {
+			if key == name {
+				known = true
+				break
+			}
+			if strings.EqualFold(name, key) {
+				return false // case variant
+			}
+		}
+		if !known {
+			return false // unknown key
+		}
+		if !oracleSkipValue(dec) {
+			return false
+		}
+	}
+	_, err := dec.Token() // consume the closing brace
+	return err == nil
+}
+
+// oracleSkipValue consumes one complete value of any shape without inspecting
+// it, used below positions the schema does not govern.
+func oracleSkipValue(dec *json.Decoder) bool {
+	tok, err := dec.Token()
+	if err != nil {
+		return false
+	}
+	if _, isDelim := tok.(json.Delim); !isDelim {
+		return true
+	}
+	for depth := 1; depth > 0; {
+		t, err := dec.Token()
+		if err != nil {
+			return false
+		}
+		if d, isDelim := t.(json.Delim); isDelim {
+			switch d {
+			case '{', '[':
+				depth++
+			case '}', ']':
+				depth--
+			}
+		}
+	}
+	return true
+}
+
+// oracleStringValue returns the string a field value carries, or false when
+// the value is a type the schema's rules refuse. A missing field or a null
+// gives the empty string, the same semantics the decode gives a string field.
+func oracleStringValue(raw json.RawMessage) (string, bool) {
+	if len(raw) == 0 || string(raw) == "null" {
+		return "", true
+	}
+	if raw[0] != '"' {
+		return "", false // number, bool, object, array
+	}
+	var s string
+	if err := json.Unmarshal(raw, &s); err != nil {
+		return "", false
+	}
+	return s, true
+}
+
+// oracleKeyDegenerate reports whether a key is one of the small-order
+// encodings the intake policy refuses: the masked sign-bit comparison against
+// the seven little-endian y values pubkey.go's ValidatePublicKey blocks (the
+// oracle re-implements the blocklist locally so it stays independent of the
+// code it checks).
+var oracleSmallOrderEncodings = [7][ed25519.PublicKeySize]byte{
+	{},
+	{0x01},
+	{
+		0x26, 0xe8, 0x95, 0x8f, 0xc2, 0xb2, 0x27, 0xb0,
+		0x45, 0xc3, 0xf4, 0x89, 0xf2, 0xef, 0x98, 0xf0,
+		0xd5, 0xdf, 0xac, 0x05, 0xd3, 0xc6, 0x33, 0x39,
+		0xb1, 0x38, 0x02, 0x88, 0x6d, 0x53, 0xfc, 0x05,
+	},
+	{
+		0xc7, 0x17, 0x6a, 0x70, 0x3d, 0x4d, 0xd8, 0x4f,
+		0xba, 0x3c, 0x0b, 0x76, 0x0d, 0x10, 0x67, 0x0f,
+		0x2a, 0x20, 0x53, 0xfa, 0x2c, 0x39, 0xcc, 0xc6,
+		0x4e, 0xc7, 0xfd, 0x77, 0x92, 0xac, 0x03, 0x7a,
+	},
+	{
+		0xec, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+		0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+		0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+		0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f,
+	},
+	{
+		0xed, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+		0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+		0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+		0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f,
+	},
+	{
+		0xee, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+		0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+		0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+		0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f,
+	},
+}
+
+func oracleKeyDegenerate(key []byte) bool {
+	var masked [ed25519.PublicKeySize]byte
+	copy(masked[:], key)
+	masked[31] &= 0x7f // the sign bit selects x vs -x; same point order either way
+	for _, y := range oracleSmallOrderEncodings {
+		if masked == y {
+			return true
+		}
+	}
+	return false
+}
+
+// oracleTunIP applies the intake rule for a tun_ip string: a canonical IPv4
+// address that is deliverable to a client through a tunnel device (not the
+// unspecified, loopback, link-local, multicast, or broadcast address). The
+// oracle re-implements the rule locally so it stays independent of the parser.
+func oracleTunIP(s string) (string, bool) {
+	a, err := netip.ParseAddr(s)
+	if err != nil {
+		return "", false
+	}
+	a4 := a.Unmap()
+	if !a4.Is4() || a4.IsUnspecified() || a4.IsLoopback() || a4.IsLinkLocalUnicast() || a4.IsMulticast() {
+		return "", false
+	}
+	if a4.Compare(netip.AddrFrom4([4]byte{255, 255, 255, 255})) == 0 {
+		return "", false // the limited broadcast address
+	}
+	if a4.String() != s {
+		return "", false // not in canonical dotted-quad form
+	}
+	return a4.String(), true
+}
+
+// oracleTun6IP applies the intake rule for a tun6_ip string: a canonical true
+// IPv6 address (IPv4 and IPv4-mapped forms refused), not the unspecified,
+// loopback, link-local, or multicast address, and not zone-scoped.
+func oracleTun6IP(s string) (string, bool) {
+	a, err := netip.ParseAddr(s)
+	if err != nil {
+		return "", false
+	}
+	if !a.Is6() || a.Is4In6() || a.Unmap().Is4() {
+		return "", false
+	}
+	if a.IsUnspecified() || a.IsLoopback() || a.IsLinkLocalUnicast() || a.IsMulticast() {
+		return "", false
+	}
+	if a.Zone() != "" {
+		return "", false
+	}
+	if a.String() != s {
+		return "", false
+	}
+	return a.String(), true
 }
 
 // hexKey derives a guaranteed-valid (canonical, non-degenerate) Ed25519 public

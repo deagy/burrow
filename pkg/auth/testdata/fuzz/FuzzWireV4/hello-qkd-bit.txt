@@ -1,0 +1,2 @@
+go test fuzz v1
+[]byte("\x04A\x09client-42\x00")
