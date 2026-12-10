@@ -74,6 +74,14 @@ func runExportBundle(seedFile, outFile string, force bool, stdout, stderr io.Wri
 		return refusal
 	}
 	seed, ok := audited[seedFile]
+	// The seed is private material, so it is wiped on every exit path: the
+	// secret bytes must not outlive the command's need for them, including
+	// the refusal paths below that return before the derivation runs.
+	defer func() {
+		for i := range seed {
+			seed[i] = 0
+		}
+	}()
 	if !ok {
 		return fmt.Errorf("read seed-file %s: %w", seedFile, fs.ErrNotExist)
 	}
@@ -83,12 +91,6 @@ func runExportBundle(seedFile, outFile string, force bool, stdout, stderr io.Wri
 	bundle, err := auth.ExportClientBundle(seed)
 	if err != nil {
 		return fmt.Errorf("burrow: export client bundle: %w", err)
-	}
-	// The derivation is done and only the public bundle survives: zero the
-	// master seed in place so the secret material does not outlive the
-	// command's need for it.
-	for i := range seed {
-		seed[i] = 0
 	}
 	bundleHex := hex.EncodeToString(bundle)
 	if outFile != "" {

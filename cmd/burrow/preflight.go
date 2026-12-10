@@ -1,10 +1,12 @@
 package main
 
-// preflight.go is the `burrow preflight` subcommand: it validates a client
-// key ring through the same bounded read and the same parsers the daemon's
-// load path uses, and reports the shape of the document without loading it.
-// It is a read-only command: it opens the ring file and nothing else — it
-// never writes, renames, or creates a pidfile or a socket.
+// preflight.go is the `burrow preflight` subcommand: it checks a client key
+// ring — a bounded size-capped read, the document's JSON shape and schema,
+// and the key decoding the shape's own parser performs — and reports the
+// ring's clients without loading it into the daemon. The daemon's audited
+// open of the ring file and its keyring installation are not exercised
+// here. It is a read-only command: it opens the ring file and nothing else
+// — it never writes, renames, or creates a pidfile or a socket.
 import (
 	"errors"
 	"fmt"
@@ -17,11 +19,13 @@ import (
 
 const preflightLong = `preflight validates a client key ring before a daemon loads it.
 
-The command runs the same bounded read and the same parsers the daemon's load
-path uses: the ring is read under the byte ceiling, classified by shape (v1,
-v2, or malformed), and the shape's own parser runs on the bytes just read —
-the file is never read twice — so what preflight reports is exactly what the
-daemon would see.
+The command checks three things: the ring is read under the byte ceiling, the
+document is classified by shape (v1, v2, or malformed), and the shape's own
+parser validates the schema and decodes the keys on the bytes just read — the
+file is never read twice. The daemon's load path adds an audited open of the
+ring file and installs the parsed ring into the running keyring holder; those
+steps are not exercised here, so what preflight reports is the ring's shape
+and clients, not the daemon's admission verdict.
 
 A v1 document reports the entry count and the client IDs. A v2 document is
 parsed and its IDs reported, but this build's daemon admits v1 rings only.
@@ -39,7 +43,7 @@ Examples:
 func newPreflightCommand(stdout io.Writer) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "preflight <ring-path>",
-		Short: "Validate a client key ring the way the daemon will load it",
+		Short: "Validate a client key ring's shape, schema, and keys",
 		Long:  preflightLong,
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -72,14 +76,14 @@ func runPreflight(path string, stdout io.Writer) error {
 	}
 	switch shape {
 	case auth.RingShapeV1:
-		// The daemon's v1 loader runs on the bytes just read; the file is
-		// not opened again.
+		// The v1 parser runs on the bytes just read; the file is not
+		// opened again.
 		ring, err := auth.ParseKeyRing(raw)
 		if err != nil {
 			return fmt.Errorf("burrow: preflight %s: %w", path, err)
 		}
 		ids := ring.IDs()
-		_, err = fmt.Fprintf(stdout, "burrow preflight: %s: v1 ring loads: %d clients, ids: %s\n",
+		_, err = fmt.Fprintf(stdout, "burrow preflight: %s: v1 ring parses: %d clients, ids: %s\n",
 			path, len(ids), strings.Join(ids, ", "))
 		return err
 	case auth.RingShapeV2:

@@ -58,9 +58,9 @@ func preflightV2RingDoc(t *testing.T) string {
 }
 
 // TestPreflightAcceptsV1Ring pins the accepted v1 output exactly: the byte
-// count the bounded read saw, the shape, and the daemon loader's verdict on
-// the bytes just read (entry count and sorted client ids). Mutation: drop the
-// loader call or change the report wording and this goes red.
+// count the bounded read saw, the shape, and the parser's verdict on the
+// bytes just read (entry count and sorted client ids). Mutation: drop the
+// parse call or change the report wording and this goes red.
 func TestPreflightAcceptsV1Ring(t *testing.T) {
 	dir := t.TempDir()
 	doc := preflightV1RingDoc()
@@ -75,7 +75,7 @@ func TestPreflightAcceptsV1Ring(t *testing.T) {
 		t.Errorf("exitCode = %d, want 0", exitCode(err))
 	}
 	want := fmt.Sprintf("burrow preflight: %s: %d bytes read, shape v1\n"+
-		"burrow preflight: %s: v1 ring loads: 2 clients, ids: alice, bob\n",
+		"burrow preflight: %s: v1 ring parses: 2 clients, ids: alice, bob\n",
 		path, len(doc), path)
 	if stdout.String() != want {
 		t.Errorf("stdout =\n%q\nwant\n%q", stdout.String(), want)
@@ -188,7 +188,7 @@ func TestPreflightRefusesOversizeRingByName(t *testing.T) {
 }
 
 // TestPreflightAcceptsRingOneByteUnderCap is the accepted arm of the ceiling:
-// a ring one byte below the cap reads whole and loads, so the boundary is
+// a ring one byte below the cap reads whole and parses, so the boundary is
 // proven at the real intake, not only in the parser.
 func TestPreflightAcceptsRingOneByteUnderCap(t *testing.T) {
 	dir := t.TempDir()
@@ -207,7 +207,7 @@ func TestPreflightAcceptsRingOneByteUnderCap(t *testing.T) {
 		t.Fatalf("preflight on a ceiling-1 ring: %v", err)
 	}
 	want := fmt.Sprintf("burrow preflight: %s: %d bytes read, shape v1\n"+
-		"burrow preflight: %s: v1 ring loads: 2 clients, ids: alice, bob\n",
+		"burrow preflight: %s: v1 ring parses: 2 clients, ids: alice, bob\n",
 		path, auth.MaxKeyRingBytes-1, path)
 	if stdout.String() != want {
 		t.Errorf("stdout =\n%q\nwant\n%q", stdout.String(), want)

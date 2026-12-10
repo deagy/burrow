@@ -231,6 +231,45 @@ func TestExportRendersAuditWarningsOnStderr(t *testing.T) {
 	}
 }
 
+// TestExportZeroizesSeedOnRefusal pins the seed wipe on a refusal path: the
+// seed buffer the private-seed audit hands the command is zeroed in place
+// once the command returns an error, so the secret material never survives a
+// failed export. The test swaps the audit seam to hand the command a buffer
+// it owns, drives the wrong-size refusal, and asserts every byte of that
+// buffer is zero afterwards. Mutation: wipe the seed only after a successful
+// derivation and this goes red.
+func TestExportZeroizesSeedOnRefusal(t *testing.T) {
+	dir := t.TempDir()
+	// The wrong-size seed keeps the fixture realistic: the command refuses
+	// it on the size contract, and the refusal is the exit path that must
+	// still wipe the handed buffer.
+	path := exportWriteSeed(t, dir, "master.key", bytes.Repeat([]byte{0x5A}, 31))
+
+	handed := bytes.Repeat([]byte{0x5A}, 31)
+	oldAudit := conf.PrivateSeedAuditBytes
+	conf.PrivateSeedAuditBytes = func(root bool, paths ...string) ([]string, map[string][]byte, error) {
+		return nil, map[string][]byte{paths[0]: handed}, nil
+	}
+	t.Cleanup(func() { conf.PrivateSeedAuditBytes = oldAudit })
+
+	var stdout bytes.Buffer
+	err := run([]string{"export", "--seed-file", path}, strings.NewReader(""), &stdout, io.Discard)
+	if err == nil {
+		t.Fatal("export on a wrong-size seed: want refusal, got nil")
+	}
+	if exitCode(err) != 1 {
+		t.Errorf("exitCode = %d, want 1", exitCode(err))
+	}
+	if stdout.Len() != 0 {
+		t.Errorf("stdout = %q, want empty: a refused seed prints no bundle", stdout.String())
+	}
+	for i, b := range handed {
+		if b != 0 {
+			t.Errorf("handed seed buffer byte %d = %#02x, want 0x00: the seed survives the refusal path", i, b)
+		}
+	}
+}
+
 // TestExportRejectsRootPersistentFlags pins the dispatch gate: export takes
 // no tunnel configuration, so a handed root persistent flag is refused by
 // name instead of being silently ignored. Mutation: drop the gate wiring for
