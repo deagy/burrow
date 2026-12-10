@@ -1,7 +1,7 @@
 package conf
 
 // refusal_goldens_test.go is track AGP7 of the preparation phase: text
-// preparation for the refusal texts AG-activate will emit (PQR-24/34). It
+// preparation for the refusal texts AG-activate will emit. It
 // pins them as goldens under testdata/goldens/, proves the hint machinery
 // (closestKey/retiredKeyNote) against the key table AGA2/AGA6 will produce,
 // and pins that [Tunnel] Experimental still unlocks only otp/plain.
@@ -142,28 +142,27 @@ func TestRetiredKeyNoteMachineryRealPath(t *testing.T) {
 }
 
 // TestGoldenInsecureUnpinnedRefusal pins the [Server] InsecureUnpinned refusal
-// line (D-PQ6 settled naming; AGA6). conf does NOT
+// line (settled naming; AGA6). conf does NOT
 // emit this line today: insecureunpinned is not a server key yet (serverKeys,
 // conf.go:729-733), so a conf writing it gets the generic unknown-key refusal
 // with no hint. The related text conf DOES emit today is the ServerKey-required
 // refusal (requiredError, conf.go:830-831; enforced at conf.go:1131-1135), which
 // AGA6 extends with the opt-in mention. The golden's wording is owed by AGA6: no
-// spec commits it, so the golden composes one naming the opt-in key per D-PQ6
-// and contract §8:352-356, and asserting it does not ride [Tunnel] Experimental
-// (PQR-24).
+// spec commits it, so the golden composes one naming the opt-in key per the
+// contract §8:352-356, and asserting it does not ride [Tunnel] Experimental.
 func TestGoldenInsecureUnpinnedRefusal(t *testing.T) {
 	want := "conf: <path>: [Server].ServerKey is required; set [Server] InsecureUnpinned = true to admit a dial without a pin"
 	got := readGolden(t, "insecure-unpinned-refusal.txt")
 	if got != want {
 		t.Errorf("golden insecure-unpinned-refusal.txt =\n  %q\nwant\n  %q", got, want)
 	}
-	// D-PQ6: the opt-in key is [Server] InsecureUnpinned (a client conf key).
+	// The opt-in key is [Server] InsecureUnpinned (a client conf key).
 	if !strings.Contains(got, "[Server] InsecureUnpinned") {
-		t.Errorf("golden missing D-PQ6 opt-in key naming [Server] InsecureUnpinned")
+		t.Errorf("golden missing the opt-in key naming [Server] InsecureUnpinned")
 	}
-	// PQR-24: the refusal does not ride [Tunnel] Experimental.
+	// The refusal does not ride [Tunnel] Experimental.
 	if strings.Contains(got, "Experimental") {
-		t.Errorf("golden mentions Experimental; PQR-24 forbids the refusal riding the unlock")
+		t.Errorf("golden mentions Experimental; the refusal must not ride the unlock")
 	}
 	// Contract §8 file-error rule: names the operator's typed path.
 	if !strings.Contains(got, "<path>") {
@@ -181,7 +180,7 @@ func TestGoldenInsecureUnpinnedRefusal(t *testing.T) {
 	}
 }
 
-// TestGoldenV1RingRefusal pins the v1-ring load refusal (D-PQ10; AGA5). conf
+// TestGoldenV1RingRefusal pins the v1-ring load refusal (AGA5). conf
 // does NOT emit this text today, and neither does
 // pkg/auth: the v1 ring is today's accepted schema (LoadKeyRing/ParseKeyRing,
 // pkg/auth/keyring.go:97-171, load it; the PRD §4.4 matrix's pre-AG column says
@@ -196,7 +195,7 @@ func TestGoldenV1RingRefusal(t *testing.T) {
 	if got != want {
 		t.Errorf("golden v1-ring-refusal.txt =\n  %q\nwant\n  %q", got, want)
 	}
-	// D-PQ10: names the client, the expected algorithm, and the
+	// The refusal names the client, the expected algorithm, and the
 	// expected size.
 	for _, frag := range []string{
 		"client \"<id>\"",
@@ -247,7 +246,7 @@ func TestGoldenOversizeRingRefusal(t *testing.T) {
 }
 
 // TestConfExperimentalUnlockScope pins that [Tunnel] Experimental still unlocks
-// only otp and plain (PQR-24; contract §8:355-356; AGA6), so a later phase
+// only otp and plain (contract §8:355-356; AGA6), so a later phase
 // cannot silently widen it. The gates that
 // consume Experimental live in cmd/burrow/main.go:647-648 (flag path) and
 // internal/iface/engine.go:474-482 (conf path), pinned by tests in those
@@ -292,7 +291,7 @@ func TestConfExperimentalUnlockScope(t *testing.T) {
 	// the authenticated default (aesgcm, cmd/burrow/main.go:645) are exactly
 	// {otp, plain} — the set Experimental unlocks. The candidate list carries
 	// widening values (chacha20, aesgmc), so a fourth admitted policy reddens
-	// this derivation (PQR-24: Experimental must not widen the unlock).
+	// this derivation (Experimental must not widen the unlock).
 	candidates := []string{"plain", "otp", "aesgcm", "chacha20", "aesgmc"}
 	weak := map[string]bool{}
 	for _, p := range candidates {
