@@ -1,0 +1,2 @@
+go test fuzz v1
+[]byte("{\"clients\":[{\"id\":\"laptop\",\"alg\":\"ml-dsa-87+ed25519\",\"public_key\":\"abababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababab\"}]}")
