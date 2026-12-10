@@ -60,7 +60,7 @@ func ReadKeyRingBounded(path string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	data, err := io.ReadAll(io.LimitReader(f, int64(MaxKeyRingBytes)+1))
 	if err != nil {
 		return nil, err

@@ -175,16 +175,6 @@ func v2RingJSON(entries []string) string {
 	return `{"clients":[` + strings.Join(entries, ",") + `]}`
 }
 
-// bundleFill returns the deterministic 2,624-byte public bundle fill the
-// fixtures and the schema tests use (5,248 hex chars when encoded).
-func bundleFill() []byte {
-	fill := make([]byte, bundleSize)
-	for i := range fill {
-		fill[i] = byte(0x50 + i%256)
-	}
-	return fill
-}
-
 // TestClassifyKeyRing pins the shape classifier's documented vocabulary: v1 and
 // v2 both classify positively, garbage classifies malformed without panicking,
 // and a truncated-but-recognizable v2 header classifies v2, not malformed.
