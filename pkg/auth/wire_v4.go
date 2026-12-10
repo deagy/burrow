@@ -5,11 +5,14 @@
 // §3 flight layouts) for suite 0x01 only. Suite 0x02 (hybrid) and the QKD
 // demand bit belong to later phases and are refused by name.
 //
-// The codec is INERT: nothing in the flight path reaches it yet. No
-// production code parses or emits v4 bytes — the version acceptance switch
-// in auth.go still refuses version byte 0x04 by name, and this file's
-// identifiers are unexported, so the codec is reachable only from tests in
-// this package. Wiring it into the flight path is a later track's work.
+// The codec itself is reachable only from tests in this package: its
+// identifiers are unexported, and the version acceptance switch in auth.go
+// still refuses version byte 0x04 by name, so nothing in the flight path
+// parses or emits these bytes today. The v4 key material does have a
+// production consumer: load.go's ExportClientBundle derives the client's
+// ML-DSA-87/Ed25519 identity bundle under the v4 domain-separation labels
+// (the offline export path). Wiring this codec into the flight path is
+// later work.
 //
 // Conventions mirror auth.go: every structural violation wraps ErrProtocol
 // with a named message; field reads take exact-length buffers and refuse
@@ -124,18 +127,18 @@ type v4Cursor struct {
 	pos int
 }
 
-func (c *v4Cursor) readByte() (byte, error) {
+func (c *v4Cursor) readByte(name string) (byte, error) {
 	if c.pos >= len(c.buf) {
-		return 0, fmt.Errorf("%w: v4 flight truncated, want 1 byte at offset %d, have 0", ErrProtocol, c.pos)
+		return 0, fmt.Errorf("%w: v4 flight truncated: %s wants 1 byte at offset %d, only %d remain", ErrProtocol, name, c.pos, len(c.buf)-c.pos)
 	}
 	b := c.buf[c.pos]
 	c.pos++
 	return b, nil
 }
 
-func (c *v4Cursor) readFixed(n int) ([]byte, error) {
+func (c *v4Cursor) readFixed(name string, n int) ([]byte, error) {
 	if c.pos+n > len(c.buf) {
-		return nil, fmt.Errorf("%w: v4 flight truncated, want %d bytes at offset %d, have %d", ErrProtocol, n, c.pos, len(c.buf)-c.pos)
+		return nil, fmt.Errorf("%w: v4 flight truncated: %s wants %d bytes at offset %d, only %d remain", ErrProtocol, name, n, c.pos, len(c.buf)-c.pos)
 	}
 	out := make([]byte, n)
 	copy(out, c.buf[c.pos:c.pos+n])
@@ -156,14 +159,14 @@ func (c *v4Cursor) expectExactEnd() error {
 func parseV4Hello(buf []byte) (v4Hello, error) {
 	var h v4Hello
 	c := &v4Cursor{buf: buf}
-	version, err := c.readByte()
+	version, err := c.readByte("version")
 	if err != nil {
 		return h, err
 	}
 	if version != versionV4 {
 		return h, fmt.Errorf("%w: version 0x%02x, want 0x%02x", ErrProtocol, version, versionV4)
 	}
-	flags, err := c.readByte()
+	flags, err := c.readByte("suite flags")
 	if err != nil {
 		return h, err
 	}
@@ -171,19 +174,19 @@ func parseV4Hello(buf []byte) (v4Hello, error) {
 		return h, err
 	}
 	h.SuiteFlags = flags
-	idLen, err := c.readByte()
+	idLen, err := c.readByte("client ID length")
 	if err != nil {
 		return h, err
 	}
 	if int(idLen) < minClientIDLen || int(idLen) > maxClientIDLen {
 		return h, fmt.Errorf("%w: client ID length %d, want 1..64", ErrProtocol, idLen)
 	}
-	id, err := c.readFixed(int(idLen))
+	id, err := c.readFixed("client ID", int(idLen))
 	if err != nil {
 		return h, err
 	}
 	h.ClientID = id
-	modeByte, err := c.readByte()
+	modeByte, err := c.readByte("mode")
 	if err != nil {
 		return h, err
 	}
@@ -205,7 +208,7 @@ func parseV4Hello(buf []byte) (v4Hello, error) {
 func parseV4ServerReply(buf []byte) (v4ServerReply, error) {
 	var r v4ServerReply
 	c := &v4Cursor{buf: buf}
-	echo, err := c.readByte()
+	echo, err := c.readByte("suite flags echo")
 	if err != nil {
 		return r, err
 	}
@@ -214,18 +217,18 @@ func parseV4ServerReply(buf []byte) (v4ServerReply, error) {
 	}
 	r.SuiteFlagsEcho = echo
 	bundlePresent := echo&suiteFlagPresentationRequest == 0
-	kemPub, err := c.readFixed(kemPublicKeySize)
+	kemPub, err := c.readFixed("server public key", kemPublicKeySize)
 	if err != nil {
 		return r, err
 	}
 	r.KemPublicKey = kemPub
-	challenge, err := c.readFixed(challengeSize)
+	challenge, err := c.readFixed("challenge", challengeSize)
 	if err != nil {
 		return r, err
 	}
 	r.Challenge = challenge
 	if bundlePresent {
-		bundle, err := c.readFixed(bundleSize)
+		bundle, err := c.readFixed("server bundle", bundleSize)
 		if err != nil {
 			return r, err
 		}
@@ -242,12 +245,12 @@ func parseV4ServerReply(buf []byte) (v4ServerReply, error) {
 func parseV4ClientReply(buf []byte) (v4ClientReply, error) {
 	var r v4ClientReply
 	c := &v4Cursor{buf: buf}
-	ct, err := c.readFixed(kemCiphertextSize)
+	ct, err := c.readFixed("ML-KEM ciphertext", kemCiphertextSize)
 	if err != nil {
 		return r, err
 	}
 	r.KemCiphertext = ct
-	sig, err := c.readFixed(sigPairSize)
+	sig, err := c.readFixed("client signature pair", sigPairSize)
 	if err != nil {
 		return r, err
 	}
@@ -265,13 +268,13 @@ func parseV4ClientReply(buf []byte) (v4ClientReply, error) {
 func parseV4ServerFinal(buf []byte, bundlePresent bool) (v4ServerFinal, error) {
 	var f v4ServerFinal
 	c := &v4Cursor{buf: buf}
-	sig, err := c.readFixed(sigPairSize)
+	sig, err := c.readFixed("server signature pair", sigPairSize)
 	if err != nil {
 		return f, err
 	}
 	f.ServerSig = sig
 	if bundlePresent {
-		bundle, err := c.readFixed(bundleSize)
+		bundle, err := c.readFixed("server bundle", bundleSize)
 		if err != nil {
 			return f, err
 		}
@@ -283,9 +286,26 @@ func parseV4ServerFinal(buf []byte, bundlePresent bool) (v4ServerFinal, error) {
 	return f, nil
 }
 
+// v4ModeByte maps a mode string to its flight-1 wire byte. Unlike wireMode
+// on the v2 path — which defaults anything unrecognized to stdio — the v4
+// codec refuses an unknown mode by name: the mode byte is a fixed contract
+// field, and guessing would emit bytes the peer reads as a presentation the
+// caller never asked for.
+func v4ModeByte(mode string) (byte, error) {
+	switch mode {
+	case "stdio":
+		return modeStdio, nil
+	case "packet":
+		return modePacket, nil
+	default:
+		return 0, fmt.Errorf("%w: unknown mode %q, want \"stdio\" or \"packet\"", ErrProtocol, mode)
+	}
+}
+
 // encodeV4Hello emits flight 1 for suite 0x01: version[1] ||
 // suite_flags[1] || id_len[1] || id[n] || mode[1]. The mode string is
-// validated through wireMode; id length through the 1..64 bounds.
+// validated through v4ModeByte — an unknown mode is refused by name, not
+// coerced to stdio; id length through the 1..64 bounds.
 func encodeV4Hello(h v4Hello) ([]byte, error) {
 	if err := validateV4SuiteFlags(h.SuiteFlags); err != nil {
 		return nil, err
@@ -294,7 +314,10 @@ func encodeV4Hello(h v4Hello) ([]byte, error) {
 	if idLen < minClientIDLen || idLen > maxClientIDLen {
 		return nil, fmt.Errorf("%w: client ID length %d, want 1..64", ErrProtocol, idLen)
 	}
-	modeByte := wireMode(h.Mode)
+	modeByte, err := v4ModeByte(h.Mode)
+	if err != nil {
+		return nil, err
+	}
 	out := make([]byte, 0, 4+idLen)
 	out = append(out, versionV4, h.SuiteFlags, byte(idLen))
 	out = append(out, h.ClientID...)
@@ -340,10 +363,10 @@ func encodeV4ServerReply(r v4ServerReply) ([]byte, error) {
 // (contract §3, suite 0x01).
 func encodeV4ClientReply(r v4ClientReply) ([]byte, error) {
 	if len(r.KemCiphertext) != kemCiphertextSize {
-		return nil, fmt.Errorf("%w: ciphertext must be %d bytes", ErrKey, kemCiphertextSize)
+		return nil, fmt.Errorf("%w: ML-KEM ciphertext must be %d bytes", ErrKey, kemCiphertextSize)
 	}
 	if len(r.ClientSig) != sigPairSize {
-		return nil, fmt.Errorf("%w: signature pair must be %d bytes", ErrKey, sigPairSize)
+		return nil, fmt.Errorf("%w: client signature pair must be %d bytes", ErrKey, sigPairSize)
 	}
 	out := make([]byte, 0, kemCiphertextSize+sigPairSize)
 	out = append(out, r.KemCiphertext...)
@@ -356,7 +379,7 @@ func encodeV4ClientReply(r v4ClientReply) ([]byte, error) {
 // the bundle rule ties it to; the caller supplies it (see parseV4ServerFinal).
 func encodeV4ServerFinal(f v4ServerFinal, bundlePresent bool) ([]byte, error) {
 	if len(f.ServerSig) != sigPairSize {
-		return nil, fmt.Errorf("%w: signature pair must be %d bytes", ErrKey, sigPairSize)
+		return nil, fmt.Errorf("%w: server signature pair must be %d bytes", ErrKey, sigPairSize)
 	}
 	switch {
 	case bundlePresent && f.ServerBundle == nil:

@@ -5,8 +5,7 @@
 //	ml_dsa_seed   = hkdf.Key(sha512.New384, masterSeed, nil, "burrow:identity:v4:ml-dsa-87", 32)
 //	ed25519_seed  = hkdf.Key(sha512.New384, masterSeed, nil, "burrow:identity:v4:ed25519", 32)
 //
-// The split uses crypto/hkdf, never the expand package's key derivation (ruling
-// D-PQ4). The domain-separation labels are the point of the pin: changing one
+// The split uses crypto/hkdf, never the expand package's key derivation. The domain-separation labels are the point of the pin: changing one
 // label must change the derived seed, so the known answer is sensitive to the
 // labels rather than passing no matter what.
 //

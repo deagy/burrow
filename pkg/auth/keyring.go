@@ -4,6 +4,7 @@ package auth
 import (
 	"bytes"
 	"crypto/ed25519"
+	"crypto/mldsa"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -119,7 +120,7 @@ func LoadKeyRing(path string) (*KeyRing, error) {
 // A document whose entries carry the v2 ring schema's "alg" key is refused by
 // name before the strict walker runs: this build admits v1 rings only, and the
 // v2 schema is parsed (ParseKeyRingV2) but not loaded until the ring schema
-// admission step (D-PQ10).
+// admission step.
 //
 // Parsing is strict: an unknown field is refused, and a repeated key
 // or a key that differs from a known one only in case is refused, so what a
@@ -576,6 +577,12 @@ func shapeAfterTruncation(sawV2 bool) RingShape {
 // ringV2Suite is the only algorithm a v2 ring entry may name in this build.
 const ringV2Suite = "ml-dsa-87+ed25519"
 
+// mlDSAPubKeySize is the ML-DSA-87 public-key figure the first half of a v2
+// bundle must carry: the bundle is ML-DSA-87 pubkey[2592] || Ed25519
+// pubkey[32] = 2,624 bytes, so the ML-DSA half is the bundle minus the
+// ed25519 half.
+const mlDSAPubKeySize = bundleSize - ed25519.PublicKeySize
+
 var (
 	ringV2ClientSchema = &ringObjectSchema{fields: map[string]ringValueSchema{
 		"id":         {},
@@ -600,7 +607,7 @@ type ringV2Entry struct {
 
 // KeyRingV2 holds validated v2 ring entries. Its fields are unexported. It is
 // parsed but not loaded by this build: the daemon's load path still admits v1
-// rings only until the ring schema admission step (D-PQ10).
+// rings only until the ring schema admission step.
 type KeyRingV2 struct {
 	byID      map[string]ringV2Entry
 	ids       []string
@@ -613,7 +620,10 @@ type KeyRingV2 struct {
 // case variants refused, trailing bytes refused, TUN addresses canonical and
 // deliverable, IDs unique — plus the v2 schema's own rules: every entry must
 // name "alg", and this build admits only "ml-dsa-87+ed25519"; every public key
-// must be the 2,624-byte bundle in hex.
+// must be the 2,624-byte bundle in hex, and both halves must be usable key
+// material: the ML-DSA-87 half must decode through the constructor and
+// round-trip through Bytes(), and the ed25519 half must pass
+// ValidatePublicKey.
 func ParseKeyRingV2(data []byte) (*KeyRingV2, error) {
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.UseNumber()
@@ -663,6 +673,12 @@ func ParseKeyRingV2(data []byte) (*KeyRingV2, error) {
 		if len(raw) != bundleSize {
 			return nil, fmt.Errorf("auth: v2 public key for %q is %d bytes, want %d", c.ID, len(raw), bundleSize)
 		}
+		if err := validateV2MLDSAPub(c.ID, raw[:mlDSAPubKeySize]); err != nil {
+			return nil, err
+		}
+		if err := ValidatePublicKey(ed25519.PublicKey(raw[mlDSAPubKeySize:])); err != nil {
+			return nil, fmt.Errorf("auth: v2 public key for %q: %w", c.ID, err)
+		}
 		var tunIP netip.Addr
 		if c.TunIP != "" {
 			tunIP, err = parseTunIP(c.TunIP)
@@ -701,6 +717,35 @@ func ParseKeyRingV2(data []byte) (*KeyRingV2, error) {
 	}
 	sort.Strings(ids)
 	return &KeyRingV2{byID: byID, ids: ids, tunIPByID: tunIPByID, tun6ByID: tun6ByID}, nil
+}
+
+// validateV2MLDSAPub proves one v2 ring entry's ML-DSA-87 public half is
+// usable key material. The stdlib constructor only length-checks its input —
+// it accepts the all-zero encoding and hands it back unchanged — so the
+// degenerate encoding is refused here before the constructor runs; anything
+// the constructor does accept must then round-trip through Bytes() unchanged.
+func validateV2MLDSAPub(id string, mlPart []byte) error {
+	if len(mlPart) != mldsa.MLDSA87().PublicKeySize() {
+		return fmt.Errorf("auth: v2 public key for %q: ML-DSA-87 component is %d bytes, want %d", id, len(mlPart), mldsa.MLDSA87().PublicKeySize())
+	}
+	allZero := true
+	for _, b := range mlPart {
+		if b != 0 {
+			allZero = false
+			break
+		}
+	}
+	if allZero {
+		return fmt.Errorf("auth: v2 public key for %q: ML-DSA-87 component is the all-zero encoding; a degenerate key is not usable identity material", id)
+	}
+	pk, err := mldsa.NewPublicKey(mldsa.MLDSA87(), mlPart)
+	if err != nil {
+		return fmt.Errorf("auth: v2 public key for %q: ML-DSA-87 component: %w", id, err)
+	}
+	if !bytes.Equal(pk.Bytes(), mlPart) {
+		return fmt.Errorf("auth: v2 public key for %q: ML-DSA-87 component does not round-trip through the constructor", id)
+	}
+	return nil
 }
 
 // IDs returns the client IDs in sorted order.
