@@ -9,19 +9,26 @@
 // label must change the derived seed, so the known answer is sensitive to the
 // labels rather than passing no matter what.
 //
-// This file pins the derivation through a test-local mirror of the contract, not
-// through production code: the identity-key split lands with the activation
-// work and has no production consumer in this repository yet, so there is no
-// production function to call. The mirror below reproduces the contract's exact
-// HKDF call so the known answer is pinned against the contract's bytes.
+// This file pins the derivation through a test-local mirror of the contract and
+// against the production consumer that already performs the same split:
+// auth.ExportClientBundle (load.go) derives the ML-DSA-87/Ed25519 identity
+// seeds from one master seed under the contract's domain-separation labels and
+// returns the public bundle. The mirror below reproduces the contract's exact
+// HKDF call, and the equality pin at the bottom of this file checks that the
+// mirror's derived keys reproduce the production derivation.
 //
-// Provenance of the pinned seeds: pinned from this toolchain (crypto/hkdf on
-// go1.27.5 over the contract §2 labels and a fixed master seed). The labels are
-// the contract's; the seed outputs are computed here.
+// Provenance of the pinned seeds: generated HERE by crypto/hkdf on this
+// toolchain (go1.27.5) over the contract's labels and a fixed master seed — the
+// labels are the contract's, the seed outputs are computed here, so the pinned
+// values are a regression pin of this derivation, not external known answers
+// copied from a published vector set.
 package auth
 
 import (
+	"bytes"
+	"crypto/ed25519"
 	"crypto/hkdf"
+	"crypto/mldsa"
 	"crypto/sha512"
 	"encoding/hex"
 	"testing"
@@ -30,7 +37,8 @@ import (
 // specMirrorIdentitySplit mirrors the contract §2 identity-key split: it derives
 // the ML-DSA-87 and Ed25519 identity seeds from one master seed with the
 // contract's domain-separation labels. This is a test-local mirror of the
-// contract, not production code; the split has no production consumer yet.
+// contract; the production consumer of the same split is auth.ExportClientBundle
+// in load.go, which the equality pin below compares against.
 func specMirrorIdentitySplit(t *testing.T, masterSeed []byte) (mlDsaSeed, ed25519Seed []byte) {
 	t.Helper()
 	var err error
@@ -68,10 +76,11 @@ func katIdentityMasterSeed() []byte {
 }
 
 // TestIdentitySplitKAT pins the contract §2 identity-key split over a fixed
-// master seed: both derived identity seeds must equal the pinned values, and
-// each must be the right width. Changing one domain-separation label changes the
-// derived seed and turns the pin red, so the known answer is sensitive to the
-// labels.
+// master seed. The pinned seed values are generated here by crypto/hkdf over
+// the contract's labels — a regression pin, not an external known answer. Both
+// derived identity seeds must equal the pinned values, and each must be the
+// right width. Changing one domain-separation label changes the derived seed
+// and turns the pin red, so the pin is sensitive to the labels.
 func TestIdentitySplitKAT(t *testing.T) {
 	masterSeed := katIdentityMasterSeed()
 	if len(masterSeed) != 32 {
@@ -115,5 +124,40 @@ func TestIdentitySplitLabelSensitivity(t *testing.T) {
 	// The two contract labels must produce distinct seeds from one master seed.
 	if hex.EncodeToString(mlDsaSeed) == hex.EncodeToString(ed25519Seed) {
 		t.Fatal("the two identity labels produce identical seeds; the domain tags do not separate")
+	}
+}
+
+// TestIdentitySplitMirrorReproducesProductionDerivation pins that the mirror
+// derives exactly what production derives: auth.ExportClientBundle (load.go)
+// performs the same contract §2 split over the same master seed, so the public
+// keys built from the mirror's identity seeds must equal the two halves of the
+// production bundle. Changing a production domain-separation label moves the
+// bundle's halves while the mirror's stay put, turning this pin red.
+func TestIdentitySplitMirrorReproducesProductionDerivation(t *testing.T) {
+	katSkipIfMLDSAUnavailable(t)
+
+	masterSeed := katIdentityMasterSeed()
+	mlDsaSeed, ed25519Seed := specMirrorIdentitySplit(t, masterSeed)
+
+	mlPriv, err := mldsa.NewPrivateKey(mldsa.MLDSA87(), mlDsaSeed)
+	if err != nil {
+		t.Fatalf("NewPrivateKey ML-DSA-87 from mirror seed: %v", err)
+	}
+	mlPub := mlPriv.Public().(*mldsa.PublicKey).Bytes()
+	edPriv := ed25519.NewKeyFromSeed(ed25519Seed)
+	edPub := edPriv.Public().(ed25519.PublicKey)
+
+	bundle, err := ExportClientBundle(masterSeed)
+	if err != nil {
+		t.Fatalf("ExportClientBundle: %v", err)
+	}
+	if len(bundle) != bundleSize {
+		t.Fatalf("production bundle = %d bytes, want %d", len(bundle), bundleSize)
+	}
+	if !bytes.Equal(bundle[:bundleSize-ed25519.PublicKeySize], mlPub) {
+		t.Fatal("the production bundle's ML-DSA half differs from the mirror-derived key; the mirror no longer reproduces the production split")
+	}
+	if !bytes.Equal(bundle[bundleSize-ed25519.PublicKeySize:], edPub) {
+		t.Fatal("the production bundle's Ed25519 half differs from the mirror-derived key; the mirror no longer reproduces the production split")
 	}
 }

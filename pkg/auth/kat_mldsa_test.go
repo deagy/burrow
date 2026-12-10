@@ -17,12 +17,17 @@
 //     tests below skip in that posture rather than fail, because the refusal is
 //     the documented module behavior, not a known-answer mismatch.
 //
-// Provenance of the deterministic signature vector: pinned from this toolchain.
-// FIPS 204 publishes no ML-DSA known-answer vectors, so there is no published
-// vector to copy; the signature is computed by crypto/mldsa on go1.27.5 from a
-// fixed seed and message and stored in testdata/kat/mldsa87-deterministic.sig.hex.
-// Production signing is randomized, so only the deterministic path is pinned as
-// a known answer; the randomized path gets a shape/verify pin only.
+// Provenance of the deterministic signature vector: generated HERE by the
+// pinned crypto/mldsa module on this toolchain (go1.27.5) from a fixed seed
+// and message, and stored in testdata/kat/mldsa87-deterministic.sig.hex. It
+// is a regression pin of this module's deterministic path, not an external
+// known answer copied from a published vector set; the pin below re-signs the
+// same input and compares against the stored answer, and the determinism
+// cross-check above (plain build vs pinned FIPS module) is the evidence that
+// the stored answer is reproducible. Cross-implementation corroboration
+// against a second ML-DSA implementation is a later item. Production signing
+// is randomized, so the deterministic path is the only pinned path; the
+// randomized path gets a shape/verify pin only.
 package auth
 
 import (
@@ -85,11 +90,13 @@ func katMLDSAMessage() []byte {
 }
 
 // TestMLDSADeterministicSignKAT pins the deterministic ML-DSA-87 signature over
-// a fixed seed and message: SignDeterministic must reproduce the pinned fixture
-// byte-for-byte, the signature must verify against the derived public key, and
-// the signature/public-key sizes must equal the contract §2 widths. Flipping one
-// seed byte changes the signature and turns the pin red, so the known answer is
-// not vacuous.
+// a fixed seed and message. The pinned fixture is generated here by the module
+// (a regression pin, not an external known answer), so the assertions are: the
+// fixture bytes are reproduced byte-for-byte, the signature verifies against the
+// derived public key (round trip), the signature/public-key sizes equal the
+// contract §2 widths, and the negative controls below all refuse — wrong
+// message, wrong seed, wrong context, truncated signature. Flipping one seed
+// byte changes the signature and turns the pin red, so the pin is not vacuous.
 func TestMLDSADeterministicSignKAT(t *testing.T) {
 	katSkipIfMLDSAUnavailable(t)
 
@@ -130,12 +137,55 @@ func TestMLDSADeterministicSignKAT(t *testing.T) {
 	if err := mldsa.Verify(pk, message, signature, nil); err != nil {
 		t.Fatalf("deterministic signature does not verify: %v", err)
 	}
+
+	// Negative controls: the signature is bound to its message, its key, its
+	// signing context, and its length, so anything that is not exactly it must
+	// refuse. Each refusal was measured on this toolchain before the assertion
+	// was written; a binding defect turns the matching control red.
+	wrongMessage := append([]byte(nil), message...)
+	wrongMessage[len(wrongMessage)-1] ^= 0x01
+	if err := mldsa.Verify(pk, wrongMessage, signature, nil); err == nil {
+		t.Fatal("a signature verified against a wrong message; the message is not bound")
+	}
+
+	wrongSeed := katMLDSASeed()
+	wrongSeed[0] ^= 0x01
+	skWrong, err := mldsa.NewPrivateKey(mldsa.MLDSA87(), wrongSeed)
+	if err != nil {
+		t.Fatalf("NewPrivateKey (wrong seed): %v", err)
+	}
+	sigWrong, err := skWrong.SignDeterministic(message, nil)
+	if err != nil {
+		t.Fatalf("SignDeterministic (wrong seed): %v", err)
+	}
+	if err := mldsa.Verify(pk, message, sigWrong, nil); err == nil {
+		t.Fatal("a signature from a wrong seed verified against this key; the key is not bound")
+	}
+
+	ctxSig, err := sk.SignDeterministic(message, &mldsa.Options{Context: "burrow identity ctx"})
+	if err != nil {
+		t.Fatalf("SignDeterministic (with context): %v", err)
+	}
+	if err := mldsa.Verify(pk, message, ctxSig, &mldsa.Options{Context: "burrow identity ctx"}); err != nil {
+		t.Fatalf("signature does not verify against its own context: %v", err)
+	}
+	if err := mldsa.Verify(pk, message, ctxSig, &mldsa.Options{Context: "other ctx"}); err == nil {
+		t.Fatal("a signature verified under a wrong context; the context is not bound")
+	}
+	if err := mldsa.Verify(pk, message, ctxSig, nil); err == nil {
+		t.Fatal("a context-bound signature verified under an empty context; the context is not bound")
+	}
+
+	if err := mldsa.Verify(pk, message, signature[:len(signature)-1], nil); err == nil {
+		t.Fatal("a truncated signature verified; the signature length is not checked")
+	}
 }
 
 // TestMLDSARandomizedSignShapeVerify pins the randomized signing path by shape
-// and verification only, since production signatures are not reproducible: a
-// fixed key and message must produce signatures that verify, at the contract §2
-// widths, and two signings must differ (the randomness is real).
+// and verification only — it is not a known answer, since production signatures
+// are not reproducible: a fixed key and message must produce signatures that
+// verify, at the contract §2 widths, and two signings must differ (the
+// randomness is real).
 func TestMLDSARandomizedSignShapeVerify(t *testing.T) {
 	katSkipIfMLDSAUnavailable(t)
 
@@ -176,9 +226,12 @@ func TestMLDSARandomizedSignShapeVerify(t *testing.T) {
 }
 
 // TestMLDSAParameterSetSensitivity pins that the parameter set matters: signing
-// under ML-DSA-65 produces a signature that does not verify against an ML-DSA-87
-// public key, so a wrong-parameter build turns the known answer red rather than
-// passing silently.
+// under ML-DSA-65 produces signatures that do not verify against an ML-DSA-87
+// public key — both at the ML-DSA-65 natural width, where the width mismatch
+// alone could explain the refusal, and padded to the ML-DSA-87 width, where the
+// length matches and the refusal can only come from the parameter-set binding —
+// so a wrong-parameter build turns the known answer red rather than passing
+// silently.
 func TestMLDSAParameterSetSensitivity(t *testing.T) {
 	katSkipIfMLDSAUnavailable(t)
 
@@ -199,8 +252,11 @@ func TestMLDSAParameterSetSensitivity(t *testing.T) {
 		t.Fatalf("ML-DSA-87 signature does not verify against its own key: %v", err)
 	}
 
-	// A ML-DSA-65 key over the same seed must not verify against the ML-DSA-87
-	// public key: the parameter set is bound into the signature.
+	// Natural-width case: a ML-DSA-65 key over the same seed must not verify
+	// against the ML-DSA-87 public key. The refusal here could be explained by
+	// the width mismatch alone — the ML-DSA-65 signature is 3,309 bytes while
+	// the ML-DSA-87 signature width is 4,627 — so on its own this case does not
+	// prove the parameter set is bound.
 	sk65, err := mldsa.NewPrivateKey(mldsa.MLDSA65(), seed)
 	if err != nil {
 		t.Fatalf("NewPrivateKey ML-DSA-65: %v", err)
@@ -211,5 +267,21 @@ func TestMLDSAParameterSetSensitivity(t *testing.T) {
 	}
 	if err := mldsa.Verify(pk87, message, sig65, nil); err == nil {
 		t.Fatal("a ML-DSA-65 signature verifies against a ML-DSA-87 key; the parameter set is not bound")
+	}
+
+	// Discriminating case: pad the ML-DSA-65 signature to the full ML-DSA-87
+	// signature width so the length matches the 87 verifier's expectation. The
+	// refusal can no longer be a length artifact: measured on this toolchain it
+	// is "mldsa: invalid signature" — the wrong-parameter signature fails
+	// verification against the 87 key at equal width, which is the binding
+	// path, not the width check. This case is the new signal: if a build were
+	// to accept it, the parameter set would not be bound and the test goes red.
+	padded := append([]byte(nil), sig65...)
+	padded = append(padded, make([]byte, mldsa.MLDSA87().SignatureSize()-len(sig65))...)
+	if len(padded) != mldsa.MLDSA87().SignatureSize() {
+		t.Fatalf("padded signature length = %d, want %d", len(padded), mldsa.MLDSA87().SignatureSize())
+	}
+	if err := mldsa.Verify(pk87, message, padded, nil); err == nil {
+		t.Fatal("a padded ML-DSA-65 signature verifies against a ML-DSA-87 key at the full width; the parameter set is not bound")
 	}
 }
