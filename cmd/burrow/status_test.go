@@ -402,10 +402,10 @@ func TestStatusDocumentGolden(t *testing.T) {
 		`"maxClients":64,"clients":4,"startedAt":"<TIME>","uptimeSeconds":<UP>,` +
 		`"keyring":{"path":"` + clients + `","clients":2,"sha256":"` + ringSHA + `"},` +
 		`"sessions":[` +
-		`{"id":"s4","client":"carol","remote":"203.0.113.8:44100","plane":"packets","policy":"aesgcm","state":"draining","auth":"mlkem-1024","startedAt":"<TIME>","ageSeconds":<AGE>,"rekeys":0,"sent":1,"recv":0,"dropped":1},` +
-		`{"id":"s3","client":"alice","remote":"203.0.113.7:52112","plane":"packets","policy":"aesgcm","state":"active","auth":"mlkem-1024","startedAt":"<TIME>","ageSeconds":<AGE>,"rekeys":1,"sent":120,"recv":98,"dropped":2},` +
-		`{"id":"s2","client":"","remote":"203.0.113.9:40123","plane":"stdio","policy":"aesgcm","state":"active","auth":"","startedAt":"<TIME>","ageSeconds":<AGE>,"rekeys":0},` +
-		`{"id":"s1","client":"bob","remote":"203.0.113.10:41000","plane":"stdio","policy":"aesgcm","state":"active","auth":"mlkem-1024","startedAt":"<TIME>","ageSeconds":<AGE>,"rekeys":0}` +
+		`{"id":"s4","client":"carol","remote":"203.0.113.8:44100","plane":"packets","policy":"aesgcm","state":"draining","auth":"mlkem-1024","startedAt":"<TIME>","ageSeconds":<AGE>,"rekeys":0,"sent":1,"recv":0,"dropped":1,"suite":"","sig_alg":"","kem_fingerprint":"","server_identity_fingerprint":"","client_identity_fingerprint":"","pinned":false,"handshake_bytes":0},` +
+		`{"id":"s3","client":"alice","remote":"203.0.113.7:52112","plane":"packets","policy":"aesgcm","state":"active","auth":"mlkem-1024","startedAt":"<TIME>","ageSeconds":<AGE>,"rekeys":1,"sent":120,"recv":98,"dropped":2,"suite":"","sig_alg":"","kem_fingerprint":"","server_identity_fingerprint":"","client_identity_fingerprint":"","pinned":false,"handshake_bytes":0},` +
+		`{"id":"s2","client":"","remote":"203.0.113.9:40123","plane":"stdio","policy":"aesgcm","state":"active","auth":"","startedAt":"<TIME>","ageSeconds":<AGE>,"rekeys":0,"suite":"","sig_alg":"","kem_fingerprint":"","server_identity_fingerprint":"","client_identity_fingerprint":"","pinned":false,"handshake_bytes":0},` +
+		`{"id":"s1","client":"bob","remote":"203.0.113.10:41000","plane":"stdio","policy":"aesgcm","state":"active","auth":"mlkem-1024","startedAt":"<TIME>","ageSeconds":<AGE>,"rekeys":0,"suite":"","sig_alg":"","kem_fingerprint":"","server_identity_fingerprint":"","client_identity_fingerprint":"","pinned":false,"handshake_bytes":0}` +
 		`],"refusals":0,"refusals_dropped":0,"accept_retries":<RETRIES>}`
 	if got := normalizeStatusDocument(raw); got != want {
 		t.Errorf("status document:\n got %s\nwant %s", got, want)

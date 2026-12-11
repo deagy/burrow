@@ -227,15 +227,19 @@ func v4IdentityBinding(bundle []byte, presented bool) []byte {
 // clientEstablishV4 performs the v4 client half for suite 0x01. The caller
 // (ClientEstablish) has already validated the config and applied the deadline.
 func clientEstablishV4(rw io.ReadWriter, cfg ClientConfig, modeByte byte, mode string) (*Session, error) {
-	fullPin := len(cfg.v4ServerBundle) > 0
+	fullPin := len(cfg.ServerBundlePins) > 0
 	elementPin := len(cfg.ServerPublicKey) > 0
+	fingerprintPin := len(cfg.TrustedFingerprintPins) > 0
 
 	// Step 1: hello. Bit 7 rides the hello exactly when the client holds a
-	// FULL-bundle pin and asks for omission (contract §1). An element pin
-	// never asks for omission: the bundle must travel for the element to be
-	// checked against it.
+	// FULL-bundle pin and asks for omission (contract §1). A client holding
+	// several bundle pins keeps the presentation ON: omission binds the
+	// exchange to ONE digest, and a multi-entry pin set has no way to say
+	// which entry it meant — any-match is only observable in presented mode.
+	// An element pin or a fingerprint pin never asks for omission: the bundle
+	// must travel for the element (or fingerprint) to be checked against it.
 	suiteFlags := byte(suiteIDMLKEM1024)
-	if fullPin {
+	if fullPin && len(cfg.ServerBundlePins) == 1 {
 		suiteFlags |= suiteFlagPresentationRequest
 	}
 	flight1, err := encodeV4Hello(v4Hello{SuiteFlags: suiteFlags, ClientID: []byte(cfg.ClientID), Mode: mode})
@@ -285,15 +289,18 @@ func clientEstablishV4(rw io.ReadWriter, cfg ClientConfig, modeByte byte, mode s
 
 	// The echo may clear bit 7 only when it refused the omission or the
 	// client held no pin. An omitted bundle leaves nothing to verify against
-	// for any client that holds a pin — full-bundle or element — and for an
-	// unpinned client there is nothing to bind at all, so both combinations
-	// are refused here, before the client ever spends a signature on them
-	// (contract §1).
-	if !presented && !fullPin && !elementPin {
+	// for any client that holds a pin — full-bundle, element, or fingerprint —
+	// and for an unpinned client there is nothing to bind at all, so every
+	// combination is refused here, before the client ever spends a signature
+	// on them (contract §1).
+	if !presented && !fullPin && !elementPin && !fingerprintPin {
 		return nil, proofErrorf("auth: v4 server omitted its identity bundle (echo 0x%02x) but this client holds no pin to bind", reply.SuiteFlagsEcho)
 	}
 	if !presented && elementPin {
 		return nil, proofErrorf("auth: v4 server omitted its identity bundle (echo 0x%02x) but this client pinned an Ed25519 element the presentation must be checked against", reply.SuiteFlagsEcho)
+	}
+	if !presented && fingerprintPin {
+		return nil, proofErrorf("auth: v4 server omitted its identity bundle (echo 0x%02x) but this client pinned trusted fingerprints the presentation must be checked against", reply.SuiteFlagsEcho)
 	}
 
 	// The identity the client binds is the presented bundle in presented mode
@@ -301,14 +308,29 @@ func clientEstablishV4(rw io.ReadWriter, cfg ClientConfig, modeByte byte, mode s
 	// bundle, never with the fingerprint — the fingerprint is a label (contract
 	// §2). The presented bundle is the one intake an on-path attacker controls
 	// outright, so it is compared to the pin and then validated as key material
-	// before anything is verified against it. An element pin checks the
-	// presented bundle's Ed25519 half — the key a pre-v4 fingerprint pin named
-	// — and binds the full presented bundle for verification either way.
-	identityBundle := cfg.v4ServerBundle
+	// before anything is verified against it. A full-bundle pin set matches if
+	// the presented bundle equals ANY entry (the rotation case: a presented
+	// identity is valid when it equals any valid pinned entry). A fingerprint
+	// pin set matches when the presented bundle's fingerprint equals ANY
+	// listed fingerprint — the fingerprint confirms WHICH identity presented
+	// itself, and the presented bundle remains the verification key. An element
+	// pin checks the presented bundle's Ed25519 half — the key a pre-v4
+	// fingerprint pin named — and binds the full presented bundle for
+	// verification either way.
+	var identityBundle []byte
+	if fullPin {
+		// Omitted mode only exists when exactly one bundle pin was held (bit 7
+		// was asserted), so this index is safe.
+		identityBundle = cfg.ServerBundlePins[0]
+	}
 	if presented {
-		if fullPin && !bytes.Equal(reply.ServerBundle, cfg.v4ServerBundle) {
+		if fullPin && !pinSetMatches(cfg.ServerBundlePins, reply.ServerBundle) {
 			return nil, proofErrorf("auth: server identity mismatch: pinned %s, presented %s",
-				IdentityFingerprint(cfg.v4ServerBundle), IdentityFingerprint(reply.ServerBundle))
+				IdentityFingerprint(cfg.ServerBundlePins[0]), IdentityFingerprint(reply.ServerBundle))
+		}
+		if fingerprintPin && !fingerprintSetMatches(cfg.TrustedFingerprintPins, reply.ServerBundle) {
+			return nil, proofErrorf("auth: server identity mismatch: pinned %s, presented %s",
+				cfg.TrustedFingerprintPins[0], IdentityFingerprint(reply.ServerBundle))
 		}
 		if elementPin && !bytes.Equal(reply.ServerBundle[mlDSAPubKeySize:], cfg.ServerPublicKey) {
 			return nil, proofErrorf("auth: server identity element mismatch: pinned %s, presented %s",
@@ -418,9 +440,45 @@ func clientEstablishV4(rw io.ReadWriter, cfg ClientConfig, modeByte byte, mode s
 		ServerKeyFingerprint:      fingerprint(reply.KemPublicKey),
 		Mode:                      mode,
 		ServerIdentityFingerprint: IdentityFingerprint(identityBundle),
-		ServerIdentityVerified:    fullPin || elementPin,
-		Version:                   4,
+		ServerIdentityVerified:    fullPin || elementPin || fingerprintPin,
+		ClientIdentityFingerprint: IdentityFingerprint(identity.bundle),
+		Suite:                     suiteLabel(reply.SuiteFlagsEcho),
+		SigAlg:                    ringV2Suite,
+		// The client knows its own pin possession exactly: any pin kind counts.
+		Pinned:  fullPin || elementPin || fingerprintPin,
+		Version: 4,
 	}, nil
+}
+
+// suiteLabel renders an observed suite-flags byte's suite identifier the way
+// status and logs report it ("0x01"). Only the low nibble is the suite; the
+// flags above it are not part of the identifier.
+func suiteLabel(suiteFlags byte) string {
+	return fmt.Sprintf("0x%02x", suiteFlags&suiteIDMask)
+}
+
+// pinSetMatches reports whether the presented bundle equals ANY pinned bundle
+// — a presented identity is valid when it equals any valid pinned entry.
+func pinSetMatches(pins [][]byte, presented []byte) bool {
+	for _, pin := range pins {
+		if bytes.Equal(pin, presented) {
+			return true
+		}
+	}
+	return false
+}
+
+// fingerprintSetMatches reports whether the presented bundle's identity
+// fingerprint equals ANY listed fingerprint. The fingerprint labels; the
+// presented bundle remains the verification key.
+func fingerprintSetMatches(fingerprints []string, presented []byte) bool {
+	got := IdentityFingerprint(presented)
+	for _, fp := range fingerprints {
+		if fp == got {
+			return true
+		}
+	}
+	return false
 }
 
 // serverEstablishV4 performs the v4 server half for suite 0x01. The caller
@@ -619,5 +677,16 @@ func serverEstablishV4(rw io.ReadWriter, cfg ServerConfig, suiteFlags byte) (*Se
 		// notion only.
 		ServerIdentityFingerprint: IdentityFingerprint(identity.bundle),
 		ServerIdentityVerified:    false,
+		// The client identity is the stored ring bundle's fingerprint: the
+		// label naming WHO connected, distinct from the server identity
+		// fingerprint above (WHICH server the client bonded to).
+		ClientIdentityFingerprint: IdentityFingerprint(clientBundle),
+		Suite:                     suiteLabel(hello.SuiteFlags),
+		SigAlg:                    ringV2Suite,
+		// Server-side disclosure is what the daemon can actually observe: the
+		// client asserted the presentation-omission bit, so it holds a
+		// full-bundle pin. A client pinning only an element or a fingerprint
+		// cannot be observed as pinned here — its bundle still travels.
+		Pinned: hello.SuiteFlags&suiteFlagPresentationRequest != 0,
 	}, nil
 }

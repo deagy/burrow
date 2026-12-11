@@ -226,7 +226,10 @@ Session lifecycle is logged to stderr: a line on session start, a line on sessio
 stop, and a line when a session moves to draining. The logs carry the session ID; they
 never carry the seed. Every stop line ends with `duration=<n>s`, the handler lifetime
 in whole seconds including the handshake, so connection churn is readable from the log
-alone. A daemon started with `--status-socket` also answers `burrow status` while it
+alone. The start line also carries `pinned=<true|false>` — the daemon's observation
+that the client asked for its identity presentation to be omitted (a full-bundle pin);
+an element-pin, fingerprint-pin, or unpinned client reads `pinned=false` (disclosure,
+not enforcement). A daemon started with `--status-socket` also answers `burrow status` while it
 runs, and stays answerable throughout the drain window (see [Status and reload](#status-and-reload)).
 
 A port pool in daemon mode keeps every pool listener open across sessions and accepts
@@ -307,15 +310,38 @@ burrow server-keygen --out /etc/burrow/server.key
 
 The daemon supplies the seed on every authenticated path: `serve --daemon` requires `--server-key-file /etc/burrow/server.key`, and `[Daemon].ServerKeyFile` is a required conf key. At startup the daemon logs `daemon server-key fingerprint=<hex>` once.
 
-Pin semantics on the client:
+Pin semantics on the client — the client holds its trust anchor in exactly one of four shapes:
 
-- **Pinned** (`dial --server-key /etc/burrow/server.key.pub`, or `ServerKey` in the conf — required there, so the conf path is always pinned): the presented key must equal the pinned key and the signature must verify against it. A different key with a valid signature is still a mismatch: the client exits with `auth: server identity mismatch: pinned <fp>, presented <fp>` before the tunnel handshake. Every session logs `server identity=verified fingerprint=<hex>`. There is no known-hosts file.
-- **Unpinned** (`dial --insecure-unpinned`): the client only checks that the signature is valid for the key *presented* — self-consistency. A MITM with its own identity key terminates the session and the client cannot tell. Each session logs `server identity=unpinned fingerprint=<hex>` so an operator can notice; that log line is the whole detection affordance, not an authentication guarantee.
-- **Required for every authenticated dial**: an unpinned authenticated dial — stdio or `--tun` — is refused at dial time — `burrow: an authenticated dial requires a pinned server identity: pass --server-key PATH, or --insecure-unpinned to dial without a pin`. The packet plane was the original reason (a stranger assigns the client's addresses and carries all of its traffic), but an unpinned stdio session is just as exposed: every byte goes to whoever answered. `--insecure-unpinned` opts out knowingly.
-- **Reconnect keeps the first pin**: within one client process the first session's server fingerprint is the pin for every later attempt. A reconnect attempt that presents a different fingerprint ends the client with `burrow: server identity changed between sessions: first session saw <fp>, this attempt presented <fp>` (exit 1) instead of tunnelling onto a different machine. With `--server-key` the pin file is loaded once at the first session, so a pin-file swap mid-run cannot fire this check — it only fires when a reconnect attempt presents a different server fingerprint than the first session did. With `--insecure-unpinned` it is the trust-on-first-use bound that pins an otherwise unpinned process. This in-process cross-session pin is specific to the `dial` flag path, which otherwise learns the server's identity only from what each session presents; the conf path (`up`) verifies every session against `[Server].ServerKey` — a required conf key — and trusts the configured key. That asymmetry is intentional (ruled): on the conf path the configured key is the source of truth for each session, so no in-process memory is needed to enforce it.
+- **Element pin** (`dial --server-key /etc/burrow/server.key.pub`, or `[Server] ServerKey` in the conf — the legacy shape): the pinned file holds the raw 32-byte Ed25519 public key. The server still presents its full identity bundle on the wire; the presented key must equal the pinned key and the signature must verify against it. A different key with a valid signature is still a mismatch: the client exits with `auth: server identity mismatch: pinned <fp>, presented <fp>` before the tunnel handshake. Every session logs `server identity=verified fingerprint=<hex>`. There is no known-hosts file.
+- **Bundle pin file** (`[Server] Pin = /etc/burrow/server.pins`, conf path only): a file of full server identity bundles, verified byte-for-byte against every live entry (format below). With exactly one live entry the client asks the server to *omit* the identity presentation from the handshake and verifies the handshake binding against that one pinned bundle — a smaller handshake and no wire exposure of the identity. With several live entries the presentation stays on and the presented bundle must equal any one entry byte-for-byte (a rotation window: pin the old and the new bundle together and either server answers). Expired entries are skipped; a file whose every entry has expired is refused by name.
+- **Fingerprint pin** (`[Server] TrustedFingerprints = <96-hex>[, <96-hex>...]`, conf path only): inline SHA-384 fingerprints of accepted bundles, no bundle bytes on the client. The presentation is therefore required on the wire, and the presented bundle's fingerprint must equal one of the listed fingerprints (the bundle itself is then trusted for the signature check the same way the element pin trusts its element).
+- **Explicit opt-out** (`dial --insecure-unpinned`, or `[Server] InsecureUnpinned = true` in the conf): the client only checks that the signature is valid for the key *presented* — self-consistency. A MITM with its own identity key terminates the session and the client cannot tell. Each session logs `server identity=unpinned fingerprint=<hex>` so an operator can notice; that log line is the whole detection affordance, not an authentication guarantee.
+
+The three pin sources (`ServerKey`, `Pin`, `TrustedFingerprints`) are mutually exclusive: a conf setting two of them refuses at load with `conf: <file>: [Server] pin sources <a> and <b> are mutually exclusive; set at most one`. `InsecureUnpinned = true` cannot ride on a pin either — combining the opt-out with any pin source is a load-time refusal, so a conf never claims both postures at once.
+
+- **Required for every authenticated dial**: an unpinned authenticated dial — stdio or `--tun` — is refused at dial time — `burrow: an authenticated dial requires a pinned server identity: pass --server-key PATH, or --insecure-unpinned, or set [Server] InsecureUnpinned = true in the client conf`. On the conf path the same rule holds at load: a client conf with no pin source and no opt-out is refused before anything dials. The packet plane was the original reason (a stranger assigns the client's addresses and carries all of its traffic), but an unpinned stdio session is just as exposed: every byte goes to whoever answered. The flag opts out for one dial; the conf key opts out as a standing decision.
+- **What the daemon can see (`pinned=`)**: a daemon observes only what the handshake shows, not what the client verified. `pinned=true` in the daemon's startup line and status document means the client asked for the identity presentation to be omitted — which only a full-bundle pin does. An element-pin, fingerprint-pin, or unpinned client is all reported `pinned=false`, because none of them lets the server see a verification. It is disclosure of the daemon's observation, never an enforcement or a security verdict.
+- **Reconnect keeps the first pin**: within one client process the first session's server fingerprint is the pin for every later attempt. A reconnect attempt that presents a different fingerprint ends the client with `burrow: server identity changed between sessions: first session saw <fp>, this attempt presented <fp>` (exit 1) instead of tunnelling onto a different machine. With `--server-key` the pin file is loaded once at the first session, so a pin-file swap mid-run cannot fire this check — it only fires when a reconnect attempt presents a different server fingerprint than the first session did. With `--insecure-unpinned` it is the trust-on-first-use bound that pins an otherwise unpinned process. This in-process cross-session pin is specific to the `dial` flag path, which otherwise learns the server's identity only from what each session presents; the conf path (`up`) verifies every session against whichever pin source the conf names (`ServerKey`, `Pin`, or `TrustedFingerprints`) and trusts the configured pin. That asymmetry is intentional (ruled): on the conf path the configured pin is the source of truth for each session, so no in-process memory is needed to enforce it.
 - **DNS-resolved endpoints pin the fingerprint, not the name**: an `Endpoint` written as a hostname is resolved at dial time, and the pin is the SHA-384 of the server's Ed25519 public key — never the name. A later attempt (a reconnect, or a fresh process) may resolve the name to a different machine; the fingerprint check is what refuses that re-resolve, by ending the client with the identity-changed error rather than tunnelling onto a new host. An operator who relies on a hostname is trusting the resolver's freshness, not the pin — the pin only survives a re-resolve when the new endpoint presents the same fingerprint, which is exactly why the fingerprint must be verified out of band. On the `up` conf path, later attempts do re-resolve the name: a reconnect redial re-resolves the endpoint and re-derives the gap-coverage exception from the fresh answer, installing the exception before the dial so the redial itself keeps its path, and falls back to the last good address when the resolver cannot answer. A failed re-resolution or redial re-pin is logged (`up: gap coverage: endpoint re-resolution: <err>` or `up: gap coverage: redial re-pin: <err>`) and does not stop the dial.
 
-To check a fingerprint out of band, compare the daemon's startup line `daemon server-key fingerprint=<hex>` with the pin file on the client — `sha384sum /etc/burrow/server.key.pub` prints the same hex, because the fingerprint is the SHA-384 of the raw 32-byte public key. A mismatch means the client pins a different key than the daemon serves.
+To check a fingerprint out of band, compare the daemon's startup line `daemon server-key fingerprint=<hex>` with the pin file on the client — `sha384sum /etc/burrow/server.key.pub` prints the same hex, because the fingerprint is the SHA-384 of the raw 32-byte public key. A mismatch means the client pins a different key than the daemon serves. For a bundle pin file the fingerprint is the SHA-384 of the whole 2,624-byte bundle, so `sha384sum` of the element file does not match it; compare against the daemon's startup fingerprint instead.
+
+#### The bundle pin file format (`[Server] Pin`)
+
+One entry per line, whitespace-separated:
+
+```
+<fingerprint> <bundle>[ not_after=<RFC3339>]
+```
+
+- `<fingerprint>` is 96 lowercase hex characters — the SHA-384 of `<bundle>`.
+- `<bundle>` is 5,248 lowercase hex characters — the full server identity bundle.
+- `not_after=<RFC3339>` is optional: an expiry instant. An entry past its `not_after` is skipped (never matched), and a file whose every entry has expired refuses at load, naming the path.
+- `#` comment lines and blank lines are allowed.
+
+A line whose fingerprint does not equal the SHA-384 of its own bundle is a parse error, and a malformed line names the path and line number (`pin file <path>: line N: <what>`). A duplicate fingerprint is accepted — it changes nothing; the client matches against any live entry. The whole file is capped at 1 MiB (the same audit ceiling the public-anchor governance check applies), so a pin file cannot be a memory bomb.
+
+Rotation with a bundle pin file: append the new bundle (keeping the old one until the fleet has reconnected) and drop the old line afterwards. With two live entries the client keeps the identity presentation on and accepts either bundle; with one live entry it switches to the smaller presentation-omission handshake automatically.
 
 Failed proofs fail closed with no session and no tunnel handshake: `auth: server closed before identity proof` (a daemon that predates server identity, or the client itself was rejected), `auth: server identity proof truncated (got <n> of 96 bytes)`, `auth: server identity signature invalid`.
 
@@ -551,9 +577,19 @@ AllowedIPs = 0.0.0.0/0
 Endpoint = 203.0.113.10:9000
 ClientID = alice
 IdentityFile = /etc/burrow/alice.key
-# Pinned server identity public key (from burrow server-keygen on the daemon);
-# required. A session whose server proof does not match this key fails closed.
+# Pin sources — set AT MOST ONE (two at once refuses at load), and none at
+# all unless InsecureUnpinned = true below is set:
+#  1. Legacy element pin: the raw 32-byte Ed25519 public key file (from
+#     burrow server-keygen on the daemon).
 ServerKey = /etc/burrow/server.key.pub
+#  2. Bundle pin file (see "The bundle pin file format" above):
+# Pin = /etc/burrow/server.pins
+#  3. Inline accepted-bundle fingerprints, comma-separated 96-hex:
+# TrustedFingerprints = 3a7f...c19e
+# Standing opt-out (bool; default false): dial without any pin. Cannot be
+# combined with a pin source. A conf with no pin source and no opt-out is
+# refused at load.
+# InsecureUnpinned = false
 # Policy defaults to aesgcm; an explicit otp/plain policy is refused
 # unless [Tunnel] Experimental = true is set.
 # Lifecycle defaults match the dial flags.
@@ -961,10 +997,13 @@ alice   47b09e3625fdb39c7361c274161fd2d3  stdio  draining  @       1s   0       
 | `maxClients`, `clients` | the cap (`0` = unlimited) and the current registry count; a draining session still holds its slot until it leaves |
 | `startedAt`, `uptimeSeconds` | daemon start (RFC3339 UTC) and uptime |
 | `keyring` | `{"path": "...", "clients": <n>, "sha256": "<hex of the accepted bytes>"}`, or `null` with no ring |
-| `sessions[]` | `id`, `client`, `remote`, `plane` (`packets` or `stdio`), `policy`, `state`, `auth`, `startedAt`, `ageSeconds`, `rekeys` — plus `sent`, `recv`, `dropped` on `plane=packets` rows only |
+| `sessions[]` | `id`, `client`, `remote`, `plane` (`packets` or `stdio`), `policy`, `state`, `auth`, `startedAt`, `ageSeconds`, `rekeys` — plus `sent`, `recv`, `dropped` on `plane=packets` rows only — plus the session-truth block below, always present on every row |
+| Session truth (every row) | `suite` (the negotiated cipher suite as `0xNN`), `sig_alg` (the identity signature pair, `ml-dsa-87+ed25519`), `kem_fingerprint` (SHA-384 of this session's ephemeral KEM public key), `server_identity_fingerprint` (SHA-384 of the daemon's own identity bundle — what clients pin), `client_identity_fingerprint` (SHA-384 of the admitted client's key-ring bundle), `pinned` (bool), `handshake_bytes` (int, bytes moved during the auth exchange) |
 | `refusals` | every connection the daemon turned away (pre-auth budget and hello-deadline refusals); a cumulative counter |
 | `refusals_dropped` | refusal lines that did not reach the daemon's bounded refuse queue (the silent-drop count); a cumulative counter |
 | `accept_retries` | temporary accept retries across every tunnel serve loop since process start (capped-backoff retries on transient accept errors); a cumulative counter |
+
+The session-truth keys are **always emitted on every row** — consumers can bind to the key set alone and never need an existence check. An absent *observation* is reported as the field's zero value, never as a missing key: `""` means the daemon did not observe that value for this session (a legacy-v1-era row, or a client whose identity the ring cannot resolve for `client_identity_fingerprint`), `false`/`0` likewise. The three fingerprints are three distinct values with three distinct meanings and never share a value: the ephemeral KEM key is per-handshake and changes on every reconnect (it is the same value as the startup line's `fingerprint=`), the server identity fingerprint is long-lived and stable across restarts, the client identity fingerprint identifies the ring entry that was admitted. `pinned` is the daemon's *observation of the handshake* — true only when the client asked for the identity presentation to be omitted, which a full-bundle pin does — not a statement that the client verified anything (see pin semantics above); an element-pin or unpinned client reads `pinned=false`. This block is additive growth on the version 2 document: `version` stays `2` because no existing field changed meaning, so readers that tolerate unknown fields (all do) keep working across the change.
 
 ### Scraping and alerting
 

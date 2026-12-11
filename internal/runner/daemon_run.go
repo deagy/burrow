@@ -620,6 +620,18 @@ func (r *DaemonRunner) admitAndRecordSession(id, remote string, sess *auth.Sessi
 		AuthMethod: "mlkem-1024",
 		StartedAt:  time.Now(),
 		State:      daemon.StateActive,
+		// Session truth for the status document: every field the exchange
+		// observed, carried verbatim from the auth session. The pinned flag is
+		// disclosure, not enforcement: it reports the presentation-omission
+		// request the client made (a full-bundle pin), which is all the server
+		// can observe about whether the client verified anything.
+		KemFingerprint:            sess.ServerKeyFingerprint,
+		ServerIdentityFingerprint: sess.ServerIdentityFingerprint,
+		ClientIdentityFingerprint: sess.ClientIdentityFingerprint,
+		Suite:                     sess.Suite,
+		SigAlg:                    sess.SigAlg,
+		Pinned:                    sess.Pinned,
+		HandshakeBytes:            sess.HandshakeBytes,
 	}
 	if err := r.admitSession(id, session); err != nil {
 		// The reserved admission slot goes back to the daemon: this session is
@@ -767,8 +779,8 @@ func (r *DaemonRunner) publishActiveSession(id, remote string, sess *auth.Sessio
 		// of both a rekeys=0 row and a non-zero close line.
 		r.TrackSession(id, "stdio", nil, func() int { return int(c.KeyEpoch()) })
 	}
-	r.Logf("session=%s client=%s remote=%s policy=%s auth=mlkem-1024 fingerprint=%s state=active\n",
-		id, sess.ClientID, remote, r.Policy, sess.ServerKeyFingerprint)
+	r.Logf("session=%s client=%s remote=%s policy=%s auth=mlkem-1024 fingerprint=%s state=active pinned=%t\n",
+		id, sess.ClientID, remote, r.Policy, sess.ServerKeyFingerprint, sess.Pinned)
 }
 
 // servePacketSession is the packet plane's serve handoff: it blocks until the

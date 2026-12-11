@@ -48,6 +48,34 @@ type Session struct {
 	AuthMethod string
 	StartedAt  time.Time
 	State      State
+	// KemFingerprint is the SHA-384 hex fingerprint of the server's ephemeral
+	// KEM public key for this session (the startup line's fingerprint=). Empty
+	// for legacy v1 sessions.
+	KemFingerprint string
+	// ServerIdentityFingerprint is the SHA-384 hex fingerprint of the server's
+	// own identity bundle. Empty for legacy v1 sessions.
+	ServerIdentityFingerprint string
+	// ClientIdentityFingerprint is the SHA-384 hex fingerprint of the client's
+	// identity bundle from the key ring. Empty for legacy v1 sessions and for
+	// clients whose identity the server cannot read.
+	ClientIdentityFingerprint string
+	// Suite names the negotiated cipher suite as "0xNN". Empty for legacy v1
+	// sessions.
+	Suite string
+	// SigAlg names the signature algorithm pair of the identity bundles
+	// ("ml-dsa-87+ed25519"). Empty for legacy v1 sessions.
+	SigAlg string
+	// Pinned reports what the server observed about the client's pin: true
+	// when the client's hello asked for the identity presentation to be
+	// omitted (a full-bundle pin). The server cannot observe whether the
+	// client verified anything, so an element-pin or fingerprint-pin client
+	// reports false here even though it holds a pin; disclosure, not
+	// enforcement. Empty (false) for legacy v1 sessions.
+	Pinned bool
+	// HandshakeBytes is the total number of bytes both ends moved during the
+	// authentication exchange, observed on this end. Zero for legacy v1
+	// sessions.
+	HandshakeBytes int
 }
 
 // Registry tracks the live sessions of a daemon. The zero value is not

@@ -8,9 +8,10 @@
 // the contract §4 transcript, and the server proves its identity in turn with
 // its own signature pair over the same transcript under the server domain tag,
 // binding the full 2,624-byte identity bundle into the signed transcript. A
-// client configured with a pin — the full bundle (v4ServerBundle) or a
-// 32-byte Ed25519 element (ServerPublicKey) — refuses any session whose
-// presented identity does not match it. The session seed derives under the v4
+// client configured with a pin — full bundles (ServerBundlePins), 32-byte
+// Ed25519 elements (ServerPublicKey) or identity fingerprints
+// (TrustedFingerprintPins) — refuses any session whose presented identity does
+// not match it. The session seed derives under the v4
 // label from an ephemeral ML-KEM-1024 shared secret; the server generates and
 // discards its KEM keypair per session, so two sessions never share a seed.
 //
@@ -146,6 +147,33 @@ type Session struct {
 	Mode                      string // "stdio" or "packet"
 	ServerIdentityFingerprint string // SHA-384 hex of the presented server identity public key
 	ServerIdentityVerified    bool   // client side: pinned key matched and signature verified
+	// ClientIdentityFingerprint is the SHA-384 hex of the client's identity
+	// bundle (contract §2): the server reads the bundle from its ring, the
+	// client derives its own. It labels WHO CONNECTED; the server identity
+	// fingerprint labels WHICH SERVER THE CLIENT BONDED TO; the ephemeral KEM
+	// fingerprint (ServerKeyFingerprint) labels the PER-SYSTEM key. The three
+	// are never the same value and every consumer must name the one it shows.
+	ClientIdentityFingerprint string
+	// Suite is the cipher-suite identifier the exchange completed under,
+	// rendered "0xNN" from the suite byte both peers carried ("0x01" =
+	// ML-KEM-1024 with the hybrid signature pair).
+	Suite string
+	// SigAlg is the signature algorithm pair the suite fixes:
+	// "ml-dsa-87+ed25519".
+	SigAlg string
+	// Pinned reports pin possession. Client side: the client held any pin
+	// (element, full-bundle, or fingerprint). Server side: what the daemon can
+	// actually observe — the client asserted the presentation-omission bit, so
+	// it holds a full-bundle pin; a client whose pin is only an element or a
+	// fingerprint cannot be observed as pinned here because its server's
+	// bundle still travels. Disclosure, not enforcement: the server never
+	// learns whether the client verified anything.
+	Pinned bool
+	// HandshakeBytes counts every byte that crossed the stream during the
+	// exchange, both directions, including the version byte — the same
+	// arithmetic the contract's size table describes (an omitted presentation
+	// saves the bundle twice over).
+	HandshakeBytes int
 	// Version is the exchange version the session completed under. v4 is the
 	// only admitted protocol, so every completed session carries 4; operators
 	// log it.
@@ -159,19 +187,29 @@ type ClientConfig struct {
 	// ServerPublicKey is the optional element pin: the 32-byte Ed25519
 	// public key half of the server identity bundle (bundle[2592:2624]).
 	// The client requires the presented bundle's Ed25519 half to equal it.
-	// Mutually exclusive with v4ServerBundle; nil = unpinned (the presented
-	// bundle is verified for self-consistency only).
+	// Mutually exclusive with ServerBundlePins and TrustedFingerprintPins;
+	// nil = unpinned (the presented bundle is verified for self-consistency
+	// only).
 	ServerPublicKey []byte
 	Mode            string // "stdio" or "packet" (empty = stdio)
 	Timeout         time.Duration
 
-	// v4ServerBundle is the full-bundle pin: the client's pinned 2,624-byte
-	// server identity bundle (nil = unpinned). The bundle — never its
-	// fingerprint — is the verification key (contract §2). A full-bundle pin
-	// asks the server to omit its presentation (suite-flags bit 7); the
-	// element pin never does, because the bundle must travel for the element
-	// to be checked against it.
-	v4ServerBundle []byte
+	// ServerBundlePins is the full-bundle pin list: each entry is a pinned
+	// 2,624-byte server identity bundle (contract §2). The bundle — never its
+	// fingerprint — is the verification key. A client holding EXACTLY ONE pin
+	// asks the server to omit its presentation (suite-flags bit 7) and binds
+	// SHA-384 of that pin; a client holding several pins keeps the
+	// presentation ON and accepts a presented bundle equal to ANY entry —
+	// the multi-entry rotation case. The element pin never asks for omission,
+	// because the bundle must travel for the element to be checked against it.
+	ServerBundlePins [][]byte
+
+	// TrustedFingerprintPins is the fingerprint-only pin list: 96-char
+	// lowercase SHA-384 hex fingerprints. Presentation stays ON (a fingerprint
+	// cannot bind an omitted bundle); the presented bundle is accepted when
+	// its IdentityFingerprint equals ANY listed fingerprint. Mutually
+	// exclusive with ServerPublicKey and ServerBundlePins.
+	TrustedFingerprintPins []string
 }
 
 // ServerConfig configures the server side of the exchange.
@@ -212,11 +250,21 @@ func ClientEstablish(ctx context.Context, rw io.ReadWriter, cfg ClientConfig) (*
 	if len(cfg.ServerPublicKey) != 0 && len(cfg.ServerPublicKey) != serverPublicKeySize {
 		return nil, fmt.Errorf("%w: server public key must be %d bytes", ErrConfig, serverPublicKeySize)
 	}
-	if len(cfg.ServerPublicKey) != 0 && len(cfg.v4ServerBundle) != 0 {
-		return nil, fmt.Errorf("%w: ServerPublicKey (element pin) and v4ServerBundle (full-bundle pin) are mutually exclusive", ErrConfig)
+	if len(cfg.ServerPublicKey) != 0 && (len(cfg.ServerBundlePins) != 0 || len(cfg.TrustedFingerprintPins) != 0) {
+		return nil, fmt.Errorf("%w: ServerPublicKey (element pin), ServerBundlePins (full-bundle pins) and TrustedFingerprintPins (fingerprint pins) are mutually exclusive", ErrConfig)
 	}
-	if len(cfg.v4ServerBundle) != 0 && len(cfg.v4ServerBundle) != bundleSize {
-		return nil, fmt.Errorf("%w: server bundle pin must be %d bytes", ErrConfig, bundleSize)
+	if len(cfg.ServerBundlePins) != 0 && len(cfg.TrustedFingerprintPins) != 0 {
+		return nil, fmt.Errorf("%w: ServerPublicKey (element pin), ServerBundlePins (full-bundle pins) and TrustedFingerprintPins (fingerprint pins) are mutually exclusive", ErrConfig)
+	}
+	for i, pin := range cfg.ServerBundlePins {
+		if len(pin) != bundleSize {
+			return nil, fmt.Errorf("%w: server bundle pin %d must be %d bytes", ErrConfig, i+1, bundleSize)
+		}
+	}
+	for i, fp := range cfg.TrustedFingerprintPins {
+		if !validIdentityFingerprint(fp) {
+			return nil, fmt.Errorf("%w: trusted fingerprint pin %d must be %d lowercase hex characters", ErrConfig, i+1, identityFingerprintHexLen)
+		}
 	}
 
 	clearDeadline := applyDeadline(rw, cfg.Timeout)
@@ -224,7 +272,12 @@ func ClientEstablish(ctx context.Context, rw io.ReadWriter, cfg ClientConfig) (*
 
 	modeByte := wireMode(cfg.Mode)
 	mode, _ := decodeMode(modeByte)
-	return clientEstablishV4(rw, cfg, modeByte, mode)
+	counted := &countingReadWriter{rw: rw}
+	sess, err := clientEstablishV4(counted, cfg, modeByte, mode)
+	if sess != nil {
+		sess.HandshakeBytes = counted.total()
+	}
+	return sess, err
 }
 
 // ServerEstablish performs the server side of the v4 exchange (suite 0x01).
@@ -260,10 +313,12 @@ func ServerEstablish(ctx context.Context, rw io.ReadWriter, cfg ServerConfig) (*
 	clearDeadline := applyDeadline(rw, cfg.Timeout)
 	defer clearDeadline()
 
+	counted := &countingReadWriter{rw: rw}
+
 	// Step 1: read version, suite flags. The first byte declares the version;
 	// there is no negotiation, and 0x04 is the only version admitted.
 	var header [2]byte
-	if _, err := io.ReadFull(rw, header[:]); err != nil {
+	if _, err := io.ReadFull(counted, header[:]); err != nil {
 		return nil, fmt.Errorf("auth: read header: %w", err)
 	}
 	if header[0] != versionV4 {
@@ -272,8 +327,36 @@ func ServerEstablish(ctx context.Context, rw io.ReadWriter, cfg ServerConfig) (*
 	}
 	// The header's second byte is the v4 suite-flag byte; the four-flight
 	// path continues from there.
-	return serverEstablishV4(rw, cfg, header[1])
+	sess, err := serverEstablishV4(counted, cfg, header[1])
+	if sess != nil {
+		sess.HandshakeBytes = counted.total()
+	}
+	return sess, err
 }
+
+// countingReadWriter tallies every byte that crosses the stream, both
+// directions. The handshake's byte count is the exchange's observable size —
+// the same arithmetic the contract's size table describes — so each peer's
+// Session carries the identical total. A single goroutine drives each end, so
+// the tally needs no lock.
+type countingReadWriter struct {
+	rw io.ReadWriter
+	n  int
+}
+
+func (c *countingReadWriter) Read(p []byte) (int, error) {
+	n, err := c.rw.Read(p)
+	c.n += n
+	return n, err
+}
+
+func (c *countingReadWriter) Write(p []byte) (int, error) {
+	n, err := c.rw.Write(p)
+	c.n += n
+	return n, err
+}
+
+func (c *countingReadWriter) total() int { return c.n }
 
 // protocolVersionRefusalText is the wire-visible refusal a v4 server writes to
 // a pre-v4 peer before closing: the contract §8 shipped text, pinned byte for

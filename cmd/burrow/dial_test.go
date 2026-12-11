@@ -46,7 +46,7 @@ func TestDialTunRequiresPin(t *testing.T) {
 		t.Fatal("an unpinned --tun dial was accepted")
 	}
 	msg := err.Error()
-	for _, want := range []string{"an authenticated dial requires a pinned server identity", "--server-key", "--insecure-unpinned"} {
+	for _, want := range []string{"an authenticated dial requires a pinned server identity", "--server-key", "--insecure-unpinned", "[Server] InsecureUnpinned"} {
 		if !strings.Contains(msg, want) {
 			t.Errorf("refusal missing %q: %v", want, err)
 		}
@@ -114,7 +114,7 @@ func TestStdioDialRequiresPin(t *testing.T) {
 		t.Fatal("an unpinned stdio dial was accepted")
 	}
 	msg := err.Error()
-	for _, want := range []string{"an authenticated dial requires a pinned server identity", "--server-key", "--insecure-unpinned"} {
+	for _, want := range []string{"an authenticated dial requires a pinned server identity", "--server-key", "--insecure-unpinned", "[Server] InsecureUnpinned"} {
 		if !strings.Contains(msg, want) {
 			t.Errorf("refusal missing %q: %v", want, err)
 		}

@@ -109,8 +109,8 @@ func TestRetiredKeyNoteMachineryRealPath(t *testing.T) {
 		t.Errorf("closestKey(legacyv3, daemon table) = %q, want \"\" (no key within the typo bound)", cand)
 	}
 
-	// AGA6's future server table: serverKeys plus InsecureUnpinned and the
-	// pin-file keys (AGA6).
+	// The server table with InsecureUnpinned and the pin-file keys (the
+	// local copy keeps the typo-bound probes below stable as the table grows).
 	futureServer := map[string]bool{}
 	for k := range serverKeys {
 		futureServer[k] = true
@@ -119,12 +119,13 @@ func TestRetiredKeyNoteMachineryRealPath(t *testing.T) {
 	futureServer["pin"] = true
 	futureServer["trustedfingerprints"] = true
 
-	// Today's table gives no hint for InsecureUnpinned (the key is not
-	// registered yet); the future table gives a deterministic hint for a typo of
-	// it, and for a distance-2 typo of a live key. Short keys (len <= 4) use
-	// bound 1: one edit lands, two do not.
-	if cand := closestKey("insecureunpinned", serverKeys); cand != "" {
-		t.Errorf("closestKey(insecureunpinned, today server table) = %q, want \"\" (key not registered today)", cand)
+	// The server table registers InsecureUnpinned, so an exact spelling is a
+	// live key (closestKey returns the key itself at distance 0); the future
+	// table gives a deterministic hint for a typo of it, and for a distance-2
+	// typo of a live key. Short keys (len <= 4) use bound 1: one edit lands,
+	// two do not.
+	if cand := closestKey("insecureunpinned", serverKeys); cand != "insecureunpinned" {
+		t.Errorf("closestKey(insecureunpinned, server table) = %q, want \"insecureunpinned\" (registered live key)", cand)
 	}
 	if cand := closestKey("insecureunpinnud", futureServer); cand != "insecureunpinned" {
 		t.Errorf("closestKey(insecureunpinnud, AGA6 future server table) = %q, want \"insecureunpinned\"", cand)
@@ -140,15 +141,13 @@ func TestRetiredKeyNoteMachineryRealPath(t *testing.T) {
 	}
 }
 
-// TestGoldenInsecureUnpinnedRefusal pins the [Server] InsecureUnpinned refusal
-// line (settled naming; AGA6). conf does NOT
-// emit this line today: insecureunpinned is not a server key yet (serverKeys,
-// conf.go:729-733), so a conf writing it gets the generic unknown-key refusal
-// with no hint. The related text conf DOES emit today is the ServerKey-required
-// refusal (requiredError, conf.go:830-831; enforced at conf.go:1131-1135), which
-// AGA6 extends with the opt-in mention. The golden's wording is owed by AGA6: no
-// spec commits it, so the golden composes one naming the opt-in key per the
-// contract §8:352-356, and asserting it does not ride [Tunnel] Experimental.
+// TestGoldenInsecureUnpinnedRefusal pins the [Server] ServerKey-required
+// refusal line, which now names both ways out: the pin itself and the
+// [Server] InsecureUnpinned opt-in. The real-path assertion below binds the
+// golden byte-for-byte to what LoadClientConf actually emits: the golden's
+// "<path>" placeholder is exactly the operator's typed path the emitter
+// substitutes, so golden == emitter output modulo the path. The refusal does
+// not ride [Tunnel] Experimental.
 func TestGoldenInsecureUnpinnedRefusal(t *testing.T) {
 	want := "conf: <path>: [Server].ServerKey is required; set [Server] InsecureUnpinned = true to admit a dial without a pin"
 	got := readGolden(t, "insecure-unpinned-refusal.txt")
@@ -168,13 +167,14 @@ func TestGoldenInsecureUnpinnedRefusal(t *testing.T) {
 		t.Errorf("golden missing the operator's typed path placeholder")
 	}
 
-	// Today's related text through the real code path: a client conf without
-	// ServerKey is refused by requiredError. AGA6 extends this anchor.
+	// The real code path: a client conf with no pin source and no opt-in is
+	// refused with the golden line, byte-for-byte (operator path substituted
+	// for the golden's <path> placeholder).
 	body := "[Server]\nEndpoint = a:5000\nClientID = alice\nIdentityFile = k\n[Interface]\nTun = t\n"
 	p := writeConf(t, "no-serverkey.conf", body)
 	if _, err := LoadClientConf(p); err == nil {
 		t.Fatal("LoadClientConf without ServerKey = nil, want refusal")
-	} else if wantErr := fmt.Sprintf("conf: %s: [Server].ServerKey is required", p); err.Error() != wantErr {
+	} else if wantErr := strings.ReplaceAll(want, "<path>", p); err.Error() != wantErr {
 		t.Errorf("error =\n  %q\nwant\n  %q", err.Error(), wantErr)
 	}
 }

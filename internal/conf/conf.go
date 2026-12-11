@@ -78,12 +78,27 @@ type Auth struct {
 	ServerKeyFile string
 	// ServerKey is the dial side's pinned server identity public key path
 	// (--server-key, required for an authenticated dial unless
-	// --insecure-unpinned is set).
+	// --insecure-unpinned is set). The file holds the legacy 32-byte Ed25519
+	// element pin: the client checks the presented identity's Ed25519 half
+	// against it, so the identity presentation stays on the wire.
 	ServerKey string
+	// Pin is the path of a v2 pin file ([Server] Pin, client conf only):
+	// multi-entry text where each line carries a full 2,624-byte server
+	// identity bundle with its fingerprint and an optional expiry. A client
+	// holding exactly one live entry verifies against the whole bundle and
+	// asks the server to omit the presentation; several live entries keep
+	// the presentation on and match against any entry.
+	Pin string
+	// TrustedFingerprints is the inline [Server] TrustedFingerprints list:
+	// 96-lowercase-hex SHA-384 fingerprints of server identity bundles. The
+	// client holds no bundle bytes, so the presentation must arrive and its
+	// fingerprint must equal one of these.
+	TrustedFingerprints []string
 	// InsecureUnpinned opts an authenticated dial out of the pin requirement
-	// (--insecure-unpinned). Without it, an authenticated dial without
-	// --server-key is refused; with it the dial runs unpinned exactly as it did
-	// before the pin was required.
+	// (--insecure-unpinned on the flag path, [Server] InsecureUnpinned on the
+	// conf path). Without it, an authenticated dial with no pin source is
+	// refused; with it the dial runs unpinned exactly as it did before the
+	// pin was required. It cannot be combined with a pin source.
 	InsecureUnpinned bool
 }
 
@@ -155,6 +170,10 @@ func (lf *Lifecycle) anySet() bool {
 
 // TunNameRE matches a legal interface name: 1..15 bytes of [a-zA-Z0-9._-].
 var TunNameRE = regexp.MustCompile(`^[a-zA-Z0-9._-]+$`)
+
+// identityFingerprintRE matches a server identity fingerprint as the pin file
+// and TrustedFingerprints carry it: SHA-384 hex, 96 lowercase characters.
+var identityFingerprintRE = regexp.MustCompile(`^[0-9a-f]{96}$`)
 
 // ReconnectBudgetMax is the largest --reconnect / [Tunnel] Reconnect value.
 // Anything larger is a typo, not a policy.
@@ -719,6 +738,7 @@ var (
 	serverKeys = map[string]bool{
 		"endpoint": true, "ports": true, "host": true, "policy": true,
 		"clientid": true, "identityfile": true, "serverkey": true,
+		"pin": true, "trustedfingerprints": true, "insecureunpinned": true,
 		"rekey": true, "keepalive": true, "deadtimeout": true,
 	}
 	daemonKeys = map[string]bool{
@@ -1031,6 +1051,40 @@ func ClientConfFromSections(path string, sections []*IniSection) (*Client, error
 	if sk, _, ok := srv.optional("ServerKey"); ok {
 		cc.Auth.ServerKey = sk
 	}
+	// Server.Pin: path of a v2 pin file, same load-time readability rule as
+	// ServerKey. Exactly one of ServerKey / Pin / TrustedFingerprints may be
+	// set; the tail check below resolves the pin source.
+	if pin, _, ok := srv.optional("Pin"); ok {
+		cc.Auth.Pin = pin
+	}
+	// Server.TrustedFingerprints: CSV of 96-lowercase-hex SHA-384 identity
+	// fingerprints. Each entry is validated here so a malformed fingerprint
+	// refuses with its conf line instead of failing at dial time.
+	if tfs, tfLine, ok := srv.optional("TrustedFingerprints"); ok {
+		parts := strings.Split(tfs, ",")
+		fps := make([]string, 0, len(parts))
+		for _, part := range parts {
+			part = strings.TrimSpace(part)
+			if part == "" {
+				return nil, fmt.Errorf("conf: %s:%d: TrustedFingerprints has an empty entry; list comma-separated 96-character hex fingerprints", path, tfLine)
+			}
+			if !identityFingerprintRE.MatchString(part) {
+				return nil, fmt.Errorf("conf: %s:%d: TrustedFingerprints entry %q must be 96 lowercase hex characters", path, tfLine, part)
+			}
+			fps = append(fps, part)
+		}
+		if len(fps) == 0 {
+			return nil, fmt.Errorf("conf: %s:%d: TrustedFingerprints needs at least one fingerprint", path, tfLine)
+		}
+		cc.Auth.TrustedFingerprints = fps
+	}
+	// Server.InsecureUnpinned: the conf-path twin of --insecure-unpinned. It
+	// admits a dial with no pin source; combined with one it is a contradiction.
+	insecureUnpinned, _, err := srv.boolean("InsecureUnpinned", "InsecureUnpinned")
+	if err != nil {
+		return nil, err
+	}
+	cc.Auth.InsecureUnpinned = insecureUnpinned
 
 	// Server.Rekey / Keepalive / DeadTimeout (dial side lifecycle).
 	if rekey, present, err := srv.duration("Rekey", DefaultRekey); err != nil {
@@ -1118,10 +1172,29 @@ func ClientConfFromSections(path string, sections []*IniSection) (*Client, error
 		return nil, err
 	}
 
-	// Server.ServerKey is required (checked last so structural and earlier key
-	// errors win, matching the other key checks' precedence).
-	if cc.Auth.ServerKey == "" {
-		return nil, srv.requiredError("ServerKey")
+	// Resolve the pin source (checked last so structural and earlier key
+	// errors win, matching the other key checks' precedence). At most one of
+	// ServerKey / Pin / TrustedFingerprints may be set; InsecureUnpinned is
+	// the opt-out and cannot ride a pin; with neither the dial is refused
+	// with the line naming both ways out.
+	var pinSources []string
+	if cc.Auth.ServerKey != "" {
+		pinSources = append(pinSources, "ServerKey")
+	}
+	if cc.Auth.Pin != "" {
+		pinSources = append(pinSources, "Pin")
+	}
+	if len(cc.Auth.TrustedFingerprints) > 0 {
+		pinSources = append(pinSources, "TrustedFingerprints")
+	}
+	if len(pinSources) > 1 {
+		return nil, fmt.Errorf("conf: %s: [Server] pin sources %s are mutually exclusive; set at most one", path, strings.Join(pinSources, ", "))
+	}
+	if len(pinSources) > 0 && cc.Auth.InsecureUnpinned {
+		return nil, fmt.Errorf("conf: %s: [Server] InsecureUnpinned = true cannot be combined with a pinned identity (%s); drop the pin source or the opt-out", path, strings.Join(pinSources, ", "))
+	}
+	if len(pinSources) == 0 && !cc.Auth.InsecureUnpinned {
+		return nil, fmt.Errorf("conf: %s: [Server].ServerKey is required; set [Server] InsecureUnpinned = true to admit a dial without a pin", path)
 	}
 
 	return cc, nil

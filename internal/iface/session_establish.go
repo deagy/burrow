@@ -53,10 +53,24 @@ type EstablishSpec struct {
 	InterruptAuth bool
 	ClientID      string
 	IdentitySeed  []byte
-	// ServerPublicKey is the pinned server key (nil for the flag path's
-	// --insecure-unpinned opt-out; the conf path always pins).
+	// ServerPublicKey is the legacy 32-byte Ed25519 element pin (nil when no
+	// pin source is set: the flag path's --insecure-unpinned opt-out, or a
+	// conf path running [Server] InsecureUnpinned). The element pin keeps
+	// the server identity presentation on the wire; the client checks its
+	// Ed25519 half against it.
 	ServerPublicKey []byte
-	AuthTimeout     time.Duration
+	// ServerBundlePins are full 2,624-byte server identity bundles from a v2
+	// pin file ([Server] Pin), live entries only. Exactly one bundle asks
+	// the server to omit the presentation and binds verification to that
+	// bundle; several bundles keep the presentation on and match against any
+	// entry. Nil when no bundle pin is held.
+	ServerBundlePins [][]byte
+	// TrustedFingerprintPins are 96-lowercase-hex SHA-384 fingerprints of
+	// server identity bundles ([Server] TrustedFingerprints). The client
+	// holds no bundle bytes, so the presentation must arrive and its
+	// fingerprint must equal one of these. Nil when not set.
+	TrustedFingerprintPins []string
+	AuthTimeout            time.Duration
 	// Mode is the auth plane: "packet" or "" for stdio.
 	Mode   string
 	Policy string
@@ -118,11 +132,13 @@ func EstablishClientSession(spec EstablishSpec, out *runner.SessionOutcome) (c *
 		stopAuthCancel = runner.InterruptOnContext(spec.Ctx, nc)
 	}
 	sess, err := auth.ClientEstablish(spec.Ctx, nc, auth.ClientConfig{
-		ClientID:        spec.ClientID,
-		PrivateKeySeed:  spec.IdentitySeed,
-		Timeout:         spec.AuthTimeout,
-		Mode:            spec.Mode,
-		ServerPublicKey: spec.ServerPublicKey,
+		ClientID:               spec.ClientID,
+		PrivateKeySeed:         spec.IdentitySeed,
+		Timeout:                spec.AuthTimeout,
+		Mode:                   spec.Mode,
+		ServerPublicKey:        spec.ServerPublicKey,
+		ServerBundlePins:       spec.ServerBundlePins,
+		TrustedFingerprintPins: spec.TrustedFingerprintPins,
 	})
 	if stopAuthCancel != nil {
 		stopAuthCancel()

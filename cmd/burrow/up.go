@@ -194,10 +194,20 @@ func runUp(ctx context.Context, stdin io.Reader, path string, dryRun bool, rc ru
 				_, _ = fmt.Fprintln(lw, w)
 			}
 			// Trust-anchor audit at the point of use: the pinned server
-			// key is a public anchor (writable outside root refuses, loose
-			// read warns) and the client identity file is a private seed
-			// (group/other-readable refuses). Both run before anything dials.
-			if warns, refusal := conf.TrustAnchorAudit(os.Geteuid() == 0, cc.Auth.ServerKey); refusal != nil {
+			// identity is a public anchor (writable outside root refuses,
+			// loose read warns) and the client identity file is a private
+			// seed (group/other-readable refuses). Both run before anything
+			// dials. The audit covers whichever pin source the conf set: the
+			// legacy ServerKey path or the v2 pin file at Pin. With
+			// InsecureUnpinned and no pin source there is no anchor to audit.
+			var anchorPaths []string
+			if cc.Auth.ServerKey != "" {
+				anchorPaths = append(anchorPaths, cc.Auth.ServerKey)
+			}
+			if cc.Auth.Pin != "" {
+				anchorPaths = append(anchorPaths, cc.Auth.Pin)
+			}
+			if warns, refusal := conf.TrustAnchorAudit(os.Geteuid() == 0, anchorPaths...); refusal != nil {
 				return refusal
 			} else {
 				for _, w := range warns {

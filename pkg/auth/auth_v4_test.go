@@ -112,10 +112,14 @@ func runV4Exchange(t *testing.T, cRec, sRec io.ReadWriter, unclog func(), ring *
 
 	done := make(chan error, 2)
 	go func() {
+		var pins [][]byte
+		if pin != nil {
+			pins = [][]byte{pin}
+		}
 		clientSession, clientErr = ClientEstablish(context.Background(), cRec, ClientConfig{
-			ClientID:       clientID,
-			PrivateKeySeed: clientSeed,
-			v4ServerBundle: pin,
+			ClientID:         clientID,
+			PrivateKeySeed:   clientSeed,
+			ServerBundlePins: pins,
 		})
 		done <- clientErr
 	}()
@@ -683,9 +687,9 @@ func TestV4PlaneMismatchRefuses(t *testing.T) {
 	done := make(chan error, 2)
 	go func() {
 		_, clientErr = ClientEstablish(context.Background(), clientConn, ClientConfig{
-			ClientID:       v4FixtureClientIDStr,
-			PrivateKeySeed: clientSeed,
-			v4ServerBundle: serverBundle,
+			ClientID:         v4FixtureClientIDStr,
+			PrivateKeySeed:   clientSeed,
+			ServerBundlePins: [][]byte{serverBundle},
 		})
 		done <- clientErr
 	}()

@@ -82,19 +82,53 @@ func UpClient(ctx context.Context, cc *conf.Client, stdout, stderr io.Writer,
 	if err := auth.ValidatePublicKey(ed25519.NewKeyFromSeed(identitySeed).Public().(ed25519.PublicKey)); err != nil {
 		return fmt.Errorf("burrow: identity-file %s: %w", cc.Auth.IdentityFile, err)
 	}
-	// The conf path always pins the server identity: [Server].ServerKey is a
-	// required key, so this pin is always present and every session is verified.
-	_, auditedPin, refusal := conf.TrustAnchorAuditBytes(os.Geteuid() == 0, cc.Auth.ServerKey)
-	if refusal != nil {
-		return refusal
-	}
-	pinBytes, ok := auditedPin[cc.Auth.ServerKey]
-	if !ok {
-		return fmt.Errorf("server public key file %s: %w", cc.Auth.ServerKey, fs.ErrNotExist)
-	}
-	serverPublicKey, err := LoadServerPublicKeyBytes(cc.Auth.ServerKey, pinBytes)
-	if err != nil {
-		return err
+	// Resolve the server identity pin from the conf's single pin source (the
+	// conf parser refuses more than one): the legacy ServerKey element pin,
+	// the v2 pin file at Pin (live entries only; expiry is honored here), or
+	// the inline TrustedFingerprints. With [Server] InsecureUnpinned set no
+	// pin is loaded and the session runs unpinned. Every pin file read goes
+	// through the trust-anchor audit so the bytes the parser sees are exactly
+	// the bytes the governance verdict checked.
+	var (
+		serverPublicKey        []byte
+		serverBundlePins       [][]byte
+		trustedFingerprintPins []string
+	)
+	switch {
+	case cc.Auth.ServerKey != "":
+		_, auditedPin, refusal := conf.TrustAnchorAuditBytes(os.Geteuid() == 0, cc.Auth.ServerKey)
+		if refusal != nil {
+			return refusal
+		}
+		pinBytes, ok := auditedPin[cc.Auth.ServerKey]
+		if !ok {
+			return fmt.Errorf("server public key file %s: %w", cc.Auth.ServerKey, fs.ErrNotExist)
+		}
+		var err error
+		serverPublicKey, err = LoadServerPublicKeyBytes(cc.Auth.ServerKey, pinBytes)
+		if err != nil {
+			return err
+		}
+	case cc.Auth.Pin != "":
+		_, auditedPin, refusal := conf.TrustAnchorAuditBytes(os.Geteuid() == 0, cc.Auth.Pin)
+		if refusal != nil {
+			return refusal
+		}
+		pinData, ok := auditedPin[cc.Auth.Pin]
+		if !ok {
+			return fmt.Errorf("server pin file %s: %w", cc.Auth.Pin, fs.ErrNotExist)
+		}
+		entries, perr := auth.ParsePinFileBytes(cc.Auth.Pin, pinData)
+		if perr != nil {
+			return perr
+		}
+		bundles, _, verr := auth.ValidPinBundles(cc.Auth.Pin, entries, time.Now())
+		if verr != nil {
+			return verr
+		}
+		serverBundlePins = bundles
+	case len(cc.Auth.TrustedFingerprints) > 0:
+		trustedFingerprintPins = cc.Auth.TrustedFingerprints
 	}
 
 	if resolveEgress == nil {
@@ -154,6 +188,7 @@ func UpClient(ctx context.Context, cc *conf.Client, stdout, stderr io.Writer,
 			}
 		}
 		out := upClientSession(loop, ctx, cc, ep, pool, identitySeed, serverPublicKey,
+			serverBundlePins, trustedFingerprintPins,
 			run, openDev, resolveEgress, gap, dryRun, stdout, stderr)
 		attempt++
 		endErr, retry := loop.AfterSession(out)
@@ -176,20 +211,25 @@ func UpClient(ctx context.Context, cc *conf.Client, stdout, stderr io.Writer,
 // body already carried; no line, command, exit classification, or defer order
 // changed.
 type upSession struct {
-	loop          *runner.ReconnectLoop
-	ctx           context.Context
-	cc            *conf.Client
-	ep            *conf.Endpoint
-	pool          []string
-	identitySeed  []byte
-	serverKey     []byte
-	run           NetconfRunner
-	openDev       func(string) (runner.TunDevice, error)
-	resolveEgress egressResolver
-	gap           *gapGuard
-	dryRun        bool
-	stdout        io.Writer
-	stderr        io.Writer
+	loop         *runner.ReconnectLoop
+	ctx          context.Context
+	cc           *conf.Client
+	ep           *conf.Endpoint
+	pool         []string
+	identitySeed []byte
+	serverKey    []byte
+	// serverBundlePins holds the live full-bundle pins from [Server] Pin;
+	// trustedFingerprintPins holds the inline [Server] TrustedFingerprints.
+	// Both are nil when no pin source is set (InsecureUnpinned).
+	serverBundlePins       [][]byte
+	trustedFingerprintPins []string
+	run                    NetconfRunner
+	openDev                func(string) (runner.TunDevice, error)
+	resolveEgress          egressResolver
+	gap                    *gapGuard
+	dryRun                 bool
+	stdout                 io.Writer
+	stderr                 io.Writer
 
 	// out is the session end the reconnect trigger table reads. The outer
 	// deferred copy in upClientSession reads it back last, after teardown has
@@ -529,12 +569,14 @@ type upPlan struct {
 // device close) scoped to the session that registered it, which is also the
 // rebuild requirement: the undo completes before the loop re-dials.
 func upClientSession(loop *runner.ReconnectLoop, ctx context.Context, cc *conf.Client, ep *conf.Endpoint,
-	pool []string, identitySeed, serverPublicKey []byte, run NetconfRunner,
+	pool []string, identitySeed, serverPublicKey []byte, serverBundlePins [][]byte,
+	trustedFingerprintPins []string, run NetconfRunner,
 	openDev func(string) (runner.TunDevice, error), resolveEgress egressResolver,
 	gap *gapGuard, dryRun bool, stdout, stderr io.Writer) (out runner.SessionOutcome) {
 	s := &upSession{
 		loop: loop, ctx: ctx, cc: cc, ep: ep, pool: pool,
 		identitySeed: identitySeed, serverKey: serverPublicKey,
+		serverBundlePins: serverBundlePins, trustedFingerprintPins: trustedFingerprintPins,
 		run: run, openDev: openDev, resolveEgress: resolveEgress,
 		gap: gap, dryRun: dryRun, stdout: stdout, stderr: stderr,
 	}
@@ -715,26 +757,29 @@ func (s *upSession) dial(ctx context.Context) (net.Conn, error) {
 }
 
 // establish runs the dial and the shared establish sequence
-// (EstablishClientSession) with the conf path's shape: always-pinned auth,
+// (EstablishClientSession) with the conf path's shape: the resolved pin source
+// (element, bundle pins, fingerprint pins) or none under InsecureUnpinned,
 // plane=packet, no flag-path extras. The returned Conn is established with
 // its rekey binder installed; ok=false means out names the session end and
 // the caller returns it.
 func (s *upSession) establish(authTimeout time.Duration) (c *tunnel.Conn, stopCancel func(), ok bool) {
 	c, stopCancel, _, ok = EstablishClientSession(EstablishSpec{
-		Ctx:             s.ctx,
-		Dial:            s.dial,
-		ClientID:        s.cc.Auth.ClientID,
-		IdentitySeed:    s.identitySeed,
-		ServerPublicKey: s.serverKey,
-		AuthTimeout:     authTimeout,
-		Mode:            "packet",
-		Policy:          s.cc.Shared.Policy,
-		Net:             s.cc.Shared.Net,
-		Addr:            s.ep.Addr,
-		Pool:            s.pool,
-		ReadTimeout:     s.cc.Shared.ReadTimeout,
-		WriteTimeout:    s.cc.Shared.WriteTimeout,
-		Stderr:          s.stderr,
+		Ctx:                    s.ctx,
+		Dial:                   s.dial,
+		ClientID:               s.cc.Auth.ClientID,
+		IdentitySeed:           s.identitySeed,
+		ServerPublicKey:        s.serverKey,
+		ServerBundlePins:       s.serverBundlePins,
+		TrustedFingerprintPins: s.trustedFingerprintPins,
+		AuthTimeout:            authTimeout,
+		Mode:                   "packet",
+		Policy:                 s.cc.Shared.Policy,
+		Net:                    s.cc.Shared.Net,
+		Addr:                   s.ep.Addr,
+		Pool:                   s.pool,
+		ReadTimeout:            s.cc.Shared.ReadTimeout,
+		WriteTimeout:           s.cc.Shared.WriteTimeout,
+		Stderr:                 s.stderr,
 	}, &s.out)
 	if !ok {
 		return nil, nil, false

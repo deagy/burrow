@@ -361,10 +361,10 @@ func TestAuthNilInputs(t *testing.T) {
 		t.Errorf("33-byte server public key pin: error = %v, want ErrConfig", err)
 	}
 	if _, err := ClientEstablish(ctx, &bytes.Buffer{}, ClientConfig{
-		ClientID:        "alice",
-		PrivateKeySeed:  validSeed,
-		ServerPublicKey: make([]byte, ed25519.PublicKeySize),
-		v4ServerBundle:  make([]byte, bundleSize),
+		ClientID:         "alice",
+		PrivateKeySeed:   validSeed,
+		ServerPublicKey:  make([]byte, ed25519.PublicKeySize),
+		ServerBundlePins: [][]byte{make([]byte, bundleSize)},
 	}); !errors.Is(err, ErrConfig) {
 		t.Errorf("element pin together with a full-bundle pin: error = %v, want ErrConfig", err)
 	}
@@ -539,12 +539,21 @@ func TestAuthSessionMetadata(t *testing.T) {
 	// accounted for here on purpose.
 	wantFields := []string{
 		"ClientID",
+		// The three individually-named identity fingerprints and the
+		// disclosure fields every session reports: which suite ran, which
+		// signature algorithm proved the identities, whether the client held
+		// a pin, and how many bytes the handshake moved.
+		"ClientIdentityFingerprint",
+		"HandshakeBytes",
 		"Method",
 		"Mode",
+		"Pinned",
 		"Seed",
 		"ServerIdentityFingerprint",
 		"ServerIdentityVerified",
 		"ServerKeyFingerprint",
+		"SigAlg",
+		"Suite",
 		// Version is the exchange version the session completed under. Every
 		// authenticated exchange is a v4 flight now, so both sides always
 		// report 4: operator metadata, not secret material.

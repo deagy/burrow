@@ -48,10 +48,13 @@ func dialAuth(ctx context.Context, addr string, pool []string, dialTimeout time.
 	// verifies it against nothing: anyone on the path can pose as the server,
 	// and on the packet plane that stranger assigns the client's addresses and
 	// carries all of its traffic. So every authenticated dial — stdio or
-	// --tun — requires a pin. --insecure-unpinned restores the old behavior
-	// (one unpinned identity line) for an operator who means it.
+	// --tun — requires a pin. Both ways out are named in the refusal below:
+	// --insecure-unpinned for a one-off dial, and the client conf key
+	// [Server] InsecureUnpinned for a standing decision. The line is
+	// byte-bound to a golden, so changing its text without the golden fails
+	// the link test.
 	if serverKeyFile == "" && !insecureUnpinned {
-		return fmt.Errorf("burrow: an authenticated dial requires a pinned server identity: pass --server-key PATH, or --insecure-unpinned to dial without a pin")
+		return fmt.Errorf("burrow: an authenticated dial requires a pinned server identity: pass --server-key PATH, or --insecure-unpinned, or set [Server] InsecureUnpinned = true in the client conf")
 	}
 	// The private-seed audit runs on the identity file with the root axis
 	// (the same class up's flag and conf paths audit: 0644/0640 and similar

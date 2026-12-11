@@ -41,7 +41,9 @@ const (
 	// additively: readers tolerate unknown fields, so a new version is only
 	// required when a field changes meaning or is removed. Version 2 adds
 	// refusals / refusals_dropped (the 2026-12 review ruling on status
-	// counters) after sessions.
+	// counters) after sessions, and later additive growth (the per-session
+	// post-quantum truth block on session rows) keeps version 2 because no
+	// existing field changes meaning.
 	StatusVersion = 2
 	// StatusSocketPathMax is Linux's sun_path limit: a Unix socket address
 	// longer than this cannot be bound, and the raw syscall message is not
@@ -66,7 +68,11 @@ type StatusKeyRing struct {
 
 // StatusSession is one session row. sent/recv/dropped are pointers so a stdio
 // row omits the keys entirely: an stdio session has no packet counters, and
-// omitting beats zero-filling.
+// omitting beats zero-filling. The fields appended after dropped (suite,
+// sig_alg, the three individually named fingerprints, pinned, handshake_bytes)
+// are always emitted: an empty string or zero reports "not observed for this
+// session" (a legacy v1 row), never a missing key, so a consumer can bind to
+// their presence.
 type StatusSession struct {
 	ID         string `json:"id"`
 	Client     string `json:"client"`
@@ -81,6 +87,30 @@ type StatusSession struct {
 	Sent       *int64 `json:"sent,omitempty"`
 	Recv       *int64 `json:"recv,omitempty"`
 	Dropped    *int64 `json:"dropped,omitempty"`
+	// Suite is the cipher suite the negotiated handshake ran under, as the
+	// daemon observed it ("0x01"). "" when the session predates reporting.
+	Suite string `json:"suite"`
+	// SigAlg is the signature algorithm pair the identity ring admits
+	// ("ml-dsa-87+ed25519"). "" when the session predates reporting.
+	SigAlg string `json:"sig_alg"`
+	// KemFingerprint is the SHA-384 hex of the ephemeral post-quantum KEM
+	// public key this session's handshake carried. It changes every handshake.
+	KemFingerprint string `json:"kem_fingerprint"`
+	// ServerIdentityFingerprint is the SHA-384 hex of the daemon's own
+	// long-lived identity bundle — the fingerprint clients pin.
+	ServerIdentityFingerprint string `json:"server_identity_fingerprint"`
+	// ClientIdentityFingerprint is the SHA-384 hex of the admitted client's
+	// identity bundle as held in the key ring.
+	ClientIdentityFingerprint string `json:"client_identity_fingerprint"`
+	// Pinned reports whether the client asked the daemon to omit presenting
+	// its identity bundle, which only a client holding a full-bundle pin
+	// does. It is disclosure of what the server observed, not an
+	// enforcement: a client that pins in any other way (or not at all) is
+	// reported false because the server cannot observe what it verified.
+	Pinned bool `json:"pinned"`
+	// HandshakeBytes is the total number of bytes the authenticated handshake
+	// moved in both directions on this session's transport.
+	HandshakeBytes int `json:"handshake_bytes"`
 }
 
 // StatusSnapshot is the schema document. The field order here is the
@@ -222,6 +252,16 @@ func (r *DaemonRunner) BuildStatusSnapshot(meta StatusMeta) StatusSnapshot {
 			Auth:       sess.AuthMethod,
 			StartedAt:  sess.StartedAt.UTC().Format(time.RFC3339),
 			AgeSeconds: int64(now.Sub(sess.StartedAt).Seconds()),
+			// Post-quantum session truth, joined from the Registry row. The
+			// three fingerprints are distinct values with distinct meanings;
+			// a legacy row reports the zero values, never a missing key.
+			Suite:                     sess.Suite,
+			SigAlg:                    sess.SigAlg,
+			KemFingerprint:            sess.KemFingerprint,
+			ServerIdentityFingerprint: sess.ServerIdentityFingerprint,
+			ClientIdentityFingerprint: sess.ClientIdentityFingerprint,
+			Pinned:                    sess.Pinned,
+			HandshakeBytes:            sess.HandshakeBytes,
 		}
 		if e.Epoch != nil {
 			row.Rekeys = e.Epoch()
