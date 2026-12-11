@@ -3,6 +3,7 @@ package tunnel
 import (
 	"bytes"
 	"context"
+	"crypto/fips140"
 	"crypto/hmac"
 	"crypto/mlkem"
 	"crypto/rand"
@@ -1045,7 +1046,7 @@ func driveFakeRekeyInitiator(rw net.Conn, dataRoot []byte, flipProofI bool) erro
 		return err
 	}
 	var binder [rekeyBinderSize]byte // both ends default: unset binder
-	newSeed, err := deriveRekeySeed(shared, nonceI, nonceR, 1, binder)
+	newSeed, err := deriveRekeySeed(rekeySuiteIDMLKEM, shared, nil, nil, nonceI, nonceR, 1, binder)
 	if err != nil {
 		return err
 	}
@@ -1053,12 +1054,12 @@ func driveFakeRekeyInitiator(rw net.Conn, dataRoot []byte, flipProofI bool) erro
 	if err != nil {
 		return err
 	}
-	if want := rekeyProof(proofKey, rekeyRoleResponder, 1, nonceI, nonceR, kemPub, kemCT); !hmac.Equal(want, proofR) {
+	if want := rekeyProof(proofKey, rekeyRoleResponder, 1, nonceI, nonceR, kemPub, kemCT, nil, nil); !hmac.Equal(want, proofR) {
 		return errors.New("fake initiator: REPLY proof mismatch (fake-side derivation drift)")
 	}
 
 	// Send CONFIRM, optionally with a corrupted proofI.
-	proofI := rekeyProof(proofKey, rekeyRoleInitiator, 1, nonceI, nonceR, kemPub, kemCT)
+	proofI := rekeyProof(proofKey, rekeyRoleInitiator, 1, nonceI, nonceR, kemPub, kemCT, nil, nil)
 	if flipProofI {
 		proofI = append([]byte(nil), proofI...)
 		proofI[len(proofI)-1] ^= 0x01
@@ -1438,7 +1439,7 @@ func serveFakeInitiator(rw net.Conn, dataRoot []byte, opts fakeOpts) error {
 		return err
 	}
 	var binder [rekeyBinderSize]byte // both ends default: unset binder
-	newSeed, err := deriveRekeySeed(shared, nonceI, nonceR, epoch+1, binder)
+	newSeed, err := deriveRekeySeed(rekeySuiteIDMLKEM, shared, nil, nil, nonceI, nonceR, epoch+1, binder)
 	if err != nil {
 		return err
 	}
@@ -1449,7 +1450,7 @@ func serveFakeInitiator(rw net.Conn, dataRoot []byte, opts fakeOpts) error {
 	if err != nil {
 		return err
 	}
-	proofR := rekeyProof(proofKey, rekeyRoleResponder, epoch+1, nonceI, nonceR, kemPub, kemCT)
+	proofR := rekeyProof(proofKey, rekeyRoleResponder, epoch+1, nonceI, nonceR, kemPub, kemCT, nil, nil)
 	reply := make([]byte, 0, rekeyMsgReplySize)
 	reply = append(reply, rekeySubReply)
 	replyBodyEpoch := epoch
@@ -1518,7 +1519,7 @@ func serveFakeInitiator(rw net.Conn, dataRoot []byte, opts fakeOpts) error {
 	if confEpoch != epoch+1 {
 		return errors.New("fake initiator: CONFIRM epoch mismatch")
 	}
-	want := rekeyProof(proofKey, rekeyRoleInitiator, confEpoch, nonceI, nonceR, kemPub, kemCT)
+	want := rekeyProof(proofKey, rekeyRoleInitiator, confEpoch, nonceI, nonceR, kemPub, kemCT, nil, nil)
 	if !hmac.Equal(want, confPT[5:rekeyMsgConfirmSize]) {
 		return errors.New("fake initiator: CONFIRM proof mismatch")
 	}
@@ -2027,7 +2028,7 @@ func driveGapInitiator(rw net.Conn, dataRoot []byte, replyRead chan struct{}) er
 		return err
 	}
 	var binder [rekeyBinderSize]byte
-	newSeed, err := deriveRekeySeed(shared, nonceI, nonceR, 1, binder)
+	newSeed, err := deriveRekeySeed(rekeySuiteIDMLKEM, shared, nil, nil, nonceI, nonceR, 1, binder)
 	if err != nil {
 		return err
 	}
@@ -2035,7 +2036,7 @@ func driveGapInitiator(rw net.Conn, dataRoot []byte, replyRead chan struct{}) er
 	if err != nil {
 		return err
 	}
-	if want := rekeyProof(proofKey, rekeyRoleResponder, 1, nonceI, nonceR, kemPub, kemCT); !hmac.Equal(want, proofR) {
+	if want := rekeyProof(proofKey, rekeyRoleResponder, 1, nonceI, nonceR, kemPub, kemCT, nil, nil); !hmac.Equal(want, proofR) {
 		return errors.New("gap initiator: REPLY proof mismatch")
 	}
 	newCipher, err := p.MakeFor("aesgcm", newSeed, true)
@@ -2063,7 +2064,7 @@ func driveGapInitiator(rw net.Conn, dataRoot []byte, replyRead chan struct{}) er
 	}
 
 	// CONFIRM: last frame under the old key.
-	proofI := rekeyProof(proofKey, rekeyRoleInitiator, 1, nonceI, nonceR, kemPub, kemCT)
+	proofI := rekeyProof(proofKey, rekeyRoleInitiator, 1, nonceI, nonceR, kemPub, kemCT, nil, nil)
 	confirm := make([]byte, 0, rekeyMsgConfirmSize)
 	confirm = append(confirm, rekeySubConfirm)
 	var eb [4]byte
@@ -2464,5 +2465,261 @@ func TestRekeyWriteDeadlineBoundsStalledPeer(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("rekey write parked past the configured write bound (3s elapsed) with a 5s ctx: " +
 			"the configured bound never reached the socket write")
+	}
+}
+
+// --- hybrid-suite rekey: chaining, widths, and configuration on live conns ---
+
+// TestRekeyHybridSuiteRoundTripChained drives three chained rekeys over a
+// live pair configured for the hybrid suite, with traffic between them. The
+// byte-exact echo across every switch point is itself a chain-consistency
+// check: both planes adopted the same chained seed or the streams diverge.
+// The chain slot's lifecycle is asserted alongside it — the seed an epoch
+// chained FROM is erased in place when the next epoch adopts, and the last
+// one standing is erased when the transport dies.
+func TestRekeyHybridSuiteRoundTripChained(t *testing.T) {
+	if fips140.Enforced() {
+		t.Skip("x25519 is not available in fips140-only mode")
+	}
+	c1, c2 := newPair(t, "aesgcm")
+	if err := c1.SetRekeySuite(rekeySuiteIDHybrid); err != nil {
+		t.Fatalf("client SetRekeySuite: %v", err)
+	}
+	if err := c2.SetRekeySuite(rekeySuiteIDHybrid); err != nil {
+		t.Fatalf("server SetRekeySuite: %v", err)
+	}
+	// The wire-plane session seed is the derivation's fixed width — 32 bytes
+	// — and it is also the chain root of a session's first chained epoch.
+	// The generic pair helper's convenience seed is shorter than any real
+	// session seed, so replace it with a realistic one before the handshake.
+	seed := make([]byte, rekeySeedSize)
+	if _, err := rand.Read(seed); err != nil {
+		t.Fatal(err)
+	}
+	c1.SetSeed(seed)
+	c2.SetSeed(seed)
+	handshake(t, c1, c2)
+	echo := echoServe(t, c2)
+	clientOut := make(chan pumpResult, 1)
+	pumpReads(c1, clientOut)
+
+	payload := make([]byte, 5000)
+	if _, err := rand.Read(payload); err != nil {
+		t.Fatal(err)
+	}
+	want := append([]byte(nil), payload...)
+
+	var midClient, midServer, finClient, finServer []byte
+	for i := 0; i < 4; i++ {
+		chunk := payload[i*1250 : (i+1)*1250]
+		if _, err := c1.Write(chunk); err != nil {
+			t.Fatalf("write chunk %d: %v", i, err)
+		}
+		if i == 2 {
+			// Two chained epochs are adopted; each side now holds epoch 2's
+			// seed as its chain contribution. Hold the backing arrays: the
+			// third rekey must erase both when it adopts.
+			c1.rekeyMu.Lock()
+			midClient = c1.rekeyChainSeed
+			c1.rekeyMu.Unlock()
+			c2.rekeyMu.Lock()
+			midServer = c2.rekeyChainSeed
+			c2.rekeyMu.Unlock()
+			if len(midClient) != rekeySeedSize || len(midServer) != rekeySeedSize {
+				t.Fatalf("chain slot after epoch 2 = %d/%d bytes, want %d/%d",
+					len(midClient), len(midServer), rekeySeedSize, rekeySeedSize)
+			}
+			if allZero(midClient) || allZero(midServer) {
+				t.Fatal("a chained epoch adopted zeros into the chain slot")
+			}
+		}
+		if i < 3 {
+			if err := c1.Rekey(context.Background()); err != nil {
+				t.Fatalf("hybrid Rekey %d: %v", i+1, err)
+			}
+		}
+	}
+	if ep1, ep2 := c1.KeyEpoch(), c2.KeyEpoch(); ep1 != 3 || ep2 != 3 {
+		t.Fatalf("epochs = %d/%d, want 3/3", ep1, ep2)
+	}
+	if !allZero(midClient) {
+		t.Error("initiator kept the replaced chain seed live after adopting epoch 3")
+	}
+	if !allZero(midServer) {
+		t.Error("responder kept the replaced chain seed live after adopting epoch 3")
+	}
+	c1.rekeyMu.Lock()
+	finClient = c1.rekeyChainSeed
+	c1.rekeyMu.Unlock()
+	c2.rekeyMu.Lock()
+	finServer = c2.rekeyChainSeed
+	c2.rekeyMu.Unlock()
+	if len(finClient) != rekeySeedSize || allZero(finClient) ||
+		len(finServer) != rekeySeedSize || allZero(finServer) {
+		t.Fatal("the adopted epoch-3 chain seed is missing or zero on one side")
+	}
+
+	if err := c1.CloseWrite(); err != nil {
+		t.Fatalf("client CloseWrite: %v", err)
+	}
+	res := <-echo
+	if err := c2.Close(); err != nil {
+		t.Errorf("server close: %v", err)
+	}
+	cres := <-clientOut
+	if cres.err != nil &&
+		!errors.Is(cres.err, io.ErrClosedPipe) &&
+		!errors.Is(cres.err, ErrTransportClosed) {
+		t.Fatalf("client read: %v", cres.err)
+	}
+	if !bytes.Equal(res.buf, want) || !bytes.Equal(cres.buf, want) {
+		t.Fatalf("hybrid chained rekeys broke byte-exact echo: server %d, client %d, want %d bytes",
+			len(res.buf), len(cres.buf), len(want))
+	}
+	// The last chain seed standing is owned by the Conn exactly like the
+	// session seed: teardown erases it in place.
+	if err := c1.CloseTransport(); err != nil {
+		t.Fatalf("client CloseTransport: %v", err)
+	}
+	if err := c2.CloseTransport(); err != nil {
+		t.Fatalf("server CloseTransport: %v", err)
+	}
+	if !allZero(finClient) {
+		t.Error("client chain seed still live after its transport died")
+	}
+	if !allZero(finServer) {
+		t.Error("server chain seed still live after its transport died")
+	}
+}
+
+// TestRekeyHybridCrossWidthRefusal pins the suite's wire signature: a rekey
+// INIT whose total width belongs to the other suite is refused by name before
+// any state is consulted. The width IS the suite — payload sizes and no
+// other field tell the planes which derivation to run — so this check is what
+// stops a mislabelled session from deriving on the wrong IKM shape.
+func TestRekeyHybridCrossWidthRefusal(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		suite   byte
+		width   int
+		wants   string
+		skipFIP bool
+	}{
+		{
+			name:    "hybrid refuses the ML-KEM-only width",
+			suite:   rekeySuiteIDHybrid,
+			width:   rekeyMsgInitSize,
+			wants:   fmt.Sprintf("INIT payload %d bytes, want %d", rekeyMsgInitSize, rekeyInitPayloadSize(rekeySuiteIDHybrid)),
+			skipFIP: true,
+		},
+		{
+			name:  "ML-KEM-only refuses the hybrid width",
+			suite: rekeySuiteIDMLKEM,
+			width: rekeyInitPayloadSize(rekeySuiteIDHybrid),
+			wants: fmt.Sprintf("INIT payload %d bytes, want %d", rekeyInitPayloadSize(rekeySuiteIDHybrid), rekeyMsgInitSize),
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if test.skipFIP && fips140.Enforced() {
+				t.Skip("x25519 is not available in fips140-only mode")
+			}
+			c1, c2 := newPair(t, "aesgcm")
+			if err := c2.SetRekeySuite(test.suite); err != nil {
+				t.Fatalf("SetRekeySuite: %v", err)
+			}
+			handshake(t, c1, c2)
+			// An all-zero payload is a subtype-INIT frame of the wrong total
+			// width; the width check fires first, before epoch or state.
+			err := c2.handleRekeyPayload(make([]byte, test.width))
+			if err == nil {
+				t.Fatal("a wrong-width INIT was accepted")
+			}
+			if !errors.Is(err, ErrProtocol) {
+				t.Fatalf("refusal = %v, want wrapped ErrProtocol", err)
+			}
+			if !strings.Contains(err.Error(), test.wants) {
+				t.Errorf("refusal %q does not state %q", err, test.wants)
+			}
+			if ferr := c2.fatal(); ferr == nil {
+				t.Error("wrong-width INIT did not leave a sticky fatal")
+			}
+		})
+	}
+}
+
+// TestRekeySuiteConfigValidation pins the configuration surface: only the two
+// suites this build derives can be selected, the refusal names the value, and
+// an unconfigured Conn keeps the ML-KEM-only default — the pre-hybrid wire —
+// so enabling the shared derivation code changes nothing for a session that
+// was not configured for it.
+func TestRekeySuiteConfigValidation(t *testing.T) {
+	c1, _ := newPair(t, "aesgcm")
+	if got := c1.rekeySuite(); got != rekeySuiteIDMLKEM {
+		t.Fatalf("fresh Conn rekey suite = 0x%02x, want the 0x%02x default", got, rekeySuiteIDMLKEM)
+	}
+	for _, bad := range []byte{0x00, 0x03, 0x12} {
+		err := c1.SetRekeySuite(bad)
+		if err == nil {
+			t.Fatalf("SetRekeySuite(0x%02x) was accepted", bad)
+		}
+		if !strings.Contains(err.Error(), fmt.Sprintf("0x%02x", bad)) {
+			t.Errorf("refusal %q does not name the suite value", err)
+		}
+	}
+	for _, good := range []byte{rekeySuiteIDMLKEM, rekeySuiteIDHybrid} {
+		if err := c1.SetRekeySuite(good); err != nil {
+			t.Fatalf("SetRekeySuite(0x%02x): %v", good, err)
+		}
+		if got := c1.rekeySuite(); got != good {
+			t.Fatalf("stored suite = 0x%02x, want 0x%02x", got, good)
+		}
+	}
+}
+
+// TestRekeyPreChainingInterop is the deployability witness: a peer that
+// speaks the pre-hybrid rekey wire — the 0x01 widths, a derivation with no
+// chained contribution, and a proof message carrying no x25519 public keys —
+// completes a full rekey against this build's responder and the epoch
+// advances. driveFakeRekeyInitiator hand-rolls every byte the older build
+// produced; the same harness with a flipped proofI (TestRekeyWrongProofI) is
+// the counterproof that this shape still fails closed.
+func TestRekeyPreChainingInterop(t *testing.T) {
+	seed := []byte("tunnel-suite-seed")
+	c2, frames, w, cleanup := serverFacingFakeInitiator(t, seed)
+	defer cleanup()
+
+	fakeDone := make(chan error, 1)
+	root := epoch0Root(t, c2)
+	go func() { fakeDone <- driveFakeRekeyInitiator(w, root, false) }()
+
+	// Success is visible on the production side only: the CONFIRM verifies,
+	// the responder adopts epoch 1, and no fatal is recorded. (The fake
+	// finishes by reading; its read ends only when cleanup closes the pipe.)
+	adopted := false
+	for i := 0; i < 500 && !adopted; i++ {
+		if c2.KeyEpoch() == 1 {
+			adopted = true
+			break
+		}
+		if err := c2.fatal(); err != nil {
+			t.Fatalf("responder ended the session during the pre-hybrid exchange: %v", err)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !adopted {
+		t.Fatalf("responder did not adopt the pre-hybrid rekey (epoch %d)", c2.KeyEpoch())
+	}
+	if ferr := c2.fatal(); ferr != nil {
+		t.Fatalf("sticky fatal after a valid pre-hybrid rekey: %v", ferr)
+	}
+	if c2.isClosed() {
+		t.Fatal("transport closed after a valid pre-hybrid rekey")
+	}
+	select {
+	case res := <-frames:
+		if res.err != nil && !errors.Is(res.err, io.EOF) && !errors.Is(res.err, io.ErrClosedPipe) {
+			t.Fatalf("responder read pump ended with %v", res.err)
+		}
+	default:
 	}
 }

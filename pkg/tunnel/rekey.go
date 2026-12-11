@@ -50,7 +50,7 @@ package tunnel
 
 import (
 	"context"
-	"crypto/hkdf"
+	"crypto/ecdh"
 	"crypto/hmac"
 	"crypto/mlkem"
 	"crypto/rand"
@@ -60,6 +60,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/deagy/burrow/internal/hybrid"
 	"github.com/deagy/burrow/pkg/expand"
 )
 
@@ -178,10 +179,21 @@ type rekeySt struct {
 	kemPub []byte                      // initiator: own EK; responder: peer's
 	nonceI []byte
 
+	// x25519 material for the hybrid suite, nil on a 0x01 exchange. xPriv
+	// is the initiator's ephemeral, generated with the KEM key pair and
+	// kept until the REPLY decapsulates — an opaque key object, so it is
+	// dropped, not byte-erased, exactly like dk. xPub is this side's public
+	// value (initiator: xPub_I as sent; responder: xPub_R as sent) and
+	// xPeerPub the one received; both are covered by the proofs, so each
+	// side keeps its copy until the last proof check completes.
+	xPriv    *ecdh.PrivateKey
+	xPub     []byte
+	xPeerPub []byte
+
 	// Filled during dispatch: initiator at REPLY, responder at INIT.
 	nonceR    []byte
 	kemCT     []byte
-	newSeed   []byte // initiator only: handed to the Rekey goroutine
+	newSeed   []byte // initiator: handed to the Rekey goroutine; responder: retained for the chained-epoch commit at CONFIRM
 	proofKey  []byte // responder only: kept for CONFIRM verification
 	newCipher Cipher // responder only: adopted at CONFIRM dispatch
 	// handoff marks the initiator-side moment the REPLY worker published
@@ -256,6 +268,11 @@ func (c *Conn) clearStagedSecrets() {
 	} else {
 		st = nil
 	}
+	// The chained epoch's seed is owned exactly like the session seed it
+	// replaced: no derivation can run after transport death, so it is
+	// erased here too rather than outliving the session in heap memory.
+	chainSeed := c.rekeyChainSeed
+	c.rekeyChainSeed = nil
 	c.rekeyMu.Unlock()
 	if st != nil {
 		zeroizeRekeySt(st)
@@ -266,8 +283,9 @@ func (c *Conn) clearStagedSecrets() {
 	c.configMu.Unlock()
 	// Cleared outside the lock for SetSeed's reason: seedValue hands out a
 	// copy, so no caller can hold a reference into this array while it is
-	// erased.
-	zeroize(ownedSeed)
+	// erased. The chained seed is handed out the same way (fresh copies at
+	// derivation), so the same argument covers it.
+	zeroize(ownedSeed, chainSeed)
 }
 
 func (c *Conn) markUserTraffic() {
@@ -774,6 +792,20 @@ func (c *Conn) Rekey(ctx context.Context) error {
 	if _, err := rand.Read(nonceI); err != nil {
 		return abandon(fmt.Errorf("tunnel: rekey nonce: %w", err))
 	}
+	// The hybrid suite contributes a fresh x25519 ephemeral to every rekey,
+	// generated alongside the KEM pair and used for exactly this exchange.
+	// The ML-KEM-only suite carries no curve contribution, so on 0x01
+	// nothing is generated and no bytes join the wire or the proofs.
+	suite := c.rekeySuite()
+	var xPriv *ecdh.PrivateKey
+	var xPub []byte
+	if suite == rekeySuiteIDHybrid {
+		xPriv, err = hybrid.GenerateKey()
+		if err != nil {
+			return abandon(fmt.Errorf("tunnel: rekey x25519 key generation: %w", err))
+		}
+		xPub = xPriv.PublicKey().Bytes()
+	}
 	// Publish the INIT material before the frame goes out. The reservation
 	// above made the exchange visible to the reader before key generation
 	// finished, so handleRekeyReply refuses to open a REPLY until ready says
@@ -793,11 +825,13 @@ func (c *Conn) Rekey(ctx context.Context) error {
 		st.dk = dk
 		st.kemPub = append([]byte(nil), kemPub...)
 		st.nonceI = append([]byte(nil), nonceI...)
+		st.xPriv = xPriv
+		st.xPub = append([]byte(nil), xPub...)
 		st.ready = true
 	}
 	c.rekeyMu.Unlock()
 	if !owned {
-		zeroize(kemPub, nonceI)
+		zeroize(kemPub, nonceI, xPub)
 		if ferr := c.fatal(); ferr != nil {
 			return ferr
 		}
@@ -829,7 +863,7 @@ func (c *Conn) Rekey(ctx context.Context) error {
 		if !claimed {
 			// The exchange was already claimed by a killer or the REPLY
 			// path: discard only our own locals, untouched by the winner.
-			zeroize(kemPub, nonceI)
+			zeroize(kemPub, nonceI, xPub)
 			return err
 		}
 		// The field clears ride rekeyMu — the same lock every reader of a
@@ -838,7 +872,7 @@ func (c *Conn) Rekey(ctx context.Context) error {
 		c.rekeyMu.Lock()
 		zeroizeRekeySt(st)
 		c.rekeyMu.Unlock()
-		zeroize(kemPub, nonceI)
+		zeroize(kemPub, nonceI, xPub)
 		return err
 	}
 	c.handshakeAdmit()
@@ -850,12 +884,13 @@ func (c *Conn) Rekey(ctx context.Context) error {
 		return abandonInit(fmt.Errorf("tunnel: rekey INIT send path: %w", sendPathBusy()))
 	}
 
-	initMsg := make([]byte, 0, rekeyMsgInitSize)
+	initMsg := make([]byte, 0, rekeyInitPayloadSize(suite))
 	initMsg = append(initMsg, rekeySubInit)
 	var eb [4]byte
 	binary.BigEndian.PutUint32(eb[:], epoch)
 	initMsg = append(initMsg, eb[:]...)
 	initMsg = append(initMsg, kemPub...)
+	initMsg = append(initMsg, xPub...)
 	initMsg = append(initMsg, nonceI...)
 	if err := c.writeControlAt(c.controlWriteDeadline(ctx, initBound), opRekey, initMsg); err != nil {
 		c.releaseSendSlot()
@@ -929,7 +964,7 @@ func (c *Conn) Rekey(ctx context.Context) error {
 		// exchange's bound leaves the send key unswitched mid-exchange, so
 		// fail closed — erase the material, then kill, exactly like a failed
 		// CONFIRM write.
-		zeroize(kemPub, nonceI)
+		zeroize(kemPub, nonceI, xPub)
 		zeroizeRekeySt(st)
 		if err := ctx.Err(); err != nil {
 			return c.kill(fmt.Errorf("tunnel: rekey CONFIRM send path: %w", err))
@@ -941,12 +976,12 @@ func (c *Conn) Rekey(ctx context.Context) error {
 		// The claim taken above makes this goroutine the eraser: the kill
 		// that published the fatal deliberately left the claimed exchange's
 		// material alone, so erase it before leaving.
-		zeroize(kemPub, nonceI)
+		zeroize(kemPub, nonceI, xPub)
 		zeroizeRekeySt(st)
 		return err
 	}
 	if c.isClosed() {
-		zeroize(kemPub, nonceI)
+		zeroize(kemPub, nonceI, xPub)
 		zeroizeRekeySt(st)
 		return ErrTransportClosed
 	}
@@ -956,19 +991,19 @@ func (c *Conn) Rekey(ctx context.Context) error {
 		// We hold the st.done claim, so kill will not erase: every secret
 		// this goroutine staged — the st copies and its own working
 		// kemPub/nonceI — is erased here.
-		zeroize(proofKey, kemPub, nonceI)
+		zeroize(proofKey, kemPub, nonceI, xPub)
 		zeroizeRekeySt(st)
 		return c.kill(fmt.Errorf("tunnel: rekey proof key: %w", err))
 	}
-	proofI := rekeyProof(proofKey, rekeyRoleInitiator, newEpoch, nonceI, st.nonceR, kemPub, st.kemCT)
+	proofI := rekeyProof(proofKey, rekeyRoleInitiator, newEpoch, nonceI, st.nonceR, kemPub, st.kemCT, xPub, st.xPeerPub)
 	sendNew, err := c.makeSessionCipher(st.newSeed)
 	if err != nil {
-		zeroize(proofKey, kemPub, nonceI)
+		zeroize(proofKey, kemPub, nonceI, xPub)
 		zeroizeRekeySt(st)
 		return c.kill(fmt.Errorf("tunnel: rekey cipher derivation: %w", err))
 	}
 	if sendNew.Overhead() != c.frameOverhead {
-		zeroize(proofKey, kemPub, nonceI)
+		zeroize(proofKey, kemPub, nonceI, xPub)
 		zeroizeRekeySt(st)
 		return c.kill(fmt.Errorf("%w: rekey cipher overhead %d, want %d",
 			ErrProtocol, sendNew.Overhead(), c.frameOverhead))
@@ -980,7 +1015,7 @@ func (c *Conn) Rekey(ctx context.Context) error {
 	confirmMsg = append(confirmMsg, neb[:]...)
 	confirmMsg = append(confirmMsg, proofI...)
 	if err := c.writeControlAt(c.controlWriteDeadline(ctx, confirmBound), opRekey, confirmMsg); err != nil {
-		zeroize(proofKey, kemPub, nonceI)
+		zeroize(proofKey, kemPub, nonceI, xPub)
 		zeroizeRekeySt(st)
 		return c.kill(fmt.Errorf("tunnel: rekey CONFIRM write: %w", err))
 	}
@@ -998,18 +1033,29 @@ func (c *Conn) Rekey(ctx context.Context) error {
 	c.rekeyMu.Lock()
 	st.done = true
 	published := c.rekeyCtx == st
+	var oldChain []byte
 	if published {
 		c.rekeyEpoch = newEpoch
 		c.rekeyState = rekeyStateIdle
 		c.rekeyCtx = nil
+		if suite == rekeySuiteIDHybrid {
+			// The chain advances exactly when the epoch does: this
+			// epoch's seed becomes the contribution the next one derives
+			// with, and the seed it replaced is erased here, outside the
+			// lock but after no derivation can still be reading it (each
+			// derivation was handed its own copy).
+			oldChain = c.rekeyChainSeed
+			c.rekeyChainSeed = append([]byte(nil), st.newSeed...)
+		}
 	}
 	c.rekeyMu.Unlock()
 
 	// This goroutine owns the staged buffers from the REPLY claim onward, so
 	// the erase is unconditional here (and on every failure path above):
 	// kill/clearStagedSecrets deliberately leave a claimed exchange alone.
-	zeroize(proofKey, kemPub, nonceI)
+	zeroize(proofKey, kemPub, nonceI, xPub)
 	zeroizeRekeySt(st)
+	zeroize(oldChain)
 	if !published {
 		// The reservation was NOT ours at the commit instant:
 		// a concurrent kill (or another exchange) took
@@ -1054,13 +1100,19 @@ func (c *Conn) handleRekeyPayload(pt []byte) error {
 // goroutine (the reader must never block on a transport write; see
 // answerPing). The recv switch is deferred to CONFIRM dispatch.
 func (c *Conn) handleRekeyInit(pt []byte) error {
-	if len(pt) != rekeyMsgInitSize {
+	suite := c.rekeySuite()
+	if len(pt) != rekeyInitPayloadSize(suite) {
 		return c.kill(fmt.Errorf("%w: rekey INIT payload %d bytes, want %d",
-			ErrProtocol, len(pt), rekeyMsgInitSize))
+			ErrProtocol, len(pt), rekeyInitPayloadSize(suite)))
 	}
 	epoch := binary.BigEndian.Uint32(pt[1:5])
 	kemPub := pt[5 : 5+kem1024KeySize]
-	nonceI := pt[5+kem1024KeySize : rekeyMsgInitSize]
+	// The x25519 public key sits between the KEM key and the initiator
+	// nonce for the hybrid suite; the width helper returns zero for 0x01,
+	// where the slice is empty and every offset below lands where it did
+	// before.
+	xPubI := pt[5+kem1024KeySize : 5+kem1024KeySize+rekeySuiteXWidth(suite)]
+	nonceI := pt[5+kem1024KeySize+rekeySuiteXWidth(suite) : rekeyInitPayloadSize(suite)]
 
 	c.rekeyMu.Lock()
 	state := c.rekeyState
@@ -1090,8 +1142,33 @@ func (c *Conn) handleRekeyInit(pt []byte) error {
 		zeroize(sharedSecret, nonceR)
 		return c.kill(fmt.Errorf("tunnel: rekey nonce: %w", err))
 	}
-	newSeed, err := deriveRekeySeed(sharedSecret, nonceI, nonceR, epoch+1, binder)
-	zeroize(sharedSecret) // the HKDF input has served its purpose either way
+	// The hybrid suite contributes a fresh x25519 ephemeral to this one
+	// rekey — the same rule the handshake follows, so a later compromise of
+	// one epoch's secrets cannot replay the curve across epochs — and reads
+	// the seed the chain continues from. Both refusals kill: a session that
+	// cannot complete its own agreed suite has no floor to fall back to.
+	var xPriv *ecdh.PrivateKey
+	var xPubR, xSS, prevSeed []byte
+	if suite == rekeySuiteIDHybrid {
+		xPriv, err = hybrid.GenerateKey()
+		if err != nil {
+			zeroize(sharedSecret, nonceR)
+			return c.kill(fmt.Errorf("tunnel: rekey x25519 key generation: %w", err))
+		}
+		xPubR = xPriv.PublicKey().Bytes()
+		xSS, err = hybrid.SharedSecret(xPriv, xPubI, suite)
+		if err != nil {
+			zeroize(sharedSecret, nonceR)
+			return c.kill(err)
+		}
+		prevSeed = c.rekeyPrevSeed()
+	}
+	newSeed, err := deriveRekeySeed(suite, sharedSecret, xSS, prevSeed, nonceI, nonceR, epoch+1, binder)
+	// The derivation inputs have served their purpose either way. The x25519
+	// secret and the chained seed are erased here even though the suite-0x02
+	// seed lives on in st: they are inputs, and the window that needed them
+	// closes at the HKDF call.
+	zeroize(sharedSecret, xSS, prevSeed)
 	if err != nil {
 		return c.kill(err)
 	}
@@ -1125,14 +1202,18 @@ func (c *Conn) handleRekeyInit(pt []byte) error {
 		zeroize(sharedSecret, newSeed)
 		return c.kill(fmt.Errorf("tunnel: rekey proof key: %w", err))
 	}
-	proofR := rekeyProof(proofKey, rekeyRoleResponder, epoch+1, nonceI, nonceR, kemPub, kemCT)
+	proofR := rekeyProof(proofKey, rekeyRoleResponder, epoch+1, nonceI, nonceR, kemPub, kemCT, xPubI, xPubR)
 
-	replyMsg := make([]byte, 0, rekeyMsgReplySize)
+	// xPubR travels between the ciphertext and the responder nonce for the
+	// hybrid suite; for 0x01 xPubR is empty and the message is byte-forbyte
+	// the shape the pre-hybrid build parses and sends.
+	replyMsg := make([]byte, 0, rekeyReplyPayloadSize(suite))
 	replyMsg = append(replyMsg, rekeySubReply)
 	var eb [4]byte
 	binary.BigEndian.PutUint32(eb[:], epoch)
 	replyMsg = append(replyMsg, eb[:]...)
 	replyMsg = append(replyMsg, kemCT...)
+	replyMsg = append(replyMsg, xPubR...)
 	replyMsg = append(replyMsg, nonceR...)
 	replyMsg = append(replyMsg, proofR...)
 
@@ -1144,6 +1225,16 @@ func (c *Conn) handleRekeyInit(pt []byte) error {
 		kemCT:     append([]byte(nil), kemCT...),
 		proofKey:  proofKey,
 		newCipher: recvNew,
+		xPub:      append([]byte(nil), xPubR...),
+		xPeerPub:  append([]byte(nil), xPubI...),
+	}
+	if suite == rekeySuiteIDHybrid {
+		// A chained epoch has one more use for the seed: when CONFIRM
+		// commits this epoch, the chain advances to it. The staged copy
+		// lives in st until that commit (or the exchange's death, which
+		// erases it); suite 0x01 has no chain, and its seed is dropped
+		// below exactly as before.
+		st.newSeed = append([]byte(nil), newSeed...)
 	}
 
 	// The REPLY write deliberately leaves the reader goroutine: a reader
@@ -1237,8 +1328,9 @@ func (c *Conn) handleRekeyInit(pt []byte) error {
 	}()
 
 	// The seed's job is done once the cipher and proof key exist; keep the
-	// proof key alive for CONFIRM and drop everything else now.
-	zeroize(sharedSecret, newSeed)
+	// proof key alive for CONFIRM and drop everything else now. A staged
+	// chained-epoch copy in st is a separate array and survives this erase.
+	zeroize(sharedSecret, newSeed, xPubR)
 	return nil
 }
 
@@ -1247,9 +1339,10 @@ func (c *Conn) handleRekeyInit(pt []byte) error {
 // key, build and adopt the new recvCipher (this goroutine owns recvCipher),
 // and hand the derivation material to the blocked Rekey call.
 func (c *Conn) handleRekeyReply(pt []byte) error {
-	if len(pt) != rekeyMsgReplySize {
+	suite := c.rekeySuite()
+	if len(pt) != rekeyReplyPayloadSize(suite) {
 		return c.kill(fmt.Errorf("%w: rekey REPLY payload %d bytes, want %d",
-			ErrProtocol, len(pt), rekeyMsgReplySize))
+			ErrProtocol, len(pt), rekeyReplyPayloadSize(suite)))
 	}
 	c.rekeyMu.Lock()
 	st := c.rekeyCtx
@@ -1281,11 +1374,18 @@ func (c *Conn) handleRekeyReply(pt []byte) error {
 		dk     *mlkem.DecapsulationKey1024
 		kemPub []byte
 		nonceI []byte
+		xPriv  *ecdh.PrivateKey
+		xPub   []byte
 	)
 	if claim {
 		dk = st.dk
 		kemPub = append([]byte(nil), st.kemPub...)
 		nonceI = append([]byte(nil), st.nonceI...)
+		// The x25519 half follows the same claim rule as dk: the key
+		// object is referenced (it is not byte-erasable), and the own
+		// public value is copied for the proof check below.
+		xPriv = st.xPriv
+		xPub = append([]byte(nil), st.xPub...)
 	}
 	c.rekeyMu.Unlock()
 	if state != rekeyStateInitSent || st == nil || !st.isInitiator {
@@ -1310,40 +1410,58 @@ func (c *Conn) handleRekeyReply(pt []byte) error {
 		return c.kill(fmt.Errorf("%w: REPLY epoch %d, want %d", ErrProtocol, epoch, st.epoch))
 	}
 	kemCT := pt[5 : 5+kem1024CiphertextSize]
-	nonceR := pt[5+kem1024CiphertextSize : 5+kem1024CiphertextSize+rekeyNonceSize]
-	proofR := pt[rekeyMsgReplySize-rekeyProofSize : rekeyMsgReplySize]
+	// xPubR sits between the ciphertext and the responder's nonce; like the
+	// INIT decode it is an empty slice on a 0x01 exchange, so the remaining
+	// offsets land exactly where they did before the hybrid suite existed.
+	xPubR := pt[5+kem1024CiphertextSize : 5+kem1024CiphertextSize+rekeySuiteXWidth(suite)]
+	nonceR := pt[5+kem1024CiphertextSize+rekeySuiteXWidth(suite) : 5+kem1024CiphertextSize+rekeySuiteXWidth(suite)+rekeyNonceSize]
+	proofR := pt[len(pt)-rekeyProofSize:]
 
 	sharedSecret, err := dk.Decapsulate(kemCT)
 	if err != nil {
 		zeroizeRekeySt(st)
 		return c.kill(fmt.Errorf("%w: rekey REPLY decapsulation: %v", ErrProtocol, err))
 	}
-	newSeed, err := deriveRekeySeed(sharedSecret, nonceI, nonceR, st.epoch+1, binder)
+	// The hybrid REPLY carries the responder's x25519 contribution; the
+	// peer-key refusal is a rekey failure like any other and kills the
+	// session — the proof below would otherwise verify a transcript whose
+	// second secret the peer controls.
+	var xSS, prevSeed []byte
+	if suite == rekeySuiteIDHybrid {
+		xSS, err = hybrid.SharedSecret(xPriv, xPubR, suite)
+		if err != nil {
+			zeroize(sharedSecret)
+			zeroizeRekeySt(st)
+			return c.kill(err)
+		}
+		prevSeed = c.rekeyPrevSeed()
+	}
+	newSeed, err := deriveRekeySeed(suite, sharedSecret, xSS, prevSeed, nonceI, nonceR, st.epoch+1, binder)
 	if err != nil {
-		zeroize(sharedSecret)
+		zeroize(sharedSecret, xSS, prevSeed)
 		zeroizeRekeySt(st)
 		return c.kill(err)
 	}
 	proofKey, err := rekeyProofKey(newSeed)
 	if err != nil {
-		zeroize(sharedSecret, newSeed)
+		zeroize(sharedSecret, xSS, prevSeed, newSeed)
 		zeroizeRekeySt(st)
 		return c.kill(fmt.Errorf("tunnel: rekey proof key: %w", err))
 	}
-	want := rekeyProof(proofKey, rekeyRoleResponder, st.epoch+1, nonceI, nonceR, kemPub, kemCT)
+	want := rekeyProof(proofKey, rekeyRoleResponder, st.epoch+1, nonceI, nonceR, kemPub, kemCT, xPub, xPubR)
 	if !hmac.Equal(want, proofR) {
-		zeroize(sharedSecret, newSeed, proofKey)
+		zeroize(sharedSecret, xSS, prevSeed, newSeed, proofKey)
 		zeroizeRekeySt(st)
 		return c.kill(fmt.Errorf("%w: rekey REPLY proof verification failed", ErrProtocol))
 	}
 	recvNew, err := c.makeSessionCipher(newSeed)
 	if err != nil {
-		zeroize(sharedSecret, newSeed, proofKey)
+		zeroize(sharedSecret, xSS, prevSeed, newSeed, proofKey)
 		zeroizeRekeySt(st)
 		return c.kill(fmt.Errorf("tunnel: rekey cipher derivation: %w", err))
 	}
 	if recvNew.Overhead() != c.frameOverhead {
-		zeroize(sharedSecret, newSeed, proofKey)
+		zeroize(sharedSecret, xSS, prevSeed, newSeed, proofKey)
 		zeroizeRekeySt(st)
 		return c.kill(fmt.Errorf("%w: rekey cipher overhead %d, want %d",
 			ErrProtocol, recvNew.Overhead(), c.frameOverhead))
@@ -1354,7 +1472,9 @@ func (c *Conn) handleRekeyReply(pt []byte) error {
 	// key even though the exchange is still finishing.
 	c.recvCipher = recvNew
 	c.resetRecvKeyStats()
-	zeroize(sharedSecret, proofKey)
+	// The derivation inputs have served their purpose either way; the
+	// helper does not consume them, so this window erases them.
+	zeroize(sharedSecret, proofKey, xSS, prevSeed, xPub)
 
 	// Publish the material for the Rekey goroutine, then signal: the channel
 	// send orders these writes before the receive. The publish itself runs
@@ -1364,6 +1484,7 @@ func (c *Conn) handleRekeyReply(pt []byte) error {
 	if c.rekeyCtx == st {
 		st.nonceR = append([]byte(nil), nonceR...)
 		st.kemCT = append([]byte(nil), kemCT...)
+		st.xPeerPub = append([]byte(nil), xPubR...)
 		st.newSeed = newSeed
 		st.handoff = true
 		c.rekeyMu.Unlock()
@@ -1372,7 +1493,7 @@ func (c *Conn) handleRekeyReply(pt []byte) error {
 		// exchange before this publish: nobody will consume the staged
 		// seed, so the worker erases it here instead.
 		c.rekeyMu.Unlock()
-		zeroize(sharedSecret, newSeed)
+		zeroize(sharedSecret, xSS, prevSeed, newSeed)
 		zeroizeRekeySt(st)
 	}
 	select {
@@ -1417,7 +1538,7 @@ func (c *Conn) handleRekeyConfirm(pt []byte) error {
 		zeroizeRekeySt(st)
 		return c.kill(fmt.Errorf("%w: CONFIRM epoch %d, want %d", ErrProtocol, newEpoch, st.epoch+1))
 	}
-	want := rekeyProof(st.proofKey, rekeyRoleInitiator, newEpoch, st.nonceI, st.nonceR, st.kemPub, st.kemCT)
+	want := rekeyProof(st.proofKey, rekeyRoleInitiator, newEpoch, st.nonceI, st.nonceR, st.kemPub, st.kemCT, st.xPeerPub, st.xPub)
 	if !hmac.Equal(want, proofI) {
 		c.rekeyMu.Unlock()
 		zeroizeRekeySt(st)
@@ -1441,28 +1562,70 @@ func (c *Conn) handleRekeyConfirm(pt []byte) error {
 	c.recvCipher = st.newCipher
 	c.resetRecvKeyStats()
 	c.rekeyEpoch = newEpoch
+	// Chained-epoch commit for the hybrid suite: st.newSeed is staged on
+	// this side only by a hybrid INIT, so its presence is the suite's own
+	// signature — no second lock round-trip to ask. The replaced chain value
+	// is erased after the unlock, below, next to the staged-buffer erase.
+	var oldChain []byte
+	if st.newSeed != nil {
+		oldChain = c.rekeyChainSeed
+		c.rekeyChainSeed = append([]byte(nil), st.newSeed...)
+	}
 	c.rekeyMu.Unlock()
 	zeroizeRekeySt(st)
+	zeroize(oldChain)
 	return nil
 }
 
 // --- derivation helpers ---
 
-// deriveRekeySeed computes newSeed = HKDF-SHA384(ikm = kemSharedSecret,
-// salt = nonceI||nonceR, info = "burrow:rekey:v1" || uint32BE(newEpoch) ||
-// binder, 32) with the same stdlib crypto/hkdf construction auth.deriveSeed
-// uses, under a distinct domain label.
-func deriveRekeySeed(sharedSecret, nonceI, nonceR []byte, newEpoch uint32, binder [rekeyBinderSize]byte) ([]byte, error) {
+// deriveRekeySeed computes the next epoch's seed through the one shared
+// derivation helper, under the rekey domain label, with
+// salt = nonceI||nonceR and info = "burrow:rekey:v1" || uint32BE(newEpoch) ||
+// binder. The IKM is suite-shaped:
+//
+//	0x01: kemSS
+//	0x02: kemSS || xSS || prevSeed
+//
+// For the hybrid suite the approved contribution comes first and the previous
+// epoch's seed last, so an epoch's damage stays confined to what feeds it:
+// losing the x25519 half still leaves the ML-KEM half, and losing one epoch's
+// seed still leaves the fresh KEM secret of the next. The 0x01 shape carries
+// no chained contribution at all — neither the x25519 secret nor a previous
+// seed — which is what keeps a session established by a build that predates
+// chaining able to rekey with a build that has it. A 0x01 call that names any
+// xSS or prevSeed bytes is a caller bug and is refused rather than silently
+// dropped, and a 0x02 call missing either is refused the same way: the suite
+// byte is the whole contract for the IKM's shape, so it is checked against it.
+func deriveRekeySeed(suiteFlags byte, kemSS, xSS, prevSeed, nonceI, nonceR []byte, newEpoch uint32, binder [rekeyBinderSize]byte) ([]byte, error) {
+	suite := suiteFlags & rekeySuiteIDMask
+	var ikm []byte
+	switch suite {
+	case rekeySuiteIDMLKEM:
+		if len(xSS) != 0 || len(prevSeed) != 0 {
+			return nil, fmt.Errorf("tunnel: rekey derivation: x25519 secret is %d bytes and previous seed is %d bytes, suite 0x%02x carries neither",
+				len(xSS), len(prevSeed), suite)
+		}
+		ikm = kemSS
+	case rekeySuiteIDHybrid:
+		if len(xSS) != x25519KeySize || len(prevSeed) != rekeySeedSize {
+			return nil, fmt.Errorf("tunnel: rekey derivation: x25519 secret is %d bytes and previous seed is %d bytes, suite 0x%02x carries %d and %d",
+				len(xSS), len(prevSeed), suite, x25519KeySize, rekeySeedSize)
+		}
+		ikm = make([]byte, 0, len(kemSS)+len(xSS)+len(prevSeed))
+		ikm = append(ikm, kemSS...)
+		ikm = append(ikm, xSS...)
+		ikm = append(ikm, prevSeed...)
+	default:
+		return nil, fmt.Errorf("tunnel: rekey derivation: suite 0x%02x is not a suite this build derives", suite)
+	}
 	salt := make([]byte, 0, len(nonceI)+len(nonceR))
 	salt = append(salt, nonceI...)
 	salt = append(salt, nonceR...)
-	info := make([]byte, 0, len(rekeyInfo)+4+rekeyBinderSize)
-	info = append(info, rekeyInfo...)
-	var eb [4]byte
-	binary.BigEndian.PutUint32(eb[:], newEpoch)
-	info = append(info, eb[:]...)
-	info = append(info, binder[:]...)
-	seed, err := hkdf.Key(sha512.New384, sharedSecret, salt, string(info), rekeySeedSize)
+	suffix := make([]byte, 4+rekeyBinderSize)
+	binary.BigEndian.PutUint32(suffix, newEpoch)
+	copy(suffix[4:], binder[:])
+	seed, err := hybrid.Derive(ikm, salt, rekeyInfo, suffix)
 	if err != nil {
 		return nil, fmt.Errorf("tunnel: rekey hkdf: %w", err)
 	}
@@ -1482,11 +1645,36 @@ func rekeyProofKey(newSeed []byte) ([]byte, error) {
 	return key, nil
 }
 
+// rekeyPrevSeed hands the chained derivation its seed_N: the adopted seed of
+// the epoch in force once a chained epoch exists, and the session seed until
+// then — epoch 0's material all derives from that seed, so starting the chain
+// there costs no second retained copy. The wire-plane session seed is the
+// derivation's fixed width, so the root always matches what the derivation
+// demands of a chained contribution. Every handout is a fresh copy, so the
+// adoption that replaces c.rekeyChainSeed can erase the value it replaced
+// without racing a reader still deriving from the old one.
+func (c *Conn) rekeyPrevSeed() []byte {
+	c.rekeyMu.Lock()
+	prev := append([]byte(nil), c.rekeyChainSeed...)
+	c.rekeyMu.Unlock()
+	if len(prev) > 0 {
+		return prev
+	}
+	return c.seedValue()
+}
+
 // rekeyProof computes HMAC-SHA384(proofKey, "burrow:rekey:v1:proof" || role
-// || newEpoch || nonceI || nonceR || kemPub || kemCT), truncated to 32 bytes.
-// The role byte makes proofI and proofR distinct over the same transcript.
-func rekeyProof(proofKey []byte, role byte, newEpoch uint32, nonceI, nonceR, kemPub, kemCT []byte) []byte {
-	msg := make([]byte, 0, len(rekeyProofInfo)+1+4+2*rekeyNonceSize+2*kem1024KeySize)
+// || newEpoch || nonceI || nonceR || kemPub || kemCT [|| xPubI || xPubR]),
+// truncated to 32 bytes. The role byte makes proofI and proofR distinct over
+// the same transcript. The two x25519 public keys join the covered bytes for
+// the hybrid suite only — they travel in the clear on INIT and REPLY, and
+// binding them into both proofs is what stops a man-in-the-middle from
+// swapping either key and forcing a known shared secret while every covered
+// field still checks. A 0x01 caller passes nil for both, which contributes no
+// bytes: the ML-KEM-only proof message is exactly what it was before the
+// hybrid suite existed.
+func rekeyProof(proofKey []byte, role byte, newEpoch uint32, nonceI, nonceR, kemPub, kemCT, xPubI, xPubR []byte) []byte {
+	msg := make([]byte, 0, len(rekeyProofInfo)+1+4+2*rekeyNonceSize+2*kem1024KeySize+2*x25519KeySize)
 	msg = append(msg, rekeyProofInfo...)
 	msg = append(msg, role)
 	var eb [4]byte
@@ -1496,6 +1684,8 @@ func rekeyProof(proofKey []byte, role byte, newEpoch uint32, nonceI, nonceR, kem
 	msg = append(msg, nonceR...)
 	msg = append(msg, kemPub...)
 	msg = append(msg, kemCT...)
+	msg = append(msg, xPubI...)
+	msg = append(msg, xPubR...)
 	h := hmac.New(sha512.New384, proofKey)
 	h.Write(msg)
 	return h.Sum(nil)[:rekeyProofSize]
@@ -1512,10 +1702,12 @@ func zeroizeRekeySt(st *rekeySt) {
 	if st == nil {
 		return
 	}
-	zeroize(st.proofKey, st.newSeed, st.nonceR, st.kemCT, st.kemPub, st.nonceI)
+	zeroize(st.proofKey, st.newSeed, st.nonceR, st.kemCT, st.kemPub, st.nonceI, st.xPub, st.xPeerPub)
 	st.proofKey, st.newSeed, st.nonceR, st.kemCT = nil, nil, nil, nil
 	st.kemPub, st.nonceI = nil, nil
+	st.xPub, st.xPeerPub = nil, nil
 	st.dk = nil
+	st.xPriv = nil
 	st.newCipher = nil
 }
 

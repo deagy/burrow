@@ -319,6 +319,15 @@ type Conn struct {
 	rekeyBinderSet bool
 	onRekeyAsk     func()
 
+	// rekeyChainSeed holds the seed of the session's current chained epoch:
+	// the value the NEXT rekey mixes into its derivation as the final IKM
+	// contribution. It is nil until the session's first chained adoption —
+	// the epoch-0 chain root is the session seed itself, owned in c.seed —
+	// and it is erased in place when the following epoch adopts its seed, so
+	// at most one superseded epoch secret is ever alive. Guarded by rekeyMu,
+	// like the state machine whose adoption events replace it.
+	rekeyChainSeed []byte
+
 	// handshakeDone and userTraffic gate SetRekeyBinder and Rekey.
 	handshakeDone bool
 	userTraffic   bool
@@ -381,6 +390,17 @@ type Conn struct {
 	// the one-shot hello. Guarded by configMu like the rest of the
 	// pre-handshake configuration.
 	handshakeV4 bool
+
+	// rekeySuiteFlags is the suite byte this session's rekeys derive and
+	// encode under: 0x01 (ML-KEM only) or 0x02 (ML-KEM + X25519 hybrid). A
+	// rekey message's shape and derivation follow this value on both planes,
+	// and each side refuses a rekey frame whose width does not match its own
+	// suite, so a 0x01 session cannot silently absorb a 0x02 rekey frame and
+	// vice versa. The default (zero) is 0x01: the suite a session runs under
+	// is decided by handshake selection, and until that selection lands every
+	// session rekeys as ML-KEM only. Guarded by configMu like the rest of the
+	// pre-handshake configuration.
+	rekeySuiteFlags byte
 }
 
 // Overhead reports the session cipher's per-frame byte overhead, cached when the
@@ -535,6 +555,41 @@ func (c *Conn) handshakeV4Value() bool {
 	c.configMu.RLock()
 	defer c.configMu.RUnlock()
 	return c.handshakeV4
+}
+
+// SetRekeySuite declares the suite this session's rekeys run under: 0x01
+// (ML-KEM only) or 0x02 (ML-KEM + X25519 hybrid). A 0x02 rekey carries one
+// X25519 public key in each of the INIT and REPLY messages, mixes the x25519
+// shared secret into every epoch derivation, and chains each epoch's
+// derivation to the previous epoch's seed; a 0x01 session rekeys exactly as
+// an ML-KEM-only session always has, with no chained contribution. The suite
+// is fixed with the handshake configuration — call it after construction and
+// before Handshake, like SetHandshakeV4 — because both planes must agree on
+// the rekey message widths before the first rekey frame is read, and any
+// suite other than these two is refused rather than defaulted.
+func (c *Conn) SetRekeySuite(suite byte) error {
+	switch suite {
+	case rekeySuiteIDMLKEM, rekeySuiteIDHybrid:
+	default:
+		return fmt.Errorf("tunnel: rekey suite 0x%02x is not a suite this build derives", suite)
+	}
+	c.configMu.Lock()
+	c.rekeySuiteFlags = suite
+	c.configMu.Unlock()
+	return nil
+}
+
+// rekeySuite reports the suite this session's rekeys run under. The zero
+// value of the configuration field means "nobody chose a suite", which is the
+// ML-KEM-only session; every reader and builder of rekey frames goes through
+// this accessor so no code path guesses.
+func (c *Conn) rekeySuite() byte {
+	c.configMu.RLock()
+	defer c.configMu.RUnlock()
+	if c.rekeySuiteFlags == 0 {
+		return rekeySuiteIDMLKEM
+	}
+	return c.rekeySuiteFlags
 }
 
 // seedValue returns a copy of the session seed: every caller keeps the bytes

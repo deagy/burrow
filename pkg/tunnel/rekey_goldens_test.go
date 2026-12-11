@@ -14,7 +14,10 @@
 // therefore the cross-build witness for the default suite: a derivation change
 // that moves a single byte of suite 0x01 output fails here, naming the file,
 // while a change that only reaches the hybrid suite leaves every byte here
-// exactly where the earlier build put it.
+// exactly where the earlier build put it. The suite 0x02 fixtures are new with
+// the chained derivation itself, so they witness forward instead: the
+// contribution order, the chaining position, and the proof binding of the
+// hybrid suite, pinned against every future change.
 //
 // Deterministic fixture inputs only — no rand, no time. The KEM material is a
 // rising byte pattern rather than real KEM output because the derivation and
@@ -81,6 +84,26 @@ var rekeyGoldenEpochs = []uint32{1, 2, 3, math.MaxUint32}
 // rekey and the epoch-field boundary.
 var rekeyGoldenProofEpochs = []uint32{1, math.MaxUint32}
 
+// The hybrid suite's fixtures add two inputs the default suite does not have:
+// the fixed x25519 shared secret that joins the derivation, and the fixed
+// epoch-0 seed the first chained epoch chains from (live sessions chain from
+// the session seed until a chained epoch is adopted — the same rule
+// rekeyPrevSeed implements). The two public values are the ones the proofs
+// cover; like the KEM material they are patterns, since the transcript binds
+// bytes, not curve validity.
+var (
+	rekeyGoldenXSeed = mustHexInput("d0c1b2a394857667" +
+		"58493a2b1c0dfeec" +
+		"dedcdbebcaf8f6f4" +
+		"f2e0dddcd6c4b2a0")
+	rekeyGoldenChainRoot = mustHexInput("0a0b0c0d0e0f1011" +
+		"1213141516171819" +
+		"1a1b1c1d1e1f2021" +
+		"2223242526272829")
+	rekeyGoldenXPubI = rekeyRisingBytes(0x31, x25519KeySize)
+	rekeyGoldenXPubR = rekeyRisingBytes(0x3f, x25519KeySize)
+)
+
 // rekeyGoldenFiles is the full expected fixture set. Names carry the suite, the
 // quantity, and the epoch so a moved fixture names itself in a failure.
 var rekeyGoldenFiles = []string{
@@ -92,6 +115,12 @@ var rekeyGoldenFiles = []string{
 	"rekey-01-proofr-e1.hex",
 	"rekey-01-proofi-emax.hex",
 	"rekey-01-proofr-emax.hex",
+	"rekey-02-seed-e1.hex",
+	"rekey-02-seed-e2.hex",
+	"rekey-02-seed-e3.hex",
+	"rekey-02-seed-emax.hex",
+	"rekey-02-proofi-e1.hex",
+	"rekey-02-proofr-e1.hex",
 }
 
 // rekeyGoldenDigests pins every fixture by the SHA-256 of its exact bytes on
@@ -107,6 +136,12 @@ var rekeyGoldenDigests = map[string]string{
 	"rekey-01-proofr-e1.hex":   "b4d48adeea8125936a74f9c2c141c2805677215ee0b7da186dfd1bcaca34e62d",
 	"rekey-01-proofi-emax.hex": "7b7ae114685a061112489da9c69fd461201617280a5c04840e98e3ad71dd2f49",
 	"rekey-01-proofr-emax.hex": "43b4767e542727cbd83141f11d00315a46146d3679af29f6a5fbde15d96b2af5",
+	"rekey-02-seed-e1.hex":     "15223d30fe8c3500ec600e31d0cabefb9bdbfde252633ec8a88127639aa2b902",
+	"rekey-02-seed-e2.hex":     "e63f0bba2f2757411e53d3da72cd0a38c0eaa3b9c56a5d4207153bd3da872df6",
+	"rekey-02-seed-e3.hex":     "e725695108fedd4df5e2b6eecde7485397d63c3c58e57846e92de6013554d63d",
+	"rekey-02-seed-emax.hex":   "ab04b951cad13605a7317df18523c3d9c4523b422e9c46a8e53e38fd2955c98a",
+	"rekey-02-proofi-e1.hex":   "9abda619cf623d6a62acaaedbba97c9ccf41e082c7cef1ec33e7b9df15422e60",
+	"rekey-02-proofr-e1.hex":   "0258627c31517bfcab85c0b9a86b929da0738bf1968d2f7a2d1956ad34c6ac64",
 }
 
 // rekeyRisingBytes returns n bytes counting upward from start, wrapping mod
@@ -136,7 +171,7 @@ func mustHexInput(s string) []byte {
 func rekeyGoldenSeed(t *testing.T, epoch uint32) []byte {
 	t.Helper()
 	kemSS := append([]byte(nil), rekeyGoldenKemSeed...)
-	seed, err := deriveRekeySeed(kemSS, rekeyGoldenNonceI, rekeyGoldenNonceR, epoch,
+	seed, err := deriveRekeySeed(rekeySuiteIDMLKEM, kemSS, nil, nil, rekeyGoldenNonceI, rekeyGoldenNonceR, epoch,
 		*(*[rekeyBinderSize]byte)(rekeyGoldenBinder))
 	if err != nil {
 		t.Fatalf("derive rekey seed for epoch %d: %v", epoch, err)
@@ -156,19 +191,75 @@ func rekeyGoldenProof(t *testing.T, role byte, epoch uint32) []byte {
 		t.Fatalf("rekey proof key for epoch %d: %v", epoch, err)
 	}
 	proof := rekeyProof(proofKey, role, epoch, rekeyGoldenNonceI, rekeyGoldenNonceR,
-		rekeyGoldenKemPub, rekeyGoldenKemCT)
+		rekeyGoldenKemPub, rekeyGoldenKemCT, nil, nil)
 	if len(proof) != rekeyProofSize {
 		t.Fatalf("rekey proof for epoch %d is %d bytes, want %d", epoch, len(proof), rekeyProofSize)
 	}
 	return proof
 }
 
-// rekeyGoldenName maps a quantity, and an epoch to a fixture file name.
-func rekeyGoldenName(kind string, epoch uint32) string {
-	if epoch == math.MaxUint32 {
-		return fmt.Sprintf("rekey-01-%s-emax.hex", kind)
+// rekeyGoldenSeedHybrid derives one hybrid-suite seed fixture. The chain is
+// built the way a live session builds it: the first fixture epoch chains from
+// the fixed chain root (a live session's epoch-0 seed), and every later epoch
+// chains from the seed the epoch before it derived. Each fixture therefore
+// pins not just a derivation but a chain depth, and a permutation of the
+// contribution order in the IKM moves every hybrid value at once.
+func rekeyGoldenSeedHybrid(t *testing.T, epoch uint32) []byte {
+	t.Helper()
+	prev := append([]byte(nil), rekeyGoldenChainRoot...)
+	for _, e := range rekeyGoldenEpochs {
+		seed, err := deriveRekeySeed(rekeySuiteIDHybrid,
+			append([]byte(nil), rekeyGoldenKemSeed...),
+			append([]byte(nil), rekeyGoldenXSeed...),
+			append([]byte(nil), prev...),
+			rekeyGoldenNonceI, rekeyGoldenNonceR, e,
+			*(*[rekeyBinderSize]byte)(rekeyGoldenBinder))
+		if err != nil {
+			t.Fatalf("derive hybrid rekey seed for epoch %d: %v", e, err)
+		}
+		if len(seed) != rekeySeedSize {
+			t.Fatalf("hybrid rekey seed for epoch %d is %d bytes, want %d", e, len(seed), rekeySeedSize)
+		}
+		if e == epoch {
+			return seed
+		}
+		prev = seed
 	}
-	return fmt.Sprintf("rekey-01-%s-e%d.hex", kind, epoch)
+	t.Fatalf("epoch %d is not a fixture epoch", epoch)
+	return nil
+}
+
+// rekeyGoldenProofHybrid derives one hybrid-suite proof fixture. The covered
+// transcript carries both x25519 public values in wire order — initiator
+// first, responder second — which is the binding the derivation goldens alone
+// cannot witness.
+func rekeyGoldenProofHybrid(t *testing.T, role byte, epoch uint32) []byte {
+	t.Helper()
+	seed := rekeyGoldenSeedHybrid(t, epoch)
+	proofKey, err := rekeyProofKey(seed)
+	if err != nil {
+		t.Fatalf("hybrid rekey proof key for epoch %d: %v", epoch, err)
+	}
+	proof := rekeyProof(proofKey, role, epoch, rekeyGoldenNonceI, rekeyGoldenNonceR,
+		rekeyGoldenKemPub, rekeyGoldenKemCT, rekeyGoldenXPubI, rekeyGoldenXPubR)
+	if len(proof) != rekeyProofSize {
+		t.Fatalf("hybrid rekey proof for epoch %d is %d bytes, want %d", epoch, len(proof), rekeyProofSize)
+	}
+	return proof
+}
+
+// rekeyGoldenName maps a quantity and an epoch to a fixture file name for the
+// default suite; rekeyGoldenNameSuite is the same map with the suite tag
+// explicit, which is where hybrid fixture names are built.
+func rekeyGoldenName(kind string, epoch uint32) string {
+	return rekeyGoldenNameSuite("01", kind, epoch)
+}
+
+func rekeyGoldenNameSuite(suite, kind string, epoch uint32) string {
+	if epoch == math.MaxUint32 {
+		return fmt.Sprintf("rekey-%s-%s-emax.hex", suite, kind)
+	}
+	return fmt.Sprintf("rekey-%s-%s-e%d.hex", suite, kind, epoch)
 }
 
 // checkOrWriteRekeyGolden compares one derived value against its fixture, or
@@ -189,7 +280,7 @@ func checkOrWriteRekeyGolden(t *testing.T, name string, got []byte) {
 		t.Fatalf("golden %s missing or unreadable: %v", name, err)
 	}
 	if string(raw) != want {
-		t.Errorf("rekey golden %s moved: derived %s, fixture holds %s — the derivation changed the bytes this suite produced before it did",
+		t.Errorf("rekey golden %s moved: derived %s, fixture holds %s — the derivation moved bytes this fixture pins",
 			name, want, hex.EncodeToString(raw[:len(raw)-1]))
 	}
 }
@@ -234,7 +325,7 @@ func TestRekeyDerivationIsDeterministic(t *testing.T) {
 	derive := func(epoch uint32, binder []byte) []byte {
 		t.Helper()
 		kemSS := append([]byte(nil), rekeyGoldenKemSeed...)
-		seed, err := deriveRekeySeed(kemSS, rekeyGoldenNonceI, rekeyGoldenNonceR, epoch,
+		seed, err := deriveRekeySeed(rekeySuiteIDMLKEM, kemSS, nil, nil, rekeyGoldenNonceI, rekeyGoldenNonceR, epoch,
 			*(*[rekeyBinderSize]byte)(binder))
 		if err != nil {
 			t.Fatalf("derive rekey seed epoch %d: %v", epoch, err)
@@ -257,13 +348,86 @@ func TestRekeyDerivationIsDeterministic(t *testing.T) {
 	otherNonceR := append([]byte(nil), rekeyGoldenNonceR...)
 	otherNonceR[0] ^= 0x01
 	kemSS := append([]byte(nil), rekeyGoldenKemSeed...)
-	other, err := deriveRekeySeed(kemSS, rekeyGoldenNonceI, otherNonceR, 1,
+	other, err := deriveRekeySeed(rekeySuiteIDMLKEM, kemSS, nil, nil, rekeyGoldenNonceI, otherNonceR, 1,
 		*(*[rekeyBinderSize]byte)(rekeyGoldenBinder))
 	if err != nil {
 		t.Fatalf("derive rekey seed with a changed responder nonce: %v", err)
 	}
 	if string(other) == string(first) {
 		t.Error("a different responder nonce derived the same seed — the nonces are not in the derivation")
+	}
+}
+
+// TestRekeyDerivationGoldensHybrid pins the chained hybrid epoch seed at four
+// epochs and the two proofs at the first rekey. Unlike the default-suite
+// fixtures these were generated by the derivation they pin — their value is
+// forward-looking: a future change to the contribution order, the chaining
+// position, or the proof transcript moves a named file. The chain is what
+// makes the four seed fixtures independent evidence: e2 only matches if the
+// seed e1 derived is fed forward exactly as the contract lays it out, so a
+// derivation that dropped the previous seed or reordered the IKM moves e2
+// while leaving the default-suite files untouched.
+func TestRekeyDerivationGoldensHybrid(t *testing.T) {
+	for name, v := range map[string][]byte{
+		"x25519 shared secret": rekeyGoldenXSeed,
+		"chain root seed":      rekeyGoldenChainRoot,
+	} {
+		if len(v) != rekeySeedSize {
+			t.Fatalf("fixture %s is %d bytes, want %d", name, len(v), rekeySeedSize)
+		}
+	}
+	for name, v := range map[string][]byte{
+		"initiator x25519 public": rekeyGoldenXPubI,
+		"responder x25519 public": rekeyGoldenXPubR,
+	} {
+		if len(v) != x25519KeySize {
+			t.Fatalf("fixture %s is %d bytes, want %d", name, len(v), x25519KeySize)
+		}
+	}
+	for _, epoch := range rekeyGoldenEpochs {
+		checkOrWriteRekeyGolden(t, rekeyGoldenNameSuite("02", "seed", epoch),
+			rekeyGoldenSeedHybrid(t, epoch))
+	}
+	checkOrWriteRekeyGolden(t, rekeyGoldenNameSuite("02", "proofi", 1),
+		rekeyGoldenProofHybrid(t, rekeyRoleInitiator, 1))
+	checkOrWriteRekeyGolden(t, rekeyGoldenNameSuite("02", "proofr", 1),
+		rekeyGoldenProofHybrid(t, rekeyRoleResponder, 1))
+}
+
+// TestRekeySeedEpochAndBinderSeparation states the separation property for the
+// chained suite explicitly: with every secret held identical — same KEM
+// secret, same x25519 secret, same previous seed, same nonces — the epoch and
+// the binder still each change the derived seed, and so does the chained
+// seed itself. Without this, two adjacent epochs whose KEM secrets were
+// somehow equal could share a key, and a session could not tell a replayed
+// rekey from a fresh one.
+func TestRekeySeedEpochAndBinderSeparation(t *testing.T) {
+	derive := func(epoch uint32, binder, prevSeed []byte) []byte {
+		t.Helper()
+		seed, err := deriveRekeySeed(rekeySuiteIDHybrid,
+			append([]byte(nil), rekeyGoldenKemSeed...),
+			append([]byte(nil), rekeyGoldenXSeed...),
+			append([]byte(nil), prevSeed...),
+			rekeyGoldenNonceI, rekeyGoldenNonceR, epoch,
+			*(*[rekeyBinderSize]byte)(binder))
+		if err != nil {
+			t.Fatalf("derive chained rekey seed epoch %d: %v", epoch, err)
+		}
+		return seed
+	}
+	first := derive(1, rekeyGoldenBinder, rekeyGoldenChainRoot)
+	if string(derive(2, rekeyGoldenBinder, rekeyGoldenChainRoot)) == string(first) {
+		t.Error("epoch 2 derived the same chained seed as epoch 1 — the epoch is not separating chained epochs")
+	}
+	otherBinder := append([]byte(nil), rekeyGoldenBinder...)
+	otherBinder[0] ^= 0x01
+	if string(derive(1, otherBinder, rekeyGoldenChainRoot)) == string(first) {
+		t.Error("a different binder derived the same chained seed — the binder is not separating sessions")
+	}
+	otherRoot := append([]byte(nil), rekeyGoldenChainRoot...)
+	otherRoot[rekeySeedSize-1] ^= 0x01
+	if string(derive(1, rekeyGoldenBinder, otherRoot)) == string(first) {
+		t.Error("a different previous seed derived the same chained seed — the chain is not in the derivation")
 	}
 }
 

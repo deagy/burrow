@@ -262,6 +262,28 @@ jobs:
         #     across that change rather than re-blessed by it. No derivation
         #     code moved here (pkg/tunnel/rekey_goldens_test.go and its eight
         #     fixtures under pkg/tunnel/testdata/goldens/).
+        #   - the rekey amendment lands on the wire: the epoch derivation takes
+        #     the negotiated suite and routes through the one shared helper, so
+        #     session and rekey are one derivation parameterized, not two that
+        #     happen to agree. The hybrid suite's epochs chain — the new epoch's
+        #     secrets first, the previous epoch's seed last, exactly as the
+        #     contract lays the input out — while the default suite's
+        #     derivation stays byte-identical, held by the fixtures pinned
+        #     before this change and driven end to end by an initiator that
+        #     still speaks the pre-amendment bytes. The x25519 contribution
+        #     rides the rekey INIT and REPLY at the contract's offsets and is
+        #     covered by both epoch proofs, so a peer that swaps its own public
+        #     value mid-change dies at the proof rather than silently sharing a
+        #     key with the attacker. Payload widths are read from the per-suite
+        #     helpers, so a default-width INIT at the hybrid suite is refused by
+        #     name, and the chain seed an adoption replaces is erased in place
+        #     there and at transport close, never left live behind the value
+        #     that replaced it (pkg/tunnel/rekey.go, conn.go, rekey_test.go).
+        #   - six new goldens for the chained suite's epoch seeds and proofs,
+        #     zero deletions; the second epoch's seed fixture chains from the
+        #     first, so the previous seed's position in the derivation input is
+        #     pinned by a file, not only by a test
+        #     (pkg/tunnel/testdata/goldens/).
         # Zero golden deletions across the range, checked as its own step. A
         # landing that touches ANY wire file outside this list turns this step
         # red until the reason is recorded in the phase spec and the list
@@ -289,6 +311,7 @@ jobs:
             pkg/auth/testdata/goldens/02-presented-c2s-3.hex \
             pkg/auth/testdata/goldens/02-presented-s2c-2.hex \
             pkg/auth/testdata/goldens/02-presented-s2c-4.hex \
+            pkg/tunnel/conn.go \
             pkg/tunnel/rekey.go pkg/tunnel/rekey_test.go \
             pkg/tunnel/rekey_goldens_test.go \
             pkg/tunnel/testdata/goldens/rekey-01-seed-e1.hex \
@@ -298,7 +321,13 @@ jobs:
             pkg/tunnel/testdata/goldens/rekey-01-proofi-e1.hex \
             pkg/tunnel/testdata/goldens/rekey-01-proofr-e1.hex \
             pkg/tunnel/testdata/goldens/rekey-01-proofi-emax.hex \
-            pkg/tunnel/testdata/goldens/rekey-01-proofr-emax.hex"
+            pkg/tunnel/testdata/goldens/rekey-01-proofr-emax.hex \
+            pkg/tunnel/testdata/goldens/rekey-02-seed-e1.hex \
+            pkg/tunnel/testdata/goldens/rekey-02-seed-e2.hex \
+            pkg/tunnel/testdata/goldens/rekey-02-seed-e3.hex \
+            pkg/tunnel/testdata/goldens/rekey-02-seed-emax.hex \
+            pkg/tunnel/testdata/goldens/rekey-02-proofi-e1.hex \
+            pkg/tunnel/testdata/goldens/rekey-02-proofr-e1.hex"
 
 
 
