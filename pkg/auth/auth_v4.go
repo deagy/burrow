@@ -180,26 +180,73 @@ func verifyV4SignaturePair(mlPub *mldsa.PublicKey, edPub ed25519.PublicKey, mess
 	return mlErr == nil, edOK, nil
 }
 
-// v4TranscriptMessage builds the contract §4 transcript T for suite 0x01:
+// v4TranscriptMessage builds the contract §4 transcript T:
 //
 //	T = suite_flags ‖ suite_flags_echo ‖ mode ‖ clientID ‖ challenge
-//	  ‖ kemPub_server ‖ kemCT_client ‖ serverIdentityBinding
+//	  ‖ kemPub_server ‖ kemCT_client ‖ xPub_server ‖ xPub_client
+//	  ‖ serverIdentityBinding
 //
-// No xPub (suite 0x01 only, X = 0), no qkd_key_id (added by a later QKD
-// phase), and explicitly not the tunnel nonces, the session seed, or
-// anything derived from either.
+// The two x25519 public values are members for exactly the suites that carry
+// them on the wire: the function takes the negotiated flags and refuses,
+// rather than silently omitting, a suite-0x02 call missing either value and a
+// suite-0x01 call that supplies one, because a call site that forgot the
+// argument would otherwise shorten T unnoticed and both peers would still
+// agree. No qkd_key_id (added by a later QKD phase), and explicitly not the
+// tunnel nonces, the session seed, or anything derived from either.
 // The presentation discriminator rides twice: suite_flags and
 // suite_flags_echo are both members, so an on-path attacker cannot flip any
 // bit without breaking both signatures (contract §1).
-func v4TranscriptMessage(suiteFlags, echo, mode byte, clientID string, challenge, kemPublicKey, kemCiphertext, serverIdentityBinding []byte) []byte {
-	msg := make([]byte, 0, 3+len(clientID)+len(challenge)+len(kemPublicKey)+len(kemCiphertext)+len(serverIdentityBinding))
+func v4TranscriptMessage(suiteFlags, echo, mode byte, clientID string, challenge, kemPublicKey, kemCiphertext, xServerPublicKey, xClientPublicKey, serverIdentityBinding []byte) ([]byte, error) {
+	xWidth := suiteXWidth(suiteFlags)
+	for _, f := range []struct {
+		name string
+		b    []byte
+	}{{"server x25519 public key", xServerPublicKey}, {"client x25519 public key", xClientPublicKey}} {
+		if len(f.b) != xWidth {
+			return nil, fmt.Errorf("%w: transcript %s is %d bytes, suite 0x%02x carries %d",
+				ErrProtocol, f.name, len(f.b), suiteFlags&suiteIDMask, xWidth)
+		}
+	}
+	msg := make([]byte, 0, 3+len(clientID)+len(challenge)+len(kemPublicKey)+len(kemCiphertext)+2*xWidth+len(serverIdentityBinding))
 	msg = append(msg, suiteFlags, echo, mode)
 	msg = append(msg, clientID...)
 	msg = append(msg, challenge...)
 	msg = append(msg, kemPublicKey...)
 	msg = append(msg, kemCiphertext...)
+	msg = append(msg, xServerPublicKey...)
+	msg = append(msg, xClientPublicKey...)
 	msg = append(msg, serverIdentityBinding...)
-	return msg
+	return msg, nil
+}
+
+// deriveV4SessionSeed derives the 32-byte session seed from the handshake
+// shared material under the v4 label (contract §5): suite 0x01 uses the
+// ML-KEM shared secret alone, suite 0x02 the fixed-order concatenation
+// kem_shared_secret ‖ x25519_shared_secret with no separators, salt and
+// length unchanged. A later QKD phase appends its own contribution last;
+// nothing else may be folded in here, and no test may claim that substituting
+// one contribution proves the contributions are independent — only that both
+// change the output. The input widths must match what the negotiated suite
+// carries on the wire: 0x01 takes no x25519 secret and 0x02 takes exactly 32
+// bytes, and a mismatch is refused rather than truncated, because a peer that
+// negotiated one suite and derived with another's material would otherwise
+// agree on a seed nobody authenticated. Both inputs are zeroized on every
+// path that consumes them.
+func deriveV4SessionSeed(suiteFlags byte, kemSharedSecret, xSharedSecret []byte) ([]byte, error) {
+	if len(kemSharedSecret) != seedSize {
+		return nil, fmt.Errorf("%w: KEM shared secret must be %d bytes, got %d", ErrKey, seedSize, len(kemSharedSecret))
+	}
+	xWidth := suiteXWidth(suiteFlags)
+	if len(xSharedSecret) != xWidth {
+		return nil, fmt.Errorf("%w: x25519 shared secret is %d bytes, suite 0x%02x carries %d",
+			ErrKey, len(xSharedSecret), suiteFlags, xWidth)
+	}
+	ikm := make([]byte, 0, len(kemSharedSecret)+len(xSharedSecret))
+	ikm = append(ikm, kemSharedSecret...)
+	ikm = append(ikm, xSharedSecret...)
+	zeroizeKey(kemSharedSecret)
+	zeroizeKey(xSharedSecret)
+	return deriveSeedWithInfo(ikm, sessionInfoV4)
 }
 
 // v4SignedMessage prefixes T with the role's domain tag (contract §4): both
@@ -381,7 +428,13 @@ func clientEstablishV4(rw io.ReadWriter, cfg ClientConfig, modeByte byte, mode s
 		return nil, err
 	}
 	defer zeroizeKey(identity.ed25519)
-	transcript := v4TranscriptMessage(suiteFlags, reply.SuiteFlagsEcho, modeByte, cfg.ClientID, reply.Challenge, reply.KemPublicKey, kemCiphertext, v4IdentityBinding(identityBundle, presented))
+	// The x25519 members are nil because the negotiated suite is 0x01 until
+	// suite selection lands; the transcript builder is what pins that, and it
+	// refuses 0x02 here until the caller can supply both public values.
+	transcript, err := v4TranscriptMessage(suiteFlags, reply.SuiteFlagsEcho, modeByte, cfg.ClientID, reply.Challenge, reply.KemPublicKey, kemCiphertext, nil, nil, v4IdentityBinding(identityBundle, presented))
+	if err != nil {
+		return nil, err
+	}
 	clientSig, err := identity.signPair(v4SignedMessage(authInfoV4Client, transcript))
 	zeroizeKey(identity.ed25519)
 	if err != nil {
@@ -442,8 +495,10 @@ func clientEstablishV4(rw io.ReadWriter, cfg ClientConfig, modeByte byte, mode s
 	}
 
 	// Step 7: derive the session seed under the v4 label, so a shared secret
-	// never yields the same seed under v2, v3, or v4 (contract §5).
-	seed, err := deriveSeedWithInfo(sharedSecret, sessionInfoV4)
+	// never yields the same seed under v2, v3, or v4 (contract §5). The
+	// negotiated flags decide whether an x25519 secret joins the input; there
+	// is none while the suite is 0x01.
+	seed, err := deriveV4SessionSeed(suiteFlags, sharedSecret, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -623,7 +678,10 @@ func serverEstablishV4(rw io.ReadWriter, cfg ServerConfig, suiteFlags byte) (*Se
 	// discarding one would pass a session where that signature is broken
 	// (contract §2), and the refusal names WHICH scheme failed.
 	serverBinding := v4IdentityBinding(identity.bundle, presented)
-	transcript := v4TranscriptMessage(hello.SuiteFlags, echo, wireMode(hello.Mode), string(hello.ClientID), challenge, kemPublicKey, clientReply.KemCiphertext, serverBinding)
+	transcript, err := v4TranscriptMessage(hello.SuiteFlags, echo, wireMode(hello.Mode), string(hello.ClientID), challenge, kemPublicKey, clientReply.KemCiphertext, nil, nil, serverBinding)
+	if err != nil {
+		return nil, err
+	}
 	clientMLOK, clientEdOK, err := verifyV4SignaturePair(clientMLPub, clientEdPub, v4SignedMessage(authInfoV4Client, transcript), clientReply.ClientSig)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrIdentity, err)
@@ -675,7 +733,7 @@ func serverEstablishV4(rw io.ReadWriter, cfg ServerConfig, suiteFlags byte) (*Se
 		return nil, fmt.Errorf("%w: shared secret must be %d bytes", ErrKey, seedSize)
 	}
 	observeSharedSecret(sharedSecret)
-	seed, err := deriveSeedWithInfo(sharedSecret, sessionInfoV4)
+	seed, err := deriveV4SessionSeed(hello.SuiteFlags, sharedSecret, nil)
 	if err != nil {
 		return nil, err
 	}

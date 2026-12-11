@@ -10,20 +10,25 @@ import (
 	"crypto/mldsa"
 	"crypto/sha512"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 )
 
 // v4TranscriptFixture carries one deterministic set of §4 transcript inputs.
-// The binding is computed for a given bundle and presentation mode.
+// The binding is computed for a given bundle and presentation mode. The two
+// x25519 members are §4's hybrid members: empty for suite 0x01, exactly 32
+// bytes each for suite 0x02, which is what the builder enforces.
 type v4TranscriptFixture struct {
-	suiteFlags byte
-	echo       byte
-	mode       byte
-	clientID   string
-	challenge  []byte
-	kemPublic  []byte
-	kemCT      []byte
+	suiteFlags    byte
+	echo          byte
+	mode          byte
+	clientID      string
+	challenge     []byte
+	kemPublic     []byte
+	kemCT         []byte
+	xServerPublic []byte
+	xClientPublic []byte
 }
 
 func v4DefaultFixture() v4TranscriptFixture {
@@ -38,9 +43,27 @@ func v4DefaultFixture() v4TranscriptFixture {
 	}
 }
 
+// v4HybridFixture is the same exchange on suite 0x02: both x25519 public keys
+// present, so T carries the two hybrid members in contract order.
+func v4HybridFixture() v4TranscriptFixture {
+	f := v4DefaultFixture()
+	f.suiteFlags = suiteIDHybrid | suiteFlagPresentationRequest
+	f.echo = suiteIDHybrid | suiteFlagPresentationRequest
+	f.xServerPublic = v4Fill(0x50, x25519KeySize)
+	f.xClientPublic = v4Fill(0x60, x25519KeySize)
+	return f
+}
+
 // transcript builds the §4 message T for the fixture with the given binding.
-func (f v4TranscriptFixture) transcript(binding []byte) []byte {
-	return v4TranscriptMessage(f.suiteFlags, f.echo, f.mode, f.clientID, f.challenge, f.kemPublic, f.kemCT, binding)
+// A fixture whose x25519 members disagree with its suite is a broken fixture,
+// so the builder's refusal is a test failure rather than a silent short T.
+func (f v4TranscriptFixture) transcript(t *testing.T, binding []byte) []byte {
+	t.Helper()
+	msg, err := v4TranscriptMessage(f.suiteFlags, f.echo, f.mode, f.clientID, f.challenge, f.kemPublic, f.kemCT, f.xServerPublic, f.xClientPublic, binding)
+	if err != nil {
+		t.Fatalf("v4TranscriptMessage: %v", err)
+	}
+	return msg
 }
 
 func v4MustIdentity(t *testing.T, seed []byte) *v4Identity {
@@ -77,7 +100,7 @@ func TestV4SignaturePairPositiveControl(t *testing.T) {
 	katSkipIfMLDSAUnavailable(t)
 	id := v4MustIdentity(t, v4TestSeed(0xC1))
 	fixture := v4DefaultFixture()
-	message := v4SignedMessage(authInfoV4Client, fixture.transcript(v4IdentityBinding(id.bundle, true)))
+	message := v4SignedMessage(authInfoV4Client, fixture.transcript(t, v4IdentityBinding(id.bundle, true)))
 	pair := v4MustSign(t, id, message)
 
 	if len(pair) != sigPairSize {
@@ -102,7 +125,7 @@ func TestV4SignaturePairPositiveControl(t *testing.T) {
 func TestV4SignaturePairShortPairRefused(t *testing.T) {
 	katSkipIfMLDSAUnavailable(t)
 	id := v4MustIdentity(t, v4TestSeed(0xC2))
-	message := v4SignedMessage(authInfoV4Client, v4DefaultFixture().transcript(id.bundle))
+	message := v4SignedMessage(authInfoV4Client, v4DefaultFixture().transcript(t, id.bundle))
 	pair := v4MustSign(t, id, message)
 
 	mlPub, edPub := v4MustParseBundle(t, id.bundle)
@@ -120,7 +143,7 @@ func TestV4PeerDomainTagSwapRejected(t *testing.T) {
 	katSkipIfMLDSAUnavailable(t)
 	id := v4MustIdentity(t, v4TestSeed(0xC3))
 	fixture := v4DefaultFixture()
-	transcript := fixture.transcript(v4IdentityBinding(id.bundle, true))
+	transcript := fixture.transcript(t, v4IdentityBinding(id.bundle, true))
 	mlPub, edPub := v4MustParseBundle(t, id.bundle)
 
 	clientPair := v4MustSign(t, id, v4SignedMessage(authInfoV4Client, transcript))
@@ -169,68 +192,68 @@ func TestV4TranscriptFieldMutations(t *testing.T) {
 	}{
 		{"suite_flags presentation bit cleared", func(f *v4TranscriptFixture, b []byte) []byte {
 			f.suiteFlags ^= suiteFlagPresentationRequest
-			return f.transcript(b)
+			return f.transcript(t, b)
 		}},
 		{"suite_flags chaining bit set", func(f *v4TranscriptFixture, b []byte) []byte {
 			f.suiteFlags |= suiteFlagChainingRequest
-			return f.transcript(b)
+			return f.transcript(t, b)
 		}},
 		{"suite_flags suite nibble flipped", func(f *v4TranscriptFixture, b []byte) []byte {
 			f.suiteFlags ^= 0x01
-			return f.transcript(b)
+			return f.transcript(t, b)
 		}},
 		{"echo presentation bit cleared", func(f *v4TranscriptFixture, b []byte) []byte {
 			f.echo ^= suiteFlagPresentationRequest
-			return f.transcript(b)
+			return f.transcript(t, b)
 		}},
 		{"echo QKD bit set", func(f *v4TranscriptFixture, b []byte) []byte {
 			f.echo |= suiteFlagQKDRequest
-			return f.transcript(b)
+			return f.transcript(t, b)
 		}},
 		{"echo suite nibble flipped", func(f *v4TranscriptFixture, b []byte) []byte {
 			f.echo ^= 0x01
-			return f.transcript(b)
+			return f.transcript(t, b)
 		}},
 		{"mode byte flipped", func(f *v4TranscriptFixture, b []byte) []byte {
 			f.mode ^= 0x01
-			return f.transcript(b)
+			return f.transcript(t, b)
 		}},
 		{"client ID byte flipped", func(f *v4TranscriptFixture, b []byte) []byte {
 			id := []byte(f.clientID)
 			id[0] ^= 0xFF
 			f.clientID = string(id)
-			return f.transcript(b)
+			return f.transcript(t, b)
 		}},
 		{"challenge byte flipped", func(f *v4TranscriptFixture, b []byte) []byte {
 			f.challenge = append([]byte(nil), f.challenge...)
 			f.challenge[len(f.challenge)-1] ^= 0x01
-			return f.transcript(b)
+			return f.transcript(t, b)
 		}},
 		{"kem public key byte flipped", func(f *v4TranscriptFixture, b []byte) []byte {
 			f.kemPublic = append([]byte(nil), f.kemPublic...)
 			f.kemPublic[7] ^= 0x80
-			return f.transcript(b)
+			return f.transcript(t, b)
 		}},
 		{"kem ciphertext byte flipped", func(f *v4TranscriptFixture, b []byte) []byte {
 			f.kemCT = append([]byte(nil), f.kemCT...)
 			f.kemCT[len(f.kemCT)/2] ^= 0x40
-			return f.transcript(b)
+			return f.transcript(t, b)
 		}},
 		{"binding first byte flipped", func(f *v4TranscriptFixture, b []byte) []byte {
 			b = append([]byte(nil), b...)
 			b[0] ^= 0xFF
-			return f.transcript(b)
+			return f.transcript(t, b)
 		}},
 		{"binding last byte flipped", func(f *v4TranscriptFixture, b []byte) []byte {
 			b = append([]byte(nil), b...)
 			b[len(b)-1] ^= 0xFF
-			return f.transcript(b)
+			return f.transcript(t, b)
 		}},
 		{"binding swapped bundle for digest", func(f *v4TranscriptFixture, b []byte) []byte {
-			return f.transcript(digestBinding)
+			return f.transcript(t, digestBinding)
 		}},
 		{"binding length truncated", func(f *v4TranscriptFixture, b []byte) []byte {
-			return f.transcript(b[:len(b)-1])
+			return f.transcript(t, b[:len(b)-1])
 		}},
 	}
 
@@ -253,7 +276,7 @@ func TestV4TranscriptFieldMutations(t *testing.T) {
 				}
 				t.Run(m.name, func(t *testing.T) {
 					fixture := v4DefaultFixture()
-					signedOver := fixture.transcript(binding)
+					signedOver := fixture.transcript(t, binding)
 					mutatedFixture := v4DefaultFixture()
 					mutated := m.apply(&mutatedFixture, binding)
 					if bytes.Equal(signedOver, mutated) {
@@ -271,6 +294,185 @@ func TestV4TranscriptFieldMutations(t *testing.T) {
 						t.Error("Ed25519 half verified a mutated transcript, want refusal")
 					}
 				})
+			}
+		})
+	}
+}
+
+// TestV4HybridTranscriptFieldMutations is the §4 mutation matrix for suite
+// 0x02: both x25519 public keys are members of T, so mutating either one, or
+// trading them, is refused by EACH scheme separately, in both binding modes.
+// The positive control runs first because the mutations alone cannot tell a
+// bound member from a dropped one: a T that carried no x25519 bytes at all
+// would also refuse them.
+func TestV4HybridTranscriptFieldMutations(t *testing.T) {
+	katSkipIfMLDSAUnavailable(t)
+	id := v4MustIdentity(t, v4TestSeed(0xC7))
+	mlPub, edPub := v4MustParseBundle(t, id.bundle)
+	digestBinding := v4IdentityBinding(id.bundle, false)
+
+	// Positive control: the honest hybrid transcript verifies under both
+	// schemes, so the refusals below are about the mutation, not the fixture.
+	honest := v4HybridFixture()
+	for _, presented := range []bool{true, false} {
+		binding := v4IdentityBinding(id.bundle, presented)
+		message := v4SignedMessage(authInfoV4Client, honest.transcript(t, binding))
+		pair := v4MustSign(t, id, message)
+		mlOK, edOK, err := verifyV4SignaturePair(mlPub, edPub, message, pair)
+		if err != nil {
+			t.Fatalf("verifyV4SignaturePair (presented=%v): %v", presented, err)
+		}
+		if !mlOK || !edOK {
+			t.Errorf("honest hybrid pair failed (presented=%v): ml-dsa ok=%v, ed25519 ok=%v", presented, mlOK, edOK)
+		}
+	}
+
+	mutations := []struct {
+		name  string
+		apply func(f *v4TranscriptFixture, binding []byte) []byte
+	}{
+		{"x25519 server public key first byte flipped", func(f *v4TranscriptFixture, b []byte) []byte {
+			f.xServerPublic = append([]byte(nil), f.xServerPublic...)
+			f.xServerPublic[0] ^= 0x01
+			return f.transcript(t, b)
+		}},
+		{"x25519 server public key last byte flipped", func(f *v4TranscriptFixture, b []byte) []byte {
+			f.xServerPublic = append([]byte(nil), f.xServerPublic...)
+			f.xServerPublic[x25519KeySize-1] ^= 0x80
+			return f.transcript(t, b)
+		}},
+		{"x25519 client public key first byte flipped", func(f *v4TranscriptFixture, b []byte) []byte {
+			f.xClientPublic = append([]byte(nil), f.xClientPublic...)
+			f.xClientPublic[0] ^= 0x02
+			return f.transcript(t, b)
+		}},
+		{"x25519 client public key last byte flipped", func(f *v4TranscriptFixture, b []byte) []byte {
+			f.xClientPublic = append([]byte(nil), f.xClientPublic...)
+			f.xClientPublic[x25519KeySize-1] ^= 0x40
+			return f.transcript(t, b)
+		}},
+		{"x25519 halves swapped", func(f *v4TranscriptFixture, b []byte) []byte {
+			f.xServerPublic, f.xClientPublic = f.xClientPublic, f.xServerPublic
+			return f.transcript(t, b)
+		}},
+		{"kem ciphertext byte flipped after the hybrid members", func(f *v4TranscriptFixture, b []byte) []byte {
+			f.kemCT = append([]byte(nil), f.kemCT...)
+			f.kemCT[0] ^= 0x01
+			return f.transcript(t, b)
+		}},
+	}
+
+	for _, bindingMode := range []struct {
+		name      string
+		presented bool
+	}{
+		{"presented bundle binding", true},
+		{"omitted-bundle digest binding", false},
+	} {
+		t.Run(bindingMode.name, func(t *testing.T) {
+			binding := v4IdentityBinding(id.bundle, bindingMode.presented)
+			for _, m := range mutations {
+				t.Run(m.name, func(t *testing.T) {
+					fixture := v4HybridFixture()
+					signedOver := fixture.transcript(t, binding)
+					mutatedFixture := v4HybridFixture()
+					mutated := m.apply(&mutatedFixture, binding)
+					if bytes.Equal(signedOver, mutated) {
+						t.Fatalf("mutation %q did not change T", m.name)
+					}
+					pair := v4MustSign(t, id, v4SignedMessage(authInfoV4Client, signedOver))
+					mlOK, edOK, err := verifyV4SignaturePair(mlPub, edPub, v4SignedMessage(authInfoV4Client, mutated), pair)
+					if err != nil {
+						t.Fatalf("verifyV4SignaturePair: %v", err)
+					}
+					if mlOK {
+						t.Error("ML-DSA-87 half verified a mutated hybrid transcript, want refusal")
+					}
+					if edOK {
+						t.Error("Ed25519 half verified a mutated hybrid transcript, want refusal")
+					}
+				})
+			}
+			// The digest binding must also be refused where the bundle binding
+			// was signed, per scheme, exactly as the 0x01 matrix pins.
+			t.Run("binding swapped bundle for digest", func(t *testing.T) {
+				fixture := v4HybridFixture()
+				signedOver := fixture.transcript(t, v4IdentityBinding(id.bundle, true))
+				pair := v4MustSign(t, id, v4SignedMessage(authInfoV4Client, signedOver))
+				mlOK, edOK, err := verifyV4SignaturePair(mlPub, edPub, v4SignedMessage(authInfoV4Client, fixture.transcript(t, digestBinding)), pair)
+				if err != nil {
+					t.Fatalf("verifyV4SignaturePair: %v", err)
+				}
+				if mlOK || edOK {
+					t.Errorf("bundle/digest binding swap verified: ml-dsa %v, ed25519 %v, want false/false", mlOK, edOK)
+				}
+			})
+		})
+	}
+}
+
+// TestV4TranscriptSuiteWidthInvariant pins the builder's own rule: the x25519
+// members of T exist exactly when the suite carries them, at exactly the
+// suite's width, in contract order before the identity binding. A call site
+// that forgot a member — or invented one for suite 0x01 — is refused by name
+// rather than quietly signing a shorter or longer T.
+func TestV4TranscriptSuiteWidthInvariant(t *testing.T) {
+	base := v4DefaultFixture()
+	hybrid := v4HybridFixture()
+	binding := bytes.Repeat([]byte{0x7A}, sha512.Size384)
+	build := func(f v4TranscriptFixture) ([]byte, error) {
+		return v4TranscriptMessage(f.suiteFlags, f.echo, f.mode, f.clientID, f.challenge, f.kemPublic, f.kemCT, f.xServerPublic, f.xClientPublic, binding)
+	}
+
+	plain, err := build(base)
+	if err != nil {
+		t.Fatalf("suite 0x01 with no x25519 members: %v", err)
+	}
+	both, err := build(hybrid)
+	if err != nil {
+		t.Fatalf("suite 0x02 with both x25519 members: %v", err)
+	}
+	if want := len(plain) + 2*x25519KeySize; len(both) != want {
+		t.Errorf("suite 0x02 T = %d bytes, want suite 0x01 T (%d) plus two %d-byte members = %d", len(both), len(plain), x25519KeySize, want)
+	}
+
+	// Contract order: server member, client member, then the binding. The
+	// offset is computed from the fixture, not pinned to a constant, so the
+	// check is about order rather than about a hand-counted index.
+	offset := 3 + len(hybrid.clientID) + len(hybrid.challenge) + len(hybrid.kemPublic) + len(hybrid.kemCT)
+	if got := both[offset : offset+x25519KeySize]; !bytes.Equal(got, hybrid.xServerPublic) {
+		t.Errorf("T offset %d holds %x, want the server x25519 member", offset, got)
+	}
+	if got := both[offset+x25519KeySize : offset+2*x25519KeySize]; !bytes.Equal(got, hybrid.xClientPublic) {
+		t.Errorf("T offset %d holds %x, want the client x25519 member", offset+x25519KeySize, got)
+	}
+	if got := both[offset+2*x25519KeySize:]; !bytes.Equal(got, binding) {
+		t.Error("the identity binding does not follow the two x25519 members")
+	}
+
+	short := make([]byte, x25519KeySize-1)
+	long := make([]byte, x25519KeySize+1)
+	for _, c := range []struct {
+		name   string
+		fix    v4TranscriptFixture
+		expect string
+	}{
+		{"0x02 without the server member", v4TranscriptFixture{suiteFlags: suiteIDHybrid, echo: suiteIDHybrid, mode: hybrid.mode, clientID: hybrid.clientID, challenge: hybrid.challenge, kemPublic: hybrid.kemPublic, kemCT: hybrid.kemCT, xClientPublic: hybrid.xClientPublic}, "server x25519 public key"},
+		{"0x02 without the client member", v4TranscriptFixture{suiteFlags: suiteIDHybrid, echo: suiteIDHybrid, mode: hybrid.mode, clientID: hybrid.clientID, challenge: hybrid.challenge, kemPublic: hybrid.kemPublic, kemCT: hybrid.kemCT, xServerPublic: hybrid.xServerPublic}, "client x25519 public key"},
+		{"0x02 with a short server member", v4TranscriptFixture{suiteFlags: suiteIDHybrid, echo: suiteIDHybrid, mode: hybrid.mode, clientID: hybrid.clientID, challenge: hybrid.challenge, kemPublic: hybrid.kemPublic, kemCT: hybrid.kemCT, xServerPublic: short, xClientPublic: hybrid.xClientPublic}, fmt.Sprintf("server x25519 public key is %d bytes", x25519KeySize-1)},
+		{"0x02 with a long client member", v4TranscriptFixture{suiteFlags: suiteIDHybrid, echo: suiteIDHybrid, mode: hybrid.mode, clientID: hybrid.clientID, challenge: hybrid.challenge, kemPublic: hybrid.kemPublic, kemCT: hybrid.kemCT, xServerPublic: hybrid.xServerPublic, xClientPublic: long}, fmt.Sprintf("client x25519 public key is %d bytes", x25519KeySize+1)},
+		{"0x01 carrying a server member", v4TranscriptFixture{suiteFlags: suiteIDMLKEM1024, echo: suiteIDMLKEM1024, mode: base.mode, clientID: base.clientID, challenge: base.challenge, kemPublic: base.kemPublic, kemCT: base.kemCT, xServerPublic: hybrid.xServerPublic}, "server x25519 public key is 32 bytes, suite 0x01 carries 0"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			got, err := build(c.fix)
+			if err == nil {
+				t.Fatalf("builder accepted %d bytes of T, want refusal naming %q", len(got), c.expect)
+			}
+			if !errors.Is(err, ErrProtocol) {
+				t.Errorf("refusal = %v, want ErrProtocol", err)
+			}
+			if !strings.Contains(err.Error(), c.expect) {
+				t.Errorf("refusal %q does not name %q", err, c.expect)
 			}
 		})
 	}

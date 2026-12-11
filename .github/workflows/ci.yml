@@ -217,6 +217,19 @@ jobs:
         #     helpers and hand the negotiated flags to the client-reply codec,
         #     which carries no suite byte of its own; every 0x01 byte on the
         #     wire is unchanged (pkg/auth/auth_v4.go).
+        #   - session derivation now consumes both hybrid contributions in the
+        #     contract's fixed order under one key-derivation call, the signed
+        #     transcript carries both x25519 public values for exactly the
+        #     suites that carry them, and a new guard file refuses hostile peer
+        #     keys by naming the suite and the value while keeping the
+        #     implementation's own refusal reachable as a cause; the low-order
+        #     enumeration is reduced into the field, so the non-canonical
+        #     encodings count as the values they denote (pkg/auth/x25519_v4.go,
+        #     x25519_v4_test.go, and the transcript and derivation tests
+        #     v4_transcript_test.go, kat_session_seed_test.go). Nothing an
+        #     admitted 0x01 session signs or derives moves: its hybrid members
+        #     are empty by construction and the transcript and seed are
+        #     byte-for-byte what the pinned tests already hold.
         #   - the fuzz driver builds flight 3 through the codec in both
         #     grammars instead of raw concatenation, and hybrid seeds are
         #     added for the hello, both reply flights and the truncation edges;
@@ -238,6 +251,8 @@ jobs:
           set -euo pipefail
           make wire-freeze BASE=cc25fa9c JUSTIFIED="\
             pkg/auth/auth_v4.go pkg/auth/fuzz_wire_v4_test.go \
+            pkg/auth/kat_session_seed_test.go pkg/auth/v4_transcript_test.go \
+            pkg/auth/x25519_v4.go pkg/auth/x25519_v4_test.go \
             pkg/auth/wire_v4.go pkg/auth/wire_v4_test.go \
             pkg/auth/testdata/fuzz/FuzzWireV4/clientreply-hybrid-x-truncated.txt \
             pkg/auth/testdata/fuzz/FuzzWireV4/clientreply-truncated-hybrid.txt \
