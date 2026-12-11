@@ -232,6 +232,15 @@ jobs:
         #     (ML-KEM-1024 with the ML-DSA-87/Ed25519 hybrid signature) and the
         #     hello width, in the files that carry those bytes
         #     (pkg/tunnel/aesgcm.go, datakey_v3.go, otp.go, README.md).
+        #   - the client forwarder's stream pump gained its sibling pump's
+        #     clean-end rule at the read: cancellation exists to release a pump
+        #     parked in a read, so the closed-pipe answer a teardown close
+        #     provokes ends the forwarder with nil instead of surfacing as a
+        #     protocol violation from a clean operator stop. No encoded byte,
+        #     constant or frame shape moved — the change is end-attribution on
+        #     the cancellation path, caught by the runner's race schedule and
+        #     bound by a deterministic park-then-cancel regression test
+        #     (pkg/packet/client.go, pkg/packet/client_test.go).
         # Zero golden deletions across the range, checked as its own step. A
         # landing that touches ANY wire file outside this list turns this step
         # red until the reason is recorded in the phase spec and the list
@@ -250,7 +259,8 @@ jobs:
             pkg/tunnel/README.md pkg/tunnel/aesgcm.go pkg/tunnel/conn.go \
             pkg/tunnel/conn_test.go pkg/tunnel/datakey_v3.go pkg/tunnel/handshake.go \
             pkg/tunnel/handshake_goldens_test.go pkg/tunnel/otp.go pkg/tunnel/refusal_test.go \
-            pkg/tunnel/rekey_test.go pkg/tunnel/testdata/goldens/tunnel-protocol-v4-refusal.txt"
+            pkg/tunnel/rekey_test.go pkg/tunnel/testdata/goldens/tunnel-protocol-v4-refusal.txt \
+            pkg/packet/client.go pkg/packet/client_test.go"
 
 
 
