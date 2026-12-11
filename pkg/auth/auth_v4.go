@@ -269,7 +269,13 @@ func clientEstablishV4(rw io.ReadWriter, cfg ClientConfig, modeByte byte, mode s
 			return nil, &PeerRefusal{Reason: reason, Class: classifyRefusalReason(reason)}
 		}
 	}
-	rest := make([]byte, kemPublicKeySize+challengeSize)
+	// The rest of flight 2 is priced from the suite table, not from
+	// field constants at this call site: suite 0x02 carries its
+	// x25519 public key inside this span (between the server's
+	// ML-KEM key and the challenge, contract §3), and the codec reads
+	// the same table, so the read and the parse cannot disagree on
+	// width. For suite 0x01 this is the kemPub+challenge width exactly.
+	rest := make([]byte, v4Flight2Width(echo[0], false)-1)
 	if _, err := io.ReadFull(rw, rest); err != nil {
 		return nil, fmt.Errorf("auth: read v4 server reply: %w", err)
 	}
@@ -382,8 +388,11 @@ func clientEstablishV4(rw io.ReadWriter, cfg ClientConfig, modeByte byte, mode s
 		return nil, err
 	}
 
-	// Step 5: send ciphertext and signature pair as one flight.
-	flight3, err := encodeV4ClientReply(v4ClientReply{KemCiphertext: kemCiphertext, ClientSig: clientSig})
+	// Step 5: send ciphertext and signature flight as one flight. Flight 3
+	// carries no suite byte of its own, so the caller supplies the negotiated
+	// flags that decide whether the x25519 public field is present (contract
+	// §3). The negotiated suite is 0x01 until suite selection lands.
+	flight3, err := encodeV4ClientReply(v4ClientReply{KemCiphertext: kemCiphertext, ClientSig: clientSig}, suiteFlags)
 	if err != nil {
 		return nil, fmt.Errorf("auth: encode v4 client reply: %w", err)
 	}
@@ -585,11 +594,11 @@ func serverEstablishV4(rw io.ReadWriter, cfg ServerConfig, suiteFlags byte) (*Se
 	// unauthenticated peer which client IDs exist; reading first makes an
 	// unknown ID and a bad signature indistinguishable on the wire — one
 	// sentinel, zero flight-4 bytes either way (contract §8; v3 precedent).
-	buffer := make([]byte, kemCiphertextSize+sigPairSize)
+	buffer := make([]byte, v4Flight3Width(suiteFlags))
 	if _, err := io.ReadFull(rw, buffer); err != nil {
 		return nil, fmt.Errorf("auth: read v4 client reply: %w", err)
 	}
-	clientReply, err := parseV4ClientReply(buffer)
+	clientReply, err := parseV4ClientReply(buffer, suiteFlags)
 	if err != nil {
 		return nil, err
 	}

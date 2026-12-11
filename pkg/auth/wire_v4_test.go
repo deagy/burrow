@@ -78,13 +78,24 @@ var v4GoldenFiles = []string{
 	"01-presented-c2s-3.hex",
 	"01-pinned-s2c-4.hex",
 	"01-presented-s2c-4.hex",
+	"02-pinned-c2s-1.hex",
+	"02-presented-c2s-1.hex",
+	"02-pinned-s2c-2.hex",
+	"02-presented-s2c-2.hex",
+	"02-pinned-c2s-3.hex",
+	"02-presented-c2s-3.hex",
+	"02-pinned-s2c-4.hex",
+	"02-presented-s2c-4.hex",
 }
 
 // v4GoldenDigests pins each golden fixture by the SHA-256 of its exact bytes
 // on disk, measured from the committed files. A fixture that is regenerated,
 // edited, or re-blessed to match broken codec output moves its digest and
 // fails by name in TestV4GoldenFileSet, before the byte comparison in
-// TestV4FlightGoldens can be satisfied by a rewritten fixture.
+// TestV4FlightGoldens can be satisfied by a rewritten fixture. The suite-0x02
+// flight-4 digests equal the suite-0x01 pair by design: flight 4 carries no
+// suite field, so those fixtures are byte-identical across suites, and the
+// equality is the witness, not an accident of generation.
 var v4GoldenDigests = map[string]string{
 	"01-pinned-c2s-1.hex":    "2054aa2d26724888054342f17c8dbe31b1e8e1188d7a2a7aa154fe3a6e32913a",
 	"01-pinned-c2s-3.hex":    "0ed14a8b6b5080feab84f927475cad52d648beddb58c4b8c19bfb523bb40d770",
@@ -94,6 +105,14 @@ var v4GoldenDigests = map[string]string{
 	"01-presented-c2s-3.hex": "0ed14a8b6b5080feab84f927475cad52d648beddb58c4b8c19bfb523bb40d770",
 	"01-presented-s2c-2.hex": "e3eda51a86a7f6a3ab42e8bd93c73b727a8ec72d8bdc93c7bf88d2405c75393b",
 	"01-presented-s2c-4.hex": "8d41787fd3ffacd71da32dfda9f0c45deff65157536c1a884fb91220dbe046d3",
+	"02-pinned-c2s-1.hex":    "2fd006394f6aef072a03ded162d1fe5d05b5cb067a0fb830ef497689a5660d0c",
+	"02-pinned-c2s-3.hex":    "e29e6cc485193aac83294ac81fcd9695581b89c6fe81567dfe47d130b9a4bca1",
+	"02-pinned-s2c-2.hex":    "2f090eaef7dafde2d826c3d36e04dc4a787728e0453d69f8fbac0a683f6eb849",
+	"02-pinned-s2c-4.hex":    "59e04d2ee92d2c63bdc7addba380bfd6f5371fa5bb6eab23e6839c751c04dc95",
+	"02-presented-c2s-1.hex": "20a80bf3f44d7720937e229b9fd7b2a76e3111035a50f4f9c3f45f06830abf0f",
+	"02-presented-c2s-3.hex": "e29e6cc485193aac83294ac81fcd9695581b89c6fe81567dfe47d130b9a4bca1",
+	"02-presented-s2c-2.hex": "ff5118f485b01830351c43c8f34b33b887e840ad61422c4093ba60ccf0e09822",
+	"02-presented-s2c-4.hex": "8d41787fd3ffacd71da32dfda9f0c45deff65157536c1a884fb91220dbe046d3",
 }
 
 func v4ReadGolden(t *testing.T, file string) []byte {
@@ -126,6 +145,7 @@ func v4GoldenCases() []v4GoldenCase {
 	clientSig := v4Fill(0x50, sigPairSize)
 	serverSig := v4Fill(0x70, sigPairSize)
 	bundle := v4Fill(0x90, bundleSize)
+	xPub := v4Fill(0x20, x25519KeySize)
 
 	return []v4GoldenCase{
 		{
@@ -253,10 +273,10 @@ func v4GoldenCases() []v4GoldenCase {
 			// encoder would make one file diverge and fail red).
 			file: "01-pinned-c2s-3.hex", size: kemCiphertextSize + sigPairSize,
 			encode: func() ([]byte, error) {
-				return encodeV4ClientReply(v4ClientReply{KemCiphertext: kemCT, ClientSig: clientSig})
+				return encodeV4ClientReply(v4ClientReply{KemCiphertext: kemCT, ClientSig: clientSig}, 0x81)
 			},
 			verify: func(t *testing.T, buf []byte) {
-				r, err := parseV4ClientReply(buf)
+				r, err := parseV4ClientReply(buf, 0x81)
 				if err != nil {
 					t.Fatalf("parseV4ClientReply: %v", err)
 				}
@@ -266,7 +286,7 @@ func v4GoldenCases() []v4GoldenCase {
 				if !bytes.Equal(r.ClientSig, clientSig) {
 					t.Error("client signature differs from fill")
 				}
-				rt, err := encodeV4ClientReply(r)
+				rt, err := encodeV4ClientReply(r, 0x81)
 				if err != nil {
 					t.Fatalf("round-trip encodeV4ClientReply: %v", err)
 				}
@@ -278,14 +298,14 @@ func v4GoldenCases() []v4GoldenCase {
 		{
 			file: "01-presented-c2s-3.hex", size: kemCiphertextSize + sigPairSize,
 			encode: func() ([]byte, error) {
-				return encodeV4ClientReply(v4ClientReply{KemCiphertext: kemCT, ClientSig: clientSig})
+				return encodeV4ClientReply(v4ClientReply{KemCiphertext: kemCT, ClientSig: clientSig}, 0x01)
 			},
 			verify: func(t *testing.T, buf []byte) {
-				r, err := parseV4ClientReply(buf)
+				r, err := parseV4ClientReply(buf, 0x01)
 				if err != nil {
 					t.Fatalf("parseV4ClientReply: %v", err)
 				}
-				rt, err := encodeV4ClientReply(r)
+				rt, err := encodeV4ClientReply(r, 0x01)
 				if err != nil {
 					t.Fatalf("round-trip encodeV4ClientReply: %v", err)
 				}
@@ -334,6 +354,207 @@ func v4GoldenCases() []v4GoldenCase {
 				}
 				if f.ServerBundle == nil {
 					t.Fatal("presented step 2 must carry the flight-4 bundle")
+				}
+				if !bytes.Equal(f.ServerBundle, bundle) {
+					t.Error("server bundle differs from fill")
+				}
+				rt, err := encodeV4ServerFinal(f, true)
+				if err != nil {
+					t.Fatalf("round-trip encodeV4ServerFinal: %v", err)
+				}
+				if !bytes.Equal(rt, buf) {
+					t.Error("round trip differs from golden")
+				}
+			},
+		},
+		// Suite 0x02 fixtures. Flights 1 and 2 differ from their 0x01
+		// twins only by the flags byte and the X-wide x25519 public key
+		// per contract §3; flight 3 gains the client key; flight 4 has no
+		// suite field at all, so its 0x02 fixtures are byte-identical to
+		// the 0x01 pair — the equal digests in TestV4GoldenFileSet are
+		// the witness for that, not an accident of generation.
+		{
+			file: "02-pinned-c2s-1.hex", size: 4 + v4FixtureIDLen,
+			encode: func() ([]byte, error) {
+				return encodeV4Hello(v4Hello{SuiteFlags: 0x82, ClientID: v4FixtureClientID, Mode: "stdio"})
+			},
+			verify: func(t *testing.T, buf []byte) {
+				h, err := parseV4Hello(buf)
+				if err != nil {
+					t.Fatalf("parseV4Hello: %v", err)
+				}
+				if h.SuiteFlags != 0x82 {
+					t.Errorf("suite flags = 0x%02x, want 0x82", h.SuiteFlags)
+				}
+				rt, err := encodeV4Hello(h)
+				if err != nil {
+					t.Fatalf("round-trip encodeV4Hello: %v", err)
+				}
+				if !bytes.Equal(rt, buf) {
+					t.Error("round trip differs from golden")
+				}
+			},
+		},
+		{
+			file: "02-presented-c2s-1.hex", size: 4 + v4FixtureIDLen,
+			encode: func() ([]byte, error) {
+				return encodeV4Hello(v4Hello{SuiteFlags: 0x02, ClientID: v4FixtureClientID, Mode: "stdio"})
+			},
+			verify: func(t *testing.T, buf []byte) {
+				h, err := parseV4Hello(buf)
+				if err != nil {
+					t.Fatalf("parseV4Hello: %v", err)
+				}
+				if h.SuiteFlags != 0x02 {
+					t.Errorf("suite flags = 0x%02x, want 0x02", h.SuiteFlags)
+				}
+				rt, err := encodeV4Hello(h)
+				if err != nil {
+					t.Fatalf("round-trip encodeV4Hello: %v", err)
+				}
+				if !bytes.Equal(rt, buf) {
+					t.Error("round trip differs from golden")
+				}
+			},
+		},
+		{
+			file: "02-pinned-s2c-2.hex", size: 1 + kemPublicKeySize + x25519KeySize + challengeSize,
+			encode: func() ([]byte, error) {
+				return encodeV4ServerReply(v4ServerReply{
+					SuiteFlagsEcho: 0x82, KemPublicKey: kemPub, XServerPublicKey: xPub,
+					Challenge: v4FixtureChallenge, ServerBundle: nil,
+				})
+			},
+			verify: func(t *testing.T, buf []byte) {
+				r, err := parseV4ServerReply(buf)
+				if err != nil {
+					t.Fatalf("parseV4ServerReply: %v", err)
+				}
+				if r.SuiteFlagsEcho != 0x82 {
+					t.Errorf("echo = 0x%02x, want 0x82", r.SuiteFlagsEcho)
+				}
+				if !bytes.Equal(r.XServerPublicKey, xPub) {
+					t.Error("server x25519 public key differs from fill")
+				}
+				if r.ServerBundle != nil {
+					t.Error("pinned mode must omit the server bundle")
+				}
+				rt, err := encodeV4ServerReply(r)
+				if err != nil {
+					t.Fatalf("round-trip encodeV4ServerReply: %v", err)
+				}
+				if !bytes.Equal(rt, buf) {
+					t.Error("round trip differs from golden")
+				}
+			},
+		},
+		{
+			file: "02-presented-s2c-2.hex", size: 1 + kemPublicKeySize + x25519KeySize + challengeSize + bundleSize,
+			encode: func() ([]byte, error) {
+				return encodeV4ServerReply(v4ServerReply{
+					SuiteFlagsEcho: 0x02, KemPublicKey: kemPub, XServerPublicKey: xPub,
+					Challenge: v4FixtureChallenge, ServerBundle: bundle,
+				})
+			},
+			verify: func(t *testing.T, buf []byte) {
+				r, err := parseV4ServerReply(buf)
+				if err != nil {
+					t.Fatalf("parseV4ServerReply: %v", err)
+				}
+				if !bytes.Equal(r.XServerPublicKey, xPub) {
+					t.Error("server x25519 public key differs from fill")
+				}
+				if !bytes.Equal(r.ServerBundle, bundle) {
+					t.Error("server bundle differs from fill")
+				}
+				rt, err := encodeV4ServerReply(r)
+				if err != nil {
+					t.Fatalf("round-trip encodeV4ServerReply: %v", err)
+				}
+				if !bytes.Equal(rt, buf) {
+					t.Error("round trip differs from golden")
+				}
+			},
+		},
+		{
+			file: "02-pinned-c2s-3.hex", size: kemCiphertextSize + x25519KeySize + sigPairSize,
+			encode: func() ([]byte, error) {
+				return encodeV4ClientReply(v4ClientReply{
+					KemCiphertext: kemCT, XClientPublicKey: v4Fill(0x40, x25519KeySize), ClientSig: clientSig,
+				}, 0x82)
+			},
+			verify: func(t *testing.T, buf []byte) {
+				r, err := parseV4ClientReply(buf, 0x82)
+				if err != nil {
+					t.Fatalf("parseV4ClientReply: %v", err)
+				}
+				if !bytes.Equal(r.XClientPublicKey, v4Fill(0x40, x25519KeySize)) {
+					t.Error("client x25519 public key differs from fill")
+				}
+				rt, err := encodeV4ClientReply(r, 0x82)
+				if err != nil {
+					t.Fatalf("round-trip encodeV4ClientReply: %v", err)
+				}
+				if !bytes.Equal(rt, buf) {
+					t.Error("round trip differs from golden")
+				}
+			},
+		},
+		{
+			// Flight 3 carries no mode-dependent field, so both mode
+			// fixtures are byte-identical for suite 0x02 as well; the
+			// matching digests in TestV4GoldenFileSet are the witness.
+			file: "02-presented-c2s-3.hex", size: kemCiphertextSize + x25519KeySize + sigPairSize,
+			encode: func() ([]byte, error) {
+				return encodeV4ClientReply(v4ClientReply{
+					KemCiphertext: kemCT, XClientPublicKey: v4Fill(0x40, x25519KeySize), ClientSig: clientSig,
+				}, 0x02)
+			},
+			verify: func(t *testing.T, buf []byte) {
+				r, err := parseV4ClientReply(buf, 0x02)
+				if err != nil {
+					t.Fatalf("parseV4ClientReply: %v", err)
+				}
+				rt, err := encodeV4ClientReply(r, 0x02)
+				if err != nil {
+					t.Fatalf("round-trip encodeV4ClientReply: %v", err)
+				}
+				if !bytes.Equal(rt, buf) {
+					t.Error("round trip differs from golden")
+				}
+			},
+		},
+		{
+			file: "02-pinned-s2c-4.hex", size: sigPairSize, bundle: false,
+			encode: func() ([]byte, error) {
+				return encodeV4ServerFinal(v4ServerFinal{ServerSig: serverSig, ServerBundle: nil}, false)
+			},
+			verify: func(t *testing.T, buf []byte) {
+				f, err := parseV4ServerFinal(buf, false)
+				if err != nil {
+					t.Fatalf("parseV4ServerFinal: %v", err)
+				}
+				if !bytes.Equal(f.ServerSig, serverSig) {
+					t.Error("server signature differs from fill")
+				}
+				rt, err := encodeV4ServerFinal(f, false)
+				if err != nil {
+					t.Fatalf("round-trip encodeV4ServerFinal: %v", err)
+				}
+				if !bytes.Equal(rt, buf) {
+					t.Error("round trip differs from golden")
+				}
+			},
+		},
+		{
+			file: "02-presented-s2c-4.hex", size: sigPairSize + bundleSize, bundle: true,
+			encode: func() ([]byte, error) {
+				return encodeV4ServerFinal(v4ServerFinal{ServerSig: serverSig, ServerBundle: bundle}, true)
+			},
+			verify: func(t *testing.T, buf []byte) {
+				f, err := parseV4ServerFinal(buf, true)
+				if err != nil {
+					t.Fatalf("parseV4ServerFinal: %v", err)
 				}
 				if !bytes.Equal(f.ServerBundle, bundle) {
 					t.Error("server bundle differs from fill")
@@ -401,9 +622,12 @@ func TestV4GoldenFileSet(t *testing.T) {
 
 // TestV4HelloFieldStrictness pins flight-1 parse and encode refusals with
 // the same strictness the v3 path uses: wrong version refused by name,
-// unknown suite refused by name, reserved/chaining/QKD bits refused,
-// ID length outside 1..64 refused, unknown mode refused, trailing bytes
-// refused, truncated buffer refused.
+// suite outside the codec grammar refused by name, reserved/chaining/QKD
+// bits refused, ID length outside 1..64 refused, unknown mode refused,
+// trailing bytes refused, truncated buffer refused. The codec accepts the
+// 0x01 and 0x02 suite grammar here; whether 0x02 is admitted on a live
+// connection is a policy decision tested separately, so acceptance and
+// admission are pinned apart.
 func TestV4HelloFieldStrictness(t *testing.T) {
 	// These tables own the generic named-suite refusal claim. The
 	// fips140-only arm of suite 0x02 is a distinct contract claim,
@@ -428,11 +652,11 @@ func TestV4HelloFieldStrictness(t *testing.T) {
 		{"version 0x02", []byte{0x02, 0x01, 0x09, 'c'}, "version 0x02, want 0x04"},
 		{"version 0x00", []byte{0x00, 0x01, 0x09, 'c'}, "version 0x00, want 0x04"},
 		{"version 0x05", []byte{0x05, 0x01, 0x09, 'c'}, "version 0x05, want 0x04"},
-		{"suite 0x02", valid(0x02), "suite 0x02 not implemented, want 0x01"},
-		{"suite 0x00", valid(0x00), "suite 0x00 not implemented, want 0x01"},
-		{"suite 0x0F", valid(0x0F), "suite 0x0f not implemented, want 0x01"},
+		{"suite 0x03", valid(0x03), "suite 0x03 outside the codec suite set, want 0x01 or 0x02"},
+		{"suite 0x00", valid(0x00), "suite 0x00 outside the codec suite set, want 0x01 or 0x02"},
+		{"suite 0x0F", valid(0x0F), "suite 0x0f outside the codec suite set, want 0x01 or 0x02"},
 		{"reserved bit", valid(0x21), "reserved bit 0x20"},
-		{"chaining demand vs 0x01", valid(0x11), "chaining demand 0x10"},
+		{"chaining demand vs 0x01", valid(0x11), "chaining demand 0x10, suite 0x02 only"},
 		{"QKD demand", valid(0x41), "QKD demand 0x40"},
 		{"ID length 0", []byte{versionV4, 0x01, 0x00, modeStdio}, "client ID length 0, want 1..64"},
 		{"ID length 65", []byte{versionV4, 0x01, 0x41, modeStdio}, "client ID length 65, want 1..64"},
@@ -457,8 +681,8 @@ func TestV4HelloFieldStrictness(t *testing.T) {
 
 	// Encode-side refusals mirror the parse-side bounds.
 	t.Run("encode bad suite flags", func(t *testing.T) {
-		_, err := encodeV4Hello(v4Hello{SuiteFlags: 0x02, ClientID: v4FixtureClientID, Mode: "stdio"})
-		if !errors.Is(err, ErrProtocol) || !strings.Contains(err.Error(), "suite 0x02 not implemented") {
+		_, err := encodeV4Hello(v4Hello{SuiteFlags: 0x03, ClientID: v4FixtureClientID, Mode: "stdio"})
+		if !errors.Is(err, ErrProtocol) || !strings.Contains(err.Error(), "suite 0x03 outside the codec suite set") {
 			t.Errorf("error = %v, want named suite refusal", err)
 		}
 	})
@@ -474,11 +698,42 @@ func TestV4HelloFieldStrictness(t *testing.T) {
 			t.Errorf("error = %v, want ID length refusal", err)
 		}
 	})
+
+	// Grammar acceptance: both declared suite identifiers parse and
+	// round-trip through the encoder with their flags intact. Grammar
+	// acceptance is not admission — the policy validator still refuses
+	// 0x02 on the live path, pinned separately so the two claims cannot
+	// silently merge.
+	for _, c := range []struct {
+		name  string
+		flags byte
+	}{
+		{"parse suite grammar pinned hybrid", 0x82},
+		{"parse suite grammar presented hybrid", 0x02},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			h, err := parseV4Hello(valid(c.flags))
+			if err != nil {
+				t.Fatalf("parseV4Hello(0x%02x): %v", c.flags, err)
+			}
+			if h.SuiteFlags != c.flags {
+				t.Errorf("SuiteFlags = 0x%02x, want 0x%02x", h.SuiteFlags, c.flags)
+			}
+			buf, err := encodeV4Hello(h)
+			if err != nil {
+				t.Fatalf("encodeV4Hello: %v", err)
+			}
+			if !bytes.Equal(buf, valid(c.flags)) {
+				t.Error("round-trip differs from the original buffer")
+			}
+		})
+	}
 }
 
 // TestV4ReplyFieldStrictness pins flights 2-4 parse and encode refusals:
-// wrong field lengths, bundle present/absent contradictions, trailing
-// bytes, truncated buffers.
+// wrong field lengths, bundle present/absent contradictions, x25519 public
+// key present/absent contradictions per suite, trailing bytes, truncated
+// buffers.
 func TestV4ReplyFieldStrictness(t *testing.T) {
 	// These tables own the generic named-suite refusal claim. The
 	// fips140-only arm of suite 0x02 is a distinct contract claim,
@@ -494,6 +749,7 @@ func TestV4ReplyFieldStrictness(t *testing.T) {
 	clientSig := v4Fill(0x50, sigPairSize)
 	serverSig := v4Fill(0x70, sigPairSize)
 	bundle := v4Fill(0x90, bundleSize)
+	xPub := v4Fill(0x20, x25519KeySize)
 
 	t.Run("flight2 truncated kem pubkey", func(t *testing.T) {
 		buf := append([]byte{0x81}, kemPub[:kemPublicKeySize-1]...)
@@ -529,10 +785,10 @@ func TestV4ReplyFieldStrictness(t *testing.T) {
 		}
 	})
 	t.Run("flight2 bad echo suite", func(t *testing.T) {
-		buf := append([]byte{0x02}, kemPub...)
+		buf := append([]byte{0x04}, kemPub...)
 		buf = append(buf, v4FixtureChallenge...)
 		_, err := parseV4ServerReply(buf)
-		if !errors.Is(err, ErrProtocol) || !strings.Contains(err.Error(), "suite 0x02 not implemented") {
+		if !errors.Is(err, ErrProtocol) || !strings.Contains(err.Error(), "suite 0x04 outside the codec suite set, want 0x01 or 0x02") {
 			t.Errorf("error = %v, want named suite refusal", err)
 		}
 	})
@@ -562,26 +818,74 @@ func TestV4ReplyFieldStrictness(t *testing.T) {
 			t.Errorf("error = %v, want ErrKey length refusal", err)
 		}
 	})
+	t.Run("flight2 encode x25519 contradictions", func(t *testing.T) {
+		// Suite 0x02 demands the x25519 public key, suite 0x01 refuses one,
+		// and any other width is a key error. The presence rule mirrors the
+		// bundle rule above and keeps both directions pinned.
+		_, err := encodeV4ServerReply(v4ServerReply{SuiteFlagsEcho: 0x82, KemPublicKey: kemPub, Challenge: v4FixtureChallenge})
+		if !errors.Is(err, ErrProtocol) || !strings.Contains(err.Error(), "demands the server x25519 public key") {
+			t.Errorf("error = %v, want x25519 presence refusal", err)
+		}
+		_, err = encodeV4ServerReply(v4ServerReply{SuiteFlagsEcho: 0x81, KemPublicKey: kemPub, XServerPublicKey: xPub, Challenge: v4FixtureChallenge})
+		if !errors.Is(err, ErrProtocol) || !strings.Contains(err.Error(), "refuses the server x25519 public key") {
+			t.Errorf("error = %v, want x25519 absence refusal", err)
+		}
+		_, err = encodeV4ServerReply(v4ServerReply{SuiteFlagsEcho: 0x82, KemPublicKey: kemPub, XServerPublicKey: xPub[:31], Challenge: v4FixtureChallenge})
+		if !errors.Is(err, ErrKey) || !strings.Contains(err.Error(), "server x25519 public key must be 32 bytes") {
+			t.Errorf("error = %v, want ErrKey length refusal", err)
+		}
+	})
+	t.Run("flight3 encode x25519 contradictions", func(t *testing.T) {
+		_, err := encodeV4ClientReply(v4ClientReply{KemCiphertext: kemCT, ClientSig: clientSig}, 0x02)
+		if !errors.Is(err, ErrProtocol) || !strings.Contains(err.Error(), "demands the client x25519 public key") {
+			t.Errorf("error = %v, want x25519 presence refusal", err)
+		}
+		_, err = encodeV4ClientReply(v4ClientReply{KemCiphertext: kemCT, XClientPublicKey: xPub, ClientSig: clientSig}, 0x01)
+		if !errors.Is(err, ErrProtocol) || !strings.Contains(err.Error(), "refuses the client x25519 public key") {
+			t.Errorf("error = %v, want x25519 absence refusal", err)
+		}
+		_, err = encodeV4ClientReply(v4ClientReply{KemCiphertext: kemCT, XClientPublicKey: xPub[:31], ClientSig: clientSig}, 0x02)
+		if !errors.Is(err, ErrKey) || !strings.Contains(err.Error(), "client x25519 public key must be 32 bytes") {
+			t.Errorf("error = %v, want ErrKey length refusal", err)
+		}
+	})
+	t.Run("flight2 hybrid truncated x25519 field", func(t *testing.T) {
+		// The grammars are length-exact, so the named field is wherever the
+		// bytes run out: stop the buffer inside the x25519 field.
+		buf := append([]byte{0x82}, kemPub...)
+		buf = append(buf, xPub[:x25519KeySize-1]...)
+		_, err := parseV4ServerReply(buf)
+		if !errors.Is(err, ErrProtocol) || !strings.Contains(err.Error(), "server x25519 public key wants 32 bytes at offset 1569, only 31 remain") {
+			t.Errorf("error = %v, want named x25519 truncation refusal", err)
+		}
+	})
+	t.Run("flight3 hybrid truncated x25519 field", func(t *testing.T) {
+		buf := append(append([]byte(nil), kemCT...), xPub[:x25519KeySize-1]...)
+		_, err := parseV4ClientReply(buf, 0x02)
+		if !errors.Is(err, ErrProtocol) || !strings.Contains(err.Error(), "client x25519 public key wants 32 bytes at offset 1568, only 31 remain") {
+			t.Errorf("error = %v, want named x25519 truncation refusal", err)
+		}
+	})
 	t.Run("flight3 truncated fields", func(t *testing.T) {
-		_, err := parseV4ClientReply(kemCT[:kemCiphertextSize-1])
+		_, err := parseV4ClientReply(kemCT[:kemCiphertextSize-1], 0x01)
 		if !errors.Is(err, ErrProtocol) || !strings.Contains(err.Error(), "truncated") {
 			t.Errorf("error = %v, want truncation refusal", err)
 		}
-		_, err = parseV4ClientReply(append(kemCT, clientSig[:sigPairSize-1]...))
+		_, err = parseV4ClientReply(append(kemCT, clientSig[:sigPairSize-1]...), 0x01)
 		if !errors.Is(err, ErrProtocol) || !strings.Contains(err.Error(), "truncated") {
 			t.Errorf("error = %v, want truncation refusal", err)
 		}
-		_, err = parseV4ClientReply(append(append(kemCT, clientSig...), 0xAA))
+		_, err = parseV4ClientReply(append(append(kemCT, clientSig...), 0xAA), 0x01)
 		if !errors.Is(err, ErrProtocol) || !strings.Contains(err.Error(), "trailing bytes") {
 			t.Errorf("error = %v, want trailing refusal", err)
 		}
 	})
 	t.Run("flight3 encode wrong widths", func(t *testing.T) {
-		_, err := encodeV4ClientReply(v4ClientReply{KemCiphertext: kemCT[:1567], ClientSig: clientSig})
+		_, err := encodeV4ClientReply(v4ClientReply{KemCiphertext: kemCT[:1567], ClientSig: clientSig}, 0x01)
 		if !errors.Is(err, ErrKey) || !strings.Contains(err.Error(), "must be 1568 bytes") {
 			t.Errorf("error = %v, want ErrKey length refusal", err)
 		}
-		_, err = encodeV4ClientReply(v4ClientReply{KemCiphertext: kemCT, ClientSig: clientSig[:4690]})
+		_, err = encodeV4ClientReply(v4ClientReply{KemCiphertext: kemCT, ClientSig: clientSig[:4690]}, 0x01)
 		if !errors.Is(err, ErrKey) || !strings.Contains(err.Error(), "must be 4691 bytes") {
 			t.Errorf("error = %v, want ErrKey length refusal", err)
 		}
@@ -674,9 +978,10 @@ func mustV4Encode(t *testing.T, encode func() ([]byte, error)) []byte {
 
 // TestV4HandshakeByteTotals pins the contract §6 acceptance budget: the
 // encoded suite-0x01 session equals the contract literals (asserted as
-// constants in this test source) plus n. The suite-0x02 literals are
-// pinned with the +64 = 2×X arithmetic cross-check; suite 0x02 itself is
-// a later phase, so the codec refuses it by name.
+// constants in this test source) plus n. The suite-0x02 literals are now
+// produced by the real codec — the grammar accepts 0x02 and the encoded
+// session lands exactly on the contract §6 totals — while admission of
+// 0x02 on a live connection stays a separate policy refusal.
 func TestV4HandshakeByteTotals(t *testing.T) {
 	// These tables own the generic named-suite refusal claim. The
 	// fips140-only arm of suite 0x02 is a distinct contract claim,
@@ -692,24 +997,27 @@ func TestV4HandshakeByteTotals(t *testing.T) {
 	clientSig := v4Fill(0x50, sigPairSize)
 	serverSig := v4Fill(0x70, sigPairSize)
 	bundle := v4Fill(0x90, bundleSize)
+	xPub := v4Fill(0x20, x25519KeySize)
 
-	sessionTotal := func(t *testing.T, presented bool) int {
+	// sessionTotal encodes a complete four-flight session for the given
+	// suite flags and returns the exact byte total. Hybrid flags carry the
+	// x25519 public keys per contract §3; the mode is derived from bit 7.
+	sessionTotal := func(t *testing.T, flags byte) int {
 		t.Helper()
-		flags := byte(0x81)
-		if presented {
-			flags = 0x01
-		}
+		presented := flags&0x80 == 0
 		f1 := mustV4Encode(t, func() ([]byte, error) {
 			return encodeV4Hello(v4Hello{SuiteFlags: flags, ClientID: v4FixtureClientID, Mode: "stdio"})
 		})
 		f2 := mustV4Encode(t, func() ([]byte, error) {
 			return encodeV4ServerReply(v4ServerReply{
-				SuiteFlagsEcho: flags, KemPublicKey: kemPub, Challenge: v4FixtureChallenge,
-				ServerBundle: v4MaybeBundle(presented, bundle),
+				SuiteFlagsEcho: flags, KemPublicKey: kemPub, XServerPublicKey: v4MaybeX(flags, xPub),
+				Challenge: v4FixtureChallenge, ServerBundle: v4MaybeBundle(presented, bundle),
 			})
 		})
 		f3 := mustV4Encode(t, func() ([]byte, error) {
-			return encodeV4ClientReply(v4ClientReply{KemCiphertext: kemCT, ClientSig: clientSig})
+			return encodeV4ClientReply(v4ClientReply{
+				KemCiphertext: kemCT, XClientPublicKey: v4MaybeX(flags, xPub), ClientSig: clientSig,
+			}, flags)
 		})
 		f4 := mustV4Encode(t, func() ([]byte, error) {
 			return encodeV4ServerFinal(v4ServerFinal{ServerSig: serverSig, ServerBundle: v4MaybeBundle(presented, bundle)}, presented)
@@ -718,24 +1026,59 @@ func TestV4HandshakeByteTotals(t *testing.T) {
 	}
 
 	t.Run("suite 0x01 pinned equals contract literal", func(t *testing.T) {
-		got := sessionTotal(t, false)
+		got := sessionTotal(t, 0x81)
 		want := v4Suite01PinnedTotal + v4FixtureIDLen
 		if got != want {
 			t.Errorf("pinned session = %d bytes, want %d (%d + n=%d, contract §6)", got, want, v4Suite01PinnedTotal, v4FixtureIDLen)
 		}
 	})
 	t.Run("suite 0x01 presented equals contract literal", func(t *testing.T) {
-		got := sessionTotal(t, true)
+		got := sessionTotal(t, 0x01)
 		want := v4Suite01PresentedTotal + v4FixtureIDLen
 		if got != want {
 			t.Errorf("presented session = %d bytes, want %d (%d + n=%d, contract §6)", got, want, v4Suite01PresentedTotal, v4FixtureIDLen)
 		}
 	})
-	t.Run("suite 0x02 literals pinned with +64 arithmetic", func(t *testing.T) {
-		// Contract §6 pins suite 0x02 (hybrid) totals. The codec
-		// does not encode 0x02 yet, so these literals are asserted as
-		// contract constants against the 0x01 totals: 0x02 = 0x01 + 64,
-		// where 64 = 2×X (X = 32 xPub field in flights 2 and 3).
+	t.Run("suite 0x02 pinned equals contract literal", func(t *testing.T) {
+		got := sessionTotal(t, 0x82)
+		want := v4Suite02PinnedTotal + v4FixtureIDLen
+		if got != want {
+			t.Errorf("hybrid pinned session = %d bytes, want %d (%d + n=%d, contract §6)", got, want, v4Suite02PinnedTotal, v4FixtureIDLen)
+		}
+	})
+	t.Run("suite 0x02 presented equals contract literal", func(t *testing.T) {
+		got := sessionTotal(t, 0x02)
+		want := v4Suite02PresentedTotal + v4FixtureIDLen
+		if got != want {
+			t.Errorf("hybrid presented session = %d bytes, want %d (%d + n=%d, contract §6)", got, want, v4Suite02PresentedTotal, v4FixtureIDLen)
+		}
+	})
+	t.Run("per-flight hybrid delta is exactly X", func(t *testing.T) {
+		// The only bytes suite 0x02 adds are one X-wide x25519 public key
+		// in flight 2 and one in flight 3 (contract §3), so each flight
+		// must grow by exactly X = 32 over its 0x01 twin.
+		f2Pinned := mustV4Encode(t, func() ([]byte, error) {
+			return encodeV4ServerReply(v4ServerReply{SuiteFlagsEcho: 0x81, KemPublicKey: kemPub, Challenge: v4FixtureChallenge})
+		})
+		f2Hybrid := mustV4Encode(t, func() ([]byte, error) {
+			return encodeV4ServerReply(v4ServerReply{SuiteFlagsEcho: 0x82, KemPublicKey: kemPub, XServerPublicKey: xPub, Challenge: v4FixtureChallenge})
+		})
+		if len(f2Hybrid)-len(f2Pinned) != x25519KeySize {
+			t.Errorf("flight 2 delta = %d, want %d", len(f2Hybrid)-len(f2Pinned), x25519KeySize)
+		}
+		f3Pinned := mustV4Encode(t, func() ([]byte, error) {
+			return encodeV4ClientReply(v4ClientReply{KemCiphertext: kemCT, ClientSig: clientSig}, 0x01)
+		})
+		f3Hybrid := mustV4Encode(t, func() ([]byte, error) {
+			return encodeV4ClientReply(v4ClientReply{KemCiphertext: kemCT, XClientPublicKey: xPub, ClientSig: clientSig}, 0x02)
+		})
+		if len(f3Hybrid)-len(f3Pinned) != x25519KeySize {
+			t.Errorf("flight 3 delta = %d, want %d", len(f3Hybrid)-len(f3Pinned), x25519KeySize)
+		}
+	})
+	t.Run("suite 0x02 literals equal 0x01 plus 2X", func(t *testing.T) {
+		// Contract §6 arithmetic cross-check: 0x02 = 0x01 + 64, where
+		// 64 = 2×X (X = 32 x25519 public key fields in flights 2 and 3).
 		if v4Suite02PinnedTotal != v4Suite01PinnedTotal+v4Suite02Delta {
 			t.Errorf("suite 0x02 pinned literal %d != suite 0x01 pinned %d + %d", v4Suite02PinnedTotal, v4Suite01PinnedTotal, v4Suite02Delta)
 		}
@@ -743,13 +1086,23 @@ func TestV4HandshakeByteTotals(t *testing.T) {
 			t.Errorf("suite 0x02 presented literal %d != suite 0x01 presented %d + %d", v4Suite02PresentedTotal, v4Suite01PresentedTotal, v4Suite02Delta)
 		}
 	})
-	t.Run("suite 0x02 refused by name", func(t *testing.T) {
-		buf := []byte{versionV4, 0x02, byte(v4FixtureIDLen)}
+	t.Run("codec accepts 0x02 grammar while policy still refuses it", func(t *testing.T) {
+		// The grammar/policy split is the contract §1 posture until suite
+		// selection lands: the codec parses the hybrid hello, the policy
+		// validator refuses admission naming the suite, and no live path
+		// silently negotiates down.
+		buf := []byte{versionV4, 0x82, byte(v4FixtureIDLen)}
 		buf = append(buf, v4FixtureClientID...)
 		buf = append(buf, modeStdio)
-		_, err := parseV4Hello(buf)
-		if !errors.Is(err, ErrProtocol) || !strings.Contains(err.Error(), "suite 0x02 not implemented") {
-			t.Errorf("error = %v, want named suite refusal", err)
+		if _, err := parseV4Hello(buf); err != nil {
+			t.Fatalf("parseV4Hello(hybrid hello) = %v, want grammar acceptance", err)
+		}
+		if err := validateV4SuiteFlagsCodec(0x02); err != nil {
+			t.Errorf("validateV4SuiteFlagsCodec(0x02) = %v, want nil", err)
+		}
+		err := validateV4SuiteFlags(0x02)
+		if !errors.Is(err, ErrProtocol) || !strings.Contains(err.Error(), "suite 0x02 not implemented, want 0x01") {
+			t.Errorf("validateV4SuiteFlags(0x02) = %v, want named policy refusal", err)
 		}
 	})
 }
@@ -757,6 +1110,16 @@ func TestV4HandshakeByteTotals(t *testing.T) {
 func v4MaybeBundle(presented bool, bundle []byte) []byte {
 	if presented {
 		return bundle
+	}
+	return nil
+}
+
+// v4MaybeX returns the x25519 public key for hybrid suite flags and nil for
+// suite 0x01, mirroring contract §3's width rule at every call site so no
+// caller hand-rolls the per-suite decision.
+func v4MaybeX(flags byte, pub []byte) []byte {
+	if suiteXWidth(flags) > 0 {
+		return pub
 	}
 	return nil
 }
@@ -793,6 +1156,40 @@ func TestV4FlightPathRefusesUnknownSuiteByName(t *testing.T) {
 	}
 }
 
+// TestV4PolicyRefusesSuite02IndependentlyOfCodec pins the admission policy
+// apart from the codec grammar: even though the codec parses suite 0x02,
+// the policy validator refuses it on the live path in both modes — the
+// generic named refusal outside fips140-only mode and the named fips140
+// refusal inside it — and the codec validator itself never consults the
+// mode. This is the posture until suite selection lands; no negotiation
+// path exists to downgrade a refused 0x02 demand.
+func TestV4PolicyRefusesSuite02IndependentlyOfCodec(t *testing.T) {
+	saved := fipsOnlyMode
+	t.Cleanup(func() { fipsOnlyMode = saved })
+
+	fipsOnlyMode = func() bool { return false }
+	err := validateV4SuiteFlags(0x02)
+	if !errors.Is(err, ErrProtocol) || !strings.Contains(err.Error(), "suite 0x02 not implemented, want 0x01") {
+		t.Errorf("validateV4SuiteFlags(0x02) outside fips140-only mode = %v, want named refusal", err)
+	}
+	if err := validateV4SuiteFlagsCodec(0x02); err != nil {
+		t.Errorf("validateV4SuiteFlagsCodec(0x02) = %v, want grammar acceptance regardless of mode", err)
+	}
+
+	fipsOnlyMode = func() bool { return true }
+	err = validateV4SuiteFlags(0x02)
+	var suiteErr *ErrSuiteFIPS
+	if !errors.As(err, &suiteErr) || !strings.Contains(err.Error(), "suite 0x02 unavailable in fips140-only mode") {
+		t.Errorf("validateV4SuiteFlags(0x02) in fips140-only mode = %v, want named fips140 refusal", err)
+	}
+	// The codec validator is mode-blind by construction: the same call
+	// that passed with fipsOnlyMode false must pass here too, so the
+	// FIPS-mode test binary exercises identical codec behavior.
+	if err := validateV4SuiteFlagsCodec(0x02); err != nil {
+		t.Errorf("validateV4SuiteFlagsCodec(0x02) in fips140-only mode = %v, want nil", err)
+	}
+}
+
 // TestWireV4FieldErrorNames pins that every truncation point in the v4 codec
 // names the field it was reading and how many bytes it wanted versus how many
 // remained: a short flight must be diagnosable from the error text alone, at
@@ -803,10 +1200,12 @@ func TestWireV4FieldErrorNames(t *testing.T) {
 	clientSig := v4Fill(0x50, sigPairSize)
 	serverSig := v4Fill(0x70, sigPairSize)
 	bundle := v4Fill(0x90, bundleSize)
+	xPub := v4Fill(0x20, x25519KeySize)
 
 	hello := func(buf []byte) error { _, err := parseV4Hello(buf); return err }
 	reply := func(buf []byte) error { _, err := parseV4ServerReply(buf); return err }
-	clientReply := func(buf []byte) error { _, err := parseV4ClientReply(buf); return err }
+	clientReply := func(buf []byte) error { _, err := parseV4ClientReply(buf, 0x01); return err }
+	clientReply02 := func(buf []byte) error { _, err := parseV4ClientReply(buf, 0x02); return err }
 	serverFinal := func(buf []byte, present bool) error { _, err := parseV4ServerFinal(buf, present); return err }
 
 	cases := []struct {
@@ -823,8 +1222,13 @@ func TestWireV4FieldErrorNames(t *testing.T) {
 		{"flight2 server public key", reply(append([]byte{0x81}, kemPub[:kemPublicKeySize-1]...)), "server public key wants 1568 bytes at offset 1, only 1567 remain"},
 		{"flight2 challenge", reply(append(append([]byte{0x81}, kemPub...), v4FixtureChallenge[:challengeSize-1]...)), "challenge wants 32 bytes at offset 1569, only 31 remain"},
 		{"flight2 server bundle", reply(append(append(append([]byte{0x01}, kemPub...), v4FixtureChallenge...), bundle[:bundleSize-1]...)), "server bundle wants 2624 bytes at offset 1601, only 2623 remain"},
+		{"flight2 hybrid server x25519 public key", reply(append(append([]byte{0x82}, kemPub...), xPub[:x25519KeySize-1]...)), "server x25519 public key wants 32 bytes at offset 1569, only 31 remain"},
+		{"flight2 hybrid challenge", reply(append(append(append([]byte{0x82}, kemPub...), xPub...), v4FixtureChallenge[:challengeSize-1]...)), "challenge wants 32 bytes at offset 1601, only 31 remain"},
+		{"flight2 hybrid server bundle", reply(append(append(append(append([]byte{0x02}, kemPub...), xPub...), v4FixtureChallenge...), bundle[:bundleSize-1]...)), "server bundle wants 2624 bytes at offset 1633, only 2623 remain"},
 		{"flight3 ML-KEM ciphertext", clientReply(kemCT[:kemCiphertextSize-1]), "ML-KEM ciphertext wants 1568 bytes at offset 0, only 1567 remain"},
 		{"flight3 client signature pair", clientReply(append(append([]byte(nil), kemCT...), clientSig[:sigPairSize-1]...)), "client signature pair wants 4691 bytes at offset 1568, only 4690 remain"},
+		{"flight3 hybrid client x25519 public key", clientReply02(append(append([]byte(nil), kemCT...), xPub[:x25519KeySize-1]...)), "client x25519 public key wants 32 bytes at offset 1568, only 31 remain"},
+		{"flight3 hybrid client signature pair", clientReply02(append(append(append([]byte(nil), kemCT...), xPub...), clientSig[:sigPairSize-1]...)), "client signature pair wants 4691 bytes at offset 1600, only 4690 remain"},
 		{"flight4 server signature pair", serverFinal(serverSig[:sigPairSize-1], true), "server signature pair wants 4691 bytes at offset 0, only 4690 remain"},
 		{"flight4 server bundle", serverFinal(append(append([]byte(nil), serverSig...), bundle[:bundleSize-1]...), true), "server bundle wants 2624 bytes at offset 4691, only 2623 remain"},
 	}

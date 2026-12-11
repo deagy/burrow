@@ -77,10 +77,27 @@ const (
 	rekeySubReply   byte = 1
 	rekeySubConfirm byte = 2
 
+	// The key agreement registry (contract §1) as the data plane sees
+	// it. The tunnel mirrors these identifiers the way it mirrors the
+	// ML-KEM widths above: the suite byte belongs to the authentication
+	// plane, the payload widths to the wire.
+	rekeySuiteIDMask   byte = 0x0F
+	rekeySuiteIDMLKEM  byte = 0x01
+	rekeySuiteIDHybrid byte = 0x02
+
+	// x25519KeySize is the width of the X25519 contribution suite 0x02
+	// adds to the rekey initiate and reply payloads (contract §2, §5).
+	// Suite 0x01 carries none of it.
+	x25519KeySize = 32
+
 	// Sealed plaintext sizes, pinned by TestRekeyMessageSizes:
 	// INIT    subtype | epoch uint32 | kemPub 1568 | nonceI 32
 	// REPLY   subtype | epoch uint32 | kemCT 1568 | nonceR 32 | proofR 32
 	// CONFIRM subtype | newEpoch uint32 | proofI 32
+	// These are the suite 0x01 widths; suite 0x02 inserts one 32-byte
+	// X25519 value into INIT and REPLY (contract §5). One build rekeys
+	// sessions of both suites at once, so live code takes widths from
+	// rekeyInitPayloadSize / rekeyReplyPayloadSize, never from these.
 	rekeyMsgInitSize    = 1 + 4 + kem1024KeySize + rekeyNonceSize
 	rekeyMsgReplySize   = 1 + 4 + kem1024CiphertextSize + rekeyNonceSize + rekeyProofSize
 	rekeyMsgConfirmSize = 1 + 4 + rekeyProofSize
@@ -98,6 +115,32 @@ const (
 	rekeyRoleInitiator byte = 0x00
 	rekeyRoleResponder byte = 0x01
 )
+
+// rekeySuiteXWidth returns the width of the X25519 field a suite's rekey
+// initiate and reply payloads carry (contract §5): suite 0x02 carries one
+// 32-byte value in each, suite 0x01 carries neither. An unrecognised suite
+// carries nothing here because the authentication plane refuses it before a
+// session — and so a rekey — can exist; that refusal is the check.
+func rekeySuiteXWidth(suiteFlags byte) int {
+	if suiteFlags&rekeySuiteIDMask == rekeySuiteIDHybrid {
+		return x25519KeySize
+	}
+	return 0
+}
+
+// rekeyInitPayloadSize returns the width of the rekey initiate payload for a
+// suite: subtype | epoch | kemPub [ | xPub_I ] | nonceI (contract §5). The
+// suite 0x01 width is rekeyMsgInitSize exactly.
+func rekeyInitPayloadSize(suiteFlags byte) int {
+	return rekeyMsgInitSize + rekeySuiteXWidth(suiteFlags)
+}
+
+// rekeyReplyPayloadSize returns the width of the rekey reply payload for a
+// suite: subtype | epoch | kemCT [ | xPub_R ] | nonceR | proofR (contract
+// §5). The suite 0x01 width is rekeyMsgReplySize exactly.
+func rekeyReplyPayloadSize(suiteFlags byte) int {
+	return rekeyMsgReplySize + rekeySuiteXWidth(suiteFlags)
+}
 
 // Rekey state machine states. Only one exchange is in flight per Conn; either
 // side may initiate (the responder expresses need with a 0x03 ask and the CLI

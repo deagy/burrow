@@ -2,10 +2,14 @@
 //
 // This file implements the byte layouts of the v4 handshake as defined in
 // PRDs/pq-wire-contract-2026-12-09.md (§1 suites, §2 key material sizes,
-// §3 flight layouts) for suite 0x01 only. Suite 0x02 (hybrid) and the QKD
-// demand bit belong to later phases and are refused by name; in a
-// fips140-only build the suite 0x02 refusal additionally names the mode
-// (contract §1), decided from crypto/fips140.Enforced once per decision.
+// §3 flight layouts). The codec understands the flight grammar of suites
+// 0x01 and 0x02 — the per-suite X width in §3 drives every field offset,
+// so no call site hard-codes a suite's sizes — while the admission policy
+// (validateV4SuiteFlags) still runs sessions on 0x01 only: until suite
+// selection lands, a live hello asking for 0x02 is refused by name, and in
+// a fips140-only build that refusal additionally names the mode (contract
+// §1), decided from crypto/fips140.Enforced once per decision. The QKD
+// demand bit belongs to a later phase and is refused by name everywhere.
 //
 // The codec is the live flight path's parser and encoder (auth_v4.go), and
 // the same material the golden-pinned KATs digest.
@@ -30,14 +34,17 @@ const (
 	// suiteIDMask covers the suite id in bits 0-3 of the suite_flags byte.
 	suiteIDMask = 0x0F
 
-	// suiteIDMLKEM1024 is the only suite v4 admits in this phase:
+	// suiteIDMLKEM1024 is the suite the live session path runs:
 	// ML-KEM-1024 + ML-DSA-87 & Ed25519 (contract §1).
 	suiteIDMLKEM1024 = 0x01
 
-	// suiteIDHybrid is suite 0x02, ML-KEM + X25519 (contract §1). It is not
-	// implemented, and a fips140-only build cannot operate it at all (the
-	// X25519 half is not an approved algorithm), so its refusal names the
-	// mode there.
+	// suiteIDHybrid is suite 0x02, ML-KEM-1024 hedged with X25519
+	// (contract §1): the hedge guards against a classical break of ML-KEM,
+	// not against a quantum break of the classical half. The codec decodes
+	// its flight grammar (X = 32); admission still refuses it by name until
+	// suite selection lands, and a fips140-only build cannot operate it at
+	// all (the X25519 half is not an approved algorithm), so its refusal
+	// names the mode there.
 	suiteIDHybrid = 0x02
 
 	// suiteFlag bits (contract §1):
@@ -45,8 +52,8 @@ const (
 	//     server's identity bundle in step 2; the server echo may clear it
 	//     when it refuses omission, and a clear bit means the bundle was
 	//     presented (or the client holds no pin).
-	//   bit4 0x10 rekey chaining demand — suite 0x02 only, refused by name
-	//     against suite 0x01 because hybrid suites arrive in a later phase.
+	//   bit4 0x10 rekey chaining demand — legal only with suite 0x02 (the
+	//     codec's grammar); refused by name on suite 0x01.
 	//   bit6 0x40 QKD demand — refused by name, not yet implemented.
 	//   bit5 0x20 reserved, MUST be zero; a hello carrying it is refused.
 	suiteFlagPresentationRequest = 0x80
@@ -61,6 +68,10 @@ const (
 	// sigPairSize S: signature pair = ML-DSA-87 signature[4627] ||
 	// Ed25519 signature[64] (contract §2).
 	sigPairSize = 4691
+
+	// x25519KeySize X: one x25519 public value, carried by suite 0x02's
+	// flights 2 and 3 and by neither flight of suite 0x01 (contract §2/§3).
+	x25519KeySize = 32
 )
 
 // fipsOnlyMode reports whether this build runs under GOFIPS140 enforcement
@@ -122,6 +133,60 @@ func validateV4SuiteFlags(flags byte) error {
 	return nil
 }
 
+// validateV4SuiteFlagsCodec is the codec's structural check on a
+// suite_flags byte: it decides which flights the codec can parse, not which
+// sessions this process runs. It accepts the two suite ids whose layouts it
+// understands — 0x01 (X = 0) and 0x02 (X = 32) — and refuses everything
+// else by name: unknown suite ids, the reserved bit, the chaining bit on
+// suite 0x01 (chaining is a suite 0x02 property), and the QKD bit. It never
+// consults the FIPS mode: whether suite 0x02 may RUN is the admission
+// policy's decision, and a mode-dependent parser would make codec bytes
+// mode-dependent.
+func validateV4SuiteFlagsCodec(flags byte) error {
+	switch suite := flags & suiteIDMask; suite {
+	case suiteIDMLKEM1024, suiteIDHybrid:
+	default:
+		return fmt.Errorf("%w: suite 0x%02x outside the codec suite set, want 0x%02x or 0x%02x", ErrProtocol, suite, suiteIDMLKEM1024, suiteIDHybrid)
+	}
+	if flags&suiteFlagReservedMask != 0 {
+		return fmt.Errorf("%w: suite flags 0x%02x carry reserved bit 0x%02x, must be zero", ErrProtocol, flags, suiteFlagReservedMask)
+	}
+	if flags&suiteFlagChainingRequest != 0 && flags&suiteIDMask == suiteIDMLKEM1024 {
+		return fmt.Errorf("%w: suite flags 0x%02x carry chaining demand 0x%02x, suite 0x%02x only", ErrProtocol, flags, suiteFlagChainingRequest, suiteIDHybrid)
+	}
+	if flags&suiteFlagQKDRequest != 0 {
+		return fmt.Errorf("%w: suite flags 0x%02x carry QKD demand 0x%02x, not implemented", ErrProtocol, flags, suiteFlagQKDRequest)
+	}
+	return nil
+}
+
+// suiteXWidth returns the width of one suite x25519 field: 32 bytes for
+// suite 0x02, zero for suite 0x01 (contract §2, §3). It is the single
+// source for that width — no call site prices an x25519 field itself.
+func suiteXWidth(flags byte) int {
+	if flags&suiteIDMask == suiteIDHybrid {
+		return x25519KeySize
+	}
+	return 0
+}
+
+// v4Flight2Width is the flight-2 width for a suite and bundle presence:
+// suite_flags_echo[1] || kemPub[1568] || xPub_server[X] || challenge[32] ||
+// serverBundle[K]† (contract §3).
+func v4Flight2Width(flags byte, bundlePresent bool) int {
+	n := 1 + kemPublicKeySize + suiteXWidth(flags) + challengeSize
+	if bundlePresent {
+		n += bundleSize
+	}
+	return n
+}
+
+// v4Flight3Width is the flight-3 width for a suite: kemCT[1568] ||
+// xPub_client[X] || clientSig[4691] (contract §3).
+func v4Flight3Width(flags byte) int {
+	return kemCiphertextSize + suiteXWidth(flags) + sigPairSize
+}
+
 // v4Hello is the decoded flight 1 (client → server): version byte is
 // consumed by the parser, not kept here.
 type v4Hello struct {
@@ -133,20 +198,26 @@ type v4Hello struct {
 // v4ServerReply is the decoded flight 2 (server → client). ServerBundle is
 // nil when the bundle was omitted (pinned mode); non-nil when presented.
 // The presence rule is bidirectional: present exactly when the echo's
-// bit7 is clear (contract §3 flight 2, †).
+// bit7 is clear (contract §3 flight 2, †). XServerPublicKey is nil for
+// suite 0x01 and exactly 32 bytes for suite 0x02, positioned between the
+// KEM public key and the challenge (contract §3).
 type v4ServerReply struct {
-	SuiteFlagsEcho byte
-	KemPublicKey   []byte
-	Challenge      []byte
-	ServerBundle   []byte // nil = omitted
+	SuiteFlagsEcho   byte
+	KemPublicKey     []byte
+	XServerPublicKey []byte // nil for suite 0x01 (X = 0)
+	Challenge        []byte
+	ServerBundle     []byte // nil = omitted
 }
 
 // v4ClientReply is the decoded flight 3 (client → server). For suite 0x01
 // the layout is kemCT[1568] || clientSig[4691] — no xPub_client field
-// (X = 0).
+// (X = 0); for suite 0x02 it is kemCT[1568] || xPub_client[32] ||
+// clientSig[4691] (contract §3). Flight 3 carries no suite byte, so the
+// caller supplies the suite flags to the codec.
 type v4ClientReply struct {
-	KemCiphertext []byte
-	ClientSig     []byte
+	KemCiphertext    []byte
+	XClientPublicKey []byte // nil for suite 0x01 (X = 0)
+	ClientSig        []byte
 }
 
 // v4ServerFinal is the decoded flight 4 (server → client). The bundle's
@@ -209,7 +280,7 @@ func parseV4Hello(buf []byte) (v4Hello, error) {
 	if err != nil {
 		return h, err
 	}
-	if err := validateV4SuiteFlags(flags); err != nil {
+	if err := validateV4SuiteFlagsCodec(flags); err != nil {
 		return h, err
 	}
 	h.SuiteFlags = flags
@@ -241,9 +312,10 @@ func parseV4Hello(buf []byte) (v4Hello, error) {
 }
 
 // parseV4ServerReply decodes a flight-2 buffer: suite_flags_echo[1] ||
-// kemPub[1568] || challenge[32] || serverBundle[K]† (contract §3, suite
-// 0x01, X = 0). The bundle is present exactly when the echo's bit7 is
-// clear; a buffer that disagrees with the echo bit is refused.
+// kemPub[1568] || xPub_server[X] || challenge[32] || serverBundle[K]†
+// (contract §3; X = 0 for suite 0x01, X = 32 for suite 0x02). The bundle is
+// present exactly when the echo's bit7 is clear; a buffer that disagrees
+// with the echo bit is refused.
 func parseV4ServerReply(buf []byte) (v4ServerReply, error) {
 	var r v4ServerReply
 	c := &v4Cursor{buf: buf}
@@ -251,7 +323,7 @@ func parseV4ServerReply(buf []byte) (v4ServerReply, error) {
 	if err != nil {
 		return r, err
 	}
-	if err := validateV4SuiteFlags(echo); err != nil {
+	if err := validateV4SuiteFlagsCodec(echo); err != nil {
 		return r, err
 	}
 	r.SuiteFlagsEcho = echo
@@ -261,6 +333,13 @@ func parseV4ServerReply(buf []byte) (v4ServerReply, error) {
 		return r, err
 	}
 	r.KemPublicKey = kemPub
+	if xw := suiteXWidth(echo); xw > 0 {
+		xPub, err := c.readFixed("server x25519 public key", xw)
+		if err != nil {
+			return r, err
+		}
+		r.XServerPublicKey = xPub
+	}
 	challenge, err := c.readFixed("challenge", challengeSize)
 	if err != nil {
 		return r, err
@@ -279,16 +358,29 @@ func parseV4ServerReply(buf []byte) (v4ServerReply, error) {
 	return r, nil
 }
 
-// parseV4ClientReply decodes a flight-3 buffer: kemCT[1568] || clientSig
-// [4691] (contract §3, suite 0x01, X = 0).
-func parseV4ClientReply(buf []byte) (v4ClientReply, error) {
+// parseV4ClientReply decodes a flight-3 buffer: kemCT[1568] ||
+// xPub_client[X] || clientSig[4691] (contract §3; X = 0 for suite 0x01,
+// X = 32 for suite 0x02). Flight 3 carries no suite byte — the caller
+// supplies the negotiated suite flags, as it supplies flight 4's bundle
+// presence for the same reason: the layout was fixed at step 2.
+func parseV4ClientReply(buf []byte, suiteFlags byte) (v4ClientReply, error) {
 	var r v4ClientReply
+	if err := validateV4SuiteFlagsCodec(suiteFlags); err != nil {
+		return r, err
+	}
 	c := &v4Cursor{buf: buf}
 	ct, err := c.readFixed("ML-KEM ciphertext", kemCiphertextSize)
 	if err != nil {
 		return r, err
 	}
 	r.KemCiphertext = ct
+	if xw := suiteXWidth(suiteFlags); xw > 0 {
+		xPub, err := c.readFixed("client x25519 public key", xw)
+		if err != nil {
+			return r, err
+		}
+		r.XClientPublicKey = xPub
+	}
 	sig, err := c.readFixed("client signature pair", sigPairSize)
 	if err != nil {
 		return r, err
@@ -341,12 +433,12 @@ func v4ModeByte(mode string) (byte, error) {
 	}
 }
 
-// encodeV4Hello emits flight 1 for suite 0x01: version[1] ||
-// suite_flags[1] || id_len[1] || id[n] || mode[1]. The mode string is
-// validated through v4ModeByte — an unknown mode is refused by name, not
-// coerced to stdio; id length through the 1..64 bounds.
+// encodeV4Hello emits flight 1: version[1] || suite_flags[1] || id_len[1]
+// || id[n] || mode[1] (contract §3; the layout is suite-independent). The
+// mode string is validated through v4ModeByte — an unknown mode is refused
+// by name, not coerced to stdio; id length through the 1..64 bounds.
 func encodeV4Hello(h v4Hello) ([]byte, error) {
-	if err := validateV4SuiteFlags(h.SuiteFlags); err != nil {
+	if err := validateV4SuiteFlagsCodec(h.SuiteFlags); err != nil {
 		return nil, err
 	}
 	idLen := len(h.ClientID)
@@ -364,17 +456,27 @@ func encodeV4Hello(h v4Hello) ([]byte, error) {
 	return out, nil
 }
 
-// encodeV4ServerReply emits flight 2: suite_flags_echo[1] ||
-// kemPub[1568] || challenge[32] || serverBundle[K]† (contract §3, suite
-// 0x01). The bundle's presence must agree with the echo's bit7: present
-// exactly when bit7 is clear. A contradiction is refused, so the encoder
+// encodeV4ServerReply emits flight 2: suite_flags_echo[1] || kemPub[1568]
+// || xPub_server[X] || challenge[32] || serverBundle[K]† (contract §3).
+// The bundle's presence must agree with the echo's bit7: present exactly
+// when bit7 is clear, and the x25519 public key must be present exactly
+// when the suite carries one. A contradiction is refused, so the encoder
 // cannot emit a flight the parser would reject.
 func encodeV4ServerReply(r v4ServerReply) ([]byte, error) {
-	if err := validateV4SuiteFlags(r.SuiteFlagsEcho); err != nil {
+	if err := validateV4SuiteFlagsCodec(r.SuiteFlagsEcho); err != nil {
 		return nil, err
 	}
 	if len(r.KemPublicKey) != kemPublicKeySize {
 		return nil, fmt.Errorf("%w: server public key must be %d bytes", ErrKey, kemPublicKeySize)
+	}
+	xw := suiteXWidth(r.SuiteFlagsEcho)
+	switch {
+	case xw > 0 && r.XServerPublicKey == nil:
+		return nil, fmt.Errorf("%w: suite 0x%02x demands the server x25519 public key, but it is nil", ErrProtocol, r.SuiteFlagsEcho&suiteIDMask)
+	case xw == 0 && r.XServerPublicKey != nil:
+		return nil, fmt.Errorf("%w: suite 0x%02x refuses the server x25519 public key, but one was supplied", ErrProtocol, r.SuiteFlagsEcho&suiteIDMask)
+	case xw > 0 && len(r.XServerPublicKey) != xw:
+		return nil, fmt.Errorf("%w: server x25519 public key must be %d bytes", ErrKey, xw)
 	}
 	if len(r.Challenge) != challengeSize {
 		return nil, fmt.Errorf("%w: challenge must be %d bytes", ErrKey, challengeSize)
@@ -388,9 +490,12 @@ func encodeV4ServerReply(r v4ServerReply) ([]byte, error) {
 	case bundlePresent && len(r.ServerBundle) != bundleSize:
 		return nil, fmt.Errorf("%w: server bundle must be %d bytes", ErrKey, bundleSize)
 	}
-	out := make([]byte, 0, 1+kemPublicKeySize+challengeSize+bundleSize)
+	out := make([]byte, 0, v4Flight2Width(r.SuiteFlagsEcho, bundlePresent))
 	out = append(out, r.SuiteFlagsEcho)
 	out = append(out, r.KemPublicKey...)
+	if xw > 0 {
+		out = append(out, r.XServerPublicKey...)
+	}
 	out = append(out, r.Challenge...)
 	if bundlePresent {
 		out = append(out, r.ServerBundle...)
@@ -398,17 +503,34 @@ func encodeV4ServerReply(r v4ServerReply) ([]byte, error) {
 	return out, nil
 }
 
-// encodeV4ClientReply emits flight 3: kemCT[1568] || clientSig[4691]
-// (contract §3, suite 0x01).
-func encodeV4ClientReply(r v4ClientReply) ([]byte, error) {
+// encodeV4ClientReply emits flight 3: kemCT[1568] || xPub_client[X] ||
+// clientSig[4691] (contract §3). Flight 3 carries no suite byte; the caller
+// supplies the negotiated suite flags, and the x25519 public key must be
+// present exactly when that suite carries one.
+func encodeV4ClientReply(r v4ClientReply, suiteFlags byte) ([]byte, error) {
+	if err := validateV4SuiteFlagsCodec(suiteFlags); err != nil {
+		return nil, err
+	}
 	if len(r.KemCiphertext) != kemCiphertextSize {
 		return nil, fmt.Errorf("%w: ML-KEM ciphertext must be %d bytes", ErrKey, kemCiphertextSize)
+	}
+	xw := suiteXWidth(suiteFlags)
+	switch {
+	case xw > 0 && r.XClientPublicKey == nil:
+		return nil, fmt.Errorf("%w: suite 0x%02x demands the client x25519 public key, but it is nil", ErrProtocol, suiteFlags&suiteIDMask)
+	case xw == 0 && r.XClientPublicKey != nil:
+		return nil, fmt.Errorf("%w: suite 0x%02x refuses the client x25519 public key, but one was supplied", ErrProtocol, suiteFlags&suiteIDMask)
+	case xw > 0 && len(r.XClientPublicKey) != xw:
+		return nil, fmt.Errorf("%w: client x25519 public key must be %d bytes", ErrKey, xw)
 	}
 	if len(r.ClientSig) != sigPairSize {
 		return nil, fmt.Errorf("%w: client signature pair must be %d bytes", ErrKey, sigPairSize)
 	}
-	out := make([]byte, 0, kemCiphertextSize+sigPairSize)
+	out := make([]byte, 0, v4Flight3Width(suiteFlags))
 	out = append(out, r.KemCiphertext...)
+	if xw > 0 {
+		out = append(out, r.XClientPublicKey...)
+	}
 	out = append(out, r.ClientSig...)
 	return out, nil
 }

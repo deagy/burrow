@@ -1136,6 +1136,22 @@ func TestRekeyMessageSizes(t *testing.T) {
 	if rekeyMsgConfirmSize != 37 {
 		t.Fatalf("CONFIRM size = %d, want 37", rekeyMsgConfirmSize)
 	}
+	// The contract §5 rekey size table, asserted per suite as literals.
+	// Mutation demonstrated red: changing any literal, or making the
+	// per-suite helpers return the suite 0x01 width for every suite,
+	// reddens this test.
+	if got := rekeyInitPayloadSize(rekeySuiteIDMLKEM); got != 1605 {
+		t.Fatalf("suite 0x01 INIT = %d, want 1605", got)
+	}
+	if got := rekeyReplyPayloadSize(rekeySuiteIDMLKEM); got != 1637 {
+		t.Fatalf("suite 0x01 REPLY = %d, want 1637", got)
+	}
+	if got := rekeyInitPayloadSize(rekeySuiteIDHybrid); got != 1637 {
+		t.Fatalf("suite 0x02 INIT = %d, want 1637", got)
+	}
+	if got := rekeyReplyPayloadSize(rekeySuiteIDHybrid); got != 1669 {
+		t.Fatalf("suite 0x02 REPLY = %d, want 1669", got)
+	}
 }
 
 // --- lifecycle accessors --------------------------------------------------------
