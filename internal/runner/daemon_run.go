@@ -17,6 +17,7 @@ package runner
 
 import (
 	"context"
+	"crypto/fips140"
 	"errors"
 	"fmt"
 	"io"
@@ -665,15 +666,29 @@ func (r *DaemonRunner) admitAndRecordSession(id, remote string, sess *auth.Sessi
 	// Record the admitted v2 session. The record carries provenance only and
 	// never the derived seed.
 	if err := r.appendSessionEvidence(seedlayer.Record{
-		Source:            "session",
-		Method:            "mlkem-1024",
-		SessionID:         id,
-		ClientID:          sess.ClientID,
-		KeyFingerprint:    sess.ServerKeyFingerprint,
-		Consumed:          true,
-		FallbackUsed:      false,
-		ComplianceProfile: ComplianceProfile(r.Policy),
-		Timestamp:         time.Now().UTC(),
+		Source:         "session",
+		Method:         "mlkem-1024",
+		SessionID:      id,
+		ClientID:       sess.ClientID,
+		KeyFingerprint: sess.ServerKeyFingerprint,
+		Consumed:       true,
+		FallbackUsed:   false,
+		ComplianceProfile: ComplianceProfile(ComplianceObservation{
+			Operation: "tunnel-session",
+			Policy:    r.Policy,
+			Suite:     sess.Suite,
+			SigAlg:    sess.SigAlg,
+			// Admission verified the client's signature pair against
+			// the configured ring; the pin flag is the presentation
+			// omission the client asserted, reported as disclosure.
+			PeerIdentityPresented: true,
+			PeerIdentityVerified:  true,
+			PeerPinAsserted:       sess.Pinned,
+			SeedInput: "ML-KEM-1024 handshake secret, HKDF-SHA-384 session-seed derivation, " +
+				"HMAC-SHA256 tunnel-key expansion",
+			ModuleValidated: fips140.Enforced(),
+		}),
+		Timestamp: time.Now().UTC(),
 	}); err != nil {
 		r.Registry.Remove(id)
 		if ss != nil {

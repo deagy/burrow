@@ -25,10 +25,12 @@ The threat model is an on-path attacker on the transport and an untrusted peer
 identity. Within that:
 
 - **Crypto.** AES-256-GCM data plane with per-direction keys, ephemeral
-  ML-KEM-1024 key exchange, Ed25519 identities on both sides. A v3 session
-  re-keys its data cipher to keys extracted with the handshake nonces as salt
-  (`pkg/tunnel/datakey_v3.go`), so a frame recorded from one session on a
-  static seed fails authentication in the next session on that seed. Library
+  ML-KEM-1024 key exchange, post-quantum identities on both sides (ML-DSA-87
+  hybrid signatures with the Ed25519 element kept for the legacy pin shape).
+  Every session re-keys its data cipher to keys extracted with the handshake
+  nonces as salt (`pkg/tunnel/datakey_v3.go`, the binding the v4 flow keeps),
+  so a frame recorded from one session on a static seed fails authentication in
+  the next session on that seed. Library
   packages use the standard library only; `make fips` gates that the `aesgcm`
   policy stays operable under `GODEBUG=fips140=only`.
 - **Fail closed by default.** An unknown client id, a bad signature, a tampered
@@ -79,19 +81,20 @@ handling as any other issue, with the fix landing on the current tip.
 - Side-channel resistance on general-purpose hardware; nothing here has been
   evaluated against local cache or power measurement.
 - Replay of a whole, captured handshake over the static-seed one-shot
-  handshake: the v3 tunnel handshake carries a server liveness nonce bound
+  handshake: the tunnel handshake carries a server liveness nonce bound
   into its confirmation MAC, and the client refuses an all-zero or
   self-echoed nonce (`pkg/tunnel/handshake.go`), so a recorded handshake
   confirmation replayed against a peer that has gone away and returned
-  fails on the stale nonce. The pre-v3 (v2) handshake — reachable only
-  while a daemon runs with `LegacyV2 = true` during migration — has no such
-  nonce and keeps the old replay exposure: the missing control there is a
-  server liveness nonce, not forward secrecy. The v3 data stream is bound to
+  fails on the stale nonce. The pre-v4 (v2/v3) handshake shapes are retired
+  history: no live path reaches them, so their weaker replay posture is gone
+  with them — the missing control there was a server liveness nonce, not
+  forward secrecy. The data stream is bound to
   the same exchange: at key confirmation both sides re-key to data keys whose
   HKDF root is extracted with the handshake nonces as salt, so frames (or an
   `otp` pad) recorded from one session on a static seed fail to open in a
   later session on that seed — the cross-session splice stays accepted design
-  only for v2/`LegacyV2` sessions (`TestAEADCrossSessionReplay` pins both
+  only for sessions that never run the handshake at all, ciphers built
+  directly on a seed (`TestAEADCrossSessionReplay` pins both
   directions). Authenticated sessions (the identity exchange) are not covered
   here. A long-lived server identity key
   is a rotation responsibility of the operator (see `USAGE.md`).

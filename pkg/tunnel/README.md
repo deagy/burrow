@@ -283,22 +283,27 @@ invents a liveness timeout against a healthy peer.
 ## Handshake
 
 `Handshake()` performs **mutual key confirmation** with a symmetric fixed-width name
-exchange and authenticated status/ack messages. The current protocol is **v3**: both
-directions begin with the version byte `0x03`, and the server's reply carries a fresh
-32-byte liveness nonce. The pre-v3 (v2) exchange runs only as the **LegacyV2** migration
-path (`SetLegacyV2Handshake`), described below.
+exchange and authenticated status/ack messages. Two hello bytes are spoken, chosen by session
+kind and never negotiated: an authenticated daemon session — one whose identity was confirmed
+by the post-quantum v4 auth exchange — runs the **v4** handshake (`SetHandshakeV4`), whose
+hello and server reply begin with the version byte `0x04`; a one-shot stdio session, which
+authenticates no identity, keeps the **v3** handshake permanently, with both bytes `0x03`. The
+server's reply carries a fresh 32-byte liveness nonce in either case. The pre-v3 (v2) exchange
+is retired: no migration switch exists any more (`SetLegacyV2Handshake` was removed with the
+LegacyV2 key), and a v2-shaped hello is refused like any wrong-version hello, described below.
 
-1. Client writes `[0x03][name][nonce][mac1]` — the version byte first, then the policy
-   name as an 8-byte fixed-width field padded with zero bytes, a 32-byte random client
-   `nonce`, and `mac1 = HMAC(key3, name || nonce)`, and flushes.
-2. Server reads the first byte **before deriving any key** (v2 and v3 confirm under
-   different keys, so nothing on the stream can be interpreted until the version is
-   known), reads name/nonce/mac1, generates a fresh 32-byte `serverNonce`, and writes
-   `[0x03][name][serverNonce][mac2V3]`, where
-   `mac2V3 = HMAC(key3, mac1 || serverName || serverNonce)`, before it checks `mac1` —
-   the same no-parking rule as v2 — and flushes.
+1. Client writes `[version][name][nonce][mac1]` — the version byte first (`0x04` for an
+   authenticated session, `0x03` for a one-shot stdio session), then the policy
+    name as an 8-byte fixed-width field padded with zero bytes, a 32-byte random client
+    `nonce`, and `mac1 = HMAC(key3, name || nonce)`, and flushes.
+2. Server reads the first byte **before deriving any key** (it declares the session kind the
+    hello belongs to, so nothing on the stream can be interpreted until the version is
+    known), reads name/nonce/mac1, generates a fresh 32-byte `serverNonce`, and writes
+    `[version][name][serverNonce][mac2V3]`, where
+    `mac2V3 = HMAC(key3, mac1 || serverName || serverNonce)`, before it checks `mac1` —
+    the no-parking rule that keeps the client off a reply it is owed — and flushes.
 3. Client reads **all four** server fields before checking: it verifies the reply's
-   version byte is `0x03`, the server name matches its installed cipher, the server nonce
+   version byte echoes its own, the server name matches its installed cipher, the server nonce
    is neither all-zero nor equal to its own nonce, and `mac2V3`; then writes
    `[status][statusMAC]` (`0x00` success, `0x01` failure) and flushes.
 4. The authenticated **status/final/ack chain is shared by both versions** and keeps its
@@ -314,7 +319,7 @@ path (`SetLegacyV2Handshake`), described below.
    exchange's two nonces (`bindDataKeysV3`) while the handshake still holds both direction
    locks, before any frame has been sealed or opened — the swap is invisible on the wire.
 
-The binding makes every v3 session's key pair unique even when the seed never changes: the
+The binding makes every session's key pair unique even when the seed never changes: the
 session's direction keys and pads expand from
 `root = HKDF-Extract(salt = clientNonce || serverNonce, IKM = seed)` (client nonce first —
 the order is protocol) under the existing per-direction labels (`tunnel:aesgcm:c2s`,
@@ -327,8 +332,8 @@ registry knows is refused with a clear error rather than silently substituted wi
 built-in; a rebuildable key-bearing policy whose `Conn` was never given a seed fails the
 handshake instead of skipping the binding.
 
-Both ends return `ErrHandshake` when either side's verification fails. The v3 client
-refuses a reply whose version byte is not `0x03`, whose name does not match, whose server
+Both ends return `ErrHandshake` when either side's verification fails. The client
+refuses a reply whose version byte does not echo its own, whose name does not match, whose server
 nonce is all-zero (the field a non-implementing or replaying peer leaves unset) or
 self-echoed, or whose `mac2V3` fails — a reply copied off the wire fails the gate instead
 of looking alive. A corrupted client name/nonce, client status, final status, or final MAC
@@ -336,56 +341,51 @@ makes both ends fail instead of letting one side accept while the other rejects.
 corrupted client ack can make the server fail while the client returns `nil`; this is the
 remaining low residual. The fixed-width name removes the length-prefix decode path, so a
 corrupted name byte is a name mismatch rather than a malformed-length deadlock. On a
-malformed/truncated client field read, the server writes its reply (the v3 shape over an
+malformed/truncated client field read, the server writes its reply (the versioned shape over an
 absent `mac1`) and a failure final/status, reads the client status/ack, and returns
 `ErrHandshake`; the client also sends a failure status/ack on its own read failure.
 
 Writing the server's reply before the server checks the client keeps the client from
 blocking, and reading all server fields before the client checks leaves the stream aligned.
 There is **no negotiation**: the very first byte declares the version — the client opens
-with `0x03`, the server's reply repeats it, and a v2 hello instead begins with the first
-byte of the fixed-width name field (no policy name starts with `0x03`). A server runs the
-byte-identical v2 flow only when the operator enabled the LegacyV2 migration switch
-(`SetLegacyV2Handshake(true)` — the daemon sets it on a session only when the auth
-exchange completed at Version 2); otherwise it drains the v2 hello, runs the v2 failure
-dance so the refused peer terminates on its own `ErrHandshake` instead of parking, and
-refuses naming the observed version and that key — the error line points at the remedy:
-upgrade the peer to v3, or set `LegacyV2 = true` on the server during migration.
-
-**LegacyV2 path.** With the migration switch on, the client runs the pre-v3 exchange:
-`[name][nonce][mac1]` out (no version byte), the server replies `[name][mac2]` with
-`mac2 = HMAC(key2, mac1 || serverName)` and issues no challenge of its own, then the same
-status/final/ack chain runs. The v2 data keys stay seed-only and byte-identical — no nonce
-binding — so the v2 wire and golden freeze are untouched. A v2 hello meeting a v3-only
-server is refused as above.
+with the byte its session kind speaks (`0x04` for an authenticated daemon session, `0x03`
+for a one-shot stdio session), the server's reply repeats it, and a pre-v3 (v2) hello
+instead begins with the first byte of the fixed-width name field (no policy name starts
+with `0x03` or `0x04`). A server refuses any hello whose byte is not the one its session
+kind speaks: an authenticated-session server meeting a pre-v4 hello drains the whole
+remaining hello, writes the frozen cleartext reason `burrow: need tunnel protocol v4`,
+then closes the transport with a FIN (the reason survives to be read); every other
+mismatch — including a one-shot stdio server meeting a newer hello, whose cleartext would
+have to claim v4 dishonestly — keeps the failure dance (versioned reply out, status/final/ack
+through) so the refused peer terminates on its own `ErrHandshake` instead of parking. The
+local error names the observed byte and the required version: `handshake version 0xNN is
+not vN: upgrade the peer to vN`. The LegacyV2 migration switch no longer exists: a v2-shaped
+hello meets the same refusal as any wrong-version hello, and the `[Daemon] LegacyV2` conf
+key is retired (its presence refuses at load — see `USAGE.md`, "The retired LegacyV2 key").
 
 `Handshake` has a configurable timeout (`SetHandshakeTimeout`, default 10 s) applied as read
 and write deadlines when the underlying connection is a `net.Conn`; the deadlines are cleared
 on exit. `CloseTransport` can force-close the transport to unblock a stuck handshake.
 
-The handshake key is domain-separated per protocol version:
-`expand.ExpandWithInfo(seed, []byte("burrow:handshake:v3"), 32)` for v3 and
-`expand.ExpandWithInfo(seed, []byte("tunnel:handshake:v1"), 32)` for LegacyV2, so one seed
-cannot confirm keys under both versions with the same key, and the MAC key differs from
-both OTP direction pads and the AES key. `plain` ignores the seed entirely and always uses
+The handshake key is domain-separated from the data keys and shared by both hello versions:
+`expand.ExpandWithInfo(seed, []byte("burrow:handshake:v3"), 32)` for v3 and v4 alike — the two
+flows differ only in the version byte, never in the key domain — so the confirmation MAC key
+differs from both OTP direction pads and the AES key. `plain` ignores the seed entirely and always uses
 a fixed 32-byte zero MAC key, whether the seed is empty or non-empty; `otp` and `aesgcm`
 require a non-empty seed. Two `plain` peers with different seeds therefore still handshake
 successfully.
 
 The 32-byte handshake nonces provide freshness and key confirmation; they are **not** the
 per-frame nonce. `name` is bound into `mac1` (via `macInput`) so an attacker can't downgrade
-the policy by rewriting the advertised name. Under v3 the server issues its own fresh
-liveness nonce, so `Handshake()` success proves the peer was live at handshake time from
-both sides, and the nonce-bound data keys make that proof operative for the whole session.
-LegacyV2 keeps the v2 residual: in the fixed-seed path only the **client** contributes a
-fresh nonce — the server answers with a MAC over the shared seed that binds the client's
-nonce, but issues no challenge of its own and keeps no remembered state. So a LegacyV2
-`Handshake()` success on a fixed-seed connection proves the peer holds the seed and saw
-this exchange's client nonce; it does **not** by itself prove the client is live *now* from
-the server's side (a recorded initiator stream can complete the handshake until the record
-keys expire). Where liveness of the initiator matters under LegacyV2, run the v2
-authenticated plane (`auth` + daemon), which supplies server-side freshness, or treat the
-first application-data frame under the new keys as the liveness signal.
+the policy by rewriting the advertised name. Under both the v3 and v4 handshakes the server
+issues its own fresh liveness nonce, so `Handshake()` success proves the peer was live at
+handshake time from both sides, and the nonce-bound data keys make that proof operative for
+the whole session. The pre-v3 exchange, in which only the client contributed a fresh nonce and
+a recorded initiator stream could complete the handshake until the record keys expired, no
+longer exists on this plane; a fixed-seed one-shot stdio session gets the same
+server-nonce-and-bound-keys shape as an authenticated session, and the authenticated daemon
+plane additionally supplies identity from the post-quantum auth exchange before this
+handshake ever runs.
 
 ## Close / CloseWrite / EOF
 
@@ -531,8 +531,8 @@ callers that bring their own shared seed.
 ## Raw serve and dial helpers
 
 Raw-connection helpers sit beside the seeded factories, so a daemon can run the
-v2 auth exchange on a `net.Conn` before building a `Conn`. The helpers are in
-`tunnel/raw.go`, `Conn.Overhead()` is in `tunnel/conn.go`, and the v2 CLI wiring is complete.
+v4 auth exchange on a `net.Conn` before building a `Conn`. The helpers are in
+`tunnel/raw.go`, `Conn.Overhead()` is in `tunnel/conn.go`, and the CLI wiring is complete.
 
 ```go
 func ServeRawContext(ctx context.Context, network, addr string, handler func(net.Conn) error,

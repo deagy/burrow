@@ -135,7 +135,13 @@ type StatusSnapshot struct {
 	Refusals int64 `json:"refusals"`
 	// RefusalsDropped counts refusal lines that did not reach the refuse
 	// queue (drained or bounded) — the silent-drop count the review ruling
-	// on status counters asked to surface.
+	// on status counters asked to surface. Operator meaning: refusals stays
+	// exact either way, because it is counted when the connection is turned
+	// away, not when the line drains — so a non-zero value here means the
+	// per-peer refusal detail (who, when, why) was under-reported in the
+	// refuse log while the totals remained authoritative. Nothing to
+	// remediate on the peer side; sustained growth across polls says the
+	// refuse queue's bound is worth revisiting.
 	RefusalsDropped int64 `json:"refusals_dropped"`
 	// AcceptRetries counts temporary accept retries across every tunnel
 	// serve loop since process start (the review ruling on status counters,

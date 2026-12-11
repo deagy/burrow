@@ -1,15 +1,15 @@
 package conf
 
-// refusal_goldens_test.go is track AGP7 of the preparation phase: text
-// preparation for the refusal texts AG-activate will emit. It
+// refusal_goldens_test.go is text preparation for the refusal texts the
+// post-quantum handshake activation emits. It
 // pins them as goldens under testdata/goldens/, proves the hint machinery
-// (closestKey/retiredKeyNote) against the key table AGA2/AGA6 will produce,
+// (closestKey/retiredKeyNote) against the key table the live loader uses,
 // and pins that [Tunnel] Experimental still unlocks only otp/plain.
 //
-// This track changes no behavior and registers no configuration key (that rides
-// AGA6). For the texts conf does not emit today, the golden pins the literal the
-// spec commits AG-activate to emit, and the emitting code arrives in AG-activate
-// (AGA2/AGA5/AGA6); the tests say so plainly rather than inventing the behavior.
+// This file changes no behavior and registers no configuration key. For the texts conf
+// does not emit today, the golden pins the literal the
+// spec committed the emitting code to, and the emitting code shipped with the
+// activation; the tests say so plainly rather than inventing the behavior.
 // Where conf emits the text today, the test pins it through the real code path.
 
 import (
@@ -64,8 +64,9 @@ func TestGoldenStaleLegacyV2KeyRefusal(t *testing.T) {
 }
 
 // TestRetiredKeyNoteMachineryRealPath proves the hint machinery works today
-// through the real code path, and against the key table AGA2/AGA6 will produce
-// as track AGP7 requires, so the hints are proven before the table changes.
+// through the real code path, and against a local copy of the server key table
+// that carries the pin keys the loader registers, so the hints are proven
+// against the tables refusals read as the table grows.
 func TestRetiredKeyNoteMachineryRealPath(t *testing.T) {
 	// Today's real path: a retired [Daemon] key is refused with its full note.
 	// checkKeys (conf.go:372-386) emits "conf: %s:%d: unknown key %s in [%s] (note)"
@@ -80,7 +81,7 @@ func TestRetiredKeyNoteMachineryRealPath(t *testing.T) {
 	}
 
 	// retiredKeyNote lookups: the registered note today, "" for a live key and
-	// for a key AGA2 has not retired yet.
+	// for a key the loader has not retired.
 	if got := retiredKeyNote("Daemon", "handshake"); got != note {
 		t.Errorf("retiredKeyNote(Daemon, handshake) = %q, want the registered note", got)
 	}
@@ -128,7 +129,7 @@ func TestRetiredKeyNoteMachineryRealPath(t *testing.T) {
 		t.Errorf("closestKey(insecureunpinned, server table) = %q, want \"insecureunpinned\" (registered live key)", cand)
 	}
 	if cand := closestKey("insecureunpinnud", futureServer); cand != "insecureunpinned" {
-		t.Errorf("closestKey(insecureunpinnud, AGA6 future server table) = %q, want \"insecureunpinned\"", cand)
+		t.Errorf("closestKey(insecureunpinnud, future server table) = %q, want \"insecureunpinned\"", cand)
 	}
 	if cand := closestKey("serverkeyyy", serverKeys); cand != "serverkey" {
 		t.Errorf("closestKey(serverkeyyy, server table) = %q, want \"serverkey\" (distance-2 typo within bound)", cand)
@@ -305,7 +306,7 @@ func TestGoldenOversizeRingRefusal(t *testing.T) {
 }
 
 // TestConfExperimentalUnlockScope pins that [Tunnel] Experimental still unlocks
-// only otp and plain (contract §8:355-356; AGA6), so a later phase
+// only otp and plain (contract §8:355-356), so a later change
 // cannot silently widen it. The gates that
 // consume Experimental live in cmd/burrow/main.go:647-648 (flag path) and
 // internal/iface/engine.go:474-482 (conf path), pinned by tests in those

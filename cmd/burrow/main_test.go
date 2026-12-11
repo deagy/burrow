@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"crypto/fips140"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
@@ -1834,6 +1835,17 @@ func TestCobraSeedSourceHybridRequestFetch(t *testing.T) {
 	if rec.KeyFingerprint != fingerprint {
 		t.Errorf("evidence fingerprint = %q, want %q", rec.KeyFingerprint, fingerprint)
 	}
+	// The standalone run's profile is the negative one: no handshake ran, so
+	// it reports the seed-source operation with no suite and no peer
+	// identity, naming the combine that actually produced the seed.
+	const wantProfilePrefix = "CNSA 2.0 key-establishment/symmetric (partial: HMAC-SHA256 tunnel-key expansion outside the CNSA 2.0 claim; observed: operation seed-source, negotiated suite none, cipher policy aesgcm, no peer identity, seed input source hybrid, method hybrid(ML-KEM-1024), HKDF-SHA-384 combine, FIPS 140-3 module "
+	wantProfile := wantProfilePrefix + "not enforced)"
+	if fips140.Enforced() {
+		wantProfile = wantProfilePrefix + "enforced)"
+	}
+	if rec.ComplianceProfile != wantProfile {
+		t.Errorf("record compliance profile = %q, want %q", rec.ComplianceProfile, wantProfile)
+	}
 
 	if !containsPath(mock.requestPaths(), "/api/v1/keys/sae-2/enc_keys") {
 		t.Errorf("the kme was not asked for the peer sae: %v", mock.requestPaths())
@@ -2678,10 +2690,20 @@ func TestSessionRecordNoSeed(t *testing.T) {
 	if rec.FallbackUsed {
 		t.Error("the record must not mark a fallback")
 	}
-	// The evidence record carries the PRD's qualified CNSA wording,
-	// not the bare "CNSA 2.0" the crypto does not meet. Mutation: restore
-	// runner.ComplianceProfile's aesgcm return to "CNSA 2.0" and this reddens.
-	const wantCompliance = "CNSA 2.0 key-establishment/symmetric (partial: HMAC-SHA256 KDF/MAC, Ed25519)"
+	// The evidence record carries the observed-operation compliance profile:
+	// the admitted session's negotiated suite, pin disclosure, and actual seed
+	// inputs, with the ruled partial qualification naming what ran (the
+	// HMAC-SHA256 tunnel-key expansion and the hybrid signature pair are
+	// outside the CNSA 2.0 claim). Mutation: drop an observed clause, report a
+	// suite that did not run, or restore a policy-only profile and this
+	// reddens. The FIPS clause mirrors the crypto/fips140.Enforced boolean of
+	// the process that produced the record — the same process running this
+	// assertion.
+	const wantCompliancePrefix = "CNSA 2.0 key-establishment/symmetric (partial: HMAC-SHA256 tunnel-key expansion and ML-DSA-87/Ed25519 hybrid signatures outside the CNSA 2.0 claim; observed: operation tunnel-session, negotiated suite 0x01 (ML-KEM-1024), cipher policy aesgcm, peer identity verified against configured ring, client presented without a full-bundle pin assertion, seed input ML-KEM-1024 handshake secret, HKDF-SHA-384 session-seed derivation, HMAC-SHA256 tunnel-key expansion, FIPS 140-3 module "
+	wantCompliance := wantCompliancePrefix + "not enforced)"
+	if fips140.Enforced() {
+		wantCompliance = wantCompliancePrefix + "enforced)"
+	}
 	if rec.ComplianceProfile != wantCompliance {
 		t.Errorf("record compliance profile = %q, want %q", rec.ComplianceProfile, wantCompliance)
 	}
@@ -2693,8 +2715,22 @@ func TestSessionRecordNoSeed(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read evidence file: %v", err)
 	}
-	if bytes.Contains(raw, []byte("seed")) {
-		t.Errorf("the evidence record contains a seed field: %s", raw)
+	// The compliance profile prose names the operation's seed inputs by
+	// design, so the no-seed-field guard checks record JSON keys rather than
+	// substrings; the seed material itself is guarded by assertNoSeedLeak.
+	for _, line := range bytes.Split(bytes.TrimSpace(raw), []byte("\n")) {
+		if len(bytes.TrimSpace(line)) == 0 {
+			continue
+		}
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal(line, &fields); err != nil {
+			t.Fatalf("unmarshal evidence record: %v", err)
+		}
+		for key := range fields {
+			if strings.Contains(key, "seed") {
+				t.Errorf("the evidence record carries a seed-named field %q: %s", key, line)
+			}
+		}
 	}
 	assertNoSeedLeak(t, "evidence file", raw, alice.seed)
 	assertMode(t, evidencePath, 0o600)

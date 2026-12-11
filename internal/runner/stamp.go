@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strings"
 	"syscall"
 	"time"
 
@@ -169,21 +170,130 @@ func evictField(reason string) string {
 	return " reason=" + reason
 }
 
-// complianceProfile names the compliance profile implied by the cipher policy
-// the seed is meant for.
+// ComplianceObservation carries what one run actually observed at record
+// time: the operation it performed, the suite it negotiated, the cipher policy
+// it ran under, what became of the peer's identity, the seed inputs it
+// consumed, and the module mode the process runs in. ComplianceProfile is
+// built from the observation, never from the cipher policy alone.
+type ComplianceObservation struct {
+	// Operation names what ran: "tunnel-session" for an admitted daemon
+	// session, "seed-source" for a standalone seed-source run.
+	Operation string
+	// Policy is the cipher policy in force: "aesgcm", "otp", or "plain".
+	Policy string
+	// Suite is the negotiated suite ID as the exchange carried it ("0x01"),
+	// empty when the run negotiated none — a standalone seed-source run
+	// performs no handshake.
+	Suite string
+	// SigAlg is the signature pair the negotiated suite fixes
+	// ("ml-dsa-87+ed25519"), empty when no suite ran.
+	SigAlg string
+	// PeerIdentityPresented reports whether the run saw the peer's identity
+	// material at all (server side: the client's identity bundle was read
+	// from its ring and its signatures travelled).
+	PeerIdentityPresented bool
+	// PeerIdentityVerified reports whether the peer's identity was verified
+	// against configured trust: an admitted daemon session verified the
+	// client's signature pair against its configured key ring.
+	PeerIdentityVerified bool
+	// PeerPinAsserted reports the client asserted the presentation-omission
+	// bit — possession of a full-bundle pin (contract §1: disclosure the
+	// server observes, not enforcement).
+	PeerPinAsserted bool
+	// SeedInput describes the actual seed inputs the run consumed.
+	SeedInput string
+	// ModuleValidated reports whether the process runs with the FIPS 140-3
+	// module enforced — the crypto/fips140.Enforced boolean at record time,
+	// never a Go version string.
+	ModuleValidated bool
+}
+
+// ComplianceProfile names the compliance profile of one run from what the run
+// actually did, never from the cipher policy alone.
 //
 // Only the aesgcm policy is the CNSA profile; otp is explicitly non-CNSA, and
-// plain carries no protection at all. The ruled wording is the PRD's own
-// qualification: CNSA 2.0 key-establishment/symmetric, partial — HMAC-SHA256
-// KDF/MAC and Ed25519 signatures are outside the CNSA 2.0 claim.
-func ComplianceProfile(policy string) string {
-	switch policy {
+// plain carries no protection at all. The ruled qualification is the PRD's
+// own — CNSA 2.0 key-establishment/symmetric, partial — and the partial list
+// names what actually ran: the HMAC-SHA256 tunnel-key expansion, and, when a
+// suite ran, the signature pair the negotiated suite fixes. The observed
+// clause then reports the operation, the negotiated suite, the cipher policy,
+// what became of the peer's identity, the seed inputs consumed, and the
+// module mode. Negative observations (plain, an identity presented but not
+// verified against a configured pin, a standalone seed-source run, a build
+// without an enforced FIPS module) change the profile text rather than being
+// papered over.
+func ComplianceProfile(obs ComplianceObservation) string {
+	var observed []string
+	observed = append(observed, "operation "+obs.Operation)
+	if obs.Suite != "" {
+		kem := obs.Suite
+		if obs.Suite == "0x01" {
+			kem = obs.Suite + " (ML-KEM-1024)"
+		}
+		observed = append(observed, "negotiated suite "+kem)
+	} else {
+		observed = append(observed, "negotiated suite none")
+	}
+	observed = append(observed, "cipher policy "+obs.Policy)
+	observed = append(observed, peerIdentityClause(obs)...)
+	if obs.SeedInput != "" {
+		observed = append(observed, "seed input "+obs.SeedInput)
+	} else {
+		observed = append(observed, "seed input none")
+	}
+	if obs.ModuleValidated {
+		observed = append(observed, "FIPS 140-3 module enforced")
+	} else {
+		observed = append(observed, "FIPS 140-3 module not enforced")
+	}
+	tail := strings.Join(observed, ", ")
+	switch obs.Policy {
 	case "aesgcm":
-		return "CNSA 2.0 key-establishment/symmetric (partial: HMAC-SHA256 KDF/MAC, Ed25519)"
+		partial := "HMAC-SHA256 tunnel-key expansion"
+		if sig := complianceSigClaim(obs.SigAlg); sig != "" {
+			partial += " and " + sig
+		}
+		return "CNSA 2.0 key-establishment/symmetric (partial: " + partial +
+			" outside the CNSA 2.0 claim; observed: " + tail + ")"
 	case "otp":
-		return "non-CNSA"
+		return "non-CNSA (observed: " + tail + ")"
 	default:
-		return "none"
+		return "none (observed: " + tail + ")"
+	}
+}
+
+// peerIdentityClause states what became of the peer's identity: verified
+// against configured trust (with the client's pin assertion reported as the
+// disclosure it is), presented but unverified, or absent.
+func peerIdentityClause(obs ComplianceObservation) []string {
+	switch {
+	case obs.PeerIdentityVerified && obs.PeerPinAsserted:
+		return []string{
+			"peer identity verified against configured ring",
+			"client asserted a full-bundle pin",
+		}
+	case obs.PeerIdentityVerified:
+		return []string{
+			"peer identity verified against configured ring",
+			"client presented without a full-bundle pin assertion",
+		}
+	case obs.PeerIdentityPresented:
+		return []string{"peer identity presented, not verified against a configured pin"}
+	default:
+		return []string{"no peer identity"}
+	}
+}
+
+// complianceSigClaim names the observed signature pair as the compliance
+// claim it belongs outside of, empty when no suite ran.
+func complianceSigClaim(sigAlg string) string {
+	switch sigAlg {
+	case "":
+		return ""
+	case "ml-dsa-87+ed25519":
+		return "ML-DSA-87/Ed25519 hybrid signatures"
+	default:
+		return sigAlg + " signatures"
 	}
 }
 

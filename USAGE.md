@@ -59,8 +59,8 @@ burrow
   dial         Connect to a tunnel and forward stdio
   seed-source  Derive a seed from QKD, PQC, or hybrid material
   keygen       Generate an ML-KEM-1024 keypair
-  identity-keygen  Generate an Ed25519 client identity seed and public key
-  server-keygen    Generate the Ed25519 server identity seed and raw public key
+  identity-keygen  Generate a client identity for the v4 handshake
+  server-keygen    Generate the Ed25519 server identity
   up           Bring up a VPN from a conf file (client or daemon, foreground)
   down         Take the conf's TUN interface down
   status       Ask a running daemon who is connected (reads its status socket)
@@ -114,7 +114,7 @@ Both sides need the same policy and the same seed. `serve` listens, `dial` conne
 | `otp` | XOR with a continuous role-aware pad | 0 | yes |
 | `aesgcm` | AES-256-GCM, random 12-byte nonce per frame | 28 | yes |
 
-`--policy` selects the cipher; the default is `aesgcm`, on the one-shot stdio path as well as on authenticated sessions. `aesgcm` is the only CNSA 2.0 profile, and a partial one: it is the CNSA 2.0 key-establishment/symmetric profile only — the HMAC-SHA256 KDF/MAC and the Ed25519 identities are outside the CNSA 2.0 claim. `otp` and `plain` are not CNSA 2.0 at all. The opcode byte is authenticated under `aesgcm`; under `plain` and `otp` it is cleartext. On the one-shot path an explicit `--policy otp` warns at startup: under a v2/`LegacyV2` handshake a static seed means the same keystream pad on every run against that seed, so on that path the seed file is single-use per pad; a v3 session re-keys its pad from the fresh handshake nonces, so a fresh seed from `burrow seed-source` remains good practice rather than a correctness requirement.
+`--policy` selects the cipher; the default is `aesgcm`, on the one-shot stdio path as well as on authenticated sessions. `aesgcm` is the only CNSA 2.0 profile, and a partial one: it is the CNSA 2.0 key-establishment/symmetric profile only — the HMAC-SHA256 tunnel-key expansion and the ML-DSA-87/Ed25519 hybrid signatures are outside the CNSA 2.0 claim. `otp` and `plain` are not CNSA 2.0 at all. The opcode byte is authenticated under `aesgcm`; under `plain` and `otp` it is cleartext. On the one-shot path an explicit `--policy otp` warns at startup: the seed file is single-use material — the pad is one-time, so two sessions on one pad are two-time-pad on the same key material. The replay cost is historical: every handshake this build performs — a v4 daemon session and the one-shot stdio hello alike — expands its pads from a root salted with both handshake nonces, so sessions against one seed get distinct pads, and a fresh seed from `burrow seed-source` remains good practice rather than a correctness requirement.
 
 `--mtu N` caps plaintext per frame. `0` means no explicit cap (`io.Copy` chunking). A positive value is validated against `MaxFrame` minus the cipher overhead.
 
@@ -167,7 +167,7 @@ once, keeps its listeners open, and shuts down gracefully.
 
 A daemon is always authenticated: `serve --daemon` requires `--client-key-file` and
 `--server-key-file`, and rejects `--seed`, `--seed-file`, and `SEED_ENV` (see
-[Authenticated sessions](#authenticated-sessions-v3)).
+[Authenticated sessions](#authenticated-sessions-v4)).
 
 | Flag | Default | Meaning |
 |---|---|---|
@@ -238,13 +238,13 @@ Such a pool is capped at 16 members to bound file descriptors.
 
 Without `--daemon`, `serve` is unchanged: one connection, one session, then exit.
 
-## Authenticated sessions (v3)
+## Authenticated sessions (v4)
 
-`serve --daemon` is the authenticated daemon: the client proves an Ed25519 identity and the server proves a pinned Ed25519 identity key. The legacy `--handshake` flag was removed: a daemon is always authenticated. The one-shot (non-`--daemon`) `serve`/`dial` stdio path keeps its legacy seed-protocol behavior.
+`serve --daemon` is the authenticated daemon: the client proves a post-quantum identity — an ML-DSA-87 + Ed25519 hybrid bundle derived from one 32-byte master seed — and the server presents its own full identity bundle, which the client verifies against its pin. The legacy `--handshake` flag was removed: a daemon is always authenticated. The one-shot (non-`--daemon`) `serve`/`dial` stdio path keeps its legacy seed-protocol behavior and permanently speaks protocol v3 there; the identity exchange never runs on that path.
 
-Authenticated sessions speak protocol **v3**, on both stages, by default: the auth hello's first byte is `0x03`, the tunnel key-confirmation hello is prefixed `0x03`, the client's signature covers a transcript that includes the server's presented identity element (which closes the v2 unknown-key-share exposure), and the session seed derives under the info label `burrow:session:v3`. There is no negotiation — the first wire byte declares the version — and a v3 client never downgrades, even to a server running the legacy window below. The per-version derivation is strict: a shared secret never yields the same handshake key or seed under v2 and v3.
+Authenticated sessions speak protocol **v4**, on both stages: the auth hello's first byte is `0x04` and its suite-flags byte declares suite `0x01` (ML-KEM-1024 key establishment with ML-DSA-87 + Ed25519 hybrid identities — the only suite this build admits), the tunnel key-confirmation hello is prefixed `0x04`, the client's signature pair covers a transcript that includes the server's presented identity, and the session seed derives under the info label `burrow:session:v4`. There is no negotiation — the first wire byte declares the version — and a v4 client never downgrades. The per-version derivation is strict: a shared secret never yields the same handshake key or seed under different version labels.
 
-Protocol **v2** (`0x02`, info `burrow:session:v2`) is the legacy protocol. A current daemon refuses a v2 hello on both stages with a refusal that names the observed version and the fix; v2 is admitted only during the migration window below. See [`UPGRADING.md`](./UPGRADING.md) for the operator upgrade sequence.
+Protocols **v2** and **v3** are the historical authenticated protocols: v3 remains the permanent protocol of the one-shot stdio `serve`/`dial` seed path (there is no identity exchange there), and v2 exists only in past tense and in migration history. A current daemon refuses a pre-v4 hello on the auth stage with the cleartext line `burrow: need protocol v4` (raw close after the reason) and on the tunnel handshake stage with `burrow: need tunnel protocol v4` (FIN then close after draining the rest of the peer's hello). The old `[Daemon] LegacyV2` migration window is gone: see [The retired LegacyV2 key](#the-retired-legacyv2-key). A peer that demands an unimplemented suite (any suite-flags value other than `0x01`, including reserved or demand bits) is refused locally with `auth: protocol violation: suite 0x02 not implemented, want 0x01` naming the observed byte; a FIPS-mode build refuses the hybrid suite value with `burrow: suite 0x02 not in fips`. See [`UPGRADING.md`](./UPGRADING.md) for the operator upgrade and rollback sequence.
 
 The two planes differ in what they authenticate, and there is no middle ground. The one-shot stdio `serve`/`dial` pair runs on a seed both sides hold in advance: there is no identity exchange, no server proof, and no key negotiation — a peer that has the seed *is* the peer, and nothing on the wire says more than that. `otp` and `plain` add no integrity on top of that: `otp` is XOR with a derived pad and `plain` is the identity transform, so under both the frame opcode is cleartext and an on-path attacker can flip or replay frames without either side noticing (`aesgcm` is the only policy that authenticates every byte it carries).
 
@@ -253,10 +253,10 @@ The two planes differ in what they authenticate, and there is no middle ground. 
 | `--experimental` | off | allow `otp`/`plain` on authenticated sessions |
 | `--auth-timeout D` | 10 s | bounds the identity/KEM exchange after the hello window (~2 s, always on); `0` disables the bound and is refused in daemon mode |
 | `--client-key-file PATH` | — | server key ring; required for `serve --daemon` |
-| `--server-key-file PATH` | — | 32-byte Ed25519 server identity seed; required for `serve --daemon` |
+| `--server-key-file PATH` | — | path to the 32-byte server identity seed produced by `server-keygen`; the daemon derives its full v4 identity bundle (ML-DSA-87 + Ed25519) from it; required for `serve --daemon` |
 | `--client-id ID` | — | client identity; required for an authenticated `dial` |
-| `--identity-file PATH` | — | 32-byte Ed25519 private seed; required for an authenticated `dial` |
-| `--server-key PATH` | — | pinned server identity public key; required for an authenticated `dial`, stdio or `--tun` (or pass `--insecure-unpinned`) |
+| `--identity-file PATH` | — | path to the 32-byte client identity master seed produced by `identity-keygen`; the client derives its v4 identity bundle (ML-DSA-87 + Ed25519) and its hybrid signature pair from it; required for an authenticated `dial` |
+| `--server-key PATH` | — | pinned server identity: a file holding the raw 32-byte Ed25519 element of the server's v4 identity bundle (the `server.key.pub` that `server-keygen` writes); required for an authenticated `dial`, stdio or `--tun` (or pass `--insecure-unpinned`) |
 | `--insecure-unpinned` | off | allow an authenticated dial without `--server-key`, trusting an unauthenticated server identity on the path |
 | `--reconnect N` | `0` | after a failure end, establish up to N fresh sessions with 1s..30s jittered backoff; `0` ends the process on the first failure. Flag path: `dial` (authenticated) only; the conf path is `up` ([Bounded reconnect](#bounded-reconnect)) |
 
@@ -276,11 +276,13 @@ Rules (each is a validator in `runTunnel`, run before any network I/O). The quot
 
 ### Client identity and the server key ring
 
-The client proves identity with an Ed25519 challenge-response signature over the exchange transcript. Under v3 the signature covers the SHA-384 digest of a transcript that includes the server's presented identity element, so the proof of possession is valid only in a session with that exact server identity; a v2 session admitted through the legacy window keeps the v2 signature shape. A client ID is 1–64 bytes. The server pins the client's public key in a JSON key ring:
+The client proves identity with a hybrid challenge-response signature — an ML-DSA-87 signature and an Ed25519 signature sent as one pair (4,691 bytes) — over the SHA-384 digest of a transcript that includes the server's presented identity, tagged `burrow:auth:v4:client`, so the proof of possession is valid only in a session with that exact server identity. A client ID is 1–64 bytes. The server pins the client's identity bundle in a JSON key ring (shape v2):
 
 ```json
-{"clients":[{"id":"alice","public_key":"<hex>"}]}
+{"clients":[{"id":"alice","alg":"ml-dsa-87+ed25519","public_key":"<hex>"}]}
 ```
+
+`public_key` holds the client's full 2,624-byte v4 identity bundle as 5,248 lowercase hex characters, and `alg` must read `ml-dsa-87+ed25519`: an entry missing it is refused (`auth: v2 key ring entry "<id>": missing required "alg"; this build admits only "ml-dsa-87+ed25519"`), and an entry naming any other algorithm is refused the same way, naming the entry. A pre-v4 (v1) ring document is refused too, by name (`auth: parse key ring: client "<id>": v1 ring — expected alg "ml-dsa-87+ed25519", expected 2,624-byte bundle, got <size>-byte key`). `burrow preflight clients.json` checks the ring's shape and keys before a daemon loads it.
 
 Create a client identity:
 
@@ -288,17 +290,17 @@ Create a client identity:
 burrow identity-keygen --id alice --out alice.key --public-key-file alice.pub
 ```
 
-`--out` holds the 32-byte Ed25519 private seed (mode 0600); `--public-key-file` holds the 32-byte public key as hex (mode 0644). Add the public key hex to `clients.json`. The daemon loads the ring at startup and re-reads it on `SIGHUP`, so adding or revoking a client is an edit plus `kill -HUP` — no restart (see [Reloading the key ring with SIGHUP](#reloading-the-key-ring-with-sighup)). The assignments an entry carries (`tun_ip`, `tun6_ip`) follow the same rule: a new session reads them from the ring generation it authenticated against, and a session already running keeps the address it was given.
+`--out` holds the 32-byte identity master seed (mode 0600, never printed); `--public-key-file` holds the derived v4 identity bundle — ML-DSA-87 public key + Ed25519 public key, 2,624 bytes — as 5,248 lowercase hex characters (mode 0644). That bundle hex is exactly the `public_key` value for `clients.json`. The command is offline: it fetches nothing and opens no socket. The SHA-384 fingerprint of the bundle prints to stderr as `id=<id> fingerprint=<hex>`. The daemon loads the ring at startup and re-reads it on `SIGHUP`, so adding or revoking a client is an edit plus `kill -HUP` — no restart (see [Reloading the key ring with SIGHUP](#reloading-the-key-ring-with-sighup)). The assignments an entry carries (`tun_ip`, `tun6_ip`) follow the same rule: a new session reads them from the ring generation it authenticated against, and a session already running keeps the address it was given.
 
 All three keygens — `identity-keygen`, `server-keygen`, and `keygen` — refuse to overwrite an existing target without `--force`: `burrow: <path> already exists; pass --force to overwrite`. `identity-keygen` names what is at stake when it can — over a readable existing seed the refusal prints the identity that would be destroyed: `burrow: <path> already holds identity fingerprint=<hex>; pass --force to overwrite`. Every generator also requires its output destinations to differ: two targets that name the same file — the same cleaned path, or, when both exist, the same inode, which catches symlink and hardlink aliases — are refused before anything is generated or fetched, so a refused run generates no key and leaves every file untouched: `burrow: <flagA> and <flagB> name the same file ("<pathA>" and "<pathB>"); the destinations must differ`. `seed-source` enforces the same rule over its whole write plan: `--out` and `--evidence-file` may not name each other or any file the invocation reads for its role (the ML-KEM key or ciphertext the seed is derived from), and the check runs before the fetch — a refusal neither reaches the key management entity nor truncates a file. The writes themselves are atomic and mode-safe: the seed lands at `0600` through a sibling temp file in the target's directory with no write-then-chmod window, and the publish refuses rather than follows an existing symlink.
 
 ### Per-session key
 
-Each session runs an ephemeral ML-KEM-1024 exchange: the server sends a fresh encapsulation key and a 32-byte challenge, the client encapsulates and signs, and both derive a fresh 32-byte seed with HKDF-SHA-384 — under info `burrow:session:v3` for a v3 session, and under `burrow:session:v2` for a session admitted through the LegacyV2 window (see [The LegacyV2 migration window](#the-legacyv2-migration-window)). The two derivations are domain-separated, so v2 and v3 sessions can never share a seed or a handshake key from the same shared secret. There is no static ML-KEM key file; the server discards its ephemeral keypair per session. Two sessions never share a seed.
+Each session runs an ephemeral ML-KEM-1024 exchange: the server sends a fresh encapsulation key and a 32-byte challenge, the client encapsulates and signs with its hybrid pair, and both derive a fresh 32-byte session seed with HKDF-SHA-384 under the info label `burrow:session:v4`. The derivation is domain-separated per protocol version, so sessions under different version labels can never share a seed or a handshake key from the same shared secret. There is no static ML-KEM key file; the server discards its ephemeral keypair per session. Two sessions never share a seed.
 
 ### Server identity
 
-The v3 exchange also proves *which machine* is on the server end. After the server verifies the client's signature, it sends a 96-byte identity proof — its long-lived Ed25519 public key plus a signature over the SHA-384 digest of the server-tagged v3 transcript (tag `burrow:auth:v3:server`) — inside the auth exchange, and the client requires the proof's key to equal the identity element it signed for: the identity a client bound is exactly the identity the server proved. The client verifies the proof **before the tunnel handshake and before any session state exists**: a server that cannot prove the pinned key never gets a session. A LegacyV2 session keeps the v2 proof shape (signature over the v2 transcript, tag `burrow:auth:v2:server`). The proof never feeds seed derivation; it authenticates, it does not encrypt.
+The v4 exchange also proves *which machine* is on the server end. After the server verifies the client's signature pair, it sends a 4,691-byte identity proof — a hybrid signature pair (ML-DSA-87 signature + Ed25519 signature) over the SHA-384 digest of the server-tagged v4 transcript (tag `burrow:auth:v4:server`) — inside the auth exchange, and when the identity presentation travels it arrives as the server's full 2,624-byte bundle (ML-DSA-87 public key + Ed25519 public key): the client checks that bundle against its pin and verifies both signatures against it, so the identity a client bound is exactly the identity the server proved. The proof is verified **before the tunnel handshake and before any session state exists**: a server that cannot prove its pinned identity never gets a session. The one case where the bundle does not travel is a client holding exactly one full-bundle pin: it asks the server to omit the presentation, and the same bundle then binds the transcript hash without touching the wire (see [Server identity](#server-identity) pin shapes below). The proof never feeds seed derivation; it authenticates, it does not encrypt.
 
 Create the server identity once on the daemon host (the command is offline):
 
@@ -306,13 +308,13 @@ Create the server identity once on the daemon host (the command is offline):
 burrow server-keygen --out /etc/burrow/server.key
 ```
 
-`--out` holds the 32-byte Ed25519 private seed (mode 0600, never printed). The public key is written next to it as `/etc/burrow/server.key.pub` (raw 32 bytes, mode 0644; override the path with `--public-key-file`). The SHA-384 fingerprint is printed to stderr as `server-key fingerprint=<hex>`; existing files are refused without `--force`.
+`--out` holds the 32-byte private master seed (mode 0600, never printed); the v4 public bundle (ML-DSA-87 public key + Ed25519 element, derived from the seed) is what the daemon presents and clients verify. The bundle's 32-byte Ed25519 element is written next to it as `/etc/burrow/server.key.pub` (raw 32 bytes, mode 0644; override the path with `--public-key-file`) — that element is what `--server-key`/`[Server] ServerKey` pins. The SHA-384 fingerprint of the whole bundle is printed to stderr as `server-key fingerprint=<hex>` — the same value the daemon logs and the client verifies; existing files are refused without `--force`.
 
 The daemon supplies the seed on every authenticated path: `serve --daemon` requires `--server-key-file /etc/burrow/server.key`, and `[Daemon].ServerKeyFile` is a required conf key. At startup the daemon logs `daemon server-key fingerprint=<hex>` once.
 
 Pin semantics on the client — the client holds its trust anchor in exactly one of four shapes:
 
-- **Element pin** (`dial --server-key /etc/burrow/server.key.pub`, or `[Server] ServerKey` in the conf — the legacy shape): the pinned file holds the raw 32-byte Ed25519 public key. The server still presents its full identity bundle on the wire; the presented key must equal the pinned key and the signature must verify against it. A different key with a valid signature is still a mismatch: the client exits with `auth: server identity mismatch: pinned <fp>, presented <fp>` before the tunnel handshake. Every session logs `server identity=verified fingerprint=<hex>`. There is no known-hosts file.
+- **Element pin** (`dial --server-key /etc/burrow/server.key.pub`, or `[Server] ServerKey` in the conf): the pinned file holds the raw 32-byte Ed25519 element of the server's bundle. The server presents its full identity bundle on the wire (an element-pin client never asks for omission — the bundle must travel for the element to be checked against it); the presented bundle's Ed25519 half must equal the pinned element, and the hybrid signature pair must verify against the presented bundle. A different key with a valid signature is still a mismatch: the client exits with `auth: server identity element mismatch: pinned <fp>, presented <fp>` before the tunnel handshake, where both values are SHA-384 fingerprints of the respective Ed25519 elements. Every session logs `server identity=verified fingerprint=<hex>`. There is no known-hosts file.
 - **Bundle pin file** (`[Server] Pin = /etc/burrow/server.pins`, conf path only): a file of full server identity bundles, verified byte-for-byte against every live entry (format below). With exactly one live entry the client asks the server to *omit* the identity presentation from the handshake and verifies the handshake binding against that one pinned bundle — a smaller handshake and no wire exposure of the identity. With several live entries the presentation stays on and the presented bundle must equal any one entry byte-for-byte (a rotation window: pin the old and the new bundle together and either server answers). Expired entries are skipped; a file whose every entry has expired is refused by name.
 - **Fingerprint pin** (`[Server] TrustedFingerprints = <96-hex>[, <96-hex>...]`, conf path only): inline SHA-384 fingerprints of accepted bundles, no bundle bytes on the client. The presentation is therefore required on the wire, and the presented bundle's fingerprint must equal one of the listed fingerprints (the bundle itself is then trusted for the signature check the same way the element pin trusts its element).
 - **Explicit opt-out** (`dial --insecure-unpinned`, or `[Server] InsecureUnpinned = true` in the conf): the client only checks that the signature is valid for the key *presented* — self-consistency. A MITM with its own identity key terminates the session and the client cannot tell. Each session logs `server identity=unpinned fingerprint=<hex>` so an operator can notice; that log line is the whole detection affordance, not an authentication guarantee.
@@ -322,9 +324,9 @@ The three pin sources (`ServerKey`, `Pin`, `TrustedFingerprints`) are mutually e
 - **Required for every authenticated dial**: an unpinned authenticated dial — stdio or `--tun` — is refused at dial time — `burrow: an authenticated dial requires a pinned server identity: pass --server-key PATH, or --insecure-unpinned, or set [Server] InsecureUnpinned = true in the client conf`. On the conf path the same rule holds at load: a client conf with no pin source and no opt-out is refused before anything dials. The packet plane was the original reason (a stranger assigns the client's addresses and carries all of its traffic), but an unpinned stdio session is just as exposed: every byte goes to whoever answered. The flag opts out for one dial; the conf key opts out as a standing decision.
 - **What the daemon can see (`pinned=`)**: a daemon observes only what the handshake shows, not what the client verified. `pinned=true` in the daemon's startup line and status document means the client asked for the identity presentation to be omitted — which only a full-bundle pin does. An element-pin, fingerprint-pin, or unpinned client is all reported `pinned=false`, because none of them lets the server see a verification. It is disclosure of the daemon's observation, never an enforcement or a security verdict.
 - **Reconnect keeps the first pin**: within one client process the first session's server fingerprint is the pin for every later attempt. A reconnect attempt that presents a different fingerprint ends the client with `burrow: server identity changed between sessions: first session saw <fp>, this attempt presented <fp>` (exit 1) instead of tunnelling onto a different machine. With `--server-key` the pin file is loaded once at the first session, so a pin-file swap mid-run cannot fire this check — it only fires when a reconnect attempt presents a different server fingerprint than the first session did. With `--insecure-unpinned` it is the trust-on-first-use bound that pins an otherwise unpinned process. This in-process cross-session pin is specific to the `dial` flag path, which otherwise learns the server's identity only from what each session presents; the conf path (`up`) verifies every session against whichever pin source the conf names (`ServerKey`, `Pin`, or `TrustedFingerprints`) and trusts the configured pin. That asymmetry is intentional (ruled): on the conf path the configured pin is the source of truth for each session, so no in-process memory is needed to enforce it.
-- **DNS-resolved endpoints pin the fingerprint, not the name**: an `Endpoint` written as a hostname is resolved at dial time, and the pin is the SHA-384 of the server's Ed25519 public key — never the name. A later attempt (a reconnect, or a fresh process) may resolve the name to a different machine; the fingerprint check is what refuses that re-resolve, by ending the client with the identity-changed error rather than tunnelling onto a new host. An operator who relies on a hostname is trusting the resolver's freshness, not the pin — the pin only survives a re-resolve when the new endpoint presents the same fingerprint, which is exactly why the fingerprint must be verified out of band. On the `up` conf path, later attempts do re-resolve the name: a reconnect redial re-resolves the endpoint and re-derives the gap-coverage exception from the fresh answer, installing the exception before the dial so the redial itself keeps its path, and falls back to the last good address when the resolver cannot answer. A failed re-resolution or redial re-pin is logged (`up: gap coverage: endpoint re-resolution: <err>` or `up: gap coverage: redial re-pin: <err>`) and does not stop the dial.
+- **DNS-resolved endpoints pin the fingerprint, not the name**: an `Endpoint` written as a hostname is resolved at dial time, and the pin is the SHA-384 of the server's presented identity bundle — never the name. A later attempt (a reconnect, or a fresh process) may resolve the name to a different machine; the fingerprint check is what refuses that re-resolve, by ending the client with the identity-changed error rather than tunnelling onto a new host. An operator who relies on a hostname is trusting the resolver's freshness, not the pin — the pin only survives a re-resolve when the new endpoint presents the same fingerprint, which is exactly why the fingerprint must be verified out of band. On the `up` conf path, later attempts do re-resolve the name: a reconnect redial re-resolves the endpoint and re-derives the gap-coverage exception from the fresh answer, installing the exception before the dial so the redial itself keeps its path, and falls back to the last good address when the resolver cannot answer. A failed re-resolution or redial re-pin is logged (`up: gap coverage: endpoint re-resolution: <err>` or `up: gap coverage: redial re-pin: <err>`) and does not stop the dial.
 
-To check a fingerprint out of band, compare the daemon's startup line `daemon server-key fingerprint=<hex>` with the pin file on the client — `sha384sum /etc/burrow/server.key.pub` prints the same hex, because the fingerprint is the SHA-384 of the raw 32-byte public key. A mismatch means the client pins a different key than the daemon serves. For a bundle pin file the fingerprint is the SHA-384 of the whole 2,624-byte bundle, so `sha384sum` of the element file does not match it; compare against the daemon's startup fingerprint instead.
+To check a fingerprint out of band, compare the daemon's startup line `daemon server-key fingerprint=<hex>` with the fingerprint your client pins. That startup fingerprint is the SHA-384 of the server's whole 2,624-byte identity bundle — `sha384sum /etc/burrow/server.key.pub` does not print it, because the `.pub` file holds only the 32-byte Ed25519 element; the bundle fingerprint is what `server-keygen` prints to stderr, what the pin file lists as each line's first field, and what every client-side log names. A mismatch between daemon and pin file means the client pins a different identity than the daemon serves.
 
 #### The bundle pin file format (`[Server] Pin`)
 
@@ -343,18 +345,19 @@ A line whose fingerprint does not equal the SHA-384 of its own bundle is a parse
 
 Rotation with a bundle pin file: append the new bundle (keeping the old one until the fleet has reconnected) and drop the old line afterwards. With two live entries the client keeps the identity presentation on and accepts either bundle; with one live entry it switches to the smaller presentation-omission handshake automatically.
 
-Failed proofs fail closed with no session and no tunnel handshake: `auth: server closed before identity proof` (a daemon that predates server identity, or the client itself was rejected), `auth: server identity proof truncated (got <n> of 96 bytes)`, `auth: server identity signature invalid`.
+Failed proofs fail closed with no session and no tunnel handshake: `auth: server closed before identity proof` (the stream ended before the proof arrived — a daemon that predates the exchange, or the client itself was rejected), `auth: server identity proof truncated (got <n> of <total> bytes)` (the flight was sized from the echo byte and arrived short), `auth: server identity signature invalid (ML-DSA-87)` / `auth: server identity signature invalid (Ed25519)` (a half of the pair failed verification), and the pin-mismatch lines named under each pin shape above.
 
 Rotation is manual: generate a new pair with `server-keygen`, redeploy the daemon's seed file and every client's pin file, and restart both. There is no rotation protocol and no overlapping keys. `SIGHUP` does not reload this key (the reload covers the client key ring only), so the redeploy-and-restart rule stands for server identity.
 
-### The LegacyV2 migration window
+### The retired LegacyV2 key
 
-A current daemon speaks v3 and refuses v2 on both stages, with refusal lines that name the observed version and the fix. `[Daemon] LegacyV2 = true` in the daemon conf opens the migration window: the auth intake admits the `0x02` hello and such a session confirms under the unchanged pre-v3 tunnel handshake. The details that matter to an operator:
+There is no migration window any more. The `[Daemon] LegacyV2` switch that admitted pre-v3 clients was removed when the post-quantum handshake became the only one, and leaving the key in a daemon conf is now a load-time refusal that explains itself:
 
-- It is a `[Daemon]`-only conf key — there is no flag equivalent, because a one-shot serve shares no session window with old clients — so it is visible in the conf document you audit. A client conf is not a migration control: `LegacyV2` in `[Server]` is refused at load as an unknown key.
-- While it is on, the daemon logs one startup warning and one `handshake=legacy-v2 client=...` line per legacy session: the window is a countable exposure. Sessions admitted through it run without the v3 protections (no transcript-bound signature, no server liveness nonce), so the switch is a deliberate migration tool, not a steady state.
-- A v3 client needs no per-session action: it always speaks v3, even to a legacy-window server; the window only lets old clients keep working while the fleet upgrades.
-- Horizon: LegacyV2 is a migration window, scheduled for removal at the first tagged release once v3 is confirmed in production on both ends. Set the key back to `false` when the `handshake=legacy-v2` line stops appearing.
+```
+conf: /etc/burrow/server.conf:12: unknown key LegacyV2 in [Daemon] (retired: the LegacyV2 handshake window was removed when the post-quantum v4 handshake became the only one; delete the key)
+```
+
+A v2-era client dialing a current daemon gets a version-named refusal on the wire (`burrow: need protocol v4`), not a window: upgrade both ends. The one-shot stdio `serve`/`dial` pair is unaffected — it never used the key and keeps speaking its seed-protocol shape.
 
 [`UPGRADING.md`](./UPGRADING.md) carries the full operator upgrade sequence.
 
@@ -388,7 +391,7 @@ The server's identity is verified before the tunnel handshake: a pinned client (
 
 ## VPN / packet plane
 
-`--tun` turns an authenticated v3 session into an IPv4 packet tunnel. burrow opens the TUN device and moves packets. It does not set addresses, routes, or NAT, and it runs no network binaries itself. You do that with `ip`, `sysctl`, and `iptables`, either by hand or through the `--up-cmd` and `--down-cmd` hooks. The server's demux routes IPv4 and IPv6 by the packet's own version nibble; IPv6 addresses are assigned only on the `up`/`down` conf path (see [IPv6 dual-stack](#ipv6-dual-stack)), and the flag path below stays IPv4-only in assignment while still counting IPv6 frames it cannot route as drops.
+`--tun` turns an authenticated v4 session into an IPv4 packet tunnel. burrow opens the TUN device and moves packets. It does not set addresses, routes, or NAT, and it runs no network binaries itself. You do that with `ip`, `sysctl`, and `iptables`, either by hand or through the `--up-cmd` and `--down-cmd` hooks. The server's demux routes IPv4 and IPv6 by the packet's own version nibble; IPv6 addresses are assigned only on the `up`/`down` conf path (see [IPv6 dual-stack](#ipv6-dual-stack)), and the flag path below stays IPv4-only in assignment while still counting IPv6 frames it cannot route as drops.
 
 ### Prerequisites
 
@@ -579,8 +582,8 @@ ClientID = alice
 IdentityFile = /etc/burrow/alice.key
 # Pin sources — set AT MOST ONE (two at once refuses at load), and none at
 # all unless InsecureUnpinned = true below is set:
-#  1. Legacy element pin: the raw 32-byte Ed25519 public key file (from
-#     burrow server-keygen on the daemon).
+#  1. Element pin: the raw 32-byte Ed25519 element of the server's identity
+#     bundle (the server.key.pub that burrow server-keygen writes).
 ServerKey = /etc/burrow/server.key.pub
 #  2. Bundle pin file (see "The bundle pin file format" above):
 # Pin = /etc/burrow/server.pins
@@ -640,12 +643,10 @@ StatusSocket = /run/burrow/burrow.sock
 # instead of writing them to the server TUN. Optional; absent = false (off, the
 # default). A bool (true or false); an out-of-set value refuses at load.
 # client_to_client = false
-# Migration window for pre-v3 clients: true admits version 0x02 (v2) auth and
-# handshakes while the fleet upgrades. Optional; absent = false (fail-closed):
-# a v2 hello is refused with a line naming the version and this key. A bool.
-# It is a [Daemon]-only key and there is no flag equivalent; the flag path
-# stays v3-only. See "The LegacyV2 migration window" above.
-# LegacyV2 = false
+# There is no version-window key any more: LegacyV2 was retired when the
+# post-quantum handshake became the only one, and leaving it in the conf
+# refuses at load with a note telling you to delete it (see "The retired
+# LegacyV2 key" above).
 # Policy = aesgcm
 # TunQueue = 256
 # MaxClients = 64
@@ -759,7 +760,7 @@ RuntimeDirectoryMode=0700
 WantedBy=multi-user.target
 ```
 
-`ExecStopPost` covers the `kill -9` case: the process is dead, but the non-TUN routes it installed (the endpoint pin, and the retained gap coverage for a reconnect-budget client) are still in the routing table — `down` deletes them, and a subsequent `up` finds a clean host. On a normal stop the interface is already gone and `down` exits 0. The server unit is the same shape with `ExecStart=/usr/local/bin/burrow up /etc/burrow/server.conf` (a `burrow@server` template instance). With a reconnect budget in place — `ExecStart=/usr/local/bin/burrow up --reconnect 100 /etc/burrow/alice.conf`, or `Reconnect` in the conf — ordinary failures never reach systemd at all, and because the first dial is retried like any other failure, `up` can start before the daemon exists and simply connects when the daemon comes up; `Restart=on-failure` then remains only as the outer net for budget exhaustion. The unit is hardened: it carries no capabilities beyond `CAP_NET_ADMIN` and `CAP_NET_RAW`, forbids privilege escalation (`NoNewPrivileges=yes`), grants access only to `/dev/net/tun`, and makes the filesystem read-only except the runtime directory (`RuntimeDirectory=burrow`, mode 0700) that holds the status socket and its lock, so a compromised client cannot write the conf, the binary, or the key ring. The shipped unit's status socket is `/run/burrow/burrow.sock` (see `[Daemon].StatusSocket`).
+`ExecStopPost` covers the `kill -9` case: the process is dead, but the non-TUN routes it installed (the endpoint pin, and the retained gap coverage for a reconnect-budget client) are still in the routing table — `down` deletes them, and a subsequent `up` finds a clean host. On a normal stop the interface is already gone and `down` exits 0. The server unit is the same shape with `ExecStart=/usr/local/bin/burrow up /etc/burrow/server.conf` (a `burrow@server` template instance). The shipped unit defines no `ExecReload`, so `systemctl reload` has no path today (it fails with no reload command defined): reload the key ring with `kill -HUP` (or `systemctl kill -s SIGHUP <daemon-unit>`), and use `systemctl restart` for everything else. With a reconnect budget in place — `ExecStart=/usr/local/bin/burrow up --reconnect 100 /etc/burrow/alice.conf`, or `Reconnect` in the conf — ordinary failures never reach systemd at all, and because the first dial is retried like any other failure, `up` can start before the daemon exists and simply connects when the daemon comes up; `Restart=on-failure` then remains only as the outer net for budget exhaustion. The unit is hardened: it carries no capabilities beyond `CAP_NET_ADMIN` and `CAP_NET_RAW`, forbids privilege escalation (`NoNewPrivileges=yes`), grants access only to `/dev/net/tun`, and makes the filesystem read-only except the runtime directory (`RuntimeDirectory=burrow`, mode 0700) that holds the status socket and its lock, so a compromised client cannot write the conf, the binary, or the key ring. The shipped unit's status socket is `/run/burrow/burrow.sock` (see `[Daemon].StatusSocket`).
 
 ### What up does NOT touch
 
@@ -956,7 +957,7 @@ burrow status --json /run/burrow.sock | jq '.sessions[] | {client, plane, state,
 The default output is a `text/tabwriter` table, one row per live session. This is the transcript the CLI golden test pins, verbatim:
 
 ```
-burrow daemon 127.0.0.1:20600 handshake=v2 policy=aesgcm clients=2/64 uptime=1h16m7s fingerprint=abababababababababababababababababababababababababababababababababababababababababababababababab
+burrow daemon 127.0.0.1:20600 handshake=v4 policy=aesgcm clients=2/64 uptime=1h16m7s fingerprint=abababababababababababababababababababababababababababababababababababababababababababababababab
 keyring: /etc/burrow/clients.json (5 clients, sha256 cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd)
 CLIENT  ID  PLANE    STATE   REMOTE             AGE   REKEYS  SENT  RECV  DROPPED
 alice   s3  packets  active  203.0.113.7:52112  2m3s  1       120   98    2
@@ -965,7 +966,7 @@ alice   s3  packets  active  203.0.113.7:52112  2m3s  1       120   98    2
 
 Reading it:
 
-- The summary line is the daemon itself: what it listens on (the single address, or the pool joined exactly as the `daemon serving pool …` startup line joins it), the handshake (always `v2` — the flag that used to make this field vary was removed with the unauthenticated daemon mode; note this constant names the daemon's authenticated-session mode, a pinned schema label, **not** the wire protocol version — sessions speak v3, and a session admitted through the LegacyV2 window logs `handshake=legacy-v2` per session), the policy, `clients=<current>/<max>`, uptime, and the server identity fingerprint, which is empty only in the defensive no-identity case (every daemon path requires `--server-key-file`).
+- The summary line is the daemon itself: what it listens on (the single address, or the pool joined exactly as the `daemon serving pool …` startup line joins it), the handshake (always `v4` — the authenticated wire protocol the daemon speaks; the field stayed in the schema as a constant when the unauthenticated daemon mode and the `--handshake` flag that used to vary it were removed), the policy, `clients=<current>/<max>`, uptime, and the server identity fingerprint — the SHA-384 of the daemon's long-lived identity bundle, exactly what clients pin — which is empty only in the defensive no-identity case (every daemon path requires `--server-key-file`).
 - The `keyring` line names the file the daemon loaded, how many clients it holds, and `sha256 <hex>`: the SHA-256 of the **exact ring bytes the daemon accepted**. It prints `keyring: none` (JSON `null`) for a daemon that holds no ring; since the v1 daemon mode was removed every daemon path loads one, so this is the defensive case only.
 - `AGE` is the session's age in `time.Duration` form, derived from its start time. There is no per-packet activity clock, so age is all the daemon reports.
 - `SENT`/`RECV`/`DROPPED` are packet-plane counters. A `plane=stdio` row prints `-` in all three, and its JSON omits `sent`/`recv`/`dropped` entirely rather than zero-filling them.
@@ -975,7 +976,7 @@ Reading it:
 The no-ring/no-identity form the same CLI golden test pins — a synthetic snapshot with an empty registry, since a live authenticated daemon always has a ring and an identity key — prints the header with no rows:
 
 ```
-burrow daemon 127.0.0.1:20600 handshake=v2 policy=plain clients=2/0 uptime=1h16m7s fingerprint=
+burrow daemon 127.0.0.1:20600 handshake=v4 policy=plain clients=2/0 uptime=1h16m7s fingerprint=
 keyring: none
 CLIENT  ID  PLANE  STATE  REMOTE  AGE  REKEYS  SENT  RECV  DROPPED
 ```
@@ -993,21 +994,21 @@ alice   47b09e3625fdb39c7361c274161fd2d3  stdio  draining  @       1s   0       
 |---|---|
 | `version` | always `2` (the version 1 document, minus the refusal counters, is the additive superset — readers tolerate unknown fields) |
 | `fingerprint` | server identity fingerprint; `""` only in the defensive no-identity case (every daemon path requires `--server-key-file`) |
-| `listening`, `handshake`, `policy` | the same values as the summary line; `handshake` is the constant `"v2"` since the flag and the mode it used to select were removed — it names the daemon's authenticated-session mode, not the wire protocol (sessions speak v3; LegacyV2 sessions log `handshake=legacy-v2` per session) |
+| `listening`, `handshake`, `policy` | the same values as the summary line; `handshake` is the constant `"v4"` — the authenticated wire protocol the daemon speaks, kept as a constant since the flag and the mode it used to select were removed |
 | `maxClients`, `clients` | the cap (`0` = unlimited) and the current registry count; a draining session still holds its slot until it leaves |
 | `startedAt`, `uptimeSeconds` | daemon start (RFC3339 UTC) and uptime |
 | `keyring` | `{"path": "...", "clients": <n>, "sha256": "<hex of the accepted bytes>"}`, or `null` with no ring |
 | `sessions[]` | `id`, `client`, `remote`, `plane` (`packets` or `stdio`), `policy`, `state`, `auth`, `startedAt`, `ageSeconds`, `rekeys` — plus `sent`, `recv`, `dropped` on `plane=packets` rows only — plus the session-truth block below, always present on every row |
 | Session truth (every row) | `suite` (the negotiated cipher suite as `0xNN`), `sig_alg` (the identity signature pair, `ml-dsa-87+ed25519`), `kem_fingerprint` (SHA-384 of this session's ephemeral KEM public key), `server_identity_fingerprint` (SHA-384 of the daemon's own identity bundle — what clients pin), `client_identity_fingerprint` (SHA-384 of the admitted client's key-ring bundle), `pinned` (bool), `handshake_bytes` (int, bytes moved during the auth exchange) |
 | `refusals` | every connection the daemon turned away (pre-auth budget and hello-deadline refusals); a cumulative counter |
-| `refusals_dropped` | refusal lines that did not reach the daemon's bounded refuse queue (the silent-drop count); a cumulative counter |
+| `refusals_dropped` | refusal lines that did not reach the daemon's bounded refuse queue (the silent-drop count); a cumulative counter. What a dropped refusal record means for the operator: `refusals` stays exact either way — it is counted when the connection is turned away, not when the line drains — so a non-zero value means the per-peer refusal detail (who, when, why) was under-reported in the refuse log while the totals stayed authoritative. Nothing on the peer side needs remedying; sustained growth across polls says the refuse queue's bound deserves a look |
 | `accept_retries` | temporary accept retries across every tunnel serve loop since process start (capped-backoff retries on transient accept errors); a cumulative counter |
 
 The session-truth keys are **always emitted on every row** — consumers can bind to the key set alone and never need an existence check. An absent *observation* is reported as the field's zero value, never as a missing key: `""` means the daemon did not observe that value for this session (a legacy-v1-era row, or a client whose identity the ring cannot resolve for `client_identity_fingerprint`), `false`/`0` likewise. The three fingerprints are three distinct values with three distinct meanings and never share a value: the ephemeral KEM key is per-handshake and changes on every reconnect (it is the same value as the startup line's `fingerprint=`), the server identity fingerprint is long-lived and stable across restarts, the client identity fingerprint identifies the ring entry that was admitted. `pinned` is the daemon's *observation of the handshake* — true only when the client asked for the identity presentation to be omitted, which a full-bundle pin does — not a statement that the client verified anything (see pin semantics above); an element-pin or unpinned client reads `pinned=false`. This block is additive growth on the version 2 document: `version` stays `2` because no existing field changed meaning, so readers that tolerate unknown fields (all do) keep working across the change.
 
 ### Scraping and alerting
 
-The socket is a one-shot server: every connection gets exactly one newline-terminated JSON document and EOF, so the idiomatic consumer is a per-poll `burrow status --json /run/burrow.sock | jq ...` in a cron/systemd timer/monitoring agent, never an opened stream. Each poll is independent and carries a whole snapshot: do not diff the previous document to infer liveness — each one is complete. Available headline fields: `version` (always `2`), `listening`, `handshake` (`v2`), `policy`, `maxClients` (`0` = unlimited), `clients` (current registry count), `startedAt`/`uptimeSeconds`, `keyring` (path, clients, sha256 of the accepted bytes — or `null`), `sessions[]`, and the refusal counters `refusals` (every connection the daemon turned away: pre-auth budget and hello-deadline refusals) and `refusals_dropped` (refusal lines that did not reach the daemon's bounded refuse queue — the silent-drop count), plus `accept_retries` (temporary accept retries across every tunnel serve loop since process start). Per-session counters `sent`/`recv`/`dropped` are per-session, not cumulative: a row re-appears with a fresh counter set when the session is re-established, and there is no history — a session that existed between two polls and is gone by the next does not leave residue. `state` is `active` or `draining`; a stale `active` row after the daemon should have exited means the socket is stale or the daemon is hung — check the lock file, the journal, and the process, and do not alert on the counters themselves. Note also that `status` exits 1 (not a partial document) on a transport failure or an unreadable answer — a cron job should treat exit 1 as the alert trigger, not parse stdout.
+The socket is a one-shot server: every connection gets exactly one newline-terminated JSON document and EOF, so the idiomatic consumer is a per-poll `burrow status --json /run/burrow.sock | jq ...` in a cron/systemd timer/monitoring agent, never an opened stream. Each poll is independent and carries a whole snapshot: do not diff the previous document to infer liveness — each one is complete. Available headline fields: `version` (always `2`), `listening`, `handshake` (`v4`), `policy`, `maxClients` (`0` = unlimited), `clients` (current registry count), `startedAt`/`uptimeSeconds`, `keyring` (path, clients, sha256 of the accepted bytes — or `null`), `sessions[]`, and the refusal counters `refusals` (every connection the daemon turned away: pre-auth budget and hello-deadline refusals) and `refusals_dropped` (refusal lines that did not reach the daemon's bounded refuse queue — the silent-drop count). A non-zero `refusals_dropped` means the daemon turned away more peers than the refuse log recorded: the `refusals` total is counted at refusal time and stays exact, while some per-peer detail lines (who, when, why) never reached the log — treat the totals as authoritative and the detail as under-reported; nothing on the peer side needs remedying, but sustained growth across polls means the refuse queue's bound deserves a look, plus `accept_retries` (temporary accept retries across every tunnel serve loop since process start). Per-session counters `sent`/`recv`/`dropped` are per-session, not cumulative: a row re-appears with a fresh counter set when the session is re-established, and there is no history — a session that existed between two polls and is gone by the next does not leave residue. `state` is `active` or `draining`; a stale `active` row after the daemon should have exited means the socket is stale or the daemon is hung — check the lock file, the journal, and the process, and do not alert on the counters themselves. Note also that `status` exits 1 (not a partial document) on a transport failure or an unreadable answer — a cron job should treat exit 1 as the alert trigger, not parse stdout.
 
 Security: the socket is unauthenticated apart from its `0600` mode. Anything that can open it — same uid, or root — sees client ids, peer addresses, and traffic counters. There is no access control beyond the file mode.
 
@@ -1210,12 +1211,12 @@ Both halves are required. A missing QKD or PQC half is an error; the source neve
   "key_fingerprint": "d0dc7aa8b6c94f1a2b3c4d5e6f708192a3b4c5d6e7f80912a3b4c5d6e7f80912",
   "consumed": true,
   "fallback_used": false,
-  "compliance_profile": "CNSA 2.0 key-establishment/symmetric (partial: HMAC-SHA256 KDF/MAC, Ed25519)",
+  "compliance_profile": "CNSA 2.0 key-establishment/symmetric (partial: HMAC-SHA256 tunnel-key expansion outside the CNSA 2.0 claim; observed: operation seed-source, negotiated suite none, cipher policy aesgcm, no peer identity, seed input source qkd, method qkd, FIPS 140-3 module not enforced)",
   "timestamp": "2026-11-16T22:00:00Z"
 }
 ```
 
-The record never carries seed material. `compliance_profile` is `CNSA 2.0 key-establishment/symmetric (partial: HMAC-SHA256 KDF/MAC, Ed25519)` for `aesgcm`, `non-CNSA` for `otp`, and `none` for `plain`. The `aesgcm` value is deliberately qualified: the key establishment (ML-KEM-1024) and the symmetric cipher (AES-256-GCM) are CNSA 2.0, but the HMAC-SHA256 KDF/MAC and the Ed25519 identities are not, so the record never claims full CNSA 2.0.
+The record never carries seed material. `compliance_profile` is built per run: a claim head — `CNSA 2.0 key-establishment/symmetric` for `aesgcm`, `non-CNSA` for `otp`, `none` for `plain` — qualified by a `partial:` list and an `observed:` tail that names what that run actually saw (the operation, the negotiated suite, the cipher policy, the peer-identity status, the seed inputs, the FIPS module state). The `aesgcm` head is deliberately qualified: the key establishment (ML-KEM-1024) and the symmetric cipher (AES-256-GCM) are CNSA 2.0, but the HMAC-SHA256 tunnel-key expansion is not, and in authenticated sessions the ML-DSA-87/Ed25519 hybrid signature pair is not either — so the record never claims full CNSA 2.0.
 
 ## Timeouts
 
@@ -1230,11 +1231,11 @@ Zero disables a timeout. `--dial-timeout` bounds the pool attempt, not the sessi
 
 ## Security notes
 
-- `aesgcm` is the CNSA 2.0 key-establishment/symmetric profile, partial: the HMAC-SHA256 KDF/MAC and Ed25519 identities are outside the CNSA 2.0 claim. `otp` and `plain` are not CNSA 2.0.
+- `aesgcm` is the CNSA 2.0 key-establishment/symmetric profile, partial: the HMAC-SHA256 tunnel-key expansion — and in authenticated sessions the ML-DSA-87/Ed25519 hybrid signatures — are outside the CNSA 2.0 claim. `otp` and `plain` are not CNSA 2.0.
 - A port pool defeats a one-port sniffer only. It is obscurity, not secrecy.
 - A live `Conn` never hops ports mid-session.
 - QKD keys are one per session and zeroized after the seed is derived.
-- v3 server identity: a pinned client verifies the server's Ed25519 proof, signed over the server-tagged v3 transcript and bound to the identity element the client signed for, before the tunnel handshake, and fails closed on mismatch; an unpinned `dial` only checks self-consistency and logs `server identity=unpinned fingerprint=...` — treat it as unauthenticated. LegacyV2 sessions keep the weaker v2 proof shape.
+- v4 server identity: a pinned client verifies the server's hybrid identity proof (ML-DSA-87 + Ed25519 signatures over the server-tagged v4 transcript) and the presented identity bundle against its pin, before the tunnel handshake, and fails closed on mismatch; an unpinned `dial` only checks self-consistency and logs `server identity=unpinned fingerprint=...` — treat it as unauthenticated.
 - The evidence record and logs name the source, method, key ID, and fingerprint. They never name the seed.
 - The daemon's status socket is unauthenticated apart from its `0600` mode: anyone who can open it — same uid, or root — reads client ids, peer addresses, and traffic counters. It never exposes seed or key material; the key-ring `sha256` is a change marker, not a secret.
 - `plain` ignores the seed for the cipher and uses a zero MAC key; two `plain` peers with different seeds still handshake.
@@ -1293,25 +1294,23 @@ material, err := kme.FetchKey(ctx, keyID)
 ## Upgrade notes
 
 What changes when you move from a pre-Phase-Z build to this one, in the order
-it can bite you. For the operator run-book of the current protocol-v3 switch,
-see [`UPGRADING.md`](./UPGRADING.md).
+it can bite you. The bullets below are the earlier incompatible cycles in
+historical order; for the operator run-book of the current post-quantum (v4)
+switch, see [`UPGRADING.md`](./UPGRADING.md).
 
-- **Protocol v3 (Phase AE): the authenticated wire changed again, and v2 is now
-  a refusal by default.** The auth intake and the tunnel key-confirmation
-  handshake both speak version 3 (`0x03`): the client signature is bound to the
-  server's presented identity element, the proof's key must equal the identity
-  the client signed for, and the handshake reply carries a server liveness
-  nonce. There is no negotiation — the first wire byte declares the version —
-  and a v3 client never downgrades. A pre-v3 (v2) client against a current
-  daemon is refused on both stages with lines naming the version and the fix;
-  the fix is `[Daemon] LegacyV2 = true` on the daemon while the fleet upgrades,
-  the migration window described in [The LegacyV2 migration
-  window](#the-legacyv2-migration-window). Set the key back when the
-  `handshake=legacy-v2` line stops appearing: the window is scheduled for
-  removal at the first tagged release once v3 is confirmed in production on
-  both ends. The one-shot stdio `serve`/`dial` seed path rides the same v3
-  handshake, and its data keys and pads bind to each exchange's nonces too;
-  both ends are the same burrow binary, so there is no fleet issue there.
+- **Protocol v3 (historical; superseded by v4): the authenticated wire changed,
+  and v2 became a refusal by default.** The auth intake and the tunnel key-confirmation
+  handshake spoke version 3 (`0x03`): the client signature was bound to the
+  server's presented identity element, the proof's key had to equal the identity
+  the client signed for, and the handshake reply carried a server liveness
+  nonce. There was no negotiation — the first wire byte declared the version —
+  and a v3 client never downgraded. The `[Daemon] LegacyV2` migration window
+  that admitted v2 clients during that switch has since been retired; see
+  [The retired LegacyV2 key](#the-retired-legacyv2-key). The one-shot stdio
+  `serve`/`dial` seed path still rides the v3 handshake — it is that path's
+  permanent protocol — and its data keys and pads bind to each exchange's
+  nonces; both ends are the same burrow binary, so there is no fleet issue
+  there.
 - **The authenticated wire changed; there is no compatibility shim.** An
   authenticated `aesgcm` session now derives per-direction data keys
   (`tunnel:aesgcm:c2s` / `tunnel:aesgcm:s2c`) instead of one key for both
@@ -1322,10 +1321,13 @@ see [`UPGRADING.md`](./UPGRADING.md).
 - **One-shot `serve`/`dial` now default to `aesgcm`, not `otp`.** A script that
   relied on the old default keeps working (both paths take a seed), but it now
   gets an AEAD session. If it genuinely needs the old behavior, pass
-  `--policy otp` explicitly — and expect the startup warning: a static seed
-  under `otp` reuses the same keystream pad on every v2/`LegacyV2` run, so on
-  that path the seed file is single-use per pad; v3 sessions re-key the pad
-  per handshake, but derive a fresh one per session regardless.
+  `--policy otp` explicitly — and expect the startup warning: the seed file is
+  single-use material, so two sessions on one pad are two-time-pad on the same
+  key material. The replay cost is historical: every handshake this build
+  performs expands its pads from a root salted with both handshake nonces, so
+  sessions against one seed get distinct pads, and a fresh seed from
+  `burrow seed-source` remains good practice rather than a correctness
+  requirement.
 - **Every authenticated `dial` now requires a pinned server identity.** A dial
   with `--client-id`/`--identity-file` and no `--server-key` is refused with
   `an authenticated dial requires a pinned server identity`. Fix the script by
@@ -1370,9 +1372,9 @@ see [`UPGRADING.md`](./UPGRADING.md).
 | `server key file ...: expected 32 bytes` | the file is not the raw 32-byte output of `server-keygen` |
 | `auth: server identity mismatch: pinned <fp>, presented <fp>` | the daemon serves a different server key than the client pins; redeploy the pin or the daemon key and restart |
 | `auth: server closed before identity proof` | the daemon predates server identity and sends no proof, or this client was rejected by it |
-| daemon log: `version 0x02 is legacy v2: upgrade the client to v3, or set LegacyV2 = true on this server to admit v2 during migration` | an old (pre-v3) client is dialing a current daemon that refuses v2 by default; upgrade the client, or open the migration window with `[Daemon] LegacyV2 = true` (see [The LegacyV2 migration window](#the-legacyv2-migration-window)) |
-| daemon log: `handshake version 0x02 is not v3: upgrade the peer to v3, or set LegacyV2 = true on this server to admit v2 handshakes during migration` | the same refusal on the tunnel handshake stage; same fix |
-| an authenticated `dial` against a pre-v3 daemon ends at EOF mid-exchange (reconnect classifies it `rejected`) with no version-named refusal | the server predates protocol v3 and cannot read the `0x03` hello; named refusals run on the current-daemon side only. Upgrade the server (or keep the daemon's LegacyV2 window open while both ends move) |
+| daemon log: `burrow: need protocol v4` | a pre-v4 client is dialing a current daemon, which refuses the pre-v4 hello on the auth stage; upgrade both ends — there is no migration window any more, and the retired `LegacyV2` key refuses at load (see [The retired LegacyV2 key](#the-retired-legacyv2-key)) |
+| daemon log: `burrow: need tunnel protocol v4` | the same refusal on the tunnel handshake stage (the daemon drains the rest of the peer's hello, writes this line, then closes); same fix |
+| an authenticated `dial` against a pre-v4 daemon ends at EOF mid-exchange (reconnect classifies it `rejected`) with no version-named refusal | the server predates protocol v4 and cannot read the `0x04` hello; named refusals run on the current-daemon side only. Upgrade the server |
 | `conf: ...: [Server].ServerKey is required` / `...: [Daemon].ServerKeyFile is required` | add the key to the conf (see [Server identity](#server-identity)) |
 | `netinfo: unsupported version 1` | the peer predates the 28-byte v2 record (it still sends a v1 record); the v2 record has no compat shim — upgrade both sides |
 | `auth: duplicate key ring tun6_ip ...` / `key ring "...": tun6_ip ...` | two entries share one `tun6_ip`, or the value is not a canonical true-IPv6 (not IPv4-mapped, unspecified, loopback, link-local, or multicast); fix the ring |
@@ -1407,6 +1409,6 @@ Design documents covering the work above live in the source vault (`dw-sb`,
 - `README.md`: the `expand` package.
 - `pkg/tunnel/README.md`: the tunnel wire format, handshake, close semantics, port pool, serve loops.
 - `PROJECT-OVERVIEW.md`: package map and phase history.
-- `UPGRADING.md`: the operator upgrade run-book for each incompatible cycle, including the current protocol v3 switch and the LegacyV2 migration window.
+- `UPGRADING.md`: the operator upgrade run-book for each incompatible cycle, including the current post-quantum (v4) switch and its rollback procedure.
 - `CHANGELOG.md`: the dated per-phase record of what shipped when.
 - `TRACEABILITY.md`: maps each spec criterion to the test that covers it — the reference replacing inline criterion tags in these docs. It lives in the spec vault (`04-projects/burrow-specs/TRACEABILITY.md`), not in this repo: `make traceability` runs its citation gate only when that vault sits adjacent to this one, and skips with an explicit line otherwise.

@@ -173,7 +173,7 @@ func (c *Conn) handshakeClient(key []byte, v4 bool) error {
 	// arrived is in this buffer, and the tunnel plane's frozen cleartext
 	// refusal reason can be matched against it — a peer that was told why
 	// the hello died never has to guess whether the stream broke or the
-	// server spoke. The wire is unchanged: the same 144 bytes, read whole
+	// server spoke. The wire is unchanged: the same 73 bytes, read whole
 	// before any check, exactly as the four field reads consumed them.
 	reply := make([]byte, 1+nameField+nonceSize+macSize)
 	n, rerr := io.ReadFull(c.rw, reply)
@@ -533,7 +533,7 @@ func helloRefusalFromRead(n int, buf []byte, err error) error {
 // wire, not only in the local error: the server first drains the rest of the
 // peer's hello, then writes the tunnel plane's frozen cleartext reason, then
 // closes the transport raw. The drain runs BEFORE the write and takes the
-// whole remaining hello (a version-carrying hello is 144 bytes and the server
+// whole remaining hello (a version-carrying hello is 73 bytes and the server
 // already consumed the version byte): emptying the read queue is what lets
 // the close send a FIN instead of an RST, so the reason the peer has not read
 // yet survives to be read. No failure dance follows — the peer has its answer
@@ -550,7 +550,7 @@ func helloRefusalFromRead(n int, buf []byte, err error) error {
 // hello carries no version byte: the refused
 // byte is the first byte of the peer's fixed-width name field, and a real v2
 // peer is mid-hello, blocked writing the rest, so the server drains the
-// remaining 79 hello bytes before the dance can rendezvous instead of
+// remaining 71 hello bytes before the dance can rendezvous instead of
 // deadlocking against a peer that is writing, not reading. A peer that sends
 // nothing at all only costs the handshake deadline — the session dies on the
 // refusal either way.

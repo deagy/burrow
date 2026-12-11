@@ -734,3 +734,204 @@ func TestV4IsTheOnlyClientPath(t *testing.T) {
 		t.Errorf("versions = %d/%d, want 4/4", client.Version, server.Version)
 	}
 }
+
+// --- intake pricing: a hostile arrival is refused after a bounded read ---
+
+// scriptedIntakeWire is an in-memory peer wire for the intake-pricing tests.
+// The hostile arrival is scripted bytes; every byte the server consumes off
+// the stream is tallied in Read, and every byte written back is captured, so
+// a refusal's intake can be priced against the contract's fixed widths
+// (contract §3) and its reply against the refusal grammar (contract §8).
+type scriptedIntakeWire struct {
+	r      *bytes.Reader
+	w      bytes.Buffer
+	reads  int
+	writes int
+}
+
+func (s *scriptedIntakeWire) Read(p []byte) (int, error) {
+	n, err := s.r.Read(p)
+	s.reads += n
+	return n, err
+}
+
+func (s *scriptedIntakeWire) Write(p []byte) (int, error) {
+	n, err := s.w.Write(p)
+	s.writes += n
+	return n, err
+}
+
+// intakeServerConfig is a server configuration with empty rings: every client
+// is unknown, so scripted arrivals reach the intake grammar without ever
+// being admitted.
+func intakeServerConfig(t *testing.T) ServerConfig {
+	t.Helper()
+	return ServerConfig{
+		KeyRing:              emptyRingV1(t),
+		KeyRingV2:            v4RingOf(nil),
+		ServerPrivateKeySeed: newServerKeySeed(t),
+	}
+}
+
+// TestServerEstablishVersionRefusalIntakePriced prices the pre-v4 version
+// refusal: the server consumes exactly the two header bytes (version + suite
+// flags), answers with the bare cleartext reason, and leaves every trailing
+// byte unread. A hostile peer cannot make a refusing server read further.
+func TestServerEstablishVersionRefusalIntakePriced(t *testing.T) {
+	junk := bytes.Repeat([]byte{0xEE}, 4096)
+	wire := &scriptedIntakeWire{r: bytes.NewReader(append([]byte{versionV3, 0x00}, junk...))}
+	if _, err := ServerEstablish(context.Background(), wire, intakeServerConfig(t)); err == nil {
+		t.Fatal("server accepted a pre-v4 header, want refusal")
+	} else {
+		var versionErr *ErrProtocolVersion
+		if !errors.As(err, &versionErr) {
+			t.Fatalf("error = %v, want *ErrProtocolVersion", err)
+		}
+	}
+	if wire.reads != 2 {
+		t.Errorf("server consumed %d bytes, want exactly 2 (version + suite flags)", wire.reads)
+	}
+	if got := wire.w.String(); got != protocolVersionRefusalText {
+		t.Errorf("server wrote %q, want the bare cleartext reason %q", got, protocolVersionRefusalText)
+	}
+	if wire.r.Len() != len(junk) {
+		t.Errorf("%d bytes unread, want all %d trailing bytes left on the wire", wire.r.Len(), len(junk))
+	}
+}
+
+// TestServerEstablishSuiteRefusalIntakePriced prices the suite-field
+// refusals: every hostile suite byte — unknown id, reserved bit, chaining
+// demand, QKD demand — is refused by name after exactly the two header bytes
+// are consumed, before the client ID length is even read (contract §1, §3).
+func TestServerEstablishSuiteRefusalIntakePriced(t *testing.T) {
+	cases := []struct {
+		name       string
+		flags      byte
+		wantReason string
+	}{
+		{"unknown suite 0x02", 0x02, "suite 0x02 not implemented"},
+		{"reserved bit", suiteIDMLKEM1024 | suiteFlagReservedMask, "reserved bit 0x20"},
+		{"chaining demand", suiteIDMLKEM1024 | suiteFlagChainingRequest, "chaining demand 0x10"},
+		{"QKD demand", suiteIDMLKEM1024 | suiteFlagQKDRequest, "QKD demand 0x40"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			junk := bytes.Repeat([]byte{0xEE}, 4096)
+			wire := &scriptedIntakeWire{r: bytes.NewReader(append([]byte{versionV4, tc.flags}, junk...))}
+			_, err := ServerEstablish(context.Background(), wire, intakeServerConfig(t))
+			if err == nil {
+				t.Fatal("server accepted hostile suite flags, want refusal")
+			}
+			var suiteErr *ErrSuiteFIPS
+			if errors.As(err, &suiteErr) {
+				// A FIPS-enforced build refuses 0x02 with the explained
+				// record; an ordinary build refuses it as not implemented.
+				if !fipsOnlyMode() {
+					t.Fatalf("suite 0x02 refused as FIPS-only on a non-enforced build: %v", err)
+				}
+			} else {
+				if !errors.Is(err, ErrProtocol) {
+					t.Fatalf("error = %v, want ErrProtocol", err)
+				}
+				if !strings.Contains(err.Error(), tc.wantReason) {
+					t.Errorf("error = %q, want refusal naming %q", err, tc.wantReason)
+				}
+			}
+			if wire.reads != 2 {
+				t.Errorf("server consumed %d bytes, want exactly 2: the suite field is validated before any further read (contract §3)", wire.reads)
+			}
+			if wire.r.Len() != len(junk) {
+				t.Errorf("%d bytes unread, want all %d trailing bytes left on the wire", wire.r.Len(), len(junk))
+			}
+		})
+	}
+}
+
+// TestServerEstablishClientIDLengthRefusalIntakePriced prices the client-ID
+// length bound: both the oversized and the zero length are refused from the
+// single length byte, before any identity bytes are consumed (contract §3).
+func TestServerEstablishClientIDLengthRefusalIntakePriced(t *testing.T) {
+	cases := []struct {
+		name  string
+		idLen byte
+	}{
+		{"oversized 65", 65},
+		{"zero", 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			junk := bytes.Repeat([]byte{0xEE}, 4096)
+			wire := &scriptedIntakeWire{r: bytes.NewReader(append([]byte{versionV4, suiteIDMLKEM1024, tc.idLen}, junk...))}
+			if _, err := ServerEstablish(context.Background(), wire, intakeServerConfig(t)); err == nil {
+				t.Fatal("server accepted a hostile client ID length, want refusal")
+			} else {
+				if !errors.Is(err, ErrProtocol) {
+					t.Fatalf("error = %v, want ErrProtocol", err)
+				}
+				if want := "client ID length"; !strings.Contains(err.Error(), want) {
+					t.Errorf("error = %q, want refusal naming %q", err, want)
+				}
+			}
+			if wire.reads != 3 {
+				t.Errorf("server consumed %d bytes, want exactly 3 (header + length byte): the bound is checked before the identity is read (contract §3)", wire.reads)
+			}
+			if wire.w.Len() != 0 {
+				t.Errorf("server wrote %d bytes, want a silent close for a grammar violation", wire.w.Len())
+			}
+			if wire.r.Len() != len(junk) {
+				t.Errorf("%d bytes unread, want all %d trailing bytes left on the wire", wire.r.Len(), len(junk))
+			}
+		})
+	}
+}
+
+// TestServerEstablishUnknownClientFlight3IntakePriced prices the widest
+// refused arrival: an unknown client with a full-length identity is read
+// WHOLE at the contract's fixed flight-3 width (ML-KEM-1024 ciphertext +
+// signature pair = 6259 bytes) before the membership lookup refuses it, and
+// nothing beyond the fixed width is ever consumed — the server's total intake
+// is bounded at 6327 bytes no matter how much junk the peer keeps sending
+// (contract §3, §8).
+func TestServerEstablishUnknownClientFlight3IntakePriced(t *testing.T) {
+	clientID := bytes.Repeat([]byte{0x61}, maxClientIDLen)
+	flight3 := bytes.Repeat([]byte{0xAA}, kemCiphertextSize+sigPairSize)
+	junk := bytes.Repeat([]byte{0xEE}, 4096)
+	arrival := append([]byte{versionV4, suiteIDMLKEM1024, byte(len(clientID))}, clientID...)
+	arrival = append(arrival, modeStdio)
+	arrival = append(arrival, flight3...)
+	arrival = append(arrival, junk...)
+	wire := &scriptedIntakeWire{r: bytes.NewReader(arrival)}
+	if _, err := ServerEstablish(context.Background(), wire, intakeServerConfig(t)); err == nil {
+		t.Fatal("server admitted an unknown client, want the identity sentinel")
+	} else if !errors.Is(err, ErrIdentity) {
+		t.Fatalf("error = %v, want ErrIdentity", err)
+	}
+	wantReads := 2 + 1 + len(clientID) + 1 + kemCiphertextSize + sigPairSize
+	if wire.reads != wantReads {
+		t.Errorf("server consumed %d bytes, want exactly %d (header + length + id + mode + fixed flight-3 width)", wire.reads, wantReads)
+	}
+	if wire.r.Len() != len(junk) {
+		t.Errorf("%d bytes unread, want all %d trailing bytes left on the wire", wire.r.Len(), len(junk))
+	}
+}
+
+// TestServerEstablishTruncatedFlight3IntakePriced prices the short variant:
+// a peer that dies mid-flight is refused after consuming only the bytes it
+// actually sent — the fixed-width read never invents intake beyond the wire.
+func TestServerEstablishTruncatedFlight3IntakePriced(t *testing.T) {
+	short := bytes.Repeat([]byte{0xAA}, 100)
+	arrival := append([]byte{versionV4, suiteIDMLKEM1024, 1, 'x', modeStdio}, short...)
+	wire := &scriptedIntakeWire{r: bytes.NewReader(arrival)}
+	if _, err := ServerEstablish(context.Background(), wire, intakeServerConfig(t)); err == nil {
+		t.Fatal("server accepted a truncated flight, want refusal")
+	} else if want := "read v4 client reply"; !strings.Contains(err.Error(), want) {
+		t.Fatalf("error = %v, want %q", err, want)
+	}
+	wantReads := 2 + 1 + 1 + 1 + len(short)
+	if wire.reads != wantReads {
+		t.Errorf("server consumed %d bytes, want exactly %d (everything the peer sent)", wire.reads, wantReads)
+	}
+	if wire.r.Len() != 0 {
+		t.Errorf("%d bytes unread, want the arrival fully consumed", wire.r.Len())
+	}
+}

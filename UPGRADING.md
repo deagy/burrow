@@ -5,10 +5,90 @@ who runs a tunnel today and is planning the upgrade. The burrow security posture
 is pre-1.0: a build from before an incompatible cycle does not interoperate
 with a build after it — restart the whole path, not one end.
 
-## Protocol v3: auth intake and handshake (wire version byte 0x03)
+## Post-quantum v4: hybrid identities and the suite byte (wire version byte 0x04)
 
-The auth intake and the tunnel key-confirmation handshake both moved to
-protocol version 3. This is a wire change on both sides:
+The current cycle replaces the authenticated protocol. Both stages of an
+authenticated session — the auth exchange and the tunnel key-confirmation
+hello — now speak protocol version 4, and the auth hello carries a suite-flags
+byte besides the version: suite `0x01` (ML-KEM-1024 key establishment with
+ML-DSA-87 + Ed25519 hybrid identities) is the only suite this build admits, and
+any other value is refused. What an operator has to know:
+
+- **Identities changed shape.** A client identity is now a post-quantum bundle:
+  an ML-DSA-87 public key plus an Ed25519 public key (2,624 bytes), derived from
+  one 32-byte master seed. `burrow identity-keygen` mints a new one; for an
+  existing client seed file, `burrow export --seed-file <seed>` prints the
+  bundle its current build derives from that seed. Proof possession is a hybrid
+  signature pair (4,691 bytes) over the session transcript. The server proves
+  the same way; `burrow server-keygen` mints the server's bundle from a 32-byte
+  master seed, and the `.pub` file holds the bundle's 32-byte Ed25519 element —
+  what `--server-key` and `[Server] ServerKey` pin.
+- **The client key ring moved to schema v2**: a `clients.json` entry now carries
+  `"alg":"ml-dsa-87+ed25519"` and a `public_key` holding the full bundle as hex.
+  A pre-v4 (v1) ring document refuses at load by name:
+  `auth: parse key ring: client "<id>": v1 ring — expected alg "ml-dsa-87+ed25519", expected 2,624-byte bundle, got <size>-byte key`.
+  `burrow preflight clients.json` checks the ring before the daemon starts.
+- **Pin sources are mutually exclusive** on the client: `[Server] ServerKey`
+  (the 32-byte element), `[Server] Pin` (a v2 pin file whose lines read
+  `<fingerprint> <bundle-hex>[ not_after=<RFC3339>]`, fingerprint = SHA-384 of
+  the bundle), or `[Server] TrustedFingerprints` (fingerprints inline). Setting
+  two refuses at load (`[Server] pin sources ServerKey, Pin are mutually
+  exclusive; set at most one`), and so does combining any pin with
+  `[Server] InsecureUnpinned = true`. A dial configured with no pin source at all refuses before connecting: `burrow: an authenticated dial requires a pinned server identity: pass --server-key PATH, or --insecure-unpinned, or set [Server] InsecureUnpinned = true in the client conf`.
+- **Fingerprints are different numbers now.** A fingerprint is the SHA-384 of
+  the server's full 2,624-byte bundle, not of the 32-byte element a pre-v4 build
+  fingerprinted, so every fingerprint written down before this upgrade is stale:
+  re-read the value from the keygen output or from `burrow status` and update
+  `[Server] TrustedFingerprints`, the pin-file lines, and any runbook or alert
+  that matches on the old value.
+- **The `LegacyV2` migration window is retired.** The key refuses at load:
+  `conf: <path>:<line>: unknown key LegacyV2 in [Daemon] (retired: the LegacyV2 handshake window was removed when the post-quantum v4 handshake became the only one; delete the key)`.
+  There is no switch that admits a pre-v4 client.
+- **Mixed versions do not interoperate.** A pre-v4 client hitting a current
+  daemon is refused on the auth stage with the cleartext line
+  `burrow: need protocol v4` (raw close after the reason) and on the tunnel
+  stage with `burrow: need tunnel protocol v4` (FIN then close after draining
+  the rest of the hello). A daemon that predates v4 cannot read the `0x04`
+  hello and the client ends at EOF mid-exchange. A peer demanding an
+  unimplemented suite is refused with
+  `auth: protocol violation: suite 0x02 not implemented, want 0x01`;
+  a FIPS-mode build refuses the hybrid suite value with
+  `burrow: suite 0x02 not in fips`.
+- **The one-shot stdio `serve`/`dial` pair does not change**: it permanently
+  keeps its v3 seed-protocol shape and runs no identity exchange.
+- **Status gained additive per-session fields** — `suite`, `sig_alg`, three
+  separately named fingerprints (`kem_fingerprint`,
+  `server_identity_fingerprint`, `client_identity_fingerprint`), `pinned`, and
+  `handshake_bytes` — and the summary line reports `handshake=v4`. The document
+  `version` stays `2`: every change is additive, and the pinned/identity fields
+  are disclosure (they report what the handshake showed), not enforcement.
+
+**Upgrade sequence**: regenerate the artifacts (client bundles via
+`identity-keygen`/`export`, the v2 `clients.json`, the server seed via
+`server-keygen`, client pin files/pin keys), stop the path, deploy the new
+binary plus the new ring plus the new pins together, and start. A v4 client
+against a pre-v4 server, or the reverse, fails at the hello — an upgrade is a
+whole-path restart, not a rolling swap.
+
+**Rollback restores the binary AND both files.** A rolled-back (pre-activation)
+binary cannot read the artifacts a current build produces: pointed at a v2
+`clients.json` it refuses with `burrow: auth: parse key ring: unknown key "alg"`,
+and a v2 pin file passed as `--server-key` refuses with
+`burrow: server public key file <path>: expected 32 bytes, got <size>` (it wants
+the raw 32-byte key). Rehearsed against a pre-activation build, both refusals
+fire with exit 1. Rollback therefore means: restore the previous binary, restore
+the pre-activation ring document, and restore the pre-activation pinned server
+key — all three together, before starting. Keep a copy of the pre-activation
+`clients.json` and server public key before the cutover; the v2 artifacts cannot
+be down-converted in place.
+
+## Protocol v3 (historical on the authenticated plane): auth intake and handshake (wire version byte 0x03)
+
+The cycle that moved the auth intake and the tunnel key-confirmation handshake
+to protocol version 3. This was a wire change on both sides. The one-shot stdio
+`serve`/`dial` pair permanently keeps this v3 shape (no identity exchange runs
+there), so the section below is history for authenticated daemons and still
+describes the live stdio wire:
 
 - The auth hello's first byte is `0x03`, and the auth step-2 reply gained a
   32-byte server identity element right after the challenge. The client now
@@ -28,28 +108,28 @@ protocol version 3. This is a wire change on both sides:
   rebuilt as the built-in, and the same rule holds on rekey. Genuine built-ins
   and unresolved-name skips are unchanged.
 
-**Mixed versions do not interoperate by default**: a pre-v3 client hitting a
-current daemon is refused on both stages, and the refusal lines name the
-observed version and the exact remedy. There is no negotiation — the first
-wire byte declares the version.
+**Mixed versions did not interoperate by default**: a pre-v3 client hitting a
+current-at-the-time daemon was refused on both stages, and the refusal lines
+named the observed version and the exact remedy. There was no negotiation — the
+first wire byte declared the version.
 
-**Migration window**: set `[Daemon] LegacyV2 = true` in the daemon conf to
-admit pre-v3 clients while the fleet upgrades. It is conf-only (no flag; the
-flag path stays v3-only) so it is visible in the conf document you audit.
-While it is on, the daemon logs one startup warning and one
-`handshake=legacy-v2 client=...` line per legacy session — set the key back
-to `false` when that line stops appearing. Every session admitted through
-the window runs without the v3 protections (no transcript binding, no
-liveness nonce), so the switch is a deliberate, countable exposure, not a
-steady state. Clients need no per-session action: a v3 client always speaks
-v3, even to a legacy-window server.
+**Migration window (later retired)**: that cycle shipped `[Daemon] LegacyV2 =
+true` in the daemon conf to admit pre-v3 clients while the fleet upgraded. It
+was conf-only (no flag; the flag path stayed v3-only) so it was visible in the
+conf document you audit. While it was on, the daemon logged one startup warning
+and one `handshake=legacy-v2 client=...` line per legacy session. Every session
+admitted through the window ran without the v3 protections (no transcript
+binding, no liveness nonce), so the switch was a deliberate, countable
+exposure, not a steady state. The window was removed when the post-quantum v4
+handshake became the only one — see the retirement refusal above.
 
 **Amendment (2026-12-06): data keys bound to the handshake nonces.** The v3
-aesgcm data keys and otp pads now derive from a nonce-salted extract of the
+aesgcm data keys and otp pads began deriving from a nonce-salted extract of the
 session seed (both handshake nonces, client nonce first): every session on one
 static seed derives fresh keys and pads, and frames recorded from one session
-are refused in a later session on that seed. v2 and `LegacyV2` stay
-byte-identical. A v3 build from before the amendment does not interoperate
+are refused in a later session on that seed. The rule is kept by the v4 flow;
+the v2 and `LegacyV2` shapes that stayed byte-identical through it are retired
+with it. A v3 build from before the amendment does not interoperate
 with one after it — restart both ends together, as at any version boundary.
 
 ## Exit-code contract

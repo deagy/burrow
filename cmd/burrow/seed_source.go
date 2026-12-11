@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/fips140"
 	"encoding/hex"
 	"fmt"
 	"github.com/deagy/burrow/internal/conf"
@@ -174,16 +175,23 @@ func runSeedSource(ctx context.Context, shared *conf.Tunnel, opts *seedSourceOpt
 	seedlayer.Zeroize(seed)
 
 	rec := seedlayer.Record{
-		Source:            opts.source,
-		Method:            string(seed.Method),
-		KeyID:             seed.KeyID,
-		KeySourceID:       seed.KeySourceID,
-		SessionID:         runner.NewSessionID(),
-		KeyFingerprint:    seed.Fingerprint,
-		Consumed:          seed.Consumed,
-		FallbackUsed:      false,
-		ComplianceProfile: runner.ComplianceProfile(shared.Policy),
-		Timestamp:         time.Now().UTC(),
+		Source:         opts.source,
+		Method:         string(seed.Method),
+		KeyID:          seed.KeyID,
+		KeySourceID:    seed.KeySourceID,
+		SessionID:      runner.NewSessionID(),
+		KeyFingerprint: seed.Fingerprint,
+		Consumed:       seed.Consumed,
+		FallbackUsed:   false,
+		ComplianceProfile: runner.ComplianceProfile(runner.ComplianceObservation{
+			Operation: "seed-source",
+			Policy:    shared.Policy,
+			SeedInput: seedSourceSeedInput(opts, seed),
+			// A standalone run performs no handshake: it observes no suite
+			// and no peer identity, and the profile says so.
+			ModuleValidated: fips140.Enforced(),
+		}),
+		Timestamp: time.Now().UTC(),
 	}
 	if shared.EvidenceFile != "" {
 		if err := writeEvidenceFile(shared.EvidenceFile, rec); err != nil {
@@ -204,6 +212,23 @@ func runSeedSource(ctx context.Context, shared *conf.Tunnel, opts *seedSourceOpt
 // usesQKD reports whether the source needs the key management entity.
 func (o *seedSourceOptions) usesQKD() bool {
 	return o.source == "qkd" || o.source == "hybrid"
+}
+
+// seedSourceSeedInput names the seed inputs this run actually consumed: the
+// source, the method the seed layer reported, and — for the hybrid source —
+// the HKDF hash the two halves were combined with. It is an observation, not
+// a policy restatement: it names what ran, in the words the fetch produced.
+func seedSourceSeedInput(opts *seedSourceOptions, seed *seedlayer.Seed) string {
+	input := "source " + opts.source + ", method " + string(seed.Method)
+	if seed.Method == seedlayer.MethodHybrid {
+		switch opts.hash {
+		case seedlayer.HashSHA512:
+			input += ", HKDF-SHA-512 combine"
+		default:
+			input += ", HKDF-SHA-384 combine"
+		}
+	}
+	return input
 }
 
 // destinations lists the files this invocation writes, plus the files it reads

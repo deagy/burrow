@@ -8,10 +8,52 @@ in the source vault (`04-projects/burrow-specs/`).
 
 ## Unreleased
 
-burrow is pre-1.0 (see `SECURITY.md`). The wire changed again in this cycle
-(protocol v3, below), so a build from before it does not interoperate with a
-build after it; `[Daemon] LegacyV2` runs a counted migration window for
-pre-v3 clients.
+burrow is pre-1.0 (see `SECURITY.md`). The authenticated wire changed again in
+this cycle (post-quantum v4, below), so a build from before it does not
+interoperate with a build after it; the `[Daemon] LegacyV2` migration window is
+retired and leaving that key in a conf refuses at load. The upgrade and
+rollback sequence is in `UPGRADING.md`.
+
+### Post-quantum activation (v4)
+
+The authenticated protocol moved to version 4 on both stages: an auth hello
+first byte of `0x04` plus a suite-flags byte admitting suite `0x01` only
+(ML-KEM-1024 key establishment with ML-DSA-87 + Ed25519 hybrid identities), and
+a tunnel hello prefixed `0x04`. Operator-visible changes:
+
+- **Hybrid identities.** Client and server identities are now 2,624-byte
+  bundles (ML-DSA-87 public key + Ed25519 public key) derived from one 32-byte
+  master seed; proof possession is a 4,691-byte hybrid signature pair over the
+  session transcript. `identity-keygen` mints a client master seed and writes
+  the bundle as hex for the ring; `server-keygen` mints the server seed and
+  writes the bundle's 32-byte Ed25519 element to `.pub`; `export` derives a
+  client's bundle from an existing master seed. The daemon startup and pin
+  fingerprints are SHA-384 of the whole bundle.
+- **Client key ring schema v2.** `clients.json` entries carry
+  `"alg":"ml-dsa-87+ed25519"` and the full bundle as hex `public_key`; a v1
+  document refuses at load by name, and `preflight` validates the ring before
+  the daemon starts.
+- **Server pins, mutually exclusive.** `[Server] ServerKey` (the raw 32-byte
+  element), `[Server] Pin` (a v2 pin file of `<fingerprint> <bundle-hex>[
+  not_after=<RFC3339>]` lines), or `[Server] TrustedFingerprints` (fingerprints
+  inline); setting two refuses at load, and any pin combined with
+  `[Server] InsecureUnpinned = true` refuses.
+- **The `LegacyV2` migration window is retired.** The key refuses at load with
+  a note naming the removal and the fix (delete the key). There is no switch
+  that admits a pre-v4 client; the wire refusals name the version
+  (`burrow: need protocol v4`, `burrow: need tunnel protocol v4`).
+- **Session seed and key domains.** The session seed derives under
+  `burrow:session:v4` (HKDF-SHA-384, domain-separated per version); the tunnel
+  confirmation key keeps the `burrow:handshake:v3` domain label shared by the
+  v3 and v4 flows.
+- **Status gained additive per-session fields.** `suite`, `sig_alg`,
+  `kem_fingerprint`, `server_identity_fingerprint`,
+  `client_identity_fingerprint`, `pinned`, and `handshake_bytes`; the summary
+  line reports `handshake=v4`. The document `version` stays `2`; the
+  `pinned=` field is disclosure (the handshake's presentation answer), not
+  enforcement.
+- **The one-shot stdio `serve`/`dial` pair is unchanged.** It permanently
+  keeps its v3 seed-protocol shape and runs no identity exchange.
 
 ### Phase AF
 

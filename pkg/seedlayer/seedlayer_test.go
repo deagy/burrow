@@ -11,6 +11,13 @@ import (
 	"time"
 )
 
+// testComplianceProfile is an observation-based compliance profile string of
+// the shape the runner produces (internal/runner.ComplianceProfile). The
+// record round-trip tests below use it as an arbitrary field value: the seed
+// layer carries the string without interpreting it, and the JSON field name
+// and record shape are what these tests pin.
+const testComplianceProfile = "CNSA 2.0 key-establishment/symmetric (partial: HMAC-SHA256 tunnel-key expansion and ML-DSA-87/Ed25519 hybrid signatures outside the CNSA 2.0 claim; observed: operation tunnel-session, negotiated suite 0x01 (ML-KEM-1024), cipher policy aesgcm, peer identity verified against configured ring, client asserted a full-bundle pin, seed input ML-KEM-1024 handshake secret, HKDF-SHA-384 session-seed derivation, HMAC-SHA256 tunnel-key expansion, FIPS 140-3 module not enforced)"
+
 // TestNormalizeSeed pins the seed-length rule: material shorter than 32 bytes
 // is rejected, longer material is normalized down to 32 bytes, and the
 // normalization is deterministic.
@@ -88,7 +95,7 @@ func TestRecordFields(t *testing.T) {
 		KeyFingerprint:    "fingerprint-1",
 		Consumed:          true,
 		FallbackUsed:      false,
-		ComplianceProfile: "cnsa-2.0",
+		ComplianceProfile: testComplianceProfile,
 		Timestamp:         timestamp,
 	}
 
@@ -145,8 +152,8 @@ func TestRecordFields(t *testing.T) {
 	if got["fallback_used"] != false {
 		t.Errorf("fallback_used = %v, want false", got["fallback_used"])
 	}
-	if got["compliance_profile"] != "cnsa-2.0" {
-		t.Errorf("compliance_profile = %v, want %q", got["compliance_profile"], "cnsa-2.0")
+	if got["compliance_profile"] != testComplianceProfile {
+		t.Errorf("compliance_profile = %v, want %q", got["compliance_profile"], testComplianceProfile)
 	}
 	if got["timestamp"] != timestamp.Format(time.RFC3339Nano) {
 		t.Errorf("timestamp = %v, want %v", got["timestamp"], timestamp.Format(time.RFC3339Nano))
@@ -175,7 +182,7 @@ func TestRecordNoSeed(t *testing.T) {
 		KeyFingerprint:    seed.Fingerprint,
 		Consumed:          seed.Consumed,
 		FallbackUsed:      false,
-		ComplianceProfile: "cnsa-2.0",
+		ComplianceProfile: testComplianceProfile,
 		Timestamp:         time.Now().UTC(),
 	}
 
@@ -212,7 +219,7 @@ func TestRecordClientID(t *testing.T) {
 		KeyFingerprint:    "fingerprint-1",
 		Consumed:          true,
 		FallbackUsed:      false,
-		ComplianceProfile: "cnsa-2.0",
+		ComplianceProfile: testComplianceProfile,
 		Timestamp:         time.Date(2026, 11, 16, 12, 0, 0, 0, time.UTC),
 	}
 
@@ -234,7 +241,12 @@ func TestRecordClientID(t *testing.T) {
 	if _, ok := got["seed_bytes"]; ok {
 		t.Error("the record must not carry a seed_bytes field")
 	}
-	if strings.Contains(buf.String(), "seed") {
-		t.Error("the record must not mention seed material")
+	// The compliance profile prose names the operation's seed inputs by
+	// design, so the no-seed guard checks record JSON keys rather than
+	// substrings; the seed material itself is guarded by TestRecordNoSeed.
+	for key := range got {
+		if strings.Contains(key, "seed") {
+			t.Errorf("record field %q could carry seed material", key)
+		}
 	}
 }

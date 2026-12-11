@@ -23,8 +23,9 @@ its listeners open, serves many clients at once under a client cap, and shuts do
 gracefully.
 
 `burrow serve --daemon` is always authenticated (the `--handshake` flag was
-removed): the client proves an Ed25519 identity, the server proves its own
-long-lived Ed25519 identity under a client-side pin (described below), and both sides
+removed): the client proves a post-quantum identity — an ML-DSA-87 + Ed25519
+hybrid bundle derived from one 32-byte master seed — the server presents its own
+long-lived identity bundle under a client-side pin (described below), and both sides
 derive a fresh per-session seed from an ephemeral ML-KEM-1024 exchange.
 
 `burrow serve --daemon --tun NAME` and `burrow dial --tun NAME`
@@ -54,12 +55,16 @@ down. The `serve`/`dial` flag path stays hands-off. See "Automated VPN: up and d
 
 `burrow server-keygen --out /etc/burrow/server.key` mints the server identity and
 `burrow serve --daemon --server-key-file /etc/burrow/server.key` uses it:
-the daemon signs each session's transcript with its long-lived Ed25519 key,
-and a client that pins the public key — `burrow dial ... --server-key
-/etc/burrow/server.key.pub`, or `ServerKey` in the conf — verifies that proof before the
-tunnel handshake and fails closed with `auth: server identity mismatch` on the wrong
-server. Sessions speak protocol v3 by default on both stages; pre-v3 sessions run
-only inside the `[Daemon] LegacyV2` migration window. See the "Server identity"
+the daemon proves the identity per session with a hybrid ML-DSA-87 + Ed25519
+signature pair over the session transcript,
+and a client that pins the server — the raw 32-byte Ed25519 element via
+`burrow dial ... --server-key /etc/burrow/server.key.pub` or `ServerKey` in the conf, or a
+full-bundle/fingerprint pin via the conf pin keys — verifies the presented bundle and the
+proof before the
+tunnel handshake and fails closed with `auth: server identity element mismatch` (element pin)
+or `auth: server identity mismatch` (bundle or fingerprint pin) on the wrong
+server. Authenticated sessions speak protocol v4 on both stages; the one-shot
+stdio `serve`/`dial` pair permanently keeps its v3 seed-protocol shape. See the "Server identity"
 section of `USAGE.md`.
 
 IPv6 is live on the packet plane: the key ring gains an optional `tun6_ip` per

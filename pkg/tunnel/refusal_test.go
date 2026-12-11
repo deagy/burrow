@@ -298,3 +298,92 @@ func TestTunnelHelloNetworkErrorShapesStayDistinct(t *testing.T) {
 		})
 	}
 }
+
+// --- intake pricing: a hostile hello is refused after a bounded read ---
+
+// countingScriptedWire is a scriptedWire that tallies every byte the server
+// pulls off the arrival, so a version refusal's intake can be priced against
+// the contract's fixed hello width (contract §3). Every Read is capped at one
+// byte: the Conn fronts the transport with a bufio.ReadWriter whose refills
+// could otherwise drag a whole 4096-byte chunk across the wire while the
+// protocol consumed far less, and at one-byte granularity every byte that
+// crosses the wire is a byte the server actually took — the same accounting a
+// byte-stream socket gives when the peer sends sparingly.
+type countingScriptedWire struct {
+	r     *bytes.Reader
+	w     bytes.Buffer
+	reads int
+}
+
+func (s *countingScriptedWire) Read(p []byte) (int, error) {
+	if len(p) > 1 {
+		p = p[:1]
+	}
+	n, err := s.r.Read(p)
+	s.reads += n
+	return n, err
+}
+func (s *countingScriptedWire) Write(p []byte) (int, error) { return s.w.Write(p) }
+func (s *countingScriptedWire) Close() error                { return nil }
+
+// TestTunnelVersionRefusalIntakePriced prices the tunnel plane's version
+// refusal intake: the server reads the version byte, drains exactly the
+// fixed remaining hello width (name field + nonce + mac = 72 bytes, so 73 in
+// total — the width the contract gives the hello), writes the frozen cleartext
+// reason, and leaves every trailing byte unread. A peer that keeps pouring
+// bytes down the pipe cannot make a refusing server read past the width it
+// is owed (contract §3).
+func TestTunnelVersionRefusalIntakePriced(t *testing.T) {
+	golden := readTunnelGolden(t, "tunnel-protocol-v4-refusal.txt")
+	seed := []byte("tunnel-intake-pricing-seed")
+
+	junk := bytes.Repeat([]byte{0xEE}, 4096)
+	wire := &countingScriptedWire{r: bytes.NewReader(append(scriptedV3Hello("aesgcm"), junk...))}
+	c, err := NewConnWithPolicy(wire, NewPolicy(), "aesgcm", seed, false)
+	if err != nil {
+		t.Fatalf("NewConnWithPolicy: %v", err)
+	}
+	c.SetHandshakeV4(true)
+	if err := c.Handshake(); err == nil {
+		t.Fatal("server accepted a 0x03 hello at a v4 session, want refusal")
+	} else if !errors.Is(err, ErrHandshake) {
+		t.Errorf("server error = %v, must wrap ErrHandshake", err)
+	}
+
+	if want := 1 + nameField + nonceSize + macSize; wire.reads != want {
+		t.Errorf("server consumed %d bytes, want exactly %d (version byte + fixed hello remainder)", wire.reads, want)
+	}
+	if wire.r.Len() != len(junk) {
+		t.Errorf("%d bytes unread, want all %d trailing bytes left on the wire", wire.r.Len(), len(junk))
+	}
+	if got := wire.w.String(); got != golden {
+		t.Errorf("wire bytes =\n%q\nwant golden cleartext\n%q", got, golden)
+	}
+}
+
+// TestTunnelVersionRefusalTruncatedHelloIntakePriced prices the short
+// variant: a peer whose hello dies after the version byte is refused on the
+// same cleartext reason after consuming only what it actually sent — the
+// bounded drain dies at EOF and never asks for more.
+func TestTunnelVersionRefusalTruncatedHelloIntakePriced(t *testing.T) {
+	golden := readTunnelGolden(t, "tunnel-protocol-v4-refusal.txt")
+	seed := []byte("tunnel-intake-truncated-seed")
+
+	arrival := append([]byte{handshakeVersionV3}, bytes.Repeat([]byte{0xEE}, 19)...)
+	wire := &countingScriptedWire{r: bytes.NewReader(arrival)}
+	c, err := NewConnWithPolicy(wire, NewPolicy(), "aesgcm", seed, false)
+	if err != nil {
+		t.Fatalf("NewConnWithPolicy: %v", err)
+	}
+	c.SetHandshakeV4(true)
+	if err := c.Handshake(); err == nil {
+		t.Fatal("server accepted a truncated hello, want refusal")
+	}
+
+	if want := len(arrival); wire.reads != want {
+		t.Errorf("server consumed %d bytes, want exactly %d (everything the peer sent)", wire.reads, want)
+	}
+	if got := wire.w.String(); got != golden {
+		t.Errorf("wire bytes =\n%q\nwant golden cleartext\n%q", got, golden)
+	}
+}
