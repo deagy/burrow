@@ -405,6 +405,15 @@ func TestV4GoldenFileSet(t *testing.T) {
 // ID length outside 1..64 refused, unknown mode refused, trailing bytes
 // refused, truncated buffer refused.
 func TestV4HelloFieldStrictness(t *testing.T) {
+	// These tables own the generic named-suite refusal claim. The
+	// fips140-only arm of suite 0x02 is a distinct contract claim,
+	// emitter-bound in refusal_goldens_link_test and branched on in
+	// auth_v4_test; pinning the mode here keeps the claim deterministic
+	// under both `go test` and `make fips`.
+	saved := fipsOnlyMode
+	t.Cleanup(func() { fipsOnlyMode = saved })
+	fipsOnlyMode = func() bool { return false }
+
 	valid := func(flags byte) []byte {
 		b := []byte{versionV4, flags, byte(v4FixtureIDLen)}
 		b = append(b, v4FixtureClientID...)
@@ -471,6 +480,15 @@ func TestV4HelloFieldStrictness(t *testing.T) {
 // wrong field lengths, bundle present/absent contradictions, trailing
 // bytes, truncated buffers.
 func TestV4ReplyFieldStrictness(t *testing.T) {
+	// These tables own the generic named-suite refusal claim. The
+	// fips140-only arm of suite 0x02 is a distinct contract claim,
+	// emitter-bound in refusal_goldens_link_test and branched on in
+	// auth_v4_test; pinning the mode here keeps the claim deterministic
+	// under both `go test` and `make fips`.
+	saved := fipsOnlyMode
+	t.Cleanup(func() { fipsOnlyMode = saved })
+	fipsOnlyMode = func() bool { return false }
+
 	kemPub := v4Fill(0x10, kemPublicKeySize)
 	kemCT := v4Fill(0x30, kemCiphertextSize)
 	clientSig := v4Fill(0x50, sigPairSize)
@@ -660,6 +678,15 @@ func mustV4Encode(t *testing.T, encode func() ([]byte, error)) []byte {
 // pinned with the +64 = 2×X arithmetic cross-check; suite 0x02 itself is
 // a later phase, so the codec refuses it by name.
 func TestV4HandshakeByteTotals(t *testing.T) {
+	// These tables own the generic named-suite refusal claim. The
+	// fips140-only arm of suite 0x02 is a distinct contract claim,
+	// emitter-bound in refusal_goldens_link_test and branched on in
+	// auth_v4_test; pinning the mode here keeps the claim deterministic
+	// under both `go test` and `make fips`.
+	saved := fipsOnlyMode
+	t.Cleanup(func() { fipsOnlyMode = saved })
+	fipsOnlyMode = func() bool { return false }
+
 	kemPub := v4Fill(0x10, kemPublicKeySize)
 	kemCT := v4Fill(0x30, kemCiphertextSize)
 	clientSig := v4Fill(0x50, sigPairSize)
