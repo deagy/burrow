@@ -383,13 +383,11 @@ func TestServePoolContextCap(t *testing.T) {
 		t.Fatalf("ServePoolContext cap error = %v, want the cap in the message", err)
 	}
 
-	// The cap is checked before binding, so no listener was opened.
+	// The cap is checked before binding, so no listener was opened; the procfs
+	// proof shows this process holds none, without a rebind a TIME_WAIT or a
+	// foreign LISTEN could refuse (helpers_test.go).
 	for _, addr := range addrs {
-		ln, err := net.Listen("tcp", addr)
-		if err != nil {
-			t.Fatalf("oversized pool left a listener bound at %s: %v", addr, err)
-		}
-		_ = ln.Close()
+		requireListenerClosed(t, addr)
 	}
 }
 

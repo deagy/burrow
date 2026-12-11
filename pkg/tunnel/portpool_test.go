@@ -516,12 +516,12 @@ func TestPortPoolCancelBind(t *testing.T) {
 		t.Fatalf("cancelled bind took %s, want prompt return", elapsed)
 	}
 
+	// A rebind is not the release proof: Go listeners do not set SO_REUSEADDR,
+	// so a TIME_WAIT on the number, or a foreign LISTEN from a concurrent run
+	// over the shared private range, refuses it while this process holds no
+	// socket at all. The procfs check is the proof (helpers_test.go).
 	for _, addr := range addrs {
-		ln, err := net.Listen("tcp", addr)
-		if err != nil {
-			t.Fatalf("listener not closed at %s: %v", addr, err)
-		}
-		_ = ln.Close()
+		requireListenerClosed(t, addr)
 	}
 }
 
@@ -564,12 +564,11 @@ func TestPortPoolCancelAccept(t *testing.T) {
 		t.Fatalf("pool accept did not return promptly after cancellation")
 	}
 
+	// The same rebind unsoundness the cancellation tests already migrated
+	// away from (helpers_test.go): TIME_WAIT or a foreign LISTEN in the shared
+	// private range can refuse a rebind after the socket is provably gone.
 	for _, addr := range addrs {
-		ln, err := net.Listen("tcp", addr)
-		if err != nil {
-			t.Fatalf("listener not closed after cancel at %s: %v", addr, err)
-		}
-		_ = ln.Close()
+		requireListenerClosed(t, addr)
 	}
 }
 
@@ -583,11 +582,7 @@ func TestPortPoolDuplicateAddr(t *testing.T) {
 		t.Fatalf("duplicate pool addresses accepted")
 	}
 
-	ln, err := net.Listen("tcp", addr)
-	if err != nil {
-		t.Fatalf("duplicate bind left a listener bound at %s: %v", addr, err)
-	}
-	_ = ln.Close()
+	requireListenerClosed(t, addr)
 }
 
 // TestPoolDialOrderExactPermutation is the deterministic half of the

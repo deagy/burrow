@@ -263,12 +263,9 @@ func TestServeRawPoolContextCap(t *testing.T) {
 		t.Fatalf("raw serve cap error = %v, want the cap in the message", err)
 	}
 
+	// The procfs release proof, not a rebind: see the law in helpers_test.go.
 	for _, addr := range addrs {
-		ln, err := net.Listen("tcp", addr)
-		if err != nil {
-			t.Fatalf("oversized raw pool left a listener bound at %s: %v", addr, err)
-		}
-		_ = ln.Close()
+		requireListenerClosed(t, addr)
 	}
 }
 

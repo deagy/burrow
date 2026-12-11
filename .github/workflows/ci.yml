@@ -241,6 +241,14 @@ jobs:
         #     the cancellation path, caught by the runner's race schedule and
         #     bound by a deterministic park-then-cancel regression test
         #     (pkg/packet/client.go, pkg/packet/client_test.go).
+        #   - three pool-cancellation tests swapped their post-return rebind
+        #     proof for the suite's procfs release check: a rebind is not the
+        #     proof on a shared port range — without SO_REUSEADDR a TIME_WAIT
+        #     or a foreign LISTEN refuses it while the listener is closed, as
+        #     the same file's cancellation test already records. The CI's
+        #     FIPS-schedule run met the window; no byte, constant or frame
+        #     shape moved (pkg/tunnel/portpool_test.go, pkg/tunnel/raw_test.go,
+        #     pkg/tunnel/serve_test.go).
         # Zero golden deletions across the range, checked as its own step. A
         # landing that touches ANY wire file outside this list turns this step
         # red until the reason is recorded in the phase spec and the list
@@ -258,8 +266,9 @@ jobs:
             pkg/auth/wire_v4_test.go pkg/seedlayer/seedlayer.go pkg/seedlayer/seedlayer_test.go \
             pkg/tunnel/README.md pkg/tunnel/aesgcm.go pkg/tunnel/conn.go \
             pkg/tunnel/conn_test.go pkg/tunnel/datakey_v3.go pkg/tunnel/handshake.go \
-            pkg/tunnel/handshake_goldens_test.go pkg/tunnel/otp.go pkg/tunnel/refusal_test.go \
-            pkg/tunnel/rekey_test.go pkg/tunnel/testdata/goldens/tunnel-protocol-v4-refusal.txt \
+            pkg/tunnel/handshake_goldens_test.go pkg/tunnel/otp.go pkg/tunnel/portpool_test.go \
+            pkg/tunnel/raw_test.go pkg/tunnel/refusal_test.go \
+            pkg/tunnel/rekey_test.go pkg/tunnel/serve_test.go pkg/tunnel/testdata/goldens/tunnel-protocol-v4-refusal.txt \
             pkg/packet/client.go pkg/packet/client_test.go"
 
 
