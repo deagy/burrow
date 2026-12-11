@@ -230,6 +230,18 @@ jobs:
         #     admitted 0x01 session signs or derives moves: its hybrid members
         #     are empty by construction and the transcript and seed are
         #     byte-for-byte what the pinned tests already hold.
+        #   - the session derivation and the x25519 guard now live in one
+        #     internal package, so the session and the rekey epoch cannot drift
+        #     into two derivations that merely agree today, and a fix to one
+        #     plane's hostile-encoding table cannot become a bug in the other.
+        #     The handshake keeps its own wrapper: it passes the helper an info
+        #     string that is exactly the label — nil salt, empty suffix, because
+        #     a padded suffix is a different info string and a different seed —
+        #     keeps its consume-and-erase contract in its own window, and keeps
+        #     its refusal sentinel as an alias of the shared error rather than a
+        #     copy, so a rekey refusal and a handshake refusal are one condition.
+        #     The seed an admitted 0x01 session derives does not move: the
+        #     session known-answer tests pass unchanged (pkg/auth/auth.go).
         #   - the fuzz driver builds flight 3 through the codec in both
         #     grammars instead of raw concatenation, and hybrid seeds are
         #     added for the hello, both reply flights and the truncation edges;
@@ -257,6 +269,7 @@ jobs:
         run: |
           set -euo pipefail
           make wire-freeze BASE=cc25fa9c JUSTIFIED="\
+            pkg/auth/auth.go \
             pkg/auth/auth_v4.go pkg/auth/fuzz_wire_v4_test.go \
             pkg/auth/kat_session_seed_test.go pkg/auth/v4_transcript_test.go \
             pkg/auth/x25519_v4.go pkg/auth/x25519_v4_test.go \

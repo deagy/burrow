@@ -25,13 +25,15 @@
 // Every field is fixed-width and read/written directly on the stream, which
 // keeps the stream aligned for the tunnel handshake that follows.
 //
-// The package is stdlib-only.
+// The package is stdlib-only. The one HKDF call the handshake makes, and the
+// x25519 guard the hybrid suite uses, live in internal/hybrid so rekey derives
+// through the same helper and refuses through the same table; this package keeps
+// the erasure contract and the error vocabulary of its own call sites.
 package auth
 
 import (
 	"context"
 	"crypto/ed25519"
-	"crypto/hkdf"
 	"crypto/sha512"
 	"encoding/hex"
 	"errors"
@@ -39,6 +41,8 @@ import (
 	"io"
 	"net"
 	"time"
+
+	"github.com/deagy/burrow/internal/hybrid"
 )
 
 const (
@@ -560,9 +564,12 @@ func versionSeedInfo(v3 bool) string {
 // only purpose is this derivation, so it is erased in place here, on both the
 // success and the failure path, before returning. The erase is in place (the
 // bytes the caller's slice header names) and idempotent, so a caller that
-// also holds its own erase for another window is safe.
+// also holds its own erase for another window is safe. The expansion itself is
+// internal/hybrid's shared helper, called with a nil salt and an empty suffix
+// so the info string stays exactly the label; the helper erases nothing, which
+// keeps this window's guarantee in this window.
 func deriveSeedWithInfo(sharedSecret []byte, info string) ([]byte, error) {
-	seed, err := hkdf.Key(sha512.New384, sharedSecret, nil, info, seedSize)
+	seed, err := hybrid.Derive(sharedSecret, nil, info, nil)
 	zeroizeKey(sharedSecret)
 	if err != nil {
 		return nil, fmt.Errorf("%w: hkdf: %v", ErrKey, err)

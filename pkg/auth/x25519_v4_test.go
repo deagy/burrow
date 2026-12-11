@@ -1,83 +1,25 @@
-// Tests for the suite 0x02 X25519 half: a valid exchange is accepted and
-// agrees both ways, an invalid exchange is refused, and every low-order peer
-// encoding is refused by name with the x25519 implementation's own reason still
-// reachable in the error chain. Contract §5 is the authority for the refusal
-// posture; the enumeration below is the fourteen encodings it names.
+// Tests for the handshake's x25519 adapter: the code path suite 0x02 actually
+// calls accepts a valid exchange and refuses hostile peer keys, reporting them
+// under the error name the handshake uses. These tests prove the delegation —
+// that calling through this file reaches the shared guard — not the guard's
+// own completeness, which the shared package's tests enumerate exhaustively.
 package auth
 
 import (
 	"bytes"
-	"crypto/ecdh"
 	"crypto/fips140"
 	"encoding/hex"
 	"errors"
-	"math/big"
+	"fmt"
 	"strings"
 	"testing"
+
+	"github.com/deagy/burrow/internal/hybrid"
 )
 
-// v4LowOrderPeerPublicKeys are the fourteen hostile X25519 peer encodings: the
-// order-2 u-coordinate, the two order-4 u-coordinates and the two order-8
-// u-coordinates, each written once with bit 255 clear and once with bit 255
-// set, plus the non-canonical field encodings p and p+1 in both bit-255
-// variants. Bit 255 is discarded by key decoding and the field element is
-// reduced, so p and p+1 land on 0 and 1 — which is why they are hostile on the
-// same footing as the values they encode. The list is a literal list because
-// the criterion is that burrow refuses THIS enumeration: a stdlib that stopped
-// refusing must be caught by burrow's own table, not by Go's behaviour.
-var v4LowOrderPeerPublicKeys = []string{
-	// 0 (order 2), with and without bit 255.
-	"0000000000000000000000000000000000000000000000000000000000000000",
-	"0000000000000000000000000000000000000000000000000000000000000080",
-	// 1 (order 4), with and without bit 255.
-	"0100000000000000000000000000000000000000000000000000000000000000",
-	"0100000000000000000000000000000000000000000000000000000000000080",
-	// p-1 (order 4), with and without bit 255.
-	"ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
-	"ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
-	// first order-8 u-coordinate, with and without bit 255.
-	"e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800",
-	"e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b880",
-	// second order-8 u-coordinate, with and without bit 255.
-	"5f9c95bca3508c24b1d0b1559c83ef5b04445cc4581c8e86d8224eddd09f1157",
-	"5f9c95bca3508c24b1d0b1559c83ef5b04445cc4581c8e86d8224eddd09f11d7",
-	// p, the non-canonical encoding of 0, with and without bit 255.
-	"edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
-	"edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
-	// p+1, the non-canonical encoding of 1, with and without bit 255.
-	"eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
-	"eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
-}
-
-// errorChain flattens an error tree: both single-error and multi-%w wrappers,
-// so an assertion can talk about WHICH links burrow's error actually carries.
-func errorChain(t *testing.T, err error) []error {
-	t.Helper()
-	var chain []error
-	var walk func(error)
-	walk = func(e error) {
-		if e == nil {
-			return
-		}
-		chain = append(chain, e)
-		switch u := e.(type) {
-		case interface{ Unwrap() error }:
-			walk(u.Unwrap())
-		case interface{ Unwrap() []error }:
-			for _, inner := range u.Unwrap() {
-				walk(inner)
-			}
-		default:
-			// An error that names no inner error ends this branch.
-		}
-	}
-	walk(err)
-	return chain
-}
-
-// skipWithoutX25519 skips a test that needs X25519 key agreement, with the
+// skipWithoutX25519 skips a test that needs x25519 key agreement, with the
 // reason printed: under fips140-only the x25519 implementation refuses to
-// generate a key at all, and suite 0x02 is not an available suite in that mode.
+// generate a key at all, and the suite that carries it is refused there.
 // The skip must be visible — a silent skip is how an untested path looks.
 func skipWithoutX25519(t *testing.T) {
 	t.Helper()
@@ -86,10 +28,25 @@ func skipWithoutX25519(t *testing.T) {
 	}
 }
 
-// TestV4X25519ValidExchangeIsAccepted is the acceptance half, kept separate
-// from every known-answer test: two fresh ephemeral pairs derive the same
-// 32-byte non-zero secret from each other's public keys, in both directions.
-// A refused peer is the same function refusing, and that is a different test.
+// TestV4X25519SentinelIsTheSharedOne pins the alias. A refusal raised on this
+// plane and one raised at rekey are the same condition, so a caller that
+// branches on ErrX25519PeerKey must see the shared guard's sentinel, not a
+// look-alike that only matches this package's own errors. A wrapped refusal
+// from the guard must answer to this package's name for it — that is the
+// caller-visible property, tested rather than asserted on the variables.
+func TestV4X25519SentinelIsTheSharedOne(t *testing.T) {
+	sharedRefusal := fmt.Errorf("suite 0x%02x peer: %w", suiteIDHybrid, hybrid.ErrPeerKey)
+	if !errors.Is(sharedRefusal, ErrX25519PeerKey) {
+		t.Fatalf("a refusal carrying the shared sentinel is not reported by %v", ErrX25519PeerKey)
+	}
+	if ErrX25519PeerKey != hybrid.ErrPeerKey {
+		t.Fatalf("ErrX25519PeerKey %q is a copy, not the shared sentinel %q", ErrX25519PeerKey, hybrid.ErrPeerKey)
+	}
+}
+
+// TestV4X25519ValidExchangeIsAccepted is the acceptance half through the
+// adapter: two fresh handshakes derive the same 32-byte non-zero secret from
+// each other's public keys, in both directions.
 func TestV4X25519ValidExchangeIsAccepted(t *testing.T) {
 	skipWithoutX25519(t)
 
@@ -122,16 +79,12 @@ func TestV4X25519ValidExchangeIsAccepted(t *testing.T) {
 	if allZero(clientSide) {
 		t.Fatal("a valid exchange produced the all-zero shared secret — the value a low-order peer forces")
 	}
-	// A freshly generated peer key is not one of the hostile encodings, so the
-	// defence-in-depth enumeration stays silent on the honest path.
-	if v4X25519PeerKeyIsLowOrder(server.PublicKey().Bytes()) {
-		t.Fatal("the enumeration flagged a freshly generated peer public key as low order")
-	}
 }
 
 // TestV4X25519InvalidExchangeIsRefused pins the refusals that are not about
 // order at all: a peer encoding that cannot be a 32-byte u-coordinate never
-// reaches a shared secret, and the refusal is burrow's own named error.
+// reaches a shared secret, and the refusal is named, names the suite, and
+// states the widths involved.
 func TestV4X25519InvalidExchangeIsRefused(t *testing.T) {
 	skipWithoutX25519(t)
 
@@ -167,25 +120,36 @@ func TestV4X25519InvalidExchangeIsRefused(t *testing.T) {
 	}
 }
 
-// TestX25519LowOrderPeerKeysRefused is the refusal enumeration: all fourteen
-// low-order encodings, listed as literals with the length of the list itself
-// asserted, each refused by burrow's named error that names the suite and the
-// offending value, and each still carrying the x25519 implementation's own
-// reason as a wrapped cause. The wrap assertion is what keeps the refusal
-// honest: burrow reports its own reason without erasing why the implementation
-// objected, and a formatting change from %w to %v turns this red.
-func TestX25519LowOrderPeerKeysRefused(t *testing.T) {
+// TestV4X25519LowOrderPeerKeysRefused drives a subset of the hostile
+// encodings through the handshake's own function — one representative of each
+// refusal shape: the order-2 and order-4 coordinates, both order-8
+// coordinates, the bit-255 twins, and the non-canonical p and p+1. Each is
+// refused under the handshake's error name, naming the suite and the offending
+// value. Completeness of the fourteen-encoding enumeration, and the wrapped
+// x25519 cause, are asserted where the guard itself lives; what this test owns
+// is that suite 0x02's code path reaches that guard.
+func TestV4X25519LowOrderPeerKeysRefused(t *testing.T) {
 	skipWithoutX25519(t)
 
-	if len(v4LowOrderPeerPublicKeys) != 14 {
-		t.Fatalf("low-order enumeration has %d encodings, want 14: %v", len(v4LowOrderPeerPublicKeys), v4LowOrderPeerPublicKeys)
-	}
 	local, err := newV4X25519Ephemeral()
 	if err != nil {
 		t.Fatalf("ephemeral key: %v", err)
 	}
-
-	for _, encoding := range v4LowOrderPeerPublicKeys {
+	for _, encoding := range []string{
+		// 0 (order 2), both bit-255 variants.
+		"0000000000000000000000000000000000000000000000000000000000000000",
+		"0000000000000000000000000000000000000000000000000000000000000080",
+		// 1 (order 4).
+		"0100000000000000000000000000000000000000000000000000000000000000",
+		// p-1 (order 4), bit 255 set.
+		"ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+		// both order-8 u-coordinates.
+		"e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800",
+		"5f9c95bca3508c24b1d0b1559c83ef5b04445cc4581c8e86d8224eddd09f1157",
+		// p and p+1, the non-canonical twins of 0 and 1.
+		"edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+		"eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+	} {
 		t.Run(encoding, func(t *testing.T) {
 			peer, err := hex.DecodeString(encoding)
 			if err != nil {
@@ -194,7 +158,6 @@ func TestX25519LowOrderPeerKeysRefused(t *testing.T) {
 			if len(peer) != x25519KeySize {
 				t.Fatalf("literal is %d bytes, want %d", len(peer), x25519KeySize)
 			}
-
 			shared, err := v4X25519SharedSecret(local, peer)
 			if err == nil {
 				t.Fatalf("a low-order peer encoding produced a shared secret %x", shared)
@@ -208,144 +171,25 @@ func TestX25519LowOrderPeerKeysRefused(t *testing.T) {
 			if !strings.Contains(err.Error(), encoding) {
 				t.Errorf("error %q does not name the offending value %s", err, encoding)
 			}
-
-			// The implementation's own refusal must still be reachable: it is
-			// a link in the chain, not a substring of burrow's message. A
-			// %v format leaves this chain holding only burrow's error.
-			chain := errorChain(t, err)
-			var foreign []string
-			for _, link := range chain {
-				if errors.Is(link, ErrX25519PeerKey) || errors.Is(link, ErrKey) {
-					continue
-				}
-				foreign = append(foreign, link.Error())
-			}
-			if len(foreign) != 1 {
-				t.Fatalf("error chain carries %d non-burrow causes (%v), want exactly the one x25519 refusal", len(foreign), foreign)
-			}
-			if want := directX25519RefusalReason(t, local, peer); foreign[0] != want {
-				t.Errorf("wrapped cause = %q, want the x25519 implementation's own refusal %q", foreign[0], want)
-			}
-
-			// Defence in depth: the same encodings are in burrow's table, so
-			// an implementation that stopped refusing is still refused.
-			if !v4X25519PeerKeyIsLowOrder(peer) {
-				t.Errorf("burrow's enumeration does not list %s", encoding)
-			}
 		})
 	}
 }
 
-// directX25519RefusalReason performs the same multiplication straight through
-// the x25519 implementation, bypassing burrow's wrapper, so the test can name
-// the reason the implementation itself gives. It is a test-local mirror of one
-// call, not a second policy: the refusal under test is still the one the
-// production function returns.
-func directX25519RefusalReason(t *testing.T, local *ecdh.PrivateKey, peer []byte) string {
-	t.Helper()
-	key, err := ecdh.X25519().NewPublicKey(peer)
-	if err != nil {
-		return err.Error()
+// TestV4X25519EphemeralRefusalNamesTheSuite pins that a failure to generate
+// the handshake's ephemeral reports suite 0x02 and burrow's key error, not a
+// bare library error — the one wrapper this file still owns outright.
+func TestV4X25519EphemeralRefusalNamesTheSuite(t *testing.T) {
+	if !fips140.Enforced() {
+		t.Skip("generation succeeds outside fips140-only mode; the refusal under test only fires there")
 	}
-	if _, err := local.ECDH(key); err != nil {
-		return err.Error()
+	_, err := newV4X25519Ephemeral()
+	if err == nil {
+		t.Fatal("x25519 ephemeral generation succeeded in fips140-only mode")
 	}
-	return ""
-}
-
-// TestX25519LowOrderTableCoversItsOwnEnumeration ties burrow's production
-// table to the fourteen encodings: every one of them is recognised after bit
-// 255 is discarded and the value is reduced into the field, and the table holds
-// no entry that the enumeration contradicts. Without this, the table could
-// quietly lose an entry while the refusal test still passed on the
-// implementation's behaviour.
-func TestX25519LowOrderTableCoversItsOwnEnumeration(t *testing.T) {
-	seen := map[string]int{}
-	for _, encoding := range v4LowOrderPeerPublicKeys {
-		peer, err := hex.DecodeString(encoding)
-		if err != nil {
-			t.Fatalf("literal is not hex: %v", err)
-		}
-		if !v4X25519PeerKeyIsLowOrder(peer) {
-			t.Errorf("enumerated encoding %s is not in burrow's low-order table", encoding)
-			continue
-		}
-		seen[v4X25519FieldElement(peer).String()]++
+	if !errors.Is(err, ErrKey) {
+		t.Fatalf("error = %v, want it to be ErrKey", err)
 	}
-	// Fourteen encodings, seven distinct byte patterns once bit 255 is
-	// discarded, FIVE distinct field elements once the value is reduced: 0, 1,
-	// p-1 and the two order-8 u-coordinates. p and p+1 are the non-canonical
-	// twins of 0 and 1 — only residues below 19 have a second encoding — so
-	// their landing on 0 and 1 is the evidence that the enumeration's
-	// non-canonical rows are real reductions and not extra points, and the
-	// table needs no entry for them.
-	if len(seen) != 5 {
-		t.Errorf("fourteen encodings reduce to %d distinct field elements, want 5: %v", len(seen), seen)
-	}
-	if len(v4X25519LowOrderPeerPublicKeys) != 5 {
-		t.Errorf("low-order table has %d canonical entries, want 5", len(v4X25519LowOrderPeerPublicKeys))
-	}
-	for _, entry := range v4X25519LowOrderPeerPublicKeys {
-		if len(entry) != x25519KeySize {
-			t.Errorf("table entry %x is %d bytes, want %d", entry, len(entry), x25519KeySize)
-		}
-		if entry[x25519KeySize-1]&0x80 != 0 {
-			t.Errorf("table entry %x is not canonical (bit 255 set)", entry)
-		}
-		if !v4X25519PeerKeyIsLowOrder(entry) {
-			t.Errorf("table entry %x is not recognised by its own matcher", entry)
-		}
-	}
-	// The matcher must not be a "refuse everything" function: a wrong-width
-	// encoding is not low order (it is refused for width elsewhere), and a
-	// table entry altered by one bit is not either.
-	if v4X25519PeerKeyIsLowOrder([]byte{0x00}) {
-		t.Error("a 1-byte encoding reported as low order rather than a width failure")
-	}
-	mutated := make([]byte, x25519KeySize)
-	copy(mutated, v4X25519LowOrderPeerPublicKeys[3])
-	mutated[0] ^= 0x01
-	if v4X25519PeerKeyIsLowOrder(mutated) {
-		t.Errorf("a one-bit mutation of an order-8 encoding %x reported as low order", mutated)
-	}
-}
-
-// TestX25519FieldPrimeIsTheCurvePrime pins the prime burrow reduces peer
-// encodings by. The production value is computed as 2^255-19 rather than typed
-// as a decimal literal because a typo in a 78-digit literal is invisible in
-// review and its damage is selective: every canonical low-order encoding still
-// classifies correctly against a near-miss prime, while the two non-canonical
-// encodings — p and p+1, which only match because reduction sends them to 0 and
-// 1 — silently stop matching. These assertions name that failure directly.
-func TestX25519FieldPrimeIsTheCurvePrime(t *testing.T) {
-	const decimal = "57896044618658097711785492504343953926634992332820282019728792003956564819949"
-	literal, ok := new(big.Int).SetString(decimal, 10)
-	if !ok {
-		t.Fatalf("field prime decimal literal %q does not parse", decimal)
-	}
-	if computed := new(big.Int).Sub(new(big.Int).Lsh(big.NewInt(1), 255), big.NewInt(19)); literal.Cmp(computed) != 0 {
-		t.Fatalf("the test's own decimal literal is not 2^255-19: %s", literal)
-	}
-	if v4X25519FieldPrime.Cmp(literal) != 0 {
-		t.Errorf("burrow reduces by %s, want the curve prime 2^255-19 = %s", v4X25519FieldPrime, literal)
-	}
-	for _, tc := range []struct{ encoding, want string }{
-		{"edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f", "0"},
-		{"eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f", "1"},
-	} {
-		peer, err := hex.DecodeString(tc.encoding)
-		if err != nil {
-			t.Fatalf("literal is not hex: %v", err)
-		}
-		if got := v4X25519FieldElement(peer).String(); got != tc.want {
-			t.Errorf("field element of %s = %s, want %s (a wrong prime leaves the non-canonical encodings unmatched)", tc.encoding, got, tc.want)
-		}
-	}
-	residues := map[string]bool{}
-	for _, entry := range v4X25519LowOrderPeerPublicKeys {
-		residues[v4X25519FieldElement(entry).String()] = true
-	}
-	if len(residues) != len(v4X25519LowOrderPeerPublicKeys) {
-		t.Errorf("low-order table holds %d distinct residues for %d entries: two entries name the same field element", len(residues), len(v4X25519LowOrderPeerPublicKeys))
+	if !strings.Contains(err.Error(), "0x02") {
+		t.Errorf("error %q does not name suite 0x02", err)
 	}
 }

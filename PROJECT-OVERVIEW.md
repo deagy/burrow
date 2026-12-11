@@ -328,6 +328,16 @@ process running and says so on the line. User: `cmd/burrow`'s `installCoreDumpPo
 called once by every secret-holding command before it touches keys or sockets — the
 daemon, both dial paths, and the up client.
 
+### `internal/hybrid` — the shared hybrid-suite mechanisms
+
+`internal/hybrid/hybrid.go`, `internal/hybrid/x25519.go`. The one HKDF-SHA-384
+derivation shared by the session seed and every rekey epoch (the byte contract
+requires one derivation, not two that merely agree today), and the one X25519
+peer-key guard both the handshake and rekey reach the curve through: width,
+decode, the implementation's own low-order refusal wrapped not replaced, and
+burrow's own reduced-into-the-field low-order table as defence in depth. Pure
+helpers, stdlib-only, no caller buffer written or erased.
+
 ### `internal/secretfile` — the atomic publish helper
 
 `internal/secretfile/secretfile.go`. The single implementation of the atomic publish
