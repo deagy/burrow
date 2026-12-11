@@ -2741,6 +2741,18 @@ func TestServerUpSIGHUPReloadsRingKeepsSessionAlive(t *testing.T) {
 		return true
 	})
 
+	// The readiness probe is itself a stdio session to this daemon: the
+	// single-stdio-session tenancy slot is taken at admission, before any
+	// handshake bytes, and held until that session's handler retires. The
+	// daemon's `raw session failed` line for the probe is written after the
+	// release ran, so waiting for it is the observable release condition.
+	// A client dialing inside the window is refused with
+	// reason=stdio-single-session — the CI race schedule met exactly that
+	// on the run this barrier closes.
+	waitFor(t, 10*time.Second, "the readiness probe's retirement line", func() bool {
+		return strings.Contains(dstderr.String(), "raw session failed")
+	})
+
 	// A live stdio client on the subprocess daemon (in-process dial, the
 	// daemon is the real signal target).
 	dialCtx, dialCancel := context.WithCancel(context.Background())
