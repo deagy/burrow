@@ -113,10 +113,12 @@ func benchHandshake(id benchIdentity, ring *KeyRingV2) error {
 	})
 	if clientErr != nil {
 		// A client that died mid-flight must unblock a server parked on a
-		// read before its result is collected.
+		// read before its result is collected. The reported outcome is the
+		// client failure; the drained server error rides along as context
+		// rather than being silently dropped.
 		_ = clientConn.Close()
-		<-serverErrCh
-		return fmt.Errorf("client: %w", clientErr)
+		serverErr := <-serverErrCh
+		return fmt.Errorf("client: %w (server: %v)", clientErr, serverErr)
 	}
 	serverErr := <-serverErrCh
 	_ = clientConn.Close()
