@@ -35,8 +35,8 @@ import (
 // v1-shaped documents (entries without the suite field) are refused at load.
 // The seed corpus pins a representative of each shape, including the v2
 // grammar shapes (bundle-length key without the suite field, wrong-length key,
-// suite-labeled document) inherited from the schema track, so their verdicts
-// stay pinned here as admission moved.
+// suite-labeled document) that entered with the v2 admission rules, so their
+// verdicts stay pinned here as admission moves.
 //
 // Mutation: dropping a NewKeyRing/ParseKeyRing guard — the duplicate-ID, the
 // key-length rule, the degenerate-key intake, or the duplicate tun_ip /

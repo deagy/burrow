@@ -384,18 +384,21 @@ func (r *DaemonRunner) HandlerAuth(nc net.Conn) error {
 	// handshaking. The session-scoped context is created here too — the hook
 	// needs its cancel — and bounds the session body below exactly as before.
 	//
-	// The authenticated key is the ring's key for the id the exchange
-	// verified the signature against: auth.ServerEstablish checks against
-	// exactly KeyRing.Lookup(sess.ClientID) of this snapshot (auth.go), so
-	// these bytes are the identity the session proved, and the reload
-	// compares them against the live ring.
+	// The authenticated identity is the ring's FULL identity bundle for the
+	// id the exchange verified the signature against: admission reads the
+	// whole bundle through KeyRing.Bundle(sess.ClientID) of this snapshot
+	// (auth.go), so these bytes are the identity the session proved — both
+	// halves — and the reload compares them against the live ring's bundles.
+	// Comparing only the Ed25519 half (KeyRing.Lookup) would miss a rotation
+	// of the ML-DSA half, handing a rotated client a session that proves a
+	// different identity than the ring now pins.
 	sctx, cancelSession := context.WithCancel(r.sessionBaseCtx())
 	defer cancelSession()
-	var authKey []byte
+	var authBundle []byte
 	if ring != nil {
-		authKey, _ = ring.Lookup(sess.ClientID)
+		authBundle, _ = ring.Bundle(sess.ClientID)
 	}
-	r.trackEvictable(id, sess.ClientID, authKey, cancelSession)
+	r.trackEvictable(id, sess.ClientID, authBundle, cancelSession)
 	defer r.untrackEvictable(id)
 	// Capture the session's assigned v4/v6 addresses on the eviction hook
 	// from the auth-time ring snapshot right now: a reload landing during
@@ -411,7 +414,7 @@ func (r *DaemonRunner) HandlerAuth(nc net.Conn) error {
 	// records the reason and releases the transport now; the handshake or
 	// admission path below then fails against the closed transport and its
 	// ordinary close path writes the state=evicted line naming the reason.
-	r.RecheckRingAfterRegister(id, sess.ClientID, authKey)
+	r.RecheckRingAfterRegister(id, sess.ClientID, authBundle)
 
 	c, err := r.newSessionConn(nc, sess, id, remote)
 	if err != nil {
@@ -447,7 +450,7 @@ func (r *DaemonRunner) HandlerAuth(nc net.Conn) error {
 	// forwarded a single packet; activation failure (the plane closed under
 	// it) is disposed of exactly like the admission failures above.
 	if ss != nil {
-		if err := r.activatePacketSession(ss, stream, c, id, remote, sess, authKey); err != nil {
+		if err := r.activatePacketSession(ss, stream, c, id, remote, sess, authBundle); err != nil {
 			return err
 		}
 	}
@@ -686,7 +689,7 @@ func (r *DaemonRunner) admitAndRecordSession(id, remote string, sess *auth.Sessi
 			PeerPinAsserted:       sess.Pinned,
 			SeedInput: "ML-KEM-1024 handshake secret, HKDF-SHA-384 session-seed derivation, " +
 				"HMAC-SHA256 tunnel-key expansion",
-			ModuleValidated: fips140.Enforced(),
+			FIPSModeEnforced: fips140.Enforced(),
 		}),
 		Timestamp: time.Now().UTC(),
 	}); err != nil {
@@ -716,7 +719,7 @@ func (r *DaemonRunner) admitAndRecordSession(id, remote string, sess *auth.Sessi
 // Activate that begins the pumps. A session given up here never forwarded a
 // packet, and is disposed of with the same close lines an admitted session's
 // eviction or stop writes; the caller retires the error.
-func (r *DaemonRunner) activatePacketSession(ss *packet.ServerSession, stream *packet.Stream, c *tunnel.Conn, id, remote string, sess *auth.Session, authKey []byte) error {
+func (r *DaemonRunner) activatePacketSession(ss *packet.ServerSession, stream *packet.Stream, c *tunnel.Conn, id, remote string, sess *auth.Session, authBundle []byte) error {
 	// The last revocation decision lands here — after
 	// admission, before the plane starts. A key-ring reload that removed
 	// or rotated this client between the auth-time re-check and now would
@@ -724,7 +727,7 @@ func (r *DaemonRunner) activatePacketSession(ss *packet.ServerSession, stream *p
 	// records the reason and releases the transport; the session is given
 	// up without ever forwarding a packet, with the same evicted line a
 	// pre-admission eviction writes.
-	r.RecheckRingAfterRegister(id, sess.ClientID, authKey)
+	r.RecheckRingAfterRegister(id, sess.ClientID, authBundle)
 	if reason := r.evictReason(id); reason != "" {
 		// An assignment-change eviction closes raw: the client is still
 		// authorized and must see a truncation and reconnect at the new

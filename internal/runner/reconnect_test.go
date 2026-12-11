@@ -422,12 +422,14 @@ func TestReconnectLinesCarryNoKeyMaterial(t *testing.T) {
 // under a live session, and local-failure for an established session that broke
 // here rather than being truncated by the peer. The two local values exist so an
 // operator is never sent to diagnose the server for a failure of their own
-// machine's device or stdout. The last two are the refusals the server named by
-// record: terminal, and never charged (contract §8).
+// machine's device or stdout. The last three are the refusals the server named
+// by record: terminal, and never charged — refused-suite and unsupported-version
+// for the reasons this build names, refused for an understood record whose
+// reason is beyond this build's names (contract §8).
 func TestReconnectStatesVocabulary(t *testing.T) {
 	want := []string{"rekey-failed", "liveness-timeout", "truncated", "connect-failed",
 		"device-failure", "local-failure", "rejected", "evicted",
-		"unsupported-version", "refused-suite"}
+		"unsupported-version", "refused-suite", "refused"}
 	if got := strings.Join(reconnectStates, ","); got != strings.Join(want, ",") {
 		t.Errorf("reconnect states = %s, want %s", got, strings.Join(want, ","))
 	}

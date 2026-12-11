@@ -327,9 +327,9 @@ func TestConfValidation(t *testing.T) {
 			load: clientLoad, wantErr: true, errSubstr: "IdentityFile is required",
 		},
 		{
-			name: "client missing serverkey",
+			name: "client missing pin source",
 			conf: "[Server]\nEndpoint = a:5000\nClientID = alice\nIdentityFile = k\n[Interface]\nTun = t\n",
-			load: clientLoad, wantErr: true, errSubstr: "ServerKey is required",
+			load: clientLoad, wantErr: true, errSubstr: "requires one pin source",
 		},
 		{
 			name: "client missing tun",

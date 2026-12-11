@@ -53,16 +53,17 @@ const (
 )
 
 // evictableSession is one registered session's eviction hook: the client it
-// authenticated as, the public-key bytes the auth exchange verified that
-// client's signature against (the reload diff compares keys, not just ids), the
-// session-context cancel the reloader fires, and the eviction reason the
-// reloader records before releasing the transport so the handler's close line
-// can name it. reason is written once by the reload goroutine and read once by
-// the session goroutine after its session ends.
+// authenticated as, the FULL identity-bundle bytes the auth exchange verified
+// that client's signature against (the reload diff compares bundles, not just
+// ids — admission verifies the whole bundle, so a rotation of either half is a
+// new identity), the session-context cancel the reloader fires, and the
+// eviction reason the reloader records before releasing the transport so the
+// handler's close line can name it. reason is written once by the reload
+// goroutine and read once by the session goroutine after its session ends.
 type evictableSession struct {
-	client  string
-	authKey []byte
-	cancel  func()
+	client     string
+	authBundle []byte
+	cancel     func()
 
 	mu     sync.Mutex
 	reason string
@@ -134,13 +135,13 @@ func (e *evictableSession) closeReason() string {
 // conns seam tracks the raw connection from accept, so forceCloseSession
 // reaches a transport that is still authenticating or handshaking. Entries
 // live exactly as long as the registered session.
-func (r *DaemonRunner) trackEvictable(id, clientID string, authKey []byte, cancel func()) {
+func (r *DaemonRunner) trackEvictable(id, clientID string, authBundle []byte, cancel func()) {
 	r.evictMu.Lock()
 	defer r.evictMu.Unlock()
 	if r.evictables == nil {
 		r.evictables = make(map[string]*evictableSession)
 	}
-	r.evictables[id] = &evictableSession{client: clientID, authKey: authKey, cancel: cancel}
+	r.evictables[id] = &evictableSession{client: clientID, authBundle: authBundle, cancel: cancel}
 }
 
 func (r *DaemonRunner) untrackEvictable(id string) {
@@ -164,23 +165,25 @@ func (r *DaemonRunner) evictReason(id string) string {
 }
 
 // ringEvictReason reports the eviction reason a session identified by its
-// authenticated (client, authKey) pair deserves under the given ring
+// authenticated (client, authBundle) pair deserves under the given ring
 // generation, or "" when the session is retained unchanged: the id
-// vanished ⇒ evictCloseReason; the same id under a different public key ⇒
-// evictCloseReasonRotated; the same id and key with a moved tun_ip/tun6_ip ⇒
-// evictCloseReasonAssignment; retained with the same key and addresses ⇒ "".
-// A nil ring (a hand-built runner with no holder) retains everything, and a
-// hook with no captured authKey matches any key — the key comparison only
-// fires when both sides hold bytes, so no daemon path (where the ring is a
-// hard requirement) ever false-evicts on an unset key. The captured addresses
-// are the session's own assignments; a session that never reached the packet
-// plane captured none and is never judged on assignments.
-func ringEvictReason(ring *auth.KeyRing, client string, authKey []byte, tunIP, tun6 netip.Addr) string {
-	key, ok := ring.Lookup(client)
+// vanished ⇒ evictCloseReason; the same id under a different identity bundle ⇒
+// evictCloseReasonRotated; the same id and bundle with a moved tun_ip/tun6_ip ⇒
+// evictCloseReasonAssignment; retained with the same bundle and addresses ⇒ "".
+// The comparison is the FULL bundle — admission verifies the whole bundle, so
+// a rotation of either the ML-DSA-87 or the Ed25519 half is a new identity and
+// must evict. A nil ring (a hand-built runner with no holder) retains
+// everything, and a hook with no captured bundle matches any bundle — the
+// comparison only fires when both sides hold bytes, so no daemon path (where
+// the ring is a hard requirement) ever false-evicts on an unset key. The
+// captured addresses are the session's own assignments; a session that never
+// reached the packet plane captured none and is never judged on assignments.
+func ringEvictReason(ring *auth.KeyRing, client string, authBundle []byte, tunIP, tun6 netip.Addr) string {
+	bundle, ok := ring.Bundle(client)
 	switch {
 	case !ok:
 		return evictCloseReason
-	case len(authKey) > 0 && !bytes.Equal(key, authKey):
+	case len(authBundle) > 0 && !bytes.Equal(bundle, authBundle):
 		return evictCloseReasonRotated
 	}
 	// Assignment change: the retained id's pinned addresses moved. Only a
@@ -222,7 +225,7 @@ func ringEvictReason(ring *auth.KeyRing, client string, authKey []byte, tunIP, t
 // then the dispatched transport release), and the session's ordinary
 // handshake-failure path writes its state=evicted close line naming the
 // reason.
-func (r *DaemonRunner) RecheckRingAfterRegister(id, client string, authKey []byte) string {
+func (r *DaemonRunner) RecheckRingAfterRegister(id, client string, authBundle []byte) string {
 	var tunIP, tun6 netip.Addr
 	r.evictMu.Lock()
 	if e := r.evictables[id]; e != nil {
@@ -233,7 +236,7 @@ func (r *DaemonRunner) RecheckRingAfterRegister(id, client string, authKey []byt
 	for {
 		gen := r.reloadGen.Load()
 		live, _, _ := r.KeyRing.Snapshot()
-		reason = ringEvictReason(live, client, authKey, tunIP, tun6)
+		reason = ringEvictReason(live, client, authBundle, tunIP, tun6)
 		if r.reloadGen.Load() == gen {
 			break
 		}
@@ -294,7 +297,7 @@ func (r *DaemonRunner) decideEvictions(newRing *auth.KeyRing) []pendingEviction 
 }
 
 // scanEvictions is the decision phase itself: it scans every registered
-// session's authenticated (id, key) pair against newRing and RECORDS each
+// session's authenticated (id, identity bundle) pair against newRing and RECORDS each
 // victim's reason, returning the victims in id order (the sort fixes the
 // dispatch order, so a multi-victim reload dispatches deterministically).
 // The caller must hold evictMu. Recording the reasons IS the dispatch
@@ -308,7 +311,7 @@ func (r *DaemonRunner) scanEvictions(newRing *auth.KeyRing) []pendingEviction {
 	var victims []pendingEviction
 	for id, e := range r.evictables {
 		tunIP, tun6 := e.assignments()
-		if reason := ringEvictReason(newRing, e.client, e.authKey, tunIP, tun6); reason != "" {
+		if reason := ringEvictReason(newRing, e.client, e.authBundle, tunIP, tun6); reason != "" {
 			e.setReason(reason)
 			victims = append(victims, pendingEviction{id: id, hook: e, reason: reason})
 		}

@@ -4,6 +4,8 @@ package runner
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/mldsa"
 	"io"
 	"net"
 	"net/netip"
@@ -124,9 +126,9 @@ func TestEvictDispatchKeepsReloadPrompt(t *testing.T) {
 	retained := &fastCloser{}
 	r.track("s3", retained)
 	f1, f2, f3 := &cancelFlag{fired: make(chan struct{})}, &cancelFlag{fired: make(chan struct{})}, &cancelFlag{fired: make(chan struct{})}
-	r.trackEvictable("s1", "alice", identityPub(t, alice), f1.cancel)
-	r.trackEvictable("s2", "alice", identityPub(t, alice), f2.cancel)
-	r.trackEvictable("s3", "bob", identityPub(t, bob), f3.cancel)
+	r.trackEvictable("s1", "alice", identityBundle(t, alice), f1.cancel)
+	r.trackEvictable("s2", "alice", identityBundle(t, alice), f2.cancel)
+	r.trackEvictable("s3", "bob", identityBundle(t, bob), f3.cancel)
 
 	// The operator drops alice; bob stays byte-identical.
 	writeClientsFile(t, clients, bob)
@@ -260,9 +262,9 @@ func TestEvictRotationAndRecheckReasons(t *testing.T) {
 	r.track("sa", keptT)
 	r.track("sc", rotatedT)
 	r.track("sd", daveRaw)
-	r.trackEvictable("sa", "alice", identityPub(t, alice), a.cancel)
-	r.trackEvictable("sc", "carol", identityPub(t, carol), c.cancel)
-	r.trackEvictable("sd", "dave", identityPub(t, dave), d.cancel)
+	r.trackEvictable("sa", "alice", identityBundle(t, alice), a.cancel)
+	r.trackEvictable("sc", "carol", identityBundle(t, carol), c.cancel)
+	r.trackEvictable("sd", "dave", identityBundle(t, dave), d.cancel)
 
 	r.evictRemovedClients(newRing)
 
@@ -306,16 +308,16 @@ func TestEvictRotationAndRecheckReasons(t *testing.T) {
 	keptT2, rotatedT2 := &fastCloser{}, &fastCloser{}
 	r.track("ra", keptT2)
 	r.track("rc", rotatedT2)
-	r.trackEvictable("ra", "alice", identityPub(t, alice), ra.cancel)
-	r.trackEvictable("rc", "carol", identityPub(t, carol), rc.cancel)
-	r.trackEvictable("rd", "dave", identityPub(t, dave), rd.cancel)
-	if got := r.RecheckRingAfterRegister("ra", "alice", identityPub(t, alice)); got != "" {
+	r.trackEvictable("ra", "alice", identityBundle(t, alice), ra.cancel)
+	r.trackEvictable("rc", "carol", identityBundle(t, carol), rc.cancel)
+	r.trackEvictable("rd", "dave", identityBundle(t, dave), rd.cancel)
+	if got := r.RecheckRingAfterRegister("ra", "alice", identityBundle(t, alice)); got != "" {
 		t.Errorf("recheck retained verdict = %q, want empty", got)
 	}
-	if got := r.RecheckRingAfterRegister("rc", "carol", identityPub(t, carol)); got != "key rotated" {
+	if got := r.RecheckRingAfterRegister("rc", "carol", identityBundle(t, carol)); got != "key rotated" {
 		t.Errorf("recheck rotated verdict = %q, want %q", got, "key rotated")
 	}
-	if got := r.RecheckRingAfterRegister("rd", "dave", identityPub(t, dave)); got != "key removed from ring" {
+	if got := r.RecheckRingAfterRegister("rd", "dave", identityBundle(t, dave)); got != "key removed from ring" {
 		t.Errorf("recheck removed verdict = %q, want %q", got, "key removed from ring")
 	}
 	waitFor(t, time.Second, "the re-check evictions to release their transports", func() bool {
@@ -377,8 +379,8 @@ func TestEvictReloadLateRegistrationEvicted(t *testing.T) {
 		// Fire inside the scan→swap window: the session registers (or must
 		// block trying) and re-checks exactly where the race used to land.
 		go func() {
-			r.trackEvictable("late", "alice", identityPub(t, alice), lateCancel.cancel)
-			verdict <- r.RecheckRingAfterRegister("late", "alice", identityPub(t, alice))
+			r.trackEvictable("late", "alice", identityBundle(t, alice), lateCancel.cancel)
+			verdict <- r.RecheckRingAfterRegister("late", "alice", identityBundle(t, alice))
 		}()
 		select {
 		case got := <-verdict:
@@ -439,8 +441,8 @@ func TestEvictAssignmentChange(t *testing.T) {
 
 	a := &cancelFlag{fired: make(chan struct{})}
 	b := &cancelFlag{fired: make(chan struct{})}
-	r.trackEvictable("sa", "alice", identityPub(t, alice), a.cancel)
-	r.trackEvictable("sb", "bob", identityPub(t, bob), b.cancel)
+	r.trackEvictable("sa", "alice", identityBundle(t, alice), a.cancel)
+	r.trackEvictable("sb", "bob", identityBundle(t, bob), b.cancel)
 	// Capture the assignments the way openPacketSession does.
 	r.evictMu.Lock()
 	r.evictables["sa"].setAssignments(netip.MustParseAddr("10.77.0.2"), netip.Addr{})
@@ -514,7 +516,7 @@ func TestEvictAssignmentClosesRawThenReleasesAddress(t *testing.T) {
 	var mu sync.Mutex
 	var events []string
 	r.track("sa", &orderRecorder{mu: &mu, events: &events})
-	r.trackEvictable("sa", "alice", identityPub(t, alice), func() {})
+	r.trackEvictable("sa", "alice", identityBundle(t, alice), func() {})
 	r.evictMu.Lock()
 	e := r.evictables["sa"]
 	e.setAssignments(netip.MustParseAddr("10.77.0.2"), netip.Addr{})
@@ -553,11 +555,12 @@ func TestEvictReasonVocabulary(t *testing.T) {
 // TestRingEvictReasonTable pins the direct ringEvictReason ruling across the
 // assignment axis: a moved v4 or v6 address evicts with the assignment reason,
 // an unchanged session is retained, a vanished id evicts with the removal
-// reason, a rotated key evicts with the rotation reason, and a zero-address
-// stdio session is never judged on assignments. The production call sites that
-// consume the reason (daemon_run.go setAssignments, the reload pass) are
-// covered by the assignment-changed e2e test below; this table pins the ruling
-// itself.
+// reason, and a rotated identity — the FULL bundle differing on either the
+// ML-DSA-87 or the Ed25519 half — evicts with the rotation reason. A
+// zero-address stdio session is never judged on assignments. The production
+// call sites that consume the reason (daemon_run.go setAssignments, the reload
+// pass) are covered by the assignment-changed e2e test below; this table pins
+// the ruling itself.
 func TestRingEvictReasonTable(t *testing.T) {
 	pub := testKey(t, 1)
 	otherPub := testKey(t, 2)
@@ -567,27 +570,48 @@ func TestRingEvictReasonTable(t *testing.T) {
 	v6Moved := netip.MustParseAddr("fd00::3")
 
 	cases := []struct {
-		name    string
-		ring    *auth.KeyRing
-		authKey []byte
-		tunIP   netip.Addr
-		tun6    netip.Addr
-		want    string
+		name       string
+		ring       *auth.KeyRing
+		authBundle []byte
+		tunIP      netip.Addr
+		tun6       netip.Addr
+		want       string
 	}{
-		{"moved v4", ringOf(t, []auth.Entry{{ID: "alice", Alg: auth.RingV2Algorithm, PublicKey: testBundleOf(t, pub), TunIP: moved}}), pub, addr, netip.Addr{}, "assignment changed"},
-		{"moved v6", ringOf(t, []auth.Entry{{ID: "alice", Alg: auth.RingV2Algorithm, PublicKey: testBundleOf(t, pub), TunIP: addr, Tun6IP: v6Moved}}), pub, addr, v6, "assignment changed"},
-		{"unchanged", ringOf(t, []auth.Entry{{ID: "alice", Alg: auth.RingV2Algorithm, PublicKey: testBundleOf(t, pub), TunIP: addr, Tun6IP: v6}}), pub, addr, v6, ""},
-		{"vanished id", ringOf(t, []auth.Entry{{ID: "bob", Alg: auth.RingV2Algorithm, PublicKey: testBundleOf(t, pub), TunIP: addr}}), pub, addr, netip.Addr{}, "key removed from ring"},
-		{"rotated key", ringOf(t, []auth.Entry{{ID: "alice", Alg: auth.RingV2Algorithm, PublicKey: testBundleOf(t, otherPub), TunIP: addr}}), pub, addr, netip.Addr{}, "key rotated"},
-		{"zero-address stdio session", ringOf(t, []auth.Entry{{ID: "alice", Alg: auth.RingV2Algorithm, PublicKey: testBundleOf(t, pub)}}), pub, netip.Addr{}, netip.Addr{}, ""},
+		{"moved v4", ringOf(t, []auth.Entry{{ID: "alice", Alg: auth.RingV2Algorithm, PublicKey: testBundleOf(t, pub), TunIP: moved}}), testBundleOf(t, pub), addr, netip.Addr{}, "assignment changed"},
+		{"moved v6", ringOf(t, []auth.Entry{{ID: "alice", Alg: auth.RingV2Algorithm, PublicKey: testBundleOf(t, pub), TunIP: addr, Tun6IP: v6Moved}}), testBundleOf(t, pub), addr, v6, "assignment changed"},
+		{"unchanged", ringOf(t, []auth.Entry{{ID: "alice", Alg: auth.RingV2Algorithm, PublicKey: testBundleOf(t, pub), TunIP: addr, Tun6IP: v6}}), testBundleOf(t, pub), addr, v6, ""},
+		{"vanished id", ringOf(t, []auth.Entry{{ID: "bob", Alg: auth.RingV2Algorithm, PublicKey: testBundleOf(t, pub), TunIP: addr}}), testBundleOf(t, pub), addr, netip.Addr{}, "key removed from ring"},
+		{"rotated key", ringOf(t, []auth.Entry{{ID: "alice", Alg: auth.RingV2Algorithm, PublicKey: testBundleOf(t, otherPub), TunIP: addr}}), testBundleOf(t, pub), addr, netip.Addr{}, "key rotated"},
+		{"rotated ML-DSA half only", ringOf(t, []auth.Entry{{ID: "alice", Alg: auth.RingV2Algorithm, PublicKey: testBundleWithMLDSA(t, pub, 0x77), TunIP: addr}}), testBundleOf(t, pub), addr, netip.Addr{}, "key rotated"},
+		{"zero-address stdio session", ringOf(t, []auth.Entry{{ID: "alice", Alg: auth.RingV2Algorithm, PublicKey: testBundleOf(t, pub)}}), testBundleOf(t, pub), netip.Addr{}, netip.Addr{}, ""},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := ringEvictReason(tc.ring, "alice", tc.authKey, tc.tunIP, tc.tun6); got != tc.want {
+			if got := ringEvictReason(tc.ring, "alice", tc.authBundle, tc.tunIP, tc.tun6); got != tc.want {
 				t.Errorf("ringEvictReason(%s) = %q, want %q", tc.name, got, tc.want)
 			}
 		})
 	}
+}
+
+// testBundleWithMLDSA stitches the given Ed25519 key behind an ML-DSA-87
+// public half derived from seed mlSeed: same shape as testBundleOf, but the
+// caller picks the ML-DSA seed, so a fixture can rotate ONLY the ML-DSA half
+// while the Ed25519 half stays byte-identical — the rotation a comparison on
+// the Ed25519 component alone cannot see.
+func testBundleWithMLDSA(t *testing.T, edPub ed25519.PublicKey, mlSeed byte) []byte {
+	t.Helper()
+	var s [32]byte
+	s[0] = mlSeed
+	mlPriv, err := mldsa.NewPrivateKey(mldsa.MLDSA87(), s[:])
+	if err != nil {
+		t.Fatalf("derive ML-DSA test key: %v", err)
+	}
+	mlPub := mlPriv.Public().(*mldsa.PublicKey).Bytes()
+	bundle := make([]byte, 0, auth.IdentityBundleSize)
+	bundle = append(bundle, mlPub...)
+	bundle = append(bundle, edPub...)
+	return bundle
 }
 
 // TestCaptureHookAssignmentsIsFinal is the mid-handshake capture proof for
@@ -613,7 +637,7 @@ func TestCaptureHookAssignmentsIsFinal(t *testing.T) {
 	r := handWiredRunner(t, ctx, v1)
 
 	a := &cancelFlag{fired: make(chan struct{})}
-	r.trackEvictable("sa", "alice", identityPub(t, alice), a.cancel)
+	r.trackEvictable("sa", "alice", identityBundle(t, alice), a.cancel)
 	// The capture handlerAuth performs: ring snapshot is the v1 the session
 	// authenticated against, not the live holder (which after the reload
 	// would read 10.77.0.9 and judge the session on the NEW address).
@@ -663,7 +687,7 @@ func TestCaptureHookAssignmentsUnchangedRetains(t *testing.T) {
 	r := handWiredRunner(t, ctx, v1)
 
 	b := &cancelFlag{fired: make(chan struct{})}
-	r.trackEvictable("sb", "bob", identityPub(t, bob), b.cancel)
+	r.trackEvictable("sb", "bob", identityBundle(t, bob), b.cancel)
 	ring, err := auth.LoadKeyRing(v1)
 	if err != nil {
 		t.Fatalf("load ring v1: %v", err)

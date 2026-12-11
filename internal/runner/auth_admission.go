@@ -202,7 +202,7 @@ const refusalLogQueue = 64
 // will not run). Repetition is the normal case — a stale client retries on its
 // whole reconnect budget — so the events are not written as they arrive: they
 // are aggregated by (source bucket, refusal subject) and reported as exactly
-// one line per bucket when the daemon retires.
+// one line per bucket at the periodic prune or when the daemon retires.
 type refusalEvent struct {
 	source  string // sourceKey(remote), the same bucket the per-source cap uses
 	subject string // what was refused, e.g. "version=3" or "suite=0x02"
@@ -220,12 +220,16 @@ type refusalAggregate struct {
 // event to the bounded refusal queue off the handler's path — the same
 // delivery law as every other counted refusal: a full queue drops the event
 // (counted in refusals_dropped), it never parks the refusing handler. With no
-// queue (a hand-built runner) the event is written inline instead.
+// queue (a hand-built runner) the event is written inline instead. The line
+// names the source bucket alongside the subject: the aggregate is keyed on
+// (source, subject), so a line that dropped the source would make N sources
+// sharing one reason print N indistinguishable lines and leave every line
+// unattributable.
 func (r *DaemonRunner) noteVersionedRefusal(remote, subject string) {
 	r.refusals.Add(1)
 	if r.refusalEvents == nil {
 		now := time.Now().UTC().Format(time.RFC3339Nano)
-		r.Logf("peer %s refused x1, first=%s, last=%s\n", subject, now, now)
+		r.Logf("peer source=%s %s refused x1, first=%s, last=%s\n", sourceKey(remote), subject, now, now)
 		return
 	}
 	select {
@@ -235,6 +239,17 @@ func (r *DaemonRunner) noteVersionedRefusal(remote, subject string) {
 	}
 }
 
+// refusalAggregateFlushInterval bounds how long a (source, subject) bucket
+// may accumulate before the drainer flushes its line and DELETES the bucket.
+// The aggregate map is keyed on every distinct (source, subject) pair an
+// unauthenticated peer can produce, so without this prune it grows for the
+// whole process life — the same leak the per-source cap map forbids (its
+// buckets are deleted at zero, bounded by the LIVE population). The flush is
+// observable, never a silent reset: every bucket emits its line before it is
+// deleted, and the drop counter rides on every line exactly as at retirement.
+// Package-level so a test may lower it; production code never writes it.
+var refusalAggregateFlushInterval = 30 * time.Second
+
 // drainRefusalLogs is the single writer for queued refusal lines. It is a
 // daemon-services goroutine with the daemon's own lifetime: a blocked sink
 // parks HERE, off every handler's path, instead of parking one handler per
@@ -242,10 +257,13 @@ func (r *DaemonRunner) noteVersionedRefusal(remote, subject string) {
 //
 // It is also the single writer over the version/suite refusal aggregates: as
 // the sole consumer of the event channel it owns the bucket map outright — no
-// lock — and when the daemon retires it emits exactly one aggregate line per
-// (source, subject) bucket, in and around the queued lines it still owes.
+// lock — and every bucket emits exactly one aggregate line per
+// (source, subject) either at the periodic prune or when the daemon retires,
+// in and around the queued lines it still owes.
 func drainRefusalLogs(ctx context.Context, r *DaemonRunner) {
 	buckets := make(map[string]*refusalAggregate)
+	flushTick := time.NewTicker(refusalAggregateFlushInterval)
+	defer flushTick.Stop()
 	for {
 		select {
 		case <-ctx.Done():
@@ -294,25 +312,37 @@ func drainRefusalLogs(ctx context.Context, r *DaemonRunner) {
 			}
 			agg.count++
 			agg.last = ev.at
+		case <-flushTick.C:
+			// The periodic prune: every accumulated bucket emits its line and
+			// is then deleted, so the bucket set stays bounded by the arrival
+			// window, not by the process life. Nothing is silently reset — the
+			// lines carry the counts out before the map forgets them.
+			r.flushRefusalAggregates(buckets)
 		}
 	}
 }
 
-// flushRefusalAggregates writes the one-per-bucket summary lines at daemon
-// retirement. The refusals_dropped= field is the daemon's final drop counter:
-// summed x-counts equal the offered refusals only while it reads zero, so a
-// reader must check the field on the same line before trusting any sum — the
+// flushRefusalAggregates writes the one-per-bucket summary lines and DELETES
+// every bucket it writes (a flush is observable, never a silent reset). The
+// line names the source bucket alongside the subject: the aggregate is keyed
+// on (source, subject), so a line that printed only the subject would make N
+// sources sharing one reason print N indistinguishable, unattributable lines.
+// The refusals_dropped= field is the daemon's drop counter: summed x-counts
+// equal the offered refusals since the last flush only while it reads zero, so
+// a reader must check the field on the same line before trusting any sum — the
 // counter is never assumed.
 func (r *DaemonRunner) flushRefusalAggregates(buckets map[string]*refusalAggregate) {
 	dropped := r.refusalsDropped.Load()
 	for key, agg := range buckets {
 		sep := strings.IndexByte(key, '\x00')
+		source := key[:sep]
 		subject := key[sep+1:]
-		r.Logf("peer %s refused x%d, first=%s, last=%s, refusals_dropped=%d\n",
-			subject, agg.count,
+		r.Logf("peer source=%s %s refused x%d, first=%s, last=%s, refusals_dropped=%d\n",
+			source, subject, agg.count,
 			agg.first.UTC().Format(time.RFC3339Nano),
 			agg.last.UTC().Format(time.RFC3339Nano),
 			dropped)
+		delete(buckets, key)
 	}
 }
 

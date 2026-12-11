@@ -140,13 +140,18 @@ func proofErrorfWith(sentinels []error, format string, args ...any) error {
 // then call Zeroize. The session never carries server key material beyond the
 // identity fingerprint.
 type Session struct {
-	ClientID                  string
-	Seed                      []byte // 32 bytes
-	Method                    string // "mlkem-1024"
-	ServerKeyFingerprint      string // SHA-384 hex of the ephemeral server public key
-	Mode                      string // "stdio" or "packet"
-	ServerIdentityFingerprint string // SHA-384 hex of the presented server identity public key
-	ServerIdentityVerified    bool   // client side: pinned key matched and signature verified
+	ClientID             string
+	Seed                 []byte // 32 bytes
+	Method               string // "mlkem-1024"
+	ServerKeyFingerprint string // SHA-384 hex of the ephemeral server public key
+	Mode                 string // "stdio" or "packet"
+	// ServerIdentityFingerprint is the SHA-384 hex of the presented server
+	// identity BUNDLE (contract §2) — the bundle-fingerprint family, the same
+	// family identity-keygen and the daemon startup line print. It is NOT the
+	// element fingerprint: the 32-byte Ed25519 half is a different family and
+	// the two are never the same value for the same identity.
+	ServerIdentityFingerprint string
+	ServerIdentityVerified    bool // client side: pinned key matched and signature verified
 	// ClientIdentityFingerprint is the SHA-384 hex of the client's identity
 	// bundle (contract §2): the server reads the bundle from its ring, the
 	// client derives its own. It labels WHO CONNECTED; the server identity
@@ -283,12 +288,13 @@ func ClientEstablish(ctx context.Context, rw io.ReadWriter, cfg ClientConfig) (*
 // ServerEstablish performs the server side of the v4 exchange (suite 0x01).
 //
 // The server admits version byte 0x04 and nothing else. A pre-v4 peer is
-// refused before any key work: the contract §8 cleartext refusal text goes on
-// the stream first (a pre-v4 peer reading its own expected fields back sees a
-// short write, exactly the shape a refusal takes), then the caller closes. The
-// returned error is the typed *ErrProtocolVersion so the daemon can name the
-// observed version in its refusal accounting; errors.Is(err, ErrProtocol)
-// still holds.
+// refused before any key work: the rest of its hello is drained off the stream
+// first so the caller's close sends a FIN instead of an RST, then the contract
+// §8 cleartext refusal text goes on the stream (a pre-v4 peer reading its own
+// expected fields back sees a short write, exactly the shape a refusal takes),
+// then the caller closes. The returned error is the typed *ErrProtocolVersion
+// so the daemon can name the observed version in its refusal accounting;
+// errors.Is(err, ErrProtocol) still holds.
 //
 // It consumes the client's signature flight whole before checking identity, so
 // a rejected client does not leave the stream misaligned; a rejected client
@@ -322,6 +328,24 @@ func ServerEstablish(ctx context.Context, rw io.ReadWriter, cfg ServerConfig) (*
 		return nil, fmt.Errorf("auth: read header: %w", err)
 	}
 	if header[0] != versionV4 {
+		// Drain the refused hello's remainder off the stream FIRST. A pre-v4
+		// flight 1 is version, idLen, client ID, mode, and this server has
+		// already consumed the version byte and the length byte as its two
+		// header bytes, so the remainder is idLen + 1 bytes (client ID + mode
+		// byte). Cap the drain at the contract's widest client ID plus the mode
+		// byte so a lying length byte cannot make it unbounded. Emptying the
+		// read queue is what lets the caller's close send a FIN instead of an
+		// RST, so the refusal written next — which the peer has not read yet —
+		// survives to be read (the same rule the tunnel plane's version refusal
+		// follows). A short read is not an error: the peer is gone, or the
+		// hello window has expired, and the refusal stands either way. The
+		// refusal decision itself was made on the two header bytes; the drain
+		// runs after it, so the intake priced for the decision stays 2 bytes.
+		idLen := int(header[1])
+		if idLen > maxClientIDLen {
+			idLen = maxClientIDLen
+		}
+		_, _ = io.CopyN(io.Discard, rw, int64(idLen+1))
 		_, _ = rw.Write([]byte(protocolVersionRefusalText))
 		return nil, &ErrProtocolVersion{Version: header[0]}
 	}
@@ -429,9 +453,19 @@ func observeServerIdentityKey(key []byte) {
 	}
 }
 
-// IdentityFingerprint returns the out-of-band fingerprint for an Ed25519
-// identity public key: the SHA-384 of the raw 32-byte key, hex encoded. It is
-// the same convention identity-keygen prints for client identity keys.
+// IdentityFingerprint returns the SHA-384 of the bytes it is handed, hex
+// encoded. Which fingerprint FAMILY that is is decided by the width the caller
+// passes, and every consumer must name the family it shows (contract §2):
+//
+//   - the BUNDLE fingerprint — SHA-384 over the full 2,624-byte identity
+//     bundle. This is the convention identity-keygen and server-keygen print
+//     and the daemon's startup line reports; a TrustedFingerprintPins entry is
+//     one of these.
+//   - the ELEMENT fingerprint — SHA-384 over the raw 32-byte Ed25519 element.
+//     This is the family the element-pin mismatch line names on the wire,
+//     where both values are element fingerprints.
+//
+// The two families are never the same value for the same identity.
 func IdentityFingerprint(publicKey []byte) string {
 	return fingerprint(publicKey)
 }

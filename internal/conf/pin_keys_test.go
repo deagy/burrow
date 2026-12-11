@@ -171,8 +171,8 @@ func TestClientConfPinSourceResolution(t *testing.T) {
 			lines: []string{"InsecureUnpinned = true"},
 		},
 		{
-			name:    "no pin source names both ways out",
-			wantErr: "[Server].ServerKey is required; set [Server] InsecureUnpinned = true to admit a dial without a pin",
+			name:    "no pin source names all three sources out",
+			wantErr: "[Server] requires one pin source: ServerKey, Pin, or TrustedFingerprints; set [Server] InsecureUnpinned = true to admit a dial without a pin",
 		},
 		{
 			name:    "ServerKey plus Pin refused",

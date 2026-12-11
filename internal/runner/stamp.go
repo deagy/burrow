@@ -202,26 +202,33 @@ type ComplianceObservation struct {
 	PeerPinAsserted bool
 	// SeedInput describes the actual seed inputs the run consumed.
 	SeedInput string
-	// ModuleValidated reports whether the process runs with the FIPS 140-3
-	// module enforced — the crypto/fips140.Enforced boolean at record time,
-	// never a Go version string.
-	ModuleValidated bool
+	// FIPSModeEnforced reports whether the process runs with FIPS 140-3 MODE
+	// enforced — the crypto/fips140.Enforced boolean at record time
+	// (GODEBUG=fips140=only), never a Go version string. It says nothing
+	// about the module build or a validated snapshot: a build without a
+	// pinned module still reports enforced here when FIPS mode is on.
+	FIPSModeEnforced bool
 }
 
 // ComplianceProfile names the compliance profile of one run from what the run
 // actually did, never from the cipher policy alone.
 //
-// Only the aesgcm policy is the CNSA profile; otp is explicitly non-CNSA, and
-// plain carries no protection at all. The ruled qualification is the PRD's
-// own — CNSA 2.0 key-establishment/symmetric, partial — and the partial list
-// names what actually ran: the HMAC-SHA256 tunnel-key expansion, and, when a
-// suite ran, the signature pair the negotiated suite fixes. The observed
-// clause then reports the operation, the negotiated suite, the cipher policy,
-// what became of the peer's identity, the seed inputs consumed, and the
-// module mode. Negative observations (plain, an identity presented but not
-// verified against a configured pin, a standalone seed-source run, a build
-// without an enforced FIPS module) change the profile text rather than being
-// papered over.
+// A run that performs no cipher and no key establishment — a standalone
+// seed-source run — gets the head "no cipher operation performed", and its
+// configured cipher policy appears only as the configuration fact it is,
+// never as the head. Only an aesgcm tunnel session carries the CNSA profile;
+// otp is explicitly non-CNSA, and plain carries no protection at all. The
+// ruled qualification is the PRD's own — CNSA 2.0 key-establishment/
+// symmetric, partial — and the partial list names what actually ran: the
+// record-layer derivation the policy in force performs (aesgcm expands the
+// tunnel keys, otp derives its direction pads), and, when a suite ran, the
+// signature pair the negotiated suite fixes. The observed clause then reports
+// the operation, the negotiated suite, the cipher policy, what became of the
+// peer's identity, the seed inputs consumed with the record-layer derivation
+// rewritten to follow the policy in force, and the module mode. Negative
+// observations (plain, a standalone seed-source run, a build without an
+// enforced FIPS mode) change the profile text rather than being papered
+// over.
 func ComplianceProfile(obs ComplianceObservation) string {
 	var observed []string
 	observed = append(observed, "operation "+obs.Operation)
@@ -234,22 +241,33 @@ func ComplianceProfile(obs ComplianceObservation) string {
 	} else {
 		observed = append(observed, "negotiated suite none")
 	}
-	observed = append(observed, "cipher policy "+obs.Policy)
+	if obs.Operation == "seed-source" {
+		// A standalone seed-source run performs no cipher: its configured
+		// policy is a configuration fact, not an operation it ran under.
+		observed = append(observed, "configured cipher policy "+obs.Policy)
+	} else {
+		observed = append(observed, "cipher policy "+obs.Policy)
+	}
 	observed = append(observed, peerIdentityClause(obs)...)
-	if obs.SeedInput != "" {
-		observed = append(observed, "seed input "+obs.SeedInput)
+	if rendered := renderSeedInput(obs); rendered != "" {
+		observed = append(observed, "seed input "+rendered)
 	} else {
 		observed = append(observed, "seed input none")
 	}
-	if obs.ModuleValidated {
-		observed = append(observed, "FIPS 140-3 module enforced")
+	if obs.FIPSModeEnforced {
+		observed = append(observed, "FIPS 140-3 mode enforced")
 	} else {
-		observed = append(observed, "FIPS 140-3 module not enforced")
+		observed = append(observed, "FIPS 140-3 mode not enforced")
 	}
 	tail := strings.Join(observed, ", ")
+	if obs.Operation == "seed-source" {
+		// The run performed no cipher and no key establishment: the head
+		// says so instead of borrowing a claim from the configured policy.
+		return "no cipher operation performed (observed: " + tail + ")"
+	}
 	switch obs.Policy {
 	case "aesgcm":
-		partial := "HMAC-SHA256 tunnel-key expansion"
+		partial := recordLayerClaim(obs.Policy)
 		if sig := complianceSigClaim(obs.SigAlg); sig != "" {
 			partial += " and " + sig
 		}
@@ -262,9 +280,66 @@ func ComplianceProfile(obs ComplianceObservation) string {
 	}
 }
 
+// recordLayerPhrases lists the record-layer derivation claims a caller's seed
+// input string may carry. The renderer rewrites them to follow the policy in
+// force, so no caller can reintroduce a claim the policy does not perform.
+var recordLayerPhrases = []string{
+	"HMAC-SHA256 tunnel-key expansion",
+	"HMAC-SHA256 direction OTP pad derivation",
+}
+
+// recordLayerClaim names what the record layer actually derives from the
+// session seed under the policy in force: aesgcm expands the tunnel keys,
+// otp derives its per-direction pads through the same HMAC-SHA256
+// construction, and plain derives no keys from the seed at all (its
+// handshake MAC uses the fixed all-zero key).
+func recordLayerClaim(policy string) string {
+	switch policy {
+	case "aesgcm":
+		return "HMAC-SHA256 tunnel-key expansion"
+	case "otp":
+		return "HMAC-SHA256 direction OTP pad derivation"
+	default:
+		return "record layer derives no keys from the seed"
+	}
+}
+
+// renderSeedInput renders the seed-input clause from what the run consumed
+// plus what the record layer actually derives under the policy in force. The
+// caller's string may carry a derivation claim; the renderer strips it and
+// appends the claim the policy performs, so a plain session never claims a
+// tunnel-key expansion it does not perform. A standalone seed-source run
+// performs no cipher and no record layer at all, so it carries no derivation
+// claim.
+func renderSeedInput(obs ComplianceObservation) string {
+	input := obs.SeedInput
+	for _, phrase := range recordLayerPhrases {
+		input = strings.ReplaceAll(input, ", "+phrase, "")
+	}
+	if obs.Operation == "seed-source" {
+		return input
+	}
+	claim := recordLayerClaim(obs.Policy)
+	if input != "" {
+		return input + ", " + claim
+	}
+	return claim
+}
+
 // peerIdentityClause states what became of the peer's identity: verified
 // against configured trust (with the client's pin assertion reported as the
-// disclosure it is), presented but unverified, or absent.
+// disclosure it is), or absent.
+//
+// A presented-but-unverified shape once existed here, and no shipped
+// configuration can reach it: an admitted daemon session always verifies the
+// presented pair against its configured ring before recording (daemon_run.go
+// sets both presented and verified), and a standalone seed-source run has no
+// peer identity at all. Presentation without a pin assertion is a disclosure
+// (contract §1), not verification — which is why the verified-only shape
+// carries it instead of any unverified shape papering over it. The field
+// PeerIdentityPresented stays so callers keep reporting what they observed;
+// the renderer simply never claims verification for a presentation it could
+// not verify.
 func peerIdentityClause(obs ComplianceObservation) []string {
 	switch {
 	case obs.PeerIdentityVerified && obs.PeerPinAsserted:
@@ -277,8 +352,6 @@ func peerIdentityClause(obs ComplianceObservation) []string {
 			"peer identity verified against configured ring",
 			"client presented without a full-bundle pin assertion",
 		}
-	case obs.PeerIdentityPresented:
-		return []string{"peer identity presented, not verified against a configured pin"}
 	default:
 		return []string{"no peer identity"}
 	}

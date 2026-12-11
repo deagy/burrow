@@ -333,6 +333,12 @@ func clientEstablishV4(rw io.ReadWriter, cfg ClientConfig, modeByte byte, mode s
 				cfg.TrustedFingerprintPins[0], IdentityFingerprint(reply.ServerBundle))
 		}
 		if elementPin && !bytes.Equal(reply.ServerBundle[mlDSAPubKeySize:], cfg.ServerPublicKey) {
+			// The element family, named in the wording and in both values: the
+			// mismatch line reports the ELEMENT fingerprints (SHA-384 of the
+			// 32-byte halves, contract §2), never the bundle fingerprints that
+			// keygen and the startup line print — an operator comparing this
+			// line against a startup fingerprint is comparing the wrong family,
+			// which is why the wording says "element".
 			return nil, proofErrorf("auth: server identity element mismatch: pinned %s, presented %s",
 				IdentityFingerprint(cfg.ServerPublicKey), IdentityFingerprint(reply.ServerBundle[mlDSAPubKeySize:]))
 		}

@@ -146,20 +146,21 @@ jobs:
         # pin is stale or wrong, not "just old"; a depth beyond N means the
         # cut point drifted across more than one landing. N is sized to one
         # full phase landing: the subtree split replays every vault commit
-        # that touched the module, so a phase of AD's size (17 tracks) lands
-        # as ~32 split commits. Bump N only when a phase legitimately grows
-        # past this bound, and record the measurement that forced the bump:
-        # this landing measures 43 split commits -- every vault commit in the
-        # range that touched this module, which the split replays one for one
-        # -- because the landing carries a track sequence and the whole
-        # remediation round that followed it, not because a previous landing
-        # was skipped (the pin below names it). The bound keeps its teeth at
-        # 56: a landing that silently carried two phases of this size would
-        # measure past it, and drift beyond one landing is what this check
-        # exists to catch.
+        # that touched the module, so a landing of the preparation phase's size
+        # (17 tracks) arrived as 43 split commits. Bump N only when a landing
+        # legitimately grows past this bound, and record the measurement that
+        # bears on it: this landing measures 8 split commits -- every vault
+        # commit in the range that touched this module, which the split replays
+        # one for one -- because each activation track landed as one commit with
+        # its review round folded into it, and the two tracks that had to share
+        # rewritten documentation landed as one commit saying so in its message.
+        # N stays 56 rather than shrinking to 8: the bound is a ceiling on one
+        # landing, not a report on this one, and a landing that silently carried
+        # two phases of the preparation phase's size would still measure past
+        # it. Drift beyond one landing is what this check exists to catch.
         run: |
           set -euo pipefail
-          BASE=fc06fb64
+          BASE=91af2e6e
           N=56
           git merge-base --is-ancestor "$BASE" HEAD || { echo "BASE $BASE is not an ancestor of HEAD" >&2; exit 1; }
           depth="$(git rev-list --count "$BASE"..HEAD)"
@@ -175,7 +176,7 @@ jobs:
         # is an assertion, not a file that may be refreshed away.
         run: |
           set -euo pipefail
-          BASE=fc06fb64
+          BASE=91af2e6e
           deleted="$(git diff --name-only --diff-filter=D "$BASE"..HEAD -- \
             pkg/tunnel/testdata pkg/auth/testdata pkg/packet/testdata \
             pkg/seedlayer/testdata pkg/tun/testdata pkg/otp/testdata \
@@ -190,9 +191,9 @@ jobs:
       - name: wire-freeze (pkg/ wire packages)
         # The wire packages must not change without an explicit, justified
         # phase-spec exception. This job runs on the module mirror, so BASE
-        # pins the mirror ref of the previous accepted landing: fc06fb64 is
-        # the AF landing tip on deagy/burrow main, and the AF landing advanced
-        # this pin from cdb0ee2c to it. Each landing advances the pin to the
+        # pins the mirror ref of the previous accepted landing: 91af2e6e is
+        # that tip on deagy/burrow main, and this landing advances the pin from
+        # fc06fb64 to it. Each landing advances the pin to the
         # landing before it, which is what keeps the depth bound above
         # meaningful: the check covers this landing in full. Earlier landings
         # stay enforced because each was gated against its own pin, and the
@@ -204,80 +205,52 @@ jobs:
         # JUSTIFIED is the complete set of paths this landing touches under the
         # wire packages, each with a reason that is a decision rather than an
         # oversight:
-        #   - the v4 wire codec written from the byte contract, the key-ring
-        #     loader and their tests. This is new code beside the codec in use:
-        #     the version switch still refuses the v4 flight path, so no
-        #     handshake byte changes until the activation phase turns it on.
-        #   - golden and KAT fixtures, one file per byte image, added or bound
-        #     by digest and never edited in place, so a justified change points
-        #     at the exact file.
-        #   - fuzz targets and their committed seed corpora: additions only.
-        #   - test-only edits from raising the pinned linter, whose newer
-        #     errcheck rule flags a discarded error received from a channel:
-        #     five tunnel and two packet test files now inspect an error the
-        #     older linter let go unchecked, with the behavior under test
-        #     unchanged.
-        #   - one test file carrying an observation gate so a scheduling
-        #     artifact cannot read as a product failure, and two package
-        #     README files corrected by the documentation review.
+        #   - the authentication plane now speaks v4 only: the v3 admission
+        #     path was deleted rather than deprecated, and a pre-v4 arrival is
+        #     answered with a cleartext reason on the same connection before the
+        #     close, so what an old peer actually reads is wire behaviour and is
+        #     goldened (pkg/auth/auth.go, auth_v4.go, refusal_record.go and the
+        #     tests that bind those bytes to their emitters).
+        #   - the key ring loads the v2 document and nothing else: a v1-shaped
+        #     entry is refused at load naming the client, the admitted algorithm
+        #     and the expected width, with no read-compat path, no flag and no
+        #     auto-upgrade (pkg/auth/keyring.go and its tests).
+        #   - the client's pin is a full identity bundle whose own bytes are
+        #     what the client verifies, the fingerprint only confirming which
+        #     file was loaded, so the bundle parser lives beside the pins it
+        #     verifies rather than in configuration (pkg/auth/pinfile.go).
+        #   - the tunnel hello carries v4 and a refused hello is consumed to its
+        #     fixed width before the reason is written, so the refused peer
+        #     receives the reason instead of a reset; each frozen reason is a
+        #     new golden, added and never edited in place
+        #     (pkg/tunnel/handshake.go, conn.go, refusal tests, one new golden).
+        #   - handshake cost is measured, not gated, so the new benchmarks are
+        #     test files, and the seed-layer change is a comment: no constant,
+        #     field or byte moved (pkg/auth/handshake_bench_test.go,
+        #     pkg/seedlayer/seedlayer.go).
+        #   - derivation claims in comments corrected to the negotiated suite
+        #     (ML-KEM-1024 with the ML-DSA-87/Ed25519 hybrid signature) and the
+        #     hello width, in the files that carry those bytes
+        #     (pkg/tunnel/aesgcm.go, datakey_v3.go, otp.go, README.md).
         # Zero golden deletions across the range, checked as its own step. A
         # landing that touches ANY wire file outside this list turns this step
         # red until the reason is recorded in the phase spec and the list
         # advances in the same landing.
         run: |
           set -euo pipefail
-          make wire-freeze BASE=fc06fb64 JUSTIFIED="\
-            pkg/auth/fips_module_test.go pkg/auth/fuzz_keyring_test.go pkg/auth/fuzz_keyring_v2_test.go \
-            pkg/auth/fuzz_wire_v4_test.go pkg/auth/kat_ed25519_test.go pkg/auth/kat_identity_split_test.go \
-            pkg/auth/kat_mldsa_test.go pkg/auth/kat_session_seed_test.go pkg/auth/kat_v3_transcript_test.go \
-            pkg/auth/keyring.go pkg/auth/keyring_test.go pkg/auth/keyring_v2_test.go pkg/auth/load.go \
-            pkg/auth/load_test.go pkg/auth/testdata/fuzz/FuzzKeyRing/degenerate-identity-key.txt \
-            pkg/auth/testdata/fuzz/FuzzKeyRing/degenerate-zero-key.txt \
-            pkg/auth/testdata/fuzz/FuzzKeyRing/v1-bundle-length-key.txt \
-            pkg/auth/testdata/fuzz/FuzzKeyRing/v1-wrong-length-key.txt \
-            pkg/auth/testdata/fuzz/FuzzKeyRing/v2-alg-bundle-length-key.txt \
-            pkg/auth/testdata/fuzz/FuzzKeyRing/v2-alg-suite-field.txt \
-            pkg/auth/testdata/fuzz/FuzzKeyRingV2/accepted-v2-ring \
-            pkg/auth/testdata/fuzz/FuzzKeyRingV2/invalid-utf8-id \
-            pkg/auth/testdata/fuzz/FuzzKeyRingV2/truncated-bundle \
-            pkg/auth/testdata/fuzz/FuzzKeyRingV2/unknown-schema-field \
-            pkg/auth/testdata/fuzz/FuzzKeyRingV2/v1-shaped-ring \
-            pkg/auth/testdata/fuzz/FuzzKeyRingV2/wrong-width-half \
-            pkg/auth/testdata/fuzz/FuzzKeyRingV2/zero-ml-dsa-half \
-            pkg/auth/testdata/fuzz/FuzzWireV4/clientreply-trailing-byte.txt \
-            pkg/auth/testdata/fuzz/FuzzWireV4/clientreply-truncated.txt \
-            pkg/auth/testdata/fuzz/FuzzWireV4/clientreply-valid.txt \
-            pkg/auth/testdata/fuzz/FuzzWireV4/hello-bad-version.txt \
-            pkg/auth/testdata/fuzz/FuzzWireV4/hello-chaining-bit.txt \
-            pkg/auth/testdata/fuzz/FuzzWireV4/hello-id-len-zero.txt \
-            pkg/auth/testdata/fuzz/FuzzWireV4/hello-qkd-bit.txt \
-            pkg/auth/testdata/fuzz/FuzzWireV4/hello-reserved-bit.txt \
-            pkg/auth/testdata/fuzz/FuzzWireV4/hello-trailing-byte.txt \
-            pkg/auth/testdata/fuzz/FuzzWireV4/hello-truncated.txt \
-            pkg/auth/testdata/fuzz/FuzzWireV4/hello-unknown-mode.txt \
-            pkg/auth/testdata/fuzz/FuzzWireV4/hello-unknown-suite.txt \
-            pkg/auth/testdata/fuzz/FuzzWireV4/hello-valid-pinned.txt \
-            pkg/auth/testdata/fuzz/FuzzWireV4/hello-valid-presented.txt \
-            pkg/auth/testdata/fuzz/FuzzWireV4/reply-bundle-extra-contradiction.txt \
-            pkg/auth/testdata/fuzz/FuzzWireV4/reply-bundle-missing-contradiction.txt \
-            pkg/auth/testdata/fuzz/FuzzWireV4/reply-trailing-byte.txt \
-            pkg/auth/testdata/fuzz/FuzzWireV4/reply-truncated.txt \
-            pkg/auth/testdata/fuzz/FuzzWireV4/reply-valid-pinned.txt \
-            pkg/auth/testdata/fuzz/FuzzWireV4/reply-valid-presented.txt \
-            pkg/auth/testdata/fuzz/FuzzWireV4/serverfinal-trailing-byte.txt \
-            pkg/auth/testdata/fuzz/FuzzWireV4/serverfinal-truncated.txt \
-            pkg/auth/testdata/fuzz/FuzzWireV4/serverfinal-valid-omitted.txt \
-            pkg/auth/testdata/fuzz/FuzzWireV4/serverfinal-valid-presented.txt \
-            pkg/auth/testdata/goldens/01-pinned-c2s-1.hex pkg/auth/testdata/goldens/01-pinned-c2s-3.hex \
-            pkg/auth/testdata/goldens/01-pinned-s2c-2.hex pkg/auth/testdata/goldens/01-pinned-s2c-4.hex \
-            pkg/auth/testdata/goldens/01-presented-c2s-1.hex \
-            pkg/auth/testdata/goldens/01-presented-c2s-3.hex \
-            pkg/auth/testdata/goldens/01-presented-s2c-2.hex \
-            pkg/auth/testdata/goldens/01-presented-s2c-4.hex \
-            pkg/auth/testdata/kat/mldsa87-deterministic.sig.hex pkg/auth/wire_v4.go pkg/auth/wire_v4_test.go \
-            pkg/otp/README.md pkg/packet/frame_test.go pkg/packet/server_test.go pkg/tunnel/README.md \
-            pkg/tunnel/conn_test.go pkg/tunnel/conn_unix_test.go pkg/tunnel/fuzz_tunnel_test.go \
-            pkg/tunnel/library_edge_unix_test.go pkg/tunnel/rekey_guards_test.go"
+          make wire-freeze BASE=91af2e6e JUSTIFIED="\
+            pkg/auth/auth.go pkg/auth/auth_test.go pkg/auth/auth_v4.go \
+            pkg/auth/auth_v4_test.go pkg/auth/fuzz_keyring_test.go pkg/auth/handshake_bench_test.go \
+            pkg/auth/keyring.go pkg/auth/keyring_test.go pkg/auth/load_test.go \
+            pkg/auth/pinfile.go pkg/auth/pinfile_test.go pkg/auth/pubkey_test.go \
+            pkg/auth/refusal_goldens_link_test.go pkg/auth/refusal_record.go pkg/auth/refusal_record_test.go \
+            pkg/auth/session_report_test.go pkg/auth/testdata/goldens/protocol-v4-refusal.txt pkg/auth/testdata/goldens/suite-0x02-not-in-fips-refusal.txt \
+            pkg/auth/testdata/goldens/v4-suite-refusal.txt pkg/auth/v4_transcript_test.go pkg/auth/wire_v4.go \
+            pkg/auth/wire_v4_test.go pkg/seedlayer/seedlayer.go pkg/seedlayer/seedlayer_test.go \
+            pkg/tunnel/README.md pkg/tunnel/aesgcm.go pkg/tunnel/conn.go \
+            pkg/tunnel/conn_test.go pkg/tunnel/datakey_v3.go pkg/tunnel/handshake.go \
+            pkg/tunnel/handshake_goldens_test.go pkg/tunnel/otp.go pkg/tunnel/refusal_test.go \
+            pkg/tunnel/rekey_test.go pkg/tunnel/testdata/goldens/tunnel-protocol-v4-refusal.txt"
 
 
 

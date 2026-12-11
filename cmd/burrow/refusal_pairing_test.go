@@ -7,6 +7,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -119,14 +120,21 @@ func TestPairingPreV4PeerMeetsV4DaemonIsCleartextAndCharged(t *testing.T) {
 		t.Fatalf("dial: %v", err)
 	}
 	defer func() { _ = nc.Close() }()
-	// The pre-v4 hello: the version byte this daemon does not admit, plus the
-	// suite byte that follows it.
-	if _, err := nc.Write([]byte{0x03, 0x01}); err != nil {
+	// The pre-v4 hello at the widths the v3 client actually wrote: version,
+	// idLen, client ID, mode — and then this peer blocks READING. The two
+	// header bytes the daemon reads for its decision are not the whole hello:
+	// the refused remainder must be drained so the daemon's close is a FIN
+	// instead of an RST. A fixture that sent only the header bytes could never
+	// observe the reset the drain prevents.
+	clientID := []byte("v3peer")
+	flight1 := append([]byte{0x03, byte(len(clientID))}, clientID...)
+	flight1 = append(flight1, 0x00) // stdio mode byte
+	if _, err := nc.Write(flight1); err != nil {
 		t.Fatalf("write hello: %v", err)
 	}
 	observed, err := io.ReadAll(nc)
 	if err != nil {
-		t.Fatalf("read the refusal: %v", err)
+		t.Fatalf("read the refusal: %v (want the frozen cleartext with no ECONNRESET: a reset here means the kernel discarded the reason before the peer read it)", err)
 	}
 	got := string(observed)
 	want := refusalVersionReason(t)
@@ -289,6 +297,73 @@ func TestPairingV4ClientMeetsRefusalRecordIsTerminalAndFree(t *testing.T) {
 			}
 			if got := srv.conns.Load(); got != 1 {
 				t.Errorf("the daemon turned away %d peers, want 1 (the client stopped at once)", got)
+			}
+			checkReconnectLineGuard(t, log)
+		})
+	}
+}
+
+// TestPairingInjectedRefusalRecordEndsTheAttempt is pairing five: the refusal
+// slot sits before the server's signature is verified, so ANY peer on the path
+// — not only the real daemon — can end a --reconnect client by answering the
+// hello with a well-formed refusal record. This fixture is exactly that
+// stranger: it never runs the v4 exchange. It answers with a record whose
+// reason this build cannot name, with and without trailing bytes after the
+// record, and the operator-visible outcome is pinned identical both ways: the
+// run ends at once (exit non-zero), names the understood end as refused,
+// charges nothing, and never reconnects. Under a restarting service unit
+// (RestartSec) this injection flaps the tunnel forever rather than tripping a
+// start limit — an availability consequence, not an integrity one: the
+// session was never established, so nothing confidential or unauthenticated
+// was ever trusted.
+func TestPairingInjectedRefusalRecordEndsTheAttempt(t *testing.T) {
+	const reason = "identity revoked"
+	for _, framing := range []struct {
+		name    string
+		trailer []byte
+	}{
+		{"record alone", nil},
+		{"record with trailing bytes", bytes.Repeat([]byte{0xEE}, 512)},
+	} {
+		t.Run(framing.name, func(t *testing.T) {
+			dir := t.TempDir()
+			alice := makeTestIdentity(t, dir, "alice")
+			clients := filepath.Join(dir, "clients.json")
+			writeClientsFile(t, clients, alice)
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			addr := reserveAddr(t, refusalPairingPortBase)
+			srv := &scriptedRefusals{t: t, ctx: ctx, addr: addr, write: func(nc net.Conn) {
+				rec := append([]byte{0x00, byte(len(reason))}, reason...)
+				_, _ = nc.Write(append(rec, framing.trailer...))
+			}}
+			srv.start()
+
+			log, err := runRefusalPairing(ctx, addr, "bob", alice.seedPath, 2)
+			if err == nil || exitCode(err) != 1 {
+				t.Fatalf("exit = %v, want non-zero (an understood refusal is terminal)\n%s", err, log)
+			}
+			if got := strings.Count(log, "client=bob state=refused err="); got != 1 {
+				t.Errorf("refused state lines = %d, want exactly 1:\n%s", got, log)
+			}
+			if !strings.Contains(log, reason) {
+				t.Errorf("the log does not carry the reason the injector wrote (%q):\n%s", reason, log)
+			}
+			if got := strings.Count(log, "reconnect attempt="); got != 0 {
+				t.Errorf("attempt lines = %d, want 0 (an understood refusal charges nothing):\n%s", got, log)
+			}
+			if strings.Contains(log, "reconnect exhausted") {
+				t.Errorf("the injection ended on the exhaustion line, want the budget untouched:\n%s", log)
+			}
+			if strings.Contains(log, "state=rejected") {
+				t.Errorf("the injected record also read as rejected:\n%s", log)
+			}
+			if strings.Contains(log, "unsupported-version") || strings.Contains(log, "refused-suite") {
+				t.Errorf("a reason beyond this build's names inherited a named-refusal state:\n%s", log)
+			}
+			if got := srv.conns.Load(); got != 1 {
+				t.Errorf("the injector turned away %d peers, want 1 (the client stopped at once)", got)
 			}
 			checkReconnectLineGuard(t, log)
 		})

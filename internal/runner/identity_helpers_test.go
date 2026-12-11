@@ -50,6 +50,14 @@ func identityPub(t *testing.T, id testIdentity) []byte {
 	return testutil.IdentityPub(t, testutil.Identity{ID: id.id, Seed: id.seed, SeedPath: id.seedPath, PubHex: id.pubHex})
 }
 
+// identityBundle returns the full identity bundle a live session proves: the
+// ML-DSA-87 and Ed25519 halves derived from the identity's master seed — the
+// bytes admission verifies against and the bytes the eviction comparison takes.
+func identityBundle(t *testing.T, id testIdentity) []byte {
+	t.Helper()
+	return testutil.IdentityBundle(t, testutil.Identity{ID: id.id, Seed: id.seed, SeedPath: id.seedPath, PubHex: id.pubHex})
+}
+
 // sha256HexFile reports the sha256 hex of a file's raw bytes: the value the
 // key ring reports as its accepted-bytes hash.
 func sha256HexFile(t *testing.T, path string) string {

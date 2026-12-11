@@ -42,7 +42,7 @@ func sessionObservation(policy string, pinAsserted bool) ComplianceObservation {
 		PeerIdentityVerified:  true,
 		PeerPinAsserted:       pinAsserted,
 		SeedInput:             "ML-KEM-1024 handshake secret, HKDF-SHA-384 session-seed derivation, HMAC-SHA256 tunnel-key expansion",
-		ModuleValidated:       false,
+		FIPSModeEnforced:      false,
 	}
 }
 
@@ -56,38 +56,22 @@ func TestComplianceProfileGoldens(t *testing.T) {
 		obs  ComplianceObservation
 	}{
 		{"compliance-session-pinned.txt", sessionObservation("aesgcm", true)},
-		{
-			"compliance-session-presented-unverified.txt",
-			ComplianceObservation{
-				Operation:             "tunnel-session",
-				Policy:                "aesgcm",
-				Suite:                 "0x01",
-				SigAlg:                "ml-dsa-87+ed25519",
-				PeerIdentityPresented: true,
-				// Nothing verified the presented identity against a
-				// configured pin: the profile says so instead of
-				// papering over it.
-				PeerIdentityVerified: false,
-				SeedInput:            "ML-KEM-1024 handshake secret, HKDF-SHA-384 session-seed derivation, HMAC-SHA256 tunnel-key expansion",
-				ModuleValidated:      false,
-			},
-		},
 		{"compliance-session-plain.txt", sessionObservation("plain", false)},
 		{"compliance-session-otp.txt", sessionObservation("otp", false)},
 		{
 			"compliance-seed-source.txt",
 			ComplianceObservation{
-				Operation:       "seed-source",
-				Policy:          "aesgcm",
-				SeedInput:       "source qkd, method qkd",
-				ModuleValidated: false,
+				Operation:        "seed-source",
+				Policy:           "aesgcm",
+				SeedInput:        "source qkd, method qkd",
+				FIPSModeEnforced: false,
 			},
 		},
 		{
 			"compliance-session-fips-enforced.txt",
 			func() ComplianceObservation {
 				obs := sessionObservation("aesgcm", true)
-				obs.ModuleValidated = true
+				obs.FIPSModeEnforced = true
 				return obs
 			}(),
 		},
@@ -105,32 +89,48 @@ func TestComplianceProfileGoldens(t *testing.T) {
 
 // TestComplianceProfileNegativeClauses pins the negative profile shapes the
 // runner must never flatten into a positive claim: the plain policy claims no
-// CNSA compliance, an identity presented but unverified says so, a standalone
-// seed-source run names neither suite nor peer identity, and the module clause
-// follows the enforced-module boolean rather than any Go version string.
+// CNSA compliance and no tunnel-key expansion it does not perform, the otp
+// policy names its direction pads rather than tunnel keys, presentation
+// without a pin assertion reads as disclosure rather than verification, a
+// standalone seed-source run names neither suite nor peer identity and claims
+// no cipher operation or CNSA key establishment at all, and the module clause
+// follows the enforced-mode boolean rather than any Go version string.
 func TestComplianceProfileNegativeClauses(t *testing.T) {
 	plain := ComplianceProfile(sessionObservation("plain", false))
 	if strings.Contains(plain, "CNSA") {
 		t.Errorf("plain profile claims CNSA compliance: %q", plain)
 	}
+	if strings.Contains(plain, "HMAC-SHA256 tunnel-key expansion") {
+		t.Errorf("plain profile claims a tunnel-key expansion the plain record layer never performs: %q", plain)
+	}
+	if !strings.Contains(plain, "record layer derives no keys from the seed") {
+		t.Errorf("plain profile does not name the absent record-layer derivation: %q", plain)
+	}
 	if !strings.HasPrefix(plain, "none ") {
 		t.Errorf("plain profile = %q, want it to start with the none head", plain)
 	}
 
-	unpinned := ComplianceProfile(ComplianceObservation{
-		Operation:             "tunnel-session",
-		Policy:                "aesgcm",
-		Suite:                 "0x01",
-		SigAlg:                "ml-dsa-87+ed25519",
-		PeerIdentityPresented: true,
-		PeerIdentityVerified:  false,
-		SeedInput:             "ML-KEM-1024 handshake secret",
-	})
-	if !strings.Contains(unpinned, "presented, not verified against a configured pin") {
-		t.Errorf("unpinned profile does not name the unverified presentation: %q", unpinned)
+	otp := ComplianceProfile(sessionObservation("otp", false))
+	if strings.Contains(otp, "HMAC-SHA256 tunnel-key expansion") {
+		t.Errorf("otp profile claims tunnel keys it does not derive: %q", otp)
 	}
-	if strings.Contains(unpinned, "verified against configured ring") {
-		t.Errorf("unpinned profile claims verification it did not observe: %q", unpinned)
+	if !strings.Contains(otp, "HMAC-SHA256 direction OTP pad derivation") {
+		t.Errorf("otp profile does not name the pads it actually derives: %q", otp)
+	}
+
+	// Presentation without a pin assertion is a disclosure (contract §1),
+	// not verification: the reachable unpinned shape is verified-without-
+	// pin, and the profile must name the absent pin assertion instead of
+	// any unverified presentation. No shipped configuration reaches a
+	// presented-but-unverified shape (see peerIdentityClause); the real-path
+	// binding of the unpinned clause lives in cmd/burrow's
+	// TestSessionRecordNoSeed.
+	unpinned := ComplianceProfile(sessionObservation("aesgcm", false))
+	if !strings.Contains(unpinned, "client presented without a full-bundle pin assertion") {
+		t.Errorf("unpinned profile does not name the absent pin assertion: %q", unpinned)
+	}
+	if strings.Contains(unpinned, "presented, not verified against a configured pin") {
+		t.Errorf("unpinned profile claims an unverified presentation shape no emitter produces: %q", unpinned)
 	}
 
 	seedSource := ComplianceProfile(ComplianceObservation{
@@ -138,6 +138,21 @@ func TestComplianceProfileNegativeClauses(t *testing.T) {
 		Policy:    "aesgcm",
 		SeedInput: "source qkd, method qkd",
 	})
+	if strings.Contains(seedSource, "CNSA") {
+		t.Errorf("seed-source profile claims CNSA key establishment a run that performed no cipher never performed: %q", seedSource)
+	}
+	if strings.HasPrefix(seedSource, "CNSA") {
+		t.Errorf("seed-source profile opens with a CNSA claim: %q", seedSource)
+	}
+	if !strings.HasPrefix(seedSource, "no cipher operation performed ") {
+		t.Errorf("seed-source profile = %q, want the no-cipher head", seedSource)
+	}
+	if !strings.Contains(seedSource, "configured cipher policy aesgcm") {
+		t.Errorf("seed-source profile does not name the configured policy as a configuration fact: %q", seedSource)
+	}
+	if strings.Contains(seedSource, "HMAC-SHA256 tunnel-key expansion") {
+		t.Errorf("seed-source profile claims a record-layer derivation no cipher ran: %q", seedSource)
+	}
 	if !strings.Contains(seedSource, "negotiated suite none") {
 		t.Errorf("seed-source profile does not name the absent suite: %q", seedSource)
 	}
@@ -150,15 +165,15 @@ func TestComplianceProfileNegativeClauses(t *testing.T) {
 
 	moduleOn := ComplianceProfile(func() ComplianceObservation {
 		obs := sessionObservation("aesgcm", true)
-		obs.ModuleValidated = true
+		obs.FIPSModeEnforced = true
 		return obs
 	}())
 	moduleOff := ComplianceProfile(sessionObservation("aesgcm", true))
-	if !strings.Contains(moduleOn, "FIPS 140-3 module enforced)") {
-		t.Errorf("enforced-module profile does not name the enforced module: %q", moduleOn)
+	if !strings.Contains(moduleOn, "FIPS 140-3 mode enforced)") {
+		t.Errorf("enforced-mode profile does not name the enforced FIPS mode: %q", moduleOn)
 	}
-	if strings.Contains(moduleOff, "FIPS 140-3 module enforced)") {
-		t.Errorf("unenforced-module profile claims an enforced module: %q", moduleOff)
+	if strings.Contains(moduleOff, "FIPS 140-3 mode enforced)") {
+		t.Errorf("unenforced-mode profile claims an enforced FIPS mode: %q", moduleOff)
 	}
 	for _, p := range []string{moduleOn, moduleOff, plain, unpinned, seedSource} {
 		if strings.Contains(p, "go1") {

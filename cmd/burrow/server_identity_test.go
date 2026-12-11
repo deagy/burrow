@@ -392,9 +392,10 @@ func TestServerIdentityNoKeyMaterial(t *testing.T) {
 	}
 }
 
-// TestConfServerIdentityKeys covers the server-identity conf keys: [Server].ServerKey
-// on the client shape and [Daemon].ServerKeyFile on the server shape, each
-// required, and each captured onto the conf.Auth the flows read.
+// TestConfServerIdentityKeys covers the server-identity conf keys: [Server]
+// pin sources (ServerKey among them) on the client shape and
+// [Daemon].ServerKeyFile on the server shape, each required, and each
+// captured onto the conf.Auth the flows read.
 func TestConfServerIdentityKeys(t *testing.T) {
 	t.Run("client parses and captures ServerKey", func(t *testing.T) {
 		path := writeConf(t, "c.conf", "[Server]\nEndpoint = a:5000\nClientID = alice\nIdentityFile = /k/alice.key\nServerKey = /k/server.pub\n[Interface]\nTun = burrow0\n")
@@ -406,11 +407,11 @@ func TestConfServerIdentityKeys(t *testing.T) {
 			t.Errorf("serverKey = %q, want /k/server.pub", cc.Auth.ServerKey)
 		}
 	})
-	t.Run("client requires ServerKey", func(t *testing.T) {
+	t.Run("client requires a pin source", func(t *testing.T) {
 		path := writeConf(t, "c.conf", "[Server]\nEndpoint = a:5000\nClientID = alice\nIdentityFile = /k/alice.key\n[Interface]\nTun = burrow0\n")
 		_, err := conf.LoadClientConf(path)
-		if err == nil || !strings.Contains(err.Error(), "ServerKey is required") {
-			t.Fatalf("err = %v, want ServerKey is required", err)
+		if err == nil || !strings.Contains(err.Error(), "requires one pin source") {
+			t.Fatalf("err = %v, want requires one pin source", err)
 		}
 	})
 	t.Run("server parses and captures ServerKeyFile", func(t *testing.T) {

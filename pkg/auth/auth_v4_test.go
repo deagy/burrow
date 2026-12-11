@@ -21,6 +21,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 // v4FixtureClientIDStr is the string form of the shared v4 fixture client ID.
@@ -774,12 +775,20 @@ func intakeServerConfig(t *testing.T) ServerConfig {
 }
 
 // TestServerEstablishVersionRefusalIntakePriced prices the pre-v4 version
-// refusal: the server consumes exactly the two header bytes (version + suite
-// flags), answers with the bare cleartext reason, and leaves every trailing
-// byte unread. A hostile peer cannot make a refusing server read further.
+// refusal: the decision is made on exactly the two header bytes (version +
+// the second field — a pre-v4 peer's client-ID length byte), then the server
+// drains the refused hello's remainder (client ID + mode byte, width idLen +
+// 1, capped at the contract's widest client ID plus one) so its close sends a
+// FIN and the reason survives, answers with the bare cleartext reason, and
+// leaves every byte past the hello unread. A hostile peer cannot make a
+// refusing server read further than the capped remainder.
 func TestServerEstablishVersionRefusalIntakePriced(t *testing.T) {
+	clientID := bytes.Repeat([]byte{0x61}, 5)
 	junk := bytes.Repeat([]byte{0xEE}, 4096)
-	wire := &scriptedIntakeWire{r: bytes.NewReader(append([]byte{versionV3, 0x00}, junk...))}
+	arrival := append([]byte{versionV3, byte(len(clientID))}, clientID...)
+	arrival = append(arrival, modeStdio)
+	arrival = append(arrival, junk...)
+	wire := &scriptedIntakeWire{r: bytes.NewReader(arrival)}
 	if _, err := ServerEstablish(context.Background(), wire, intakeServerConfig(t)); err == nil {
 		t.Fatal("server accepted a pre-v4 header, want refusal")
 	} else {
@@ -788,14 +797,201 @@ func TestServerEstablishVersionRefusalIntakePriced(t *testing.T) {
 			t.Fatalf("error = %v, want *ErrProtocolVersion", err)
 		}
 	}
-	if wire.reads != 2 {
-		t.Errorf("server consumed %d bytes, want exactly 2 (version + suite flags)", wire.reads)
+	wantReads := 2 + len(clientID) + 1
+	if wire.reads != wantReads {
+		t.Errorf("server consumed %d bytes, want exactly %d (the 2-byte header decision + the drained hello remainder: idLen + 1)", wire.reads, wantReads)
 	}
 	if got := wire.w.String(); got != protocolVersionRefusalText {
 		t.Errorf("server wrote %q, want the bare cleartext reason %q", got, protocolVersionRefusalText)
 	}
 	if wire.r.Len() != len(junk) {
 		t.Errorf("%d bytes unread, want all %d trailing bytes left on the wire", wire.r.Len(), len(junk))
+	}
+}
+
+// TestServerEstablishVersionRefusalDrainBounded pins the refusal drain: an
+// honest pre-v4 hello is drained whole (exactly 2 + idLen + 1 bytes consumed,
+// nothing past the hello touched); a lying length byte costs at most the
+// contract's widest client ID plus the mode byte, never the peer's claimed
+// width; and a peer that sends the header and then stalls costs the hello
+// deadline, not a hang — the drain is bounded by the same window every other
+// read on this stream is. In every case the refusal is written and the
+// returned error is still the typed *ErrProtocolVersion.
+func TestServerEstablishVersionRefusalDrainBounded(t *testing.T) {
+	t.Run("honest hello drained whole", func(t *testing.T) {
+		const idLen = 9
+		clientID := bytes.Repeat([]byte{0x62}, idLen)
+		junk := bytes.Repeat([]byte{0xEE}, 512)
+		arrival := append([]byte{versionV3, idLen}, clientID...)
+		arrival = append(arrival, modeStdio)
+		arrival = append(arrival, junk...)
+		wire := &scriptedIntakeWire{r: bytes.NewReader(arrival)}
+		if _, err := ServerEstablish(context.Background(), wire, intakeServerConfig(t)); err == nil {
+			t.Fatal("server accepted a pre-v4 header, want refusal")
+		}
+		if want := 2 + idLen + 1; wire.reads != want {
+			t.Errorf("server consumed %d bytes, want exactly %d (header + idLen + mode)", wire.reads, want)
+		}
+		if wire.w.String() != protocolVersionRefusalText {
+			t.Errorf("server wrote %q, want the frozen cleartext reason", wire.w.String())
+		}
+		if wire.r.Len() != len(junk) {
+			t.Errorf("%d bytes unread, want all %d bytes past the hello left untouched", wire.r.Len(), len(junk))
+		}
+	})
+
+	t.Run("lying length byte capped", func(t *testing.T) {
+		const lyingIDLen = 255
+		junk := bytes.Repeat([]byte{0xEE}, 4096)
+		arrival := append([]byte{versionV3, lyingIDLen}, junk...)
+		wire := &scriptedIntakeWire{r: bytes.NewReader(arrival)}
+		if _, err := ServerEstablish(context.Background(), wire, intakeServerConfig(t)); err == nil {
+			t.Fatal("server accepted a pre-v4 header, want refusal")
+		}
+		if want := 2 + maxClientIDLen + 1; wire.reads != want {
+			t.Errorf("server consumed %d bytes, want exactly %d (the cap: maxClientIDLen + 1, not the claimed %d + 1)", wire.reads, want, lyingIDLen)
+		}
+		if wire.w.String() != protocolVersionRefusalText {
+			t.Errorf("server wrote %q, want the frozen cleartext reason", wire.w.String())
+		}
+		if want := len(junk) - (maxClientIDLen + 1); wire.r.Len() != want {
+			t.Errorf("%d bytes unread, want %d (everything past the capped drain)", wire.r.Len(), want)
+		}
+	})
+
+	t.Run("stalled peer costs the deadline", func(t *testing.T) {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen: %v", err)
+		}
+		defer func() { _ = ln.Close() }()
+		// A real pre-v4 client that gets its length byte out and then blocks
+		// reading — the stall the drain must not die on: it pays the hello
+		// deadline the caller armed, never an unbounded wait.
+		serverErr := make(chan error, 1)
+		start := make(chan struct{})
+		go func() {
+			conn, err := ln.Accept()
+			if err != nil {
+				serverErr <- err
+				return
+			}
+			defer func() { _ = conn.Close() }()
+			cfg := intakeServerConfig(t)
+			cfg.Timeout = 250 * time.Millisecond
+			<-start
+			_, err = ServerEstablish(context.Background(), conn, cfg)
+			serverErr <- err
+		}()
+		client, err := net.Dial("tcp", ln.Addr().String())
+		if err != nil {
+			t.Fatalf("dial: %v", err)
+		}
+		defer func() { _ = client.Close() }()
+		if _, err := client.Write([]byte{versionV3, maxClientIDLen}); err != nil {
+			t.Fatalf("write hello head: %v", err)
+		}
+		close(start)
+		select {
+		case err := <-serverErr:
+			var versionErr *ErrProtocolVersion
+			if !errors.As(err, &versionErr) {
+				t.Fatalf("server returned %v, want *ErrProtocolVersion after the bounded drain", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("the stalled drain hung past its deadline budget")
+		}
+	})
+}
+
+// TestIdentityFingerprintFamiliesAreDistinct pins the two fingerprint families
+// named in contract §2: the BUNDLE fingerprint (SHA-384 over the full
+// 2,624-byte bundle — what identity-keygen and the startup line print) and the
+// ELEMENT fingerprint (SHA-384 over the raw 32-byte Ed25519 half). The same
+// identity carries two different values, and the element-pin mismatch line
+// reports the ELEMENT family on both sides — never the bundle family an
+// operator might paste from a startup line into a pin comparison.
+func TestIdentityFingerprintFamiliesAreDistinct(t *testing.T) {
+	katSkipIfMLDSAUnavailable(t)
+	clientSeed := v4TestSeed(0x51)
+	serverSeed := v4TestSeed(0x52)
+	clientBundle := v4BundleFor(t, clientSeed)
+	serverBundle := v4BundleFor(t, serverSeed)
+	ring := v4RingOf(map[string][]byte{v4FixtureClientIDStr: clientBundle})
+
+	element := serverBundle[bundleSize-32:]
+	bundleFP := IdentityFingerprint(serverBundle)
+	elementFP := IdentityFingerprint(element)
+	if bundleFP == elementFP {
+		t.Fatalf("bundle fingerprint %s equals the element fingerprint %s of the same identity: the two families must be distinct", bundleFP, elementFP)
+	}
+
+	// A wrong element pin: the refusal line names the element family on both
+	// sides (the value is pinned byte-for-byte by cmd/burrow/dial_test.go and
+	// USAGE.md's element-pin section — this test pins the FAMILY, not new text).
+	wrongElement := v4BundleFor(t, v4TestSeed(0x53))[bundleSize-32:]
+	_, _, cerr, _ := runV4ExchangeWithConfig(t, ring,
+		ClientConfig{ClientID: v4FixtureClientIDStr, PrivateKeySeed: clientSeed, ServerPublicKey: wrongElement},
+		serverSeed)
+	if cerr == nil {
+		t.Fatal("client accepted a mismatched element pin")
+	}
+	want := "auth: server identity element mismatch: pinned " +
+		IdentityFingerprint(wrongElement) + ", presented " + elementFP
+	if !strings.Contains(cerr.Error(), want) {
+		t.Errorf("element mismatch line = %v, want it to contain %q", cerr, want)
+	}
+	if strings.Contains(cerr.Error(), bundleFP) {
+		t.Errorf("element mismatch line %v carries the BUNDLE fingerprint %s: the line must name the element family (contract §2)", cerr, bundleFP)
+	}
+}
+
+// TestClientEstablishInjectedRefusalRecordEndsTheAttempt pins the availability
+// consequence of the refusal slot: the client's FIRST echo byte is the refusal
+// slot, read before the server's signature is verified (contract §8), so any
+// peer on the path can end a --reconnect attempt with a well-formed refusal
+// record. The landed semantics are what this test pins: an understood record —
+// whether its reason is one this build names or one beyond its names — ends
+// the attempt as a *PeerRefusal (terminal, zero-charged on the client side),
+// and trailing bytes after the record are never consumed: the client returns
+// at the record, so the framing of the injection cannot change the outcome.
+func TestClientEstablishInjectedRefusalRecordEndsTheAttempt(t *testing.T) {
+	const unknownReason = "identity revoked"
+	for _, tc := range []struct {
+		name   string
+		reason string
+		class  error
+	}{
+		{"named reason", protocolVersionRefusalText, ErrRefusalVersion},
+		{"reason beyond names", unknownReason, ErrPeerRefusal},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := append([]byte{refusalRecordMarker, byte(len(tc.reason))}, tc.reason...)
+			// (a) the record alone, and (b) the record with trailing bytes a
+			// real flight-2 remnant would leave: both end the attempt the same
+			// way, and neither consumes past the record.
+			for _, trailing := range [][]byte{nil, bytes.Repeat([]byte{0xEE}, 4096)} {
+				wire := &scriptedIntakeWire{r: bytes.NewReader(append(rec, trailing...))}
+				cfg := ClientConfig{ClientID: v4FixtureClientIDStr, PrivateKeySeed: v4TestSeed(0x61)}
+				_, err := ClientEstablish(context.Background(), wire, cfg)
+				var refusal *PeerRefusal
+				if !errors.As(err, &refusal) {
+					t.Fatalf("injected record ended the attempt with %v, want *PeerRefusal", err)
+				}
+				if refusal.Reason != tc.reason {
+					t.Errorf("refusal reason = %q, want %q", refusal.Reason, tc.reason)
+				}
+				if !errors.Is(err, ErrPeerRefusal) {
+					t.Errorf("refusal %v does not match ErrPeerRefusal", err)
+				}
+				if !errors.Is(err, tc.class) {
+					t.Errorf("refusal %v does not match its class %v", err, tc.class)
+				}
+				if got := wire.r.Len(); got != len(trailing) {
+					t.Errorf("%d bytes left unconsumed, want %d: the client returns at the record and never reads the trailing framing", got, len(trailing))
+				}
+			}
+		})
 	}
 }
 

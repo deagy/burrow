@@ -1838,7 +1838,7 @@ func TestCobraSeedSourceHybridRequestFetch(t *testing.T) {
 	// The standalone run's profile is the negative one: no handshake ran, so
 	// it reports the seed-source operation with no suite and no peer
 	// identity, naming the combine that actually produced the seed.
-	const wantProfilePrefix = "CNSA 2.0 key-establishment/symmetric (partial: HMAC-SHA256 tunnel-key expansion outside the CNSA 2.0 claim; observed: operation seed-source, negotiated suite none, cipher policy aesgcm, no peer identity, seed input source hybrid, method hybrid(ML-KEM-1024), HKDF-SHA-384 combine, FIPS 140-3 module "
+	const wantProfilePrefix = "no cipher operation performed (observed: operation seed-source, negotiated suite none, configured cipher policy aesgcm, no peer identity, seed input source hybrid, method hybrid(ML-KEM-1024), HKDF-SHA-384 combine, FIPS 140-3 mode "
 	wantProfile := wantProfilePrefix + "not enforced)"
 	if fips140.Enforced() {
 		wantProfile = wantProfilePrefix + "enforced)"
@@ -2699,13 +2699,25 @@ func TestSessionRecordNoSeed(t *testing.T) {
 	// reddens. The FIPS clause mirrors the crypto/fips140.Enforced boolean of
 	// the process that produced the record — the same process running this
 	// assertion.
-	const wantCompliancePrefix = "CNSA 2.0 key-establishment/symmetric (partial: HMAC-SHA256 tunnel-key expansion and ML-DSA-87/Ed25519 hybrid signatures outside the CNSA 2.0 claim; observed: operation tunnel-session, negotiated suite 0x01 (ML-KEM-1024), cipher policy aesgcm, peer identity verified against configured ring, client presented without a full-bundle pin assertion, seed input ML-KEM-1024 handshake secret, HKDF-SHA-384 session-seed derivation, HMAC-SHA256 tunnel-key expansion, FIPS 140-3 module "
+	const wantCompliancePrefix = "CNSA 2.0 key-establishment/symmetric (partial: HMAC-SHA256 tunnel-key expansion and ML-DSA-87/Ed25519 hybrid signatures outside the CNSA 2.0 claim; observed: operation tunnel-session, negotiated suite 0x01 (ML-KEM-1024), cipher policy aesgcm, peer identity verified against configured ring, client presented without a full-bundle pin assertion, seed input ML-KEM-1024 handshake secret, HKDF-SHA-384 session-seed derivation, HMAC-SHA256 tunnel-key expansion, FIPS 140-3 mode "
 	wantCompliance := wantCompliancePrefix + "not enforced)"
 	if fips140.Enforced() {
 		wantCompliance = wantCompliancePrefix + "enforced)"
 	}
 	if rec.ComplianceProfile != wantCompliance {
 		t.Errorf("record compliance profile = %q, want %q", rec.ComplianceProfile, wantCompliance)
+	}
+	// The unpinned clause is bound through real admission: the daemon's
+	// session record (emitted by appendSessionEvidence in daemon_run.go from
+	// the admission the test ran) reports a verified presentation without a
+	// pin assertion — disclosure (contract §1), not verification. No shipped
+	// configuration reaches a presented-but-unverified shape, so the profile
+	// must never claim one.
+	if !strings.Contains(rec.ComplianceProfile, "client presented without a full-bundle pin assertion") {
+		t.Errorf("real-session record does not bind the unpinned clause: %q", rec.ComplianceProfile)
+	}
+	if strings.Contains(rec.ComplianceProfile, "presented, not verified against a configured pin") {
+		t.Errorf("real-session record claims an unverified presentation shape no emitter produces: %q", rec.ComplianceProfile)
 	}
 	if rec.Timestamp.IsZero() {
 		t.Error("the record must carry a timestamp")

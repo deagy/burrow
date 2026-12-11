@@ -209,8 +209,11 @@ func (r *DaemonRunner) BuildStatusSnapshot(meta StatusMeta) StatusSnapshot {
 		Fingerprint: meta.Fingerprint,
 		Listening:   meta.Listening,
 		// Every daemon is an authenticated one now; the field stays in
-		// the document (schema version 1, same field set) as a constant so
-		// consumers keep parsing it.
+		// the document as a constant so consumers keep parsing it. The
+		// value "v4" names the current authenticated handshake plane,
+		// not a document schema version: the document's own version is
+		// StatusVersion (2), and this field moved with the plane rather
+		// than with the schema.
 		Handshake:     "v4",
 		Policy:        r.Policy,
 		MaxClients:    meta.MaxClients,

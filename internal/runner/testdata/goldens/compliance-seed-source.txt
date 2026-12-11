@@ -1,1 +1,1 @@
-CNSA 2.0 key-establishment/symmetric (partial: HMAC-SHA256 tunnel-key expansion outside the CNSA 2.0 claim; observed: operation seed-source, negotiated suite none, cipher policy aesgcm, no peer identity, seed input source qkd, method qkd, FIPS 140-3 module not enforced)
+no cipher operation performed (observed: operation seed-source, negotiated suite none, configured cipher policy aesgcm, no peer identity, seed input source qkd, method qkd, FIPS 140-3 mode not enforced)

@@ -84,11 +84,17 @@ func UpClient(ctx context.Context, cc *conf.Client, stdout, stderr io.Writer,
 	}
 	// Resolve the server identity pin from the conf's single pin source (the
 	// conf parser refuses more than one): the legacy ServerKey element pin,
-	// the v2 pin file at Pin (live entries only; expiry is honored here), or
+	// the v2 pin file at Pin (only entries live at load time are admitted), or
 	// the inline TrustedFingerprints. With [Server] InsecureUnpinned set no
 	// pin is loaded and the session runs unpinned. Every pin file read goes
 	// through the trust-anchor audit so the bytes the parser sees are exactly
 	// the bytes the governance verdict checked.
+	//
+	// Pin expiry is evaluated ONCE here, when the pin file is loaded at the
+	// start of the client run: the admitted bundles are held for the whole
+	// run and reused across every reconnect iteration, so a pin that expires
+	// mid-run keeps being honored until the run ends. This is not a per-dial
+	// expiry check.
 	var (
 		serverPublicKey        []byte
 		serverBundlePins       [][]byte

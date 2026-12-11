@@ -1012,6 +1012,8 @@ The socket is a one-shot server: every connection gets exactly one newline-termi
 
 Security: the socket is unauthenticated apart from its `0600` mode. Anything that can open it — same uid, or root — sees client ids, peer addresses, and traffic counters. There is no access control beyond the file mode.
 
+By-name refusals (a pre-v4 hello, a demanded suite) reach the refuse log as aggregate lines: `peer source=v4:203.0.113.7 version=3 refused x4, first=<ts>, last=<ts>, refusals_dropped=<n>` — one line per (source bucket, reason) per flush window, where the reason is `version=<byte>` or `suite=0x<byte>`, emitted by a 30-second periodic prune and once more when the daemon retires. The source bucket is `/32` for an IPv4 source and `/64` for an IPv6 source (`unknown` for an unparseable remote) — the same scope the pre-authentication cap is defined against — so a line attributes refusals without naming each source port. Because a flush prunes the bucket, summed `x` counts cover only the window since the previous line, not the process lifetime: the authoritative totals are the cumulative `refusals` and `refusals_dropped` in the status document.
+
 A failing `status` exits 1, and its message arrives after burrow's usual `burrow:` error prefix:
 
 - `burrow: status: cannot reach daemon at "/run/burrow.sock": <err>` — wrong path, or the daemon is not running (this also covers a socket file left behind by a `kill -9`ed daemon: it dials, nothing answers)
@@ -1211,12 +1213,12 @@ Both halves are required. A missing QKD or PQC half is an error; the source neve
   "key_fingerprint": "d0dc7aa8b6c94f1a2b3c4d5e6f708192a3b4c5d6e7f80912a3b4c5d6e7f80912",
   "consumed": true,
   "fallback_used": false,
-  "compliance_profile": "CNSA 2.0 key-establishment/symmetric (partial: HMAC-SHA256 tunnel-key expansion outside the CNSA 2.0 claim; observed: operation seed-source, negotiated suite none, cipher policy aesgcm, no peer identity, seed input source qkd, method qkd, FIPS 140-3 module not enforced)",
+  "compliance_profile": "no cipher operation performed (observed: operation seed-source, negotiated suite none, configured cipher policy aesgcm, no peer identity, seed input source qkd, method qkd, FIPS 140-3 mode not enforced)",
   "timestamp": "2026-11-16T22:00:00Z"
 }
 ```
 
-The record never carries seed material. `compliance_profile` is built per run: a claim head — `CNSA 2.0 key-establishment/symmetric` for `aesgcm`, `non-CNSA` for `otp`, `none` for `plain` — qualified by a `partial:` list and an `observed:` tail that names what that run actually saw (the operation, the negotiated suite, the cipher policy, the peer-identity status, the seed inputs, the FIPS module state). The `aesgcm` head is deliberately qualified: the key establishment (ML-KEM-1024) and the symmetric cipher (AES-256-GCM) are CNSA 2.0, but the HMAC-SHA256 tunnel-key expansion is not, and in authenticated sessions the ML-DSA-87/Ed25519 hybrid signature pair is not either — so the record never claims full CNSA 2.0.
+The record never carries seed material. `compliance_profile` is built per run from what the run actually did, never from the configured policy alone: a claim head — `CNSA 2.0 key-establishment/symmetric` for an `aesgcm` tunnel session, `non-CNSA` for `otp`, `none` for `plain`, and `no cipher operation performed` for a standalone seed-source run, which performs no cipher and shows its policy only as `configured cipher policy X` — qualified by a `partial:` list and an `observed:` tail that names what that run actually saw (the operation, the negotiated suite, the cipher policy, the peer-identity status, the seed inputs with the record-layer derivation rewritten to follow the policy in force, the FIPS mode). The `aesgcm` head is deliberately qualified: the key establishment (ML-KEM-1024) and the symmetric cipher (AES-256-GCM) are CNSA 2.0, but the HMAC-SHA256 tunnel-key expansion is not, and in authenticated sessions the ML-DSA-87/Ed25519 hybrid signature pair is not either — so the record never claims full CNSA 2.0.
 
 ## Timeouts
 
@@ -1375,7 +1377,8 @@ switch, see [`UPGRADING.md`](./UPGRADING.md).
 | daemon log: `burrow: need protocol v4` | a pre-v4 client is dialing a current daemon, which refuses the pre-v4 hello on the auth stage; upgrade both ends — there is no migration window any more, and the retired `LegacyV2` key refuses at load (see [The retired LegacyV2 key](#the-retired-legacyv2-key)) |
 | daemon log: `burrow: need tunnel protocol v4` | the same refusal on the tunnel handshake stage (the daemon drains the rest of the peer's hello, writes this line, then closes); same fix |
 | an authenticated `dial` against a pre-v4 daemon ends at EOF mid-exchange (reconnect classifies it `rejected`) with no version-named refusal | the server predates protocol v4 and cannot read the `0x04` hello; named refusals run on the current-daemon side only. Upgrade the server |
-| `conf: ...: [Server].ServerKey is required` / `...: [Daemon].ServerKeyFile is required` | add the key to the conf (see [Server identity](#server-identity)) |
+| `conf: ...: [Server] requires one pin source: ServerKey, Pin, or TrustedFingerprints` | the client conf names no pin source: set one of the three (multi-entry pinning means the `Pin` file), or `InsecureUnpinned = true` to dial unpinned as a disclosure (see [Server identity](#server-identity)) |
+| `conf: ...: [Daemon].ServerKeyFile is required` | add the key to the conf |
 | `netinfo: unsupported version 1` | the peer predates the 28-byte v2 record (it still sends a v1 record); the v2 record has no compat shim — upgrade both sides |
 | `auth: duplicate key ring tun6_ip ...` / `key ring "...": tun6_ip ...` | two entries share one `tun6_ip`, or the value is not a canonical true-IPv6 (not IPv4-mapped, unspecified, loopback, link-local, or multicast); fix the ring |
 | `up: conf sets Address6 but server assigned no IPv6` / `up: conf sets AllowedIPs6 but server assigned no IPv6` | the daemon's conf lacks `Address6` or this client's ring entry lacks `tun6_ip`; add the missing side. Both refuse before the first command, so nothing is applied (see [IPv6 dual-stack](#ipv6-dual-stack)) |

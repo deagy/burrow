@@ -1194,7 +1194,7 @@ func ClientConfFromSections(path string, sections []*IniSection) (*Client, error
 		return nil, fmt.Errorf("conf: %s: [Server] InsecureUnpinned = true cannot be combined with a pinned identity (%s); drop the pin source or the opt-out", path, strings.Join(pinSources, ", "))
 	}
 	if len(pinSources) == 0 && !cc.Auth.InsecureUnpinned {
-		return nil, fmt.Errorf("conf: %s: [Server].ServerKey is required; set [Server] InsecureUnpinned = true to admit a dial without a pin", path)
+		return nil, fmt.Errorf("conf: %s: [Server] requires one pin source: ServerKey, Pin, or TrustedFingerprints; set [Server] InsecureUnpinned = true to admit a dial without a pin", path)
 	}
 
 	return cc, nil

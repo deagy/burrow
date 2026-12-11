@@ -189,7 +189,7 @@ func runSeedSource(ctx context.Context, shared *conf.Tunnel, opts *seedSourceOpt
 			SeedInput: seedSourceSeedInput(opts, seed),
 			// A standalone run performs no handshake: it observes no suite
 			// and no peer identity, and the profile says so.
-			ModuleValidated: fips140.Enforced(),
+			FIPSModeEnforced: fips140.Enforced(),
 		}),
 		Timestamp: time.Now().UTC(),
 	}

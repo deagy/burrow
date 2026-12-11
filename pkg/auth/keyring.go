@@ -505,8 +505,10 @@ func (k *KeyRing) Tun6IP(id string) (netip.Addr, bool) {
 
 // Lookup returns a copy of the Ed25519 component of the pinned identity
 // bundle for id: the last ed25519.PublicKeySize bytes of the bundle.
-// Component-level consumers (eviction, pins) compare against this component;
-// admission reads the whole bundle through Bundle.
+// Session decisions — admission, eviction, bundle pins — compare the full
+// bundle through Bundle, because comparing this half alone misses a rotation
+// of the post-quantum half; the accessor remains as an element-level view
+// for tooling and tests.
 func (k *KeyRing) Lookup(id string) (ed25519.PublicKey, bool) {
 	if k == nil {
 		return nil, false

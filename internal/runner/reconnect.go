@@ -95,10 +95,11 @@ const (
 // session that broke here rather than being truncated by the peer (the pinned
 // line set). Exported as a table so a test can pin the whole set.
 //
-// The last two are the refusals the server NAMED rather than the ones this side
-// inferred: unsupported-version and refused-suite are written only when the
-// client read a refusal record and understood its reason, which is the whole
-// difference between a turn-away that costs a reconnect and one that costs
+// The last three are the refusals the server NAMED rather than the ones this side
+// inferred: unsupported-version and refused-suite are written when the client
+// read a refusal record and recognised its reason, and refused when the record
+// was understood but its reason is from beyond this build's names — which is the
+// whole difference between a turn-away that costs a reconnect and one that costs
 // nothing (contract §8). A close this side could not read stays "rejected".
 var reconnectStates = []string{
 	"rekey-failed",
@@ -111,13 +112,14 @@ var reconnectStates = []string{
 	"evicted",
 	"unsupported-version",
 	"refused-suite",
+	"refused",
 }
 
-// refusalStates are the named-refusal states, and the pair is what the
-// zero-charge rule is keyed on: both are terminal, so neither ever reaches the
-// budget path. Kept separate from reconnectStates because the rest of that
+// refusalStates are the named-refusal states, and the set is what the
+// zero-charge rule is keyed on: all three are terminal, so none ever reaches
+// the budget path. Kept separate from reconnectStates because the rest of that
 // vocabulary is reconnectable — a state named here must never be retried.
-var refusalStates = []string{"unsupported-version", "refused-suite"}
+var refusalStates = []string{"unsupported-version", "refused-suite", "refused"}
 
 // isRefusalState reports whether a classified end is a refusal this client read
 // and named — the ends that charge nothing and end the process.
@@ -510,6 +512,17 @@ func reconnectEnd(o SessionOutcome) (state string, retry bool) {
 	}
 	if errors.Is(o.Err, auth.ErrRefusalSuite) {
 		return "refused-suite", false
+	}
+	// Row: an understood refusal record whose reason this build cannot NAME —
+	// a reason from a newer build riding the same framing. The client read and
+	// understood the record (that is what makes it an ErrPeerRefusal at all),
+	// so the server's answer is known and retrying cannot change it: terminal,
+	// nothing charged, exactly like the two named rows above. Only the named
+	// classes carry their own state; this row names the understood end itself.
+	// A record this build could NOT read never matches the sentinel — a bare
+	// close stays charged below, which is the whole point of the distinction.
+	if errors.Is(o.Err, auth.ErrPeerRefusal) {
+		return "refused", false
 	}
 	// Row: pinned server identity mismatch ⇒ terminal, fail closed.
 	// Row: auth rejected by the server ⇒ burns an attempt, logs the refusal.

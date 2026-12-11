@@ -142,18 +142,26 @@ func TestRetiredKeyNoteMachineryRealPath(t *testing.T) {
 	}
 }
 
-// TestGoldenInsecureUnpinnedRefusal pins the [Server] ServerKey-required
-// refusal line, which now names both ways out: the pin itself and the
-// [Server] InsecureUnpinned opt-in. The real-path assertion below binds the
-// golden byte-for-byte to what LoadClientConf actually emits: the golden's
-// "<path>" placeholder is exactly the operator's typed path the emitter
-// substitutes, so golden == emitter output modulo the path. The refusal does
-// not ride [Tunnel] Experimental.
+// TestGoldenInsecureUnpinnedRefusal pins the [Server] pin-source refusal
+// line, which names all three pin sources (ServerKey, Pin,
+// TrustedFingerprints) and the [Server] InsecureUnpinned opt-in — the
+// refusal must not name only one source when three are valid. The real-path
+// assertion below binds the golden byte-for-byte to what LoadClientConf
+// actually emits: the golden's "<path>" placeholder is exactly the operator's
+// typed path the emitter substitutes, so golden == emitter output modulo the
+// path. The refusal does not ride [Tunnel] Experimental.
 func TestGoldenInsecureUnpinnedRefusal(t *testing.T) {
-	want := "conf: <path>: [Server].ServerKey is required; set [Server] InsecureUnpinned = true to admit a dial without a pin"
+	want := "conf: <path>: [Server] requires one pin source: ServerKey, Pin, or TrustedFingerprints; set [Server] InsecureUnpinned = true to admit a dial without a pin"
 	got := readGolden(t, "insecure-unpinned-refusal.txt")
 	if got != want {
 		t.Errorf("golden insecure-unpinned-refusal.txt =\n  %q\nwant\n  %q", got, want)
+	}
+	// All three pin sources must be named: the loader admits any one of
+	// them, so a refusal naming only ServerKey understates the valid set.
+	for _, src := range []string{"ServerKey", "Pin", "TrustedFingerprints"} {
+		if !strings.Contains(got, src) {
+			t.Errorf("golden missing pin source %q; the refusal must name all three", src)
+		}
 	}
 	// The opt-in key is [Server] InsecureUnpinned (a client conf key).
 	if !strings.Contains(got, "[Server] InsecureUnpinned") {

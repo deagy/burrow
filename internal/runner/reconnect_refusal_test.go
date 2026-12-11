@@ -163,3 +163,72 @@ func TestGenericEOFStillChargesTheBudget(t *testing.T) {
 		t.Errorf("log =\n%s\na generic EOF inherited a named-refusal state", out)
 	}
 }
+
+// TestReconnectEndUnderstoodRefusalBeyondNames pins the row for an understood
+// refusal record whose reason this build cannot NAME: the client read and
+// understood the record (that is what makes it an ErrPeerRefusal), so the end
+// is terminal and charges nothing exactly like the two named rows — a fresh
+// session is told the same thing by the same server. The bare-close row beside
+// it stays charged "rejected": the never-merged distinction holds, and the two
+// known reasons are unchanged.
+func TestReconnectEndUnderstoodRefusalBeyondNames(t *testing.T) {
+	end := fmtErrWrap(&auth.PeerRefusal{Reason: "identity revoked", Class: auth.ErrPeerRefusal})
+	state, retry := reconnectEnd(SessionOutcome{Err: end, Stage: StageAuth})
+	if state != "refused" {
+		t.Errorf("understood unnamed refusal classified %q, want %q", state, "refused")
+	}
+	if retry {
+		t.Error("understood unnamed refusal is reconnectable, want terminal")
+	}
+	if !isRefusalState(state) {
+		t.Errorf("state %q is not a refusal state", state)
+	}
+	if !isReconnectState(state) {
+		t.Errorf("state %q is missing from the pinned vocabulary", state)
+	}
+
+	// End to end through the loop: a budget that would allow several attempts,
+	// and the process still ends on its own error with nothing charged.
+	var log bytes.Buffer
+	loop := NewReconnectLoop(context.Background(), NewReconnectPolicy(3, &log), "bob", &log)
+	retErr, retry := loop.AfterSession(SessionOutcome{Err: end, Stage: StageAuth})
+	if !errors.Is(retErr, end) {
+		t.Errorf("unnamed refusal returned %v, want the session's own error", retErr)
+	}
+	if retry {
+		t.Error("unnamed refusal scheduled another session, want the process ended")
+	}
+	if got := loop.RP.failures(); got != 0 {
+		t.Errorf("unnamed refusal charged %d attempts, want 0", got)
+	}
+	out := log.String()
+	if !strings.Contains(out, "client=bob state=refused err=") {
+		t.Errorf("log =\n%s\nwant a state line starting %q", out, "client=bob state=refused err=")
+	}
+	if strings.Count(out, "client=bob state=") != 1 {
+		t.Errorf("log =\n%s\nwant exactly one state line", out)
+	}
+	if strings.Contains(out, "reconnect attempt=") || strings.Contains(out, "reconnect exhausted") {
+		t.Errorf("unnamed refusal wrote a budget line: %s", out)
+	}
+
+	// The negative side of the distinction: a bare close — an end this side
+	// could not read — never inherits the refusal row and stays charged.
+	for _, sentinel := range []error{io.EOF, io.ErrUnexpectedEOF} {
+		state, retry := reconnectEnd(SessionOutcome{Err: sentinel, Stage: StageAuth})
+		if state != "rejected" || !retry {
+			t.Errorf("bare close %v classified (%q, %v), want (rejected, true)", sentinel, state, retry)
+		}
+		if isRefusalState(state) {
+			t.Errorf("bare close %v inherited a refusal state %q", sentinel, state)
+		}
+	}
+
+	// The two known reasons are unchanged by the new row.
+	for _, tc := range refusalEnds() {
+		state, retry := reconnectEnd(SessionOutcome{Err: tc.err, Stage: StageAuth})
+		if state != tc.state || retry {
+			t.Errorf("named refusal %v classified (%q, %v), want (%q, false)", tc.err, state, retry, tc.state)
+		}
+	}
+}
