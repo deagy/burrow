@@ -49,9 +49,9 @@ any other value is refused. What an operator has to know:
   `burrow: need protocol v4` (raw close after the reason) and on the tunnel
   stage with `burrow: need tunnel protocol v4` (FIN then close after draining
   the rest of the hello). A daemon that predates v4 cannot read the `0x04`
-  hello and the client ends at EOF mid-exchange. A peer demanding an
-  unimplemented suite is refused with
-  `auth: protocol violation: suite 0x02 not implemented, want 0x01`;
+  hello and the client ends at EOF mid-exchange. A peer demanding a suite
+  the daemon has not admitted is refused with
+  `auth: protocol violation: suite 0x02 not admitted by this server's allowlist policy`;
   a FIPS-mode build refuses the hybrid suite value with
   `burrow: suite 0x02 not in fips`.
 - **The one-shot stdio `serve`/`dial` pair does not change**: it permanently

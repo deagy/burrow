@@ -524,6 +524,16 @@ func reconnectEnd(o SessionOutcome) (state string, retry bool) {
 	if errors.Is(o.Err, auth.ErrPeerRefusal) {
 		return "refused", false
 	}
+	// Row: the server's echo contradicted the suite this client declared —
+	// a suite id never declared (a pre-v4 daemon's cleartext answer is read
+	// as exactly this echo) or a silently cleared demanded chaining bit.
+	// The no-negotiation rule ends the exchange there, and no refusal record
+	// was read: this is the same event as a close this side could not read,
+	// so it stays a charged "rejected" and never inherits the named
+	// refusals' zero charge.
+	if errors.Is(o.Err, auth.ErrSuiteEcho) {
+		return "rejected", true
+	}
 	// Row: pinned server identity mismatch ⇒ terminal, fail closed.
 	// Row: auth rejected by the server ⇒ burns an attempt, logs the refusal.
 	// Both ride the ErrServerIdentity sentinel (auth's proof errors are one

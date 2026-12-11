@@ -219,6 +219,16 @@ type ClientConfig struct {
 	// its IdentityFingerprint equals ANY listed fingerprint. Mutually
 	// exclusive with ServerPublicKey and ServerBundlePins.
 	TrustedFingerprintPins []string
+
+	// Suite is the suite this client declares on its hello: 0 selects the
+	// default 0x01 (ML-KEM-1024, byte-identical to the AG path); 0x02 selects
+	// the hybrid ML-KEM + X25519 suite. There is no negotiation — the server
+	// either echoes the declared suite or refuses by name, and this client
+	// never retries at a lower suite. A fips140-only build configured for
+	// 0x02 is refused locally, before the first byte leaves (the X25519 half
+	// is not an approved algorithm there); any other value fails config
+	// validation naming the value.
+	Suite byte
 }
 
 // ServerConfig configures the server side of the exchange.
@@ -233,13 +243,31 @@ type ServerConfig struct {
 	Plane                string // "stdio" or "packet" (empty = stdio)
 	ServerPrivateKeySeed []byte // 32 bytes, identity master seed split per contract §2 (required)
 	Timeout              time.Duration
+
+	// AllowedSuites extends the suites this server admits beyond suite 0x01,
+	// which is admitted always (an allowlist can never lock out the mandatory
+	// suite). nil or empty admits 0x01 alone — the posture of a build that
+	// does not advertise the hybrid suite, which behaves as AG. Entries
+	// outside the registered suite ids fail config validation naming the
+	// value; admission of an unlisted suite is a terminal refusal the client
+	// sees as a contract §8 record, never a downgrade.
+	AllowedSuites []byte
+
+	// MinimumSecurity is the security floor every admitted session must meet:
+	// "" or "ml-kem" accepts any admitted suite, "hybrid" admits only suite
+	// 0x02. An out-of-set value fails config validation naming the value; a
+	// suite below the floor is a terminal refusal naming the policy.
+	MinimumSecurity string
 }
 
-// ClientEstablish performs the client side of the v4 exchange (suite 0x01).
+// ClientEstablish performs the client side of the v4 exchange on the suite
+// named by cfg.Suite (default 0x01; 0x02 selects the hybrid suite). The suite
+// is declared, not negotiated: the client refuses locally, before any byte
+// leaves, when its build cannot operate the configured suite.
 //
 // It fails closed: a nil stream, invalid client ID, invalid private seed,
-// contradictory pins, any KEM/I/O failure, or a failed server identity proof
-// returns an error and no usable session.
+// contradictory pins, an out-of-set suite, any KEM/I/O failure, or a failed
+// server identity proof returns an error and no usable session.
 func ClientEstablish(ctx context.Context, rw io.ReadWriter, cfg ClientConfig) (*Session, error) {
 	if ctx == nil {
 		return nil, fmt.Errorf("%w: context must not be nil", ErrConfig)
@@ -275,6 +303,15 @@ func ClientEstablish(ctx context.Context, rw io.ReadWriter, cfg ClientConfig) (*
 			return nil, fmt.Errorf("%w: trusted fingerprint pin %d must be %d lowercase hex characters", ErrConfig, i+1, identityFingerprintHexLen)
 		}
 	}
+	if cfg.Suite != 0 && cfg.Suite != suiteIDMLKEM1024 && cfg.Suite != suiteIDHybrid {
+		return nil, fmt.Errorf("%w: client suite 0x%02x is not a registered suite (want 0x%02x or 0x%02x)", ErrConfig, cfg.Suite, suiteIDMLKEM1024, suiteIDHybrid)
+	}
+	if cfg.Suite == suiteIDHybrid && fipsOnlyMode() {
+		// Typed refusal before any byte is written: a fips140-only build
+		// cannot operate the hybrid suite, so the dial is not even attempted
+		// and there is no fallback (contract §1).
+		return nil, &ErrSuiteFIPS{Suite: cfg.Suite}
+	}
 
 	clearDeadline := applyDeadline(rw, cfg.Timeout)
 	defer clearDeadline()
@@ -289,7 +326,12 @@ func ClientEstablish(ctx context.Context, rw io.ReadWriter, cfg ClientConfig) (*
 	return sess, err
 }
 
-// ServerEstablish performs the server side of the v4 exchange (suite 0x01).
+// ServerEstablish performs the server side of the v4 exchange. Admission is
+// layered and fail-closed: version, then build capability (a fips140-only
+// build refuses suite 0x02 by naming the mode), then the operator's suite
+// allowlist and minimum-security floor (cfg.AllowedSuites,
+// cfg.MinimumSecurity). Every understood refusal writes the contract §8
+// refusal record on the stream before the close, so the client sees it.
 //
 // The server admits version byte 0x04 and nothing else. A pre-v4 peer is
 // refused before any key work: the rest of its hello is drained off the stream
@@ -315,6 +357,14 @@ func ServerEstablish(ctx context.Context, rw io.ReadWriter, cfg ServerConfig) (*
 	}
 	if len(cfg.ServerPrivateKeySeed) != ed25519.SeedSize {
 		return nil, fmt.Errorf("%w: server private key seed must be %d bytes", ErrConfig, ed25519.SeedSize)
+	}
+	for _, allowed := range cfg.AllowedSuites {
+		if allowed != suiteIDMLKEM1024 && allowed != suiteIDHybrid {
+			return nil, fmt.Errorf("%w: allowed suite 0x%02x is not a registered suite (want 0x%02x or 0x%02x)", ErrConfig, allowed, suiteIDMLKEM1024, suiteIDHybrid)
+		}
+	}
+	if cfg.MinimumSecurity != "" && cfg.MinimumSecurity != securityLevelMLKEM && cfg.MinimumSecurity != securityLevelHybrid {
+		return nil, fmt.Errorf("%w: minimum security %q is not one of ml-kem|hybrid", ErrConfig, cfg.MinimumSecurity)
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, fmt.Errorf("auth: context: %w", err)

@@ -232,3 +232,27 @@ func TestReconnectEndUnderstoodRefusalBeyondNames(t *testing.T) {
 		}
 	}
 }
+
+// TestReconnectEndSuiteEchoDeathStaysCharged pins the echo-death row: the
+// server's answer contradicted the declared suite (a pre-v4 daemon's
+// cleartext reply reads as exactly this echo) so no refusal record was ever
+// read — this is an unreadable answer, not an understood refusal. It stays
+// the charged "rejected" beside a bare close and never inherits a zero-charge
+// refusal state. A plain protocol violation with no echo sentinel keeps its
+// own connect-failed row: the two boundaries do not blur.
+func TestReconnectEndSuiteEchoDeathStaysCharged(t *testing.T) {
+	echo := fmt.Errorf("auth: %w: echo prose that pins no words: %w", auth.ErrProtocol, auth.ErrSuiteEcho)
+	state, retry := reconnectEnd(SessionOutcome{Err: echo, Stage: StageAuth})
+	if state != "rejected" || !retry {
+		t.Errorf("echo death classified (%q, %v), want (rejected, true)", state, retry)
+	}
+	if isRefusalState(state) {
+		t.Errorf("echo death inherited refusal state %q", state)
+	}
+
+	plain := fmt.Errorf("auth: %w: some other protocol prose", auth.ErrProtocol)
+	state, retry = reconnectEnd(SessionOutcome{Err: plain, Stage: StageAuth})
+	if state != "connect-failed" || !retry {
+		t.Errorf("plain protocol violation classified (%q, %v), want (connect-failed, true)", state, retry)
+	}
+}

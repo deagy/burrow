@@ -10,7 +10,6 @@ import (
 	"context"
 	"crypto/ed25519"
 	"errors"
-	"io"
 	"testing"
 )
 
@@ -18,11 +17,17 @@ import (
 func refusalTestClientSeed() []byte { return bytes.Repeat([]byte{0x2a}, ed25519.SeedSize) }
 
 // frozenRefusalTexts are the reasons this build ships (contract §8): the version
-// refusal and its parallel suite form. Both are golden-pinned elsewhere; here
-// they are the record's payload fixtures, so the cap and the classification are
-// tested on the real strings rather than stand-ins.
+// refusal and the three suite refusals (fips140 capability, operator allowlist,
+// minimum-security floor). All are golden-pinned elsewhere; here they are the
+// record's payload fixtures, so the cap and the classification are tested on the
+// real strings rather than stand-ins.
 func frozenRefusalTexts() []string {
-	return []string{protocolVersionRefusalText, suiteFIPSRefusalText}
+	return []string{
+		protocolVersionRefusalText,
+		suiteFIPSRefusalText,
+		suiteNotAllowedRefusalText,
+		suiteBelowMinimumRefusalText,
+	}
 }
 
 // TestRefusalRecordIsMarkerLengthReason pins the record's byte shape for a v4
@@ -215,8 +220,15 @@ func TestPreV4CleartextIsNotAnUnderstoodRecord(t *testing.T) {
 	if errors.As(err, &refusal) {
 		t.Errorf("client read cleartext %q as an understood record: %v", golden, err)
 	}
-	if !errors.Is(err, io.ErrUnexpectedEOF) {
-		t.Errorf("client error = %v, want the truncated read a short cleartext write causes", err)
+	// The cleartext's first byte decodes as an echo for a suite the client
+	// never declared, so the no-negotiation check kills the flight before the
+	// truncated read does. Either death is unclassifiable: no refusal class,
+	// so the attempt stays charged.
+	if !errors.Is(err, ErrProtocol) {
+		t.Errorf("client error = %v, want a protocol death on the garbage echo", err)
+	}
+	if errors.Is(err, ErrRefusalSuite) || errors.Is(err, ErrRefusalVersion) {
+		t.Errorf("client error = %v, carries a refusal class it cannot have earned", err)
 	}
 }
 
@@ -243,5 +255,40 @@ func TestUnknownRefusalReasonIsAFamilyRefusalNotAClass(t *testing.T) {
 	}
 	if errors.Is(err, ErrRefusalVersion) || errors.Is(err, ErrRefusalSuite) {
 		t.Errorf("refusal = %v, want no named class for a reason this build does not ship", err)
+	}
+}
+
+// TestSuiteRefusalRecordsAreTheSuiteClass is the mechanism arm for every suite
+// refusal this build ships: a record carrying the fips140, allowlist, or
+// minimum-security reason lands in the named refused-suite class, so each
+// understood suite refusal terminates the reconnect loop and charges zero
+// attempts (contract §8) instead of burning the budget at a rolled-back peer.
+func TestSuiteRefusalRecordsAreTheSuiteClass(t *testing.T) {
+	for _, golden := range []string{
+		readV4Golden(t, "suite-0x02-not-in-fips-refusal.txt"),
+		readV4Golden(t, "suite-not-on-allowlist-refusal.txt"),
+		readV4Golden(t, "below-minimum-security-refusal.txt"),
+	} {
+		rec, ok := encodeRefusalRecord(golden)
+		if !ok {
+			t.Fatalf("golden reason %q cannot be framed", golden)
+		}
+		_, err := ClientEstablish(context.Background(), &scriptedWire{r: bytes.NewReader(rec)}, ClientConfig{
+			ClientID:       v4FixtureClientIDStr,
+			PrivateKeySeed: refusalTestClientSeed(),
+		})
+		var refusal *PeerRefusal
+		if !errors.As(err, &refusal) {
+			t.Fatalf("client error = %v (%T) for reason %q, want a peer refusal", err, err, golden)
+		}
+		if !errors.Is(err, ErrRefusalSuite) {
+			t.Errorf("refusal for %q = %v, want the refused-suite class", golden, err)
+		}
+		if errors.Is(err, ErrRefusalVersion) {
+			t.Errorf("refusal for %q = %v, must not be the version class", golden, err)
+		}
+		if !bytes.Contains([]byte(err.Error()), []byte(golden)) {
+			t.Errorf("error %q does not carry the server's reason %q", err.Error(), golden)
+		}
 	}
 }

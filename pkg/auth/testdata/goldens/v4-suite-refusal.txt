@@ -1,1 +1,1 @@
-auth: protocol violation: suite 0x02 not implemented, want 0x01
+auth: protocol violation: suite 0x02 not admitted by this server's allowlist policy

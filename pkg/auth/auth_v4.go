@@ -1,5 +1,6 @@
 // auth_v4.go wires the post-quantum v4 handshake into the live flight path,
-// suite 0x01 only (ML-KEM-1024 + ML-DSA-87 & Ed25519, contract §1). The byte
+// suites 0x01 (ML-KEM-1024 + ML-DSA-87 & Ed25519) and 0x02 (the same with the
+// X25519 hedge, contract §1). The byte
 // layouts ride the codec in wire_v4.go untouched; this file adds the flight
 // drivers, the signature pair over the contract §4 transcript, the v4 identity
 // derivation under the contract §2 split labels, and the v4 session-seed label.
@@ -28,6 +29,7 @@ package auth
 
 import (
 	"bytes"
+	"crypto/ecdh"
 	"crypto/ed25519"
 	"crypto/hkdf"
 	"crypto/mldsa"
@@ -271,21 +273,33 @@ func v4IdentityBinding(bundle []byte, presented bool) []byte {
 	return sum[:]
 }
 
-// clientEstablishV4 performs the v4 client half for suite 0x01. The caller
+// clientEstablishV4 performs the v4 client half for the suite named by
+// cfg.Suite (default 0x01; 0x02 the hybrid suite). The caller
 // (ClientEstablish) has already validated the config and applied the deadline.
 func clientEstablishV4(rw io.ReadWriter, cfg ClientConfig, modeByte byte, mode string) (*Session, error) {
 	fullPin := len(cfg.ServerBundlePins) > 0
 	elementPin := len(cfg.ServerPublicKey) > 0
 	fingerprintPin := len(cfg.TrustedFingerprintPins) > 0
 
-	// Step 1: hello. Bit 7 rides the hello exactly when the client holds a
+	// Step 1: hello. The declared suite is the configured one (0 = the
+	// default 0x01); a suite the build cannot operate was refused by
+	// ClientEstablish before any byte was written. Suite 0x02 always rides
+	// the chaining demand: this build's hybrid sessions chain (bit 4,
+	// contract §1). Bit 7 rides the hello exactly when the client holds a
 	// FULL-bundle pin and asks for omission (contract §1). A client holding
 	// several bundle pins keeps the presentation ON: omission binds the
 	// exchange to ONE digest, and a multi-entry pin set has no way to say
 	// which entry it meant — any-match is only observable in presented mode.
 	// An element pin or a fingerprint pin never asks for omission: the bundle
 	// must travel for the element (or fingerprint) to be checked against it.
-	suiteFlags := byte(suiteIDMLKEM1024)
+	offered := cfg.Suite
+	if offered == 0 {
+		offered = suiteIDMLKEM1024
+	}
+	suiteFlags := offered
+	if offered == suiteIDHybrid {
+		suiteFlags |= suiteFlagChainingRequest
+	}
 	if fullPin && len(cfg.ServerBundlePins) == 1 {
 		suiteFlags |= suiteFlagPresentationRequest
 	}
@@ -315,6 +329,18 @@ func clientEstablishV4(rw io.ReadWriter, cfg ClientConfig, modeByte byte, mode s
 		if reason, ok := readRefusalRecord(rw); ok {
 			return nil, &PeerRefusal{Reason: reason, Class: classifyRefusalReason(reason)}
 		}
+	}
+	// There is no negotiation (contract §1): the echo must carry the suite
+	// this client declared, and it may not silently clear a demanded
+	// chaining bit. A mismatch is a protocol death, never a reason to retry
+	// at a lower suite — and because the flight-2 width is priced from the
+	// echoed suite, this must be refused BEFORE the rest of the flight is
+	// read, or a lied-about echo misaligns the stream.
+	if echo[0]&suiteIDMask != suiteFlags&suiteIDMask {
+		return nil, fmt.Errorf("%w: v4 server echoed suite 0x%02x for a hello declaring 0x%02x: %w", ErrProtocol, echo[0]&suiteIDMask, suiteFlags&suiteIDMask, ErrSuiteEcho)
+	}
+	if suiteFlags&suiteFlagChainingRequest != 0 && echo[0]&suiteFlagChainingRequest == 0 {
+		return nil, fmt.Errorf("%w: v4 server echo 0x%02x cleared the demanded chaining bit 0x%02x: %w", ErrProtocol, echo[0], suiteFlagChainingRequest, ErrSuiteEcho)
 	}
 	// The rest of flight 2 is priced from the suite table, not from
 	// field constants at this call site: suite 0x02 carries its
@@ -428,10 +454,32 @@ func clientEstablishV4(rw io.ReadWriter, cfg ClientConfig, modeByte byte, mode s
 		return nil, err
 	}
 	defer zeroizeKey(identity.ed25519)
-	// The x25519 members are nil because the negotiated suite is 0x01 until
-	// suite selection lands; the transcript builder is what pins that, and it
-	// refuses 0x02 here until the caller can supply both public values.
-	transcript, err := v4TranscriptMessage(suiteFlags, reply.SuiteFlagsEcho, modeByte, cfg.ClientID, reply.Challenge, reply.KemPublicKey, kemCiphertext, nil, nil, v4IdentityBinding(identityBundle, presented))
+	// Suite 0x02 adds the X25519 hedge (contract §1/§4): an ephemeral
+	// generated now — after flight 2, so the server's public value is known —
+	// whose shared secret joins the session seed and whose two public values
+	// join the transcript. The derived shared secret is erased exactly as the
+	// KEM shared secret is; the ecdh scalar itself is beyond the zeroization
+	// API's reach (crypto/ecdh exposes no Zero), the same posture the rekey
+	// path already holds. Suite 0x01 has no x25519
+	// member at all; the transcript builder enforces that pairing.
+	var (
+		xPriv   *ecdh.PrivateKey
+		xSS     []byte
+		xPubCli []byte
+	)
+	if suiteFlags&suiteIDMask == suiteIDHybrid {
+		xPriv, err = newV4X25519Ephemeral()
+		if err != nil {
+			return nil, err
+		}
+		xSS, err = v4X25519SharedSecret(xPriv, reply.XServerPublicKey)
+		if err != nil {
+			return nil, err
+		}
+		defer zeroizeKey(xSS)
+		xPubCli = xPriv.PublicKey().Bytes()
+	}
+	transcript, err := v4TranscriptMessage(suiteFlags, reply.SuiteFlagsEcho, modeByte, cfg.ClientID, reply.Challenge, reply.KemPublicKey, kemCiphertext, reply.XServerPublicKey, xPubCli, v4IdentityBinding(identityBundle, presented))
 	if err != nil {
 		return nil, err
 	}
@@ -442,10 +490,10 @@ func clientEstablishV4(rw io.ReadWriter, cfg ClientConfig, modeByte byte, mode s
 	}
 
 	// Step 5: send ciphertext and signature flight as one flight. Flight 3
-	// carries no suite byte of its own, so the caller supplies the negotiated
+	// carries no suite byte of its own, so the caller supplies the declared
 	// flags that decide whether the x25519 public field is present (contract
-	// §3). The negotiated suite is 0x01 until suite selection lands.
-	flight3, err := encodeV4ClientReply(v4ClientReply{KemCiphertext: kemCiphertext, ClientSig: clientSig}, suiteFlags)
+	// §3); the codec refuses a width/policy mismatch rather than guessing.
+	flight3, err := encodeV4ClientReply(v4ClientReply{KemCiphertext: kemCiphertext, XClientPublicKey: xPubCli, ClientSig: clientSig}, suiteFlags)
 	if err != nil {
 		return nil, fmt.Errorf("auth: encode v4 client reply: %w", err)
 	}
@@ -496,9 +544,9 @@ func clientEstablishV4(rw io.ReadWriter, cfg ClientConfig, modeByte byte, mode s
 
 	// Step 7: derive the session seed under the v4 label, so a shared secret
 	// never yields the same seed under v2, v3, or v4 (contract §5). The
-	// negotiated flags decide whether an x25519 secret joins the input; there
-	// is none while the suite is 0x01.
-	seed, err := deriveV4SessionSeed(suiteFlags, sharedSecret, nil)
+	// declared flags decide whether the x25519 secret joins the input: it
+	// does for suite 0x02, and the derivation refuses any other pairing.
+	seed, err := deriveV4SessionSeed(suiteFlags, sharedSecret, xSS)
 	if err != nil {
 		return nil, err
 	}
@@ -551,9 +599,10 @@ func fingerprintSetMatches(fingerprints []string, presented []byte) bool {
 	return false
 }
 
-// serverEstablishV4 performs the v4 server half for suite 0x01. The caller
-// (ServerEstablish) has already validated the config, consumed the version
-// byte, and applied the deadline; rw starts at the hello's second byte.
+// serverEstablishV4 performs the v4 server half for the admitted suite —
+// 0x01, or 0x02 when the build supports it and operator policy admits it. The
+// caller (ServerEstablish) has already validated the config, consumed the
+// version byte, and applied the deadline; rw starts at the hello's second byte.
 func serverEstablishV4(rw io.ReadWriter, cfg ServerConfig, suiteFlags byte) (*Session, error) {
 	// The suite field, not the version byte, is what a suite refusal names.
 	// Validate it before reading the rest of the hello or doing any key work:
@@ -566,6 +615,20 @@ func serverEstablishV4(rw io.ReadWriter, cfg ServerConfig, suiteFlags byte) (*Se
 		var suiteFIPS *ErrSuiteFIPS
 		if errors.As(err, &suiteFIPS) {
 			writeRefusalRecord(rw, suiteFIPS.WireReason())
+		}
+		return nil, err
+	}
+
+	// Operator policy runs after build capability (contract §1): a suite this
+	// build COULD run is still refused when it is outside the configured
+	// allowlist or below the minimum-security floor. The refusal rides the
+	// same contract §8 record path as the fips-mode refusal — same slot, same
+	// framing — so the v4 client reads it, classifies it as a suite refusal,
+	// and an understood refusal charges zero reconnect attempts (contract §8).
+	if err := serverAdmitSuite(cfg, suiteFlags&suiteIDMask); err != nil {
+		var notAllowed *ErrSuiteNotAllowed
+		if errors.As(err, &notAllowed) {
+			writeRefusalRecord(rw, notAllowed.WireReason())
 		}
 		return nil, err
 	}
@@ -615,8 +678,10 @@ func serverEstablishV4(rw io.ReadWriter, cfg ServerConfig, suiteFlags byte) (*Se
 
 	// Step 2: presentation (contract §3 †). The bundle travels exactly when
 	// the client did not assert a pin; the echo keeps bit 7 as the hello
-	// carried it (bits 4/6/5 were refused by the parse, and clearing bit 7
-	// here would refuse an omission the build has no reason to refuse).
+	// carried it (bits 6/5 were refused by admission, and bit 4 rides back
+	// exactly as demanded — a demanded chaining bit is echoed, never cleared,
+	// because a client treats a silent clear as a protocol death; clearing
+	// bit 7 here would refuse an omission the build has no reason to refuse).
 	presented := hello.SuiteFlags&suiteFlagPresentationRequest == 0
 	echo := hello.SuiteFlags
 
@@ -636,7 +701,24 @@ func serverEstablishV4(rw io.ReadWriter, cfg ServerConfig, suiteFlags byte) (*Se
 	if presented {
 		replyBundle = identity.bundle
 	}
-	flight2, err := encodeV4ServerReply(v4ServerReply{SuiteFlagsEcho: echo, KemPublicKey: kemPublicKey, Challenge: challenge, ServerBundle: replyBundle})
+	// Suite 0x02 adds the X25519 hedge: the server's ephemeral public value
+	// rides flight 2 and the shared secret joins the session seed (contract
+	// §1/§4/§5). The derived shared secret is erased exactly as the ML-KEM
+	// secret is; the ecdh scalar is beyond the zeroization API's reach, the
+	// same posture the rekey path holds. Suite 0x01 has no x25519 member at all.
+	var (
+		xPriv   *ecdh.PrivateKey
+		xPubSrv []byte
+		xSS     []byte
+	)
+	if suiteFlags&suiteIDMask == suiteIDHybrid {
+		xPriv, err = newV4X25519Ephemeral()
+		if err != nil {
+			return nil, err
+		}
+		xPubSrv = xPriv.PublicKey().Bytes()
+	}
+	flight2, err := encodeV4ServerReply(v4ServerReply{SuiteFlagsEcho: echo, KemPublicKey: kemPublicKey, XServerPublicKey: xPubSrv, Challenge: challenge, ServerBundle: replyBundle})
 	if err != nil {
 		return nil, fmt.Errorf("auth: encode v4 server reply: %w", err)
 	}
@@ -678,7 +760,7 @@ func serverEstablishV4(rw io.ReadWriter, cfg ServerConfig, suiteFlags byte) (*Se
 	// discarding one would pass a session where that signature is broken
 	// (contract §2), and the refusal names WHICH scheme failed.
 	serverBinding := v4IdentityBinding(identity.bundle, presented)
-	transcript, err := v4TranscriptMessage(hello.SuiteFlags, echo, wireMode(hello.Mode), string(hello.ClientID), challenge, kemPublicKey, clientReply.KemCiphertext, nil, nil, serverBinding)
+	transcript, err := v4TranscriptMessage(hello.SuiteFlags, echo, wireMode(hello.Mode), string(hello.ClientID), challenge, kemPublicKey, clientReply.KemCiphertext, xPubSrv, clientReply.XClientPublicKey, serverBinding)
 	if err != nil {
 		return nil, err
 	}
@@ -733,7 +815,16 @@ func serverEstablishV4(rw io.ReadWriter, cfg ServerConfig, suiteFlags byte) (*Se
 		return nil, fmt.Errorf("%w: shared secret must be %d bytes", ErrKey, seedSize)
 	}
 	observeSharedSecret(sharedSecret)
-	seed, err := deriveV4SessionSeed(hello.SuiteFlags, sharedSecret, nil)
+	// The suite decides whether the x25519 secret joins the session seed;
+	// the derivation refuses any other pairing (contract §5).
+	if xPubSrv != nil {
+		xSS, err = v4X25519SharedSecret(xPriv, clientReply.XClientPublicKey)
+		if err != nil {
+			return nil, err
+		}
+		defer zeroizeKey(xSS)
+	}
+	seed, err := deriveV4SessionSeed(hello.SuiteFlags, sharedSecret, xSS)
 	if err != nil {
 		return nil, err
 	}

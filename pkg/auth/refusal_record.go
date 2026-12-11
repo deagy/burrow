@@ -50,6 +50,8 @@ const (
 var (
 	_ = [refusalReasonMax - len(protocolVersionRefusalText)]struct{}{}
 	_ = [refusalReasonMax - len(suiteFIPSRefusalText)]struct{}{}
+	_ = [refusalReasonMax - len(suiteNotAllowedRefusalText)]struct{}{}
+	_ = [refusalReasonMax - len(suiteBelowMinimumRefusalText)]struct{}{}
 )
 
 // refusalReasonIsPrintable reports whether b is within the cap and made only of
@@ -169,7 +171,11 @@ func classifyRefusalReason(reason string) error {
 	switch reason {
 	case protocolVersionRefusalText:
 		return ErrRefusalVersion
-	case suiteFIPSRefusalText:
+	case suiteFIPSRefusalText, suiteNotAllowedRefusalText, suiteBelowMinimumRefusalText:
+		// Every suite refusal this build ships — fips-mode capability,
+		// allowlist, minimum-security floor — lands in the same class: the
+		// server will not run the requested suite, terminally, with zero
+		// reconnect charge (contract §8).
 		return ErrRefusalSuite
 	default:
 		return ErrPeerRefusal

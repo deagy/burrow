@@ -133,8 +133,20 @@ func runV4Exchange(t *testing.T, cRec, sRec io.ReadWriter, unclog func(), ring *
 		})
 		done <- serverErr
 	}()
-	_ = awaitJoin(t, "v4 auth exchange (client or server establish)", done, unclog)
-	unclog()
+	firstErr := awaitJoin(t, "v4 auth exchange (client or server establish)", done, unclog)
+	// A side that finished WITHOUT an error has completed every read and write
+	// it owes; its peer may still be consuming the last flight a pump buffered
+	// (net.Pipe's synchronous write completes as soon as the pump absorbs it,
+	// before the pump forwards the bytes onward). Closing the wire now would
+	// race that forward: the peer's pending read then fails with n==0 and the
+	// client reports ErrProofRefused instead of the real proof verdict
+	// (DEF-AH2-1). A side that finished WITH an error implies its peer is
+	// parked on a message that will never arrive, so unclog releases it right
+	// away — the rejection shape the mitm tests assert. When neither applies,
+	// awaitJoin's own deadline below releases a genuinely parked peer.
+	if firstErr != nil {
+		unclog()
+	}
 	_ = awaitJoin(t, "v4 auth exchange (second side)", done, unclog)
 
 	return clientSession, serverSession, clientErr, serverErr
@@ -641,11 +653,14 @@ func TestV4MembershipOracleIndistinguishable(t *testing.T) {
 	}
 }
 
-// TestV4Suite02RefusalGolden pins the exact refusal text for suite 0x02 to the
-// golden file, following the refusal-golden convention. Under a fips140-only
-// runtime the same request is refused naming the mode instead (the FIPS
-// refusal is pinned by TestSuiteFIPSRefusalGoldenBoundToEmitter); this arm
-// covers the non-enforced runtime where 0x02 is simply not implemented.
+// TestV4Suite02RefusalGolden pins the exact refusal text for a suite-0x02
+// hello against an unconfigured server to the golden file, following the
+// refusal-golden convention: the daemon that does not advertise 0x02 behaves
+// as the AG build, so the refusal is the operator-allowlist policy naming the
+// suite. Under a fips140-only runtime the same request is refused naming the
+// mode instead (the FIPS refusal is pinned by
+// TestSuiteFIPSRefusalGoldenBoundToEmitter); this arm covers the non-enforced
+// runtime where capability is present and policy declines.
 func TestV4Suite02RefusalGolden(t *testing.T) {
 	if fips140.Enforced() {
 		t.Skip("fips140-only runtime refuses 0x02 naming the mode; see TestSuiteFIPSRefusalGoldenBoundToEmitter")
@@ -662,6 +677,10 @@ func TestV4Suite02RefusalGolden(t *testing.T) {
 	}
 	if !errors.Is(err, ErrProtocol) {
 		t.Errorf("error = %v, want ErrProtocol", err)
+	}
+	var notAllowed *ErrSuiteNotAllowed
+	if !errors.As(err, &notAllowed) || notAllowed.Policy != suitePolicyAllowlist {
+		t.Errorf("error = %v (%T), want *ErrSuiteNotAllowed with allowlist policy", err, err)
 	}
 	if got, want := err.Error(), readV4Golden(t, "v4-suite-refusal.txt"); got != want {
 		t.Errorf("refusal text =\n%q\nwant golden\n%q", got, want)
@@ -1005,7 +1024,7 @@ func TestServerEstablishSuiteRefusalIntakePriced(t *testing.T) {
 		flags      byte
 		wantReason string
 	}{
-		{"unknown suite 0x02", 0x02, "suite 0x02 not implemented"},
+		{"suite 0x02 off the default allowlist", 0x02, "suite 0x02 not admitted by this server's allowlist policy"},
 		{"reserved bit", suiteIDMLKEM1024 | suiteFlagReservedMask, "reserved bit 0x20"},
 		{"chaining demand", suiteIDMLKEM1024 | suiteFlagChainingRequest, "chaining demand 0x10"},
 		{"QKD demand", suiteIDMLKEM1024 | suiteFlagQKDRequest, "QKD demand 0x40"},

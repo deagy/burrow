@@ -23,6 +23,7 @@ package auth
 
 import (
 	"crypto/fips140"
+	"errors"
 	"fmt"
 )
 
@@ -41,10 +42,11 @@ const (
 	// suiteIDHybrid is suite 0x02, ML-KEM-1024 hedged with X25519
 	// (contract §1): the hedge guards against a classical break of ML-KEM,
 	// not against a quantum break of the classical half. The codec decodes
-	// its flight grammar (X = 32); admission still refuses it by name until
-	// suite selection lands, and a fips140-only build cannot operate it at
-	// all (the X25519 half is not an approved algorithm), so its refusal
-	// names the mode there.
+	// its flight grammar (X = 32); admission runs on the build-supported set:
+	// a fips140-only build cannot operate it at all (the X25519 half is not
+	// an approved algorithm), so its refusal names the mode there, and
+	// otherwise the operator's allowlist and minimum-security policy decide
+	// — a server that does not admit it refuses by name, never downgrading.
 	suiteIDHybrid = 0x02
 
 	// suiteFlag bits (contract §1):
@@ -53,7 +55,9 @@ const (
 	//     when it refuses omission, and a clear bit means the bundle was
 	//     presented (or the client holds no pin).
 	//   bit4 0x10 rekey chaining demand — legal only with suite 0x02 (the
-	//     codec's grammar); refused by name on suite 0x01.
+	//     codec's grammar and the admission policy agree); refused by name
+	//     on suite 0x01, and an echo that clears a demanded bit is a
+	//     protocol death, never a silent clear.
 	//   bit6 0x40 QKD demand — refused by name, not yet implemented.
 	//   bit5 0x20 reserved, MUST be zero; a hello carrying it is refused.
 	suiteFlagPresentationRequest = 0x80
@@ -106,26 +110,112 @@ func (e *ErrSuiteFIPS) Unwrap() error { return ErrProtocol }
 
 func (e *ErrSuiteFIPS) WireReason() string { return suiteFIPSRefusalText }
 
+// ErrSuiteEcho marks the no-negotiation deaths: the server's echo carried a
+// suite this client never declared, or silently cleared a demanded chaining
+// bit (contract §1). There is no fallback, so the exchange ends here — but
+// the end has a NAME, and a caller downstream (the runner's reconnect
+// classifier) can tell "the server's answer was not an answer we could read"
+// apart from an unexplained stream death, without parsing prose.
+var ErrSuiteEcho = errors.New("no negotiation, no fallback")
+
+// The two operator-policy refusal texts are wire-visible reasons this build
+// ships (contract §8): a server that does not admit the requested suite, or
+// admits only suites at or above a minimum security level the requested suite
+// does not meet, writes one of these ≤32-byte reasons in a refusal record
+// before closing. Each is pinned byte for byte by its own golden, exactly as
+// the version and fips-mode texts are.
+const (
+	suiteNotAllowedRefusalText   = "burrow: suite not on allowlist"
+	suiteBelowMinimumRefusalText = "burrow: below minimum security"
+)
+
+// Policy names carried by ErrSuiteNotAllowed, matching the operator-facing
+// conf key names so a refusal line maps 1:1 to the setting that caused it.
+const (
+	suitePolicyAllowlist       = "allowlist"
+	suitePolicyMinimumSecurity = "minimum-security"
+)
+
+// Operator minimum-security levels (contract §1 has no dedicated section; the
+// PRD's rollback surface names these two floors).
+const (
+	securityLevelMLKEM  = "ml-kem"
+	securityLevelHybrid = "hybrid"
+)
+
+// ErrSuiteNotAllowed reports a suite the build COULD run but this server's
+// operator policy refuses: the suite is outside the configured allowlist, or
+// it sits below the configured minimum security level. There is no fallback
+// and no lower-suite retry (contract §1): the refusal is terminal. Unwrap
+// ties it to ErrProtocol; WireReason carries the exact contract §8 text
+// written on the stream, which the client classifies as a suite refusal so an
+// understood refusal charges zero reconnect attempts (contract §8).
+type ErrSuiteNotAllowed struct {
+	Suite  byte
+	Policy string // suitePolicyAllowlist or suitePolicyMinimumSecurity
+}
+
+func (e *ErrSuiteNotAllowed) Error() string {
+	// Sprintf, not %w: wrapping is carried by Unwrap, and this names the
+	// suite and the policy that refused it without vet's complaint.
+	return fmt.Sprintf("%s: suite 0x%02x not admitted by this server's %s policy", ErrProtocol.Error(), e.Suite, e.Policy)
+}
+
+func (e *ErrSuiteNotAllowed) Unwrap() error { return ErrProtocol }
+
+func (e *ErrSuiteNotAllowed) WireReason() string {
+	switch e.Policy {
+	case suitePolicyMinimumSecurity:
+		return suiteBelowMinimumRefusalText
+	default:
+		return suiteNotAllowedRefusalText
+	}
+}
+
+// serverAdmitSuite applies the operator's admission policy to a suite the
+// build already supports: the configured allowlist admits suite 0x01 always
+// (an allowlist can never lock out the mandatory suite) plus any listed
+// extras, and the minimum-security floor refuses every admitted suite below
+// it. Refusals are typed and name the policy; nothing here falls back.
+func serverAdmitSuite(cfg ServerConfig, suite byte) error {
+	admitted := suite == suiteIDMLKEM1024
+	for _, allowed := range cfg.AllowedSuites {
+		if allowed == suite {
+			admitted = true
+		}
+	}
+	if !admitted {
+		return &ErrSuiteNotAllowed{Suite: suite, Policy: suitePolicyAllowlist}
+	}
+	if cfg.MinimumSecurity == securityLevelHybrid && suite != suiteIDHybrid {
+		return &ErrSuiteNotAllowed{Suite: suite, Policy: suitePolicyMinimumSecurity}
+	}
+	return nil
+}
+
 // validateV4SuiteFlags checks a suite_flags byte against the contract's
-// suite table. Suite ids other than 0x01, the reserved bit, the chaining
-// bit (against suite 0x01), and the QKD bit are all refused by name; the
-// presentation-request bit is allowed (it selects the presented mode). In a
-// fips140-only build, suite 0x02 is refused by a typed error naming the mode
-// before the generic not-implemented refusal.
+// suite table and this build's supported set. Unknown suite ids, the
+// reserved bit, the chaining bit outside suite 0x02, and the QKD bit are all
+// refused by name; the presentation-request bit is allowed (it selects the
+// presented mode). Suite 0x02 passes here when the build supports it —
+// whether this server ADMITS it is the operator policy layer's decision
+// (serverAdmitSuite), and a fips140-only build refuses it with a typed error
+// naming the mode before any policy runs.
 func validateV4SuiteFlags(flags byte) error {
 	switch suite := flags & suiteIDMask; suite {
 	case suiteIDMLKEM1024:
-	default:
-		if suite == suiteIDHybrid && fipsOnlyMode() {
+	case suiteIDHybrid:
+		if fipsOnlyMode() {
 			return &ErrSuiteFIPS{Suite: suite}
 		}
+	default:
 		return fmt.Errorf("%w: suite 0x%02x not implemented, want 0x%02x", ErrProtocol, suite, suiteIDMLKEM1024)
 	}
 	if flags&suiteFlagReservedMask != 0 {
 		return fmt.Errorf("%w: suite flags 0x%02x carry reserved bit 0x%02x, must be zero", ErrProtocol, flags, suiteFlagReservedMask)
 	}
-	if flags&suiteFlagChainingRequest != 0 {
-		return fmt.Errorf("%w: suite flags 0x%02x carry chaining demand 0x%02x, suite 0x%02x only", ErrProtocol, flags, suiteFlagChainingRequest, suiteIDMLKEM1024)
+	if flags&suiteFlagChainingRequest != 0 && flags&suiteIDMask != suiteIDHybrid {
+		return fmt.Errorf("%w: suite flags 0x%02x carry chaining demand 0x%02x, suite 0x%02x only", ErrProtocol, flags, suiteFlagChainingRequest, suiteIDHybrid)
 	}
 	if flags&suiteFlagQKDRequest != 0 {
 		return fmt.Errorf("%w: suite flags 0x%02x carry QKD demand 0x%02x, not implemented", ErrProtocol, flags, suiteFlagQKDRequest)

@@ -284,6 +284,12 @@ jobs:
         #     first, so the previous seed's position in the derivation input is
         #     pinned by a file, not only by a test
         #     (pkg/tunnel/testdata/goldens/).
+        #   Suite selection and layered admission rework the refusal surfaces:
+        #     an unconfigured daemon now refuses 0x02 by operator policy and
+        #     two newly frozen refusal texts gain goldens, so the refusal
+        #     record classifier and its tests are touched; wire bytes are
+        #     unchanged (pkg/auth/refusal_record.go,
+        #     pkg/auth/suite_selection_test.go, pkg/auth/testdata/goldens/).
         # Zero golden deletions across the range, checked as its own step. A
         # landing that touches ANY wire file outside this list turns this step
         # red until the reason is recorded in the phase spec and the list
@@ -296,6 +302,12 @@ jobs:
             pkg/auth/kat_session_seed_test.go pkg/auth/v4_transcript_test.go \
             pkg/auth/x25519_v4.go pkg/auth/x25519_v4_test.go \
             pkg/auth/wire_v4.go pkg/auth/wire_v4_test.go \
+            pkg/auth/auth_v4_test.go pkg/auth/refusal_record.go \
+            pkg/auth/refusal_goldens_link_test.go pkg/auth/refusal_record_test.go \
+            pkg/auth/suite_selection_test.go \
+            pkg/auth/testdata/goldens/v4-suite-refusal.txt \
+            pkg/auth/testdata/goldens/suite-not-on-allowlist-refusal.txt \
+            pkg/auth/testdata/goldens/below-minimum-security-refusal.txt \
             pkg/auth/testdata/fuzz/FuzzWireV4/clientreply-hybrid-x-truncated.txt \
             pkg/auth/testdata/fuzz/FuzzWireV4/clientreply-truncated-hybrid.txt \
             pkg/auth/testdata/fuzz/FuzzWireV4/clientreply-valid-hybrid.txt \

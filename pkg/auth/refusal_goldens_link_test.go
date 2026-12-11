@@ -83,7 +83,8 @@ func TestProtocolVersionRefusalGoldenBoundToEmitter(t *testing.T) {
 // by name AND names the mode, writes the ≤32-byte contract §8 reason on the
 // wire, and never falls back. The fipsOnlyMode var is overridden and restored
 // (the pkg/expand precedent); under a non-enforced runtime the same request
-// stays the plain not-implemented refusal (TestV4Suite02RefusalGolden).
+// stays the operator-allowlist refusal (TestV4Suite02RefusalGolden), because
+// an unconfigured server admits only the mandatory suite.
 func TestSuiteFIPSRefusalGoldenBoundToEmitter(t *testing.T) {
 	saved := fipsOnlyMode
 	t.Cleanup(func() { fipsOnlyMode = saved })
@@ -146,7 +147,7 @@ func TestSuiteFIPSRefusalGoldenBoundToEmitter(t *testing.T) {
 	assertShortASCIIReason(t, "wire reason bytes", written[2:])
 
 	// Real-mode arm: under the unforced runtime the suite is still refused,
-	// but with the plain not-implemented text (no mode claim).
+	// by the operator policy rather than the mode claim.
 	if !fips140.Enforced() {
 		fipsOnlyMode = saved
 		_, err2 := ServerEstablish(context.Background(), bytes.NewBuffer(hello), cfg)
@@ -157,4 +158,109 @@ func TestSuiteFIPSRefusalGoldenBoundToEmitter(t *testing.T) {
 			t.Errorf("non-enforced refusal =\n%q\nwant golden\n%q", got, want)
 		}
 	}
+}
+
+// TestSuiteAllowlistRefusalGoldenBoundToEmitter binds the operator-allowlist
+// refusal of suite 0x02 to its golden: outside fips140-only mode the build
+// supports the hybrid suite, so an unconfigured server — whose admitted set
+// is the mandatory suite alone — refuses at the policy layer, names the suite
+// in the typed error, and writes the ≤32-byte contract §8 reason as a refusal
+// record so the client sees it (never a silent downgrade).
+func TestSuiteAllowlistRefusalGoldenBoundToEmitter(t *testing.T) {
+	saved := fipsOnlyMode
+	t.Cleanup(func() { fipsOnlyMode = saved })
+	fipsOnlyMode = func() bool { return false }
+
+	golden := readV4Golden(t, "suite-not-on-allowlist-refusal.txt")
+
+	hello := []byte{versionV4, 0x02, byte(v4FixtureIDLen)}
+	hello = append(hello, v4FixtureClientIDStr...)
+	hello = append(hello, modeStdio)
+
+	wire := &scriptedWire{r: bytes.NewReader(hello)}
+	cfg := ServerConfig{KeyRing: emptyRingV1(t), ServerPrivateKeySeed: newServerKeySeed(t)}
+	_, err := ServerEstablish(context.Background(), wire, cfg)
+
+	if err == nil {
+		t.Fatal("unconfigured server accepted suite 0x02, want allowlist refusal")
+	}
+	var notAllowed *ErrSuiteNotAllowed
+	if !errors.As(err, &notAllowed) {
+		t.Fatalf("error = %v (%T), want *ErrSuiteNotAllowed", err, err)
+	}
+	if notAllowed.Policy != suitePolicyAllowlist {
+		t.Errorf("policy = %q, want %q", notAllowed.Policy, suitePolicyAllowlist)
+	}
+	if notAllowed.Suite != 0x02 {
+		t.Errorf("suite = 0x%02x, want 0x02 as observed", notAllowed.Suite)
+	}
+	if !errors.Is(err, ErrProtocol) {
+		t.Errorf("error = %v, must wrap ErrProtocol", err)
+	}
+	if got := notAllowed.WireReason(); got != golden {
+		t.Errorf("wire reason =\n%q\nwant golden\n%q", got, golden)
+	}
+	assertShortASCIIReason(t, "wire reason", notAllowed.WireReason())
+
+	written := wire.w.String()
+	want := []byte{refusalRecordMarker, byte(len(golden))}
+	want = append(want, golden...)
+	if !bytes.Equal([]byte(written), want) {
+		t.Errorf("wire bytes =\n%q\nwant refusal record carrying golden reason\n%q", written, want)
+	}
+	assertShortASCIIReason(t, "wire reason bytes", written[2:])
+}
+
+// TestBelowMinimumSecurityRefusalGoldenBoundToEmitter binds the
+// minimum-security refusal to its golden: a server configured to require the
+// hybrid level refuses even the mandatory suite 0x01 — the floor is policy,
+// not capability — naming the suite in the typed error and writing the
+// ≤32-byte contract §8 reason as a refusal record.
+func TestBelowMinimumSecurityRefusalGoldenBoundToEmitter(t *testing.T) {
+	saved := fipsOnlyMode
+	t.Cleanup(func() { fipsOnlyMode = saved })
+	fipsOnlyMode = func() bool { return false }
+
+	golden := readV4Golden(t, "below-minimum-security-refusal.txt")
+
+	hello := []byte{versionV4, 0x01, byte(v4FixtureIDLen)}
+	hello = append(hello, v4FixtureClientIDStr...)
+	hello = append(hello, modeStdio)
+
+	wire := &scriptedWire{r: bytes.NewReader(hello)}
+	cfg := ServerConfig{
+		KeyRing:              emptyRingV1(t),
+		ServerPrivateKeySeed: newServerKeySeed(t),
+		MinimumSecurity:      securityLevelHybrid,
+	}
+	_, err := ServerEstablish(context.Background(), wire, cfg)
+
+	if err == nil {
+		t.Fatal("minimum-security server accepted suite 0x01, want refusal")
+	}
+	var notAllowed *ErrSuiteNotAllowed
+	if !errors.As(err, &notAllowed) {
+		t.Fatalf("error = %v (%T), want *ErrSuiteNotAllowed", err, err)
+	}
+	if notAllowed.Policy != suitePolicyMinimumSecurity {
+		t.Errorf("policy = %q, want %q", notAllowed.Policy, suitePolicyMinimumSecurity)
+	}
+	if notAllowed.Suite != 0x01 {
+		t.Errorf("suite = 0x%02x, want 0x01 as observed", notAllowed.Suite)
+	}
+	if !errors.Is(err, ErrProtocol) {
+		t.Errorf("error = %v, must wrap ErrProtocol", err)
+	}
+	if got := notAllowed.WireReason(); got != golden {
+		t.Errorf("wire reason =\n%q\nwant golden\n%q", got, golden)
+	}
+	assertShortASCIIReason(t, "wire reason", notAllowed.WireReason())
+
+	written := wire.w.String()
+	want := []byte{refusalRecordMarker, byte(len(golden))}
+	want = append(want, golden...)
+	if !bytes.Equal([]byte(written), want) {
+		t.Errorf("wire bytes =\n%q\nwant refusal record carrying golden reason\n%q", written, want)
+	}
+	assertShortASCIIReason(t, "wire reason bytes", written[2:])
 }

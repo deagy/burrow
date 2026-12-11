@@ -1086,11 +1086,14 @@ func TestV4HandshakeByteTotals(t *testing.T) {
 			t.Errorf("suite 0x02 presented literal %d != suite 0x01 presented %d + %d", v4Suite02PresentedTotal, v4Suite01PresentedTotal, v4Suite02Delta)
 		}
 	})
-	t.Run("codec accepts 0x02 grammar while policy still refuses it", func(t *testing.T) {
-		// The grammar/policy split is the contract §1 posture until suite
-		// selection lands: the codec parses the hybrid hello, the policy
-		// validator refuses admission naming the suite, and no live path
-		// silently negotiates down.
+	t.Run("codec accepts 0x02 grammar and policy admits it outside fips140-only mode", func(t *testing.T) {
+		// The grammar/policy split is the contract §1 posture: the codec
+		// parses the hybrid hello in any mode, and the policy validator
+		// admits it exactly when the build can operate it. Admission is
+		// declared-suite: no path silently negotiates down.
+		saved := fipsOnlyMode
+		t.Cleanup(func() { fipsOnlyMode = saved })
+		fipsOnlyMode = func() bool { return false }
 		buf := []byte{versionV4, 0x82, byte(v4FixtureIDLen)}
 		buf = append(buf, v4FixtureClientID...)
 		buf = append(buf, modeStdio)
@@ -1100,9 +1103,8 @@ func TestV4HandshakeByteTotals(t *testing.T) {
 		if err := validateV4SuiteFlagsCodec(0x02); err != nil {
 			t.Errorf("validateV4SuiteFlagsCodec(0x02) = %v, want nil", err)
 		}
-		err := validateV4SuiteFlags(0x02)
-		if !errors.Is(err, ErrProtocol) || !strings.Contains(err.Error(), "suite 0x02 not implemented, want 0x01") {
-			t.Errorf("validateV4SuiteFlags(0x02) = %v, want named policy refusal", err)
+		if err := validateV4SuiteFlags(0x02); err != nil {
+			t.Errorf("validateV4SuiteFlags(0x02) = %v, want admission outside fips140-only mode", err)
 		}
 	})
 }
@@ -1156,28 +1158,27 @@ func TestV4FlightPathRefusesUnknownSuiteByName(t *testing.T) {
 	}
 }
 
-// TestV4PolicyRefusesSuite02IndependentlyOfCodec pins the admission policy
-// apart from the codec grammar: even though the codec parses suite 0x02,
-// the policy validator refuses it on the live path in both modes — the
-// generic named refusal outside fips140-only mode and the named fips140
-// refusal inside it — and the codec validator itself never consults the
-// mode. This is the posture until suite selection lands; no negotiation
-// path exists to downgrade a refused 0x02 demand.
-func TestV4PolicyRefusesSuite02IndependentlyOfCodec(t *testing.T) {
+// TestV4PolicyAdmitsSuite02IndependentlyOfCodec pins the admission policy
+// apart from the codec grammar: the codec parses suite 0x02 in any mode,
+// while the policy validator admits it only when the build can operate it
+// and refuses it by name inside fips140-only mode. The codec validator
+// itself never consults the mode. Admission is declared-suite end to end:
+// no negotiation path exists to downgrade a refused 0x02 demand, and the
+// operator allowlist (serverAdmitSuite) is a separate layer below this one.
+func TestV4PolicyAdmitsSuite02IndependentlyOfCodec(t *testing.T) {
 	saved := fipsOnlyMode
 	t.Cleanup(func() { fipsOnlyMode = saved })
 
 	fipsOnlyMode = func() bool { return false }
-	err := validateV4SuiteFlags(0x02)
-	if !errors.Is(err, ErrProtocol) || !strings.Contains(err.Error(), "suite 0x02 not implemented, want 0x01") {
-		t.Errorf("validateV4SuiteFlags(0x02) outside fips140-only mode = %v, want named refusal", err)
+	if err := validateV4SuiteFlags(0x02); err != nil {
+		t.Errorf("validateV4SuiteFlags(0x02) outside fips140-only mode = %v, want admission", err)
 	}
 	if err := validateV4SuiteFlagsCodec(0x02); err != nil {
 		t.Errorf("validateV4SuiteFlagsCodec(0x02) = %v, want grammar acceptance regardless of mode", err)
 	}
 
 	fipsOnlyMode = func() bool { return true }
-	err = validateV4SuiteFlags(0x02)
+	err := validateV4SuiteFlags(0x02)
 	var suiteErr *ErrSuiteFIPS
 	if !errors.As(err, &suiteErr) || !strings.Contains(err.Error(), "suite 0x02 unavailable in fips140-only mode") {
 		t.Errorf("validateV4SuiteFlags(0x02) in fips140-only mode = %v, want named fips140 refusal", err)
