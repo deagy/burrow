@@ -166,26 +166,30 @@ func (c *Conn) handshakeClient(key []byte, v4 bool) error {
 	if err := c.rw.Flush(); err != nil {
 		return err
 	}
-	// Read ALL FOUR server fields before checking, so a policy mismatch or a
+	// Read the server's WHOLE reply in one pass, so a policy mismatch or a
 	// replayed nonce still consumes the server's whole reply and leaves the
-	// stream aligned for the failure chain.
-	var serverVersion [1]byte
-	if _, err := io.ReadFull(c.rw, serverVersion[:]); err != nil {
+	// stream aligned for the failure chain. One pass is also what gives a
+	// dead reply its evidence: when the read dies short, everything that
+	// arrived is in this buffer, and the tunnel plane's frozen cleartext
+	// refusal reason can be matched against it — a peer that was told why
+	// the hello died never has to guess whether the stream broke or the
+	// server spoke. The wire is unchanged: the same 144 bytes, read whole
+	// before any check, exactly as the four field reads consumed them.
+	reply := make([]byte, 1+nameField+nonceSize+macSize)
+	n, rerr := io.ReadFull(c.rw, reply)
+	if refusal := helloRefusalFromRead(n, reply, rerr); refusal != nil {
+		return refusal
+	}
+	if rerr != nil {
 		return c.clientHandshakeFieldsFailure(key, mac1)
 	}
-	serverName, err := readName(c.rw)
-	if err != nil {
-		return c.clientHandshakeFieldsFailure(key, mac1)
-	}
+	serverVersion := reply[0]
+	serverName := string(bytes.TrimRight(reply[1:1+nameField], "\x00"))
 	serverNonce := make([]byte, nonceSize)
-	if _, err := io.ReadFull(c.rw, serverNonce); err != nil {
-		return c.clientHandshakeFieldsFailure(key, mac1)
-	}
-	var mac2 [macSize]byte
-	if _, err := io.ReadFull(c.rw, mac2[:]); err != nil {
-		return c.clientHandshakeFieldsFailure(key, mac1)
-	}
-	clientOK := serverVersion[0] == versionByte &&
+	copy(serverNonce, reply[1+nameField:1+nameField+nonceSize])
+	mac2 := [macSize]byte{}
+	copy(mac2[:], reply[1+nameField+nonceSize:])
+	clientOK := serverVersion == versionByte &&
 		serverName == c.cipherName &&
 		!isZeroNonce(serverNonce) && !bytes.Equal(serverNonce, nonce) &&
 		hmac.Equal(mac2[:], hmacSHA256(key, mac2InputV3(mac1, serverName, serverNonce)))
@@ -475,16 +479,75 @@ func (c *Conn) serverHandshakeFailure(key []byte, cause error, version byte) err
 	return fmt.Errorf("%w: %v", ErrHandshake, cause)
 }
 
+// tunnelRefusalVersionText is the tunnel plane's own cleartext refusal
+// reason, written to the wire before the transport dies when an
+// authenticated (v4) daemon session refuses a pre-v4 tunnel hello. The wire
+// contract fixes the auth plane's cleartext reasons but never this plane's
+// text, so the tunnel plane owns its wording: this literal is frozen byte
+// for byte by testdata/goldens/tunnel-protocol-v4-refusal.txt, and the
+// golden-link test binds the emitter to it. It stays inside the contract's
+// 32-byte cleartext cap (compile-time bound below), is printable ASCII, and
+// names the plane so an operator sees which stage refused the peer.
+const tunnelRefusalVersionText = "burrow: need tunnel protocol v4"
+
+// refusalReasonMax is the 32-byte cleartext refusal cap the contract binds
+// the auth plane to; the tunnel plane holds its own reason to the same cap.
+// The array assertion fails the build if the literal ever outgrows it.
+const refusalReasonMax = 32
+
+var _ [refusalReasonMax - len(tunnelRefusalVersionText)]struct{}
+
+// ErrHelloRefusal marks a tunnel hello the peer refused with a cleartext
+// reason this side read in full: the peer said why, in bytes this build can
+// read. A bare close, a partial write, or any other stream death never
+// carries it, so a refusal and a network failure stay distinguishable at the
+// caller through errors.Is and never merge into one shape.
+var ErrHelloRefusal = errors.New("burrow: tunnel hello refused by peer")
+
+// helloRefusalFromRead classifies a short server-reply read: the frozen
+// cleartext refusal reason received complete means the server refused this
+// hello and explained itself, and the returned error names that reason and
+// carries both ErrHandshake (every handshake death still is one) and
+// ErrHelloRefusal (this particular death was an explained refusal). Every
+// other short read — empty, partial, garbage — returns nil so the caller
+// keeps its ordinary failure path: the network-failure shape stays
+// refusal-free by construction.
+func helloRefusalFromRead(n int, buf []byte, err error) error {
+	if err == nil || n < len(tunnelRefusalVersionText) {
+		return nil
+	}
+	if !bytes.Equal(buf[:len(tunnelRefusalVersionText)], []byte(tunnelRefusalVersionText)) {
+		return nil
+	}
+	return fmt.Errorf("%w: peer refused the hello: %q: %w",
+		ErrHandshake, tunnelRefusalVersionText, ErrHelloRefusal)
+}
+
 // serverHandshakeVersionRefusal refuses a hello that does not begin with the
 // version byte this server's session kind speaks (0x04 for an authenticated
 // daemon session, 0x03 for a one-shot stdio session). The refusal error names
 // the observed byte and the required version, so an operator hitting it with a
-// peer from the wrong generation sees the exact remedy. Before returning it,
-// the server runs the failure dance (versioned reply out, status/final/ack
-// through) so a peer mid-hello terminates on its own ErrHandshake instead of
-// parking on the reply it is owed; the dance's transport error is secondary —
-// the session dies on the refusal either way — so the named refusal is what the
-// caller receives. A pre-v3 (v2) hello carries no version byte: the refused
+// peer from the wrong generation sees the exact remedy.
+//
+// A pre-v4 hello (observed byte below 0x04) at a v4 session is refused on the
+// wire, not only in the local error: the server first drains the rest of the
+// peer's hello, then writes the tunnel plane's frozen cleartext reason, then
+// closes the transport raw. The drain runs BEFORE the write and takes the
+// whole remaining hello (a version-carrying hello is 144 bytes and the server
+// already consumed the version byte): emptying the read queue is what lets
+// the close send a FIN instead of an RST, so the reason the peer has not read
+// yet survives to be read. No failure dance follows — the peer has its answer
+// in bytes it can read, and a versioned reply after the reason would only
+// muddy the stream the peer reads.
+//
+// Every other mismatch keeps the failure dance (versioned reply out,
+// status/final/ack through) so a peer mid-hello terminates on its own
+// ErrHandshake instead of parking on the reply it is owed: a v3 one-shot
+// server refusing a newer hello speaks v3, so cleartext claiming v4 would be
+// dishonest, and a non-burrow byte at any server gets the generic shape. The
+// dance's transport error is secondary — the session dies on the refusal
+// either way — so the named refusal is what the caller receives. A pre-v3 (v2)
+// hello carries no version byte: the refused
 // byte is the first byte of the peer's fixed-width name field, and a real v2
 // peer is mid-hello, blocked writing the rest, so the server drains the
 // remaining 79 hello bytes before the dance can rendezvous instead of
@@ -494,6 +557,19 @@ func (c *Conn) serverHandshakeFailure(key []byte, cause error, version byte) err
 func (c *Conn) serverHandshakeVersionRefusal(key []byte, version byte, want byte) error {
 	refusal := fmt.Errorf("%w: handshake version 0x%02x is not v%d: upgrade the peer to v%d",
 		ErrHandshake, version, want, want)
+	if want == handshakeVersionV4 && version < handshakeVersionV4 {
+		// Drain the whole remaining hello first (this hello carried its
+		// version byte, so the rest is the full name+nonce+mac, one byte
+		// more than the v2-shaped drain the dance path uses), then put the
+		// reason on the wire, then die raw. A failed write means the peer is
+		// already gone: the close and the named refusal still stand.
+		_, _ = io.CopyN(io.Discard, c.rw, int64(nameField+nonceSize+macSize))
+		if _, err := c.rw.Write([]byte(tunnelRefusalVersionText)); err == nil {
+			_ = c.rw.Flush()
+		}
+		_ = c.CloseTransport()
+		return refusal
+	}
 	_, _ = io.CopyN(io.Discard, c.rw, int64(nameField-1+nonceSize+macSize))
 	_ = c.serverHandshakeFailure(key, refusal, want)
 	return refusal

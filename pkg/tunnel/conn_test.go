@@ -4398,6 +4398,16 @@ func TestHandshakeVersionMatrix(t *testing.T) {
 				if !errors.Is(clientErr, ErrHandshake) {
 					t.Errorf("refused client = %v, want ErrHandshake", clientErr)
 				}
+				// The refusal reaches the peer in readable bytes only in
+				// the direction that owns the cleartext reason: a pre-v4
+				// hello at a v4 session is explained on the wire and
+				// classifies as ErrHelloRefusal; a newer hello at a v3
+				// one-shot server keeps the generic dance shape and never
+				// claims a refusal reason. The shapes never merge.
+				if got, want := errors.Is(clientErr, ErrHelloRefusal), !c.clientV4 && c.serverV4; got != want {
+					t.Errorf("client refusal classification = %v, want %v (clientV4=%v serverV4=%v)",
+						got, want, c.clientV4, c.serverV4)
+				}
 				return
 			}
 			if clientErr != nil || serverErr != nil {
