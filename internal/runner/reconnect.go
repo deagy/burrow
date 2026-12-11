@@ -94,6 +94,12 @@ const (
 // device dying under a live session, and local-failure for an established
 // session that broke here rather than being truncated by the peer (the pinned
 // line set). Exported as a table so a test can pin the whole set.
+//
+// The last two are the refusals the server NAMED rather than the ones this side
+// inferred: unsupported-version and refused-suite are written only when the
+// client read a refusal record and understood its reason, which is the whole
+// difference between a turn-away that costs a reconnect and one that costs
+// nothing (contract §8). A close this side could not read stays "rejected".
 var reconnectStates = []string{
 	"rekey-failed",
 	"liveness-timeout",
@@ -103,6 +109,25 @@ var reconnectStates = []string{
 	"local-failure",
 	"rejected",
 	"evicted",
+	"unsupported-version",
+	"refused-suite",
+}
+
+// refusalStates are the named-refusal states, and the pair is what the
+// zero-charge rule is keyed on: both are terminal, so neither ever reaches the
+// budget path. Kept separate from reconnectStates because the rest of that
+// vocabulary is reconnectable — a state named here must never be retried.
+var refusalStates = []string{"unsupported-version", "refused-suite"}
+
+// isRefusalState reports whether a classified end is a refusal this client read
+// and named — the ends that charge nothing and end the process.
+func isRefusalState(state string) bool {
+	for _, s := range refusalStates {
+		if s == state {
+			return true
+		}
+	}
+	return false
 }
 
 // reconnectFlag is one observation of the --reconnect flag: the value and
@@ -473,6 +498,19 @@ func reconnectEnd(o SessionOutcome) (state string, retry bool) {
 		}
 		return o.Reason, true
 	}
+	// Rows: a refusal the server NAMED by record (contract §8). The client read
+	// the record and its reason, so the server's answer is known and retrying
+	// cannot change it: terminal, and nothing charged. These rows come first
+	// because the same end could otherwise be read as an exchange that died
+	// mid-flight (StageAuth + EOF) — a bare close, which stays charged. A record
+	// that this build could not read keeps that reading instead of inheriting
+	// zero-charge by silence.
+	if errors.Is(o.Err, auth.ErrRefusalVersion) {
+		return "unsupported-version", false
+	}
+	if errors.Is(o.Err, auth.ErrRefusalSuite) {
+		return "refused-suite", false
+	}
 	// Row: pinned server identity mismatch ⇒ terminal, fail closed.
 	// Row: auth rejected by the server ⇒ burns an attempt, logs the refusal.
 	// Both ride the ErrServerIdentity sentinel (auth's proof errors are one
@@ -619,6 +657,14 @@ func (l *ReconnectLoop) AfterSession(o SessionOutcome) (retErr error, retry bool
 	// With the engine off — the default — nothing below runs: one session, its
 	// own error, no new line. This is the no-engine-by-default hinge.
 	if !reconnectable || !l.RP.Enabled() {
+		// A named refusal is terminal, so it never reaches the attempt line or
+		// the refused-attempt line below — and the reason the server wrote is
+		// still the operator's whole diagnosis for a client that will never be
+		// admitted. It rides the same state-line shape and the same engine gate:
+		// with the engine off this process writes no new line at all.
+		if l.RP.Enabled() && isRefusalState(state) && l.clientID != "" && l.Log != nil {
+			_, _ = fmt.Fprintf(l.Log, "client=%s state=%s err=%s\n", l.clientID, state, flatErr(o.Err))
+		}
 		// The signal row of the engine contract, applied where it was only
 		// documented before: with the engine on, a signal stops the process
 		// with exit 0 even when the cancellation interrupted a redial attempt

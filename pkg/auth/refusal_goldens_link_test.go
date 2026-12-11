@@ -124,11 +124,26 @@ func TestSuiteFIPSRefusalGoldenBoundToEmitter(t *testing.T) {
 	}
 	assertShortASCIIReason(t, "wire reason", suiteErr.WireReason())
 
+	// The audience here is a v4 peer, so the wire shape is the refusal RECORD
+	// (marker byte, one length byte, reason), not the bare cleartext a pre-v4
+	// peer gets. The golden pins the reason TEXT — unchanged by the framing — so
+	// the assertion reads the frame apart and compares the reason inside it.
 	written := wire.w.String()
-	if written != golden {
-		t.Errorf("wire bytes =\n%q\nwant golden cleartext\n%q", written, golden)
+	want := []byte{refusalRecordMarker, byte(len(golden))}
+	want = append(want, golden...)
+	if !bytes.Equal([]byte(written), want) {
+		t.Errorf("wire bytes =\n%q\nwant refusal record carrying golden reason\n%q", written, want)
 	}
-	assertShortASCIIReason(t, "wire reason bytes", written)
+	if len(written) != 2+len(golden) {
+		t.Errorf("wire bytes = %d, want 2 framing bytes + %d reason bytes", len(written), len(golden))
+	}
+	if written[0] != refusalRecordMarker {
+		t.Errorf("wire byte 0 = 0x%02x, want the record marker 0x%02x", written[0], refusalRecordMarker)
+	}
+	if int(written[1]) != len(golden) {
+		t.Errorf("wire length byte = %d, want %d (the reason's own length)", written[1], len(golden))
+	}
+	assertShortASCIIReason(t, "wire reason bytes", written[2:])
 
 	// Real-mode arm: under the unforced runtime the suite is still refused,
 	// but with the plain not-implemented text (no mode claim).

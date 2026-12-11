@@ -254,6 +254,17 @@ func clientEstablishV4(rw io.ReadWriter, cfg ClientConfig, modeByte byte, mode s
 	if _, err := io.ReadFull(rw, echo); err != nil {
 		return nil, fmt.Errorf("auth: read v4 suite flags echo: %w", err)
 	}
+	// A refusal record occupies this slot: the server that refused this client
+	// never sent a flight 2, and 0x00 is the record marker no valid suite-flags
+	// echo can carry (suite id 0x00 is unassigned). Reading it here is what
+	// makes the refusal CLASSIFIABLE rather than just an early stream end — the
+	// reason names itself, and the client's reconnect accounting turns on the
+	// difference between this and a bare close (contract §8).
+	if echo[0] == refusalRecordMarker {
+		if reason, ok := readRefusalRecord(rw); ok {
+			return nil, &PeerRefusal{Reason: reason, Class: classifyRefusalReason(reason)}
+		}
+	}
 	rest := make([]byte, kemPublicKeySize+challengeSize)
 	if _, err := io.ReadFull(rw, rest); err != nil {
 		return nil, fmt.Errorf("auth: read v4 server reply: %w", err)
@@ -419,12 +430,14 @@ func serverEstablishV4(rw io.ReadWriter, cfg ServerConfig, suiteFlags byte) (*Se
 	// The suite field, not the version byte, is what a suite refusal names.
 	// Validate it before reading the rest of the hello or doing any key work:
 	// a fips140-only build asked for suite 0x02 writes the contract §8
-	// cleartext reason on the stream first — the same emission shape the
-	// version refusal takes — then the caller closes (contract §1, §8).
+	// refusal record on the stream first, then the caller closes (contract §1,
+	// §8). The audience here is a v4 peer — it announced version byte 0x04 and
+	// this server read its hello's second byte — so the record is the framed
+	// one (marker, length, reason), not the bare cleartext a pre-v4 peer gets.
 	if err := validateV4SuiteFlags(suiteFlags); err != nil {
 		var suiteFIPS *ErrSuiteFIPS
 		if errors.As(err, &suiteFIPS) {
-			_, _ = rw.Write([]byte(suiteFIPS.WireReason()))
+			writeRefusalRecord(rw, suiteFIPS.WireReason())
 		}
 		return nil, err
 	}
