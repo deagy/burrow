@@ -263,6 +263,13 @@ func pumpStreamToTUN(ctx context.Context, st *Stream, tunRW io.ReadWriter) error
 		}
 		pkt, err := st.ReadPacket(buf)
 		if err != nil {
+			if ctx.Err() != nil {
+				// Cancellation ends both pumps cleanly, whatever the stream
+				// answers on the way out: the teardown close exists precisely
+				// so a pump parked in Read can return — mirrors the TUN pump's
+				// post-Read rule and this pump's post-Write rule.
+				return nil
+			}
 			if err == io.EOF {
 				return nil
 			}

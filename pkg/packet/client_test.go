@@ -113,6 +113,48 @@ func TestForwardClientOurDeviceCloseIsNotDeviceFailure(t *testing.T) {
 	}
 }
 
+// TestPumpStreamToTUNCancellationCleanEnd pins the stream pump's post-read
+// cancellation rule — the mirror of the TUN pump's post-read rule and this
+// pump's own post-write rule, which the pump lacked: cancellation exists to
+// release a pump parked in Read, so the closed-pipe answer that the teardown
+// close provokes is a clean end, not a protocol violation. The CI race run
+// caught the missing rule as a clean operator stop surfacing
+// `length prefix: io: read/write on closed pipe` from the pump.
+func TestPumpStreamToTUNCancellationCleanEnd(t *testing.T) {
+	tun := newFakeTUN()
+	r, w := net.Pipe()
+	defer func() { _ = w.Close() }()
+	st := NewStream(r)
+	peer := NewStream(w)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- pumpStreamToTUN(ctx, st, tun) }()
+
+	// One packet both ways proves the pump is parked in Read on an empty
+	// stream; only then does the teardown sequence run: cancel, then the
+	// stream close whose parked-read answer used to surface as a protocol
+	// violation from a clean stop.
+	if err := peer.WritePacket([]byte{0x45, 0x01}); err != nil {
+		t.Fatalf("peer write: %v", err)
+	}
+	select {
+	case <-tun.toOS:
+	case <-time.After(2 * time.Second):
+		t.Fatal("pumpStreamToTUN never forwarded the first packet")
+	}
+	cancel()
+	_ = r.Close()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("expected nil on cancel with a parked read, got %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("pumpStreamToTUN did not return after cancel and local close")
+	}
+}
+
 // TestForwardClientPeerEOFClean pins the clean half of the end contract: the
 // peer ending its half of the stream is a clean end, returning nil even though
 // the local device was healthy and still open when it was closed on the way out.
