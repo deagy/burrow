@@ -175,6 +175,42 @@ func TestVersionRefusalStormAggregatesIntoOneLine(t *testing.T) {
 // count, both timestamps and the drop counter.
 var aggregateLine = regexp.MustCompile(`peer source=(\S+) (\S+) refused x(\d+), first=(\S+), last=(\S+), refusals_dropped=(\d+)`)
 
+// TestRefusalFlushIntervalIsPerRunner is the machine check that lowering the
+// aggregate flush interval is per-runner state, not shared state. The CI race
+// report paired a drainer started by one runner reading the interval at its
+// start with a later test writing a package-level hook: goroutine start
+// synchronises the runner's write into the goroutine, never a later write from
+// another test back out, so two concurrently living drainers and one shared
+// word is a race report on the CI's schedule even when local schedules miss it.
+// The interval therefore travels on each runner, read at drainer start through
+// the goroutine-creation edge.
+func TestRefusalFlushIntervalIsPerRunner(t *testing.T) {
+	// A drainer living under its own runner, started first and left to run:
+	// it must read only its own runner's state.
+	live := &DaemonRunner{
+		Log:           NewLockedWriter(io.Discard),
+		refuseCh:      make(chan string, refusalLogQueue),
+		refusalEvents: make(chan refusalEvent, refusalLogQueue),
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go drainRefusalLogs(ctx, live)
+
+	// A second runner configured while the first drainer is live. Under the
+	// old package-level hook this was a write to the word the live drainer
+	// had just read, which is the report the CI printed.
+	own := &DaemonRunner{
+		Log:                  NewLockedWriter(io.Discard),
+		refuseCh:             make(chan string, refusalLogQueue),
+		refusalEvents:        make(chan refusalEvent, refusalLogQueue),
+		refusalFlushInterval: 1 * time.Second,
+	}
+	go drainRefusalLogs(ctx, own)
+	if own.refusalFlushInterval != 1*time.Second {
+		t.Fatalf("per-runner interval not honoured: %v", own.refusalFlushInterval)
+	}
+}
+
 // TestVersionRefusalAggregatesNameSourcesAndPrune drives several distinct
 // sources that share one refusal reason through the aggregate path and pins
 // the three laws the (source, subject) key owes:
@@ -189,17 +225,15 @@ var aggregateLine = regexp.MustCompile(`peer source=(\S+) (\S+) refused x(\d+), 
 //   - refusals_dropped still rides every line, reads zero here, and the
 //     per-source x-counts sum to what was offered.
 func TestVersionRefusalAggregatesNameSourcesAndPrune(t *testing.T) {
-	defer func(old time.Duration) { refusalAggregateFlushInterval = old }(refusalAggregateFlushInterval)
-	refusalAggregateFlushInterval = 1 * time.Second
-
 	var buf safeBuffer
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	r := &DaemonRunner{
-		Policy:        "aesgcm",
-		Log:           NewLockedWriter(&buf),
-		refuseCh:      make(chan string, refusalLogQueue),
-		refusalEvents: make(chan refusalEvent, refusalLogQueue),
+		Policy:               "aesgcm",
+		Log:                  NewLockedWriter(&buf),
+		refuseCh:             make(chan string, refusalLogQueue),
+		refusalEvents:        make(chan refusalEvent, refusalLogQueue),
+		refusalFlushInterval: 1 * time.Second,
 	}
 	go drainRefusalLogs(ctx, r)
 

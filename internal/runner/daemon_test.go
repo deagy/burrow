@@ -73,7 +73,12 @@ func TestStartDaemonServicesCancelsContextsOnStatusFailure(t *testing.T) {
 	// A log writer that is nil would panic inside the refusal path; the
 	// helper above is enough.
 
-	_, err := StartDaemonServices(context.Background(), r, nil, StatusMeta{})
+	// The daemon ctx must not outlive the test: StartDaemonServices spawns
+	// the refusal drainer on it, and a Background ctx would leak that
+	// goroutine into every later test of the package run.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	_, err := StartDaemonServices(ctx, r, nil, StatusMeta{})
 	if err == nil {
 		t.Fatal("StartDaemonServices succeeded on a non-socket path")
 	}

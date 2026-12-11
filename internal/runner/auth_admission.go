@@ -239,16 +239,18 @@ func (r *DaemonRunner) noteVersionedRefusal(remote, subject string) {
 	}
 }
 
-// refusalAggregateFlushInterval bounds how long a (source, subject) bucket
-// may accumulate before the drainer flushes its line and DELETES the bucket.
-// The aggregate map is keyed on every distinct (source, subject) pair an
-// unauthenticated peer can produce, so without this prune it grows for the
+// defaultRefusalAggregateFlushInterval bounds how long a (source, subject)
+// bucket may accumulate before the drainer flushes its line and DELETES the
+// bucket. The aggregate map is keyed on every distinct (source, subject) pair
+// an unauthenticated peer can produce, so without this prune it grows for the
 // whole process life — the same leak the per-source cap map forbids (its
 // buckets are deleted at zero, bounded by the LIVE population). The flush is
 // observable, never a silent reset: every bucket emits its line before it is
 // deleted, and the drop counter rides on every line exactly as at retirement.
-// Package-level so a test may lower it; production code never writes it.
-var refusalAggregateFlushInterval = 30 * time.Second
+// A runner may carry a shorter interval on DaemonRunner itself (zero means
+// this default) so a test never mutates shared state that a drainer from
+// another runner is concurrently reading.
+const defaultRefusalAggregateFlushInterval = 30 * time.Second
 
 // drainRefusalLogs is the single writer for queued refusal lines. It is a
 // daemon-services goroutine with the daemon's own lifetime: a blocked sink
@@ -262,7 +264,11 @@ var refusalAggregateFlushInterval = 30 * time.Second
 // in and around the queued lines it still owes.
 func drainRefusalLogs(ctx context.Context, r *DaemonRunner) {
 	buckets := make(map[string]*refusalAggregate)
-	flushTick := time.NewTicker(refusalAggregateFlushInterval)
+	interval := r.refusalFlushInterval
+	if interval <= 0 {
+		interval = defaultRefusalAggregateFlushInterval
+	}
+	flushTick := time.NewTicker(interval)
 	defer flushTick.Stop()
 	for {
 		select {

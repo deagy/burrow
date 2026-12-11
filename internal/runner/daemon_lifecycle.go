@@ -159,6 +159,12 @@ type DaemonRunner struct {
 	// retrying stale peer costs one line, not one line per retry. nil on a
 	// hand-built runner, which then logs inline as before.
 	refusalEvents chan refusalEvent
+	// refusalFlushInterval overrides defaultRefusalAggregateFlushInterval
+	// for this runner (zero selects the default). It is read once, at drainer
+	// start, through the goroutine-creation edge — a test lowers it on its own
+	// runner instead of writing shared state another runner's drainer may be
+	// reading, which is what a package-level hook raced under -race.
+	refusalFlushInterval time.Duration
 	// refusals counts every connection this daemon turned away: the
 	// pre-auth budget refusals and the hello-deadline refusals. The counts
 	// are surfaced in the status document (refusals / refusals_dropped),
