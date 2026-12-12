@@ -1150,3 +1150,82 @@ func TestServerEstablishTruncatedFlight3IntakePriced(t *testing.T) {
 		t.Errorf("%d bytes unread, want the arrival fully consumed", wire.r.Len())
 	}
 }
+
+// TestV4SuiteMethodLabels pins the method label to the observed suite: 0x01
+// keeps the historical "mlkem-1024" name byte-for-byte, and 0x02 names both
+// shared inputs that joined its session seed (contract §1, §5).
+func TestV4SuiteMethodLabels(t *testing.T) {
+	katSkipIfMLDSAUnavailable(t)
+	skipWithoutX25519(t)
+
+	plain, plainServer, _, _, clientErr, serverErr := roundTripV4(t, v4FixtureClientIDStr, v4TestSeed(0x11), v4TestSeed(0x99), nil)
+	if clientErr != nil || serverErr != nil {
+		t.Fatalf("0x01 exchange: client %v, server %v", clientErr, serverErr)
+	}
+	if plain.Method != "mlkem-1024" || plainServer.Method != "mlkem-1024" {
+		t.Errorf("0x01 methods = %q/%q, want %q/%q", plain.Method, plainServer.Method, "mlkem-1024", "mlkem-1024")
+	}
+
+	hybrid, hybridServer, _, _, clientErr, serverErr := suiteExchangeV4(t, suiteIDHybrid, []byte{suiteIDHybrid}, "")
+	if clientErr != nil || serverErr != nil {
+		t.Fatalf("0x02 exchange: client %v, server %v", clientErr, serverErr)
+	}
+	if hybrid.Method != "mlkem-1024+x25519" || hybridServer.Method != "mlkem-1024+x25519" {
+		t.Errorf("0x02 methods = %q/%q, want %q/%q", hybrid.Method, hybridServer.Method, "mlkem-1024+x25519", "mlkem-1024+x25519")
+	}
+}
+
+// TestV4X25519EphemeralNamesOwnPublicValue pins the evidence field's shape:
+// each peer's X25519Ephemeral is the SHA-384 hex fingerprint of the public
+// value THAT peer contributed to the signed transcript (contract §4) — read
+// back from the recorded wire bytes, not recomputed in-process — so the two
+// peers report different values and neither reports a digest of both. The
+// field is empty on 0x01, whose exchange carries no X25519 member.
+//
+// Wire offsets (contract §3): the server's flight 2 is
+// echo(1) ‖ KemPublicKey ‖ XServerPublicKey ‖ Challenge ‖ bundle, and the
+// client's flight 3 is KemCiphertext ‖ XClientPublicKey ‖ ClientSig, so the
+// X25519 public values sit at offset 1+kemPublicKeySize in what the server
+// wrote first and at offset v4HelloLen()+kemCiphertextSize in what the client
+// wrote after its hello.
+func TestV4X25519EphemeralNamesOwnPublicValue(t *testing.T) {
+	katSkipIfMLDSAUnavailable(t)
+	skipWithoutX25519(t)
+
+	client, server, cRec, sRec, clientErr, serverErr := suiteExchangeV4(t, suiteIDHybrid, []byte{suiteIDHybrid}, "")
+	if clientErr != nil || serverErr != nil {
+		t.Fatalf("0x02 exchange: client %v, server %v", clientErr, serverErr)
+	}
+
+	sent := sRec.out.Bytes()
+	if len(sent) < 1+kemPublicKeySize+x25519KeySize {
+		t.Fatalf("server flight 2 is %d bytes, want at least %d", len(sent), 1+kemPublicKeySize+x25519KeySize)
+	}
+	wantServerFP := fingerprint(sent[1+kemPublicKeySize : 1+kemPublicKeySize+x25519KeySize])
+
+	hello := cRec.out.Bytes()
+	if len(hello) < v4HelloLen()+kemCiphertextSize+x25519KeySize {
+		t.Fatalf("client hello+flight 3 is %d bytes, want at least %d", len(hello), v4HelloLen()+kemCiphertextSize+x25519KeySize)
+	}
+	wantClientFP := fingerprint(hello[v4HelloLen()+kemCiphertextSize : v4HelloLen()+kemCiphertextSize+x25519KeySize])
+
+	if client.X25519Ephemeral != wantClientFP {
+		t.Errorf("client X25519Ephemeral = %q, want %q (fingerprint of the client's own wire value)", client.X25519Ephemeral, wantClientFP)
+	}
+	if server.X25519Ephemeral != wantServerFP {
+		t.Errorf("server X25519Ephemeral = %q, want %q (fingerprint of the server's own wire value)", server.X25519Ephemeral, wantServerFP)
+	}
+	if client.X25519Ephemeral == server.X25519Ephemeral {
+		t.Errorf("both peers report the same ephemeral fingerprint %q; each must name its OWN contributed value", client.X25519Ephemeral)
+	}
+
+	// 0x01 carries no X25519 member: the field is absent-empty, never a
+	// fingerprint of nothing.
+	plain, plainServer, _, _, clientErr, serverErr := roundTripV4(t, v4FixtureClientIDStr, v4TestSeed(0x11), v4TestSeed(0x99), nil)
+	if clientErr != nil || serverErr != nil {
+		t.Fatalf("0x01 exchange: client %v, server %v", clientErr, serverErr)
+	}
+	if plain.X25519Ephemeral != "" || plainServer.X25519Ephemeral != "" {
+		t.Errorf("0x01 X25519Ephemeral = %q/%q, want empty on both sides", plain.X25519Ephemeral, plainServer.X25519Ephemeral)
+	}
+}

@@ -72,7 +72,10 @@ type StatusKeyRing struct {
 // sig_alg, the three individually named fingerprints, pinned, handshake_bytes)
 // are always emitted: an empty string or zero reports "not observed for this
 // session" (a legacy v1 row), never a missing key, so a consumer can bind to
-// their presence.
+// their presence. x25519_ephemeral is the one exception, appended after
+// handshake_bytes: it names the daemon's local X25519 contribution and is
+// observed only under suite 0x02, so the key is absent — not empty — on every
+// other row, and absence is the report for "no X25519 member ran".
 type StatusSession struct {
 	ID         string `json:"id"`
 	Client     string `json:"client"`
@@ -111,6 +114,13 @@ type StatusSession struct {
 	// HandshakeBytes is the total number of bytes the authenticated handshake
 	// moved in both directions on this session's transport.
 	HandshakeBytes int `json:"handshake_bytes"`
+	// X25519Ephemeral is the SHA-384 hex fingerprint of the daemon's own
+	// ephemeral X25519 public value for this session — the value it
+	// contributed to the signed transcript under suite 0x02 (contract §4).
+	// It is evidence, not secret material. Emitted only for an observed 0x02
+	// session: on 0x01 rows the key is absent, not empty, so the 0x01 row
+	// field set is unchanged.
+	X25519Ephemeral string `json:"x25519_ephemeral,omitempty"`
 }
 
 // StatusSnapshot is the schema document. The field order here is the
@@ -271,6 +281,11 @@ func (r *DaemonRunner) BuildStatusSnapshot(meta StatusMeta) StatusSnapshot {
 			ClientIdentityFingerprint: sess.ClientIdentityFingerprint,
 			Pinned:                    sess.Pinned,
 			HandshakeBytes:            sess.HandshakeBytes,
+			// The hybrid-only evidence field: the daemon's LOCAL X25519
+			// contribution for an observed 0x02 session, same convention as
+			// KemFingerprint (this daemon's ephemeral value). Empty for 0x01
+			// and legacy rows, where omitempty keeps the key absent.
+			X25519Ephemeral: sess.X25519Ephemeral,
 		}
 		if e.Epoch != nil {
 			row.Rekeys = e.Epoch()

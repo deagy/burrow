@@ -554,12 +554,13 @@ func clientEstablishV4(rw io.ReadWriter, cfg ClientConfig, modeByte byte, mode s
 	return &Session{
 		ClientID:                  cfg.ClientID,
 		Seed:                      seed,
-		Method:                    methodMLKEM1024,
+		Method:                    methodLabel(reply.SuiteFlagsEcho),
 		ServerKeyFingerprint:      fingerprint(reply.KemPublicKey),
 		Mode:                      mode,
 		ServerIdentityFingerprint: IdentityFingerprint(identityBundle),
 		ServerIdentityVerified:    fullPin || elementPin || fingerprintPin,
 		ClientIdentityFingerprint: IdentityFingerprint(identity.bundle),
+		X25519Ephemeral:           ephemeralLabel(xPubCli),
 		Suite:                     suiteLabel(reply.SuiteFlagsEcho),
 		SigAlg:                    ringV2Suite,
 		// The client knows its own pin possession exactly: any pin kind counts.
@@ -573,6 +574,28 @@ func clientEstablishV4(rw io.ReadWriter, cfg ClientConfig, modeByte byte, mode s
 // flags above it are not part of the identifier.
 func suiteLabel(suiteFlags byte) string {
 	return fmt.Sprintf("0x%02x", suiteFlags&suiteIDMask)
+}
+
+// methodLabel names the key-establishment method the negotiated suite ran:
+// suite 0x01 is the ML-KEM-1024 exchange alone; suite 0x02 is ML-KEM-1024
+// with the X25519 hedge, whose shared secret also joined the session seed,
+// so the label names both inputs (contract §1, §5).
+func methodLabel(suiteFlags byte) string {
+	if suiteFlags&suiteIDMask == suiteIDHybrid {
+		return methodMLKEM1024X25519
+	}
+	return methodMLKEM1024
+}
+
+// ephemeralLabel fingerprints the local X25519 public value this peer
+// contributed to the signed transcript (contract §4). Suite 0x01 carries no
+// X25519 member, so its local value is nil and the label is empty — absence,
+// never a fingerprint of nothing.
+func ephemeralLabel(localPublic []byte) string {
+	if len(localPublic) == 0 {
+		return ""
+	}
+	return fingerprint(localPublic)
 }
 
 // pinSetMatches reports whether the presented bundle equals ANY pinned bundle
@@ -832,7 +855,7 @@ func serverEstablishV4(rw io.ReadWriter, cfg ServerConfig, suiteFlags byte) (*Se
 	return &Session{
 		ClientID:             string(hello.ClientID),
 		Seed:                 seed,
-		Method:               methodMLKEM1024,
+		Method:               methodLabel(hello.SuiteFlags),
 		ServerKeyFingerprint: fingerprint(kemPublicKey),
 		Mode:                 hello.Mode,
 		Version:              4,
@@ -845,6 +868,7 @@ func serverEstablishV4(rw io.ReadWriter, cfg ServerConfig, suiteFlags byte) (*Se
 		// label naming WHO connected, distinct from the server identity
 		// fingerprint above (WHICH server the client bonded to).
 		ClientIdentityFingerprint: IdentityFingerprint(clientBundle),
+		X25519Ephemeral:           ephemeralLabel(xPubSrv),
 		Suite:                     suiteLabel(hello.SuiteFlags),
 		SigAlg:                    ringV2Suite,
 		// Server-side disclosure is what the daemon can actually observe: the

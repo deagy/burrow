@@ -142,6 +142,7 @@ func TestActiveSessionStartupLineReportsPinned(t *testing.T) {
 
 	sess := &auth.Session{
 		ClientID:                  "alice",
+		Method:                    "mlkem-1024",
 		ServerKeyFingerprint:      namingKemFP,
 		ServerIdentityFingerprint: namingServerFP,
 		ClientIdentityFingerprint: namingClientFP,
@@ -157,7 +158,7 @@ func TestActiveSessionStartupLineReportsPinned(t *testing.T) {
 
 	var log2 bytes.Buffer
 	r2 := &DaemonRunner{Log: NewLockedWriter(&log2), Registry: daemon.NewRegistry(0), Conns: make(map[string]io.Closer), Policy: "aesgcm"}
-	sess2 := &auth.Session{ClientID: "bob", ServerKeyFingerprint: namingKemFP, Pinned: false}
+	sess2 := &auth.Session{ClientID: "bob", Method: "mlkem-1024", ServerKeyFingerprint: namingKemFP, Pinned: false}
 	r2.publishActiveSession("s2", "1.2.3.4:6", sess2, nil, nil)
 	want2 := "session=s2 client=bob remote=1.2.3.4:6 policy=aesgcm auth=mlkem-1024 fingerprint=" +
 		namingKemFP + " state=active pinned=false\n"

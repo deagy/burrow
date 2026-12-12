@@ -43,8 +43,9 @@ type Session struct {
 	// ClientID is the authenticated client identity. It is empty for legacy v1
 	// sessions, which authenticate only by knowing the seed.
 	ClientID string
-	// AuthMethod names how the session was authenticated. It is empty for v1 and
-	// "mlkem-1024" for v2 sessions.
+	// AuthMethod names how the session was authenticated. It is empty for v1,
+	// "mlkem-1024" for suite 0x01 sessions, and "mlkem-1024+x25519" for suite
+	// 0x02 sessions, whose exchange joined both shared inputs in the seed.
 	AuthMethod string
 	StartedAt  time.Time
 	State      State
@@ -76,6 +77,11 @@ type Session struct {
 	// authentication exchange, observed on this end. Zero for legacy v1
 	// sessions.
 	HandshakeBytes int
+	// X25519Ephemeral is the SHA-384 hex fingerprint of the daemon's own
+	// ephemeral X25519 public value for this session — the local half of the
+	// suite 0x02 hedge (contract §4). Empty for suite 0x01, whose exchange
+	// carries no X25519 member, and for legacy v1 sessions.
+	X25519Ephemeral string
 }
 
 // Registry tracks the live sessions of a daemon. The zero value is not

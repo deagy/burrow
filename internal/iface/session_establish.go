@@ -230,11 +230,14 @@ func EstablishClientSession(spec EstablishSpec, out *runner.SessionOutcome) (c *
 		if ra := c.RemoteAddr(); ra != nil {
 			selected = ra.String()
 		}
-		_, _ = fmt.Fprintf(spec.Stderr, "dialing pool %s [tcp] selected %s policy=%s auth=mlkem-1024 client=%s\n",
-			strings.Join(spec.Pool, ","), selected, spec.Policy, spec.ClientID)
+		// The auth label is the session's own Method, which survives Zeroize
+		// like the suite label above: "mlkem-1024" for 0x01 (the byte-exact
+		// historical line), "mlkem-1024+x25519" for the hybrid suite.
+		_, _ = fmt.Fprintf(spec.Stderr, "dialing pool %s [tcp] selected %s policy=%s auth=%s client=%s\n",
+			strings.Join(spec.Pool, ","), selected, spec.Policy, sess.Method, spec.ClientID)
 	} else {
-		_, _ = fmt.Fprintf(spec.Stderr, "dialing %s [%s] policy=%s auth=mlkem-1024 client=%s\n",
-			spec.Addr, spec.Net, spec.Policy, spec.ClientID)
+		_, _ = fmt.Fprintf(spec.Stderr, "dialing %s [%s] policy=%s auth=%s client=%s\n",
+			spec.Addr, spec.Net, spec.Policy, sess.Method, spec.ClientID)
 	}
 	if herr := c.Handshake(); herr != nil {
 		// A signal racing a handshake failure is a clean local close: the

@@ -637,6 +637,21 @@ func (r *DaemonRunner) newSessionConn(nc net.Conn, sess *auth.Session, id, remot
 	return c, nil
 }
 
+// sessionSeedInput names the seed inputs the admission consumed for the
+// observed suite: suite 0x01 consumed the ML-KEM secret alone; suite 0x02
+// consumed the ML-KEM secret AND the X25519 shared secret, assembled into the
+// session-seed derivation exactly as the wire contract's §5 prescribes (a
+// concept citation, no byte figures). The record-layer claim is appended by
+// the profile renderer from the policy in force.
+func sessionSeedInput(suite string) string {
+	if suite == "0x02" {
+		return "ML-KEM-1024 handshake secret plus X25519 shared secret, HKDF-SHA-384 session-seed derivation, " +
+			"HMAC-SHA256 tunnel-key expansion"
+	}
+	return "ML-KEM-1024 handshake secret, HKDF-SHA-384 session-seed derivation, " +
+		"HMAC-SHA256 tunnel-key expansion"
+}
+
 // admitAndRecordSession is the authoritative admission decision and its
 // provenance record: the registry slot the reservation was holding, the
 // hand-over that frees the pre-auth handshake slot, and the session evidence
@@ -650,7 +665,7 @@ func (r *DaemonRunner) admitAndRecordSession(id, remote string, sess *auth.Sessi
 		RemoteAddr: remote,
 		Policy:     r.Policy,
 		ClientID:   sess.ClientID,
-		AuthMethod: "mlkem-1024",
+		AuthMethod: sess.Method,
 		StartedAt:  time.Now(),
 		State:      daemon.StateActive,
 		// Session truth for the status document: every field the exchange
@@ -661,6 +676,7 @@ func (r *DaemonRunner) admitAndRecordSession(id, remote string, sess *auth.Sessi
 		KemFingerprint:            sess.ServerKeyFingerprint,
 		ServerIdentityFingerprint: sess.ServerIdentityFingerprint,
 		ClientIdentityFingerprint: sess.ClientIdentityFingerprint,
+		X25519Ephemeral:           sess.X25519Ephemeral,
 		Suite:                     sess.Suite,
 		SigAlg:                    sess.SigAlg,
 		Pinned:                    sess.Pinned,
@@ -683,8 +699,8 @@ func (r *DaemonRunner) admitAndRecordSession(id, remote string, sess *auth.Sessi
 		// same end is a truncated stream, which the trigger table retries.
 		err = errors.Join(err, c.CloseTransport()) // a failed close is logged, not dropped
 		r.untrack(id)
-		r.Logf("session=%s client=%s remote=%s policy=%s auth=mlkem-1024 fingerprint=%s state=rejected err=%v\n",
-			id, sess.ClientID, remote, r.Policy, sess.ServerKeyFingerprint, err)
+		r.Logf("session=%s client=%s remote=%s policy=%s auth=%s fingerprint=%s state=rejected err=%v\n",
+			id, sess.ClientID, remote, r.Policy, sess.Method, sess.ServerKeyFingerprint, err)
 		return err
 	}
 	// Admitted: the registry now bounds this session (maxClients), so it no
@@ -699,7 +715,7 @@ func (r *DaemonRunner) admitAndRecordSession(id, remote string, sess *auth.Sessi
 	// never the derived seed.
 	if err := r.appendSessionEvidence(seedlayer.Record{
 		Source:         "session",
-		Method:         "mlkem-1024",
+		Method:         sess.Method,
 		SessionID:      id,
 		ClientID:       sess.ClientID,
 		KeyFingerprint: sess.ServerKeyFingerprint,
@@ -716,8 +732,11 @@ func (r *DaemonRunner) admitAndRecordSession(id, remote string, sess *auth.Sessi
 			PeerIdentityPresented: true,
 			PeerIdentityVerified:  true,
 			PeerPinAsserted:       sess.Pinned,
-			SeedInput: "ML-KEM-1024 handshake secret, HKDF-SHA-384 session-seed derivation, " +
-				"HMAC-SHA256 tunnel-key expansion",
+			// The X25519 contribution evidence: empty for suite 0x01, whose
+			// exchange carries no X25519 member, and the profile omits it
+			// there.
+			X25519Ephemeral:  sess.X25519Ephemeral,
+			SeedInput:        sessionSeedInput(sess.Suite),
 			FIPSModeEnforced: fips140.Enforced(),
 		}),
 		Timestamp: time.Now().UTC(),
@@ -736,8 +755,8 @@ func (r *DaemonRunner) admitAndRecordSession(id, remote string, sess *auth.Sessi
 		// server-instructed clean end it would exit 0 on.
 		err = errors.Join(err, c.CloseTransport())
 		r.untrack(id)
-		r.Logf("session=%s client=%s policy=%s auth=mlkem-1024 fingerprint=%s state=stopped err=%v\n",
-			id, sess.ClientID, r.Policy, sess.ServerKeyFingerprint, err)
+		r.Logf("session=%s client=%s policy=%s auth=%s fingerprint=%s state=stopped err=%v\n",
+			id, sess.ClientID, r.Policy, sess.Method, sess.ServerKeyFingerprint, err)
 		return err
 	}
 	return nil
@@ -788,8 +807,8 @@ func (r *DaemonRunner) activatePacketSession(ss *packet.ServerSession, stream *p
 		// rather than an authenticated EOF it would exit 0 on.
 		aerr = errors.Join(aerr, c.CloseTransport()) // a failed close is logged, not dropped
 		r.untrack(id)
-		r.Logf("session=%s client=%s policy=%s auth=mlkem-1024 fingerprint=%s state=stopped err=%v\n",
-			id, sess.ClientID, r.Policy, sess.ServerKeyFingerprint, aerr)
+		r.Logf("session=%s client=%s policy=%s auth=%s fingerprint=%s state=stopped err=%v\n",
+			id, sess.ClientID, r.Policy, sess.Method, sess.ServerKeyFingerprint, aerr)
 		return aerr
 	}
 	return nil
@@ -826,8 +845,8 @@ func (r *DaemonRunner) publishActiveSession(id, remote string, sess *auth.Sessio
 		// of both a rekeys=0 row and a non-zero close line.
 		r.TrackSession(id, "stdio", nil, func() int { return int(c.KeyEpoch()) })
 	}
-	r.Logf("session=%s client=%s remote=%s policy=%s auth=mlkem-1024 fingerprint=%s state=active pinned=%t\n",
-		id, sess.ClientID, remote, r.Policy, sess.ServerKeyFingerprint, sess.Pinned)
+	r.Logf("session=%s client=%s remote=%s policy=%s auth=%s fingerprint=%s state=active pinned=%t\n",
+		id, sess.ClientID, remote, r.Policy, sess.Method, sess.ServerKeyFingerprint, sess.Pinned)
 }
 
 // servePacketSession is the packet plane's serve handoff: it blocks until the
@@ -939,11 +958,11 @@ func (r *DaemonRunner) serveStdioSession(c *tunnel.Conn, binder []byte, sctx con
 	r.untrack(id)
 	r.Registry.Remove(id)
 	if err != nil {
-		r.Logf("session=%s client=%s policy=%s auth=mlkem-1024 fingerprint=%s state=%s rekeys=%d err=%v duration=%ds%s%s\n",
-			id, sess.ClientID, r.Policy, sess.ServerKeyFingerprint, state, c.KeyEpoch(), err, int64(time.Since(started).Seconds()), truncatedField(err), evictField(evict))
+		r.Logf("session=%s client=%s policy=%s auth=%s fingerprint=%s state=%s rekeys=%d err=%v duration=%ds%s%s\n",
+			id, sess.ClientID, r.Policy, sess.Method, sess.ServerKeyFingerprint, state, c.KeyEpoch(), err, int64(time.Since(started).Seconds()), truncatedField(err), evictField(evict))
 	} else {
-		r.Logf("session=%s client=%s policy=%s auth=mlkem-1024 fingerprint=%s state=%s rekeys=%d duration=%ds%s\n",
-			id, sess.ClientID, r.Policy, sess.ServerKeyFingerprint, state, c.KeyEpoch(), int64(time.Since(started).Seconds()), evictField(evict))
+		r.Logf("session=%s client=%s policy=%s auth=%s fingerprint=%s state=%s rekeys=%d duration=%ds%s\n",
+			id, sess.ClientID, r.Policy, sess.Method, sess.ServerKeyFingerprint, state, c.KeyEpoch(), int64(time.Since(started).Seconds()), evictField(evict))
 	}
 	// The pinned close line is the one per-session contract on both planes;
 	// the handler has already reported the end, so the serve loop must not

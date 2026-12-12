@@ -56,6 +56,7 @@ func TestComplianceProfileGoldens(t *testing.T) {
 		obs  ComplianceObservation
 	}{
 		{"compliance-session-pinned.txt", sessionObservation("aesgcm", true)},
+		{"compliance-session-unpinned.txt", sessionObservation("aesgcm", false)},
 		{"compliance-session-plain.txt", sessionObservation("plain", false)},
 		{"compliance-session-otp.txt", sessionObservation("otp", false)},
 		{

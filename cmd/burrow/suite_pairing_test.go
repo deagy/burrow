@@ -148,6 +148,14 @@ func TestSuitePairingMLKEMClientMeetsDefaultDaemon(t *testing.T) {
 		return row.Suite == "0x01" && row.State == "active"
 	})
 
+	// The suite 0x01 session carries no X25519 evidence anywhere in the
+	// document: its exchange had no X25519 member at all, and absence — not
+	// an empty value — is the report. A parsed struct cannot distinguish an
+	// absent key from an empty one, so the check reads the raw document.
+	if raw := string(dialStatusDocument(t, sock)); strings.Contains(raw, `"x25519_ephemeral"`) {
+		t.Errorf("the 0x01 status document carries an x25519_ephemeral key, want it absent:\n%s", raw)
+	}
+
 	cancel()
 	waitForPairingExit(t, "pairing dial", dialDone)
 	waitForPairingExit(t, "pairing daemon", daemonDone)
@@ -183,8 +191,36 @@ func TestSuitePairingHybridClientMeetsAdmittingDaemon(t *testing.T) {
 		return strings.Contains(cstderr.String(), "server identity=verified")
 	})
 	waitForAliceRow(t, sock, 5*time.Second, func(row runner.StatusSession) bool {
-		return row.Suite == "0x02" && row.State == "active"
+		return row.Suite == "0x02" && row.State == "active" &&
+			row.Auth == "mlkem-1024+x25519" && row.X25519Ephemeral != ""
 	})
+
+	// The row's x25519_ephemeral carries the daemon's LOCAL contributed value
+	// — the same convention kem_fingerprint follows by carrying this end's
+	// ephemeral KEM public value. It must be its own evidence: present in the
+	// raw document, and distinct from every other named fingerprint on the
+	// row.
+	raw := string(dialStatusDocument(t, sock))
+	if !strings.Contains(raw, `"x25519_ephemeral"`) {
+		t.Errorf("the 0x02 status document omits the x25519_ephemeral key:\n%s", raw)
+	}
+	snap := parseStatusDocument(t, []byte(raw))
+	var row runner.StatusSession
+	found := false
+	for _, s := range snap.Sessions {
+		if s.Client == "alice" && s.State == "active" {
+			row = s
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("no active alice row in the final document:\n%s", raw)
+	}
+	for _, other := range []string{row.KemFingerprint, row.ServerIdentityFingerprint, row.ClientIdentityFingerprint} {
+		if row.X25519Ephemeral == other {
+			t.Errorf("x25519_ephemeral borrows another field's fingerprint (%s):\n%+v", other, row)
+		}
+	}
 
 	cancel()
 	waitForPairingExit(t, "pairing dial", dialDone)

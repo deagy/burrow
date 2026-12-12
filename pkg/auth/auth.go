@@ -85,6 +85,10 @@ const (
 
 	// Method names the auth and seed exchange used by a session.
 	methodMLKEM1024 = "mlkem-1024"
+	// methodMLKEM1024X25519 is the method label for suite 0x02 sessions,
+	// where the X25519 shared secret joined the ML-KEM secret in the
+	// session-seed derivation (contract §5): the name reports both inputs.
+	methodMLKEM1024X25519 = "mlkem-1024+x25519"
 )
 
 var (
@@ -146,7 +150,7 @@ func proofErrorfWith(sentinels []error, format string, args ...any) error {
 type Session struct {
 	ClientID             string
 	Seed                 []byte // 32 bytes
-	Method               string // "mlkem-1024"
+	Method               string // "mlkem-1024" (suite 0x01) or "mlkem-1024+x25519" (suite 0x02)
 	ServerKeyFingerprint string // SHA-384 hex of the ephemeral server public key
 	Mode                 string // "stdio" or "packet"
 	// ServerIdentityFingerprint is the SHA-384 hex of the presented server
@@ -163,6 +167,14 @@ type Session struct {
 	// fingerprint (ServerKeyFingerprint) labels the PER-SYSTEM key. The three
 	// are never the same value and every consumer must name the one it shows.
 	ClientIdentityFingerprint string
+	// X25519Ephemeral is the SHA-384 hex fingerprint of THIS peer's local
+	// X25519 public value — the value it contributed to the signed transcript
+	// (contract §4). It is evidence, not secret material: a public value's
+	// fingerprint, kept so the session record can prove which hybrid member
+	// this peer brought. Empty for suite 0x01, whose exchange carries no
+	// X25519 member at all; the JSON tag omits the key there so the 0x01
+	// session JSON field set is unchanged.
+	X25519Ephemeral string `json:"X25519Ephemeral,omitempty"`
 	// Suite is the cipher-suite identifier the exchange completed under,
 	// rendered "0xNN" from the suite byte both peers carried ("0x01" =
 	// ML-KEM-1024 with the hybrid signature pair).

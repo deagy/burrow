@@ -2,12 +2,14 @@ package runner
 
 import (
 	"context"
+	"crypto/fips140"
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"os"
+	"runtime"
 	"strings"
 	"syscall"
 	"time"
@@ -202,6 +204,12 @@ type ComplianceObservation struct {
 	PeerPinAsserted bool
 	// SeedInput describes the actual seed inputs the run consumed.
 	SeedInput string
+	// X25519Ephemeral is the SHA-384 hex fingerprint of THIS peer's local
+	// X25519 public value for an observed suite 0x02 session (the value it
+	// contributed to the signed transcript). Empty for suite 0x01, whose
+	// exchange carries no X25519 member; the profile names the evidence only
+	// when it is present.
+	X25519Ephemeral string
 	// FIPSModeEnforced reports whether the process runs with FIPS 140-3 MODE
 	// enforced — the crypto/fips140.Enforced boolean at record time
 	// (GODEBUG=fips140=only), never a Go version string. It says nothing
@@ -225,7 +233,12 @@ type ComplianceObservation struct {
 // signature pair the negotiated suite fixes. The observed clause then reports
 // the operation, the negotiated suite, the cipher policy, what became of the
 // peer's identity, the seed inputs consumed with the record-layer derivation
-// rewritten to follow the policy in force, and the module mode. Negative
+// rewritten to follow the policy in force, and the module mode. For a run
+// observed under suite 0x02 the clauses additionally restrict the hybrid claim
+// to that observed session, name X25519 as a guard against a classical break
+// of ML-KEM, cite the local x25519_ephemeral fingerprint when one was
+// observed, and report the Go toolchain and crypto/fips140 module iteration at
+// record time — never a hard-coded version. Negative
 // observations (plain, a standalone seed-source run, a build without an
 // enforced FIPS mode) change the profile text rather than being papered
 // over.
@@ -234,8 +247,11 @@ func ComplianceProfile(obs ComplianceObservation) string {
 	observed = append(observed, "operation "+obs.Operation)
 	if obs.Suite != "" {
 		kem := obs.Suite
-		if obs.Suite == "0x01" {
+		switch obs.Suite {
+		case "0x01":
 			kem = obs.Suite + " (ML-KEM-1024)"
+		case "0x02":
+			kem = obs.Suite + " (ML-KEM-1024 + X25519)"
 		}
 		observed = append(observed, "negotiated suite "+kem)
 	} else {
@@ -253,6 +269,23 @@ func ComplianceProfile(obs ComplianceObservation) string {
 		observed = append(observed, "seed input "+rendered)
 	} else {
 		observed = append(observed, "seed input none")
+	}
+	if obs.Suite == "0x02" {
+		// The hybrid claim covers this observed session only — it is never
+		// generalized from the negotiated suite byte alone (PRD success
+		// metric: hybrid claims are restricted to observed 0x02 sessions) —
+		// and X25519 is named for what it is: a hedge against a classical
+		// break of ML-KEM, never a quantum backstop.
+		observed = append(observed,
+			"X25519 guards against a classical break of ML-KEM; the hybrid claim covers this observed session only")
+		if obs.X25519Ephemeral != "" {
+			observed = append(observed, "local x25519_ephemeral "+obs.X25519Ephemeral)
+		}
+		// The toolchain facts are reported at record time — the Go toolchain
+		// version and the crypto/fips140 module iteration — never a hard-coded
+		// version, so the profile stays true on any build.
+		observed = append(observed,
+			"Go toolchain "+runtime.Version()+" with crypto/fips140 module iteration "+fips140.Version())
 	}
 	if obs.FIPSModeEnforced {
 		observed = append(observed, "FIPS 140-3 mode enforced")
