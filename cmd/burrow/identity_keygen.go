@@ -22,6 +22,10 @@ type identityKeygenOptions struct {
 	publicKeyFile string
 	force         bool
 
+	// rotateFlags carries --rotate/--validity: the sanctioned in-place
+	// regeneration path and the window the operator records for the new key.
+	rotateFlags
+
 	// Retirement is a different action on the same identity surface, so it rides
 	// this command's flags instead of opening a parallel command with a second
 	// copy of the id and ring rules. When set it replaces generation: no seed is
@@ -58,9 +62,24 @@ remaining key. Retirement never uses the terminal revocation close, because the
 identity it leaves behind is still allowed to come back. The id must keep at
 least one key, and --fingerprint is the whole 2,624-byte bundle in hex.
 
+--rotate regenerates the identity in place: the new seed and public bundle
+are published to the same destinations and each previous file is kept as
+<path>.bak first. The backup is taken before anything is written, so a
+rotation that cannot back up destroys nothing. --rotate replaces --force (the
+two together are refused); a plain run without --rotate still refuses an
+existing destination. This is the step the rotation runbook runs — no end
+restarts.
+
+--validity records the window the new key is meant to live in (a Go
+duration; 8760h is one year). Generation is offline and writes no ring entry,
+so the command prints the exact resulting not_after=<RFC3339> timestamp on
+its result line for the operator to copy into the ring entry when adding the
+key; the daemon's validity judge enforces what the ring says.
+
 Examples:
   burrow identity-keygen --id alice --out alice.key --public-key-file alice.pub
   burrow identity-keygen --id alice --out alice.key --public-key-file alice.pub --force
+  burrow identity-keygen --id alice --out alice.key --public-key-file alice.pub --rotate --validity 8760h
   burrow identity-keygen --retire --id alice --fingerprint <bundle-hex> \
       --clients-file /etc/burrow/clients.json --status-socket /run/burrow/burrow.sock
 `
@@ -81,6 +100,7 @@ func newIdentityKeygenCommand(stderr io.Writer) *cobra.Command {
 	fl.StringVar(&opts.out, "out", "", "path of the 32-byte identity master seed to write (required; mode 0600)")
 	fl.StringVar(&opts.publicKeyFile, "public-key-file", "", "path of the identity bundle hex to write (required; mode 0644)")
 	fl.BoolVar(&opts.force, "force", false, "overwrite existing identity files")
+	opts.register(fl)
 	fl.BoolVar(&opts.retire, "retire", false, "retire one key of an id from a running daemon's ring instead of generating an identity")
 	fl.StringVar(&opts.retireOptions.fingerprint, "fingerprint", "", "with --retire: the retired key's identity bundle in hex (required)")
 	fl.StringVar(&opts.retireOptions.clientsFile, "clients-file", "", "with --retire: ring document to edit (required)")
@@ -94,6 +114,10 @@ func newIdentityKeygenCommand(stderr io.Writer) *cobra.Command {
 	_ = cmd.MarkFlagRequired("out")
 	_ = cmd.MarkFlagRequired("public-key-file")
 	cmd.PreRunE = func(cmd *cobra.Command, args []string) error {
+		opts.validityGiven = cmd.Flags().Changed("validity")
+		if err := opts.validateConflicts(opts.force, opts.retire); err != nil {
+			return err
+		}
 		if !opts.retire {
 			return nil
 		}
@@ -121,6 +145,9 @@ func newIdentityKeygenCommand(stderr io.Writer) *cobra.Command {
 // The flags are validated before any file is touched, so a mistyped invocation
 // never leaves a half-written identity behind.
 func runIdentityKeygen(opts *identityKeygenOptions, stderr io.Writer) error {
+	if err := opts.validateConflicts(opts.force, opts.retire); err != nil {
+		return err
+	}
 	if err := opts.validate(); err != nil {
 		return err
 	}
@@ -136,7 +163,17 @@ func runIdentityKeygen(opts *identityKeygenOptions, stderr io.Writer) error {
 	// The overwrite guard runs before any file is touched, so a refused
 	// overwrite leaves no half-written identity. It mirrors server-keygen and
 	// additionally names the existing identity's fingerprint.
-	if !opts.force {
+	// --rotate is the sanctioned in-place path: the previous material goes
+	// to <path>.bak first (a backup that cannot be taken refuses here,
+	// before any destination is written), and the refuse-if-exists guard is
+	// skipped because replacing the existing pair is the whole point. A
+	// plain re-run without --rotate still refuses exactly as before.
+	if opts.rotate {
+		if err := backupForRotate(opts.out, opts.publicKeyFile); err != nil {
+			return err
+		}
+	}
+	if !opts.force && !opts.rotate {
 		if err := identityOverwriteGuard(opts.out, opts.publicKeyFile); err != nil {
 			return err
 		}
@@ -172,17 +209,23 @@ func runIdentityKeygen(opts *identityKeygenOptions, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
-	if err := secretfile.WriteSecret(opts.out, seed, opts.force); err != nil {
+	// Rotation implies overwrite: it is replacing the pair it just backed up.
+	publishForce := opts.force || opts.rotate
+	if err := secretfile.WriteSecret(opts.out, seed, publishForce); err != nil {
 		return fmt.Errorf("burrow: write private seed: %w", err)
 	}
 
 	publicHex := []byte(hex.EncodeToString(bundle))
-	if err := secretfile.Write(opts.publicKeyFile, publicHex, 0o644, opts.force); err != nil {
+	if err := secretfile.Write(opts.publicKeyFile, publicHex, 0o644, publishForce); err != nil {
 		return staged.restore(fmt.Errorf("burrow: write public key: %w", err))
 	}
 
 	// The log names the id and the fingerprint. It never names the seed.
 	_, _ = fmt.Fprintf(stderr, "id=%s fingerprint=%s\n", opts.id, fingerprint)
+	// The operator result line carries the rotation fields the runbook and
+	// the CLI-surface gate read: the bundle fingerprint (sha384: form), the
+	// selector, and not_after when --validity was given.
+	printKeygenOperatorLine(stderr, bundle, opts.validity, opts.validityGiven)
 	return nil
 }
 

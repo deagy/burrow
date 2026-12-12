@@ -19,6 +19,10 @@ type serverKeygenOptions struct {
 	out           string
 	publicKeyFile string
 	force         bool
+
+	// rotateFlags carries --rotate/--validity, identical in meaning to
+	// identity-keygen's pair.
+	rotateFlags
 }
 
 const serverKeygenLong = `server-keygen generates the Ed25519 server identity for the v4 handshake.
@@ -37,9 +41,23 @@ before anything is written, so a refused overwrite leaves no half-written key.
 
 The command is offline: it opens no network connection.
 
+--rotate regenerates the server identity in place: the new seed and public
+element are published to the same destinations and each previous file is kept
+as <path>.bak first. The backup runs before anything is written, so a
+rotation that cannot back up destroys nothing. --rotate replaces --force (the
+two together are refused); a plain run without --rotate still refuses an
+existing destination. After the reload, clients add the new fingerprint to
+their pin files and reload with SIGUSR1 — no end restarts.
+
+--validity records the window the new identity is meant to live in (a Go
+duration; 8760h is one year). The command is offline and writes no ring
+entry, so it prints the resulting not_after=<RFC3339> timestamp for the
+operator to carry into whatever validity record the deployment keeps.
+
 Examples:
   burrow server-keygen --out /etc/burrow/server.key
   burrow server-keygen --out /etc/burrow/server.key --public-key-file /etc/burrow/server.pub --force
+  burrow server-keygen --out /etc/burrow/server.key --rotate --validity 8760h
 `
 
 // newServerKeygenCommand builds the server-keygen subcommand.
@@ -51,6 +69,10 @@ func newServerKeygenCommand(stderr io.Writer) *cobra.Command {
 		Short: "Generate the Ed25519 server identity",
 		Long:  serverKeygenLong,
 		Args:  cobra.NoArgs,
+		PreRunE: func(cmd *cobra.Command, args []string) error {
+			opts.validityGiven = cmd.Flags().Changed("validity")
+			return opts.validateConflicts(opts.force, false)
+		},
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return runServerKeygen(opts, stderr)
 		},
@@ -60,6 +82,7 @@ func newServerKeygenCommand(stderr io.Writer) *cobra.Command {
 	fl.StringVar(&opts.out, "out", "", "path of the 32-byte Ed25519 private seed to write (required; mode 0600)")
 	fl.StringVar(&opts.publicKeyFile, "public-key-file", "", "path of the 32-byte server identity element to write (default: <out>.pub; mode 0644)")
 	fl.BoolVar(&opts.force, "force", false, "overwrite existing key files")
+	opts.register(fl)
 
 	_ = cmd.MarkFlagRequired("out")
 
@@ -79,6 +102,9 @@ func (o *serverKeygenOptions) publicPath() string {
 // The overwrite guard runs before any file is touched, so a refusal never
 // leaves one new file next to one old file behind.
 func runServerKeygen(opts *serverKeygenOptions, stderr io.Writer) error {
+	if err := opts.validateConflicts(opts.force, false); err != nil {
+		return err
+	}
 	if opts.out == "" {
 		return fmt.Errorf("burrow: --out is required")
 	}
@@ -103,7 +129,16 @@ func runServerKeygen(opts *serverKeygenOptions, stderr io.Writer) error {
 	// Lstat, not Stat: an existing symlink target is refused too, and the
 	// refusal never follows the link (the atomic publish uses os.Link, which
 	// likewise refuses without dereferencing).
-	if !opts.force {
+	// --rotate is the sanctioned in-place path (see identity-keygen): the
+	// pair is backed up to <path>.bak before any write, and the
+	// refuse-if-exists guard is skipped. A plain run without --rotate still
+	// refuses exactly as before.
+	if opts.rotate {
+		if err := backupForRotate(opts.out, publicPath); err != nil {
+			return err
+		}
+	}
+	if !opts.force && !opts.rotate {
 		for _, path := range []string{opts.out, publicPath} {
 			if _, err := os.Lstat(path); err == nil {
 				return fmt.Errorf("burrow: %s already exists; pass --force to overwrite", path)
@@ -144,13 +179,19 @@ func runServerKeygen(opts *serverKeygenOptions, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
-	if err := secretfile.WriteSecret(opts.out, seed, opts.force); err != nil {
+	// Rotation implies overwrite: it is replacing the pair it just backed up.
+	publishForce := opts.force || opts.rotate
+	if err := secretfile.WriteSecret(opts.out, seed, publishForce); err != nil {
 		return fmt.Errorf("burrow: write private seed: %w", err)
 	}
-	if err := secretfile.Write(publicPath, publicKey, 0o644, opts.force); err != nil {
+	if err := secretfile.Write(publicPath, publicKey, 0o644, publishForce); err != nil {
 		return staged.restore(fmt.Errorf("burrow: write public key: %w", err))
 	}
 
+	// The operator summary precedes the fingerprint line: the shipped golden
+	// anchors that line as the last output (`^server-key fingerprint=...\n$`),
+	// so the additive line goes above it, never below.
+	printKeygenOperatorLine(stderr, bundle, opts.validity, opts.validityGiven)
 	// The log names the fingerprint. It never names the seed.
 	_, _ = fmt.Fprintf(stderr, "server-key fingerprint=%s\n", fingerprint)
 	return nil

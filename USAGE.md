@@ -293,7 +293,7 @@ burrow identity-keygen --id alice --out alice.key --public-key-file alice.pub
 
 `--out` holds the 32-byte identity master seed (mode 0600, never printed); `--public-key-file` holds the derived v4 identity bundle — ML-DSA-87 public key + Ed25519 public key, 2,624 bytes — as 5,248 lowercase hex characters (mode 0644). That bundle hex is exactly the `public_key` value for `clients.json`. The command is offline: it fetches nothing and opens no socket. The SHA-384 fingerprint of the bundle prints to stderr as `id=<id> fingerprint=<hex>`. The daemon loads the ring at startup and re-reads it on `SIGHUP`, so adding or revoking a client is an edit plus `kill -HUP` — no restart (see [Reloading the key ring with SIGHUP](#reloading-the-key-ring-with-sighup)). The assignments an entry carries (`tun_ip`, `tun6_ip`) follow the same rule: a new session reads them from the ring generation it authenticated against, and a session already running keeps the address it was given.
 
-All three keygens — `identity-keygen`, `server-keygen`, and `keygen` — refuse to overwrite an existing target without `--force`: `burrow: <path> already exists; pass --force to overwrite`. `identity-keygen` names what is at stake when it can — over a readable existing seed the refusal prints the identity that would be destroyed: `burrow: <path> already holds identity fingerprint=<hex>; pass --force to overwrite`. Every generator also requires its output destinations to differ: two targets that name the same file — the same cleaned path, or, when both exist, the same inode, which catches symlink and hardlink aliases — are refused before anything is generated or fetched, so a refused run generates no key and leaves every file untouched: `burrow: <flagA> and <flagB> name the same file ("<pathA>" and "<pathB>"); the destinations must differ`. `seed-source` enforces the same rule over its whole write plan: `--out` and `--evidence-file` may not name each other or any file the invocation reads for its role (the ML-KEM key or ciphertext the seed is derived from), and the check runs before the fetch — a refusal neither reaches the key management entity nor truncates a file. The writes themselves are atomic and mode-safe: the seed lands at `0600` through a sibling temp file in the target's directory with no write-then-chmod window, and the publish refuses rather than follows an existing symlink.
+All three keygens — `identity-keygen`, `server-keygen`, and `keygen` — refuse to overwrite an existing target without `--force`: `burrow: <path> already exists; pass --force to overwrite`. `identity-keygen` names what is at stake when it can — over a readable existing seed the refusal prints the identity that would be destroyed: `burrow: <path> already holds identity fingerprint=<hex>; pass --force to overwrite`. Every generator also requires its output destinations to differ: two targets that name the same file — the same cleaned path, or, when both exist, the same inode, which catches symlink and hardlink aliases — are refused before anything is generated or fetched, so a refused run generates no key and leaves every file untouched: `burrow: <flagA> and <flagB> name the same file ("<pathA>" and "<pathB>"); the destinations must differ`. `seed-source` enforces the same rule over its whole write plan: `--out` and `--evidence-file` may not name each other or any file the invocation reads for its role (the ML-KEM key or ciphertext the seed is derived from), and the check runs before the fetch — a refusal neither reaches the key management entity nor truncates a file. The writes themselves are atomic and mode-safe: the seed lands at `0600` through a sibling temp file in the target's directory with no write-then-chmod window, and the publish refuses rather than follows an existing symlink. `identity-keygen` and `server-keygen` also carry a sanctioned in-place path: `--rotate` generates a new key, publishes it to the same destinations, and keeps each previous file as `<path>.bak` — the backup is taken before anything is written, so a rotation that cannot back up destroys nothing — and `--rotate` with `--force` is refused because rotation already owns the in-place path. `--validity` takes a Go duration, the same grammar the conf file documents (`8760h` is one year; there is no `d` suffix), and prints the resulting `not_after=<RFC3339>` on the keygen result line: generation is offline and writes no ring entry, so that timestamp is what the operator records as the new entry's `not_after`.
 
 ### Per-session key
 
@@ -348,7 +348,7 @@ Rotation with a bundle pin file: append the new bundle (keeping the old one unti
 
 Failed proofs fail closed with no session and no tunnel handshake: `auth: server closed before identity proof` (the stream ended before the proof arrived — a daemon that predates the exchange, or the client itself was rejected), `auth: server identity proof truncated (got <n> of <total> bytes)` (the flight was sized from the echo byte and arrived short), `auth: server identity signature invalid (ML-DSA-87)` / `auth: server identity signature invalid (Ed25519)` (a half of the pair failed verification), and the pin-mismatch lines named under each pin shape above.
 
-Rotation is a protocol, not a redeploy: `server-keygen --rotate` appends a new generation, every client adds the new fingerprint to its pin file and reloads with `SIGUSR1` (no reconnect), and the daemon's `SIGHUP` reload hot-swaps its identity signer generation in place — new handshakes present the new bundle while live sessions keep running on the identity they authenticated with. No end restarts. The full procedure is [Rotating a server identity with overlap](#rotating-a-server-identity-with-overlap).
+Rotation is a protocol, not a redeploy: `server-keygen --rotate` writes a new generation in place (keeping each previous file as `<path>.bak`), every client adds the new fingerprint to its pin file and reloads with `SIGUSR1` (no reconnect), and the daemon's `SIGHUP` reload hot-swaps its identity signer generation in place — new handshakes present the new bundle while live sessions keep running on the identity they authenticated with. No end restarts. The full procedure is [Rotating a server identity with overlap](#rotating-a-server-identity-with-overlap).
 
 ### The retired LegacyV2 key
 
@@ -949,18 +949,21 @@ The operational upshot for systemd: `up` with a reconnect budget can start befor
 
 Neither end restarts. Each end reloads: the **daemon** takes `SIGHUP` (where your unit maps reload to `HUP`, `systemctl reload burrow@<iface>`; otherwise `systemctl kill -s HUP burrow@<iface>`, or `kill -HUP <daemon pid>` — the shipped contrib unit's `ExecReload` is the *client's* `SIGUSR1` hook, so carry an `HUP` reload hook on a daemon unit if you want `systemctl reload` there), and the **client** takes `SIGUSR1` (`kill -USR1 <client>`, the shipped unit's `ExecReload`).
 
+Step 1's flags: `--rotate` is the in-place path — the new seed lands atomically at the existing destinations and each previous file is kept as `<path>.bak`, with the backup taken before any write, so a rotation that cannot back up refuses and destroys nothing (`--rotate` replaces `--force`; the two together are refused). `--validity` is a Go duration — the same grammar the conf documents, so one year is `8760h`, not `365d` — and the command prints the resulting `not_after=<RFC3339>` on its result line; keygen writes no ring entry, so that instant is exactly what step 2 records as the new entry's `not_after`.
+
 Neither end binds a signing identity to the connection: a signature uses whatever generation is current at the instant of signing, read under the holder's lock, so a swap between two packets of one flight cannot produce a mixed-generation flight. A receiver keeps the generation it verified for the lifetime of the flight it is verifying and never re-resolves mid-flight. Rekeying continues on the existing session — there is no re-handshake and no wire change, because the rekey carries no identity signature. A packet in flight across the swap verifies because both generations are valid at that moment; that guarantee is exactly what an early retirement removes, which is why retirement — held outside the routine runbook — is the only step allowed to end sessions.
 
 ```
-1. burrow identity-keygen --rotate --validity 365d    → prints new fingerprint + selector, writes the
+1. burrow identity-keygen --rotate --validity 8760h   → prints new fingerprint + selector, writes the
    new seed atomically (temp + fsync + rename), keeps the previous seed as <path>.bak
 2. add the new key to clients.json under the same id, not_before now, not_after now+30d
 3. systemctl reload burrow@<iface>     → daemon hot-swaps its verifier generation: both keys valid,
    zero evictions, no restart, live sessions untouched
 4. kill -USR1 <client>                 → client hot-swaps its signer generation and pin generation:
    no restart, no reconnect, live session untouched; the next signing event uses the new key
-5. burrow check pin            (client) and burrow status --json   (daemon): both keys present,
-   live_sessions_on_old_key reported
+5. burrow check pin            (client) and burrow status --json   (daemon): both keys present; live
+   sessions still on the old key = count the sessions whose client_identity_fingerprint equals the old
+   fingerprint (status prints no dedicated counter; the keys[] rows name every fingerprint in the ring)
 6. (no step)  → retirement is NOT part of this runbook. K1 stays in the ring until past
    its not_after and ages out on its own validity window; nothing is removed and nothing is dropped
    --  early retirement is a compromise-response action only:
@@ -972,16 +975,17 @@ Steps 1-5 are what "zero downtime" claims: the add and the hot swap drop nothing
 
 ### Rotating a server identity with overlap
 
-The daemon's identity signer generation reloads in place on `SIGHUP` (`ReloadServerIdentity` re-reads `ServerKeyFile`); clients reload their pin generations on `SIGUSR1`. No end restarts.
+The daemon's identity signer generation reloads in place on `SIGHUP` (`ReloadServerIdentity` re-reads `ServerKeyFile`); clients reload their pin generations on `SIGUSR1`. No end restarts. `server-keygen --rotate --validity` behaves exactly as in the client drill: an in-place publish with `<path>.bak` backups of both destinations, and a `not_after=<RFC3339>` print for whatever validity record the deployment keeps (a Go duration — `8760h` is one year).
 
 ```
-1. burrow server-keygen --rotate --validity 365d      → new seed + new fingerprint + selector
+1. burrow server-keygen --rotate --validity 8760h     → new seed + new fingerprint + selector
 2. every client adds the new fingerprint to its pin file; kill -USR1 each client (no reconnect)
 3. systemctl reload burrow@<iface>   → daemon hot-swaps its identity signer generation in place: new
    handshakes present the new bundle, live sessions keep running on the identity they authenticated
    with, no restart, no dropped session
-4. after every client has reconnected at least once (burrow status reports the per-key live session
-   count), remove the old fingerprint from pins; the old seed stays readable but unused
+4. after every client has reconnected at least once (count the sessions in burrow status whose
+   server_identity_fingerprint still equals the old fingerprint), remove the old fingerprint from pins;
+   the old seed stays readable but unused
 ```
 
 ## Status and reload
