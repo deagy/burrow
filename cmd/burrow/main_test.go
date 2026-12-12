@@ -4334,19 +4334,33 @@ func TestDaemonPerSourceCapAdmitsOtherSource(t *testing.T) {
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	// The fifth idle conn from the same source (127.0.0.2) must be refused
-	// with reason=per-source — decisively, not 64.
-	if c, ok := dialHeldSrc(t, addr, "127.0.0.2"); ok {
-		_ = c.Close() // refused (or racing the refusal) — close to free the socket
-	}
+	// The fifth and later conns from the same source (127.0.0.2) must be
+	// refused with reason=per-source — decisively, not 64. One prodded probe
+	// raced the hello window: under load the parked conns can be evicted
+	// (reason=hello-deadline, the ~2s hello window) before the probe is
+	// admitted-decided, and then the refusal line never appears (CI run
+	// 49031017794, make fips). The source is therefore kept over cap
+	// CONTINUOUSLY instead: flood held conns faster than parks expire (each
+	// park lives the hello window) and stop at the first refusal line. Under
+	// any scheduling delay some round of fresh parks is live together with an
+	// over-cap arrival — which is exactly when the refusal is owed.
 	var refused bool
-	deadline := time.Now().Add(6 * time.Second)
-	for time.Now().Before(deadline) {
+	deadline := time.Now().Add(30 * time.Second)
+	var press []net.Conn
+	for !refused && time.Now().Before(deadline) {
+		for i := 0; i < 4; i++ {
+			if c, ok := dialHeldSrc(t, addr, "127.0.0.2"); ok {
+				press = append(press, c)
+			}
+		}
 		if strings.Contains(logw.String(), "reason=per-source") {
 			refused = true
 			break
 		}
 		time.Sleep(20 * time.Millisecond)
+	}
+	for _, c := range press {
+		_ = c.Close() // free the flooding source before the other-source dial
 	}
 	if !refused {
 		t.Fatalf("over-cap source was not refused with reason=per-source (log tail:\n%s)", tail(logw.String(), 1500))
