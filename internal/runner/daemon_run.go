@@ -580,9 +580,9 @@ func (r *DaemonRunner) establishAuthSession(hw *helloConn, ring *auth.KeyRing, i
 		case errors.As(err, &versionErr):
 			r.noteVersionedRefusal(remote, fmt.Sprintf("version=%d", versionErr.Version))
 		case errors.As(err, &suiteErr):
-			r.noteVersionedRefusal(remote, fmt.Sprintf("suite=0x%02x", suiteErr.Suite))
+			r.noteVersionedRefusal(remote, fmt.Sprintf("suite=0x%02x policy=fips140-mode", suiteErr.Suite))
 		case errors.As(err, &notAllowed):
-			r.noteVersionedRefusal(remote, fmt.Sprintf("suite=0x%02x", notAllowed.Suite))
+			r.noteVersionedRefusal(remote, fmt.Sprintf("suite=0x%02x policy=%s", notAllowed.Suite, notAllowed.Policy))
 		default:
 			r.Logf("session=%s remote=%s policy=%s state=rejected err=%v\n", id, remote, r.Policy, err)
 		}

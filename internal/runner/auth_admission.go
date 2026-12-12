@@ -333,6 +333,11 @@ func drainRefusalLogs(ctx context.Context, r *DaemonRunner) {
 // line names the source bucket alongside the subject: the aggregate is keyed
 // on (source, subject), so a line that printed only the subject would make N
 // sources sharing one reason print N indistinguishable, unattributable lines.
+// Suite subjects carry the refusing policy — policy=fips140-mode (this build
+// cannot run the suite), policy=allowlist ([Daemon] AllowedSuites), or
+// policy=minimum-security (the security floor) — so an operator learns from
+// the daemon log alone which knob the refusal points at; the same token names
+// the crypto policy on the per-connection line, a different line shape.
 // The refusals_dropped= field is the daemon's drop counter: summed x-counts
 // equal the offered refusals since the last flush only while it reads zero, so
 // a reader must check the field on the same line before trusting any sum — the

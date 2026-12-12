@@ -124,7 +124,7 @@ func TestEstablishAuthSessionSuiteNotAllowedAggregates(t *testing.T) {
 		t.Errorf("refused suite = 0x%02x, want 0x02", notAllowed.Suite)
 	}
 	logged := buf.String()
-	if want := "suite=0x02 refused"; !strings.Contains(logged, want) {
+	if want := "suite=0x02 policy=allowlist refused"; !strings.Contains(logged, want) {
 		t.Errorf("log = %q, want an aggregated line containing %q", logged, want)
 	}
 	if strings.Contains(logged, "state=rejected") {

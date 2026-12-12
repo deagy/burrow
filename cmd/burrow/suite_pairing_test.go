@@ -275,7 +275,7 @@ func TestSuitePairingHybridClientMeetsDefaultDaemonIsRefusedFree(t *testing.T) {
 	// — the refusal queue drains and flushes its lines before the daemon
 	// returns — so the check runs after the exit, never against a journal that
 	// is still mid-run.
-	if logged := dstderr.String(); !strings.Contains(logged, "suite=0x02 refused") {
+	if logged := dstderr.String(); !strings.Contains(logged, "suite=0x02 policy=allowlist refused") {
 		t.Errorf("the daemon log lacks the aggregated suite=0x02 refusal line:\n%s", logged)
 	}
 	if strings.Contains(dstderr.String(), "state=rejected") {
@@ -323,7 +323,7 @@ func TestSuitePairingMLKEMClientMeetsMinimumSecurityFloorIsRefusedFree(t *testin
 
 	// Same aggregated shape at retirement: the floor refusal names the suite
 	// the operator policy refused, not a per-connection rejected line.
-	if logged := dstderr.String(); !strings.Contains(logged, "suite=0x01 refused") {
+	if logged := dstderr.String(); !strings.Contains(logged, "suite=0x01 policy=minimum-security refused") {
 		t.Errorf("the daemon log lacks the aggregated suite=0x01 refusal line:\n%s", logged)
 	}
 	if strings.Contains(dstderr.String(), "state=rejected") {
