@@ -167,12 +167,19 @@ func (r *DaemonRunner) evictReason(id string) string {
 // ringEvictReason reports the eviction reason a session identified by its
 // authenticated (client, authBundle) pair deserves under the given ring
 // generation, or "" when the session is retained unchanged: the id
-// vanished ⇒ evictCloseReason; the same id under a different identity bundle ⇒
+// vanished ⇒ evictCloseReason; the id still present but the bundle it
+// authenticated with none of that id's listed keys ⇒
 // evictCloseReasonRotated; the same id and bundle with a moved tun_ip/tun6_ip ⇒
 // evictCloseReasonAssignment; retained with the same bundle and addresses ⇒ "".
-// The comparison is the FULL bundle — admission verifies the whole bundle, so
-// a rotation of either the ML-DSA-87 or the Ed25519 half is a new identity and
-// must evict. A nil ring (a hand-built runner with no holder) retains
+// The comparison is the FULL bundle against the id's KEY SET — a v3 ring lists
+// several keys per identity during a rekey overlap, and a session that
+// authenticated with ANY listed key is retained. Matching the id's first
+// listed key only would disconnect a session authenticated on the overlap's
+// other key the moment the ring reloads: the anti-disconnection feature
+// disconnecting clients. Admission verifies the whole bundle, so a bundle that
+// is none of the id's keys means either the ML-DSA-87 or the Ed25519 half
+// turned into an identity the ring does not list — a rotation, and it evicts.
+// A nil ring (a hand-built runner with no holder) retains
 // everything, and a hook with no captured bundle matches any bundle — the
 // comparison only fires when both sides hold bytes, so no daemon path (where
 // the ring is a hard requirement) ever false-evicts on an unset key. The
@@ -183,7 +190,7 @@ func ringEvictReason(ring *auth.KeyRing, client string, authBundle []byte, tunIP
 	switch {
 	case !ok:
 		return evictCloseReason
-	case len(authBundle) > 0 && !bytes.Equal(bundle, authBundle):
+	case len(authBundle) > 0 && !ringHoldsKey(ring, client, bundle, authBundle):
 		return evictCloseReasonRotated
 	}
 	// Assignment change: the retained id's pinned addresses moved. Only a
@@ -200,6 +207,32 @@ func ringEvictReason(ring *auth.KeyRing, client string, authBundle []byte, tunIP
 		}
 	}
 	return ""
+}
+
+// ringHoldsKey reports whether authBundle is one of client's keys in the ring,
+// comparing the FULL bundle bytes. Membership is PRESENCE, not validity: a key
+// that is revoked or outside its validity window but still listed in the ring
+// retains the session — expiry and revocation are enforced at the
+// authentication and rekey seams, not by the eviction diff, which answers only
+// "did the operator cut this identity's key list under the session's feet".
+// The check is scoped to the client's own key set: the same bundle listed
+// under a DIFFERENT id is not a retention — what the session authenticated is
+// this id's key, and a key that moved to another identity is a rotation. The
+// fallback to the caller's single-bundle view exists so a ring generation
+// that reports the id with no key list can never false-evict; every current
+// loader keeps the single-bundle view and the key list in step (a v1/v2 ring
+// yields exactly one key per id), so the fallback is a guard, not a path.
+func ringHoldsKey(ring *auth.KeyRing, client string, bundle, authBundle []byte) bool {
+	keys := ring.Keys(client)
+	if len(keys) == 0 {
+		return bytes.Equal(bundle, authBundle)
+	}
+	for _, k := range keys {
+		if bytes.Equal(k.Bundle, authBundle) {
+			return true
+		}
+	}
+	return false
 }
 
 // recheckRingAfterRegister is the admission-window closure: every session

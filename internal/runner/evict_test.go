@@ -6,6 +6,8 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/mldsa"
+	"encoding/hex"
+	"fmt"
 	"io"
 	"net"
 	"net/netip"
@@ -561,6 +563,15 @@ func TestEvictReasonVocabulary(t *testing.T) {
 // call sites that consume the reason (daemon_run.go setAssignments, the reload
 // pass) are covered by the assignment-changed e2e test below; this table pins
 // the ruling itself.
+//
+// The v3 rows pin the membership rule the multi-key ring requires: retention
+// is membership of the authenticated bundle in the id's OWN key set — any
+// listed key retains, so a session authenticated on either key of a rekey
+// overlap survives the reload (the first-key-only comparison evicted it). A
+// bundle that belongs to the ring only under a DIFFERENT id is a rotation,
+// not a retention. Membership is presence, not validity: revoked and
+// out-of-window keys that are still listed retain — their enforcement is the
+// authentication and rekey seam's, never the eviction diff's.
 func TestRingEvictReasonTable(t *testing.T) {
 	pub := testKey(t, 1)
 	otherPub := testKey(t, 2)
@@ -584,6 +595,14 @@ func TestRingEvictReasonTable(t *testing.T) {
 		{"rotated key", ringOf(t, []auth.Entry{{ID: "alice", Alg: auth.RingV2Algorithm, PublicKey: testBundleOf(t, otherPub), TunIP: addr}}), testBundleOf(t, pub), addr, netip.Addr{}, "key rotated"},
 		{"rotated ML-DSA half only", ringOf(t, []auth.Entry{{ID: "alice", Alg: auth.RingV2Algorithm, PublicKey: testBundleWithMLDSA(t, pub, 0x77), TunIP: addr}}), testBundleOf(t, pub), addr, netip.Addr{}, "key rotated"},
 		{"zero-address stdio session", ringOf(t, []auth.Entry{{ID: "alice", Alg: auth.RingV2Algorithm, PublicKey: testBundleOf(t, pub)}}), testBundleOf(t, pub), netip.Addr{}, netip.Addr{}, ""},
+		{"v3 overlap, authenticated second key retained", v3RingOf(t, v3EntryJSON("alice", "", v3KeyJSON(t, testBundleOf(t, pub), ""), v3KeyJSON(t, testBundleOf(t, otherPub), ""))), testBundleOf(t, otherPub), netip.Addr{}, netip.Addr{}, ""},
+		{"v3 overlap, authenticated first key retained", v3RingOf(t, v3EntryJSON("alice", "", v3KeyJSON(t, testBundleOf(t, pub), ""), v3KeyJSON(t, testBundleOf(t, otherPub), ""))), testBundleOf(t, pub), netip.Addr{}, netip.Addr{}, ""},
+		{"v3 cross-id bundle is a rotation", v3RingOf(t, v3EntryJSON("alice", "", v3KeyJSON(t, testBundleOf(t, pub), "")), v3EntryJSON("bob", "", v3KeyJSON(t, testBundleOf(t, otherPub), ""))), testBundleOf(t, otherPub), netip.Addr{}, netip.Addr{}, "key rotated"},
+		{"v3 revoked key still retains", v3RingOf(t, v3EntryJSON("alice", "", v3KeyJSON(t, testBundleOf(t, pub), `,"revoked":true`))), testBundleOf(t, pub), netip.Addr{}, netip.Addr{}, ""},
+		{"v3 expired-window key still retains", v3RingOf(t, v3EntryJSON("alice", "", v3KeyJSON(t, testBundleOf(t, pub), `,"not_after":"2020-01-01T00:00:00Z"`))), testBundleOf(t, pub), netip.Addr{}, netip.Addr{}, ""},
+		{"v3 not-yet-valid key still retains", v3RingOf(t, v3EntryJSON("alice", "", v3KeyJSON(t, testBundleOf(t, pub), `,"not_before":"2999-01-01T00:00:00Z"`))), testBundleOf(t, pub), netip.Addr{}, netip.Addr{}, ""},
+		{"v3 retained key with moved v4", v3RingOf(t, v3EntryJSON("alice", `,"tun_ip":"10.77.0.9"`, v3KeyJSON(t, testBundleOf(t, pub), ""), v3KeyJSON(t, testBundleOf(t, otherPub), ""))), testBundleOf(t, otherPub), addr, netip.Addr{}, "assignment changed"},
+		{"v3 vanished id", v3RingOf(t, v3EntryJSON("bob", "", v3KeyJSON(t, testBundleOf(t, pub), ""))), testBundleOf(t, pub), netip.Addr{}, netip.Addr{}, "key removed from ring"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -612,6 +631,87 @@ func testBundleWithMLDSA(t *testing.T, edPub ed25519.PublicKey, mlSeed byte) []b
 	bundle = append(bundle, mlPub...)
 	bundle = append(bundle, edPub...)
 	return bundle
+}
+
+// v3KeyJSON renders one keys[] element carrying the full identity bundle as
+// public_key; opts is appended raw so a fixture can pin the lifecycle fields
+// (e.g. `,"revoked":true` or a window). The document form matches the ring's
+// v3 schema exactly so these fixtures ride the real parser.
+func v3KeyJSON(t *testing.T, bundle []byte, opts string) string {
+	t.Helper()
+	return fmt.Sprintf(`{"alg":%q,"public_key":%q%s}`, auth.RingV2Algorithm, hex.EncodeToString(bundle), opts)
+}
+
+// v3EntryJSON renders one v3 client entry; opts is appended raw for the
+// entry-level fields (tun_ip, tun6_ip).
+func v3EntryJSON(id, opts string, keys ...string) string {
+	return fmt.Sprintf(`{"id":%q,"keys":[%s]%s}`, id, strings.Join(keys, ","), opts)
+}
+
+// v3RingOf parses the assembled v3 document through the production loader, so
+// the membership tests exercise the same ring generation a reload installs.
+func v3RingOf(t *testing.T, entries ...string) *auth.KeyRing {
+	t.Helper()
+	ring, err := auth.ParseKeyRing([]byte(`{"clients":[` + strings.Join(entries, ",") + `]}`))
+	if err != nil {
+		t.Fatalf("parse v3 ring: %v", err)
+	}
+	return ring
+}
+
+// TestEvictReloadPathRetainsOverlapKeys drives the reload decision path — the
+// one a rotation actually runs (evictRemovedClients: decide, then dispatch) —
+// across a v2→v3 transition. alice's session authenticated with her v2 key,
+// which the v3 generation still lists, now revoked: presence retains it,
+// because revocation is enforced at the authentication and rekey seam, not by
+// the eviction diff. A second session authenticated with the overlap's OTHER
+// key — the one the first-key-only comparison used to disconnect on reload —
+// is retained too. bob is gone from the new generation and evicts with the
+// removal reason, so the membership widening did not soften removal.
+func TestEvictReloadPathRetainsOverlapKeys(t *testing.T) {
+	dir := t.TempDir()
+	alice := makeTestIdentity(t, dir, "alice")
+	bob := makeTestIdentity(t, dir, "bob")
+	clients := filepath.Join(dir, "clients.json")
+	writeClientsFile(t, clients, alice, bob)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	r := handWiredRunner(t, ctx, clients)
+
+	a, b, c := &cancelFlag{fired: make(chan struct{})}, &cancelFlag{fired: make(chan struct{})}, &cancelFlag{fired: make(chan struct{})}
+	r.track("s1", &fastCloser{})
+	r.track("s2", &fastCloser{})
+	closer := &fastCloser{}
+	r.track("s3", closer)
+	r.trackEvictable("s1", "alice", identityBundle(t, alice), a.cancel)
+	overlapKey := testBundleOf(t, testKey(t, 0x77))
+	r.trackEvictable("s2", "alice", overlapKey, b.cancel)
+	r.trackEvictable("s3", "bob", identityBundle(t, bob), c.cancel)
+
+	newRing := v3RingOf(t,
+		v3EntryJSON("alice", "",
+			v3KeyJSON(t, identityBundle(t, alice), `,"revoked":true`),
+			v3KeyJSON(t, overlapKey, "")),
+	)
+	r.evictRemovedClients(newRing)
+
+	waitFor(t, 5*time.Second, "the removed id's release", c.firedNow)
+	if a.firedNow() {
+		t.Error("session on a revoked-but-listed key was evicted; membership retains presence")
+	}
+	if b.firedNow() {
+		t.Error("session on the overlap's second key was evicted on reload; the authenticated bundle is listed")
+	}
+	if got := r.evictReason("s1"); got != "" {
+		t.Errorf("retained session s1 reason = %q, want no reason", got)
+	}
+	if got := r.evictReason("s3"); got != evictCloseReason {
+		t.Errorf("removed session s3 reason = %q, want %q", got, evictCloseReason)
+	}
+	waitFor(t, 5*time.Second, "the removed transport's dispatched close", func() bool {
+		return closer.count() == 1
+	})
 }
 
 // TestCaptureHookAssignmentsIsFinal is the mid-handshake capture proof for
