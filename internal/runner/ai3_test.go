@@ -32,11 +32,17 @@ import (
 // aiPortBase is the TCP base for this suite's reserved ports; the runner
 // package owns no shared reserver, so it carries its own copy of the CLI
 // suite's reserve-once idiom. Bases 20100-23300 belong to the CLI suite.
+// The reserve HOLDS the listener rather than closing and rebinding it: a
+// released reservation is just an invitation on a loaded runner, which is
+// how a rooted CI run lost port 23889 between the two binds
+// (run 49033650902, listen: address already in use).
 const aiPortBase = 23800
 
 var aiReserveCounter = int32(os.Getpid() % 100)
 
-func aiReserveAddr(t *testing.T) string {
+// aiReserveListener binds a port under aiPortBase and returns the LIVE
+// listener: whoever receives it owns the port with no gap, and closes it.
+func aiReserveListener(t *testing.T) net.Listener {
 	t.Helper()
 	for i := 0; i < 100; i++ {
 		port := aiPortBase + int(atomic.AddInt32(&aiReserveCounter, 1)%100)
@@ -44,13 +50,10 @@ func aiReserveAddr(t *testing.T) string {
 		if err != nil {
 			continue
 		}
-		addr := ln.Addr().String()
-		_ = ln.Close()
-		time.Sleep(20 * time.Millisecond)
-		return addr
+		return ln
 	}
 	t.Fatalf("no reserved port under %d", aiPortBase)
-	return ""
+	return nil
 }
 
 // ai3Gen is one server signing generation: the seed file's exact accepted
@@ -158,10 +161,7 @@ func ai3Start(t *testing.T, policy string, period time.Duration) *ai3Daemon {
 	d.r.hub = newStdinHub(d.r.Stdin)
 	go d.r.hub.run(ctx)
 
-	ln, err := net.Listen("tcp", aiReserveAddr(t))
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
+	ln := aiReserveListener(t)
 	d.ln = ln
 	t.Cleanup(func() { _ = ln.Close() })
 	go func() {
