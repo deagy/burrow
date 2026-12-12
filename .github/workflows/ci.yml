@@ -421,9 +421,14 @@ jobs:
 
       - name: make fips
         # The aesgcm policy must stay operable in FIPS 140-only mode: this step
-        # runs the tunnel/auth/expand suites under GOFIPS140 pinned to v1.26.0
-        # and GODEBUG=fips140=only, so a revert to cipher.NewGCM (refused in
-        # that mode) fails here, not just at a compliance review. Enforcement
+        # runs make fips -- the tunnel/auth/expand suites plus the packages
+        # hosting the real client/server handshake and rekey pairings
+        # (internal/runner, cmd/burrow), and the opt-out tripwire that fails
+        # the tree on any crypto/fips140.WithoutEnforcement call site -- under
+        # GOFIPS140 pinned to v1.26.0 and GODEBUG=fips140=only, so a revert to
+        # cipher.NewGCM (refused in that mode) fails here, not just at a
+        # compliance review. The 0x02 cells skip under enforcement by design.
+        # Enforcement
         # alone is not compliance: without the module pin the same run selects
         # the latest unvalidated module, which the auth suite now refuses.
         run: make fips

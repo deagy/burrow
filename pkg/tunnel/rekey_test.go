@@ -2720,16 +2720,13 @@ func TestRekeyFirstAdoptionRetiresEpochZeroSeed(t *testing.T) {
 		if len(chainClient) != rekeySeedSize || allZero(chainClient) {
 			t.Fatal("the adopted epoch-1 chain seed is missing or zero on the initiator")
 		}
-		// The responder's slot is read under the same lock its read
-		// goroutine publishes under, so the slot header is race-free; the
-		// content assertions for responder arrays all wait for <-echo
-		// below, which joins that goroutine.
-		c2.rekeyMu.Lock()
-		chainServer := c2.rekeyChainSeed
-		c2.rekeyMu.Unlock()
-		if len(chainServer) != rekeySeedSize {
-			t.Fatal("the adopted epoch-1 chain seed is the wrong width on the responder")
-		}
+		// Nothing is read from the responder here. Its slot is published by
+		// the read goroutine under rekeyMu, so any read is race-free, but a
+		// pre-drain read carries a timing assumption the protocol does not
+		// give this goroutine: under load the responder may not have
+		// processed the confirmation yet, and an empty slot is not a
+		// failure. Every responder assertion waits for <-echo below, which
+		// joins that goroutine.
 		// A second chained epoch still derives: its chain contribution is the
 		// adopted seed, so retiring the epoch-0 root must not disturb it.
 		if err := c1.Rekey(context.Background()); err != nil {

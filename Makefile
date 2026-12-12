@@ -132,9 +132,23 @@ fmt:
 # so a revert fails the aesgcm suites here, not just a compliance check. auth and
 # expand run here to lock the posture: a non-approved primitive in either package
 # fails this gate, and pkg/auth stops being policy-neutral the moment the v4
-# suites land in it.
+# suites land in it. The hybrid suites land the real client/server pairings
+# further out -- internal/runner carries the establish-and-aggregate wiring and
+# cmd/burrow carries the end-to-end stdio pairing matrix -- so those packages
+# run here too: the posture the pairing cells exercise must be the posture the
+# gate proves. Their 0x02 cells skip under enforcement, by design: the suite is
+# inoperable in this mode, and a skip that names its reason is evidence, while
+# a silent omission of the package would be a hole. The first line is the
+# opt-out tripwire: crypto/fips140.WithoutEnforcement lets a caller run
+# non-approved primitives with enforcement switched off, and a single stray
+# call would quietly hollow out every posture claim this target makes, so no
+# call site may exist anywhere in the tree.
 fips:
-	GOFIPS140=$(FIPS_MODULE) GODEBUG=fips140=only go test -race ./pkg/tunnel/ ./pkg/auth/ ./pkg/expand/
+	@if grep -rn "fips140\.WithoutEnforcement" --include='*.go' . ; then \
+		echo "fips: crypto/fips140.WithoutEnforcement call sites found; the tree must never opt out of enforcement"; \
+		exit 1; \
+	fi
+	GOFIPS140=$(FIPS_MODULE) GODEBUG=fips140=only go test -race ./pkg/tunnel/ ./pkg/auth/ ./pkg/expand/ ./internal/runner/ ./cmd/burrow/
 
 # fips-artifact asserts the shipped binary rather than the test process: it
 # builds the CLI with the module pin, then reads the build settings the

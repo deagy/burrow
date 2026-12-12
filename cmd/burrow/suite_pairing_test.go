@@ -11,6 +11,7 @@ package main
 
 import (
 	"context"
+	"crypto/fips140"
 	"errors"
 	"io"
 	"net"
@@ -167,7 +168,22 @@ func TestSuitePairingMLKEMClientMeetsDefaultDaemon(t *testing.T) {
 // daemon's row reads 0x02, and a session that survived the echo check can
 // only have run under the hybrid suite (the client kills any echo that is not
 // its declared suite with its demanded bits intact).
+// skipIfHybridInoperable keeps the 0x02 cells honest under a fips140-only
+// build: crypto/ecdh refuses X25519 there, so the suite is not merely
+// dispreferred, it is inoperable (contract §1), and every posture that
+// carries it -- client declaration, daemon allowlist, daemon floor -- is
+// refused before any byte of this cell could move. The refusal itself is
+// pinned in both modes by the suite FIPS refusal tests; here the cell skips
+// with its reason named rather than reporting a false failure.
+func skipIfHybridInoperable(t *testing.T) {
+	t.Helper()
+	if fips140.Enforced() {
+		t.Skip("suite 0x02 posture is not operable in fips140-only mode (contract §1)")
+	}
+}
+
 func TestSuitePairingHybridClientMeetsAdmittingDaemon(t *testing.T) {
+	skipIfHybridInoperable(t)
 	dir := t.TempDir()
 	alice := makeTestIdentity(t, dir, "alice")
 	clients := filepath.Join(dir, "clients.json")
@@ -233,6 +249,7 @@ func TestSuitePairingHybridClientMeetsAdmittingDaemon(t *testing.T) {
 // wire, terminal, and free — under a --reconnect budget the client stops at
 // the first answer because a fresh session would be told the same thing.
 func TestSuitePairingHybridClientMeetsDefaultDaemonIsRefusedFree(t *testing.T) {
+	skipIfHybridInoperable(t)
 	dir := t.TempDir()
 	alice := makeTestIdentity(t, dir, "alice")
 	clients := filepath.Join(dir, "clients.json")
@@ -277,6 +294,13 @@ func TestSuitePairingHybridClientMeetsDefaultDaemonIsRefusedFree(t *testing.T) {
 // not move what this cell measures — the 0x01 client is still refused by the
 // floor alone.
 func TestSuitePairingMLKEMClientMeetsMinimumSecurityFloorIsRefusedFree(t *testing.T) {
+	// The daemon fixture runs the hybrid floor, a posture a fips140-only
+	// build refuses at start-up (the start-up refusal itself is pinned in
+	// both modes by the suite FIPS refusal tests), so this cell's wire
+	// behavior cannot be exercised there.
+	if fips140.Enforced() {
+		t.Skip("suite 0x02 posture is not operable in fips140-only mode (contract §1)")
+	}
 	dir := t.TempDir()
 	alice := makeTestIdentity(t, dir, "alice")
 	clients := filepath.Join(dir, "clients.json")
@@ -406,6 +430,11 @@ func (p *recordingProxy) recorded() (toServer, toClient []byte) {
 // negotiation). The element pin these dials carry keeps the presentation bit
 // (0x80) off the hello, so the recorded bytes are exact.
 func TestSuitePairingWireBytesDeclareAndEchoTheSuite(t *testing.T) {
+	// The recording daemon runs --allow-suite hybrid; a fips140-only build
+	// refuses that posture at start-up, so no bytes flow to record.
+	if fips140.Enforced() {
+		t.Skip("suite 0x02 posture is not operable in fips140-only mode (contract §1)")
+	}
 	for _, tc := range []struct {
 		name      string
 		suiteArg  []string
@@ -478,6 +507,7 @@ func TestSuitePairingWireBytesDeclareAndEchoTheSuite(t *testing.T) {
 // plane-refused before any suite decision — so the client side rides the same
 // conf machinery the operator would run.
 func TestSuitePairingConfAdmittedHybridEstablishes(t *testing.T) {
+	skipIfHybridInoperable(t)
 	dir := t.TempDir()
 	alice := makeTestIdentity(t, dir, "alice")
 	clients := filepath.Join(dir, "clients.json")

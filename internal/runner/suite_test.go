@@ -3,6 +3,7 @@ package runner
 import (
 	"bytes"
 	"context"
+	"crypto/fips140"
 	"errors"
 	"net"
 	"path/filepath"
@@ -71,6 +72,15 @@ func TestApplySessionRekeySuite(t *testing.T) {
 // refusals: the typed error returns to the caller AND the log carries one
 // `suite=0x02` line keyed on the source, not a per-connection rejected line.
 func TestEstablishAuthSessionSuiteNotAllowedAggregates(t *testing.T) {
+	// This cell drives a client that DEMANDS 0x02 so the server's
+	// not-admitted refusal is what ends the session. A fips140-only build
+	// refuses that demand locally, before any byte moves (the typed local
+	// refusal and the start-up refusal are pinned in both modes elsewhere),
+	// so the server-refusal aggregation path this test observes cannot
+	// exist there.
+	if fips140.Enforced() {
+		t.Skip("suite 0x02 posture is not operable in fips140-only mode (contract §1)")
+	}
 	dir := t.TempDir()
 	alice := makeTestIdentity(t, dir, "alice")
 	ringPath := filepath.Join(dir, "clients.json")
