@@ -321,10 +321,21 @@ var (
 	// induced an accept retry in this binary would change it, so it is
 	// normalized to a marker like the age/uptime fields.
 	statusAcceptRetriesRe = regexp.MustCompile(`"accept_retries":[0-9]+`)
+	// daemon_clock/max_seen_clock are the deciding wall clock as reported by
+	// the clock authority: wall-clock values, normalized like startedAt.
+	statusClockRe = regexp.MustCompile(`"(daemon_clock|max_seen_clock)":"[^"]*"`)
+	// The per-key rows carry identity-derived selectors and fingerprints, and
+	// the golden fixture's identities are generated fresh per run: normalize
+	// them like the ring hash, keeping the field set and order pinned.
+	statusSelectorRe = regexp.MustCompile(`"selector":"[0-9a-f]{16}"`)
+	statusRingFpRe   = regexp.MustCompile(`"fingerprint":"sha384:[0-9a-f]{96}"`)
 )
 
 func normalizeStatusDocument(raw []byte) string {
 	s := statusTimeRe.ReplaceAllString(string(raw), `"startedAt":"<TIME>"`)
+	s = statusClockRe.ReplaceAllString(s, `"$1":"<CLOCK>"`)
+	s = statusSelectorRe.ReplaceAllString(s, `"selector":"<SELECTOR>"`)
+	s = statusRingFpRe.ReplaceAllString(s, `"fingerprint":"<FINGERPRINT>"`)
 	s = statusAgeRe.ReplaceAllString(s, `"ageSeconds":<AGE>`)
 	s = statusUpRe.ReplaceAllString(s, `"uptimeSeconds":<UP>`)
 	s = statusAcceptRetriesRe.ReplaceAllString(s, `"accept_retries":<RETRIES>`)
@@ -400,13 +411,16 @@ func TestStatusDocumentGolden(t *testing.T) {
 		`"fingerprint":"` + strings.Repeat("ef", 48) + `",` +
 		`"listening":"127.0.0.1:20601","handshake":"v4","policy":"aesgcm",` +
 		`"maxClients":64,"clients":4,"startedAt":"<TIME>","uptimeSeconds":<UP>,` +
-		`"keyring":{"path":"` + clients + `","clients":2,"sha256":"` + ringSHA + `"},` +
+		`"keyring":{"path":"` + clients + `","clients":2,"sha256":"` + ringSHA + `","keyring_bytes":0},` +
 		`"sessions":[` +
 		`{"id":"s4","client":"carol","remote":"203.0.113.8:44100","plane":"packets","policy":"aesgcm","state":"draining","auth":"mlkem-1024","startedAt":"<TIME>","ageSeconds":<AGE>,"rekeys":0,"sent":1,"recv":0,"dropped":1,"suite":"","sig_alg":"","kem_fingerprint":"","server_identity_fingerprint":"","client_identity_fingerprint":"","pinned":false,"handshake_bytes":0},` +
 		`{"id":"s3","client":"alice","remote":"203.0.113.7:52112","plane":"packets","policy":"aesgcm","state":"active","auth":"mlkem-1024","startedAt":"<TIME>","ageSeconds":<AGE>,"rekeys":1,"sent":120,"recv":98,"dropped":2,"suite":"","sig_alg":"","kem_fingerprint":"","server_identity_fingerprint":"","client_identity_fingerprint":"","pinned":false,"handshake_bytes":0},` +
 		`{"id":"s2","client":"","remote":"203.0.113.9:40123","plane":"stdio","policy":"aesgcm","state":"active","auth":"","startedAt":"<TIME>","ageSeconds":<AGE>,"rekeys":0,"suite":"","sig_alg":"","kem_fingerprint":"","server_identity_fingerprint":"","client_identity_fingerprint":"","pinned":false,"handshake_bytes":0},` +
 		`{"id":"s1","client":"bob","remote":"203.0.113.10:41000","plane":"stdio","policy":"aesgcm","state":"active","auth":"mlkem-1024","startedAt":"<TIME>","ageSeconds":<AGE>,"rekeys":0,"suite":"","sig_alg":"","kem_fingerprint":"","server_identity_fingerprint":"","client_identity_fingerprint":"","pinned":false,"handshake_bytes":0}` +
-		`],"refusals":0,"refusals_dropped":0,"accept_retries":<RETRIES>}`
+		`],"refusals":0,"refusals_dropped":0,"accept_retries":<RETRIES>,` +
+		`"daemon_clock":"<CLOCK>","max_seen_clock":"<CLOCK>","clock_backward_steps":0,"revocation_enforce":"load","expiry_warn_seconds":2592000,"expiring_within_30d":0,` +
+		`"keys":[{"id":"alice","alg":"ml-dsa-87+ed25519","selector":"<SELECTOR>","fingerprint":"<FINGERPRINT>","not_before":"unbounded","not_after":"unbounded","revoked":false,"state":"active"},` +
+		`{"id":"bob","alg":"ml-dsa-87+ed25519","selector":"<SELECTOR>","fingerprint":"<FINGERPRINT>","not_before":"unbounded","not_after":"unbounded","revoked":false,"state":"active"}]}`
 	if got := normalizeStatusDocument(raw); got != want {
 		t.Errorf("status document:\n got %s\nwant %s", got, want)
 	}
@@ -446,7 +460,8 @@ func TestStatusDocumentGolden(t *testing.T) {
 		}
 		bwant := `{"version":2,"fingerprint":"","listening":"127.0.0.1:20602","handshake":"v4","policy":"plain",` +
 			`"maxClients":0,"clients":0,"startedAt":"<TIME>","uptimeSeconds":<UP>,` +
-			`"keyring":null,"sessions":[],"refusals":0,"refusals_dropped":0,"accept_retries":<RETRIES>}`
+			`"keyring":null,"sessions":[],"refusals":0,"refusals_dropped":0,"accept_retries":<RETRIES>,` +
+			`"daemon_clock":"<CLOCK>","max_seen_clock":"<CLOCK>","clock_backward_steps":0,"revocation_enforce":"load","expiry_warn_seconds":2592000,"expiring_within_30d":0}`
 		if got := normalizeStatusDocument(braw); got != bwant {
 			t.Errorf("no-ring document:\n got %s\nwant %s", got, bwant)
 		}
@@ -469,6 +484,7 @@ func TestStatusCommandGolden(t *testing.T) {
 		want := "" +
 			"burrow daemon 127.0.0.1:20600 handshake=v4 policy=aesgcm clients=2/64 uptime=1h16m7s fingerprint=" + strings.Repeat("ab", 48) + "\n" +
 			"keyring: /etc/burrow/clients.json (5 clients, sha256 " + strings.Repeat("cd", 32) + ")\n" +
+			"identity: enforce= clock=- max_seen_clock=- backward_steps=0 expiry_warn=- expiring_soon=0 keyring_bytes=0\n" +
 			"CLIENT  ID  PLANE    STATE   REMOTE             AGE   REKEYS  SENT  RECV  DROPPED\n" +
 			"alice   s3  packets  active  203.0.113.7:52112  2m3s  1       120   98    2\n" +
 			"-       s5  stdio    active  203.0.113.9:40123  40s   0       -     -     -\n"
@@ -496,6 +512,7 @@ func TestStatusCommandGolden(t *testing.T) {
 		want := "" +
 			"burrow daemon 127.0.0.1:20600 handshake=v4 policy=plain clients=2/0 uptime=1h16m7s fingerprint=\n" +
 			"keyring: none\n" +
+			"identity: enforce= clock=- max_seen_clock=- backward_steps=0 expiry_warn=- expiring_soon=0 keyring_bytes=-\n" +
 			"CLIENT  ID  PLANE  STATE  REMOTE  AGE  REKEYS  SENT  RECV  DROPPED\n"
 		if stdout.String() != want {
 			t.Errorf("status table without a ring:\n got %q\nwant %q", stdout.String(), want)

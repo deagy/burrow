@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"net/netip"
+	"os"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -172,6 +173,20 @@ type DaemonRunner struct {
 	// 0, or not configured) and renders as enforce_after=never — an honest
 	// statement, not a timer. Set by the composition layer; never parsed here.
 	RekeyPeriod time.Duration
+	// ExpiryWarn is how far ahead of a key's refusal instant the daemon warns
+	// that the key is about to stop working: the warning fires at startup and
+	// at every reload for a key the daemon will refuse within this window. It
+	// is a warning only — nothing here can fail a load, and a ring with
+	// nothing expiring produces no line at all. Zero selects DefaultExpiryWarn;
+	// a negative value switches the warning off. Set by the composition layer
+	// from [Daemon].ExpiryWarn; nothing here parses configuration.
+	ExpiryWarn time.Duration
+	// Clock is the source of the time every identity validity verdict is
+	// decided against. nil is the wall clock. It exists so a test can ask the
+	// daemon what it decides at a named instant instead of waiting for the
+	// world clock to arrive there; in production there is exactly one answer
+	// to "what time is it", and it is the daemon's.
+	Clock       func() time.Time
 	AuthTimeout time.Duration
 	// admission bounds the number of concurrent pre-auth (pre-registry-
 	// admission) handshakes a daemon runs: past its cap a fresh
@@ -198,6 +213,20 @@ type DaemonRunner struct {
 	// runner instead of writing shared state another runner's drainer may be
 	// reading, which is what a package-level hook raced under -race.
 	refusalFlushInterval time.Duration
+	// clockMu guards the lazily built clock authority; clock is the ONE place
+	// identity validity gets its "now" from (clock.go). It also remembers the
+	// largest clock it has ever believed, which is what makes a step backward
+	// visible instead of silently re-admitting a key that already expired.
+	clockMu sync.Mutex
+	clock   *clockAuthority
+	// expiringSoon is how many ring keys the last load found inside the
+	// expiry-warning window, keyringBytes the size of those bytes, and
+	// keyringLoadErr the last load refusal text. All three are daemon-scope
+	// facts: they are true with zero live sessions.
+	expiringSoon   atomic.Int64
+	keyringBytes   atomic.Int64
+	keyringLoadMu  sync.Mutex
+	keyringLoadErr string
 	// refusals counts every connection this daemon turned away: the
 	// pre-auth budget refusals and the hello-deadline refusals. The counts
 	// are surfaced in the status document (refusals / refusals_dropped),
@@ -360,6 +389,19 @@ func StartDaemonServices(ctx context.Context, rd *DaemonRunner, lf *conf.Lifecyc
 	rd.refuseCh = make(chan string, refusalLogQueue)
 	rd.refusalEvents = make(chan refusalEvent, refusalLogQueue)
 	go drainRefusalLogs(ctx, rd)
+	// The ring facts that are true from the first byte served, decided once
+	// here because every daemon path passes: the accepted document's size (the
+	// figure the ceiling is judged against — measured by stat of the same path
+	// the daemon just loaded, a microsecond after the load), the enforcement
+	// mode and warning window in force, and the keys that will age out inside
+	// that window, named before anything breaks. Warnings never fail a start.
+	if ring, ringPath, _ := rd.KeyRing.Snapshot(); ring != nil {
+		if st, err := os.Stat(ringPath); err == nil {
+			rd.noteKeyringLoad(int(st.Size()), nil)
+		}
+		rd.Logf("daemon identity enforce=%s expiry_warn=%s\n", rd.revocationPolicy(), rd.expiryWarn())
+		rd.warnExpiring(ring, "load")
+	}
 	// The SIGHUP reload watcher (reloads from the ring path, swaps the holder on
 	// success, keeps the running ring on any failure). Its lifetime is the
 	// teardown context, not the daemon context: a SIGHUP that lands during the

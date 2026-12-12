@@ -87,16 +87,17 @@ func runPreflight(path string, stdout io.Writer) error {
 		}
 		_, err := fmt.Fprintf(stdout, "burrow preflight: %s: v1 document loads as an empty ring\n", path)
 		return err
-	case auth.RingShapeV2:
-		// The v2 schema is the only ring format this build loads: parse
-		// with the daemon's own loader and report the clients it admits.
+	case auth.RingShapeV2, auth.RingShapeV3:
+		// The v2/v3 schemas are the ring formats this build loads: parse
+		// with the daemon's own loader and report the clients it admits,
+		// naming the detected shape exactly as the classifier sees it.
 		ring, err := auth.ParseKeyRing(raw)
 		if err != nil {
 			return fmt.Errorf("burrow: preflight %s: %w", path, err)
 		}
 		ids := ring.IDs()
-		_, err = fmt.Fprintf(stdout, "burrow preflight: %s: v2 ring parses: %d clients, ids: %s\n",
-			path, len(ids), strings.Join(ids, ", "))
+		_, err = fmt.Fprintf(stdout, "burrow preflight: %s: %s ring parses: %d clients, ids: %s\n",
+			path, shape, len(ids), strings.Join(ids, ", "))
 		return err
 	default:
 		// Malformed: report the parser's refusal rather than panicking. The

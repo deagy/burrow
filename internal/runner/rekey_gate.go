@@ -104,13 +104,18 @@ func (r *DaemonRunner) identityAuthGate(hw *helloConn, ring *auth.KeyRing, id, r
 	if err != nil {
 		return stream, false
 	}
-	if err := ring.CheckIdentity(string(peerID), time.Now()); !errors.Is(err, auth.ErrKeyRevoked) {
+	now := r.identityNow()
+	if err := ring.CheckIdentity(string(peerID), now); !errors.Is(err, auth.ErrKeyRevoked) {
 		return stream, false
 	}
 	// Record first, close second: the bytes are the last thing the peer reads
 	// before the transport death it must not mistake for a network fault.
 	_ = writeRefusalRecord(hw, identityRevokedRefusalText)
-	r.noteVersionedRefusal(remote, fmt.Sprintf("id=%q identity=revoked", string(peerID)))
+	// The refusal rides the bounded aggregation queue like every other named
+	// refusal (never an inline write), and it names the REJECTED key: the
+	// computed selector and sha384 fingerprint of the bytes the ring refused,
+	// plus the deciding clock, so the line can be replayed against the window.
+	r.noteVersionedRefusal(remote, identityRefusalSubject(ring, string(peerID), err, now))
 	return stream, true
 }
 
@@ -204,7 +209,7 @@ func lifecycleReasonWord(err error) string {
 // generation — the same CheckIdentity truth authentication uses — and a
 // refused identity fails the flight, which kills the session.
 func (g *rekeyGate) authorize() error {
-	now := time.Now()
+	now := g.r.identityNow()
 	// Observe an epoch advance FIRST: a flight arriving after an unobserved
 	// rotation resets the rekey clock this gate estimates from.
 	if g.epoch != nil {
@@ -237,7 +242,7 @@ func (g *rekeyGate) authorize() error {
 		e.setReason(identityCloseReason(err))
 	}
 	g.r.evictMu.Unlock()
-	return fmt.Errorf("rekey refused: key %s", lifecycleReasonWord(err))
+	return fmt.Errorf("rekey refused: key %s daemon_clock=%s", lifecycleReasonWord(err), now.UTC().Format(time.RFC3339))
 }
 
 // markEnforce records that the just-published ring made this session's
@@ -342,7 +347,7 @@ func (r *DaemonRunner) checkIdentityAtAuth(id, client string, ring *auth.KeyRing
 	if ring == nil {
 		return ""
 	}
-	err := ring.CheckIdentity(client, time.Now())
+	err := ring.CheckIdentity(client, r.identityNow())
 	if err == nil {
 		return ""
 	}

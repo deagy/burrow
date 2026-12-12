@@ -65,6 +65,7 @@ burrow
   down         Take the conf's TUN interface down
   status       Ask a running daemon who is connected (reads its status socket)
   preflight    Validate a client key ring before a daemon loads it (read-only)
+  check        Read-only offline check of a conf, key ring, or pin file (exit classes 3/4/5)
   export       Export a client's public bundle from its master seed (offline)
 ```
 
@@ -643,6 +644,17 @@ ServerKeyFile = /etc/burrow/server.key
 # Under the shipped unit, use /run/burrow/burrow.sock — the `RuntimeDirectory`
 # (mode 0700) that the unit creates.
 StatusSocket = /run/burrow/burrow.sock
+# When an identity the live ring no longer accepts is taken away from a LIVE
+# session: load (the default, and any unrecognised value) evicts at the reload
+# that makes the identity inactive; next-rekey lets the session flow until its
+# next rekey, which is refused. New authentications are refused under both.
+# An invalid value refuses at load, naming the line that carried it.
+# RevocationEnforce = load
+# How far ahead of the instant a key stops being accepted the daemon warns that
+# the key is about to age out. At startup and at every reload, each key inside
+# the window logs one line naming client, selector, fingerprint, and the refusal
+# instant. A warning only: it never fails a load. Negative switches it off.
+# ExpiryWarn = 720h
 # Forward client-to-client packets straight to the destination client's queue
 # instead of writing them to the server TUN. Optional; absent = false (off, the
 # default). A bool (true or false); an out-of-set value refuses at load.
@@ -985,6 +997,7 @@ The default output is a `text/tabwriter` table, one row per live session. This i
 ```
 burrow daemon 127.0.0.1:20600 handshake=v4 policy=aesgcm clients=2/64 uptime=1h16m7s fingerprint=abababababababababababababababababababababababababababababababababababababababababababababababab
 keyring: /etc/burrow/clients.json (5 clients, sha256 cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd)
+identity: enforce= clock=- max_seen_clock=- backward_steps=0 expiry_warn=- expiring_soon=0 keyring_bytes=0
 CLIENT  ID  PLANE    STATE   REMOTE             AGE   REKEYS  SENT  RECV  DROPPED
 alice   s3  packets  active  203.0.113.7:52112  2m3s  1       120   98    2
 -       s5  stdio    active  203.0.113.9:40123  40s   0       -     -     -
@@ -994,6 +1007,7 @@ Reading it:
 
 - The summary line is the daemon itself: what it listens on (the single address, or the pool joined exactly as the `daemon serving pool …` startup line joins it), the handshake (always `v4` — the authenticated wire protocol the daemon speaks; the field stayed in the schema as a constant when the unauthenticated daemon mode and the `--handshake` flag that used to vary it were removed), the policy, `clients=<current>/<max>`, uptime, and the server identity fingerprint — the SHA-384 of the daemon's long-lived identity bundle, exactly what clients pin — which is empty only in the defensive no-identity case (every daemon path requires `--server-key-file`).
 - The `keyring` line names the file the daemon loaded, how many clients it holds, and `sha256 <hex>`: the SHA-256 of the **exact ring bytes the daemon accepted**. It prints `keyring: none` (JSON `null`) for a daemon that holds no ring; since the v1 daemon mode was removed every daemon path loads one, so this is the defensive case only.
+- The `identity` line is daemon-scope identity-lifecycle truth — it is complete with zero live sessions. `enforce` is the revocation-enforcement mode in force (`load` or `next-rekey`; `-` only in the pinned synthetic fixtures, a live daemon always reports one); `clock` is the daemon's deciding clock for identity validity (RFC3339 UTC) and `max_seen_clock` the furthest instant it has ever believed; `backward_steps` counts clock corrections larger than the five-minute window tolerance the identity layer itself grants — a VM restored from an old snapshot raises it instead of silently re-admitting a key that had already expired; `expiry_warn` is the expiry-warning window in force (`-` when switched off); `expiring_soon` is how many loaded keys the daemon will refuse inside that window; `keyring_bytes` is the size of the accepted ring bytes (the figure the ring size ceiling is judged against; `-` with no ring). A `keyring load error:` line appears below it when the last reload was refused — the generation above is then still in service.
 - `AGE` is the session's age in `time.Duration` form, derived from its start time. There is no per-packet activity clock, so age is all the daemon reports.
 - `SENT`/`RECV`/`DROPPED` are packet-plane counters. A `plane=stdio` row prints `-` in all three, and its JSON omits `sent`/`recv`/`dropped` entirely rather than zero-filling them.
 - `CLIENT` prints `-` when the session carries no client id (JSON `auth` is `""` for the same reason). Every session the authenticated daemon admits has one, so `-` appears only in the pinned no-identity fixture rows below.
@@ -1004,6 +1018,7 @@ The no-ring/no-identity form the same CLI golden test pins — a synthetic snaps
 ```
 burrow daemon 127.0.0.1:20600 handshake=v4 policy=plain clients=2/0 uptime=1h16m7s fingerprint=
 keyring: none
+identity: enforce= clock=- max_seen_clock=- backward_steps=0 expiry_warn=- expiring_soon=0 keyring_bytes=-
 CLIENT  ID  PLANE  STATE  REMOTE  AGE  REKEYS  SENT  RECV  DROPPED
 ```
 
@@ -1023,12 +1038,13 @@ alice   47b09e3625fdb39c7361c274161fd2d3  stdio  draining  @       1s   0       
 | `listening`, `handshake`, `policy` | the same values as the summary line; `handshake` is the constant `"v4"` — the authenticated wire protocol the daemon speaks, kept as a constant since the flag and the mode it used to select were removed |
 | `maxClients`, `clients` | the cap (`0` = unlimited) and the current registry count; a draining session still holds its slot until it leaves |
 | `startedAt`, `uptimeSeconds` | daemon start (RFC3339 UTC) and uptime |
-| `keyring` | `{"path": "...", "clients": <n>, "sha256": "<hex of the accepted bytes>"}`, or `null` with no ring |
+| `keyring` | `{"path": "...", "clients": <n>, "sha256": "<hex of the accepted bytes>", "keyring_bytes": <n>}`, or `null` with no ring |
 | `sessions[]` | `id`, `client`, `remote`, `plane` (`packets` or `stdio`), `policy`, `state`, `auth`, `startedAt`, `ageSeconds`, `rekeys` — plus `sent`, `recv`, `dropped` on `plane=packets` rows only — plus the session-truth block below, always present on every row |
 | Session truth (every row) | `suite` (the declared, echoed cipher suite as `0xNN`), `sig_alg` (the identity signature pair, `ml-dsa-87+ed25519`), `kem_fingerprint` (SHA-384 of this session's ephemeral KEM public key), `server_identity_fingerprint` (SHA-384 of the daemon's own identity bundle — what clients pin), `client_identity_fingerprint` (SHA-384 of the admitted client's key-ring bundle), `pinned` (bool), `handshake_bytes` (int, bytes moved during the auth exchange), `x25519_ephemeral` (SHA-384 hex of the daemon's local X25519 ephemeral public value, same fingerprint convention as `kem_fingerprint`; present only on observed suite-`0x02` rows) |
 | `refusals` | every connection the daemon turned away (pre-auth budget and hello-deadline refusals); a cumulative counter |
 | `refusals_dropped` | refusal lines that did not reach the daemon's bounded refuse queue (the silent-drop count); a cumulative counter. What a dropped refusal record means for the operator: `refusals` stays exact either way — it is counted when the connection is turned away, not when the line drains — so a non-zero value means the per-peer refusal detail (who, when, why) was under-reported in the refuse log while the totals stayed authoritative. Nothing on the peer side needs remedying; sustained growth across polls says the refuse queue's bound deserves a look |
 | `accept_retries` | temporary accept retries across every tunnel serve loop since process start (capped-backoff retries on transient accept errors); a cumulative counter |
+| Identity lifecycle (daemon scope, additive at `version: 2`) | `daemon_clock` (RFC3339 UTC the daemon decides identity validity with), `max_seen_clock` (furthest instant ever believed; absent until the first verdict), `clock_backward_steps` (corrections larger than the window tolerance), `revocation_enforce` (`load` or `next-rekey`), `expiry_warn_seconds` (warning window in force; `0` = off), `expiring_within_30d` (keys the daemon will refuse inside the window; the key is named for the default window, the window beside it is the truth), `keyring_load_error` (absent unless the last load was refused; then the refusal text — the older generation stays in service), `keys[]` (per-key `id`, `alg`, `selector` (16 hex), `fingerprint` (`sha384:<hex>`), `not_before`/`not_after` (`unbounded` when the key carries no bound), `revoked`, `state` (`active`/`revoked`/`expired`/`not-yet-valid`), `refuses_at` (the instant the refusal lands, absent when unbounded), `expiring_soon` — the ring's own verdicts at `daemon_clock`, present whenever a ring is loaded, with or without sessions) |
 
 The session-truth keys are **always emitted on every row** — consumers can bind to the key set alone and never need an existence check. An absent *observation* is reported as the field's zero value, never as a missing key: `""` means the daemon did not observe that value for this session (a legacy-v1-era row, or a client whose identity the ring cannot resolve for `client_identity_fingerprint`), `false`/`0` likewise. The three always-present fingerprints are three distinct values with three distinct meanings and never share a value: the ephemeral KEM key is per-handshake and changes on every reconnect (it is the same value as the startup line's `fingerprint=`), the server identity fingerprint is long-lived and stable across restarts, the client identity fingerprint identifies the ring entry that was admitted. `pinned` is the daemon's *observation of the handshake* — true only when the client asked for the identity presentation to be omitted, which a full-bundle pin does — not a statement that the client verified anything (see pin semantics above); an element-pin or unpinned client reads `pinned=false`. This block is additive growth on the version 2 document: `version` stays `2` because no existing field changed meaning, so readers that tolerate unknown fields (all do) keep working across the change. `x25519_ephemeral` is the one exception to the always-present rule: the emitter omits the key entirely on rows that are not observed suite-`0x02` sessions, so its absence means "this session did not run the hybrid suite", not "unobserved".
 
@@ -1038,13 +1054,32 @@ The socket is a one-shot server: every connection gets exactly one newline-termi
 
 Security: the socket is unauthenticated apart from its `0600` mode. Anything that can open it — same uid, or root — sees client ids, peer addresses, and traffic counters. There is no access control beyond the file mode.
 
-By-name refusals (a pre-v4 hello, a demanded suite) reach the refuse log as aggregate lines: `peer source=v4:203.0.113.7 version=3 refused x4, first=<ts>, last=<ts>, refusals_dropped=<n>` — one line per (source bucket, reason) per flush window, where the reason is `version=<byte>` or `suite=0x<byte>`, emitted by a 30-second periodic prune and once more when the daemon retires. The source bucket is `/32` for an IPv4 source and `/64` for an IPv6 source (`unknown` for an unparseable remote) — the same scope the pre-authentication cap is defined against — so a line attributes refusals without naming each source port. Because a flush prunes the bucket, summed `x` counts cover only the window since the previous line, not the process lifetime: the authoritative totals are the cumulative `refusals` and `refusals_dropped` in the status document.
+By-name refusals (a pre-v4 hello, a demanded suite, an identity the ring refuses) reach the refuse log as aggregate lines: `peer source=v4:203.0.113.7 version=3 refused x4, first=<ts>, last=<ts>, refusals_dropped=<n>` — one line per (source bucket, reason) per flush window, where the reason is `version=<byte>`, `suite=0x<byte>`, or an identity refusal naming the rejected key (`id="<client>" key=<revoked|expired|not-yet-valid> computed_selector=<16 hex> fingerprint=sha384:<hex> not_after=<ts> daemon_clock=<ts>` — the computed selector and fingerprint of the bytes that were refused, never a truncated key prefix), emitted by a 30-second periodic prune and once more when the daemon retires. The source bucket is `/32` for an IPv4 source and `/64` for an IPv6 source (`unknown` for an unparseable remote) — the same scope the pre-authentication cap is defined against — so a line attributes refusals without naming each source port. Because a flush prunes the bucket, summed `x` counts cover only the window since the previous line, not the process lifetime: the authoritative totals are the cumulative `refusals` and `refusals_dropped` in the status document.
 
 A failing `status` exits 1, and its message arrives after burrow's usual `burrow:` error prefix:
 
 - `burrow: status: cannot reach daemon at "/run/burrow.sock": <err>` — wrong path, or the daemon is not running (this also covers a socket file left behind by a `kill -9`ed daemon: it dials, nothing answers)
 - `burrow: status: daemon sent an unreadable document: <err>` — the socket answered with something that is not the version 2 document
 - `burrow: status: daemon response too large` — the answer exceeded the 4 MiB read cap; the cap applies to `--json` too, because it is a read limit, not a rendering one
+
+### `burrow check`
+
+```bash
+burrow check conf /etc/burrow/burrow.conf     # the whole deployment's identity posture
+burrow check ring /etc/burrow/clients.json    # one key ring
+burrow check pin  /etc/burrow/server.pin      # one server pin file
+burrow check ring /etc/burrow/clients.json --expiry-warn 168h
+```
+
+Read-only and fully offline: no daemon, no sockets, no new trust boundary — the same readers the daemon itself uses (the ring is read through the same bounded, ceiling-enforced path, so an oversized ring is refused with its byte count and the cap, before parsing), and the same validity rules, including the five-minute clock-skew tolerance applied outward on both ends of every validity window. `check ring` prints the document shape and version the classifier detected, then one line per key with algorithm, selector, fingerprint, validity window, revoked state, and the instant the daemon will refuse it. `check conf` prints the effective revocation-enforce mode and expiry-warning window, then checks the ring the conf points at. `check pin` prints how many pin generations load and each generation's fingerprint and expiry.
+
+Exit classes (0 for everything else, 1 for usage/parse refusals):
+
+| Exit | Means |
+|---|---|
+| 3 | an identity key (or pin generation) is refused **now**: revoked, expired past its tolerance, or not yet valid — the fix is the ring or the pin, not a restart |
+| 4 | a key is accepted now but falls inside the expiry-warning window (`--expiry-warn`, default 30 days; negative switches it off) — rotate before it lands |
+| 5 | `check conf`: the ring the conf names cannot load (unreadable, oversized, malformed), so the next `SIGHUP` reload will not take effect and the daemon keeps serving its previous generation; the refusal text names why |
 
 ### Reloading the key ring with `SIGHUP`
 

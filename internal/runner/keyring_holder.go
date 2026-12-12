@@ -24,7 +24,6 @@ import (
 	"os/signal"
 	"sync"
 	"syscall"
-	"time"
 
 	"github.com/deagy/burrow/internal/conf"
 	"github.com/deagy/burrow/pkg/auth"
@@ -106,6 +105,10 @@ func (r *DaemonRunner) ReloadKeyRing() {
 	// reload-failure line so operators see exactly which path failed.
 	warns, audited, refusal := conf.TrustAnchorAuditBytes(os.Geteuid() == 0, path)
 	if refusal != nil {
+		// The refusal is what the operator would otherwise infer from the
+		// document still being the old one: the status document reports the
+		// outcome of the last load attempt beside the generation in service.
+		r.noteKeyringLoad(0, refusal)
 		r.Logf("daemon keyring reload failed path=%s: %v\n", path, refusal)
 		return
 	}
@@ -148,6 +151,9 @@ func (r *DaemonRunner) ReloadKeyRing() {
 	// and needs no write anywhere.
 	newRing, newSHA, err := LoadKeyRingHashedBytes(path, data)
 	if err != nil {
+		// The ceiling and every parse refusal land here: the retained
+		// generation stays in service, and the status document says so.
+		r.noteKeyringLoad(len(data), err)
 		r.Logf("daemon keyring reload failed path=%s: %v\n", path, err)
 		return
 	}
@@ -211,7 +217,7 @@ func (r *DaemonRunner) ReloadKeyRing() {
 	// Membership victims (scanEvictions, presence) and enforcement victims
 	// (validity, load policy) dispatch together; next-rekey markings return
 	// their one log lines for emission after the window, never inside it.
-	enforceVictims, enforceLines := r.enforceIdentityTruth(newRing, time.Now())
+	enforceVictims, enforceLines := r.enforceIdentityTruth(newRing, r.identityNow())
 	victims = append(victims, enforceVictims...)
 	r.evictMu.Unlock()
 	r.dispatchEvictions(victims)
@@ -221,6 +227,12 @@ func (r *DaemonRunner) ReloadKeyRing() {
 	for _, line := range enforceLines {
 		r.Logf("%s\n", line)
 	}
+	// The accepted document's size is the figure the ceiling is judged
+	// against, and the keys that are about to age out are named here — at
+	// startup and at every reload — so the answer exists before anything
+	// breaks. Warnings never fail a load.
+	r.noteKeyringLoad(len(data), nil)
+	r.warnExpiring(newRing, "reload")
 	// One SIGHUP rotates ring AND the daemon's own signing identity: the
 	// signer is re-read only after the ring accepted, so a ring refusal (all
 	// failure paths return above) never leaves the daemon signing with a key

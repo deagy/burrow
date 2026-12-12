@@ -64,6 +64,15 @@ type StatusKeyRing struct {
 	Path    string `json:"path"`
 	Clients int    `json:"clients"`
 	SHA256  string `json:"sha256"`
+	// Bytes is the length of the accepted document currently in service.
+	// Scope: daemon — it describes the loaded generation, not a session,
+	// so it is non-zero with zero live sessions. Absence: it is absent only
+	// with the whole keyring block (a daemon serving without a ring), never
+	// alone; a block with no bytes figure predates the field. Bound: the
+	// ring intake ceiling (auth.MaxKeyRingBytes) is enforced on the read, so
+	// this figure can never exceed it. Order position: last in the keyring
+	// object, after sha256. Version policy: additive at StatusVersion 2.
+	Bytes int `json:"keyring_bytes"`
 }
 
 // StatusSession is one session row. sent/recv/dropped are pointers so a stdio
@@ -168,6 +177,81 @@ type StatusSnapshot struct {
 	// serve loop since process start (the review ruling on status counters,
 	// added by the operator-truth batch).
 	AcceptRetries int64 `json:"accept_retries"`
+	// DaemonClock is the daemon's own deciding clock — the single instant
+	// every identity verdict in this document was judged against — as RFC
+	// 3339 UTC. Scope: daemon. Absence semantics: the key is always present;
+	// a daemon that has not yet made a verdict reports the clock it is
+	// holding now, so there is no "unset". Rendering: shown as the daemon
+	// clock on the status header line and verbatim in JSON. Bound: 20
+	// characters. Order position: appended after accept_retries. Version
+	// policy: additive at StatusVersion 2, the version is NOT bumped.
+	DaemonClock string `json:"daemon_clock"`
+	// MaxSeenClock is the furthest instant the daemon's clock authority has
+	// ever handed out, as RFC 3339 UTC. Scope: daemon. Absence semantics: the
+	// key is always present; it equals DaemonClock unless the clock has been
+	// corrected backward, in which case it is later and names a window already
+	// passed. Rendering: the max-seen clock on the status header line, verbatim
+	// in JSON. Bound: 20 characters. Order position: after daemon_clock.
+	// Version policy: additive at StatusVersion 2.
+	MaxSeenClock string `json:"max_seen_clock"`
+	// ClockBackwardSteps counts how many times the deciding clock stepped
+	// backward past the identity tolerance (five minutes) — a snapshot restore
+	// or a large NTP correction. Scope: daemon. Absence semantics: the key is
+	// always present; zero is the normal value. Rendering: the backward-steps
+	// count on the status header line, verbatim in JSON. Bound: a count. Order
+	// position: after max_seen_clock. Version policy: additive at
+	// StatusVersion 2. A non-zero count with zero live sessions is exactly the
+	// case that must be visible: the clock moved, nothing was re-admitted
+	// silently, and the operator can see which verdicts predate the step.
+	ClockBackwardSteps int64 `json:"clock_backward_steps"`
+	// RevocationEnforce names the enforcement mode the daemon is running:
+	// "load" or "next-rekey". Scope: daemon. Absence semantics: the key is
+	// always present; it reports the normalised mode (an unset or unknown
+	// value reads "load", the fail-closed default). Rendering: the enforce
+	// mode on the status header line, verbatim in JSON. Bound: a short word.
+	// Order position: after clock_backward_steps. Version policy: additive at
+	// StatusVersion 2.
+	RevocationEnforce string `json:"revocation_enforce"`
+	// ExpiryWarnSeconds is the expiry-warning window in force, in seconds:
+	// a key the daemon will refuse within this many seconds earns a warning at
+	// load and reload. Scope: daemon. Absence semantics: the key is always
+	// present; zero means the warning is switched off, never "unknown".
+	// Rendering: the window as a Go duration on the status header line, the
+	// raw second count here. Bound: a count. Order position: after
+	// revocation_enforce. Version policy: additive at StatusVersion 2.
+	ExpiryWarnSeconds int64 `json:"expiry_warn_seconds"`
+	// ExpiringSoon is how many keys of the loaded ring fall inside the
+	// expiry-warning window. Scope: daemon — it is non-zero with zero live
+	// sessions, the fact a status poll must surface before anything breaks.
+	// Absence semantics: the key is always present; zero means nothing is
+	// expiring within the window. Rendering: the expiring count on the status
+	// header line, verbatim in JSON. Bound: at most the ring's key count.
+	// Order position: after expiry_warn_seconds. Version policy: additive at
+	// StatusVersion 2.
+	ExpiringSoon int `json:"expiring_within_30d"`
+	// KeyRingLoadError carries the last key-ring load or reload refusal text
+	// verbatim (the ceiling refusal naming byte count and cap, or a parse
+	// error). Scope: daemon. Absence semantics: the key is absent (never
+	// empty) while the last load succeeded; a non-empty value means the
+	// document still in service is the PREVIOUS generation, and the text is
+	// exactly why. Rendering: appended to the keyring line when set. Bound:
+	// one error string. Order position: after expiring_within_30d. Version
+	// policy: additive at StatusVersion 2, emitted with omitempty so a healthy
+	// daemon's document does not grow a stray empty key.
+	KeyRingLoadError string `json:"keyring_load_error,omitempty"`
+	// Keys reports every key of the loaded ring the way the daemon judges it
+	// right now — algorithm, selector, fingerprint, not_before/not_after,
+	// revoked, and the verdict — so a daemon with zero live sessions still
+	// shows per-key state. Scope: daemon. Absence semantics: the list is
+	// absent (nil, not empty) when no ring is installed at all; a loaded ring
+	// always reports its full key list, including a ring with zero clients.
+	// Rendering: one table row per key beneath the daemon line, verbatim as a
+	// JSON array here. Bound: the ring's own size ceiling bounds the count, so
+	// the document stays inside StatusResponseMax. Order position: after the
+	// daemon counters, before the session rows are marshalled (it is the last
+	// field declared, hence last in the object). Version policy: additive at
+	// StatusVersion 2.
+	Keys []StatusRingKey `json:"keys,omitempty"`
 }
 
 // StatusMeta carries the daemon-level facts the status document reports
@@ -224,7 +308,7 @@ func (r *DaemonRunner) UntrackSession(id string) {
 // the drain window and a session that has already left is gone from the next
 // document. Rows are ordered by StartedAt ascending, tie-broken by id.
 func (r *DaemonRunner) BuildStatusSnapshot(meta StatusMeta) StatusSnapshot {
-	now := time.Now()
+	now := r.identityNow()
 	snap := StatusSnapshot{
 		Version:     StatusVersion,
 		Fingerprint: meta.Fingerprint,
@@ -242,6 +326,23 @@ func (r *DaemonRunner) BuildStatusSnapshot(meta StatusMeta) StatusSnapshot {
 		StartedAt:     r.StartedAt.UTC().Format(time.RFC3339),
 		UptimeSeconds: int64(now.Sub(r.StartedAt).Seconds()),
 	}
+	// The clock facts, read from the same authority every verdict used: the
+	// deciding instant (this snapshot's own "now"), the furthest instant the
+	// daemon ever handed out, and how many times the wall clock stepped
+	// backward past the tolerance since start-up. A restored snapshot shows
+	// up here as max_seen_clock ahead of daemon_clock with a non-zero step
+	// count — the reader can tell which verdicts fall inside a window that
+	// had already passed.
+	snap.DaemonClock = now.UTC().Format(time.RFC3339)
+	_, maxSeen, steps, _ := r.clockAuthority().report()
+	if !maxSeen.IsZero() {
+		snap.MaxSeenClock = maxSeen.UTC().Format(time.RFC3339)
+	}
+	snap.ClockBackwardSteps = steps
+	snap.RevocationEnforce = r.revocationPolicy()
+	snap.ExpiryWarnSeconds = int64(r.expiryWarn().Seconds())
+	snap.ExpiringSoon = int(r.expiringSoon.Load())
+	snap.KeyRingLoadError = r.keyringLoadError()
 	// The keyring block reads the holder's current unit: path, client count,
 	// and hash always come from the same accepted generation, and the block
 	// is null for a daemon with no ring.
@@ -250,7 +351,12 @@ func (r *DaemonRunner) BuildStatusSnapshot(meta StatusMeta) StatusSnapshot {
 			Path:    ringPath,
 			Clients: len(ring.IDs()),
 			SHA256:  ringSHA,
+			Bytes:   int(r.keyringBytes.Load()),
 		}
+		// Daemon-scope per-key lifecycle rows, judged by the same reporter
+		// an offline check runs — present with zero live sessions, absent
+		// only when there is no ring at all.
+		snap.Keys = RingKeyVerdicts(ring, now, r.expiryWarn())
 	}
 	// The daemon-scope fingerprint is the CURRENT signing generation, not
 	// the startup one: after a hot swap the holder is the truth operators

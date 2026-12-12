@@ -95,6 +95,20 @@ func exitCode(err error) int {
 	if runner.IsTerminalRefusal(err) {
 		return exitTerminalRefusal
 	}
+	// The offline check exit classes (check.go): each names a different
+	// supervisor answer, so they are distinct codes, never folded into 1.
+	var expired *CheckExpiredError
+	if errors.As(err, &expired) {
+		return exitCheckExpired
+	}
+	var expiring *CheckExpiringError
+	if errors.As(err, &expiring) {
+		return exitCheckExpiring
+	}
+	var reload *CheckReloadError
+	if errors.As(err, &reload) {
+		return exitCheckReload
+	}
 	return 1
 }
 
@@ -195,7 +209,7 @@ func newRootCommand(ctx context.Context, stdin io.Reader, stdout, stderr io.Writ
 				_, err := fmt.Fprintf(stdout, "burrow version %s\n", versionString())
 				return err
 			}
-			return fmt.Errorf("usage: burrow <serve|dial|up|down|status|seed-source|keygen|identity-keygen|server-keygen|preflight|export> " +
+			return fmt.Errorf("usage: burrow <serve|dial|up|down|status|seed-source|keygen|identity-keygen|server-keygen|preflight|check|export> " +
 				"(--addr ADDR | --ports P1,P2,... --host HOST) --policy " +
 				"[--seed HEX | --seed-file PATH | SEED_ENV] [--mtu N] [--net tcp|unix] " +
 				"[--read-timeout D] [--write-timeout D] [--dial-timeout D] " +
@@ -236,6 +250,7 @@ func newRootCommand(ctx context.Context, stdin io.Reader, stdout, stderr io.Writ
 		newIdentityKeygenCommand(stderr),
 		newServerKeygenCommand(stderr),
 		newPreflightCommand(stdout),
+		newCheckCommand(stdout),
 		newExportCommand(stdout, stderr),
 	)
 
@@ -253,7 +268,7 @@ func newRootCommand(ctx context.Context, stdin io.Reader, stdout, stderr io.Writ
 			c.PersistentPreRunE = func(cmd *cobra.Command, args []string) error {
 				return rejectRootPersistentFlags(cmd, name, true)
 			}
-		case "status", "identity-keygen", "server-keygen", "keygen", "preflight", "export":
+		case "status", "identity-keygen", "server-keygen", "keygen", "preflight", "check", "export":
 			name := c.Name()
 			c.PersistentPreRunE = func(cmd *cobra.Command, args []string) error {
 				return rejectRootPersistentFlags(cmd, name, false)

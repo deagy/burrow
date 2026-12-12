@@ -148,6 +148,19 @@ type Daemon struct {
 	// ClientToClientSet reports whether the [Daemon] conf carried the
 	// key at all, mirroring the Set state of the other conf-driven knobs.
 	ClientToClientSet bool
+	// RevocationEnforce selects when a live session loses an identity the
+	// reloaded ring no longer accepts ([Daemon].RevocationEnforce): "load"
+	// (the default) acts at the reload itself, "next-rekey" defers to the
+	// session's next rekey. New authentications are refused under both. The
+	// loader refuses any other value at the line that carried it; the empty
+	// string is the unset state and behaves as "load".
+	RevocationEnforce string
+	// ExpiryWarn is how far ahead of a key's refusal instant the daemon warns
+	// that the key is about to stop working ([Daemon].ExpiryWarn, default 30
+	// days). It is a warning only — it fails nothing. The runner's own rule
+	// applies to the value: zero selects the default, negative switches the
+	// warning off.
+	ExpiryWarn time.Duration
 }
 
 // Tun holds the packet-plane flags of serve and dial.
@@ -1407,6 +1420,35 @@ func ServerConfFromSections(path string, sections []*IniSection) (*Server, error
 		return nil, err
 	} else {
 		sc.Daemon.ShutdownTimeout = sht
+	}
+
+	// Daemon.RevocationEnforce (optional; absent = "load"). Which moment an
+	// identity the reloaded ring no longer accepts is acted on for LIVE
+	// sessions: "load" evicts at the reload that drops the identity,
+	// "next-rekey" lets the session flow until its next rekey, which is then
+	// refused. New authentications are refused under both. A value outside
+	// the two is a typo that would silently decide who gets cut off and when,
+	// so it is refused by name at the line that carried it. The comparison is
+	// exact — the same strings the daemon runs and the status document
+	// reports.
+	if enforce, enforceLine, ok := dmn.optional("RevocationEnforce"); ok {
+		switch enforce {
+		case "load", "next-rekey":
+			sc.Daemon.RevocationEnforce = enforce
+		default:
+			return nil, fmt.Errorf("conf: %s:%d: [Daemon].RevocationEnforce %q is not one of load|next-rekey", path, enforceLine, enforce)
+		}
+	}
+
+	// Daemon.ExpiryWarn (optional; default 30 days). How far ahead of a key's
+	// refusal instant the daemon warns — at start-up and at every reload —
+	// that the key is about to stop working. A warning only: it fails no
+	// load and closes no session. Zero selects the default again; a negative
+	// duration switches the warning off.
+	if ew, _, err := dmn.duration("ExpiryWarn", 30*24*time.Hour); err != nil {
+		return nil, err
+	} else {
+		sc.Daemon.ExpiryWarn = ew
 	}
 
 	// Daemon.StatusSocket (optional; absent = no status control socket). The

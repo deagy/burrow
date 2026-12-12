@@ -88,6 +88,7 @@ func ai3LoadGen(t *testing.T, dir, name string) ai3Gen {
 // ai3Daemon is a live stdio-mode daemon wired the way the run path wires it,
 // serving exactly one concurrent stdio session on a reserved port.
 type ai3Daemon struct {
+	cancel   context.CancelFunc // the daemon context's cancel, exposed so a test can retire the daemon and force the refusal-aggregate flush
 	r        *DaemonRunner
 	log      *safeBuffer
 	out      *safeBuffer
@@ -119,6 +120,7 @@ func ai3Start(t *testing.T, policy string, period time.Duration) *ai3Daemon {
 	var log safeBuffer
 	var out safeBuffer
 	d := &ai3Daemon{
+		cancel:   cancel, // exposed so a test can retire the daemon and force the aggregate flush
 		log:      &log,
 		out:      &out,
 		stdinW:   stdinW,

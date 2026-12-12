@@ -67,6 +67,15 @@ open the socket sees client ids, remote addresses, and counters.`,
 	return cmd
 }
 
+// dash renders an absent optional string as "-" so a table row never shows an
+// empty field a reader must guess about.
+func dash(s string) string {
+	if s == "" {
+		return "-"
+	}
+	return s
+}
+
 // readStatusDocument dials the socket and reads the response to EOF, capped so
 // a daemon that never closes cannot grow the client without bound.
 //
@@ -129,6 +138,26 @@ func renderStatus(w io.Writer, snap runner.StatusSnapshot) error {
 			snap.KeyRing.Path, snap.KeyRing.Clients, snap.KeyRing.SHA256)
 	} else {
 		_, _ = fmt.Fprint(tw, "keyring: none\n")
+	}
+	// The daemon-scope identity line: the enforcement mode in force, the
+	// clock every identity verdict is decided against, the furthest instant
+	// that clock has ever handed out, how many times it stepped backward past
+	// its tolerance, the expiry-warning window, and how many keys sit inside
+	// it. All seven are daemon facts: they are printed with zero live
+	// sessions. A clock the daemon has never consulted renders as "-".
+	expiryWarn := "-"
+	if snap.ExpiryWarnSeconds > 0 {
+		expiryWarn = (time.Duration(snap.ExpiryWarnSeconds) * time.Second).String()
+	}
+	keyringBytes := "-"
+	if snap.KeyRing != nil {
+		keyringBytes = strconv.Itoa(snap.KeyRing.Bytes)
+	}
+	_, _ = fmt.Fprintf(tw, "identity: enforce=%s clock=%s max_seen_clock=%s backward_steps=%d expiry_warn=%s expiring_soon=%d keyring_bytes=%s\n",
+		snap.RevocationEnforce, dash(snap.DaemonClock), dash(snap.MaxSeenClock),
+		snap.ClockBackwardSteps, expiryWarn, snap.ExpiringSoon, keyringBytes)
+	if snap.KeyRingLoadError != "" {
+		_, _ = fmt.Fprintf(tw, "keyring load error: %s\n", snap.KeyRingLoadError)
 	}
 	_, _ = fmt.Fprint(tw, "CLIENT\tID\tPLANE\tSTATE\tREMOTE\tAGE\tREKEYS\tSENT\tRECV\tDROPPED\n")
 	for _, s := range snap.Sessions {
