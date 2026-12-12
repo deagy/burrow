@@ -245,7 +245,7 @@ make fuzz   # eleven fuzz targets: FuzzExpand (./pkg/expand), FuzzPacketRoute (.
             # FuzzHybridSeed (./pkg/seedlayer), FuzzNetinfoRecord (internal/runner),
             # FuzzKeyRing, FuzzKeyRingV2 and FuzzWireV4 (./pkg/auth), FuzzETSIKeyResponse (./pkg/etsi).
             # Target count and corpus size are generated claims:
-            # seed corpus of 499 files (pinned by TestFuzzSurface)
+            # seed corpus of 502 files (pinned by TestFuzzSurface)
 ```
 
 CI (`.github/workflows/ci.yml`) runs `gofmt`, `go vet`, `make lint`, the

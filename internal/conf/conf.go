@@ -1269,8 +1269,11 @@ func ClientConfFromSections(path string, sections []*IniSection) (*Client, error
 	}
 
 	// Reuse ValidateLifecycle (lifecycle.go) for the dial-side durations.
+	// Its messages are flag-branded for the CLI; a conf load owns its brand,
+	// so the message rides under conf: with the file named (the fuzzer found
+	// the bare burrow:-branded leak through this seam).
 	if err := ValidateLifecycle("dial", true, cc.Life); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("conf: %s: %v", path, strings.TrimPrefix(err.Error(), "burrow: "))
 	}
 
 	// Resolve the pin source (checked last so structural and earlier key
@@ -1600,9 +1603,11 @@ func ServerConfFromSections(path string, sections []*IniSection) (*Server, error
 		sc.Tun.DownCmd = down
 	}
 
-	// Reuse ValidateLifecycle for the serve-side durations.
+	// Reuse ValidateLifecycle for the serve-side durations. Its messages are
+	// flag-branded for the CLI; a conf load owns its brand, so the message
+	// rides under conf: with the file named.
 	if err := ValidateLifecycle("serve", true, sc.Life); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("conf: %s: %v", path, strings.TrimPrefix(err.Error(), "burrow: "))
 	}
 
 	// Daemon.ServerKeyFile is required (checked last so the other key checks

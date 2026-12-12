@@ -646,7 +646,7 @@ make fuzz               # eleven fuzz targets: FuzzExpand (./pkg/expand), FuzzPa
 ```
 
 The fuzz target set and corpus are generated claims. The tree holds a
-seed corpus of 499 files (pinned by TestFuzzSurface), and that test re-counts
+seed corpus of 502 files (pinned by TestFuzzSurface), and that test re-counts
 the Makefile, the tree and `testdata/fuzz/` on every run, failing if any of
 them — or this file, or README.md — disagrees.
 
