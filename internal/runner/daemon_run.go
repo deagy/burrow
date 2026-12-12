@@ -760,34 +760,40 @@ func (r *DaemonRunner) admitAndRecordSession(id, remote string, sess *auth.Sessi
 	releaseHandshake()
 
 	// Record the admitted v2 session. The record carries provenance only and
-	// never the derived seed.
+	// never the derived seed. The identity-lifecycle block and the suite
+	// string name what this instant can itself observe: the ring's own
+	// verdict for the accepted key at the deciding clock, and the full suite
+	// the handshake negotiated, with the module version.
+	obs := ComplianceObservation{
+		Operation: "tunnel-session",
+		Policy:    r.Policy,
+		Suite:     sess.Suite,
+		SigAlg:    sess.SigAlg,
+		// Admission verified the client's signature pair against
+		// the configured ring; the pin flag is the presentation
+		// omission the client asserted, reported as disclosure.
+		PeerIdentityPresented: true,
+		PeerIdentityVerified:  true,
+		PeerPinAsserted:       sess.Pinned,
+		// The X25519 contribution evidence: empty for suite 0x01, whose
+		// exchange carries no X25519 member, and the profile omits it
+		// there.
+		X25519Ephemeral:  sess.X25519Ephemeral,
+		SeedInput:        sessionSeedInput(sess.Suite),
+		FIPSModeEnforced: fips140.Enforced(),
+	}
 	if err := r.appendSessionEvidence(seedlayer.Record{
-		Source:         "session",
-		Method:         sess.Method,
-		SessionID:      id,
-		ClientID:       sess.ClientID,
-		KeyFingerprint: sess.ServerKeyFingerprint,
-		Consumed:       true,
-		FallbackUsed:   false,
-		ComplianceProfile: ComplianceProfile(ComplianceObservation{
-			Operation: "tunnel-session",
-			Policy:    r.Policy,
-			Suite:     sess.Suite,
-			SigAlg:    sess.SigAlg,
-			// Admission verified the client's signature pair against
-			// the configured ring; the pin flag is the presentation
-			// omission the client asserted, reported as disclosure.
-			PeerIdentityPresented: true,
-			PeerIdentityVerified:  true,
-			PeerPinAsserted:       sess.Pinned,
-			// The X25519 contribution evidence: empty for suite 0x01, whose
-			// exchange carries no X25519 member, and the profile omits it
-			// there.
-			X25519Ephemeral:  sess.X25519Ephemeral,
-			SeedInput:        sessionSeedInput(sess.Suite),
-			FIPSModeEnforced: fips140.Enforced(),
-		}),
-		Timestamp: time.Now().UTC(),
+		Source:            "session",
+		Method:            sess.Method,
+		SessionID:         id,
+		ClientID:          sess.ClientID,
+		KeyFingerprint:    sess.ServerKeyFingerprint,
+		Consumed:          true,
+		FallbackUsed:      false,
+		ComplianceProfile: ComplianceProfile(obs),
+		IdentityLifecycle: r.identityLifecycle(sess),
+		SuiteString:       SuiteString(obs),
+		Timestamp:         time.Now().UTC(),
 	}); err != nil {
 		r.Registry.Remove(id)
 		if ss != nil {

@@ -18,6 +18,12 @@ import (
 // and record shape are what these tests pin.
 const testComplianceProfile = "CNSA 2.0 key-establishment/symmetric (partial: HMAC-SHA256 tunnel-key expansion and ML-DSA-87/Ed25519 hybrid signatures outside the CNSA 2.0 claim; observed: operation tunnel-session, negotiated suite 0x01 (ML-KEM-1024), cipher policy aesgcm, peer identity verified against configured ring, client asserted a full-bundle pin, seed input ML-KEM-1024 handshake secret, HKDF-SHA-384 session-seed derivation, HMAC-SHA256 tunnel-key expansion, FIPS 140-3 module not enforced)"
 
+// testSuiteString is a suite-string value of the shape the runner's suite
+// builder produces (internal/runner.SuiteString). Like the compliance profile,
+// the seed layer carries the string without interpreting it; these tests pin
+// the field name and record shape, not the builder's prose.
+const testSuiteString = "github.com/deagy/burrow v0.0.0-test identity ml-dsa-87+ed25519 suite 0x01 (ML-KEM-1024) Go go1.27.5"
+
 // TestNormalizeSeed pins the seed-length rule: material shorter than 32 bytes
 // is rejected, longer material is normalized down to 32 bytes, and the
 // normalization is deterministic.
@@ -97,6 +103,19 @@ func TestRecordFields(t *testing.T) {
 		FallbackUsed:      false,
 		ComplianceProfile: testComplianceProfile,
 		Timestamp:         timestamp,
+		IdentityLifecycle: &IdentityLifecycle{
+			ClientID:    "client-1",
+			Selector:    "0123456789abcdef",
+			Fingerprint: "sha384:fingerprint-1",
+			NotBefore:   "unbounded",
+			NotAfter:    "2027-01-01T00:00:00Z",
+			Revoked:     false,
+			State:       "active",
+			EnforceMode: "load",
+			DaemonClock: "2026-11-16T12:00:00Z",
+			PinAsserted: true,
+		},
+		SuiteString: testSuiteString,
 	}
 
 	var buf bytes.Buffer
@@ -119,6 +138,8 @@ func TestRecordFields(t *testing.T) {
 		"fallback_used",
 		"compliance_profile",
 		"timestamp",
+		"identity_lifecycle",
+		"suite_string",
 	}
 	if len(got) != len(want) {
 		t.Fatalf("record has %d fields (%v), want %d", len(got), got, len(want))
@@ -157,6 +178,37 @@ func TestRecordFields(t *testing.T) {
 	}
 	if got["timestamp"] != timestamp.Format(time.RFC3339Nano) {
 		t.Errorf("timestamp = %v, want %v", got["timestamp"], timestamp.Format(time.RFC3339Nano))
+	}
+	block, ok := got["identity_lifecycle"].(map[string]any)
+	if !ok {
+		t.Fatalf("identity_lifecycle is not an object: %v", got["identity_lifecycle"])
+	}
+	wantBlock := []string{"client_id", "selector", "fingerprint", "not_before", "not_after", "revoked", "state", "enforce_mode", "daemon_clock", "pin_asserted"}
+	if len(block) != len(wantBlock) {
+		t.Fatalf("identity_lifecycle has %d fields (%v), want %d", len(block), block, len(wantBlock))
+	}
+	if block["client_id"] != "client-1" || block["selector"] != "0123456789abcdef" || block["fingerprint"] != "sha384:fingerprint-1" {
+		t.Errorf("identity_lifecycle identity naming = %v", block)
+	}
+	if block["not_before"] != "unbounded" || block["not_after"] != "2027-01-01T00:00:00Z" {
+		t.Errorf("identity_lifecycle validity window = %v, want the writer's unbounded/RFC3339 words", block)
+	}
+	if block["revoked"] != false || block["state"] != "active" || block["enforce_mode"] != "load" || block["pin_asserted"] != true {
+		t.Errorf("identity_lifecycle state fields = %v", block)
+	}
+	if block["daemon_clock"] != "2026-11-16T12:00:00Z" {
+		t.Errorf("identity_lifecycle daemon_clock = %v, want the deciding clock the verdicts were taken at", block["daemon_clock"])
+	}
+	if got["suite_string"] != testSuiteString {
+		t.Errorf("suite_string = %v, want %q", got["suite_string"], testSuiteString)
+	}
+	// The identity-lifecycle block carries no seed material either: the
+	// fixture's fingerprint value must be the only hex-like string, and no
+	// field may be named like seed bytes.
+	for key := range block {
+		if strings.Contains(key, "seed") || strings.Contains(key, "key_bytes") {
+			t.Errorf("identity_lifecycle carries a seed-material field %q", key)
+		}
 	}
 }
 

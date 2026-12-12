@@ -92,6 +92,34 @@ type Record struct {
 	FallbackUsed      bool      `json:"fallback_used"`
 	ComplianceProfile string    `json:"compliance_profile"`
 	Timestamp         time.Time `json:"timestamp"`
+	// IdentityLifecycle is the identity-lifecycle truth the writer observed
+	// when this record was produced: the accepted key's selector, fingerprint
+	// and validity window as the daemon's one verdict reporter renders them,
+	// the revocation-enforcement mode in force, and the single deciding clock
+	// the verdicts were taken at. Absent when the writer had no ring verdict
+	// to observe (it carries no seed material, like every other field).
+	IdentityLifecycle *IdentityLifecycle `json:"identity_lifecycle,omitempty"`
+	// SuiteString names the full cryptographic suite of the operation with
+	// the module version it was built from, so a record names the exact
+	// stack that produced it. Composed by the writer; the seed layer carries
+	// the string without interpreting it.
+	SuiteString string `json:"suite_string,omitempty"`
+}
+
+// IdentityLifecycle is the identity-lifecycle block of a Record. Every field
+// is a value the writer could observe at record time — never a projection or
+// a promise about the future.
+type IdentityLifecycle struct {
+	ClientID    string `json:"client_id"`
+	Selector    string `json:"selector"`
+	Fingerprint string `json:"fingerprint"`
+	NotBefore   string `json:"not_before"`
+	NotAfter    string `json:"not_after"`
+	Revoked     bool   `json:"revoked"`
+	State       string `json:"state"`
+	EnforceMode string `json:"enforce_mode"`
+	DaemonClock string `json:"daemon_clock"`
+	PinAsserted bool   `json:"pin_asserted"`
 }
 
 // QKDConfig configures the QKD seed source.

@@ -15,6 +15,8 @@ import (
 	"time"
 
 	"github.com/deagy/burrow/internal/plat"
+	"github.com/deagy/burrow/pkg/auth"
+	"github.com/deagy/burrow/pkg/seedlayer"
 	"github.com/deagy/burrow/pkg/tunnel"
 )
 
@@ -498,4 +500,77 @@ func OpenEvidenceFile(path string, appendMode bool) (*os.File, error) {
 		}
 	}
 	return f, nil
+}
+
+// SuiteString names the full suite a record covers in one line: the module
+// path and the link-time stamped module version (the same identity --version
+// reports), the identity algorithm the ring admits, the negotiated
+// key-establishment suite worded exactly as ComplianceProfile words it, and
+// the Go toolchain and crypto/fips140 module iteration observed at record
+// time — never a hard-coded version. ComplianceProfile reports one operation
+// as observed; SuiteString names the suite. The evidence record carries this
+// line uninterpreted.
+func SuiteString(obs ComplianceObservation) string {
+	kem := "none"
+	switch obs.Suite {
+	case "":
+	case "0x01":
+		kem = obs.Suite + " (ML-KEM-1024)"
+	case "0x02":
+		kem = obs.Suite + " (ML-KEM-1024 + X25519)"
+	default:
+		kem = obs.Suite
+	}
+	return "github.com/deagy/burrow " + buildVersion +
+		" identity " + auth.RingV2Algorithm +
+		" suite " + kem +
+		" Go " + runtime.Version() +
+		" crypto/fips140 module iteration " + fips140.Version()
+}
+
+// identityLifecycle renders the accepted session's identity truth for the
+// evidence record: the ring's own verdict row for the accepted key at the
+// deciding clock (the daemon's one verdict reporter, RingKeyVerdicts), the
+// enforcement mode in force, and the deciding clock itself. It returns nil —
+// the block stays absent — when no ring verdict identifies the session's key,
+// because a field no test can prove is populated is worse than no field.
+func (r *DaemonRunner) identityLifecycle(sess *auth.Session) *seedlayer.IdentityLifecycle {
+	if r.KeyRing == nil || sess == nil {
+		return nil
+	}
+	ring, _, _ := r.KeyRing.Snapshot()
+	if ring == nil {
+		return nil
+	}
+	now := r.identityNow()
+	var match *StatusRingKey
+	rows := RingKeyVerdicts(ring, now, 0)
+	for i := range rows {
+		if rows[i].ID != sess.ClientID {
+			continue
+		}
+		if sess.ClientIdentityFingerprint != "" &&
+			rows[i].Fingerprint == "sha384:"+sess.ClientIdentityFingerprint {
+			match = &rows[i]
+			break
+		}
+		if match == nil {
+			match = &rows[i]
+		}
+	}
+	if match == nil {
+		return nil
+	}
+	return &seedlayer.IdentityLifecycle{
+		ClientID:    sess.ClientID,
+		Selector:    match.Selector,
+		Fingerprint: match.Fingerprint,
+		NotBefore:   match.NotBefore,
+		NotAfter:    match.NotAfter,
+		Revoked:     match.Revoked,
+		State:       match.State,
+		EnforceMode: r.revocationPolicy(),
+		DaemonClock: now.UTC().Format(time.RFC3339),
+		PinAsserted: sess.Pinned,
+	}
 }

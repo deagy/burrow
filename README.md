@@ -86,12 +86,15 @@ A running daemon can be inspected and reconfigured without restarting it:
 in the server conf — binds a Unix control socket that answers every connection with
 exactly one JSON status document, and `burrow status /run/burrow.sock` renders it as a
 table (`--json` passes the daemon's bytes through for `jq`), while `SIGHUP` re-reads the
-client key ring so adding a client needs no restart and drops no session — and removing one
+client key ring and the server identity signer in place so adding a client needs no
+restart and drops no session — and removing one
 revokes it: the reload force-closes that client's live sessions with
 `state=evicted reason=key removed from ring`, and force-closes a retained client whose
 `public_key` was replaced with `reason=key rotated`.
 A row reads `alice s3 packets active 203.0.113.7:52112 2m3s 1 120 98 2`, and session
 close lines now end with `duration=<n>s`; the wire is untouched. See "Status and reload"
+in `USAGE.md`. Key rotation itself is a no-restart drill with overlapping generations —
+"Rotating a client identity with overlap" and "Rotating a server identity with overlap"
 in `USAGE.md`.
 
 ## Exit codes and session end truth
@@ -110,6 +113,15 @@ liveness" in `USAGE.md`):
   device): exit 0. A teardown that *fails* on an otherwise-clean session
   (link-down or device-close error) is not clean: it exits 1 carrying the
   cleanup error as the last cause.
+
+A refused identity is not a session end at all. A hello the ring refuses as
+**revoked** never becomes a session: the client exits 2, never reconnects (no
+reconnect budget applies — the answer is final for the identity), and the
+shipped unit lists exit 2 in `RestartPreventExitStatus` so no supervisor
+respawns it into cleartext traffic. The offline `burrow check` classes use
+their own codes: 3 expired-or-revoked identity material, 4 live now but
+refused inside the warning window, 5 a reload the operator believes happened
+did not, or cannot, take effect.
 
 Exit 0 is reserved for the clean class — a failure recorded in the same instant
 still exits non-zero, so the class is decided by what actually happened on this

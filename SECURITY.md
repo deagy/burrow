@@ -16,8 +16,15 @@ before you depend on it:
 - Compatibility promises are scoped, not global. The wire format and the CLI
   surface can change between tags; when they do, `CHANGELOG.md` says so and
   says what breaks. The promises that *are* kept inside a release are the
-  pinned log-line prefixes, the exit-code contract (0 clean, 1 failure), the
-  frozen `version: 1` status document, and the fail-closed parsing rules below.
+  pinned log-line prefixes, the exit-code contract (0 clean end or operator
+  stop, 1 failure and every non-identity terminal refusal, 2 the terminal
+  revoked-identity refusal the supervisor must not restart, and 3/4/5 for the
+  offline `burrow check` classes — expired-or-revoked identity material,
+  material live now but refused inside the warning window, and a reload that
+  did not, or cannot, take effect), the `version: 2` status document
+  (additive: fields are only ever added at version 2, never repurposed; an
+  unknown version is refused, an unknown field is ignored), and the fail-closed
+  parsing rules below.
 
 ## What burrow assumes and what it refuses
 
@@ -66,6 +73,33 @@ identity. Within that:
   client identity file — is refused when it is group/other-readable or writable
   outside root; this is a distinct class from the public-anchor warn rule,
   because the seed is the key itself, not public material.
+- **Identity lifecycle, enforced — not advisory.** Client identities and the
+  server identity carry optional validity windows (`not_before`/`not_after` on
+  a ring key). The window is **judged at load** (a malformed window refuses the
+  ring), **enforced at every authentication** (the pre-session gate refuses a
+  hello whose identity the live ring rejects, with the refusal record of
+  `PRDs/pq-wire-contract-2026-12-09.md` §8 and no session created), and
+  **enforced at every rekey** of a live session. `enforce_after` (conf knob
+  `RevocationEnforce`): `load` (default) evicts a live session whose
+  authenticated key the new ring generation makes inactive at the reload;
+  `next-rekey` lets it flow until its next rekey, which is refused. Every
+  window is judged with a fixed ±5-minute clock-skew tolerance applied outward
+  on both ends, by **one deciding daemon clock** — all identity verdicts come
+  from a single clock authority that remembers the furthest instant it has
+  believed and warns (and counts `clock_backward_steps`) when the clock steps
+  backward beyond the tolerance, so a VM restored from a stale snapshot cannot
+  silently re-admit an already-expired key. A key marked `revoked` is the
+  terminal class: its session is force-closed with the raw transport death (no
+  authenticated EOF frame — a revoked peer must never receive the clean-close
+  answer), its next hello is refused before the session exists, and the client
+  exits 2, which the shipped unit lists in `RestartPreventExitStatus`, so no
+  supervisor respawns it into cleartext traffic. Age is not revocation: a key
+  merely past `not_after` closes in the reconnectable `key rotated` class and
+  the client comes back on the id's other key. Rotation itself is a documented
+  no-restart drill: `SIGHUP` hot-swaps the daemon's client-verifier and
+  server-identity signer generations in place, client `SIGUSR1` hot-swaps its
+  signer and pin generations, live sessions ride through on the generations
+  they authenticated with.
 - **Honest exits.** A non-zero exit means the session failed for a named
   reason; a clean end or an operator signal exits 0. `state=`/`reason=` values
   are listed in `CHANGELOG.md` and `USAGE.md`.
@@ -108,4 +142,34 @@ handling as any other issue, with the fix landing on the current tip.
   directly on a seed (`TestAEADCrossSessionReplay` pins both
   directions). Authenticated sessions (the identity exchange) are not covered
   here. A long-lived server identity key
-  is a rotation responsibility of the operator (see `USAGE.md`).
+  is a rotation responsibility of the operator, and rotation is a documented
+  no-restart drill with overlapping generations (see
+  `USAGE.md`, "Rotating a server identity with overlap").
+
+## CNSA 2.0 posture (what the claim covers)
+
+The shipped default `aesgcm` session on suite `0x01` composes CNSA 2.0
+pieces: ML-KEM-1024 key establishment, AES-256-GCM, SHA-384 identity
+digests, and ML-DSA-87 identity signatures hybridized with Ed25519. The
+evidence record each session writes states its own posture from what that
+session actually observed — negotiated suite, cipher policy, identity
+verification and pin assertion, seed input, toolchain — and the claim is
+worded no stronger than that record. Where this phase deliberately stops
+short, in plain words:
+
+- `SIGUSR1` reload is **client-side only**. The daemon does not install a
+  `SIGUSR1` handler (the Go default would kill it); the daemon's reload
+  signal is `SIGHUP`.
+- The contract §8 refusal record exists **only at the cleartext handshake
+  position**. A live session revoked mid-flight is closed by raw transport
+  death with no record — the reason reaches the peer in writing at its next
+  authentication, and reaches the operator immediately in the daemon log.
+- The terminal exit code 2 covers the **revoked-identity** refusal reason
+  specifically. Version and suite refusals stay exit 1: they are final for
+  the configuration, not for the identity.
+- Supervisor behavior is pinned by the shipped unit file's text
+  (`RestartPreventExitStatus=2`) plus a recipe test that reads it — not by
+  running systemd in the test suite.
+- Compliance is a **posture claim, not a certification**: no FIPS 140 or
+  CNSA module validation is asserted; `make fips` gates that the `aesgcm`
+  policy stays operable under `GODEBUG=fips140=only`.

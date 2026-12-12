@@ -348,7 +348,7 @@ Rotation with a bundle pin file: append the new bundle (keeping the old one unti
 
 Failed proofs fail closed with no session and no tunnel handshake: `auth: server closed before identity proof` (the stream ended before the proof arrived — a daemon that predates the exchange, or the client itself was rejected), `auth: server identity proof truncated (got <n> of <total> bytes)` (the flight was sized from the echo byte and arrived short), `auth: server identity signature invalid (ML-DSA-87)` / `auth: server identity signature invalid (Ed25519)` (a half of the pair failed verification), and the pin-mismatch lines named under each pin shape above.
 
-Rotation is manual: generate a new pair with `server-keygen`, redeploy the daemon's seed file and every client's pin file, and restart both. There is no rotation protocol and no overlapping keys. `SIGHUP` does not reload this key (the reload covers the client key ring only), so the redeploy-and-restart rule stands for server identity.
+Rotation is a protocol, not a redeploy: `server-keygen --rotate` appends a new generation, every client adds the new fingerprint to its pin file and reloads with `SIGUSR1` (no reconnect), and the daemon's `SIGHUP` reload hot-swaps its identity signer generation in place — new handshakes present the new bundle while live sessions keep running on the identity they authenticated with. No end restarts. The full procedure is [Rotating a server identity with overlap](#rotating-a-server-identity-with-overlap).
 
 ### The retired LegacyV2 key
 
@@ -944,6 +944,45 @@ reconnect exhausted attempts=<n> last=<state>
 The gap on the packet plane matters: before each attempt the reconnect runs the same LIFO `netconf` teardown a normal stop runs — the interface is destroyed through the device's own descriptor-derived identity (never a delete by name, which could kill a renamed or recreated interface wearing the old name) — and the fresh session then applies addresses, MTU, and routes from **the new session's record** through the same logged `ip` runner. A session's routes die with its interface, so while a reconnect budget is active burrow keeps coverage **outside** the per-session teardown: when the run starts it installs a retained `blackhole` deny route for every protected prefix (a default request expands to the two `/1` halves) at metric 9100, plus a host-route exception pinning the transport endpoint so the redial itself keeps its path. Through the gap between sessions that coverage is what the routing table holds: tunnel traffic silently dies at the deny instead of leaking through the physical default in cleartext, and the endpoint stays reachable. The coverage is widened after each session to whatever that session actually routed, survives every per-session undo, and is removed — in exact reverse order — only when the reconnect loop truly ends. The retained coverage is applied with `ip route replace`, so a restart against a host that still holds a stranded exception or blackhole converges instead of failing `File exists`, and `burrow down` removes the same set after a hard kill. The retained set is family-exact, and it follows delivery rather than request: what installs before the first dial is the conf's IPv4 policy (the family every run applies), and the IPv6 halves join with the session whose record actually delivered an IPv6 assignment — the same rule that makes a v6-less record refuse a conf with `AllowedIPs6` rather than apply no v6 route in silence — so no run ever holds a v6 deny over a v6 path the tunnel never carried. Each endpoint exception belongs to the family of the address it protects and is formatted from the parsed address (an IPv4-mapped endpoint is pinned as the v4 `/32` the v4 denies swallow), and for an `Endpoint` that is a name, the pre-dial install pins every leg the resolver returns as soon as coverage of that family exists — a dual-stack name whose v6 leg stayed unpinned could not redial after the v6 denies landed. Each session then narrows the retained set to what the tunnel actually uses: the exception that survives is the address the authenticated socket carried, and legs that never authenticated are deleted from metric 9100 (a refused delete is logged and the leg is kept for a later session to retry). A spoofed answer to the endpoint's lookup therefore cannot leave a permanent cleartext exception route behind: only the address that passed the session's authentication is retained. The re-pin derives the endpoint exception from the main routing table only: when `ip rule` shows a policy rule that looks up a table other than main or local at a priority consulted before main, burrow warns once per address `up: gap coverage: policy rules may change the route answer for <address>: the re-pin derives the exception from the main table only` — policy routing can send the endpoint somewhere the main-table answer does not, and the re-pin follows the main table regardless. With the budget off (the default) nothing changes: the gap behaves exactly as a manual restart, and the command list is byte-for-byte what it has always been. A reassigned `tun_ip`/`tun6_ip` (after a server key-ring edit) lands correctly because the interface is rebuilt from the new record; a stale address from the dead session is never kept. On the stdio plane, stdin forwarding is suspended during the gap — the upstream pipe sees backpressure, and bytes already buffered for the dead transport are lost exactly as they are on any transport death — and stdout is not reset: the server's stream continues into the same stdout.
 
 The operational upshot for systemd: `up` with a reconnect budget can start before the daemon exists — the first dial is retried like any other failure — and the teardown/rebuild between sessions logs exactly what a manual restart logs.
+
+### Rotating a client identity with overlap
+
+Neither end restarts. Each end reloads: the **daemon** takes `SIGHUP` (where your unit maps reload to `HUP`, `systemctl reload burrow@<iface>`; otherwise `systemctl kill -s HUP burrow@<iface>`, or `kill -HUP <daemon pid>` — the shipped contrib unit's `ExecReload` is the *client's* `SIGUSR1` hook, so carry an `HUP` reload hook on a daemon unit if you want `systemctl reload` there), and the **client** takes `SIGUSR1` (`kill -USR1 <client>`, the shipped unit's `ExecReload`).
+
+Neither end binds a signing identity to the connection: a signature uses whatever generation is current at the instant of signing, read under the holder's lock, so a swap between two packets of one flight cannot produce a mixed-generation flight. A receiver keeps the generation it verified for the lifetime of the flight it is verifying and never re-resolves mid-flight. Rekeying continues on the existing session — there is no re-handshake and no wire change, because the rekey carries no identity signature. A packet in flight across the swap verifies because both generations are valid at that moment; that guarantee is exactly what an early retirement removes, which is why retirement — held outside the routine runbook — is the only step allowed to end sessions.
+
+```
+1. burrow identity-keygen --rotate --validity 365d    → prints new fingerprint + selector, writes the
+   new seed atomically (temp + fsync + rename), keeps the previous seed as <path>.bak
+2. add the new key to clients.json under the same id, not_before now, not_after now+30d
+3. systemctl reload burrow@<iface>     → daemon hot-swaps its verifier generation: both keys valid,
+   zero evictions, no restart, live sessions untouched
+4. kill -USR1 <client>                 → client hot-swaps its signer generation and pin generation:
+   no restart, no reconnect, live session untouched; the next signing event uses the new key
+5. burrow check pin            (client) and burrow status --json   (daemon): both keys present,
+   live_sessions_on_old_key reported
+6. (no step)  → retirement is NOT part of this runbook. K1 stays in the ring until past
+   its not_after and ages out on its own validity window; nothing is removed and nothing is dropped
+   --  early retirement is a compromise-response action only:
+   burrow identity-keygen --retire --id <id> + reload  → prints the live-session count first, then closes
+   those sessions with reason="key rotated" (reconnectable), NOT the terminal revocation close
+```
+
+Steps 1-5 are what "zero downtime" claims: the add and the hot swap drop nothing, and neither process restarts. The honest edge is the ageing boundary, not a runbook step — a live session's *authenticated* identity is fixed at its handshake, so when K1 passes `not_after` the session is refused at its next rekey and the client re-authenticates on K2. That re-authentication is scheduled, predictable, and covered by the retained [metric-9100 coverage](#bounded-reconnect) only when the client runs with `--reconnect`; without it the gap is cleartext traffic, and this drill says so rather than claiming zero drops forever. Early `--retire` deliberately sits outside this runbook: it is how an operator responds to a suspected compromise, and it is the one action that ends sessions on purpose.
+
+### Rotating a server identity with overlap
+
+The daemon's identity signer generation reloads in place on `SIGHUP` (`ReloadServerIdentity` re-reads `ServerKeyFile`); clients reload their pin generations on `SIGUSR1`. No end restarts.
+
+```
+1. burrow server-keygen --rotate --validity 365d      → new seed + new fingerprint + selector
+2. every client adds the new fingerprint to its pin file; kill -USR1 each client (no reconnect)
+3. systemctl reload burrow@<iface>   → daemon hot-swaps its identity signer generation in place: new
+   handshakes present the new bundle, live sessions keep running on the identity they authenticated
+   with, no restart, no dropped session
+4. after every client has reconnected at least once (burrow status reports the per-key live session
+   count), remove the old fingerprint from pins; the old seed stays readable but unused
+```
 
 ## Status and reload
 
