@@ -138,9 +138,11 @@ the two packages stay decoupled.
 ### `auth` — client and server identity and per-session seed
 
 `pkg/auth/*.go`. A stdlib-only package (`crypto/ed25519`, `crypto/hkdf`, `crypto/mlkem`, `crypto/mldsa`) for
-v4 session establishment: the auth hello's first byte is `0x04` and its second byte carries the
-cipher-suite flags (suite `0x01`, ML-KEM-1024 with the hybrid signature pair — the only suite this
-build admits; anything else is refused), the client's signature pair covers the
+v4 session establishment: the auth hello's first byte is `0x04` and its second byte declares the
+key-agreement suite — suite `0x01` (ML-KEM-1024 with the ML-DSA-87 + Ed25519 hybrid identity
+pair) is always admitted, and the opt-in hybrid suite `0x02` (ML-KEM-1024 plus X25519) is
+admitted only within the daemon's allowlist and minimum-security policy; anything else is
+refused — the suite is declared, never negotiated. The client's signature pair covers the
 SHA-384 digest of a transcript that includes the server's presented identity, and both sides confirm
 and derive per protocol version. The client
 proves its identity with a hybrid challenge-response signature pair — an ML-DSA-87 signature and an
@@ -149,7 +151,11 @@ Ed25519 signature, 4,691 bytes — over the transcript, derived from one 32-byte
 and a 32-byte challenge, the client encapsulates and signs, and both derive a fresh 32-byte
 seed with HKDF-SHA-384 (info `burrow:session:v4`; the derivation is domain-separated per version,
 so one shared secret never yields the same seed under different version labels). The server discards its ephemeral keypair
-per session, so two sessions never share a seed.
+per session, so two sessions never share a seed. Under suite `0x02` the handshake secret is
+accompanied by an X25519 shared secret in the fixed order and assembly specified by
+`PRDs/pq-wire-contract-2026-12-09.md` §5, and chained rekeys extend that assembly with the
+previous session seed; the X25519 member hedges a classical break of ML-KEM — it is not a
+second quantum backstop.
 
 - `Session` — `ClientID`, `Seed` (32 bytes), `Method` (`"mlkem-1024"`), and
   `ServerKeyFingerprint` (SHA-384 hex of the ephemeral server key). The packet-plane work adds `Mode` (`"stdio"` or `"packet"`).
@@ -174,7 +180,10 @@ per session, so two sessions never share a seed.
   unique across the ring (v4 and v6 assignments never collide).
 - `ClientConfig` / `ServerConfig` — client ID, 32-byte identity master seed, one of three mutually
   exclusive server-identity pin shapes (full-bundle, fingerprint, or element) or no pin, and timeout; key ring, server identity master seed, and
-  timeout.
+  timeout. Suite selection lives here too: `ClientConfig.Suite` declares the suite (`0x01`
+  by default, `0x02` hybrid), `ServerConfig.AllowedSuites` extends the admission allowlist
+  beyond the always-admitted `0x01`, and `ServerConfig.MinimumSecurity` sets the floor
+  (empty or `ml-kem` admits any allowed suite, `hybrid` admits only `0x02`).
 - `KeyRing` — `NewKeyRing`, `LoadKeyRing` from
   the v2 schema `{"clients":[{"id":"alice","alg":"ml-dsa-87+ed25519","public_key":"<hex>"}]}`
   (each `public_key` a 2,624-byte identity bundle in hex; a pre-v4 v1 document is refused by name), `Lookup`, `IDs`.
@@ -559,8 +568,10 @@ The handshake is a mutual key confirmation over a symmetric fixed-width name exc
 with authenticated status and acknowledgment messages. The version byte names the session
 kind and is never negotiated: an authenticated daemon session opens with `0x04` on both
 stages (the post-quantum v4 handshake), and the one-shot stdio session permanently speaks
-`0x03`; the server's reply carries a fresh liveness nonce bound into the confirmation MAC
-in both flows:
+`0x03`; within v4 the auth hello's second byte likewise declares — never negotiates — the
+key-agreement suite (`0x01`, or the opt-in hybrid `0x02`), and the tunnel confirmation stage
+carries no suite knob; the server's reply carries a fresh liveness nonce bound into the
+confirmation MAC in both flows:
 
 ```
 Client -> Server: [1B version][8B client name][32B client nonce][32B mac1 = HMAC(key, name || nonce)]
@@ -680,8 +691,10 @@ phase, each pointing back at its spec); the full record is not repeated here. Cu
 
 - **Current phase.** burrow ships the tunnel, the authenticated daemon, the packet plane
   (IPv4+IPv6), the `up`/`down` automated interface setup, and the status socket. The
-  post-quantum activation is landed: authenticated sessions speak v4 (suite `0x01`,
-  ML-KEM-1024 with ML-DSA-87 + Ed25519 hybrid identities) on both stages, and the v2/v3
+  post-quantum activation is landed: authenticated sessions speak v4 on both stages —
+  declared suite `0x01` by default (ML-KEM-1024 with ML-DSA-87 + Ed25519 hybrid identities),
+  or the opt-in hybrid suite `0x02` (ML-KEM-1024 plus X25519) within the daemon's admission
+  policy — and the v2/v3
   migration machinery is retired. Before that, Phase AF
   landed 2026-12-08 (AF1–AF7; the phase closed 2026-12-09) as a behavior-only round:
   health-timeout eviction retires a session raw (the client observes a truncation and
@@ -690,7 +703,8 @@ phase, each pointing back at its spec); the full record is not repeated here. Cu
   with the blackhole halves first, and the data-key binding refuses cipher substitution
   (the rule the v4 flow keeps). No byte-format change landed anywhere in Phase AF; the
   incompatible change of this cycle is the post-quantum v4 wire itself, shipped with the
-  upgrade and rollback notes in `UPGRADING.md`. The Phase AF entry is
+  upgrade and rollback notes in `UPGRADING.md`, including the hybrid-suite (`0x02`) rollback
+  order. The Phase AF entry is
   recorded in the `CHANGELOG.md` ledger.
 - **Layout.** `pkg/` (library), `internal/` (conf/iface/runner/daemon/plat/secretfile/testutil), `cmd/burrow` (CLI).
   See `CHANGELOG.md` for the dated per-phase record of what shipped when and which
@@ -762,3 +776,151 @@ phase, each pointing back at its spec); the full record is not repeated here. Cu
   access, so the documented requirement to carry the material over a channel you already
   trust is the control. Recorded as an accepted low in the 2026-11-18 full-codebase review and re-affirmed by
   the one-handshake round; see "Seed sources" in `USAGE.md`.
+
+## Handshake and rekey cost (closeout record)
+
+These numbers are a record, not a gate: no acceptance criterion depends on a benchmark
+number, and nothing in the test suite asserts on them. They exist so a later reader can see
+what the two declared suites cost on the same host at the same moment, the way
+`closeout/ag-activate-numbers-2026-12-10.md` recorded the activation measurements.
+
+**What was measured.**
+
+- `BenchmarkV4HandshakeRound` (`pkg/auth`): the established 64-concurrent client/server
+  establishment round over `net.Pipe` at the admission floor, run per declared suite. The
+  `0x01`/`0x02` suite cells were added for this closeout — the established benchmark ran the
+  default suite only — with the `0x02` cell admitting hybrid through
+  `ServerConfig.AllowedSuites` exactly as an operator's allowlist does.
+- `BenchmarkV4RekeyEpoch` (`pkg/tunnel`): new for this closeout; no rekey benchmark existed.
+  One iteration performs one rekey epoch's cryptographic work on both planes — initiator
+  ML-KEM-1024 key generation and decapsulation, responder encapsulation, and both sides'
+  seed derivation over the `PRDs/pq-wire-contract-2026-12-09.md` §5 assembly — with the two
+  X25519 agreements added in the `0x02` cell. It measures the epoch's crypto, not the wire
+  round-trip (the sealed rekey exchange adds only frame transport around these operations).
+- `BenchmarkMLDSA87Verify`, `BenchmarkV4SignaturePairVerify`, and
+  `BenchmarkV4VerifyUnderSaturatedLoad` re-run for reference. They are suite-independent:
+  the identity signature pair is identical under both suites.
+
+**Results.**
+
+| Measurement | Suite `0x01` | Suite `0x02` (hybrid) |
+| --- | --- | --- |
+| Handshake, mean latency at depth 64 (20 rounds) | 18.718 ms | 19.462 ms |
+| Handshake, per-round p99 | 29.852 ms | 31.973 ms |
+| Handshake, round wall time | 31.022 ms | 33.466 ms |
+| Handshake throughput at depth 64 | 2063.0 /s | 1912.4 /s |
+| Rekey epoch, both planes, per iteration | 195,756 ns/op (30,772 B, 46 allocs) | 298,101 ns/op (31,986 B, 70 allocs) |
+
+**Reading the numbers.** The hybrid handshake costs a few percent of mean latency at this
+depth (the extra work is one X25519 agreement per side of a handshake already dominated by
+two 4,691-byte signature pairs). The hybrid rekey epoch costs about half again as much
+crypto per epoch — two X25519 agreements and the longer HKDF input of the §5 assembly,
+previous session seed included. Rekeys are scheduled hourly or at 2^28 frames, so the epoch
+cost is amortised to noise on any deployment clock. Host load average at run time (1.21) was
+lower than the 2026-12-10 activation record's (3.09), so do not read cross-run comparisons
+from these figures; compare within this table only.
+
+**Environment.** Collected on the measurement host at run time; the raw output below is
+verbatim, including the environment block. Toolchain pinned per the repo law (`go1.27.5`,
+`GOTOOLCHAIN=local`); `GOFLAGS=-buildvcs=false`, `GODEBUG` unset, FIPS mode not enforced on
+this host.
+
+### Raw command output
+
+```text
+=== ENVIRONMENT ===
+Sat Dec 12 02:14:11 UTC 2026
+Linux 6.18.33.1-microsoft-standard-WSL2 aarch64
+CPU(s):                                  8
+Model name:                              -
+Core(s) per socket:                      8
+Socket(s):                               1
+--- /proc/cpuinfo (arm64: no model name line; relevant identification lines) ---
+processor	: 0
+BogoMIPS	: 38.40
+Features	: fp asimd evtstrm aes pmull sha1 sha2 crc32 atomics fphp asimdhp cpuid asimdrdm jscvt fcma lrcpc dcpop sha3 sm3 sm4 asimddp sha512 sve asimdfhm uscat ilrcpc flagm ssbs sb paca pacg dcpodp sve2 sveaes svesha3 svesm4 flagm2 frint svei8mm svebf16 i8mm bf16 rng ecv afp rpres sme smei8i32 smef16f32 smeb16f32 smef32f32 lrcpc3
+CPU implementer	: 0x51
+CPU architecture: 8
+CPU part	: 0x002
+processor	: 1
+BogoMIPS	: 38.40
+Features	: fp asimd evtstrm aes pmull sha1 sha2 crc32 atomics fphp asimdhp cpuid asimdrdm jscvt fcma lrcpc dcpop sha3 sm3 sm4 asimddp sha512 sve asimdfhm uscat ilrcpc flagm ssbs sb paca pacg dcpodp sve2 sveaes svesha3 svesm4 flagm2 frint svei8mm svebf16 i8mm bf16 rng ecv afp rpres sme smei8i32 smef16f32 smeb16f32 smef32f32 lrcpc3
+CPU implementer	: 0x51
+CPU architecture: 8
+CPU part	: 0x002
+8
+go version go1.27.5 linux/arm64
+GOFLAGS=-buildvcs=false
+GODEBUG=
+ 19:14:11 up 16:52,  1 user,  load average: 1.21, 1.29, 1.34
+```
+
+### `go test -run NONE -v -bench "BenchmarkMLDSA87Verify$|BenchmarkV4SignaturePairVerify$" -benchtime=3s -benchmem ./pkg/auth`
+
+```text
+goos: linux
+goarch: arm64
+pkg: github.com/deagy/burrow/pkg/auth
+BenchmarkMLDSA87Verify
+BenchmarkMLDSA87Verify-8           	   21902	    162450 ns/op	       0 B/op	       0 allocs/op
+BenchmarkV4SignaturePairVerify
+BenchmarkV4SignaturePairVerify-8   	   18950	    190338 ns/op	       0 B/op	       0 allocs/op
+PASS
+ok  	github.com/deagy/burrow/pkg/auth	7.195s
+exit=0
+```
+
+### `go test -run NONE -v -bench "BenchmarkV4HandshakeRound" -benchtime=20x ./pkg/auth`
+
+```text
+goos: linux
+goarch: arm64
+pkg: github.com/deagy/burrow/pkg/auth
+BenchmarkV4HandshakeRound
+BenchmarkV4HandshakeRound/0x01
+    handshake_bench_test.go:286: rounds: 20
+    handshake_bench_test.go:287: mean handshake latency: 18.718 ms
+    handshake_bench_test.go:288: mean per-round p99 (worst handshake of the round): 29.852 ms
+    handshake_bench_test.go:289: mean round wall time: 31.022 ms
+    handshake_bench_test.go:290: handshake throughput at depth 64: 2063.0 handshakes/s
+BenchmarkV4HandshakeRound/0x01-8         	      20	  31028396 ns/op
+BenchmarkV4HandshakeRound/0x02
+    handshake_bench_test.go:286: rounds: 20
+    handshake_bench_test.go:287: mean handshake latency: 19.462 ms
+    handshake_bench_test.go:288: mean per-round p99 (worst handshake of the round): 31.973 ms
+    handshake_bench_test.go:289: mean round wall time: 33.466 ms
+    handshake_bench_test.go:290: handshake throughput at depth 64: 1912.4 handshakes/s
+BenchmarkV4HandshakeRound/0x02-8         	      20	  33471861 ns/op
+PASS
+ok  	github.com/deagy/burrow/pkg/auth	1.316s
+exit=0
+```
+
+### `go test -run NONE -v -bench "BenchmarkV4VerifyUnderSaturatedLoad$" -benchtime=5s ./pkg/auth`
+
+```text
+goos: linux
+goarch: arm64
+pkg: github.com/deagy/burrow/pkg/auth
+BenchmarkV4VerifyUnderSaturatedLoad
+BenchmarkV4VerifyUnderSaturatedLoad-8   	   22806	    268737 ns/op
+PASS
+ok  	github.com/deagy/burrow/pkg/auth	8.177s
+exit=0
+```
+
+### `go test -run NONE -v -bench "BenchmarkV4RekeyEpoch" -benchtime=1s -benchmem ./pkg/tunnel`
+
+```text
+goos: linux
+goarch: arm64
+pkg: github.com/deagy/burrow/pkg/tunnel
+BenchmarkV4RekeyEpoch
+BenchmarkV4RekeyEpoch/0x01
+BenchmarkV4RekeyEpoch/0x01-8         	    6128	    195756 ns/op	   30772 B/op	      46 allocs/op
+BenchmarkV4RekeyEpoch/0x02
+BenchmarkV4RekeyEpoch/0x02-8         	    3655	    298101 ns/op	   31986 B/op	      70 allocs/op
+PASS
+ok  	github.com/deagy/burrow/pkg/tunnel	2.296s
+exit=0
+```

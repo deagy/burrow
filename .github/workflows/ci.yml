@@ -290,6 +290,11 @@ jobs:
         #     record classifier and its tests are touched; wire bytes are
         #     unchanged (pkg/auth/refusal_record.go,
         #     pkg/auth/suite_selection_test.go, pkg/auth/testdata/goldens/).
+        #   Closeout cost record adds per-suite benchmark cells to the
+        #     handshake bench and one new rekey-epoch benchmark: benchmark
+        #     code inside the wire packages that measures, never speaks, so
+        #     wire bytes are unchanged and no golden moves
+        #     (pkg/auth/handshake_bench_test.go, pkg/tunnel/rekey_bench_test.go).
         # Zero golden deletions across the range, checked as its own step. A
         # landing that touches ANY wire file outside this list turns this step
         # red until the reason is recorded in the phase spec and the list
@@ -305,6 +310,7 @@ jobs:
             pkg/auth/auth_v4_test.go pkg/auth/refusal_record.go \
             pkg/auth/refusal_goldens_link_test.go pkg/auth/refusal_record_test.go \
             pkg/auth/suite_selection_test.go \
+            pkg/auth/handshake_bench_test.go \
             pkg/auth/testdata/goldens/v4-suite-refusal.txt \
             pkg/auth/testdata/goldens/suite-not-on-allowlist-refusal.txt \
             pkg/auth/testdata/goldens/below-minimum-security-refusal.txt \
@@ -326,6 +332,7 @@ jobs:
             pkg/tunnel/conn.go \
             pkg/tunnel/rekey.go pkg/tunnel/rekey_test.go \
             pkg/tunnel/rekey_goldens_test.go \
+            pkg/tunnel/rekey_bench_test.go \
             pkg/tunnel/testdata/goldens/rekey-01-seed-e1.hex \
             pkg/tunnel/testdata/goldens/rekey-01-seed-e2.hex \
             pkg/tunnel/testdata/goldens/rekey-01-seed-e3.hex \

@@ -11,8 +11,12 @@ The current cycle replaces the authenticated protocol. Both stages of an
 authenticated session — the auth exchange and the tunnel key-confirmation
 hello — now speak protocol version 4, and the auth hello carries a suite-flags
 byte besides the version: suite `0x01` (ML-KEM-1024 key establishment with
-ML-DSA-87 + Ed25519 hybrid identities) is the only suite this build admits, and
-any other value is refused. What an operator has to know:
+ML-DSA-87 + Ed25519 hybrid identities) is always admitted, and suite `0x02` —
+the opt-in hybrid suite, ML-KEM-1024 plus X25519 — is admitted only within the
+daemon's own policy (suite allowlist and minimum-security floor). Any other
+value is refused. The suite is declared, not negotiated: there is no handshake
+that settles on a lower suite, and an echo that mismatches or clears a demanded
+chaining bit ends the session. What an operator has to know:
 
 - **Identities changed shape.** A client identity is now a post-quantum bundle:
   an ML-DSA-87 public key plus an Ed25519 public key (2,624 bytes), derived from
@@ -52,14 +56,20 @@ any other value is refused. What an operator has to know:
   hello and the client ends at EOF mid-exchange. A peer demanding a suite
   the daemon has not admitted is refused with
   `auth: protocol violation: suite 0x02 not admitted by this server's allowlist policy`;
-  a FIPS-mode build refuses the hybrid suite value with
-  `burrow: suite 0x02 not in fips`.
+  a declared suite below the daemon's minimum-security floor is refused with
+  `burrow: below minimum security` (the reason names the policy, not the
+  suite); a FIPS-mode build refuses the hybrid suite value with
+  `burrow: suite 0x02 not in fips`, and a FIPS-only build whose configuration
+  selects the hybrid suite — client suite, allowlist entry, or minimum-security
+  floor — refuses at start-up, before any socket opens, naming suite and mode:
+  `burrow: suite 0x02 (hybrid) is not available in fips140-only mode`.
 - **The one-shot stdio `serve`/`dial` pair does not change**: it permanently
   keeps its v3 seed-protocol shape and runs no identity exchange.
 - **Status gained additive per-session fields** — `suite`, `sig_alg`, three
   separately named fingerprints (`kem_fingerprint`,
   `server_identity_fingerprint`, `client_identity_fingerprint`), `pinned`, and
-  `handshake_bytes` — and the summary line reports `handshake=v4`. The document
+  `handshake_bytes` — plus `x25519_ephemeral` on observed hybrid (`0x02`)
+  sessions only, and the summary line reports `handshake=v4`. The document
   `version` stays `2`: every change is additive, and the pinned/identity fields
   are disclosure (they report what the handshake showed), not enforcement.
 
@@ -81,6 +91,33 @@ the pre-activation ring document, and restore the pre-activation pinned server
 key — all three together, before starting. Keep a copy of the pre-activation
 `clients.json` and server public key before the cutover; the v2 artifacts cannot
 be down-converted in place.
+
+**Hybrid-suite rollback (`0x02` back to `0x01`).** Suite selection is config,
+not migration: every knob below is a conf or flag change with no on-disk
+artifact to convert, and the repo's suite-pairing tests cover all four
+old/new pairings (`0x01` and `0x02` clients against `0x01` and `0x02`
+daemons). Define all four before any rollback:
+
+- **The client suite each client offers** — `[Server] Suite` in the client conf
+  or `--suite ml-kem|hybrid` on the dial (default `ml-kem`, suite `0x01`).
+- **The server allowlist of admitted suites** — `[Daemon] AllowedSuites` or
+  `--allow-suite` (comma-separated `ml-kem|hybrid` names; `ml-kem` is always
+  admitted, so it never needs listing).
+- **The minimum-security floor** — `[Daemon] MinimumSecurity` or
+  `--minimum-security` (`ml-kem` admits any suite the allowlist admits;
+  `hybrid` admits only `0x02`).
+- **The exact rollback order** — retire every client off `0x02` first (point
+  its conf back at `ml-kem`, or re-point it at an `0x01` daemon), then drop
+  `hybrid` from the daemon allowlist, and only then roll the binary back.
+
+Note plainly: a `0x02` client **cannot reconnect** to a rolled-back
+`0x01`-only daemon — the daemon refuses the declared suite by name
+(`auth: protocol violation: suite 0x02 not admitted by this server's allowlist
+policy`), the refusal is understood, and the client treats it as terminal with
+zero reconnect charge, so a reconnect loop ends immediately. Recovery is an
+operator action: roll each client's suite back to `ml-kem` too. Hybrid claims
+are restricted to observed `0x02` sessions, so after the rollback the status
+document reports no `x25519_ephemeral` value on any row.
 
 ## Protocol v3 (historical on the authenticated plane): auth intake and handshake (wire version byte 0x03)
 

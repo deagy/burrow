@@ -26,7 +26,11 @@ gracefully.
 removed): the client proves a post-quantum identity — an ML-DSA-87 + Ed25519
 hybrid bundle derived from one 32-byte master seed — the server presents its own
 long-lived identity bundle under a client-side pin (described below), and both sides
-derive a fresh per-session seed from an ephemeral ML-KEM-1024 exchange.
+derive a fresh per-session seed from an ephemeral ML-KEM-1024 exchange. The exchange
+declares its suite: `0x01` (ML-KEM-1024) by default, always admitted, or the opt-in
+hybrid suite `0x02` (ML-KEM-1024 plus X25519), admitted only within the daemon's
+allowlist and minimum-security policy — the X25519 member hedges a classical break of
+ML-KEM; it is not a quantum backstop.
 
 `burrow serve --daemon --tun NAME` and `burrow dial --tun NAME`
 run the packet plane: IPv4 and IPv6 packets move between a Linux TUN interface and
@@ -39,7 +43,9 @@ Authenticated sessions rotate their session keys and detect dead tunnels while t
 five authenticated-session-only flags — `--rekey` (default `1h`) and `--keepalive` (default `30s`) and
 `--dead-timeout` (default `0`, derives `3x --keepalive`) on `dial`, `--rekey-max`
 (default `1h`) and `--idle-timeout` (default `0`, off) on `serve --daemon` — with either side
-initiating a rekey and each rotation a fresh sealed ML-KEM-1024 exchange; simultaneous
+initiating a rekey and each rotation a fresh sealed ML-KEM-1024 exchange (on suite `0x02`
+the rotation also carries the X25519 member and chains on the previous session seed —
+`PRDs/pq-wire-contract-2026-12-09.md` §5); simultaneous
 initiation terminates the session (see the simultaneous-initiation guard in
 `pkg/tunnel/rekey_test.go`);
 a failed rekey closes the session and recovery is always a fresh one — either a supervisor

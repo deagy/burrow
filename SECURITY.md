@@ -26,7 +26,12 @@ identity. Within that:
 
 - **Crypto.** AES-256-GCM data plane with per-direction keys, ephemeral
   ML-KEM-1024 key exchange, post-quantum identities on both sides (ML-DSA-87
-  hybrid signatures with the Ed25519 element kept for the legacy pin shape).
+  hybrid signatures with the Ed25519 element kept for the legacy pin shape). The
+  exchange declares its suite: `0x01` (ML-KEM-1024) is always admitted; the opt-in
+  hybrid suite `0x02` adds an X25519 shared secret as a hedge against a classical
+  break of ML-KEM — not a second quantum backstop — and is admitted only within the
+  daemon's allowlist and minimum-security policy, refused by name in FIPS 140-only
+  builds at start-up.
   Every session re-keys its data cipher to keys extracted with the handshake
   nonces as salt (`pkg/tunnel/datakey_v3.go`, the binding the v4 flow keeps),
   so a frame recorded from one session on a static seed fails authentication in

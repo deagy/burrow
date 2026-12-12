@@ -2,7 +2,9 @@
 // ML-DSA-87 half of the flight-3 signature pair the server verifies, measured
 // alone and under concurrent-handshake saturation at the depth the daemon's
 // admission control allows (contract §3, §4), plus full round-trip handshake
-// latency at that depth. The accept path derives client identity keys on
+// latency at that depth for both declared suites — the default ML-KEM-1024
+// suite (0x01) and the opt-in hybrid suite (0x02, `PRDs/pq-wire-contract-
+// 2026-12-09.md` §1, §5). The accept path derives client identity keys on
 // every exchange (no client-side key cache), so round-trip times include
 // identity key generation; the pure-verify benches isolate the verification
 // cost the admission budget is spent on.
@@ -90,9 +92,21 @@ var benchPool = sync.OnceValues(func() (*v4BenchPool, error) {
 // never consults it.
 var benchV1Ring = sync.OnceValues(func() (*KeyRing, error) { return NewKeyRing(nil) })
 
+// benchAllowedSuites returns the server allowlist for a bench suite cell: the
+// hybrid cell admits 0x02 on top of the always-admitted 0x01; the ML-KEM cell
+// leaves the allowlist unset, which is 0x01 alone.
+func benchAllowedSuites(suite byte) []byte {
+	if suite == suiteIDHybrid {
+		return []byte{suiteIDMLKEM1024, suiteIDHybrid}
+	}
+	return nil
+}
+
 // benchHandshake runs one full v4 exchange (client and server over net.Pipe),
-// the same calls the daemon's accept path drives per connection.
-func benchHandshake(id benchIdentity, ring *KeyRingV2) error {
+// the same calls the daemon's accept path drives per connection. suite is the
+// suite byte the client declares; the server admits it within its allowlist
+// policy (there is no negotiation on the wire).
+func benchHandshake(id benchIdentity, ring *KeyRingV2, suite byte) error {
 	v1, err := benchV1Ring()
 	if err != nil {
 		return fmt.Errorf("v1 ring: %w", err)
@@ -104,12 +118,14 @@ func benchHandshake(id benchIdentity, ring *KeyRingV2) error {
 			KeyRing:              v1,
 			KeyRingV2:            ring,
 			ServerPrivateKeySeed: benchServerSeed,
+			AllowedSuites:        benchAllowedSuites(suite),
 		})
 		serverErrCh <- err
 	}()
 	_, clientErr := ClientEstablish(context.Background(), clientConn, ClientConfig{
 		ClientID:       id.clientID,
 		PrivateKeySeed: id.seed,
+		Suite:          suite,
 	})
 	if clientErr != nil {
 		// A client that died mid-flight must unblock a server parked on a
@@ -191,10 +207,21 @@ func BenchmarkV4SignaturePairVerify(b *testing.B) {
 }
 
 // BenchmarkV4HandshakeRound runs rounds of v4SaturationDepth concurrent full
-// v4 exchanges — the accept path at the admission floor — and reports the
-// mean handshake latency, the mean of the per-round p99 handshake latency,
-// and the achieved handshake throughput.
+// v4 exchanges — the accept path at the admission floor — for each declared
+// suite: the default ML-KEM-1024 suite (0x01) and the opt-in hybrid suite
+// (0x02), and reports the mean handshake latency, the mean of the per-round
+// p99 handshake latency, and the achieved handshake throughput per cell.
 func BenchmarkV4HandshakeRound(b *testing.B) {
+	b.Run("0x01", func(b *testing.B) { runHandshakeRoundBench(b, suiteIDMLKEM1024) })
+	b.Run("0x02", func(b *testing.B) {
+		if fipsOnlyMode() {
+			b.Skip("suite 0x02 is refused by a fips140-only build (contract §1)")
+		}
+		runHandshakeRoundBench(b, suiteIDHybrid)
+	})
+}
+
+func runHandshakeRoundBench(b *testing.B, suite byte) {
 	skipWithoutMLDSA(b)
 	pool, err := benchPool()
 	if err != nil {
@@ -215,7 +242,7 @@ func BenchmarkV4HandshakeRound(b *testing.B) {
 			go func() {
 				defer wg.Done()
 				t0 := time.Now()
-				errs[i] = benchHandshake(ids[i], ring)
+				errs[i] = benchHandshake(ids[i], ring, suite)
 				latencies[i] = time.Since(t0)
 			}()
 		}
@@ -286,7 +313,7 @@ func BenchmarkV4VerifyUnderSaturatedLoad(b *testing.B) {
 		go func() {
 			defer loadWG.Done()
 			for ctx.Err() == nil {
-				if err := benchHandshake(ids[i], ring); err != nil && ctx.Err() == nil {
+				if err := benchHandshake(ids[i], ring, suiteIDMLKEM1024); err != nil && ctx.Err() == nil {
 					b.Errorf("load handshake: %v", err)
 					return
 				}
