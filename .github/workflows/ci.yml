@@ -213,6 +213,15 @@ jobs:
         #     flip, and a dedicated test proves the codec's acceptance of the
         #     grammar stays separate from policy's refusal
         #     (pkg/auth/wire_v4.go, wire_v4_test.go).
+        #   - the identity ring grew a third document version, and a ring
+        #     document is not wire: per-key validity and revocation are read at
+        #     load and judged at auth, no handshake byte carries a selector or a
+        #     key index, so the client's flight 1 is unchanged. The added
+        #     golden exists to PROVE that — it pins the v4 hello shape, and the
+        #     selector is the first 8 raw bytes of SHA-384 over the same packed
+        #     bundle the fingerprint already renders as hex, an operator label
+        #     with no wire role (pkg/auth/keyring.go, auth.go, keyring_v3_test.go,
+        #     fuzz_keyring_test.go, its four seeded crashers, and the golden).
         #   - the handshake drivers price their flights through the width
         #     helpers and hand the negotiated flags to the client-reply codec,
         #     which carries no suite byte of its own; every 0x01 byte on the
@@ -310,6 +319,13 @@ jobs:
             pkg/auth/auth_v4_test.go pkg/auth/refusal_record.go \
             pkg/auth/refusal_goldens_link_test.go pkg/auth/refusal_record_test.go \
             pkg/auth/suite_selection_test.go \
+            pkg/auth/keyring.go pkg/auth/fuzz_keyring_test.go \
+            pkg/auth/keyring_v3_test.go \
+            pkg/auth/testdata/fuzz/FuzzKeyRing/v3-inactive-accepted.txt \
+            pkg/auth/testdata/fuzz/FuzzKeyRing/v3-duplicate-selector.txt \
+            pkg/auth/testdata/fuzz/FuzzKeyRing/v3-empty-keys-array.txt \
+            pkg/auth/testdata/fuzz/FuzzKeyRing/v3-noncanonical-date.txt \
+            pkg/auth/testdata/goldens/flight1-hello-v4.hex \
             pkg/auth/handshake_bench_test.go \
             pkg/auth/testdata/goldens/v4-suite-refusal.txt \
             pkg/auth/testdata/goldens/suite-not-on-allowlist-refusal.txt \
