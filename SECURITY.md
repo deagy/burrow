@@ -160,6 +160,11 @@ short, in plain words:
 - `SIGUSR1` reload is **client-side only**. The daemon does not install a
   `SIGUSR1` handler (the Go default would kill it); the daemon's reload
   signal is `SIGHUP`.
+- That reload signal is a unix-family signal. Where it does not exist the
+  client watches no reload signal at all, says so once at start, and keeps
+  the pin generation it loaded at start until it is started again: a pin
+  change there needs a new run, not a signal. No shutdown signal is
+  substituted — a reload firing on termination would be worse than none.
 - The contract §8 refusal record exists **only at the cleartext handshake
   position**. A live session revoked mid-flight is closed by raw transport
   death with no record — the reason reaches the peer in writing at its next

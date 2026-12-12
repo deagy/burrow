@@ -18,14 +18,13 @@ import (
 	"io/fs"
 	"net"
 	"os"
-	"os/signal"
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 
 	"github.com/deagy/burrow/internal/conf"
+	"github.com/deagy/burrow/internal/plat"
 	"github.com/deagy/burrow/pkg/auth"
 	"github.com/deagy/burrow/pkg/packet"
 	"github.com/deagy/burrow/pkg/tunnel"
@@ -132,27 +131,34 @@ func dialAuth(ctx context.Context, addr string, pool []string, dialTimeout time.
 	// reload resets the first-use baseline and logs one line naming the path,
 	// sha256, and old/new fingerprints. SIGHUP keeps its full-teardown meaning;
 	// this handler is installed only on the flag-path dial and changes no other
-	// signal's disposition.
+	// signal's disposition. Off unix the signal does not exist, so the watch
+	// reports it and this client says so once rather than waiting for a signal
+	// that can never arrive: the generation loaded at start stays in force
+	// until a restart.
 	if pinHolder.Reloadable() {
 		reloadCh := make(chan os.Signal, 1)
-		signal.Notify(reloadCh, syscall.SIGUSR1)
+		stopReload, watched := plat.WatchIdentityReload(reloadCh)
 		defer func() {
-			signal.Stop(reloadCh)
+			stopReload()
 			close(reloadCh)
 		}()
-		go func() {
-			for range reloadCh {
-				if err := pinHolder.Reload(); err != nil {
-					// The refusal is already logged by the holder; the
-					// previous generation stays in force.
-					continue
+		if watched {
+			go func() {
+				for range reloadCh {
+					if err := pinHolder.Reload(); err != nil {
+						// The refusal is already logged by the holder; the
+						// previous generation stays in force.
+						continue
+					}
+					baselineMu.Lock()
+					seenFingerprint = ""
+					baselineMu.Unlock()
+					reloadSeq.Add(1)
 				}
-				baselineMu.Lock()
-				seenFingerprint = ""
-				baselineMu.Unlock()
-				reloadSeq.Add(1)
-			}
-		}()
+			}()
+		} else {
+			_, _ = fmt.Fprintln(stderr, "burrow: identity reload signal unavailable on this platform; restart to load a changed pin")
+		}
 	}
 
 	for {

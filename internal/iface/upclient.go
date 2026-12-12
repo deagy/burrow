@@ -14,14 +14,13 @@ import (
 	"net"
 	"net/netip"
 	"os"
-	"os/signal"
 	"slices"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/deagy/burrow/internal/conf"
+	"github.com/deagy/burrow/internal/plat"
 	"github.com/deagy/burrow/internal/runner"
 	"github.com/deagy/burrow/pkg/auth"
 	"github.com/deagy/burrow/pkg/packet"
@@ -137,21 +136,28 @@ func UpClient(ctx context.Context, cc *conf.Client, stdout, stderr io.Writer,
 	// success path logs one line naming the path, sha256, and old/new
 	// fingerprints. SIGHUP keeps its full-teardown meaning — this handler is
 	// installed only on the client/up path and changes no other signal's
-	// disposition.
+	// disposition. Off unix the signal does not exist, so the watch reports it
+	// and this client says so once instead of waiting for a signal that can
+	// never arrive: the generation loaded at start stays in force until a
+	// restart.
 	if pinHolder.Reloadable() {
 		reloadCh := make(chan os.Signal, 1)
-		signal.Notify(reloadCh, syscall.SIGUSR1)
+		stopReload, watched := plat.WatchIdentityReload(reloadCh)
 		defer func() {
-			signal.Stop(reloadCh)
+			stopReload()
 			close(reloadCh)
 		}()
-		go func() {
-			for range reloadCh {
-				// Reload logs its own failure or success; the previous
-				// generation stays in force on refusal.
-				_ = pinHolder.Reload()
-			}
-		}()
+		if watched {
+			go func() {
+				for range reloadCh {
+					// Reload logs its own failure or success; the previous
+					// generation stays in force on refusal.
+					_ = pinHolder.Reload()
+				}
+			}()
+		} else {
+			_, _ = fmt.Fprintln(stderr, "burrow: identity reload signal unavailable on this platform; restart to load a changed pin")
+		}
 	}
 
 	if resolveEgress == nil {

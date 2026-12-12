@@ -1,3 +1,5 @@
+//go:build unix
+
 package main
 
 // ai5_test.go pins the client end of the two close classes: the answer a
