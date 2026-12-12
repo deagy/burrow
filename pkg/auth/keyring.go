@@ -15,6 +15,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
 )
 
@@ -30,15 +31,75 @@ type Entry struct {
 	Tun6IP    netip.Addr // zero = unset
 }
 
+// RingKey is one identity key of one client entry: the suite name, the
+// decoded bundle, the optional validity window, the revocation flag, and the
+// operator note. NotBefore and NotAfter are the parsed not_before/not_after
+// values; the zero time means the window is unbounded in that direction.
+// Selector is the first IdentitySelectorSize raw bytes of SHA-384 over the
+// bundle (contract §2 identity material; it is an operator label, never a
+// wire field), and it is unique among the keys of one ID — two keys of one ID
+// with the same selector are refused at load.
+type RingKey struct {
+	ID        string
+	Alg       string    // identity suite; only ringV2Suite is admitted
+	Bundle    []byte    // identity bundle, bundleSize bytes
+	Selector  []byte    // first IdentitySelectorSize raw bytes of SHA-384(Bundle)
+	NotBefore time.Time // zero = unbounded start
+	NotAfter  time.Time // zero = unbounded end
+	Revoked   bool      // revoked: true stays visible in the file and denies the key
+	Note      string    // free-text operator annotation, never interpreted
+}
+
+// SelectorString renders the selector as 16 lowercase hex characters, the
+// form refusal lines and reports name it in.
+func (rk RingKey) SelectorString() string {
+	return hex.EncodeToString(rk.Selector)
+}
+
+// Fingerprint returns the BUNDLE-family fingerprint of the key: the same
+// digest its selector truncates, rendered as hex by IdentityFingerprint.
+func (rk RingKey) Fingerprint() string {
+	return IdentityFingerprint(rk.Bundle)
+}
+
+// ActiveAt reports whether the key is usable at now: not revoked, and inside
+// its validity window expanded outward by IdentityClockSkew on both ends. An
+// unbounded direction is always satisfied.
+func (rk RingKey) ActiveAt(now time.Time) bool {
+	return rk.validityVerdict(now) == nil
+}
+
+// validityVerdict is the shared judgment behind ActiveAt and the per-key
+// verdict API: nil means usable, otherwise it names the refusal.
+func (rk RingKey) validityVerdict(now time.Time) error {
+	if rk.Revoked {
+		return errKeyRevoked
+	}
+	if !rk.NotBefore.IsZero() && now.Before(rk.NotBefore.Add(-IdentityClockSkew)) {
+		return errKeyNotYetValid
+	}
+	if !rk.NotAfter.IsZero() && !now.Before(rk.NotAfter.Add(IdentityClockSkew)) {
+		return errKeyExpired
+	}
+	return nil
+}
+
 // KeyRing holds validated client identities. Its fields are unexported. The
-// ring stores each client's full identity bundle; admission reads the whole
-// bundle via Bundle, and component-level consumers (eviction, pins) compare
-// the Ed25519 component via Lookup.
+// ring stores every key of every client; admission reads the whole bundle via
+// Bundle, and component-level consumers (eviction, pins) compare the Ed25519
+// component via Lookup. byID and the TUN maps keep the first key of each ID in
+// document order, the single-key view the pre-multi-key consumers read; Keys
+// hands out the full key list. Version records the ring schema the loader
+// detected, and Warnings carries the per-document load advisories (superseded
+// schema lines, identities accepted but inactive) for the caller to report.
 type KeyRing struct {
 	byID      map[string][]byte
 	ids       []string
 	tunIPByID map[string]netip.Addr
 	tun6ByID  map[string]netip.Addr
+	keysByKey map[string][]RingKey
+	version   RingShape
+	warnings  []string
 }
 
 // NewKeyRing validates entries and builds a key ring.
@@ -52,6 +113,7 @@ func NewKeyRing(entries []Entry) (*KeyRing, error) {
 	ids := make([]string, 0, len(entries))
 	tunIPByID := make(map[string]netip.Addr, len(entries))
 	tun6ByID := make(map[string]netip.Addr, len(entries))
+	keysByKey := make(map[string][]RingKey, len(entries))
 	seenIP := make(map[string]string, len(entries))
 	seen6 := make(map[string]string, len(entries))
 	for _, e := range entries {
@@ -96,9 +158,27 @@ func NewKeyRing(entries []Entry) (*KeyRing, error) {
 		}
 		byID[e.ID] = append([]byte(nil), e.PublicKey...)
 		ids = append(ids, e.ID)
+		keysByKey[e.ID] = []RingKey{newRingKey(e.ID, e.PublicKey)}
 	}
 	sort.Strings(ids)
-	return &KeyRing{byID: byID, ids: ids, tunIPByID: tunIPByID, tun6ByID: tun6ByID}, nil
+	return &KeyRing{
+		byID:      byID,
+		ids:       ids,
+		tunIPByID: tunIPByID,
+		tun6ByID:  tun6ByID,
+		keysByKey: keysByKey,
+		// A ring built from entries carries one single-key identity per ID:
+		// the v2 entry shape. Document loads overwrite the verdict with the
+		// schema actually detected.
+		version: RingShapeV2,
+	}, nil
+}
+
+// newRingKey derives the selector-bearing key record for one validated bundle
+// with no validity window and no revocation — the shape every v2 entry and
+// every programmatically built Entry has.
+func newRingKey(id string, bundle []byte) RingKey {
+	return RingKey{ID: id, Alg: ringV2Suite, Bundle: bundle, Selector: IdentitySelector(bundle)}
 }
 
 // LoadKeyRing reads and validates the clients.json key ring at path. The read
@@ -134,16 +214,26 @@ func LoadKeyRing(path string) (*KeyRing, error) {
 }
 
 // ParseKeyRing validates an already-read clients.json document held in data.
-// This build loads v2 ring documents only: entries that carry the "alg" key
-// naming the identity suite, with the bundleSize-byte identity bundle as the
-// public key (contract §2). A document classified v1 — entries without "alg",
-// or a document that establishes no ring structure carrying client identities
-// — is refused with the refusal text that names the offending client, the
-// expected algorithm, the expected bundle size, and the key size actually
-// found. There is no compatibility read path: v1 documents are never parsed,
-// upgraded, or accepted. A v1-shaped document whose clients array is empty
-// (null, an empty object, or an empty/null clients array) carries no client
-// identity to name, and loads as the empty ring.
+// This build loads v3 ring documents natively — entries carrying a "keys"
+// array of identity keys, each naming the identity suite with the bundleSize-
+// byte identity bundle as its public key (contract §2) — and reads v2
+// documents (entry-level "alg" and "public_key") for one compatibility
+// release, emitting one superseded-schema warning per v2 client. A document
+// classified v1 — entries without "alg" or "keys", or a document that
+// establishes no ring structure carrying client identities — is refused with
+// the refusal text that names the offending client, the expected algorithm,
+// the expected bundle size, and the key size actually found. There is no
+// compatibility read path for v1: v1 documents are never parsed, upgraded, or
+// accepted. A v1-shaped document whose clients array is empty (null, an empty
+// object, or an empty/null clients array) carries no client identity to name,
+// and loads as the empty ring.
+//
+// A structurally valid document whose identity is not usable right now —
+// every key expired, not yet valid, or revoked — is ACCEPTED at load with a
+// warning naming the ID and its latest expiry, and denied per ID at
+// authentication (see CheckIdentity). Load is a schema gate, never an
+// liveness gate: one bad-clock or one expired certificate must not refuse a
+// whole ring and take every other client down with it.
 //
 // Structural defects are diagnosed before the version verdict speaks: a
 // repeated key, a case-variant key, an unknown key, trailing bytes, syntax
@@ -173,14 +263,24 @@ func ParseKeyRing(data []byte) (*KeyRing, error) {
 			return nil, fmt.Errorf("auth: parse key ring: %v", err)
 		}
 		return nil, fmt.Errorf("auth: parse key ring: malformed key ring document")
+	case RingShapeV3:
+		// The full v3 parse validates every entry and every key, then the
+		// validated entries build the loadable ring; inactive identities
+		// land as load warnings, never as refusals.
+		v3, err := ParseKeyRingV3(data)
+		if err != nil {
+			return nil, err
+		}
+		return v3.load()
 	}
-	// v2 shape: the full v2 parse validates every entry, then the validated
-	// entries build the loadable ring.
+	// v2 shape: read-compat for one release. The full v2 parse validates
+	// every entry, then the validated entries build the loadable ring with
+	// one superseded-schema warning per client.
 	v2, err := ParseKeyRingV2(data)
 	if err != nil {
 		return nil, err
 	}
-	return NewKeyRing(v2Entries(v2))
+	return v2.loadCompat()
 }
 
 // loadV1ShapedDocument refuses a document classified v1, or loads the empty
@@ -212,7 +312,12 @@ func loadV1ShapedDocument(data []byte) (*KeyRing, error) {
 	}
 	if len(file.Clients) == 0 {
 		// No client identity to name; the document loads as the empty ring.
-		return NewKeyRing(nil)
+		ring, err := NewKeyRing(nil)
+		if err != nil {
+			return nil, err
+		}
+		ring.version = RingShapeV1
+		return ring, nil
 	}
 	first := file.Clients[0]
 	size := 0
@@ -256,6 +361,261 @@ func v2Entries(v2 *KeyRingV2) []Entry {
 		entries = append(entries, entry)
 	}
 	return entries
+}
+
+// IdentityClockSkew is the fixed clock-skew allowance applied outward on both
+// ends of a key's validity window when judging expiry: a key becomes valid 5
+// minutes before its not_before and stays usable 5 minutes after its
+// not_after. The daemon's wall clock is authoritative; the allowance is fixed
+// rather than configured so every judge (load warning, handshake, rekey)
+// agrees on the same boundary.
+const IdentityClockSkew = 5 * time.Minute
+
+// Expiry timestamps in ring documents are canonical RFC 3339 UTC with no
+// fractional seconds (2027-12-09T00:00:00Z), the same form the trusted-key
+// pin file uses for its not_after line. The layout is deliberately stricter
+// than time.RFC3339: an offset form, fractional seconds, or a lowercase
+// designator is a defect the operator should see, not a tolerance to absorb.
+const ringTimeLayout = "2006-01-02T15:04:05Z"
+
+// parseRingTime parses one canonical expiry timestamp. time.Parse tolerates a
+// fractional-second field even when the layout does not name one, so the
+// parse is followed by a canonical round-trip check: what comes out must
+// render back to exactly the bytes that came in.
+func parseRingTime(s string) (time.Time, error) {
+	t, err := time.Parse(ringTimeLayout, s)
+	if err != nil || t.Format(ringTimeLayout) != s {
+		return time.Time{}, fmt.Errorf("%q is not a canonical RFC 3339 UTC timestamp (%s expected)", s, ringTimeLayout)
+	}
+	return t.UTC(), nil
+}
+
+// Identity-key lifecycle verdicts. They are wrapped with the identity, key
+// selector, and fingerprint the refusal names, so callers branch with
+// errors.Is and operators read which key was refused and why. A structurally
+// valid identity whose keys are all refused lands in one of these; it is a
+// per-identity denial at authentication, never a whole-ring load refusal.
+var (
+	errKeyRevoked     = errors.New("identity key revoked")
+	errKeyNotYetValid = errors.New("identity key not yet valid")
+	errKeyExpired     = errors.New("identity key expired")
+)
+
+// ErrKeyRevoked, ErrKeyNotYetValid and ErrKeyExpired name the three reasons a
+// present identity key is refused at authentication. They are the errors
+// CheckKey and CheckIdentity wrap, matched with errors.Is.
+var (
+	ErrKeyRevoked     = errKeyRevoked
+	ErrKeyNotYetValid = errKeyNotYetValid
+	ErrKeyExpired     = errKeyExpired
+)
+
+// Keys returns the identity keys of id in document order — the order an
+// authentication attempt walks them — or nil when the ring has no entry for
+// id. Each returned key carries its selector, validity window, revocation
+// flag, and note; revoked keys stay in the list, they are refused by verdict,
+// never hidden.
+func (k *KeyRing) Keys(id string) []RingKey {
+	if k == nil {
+		return nil
+	}
+	list := k.keysByKey[id]
+	if list == nil {
+		return nil
+	}
+	out := make([]RingKey, 0, len(list))
+	for _, rk := range list {
+		rk.Bundle = append([]byte(nil), rk.Bundle...)
+		rk.Selector = append([]byte(nil), rk.Selector...)
+		out = append(out, rk)
+	}
+	return out
+}
+
+// DetectedVersion reports the ring schema the loader detected for the
+// document this ring came from: RingShapeV3 for a keys[] document,
+// RingShapeV2 for a superseded single-key document read through the one-
+// release compatibility path (or built from entries), and RingShapeV1 only
+// for the empty v1-shaped document that loads as an empty ring. Reporters
+// name the version so an operator can see which clients still ride the
+// superseded schema.
+func (k *KeyRing) DetectedVersion() RingShape {
+	if k == nil {
+		return RingShapeMalformed
+	}
+	return k.version
+}
+
+// Warnings returns the per-document load advisories: one superseded-schema
+// line per v2 client, and one line per identity that loaded cleanly but has
+// no usable key right now. Warnings never accompany an error — everything in
+// them loaded, nothing in them is refused as a document — and the caller
+// (the daemon at startup and reload, and the ring checker) reports them.
+func (k *KeyRing) Warnings() []string {
+	if k == nil {
+		return nil
+	}
+	return append([]string(nil), k.warnings...)
+}
+
+// CheckKey judges the one key of id that the given selector selects at time
+// now, applying the revocation flag and the validity window expanded outward
+// by IdentityClockSkew. It returns the selected key with a nil error when the
+// key is usable; refusals name the identity, the selected key's selector and
+// its fingerprint, and wrap ErrKeyRevoked, ErrKeyNotYetValid or
+// ErrKeyExpired for callers to branch on. An unknown id, or an id with no key
+// carrying that selector, is refused without a lifecycle sentinel: there is
+// no key there to have expired.
+func (k *KeyRing) CheckKey(id string, selector []byte, now time.Time) (RingKey, error) {
+	if k == nil {
+		return RingKey{}, fmt.Errorf("auth: key ring is nil; identity %q not found", id)
+	}
+	list := k.keysByKey[id]
+	if list == nil {
+		return RingKey{}, fmt.Errorf("auth: key ring has no identity %q", id)
+	}
+	for _, rk := range list {
+		if !bytes.Equal(rk.Selector, selector) {
+			continue
+		}
+		if err := rk.validityVerdict(now); err != nil {
+			return RingKey{}, fmt.Errorf("auth: %w: identity %q key selector %s fingerprint %s",
+				err, id, rk.SelectorString(), rk.Fingerprint())
+		}
+		out := rk
+		out.Bundle = append([]byte(nil), rk.Bundle...)
+		out.Selector = append([]byte(nil), rk.Selector...)
+		return out, nil
+	}
+	return RingKey{}, fmt.Errorf("auth: identity %q has no key with selector %s", id, hex.EncodeToString(selector))
+}
+
+// CheckIdentity judges an identity as a whole at time now: it returns nil
+// when at least one of the identity's keys is usable — an authentication
+// attempt can succeed with some key of the ID — and otherwise a refusal that
+// names the identity and wraps one lifecycle sentinel. When the keys refuse
+// for mixed reasons the reported reason is the dominant one: revoked outranks
+// everything, expired outranks not-yet-valid, because those are the states an
+// operator can act on (rotate, re-issue). The per-key selectors and
+// fingerprints ride on CheckKey, the seam the handshake walks.
+func (k *KeyRing) CheckIdentity(id string, now time.Time) error {
+	if k == nil {
+		return fmt.Errorf("auth: key ring is nil; identity %q not found", id)
+	}
+	list := k.keysByKey[id]
+	if list == nil {
+		return fmt.Errorf("auth: key ring has no identity %q", id)
+	}
+	revoked, expired, future := 0, 0, 0
+	for _, rk := range list {
+		switch err := rk.validityVerdict(now); {
+		case err == nil:
+			return nil
+		case errors.Is(err, errKeyRevoked):
+			revoked++
+		case errors.Is(err, errKeyExpired):
+			expired++
+		default:
+			future++
+		}
+	}
+	switch {
+	case revoked > 0:
+		return fmt.Errorf("auth: %w: identity %q refused, %d of %d keys revoked", errKeyRevoked, id, revoked, len(list))
+	case expired > 0:
+		return fmt.Errorf("auth: %w: identity %q refused, %d of %d keys expired (latest not_after %s)", errKeyExpired, id, expired, len(list), latestExpiry(list))
+	default:
+		return fmt.Errorf("auth: %w: identity %q refused, %d of %d keys not yet valid (earliest not_before %s)", errKeyNotYetValid, id, future, len(list), earliestStart(list))
+	}
+}
+
+// ActiveKeys returns the keys of id that pass the lifecycle judgment at now,
+// in document order — the attempt order an authenticator walks. An empty
+// result means the identity is denied right now (CheckIdentity names why).
+func (k *KeyRing) ActiveKeys(id string, now time.Time) []RingKey {
+	if k == nil {
+		return nil
+	}
+	var out []RingKey
+	for _, rk := range k.keysByKey[id] {
+		if rk.validityVerdict(now) != nil {
+			continue
+		}
+		rk.Bundle = append([]byte(nil), rk.Bundle...)
+		rk.Selector = append([]byte(nil), rk.Selector...)
+		out = append(out, rk)
+	}
+	return out
+}
+
+// latestExpiry renders the latest not_after among the keys, or "unbounded"
+// when any key has no not_after; earliestStart is the mirror image for
+// not_before. Both render canonical ring timestamps so a report line can be
+// grep'd back into the file.
+func latestExpiry(list []RingKey) string {
+	latest := time.Time{}
+	for _, rk := range list {
+		if rk.NotAfter.IsZero() {
+			return "unbounded"
+		}
+		if rk.NotAfter.After(latest) {
+			latest = rk.NotAfter
+		}
+	}
+	return latest.Format(ringTimeLayout)
+}
+
+func earliestStart(list []RingKey) string {
+	earliest := time.Time{}
+	for _, rk := range list {
+		if rk.NotBefore.IsZero() {
+			return "unbounded"
+		}
+		if earliest.IsZero() || rk.NotBefore.Before(earliest) {
+			earliest = rk.NotBefore
+		}
+	}
+	return earliest.Format(ringTimeLayout)
+}
+
+// v2CompatWarning renders the one superseded-schema warning line a v2 client
+// earns at load: it names the client, the detected schema, and the schema the
+// entry must move to.
+func v2CompatWarning(id string) string {
+	return fmt.Sprintf("key ring client %q: v2 ring schema is superseded by the v3 keys[] schema; re-issue this entry as v3 before the next release", id)
+}
+
+// inactiveIdentityWarning renders the accepted-at-load warning for an
+// identity with no usable key right now: it names the ID, the reason, and the
+// latest expiry the operator needs to judge the entry.
+func inactiveIdentityWarning(id string, list []RingKey) string {
+	allRevoked := true
+	for _, rk := range list {
+		if !rk.Revoked {
+			allRevoked = false
+			break
+		}
+	}
+	if allRevoked {
+		return fmt.Sprintf("key ring identity %q: accepted at load, but all %d keys are revoked; the identity is denied until a key is re-issued", id, len(list))
+	}
+	return fmt.Sprintf("key ring identity %q: accepted at load, but no key is usable now; latest expiry %s", id, latestExpiry(list))
+}
+
+// loadCompat builds the loadable ring from a validated v2 document for the
+// one-release compatibility window: the entries load exactly as before, and
+// every v2 client earns one warning naming its ID and the superseded schema.
+func (v2 *KeyRingV2) loadCompat() (*KeyRing, error) {
+	ring, err := NewKeyRing(v2Entries(v2))
+	if err != nil {
+		return nil, err
+	}
+	ring.version = RingShapeV2
+	ring.warnings = make([]string, 0, len(v2.ids))
+	for _, id := range v2.ids {
+		ring.warnings = append(ring.warnings, v2CompatWarning(id))
+	}
+	return ring, nil
 }
 
 // ringObjectSchema names the exact keys one object of the ring format may
@@ -534,7 +894,10 @@ func (k *KeyRing) Bundle(id string) ([]byte, bool) {
 }
 
 // KeyRingV2 returns the same entries in the v2 ring representation. The
-// daemon loads one ring; the flight path consults ServerConfig.KeyRingV2.
+// daemon loads one ring; the flight path consults ServerConfig.KeyRingV2. For
+// a v3-loaded ring each entry exposes its first key in document order — the
+// single-key view the pre-multi-key consumers read; the full key list and the
+// per-key lifecycle judgment live on KeyRing (Keys, ActiveKeys, CheckKey).
 func (k *KeyRing) KeyRingV2() *KeyRingV2 {
 	if k == nil {
 		return nil
@@ -556,13 +919,19 @@ func (k *KeyRing) KeyRingV2() *KeyRingV2 {
 	}
 }
 
-// MarshalJSON renders the ring in the v2 schema (contract §2), the only ring
-// format this build loads: entries sorted by id, each carrying id, alg, the
-// public key bundle in hex, and the optional TUN addresses. It round-trips
-// through ParseKeyRing.
+// MarshalJSON renders the ring in the schema it was loaded as (contract §2):
+// a v3-loaded ring renders entries sorted by id, each carrying id, the keys
+// array in document order (alg, public_key in hex, and only the optional
+// fields the key actually carries), and the optional TUN addresses. Rings
+// built from entries or loaded through the v2 compatibility path render in
+// the superseded v2 single-key schema. Both forms round-trip through
+// ParseKeyRing.
 func (k *KeyRing) MarshalJSON() ([]byte, error) {
 	if k == nil {
 		return nil, errors.New("auth: marshal key ring: nil ring")
+	}
+	if k.version == RingShapeV3 {
+		return k.marshalV3()
 	}
 	type wireEntry struct {
 		ID        string `json:"id"`
@@ -577,6 +946,58 @@ func (k *KeyRing) MarshalJSON() ([]byte, error) {
 	ring := wireRing{Clients: make([]wireEntry, 0, len(k.ids))}
 	for _, id := range k.ids {
 		entry := wireEntry{ID: id, Alg: ringV2Suite, PublicKey: hex.EncodeToString(k.byID[id])}
+		if ip, ok := k.tunIPByID[id]; ok {
+			entry.TunIP = ip.String()
+		}
+		if ip, ok := k.tun6ByID[id]; ok {
+			entry.Tun6IP = ip.String()
+		}
+		ring.Clients = append(ring.Clients, entry)
+	}
+	return json.Marshal(ring)
+}
+
+// marshalV3 renders a v3-loaded ring in the keys[] schema: keys in document
+// order so the file a reviewer reads is the file the daemon loaded, optional
+// key fields emitted only when the key carries them, expiry timestamps in the
+// canonical ring form, and revoked emitted only when true (revoked:false
+// reads the same as absent, so it is not written back).
+func (k *KeyRing) marshalV3() ([]byte, error) {
+	type wireKey struct {
+		Alg       string `json:"alg"`
+		PublicKey string `json:"public_key"`
+		NotBefore string `json:"not_before,omitempty"`
+		NotAfter  string `json:"not_after,omitempty"`
+		Note      string `json:"note,omitempty"`
+		Revoked   bool   `json:"revoked,omitempty"`
+	}
+	type wireEntry struct {
+		ID     string    `json:"id"`
+		Keys   []wireKey `json:"keys"`
+		TunIP  string    `json:"tun_ip,omitempty"`
+		Tun6IP string    `json:"tun6_ip,omitempty"`
+	}
+	type wireRing struct {
+		Clients []wireEntry `json:"clients"`
+	}
+	ring := wireRing{Clients: make([]wireEntry, 0, len(k.ids))}
+	for _, id := range k.ids {
+		entry := wireEntry{ID: id}
+		for _, rk := range k.keysByKey[id] {
+			wk := wireKey{
+				Alg:       rk.Alg,
+				PublicKey: hex.EncodeToString(rk.Bundle),
+				Revoked:   rk.Revoked,
+				Note:      rk.Note,
+			}
+			if !rk.NotBefore.IsZero() {
+				wk.NotBefore = rk.NotBefore.Format(ringTimeLayout)
+			}
+			if !rk.NotAfter.IsZero() {
+				wk.NotAfter = rk.NotAfter.Format(ringTimeLayout)
+			}
+			entry.Keys = append(entry.Keys, wk)
+		}
 		if ip, ok := k.tunIPByID[id]; ok {
 			entry.TunIP = ip.String()
 		}
@@ -610,14 +1031,23 @@ const (
 	// v1 documents at load (ParseKeyRing names the client, the expected
 	// algorithm, and the expected bundle size).
 	RingShapeV1
-	// RingShapeV2 is the schema this build loads: entries that carry the
-	// "alg" key naming the identity suite and the full identity bundle as
-	// the public key. Parsed and loaded by ParseKeyRing; ParseKeyRingV2
-	// parses the same schema into the v2 representation.
+	// RingShapeV2 is the superseded single-key schema, read for one
+	// compatibility release: entries that carry the "alg" key naming the
+	// identity suite and the full identity bundle as the public key. Parsed
+	// and loaded by ParseKeyRing (each client earning one superseded-schema
+	// warning); ParseKeyRingV2 parses the same schema into the v2
+	// representation.
 	RingShapeV2
+	// RingShapeV3 is the schema this build loads natively: entries carry a
+	// "keys" array of identity keys, each naming the suite and the identity
+	// bundle, with optional not_before/not_after validity bounds, an optional
+	// note, and an optional revoked flag. Parsed by ParseKeyRingV3 and
+	// loaded by ParseKeyRing.
+	RingShapeV3
 )
 
-// String names the shape for logs and reports: "malformed", "v1", or "v2".
+// String names the shape for logs and reports: "malformed", "v1", "v2", or
+// "v3".
 func (s RingShape) String() string {
 	switch s {
 	case RingShapeMalformed:
@@ -626,31 +1056,36 @@ func (s RingShape) String() string {
 		return "v1"
 	case RingShapeV2:
 		return "v2"
+	case RingShapeV3:
+		return "v3"
 	}
 	return fmt.Sprintf("RingShape(%d)", int(s))
 }
 
 // ClassifyKeyRing reports the shape of a key-ring document without refusing
 // it: v1 documents classify positively, v2 documents (entries carrying the
-// "alg" key) classify positively, and everything else — garbage, truncated
-// text that never established a ring structure — classifies malformed. The
+// "alg" key) classify positively, v3 documents (entries carrying the "keys"
+// array) classify positively, and everything else — garbage, truncated text
+// that never established a ring structure — classifies malformed. The
 // classifier never panics and never refuses; loadability is the parser's
 // concern, not this one's.
 //
 // Shape is decided by field presence and absence, the way the ring schema
 // defines it: a top-level null or an empty object decodes to the empty ring
-// today and classifies v1; a "clients" array whose entries carry "alg" is v2
-// even if the document is truncated after the "alg" key was seen (a
-// recognizable v2 header, not malformed); an entry-level key the schema does
-// not name does not change the shape — it is a load refusal, not a shape
-// verdict.
+// today and classifies v1; a "clients" array whose entries carry "keys" is v3
+// even if the document is truncated after the "keys" key was seen, and one
+// whose entries carry "alg" is v2 even if the document is truncated after the
+// "alg" key was seen (a recognizable header, not malformed); an entry-level
+// key the schema does not name does not change the shape — it is a load
+// refusal, not a shape verdict. When a document carries evidence of both v2
+// and v3 entries, v3 outranks: the keys[] schema is the newer shape claim.
 //
 // Schema evidence is kept separate from structural validity: once an entry has
-// supplied "alg", a later structural defect — a repeated "clients" key, a
-// scalar entry, an extra top-level key — does not erase the evidence. The
-// verdict stays the schema the evidence named, and the parser reports the
+// supplied "alg" or "keys", a later structural defect — a repeated "clients"
+// key, a scalar entry, an extra top-level key — does not erase the evidence.
+// The verdict stays the schema the evidence named, and the parser reports the
 // defect. A "clients": null value records no evidence but does not end the
-// walk either, so evidence in a later "clients" array still classifies v2.
+// walk either, so evidence in a later "clients" array still classifies.
 func ClassifyKeyRing(data []byte) RingShape {
 	dec := json.NewDecoder(bytes.NewReader(data))
 	tok, err := dec.Token()
@@ -670,15 +1105,19 @@ func ClassifyKeyRing(data []byte) RingShape {
 	}
 	sawClients := false
 	sawV2 := false
+	sawV3 := false
 	for dec.More() {
 		keyTok, err := dec.Token()
 		if err != nil {
-			return shapeAfterTruncation(sawV2)
+			return shapeAfterTruncation(sawV3, sawV2)
 		}
 		key, _ := keyTok.(string)
 		if key != "clients" {
 			// A top-level key the ring format does not name is a structural
 			// defect; evidence already gathered outranks it.
+			if sawV3 {
+				return RingShapeV3
+			}
 			if sawV2 {
 				return RingShapeV2
 			}
@@ -687,15 +1126,18 @@ func ClassifyKeyRing(data []byte) RingShape {
 		sawClients = true
 		valTok, err := dec.Token()
 		if err != nil {
-			return shapeAfterTruncation(sawV2)
+			return shapeAfterTruncation(sawV3, sawV2)
 		}
 		valDelim, isValDelim := valTok.(json.Delim)
 		if !isValDelim {
 			if valTok == nil {
 				// "clients": null decodes to the empty ring today. It records
 				// no schema evidence, but it does not end the walk either: a
-				// later "clients" array may still carry "alg" evidence.
+				// later "clients" array may still carry schema evidence.
 				continue
+			}
+			if sawV3 {
+				return RingShapeV3
 			}
 			if sawV2 {
 				return RingShapeV2
@@ -703,6 +1145,9 @@ func ClassifyKeyRing(data []byte) RingShape {
 			return RingShapeMalformed
 		}
 		if valDelim != '[' {
+			if sawV3 {
+				return RingShapeV3
+			}
 			if sawV2 {
 				return RingShapeV2
 			}
@@ -711,16 +1156,22 @@ func ClassifyKeyRing(data []byte) RingShape {
 		for dec.More() {
 			elemTok, err := dec.Token()
 			if err != nil {
-				return shapeAfterTruncation(sawV2)
+				return shapeAfterTruncation(sawV3, sawV2)
 			}
 			elemDelim, isElemDelim := elemTok.(json.Delim)
 			if !isElemDelim {
+				if sawV3 {
+					return RingShapeV3
+				}
 				if sawV2 {
 					return RingShapeV2
 				}
 				return RingShapeMalformed
 			}
 			if elemDelim != '{' {
+				if sawV3 {
+					return RingShapeV3
+				}
 				if sawV2 {
 					return RingShapeV2
 				}
@@ -729,30 +1180,36 @@ func ClassifyKeyRing(data []byte) RingShape {
 			for dec.More() {
 				entryKeyTok, err := dec.Token()
 				if err != nil {
-					return shapeAfterTruncation(sawV2)
+					return shapeAfterTruncation(sawV3, sawV2)
 				}
 				entryKey, _ := entryKeyTok.(string)
 				if entryKey == "alg" {
 					sawV2 = true
 				}
+				if entryKey == "keys" {
+					sawV3 = true
+				}
 				if err := skipRingValue(dec); err != nil {
-					return shapeAfterTruncation(sawV2)
+					return shapeAfterTruncation(sawV3, sawV2)
 				}
 			}
 			if _, err := dec.Token(); err != nil {
-				return shapeAfterTruncation(sawV2)
+				return shapeAfterTruncation(sawV3, sawV2)
 			}
 		}
 		if _, err := dec.Token(); err != nil {
-			return shapeAfterTruncation(sawV2)
+			return shapeAfterTruncation(sawV3, sawV2)
 		}
 	}
 	if _, err := dec.Token(); err != nil {
-		return shapeAfterTruncation(sawV2)
+		return shapeAfterTruncation(sawV3, sawV2)
 	}
 	if !sawClients {
 		// An empty object decodes to the empty ring today.
 		return RingShapeV1
+	}
+	if sawV3 {
+		return RingShapeV3
 	}
 	if sawV2 {
 		return RingShapeV2
@@ -761,10 +1218,14 @@ func ClassifyKeyRing(data []byte) RingShape {
 }
 
 // shapeAfterTruncation resolves a walk that died mid-document — whether from
-// incompleteness or from invalid syntax: a v2 header whose "alg" key was
-// already seen stays v2 (recognizable, truncated), one that never saw it is
-// malformed. Schema evidence outranks the defect that ended the walk.
-func shapeAfterTruncation(sawV2 bool) RingShape {
+// incompleteness or from invalid syntax: a header whose "keys" or "alg" key
+// was already seen stays the schema that evidence names (recognizable,
+// truncated), one that never saw either is malformed. Schema evidence
+// outranks the defect that ended the walk, and v3 evidence outranks v2.
+func shapeAfterTruncation(sawV3, sawV2 bool) RingShape {
+	if sawV3 {
+		return RingShapeV3
+	}
 	if sawV2 {
 		return RingShapeV2
 	}
@@ -801,6 +1262,27 @@ var (
 	}}
 	ringV2TopSchema = &ringObjectSchema{fields: map[string]ringValueSchema{
 		"clients": {list: ringV2ClientSchema},
+	}}
+	// ringV3KeySchema governs one element of an entry's keys array: the
+	// suite name and identity bundle are required, the validity window,
+	// revocation flag, and operator note are optional, and nothing else may
+	// appear — the same strictness the entry objects are walked with.
+	ringV3KeySchema = &ringObjectSchema{fields: map[string]ringValueSchema{
+		"alg":        {},
+		"public_key": {},
+		"not_before": {},
+		"not_after":  {},
+		"note":       {},
+		"revoked":    {},
+	}}
+	ringV3ClientSchema = &ringObjectSchema{fields: map[string]ringValueSchema{
+		"id":      {},
+		"keys":    {list: ringV3KeySchema},
+		"tun_ip":  {},
+		"tun6_ip": {},
+	}}
+	ringV3TopSchema = &ringObjectSchema{fields: map[string]ringValueSchema{
+		"clients": {list: ringV3ClientSchema},
 	}}
 )
 
@@ -935,13 +1417,17 @@ func ParseKeyRingV2(data []byte) (*KeyRingV2, error) {
 }
 
 // validateV2MLDSAPub proves one v2 ring entry's ML-DSA-87 public half is
-// usable key material. The stdlib constructor only length-checks its input —
-// it accepts the all-zero encoding and hands it back unchanged — so the
-// degenerate encoding is refused here before the constructor runs; anything
-// the constructor does accept must then round-trip through Bytes() unchanged.
+// usable key material, naming the entry with the established v2 refusal
+// prefix. validateRingMLDSAPub is the shared judgment; the context names the
+// entry (and, for a v3 key, which key of the entry) so the refusal line
+// points at the exact element of the document.
 func validateV2MLDSAPub(id string, mlPart []byte) error {
+	return validateRingMLDSAPub(fmt.Sprintf("v2 public key for %q", id), mlPart)
+}
+
+func validateRingMLDSAPub(context string, mlPart []byte) error {
 	if len(mlPart) != mldsa.MLDSA87().PublicKeySize() {
-		return fmt.Errorf("auth: v2 public key for %q: ML-DSA-87 component is %d bytes, want %d", id, len(mlPart), mldsa.MLDSA87().PublicKeySize())
+		return fmt.Errorf("auth: %s: ML-DSA-87 component is %d bytes, want %d", context, len(mlPart), mldsa.MLDSA87().PublicKeySize())
 	}
 	allZero := true
 	for _, b := range mlPart {
@@ -951,14 +1437,14 @@ func validateV2MLDSAPub(id string, mlPart []byte) error {
 		}
 	}
 	if allZero {
-		return fmt.Errorf("auth: v2 public key for %q: ML-DSA-87 component is the all-zero encoding; a degenerate key is not usable identity material", id)
+		return fmt.Errorf("auth: %s: ML-DSA-87 component is the all-zero encoding; a degenerate key is not usable identity material", context)
 	}
 	pk, err := mldsa.NewPublicKey(mldsa.MLDSA87(), mlPart)
 	if err != nil {
-		return fmt.Errorf("auth: v2 public key for %q: ML-DSA-87 component: %w", id, err)
+		return fmt.Errorf("auth: %s: ML-DSA-87 component: %w", context, err)
 	}
 	if !bytes.Equal(pk.Bytes(), mlPart) {
-		return fmt.Errorf("auth: v2 public key for %q: ML-DSA-87 component does not round-trip through the constructor", id)
+		return fmt.Errorf("auth: %s: ML-DSA-87 component does not round-trip through the constructor", context)
 	}
 	return nil
 }
@@ -1002,4 +1488,276 @@ func (k *KeyRingV2) Tun6IP(id string) (netip.Addr, bool) {
 	}
 	ip, ok := k.tun6ByID[id]
 	return ip, ok
+}
+
+// ringV3Entry is one client identity in a v3 ring: its keys in document
+// order, and the optional TUN addresses.
+type ringV3Entry struct {
+	keys   []RingKey
+	tunIP  netip.Addr
+	tun6IP netip.Addr
+}
+
+// KeyRingV3 holds validated v3 ring entries: the representation of a keys[]
+// document before it becomes a loadable KeyRing. Its fields are unexported.
+// ParseKeyRing parses and loads a v3 document in one step; this type is what
+// the parse produces and load consumes.
+type KeyRingV3 struct {
+	byID      map[string]ringV3Entry
+	ids       []string
+	tunIPByID map[string]netip.Addr
+	tun6ByID  map[string]netip.Addr
+}
+
+// ParseKeyRingV3 validates a v3 ring document held in data. It applies the
+// same strictness as ParseKeyRingV2 — unknown fields refused, repeated keys
+// and case variants refused, trailing bytes refused, TUN addresses canonical
+// and deliverable, IDs unique — plus the v3 schema's own rules: every entry
+// must carry a non-empty "keys" array; every key must name "alg" (this build
+// admits only "ml-dsa-87+ed25519") and carry the 2,624-byte bundle in hex
+// with both halves usable; not_before and not_after are optional canonical
+// RFC 3339 UTC timestamps, and an omitted bound is unbounded in that
+// direction; revoked must be a JSON boolean (revoked:false reads the same as
+// absent); note is free text. Two keys of one ID may not share a selector —
+// the selector is derived from the bundle, so a repeated selector is a
+// repeated key wearing a new note.
+func ParseKeyRingV3(data []byte) (*KeyRingV3, error) {
+	// Invalid UTF-8 anywhere in the document is refused before any decode,
+	// for the same reason ParseKeyRing refuses it: the decode substitutes
+	// invalid bytes inside string values, so an id carrying them would
+	// otherwise be accepted as its substituted form.
+	if !utf8.Valid(data) {
+		return nil, fmt.Errorf("auth: parse key ring v3: document contains invalid UTF-8")
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	if err := walkRingValue(dec, ringValueSchema{obj: ringV3TopSchema}); err != nil {
+		return nil, fmt.Errorf("auth: parse key ring v3: %v", err)
+	}
+	var file struct {
+		Clients []struct {
+			ID   string `json:"id"`
+			Keys []struct {
+				Alg       string `json:"alg"`
+				PublicKey string `json:"public_key"`
+				NotBefore string `json:"not_before,omitempty"`
+				NotAfter  string `json:"not_after,omitempty"`
+				Note      string `json:"note,omitempty"`
+				Revoked   bool   `json:"revoked,omitempty"`
+			} `json:"keys"`
+			TunIP  string `json:"tun_ip,omitempty"`
+			Tun6IP string `json:"tun6_ip,omitempty"`
+		} `json:"clients"`
+	}
+	dec = json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&file); err != nil {
+		return nil, fmt.Errorf("auth: parse key ring v3: %w", err)
+	}
+	if off := dec.InputOffset(); off < int64(len(data)) {
+		if rest := bytes.TrimLeft(data[off:], " \t\r\n"); len(rest) > 0 {
+			return nil, fmt.Errorf("auth: parse key ring v3: invalid character %q after top-level value", rest[0])
+		}
+	}
+
+	byID := make(map[string]ringV3Entry, len(file.Clients))
+	ids := make([]string, 0, len(file.Clients))
+	tunIPByID := make(map[string]netip.Addr, len(file.Clients))
+	tun6ByID := make(map[string]netip.Addr, len(file.Clients))
+	seenIP := make(map[string]string, len(file.Clients))
+	seen6 := make(map[string]string, len(file.Clients))
+	for _, c := range file.Clients {
+		if !validClientID(c.ID) {
+			return nil, fmt.Errorf("auth: v3 key ring ID %q must be 1..64 bytes", c.ID)
+		}
+		if c.Keys == nil {
+			return nil, fmt.Errorf("auth: v3 key ring entry %q: missing required \"keys\" array; every v3 entry carries one or more identity keys", c.ID)
+		}
+		if len(c.Keys) == 0 {
+			return nil, fmt.Errorf("auth: v3 key ring entry %q: \"keys\" array is empty; every v3 entry carries at least one identity key", c.ID)
+		}
+		var tunIP netip.Addr
+		var err error
+		if c.TunIP != "" {
+			tunIP, err = parseTunIP(c.TunIP)
+			if err != nil {
+				return nil, fmt.Errorf("auth: v3 key ring %q: %w", c.ID, err)
+			}
+		}
+		var tun6IP netip.Addr
+		if c.Tun6IP != "" {
+			tun6IP, err = parseTun6IP(c.Tun6IP)
+			if err != nil {
+				return nil, fmt.Errorf("auth: v3 key ring %q: %w", c.ID, err)
+			}
+		}
+		keys := make([]RingKey, 0, len(c.Keys))
+		seenSelector := make(map[[IdentitySelectorSize]byte]int, len(c.Keys))
+		for i, ck := range c.Keys {
+			if ck.Alg == "" {
+				return nil, fmt.Errorf("auth: v3 key ring entry %q key %d: missing required \"alg\"; this build admits only %q", c.ID, i, ringV2Suite)
+			}
+			if ck.Alg != ringV2Suite {
+				return nil, fmt.Errorf("auth: v3 key ring entry %q key %d: unknown algorithm %q; this build admits only %q", c.ID, i, ck.Alg, ringV2Suite)
+			}
+			raw, err := hex.DecodeString(ck.PublicKey)
+			if err != nil {
+				return nil, fmt.Errorf("auth: v3 decode public key for %q key %d: %w", c.ID, i, err)
+			}
+			if len(raw) != bundleSize {
+				return nil, fmt.Errorf("auth: v3 public key for %q key %d is %d bytes, want %d", c.ID, i, len(raw), bundleSize)
+			}
+			if err := validateRingMLDSAPub(fmt.Sprintf("v3 public key for %q key %d", c.ID, i), raw[:mlDSAPubKeySize]); err != nil {
+				return nil, err
+			}
+			if err := ValidatePublicKey(ed25519.PublicKey(raw[mlDSAPubKeySize:])); err != nil {
+				return nil, fmt.Errorf("auth: v3 public key for %q key %d: %w", c.ID, i, err)
+			}
+			var notBefore, notAfter time.Time
+			if ck.NotBefore != "" {
+				notBefore, err = parseRingTime(ck.NotBefore)
+				if err != nil {
+					return nil, fmt.Errorf("auth: v3 key ring entry %q key %d: not_before: %w", c.ID, i, err)
+				}
+			}
+			if ck.NotAfter != "" {
+				notAfter, err = parseRingTime(ck.NotAfter)
+				if err != nil {
+					return nil, fmt.Errorf("auth: v3 key ring entry %q key %d: not_after: %w", c.ID, i, err)
+				}
+			}
+			rk := RingKey{
+				ID:        c.ID,
+				Alg:       ck.Alg,
+				Bundle:    append([]byte(nil), raw...),
+				Selector:  IdentitySelector(raw),
+				NotBefore: notBefore,
+				NotAfter:  notAfter,
+				Revoked:   ck.Revoked,
+				Note:      ck.Note,
+			}
+			var sel [IdentitySelectorSize]byte
+			copy(sel[:], rk.Selector)
+			if first, dup := seenSelector[sel]; dup {
+				return nil, fmt.Errorf("auth: v3 key ring entry %q: duplicate key selector %s (keys %d and %d)", c.ID, rk.SelectorString(), first, i)
+			}
+			seenSelector[sel] = i
+			keys = append(keys, rk)
+		}
+		if _, exists := byID[c.ID]; exists {
+			return nil, fmt.Errorf("auth: v3 duplicate key ring ID %q", c.ID)
+		}
+		if tunIP.IsValid() {
+			key := tunIP.String()
+			if other, ok := seenIP[key]; ok {
+				return nil, fmt.Errorf("auth: v3 duplicate key ring tun_ip %s (%q and %q)", tunIP, other, c.ID)
+			}
+			seenIP[key] = c.ID
+			tunIPByID[c.ID] = tunIP
+		}
+		if tun6IP.IsValid() {
+			key := tun6IP.String()
+			if other, ok := seen6[key]; ok {
+				return nil, fmt.Errorf("auth: v3 duplicate key ring tun6_ip %s (%q and %q)", tun6IP, other, c.ID)
+			}
+			seen6[key] = c.ID
+			tun6ByID[c.ID] = tun6IP
+		}
+		byID[c.ID] = ringV3Entry{keys: keys, tunIP: tunIP, tun6IP: tun6IP}
+		ids = append(ids, c.ID)
+	}
+	sort.Strings(ids)
+	return &KeyRingV3{byID: byID, ids: ids, tunIPByID: tunIPByID, tun6ByID: tun6ByID}, nil
+}
+
+// IDs returns the client IDs in sorted order.
+func (k *KeyRingV3) IDs() []string {
+	if k == nil {
+		return nil
+	}
+	return append([]string(nil), k.ids...)
+}
+
+// Keys returns copies of the identity keys of id in document order, or nil
+// when the ring has no entry for id.
+func (k *KeyRingV3) Keys(id string) []RingKey {
+	if k == nil {
+		return nil
+	}
+	list := k.byID[id].keys
+	if list == nil {
+		return nil
+	}
+	out := make([]RingKey, 0, len(list))
+	for _, rk := range list {
+		rk.Bundle = append([]byte(nil), rk.Bundle...)
+		rk.Selector = append([]byte(nil), rk.Selector...)
+		out = append(out, rk)
+	}
+	return out
+}
+
+// TunIP returns the assigned TUN IPv4 for id. The bool reports whether the
+// entry carried a tun_ip.
+func (k *KeyRingV3) TunIP(id string) (netip.Addr, bool) {
+	if k == nil {
+		return netip.Addr{}, false
+	}
+	ip, ok := k.tunIPByID[id]
+	return ip, ok
+}
+
+// Tun6IP returns the assigned TUN IPv6 for id. The bool reports whether the
+// entry carried a tun6_ip.
+func (k *KeyRingV3) Tun6IP(id string) (netip.Addr, bool) {
+	if k == nil {
+		return netip.Addr{}, false
+	}
+	ip, ok := k.tun6ByID[id]
+	return ip, ok
+}
+
+// load turns a validated v3 document into the loadable ring. Structural
+// validation already happened in ParseKeyRingV3; what happens here is the
+// load-time judgment: an identity with no usable key right now is ACCEPTED —
+// it earns one warning naming the ID and its latest expiry — because load is
+// a schema gate, not a liveness gate. Refusing the whole ring for one expired
+// certificate would take every other client down with it, and would make the
+// common single edit (rotate an expired ID and revoke a retired one) fail
+// exactly the half the operator most needs to land: the revocation.
+func (v3 *KeyRingV3) load() (*KeyRing, error) {
+	now := time.Now()
+	byID := make(map[string][]byte, len(v3.ids))
+	keysByKey := make(map[string][]RingKey, len(v3.ids))
+	var warnings []string
+	for _, id := range v3.ids {
+		entry := v3.byID[id]
+		byID[id] = append([]byte(nil), entry.keys[0].Bundle...)
+		keysByKey[id] = entry.keys
+		if len(activeKeysAt(entry.keys, now)) == 0 {
+			warnings = append(warnings, inactiveIdentityWarning(id, entry.keys))
+		}
+	}
+	return &KeyRing{
+		byID:      byID,
+		ids:       append([]string(nil), v3.ids...),
+		tunIPByID: maps.Clone(v3.tunIPByID),
+		tun6ByID:  maps.Clone(v3.tun6ByID),
+		keysByKey: keysByKey,
+		version:   RingShapeV3,
+		warnings:  warnings,
+	}, nil
+}
+
+// activeKeysAt is the package-internal judgment shared by KeyRingV3.load and
+// KeyRing.ActiveKeys: the keys of one list usable at now, in document order.
+func activeKeysAt(list []RingKey, now time.Time) []RingKey {
+	out := make([]RingKey, 0, len(list))
+	for _, rk := range list {
+		if rk.validityVerdict(now) != nil {
+			continue
+		}
+		out = append(out, rk)
+	}
+	return out
 }

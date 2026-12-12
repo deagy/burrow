@@ -536,6 +536,27 @@ func IdentityFingerprint(publicKey []byte) string {
 	return fingerprint(publicKey)
 }
 
+// IdentitySelectorSize is the byte width of an identity key selector: the
+// first 8 raw bytes of the BUNDLE-family SHA-384 digest. A selector is an
+// operator-facing label for telling two keys of one ID apart; it never
+// appears on the wire, in the transcript, or in any flight.
+const IdentitySelectorSize = 8
+
+// IdentitySelector returns the selector of the identity bundle it is handed:
+// the first IdentitySelectorSize raw bytes of SHA-384 over the packed bundle
+// bytes. It is the raw-byte prefix of the same digest IdentityFingerprint
+// renders as hex, so selector and fingerprint of one bundle always agree on
+// the family; a selector is never derived from a hex or base64 rendering of
+// the key, and comparing selectors compares raw bytes. The distinction
+// matters at the truncation boundary: the first 8 characters of the hex
+// fingerprint are only the first 4 bytes of the selector.
+func IdentitySelector(publicKey []byte) []byte {
+	sum := sha512.Sum384(publicKey)
+	out := make([]byte, IdentitySelectorSize)
+	copy(out, sum[:IdentitySelectorSize])
+	return out
+}
+
 func transcript(mode byte, challenge []byte, clientID string, kemPublicKey, kemCiphertext []byte) []byte {
 	msg := make([]byte, 0, len(authInfo)+1+len(challenge)+len(clientID)+len(kemPublicKey)+len(kemCiphertext))
 	msg = append(msg, authInfo...)
