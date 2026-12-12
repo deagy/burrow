@@ -599,6 +599,10 @@ ServerKey = /etc/burrow/server.key.pub
 # Rekey = 15m
 # Keepalive = 10s
 # DeadTimeout = 75s
+# Key-agreement suite (optional; default ml-kem). "hybrid" asks every
+# authenticated session in this conf for the hybrid suite. An out-of-set
+# value refuses at load.
+# Suite = hybrid
 
 [Tunnel]
 # Optional shared transport tuning; most confs omit the section entirely.
@@ -653,6 +657,14 @@ StatusSocket = /run/burrow/burrow.sock
 # ShutdownTimeout = 10s
 # RekeyMax = 30m
 # IdleTimeout = 0
+# Extra admitted key-agreement suites (optional; comma-separated ml-kem|hybrid
+# names, deduped in order). ml-kem is always admitted, so it never needs
+# listing; "hybrid" admits the hybrid suite. An out-of-set entry refuses at
+# load.
+# AllowedSuites = hybrid
+# Minimum-security floor (optional; ml-kem|hybrid): a session that agrees a
+# suite below the floor is refused with the refusal naming the suite.
+# MinimumSecurity = ml-kem
 
 [Tunnel]
 # Same optional shared section as the client conf, except Reconnect: it is a

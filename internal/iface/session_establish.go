@@ -108,6 +108,12 @@ type EstablishSpec struct {
 	// end is a clean local close either way; the conf path prints nothing.
 	SignalHandshakeLine string
 	Stderr              io.Writer
+	// Suite is the key-agreement suite this dial asks for: 0 takes the auth
+	// default (ML-KEM-1024), 0x02 asks for the hybrid suite. A server that
+	// will not run the asked suite refuses the session, so the suite the
+	// session actually agreed on (sess.Suite) is what pins the tunnel's
+	// rekey derivation below — never this field.
+	Suite byte
 }
 
 // EstablishClientSession runs the shared establish sequence and records the
@@ -139,6 +145,7 @@ func EstablishClientSession(spec EstablishSpec, out *runner.SessionOutcome) (c *
 		ServerPublicKey:        spec.ServerPublicKey,
 		ServerBundlePins:       spec.ServerBundlePins,
 		TrustedFingerprintPins: spec.TrustedFingerprintPins,
+		Suite:                  spec.Suite,
 	})
 	if stopAuthCancel != nil {
 		stopAuthCancel()
@@ -182,6 +189,17 @@ func EstablishClientSession(spec EstablishSpec, out *runner.SessionOutcome) (c *
 	if err != nil {
 		_ = nc.Close()
 		out.Err = err
+		return nil, nil, "", false
+	}
+	// Rekey under the suite the session agreed on, not the build default (the
+	// label survives Zeroize for exactly this). A label the tunnel will not
+	// derive is terminal here: the agreed key schedule is not this build's to
+	// improvise, so the transport closes and the error surfaces as a local end,
+	// the same shape as the MTU refusal below.
+	if serr := runner.ApplySessionRekeySuite(c, sess.Suite); serr != nil {
+		CloseLogged(c, spec.Stderr)
+		out.Stage = runner.StageLocal
+		out.Err = serr
 		return nil, nil, "", false
 	}
 	clientID = sess.ClientID

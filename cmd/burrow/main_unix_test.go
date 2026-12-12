@@ -2958,7 +2958,7 @@ func TestAnchorFIFORefusedAtStartupAndReload(t *testing.T) {
 		go func() {
 			done <- runner.ServeDaemonAuth(ctx, "127.0.0.1:9", nil, "aesgcm", "tcp", 1420,
 				time.Second, time.Second, fifo, "", time.Second,
-				"", 4, time.Second, "", nil, nil, strings.NewReader(""), io.Discard, &safeBuffer{}, false, false)
+				"", 4, time.Second, "", nil, "", nil, nil, strings.NewReader(""), io.Discard, &safeBuffer{}, false, false)
 		}()
 		select {
 		case err := <-done:
@@ -3017,7 +3017,7 @@ func TestDialRefusesLooseIdentityAsRoot(t *testing.T) {
 	stderr := &safeBuffer{}
 	err := dialAuth(context.Background(), "127.0.0.1:9", nil, 50*time.Millisecond,
 		"aesgcm", "tcp", 1420, 50*time.Millisecond, 50*time.Millisecond,
-		"alice", alice.seedPath, "", true, time.Second, nil, nil, 0,
+		"alice", alice.seedPath, "", true, 0, time.Second, nil, nil, 0,
 		strings.NewReader(""), io.Discard, stderr)
 	if err == nil || !strings.Contains(err.Error(), "readable by group or other; refusing to use it") {
 		t.Fatalf("dialAuth = %v, want the private-seed refusal", err)
@@ -3298,7 +3298,7 @@ func TestRootUpClientConfWarnsOnReadablePin(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	stderr := &safeBuffer{}
-	_ = runUp(ctx, strings.NewReader(""), confPath, false, runner.ReconnectFlag{}, runner.ClientToClientFlag{}, false, io.Discard, stderr)
+	_ = runUp(ctx, strings.NewReader(""), confPath, false, runner.ReconnectFlag{}, runner.ClientToClientFlag{}, runner.SuiteFlag{}, false, io.Discard, stderr)
 	want := "burrow: trust anchor " + sk.pubPath + ": mode 0644 is looser than 0600"
 	if !strings.Contains(stderr.String(), want) {
 		t.Errorf("stderr lacks the readable-pin warning %q:\n%s", want, stderr.String())
@@ -3398,7 +3398,7 @@ func TestUpClientAuditsPinAndIdentity(t *testing.T) {
 	calls := withAuditCapture(t, nil)
 	seedCalls := withPrivateSeedCapture(t, nil)
 	stderr := &safeBuffer{}
-	_ = runUp(context.Background(), strings.NewReader(""), confPath, false, runner.ReconnectFlag{}, runner.ClientToClientFlag{}, false, io.Discard, stderr)
+	_ = runUp(context.Background(), strings.NewReader(""), confPath, false, runner.ReconnectFlag{}, runner.ClientToClientFlag{}, runner.SuiteFlag{}, false, io.Discard, stderr)
 	if strings.Join(*calls, ",") != sk.pubPath {
 		t.Errorf("audited paths = %v, want [%s]", *calls, sk.pubPath)
 	}
@@ -3425,7 +3425,7 @@ func TestUpServerAuditsServerKeyFile(t *testing.T) {
 	stderr := &safeBuffer{}
 	done := make(chan error, 1)
 	go func() {
-		done <- runUp(ctx, strings.NewReader(""), confPath, false, runner.ReconnectFlag{}, runner.ClientToClientFlag{}, false, io.Discard, stderr)
+		done <- runUp(ctx, strings.NewReader(""), confPath, false, runner.ReconnectFlag{}, runner.ClientToClientFlag{}, runner.SuiteFlag{}, false, io.Discard, stderr)
 	}()
 	// The audit runs before the TUN opens. Unprivileged the run then fails
 	// at the device open; under root the device opens and the server keeps
@@ -3471,7 +3471,7 @@ func TestUpClientRefusesLoosePin(t *testing.T) {
 	confPath := writeUpClientConf(t, dir, addr, alice.seedPath, sk.pubPath, "Address = 10.77.0.2")
 
 	stderr := &safeBuffer{}
-	err := runUp(context.Background(), strings.NewReader(""), confPath, false, runner.ReconnectFlag{}, runner.ClientToClientFlag{}, false, io.Discard, stderr)
+	err := runUp(context.Background(), strings.NewReader(""), confPath, false, runner.ReconnectFlag{}, runner.ClientToClientFlag{}, runner.SuiteFlag{}, false, io.Discard, stderr)
 	if err == nil || !strings.Contains(err.Error(), "writable outside root; refusing to authenticate against it") {
 		t.Fatalf("runUp err = %v, want the governance refusal", err)
 	}
@@ -3495,7 +3495,7 @@ func TestUpServerRefusesLooseServerKeyFile(t *testing.T) {
 	confPath := writeUpServerConf(t, dir, addr, clients, sk.seedPath)
 
 	stderr := &safeBuffer{}
-	err := runUp(context.Background(), strings.NewReader(""), confPath, false, runner.ReconnectFlag{}, runner.ClientToClientFlag{}, false, io.Discard, stderr)
+	err := runUp(context.Background(), strings.NewReader(""), confPath, false, runner.ReconnectFlag{}, runner.ClientToClientFlag{}, runner.SuiteFlag{}, false, io.Discard, stderr)
 	if err == nil || !strings.Contains(err.Error(), "writable outside root; refusing to use it") {
 		t.Fatalf("runUp err = %v, want the private-seed refusal", err)
 	}
@@ -3517,7 +3517,7 @@ func TestUpClientRefusesReadablePrivateSeed(t *testing.T) {
 	confPath := writeUpClientConf(t, dir, addr, alice.seedPath, sk.pubPath, "Address = 10.77.0.2")
 
 	stderr := &safeBuffer{}
-	err := runUp(context.Background(), strings.NewReader(""), confPath, false, runner.ReconnectFlag{}, runner.ClientToClientFlag{}, false, io.Discard, stderr)
+	err := runUp(context.Background(), strings.NewReader(""), confPath, false, runner.ReconnectFlag{}, runner.ClientToClientFlag{}, runner.SuiteFlag{}, false, io.Discard, stderr)
 	if err == nil || !strings.Contains(err.Error(), "readable by group or other; refusing to use it") {
 		t.Fatalf("runUp err = %v, want the private-seed refusal", err)
 	}
@@ -3541,7 +3541,7 @@ func TestUpServerRefusesReadablePrivateSeed(t *testing.T) {
 	confPath := writeUpServerConf(t, dir, addr, clients, sk.seedPath)
 
 	stderr := &safeBuffer{}
-	err := runUp(context.Background(), strings.NewReader(""), confPath, false, runner.ReconnectFlag{}, runner.ClientToClientFlag{}, false, io.Discard, stderr)
+	err := runUp(context.Background(), strings.NewReader(""), confPath, false, runner.ReconnectFlag{}, runner.ClientToClientFlag{}, runner.SuiteFlag{}, false, io.Discard, stderr)
 	if err == nil || !strings.Contains(err.Error(), "readable by group or other; refusing to use it") {
 		t.Fatalf("runUp err = %v, want the private-seed refusal", err)
 	}

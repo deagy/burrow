@@ -39,7 +39,7 @@ import (
 // feature: the loop is consulted only after that session ends, and a disabled
 // engine adds no line and changes no exit.
 func dialAuth(ctx context.Context, addr string, pool []string, dialTimeout time.Duration, policy, netName string, mtu int,
-	readTimeout, writeTimeout time.Duration, clientID, identityFile, serverKeyFile string, insecureUnpinned bool, authTimeout time.Duration, tf *conf.Tun,
+	readTimeout, writeTimeout time.Duration, clientID, identityFile, serverKeyFile string, insecureUnpinned bool, suite byte, authTimeout time.Duration, tf *conf.Tun,
 	lf *conf.Lifecycle, reconnect int, stdin io.Reader, stdout, stderr io.Writer) error {
 	packetMode := tf != nil && tf.Name != ""
 	rp := runner.NewReconnectPolicy(reconnect, stderr)
@@ -123,7 +123,7 @@ func dialAuth(ctx context.Context, addr string, pool []string, dialTimeout time.
 	for {
 		out := dialAuthSession(loop, relay, packetMode, identitySeed, serverPublicKey, &seenFingerprint,
 			ctx, addr, pool, dialTimeout, policy, netName, mtu, readTimeout, writeTimeout,
-			clientID, authTimeout, tf, lf, stdin, stdout, stderr)
+			clientID, suite, authTimeout, tf, lf, stdin, stdout, stderr)
 		retErr, retry := loop.AfterSession(out)
 		if !retry {
 			return retErr
@@ -144,7 +144,7 @@ func dialAuthSession(loop *runner.ReconnectLoop, relay *runner.StdioRelay, packe
 	identitySeed, serverPublicKey []byte, seenFingerprint *string, ctx context.Context,
 	addr string, pool []string, dialTimeout time.Duration,
 	policy, netName string, mtu int, readTimeout, writeTimeout time.Duration,
-	clientID string, authTimeout time.Duration, tf *conf.Tun, lf *conf.Lifecycle,
+	clientID string, suite byte, authTimeout time.Duration, tf *conf.Tun, lf *conf.Lifecycle,
 	stdin io.Reader, stdout, stderr io.Writer) (out runner.SessionOutcome) {
 	// An operator signal outranks every other end observation:
 	// this path's process context is cancelled only by SIGINT/SIGTERM.
@@ -188,14 +188,18 @@ func dialAuthSession(loop *runner.ReconnectLoop, relay *runner.StdioRelay, packe
 		ClientID:        clientID,
 		IdentitySeed:    identitySeed,
 		ServerPublicKey: serverPublicKey,
-		AuthTimeout:     authTimeout,
-		Mode:            map[bool]string{true: "packet", false: ""}[packetMode],
-		Policy:          policy,
-		Net:             netName,
-		Addr:            addr,
-		Pool:            pool,
-		ReadTimeout:     readTimeout,
-		WriteTimeout:    writeTimeout,
+		// The suite the operator selected for this dial (0 = the build's
+		// ml-kem default); the exchange offers it and the session records
+		// what both peers agreed on.
+		Suite:        suite,
+		AuthTimeout:  authTimeout,
+		Mode:         map[bool]string{true: "packet", false: ""}[packetMode],
+		Policy:       policy,
+		Net:          netName,
+		Addr:         addr,
+		Pool:         pool,
+		ReadTimeout:  readTimeout,
+		WriteTimeout: writeTimeout,
 		ValidateConn: func(c *tunnel.Conn) error {
 			maxMTU := tunnel.MaxFrame - c.Overhead()
 			if packetMode {

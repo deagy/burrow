@@ -592,6 +592,13 @@ func (c *Conn) rekeySuite() byte {
 	return c.rekeySuiteFlags
 }
 
+// RekeySuite reports the suite this session's rekeys derive under, resolved
+// from the configuration the way every frame builder resolves it. The runner
+// uses it to verify that a session which agreed on a suite actually pinned its
+// tunnel to that suite: the choice is otherwise invisible outside this package
+// until the first rekey frame is built.
+func (c *Conn) RekeySuite() byte { return c.rekeySuite() }
+
 // seedValue returns a copy of the session seed: every caller keeps the bytes
 // for as long as it needs them, while SetSeed replacement may erase the owned
 // array at any time afterwards.

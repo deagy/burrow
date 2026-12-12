@@ -124,10 +124,18 @@ type DaemonRunner struct {
 	inflight     int
 	stopping     bool
 
-	Policy       string
-	Mtu          int
-	ReadTimeout  time.Duration
-	WriteTimeout time.Duration
+	Policy string
+	Mtu    int
+	// The suite admission posture handed to auth.ServerEstablish: extra
+	// suites beyond the one every build admits (0x01), and the minimum-
+	// security floor ("", ml-kem, or hybrid). Both empty is the ML-KEM-only
+	// posture; the CLI validator refuses a hybrid configuration at start-up
+	// on a fips140-only build, so what reaches here is a posture this build
+	// can honor.
+	AllowedSuites   []byte
+	MinimumSecurity string
+	ReadTimeout     time.Duration
+	WriteTimeout    time.Duration
 
 	// daemon state: the pinned key-ring holder (ring, path, and
 	// accepted-bytes hash as one swap unit, see keyring_holder.go), the

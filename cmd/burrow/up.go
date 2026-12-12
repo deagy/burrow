@@ -36,6 +36,9 @@ func newUpCommand(ctx context.Context, stdin io.Reader, stdout, stderr io.Writer
 	var dryRun bool
 	var reconnect int
 	var clientToClient bool
+	var suite string
+	var allowSuites []string
+	var minimumSecurity string
 	cmd := &cobra.Command{
 		Use:   "up CONF",
 		Short: "Bring up a burrow VPN from a conf file",
@@ -60,6 +63,14 @@ changes nothing.`,
 			return runUp(ctx, stdin, args[0], dryRun,
 				runner.ReconnectFlag{Budget: reconnect, Set: cmd.Flags().Changed("reconnect")},
 				runner.ClientToClientFlag{Value: clientToClient, Set: cmd.Flags().Changed("client-to-client")},
+				runner.SuiteFlag{
+					Suite:       suite,
+					SuiteSet:    cmd.Flags().Changed("suite"),
+					AllowSuites: allowSuites,
+					AllowSet:    cmd.Flags().Changed("allow-suite"),
+					MinSecurity: minimumSecurity,
+					MinSecSet:   cmd.Flags().Changed("minimum-security"),
+				},
 				cmd.Root().PersistentFlags().Changed("auth-timeout"),
 				stdout, stderr)
 		},
@@ -67,6 +78,9 @@ changes nothing.`,
 	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "print the resolved command sequence without opening a device or running any command")
 	cmd.Flags().IntVar(&reconnect, "reconnect", 0, "after a failure end, establish up to N fresh sessions with 1s..30s jittered backoff; 0 ends the process on the first failure (client conf)")
 	cmd.Flags().BoolVar(&clientToClient, "client-to-client", false, "forward client-to-client packets straight to the peer's queue instead of writing them to the server TUN ([Daemon] conf)")
+	cmd.Flags().StringVar(&suite, "suite", "", "key-agreement suite for client sessions (ml-kem default, hybrid; [Server] conf)")
+	cmd.Flags().StringArrayVar(&allowSuites, "allow-suite", nil, "admit an extra key-agreement suite for daemon sessions (repeatable; ml-kem|hybrid; [Daemon] conf)")
+	cmd.Flags().StringVar(&minimumSecurity, "minimum-security", "", "refuse daemon sessions whose agreed suite is below this (ml-kem|hybrid; [Daemon] conf)")
 	return cmd
 }
 
@@ -134,7 +148,7 @@ func confModeFromSections(path string, sections []*conf.IniSection) (string, err
 // runUp parses the conf, decides the mode, and runs the matching flow with
 // the production seams: iface.ExecRunner on stderr (a dry-run prints to stdout),
 // the real device opener, and the production egress resolver.
-func runUp(ctx context.Context, stdin io.Reader, path string, dryRun bool, rc runner.ReconnectFlag, ctcf runner.ClientToClientFlag, authTimeoutSet bool, stdout, stderr io.Writer) error {
+func runUp(ctx context.Context, stdin io.Reader, path string, dryRun bool, rc runner.ReconnectFlag, ctcf runner.ClientToClientFlag, sf runner.SuiteFlag, authTimeoutSet bool, stdout, stderr io.Writer) error {
 	// The up client ends up holding the full client session (identity seed,
 	// derived tunnel keys), so it takes the same startup posture the daemon
 	// and dial take, before the conf — and through it the identity files —
@@ -164,6 +178,15 @@ func runUp(ctx context.Context, stdin io.Reader, path string, dryRun bool, rc ru
 		if ctcf.Set {
 			return fmt.Errorf("burrow: --client-to-client requires a [Daemon] conf")
 		}
+		// The daemon-side suite policy has no meaning for a client role:
+		// this side dials, it does not admit or floor, so the flags are
+		// refused rather than accepted inert, like --client-to-client above.
+		if sf.AllowSet || sf.MinSecSet {
+			return fmt.Errorf("burrow: --allow-suite and --minimum-security require a [Daemon] conf")
+		}
+		if err := validateSuiteFlags(sf.Suite, nil, ""); err != nil {
+			return err
+		}
 		cc, err := conf.ClientConfFromSections(path, snap.Sections)
 		if err != nil {
 			return err
@@ -175,6 +198,21 @@ func runUp(ctx context.Context, stdin io.Reader, path string, dryRun bool, rc ru
 		// Reconcile --reconnect with [Tunnel] Reconnect (flag-only,
 		// conf-only, or equal; a disagreement is fatal) before anything dials.
 		if err := rc.ResolveUp(path, cc.Shared); err != nil {
+			return err
+		}
+		// Reconcile --suite with [Server] Suite on the same rule, then map
+		// the effective value to its wire identity for the FIPS gate below.
+		if err := sf.ResolveClient(path, cc.Auth); err != nil {
+			return err
+		}
+		suiteID, err := conf.SuiteID(cc.Auth.Suite)
+		if err != nil {
+			return err
+		}
+		// A FIPS-only build cannot run the hybrid suite, so a client that
+		// selected it is refused at start-up naming suite and mode — the
+		// same answer the dial flag path gives, from the same check.
+		if err := refuseHybridUnderFIPS(hybridConfigured(suiteID, nil, "")); err != nil {
 			return err
 		}
 		// A root-run conf with hooks that is writable outside root
@@ -233,12 +271,37 @@ func runUp(ctx context.Context, stdin io.Reader, path string, dryRun bool, rc ru
 		if err := rc.Validate("serve", true); err != nil {
 			return err
 		}
+		// --suite names a suite for an exchange this role initiates; a
+		// [Daemon] conf serves sessions and admits suites instead, so the
+		// client-side flag is refused here, like --reconnect above.
+		if sf.SuiteSet {
+			return fmt.Errorf("burrow: --suite requires a client role (dial with auth, or up with a [Server] conf)")
+		}
+		if err := validateSuiteFlags("", sf.AllowSuites, sf.MinSecurity); err != nil {
+			return err
+		}
 		sc, err := conf.ServerConfFromSections(path, snap.Sections)
 		if err != nil {
 			return err
 		}
 		sc.Shared.AuthTimeoutSet = authTimeoutSet
 		if err := ctcf.ResolveDaemon(path, sc.Daemon); err != nil {
+			return err
+		}
+		// Merge the daemon-side flags into the [Daemon] policy: --allow-suite
+		// is a union with the conf list, --minimum-security follows the
+		// equal-or-fail rule. The FIPS gate then reads the merged posture:
+		// a FIPS-only daemon configured to admit or demand the hybrid suite
+		// is refused at start-up naming suite and mode, exactly as the
+		// serve flag path refuses it.
+		if err := sf.ResolveDaemon(path, sc.Auth); err != nil {
+			return err
+		}
+		allowedSuites, err := conf.AllowedSuiteIDs(sc.Auth.AllowedSuites)
+		if err != nil {
+			return err
+		}
+		if err := refuseHybridUnderFIPS(hybridConfigured(0, allowedSuites, sc.Auth.MinimumSecurity)); err != nil {
 			return err
 		}
 		if !dryRun {

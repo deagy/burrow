@@ -688,32 +688,45 @@ func UpServer(ctx context.Context, stdin io.Reader, sc *conf.Server, stdout, std
 		authTimeout = upAuthTimeout
 		sc.Shared.AuthTimeout = upAuthTimeout
 	}
+	// Map the conf suite names to wire bytes at the point of use. Load-time
+	// validation already refused out-of-set entries, so this is a defensive
+	// last step; a failure here means the conf and this mapping disagree,
+	// which is a start-up refusal, not a per-session surprise.
+	allowedSuites, err := conf.AllowedSuiteIDs(sc.Auth.AllowedSuites)
+	if err != nil {
+		return err
+	}
 	dr := &runner.DaemonRunner{
-		Registry:      daemon.NewRegistry(sc.Daemon.MaxClients),
-		MaxClients:    sc.Daemon.MaxClients,
-		DeviceAddr:    sc.Address.Addr(),
-		DeviceAddr6:   sc.Address6.Addr(),
-		Conns:         make(map[string]io.Closer),
-		Policy:        sc.Shared.Policy,
-		Mtu:           sc.Mtu,
-		ReadTimeout:   sc.Shared.ReadTimeout,
-		WriteTimeout:  sc.Shared.WriteTimeout,
-		KeyRing:       runner.NewKeyRingHolder(keyRing, sc.Auth.ClientKeyFile, ringSHA),
-		ServerKeySeed: serverKeySeed,
-		AuthTimeout:   authTimeout,
-		Admission:     runner.NewHandshakeAdmission(sc.Daemon.MaxClients),
-		EvidenceFile:  sc.Shared.EvidenceFile,
-		Lf:            sc.Life,
-		Prefix:        sc.Address.Bits(),
-		Tun6:          sc.Address6Set,
-		Prefix6:       prefix6,
-		PacketSrv:     packetSrv,
-		StatusSocket:  sc.Daemon.StatusSocket,
-		StartedAt:     time.Now(),
-		Ctx:           ctx,
-		Stdin:         runner.NewLockedReader(stdin),
-		Stdout:        runner.NewLockedWriter(stdout),
-		Log:           dlog,
+		Registry:    daemon.NewRegistry(sc.Daemon.MaxClients),
+		MaxClients:  sc.Daemon.MaxClients,
+		DeviceAddr:  sc.Address.Addr(),
+		DeviceAddr6: sc.Address6.Addr(),
+		Conns:       make(map[string]io.Closer),
+		Policy:      sc.Shared.Policy,
+		Mtu:         sc.Mtu,
+		// The conf suite posture, mapped to wire bytes at the point of use:
+		// AllowedSuites names were validated at load, so this mapping is a
+		// defensive last step, not a second validation site.
+		AllowedSuites:   allowedSuites,
+		MinimumSecurity: sc.Auth.MinimumSecurity,
+		ReadTimeout:     sc.Shared.ReadTimeout,
+		WriteTimeout:    sc.Shared.WriteTimeout,
+		KeyRing:         runner.NewKeyRingHolder(keyRing, sc.Auth.ClientKeyFile, ringSHA),
+		ServerKeySeed:   serverKeySeed,
+		AuthTimeout:     authTimeout,
+		Admission:       runner.NewHandshakeAdmission(sc.Daemon.MaxClients),
+		EvidenceFile:    sc.Shared.EvidenceFile,
+		Lf:              sc.Life,
+		Prefix:          sc.Address.Bits(),
+		Tun6:            sc.Address6Set,
+		Prefix6:         prefix6,
+		PacketSrv:       packetSrv,
+		StatusSocket:    sc.Daemon.StatusSocket,
+		StartedAt:       time.Now(),
+		Ctx:             ctx,
+		Stdin:           runner.NewLockedReader(stdin),
+		Stdout:          runner.NewLockedWriter(stdout),
+		Log:             dlog,
 	}
 
 	// The shared daemon-startup constructor installs the daemon-mode-only

@@ -1529,6 +1529,10 @@ func TestCobraExistingFlags(t *testing.T) {
 		{"over max mtu", []string{"serve", "--addr", "x", "--policy", "plain", "--net", "unix", "--mtu", "16777217"}},
 		{"missing seed", []string{"serve", "--addr", "x", "--policy", "otp"}},
 		{"unknown flag", []string{"serve", "--bogus"}},
+		{"bogus suite", []string{"dial", "--addr", "x", "--client-id", "a", "--identity-file", "f", "--suite", "bogus"}},
+		{"bogus allow-suite", []string{"serve", "--daemon", "--addr", "x", "--allow-suite", "bogus"}},
+		{"bogus minimum-security", []string{"serve", "--daemon", "--addr", "x", "--minimum-security", "bogus"}},
+		{"allow-suite without daemon", []string{"serve", "--addr", "x", "--policy", "plain", "--allow-suite", "hybrid"}},
 	}
 	for _, tc := range cases {
 		if err := run(tc.args, strings.NewReader(""), io.Discard, io.Discard); err == nil {
@@ -2839,6 +2843,36 @@ func TestAuthFlagValidation(t *testing.T) {
 			args: []string{"serve", "--daemon", "--addr", addr,
 				"--client-key-file", clientsPath, "--auth-timeout", "-1s"},
 			want: "--auth-timeout must be non-negative",
+		},
+		{
+			name: "suite outside the vocabulary",
+			args: []string{"dial", "--addr", addr,
+				"--client-id", alice.id, "--identity-file", alice.seedPath,
+				"--suite", "kyber"},
+			want: `--suite "kyber" is not one of ml-kem|hybrid`,
+		},
+		{
+			name: "suite without an authenticated session",
+			args: []string{"dial", "--addr", addr, "--suite", "hybrid"},
+			want: "--suite requires an authenticated session",
+		},
+		{
+			name: "allow-suite outside the vocabulary",
+			args: []string{"serve", "--daemon", "--addr", addr,
+				"--client-key-file", clientsPath, "--allow-suite", "Kyber"},
+			want: `--allow-suite "Kyber" is not one of ml-kem|hybrid`,
+		},
+		{
+			name: "minimum-security outside the vocabulary",
+			args: []string{"serve", "--daemon", "--addr", addr,
+				"--client-key-file", clientsPath, "--minimum-security", "strongest"},
+			want: `--minimum-security "strongest" is not one of ml-kem|hybrid`,
+		},
+		{
+			name: "suite policy without daemon",
+			args: []string{"serve", "--addr", addr, "--policy", "plain",
+				"--allow-suite", "hybrid"},
+			want: "--allow-suite and --minimum-security require --daemon",
 		},
 	}
 	for _, tc := range cases {
@@ -4538,7 +4572,7 @@ func TestDialAuthCancellation(t *testing.T) {
 	done := make(chan runner.SessionOutcome, 1)
 	go func() {
 		done <- dialAuthSession(loop, nil, false, alice.seed, nil, nil, ctx, addr, nil,
-			5*time.Second, "aesgcm", "tcp", 1400, 0, 0, "alice", 0,
+			5*time.Second, "aesgcm", "tcp", 1400, 0, 0, "alice", 0, 0,
 			&conf.Tun{}, &conf.Lifecycle{}, strings.NewReader(""), io.Discard, io.Discard)
 	}()
 	<-accepted
@@ -7507,7 +7541,7 @@ func TestUpAuthTimeoutRewriteLog(t *testing.T) {
 	t.Run("unset conf logs the rewrite", func(t *testing.T) {
 		stderr := &safeBuffer{}
 		_ = runUp(context.Background(), strings.NewReader(""), confPath, false,
-			runner.ReconnectFlag{}, runner.ClientToClientFlag{}, false, io.Discard, stderr)
+			runner.ReconnectFlag{}, runner.ClientToClientFlag{}, runner.SuiteFlag{}, false, io.Discard, stderr)
 		if !strings.Contains(stderr.String(), "auth-timeout unset; defaulting to 10s") {
 			t.Errorf("unset conf: stderr missing the rewrite line:\n%s", stderr.String())
 		}
@@ -7515,7 +7549,7 @@ func TestUpAuthTimeoutRewriteLog(t *testing.T) {
 	t.Run("explicit --auth-timeout 0 is honored", func(t *testing.T) {
 		stderr := &safeBuffer{}
 		_ = runUp(context.Background(), strings.NewReader(""), confPath, false,
-			runner.ReconnectFlag{}, runner.ClientToClientFlag{}, true, io.Discard, stderr)
+			runner.ReconnectFlag{}, runner.ClientToClientFlag{}, runner.SuiteFlag{}, true, io.Discard, stderr)
 		if strings.Contains(stderr.String(), "auth-timeout unset; defaulting") {
 			t.Errorf("explicit --auth-timeout 0 rewrote the flag path default; stderr =\n%s", stderr.String())
 		}

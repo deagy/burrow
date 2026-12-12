@@ -78,7 +78,7 @@ func TestKeyRingSizeGateEnforcedAtBothLiveBoundaries(t *testing.T) {
 		go func() {
 			errCh <- ServeDaemonAuth(ctx, "127.0.0.1:0", nil, "aesgcm", "tcp", 1420,
 				time.Second, time.Second, clients, serverKeyFile, time.Second, "", 4,
-				500*time.Millisecond, "", nil, nil, strings.NewReader(""), io.Discard, stderr,
+				500*time.Millisecond, "", nil, "", nil, nil, strings.NewReader(""), io.Discard, stderr,
 				false, false)
 		}()
 		return errCh, stderr

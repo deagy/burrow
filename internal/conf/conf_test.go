@@ -1395,6 +1395,244 @@ func TestConfDaemonClientToClient(t *testing.T) {
 	})
 }
 
+// TestConfSuiteKeys pins the suite vocabulary on both conf surfaces: [Server]
+// Suite names the suite a client dial asks for, [Daemon] AllowedSuites and
+// MinimumSecurity set the admission posture. Values outside ml-kem|hybrid
+// refuse at load naming the value; the CSV list refuses empty and out-of-set
+// entries naming the list or entry; unset keys stay zero so cmd can default
+// them.
+func TestConfSuiteKeys(t *testing.T) {
+	t.Run("client Suite", func(t *testing.T) {
+		clientHead := "[Server]\nEndpoint = a:5000\nClientID = alice\nIdentityFile = k\nServerKey = s\n"
+		clientTail := "[Interface]\nTun = t\n"
+		withSuite := func(body string) string {
+			return clientHead + body + clientTail
+		}
+		cases := []struct {
+			name    string
+			conf    string
+			want    string
+			wantErr []string
+		}{
+			{
+				name: "absent stays empty",
+				conf: clientHead + clientTail,
+				want: "",
+			},
+			{
+				name: "ml-kem loads verbatim",
+				conf: withSuite("Suite = ml-kem\n"),
+				want: "ml-kem",
+			},
+			{
+				name: "hybrid loads verbatim",
+				conf: withSuite("Suite = hybrid\n"),
+				want: "hybrid",
+			},
+			{
+				name:    "ML-KEM is not the vocabulary",
+				conf:    withSuite("Suite = ML-KEM\n"),
+				wantErr: []string{"conf:", "[Server].Suite", `"ML-KEM"`, "not one of ml-kem|hybrid"},
+			},
+			{
+				name:    "unknown suite names the value",
+				conf:    withSuite("Suite = kyber\n"),
+				wantErr: []string{"conf:", "[Server].Suite", `"kyber"`, "not one of ml-kem|hybrid"},
+			},
+			{
+				name:    "empty value is out of set",
+				conf:    withSuite("Suite =\n"),
+				wantErr: []string{"conf:", "[Server].Suite", `""`, "not one of ml-kem|hybrid"},
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				path := writeConf(t, "suite-client.conf", tc.conf)
+				cc, err := LoadClientConf(path)
+				if len(tc.wantErr) > 0 {
+					if err == nil {
+						t.Fatalf("load = nil error, want error containing %q", tc.wantErr)
+					}
+					for _, sub := range tc.wantErr {
+						if !strings.Contains(err.Error(), sub) {
+							t.Errorf("error %q does not contain %q", err.Error(), sub)
+						}
+					}
+					return
+				}
+				if err != nil {
+					t.Fatalf("load: %v", err)
+				}
+				if cc.Auth.Suite != tc.want {
+					t.Errorf("Auth.Suite = %q, want %q", cc.Auth.Suite, tc.want)
+				}
+			})
+		}
+	})
+
+	t.Run("daemon policy keys", func(t *testing.T) {
+		serverHead := "[Daemon]\nListen = b:5000\nClientKeyFile = c\nServerKeyFile = s\n[Interface]\nTun = t\nAddress = 10.77.0.1/24\n"
+		withKey := func(body string) string {
+			return strings.Replace(serverHead, "[Interface]", body+"[Interface]", 1)
+		}
+		cases := []struct {
+			name      string
+			conf      string
+			wantAllow []string
+			wantMin   string
+			wantErr   []string
+		}{
+			{
+				name: "absent keys stay zero",
+				conf: serverHead,
+			},
+			{
+				name:      "single hybrid entry loads",
+				conf:      withKey("AllowedSuites = hybrid\n"),
+				wantAllow: []string{"hybrid"},
+			},
+			{
+				name:      "CSV trims and keeps order",
+				conf:      withKey("AllowedSuites = hybrid, ml-kem\n"),
+				wantAllow: []string{"hybrid", "ml-kem"},
+			},
+			{
+				name:      "duplicates drop, order holds",
+				conf:      withKey("AllowedSuites = hybrid, hybrid, ml-kem, hybrid\n"),
+				wantAllow: []string{"hybrid", "ml-kem"},
+			},
+			{
+				name:    "empty entry names the list",
+				conf:    withKey("AllowedSuites = hybrid,, ml-kem\n"),
+				wantErr: []string{"conf:", "AllowedSuites has an empty entry", "ml-kem|hybrid"},
+			},
+			{
+				name:    "out-of-set entry names the entry",
+				conf:    withKey("AllowedSuites = hybrid, kyber\n"),
+				wantErr: []string{"conf:", "AllowedSuites entry", `"kyber"`, "not one of ml-kem|hybrid"},
+			},
+			{
+				name:    "bare comma is an empty entry",
+				conf:    withKey("AllowedSuites = ,\n"),
+				wantErr: []string{"conf:", "AllowedSuites has an empty entry"},
+			},
+			{
+				name:    "minimum-security ml-kem loads",
+				conf:    withKey("MinimumSecurity = ml-kem\n"),
+				wantMin: "ml-kem",
+			},
+			{
+				name:    "minimum-security hybrid loads",
+				conf:    withKey("MinimumSecurity = hybrid\n"),
+				wantMin: "hybrid",
+			},
+			{
+				name:    "minimum-security out of set names the value",
+				conf:    withKey("MinimumSecurity = strongest\n"),
+				wantErr: []string{"conf:", "[Daemon].MinimumSecurity", `"strongest"`, "not one of ml-kem|hybrid"},
+			},
+			{
+				name:    "minimum-security empty is out of set",
+				conf:    withKey("MinimumSecurity =\n"),
+				wantErr: []string{"conf:", "[Daemon].MinimumSecurity", `""`, "not one of ml-kem|hybrid"},
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				path := writeConf(t, "suite-daemon.conf", tc.conf)
+				sc, err := LoadServerConf(path)
+				if len(tc.wantErr) > 0 {
+					if err == nil {
+						t.Fatalf("load = nil error, want error containing %q", tc.wantErr)
+					}
+					for _, sub := range tc.wantErr {
+						if !strings.Contains(err.Error(), sub) {
+							t.Errorf("error %q does not contain %q", err.Error(), sub)
+						}
+					}
+					return
+				}
+				if err != nil {
+					t.Fatalf("load: %v", err)
+				}
+				if strings.Join(sc.Auth.AllowedSuites, ",") != strings.Join(tc.wantAllow, ",") {
+					t.Errorf("Auth.AllowedSuites = %v, want %v", sc.Auth.AllowedSuites, tc.wantAllow)
+				}
+				if sc.Auth.MinimumSecurity != tc.wantMin {
+					t.Errorf("Auth.MinimumSecurity = %q, want %q", sc.Auth.MinimumSecurity, tc.wantMin)
+				}
+			})
+		}
+	})
+
+	t.Run("cross-surface refusals", func(t *testing.T) {
+		// A client conf carries no [Daemon] section, so the daemon-only suite
+		// keys refuse there; a daemon conf carries no [Server] section, so
+		// Suite refuses there. The key tables reject before any value parse.
+		if _, err := LoadClientConf(writeConf(t, "suite-cross-1.conf",
+			"[Server]\nEndpoint = a:5000\nClientID = alice\nIdentityFile = k\nServerKey = s\n[Interface]\nTun = t\n[Daemon]\nListen = b:5000\nAllowedSuites = hybrid\nMinimumSecurity = hybrid\n")); err == nil {
+			t.Fatal("client conf with daemon suite keys = nil error, want refusal")
+		}
+		if _, err := LoadServerConf(writeConf(t, "suite-cross-2.conf",
+			"[Daemon]\nListen = b:5000\nClientKeyFile = c\nServerKeyFile = s\n[Interface]\nTun = t\nAddress = 10.77.0.1/24\n[Server]\nEndpoint = a:5000\nSuite = hybrid\n")); err == nil {
+			t.Fatal("daemon conf with Suite = nil error, want refusal")
+		}
+	})
+}
+
+// TestSuiteIDMapping pins the name-to-wire-byte mapping the CLI and conf
+// paths share: unset stays 0 so the auth default of 0x01 stands, ml-kem is
+// 0x01, hybrid is 0x02, and AllowedSuiteIDs drops duplicates and the unset
+// name while preserving order.
+func TestSuiteIDMapping(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		in      string
+		want    byte
+		wantErr bool
+	}{
+		{name: "unset", in: "", want: 0},
+		{name: "ml-kem", in: "ml-kem", want: 0x01},
+		{name: "hybrid", in: "hybrid", want: 0x02},
+		{name: "unknown", in: " Hybrid", wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := SuiteID(tc.in)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("SuiteID(%q) = nil error, want refusal", tc.in)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("SuiteID(%q): %v", tc.in, err)
+			}
+			if got != tc.want {
+				t.Errorf("SuiteID(%q) = 0x%02x, want 0x%02x", tc.in, got, tc.want)
+			}
+		})
+	}
+	ids, err := AllowedSuiteIDs([]string{"hybrid", "ml-kem", "hybrid"})
+	if err != nil {
+		t.Fatalf("AllowedSuiteIDs: %v", err)
+	}
+	if len(ids) != 2 || ids[0] != 0x02 || ids[1] != 0x01 {
+		t.Errorf("AllowedSuiteIDs = %v, want [0x02 0x01] (duplicates drop, order holds)", ids)
+	}
+	// The unset name maps to 0 (the auth default) and is not an allowlist
+	// entry: 0x01 is always admitted, so listing it adds nothing.
+	ids, err = AllowedSuiteIDs([]string{"", "hybrid"})
+	if err != nil {
+		t.Fatalf("AllowedSuiteIDs: %v", err)
+	}
+	if len(ids) != 1 || ids[0] != 0x02 {
+		t.Errorf("AllowedSuiteIDs = %v, want [0x02]", ids)
+	}
+	if _, err := AllowedSuiteIDs([]string{"kyber"}); err == nil {
+		t.Error("AllowedSuiteIDs(kyber) = nil error, want refusal")
+	}
+}
+
 // TestConfDaemonLegacyV2Refused pins the retirement of the LegacyV2 migration-
 // window key: every spelling of the key in a [Daemon] section is refused at
 // load as an unknown key naming the key and carrying the retired-key note,

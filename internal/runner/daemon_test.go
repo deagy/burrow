@@ -174,7 +174,7 @@ func TestServeDaemonRefusesAnchorsTheAuditSkipped(t *testing.T) {
 	serve := func() error {
 		return ServeDaemonAuth(ctx, "127.0.0.1:9", nil, "aesgcm", "tcp", 1420,
 			time.Second, time.Second, clients, seedPath, time.Second,
-			"", 4, time.Second, "", nil, nil, strings.NewReader(""), io.Discard, io.Discard, false, false)
+			"", 4, time.Second, "", nil, "", nil, nil, strings.NewReader(""), io.Discard, io.Discard, false, false)
 	}
 
 	conf.TrustAnchorAuditBytes = skipAll

@@ -367,6 +367,8 @@ connection to it receives one JSON status document and EOF. It requires --daemon
 	fl.IntVar(&tf.Queue, "tun-queue", 256, "per-client packet queue length for --tun (16..4096)")
 	fl.StringVar(&tf.UpCmd, "up-cmd", "", "shell command run after the TUN opens and before traffic (needs --tun)")
 	fl.StringVar(&tf.DownCmd, "down-cmd", "", "shell command run before the TUN closes (needs --tun)")
+	fl.StringArrayVar(&af.AllowedSuites, "allow-suite", nil, "admit an extra key-agreement suite for daemon sessions (repeatable; ml-kem|hybrid; requires --daemon)")
+	fl.StringVar(&af.MinimumSecurity, "minimum-security", "", "refuse daemon sessions whose agreed suite is below this (ml-kem|hybrid; requires --daemon)")
 	return cmd
 }
 
@@ -431,6 +433,7 @@ different machine. Legacy seed flags are rejected with an authenticated dial.`,
 	fl.StringVar(&tf.Name, "tun", "", "client TUN device name; enables the packet plane (authenticated dial)")
 	fl.StringVar(&tf.UpCmd, "up-cmd", "", "shell command run after the TUN opens and before traffic (needs --tun)")
 	fl.StringVar(&tf.DownCmd, "down-cmd", "", "shell command run before the TUN closes (needs --tun)")
+	fl.StringVar(&af.Suite, "suite", "", "key-agreement suite for an authenticated dial (ml-kem default, hybrid)")
 	return cmd
 }
 
@@ -585,6 +588,25 @@ func runTunnel(ctx context.Context, mode string, shared *conf.Tunnel, ep *conf.E
 		return fmt.Errorf("burrow: --policy %q is not one of plain|otp|aesgcm", shared.Policy)
 	}
 
+	// The suite vocabulary is checked here for the same reason the policy
+	// vocabulary is: flags bypass conf loading, so the words ml-kem|hybrid
+	// are enforced on both paths — the conf parser at load time, this guard
+	// before anything opens. The mapped wire identities feed the session
+	// establishment and the FIPS gate below.
+	if err := validateSuiteFlags(af.Suite, af.AllowedSuites, af.MinimumSecurity); err != nil {
+		return err
+	}
+	// --suite names a suite for an authenticated exchange only: an
+	// unauthenticated dial has no key-agreement phase to select it for, so
+	// the flag is refused rather than accepted inert.
+	if af.Suite != "" && !auth {
+		return errors.New("burrow: --suite requires an authenticated session")
+	}
+	suiteID, allowedSuites, err := suiteFlagIDs(af.Suite, af.AllowedSuites)
+	if err != nil {
+		return err
+	}
+
 	var seed []byte
 	if auth {
 		// The session seed comes from the ML-KEM exchange, so a legacy seed
@@ -686,6 +708,12 @@ func runTunnel(ctx context.Context, mode string, shared *conf.Tunnel, ep *conf.E
 		if stdioMulti && !df.Daemon {
 			return fmt.Errorf("burrow: --stdio-multi requires --daemon")
 		}
+		// Suite policy is a daemon-side posture: a one-shot serve has no
+		// peer to admit or floor, so the flags are refused rather than
+		// accepted inert, like the status socket and client-to-client.
+		if (len(af.AllowedSuites) > 0 || af.MinimumSecurity != "") && !df.Daemon {
+			return fmt.Errorf("burrow: --allow-suite and --minimum-security require --daemon")
+		}
 		// A daemon must keep its pre-auth bound. --auth-timeout 0 is
 		// legal on a one-shot stdio serve/dial (it means "no idle bound") but
 		// leaves an accept flood unbounded in daemon mode, so it is refused by
@@ -756,6 +784,16 @@ func runTunnel(ctx context.Context, mode string, shared *conf.Tunnel, ep *conf.E
 	// exists; the per-session handler validates --mtu against Conn.Overhead()
 	// after the exchange.
 
+	// A FIPS-only build cannot run the hybrid suite at all, so a
+	// configuration that selects it (dial --suite), admits it (--allow-suite),
+	// or demands it (--minimum-security) is refused here at start-up naming
+	// the suite and the mode — before any socket opens — rather than
+	// surprising the first connection with a refusal. A FIPS-only build with
+	// no hybrid configuration keeps its 0x01 posture and starts normally.
+	if err := refuseHybridUnderFIPS(hybridConfigured(suiteID, allowedSuites, af.MinimumSecurity)); err != nil {
+		return err
+	}
+
 	// The core-dump posture is installed after validation (a refused flag
 	// combination is a usage answer, not a started process) and before any
 	// secret is read or socket opened: from here on this process holds
@@ -767,13 +805,13 @@ func runTunnel(ctx context.Context, mode string, shared *conf.Tunnel, ep *conf.E
 		if df != nil && df.Daemon {
 			return runner.ServeDaemonAuth(ctx, ep.Addr, pool, policy, shared.Net, shared.Mtu,
 				shared.ReadTimeout, shared.WriteTimeout, af.ClientKeyFile, af.ServerKeyFile, shared.AuthTimeout,
-				shared.EvidenceFile, df.MaxClients, df.ShutdownTimeout, df.StatusSocket, tf, lf, stdin, stdout, stderr, df.ClientToClient, stdioMulti)
+				shared.EvidenceFile, df.MaxClients, df.ShutdownTimeout, df.StatusSocket, allowedSuites, af.MinimumSecurity, tf, lf, stdin, stdout, stderr, df.ClientToClient, stdioMulti)
 		}
 		return serve(ctx, ep.Addr, pool, shared.Policy, shared.Net, shared.Mtu, shared.ReadTimeout, shared.WriteTimeout, seed, stdin, stdout, stderr)
 	case "dial":
 		if auth {
 			return dialAuth(ctx, ep.Addr, pool, shared.DialTimeout, policy, shared.Net, shared.Mtu,
-				shared.ReadTimeout, shared.WriteTimeout, af.ClientID, af.IdentityFile, af.ServerKey, af.InsecureUnpinned,
+				shared.ReadTimeout, shared.WriteTimeout, af.ClientID, af.IdentityFile, af.ServerKey, af.InsecureUnpinned, suiteID,
 				shared.AuthTimeout, tf, lf, shared.Reconnect, stdin, stdout, stderr)
 		}
 		return dial(ctx, ep.Addr, pool, shared.DialTimeout, shared.Policy, shared.Net, shared.Mtu, shared.ReadTimeout, shared.WriteTimeout, seed, stdin, stdout, stderr)

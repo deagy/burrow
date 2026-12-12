@@ -769,6 +769,14 @@ func (s *upSession) dial(ctx context.Context) (net.Conn, error) {
 // its rekey binder installed; ok=false means out names the session end and
 // the caller returns it.
 func (s *upSession) establish(authTimeout time.Duration) (c *tunnel.Conn, stopCancel func(), ok bool) {
+	// The conf suite is validated at load; map it here defensively so a
+	// malformed name can never reach auth as a wire byte.
+	suiteID, err := conf.SuiteID(s.cc.Auth.Suite)
+	if err != nil {
+		s.out.Stage = runner.StageLocal
+		s.out.Err = err
+		return nil, nil, false
+	}
 	c, stopCancel, _, ok = EstablishClientSession(EstablishSpec{
 		Ctx:                    s.ctx,
 		Dial:                   s.dial,
@@ -777,6 +785,7 @@ func (s *upSession) establish(authTimeout time.Duration) (c *tunnel.Conn, stopCa
 		ServerPublicKey:        s.serverKey,
 		ServerBundlePins:       s.serverBundlePins,
 		TrustedFingerprintPins: s.trustedFingerprintPins,
+		Suite:                  suiteID,
 		AuthTimeout:            authTimeout,
 		Mode:                   "packet",
 		Policy:                 s.cc.Shared.Policy,

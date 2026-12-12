@@ -78,7 +78,7 @@ func RequireRingTunIPs(keyRing *auth.KeyRing, what string) error {
 // authenticated stream in the tunnel Conn and serves it like a daemon session.
 func ServeDaemonAuth(ctx context.Context, addr string, pool []string, policy, netName string, mtu int,
 	readTimeout, writeTimeout time.Duration, clientKeyFile, serverKeyFile string, authTimeout time.Duration,
-	evidenceFile string, maxClients int, shutdownTimeout time.Duration, statusSocket string, tf *conf.Tun, lf *conf.Lifecycle, stdin io.Reader, stdout, stderr io.Writer, clientToClient, stdioMulti bool) (retErr error) {
+	evidenceFile string, maxClients int, shutdownTimeout time.Duration, statusSocket string, allowedSuites []byte, minimumSecurity string, tf *conf.Tun, lf *conf.Lifecycle, stdin io.Reader, stdout, stderr io.Writer, clientToClient, stdioMulti bool) (retErr error) {
 	// The daemon owns a cancellation of its own: a server plane death
 	// cancels this context so the normal drain sequence runs, while signals
 	// cancel the parent and take the same path.
@@ -177,27 +177,36 @@ func ServeDaemonAuth(ctx context.Context, addr string, pool []string, policy, ne
 	}
 
 	r := &DaemonRunner{
-		Registry:      daemon.NewRegistry(maxClients),
-		MaxClients:    maxClients,
-		Conns:         make(map[string]io.Closer),
-		handshakes:    make(map[string]struct{}),
-		Policy:        policy,
-		Mtu:           mtu,
-		ReadTimeout:   readTimeout,
-		WriteTimeout:  writeTimeout,
-		KeyRing:       NewKeyRingHolder(keyRing, clientKeyFile, ringSHA),
-		ServerKeySeed: serverKeySeed,
-		AuthTimeout:   authTimeout,
-		Admission:     NewHandshakeAdmission(maxClients),
-		StdioMulti:    stdioMulti,
-		EvidenceFile:  evidenceFile,
-		Lf:            lf,
-		StatusSocket:  statusSocket,
-		StartedAt:     time.Now(),
-		Ctx:           ctx,
-		Stdin:         &lockedReader{r: stdin},
-		Stdout:        &lockedWriter{w: stdout},
-		Log:           &lockedWriter{w: stderr},
+		Registry:   daemon.NewRegistry(maxClients),
+		MaxClients: maxClients,
+		Conns:      make(map[string]io.Closer),
+		handshakes: make(map[string]struct{}),
+		Policy:     policy,
+		Mtu:        mtu,
+		// The suite admission posture: the extra suites this daemon admits
+		// beyond the one every build runs (0x01 is always admitted, so an
+		// empty list here is the ML-KEM-only posture), and the minimum
+		// security floor ("", ml-kem, or hybrid) sessions must meet. Both
+		// are refused at startup by the CLI validator when the build is
+		// fips140-only and hybrid is configured, so by this point they are
+		// values this build can honor.
+		AllowedSuites:   allowedSuites,
+		MinimumSecurity: minimumSecurity,
+		ReadTimeout:     readTimeout,
+		WriteTimeout:    writeTimeout,
+		KeyRing:         NewKeyRingHolder(keyRing, clientKeyFile, ringSHA),
+		ServerKeySeed:   serverKeySeed,
+		AuthTimeout:     authTimeout,
+		Admission:       NewHandshakeAdmission(maxClients),
+		StdioMulti:      stdioMulti,
+		EvidenceFile:    evidenceFile,
+		Lf:              lf,
+		StatusSocket:    statusSocket,
+		StartedAt:       time.Now(),
+		Ctx:             ctx,
+		Stdin:           &lockedReader{r: stdin},
+		Stdout:          &lockedWriter{w: stdout},
+		Log:             &lockedWriter{w: stderr},
 	}
 
 	// pw records a server TUN plane death. Non-packet modes
@@ -543,6 +552,11 @@ func (r *DaemonRunner) establishAuthSession(hw *helloConn, ring *auth.KeyRing, i
 		Timeout:              0, // the deadlines are the helloConn's concern
 		Plane:                plane,
 		ServerPrivateKeySeed: r.ServerKeySeed,
+		// The daemon's suite admission posture: extra suites beyond the one
+		// every build runs, and the minimum-security floor. An empty list and
+		// an empty floor are the ML-KEM-only posture, unchanged.
+		AllowedSuites:   r.AllowedSuites,
+		MinimumSecurity: r.MinimumSecurity,
 	})
 	if err != nil {
 		r.untrack(id)
@@ -552,19 +566,23 @@ func (r *DaemonRunner) establishAuthSession(hw *helloConn, ring *auth.KeyRing, i
 			r.logRefusal(id, remote, reasonHelloDeadline)
 			return nil, err
 		}
-		// The two named pre-key-work refusals (a hello whose version byte
-		// is not v4, a suite this build will not run): aggregate them by
+		// The named pre-key-work refusals (a hello whose version byte
+		// is not v4, a suite this build will not run, a suite the daemon's
+		// admission posture refuses): aggregate them by
 		// (source bucket, refusal subject) instead of one line per retry —
 		// a stale peer retries on its whole reconnect budget, and repetition
 		// is the normal case. Every other exchange failure keeps its
 		// per-connection rejected line: those carry per-session detail.
 		var versionErr *auth.ErrProtocolVersion
 		var suiteErr *auth.ErrSuiteFIPS
+		var notAllowed *auth.ErrSuiteNotAllowed
 		switch {
 		case errors.As(err, &versionErr):
 			r.noteVersionedRefusal(remote, fmt.Sprintf("version=%d", versionErr.Version))
 		case errors.As(err, &suiteErr):
 			r.noteVersionedRefusal(remote, fmt.Sprintf("suite=0x%02x", suiteErr.Suite))
+		case errors.As(err, &notAllowed):
+			r.noteVersionedRefusal(remote, fmt.Sprintf("suite=0x%02x", notAllowed.Suite))
 		default:
 			r.Logf("session=%s remote=%s policy=%s state=rejected err=%v\n", id, remote, r.Policy, err)
 		}
@@ -592,6 +610,17 @@ func (r *DaemonRunner) newSessionConn(nc net.Conn, sess *auth.Session, id, remot
 	// directions (the data-key derivation is unchanged); the one-shot stdio
 	// pair never traverses this path and keeps its own hello.
 	c.SetHandshakeV4(true)
+
+	// Rekey under the suite the session agreed on, not the build default: a
+	// hybrid session must keep rekeying hybrid. A label the tunnel will not
+	// derive is a hard session error — the transport closes and the rejected
+	// line carries it, exactly like the MTU bound below.
+	if serr := ApplySessionRekeySuite(c, sess.Suite); serr != nil {
+		serr = errors.Join(serr, c.Close()) // a failed close is logged, not dropped
+		r.untrack(id)
+		r.Logf("session=%s remote=%s policy=%s state=rejected err=%v\n", id, remote, r.Policy, serr)
+		return nil, serr
+	}
 
 	maxMTU := tunnel.MaxFrame - c.Overhead()
 	if r.PacketSrv != nil {

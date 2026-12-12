@@ -100,6 +100,23 @@ type Auth struct {
 	// refused; with it the dial runs unpinned exactly as it did before the
 	// pin was required. It cannot be combined with a pin source.
 	InsecureUnpinned bool
+	// Suite is the key-agreement suite an authenticated dial asks the server
+	// to run ([Server] Suite, --suite): "ml-kem" or "" for the ML-KEM-1024
+	// default, "hybrid" to add the X25519 component. "" is the zero value so
+	// an unset key leaves the wire default (suite 0x01) untouched; it is not
+	// a value the conf itself may carry. A hybrid ask on a FIPS-only build
+	// refuses at start-up, not per connection.
+	Suite string
+	// AllowedSuites is the daemon-side admission list ([Daemon] AllowedSuites,
+	// --allow-suite): suite names the daemon accepts beyond ML-KEM-1024, which
+	// is always admitted. Duplicates are collapsed and order is preserved, so
+	// the parsed list reads as the operator wrote it.
+	AllowedSuites []string
+	// MinimumSecurity is the weakest suite the daemon accepts ([Daemon]
+	// MinimumSecurity, --minimum-security): "" (unset, any admitted suite),
+	// "ml-kem" or "hybrid". It is the operator's answer to "this estate runs
+	// hybrid or nothing", enforced at admission before any key work.
+	MinimumSecurity string
 }
 
 // Endpoint holds the flags that say where a tunnel side listens or
@@ -220,6 +237,65 @@ func checkPolicyValid(path string, pk iniKey, section string) error {
 		return fmt.Errorf("conf: %s:%d: [%s].Policy %q is not one of plain|otp|aesgcm", path, pk.Line, section, pk.Value)
 	}
 	return nil
+}
+
+// The suite vocabulary the conf and the CLI flags share: ml-kem is the
+// ML-KEM-1024-only suite every build runs, hybrid adds the combined key
+// agreement. Both spellings are lowercase and exact; anything else is
+// refused at parse time so a typo never reaches a session.
+const (
+	SuiteMLKem  = "ml-kem"
+	SuiteHybrid = "hybrid"
+)
+
+// ValidSuiteName reports whether name is one of the suite vocabulary's values.
+// Exported so the CLI flag validation speaks the same vocabulary the conf
+// does, rather than re-spelling the pair in cmd/burrow.
+func ValidSuiteName(name string) bool {
+	switch name {
+	case SuiteMLKem, SuiteHybrid:
+		return true
+	}
+	return false
+}
+
+// SuiteID maps a suite name to its wire suite byte: "" means unset and yields
+// 0 (the auth default of 0x01), ml-kem yields 0x01, hybrid yields 0x02.
+// Anything outside the vocabulary is refused, naming the value and the allowed
+// spellings.
+func SuiteID(name string) (byte, error) {
+	switch name {
+	case "":
+		return 0, nil
+	case SuiteMLKem:
+		return 0x01, nil
+	case SuiteHybrid:
+		return 0x02, nil
+	default:
+		return 0, fmt.Errorf("burrow: suite %q is not one of ml-kem|hybrid", name)
+	}
+}
+
+// AllowedSuiteIDs maps a list of suite names to the daemon's allowlist bytes.
+// Duplicates drop while the order holds, so a conf listing the same suite
+// twice reads once and the first entry stays first in the refusal order. A 0
+// (the unset name) is skipped: 0x01 is always admitted, so listing ml-kem adds
+// nothing and is never required.
+func AllowedSuiteIDs(names []string) ([]byte, error) {
+	ids := make([]byte, 0, len(names))
+	seen := make(map[byte]bool, len(names))
+	for _, name := range names {
+		id, err := SuiteID(name)
+		if err != nil {
+			return nil, err
+		}
+		if id == 0 || seen[id] {
+			continue
+		}
+		seen[id] = true
+		ids = append(ids, id)
+	}
+	return ids, nil
 }
 
 // IniSection is one [Section] header with its ordered keys.
@@ -739,13 +815,14 @@ var (
 		"endpoint": true, "ports": true, "host": true, "policy": true,
 		"clientid": true, "identityfile": true, "serverkey": true,
 		"pin": true, "trustedfingerprints": true, "insecureunpinned": true,
+		"suite": true,
 		"rekey": true, "keepalive": true, "deadtimeout": true,
 	}
 	daemonKeys = map[string]bool{
 		"listen": true, "ports": true, "host": true, "policy": true,
 		"clientkeyfile": true, "serverkeyfile": true, "tunqueue": true, "maxclients": true,
 		"shutdowntimeout": true, "rekeymax": true, "idletimeout": true, "statussocket": true,
-		"client_to_client": true,
+		"client_to_client": true, "allowedsuites": true, "minimumsecurity": true,
 	}
 	// tunnelKeys is the shared [Tunnel] section key set: transport knobs
 	// that are identical on a client (dial) and a server (serve) conf. It holds
@@ -1086,6 +1163,17 @@ func ClientConfFromSections(path string, sections []*IniSection) (*Client, error
 	}
 	cc.Auth.InsecureUnpinned = insecureUnpinned
 
+	// Server.Suite: the conf-path twin of --suite. Unset stays "" so cmd
+	// defaults the dial to the build's own suite; a set value must name one
+	// of the two this build derives, refused by line so a typo never reaches
+	// a session.
+	if suite, suiteLine, ok := srv.optional("Suite"); ok {
+		if !ValidSuiteName(suite) {
+			return nil, fmt.Errorf("conf: %s:%d: [Server].Suite %q is not one of ml-kem|hybrid", path, suiteLine, suite)
+		}
+		cc.Auth.Suite = suite
+	}
+
 	// Server.Rekey / Keepalive / DeadTimeout (dial side lifecycle).
 	if rekey, present, err := srv.duration("Rekey", DefaultRekey); err != nil {
 		return nil, err
@@ -1341,6 +1429,43 @@ func ServerConfFromSections(path string, sections []*IniSection) (*Server, error
 	} else if present {
 		sc.Daemon.ClientToClient = c2c
 		sc.Daemon.ClientToClientSet = true
+	}
+
+	// Daemon.AllowedSuites (optional; absent = only the suite every build
+	// runs). CSV of suite names; each entry is validated here so a typo
+	// refuses with its conf line instead of silently widening or narrowing
+	// what the daemon admits. Duplicates drop while the listing order holds.
+	if asuites, asLine, ok := dmn.optional("AllowedSuites"); ok {
+		parts := strings.Split(asuites, ",")
+		names := make([]string, 0, len(parts))
+		seen := make(map[string]bool, len(parts))
+		for _, part := range parts {
+			part = strings.TrimSpace(part)
+			if part == "" {
+				return nil, fmt.Errorf("conf: %s:%d: AllowedSuites has an empty entry; list comma-separated ml-kem|hybrid suite names", path, asLine)
+			}
+			if !ValidSuiteName(part) {
+				return nil, fmt.Errorf("conf: %s:%d: AllowedSuites entry %q is not one of ml-kem|hybrid", path, asLine, part)
+			}
+			if seen[part] {
+				continue
+			}
+			seen[part] = true
+			names = append(names, part)
+		}
+		if len(names) == 0 {
+			return nil, fmt.Errorf("conf: %s:%d: AllowedSuites needs at least one suite name", path, asLine)
+		}
+		sc.Auth.AllowedSuites = names
+	}
+	// Daemon.MinimumSecurity (optional; absent = no floor beyond the
+	// allowlist). The value must name a suite this build derives; an
+	// out-of-set value refuses at load like every other malformed key.
+	if minsec, msLine, ok := dmn.optional("MinimumSecurity"); ok {
+		if !ValidSuiteName(minsec) {
+			return nil, fmt.Errorf("conf: %s:%d: [Daemon].MinimumSecurity %q is not one of ml-kem|hybrid", path, msLine, minsec)
+		}
+		sc.Auth.MinimumSecurity = minsec
 	}
 
 	// Daemon.RekeyMax (default DefaultRekeyMax) and IdleTimeout (default 0).
