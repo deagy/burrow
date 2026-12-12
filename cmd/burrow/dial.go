@@ -18,7 +18,11 @@ import (
 	"io/fs"
 	"net"
 	"os"
+	"os/signal"
 	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/deagy/burrow/internal/conf"
@@ -81,23 +85,17 @@ func dialAuth(ctx context.Context, addr string, pool []string, dialTimeout time.
 		return fmt.Errorf("burrow: --identity-file %s: %w", identityFile, err)
 	}
 	runner.ZeroizePrivateKey(identityProofKey)
-	// The pinned server public key is required for an authenticated dial
-	// (the gate above unless --insecure-unpinned). It is loaded before the
-	// socket opens so a malformed pin fails like a malformed identity — and
-	// audited as the trust anchor it is: as root, a pin writable outside root
-	// is refused before a single byte of it authenticates anything.
-	var serverPublicKey []byte
+	// The pinned server identity is required for an authenticated dial (the
+	// gate above unless --insecure-unpinned). It is loaded before the socket
+	// opens so a malformed pin fails like a malformed identity — and audited as
+	// the trust anchor it is: as root, a pin writable outside root is refused
+	// before a single byte of it authenticates anything. The audited bytes form
+	// ONE generation held by the holder; SIGUSR1 reloads that generation under
+	// the same audit, and each reconnect attempt authorizes against the current
+	// generation (the live session keeps its captured one).
+	var pinHolder *iface.ServerKeyPinHolder
 	if serverKeyFile != "" {
-		warns, auditedPin, refusal := conf.TrustAnchorAuditBytes(os.Geteuid() == 0, serverKeyFile)
-		if refusal != nil {
-			return refusal
-		}
-		conf.RenderAuditWarnings(stderr, warns)
-		pinBytes, ok := auditedPin[serverKeyFile]
-		if !ok {
-			return fmt.Errorf("server public key file %s: %w", serverKeyFile, fs.ErrNotExist)
-		}
-		serverPublicKey, err = iface.LoadServerPublicKeyBytes(serverKeyFile, pinBytes)
+		pinHolder, err = loadServerPinGeneration(stderr, serverKeyFile)
 		if err != nil {
 			return err
 		}
@@ -118,12 +116,65 @@ func dialAuth(ctx context.Context, addr string, pool []string, dialTimeout time.
 	// With --server-key the proof cannot mismatch without failing auth outright,
 	// so this is the trust-on-first-use rule for --insecure-unpinned, where the
 	// process otherwise has nothing tying attempt N+1 to attempt 1.
+	//
+	// A SIGUSR1 reload resets this baseline: the reloaded generation authorizes
+	// the NEXT reconnect, and the identity that session verifies becomes the
+	// new first-use baseline. The baseline and the reload counter are guarded
+	// together so a reload landing mid-session cannot resurrect a stale
+	// baseline afterwards.
+	var baselineMu sync.Mutex
 	var seenFingerprint string
+	var reloadSeq atomic.Int64
+
+	// SIGUSR1 is the client reload signal (the systemd unit's ExecReload): it
+	// re-reads the pin source under governance and swaps the generation as one
+	// unit. A refusal keeps the previous generation and logs why; a successful
+	// reload resets the first-use baseline and logs one line naming the path,
+	// sha256, and old/new fingerprints. SIGHUP keeps its full-teardown meaning;
+	// this handler is installed only on the flag-path dial and changes no other
+	// signal's disposition.
+	if pinHolder.Reloadable() {
+		reloadCh := make(chan os.Signal, 1)
+		signal.Notify(reloadCh, syscall.SIGUSR1)
+		defer func() {
+			signal.Stop(reloadCh)
+			close(reloadCh)
+		}()
+		go func() {
+			for range reloadCh {
+				if err := pinHolder.Reload(); err != nil {
+					// The refusal is already logged by the holder; the
+					// previous generation stays in force.
+					continue
+				}
+				baselineMu.Lock()
+				seenFingerprint = ""
+				baselineMu.Unlock()
+				reloadSeq.Add(1)
+			}
+		}()
+	}
 
 	for {
-		out := dialAuthSession(loop, relay, packetMode, identitySeed, serverPublicKey, &seenFingerprint,
+		// Every attempt authorizes against the CURRENT generation: a SIGUSR1
+		// reload swaps what the next handshake verifies against, while the live
+		// session keeps its captured generation untouched.
+		gen := pinHolder.Snapshot()
+		seq := reloadSeq.Load()
+		baselineMu.Lock()
+		local := seenFingerprint
+		baselineMu.Unlock()
+		out := dialAuthSession(loop, relay, packetMode, identitySeed, gen.Element, &local,
 			ctx, addr, pool, dialTimeout, policy, netName, mtu, readTimeout, writeTimeout,
 			clientID, suite, authTimeout, tf, lf, stdin, stdout, stderr)
+		// Publish the session's first-use write-back only when no reload landed
+		// during it: a mid-session reload reset the baseline, and the stale
+		// write-back must not resurrect it.
+		if local != "" && reloadSeq.Load() == seq {
+			baselineMu.Lock()
+			seenFingerprint = local
+			baselineMu.Unlock()
+		}
 		retErr, retry := loop.AfterSession(out)
 		if !retry {
 			return retErr

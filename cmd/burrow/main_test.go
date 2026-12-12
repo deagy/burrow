@@ -6131,6 +6131,7 @@ func TestContribUnitMatchesUsageRecipe(t *testing.T) {
 	// Mutation: restore "Restart=always" and this reddens.
 	for _, want := range []string{"[Unit]", "[Service]", "[Install]",
 		"ExecStart=/usr/local/bin/burrow up ", "ExecStopPost=/usr/local/bin/burrow down ",
+		"ExecReload=/bin/kill -USR1 $MAINPID",
 		"Restart=on-failure",
 		"Type=exec", "%i.conf",
 		"NoNewPrivileges=yes",

@@ -14,9 +14,11 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"os/signal"
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/deagy/burrow/internal/conf"
@@ -83,23 +85,21 @@ func UpClient(ctx context.Context, cc *conf.Client, stdout, stderr io.Writer,
 		return fmt.Errorf("burrow: identity-file %s: %w", cc.Auth.IdentityFile, err)
 	}
 	// Resolve the server identity pin from the conf's single pin source (the
-	// conf parser refuses more than one): the legacy ServerKey element pin,
-	// the v2 pin file at Pin (only entries live at load time are admitted), or
-	// the inline TrustedFingerprints. With [Server] InsecureUnpinned set no
-	// pin is loaded and the session runs unpinned. Every pin file read goes
-	// through the trust-anchor audit so the bytes the parser sees are exactly
-	// the bytes the governance verdict checked.
+	// conf parser refuses more than one) into ONE audited generation held by a
+	// ServerKeyPinHolder: the legacy ServerKey element pin, the v2 pin file at
+	// Pin, or the inline TrustedFingerprints. With [Server] InsecureUnpinned
+	// set no pin is loaded and the session runs unpinned. Every pin source read
+	// goes through the trust-anchor audit so the bytes the parser sees are
+	// exactly the bytes the governance verdict checked.
 	//
-	// Pin expiry is evaluated ONCE here, when the pin file is loaded at the
-	// start of the client run: the admitted bundles are held for the whole
-	// run and reused across every reconnect iteration, so a pin that expires
-	// mid-run keeps being honored until the run ends. This is not a per-dial
-	// expiry check.
-	var (
-		serverPublicKey        []byte
-		serverBundlePins       [][]byte
-		trustedFingerprintPins []string
-	)
+	// Pin expiry is judged at handshake time only: entries are judged once when
+	// the generation loads, and a live session keeps flowing through rekey on
+	// its captured generation — the rekey gate never re-checks pin expiry.
+	// SIGUSR1 reloads the generation (audited before the bytes are trusted);
+	// the reload swaps what the NEXT handshake authorizes against and leaves
+	// any live session untouched.
+	var pinHolder *ServerKeyPinHolder
+	var err error
 	switch {
 	case cc.Auth.ServerKey != "":
 		_, auditedPin, refusal := conf.TrustAnchorAuditBytes(os.Geteuid() == 0, cc.Auth.ServerKey)
@@ -110,8 +110,7 @@ func UpClient(ctx context.Context, cc *conf.Client, stdout, stderr io.Writer,
 		if !ok {
 			return fmt.Errorf("server public key file %s: %w", cc.Auth.ServerKey, fs.ErrNotExist)
 		}
-		var err error
-		serverPublicKey, err = LoadServerPublicKeyBytes(cc.Auth.ServerKey, pinBytes)
+		pinHolder, err = NewServerKeyPinHolderElement(stderr, cc.Auth.ServerKey, pinBytes)
 		if err != nil {
 			return err
 		}
@@ -124,17 +123,35 @@ func UpClient(ctx context.Context, cc *conf.Client, stdout, stderr io.Writer,
 		if !ok {
 			return fmt.Errorf("server pin file %s: %w", cc.Auth.Pin, fs.ErrNotExist)
 		}
-		entries, perr := auth.ParsePinFileBytes(cc.Auth.Pin, pinData)
-		if perr != nil {
-			return perr
+		pinHolder, err = NewServerKeyPinHolderPinFile(stderr, cc.Auth.Pin, pinData)
+		if err != nil {
+			return err
 		}
-		bundles, _, verr := auth.ValidPinBundles(cc.Auth.Pin, entries, time.Now())
-		if verr != nil {
-			return verr
-		}
-		serverBundlePins = bundles
 	case len(cc.Auth.TrustedFingerprints) > 0:
-		trustedFingerprintPins = cc.Auth.TrustedFingerprints
+		pinHolder = NewServerKeyPinHolderFingerprints(cc.Auth.TrustedFingerprints)
+	}
+
+	// SIGUSR1 is the client reload signal (the systemd unit's ExecReload): it
+	// re-reads the pin source under governance and swaps the generation as one
+	// unit. The refusal path keeps the previous generation and logs why; the
+	// success path logs one line naming the path, sha256, and old/new
+	// fingerprints. SIGHUP keeps its full-teardown meaning — this handler is
+	// installed only on the client/up path and changes no other signal's
+	// disposition.
+	if pinHolder.Reloadable() {
+		reloadCh := make(chan os.Signal, 1)
+		signal.Notify(reloadCh, syscall.SIGUSR1)
+		defer func() {
+			signal.Stop(reloadCh)
+			close(reloadCh)
+		}()
+		go func() {
+			for range reloadCh {
+				// Reload logs its own failure or success; the previous
+				// generation stays in force on refusal.
+				_ = pinHolder.Reload()
+			}
+		}()
 	}
 
 	if resolveEgress == nil {
@@ -193,8 +210,11 @@ func UpClient(ctx context.Context, cc *conf.Client, stdout, stderr io.Writer,
 				_, _ = fmt.Fprintf(stderr, "up: gap coverage: redial re-pin: %v\n", err)
 			}
 		}
-		out := upClientSession(loop, ctx, cc, ep, pool, identitySeed, serverPublicKey,
-			serverBundlePins, trustedFingerprintPins,
+		// Every attempt authorizes against the CURRENT generation: a SIGUSR1
+		// reload swaps what the next handshake verifies against, while the
+		// live session keeps its captured generation untouched.
+		gen := pinHolder.Snapshot()
+		out := upClientSession(loop, ctx, cc, ep, pool, identitySeed, gen,
 			run, openDev, resolveEgress, gap, dryRun, stdout, stderr)
 		attempt++
 		endErr, retry := loop.AfterSession(out)
@@ -223,7 +243,11 @@ type upSession struct {
 	ep           *conf.Endpoint
 	pool         []string
 	identitySeed []byte
-	serverKey    []byte
+	// pinGen is the pin generation this session captured at its start: the
+	// handshake verifies against it and nothing in the session or rekey path
+	// re-judges it. A reload swaps the holder's generation, never this one.
+	pinGen    ServerKeyPinGeneration
+	serverKey []byte
 	// serverBundlePins holds the live full-bundle pins from [Server] Pin;
 	// trustedFingerprintPins holds the inline [Server] TrustedFingerprints.
 	// Both are nil when no pin source is set (InsecureUnpinned).
@@ -575,16 +599,27 @@ type upPlan struct {
 // device close) scoped to the session that registered it, which is also the
 // rebuild requirement: the undo completes before the loop re-dials.
 func upClientSession(loop *runner.ReconnectLoop, ctx context.Context, cc *conf.Client, ep *conf.Endpoint,
-	pool []string, identitySeed, serverPublicKey []byte, serverBundlePins [][]byte,
-	trustedFingerprintPins []string, run NetconfRunner,
+	pool []string, identitySeed []byte, pinGen ServerKeyPinGeneration, run NetconfRunner,
 	openDev func(string) (runner.TunDevice, error), resolveEgress egressResolver,
 	gap *gapGuard, dryRun bool, stdout, stderr io.Writer) (out runner.SessionOutcome) {
 	s := &upSession{
 		loop: loop, ctx: ctx, cc: cc, ep: ep, pool: pool,
-		identitySeed: identitySeed, serverKey: serverPublicKey,
-		serverBundlePins: serverBundlePins, trustedFingerprintPins: trustedFingerprintPins,
+		identitySeed: identitySeed, pinGen: pinGen,
 		run: run, openDev: openDev, resolveEgress: resolveEgress,
 		gap: gap, dryRun: dryRun, stdout: stdout, stderr: stderr,
+	}
+	// Only the pin field of the generation's own kind reaches the establish
+	// spec: auth refuses element, bundle, and fingerprint pins as mutually
+	// exclusive, and a bundle generation also carries its kept fingerprints
+	// for logging — passing those alongside the bundles would trip the
+	// refusal before any byte is written.
+	switch pinGen.Kind {
+	case PinKindElement:
+		s.serverKey = pinGen.Element
+	case PinKindBundle:
+		s.serverBundlePins = pinGen.Bundles
+	case PinKindFingerprint:
+		s.trustedFingerprintPins = pinGen.Fingerprints
 	}
 	// An operator signal outranks every other end observation:
 	// this path's process context is cancelled only by SIGINT/SIGTERM. The

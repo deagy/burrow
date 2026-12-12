@@ -7,6 +7,13 @@ Wants=network-online.target
 [Service]
 Type=exec
 ExecStart=/usr/local/bin/burrow up /etc/burrow/%i.conf
+# Reload re-reads the server pin generation under governance (SIGUSR1 is the
+# client reload signal); the live session keeps flowing and only the next
+# handshake authorizes against the reloaded generation. SIGHUP keeps its
+# full-teardown meaning, so reload never restarts the unit: Type=exec makes
+# $MAINPID the ExecStart process, and KillMode is unset (control group), so
+# the signal reaches exactly the client.
+ExecReload=/bin/kill -USR1 $MAINPID
 ExecStopPost=/usr/local/bin/burrow down /etc/burrow/%i.conf
 Restart=on-failure
 RestartSec=5

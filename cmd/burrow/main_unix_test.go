@@ -64,10 +64,10 @@ func closeLineFor(log, id string) bool {
 	return re.MatchString(log)
 }
 
-// onlyReloadAdded reports whether newLog is oldLog plus exactly the one
-// pinned reload line and nothing else — the byte-identical-log half of
-// failure-only semantics: a reload that removes nobody logs nothing new
-// beyond the reload line itself.
+// onlyReloadAdded reports whether newLog is oldLog plus exactly the pinned
+// reload delta (one or more pinned lines, in order) and nothing else — the
+// byte-identical-log half of failure-only semantics: a reload that removes
+// nobody logs nothing new beyond the pinned reload lines themselves.
 func onlyReloadAdded(oldLog, newLog, reloadLine string) bool {
 	if !strings.HasPrefix(newLog, oldLog) {
 		return false
@@ -473,8 +473,9 @@ func TestKeyRingReloadEvictsOnlyRemovedClient(t *testing.T) {
 
 // TestKeyRingReloadNoRemovalsLogsNothingNew pins the failure-only half of
 // reload: a successful reload that removes nobody adds exactly the pinned
-// reload line to the log and nothing else — no close lines, no evictions —
-// and both live sessions keep running.
+// reload lines to the log and nothing else — no close lines, no evictions —
+// and both live sessions keep running. The daemon's reload now lands TWO
+// pinned lines: the key-ring reload, then the signing-identity hot-swap line.
 func TestKeyRingReloadNoRemovalsLogsNothingNew(t *testing.T) {
 	fw := useFakeSignalWatcher(t)
 	dir := t.TempDir()
@@ -519,10 +520,17 @@ func TestKeyRingReloadNoRemovalsLogsNothingNew(t *testing.T) {
 	waitFor(t, 5*time.Second, "the reload line", func() bool {
 		return logHasLine(dstderr.String(), reloadLine)
 	})
+	// The reload also hot-swaps the signing identity, so a second pinned line
+	// lands right after the key-ring one.
+	serverKeyLine := fmt.Sprintf("daemon server-key reloaded path=%s fingerprint=%s sha256=%s",
+		sk.seedPath, sk.fingerprint, sha256HexFile(t, sk.seedPath))
+	waitFor(t, 5*time.Second, "the server-key reload line", func() bool {
+		return logHasLine(dstderr.String(), serverKeyLine)
+	})
 	// Let any spurious close line land, then require the delta to be exactly
-	// the one reload line: byte-identical logs otherwise.
+	// the two reload lines: byte-identical logs otherwise.
 	time.Sleep(300 * time.Millisecond)
-	if !onlyReloadAdded(before, dstderr.String(), reloadLine) {
+	if !onlyReloadAdded(before, dstderr.String(), reloadLine+"\n"+serverKeyLine) {
 		t.Errorf("log after a no-removal reload gained more than the reload line:\nbefore=%q\nafter=%q", before, dstderr.String())
 	}
 
