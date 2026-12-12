@@ -1034,6 +1034,7 @@ func (c *Conn) Rekey(ctx context.Context) error {
 	st.done = true
 	published := c.rekeyCtx == st
 	var oldChain []byte
+	firstChain := false
 	if published {
 		c.rekeyEpoch = newEpoch
 		c.rekeyState = rekeyStateIdle
@@ -1045,6 +1046,7 @@ func (c *Conn) Rekey(ctx context.Context) error {
 			// lock but after no derivation can still be reading it (each
 			// derivation was handed its own copy).
 			oldChain = c.rekeyChainSeed
+			firstChain = oldChain == nil
 			c.rekeyChainSeed = append([]byte(nil), st.newSeed...)
 		}
 	}
@@ -1056,6 +1058,14 @@ func (c *Conn) Rekey(ctx context.Context) error {
 	zeroize(proofKey, kemPub, nonceI, xPub)
 	zeroizeRekeySt(st)
 	zeroize(oldChain)
+	if firstChain {
+		// The first chained adoption takes the chain over, so the epoch-0
+		// chain root — the owned session seed — has served its last
+		// derivation: every later one chains from adopted seeds. Retire it
+		// with the same hand, so a hybrid session retains at most one live
+		// epoch secret instead of the whole session's root alongside it.
+		c.retireOwnedSeed()
+	}
 	if !published {
 		// The reservation was NOT ours at the commit instant:
 		// a concurrent kill (or another exchange) took
@@ -1567,17 +1577,35 @@ func (c *Conn) handleRekeyConfirm(pt []byte) error {
 	// signature — no second lock round-trip to ask. The replaced chain value
 	// is erased after the unlock, below, next to the staged-buffer erase.
 	var oldChain []byte
+	firstChain := false
 	if st.newSeed != nil {
+		firstChain = c.rekeyChainSeed == nil
 		oldChain = c.rekeyChainSeed
 		c.rekeyChainSeed = append([]byte(nil), st.newSeed...)
 	}
 	c.rekeyMu.Unlock()
 	zeroizeRekeySt(st)
 	zeroize(oldChain)
+	if firstChain {
+		// The first chained adoption takes the chain over, so the epoch-0
+		// chain root — the owned session seed — has served its last
+		// derivation: every later one chains from adopted seeds. Retire it
+		// with the same hand as the initiator's adoption, so a hybrid
+		// session retains at most one live epoch secret instead of the
+		// whole session's root alongside it.
+		c.retireOwnedSeed()
+	}
 	return nil
 }
 
 // --- derivation helpers ---
+
+// deriveIKMTrap, when non-nil (tests only), receives the hybrid suite's IKM
+// concatenation exactly as the derivation assembles it — the same backing
+// array the deferred erase in the hybrid branch clears — so a test can hold
+// it and observe the erasure rather than trust the call's word. Production
+// never sets it.
+var deriveIKMTrap func([]byte)
 
 // deriveRekeySeed computes the next epoch's seed through the one shared
 // derivation helper, under the rekey domain label, with
@@ -1616,6 +1644,15 @@ func deriveRekeySeed(suiteFlags byte, kemSS, xSS, prevSeed, nonceI, nonceR []byt
 		ikm = append(ikm, kemSS...)
 		ikm = append(ikm, xSS...)
 		ikm = append(ikm, prevSeed...)
+		// This concatenation is this call's own copy: the three contributions
+		// it joins belong to the caller and stay the caller's to erase. The
+		// joined secret is erased when the derivation returns so the combined
+		// IKM does not outlive the call that needed it; the 0x01 branch
+		// aliases the caller's slice and is deliberately left alone here.
+		defer zeroize(ikm)
+		if deriveIKMTrap != nil {
+			deriveIKMTrap(ikm)
+		}
 	default:
 		return nil, fmt.Errorf("tunnel: rekey derivation: suite 0x%02x is not a suite this build derives", suite)
 	}
@@ -1645,6 +1682,20 @@ func rekeyProofKey(newSeed []byte) ([]byte, error) {
 	return key, nil
 }
 
+// retireOwnedSeed swaps the Conn's owned session seed out under configMu and
+// erases it outside the lock — SetSeed's discipline exactly: seedValue hands
+// out copies, so no reader can hold a reference into the array while it is
+// erased. Used where the seed's last consumer retires: the first chained
+// adoption of a hybrid session takes the chain over and retires the epoch-0
+// root alongside it (teardown retires the same value in clearStagedSecrets).
+func (c *Conn) retireOwnedSeed() {
+	c.configMu.Lock()
+	ownedSeed := c.seed
+	c.seed = nil
+	c.configMu.Unlock()
+	zeroize(ownedSeed)
+}
+
 // rekeyPrevSeed hands the chained derivation its seed_N: the adopted seed of
 // the epoch in force once a chained epoch exists, and the session seed until
 // then — epoch 0's material all derives from that seed, so starting the chain
@@ -1652,7 +1703,12 @@ func rekeyProofKey(newSeed []byte) ([]byte, error) {
 // derivation's fixed width, so the root always matches what the derivation
 // demands of a chained contribution. Every handout is a fresh copy, so the
 // adoption that replaces c.rekeyChainSeed can erase the value it replaced
-// without racing a reader still deriving from the old one.
+// without racing a reader still deriving from the old one. The session-seed
+// fallback is only reachable while the chain slot is empty, and on a hybrid
+// session the first chained adoption retires the seed (retireOwnedSeed) in
+// the same hand that fills the slot, so the fallback never reads a retired
+// value; a 0x01 session never fills the slot and keeps its seed until
+// teardown.
 func (c *Conn) rekeyPrevSeed() []byte {
 	c.rekeyMu.Lock()
 	prev := append([]byte(nil), c.rekeyChainSeed...)

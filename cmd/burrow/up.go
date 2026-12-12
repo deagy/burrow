@@ -304,6 +304,16 @@ func runUp(ctx context.Context, stdin io.Reader, path string, dryRun bool, rc ru
 		if err := refuseHybridUnderFIPS(hybridConfigured(0, allowedSuites, sc.Auth.MinimumSecurity)); err != nil {
 			return err
 		}
+		// The floor and the allowlist are independently valid settings that
+		// can still combine into a server that refuses every connection: a
+		// hybrid floor with an allowlist that does not admit 0x02 rejects 0x01
+		// on the floor and 0x02 on the list. The cross-check runs here, where
+		// the conf and flag policies are fully merged, so the impossible
+		// posture is a start-up answer instead of a live server that admits
+		// no one.
+		if err := refuseHybridFloorWithoutHybrid(sc.Auth.MinimumSecurity, allowedSuites); err != nil {
+			return err
+		}
 		if !dryRun {
 			warns, refusal := conf.ConfGovernanceAudit(snap.Gov, snap.GovErr, os.Geteuid() == 0,
 				sc.Tun.UpCmd != "" || sc.Tun.DownCmd != "",

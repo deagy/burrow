@@ -322,8 +322,9 @@ type Conn struct {
 	// rekeyChainSeed holds the seed of the session's current chained epoch:
 	// the value the NEXT rekey mixes into its derivation as the final IKM
 	// contribution. It is nil until the session's first chained adoption —
-	// the epoch-0 chain root is the session seed itself, owned in c.seed —
-	// and it is erased in place when the following epoch adopts its seed, so
+	// the epoch-0 chain root is the session seed itself, owned in c.seed and
+	// retired by that first adoption, which fills this slot in the same hand
+	// — and it is erased in place when the following epoch adopts its seed, so
 	// at most one superseded epoch secret is ever alive. Guarded by rekeyMu,
 	// like the state machine whose adoption events replace it.
 	rekeyChainSeed []byte

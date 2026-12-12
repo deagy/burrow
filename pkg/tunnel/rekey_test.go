@@ -2592,6 +2592,369 @@ func TestRekeyHybridSuiteRoundTripChained(t *testing.T) {
 	}
 }
 
+// TestRekeyHybridIKMErasureWitness holds the hybrid IKM concatenation through
+// the derivation's own seam and pins the erasure: the joined secret is dead
+// once the derivation returns, while the three caller-owned contributions it
+// joined stay live — they are the callers' to erase, not this call's. The
+// 0x01 leg pins the other half of the same rule: its IKM aliases the caller's
+// slice, so the derivation erases nothing at all.
+func TestRekeyHybridIKMErasureWitness(t *testing.T) {
+	var held []byte
+	deriveIKMTrap = func(b []byte) { held = b }
+	t.Cleanup(func() { deriveIKMTrap = nil })
+
+	randBytes := func(n int) []byte {
+		b := make([]byte, n)
+		if _, err := rand.Read(b); err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	nonceI, nonceR := randBytes(16), randBytes(16)
+	var binder [rekeyBinderSize]byte
+
+	kemSS := randBytes(32)
+	xSS := randBytes(x25519KeySize)
+	prevSeed := randBytes(rekeySeedSize)
+	seed, err := deriveRekeySeed(rekeySuiteIDHybrid, kemSS, xSS, prevSeed, nonceI, nonceR, 1, binder)
+	if err != nil {
+		t.Fatalf("hybrid deriveRekeySeed: %v", err)
+	}
+	if len(seed) != rekeySeedSize || allZero(seed) {
+		t.Fatalf("derived seed = %d bytes, %x", len(seed), seed)
+	}
+	if len(held) != 32+x25519KeySize+rekeySeedSize {
+		t.Fatalf("trap held %d bytes, want the full hybrid concat", len(held))
+	}
+	if !allZero(held) {
+		t.Error("hybrid IKM concat survived the derivation — the joined secret is still live")
+	}
+	if allZero(kemSS) || allZero(xSS) || allZero(prevSeed) {
+		t.Error("derivation erased a caller-owned contribution it does not own")
+	}
+
+	// The 0x01 IKM aliases the caller's ML-KEM secret: nothing is erased here,
+	// least of all by a sweep meant for the hybrid concat.
+	held = nil
+	kem01 := randBytes(32)
+	if _, err := deriveRekeySeed(rekeySuiteIDMLKEM, kem01, nil, nil, nonceI, nonceR, 1, binder); err != nil {
+		t.Fatalf("0x01 deriveRekeySeed: %v", err)
+	}
+	if held != nil {
+		t.Error("0x01 derivation passed a concat to the trap — it aliases the caller's slice")
+	}
+	if allZero(kem01) {
+		t.Error("0x01 derivation erased the caller's aliased secret")
+	}
+}
+
+// TestRekeyFirstAdoptionRetiresEpochZeroSeed pins the epoch-0 seed's lifetime
+// on both suites. On a hybrid session the first chained adoption takes the
+// chain over, and the owned session seed it chained from is retired in the
+// same hand — the held backing arrays must read all zero on both planes after
+// the adoption, while the chain slot holds the adopted epoch seed. The 0x01
+// control pins the other half: a 0x01 session never chains, so its seed stays
+// exactly as alive after a rekey as before it.
+func TestRekeyFirstAdoptionRetiresEpochZeroSeed(t *testing.T) {
+	randBytes := func(n int) []byte {
+		b := make([]byte, n)
+		if _, err := rand.Read(b); err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	// holdSeed captures the Conn's owned seed's backing array with the same
+	// discipline the staged-secret traps use: read the field under configMu,
+	// keep the slice, observe the array after the event under test.
+	holdSeed := func(c *Conn) []byte {
+		c.configMu.RLock()
+		defer c.configMu.RUnlock()
+		return c.seed
+	}
+
+	t.Run("hybrid", func(t *testing.T) {
+		if fips140.Enforced() {
+			t.Skip("x25519 is not available in fips140-only mode")
+		}
+		c1, c2 := newPair(t, "aesgcm")
+		if err := c1.SetRekeySuite(rekeySuiteIDHybrid); err != nil {
+			t.Fatalf("client SetRekeySuite: %v", err)
+		}
+		if err := c2.SetRekeySuite(rekeySuiteIDHybrid); err != nil {
+			t.Fatalf("server SetRekeySuite: %v", err)
+		}
+		seed := randBytes(rekeySeedSize)
+		c1.SetSeed(seed)
+		c2.SetSeed(seed)
+		epoch0Client, epoch0Server := holdSeed(c1), holdSeed(c2)
+		if len(epoch0Client) != rekeySeedSize || allZero(epoch0Client) ||
+			len(epoch0Server) != rekeySeedSize || allZero(epoch0Server) {
+			t.Fatal("the staged epoch-0 seed is missing before the handshake")
+		}
+		handshake(t, c1, c2)
+		echo := echoServe(t, c2)
+		clientOut := make(chan pumpResult, 1)
+		pumpReads(c1, clientOut)
+
+		payload := randBytes(1250)
+		if _, err := c1.Write(payload); err != nil {
+			t.Fatalf("write: %v", err)
+		}
+		// The first chained adoption happens here. The initiator retires its
+		// epoch-0 seed inline (this goroutine), so its array can be asserted
+		// now; the responder retires its own copy inside its read goroutine
+		// when it processes the confirmation, with no happens-before edge to
+		// this goroutine until the echo round trip completes. Asserting the
+		// responder's array before that drain both races and can spuriously
+		// observe the pre-zero bytes under load, so the responder-side
+		// assertion waits for <-echo below.
+		if err := c1.Rekey(context.Background()); err != nil {
+			t.Fatalf("hybrid Rekey: %v", err)
+		}
+		if !allZero(epoch0Client) {
+			t.Error("initiator kept the epoch-0 session seed live after the first chained adoption")
+		}
+		c1.rekeyMu.Lock()
+		chainClient := c1.rekeyChainSeed
+		c1.rekeyMu.Unlock()
+		if len(chainClient) != rekeySeedSize || allZero(chainClient) {
+			t.Fatal("the adopted epoch-1 chain seed is missing or zero on the initiator")
+		}
+		// The responder's slot is read under the same lock its read
+		// goroutine publishes under, so the slot header is race-free; the
+		// content assertions for responder arrays all wait for <-echo
+		// below, which joins that goroutine.
+		c2.rekeyMu.Lock()
+		chainServer := c2.rekeyChainSeed
+		c2.rekeyMu.Unlock()
+		if len(chainServer) != rekeySeedSize {
+			t.Fatal("the adopted epoch-1 chain seed is the wrong width on the responder")
+		}
+		// A second chained epoch still derives: its chain contribution is the
+		// adopted seed, so retiring the epoch-0 root must not disturb it.
+		if err := c1.Rekey(context.Background()); err != nil {
+			t.Fatalf("second hybrid Rekey: %v", err)
+		}
+		if err := c1.CloseWrite(); err != nil {
+			t.Fatalf("client CloseWrite: %v", err)
+		}
+		res := <-echo
+		// <-echo joins the responder's read goroutine: everything it did
+		// while processing the stream — including retiring the epoch-0
+		// seed and publishing the adopted chain seeds — now has a
+		// happens-before edge to this goroutine.
+		if !allZero(epoch0Server) {
+			t.Error("responder kept the epoch-0 session seed live after the first chained adoption")
+		}
+		c1.rekeyMu.Lock()
+		chainClientNow := c1.rekeyChainSeed
+		c1.rekeyMu.Unlock()
+		c2.rekeyMu.Lock()
+		chainServerNow := c2.rekeyChainSeed
+		c2.rekeyMu.Unlock()
+		if len(chainServerNow) != rekeySeedSize || allZero(chainServerNow) ||
+			len(chainClientNow) != rekeySeedSize || allZero(chainClientNow) {
+			t.Fatal("the chain slot is missing or zero on one side after the second adoption")
+		}
+		if err := c2.Close(); err != nil {
+			t.Errorf("server close: %v", err)
+		}
+		cres := <-clientOut
+		if cres.err != nil &&
+			!errors.Is(cres.err, io.ErrClosedPipe) &&
+			!errors.Is(cres.err, ErrTransportClosed) {
+			t.Fatalf("client read: %v", cres.err)
+		}
+		if !bytes.Equal(res.buf, payload) || !bytes.Equal(cres.buf, payload) {
+			t.Fatal("retiring the epoch-0 seed broke the byte-exact echo")
+		}
+		if err := c1.CloseTransport(); err != nil {
+			t.Fatalf("client CloseTransport: %v", err)
+		}
+		if err := c2.CloseTransport(); err != nil {
+			t.Fatalf("server CloseTransport: %v", err)
+		}
+	})
+
+	t.Run("ml-kem control", func(t *testing.T) {
+		c1, c2 := newPair(t, "aesgcm")
+		handshake(t, c1, c2)
+		epoch0Client, epoch0Server := holdSeed(c1), holdSeed(c2)
+		echo := echoServe(t, c2)
+		clientOut := make(chan pumpResult, 1)
+		pumpReads(c1, clientOut)
+
+		payload := randBytes(1250)
+		if _, err := c1.Write(payload); err != nil {
+			t.Fatalf("write: %v", err)
+		}
+		if err := c1.Rekey(context.Background()); err != nil {
+			t.Fatalf("0x01 Rekey: %v", err)
+		}
+		if allZero(epoch0Client) || allZero(epoch0Server) {
+			t.Error("a 0x01 rekey erased the session seed — 0x01 sessions never chain and keep it until teardown")
+		}
+		c1.rekeyMu.Lock()
+		chainClient := c1.rekeyChainSeed
+		c1.rekeyMu.Unlock()
+		if len(chainClient) != 0 {
+			t.Error("a 0x01 adoption filled the chain slot — chaining is hybrid-only")
+		}
+		if err := c1.CloseWrite(); err != nil {
+			t.Fatalf("client CloseWrite: %v", err)
+		}
+		res := <-echo
+		if err := c2.Close(); err != nil {
+			t.Errorf("server close: %v", err)
+		}
+		cres := <-clientOut
+		if cres.err != nil &&
+			!errors.Is(cres.err, io.ErrClosedPipe) &&
+			!errors.Is(cres.err, ErrTransportClosed) {
+			t.Fatalf("client read: %v", cres.err)
+		}
+		if !bytes.Equal(res.buf, payload) || !bytes.Equal(cres.buf, payload) {
+			t.Fatal("0x01 rekey broke the byte-exact echo")
+		}
+		if err := c1.CloseTransport(); err != nil {
+			t.Fatalf("client CloseTransport: %v", err)
+		}
+		if err := c2.CloseTransport(); err != nil {
+			t.Fatalf("server CloseTransport: %v", err)
+		}
+	})
+}
+
+// TestRekeyUnderBothSuitesInOneBuild runs the suite split a shipped binary
+// must survive: ONE test binary holds two live tunnel sessions at the same
+// time — one default 0x01, one 0x02 negotiated through the hybrid knobs — and
+// each completes at least one rekey epoch concurrently. It pins that the suite
+// is per-connection state, not process state: each conn's RekeySuite stays its
+// own byte through a rekey on the other suite's session, each rekey's proofs
+// verify (Rekey returns nil, epochs advance on both planes), and each session's
+// traffic still echoes byte-exact with nothing crossing between the pairs.
+func TestRekeyUnderBothSuitesInOneBuild(t *testing.T) {
+	if fips140.Enforced() {
+		t.Skip("x25519 is not available in fips140-only mode")
+	}
+
+	mlkemC1, mlkemC2 := newPair(t, "aesgcm")
+	hybridC1, hybridC2 := newPair(t, "aesgcm")
+	// The hybrid pair takes its suite and its 32-byte epoch-0 seed before the
+	// handshake, exactly as a negotiated 0x02 session stages them; the 0x01
+	// pair keeps the plain defaults.
+	if err := hybridC1.SetRekeySuite(rekeySuiteIDHybrid); err != nil {
+		t.Fatalf("hybrid client SetRekeySuite: %v", err)
+	}
+	if err := hybridC2.SetRekeySuite(rekeySuiteIDHybrid); err != nil {
+		t.Fatalf("hybrid server SetRekeySuite: %v", err)
+	}
+	hybridSeed := make([]byte, rekeySeedSize)
+	if _, err := rand.Read(hybridSeed); err != nil {
+		t.Fatal(err)
+	}
+	hybridC1.SetSeed(hybridSeed)
+	hybridC2.SetSeed(hybridSeed)
+
+	// runPlane drives one complete session: handshake, traffic, one rekey,
+	// post-rekey traffic, and the close. It returns an error instead of
+	// failing the test so both planes can run concurrently on worker
+	// goroutines.
+	runPlane := func(name string, c1, c2 *Conn, wantSuite byte, payload []byte) error {
+		done := make(chan error, 1)
+		go func() { done <- c1.Handshake() }()
+		if err := c2.Handshake(); err != nil {
+			return fmt.Errorf("%s: server handshake: %w (client outcome: %v)", name, err, <-done)
+		}
+		if err := <-done; err != nil {
+			return fmt.Errorf("%s: client handshake: %w", name, err)
+		}
+		echo := echoServe(t, c2)
+		clientOut := make(chan pumpResult, 1)
+		pumpReads(c1, clientOut)
+
+		if _, err := c1.Write(payload); err != nil {
+			return fmt.Errorf("%s: pre-rekey write: %w", name, err)
+		}
+		if err := c1.Rekey(context.Background()); err != nil {
+			return fmt.Errorf("%s: Rekey: %w", name, err)
+		}
+		if got := c1.KeyEpoch(); got != 1 {
+			return fmt.Errorf("%s: client KeyEpoch after one rekey = %d, want 1", name, got)
+		}
+		// Post-rekey traffic on the new keys: the suite choice must survive
+		// the epoch it was used for, and the proofs that let this traffic
+		// flow at all are the rekey's own.
+		if _, err := c1.Write(payload); err != nil {
+			return fmt.Errorf("%s: post-rekey write: %w", name, err)
+		}
+		if err := c1.CloseWrite(); err != nil {
+			return fmt.Errorf("%s: CloseWrite: %w", name, err)
+		}
+		res := <-echo
+		if err := c2.Close(); err != nil {
+			return fmt.Errorf("%s: server close: %w", name, err)
+		}
+		cres := <-clientOut
+		if cres.err != nil &&
+			!errors.Is(cres.err, io.ErrClosedPipe) &&
+			!errors.Is(cres.err, ErrTransportClosed) {
+			return fmt.Errorf("%s: client read: %w", name, cres.err)
+		}
+		// The echo round-trip also proves the responder processed CONFIRM
+		// (in-order frames), so its epoch is observable without a race.
+		if got := c2.KeyEpoch(); got != 1 {
+			return fmt.Errorf("%s: server KeyEpoch after one rekey = %d, want 1", name, got)
+		}
+		want := append(append([]byte(nil), payload...), payload...)
+		if !bytes.Equal(res.buf, want) || !bytes.Equal(cres.buf, want) {
+			return fmt.Errorf("%s: echo across the rekey is not byte-exact on both planes", name)
+		}
+		// The suite is per-connection state: a rekey completed under this
+		// plane's suite leaves this plane's suite byte untouched on both
+		// sides, whatever the other plane did concurrently.
+		if got := c1.RekeySuite(); got != wantSuite {
+			return fmt.Errorf("%s: client RekeySuite = %#02x, want %#02x", name, got, wantSuite)
+		}
+		if got := c2.RekeySuite(); got != wantSuite {
+			return fmt.Errorf("%s: server RekeySuite = %#02x, want %#02x", name, got, wantSuite)
+		}
+		if err := c1.CloseTransport(); err != nil {
+			return fmt.Errorf("%s: client CloseTransport: %w", name, err)
+		}
+		if err := c2.CloseTransport(); err != nil {
+			return fmt.Errorf("%s: server CloseTransport: %w", name, err)
+		}
+		return nil
+	}
+
+	planes := []struct {
+		name    string
+		c1, c2  *Conn
+		suite   byte
+		payload []byte
+	}{
+		{"ml-kem", mlkemC1, mlkemC2, rekeySuiteIDMLKEM, bytes.Repeat([]byte("mlkem-plane"), 120)},
+		{"hybrid", hybridC1, hybridC2, rekeySuiteIDHybrid, bytes.Repeat([]byte("hybrid-plane"), 120)},
+	}
+	errs := make([]error, len(planes))
+	var wg sync.WaitGroup
+	for i := range planes {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			p := planes[i]
+			errs[i] = runPlane(p.name, p.c1, p.c2, p.suite, p.payload)
+		}(i)
+	}
+	wg.Wait()
+	for i, err := range errs {
+		if err != nil {
+			t.Errorf("plane %s: %v", planes[i].name, err)
+		}
+	}
+}
+
 // TestRekeyHybridCrossWidthRefusal pins the suite's wire signature: a rekey
 // INIT whose total width belongs to the other suite is refused by name before
 // any state is consulted. The width IS the suite — payload sizes and no

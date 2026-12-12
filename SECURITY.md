@@ -38,6 +38,12 @@ identity. Within that:
   the next session on that seed. Library
   packages use the standard library only; `make fips` gates that the `aesgcm`
   policy stays operable under `GODEBUG=fips140=only`.
+  The daemon's terminal refusals reach a client as cleartext refusal records
+  (wire contract §8) — unauthenticated in-band signalling — and treating an
+  understood refusal class as terminal with zero reconnect charge is deliberate
+  within this threat model: an on-path injector can use such a record to stop a
+  client's retries, but it cannot silently downgrade the suite, because the
+  client declares the suite and pins the server identity.
 - **Fail closed by default.** An unknown client id, a bad signature, a tampered
   ciphertext, a malformed field, an unexpected frame from either direction, and
   a peer that dies without an authenticated close all end the session with a

@@ -827,13 +827,15 @@ func serverEstablishV4(rw io.ReadWriter, cfg ServerConfig, suiteFlags byte) (*Se
 	}
 
 	// Step 5: decapsulate and derive the seed under the v4 label. The length
-	// checks between here and the derivation reject exactly the sizes that
-	// cannot carry a session secret, so the derivation is the secret's last
-	// use on every path that holds one.
+	// checks and the x25519 guard below can all leave before the derivation,
+	// so the deferred sweep owns the secret on every path, exactly as the
+	// client side owns its encapsulated secret: the derivation is the secret's
+	// last USE, not its last exit.
 	sharedSecret, err := dk.Decapsulate(clientReply.KemCiphertext)
 	if err != nil {
 		return nil, fmt.Errorf("%w: decapsulate: %v", ErrKey, err)
 	}
+	defer zeroizeKey(sharedSecret)
 	if len(sharedSecret) != seedSize {
 		return nil, fmt.Errorf("%w: shared secret must be %d bytes", ErrKey, seedSize)
 	}

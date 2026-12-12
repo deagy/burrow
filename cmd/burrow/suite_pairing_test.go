@@ -270,7 +270,12 @@ func TestSuitePairingHybridClientMeetsDefaultDaemonIsRefusedFree(t *testing.T) {
 // cell four: the default client against a daemon floored at hybrid. Suite
 // 0x01 is always admitted by the capability layer — this refusal is purely
 // operator policy, and the reason names the floor rather than the allowlist.
-// The client-side accounting is the same zero-charge terminal shape.
+// The client-side accounting is the same zero-charge terminal shape. The
+// daemon also admits 0x02 so its posture can start: a hybrid floor with an
+// allowlist that admits no hybrid is the guaranteed-total-refusal posture the
+// start-up cross-check refuses, and admitting the suite the floor demands does
+// not move what this cell measures — the 0x01 client is still refused by the
+// floor alone.
 func TestSuitePairingMLKEMClientMeetsMinimumSecurityFloorIsRefusedFree(t *testing.T) {
 	dir := t.TempDir()
 	alice := makeTestIdentity(t, dir, "alice")
@@ -283,7 +288,7 @@ func TestSuitePairingMLKEMClientMeetsMinimumSecurityFloorIsRefusedFree(t *testin
 	addr := reserveAddr(t, suitePairingPortBase)
 	dstderr := &safeBuffer{}
 	daemonDone := startSuiteDaemon(t, ctx, addr, clients, sk.seedPath,
-		[]string{"--minimum-security", "hybrid"}, dstderr)
+		[]string{"--minimum-security", "hybrid", "--allow-suite", "hybrid"}, dstderr)
 
 	clog := &safeBuffer{}
 	err := runSuiteDial(ctx, clog, addr, sk.pubPath, alice, "--reconnect", "2")

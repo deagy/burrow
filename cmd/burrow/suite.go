@@ -88,3 +88,29 @@ func refuseHybridUnderFIPS(hybrid bool) error {
 	}
 	return nil
 }
+
+// hybridFloorWithoutHybridRefusal is the start-up answer when the security
+// floor demands the hybrid suite but the admission allowlist does not admit it.
+// The combination refuses every connection before policy logic runs: a 0x01
+// client is refused by the floor and a 0x02 client by the allowlist, so the
+// server can only stand up and refuse everyone. Naming both values at start-up
+// beats watching a live server reject every hello for two different reasons.
+const hybridFloorWithoutHybridRefusal = "burrow: minimum-security hybrid requires the allowlist to admit suite 0x02 (hybrid)"
+
+// refuseHybridFloorWithoutHybrid fails the start-up when the effective policy
+// demands the hybrid suite as the minimum while the effective allowlist admits
+// only suites below that floor. It is a start-up cross-check of two
+// independently valid settings, so it runs only where both are fully
+// reconciled; an unset floor or an admitting allowlist keeps the normal
+// posture.
+func refuseHybridFloorWithoutHybrid(minimumSecurity string, allowedSuites []byte) error {
+	if minimumSecurity != conf.SuiteHybrid {
+		return nil
+	}
+	for _, s := range allowedSuites {
+		if s == hybridSuiteID {
+			return nil
+		}
+	}
+	return errors.New(hybridFloorWithoutHybridRefusal)
+}

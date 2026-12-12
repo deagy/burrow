@@ -300,11 +300,14 @@ func ComplianceProfile(obs ComplianceObservation) string {
 	}
 	switch obs.Policy {
 	case "aesgcm":
-		partial := recordLayerClaim(obs.Policy)
-		if sig := complianceSigClaim(obs.SigAlg); sig != "" {
-			partial += " and " + sig
+		claims := []string{recordLayerClaim(obs.Policy)}
+		if ka := complianceKAClaim(obs.Suite); ka != "" {
+			claims = append(claims, ka)
 		}
-		return "CNSA 2.0 key-establishment/symmetric (partial: " + partial +
+		if sig := complianceSigClaim(obs.SigAlg); sig != "" {
+			claims = append(claims, sig)
+		}
+		return "CNSA 2.0 key-establishment/symmetric (partial: " + joinComplianceClaims(claims) +
 			" outside the CNSA 2.0 claim; observed: " + tail + ")"
 	case "otp":
 		return "non-CNSA (observed: " + tail + ")"
@@ -388,6 +391,29 @@ func peerIdentityClause(obs ComplianceObservation) []string {
 	default:
 		return []string{"no peer identity"}
 	}
+}
+
+// complianceKAClaim names the observed suite's key-agreement contribution as
+// the compliance claim it belongs outside of, empty for the suites whose
+// agreement the claim already covers. The wording is parallel to
+// complianceSigClaim's: the algorithm pair and what it does, nothing more.
+func complianceKAClaim(suite string) string {
+	switch suite {
+	case "0x02":
+		return "ML-KEM-1024/X25519 hybrid key agreement"
+	default:
+		return ""
+	}
+}
+
+// joinComplianceClaims joins the outside-the-claim list in the shape the
+// stamp has always used: a lone claim bare, two joined by "and", three or
+// more comma-separated with the final "and".
+func joinComplianceClaims(claims []string) string {
+	if len(claims) == 1 {
+		return claims[0]
+	}
+	return strings.Join(claims[:len(claims)-1], ", ") + " and " + claims[len(claims)-1]
 }
 
 // complianceSigClaim names the observed signature pair as the compliance

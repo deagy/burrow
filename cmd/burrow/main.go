@@ -803,6 +803,16 @@ func runTunnel(ctx context.Context, mode string, shared *conf.Tunnel, ep *conf.E
 	switch mode {
 	case "serve":
 		if df != nil && df.Daemon {
+			// The floor and the allowlist are independently valid settings
+			// that can still combine into a daemon that refuses every
+			// connection: a hybrid floor with an allowlist that does not
+			// admit 0x02 rejects 0x01 on the floor and 0x02 on the list. The
+			// cross-check runs here, on the role that enforces both, so the
+			// impossible posture is a start-up answer instead of a live
+			// daemon that admits no one.
+			if err := refuseHybridFloorWithoutHybrid(af.MinimumSecurity, allowedSuites); err != nil {
+				return err
+			}
 			return runner.ServeDaemonAuth(ctx, ep.Addr, pool, policy, shared.Net, shared.Mtu,
 				shared.ReadTimeout, shared.WriteTimeout, af.ClientKeyFile, af.ServerKeyFile, shared.AuthTimeout,
 				shared.EvidenceFile, df.MaxClients, df.ShutdownTimeout, df.StatusSocket, allowedSuites, af.MinimumSecurity, tf, lf, stdin, stdout, stderr, df.ClientToClient, stdioMulti)
