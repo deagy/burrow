@@ -190,6 +190,57 @@ func TestSuite02SelectedEndToEnd(t *testing.T) {
 	}
 }
 
+// TestSuite02HelloWithoutChainingDemandIsAdmitted pins the contract §1
+// amendment of 2026-12-11: bit 4 is a demand from the demander, never a
+// refusal condition, and chaining is inherent to 0x02 (§5). A 0x02 hello that
+// omits bit 4 is admitted by an admitting, capable server, echoed back with
+// the bit clear, and priced as the hybrid suite on every width — the session
+// it would carry is labelled 0x02, and the tunnel chains that suite's rekeys
+// regardless of the omitted demand. The exchange is server-side and scripted:
+// the offered flight 3 is 0x02-width zero bytes, so signature verification
+// ends the exchange at the identity step AFTER the echo is written and every
+// hybrid-width byte is consumed — which is exactly what this test observes.
+// The client-visible chaining consequence is covered by
+// TestSuite02SelectedEndToEnd (the in-tree client always demands) and the
+// tunnel rekey goldens; no non-chained 0x02 mode exists to test.
+func TestSuite02HelloWithoutChainingDemandIsAdmitted(t *testing.T) {
+	katSkipIfMLDSAUnavailable(t)
+	skipWithoutX25519(t) // a fips-only build refuses 0x02 at capability, before any flag semantics
+
+	flags := byte(suiteIDHybrid) // no suiteFlagChainingRequest: the omission under test
+	hello := []byte{versionV4, flags, byte(v4FixtureIDLen)}
+	hello = append(hello, v4FixtureClientIDStr...)
+	hello = append(hello, modeStdio)
+	offered := append(append([]byte{}, hello...), make([]byte, v4Flight3Width(flags))...)
+
+	wire := &scriptedWire{r: bytes.NewReader(offered)}
+	cfg := intakeServerConfig(t)
+	cfg.AllowedSuites = []byte{suiteIDHybrid}
+	_, err := ServerEstablish(context.Background(), wire, cfg)
+
+	frame := wire.w.Bytes()
+	if len(frame) < 1 || frame[0] != flags {
+		t.Fatalf("server echo = % x, want 0x%02x (faithful echo, bit 4 clear), frame % x", frame, flags, frame)
+	}
+	if frame[0] == refusalRecordMarker {
+		t.Fatalf("server wrote a §8 refusal record for an omitted demand: % q", frame)
+	}
+	if unconsumed := wire.r.Len(); unconsumed != 0 {
+		t.Errorf("%d offered bytes unread: the server priced the hybrid flight-3 width from the un-demanded 0x02 hello, want all %d consumed", unconsumed, len(offered))
+	}
+	var notAllowed *ErrSuiteNotAllowed
+	if errors.As(err, &notAllowed) {
+		t.Errorf("server refused an omitted demand by policy: %v", err)
+	}
+	var suiteFIPS *ErrSuiteFIPS
+	if errors.As(err, &suiteFIPS) {
+		t.Errorf("server refused an omitted demand on capability: %v", err)
+	}
+	if !errors.Is(err, ErrIdentity) {
+		t.Fatalf("server error = %v (%T), want the post-admission identity verdict: the exchange must end after admission and the faithful echo, never at a refusal", err, err)
+	}
+}
+
 // TestSuite02NeedsServerAllowlist pins that capability is not admission: a
 // non-fips build supports 0x02, but a daemon that does not list it refuses
 // by policy, the refusal reaches the client as an understood §8 record in

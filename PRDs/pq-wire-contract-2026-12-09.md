@@ -52,6 +52,13 @@ because a reserved bit accepted silently becomes a compatibility obligation the 
 can read from the signed echo; bits 4 and 6 are echoed exactly as accepted. The echo is inside the signed
 transcript, so an on-path attacker cannot flip any of these bits without breaking both signatures.
 
+**Amendment 2026-12-11 (owner ruling, zero byte delta) -- omitting bit 4 in a `0x02` hello.** A demand governs the
+demander: its absence is "no demand", never a refusal condition. A peer that declares `0x02` without bit 4 is admitted
+by a capable, admitting server, which echoes `0x02` with the bit clear, and the session's rekeys are still chained --
+chaining is inherent to `0x02`'s §5 derivation and there is no non-chained `0x02` mode. Bit 4 is therefore a client-side
+protection (its build chains, so it demands, and treats a silently cleared demand as protocol death), not a mode
+selector: a server never refuses an omitted bit 4 and never derives an unchained session from it.
+
 ## 2. Identity material
 
 One 32-byte master seed per identity, split into two algorithm keys with **`crypto/hkdf`** (not
@@ -230,7 +237,9 @@ retained today is the epoch-0 `c.seed`, held until the transport closes (`pkg/tu
 **Chaining applies to suite `0x02` only.** Chaining changes the derivation without changing any byte, so a `0x01`
 session between an AG-era build and an AH-era build completes its handshake and then dies at the first rekey proof check
 (`pkg/tunnel/rekey.go:1380-1381`). Leaving `0x01` derivation untouched keeps the two phases independently deployable on
-the default suite; an AG-build to AH-build `0x01` rekey interop test is part of the AH gate.
+the default suite; an AG-build to AH-build `0x01` rekey interop test is part of the AH gate. Chaining is a property of
+the suite, not of the §1 bit-4 demand: a `0x02` session whose hello omitted bit 4 chains exactly like one that demanded
+it (amendment 2026-12-11, §1).
 
 Hybrid rekey for `0x02` adds 32 bytes of `xPub` per direction, and the field order is normative:
 
