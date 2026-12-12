@@ -318,6 +318,10 @@ type Conn struct {
 	rekeyErr       error // sticky session-death error (rekey failure / protocol)
 	rekeyBinderSet bool
 	onRekeyAsk     func()
+	// rekeyAuthorize is the responder-side authorization hook consulted at the
+	// top of every received rekey INIT (see SetRekeyAuthorize). Guarded by
+	// rekeyMu like every other field of the rekey state machine.
+	rekeyAuthorize func() error
 
 	// rekeyChainSeed holds the seed of the session's current chained epoch:
 	// the value the NEXT rekey mixes into its derivation as the final IKM

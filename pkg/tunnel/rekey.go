@@ -563,6 +563,28 @@ func (c *Conn) SetOnRekeyAsk(fn func()) {
 	c.rekeyMu.Unlock()
 }
 
+// SetRekeyAuthorize registers fn, consulted by the RESPONDER at the top of
+// every received rekey INIT (reader goroutine): the daemon uses it to
+// re-judge the session's authenticated identity against its live policy at
+// every rekey. A nil return admits the flight; a non-nil error refuses it —
+// the flight never starts and the session dies through the normal kill path
+// with that error, because the wire has no rekey-refusal frame (the peer
+// observes the death on its own transport). fn must not block on I/O; it
+// runs on the reader goroutine. Passing nil clears it. The initiator side is
+// never consulted: enforcement belongs to the responder.
+//
+// This hook exists because the rekey flight carries NO identity signature:
+// every rekey proof is keyed by the per-epoch seed derived inside the flight
+// mixed with the session binder (handleRekeyInit's proof derivation and
+// deriveRekeySeed), never by the daemon's long-lived signing key. An
+// authorization check at the flight boundary is therefore the only identity
+// judgement a rekey can carry.
+func (c *Conn) SetRekeyAuthorize(fn func() error) {
+	c.rekeyMu.Lock()
+	c.rekeyAuthorize = fn
+	c.rekeyMu.Unlock()
+}
+
 // RekeyAsk sends a 0x03 rekey-ask control frame (either side's way of
 // expressing "rotate now").
 func (c *Conn) RekeyAsk() error {
@@ -1110,6 +1132,21 @@ func (c *Conn) handleRekeyPayload(pt []byte) error {
 // goroutine (the reader must never block on a transport write; see
 // answerPing). The recv switch is deferred to CONFIRM dispatch.
 func (c *Conn) handleRekeyInit(pt []byte) error {
+	// Authorization seam: the responder re-checks the session's authenticated
+	// identity BEFORE spending any rekey work. A refusal kills the session on
+	// the spot (kill is sticky, so the reader retires exactly as it does for
+	// any protocol kill) — there is no wire refusal for a refused rekey, and
+	// no wire bytes are added for one. This is a judgement, not a timeout:
+	// the rekey ask/reply timeouts stay transport timeouts and never decide
+	// authorization.
+	c.rekeyMu.Lock()
+	authorize := c.rekeyAuthorize
+	c.rekeyMu.Unlock()
+	if authorize != nil {
+		if err := authorize(); err != nil {
+			return c.kill(err)
+		}
+	}
 	suite := c.rekeySuite()
 	if len(pt) != rekeyInitPayloadSize(suite) {
 		return c.kill(fmt.Errorf("%w: rekey INIT payload %d bytes, want %d",

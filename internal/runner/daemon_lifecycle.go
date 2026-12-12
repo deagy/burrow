@@ -147,7 +147,32 @@ type DaemonRunner struct {
 	// key, loaded once at startup and used to sign every session's identity
 	// proof. It is secret and never logged (only its fingerprint is).
 	ServerKeySeed []byte
-	AuthTimeout   time.Duration
+	// ServerIdentity is the daemon's OWN signing identity behind the same
+	// one-generation swap discipline as the key ring (identity_holder.go):
+	// seed, path, accepted-bytes hash, and fingerprint as ONE unit, read once
+	// per authentication handshake. nil on a hand-built runner, which then
+	// signs with ServerKeySeed directly.
+	ServerIdentity *ServerIdentityHolder
+	// ServerKeyFile is the path ReloadServerIdentity re-reads on SIGHUP (via
+	// ReloadKeyRing's success tail). "" leaves signer reload disabled; the
+	// holder still serves its startup generation.
+	ServerKeyFile string
+	// RevocationEnforce selects when an identity the live ring no longer
+	// accepts is taken away from a LIVE session: "load" (the default, and any
+	// unrecognised value — fail closed) evicts at the reload that makes the
+	// identity inactive; "next-rekey" lets the session keep flowing until its
+	// next rekey, which is then refused. New authentications are refused
+	// under both policies. Membership eviction (evict.go) is a separate,
+	// unchanged mechanism. This field is set by the composition layer from
+	// [Daemon].RevocationEnforce; nothing here parses configuration.
+	RevocationEnforce string
+	// RekeyPeriod is the daemon's view of the client rekey interval, used to
+	// compute a session's enforce_after under "next-rekey". Zero means the
+	// daemon cannot name a next rekey (periodic rekey disabled, e.g. --rekey
+	// 0, or not configured) and renders as enforce_after=never — an honest
+	// statement, not a timer. Set by the composition layer; never parsed here.
+	RekeyPeriod time.Duration
+	AuthTimeout time.Duration
 	// admission bounds the number of concurrent pre-auth (pre-registry-
 	// admission) handshakes a daemon runs: past its cap a fresh
 	// connection is refused before its keygen, so an unauthenticated flood
@@ -246,6 +271,12 @@ type DaemonRunner struct {
 	// removed when its handler returns.
 	evictMu    sync.Mutex
 	evictables map[string]*evictableSession
+	// gateMu guards gates: the per-session rekey authorization gates
+	// (rekey_gate.go). A gate lives exactly as long as the session's eviction
+	// hook. gateMu and each gate's own mutex are leaves: nothing takes
+	// evictMu under either.
+	gateMu sync.Mutex
+	gates  map[string]*rekeyGate
 	// liveMu guards the cmd-local live-session tracker: the per-session plane
 	// and counter accessors the frozen registry does not carry.
 	liveMu sync.Mutex

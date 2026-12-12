@@ -26,11 +26,18 @@ import (
 // Flag defaults. The dead timeout derives 3x the effective keepalive interval
 // when it is unset, so only the keepalive default is a literal here.
 const (
-	defaultClientKeepalive        = 30 * time.Second // reference for the --idle-timeout warning
-	rekeyRequestTimeout           = 10 * time.Second // spec constant, never a flag
-	rekeyFrameLimit        uint64 = 1 << 28          // frames in one key window that force a rekey
-	monitorTickCeiling            = 15 * time.Second // daemon monitor tick ceiling
-	minMonitorTick                = 10 * time.Millisecond
+	defaultClientKeepalive = 30 * time.Second // reference for the --idle-timeout warning
+	// rekeyRequestTimeout bounds one initiator rekey flight waiting for its
+	// REPLY: it is a pure transport timeout and never an authorization
+	// deadline. Whether a rekey is allowed at all is a judgement made by the
+	// responder-side seam (SetRekeyAuthorize, consulted at the top of
+	// handleRekeyInit in pkg/tunnel/rekey.go) against the live identity ring —
+	// a refusal kills the session immediately rather than waiting on this
+	// timer, and a slow-but-allowed flight still gets its full window.
+	rekeyRequestTimeout        = 10 * time.Second // spec constant, never a flag
+	rekeyFrameLimit     uint64 = 1 << 28          // frames in one key window that force a rekey
+	monitorTickCeiling         = 15 * time.Second // daemon monitor tick ceiling
+	minMonitorTick             = 10 * time.Millisecond
 )
 
 // composeRekeyBinder builds the 32-byte rekey binder both ends must agree on:

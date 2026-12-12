@@ -161,6 +161,12 @@ func ServeDaemonAuth(ctx context.Context, addr string, pool []string, policy, ne
 	}
 	serverKeyFingerprint := auth.IdentityFingerprint(serverBundle)
 	_, _ = fmt.Fprintf(stderr, "daemon server-key fingerprint=%s\n", serverKeyFingerprint)
+	// The signing identity lives behind a generation holder from the first
+	// byte it serves: the same unit discipline as the key ring, so a SIGHUP
+	// swap (identity_holder.go) is atomic against every reader — handshakes,
+	// the status document — and a live session's authenticated identity is
+	// fixed at its handshake no matter what the holder becomes afterwards.
+	serverIdentity := NewServerIdentityHolder(serverKeySeed, serverBundle, serverKeyFile, seedBytes)
 	packetMode := tf != nil && tf.Name != ""
 	if packetMode {
 		// Step 1: every client needs a tun_ip, checked before anything binds.
@@ -196,6 +202,8 @@ func ServeDaemonAuth(ctx context.Context, addr string, pool []string, policy, ne
 		WriteTimeout:    writeTimeout,
 		KeyRing:         NewKeyRingHolder(keyRing, clientKeyFile, ringSHA),
 		ServerKeySeed:   serverKeySeed,
+		ServerIdentity:  serverIdentity,
+		ServerKeyFile:   serverKeyFile,
 		AuthTimeout:     authTimeout,
 		Admission:       NewHandshakeAdmission(maxClients),
 		StdioMulti:      stdioMulti,
@@ -424,11 +432,32 @@ func (r *DaemonRunner) HandlerAuth(nc net.Conn) error {
 	// admission path below then fails against the closed transport and its
 	// ordinary close path writes the state=evicted line naming the reason.
 	r.RecheckRingAfterRegister(id, sess.ClientID, authBundle)
+	// Authentication-time enforcement (rekey_gate.go): an identity this
+	// session's ring generation refuses outright — every key revoked or
+	// expired — is turned away here even though the handshake verified a
+	// signature on one of its keys. The eviction diff judges membership
+	// (presence) only; validity is judged here and at every rekey. The
+	// refusal routes through the eviction primitive so the close line names
+	// the reason; the ordinary paths below then fail against the released
+	// transport and retire the handler, exactly as a register-window
+	// recheck hit does — the handler never suppresses its own close line.
+	r.checkIdentityAtAuth(id, sess.ClientID, ring)
 
 	c, err := r.newSessionConn(nc, sess, id, remote)
 	if err != nil {
 		return err
 	}
+
+	// Rekey-time authorization gate (rekey_gate.go): consulted by the
+	// transport at the top of every rekey INIT this session answers,
+	// re-judging the authenticated identity against the CURRENT ring
+	// generation. The rekey ask/reply timeout (lifecycle.go) stays a pure
+	// transport timeout — it bounds waiting and never decides authorization;
+	// this seam is the authorization. A session whose identity is refused
+	// loses that rekey and dies; no session-killer timer exists anywhere.
+	gate := r.registerRekeyGate(id, sess.ClientID, c.KeyEpoch)
+	defer r.unregisterRekeyGate(id)
+	c.SetRekeyAuthorize(gate.authorize)
 
 	var ss *packet.ServerSession
 	var stream *packet.Stream
@@ -546,12 +575,21 @@ func (r *DaemonRunner) establishAuthSession(hw *helloConn, ring *auth.KeyRing, i
 	if r.PacketSrv != nil {
 		plane = "packet"
 	}
+	// The signing identity is resolved ONCE per exchange from one holder
+	// Snapshot: the whole handshake signs under a single generation, so a hot
+	// swap landing mid-exchange cannot split one exchange across two
+	// generations. A hand-built runner with no holder falls back to the
+	// startup seed, unchanged.
+	signerSeed := r.ServerKeySeed
+	if r.ServerIdentity != nil {
+		signerSeed, _, _, _ = r.ServerIdentity.Snapshot()
+	}
 	sess, err := auth.ServerEstablish(r.Ctx, hw, auth.ServerConfig{
 		KeyRing:              ring,
 		KeyRingV2:            ring.KeyRingV2(),
 		Timeout:              0, // the deadlines are the helloConn's concern
 		Plane:                plane,
-		ServerPrivateKeySeed: r.ServerKeySeed,
+		ServerPrivateKeySeed: signerSeed,
 		// The daemon's suite admission posture: extra suites beyond the one
 		// every build runs, and the minimum-security floor. An empty list and
 		// an empty floor are the ML-KEM-only posture, unchanged.

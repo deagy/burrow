@@ -24,6 +24,7 @@ import (
 	"os/signal"
 	"sync"
 	"syscall"
+	"time"
 
 	"github.com/deagy/burrow/internal/conf"
 	"github.com/deagy/burrow/pkg/auth"
@@ -204,11 +205,29 @@ func (r *DaemonRunner) ReloadKeyRing() {
 	}
 	r.KeyRing.replace(newRing, path, newSHA)
 	r.reloadGen.Add(1)
+	// Identity-truth enforcement pass (rekey_gate.go), inside the SAME
+	// critical section: the generation it judges is the one just published,
+	// and no session can register between its judgement and its swap.
+	// Membership victims (scanEvictions, presence) and enforcement victims
+	// (validity, load policy) dispatch together; next-rekey markings return
+	// their one log lines for emission after the window, never inside it.
+	enforceVictims, enforceLines := r.enforceIdentityTruth(newRing, time.Now())
+	victims = append(victims, enforceVictims...)
 	r.evictMu.Unlock()
 	r.dispatchEvictions(victims)
 	// The log line is pinned as sha256=%x over the raw accepted bytes; the
 	// holder's hex string is the same 64 lowercase hex characters.
 	r.Logf("daemon keyring reloaded path=%s clients=%d sha256=%s\n", path, len(newRing.IDs()), newSHA)
+	for _, line := range enforceLines {
+		r.Logf("%s\n", line)
+	}
+	// One SIGHUP rotates ring AND the daemon's own signing identity: the
+	// signer is re-read only after the ring accepted, so a ring refusal (all
+	// failure paths return above) never leaves the daemon signing with a key
+	// the operator believes rotated. A signer refusal keeps the previous
+	// signing generation live, names itself on its own line, and never
+	// unloads the accepted ring (identity_holder.go).
+	r.ReloadServerIdentity()
 }
 
 // ReloadSwapHook is the test seam for the reload window: when non-nil it

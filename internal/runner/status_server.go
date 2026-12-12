@@ -121,6 +121,17 @@ type StatusSession struct {
 	// session: on 0x01 rows the key is absent, not empty, so the 0x01 row
 	// field set is unchanged.
 	X25519Ephemeral string `json:"x25519_ephemeral,omitempty"`
+	// EnforceAfter is the per-session countdown, as a Go duration string,
+	// until a pending next-rekey enforcement lands: the moment the session's
+	// next rekey is authorized-refused (the LATER of that rekey and the
+	// reload that scheduled it). Scope: per session. Absence semantics: the
+	// key is absent (never empty) while no enforcement is pending — identity
+	// active, load policy (enforcement was immediate eviction), or the gate
+	// predates scheduling; a session whose next rekey the daemon cannot name
+	// logs enforce_after=never on its one enforcement line and carries no
+	// countdown here, because no duration exists to count. Bound: a Go
+	// duration string, under 24 characters.
+	EnforceAfter string `json:"enforce_after,omitempty"`
 }
 
 // StatusSnapshot is the schema document. The field order here is the
@@ -241,6 +252,14 @@ func (r *DaemonRunner) BuildStatusSnapshot(meta StatusMeta) StatusSnapshot {
 			SHA256:  ringSHA,
 		}
 	}
+	// The daemon-scope fingerprint is the CURRENT signing generation, not
+	// the startup one: after a hot swap the holder is the truth operators
+	// audit, so its fingerprint overwrites the boot metadata (the holder is
+	// installed on every real daemon path; hand-built and v1 runners keep
+	// the metadata value).
+	if _, _, _, fp := r.ServerIdentity.Snapshot(); fp != "" {
+		snap.Fingerprint = fp
+	}
 
 	r.liveMu.Lock()
 	entries := make([]liveSession, 0, len(r.live))
@@ -295,6 +314,9 @@ func (r *DaemonRunner) BuildStatusSnapshot(meta StatusMeta) StatusSnapshot {
 			sent, recv, dropped := st.Sent, st.Recv, st.Dropped
 			row.Sent, row.Recv, row.Dropped = &sent, &recv, &dropped
 		}
+		// Per-session enforcement countdown (rekey_gate.go): absent unless
+		// this session's identity has a pending next-rekey enforcement.
+		row.EnforceAfter = r.gateFor(e.ID).status(now)
 		rows = append(rows, timedRow{row: row, start: sess.StartedAt})
 	}
 	sort.SliceStable(rows, func(i, j int) bool {

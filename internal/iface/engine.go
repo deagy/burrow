@@ -580,6 +580,11 @@ func UpServer(ctx context.Context, stdin io.Reader, sc *conf.Server, stdout, std
 	}
 	serverKeyFingerprint := auth.IdentityFingerprint(serverBundle)
 	_, _ = fmt.Fprintf(stderr, "daemon server-key fingerprint=%s\n", serverKeyFingerprint)
+	// The signing identity lives behind a generation holder from the first
+	// byte it serves (runner.identity_holder.go): a SIGHUP swap is atomic
+	// against every reader, and a live session's authenticated identity is
+	// fixed at its handshake no matter what the holder becomes afterwards.
+	serverIdentity := runner.NewServerIdentityHolder(serverKeySeed, serverBundle, sc.Auth.ServerKeyFile, seedBytes)
 
 	addrStr := sc.Address.String()
 	// addr6Str is the v6 device CIDR the server applies ("" when Address6 is
@@ -713,20 +718,26 @@ func UpServer(ctx context.Context, stdin io.Reader, sc *conf.Server, stdout, std
 		WriteTimeout:    sc.Shared.WriteTimeout,
 		KeyRing:         runner.NewKeyRingHolder(keyRing, sc.Auth.ClientKeyFile, ringSHA),
 		ServerKeySeed:   serverKeySeed,
-		AuthTimeout:     authTimeout,
-		Admission:       runner.NewHandshakeAdmission(sc.Daemon.MaxClients),
-		EvidenceFile:    sc.Shared.EvidenceFile,
-		Lf:              sc.Life,
-		Prefix:          sc.Address.Bits(),
-		Tun6:            sc.Address6Set,
-		Prefix6:         prefix6,
-		PacketSrv:       packetSrv,
-		StatusSocket:    sc.Daemon.StatusSocket,
-		StartedAt:       time.Now(),
-		Ctx:             ctx,
-		Stdin:           runner.NewLockedReader(stdin),
-		Stdout:          runner.NewLockedWriter(stdout),
-		Log:             dlog,
+		// The signing identity behind the same one-generation holder as the
+		// flag path: SIGHUP rotates ring and signer atomically per reload,
+		// and the status fingerprint follows the live holder
+		// (runner.identity_holder.go).
+		ServerIdentity: serverIdentity,
+		ServerKeyFile:  sc.Auth.ServerKeyFile,
+		AuthTimeout:    authTimeout,
+		Admission:      runner.NewHandshakeAdmission(sc.Daemon.MaxClients),
+		EvidenceFile:   sc.Shared.EvidenceFile,
+		Lf:             sc.Life,
+		Prefix:         sc.Address.Bits(),
+		Tun6:           sc.Address6Set,
+		Prefix6:        prefix6,
+		PacketSrv:      packetSrv,
+		StatusSocket:   sc.Daemon.StatusSocket,
+		StartedAt:      time.Now(),
+		Ctx:            ctx,
+		Stdin:          runner.NewLockedReader(stdin),
+		Stdout:         runner.NewLockedWriter(stdout),
+		Log:            dlog,
 	}
 
 	// The shared daemon-startup constructor installs the daemon-mode-only
