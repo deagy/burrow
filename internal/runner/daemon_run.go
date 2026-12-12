@@ -584,7 +584,17 @@ func (r *DaemonRunner) establishAuthSession(hw *helloConn, ring *auth.KeyRing, i
 	if r.ServerIdentity != nil {
 		signerSeed, _, _, _ = r.ServerIdentity.Snapshot()
 	}
-	sess, err := auth.ServerEstablish(r.Ctx, hw, auth.ServerConfig{
+	// The identity gate reads the declared ID out of the hello before the
+	// exchange commits to it, so a revoked identity is refused while a
+	// cleartext refusal record still reaches the peer. Everything else — every
+	// hello the gate cannot judge, and every identity it judges usable —
+	// continues on the same stream with the peeked bytes replayed first.
+	stream, refused := r.identityAuthGate(hw, ring, id, remote)
+	if refused {
+		r.untrack(id)
+		return nil, errIdentityRevoked
+	}
+	sess, err := auth.ServerEstablish(r.Ctx, stream, auth.ServerConfig{
 		KeyRing:              ring,
 		KeyRingV2:            ring.KeyRingV2(),
 		Timeout:              0, // the deadlines are the helloConn's concern

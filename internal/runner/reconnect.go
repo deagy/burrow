@@ -132,6 +132,28 @@ func isRefusalState(state string) bool {
 	return false
 }
 
+// IsTerminalRefusal reports whether err is the one refusal this build treats as
+// final for the identity rather than merely terminal for the session: the
+// server refused it with the revoked-identity reason in a record the client
+// read. The peer was told why, and unlike a suite or version refusal — where
+// the client could ask again differently — no retry, reload, or fresh session
+// changes the answer for a revoked identity. That difference is what the
+// process exit code has to carry, so a supervisor can leave the client down
+// instead of cycling it.
+//
+// The match is on the record's reason text, which the wire contract freezes
+// (PRDs/pq-wire-contract-2026-12-09.md §8) and the daemon writes from the same
+// constant in this package. It is not a substring test and not prose guesswork:
+// any other understood reason — including one from a newer daemon — keeps the
+// classification it has today.
+func IsTerminalRefusal(err error) bool {
+	var refusal *auth.PeerRefusal
+	if !errors.As(err, &refusal) {
+		return false
+	}
+	return refusal.Reason == identityRevokedRefusalText
+}
+
 // reconnectFlag is one observation of the --reconnect flag: the value and
 // whether the flag was given at all. The "given at all" half is what the
 // authenticated-role rule and the flag-vs-conf reconciliation need, because the

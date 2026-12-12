@@ -76,11 +76,24 @@ func main() {
 	os.Exit(exitCode(err))
 }
 
-// exitCode maps flag.ErrHelp (a normal --help request) to success and every
+// exitTerminalRefusal is the exit code of a client the server refused as a
+// revoked identity: the refusal record it read named that reason, so no retry
+// can change the answer. The shipped unit lists this code in
+// RestartPreventExitStatus so a supervisor cannot restart a refused client back
+// into a fail-open. It is a distinct code, not a reuse of 1, because the two
+// mean opposite things to a supervisor: 1 is "fell over, try again", this is
+// "turning up again changes nothing".
+const exitTerminalRefusal = 2
+
+// exitCode maps flag.ErrHelp (a normal --help request) to success, a refusal
+// this build treats as final for the identity to exitTerminalRefusal, and every
 // other error to a nonzero exit.
 func exitCode(err error) int {
 	if err == nil || errors.Is(err, flag.ErrHelp) {
 		return 0
+	}
+	if runner.IsTerminalRefusal(err) {
+		return exitTerminalRefusal
 	}
 	return 1
 }

@@ -21,6 +21,13 @@ type identityKeygenOptions struct {
 	out           string
 	publicKeyFile string
 	force         bool
+
+	// Retirement is a different action on the same identity surface, so it rides
+	// this command's flags instead of opening a parallel command with a second
+	// copy of the id and ring rules. When set it replaces generation: no seed is
+	// written, the ring is edited instead.
+	retire        bool
+	retireOptions retireOptions
 }
 
 const identityKeygenLong = `identity-keygen generates a client identity for the v4 handshake.
@@ -36,11 +43,26 @@ Existing files are refused unless --force is given; both targets are checked
 before anything is written, so a refused overwrite leaves no half-written
 identity and names the existing identity's fingerprint.
 
-The command is offline: it opens no network connection.
+Generation is offline: it opens no network connection. --retire is the
+exception: it reads the daemon's control socket to count sessions first.
+
+With --retire the command takes one key out of a running daemon's ring instead
+of generating anything. It answers the compromise question — a key you no longer
+trust while sessions are still using it — and it is not part of the routine
+rotation runbook, where the old key simply ages out on its own validity window.
+It reads the daemon's status socket and prints how many sessions the id holds
+BEFORE it edits the ring file, so the count of sessions about to close is on
+screen before anything can close them. Those sessions close on the next reload in
+the reconnectable class ("key rotated"): the client re-authenticates on the id's
+remaining key. Retirement never uses the terminal revocation close, because the
+identity it leaves behind is still allowed to come back. The id must keep at
+least one key, and --fingerprint is the whole 2,624-byte bundle in hex.
 
 Examples:
   burrow identity-keygen --id alice --out alice.key --public-key-file alice.pub
   burrow identity-keygen --id alice --out alice.key --public-key-file alice.pub --force
+  burrow identity-keygen --retire --id alice --fingerprint <bundle-hex> \
+      --clients-file /etc/burrow/clients.json --status-socket /run/burrow/burrow.sock
 `
 
 // newIdentityKeygenCommand builds the identity-keygen subcommand.
@@ -49,12 +71,9 @@ func newIdentityKeygenCommand(stderr io.Writer) *cobra.Command {
 
 	cmd := &cobra.Command{
 		Use:   "identity-keygen",
-		Short: "Generate a client identity for the v4 handshake",
+		Short: "Generate a client identity for the v4 handshake, or retire one of its keys",
 		Long:  identityKeygenLong,
 		Args:  cobra.NoArgs,
-		RunE: func(cmd *cobra.Command, args []string) error {
-			return runIdentityKeygen(opts, stderr)
-		},
 	}
 
 	fl := cmd.Flags()
@@ -62,15 +81,42 @@ func newIdentityKeygenCommand(stderr io.Writer) *cobra.Command {
 	fl.StringVar(&opts.out, "out", "", "path of the 32-byte identity master seed to write (required; mode 0600)")
 	fl.StringVar(&opts.publicKeyFile, "public-key-file", "", "path of the identity bundle hex to write (required; mode 0644)")
 	fl.BoolVar(&opts.force, "force", false, "overwrite existing identity files")
+	fl.BoolVar(&opts.retire, "retire", false, "retire one key of an id from a running daemon's ring instead of generating an identity")
+	fl.StringVar(&opts.retireOptions.fingerprint, "fingerprint", "", "with --retire: the retired key's identity bundle in hex (required)")
+	fl.StringVar(&opts.retireOptions.clientsFile, "clients-file", "", "with --retire: ring document to edit (required)")
+	fl.StringVar(&opts.retireOptions.statusSocket, "status-socket", "", "with --retire: the daemon's control socket, read to count live sessions first (required)")
 
 	_ = cmd.MarkFlagRequired("id")
+	// Generation needs a seed path and a public path; retirement writes neither,
+	// so the two become required only when --retire is absent. PreRunE runs
+	// before cobra checks the required flags, which is what lets the same command
+	// carry both actions without asking a retiring operator for a seed file.
 	_ = cmd.MarkFlagRequired("out")
 	_ = cmd.MarkFlagRequired("public-key-file")
+	cmd.PreRunE = func(cmd *cobra.Command, args []string) error {
+		if !opts.retire {
+			return nil
+		}
+		for _, name := range []string{"out", "public-key-file"} {
+			if flag := cmd.Flags().Lookup(name); flag != nil {
+				flag.Annotations[cobra.BashCompOneRequiredFlag] = []string{"false"}
+			}
+		}
+		return nil
+	}
+	cmd.RunE = func(cmd *cobra.Command, args []string) error {
+		if opts.retire {
+			opts.retireOptions.id = opts.id
+			return runRetire(cmd.Context(), &opts.retireOptions, cmd.OutOrStdout())
+		}
+		return runIdentityKeygen(opts, stderr)
+	}
 
 	return cmd
 }
 
-// runIdentityKeygen validates the flags and writes the identity files.
+// runIdentityKeygen validates the generation flags and writes the identity
+// files. The --retire path never reaches it; see runRetire.
 //
 // The flags are validated before any file is touched, so a mistyped invocation
 // never leaves a half-written identity behind.

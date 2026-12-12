@@ -27,9 +27,33 @@ func TestAI3AuthGateRefusesInactiveIdentity(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
 		rewire func(*ai3Daemon, *testing.T)
+		await  func(*testing.T, *ai3Daemon)
 	}{
-		{"revoked", (*ai3Daemon).ai3RevokeRing},
-		{"expired", (*ai3Daemon).ai3ExpireRing},
+		{
+			"revoked",
+			(*ai3Daemon).ai3RevokeRing,
+			// A revoked identity is refused before its session exists, so the
+			// answer is a refusal line and a record, not a close line for a
+			// session that never started.
+			func(t *testing.T, d *ai3Daemon) {
+				waitFor(t, 5*time.Second, "refused connection counted", func() bool {
+					return d.r.BuildStatusSnapshot(StatusMeta{}).Refusals >= 1
+				})
+			},
+		},
+		{
+			"expired",
+			(*ai3Daemon).ai3ExpireRing,
+			// An expired-but-listed identity authenticates and takes the
+			// reconnectable rotation close at the authentication seam.
+			func(t *testing.T, d *ai3Daemon) {
+				waitForLog(t, 10*time.Second, "rotation-class close line", d.log,
+					func(s string) bool {
+						return strings.Contains(s, "state=evicted") &&
+							strings.Contains(s, "reason="+evictCloseReasonRotated)
+					})
+			},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			d := ai3Start(t, "next-rekey", time.Hour)
@@ -45,11 +69,7 @@ func TestAI3AuthGateRefusesInactiveIdentity(t *testing.T) {
 			if _, err := ai3Dial(t, d, d.alice, d.genA.pin); err == nil {
 				t.Fatal("authentication accepted an identity with no usable key")
 			}
-			waitForLog(t, 10*time.Second, "authentication refusal close line", d.log,
-				func(s string) bool {
-					return strings.Contains(s, "state=evicted") &&
-						strings.Contains(s, "reason="+evictCloseReason)
-				})
+			tc.await(t, d)
 		})
 	}
 }
@@ -104,7 +124,7 @@ func TestAI3RevokedAtRekeyNextRekeyPolicy(t *testing.T) {
 					strings.Contains(line, "rekey refused: key revoked") {
 					stateOK = true
 				}
-				if strings.Contains(line, "reason="+evictCloseReason) {
+				if strings.Contains(line, "reason="+evictCloseReasonRevoked) {
 					reasonOK = true
 				}
 			}
@@ -128,7 +148,7 @@ func TestAI3EnforceAfterTiming(t *testing.T) {
 		waitForLog(t, 10*time.Second, "immediate eviction close line", d.log,
 			func(s string) bool {
 				return strings.Contains(s, "state=evicted") &&
-					strings.Contains(s, "reason="+evictCloseReason)
+					strings.Contains(s, "reason="+evictCloseReasonRevoked)
 			})
 		if n := ai3Count(d, "enforcement=next-rekey"); n != 0 {
 			t.Fatalf("load policy emitted an enforcement line: %s", d.log.String())

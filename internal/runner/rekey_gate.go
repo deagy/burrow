@@ -22,11 +22,12 @@ package runner
 //     exactly one line naming it. The session's next rekey INIT is then
 //     refused and the session dies carrying the eviction close reason.
 //
-// Membership and enforcement stay SEPARATE mechanisms: evict.go judges
+// Membership and validity stay SEPARATE mechanisms: evict.go judges
 // presence (a revoked-but-listed key retains its session), this file judges
 // validity of what the session authenticated as. The close reason reuses the
-// evict.go vocabulary (key removed from the ACTIVE set) rather than inventing
-// a second one.
+// evict.go vocabulary rather than inventing a second one, and it is
+// CLASS-specific: a revoked identity takes the terminal class, every other
+// lifecycle refusal takes the reconnectable one.
 //
 // The refusal error is NAMED ("rekey refused: key revoked", "... key
 // expired", "... key not yet valid") so the daemon log names the reason the
@@ -37,12 +38,81 @@ package runner
 import (
 	"errors"
 	"fmt"
+	"io"
 	"sort"
 	"sync"
 	"time"
 
 	"github.com/deagy/burrow/pkg/auth"
 )
+
+// helloVersionByte is the flight-1 version byte a current client declares
+// (PRDs/pq-wire-contract-2026-12-09.md §3). It is spelled here rather than
+// imported because the auth package keeps its version bytes to itself, and a
+// hello declaring anything else is the version refusal's business, never this
+// gate's.
+const helloVersionByte = 0x04
+
+// clientIDLenMin and clientIDLenMax mirror the codec's own bound on the ID
+// length byte. A hello outside it is handed to the exchange untouched so the
+// auth package answers it with the structural refusal it already words.
+const (
+	clientIDLenMin = 1
+	clientIDLenMax = 64
+)
+
+// identityAuthGate is the pre-authentication identity gate: it reads the
+// flight-1 prefix the peer has already committed to the stream (version, suite
+// flags, ID length, ID) and turns away a REVOKED identity before the exchange
+// spends a single key operation on it.
+//
+// Refusing here, rather than after the session exists, is what makes the
+// refusal LEGIBLE to the peer. A v4 client reads a refusal record in exactly
+// one slot — where flight 2 would begin (PRDs/pq-wire-contract-2026-12-09.md
+// §8) — so a daemon that waits until the tunnel is established can only ever
+// kill the transport and leave the peer to guess. Here the record goes first
+// and the raw close follows, the ordering law §8 states; the client then
+// classifies an understood record as terminal and spends no reconnect budget
+// on it.
+//
+// Only the revoked class is refused at this seam. Keys outside their validity
+// window are routine lifecycle — the client is expected to come back on a
+// usable key — so they proceed to the ordinary exchange and take the
+// reconnectable close at the authentication seam below.
+//
+// It returns the stream to hand the exchange (every peeked byte replayed
+// first, so a hello the gate read is a hello the codec cannot tell was
+// touched) and whether the peer was refused.
+func (r *DaemonRunner) identityAuthGate(hw *helloConn, ring *auth.KeyRing, id, remote string) (io.ReadWriter, bool) {
+	stream := &peekedStream{rw: hw}
+	if ring == nil {
+		return stream, false
+	}
+	head := make([]byte, 3)
+	n, err := io.ReadFull(hw, head)
+	stream.prefix = append(stream.prefix, head[:n]...)
+	if err != nil || head[0] != helloVersionByte {
+		return stream, false
+	}
+	idLen := int(head[2])
+	if idLen < clientIDLenMin || idLen > clientIDLenMax {
+		return stream, false
+	}
+	peerID := make([]byte, idLen)
+	n, err = io.ReadFull(hw, peerID)
+	stream.prefix = append(stream.prefix, peerID[:n]...)
+	if err != nil {
+		return stream, false
+	}
+	if err := ring.CheckIdentity(string(peerID), time.Now()); !errors.Is(err, auth.ErrKeyRevoked) {
+		return stream, false
+	}
+	// Record first, close second: the bytes are the last thing the peer reads
+	// before the transport death it must not mistake for a network fault.
+	_ = writeRefusalRecord(hw, identityRevokedRefusalText)
+	r.noteVersionedRefusal(remote, fmt.Sprintf("id=%q identity=revoked", string(peerID)))
+	return stream, true
+}
 
 // rekeyGate is one session's authorization bookkeeping. It is registered in
 // handlerAuth next to the eviction hook and retired with it.
@@ -159,11 +229,12 @@ func (g *rekeyGate) authorize() error {
 	// transport kill below is the session's sole wake-up, which keeps the
 	// refusal's close shape the raw one the revoked class requires, and the
 	// close line still names the reason because the handler reads the hook
-	// after the close line. Vocabulary is evict.go's: an identity the live
-	// ring refuses is "key removed from ring" (from the ACTIVE set).
+	// after the close line. Vocabulary is evict.go's, and it is class-specific:
+	// a revoked identity is the terminal class, every other lifecycle refusal
+	// is the reconnectable one the client returns from on a fresh key.
 	g.r.evictMu.Lock()
 	if e := g.r.evictables[g.id]; e != nil {
-		e.setReason(evictCloseReason)
+		e.setReason(identityCloseReason(err))
 	}
 	g.r.evictMu.Unlock()
 	return fmt.Errorf("rekey refused: key %s", lifecycleReasonWord(err))
@@ -250,27 +321,39 @@ func (g *rekeyGate) status(now time.Time) string {
 	return d.Round(time.Millisecond).String()
 }
 
+// errIdentityRevoked is the error a connection retired at the pre-auth gate
+// carries. The refusal itself is already logged by the gate with its own
+// accounting; this value exists so the handler's retire path has something
+// named to return rather than a bare io.EOF the log cannot distinguish from a
+// peer that hung up.
+var errIdentityRevoked = errors.New("burrow: identity revoked")
+
 // checkIdentityAtAuth is the authentication-time enforcement pass: an
-// identity the session's ring generation refuses outright (every key revoked
-// or expired) is turned away even though the handshake verified the signature
-// on one of its keys. Membership eviction judged presence only; validity is
-// judged here and at every rekey, never by the eviction diff. The refusal
-// routes through the eviction primitive so the close line names the reason.
+// identity the session's ring generation refuses outright (every key revoked,
+// or none of them inside its validity window) is turned away even though the
+// handshake verified the signature on one of its keys. Membership eviction
+// judged presence only; validity is judged here and at every rekey, never by
+// the eviction diff. The refusal routes through the eviction primitive so the
+// close line names the reason, and the reason is class-specific: a revoked
+// identity takes the terminal raw-close class, an out-of-window identity takes
+// the reconnectable rotated class so the client comes back on a usable key.
 // Returns the recorded reason ("" when the identity is active).
 func (r *DaemonRunner) checkIdentityAtAuth(id, client string, ring *auth.KeyRing) string {
 	if ring == nil {
 		return ""
 	}
-	if err := ring.CheckIdentity(client, time.Now()); err == nil {
+	err := ring.CheckIdentity(client, time.Now())
+	if err == nil {
 		return ""
 	}
+	reason := identityCloseReason(err)
 	r.evictMu.Lock()
 	e := r.evictables[id]
 	r.evictMu.Unlock()
 	if e != nil {
-		r.evictSession(id, e, evictCloseReason)
+		r.evictSession(id, e, reason)
 	}
-	return evictCloseReason
+	return reason
 }
 
 // enforceIdentityTruth is the reload-time enforcement pass. The caller holds
@@ -307,8 +390,9 @@ func (r *DaemonRunner) enforceIdentityTruth(newRing *auth.KeyRing, now time.Time
 				continue
 			}
 		}
-		e.setReason(evictCloseReason)
-		victims = append(victims, pendingEviction{id: id, hook: e, reason: evictCloseReason})
+		reason := identityCloseReason(err)
+		e.setReason(reason)
+		victims = append(victims, pendingEviction{id: id, hook: e, reason: reason})
 	}
 	sort.Slice(victims, func(i, j int) bool { return victims[i].id < victims[j].id })
 	return victims, lines

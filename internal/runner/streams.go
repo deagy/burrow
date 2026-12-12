@@ -313,6 +313,27 @@ func (s *stdinHubSub) Read(p []byte) (int, error) {
 	}
 }
 
+// peekedStream replays bytes already consumed from a stream ahead of the rest
+// of it and forwards every write untouched. It exists so the daemon can read
+// the identity a hello declares BEFORE the auth package parses that hello: the
+// bytes must reach the parser exactly as the peer sent them, so the only
+// honest read-ahead is one that hands all of it back.
+type peekedStream struct {
+	prefix []byte
+	rw     io.ReadWriter
+}
+
+func (p *peekedStream) Read(b []byte) (int, error) {
+	if len(p.prefix) > 0 {
+		n := copy(b, p.prefix)
+		p.prefix = p.prefix[n:]
+		return n, nil
+	}
+	return p.rw.Read(b)
+}
+
+func (p *peekedStream) Write(b []byte) (int, error) { return p.rw.Write(b) }
+
 // helloConn applies the hello deadline in the auth exchange. The client's
 // hello — version/idLen/clientID/mode — is bounded by helloWindow; after the
 // server's first write (the KEM offer, which is the moment the hello is done)

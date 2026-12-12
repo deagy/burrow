@@ -308,8 +308,11 @@ func TestPairingV4ClientMeetsRefusalRecordIsTerminalAndFree(t *testing.T) {
 // — not only the real daemon — can end a --reconnect client by answering the
 // hello with a well-formed refusal record. This fixture is exactly that
 // stranger: it never runs the v4 exchange. It answers with a record whose
-// reason this build cannot name, with and without trailing bytes after the
-// record, and the operator-visible outcome is pinned identical both ways: the
+// reason this build cannot name — deliberately NOT "identity revoked", which
+// this build now names as the terminal class for an identity (its own exit
+// code, asserted in ai5_test.go) and which would therefore test the wrong
+// path — with and without trailing bytes after the record, and the
+// operator-visible outcome is pinned identical both ways: the
 // run ends at once (exit non-zero), names the understood end as refused,
 // charges nothing, and never reconnects. Under a restarting service unit
 // (RestartSec) this injection flaps the tunnel forever rather than tripping a
@@ -317,7 +320,7 @@ func TestPairingV4ClientMeetsRefusalRecordIsTerminalAndFree(t *testing.T) {
 // session was never established, so nothing confidential or unauthenticated
 // was ever trusted.
 func TestPairingInjectedRefusalRecordEndsTheAttempt(t *testing.T) {
-	const reason = "identity revoked"
+	const reason = "identity retired"
 	for _, framing := range []struct {
 		name    string
 		trailer []byte

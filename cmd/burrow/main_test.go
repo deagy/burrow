@@ -6127,12 +6127,16 @@ func TestContribUnitMatchesUsageRecipe(t *testing.T) {
 	// documents are present, the ExecStart runs `up` (the foreground
 	// command the section describes) with ExecStopPost covering the kill case,
 	// and the restart policy matches the documented exit contract — on-failure,
-	// never always — so a clean session end (exit 0) is not restarted.
-	// Mutation: restore "Restart=always" and this reddens.
+	// never always — so a clean session end (exit 0) is not restarted, and the
+	// one exit the contract says must never be restarted (the revocation
+	// refusal) is listed as prevented.
+	// Mutation: restore "Restart=always", drop the prevented line, or change the
+	// prevented code, and this reddens.
 	for _, want := range []string{"[Unit]", "[Service]", "[Install]",
 		"ExecStart=/usr/local/bin/burrow up ", "ExecStopPost=/usr/local/bin/burrow down ",
 		"ExecReload=/bin/kill -USR1 $MAINPID",
 		"Restart=on-failure",
+		"RestartPreventExitStatus=2",
 		"Type=exec", "%i.conf",
 		"NoNewPrivileges=yes",
 		"CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW",

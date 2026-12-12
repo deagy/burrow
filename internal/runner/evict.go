@@ -13,6 +13,8 @@ package runner
 
 import (
 	"bytes"
+	"errors"
+	"io"
 	"net/netip"
 	"sort"
 	"strings"
@@ -45,12 +47,66 @@ func flatErr(err error) string {
 // retained id's public_key was replaced (the stolen-device response). The
 // close-line shape is identical to the removal line's, only the reason value
 // differs, so operators and tests can tell the two gestures apart.
+//
+// evictCloseReasonRevoked is the terminal class: the id's key set is flagged
+// revoked, so no reconnect under any key of that identity can succeed. It is
+// deliberately NOT the same reason value as the rotated class — the two read
+// alike on the close line and mean opposite things to the client, one "do not
+// come back", the other "come back on the new key".
 const (
 	evictCloseState            = "evicted"
 	evictCloseReason           = "key removed from ring"
 	evictCloseReasonRotated    = "key rotated"
 	evictCloseReasonAssignment = "assignment changed"
+	evictCloseReasonRevoked    = "key revoked"
 )
+
+// identityRevokedRefusalText is the reason a revoked identity is turned away
+// with: the record payload is the frozen shape of PRDs/pq-wire-contract-2026-12-09.md
+// §8 (marker byte, length, at most 32 bytes of printable ASCII), so this text
+// is a wire fact and not prose. It is deliberately short and
+// human-printable because a pre-v4 peer reads it as bare cleartext.
+const identityRevokedRefusalText = "identity revoked"
+
+// writeRefusalRecord writes the §8 refusal record for reason ahead of the
+// caller's raw close, in one write, and reports whether the peer can be
+// expected to have received it. The bytes are re-implemented here rather than
+// borrowed: the auth package's own writer is unexported, and the close path
+// must not grow a reason-framing dependency it cannot see. A reason that
+// cannot be framed, or a stream that will not take the bytes, is not an error
+// the refusing side can act on — the refusal already happened — so the outcome
+// is reported, never propagated, exactly as the auth package's writer does.
+func writeRefusalRecord(w io.Writer, reason string) bool {
+	if len(reason) == 0 || len(reason) > 32 {
+		return false
+	}
+	for i := 0; i < len(reason); i++ {
+		if reason[i] < 0x20 || reason[i] > 0x7e {
+			return false
+		}
+	}
+	rec := make([]byte, 0, 2+len(reason))
+	rec = append(rec, 0x00, byte(len(reason)))
+	rec = append(rec, reason...)
+	_, err := w.Write(rec)
+	return err == nil
+}
+
+// identityCloseReason maps an identity-lifecycle refusal from the key ring to
+// the close class the session dies with. A revoked identity — every key of the
+// id flagged revoked — is the terminal class: the daemon refuses it again on
+// the next attempt, so the close must say so (raw transport death, and the §8
+// reason record wherever a cleartext slot is still open). Every other refusal
+// is routine lifecycle — the key passed not_after, or has not reached
+// not_before while another attempt may succeed — and keeps the reconnectable
+// rotated class, so the client comes back on a key the ring still considers
+// usable rather than dying.
+func identityCloseReason(err error) string {
+	if errors.Is(err, auth.ErrKeyRevoked) {
+		return evictCloseReasonRevoked
+	}
+	return evictCloseReasonRotated
+}
 
 // evictableSession is one registered session's eviction hook: the client it
 // authenticated as, the FULL identity-bundle bytes the auth exchange verified
@@ -384,8 +440,9 @@ func (r *DaemonRunner) evictRemovedClients(newRing *auth.KeyRing) {
 // deadline fires — is killed directly with tunnel.Conn.CloseTransport (the same
 // primitive the drain uses), which wakes the parked handshake immediately. The
 // handshake failure path then writes the evicted rejection line. A raw
-// net.Conn — still authenticating — is closed directly; an already-untracked id
-// is a no-op.
+// net.Conn — still authenticating — is closed directly, and for the revoked
+// class only, it is given the §8 reason record in the same breath, which is the
+// last cleartext the peer will read. An already-untracked id is a no-op.
 //
 // The signal for that choice is the runner's explicit handshake-completion
 // marker, read under the same lock as the tracked transport: the
@@ -414,11 +471,25 @@ func (r *DaemonRunner) forceCloseSession(id string) {
 		e.mu.Unlock()
 	}
 	r.evictMu.Unlock()
-	// An assignment-change eviction is the one reason the client can recover
-	// from by reconnecting at the new address, so it closes raw — no
-	// authenticated EOF frame — and never a success exit. Every other reason
-	// keeps the authenticated EOF (exit-0 contract unchanged).
-	raw := reason == evictCloseReasonAssignment
+	// Two reasons close raw — no authenticated EOF frame — because for both of
+	// them a clean EOF would be a lie the client acts on wrongly. An
+	// assignment-change eviction is recoverable by reconnecting at the new
+	// address, so the client must not exit 0. A revoked identity is the mirror
+	// case: it must not exit 0 EITHER, because exit 0 on a cut session reads as
+	// "the operator was finished with me", the supervisor does not restart it,
+	// and traffic resumes un tunnelled. Every other reason keeps the
+	// authenticated EOF (exit-0 contract unchanged), including the rotated and
+	// expired classes, which are routine lifecycle the client returns from.
+	//
+	// The revoked class additionally writes the refusal record of
+	// PRDs/pq-wire-contract-2026-12-09.md §8 when the tracked transport is
+	// still a cleartext net.Conn — the peer then reads its reason instead of
+	// guessing from a truncation. Once the tunnel handshake is complete there
+	// is no cleartext slot left to write to (the frame grammar is the only
+	// thing on the socket), so an established session's revoked close is the
+	// transport death alone, and the reason reaches the client at its next
+	// authentication, where the refusing daemon writes the record.
+	raw := reason == evictCloseReasonAssignment || reason == evictCloseReasonRevoked
 	// The raw close comes FIRST, then the claim release: the truncation the
 	// client must observe is produced by the transport death, and every
 	// wake-up path (this close, and the inline hook cancel that reaches the
@@ -438,6 +509,16 @@ func (r *DaemonRunner) forceCloseSession(id string) {
 		}
 		_ = tc.Close()
 		return
+	}
+	if reason == evictCloseReasonRevoked {
+		// Record first, close second: the record is the last thing the peer
+		// reads before the raw death (§8 ordering law). The seam is typed as a
+		// closer, so the write happens only when the tracked transport really
+		// is a stream — which is exactly the still-authenticating case the
+		// record is for.
+		if w, ok := c.(io.Writer); ok {
+			_ = writeRefusalRecord(w, identityRevokedRefusalText)
+		}
 	}
 	if raw {
 		_ = c.Close()
