@@ -304,6 +304,13 @@ jobs:
         #     code inside the wire packages that measures, never speaks, so
         #     wire bytes are unchanged and no golden moves
         #     (pkg/auth/handshake_bench_test.go, pkg/tunnel/rekey_bench_test.go).
+        #   - the identity lifecycle evidence record grew two optional fields on
+        #     the seed layer's record type. That record is an on-disk artifact of
+        #     the evidence pipeline, not a wire format: both fields are omitted
+        #     when absent, carry no seed material, and no handshake byte is read
+        #     from them, so the wire shape is untouched. The package's own
+        #     assertions moved by addition only, with no pinned string deleted
+        #     (pkg/seedlayer/seedlayer.go, seedlayer_test.go).
         # Zero golden deletions across the range, checked as its own step. A
         # landing that touches ANY wire file outside this list turns this step
         # red until the reason is recorded in the phase spec and the list
@@ -362,7 +369,8 @@ jobs:
             pkg/tunnel/testdata/goldens/rekey-02-seed-e3.hex \
             pkg/tunnel/testdata/goldens/rekey-02-seed-emax.hex \
             pkg/tunnel/testdata/goldens/rekey-02-proofi-e1.hex \
-            pkg/tunnel/testdata/goldens/rekey-02-proofr-e1.hex"
+            pkg/tunnel/testdata/goldens/rekey-02-proofr-e1.hex \
+            pkg/seedlayer/seedlayer.go pkg/seedlayer/seedlayer_test.go"
 
 
 
