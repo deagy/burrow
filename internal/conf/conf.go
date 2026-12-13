@@ -66,6 +66,44 @@ type Tunnel struct {
 	// value 0 is both the default and a meaningful explicit "off".
 	Reconnect    int
 	ReconnectSet bool
+	// QKD is the [Tunnel] QKD session-key surface (the owner's ruling of
+	// 2026-12-09): where the session key comes from, the credential each
+	// source names, the failure answer, and the two bounded interaction
+	// knobs. The conf parsers fill it; the flag path (--qkd-file on dial,
+	// --qkd-api/--qkd-channel on serve) writes the same fields so one shape
+	// carries both paths.
+	QKD QKD
+}
+
+// QKD holds the [Tunnel] QKD session-key surface, per the owner's ruling of
+// 2026-12-09. Source selects where the session key comes from: off (the
+// default — a session derives without a QKD key), file (the connecting side
+// reads its key material from a credential file), api (the listening side
+// fetches a keyed ID from a KME endpoint), channel (the listening side reads
+// the key from a channel). The credential keys are role-gated: file is a
+// connecting-side source, api and channel listening-side sources, so each
+// parser refuses the other's credentials rather than accept a knob it would
+// ignore. FailMode names the failure answer: fail-closed (the default — the
+// session refuses) or degrade (explicit, the only opt-out). PollInterval and
+// FetchDeadline bound the QKD interaction around the seed-layer defaults. The
+// *Set fields record what was explicitly given, so a later consumer can tell
+// an explicit degrade from the default posture and a conf value from a flag.
+type QKD struct {
+	Source        string
+	File          string
+	API           string
+	Channel       string
+	FailMode      string
+	PollInterval  time.Duration
+	FetchDeadline time.Duration
+
+	SourceSet   bool
+	FileSet     bool
+	APISet      bool
+	ChannelSet  bool
+	FailModeSet bool
+	PollSet     bool
+	DeadlineSet bool
 }
 
 // Auth holds the authenticated-session identity flags.
@@ -208,6 +246,36 @@ var identityFingerprintRE = regexp.MustCompile(`^[0-9a-f]{96}$`)
 // ReconnectBudgetMax is the largest --reconnect / [Tunnel] Reconnect value.
 // Anything larger is a typo, not a policy.
 const ReconnectBudgetMax = 1000
+
+// QKD knob defaults and bounds, per the owner's ruling of 2026-12-09: the poll
+// interval and the fetch deadline start at the seed-layer session-QKD defaults
+// (pkg/seedlayer/sessionqkd.go ships the same literals) and the conf bounds
+// them around those defaults — zero, negative, and absurd values are refused by
+// name, exact defaults pass. A negative value never reaches the bound check:
+// getDuration refuses it first with the shared non-negative text.
+const (
+	DefaultQKDPollInterval  = 250 * time.Millisecond
+	DefaultQKDFetchDeadline = 2 * time.Second
+	QKDPollIntervalMin      = time.Millisecond
+	QKDPollIntervalMax      = 30 * time.Second
+	QKDFetchDeadlineMin     = time.Millisecond
+	QKDFetchDeadlineMax     = 30 * time.Second
+)
+
+// QKDSource* and QKDFailMode* name the ruled [Tunnel] vocabulary (the owner's
+// ruling of 2026-12-09): QKDSource selects where the session key comes from —
+// off is the default (QKD mode is opt-in), file/api/channel are the three
+// sources; QKDFailMode names the failure answer — fail-closed is the default,
+// degrade is the explicit opt-out. Values outside the sets are refused by name
+// at the line that carried them.
+const (
+	QKDSourceOff     = "off"
+	QKDSourceFile    = "file"
+	QKDSourceAPI     = "api"
+	QKDSourceChannel = "channel"
+	QKDFailClosed    = "fail-closed"
+	QKDFailDegrade   = "degrade"
+)
 
 // Default packets MTU is the --mtu applied in packet mode when the flag is unset.
 const DefaultPacketMTU = 1420
@@ -489,6 +557,11 @@ func checkKeys(path string, section *IniSection, known map[string]bool, sectionN
 var retiredKeys = map[string]string{
 	"daemon/handshake": "retired: the handshake flag and this key were removed when the authenticated v2 handshake became the only one; delete the key",
 	"daemon/legacyv2":  "retired: the LegacyV2 handshake window was removed when the post-quantum v4 handshake became the only one; delete the key",
+	// QKDKeyMaxBytes came from older QKD docs and never bound here: the ETSI
+	// adapter hard-caps a key at 32 bytes, so a 64 KiB cap is unreachable
+	// fiction. The owner's ruling of 2026-12-09 dropped it permanently; it
+	// stays fatal by name rather than join the live key set.
+	"tunnel/qkdkeymaxbytes": "retired: QKDKeyMaxBytes was fiction from older QKD docs — this adapter hard-caps a key at 32 bytes, so no cap knob can ever bind; delete the key",
 }
 
 func retiredKeyNote(sectionName, key string) string {
@@ -841,11 +914,22 @@ var (
 	// that are identical on a client (dial) and a server (serve) conf. It holds
 	// WriteTimeout — the per-frame write deadline that --write-timeout
 	// already sets on the flag path, now reachable from conf — and Reconnect,
-	// the client-side reconnect budget --reconnect feeds.
+	// the client-side reconnect budget --reconnect feeds. The QKD keys are the
+	// session-key surface (the owner's ruling of 2026-12-09): source selection,
+	// the per-source credential keys, the failure answer, and the two bounded
+	// interaction knobs. QKDKeyMaxBytes is NOT in this set — it is retired
+	// (see retiredKeys) and stays fatal by name.
 	tunnelKeys = map[string]bool{
-		"writetimeout": true,
-		"reconnect":    true,
-		"experimental": true,
+		"writetimeout":     true,
+		"reconnect":        true,
+		"experimental":     true,
+		"qkdsource":        true,
+		"qkdfile":          true,
+		"qkdapi":           true,
+		"qkdchannel":       true,
+		"qkdfailmode":      true,
+		"qkdpollinterval":  true,
+		"qkdfetchdeadline": true,
 	}
 )
 
@@ -861,9 +945,21 @@ var (
 // same bound and the same default (0 = off) --reconnect carries. It is a client
 // key: ServerConfFromSections refuses it on a [Daemon] conf rather than accept
 // a knob the listening side would ignore.
+//
+// The QKD session-key surface (the owner's ruling of 2026-12-09) is parsed by
+// applyQKDSection: source selection, the per-source credential keys, the
+// failure answer, and the two bounded interaction knobs, with coherence and
+// boundary refusals. Role gating for the source values lives in the parsers'
+// tails, like Reconnect.
 func applyTunnelSection(path string, cs *confSections, shared *Tunnel) error {
 	tun, ok := cs.get("Tunnel")
 	if !ok {
+		// The QKD defaults apply whether or not [Tunnel] is present: the mode
+		// stays off, the failure answer stays fail-closed, and the bounded knobs
+		// stay at the session-path defaults. The other [Tunnel] keys keep their
+		// flag defaults (WriteTimeout 0, Reconnect 0, Experimental false), which
+		// are the struct's zero values, so nothing else needs setting here.
+		applyQKDDefaults(&shared.QKD)
 		return nil
 	}
 	if err := checkKeys(path, tun, tunnelKeys, "Tunnel"); err != nil {
@@ -898,7 +994,197 @@ func applyTunnelSection(path string, cs *confSections, shared *Tunnel) error {
 		shared.Reconnect = rec
 		shared.ReconnectSet = true
 	}
+	// QKD session-key surface (the owner's ruling of 2026-12-09): source
+	// selection, the per-source credential keys, the failure answer, and the
+	// two bounded interaction knobs. Coherence refuses a credential key whose
+	// source does not match it, and any QKD key written with the mode off or
+	// absent. Role gating — file is a connecting-side source, api and channel
+	// listening-side sources — lives in the two parsers' tails, like Reconnect.
+	if err := applyQKDSection(path, tunSec, &shared.QKD); err != nil {
+		return err
+	}
 	return nil
+}
+
+// applyQKDSection parses the [Tunnel] QKD session-key surface into qkd, per
+// the owner's ruling of 2026-12-09. Source is parsed from the ruled set
+// (off/file/api/channel), off by default; the credential keys are optional
+// strings, refused by name when empty; FailMode is parsed from
+// {fail-closed, degrade}, fail-closed by default; the two knobs are durations
+// bounded around the seed-layer defaults, with boundary refusals naming the
+// key, the bounds, and the value. Coherence refuses a credential key whose
+// source does not match it, and any QKD key written with the mode off or
+// absent — a knob with no effect is refused rather than accepted inert. The
+// role gating (file connecting-side, api/channel listening-side) lives in the
+// two parsers' tails, like Reconnect.
+func applyQKDSection(path string, tunSec sectionReader, qkd *QKD) error {
+	// Source: off is the default when absent; every present value must be from
+	// the ruled set, refused by name at the line that carried it.
+	src, srcLine, hasSrc := tunSec.optional("QKDSource")
+	if hasSrc {
+		switch src {
+		case QKDSourceOff, QKDSourceFile, QKDSourceAPI, QKDSourceChannel:
+			qkd.Source = src
+			qkd.SourceSet = true
+		default:
+			return fmt.Errorf("conf: %s:%d: QKDSource must be off, file, api, or channel, got %q", path, srcLine, src)
+		}
+	} else {
+		qkd.Source = QKDSourceOff
+	}
+
+	// Credential keys: one per source, each naming where the key material
+	// comes from. A present-but-empty value refuses by name — a key that names
+	// nothing is a typo, not an absence.
+	fileVal, fileLine, hasFile := tunSec.optional("QKDFile")
+	apiVal, apiLine, hasAPI := tunSec.optional("QKDAPI")
+	chanVal, chanLine, hasChan := tunSec.optional("QKDChannel")
+	if hasFile {
+		if fileVal == "" {
+			return fmt.Errorf("conf: %s:%d: QKDFile must name the key-material path", path, fileLine)
+		}
+		qkd.File = fileVal
+		qkd.FileSet = true
+	}
+	if hasAPI {
+		if apiVal == "" {
+			return fmt.Errorf("conf: %s:%d: QKDAPI must name the KME endpoint", path, apiLine)
+		}
+		qkd.API = apiVal
+		qkd.APISet = true
+	}
+	if hasChan {
+		if chanVal == "" {
+			return fmt.Errorf("conf: %s:%d: QKDChannel must name the key channel", path, chanLine)
+		}
+		qkd.Channel = chanVal
+		qkd.ChannelSet = true
+	}
+
+	// FailMode: fail-closed is the default; degrade is the explicit opt-out. A
+	// value outside the two is refused by name at the line that carried it.
+	fm, fmLine, hasFM := tunSec.optional("QKDFailMode")
+	if hasFM {
+		if fm != QKDFailClosed && fm != QKDFailDegrade {
+			return fmt.Errorf("conf: %s:%d: QKDFailMode must be fail-closed or degrade, got %q", path, fmLine, fm)
+		}
+		qkd.FailMode = fm
+		qkd.FailModeSet = true
+	} else {
+		qkd.FailMode = QKDFailClosed
+	}
+
+	// The two bounded knobs: durations around the seed-layer defaults. A
+	// negative value refuses with the shared non-negative text first; zero,
+	// sub-minimum, and absurd values refuse here by name with the bounds.
+	poll, pollLine, hasPoll, err := getDuration(tunSec.sec, "QKDPollInterval")
+	if err != nil {
+		return fmt.Errorf("conf: %s:%d: QKDPollInterval %s", path, pollLine, err)
+	}
+	deadline, deadlineLine, hasDeadline, err := getDuration(tunSec.sec, "QKDFetchDeadline")
+	if err != nil {
+		return fmt.Errorf("conf: %s:%d: QKDFetchDeadline %s", path, deadlineLine, err)
+	}
+	if hasPoll {
+		if poll < QKDPollIntervalMin || poll > QKDPollIntervalMax {
+			return fmt.Errorf("conf: %s:%d: QKDPollInterval must be %s..%s, got %s", path, pollLine, QKDPollIntervalMin, QKDPollIntervalMax, poll)
+		}
+		qkd.PollInterval = poll
+		qkd.PollSet = true
+	} else {
+		qkd.PollInterval = DefaultQKDPollInterval
+	}
+	if hasDeadline {
+		if deadline < QKDFetchDeadlineMin || deadline > QKDFetchDeadlineMax {
+			return fmt.Errorf("conf: %s:%d: QKDFetchDeadline must be %s..%s, got %s", path, deadlineLine, QKDFetchDeadlineMin, QKDFetchDeadlineMax, deadline)
+		}
+		qkd.FetchDeadline = deadline
+		qkd.DeadlineSet = true
+	} else {
+		qkd.FetchDeadline = DefaultQKDFetchDeadline
+	}
+
+	// Coherence, fail-closed intake: with the mode off or absent, every other
+	// QKD key has no effect and is refused rather than accepted inert; the
+	// refusal names the first offending key and points at the fix.
+	if qkd.Source == QKDSourceOff {
+		inert := ""
+		switch {
+		case hasFile:
+			inert = "QKDFile"
+		case hasAPI:
+			inert = "QKDAPI"
+		case hasChan:
+			inert = "QKDChannel"
+		case hasFM:
+			inert = "QKDFailMode"
+		case hasPoll:
+			inert = "QKDPollInterval"
+		case hasDeadline:
+			inert = "QKDFetchDeadline"
+		}
+		if inert != "" {
+			return fmt.Errorf("conf: %s: [Tunnel] %s has no effect with [Tunnel] QKDSource off or absent; set QKDSource (file, api, or channel) or drop the key", path, inert)
+		}
+		return nil
+	}
+
+	// Each source names exactly one credential key: a source missing its
+	// credential, or a credential key under the wrong source, refuses by name.
+	switch qkd.Source {
+	case QKDSourceFile:
+		if !hasFile {
+			return fmt.Errorf("conf: %s:%d: QKDSource = file requires QKDFile; name the key-material path", path, srcLine)
+		}
+		if hasAPI {
+			return fmt.Errorf("conf: %s:%d: QKDAPI requires [Tunnel] QKDSource = api; with QKDSource = file the key comes from QKDFile", path, apiLine)
+		}
+		if hasChan {
+			return fmt.Errorf("conf: %s:%d: QKDChannel requires [Tunnel] QKDSource = channel; with QKDSource = file the key comes from QKDFile", path, chanLine)
+		}
+	case QKDSourceAPI:
+		if !hasAPI {
+			return fmt.Errorf("conf: %s:%d: QKDSource = api requires QKDAPI; name the KME endpoint", path, srcLine)
+		}
+		if hasFile {
+			return fmt.Errorf("conf: %s:%d: QKDFile requires [Tunnel] QKDSource = file; with QKDSource = api the key is fetched by ID from QKDAPI", path, fileLine)
+		}
+		if hasChan {
+			return fmt.Errorf("conf: %s:%d: QKDChannel requires [Tunnel] QKDSource = channel; with QKDSource = api the key is fetched by ID from QKDAPI", path, chanLine)
+		}
+	case QKDSourceChannel:
+		if !hasChan {
+			return fmt.Errorf("conf: %s:%d: QKDSource = channel requires QKDChannel; name the key channel", path, srcLine)
+		}
+		if hasFile {
+			return fmt.Errorf("conf: %s:%d: QKDFile requires [Tunnel] QKDSource = file; with QKDSource = channel the key comes from QKDChannel", path, fileLine)
+		}
+		if hasAPI {
+			return fmt.Errorf("conf: %s:%d: QKDAPI requires [Tunnel] QKDSource = api; with QKDSource = channel the key comes from QKDChannel", path, apiLine)
+		}
+	}
+	return nil
+}
+
+// applyQKDDefaults sets the ruled QKD defaults on qkd: the mode stays off, the
+// failure answer stays fail-closed, and the bounded knobs stay at the
+// session-path defaults. The Set flags stay false — the defaults are the ruled
+// posture, not an explicit operator choice. It is called whether or not the
+// [Tunnel] section is present, so a conf with no [Tunnel] at all still reports
+// the full default posture.
+func applyQKDDefaults(qkd *QKD) {
+	if qkd.Source == "" {
+		qkd.Source = QKDSourceOff
+	}
+	if qkd.FailMode == "" {
+		qkd.FailMode = QKDFailClosed
+	}
+	if qkd.PollInterval == 0 {
+		qkd.PollInterval = DefaultQKDPollInterval
+	}
+	if qkd.FetchDeadline == 0 {
+		qkd.FetchDeadline = DefaultQKDFetchDeadline
+	}
 }
 
 // --- shared section walk ----------------------------------------------------
@@ -1080,9 +1366,17 @@ func ClientConfFromSections(path string, sections []*IniSection) (*Client, error
 		Tun:      &Tun{Queue: 256},
 	}
 
-	// Optional shared [Tunnel] section (WriteTimeout).
+	// Optional shared [Tunnel] section (WriteTimeout, QKD).
 	if err := applyTunnelSection(path, cs, cc.Shared); err != nil {
 		return nil, err
+	}
+	// QKD source role gating: file is a connecting-side source; api and channel
+	// are listening-side sources the daemon fetches or reads. A client conf
+	// that names them is refused rather than accepted inert, mirroring the
+	// Reconnect refusal on the server side.
+	switch cc.Shared.QKD.Source {
+	case QKDSourceAPI, QKDSourceChannel:
+		return nil, fmt.Errorf("conf: %s: [Tunnel] QKDSource = %s is a listening-side source; the connecting side mints its key from a file (QKDSource = file) or stays off", path, cc.Shared.QKD.Source)
 	}
 
 	if err := checkKeys(path, server, serverKeys, "Server"); err != nil {
@@ -1334,7 +1628,7 @@ func ServerConfFromSections(path string, sections []*IniSection) (*Server, error
 		Daemon:   &Daemon{},
 	}
 
-	// Optional shared [Tunnel] section (WriteTimeout).
+	// Optional shared [Tunnel] section (WriteTimeout, QKD).
 	if err := applyTunnelSection(path, cs, sc.Shared); err != nil {
 		return nil, err
 	}
@@ -1344,6 +1638,12 @@ func ServerConfFromSections(path string, sections []*IniSection) (*Server, error
 	// --status-socket without --daemon.
 	if sc.Shared.ReconnectSet {
 		return nil, fmt.Errorf("conf: %s: [Tunnel] Reconnect is a client key; the listening side never reconnects", path)
+	}
+	// QKD source role gating: file is a connecting-side source; api and channel
+	// are listening-side sources. A [Daemon] conf that names file is refused
+	// rather than accepted inert — the same stance Reconnect takes here.
+	if sc.Shared.QKD.Source == QKDSourceFile {
+		return nil, fmt.Errorf("conf: %s: [Tunnel] QKDSource = file is a connecting-side source; the listening side fetches by key ID (QKDSource = api or channel) or stays off", path)
 	}
 
 	if err := checkKeys(path, daemon, daemonKeys, "Daemon"); err != nil {

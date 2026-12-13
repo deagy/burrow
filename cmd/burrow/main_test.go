@@ -7559,16 +7559,14 @@ func TestUpAuthTimeoutRewriteLog(t *testing.T) {
 
 	t.Run("unset conf logs the rewrite", func(t *testing.T) {
 		stderr := &safeBuffer{}
-		_ = runUp(context.Background(), strings.NewReader(""), confPath, false,
-			runner.ReconnectFlag{}, runner.ClientToClientFlag{}, runner.SuiteFlag{}, false, io.Discard, stderr)
+		_ = runUp(context.Background(), strings.NewReader(""), confPath, false, runner.ReconnectFlag{}, runner.ClientToClientFlag{}, runner.SuiteFlag{}, false, qkdFlagOptions{}, io.Discard, stderr)
 		if !strings.Contains(stderr.String(), "auth-timeout unset; defaulting to 10s") {
 			t.Errorf("unset conf: stderr missing the rewrite line:\n%s", stderr.String())
 		}
 	})
 	t.Run("explicit --auth-timeout 0 is honored", func(t *testing.T) {
 		stderr := &safeBuffer{}
-		_ = runUp(context.Background(), strings.NewReader(""), confPath, false,
-			runner.ReconnectFlag{}, runner.ClientToClientFlag{}, runner.SuiteFlag{}, true, io.Discard, stderr)
+		_ = runUp(context.Background(), strings.NewReader(""), confPath, false, runner.ReconnectFlag{}, runner.ClientToClientFlag{}, runner.SuiteFlag{}, true, qkdFlagOptions{}, io.Discard, stderr)
 		if strings.Contains(stderr.String(), "auth-timeout unset; defaulting") {
 			t.Errorf("explicit --auth-timeout 0 rewrote the flag path default; stderr =\n%s", stderr.String())
 		}

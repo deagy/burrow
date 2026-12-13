@@ -99,8 +99,7 @@ func TestUpRefusesConfGovernanceRefusal(t *testing.T) {
 		stderr := &safeBuffer{}
 		ctx, cancel := context.WithTimeout(context.Background(), flowBudget)
 		defer cancel()
-		err := runUp(ctx, strings.NewReader(""), confPath, false,
-			runner.ReconnectFlag{}, runner.ClientToClientFlag{}, runner.SuiteFlag{}, false, io.Discard, stderr)
+		err := runUp(ctx, strings.NewReader(""), confPath, false, runner.ReconnectFlag{}, runner.ClientToClientFlag{}, runner.SuiteFlag{}, false, qkdFlagOptions{}, io.Discard, stderr)
 
 		if !errors.Is(err, conf.ErrConfGovernance) {
 			t.Fatalf("runUp err = %v, want it to wrap conf.ErrConfGovernance", err)
@@ -132,8 +131,7 @@ func TestUpRefusesConfGovernanceRefusal(t *testing.T) {
 		stderr := &safeBuffer{}
 		ctx, cancel := context.WithTimeout(context.Background(), flowBudget)
 		defer cancel()
-		err := runUp(ctx, strings.NewReader(""), confPath, false,
-			runner.ReconnectFlag{}, runner.ClientToClientFlag{}, runner.SuiteFlag{}, false, io.Discard, stderr)
+		err := runUp(ctx, strings.NewReader(""), confPath, false, runner.ReconnectFlag{}, runner.ClientToClientFlag{}, runner.SuiteFlag{}, false, qkdFlagOptions{}, io.Discard, stderr)
 
 		if !errors.Is(err, conf.ErrConfGovernance) {
 			t.Fatalf("runUp err = %v, want it to wrap conf.ErrConfGovernance", err)

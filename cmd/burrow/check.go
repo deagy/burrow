@@ -223,6 +223,12 @@ func runCheckConf(path string, warn time.Duration, stdout io.Writer) error {
 	if _, err := fmt.Fprintf(stdout, "burrow check conf: %s: client_key_file=%s\n", path, sc.Auth.ClientKeyFile); err != nil {
 		return err
 	}
+	// The QKD posture is reported offline: the source mode, the credential's
+	// presence (never its contents), and the bounded knobs. An api endpoint is
+	// rendered but not probed — check never contacts the network.
+	if err := reportQKDPosture(path, &sc.Shared.QKD, stdout); err != nil {
+		return err
+	}
 	expired, expiring, err := reportRing(sc.Auth.ClientKeyFile, w, stdout)
 	if err != nil {
 		// The ring the daemon would load on the next SIGHUP cannot load: the

@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/deagy/burrow/pkg/seedlayer"
 )
 
 // writeConf writes content to a uniquely named file in a temp dir and returns
@@ -1681,4 +1683,500 @@ func TestConfDaemonLegacyV2Refused(t *testing.T) {
 			t.Errorf("error = %q, want the client-conf [Daemon] refusal", err.Error())
 		}
 	})
+}
+
+// tunnelQKD extracts the QKD surface from a loaded conf, whichever shape it is.
+func tunnelQKD(t *testing.T, v any) QKD {
+	t.Helper()
+	switch cc := v.(type) {
+	case *Client:
+		return cc.Shared.QKD
+	case *Server:
+		return cc.Shared.QKD
+	default:
+		t.Fatalf("unexpected conf type %T", v)
+		return QKD{}
+	}
+}
+
+const (
+	qkdClientHead = "[Server]\nEndpoint = a:5000\nClientID = alice\nIdentityFile = k\nServerKey = s\n[Interface]\nTun = t\n"
+	qkdServerHead = "[Daemon]\nListen = b:5000\nClientKeyFile = c\nServerKeyFile = s\n[Interface]\nTun = t\nAddress = 10.77.0.1/24\n"
+)
+
+// TestConfTunnelQKDDefaults pins the default QKD posture when [Tunnel] carries
+// no QKD keys on either conf shape: the source is off, the failure mode is
+// fail-closed, and the bounded knobs keep the session-path defaults (poll
+// interval 250ms, fetch deadline 2s). The owner's ruling of 2026-12-09: mode
+// defaults off and failure defaults fail-closed.
+func TestConfTunnelQKDDefaults(t *testing.T) {
+	clientLoad := func(path string) (any, error) { return LoadClientConf(path) }
+	serverLoad := func(path string) (any, error) { return LoadServerConf(path) }
+
+	cases := []struct {
+		name string
+		conf string
+		load func(string) (any, error)
+	}{
+		{"client absent", qkdClientHead, clientLoad},
+		{"server absent", qkdServerHead, serverLoad},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			path := writeConf(t, "qkd-defaults.conf", tc.conf)
+			v, err := tc.load(path)
+			if err != nil {
+				t.Fatalf("load: %v", err)
+			}
+			qkd := tunnelQKD(t, v)
+			if qkd.Source != QKDSourceOff {
+				t.Errorf("Source = %q, want %q", qkd.Source, QKDSourceOff)
+			}
+			if qkd.FailMode != QKDFailClosed {
+				t.Errorf("FailMode = %q, want %q", qkd.FailMode, QKDFailClosed)
+			}
+			if qkd.PollInterval != DefaultQKDPollInterval {
+				t.Errorf("PollInterval = %s, want %s", qkd.PollInterval, DefaultQKDPollInterval)
+			}
+			if qkd.FetchDeadline != DefaultQKDFetchDeadline {
+				t.Errorf("FetchDeadline = %s, want %s", qkd.FetchDeadline, DefaultQKDFetchDeadline)
+			}
+			if qkd.SourceSet || qkd.FailModeSet || qkd.PollSet || qkd.DeadlineSet {
+				t.Errorf("absent keys must not report Set flags: %+v", qkd)
+			}
+		})
+	}
+}
+
+// TestConfTunnelQKDSourceValues pins the ruled source vocabulary: the four
+// names load on the right role, an out-of-set value is refused by name, an
+// explicit off loads, and a duplicate is refused by the key machinery.
+func TestConfTunnelQKDSourceValues(t *testing.T) {
+	cases := []struct {
+		name    string
+		conf    string
+		load    func(string) (any, error)
+		want    string
+		wantErr []string
+	}{
+		{
+			name: "client file loads",
+			conf: qkdClientHead + "[Tunnel]\nQKDSource = file\nQKDFile = keys/session.key\n",
+			load: func(path string) (any, error) { return LoadClientConf(path) },
+			want: QKDSourceFile,
+		},
+		{
+			name: "server api loads",
+			conf: qkdServerHead + "[Tunnel]\nQKDSource = api\nQKDAPI = https://kme.example/id\n",
+			load: func(path string) (any, error) { return LoadServerConf(path) },
+			want: QKDSourceAPI,
+		},
+		{
+			name: "server channel loads",
+			conf: qkdServerHead + "[Tunnel]\nQKDSource = channel\nQKDChannel = /run/qkd/channel\n",
+			load: func(path string) (any, error) { return LoadServerConf(path) },
+			want: QKDSourceChannel,
+		},
+		{
+			name: "explicit off loads",
+			conf: qkdClientHead + "[Tunnel]\nQKDSource = off\n",
+			load: func(path string) (any, error) { return LoadClientConf(path) },
+			want: QKDSourceOff,
+		},
+		{
+			name:    "out-of-set value refused by name",
+			conf:    qkdClientHead + "[Tunnel]\nQKDSource = banana\n",
+			load:    func(path string) (any, error) { return LoadClientConf(path) },
+			wantErr: []string{"conf:", "QKDSource", `"banana"`},
+		},
+		{
+			name:    "duplicate refused",
+			conf:    qkdClientHead + "[Tunnel]\nQKDSource = file\nQKDSource = api\n",
+			load:    func(path string) (any, error) { return LoadClientConf(path) },
+			wantErr: []string{"conf:", "duplicate key QKDSource"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			path := writeConf(t, "qkd-source.conf", tc.conf)
+			v, err := tc.load(path)
+			if len(tc.wantErr) > 0 {
+				if err == nil {
+					t.Fatalf("load = nil error, want error containing %q", tc.wantErr)
+				}
+				for _, sub := range tc.wantErr {
+					if !strings.Contains(err.Error(), sub) {
+						t.Errorf("error %q does not contain %q", err.Error(), sub)
+					}
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("load: %v", err)
+			}
+			qkd := tunnelQKD(t, v)
+			if qkd.Source != tc.want {
+				t.Errorf("Source = %q, want %q", qkd.Source, tc.want)
+			}
+			if !qkd.SourceSet {
+				t.Errorf("explicit source must report SourceSet")
+			}
+		})
+	}
+}
+
+// TestConfTunnelQKDCredentialCoherence pins the fail-closed intake: a source
+// requires its own credential, a credential that does not match the source is
+// refused by name, and any QKD key set with the source off or absent is refused
+// as inert rather than accepted silently.
+func TestConfTunnelQKDCredentialCoherence(t *testing.T) {
+	clientLoad := func(path string) (any, error) { return LoadClientConf(path) }
+	serverLoad := func(path string) (any, error) { return LoadServerConf(path) }
+
+	cases := []struct {
+		name    string
+		conf    string
+		load    func(string) (any, error)
+		wantErr []string
+	}{
+		{
+			name:    "file source without QKDFile refused",
+			conf:    qkdClientHead + "[Tunnel]\nQKDSource = file\n",
+			load:    clientLoad,
+			wantErr: []string{"conf:", "QKDSource = file requires QKDFile"},
+		},
+		{
+			name:    "api source without QKDAPI refused",
+			conf:    qkdServerHead + "[Tunnel]\nQKDSource = api\n",
+			load:    serverLoad,
+			wantErr: []string{"conf:", "QKDSource = api requires QKDAPI"},
+		},
+		{
+			name:    "channel source without QKDChannel refused",
+			conf:    qkdServerHead + "[Tunnel]\nQKDSource = channel\n",
+			load:    serverLoad,
+			wantErr: []string{"conf:", "QKDSource = channel requires QKDChannel"},
+		},
+		{
+			name:    "api credential with file source refused",
+			conf:    qkdClientHead + "[Tunnel]\nQKDSource = file\nQKDFile = k\nQKDAPI = https://kme.example/id\n",
+			load:    clientLoad,
+			wantErr: []string{"conf:", "QKDAPI requires [Tunnel] QKDSource = api"},
+		},
+		{
+			name:    "file credential with api source refused",
+			conf:    qkdServerHead + "[Tunnel]\nQKDSource = api\nQKDAPI = https://kme.example/id\nQKDFile = k\n",
+			load:    serverLoad,
+			wantErr: []string{"conf:", "QKDFile requires [Tunnel] QKDSource = file"},
+		},
+		{
+			name:    "credential with source absent refused as inert",
+			conf:    qkdClientHead + "[Tunnel]\nQKDFile = k\n",
+			load:    clientLoad,
+			wantErr: []string{"conf:", "has no effect with [Tunnel] QKDSource off or absent"},
+		},
+		{
+			name:    "fail-mode with source off refused as inert",
+			conf:    qkdClientHead + "[Tunnel]\nQKDSource = off\nQKDFailMode = degrade\n",
+			load:    clientLoad,
+			wantErr: []string{"conf:", "has no effect with [Tunnel] QKDSource off or absent"},
+		},
+		{
+			name:    "empty credential value refused",
+			conf:    qkdClientHead + "[Tunnel]\nQKDSource = file\nQKDFile = \n",
+			load:    clientLoad,
+			wantErr: []string{"conf:", "QKDFile must name the key-material path"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			path := writeConf(t, "qkd-coherence.conf", tc.conf)
+			_, err := tc.load(path)
+			if err == nil {
+				t.Fatalf("load = nil error, want error containing %q", tc.wantErr)
+			}
+			for _, sub := range tc.wantErr {
+				if !strings.Contains(err.Error(), sub) {
+					t.Errorf("error %q does not contain %q", err.Error(), sub)
+				}
+			}
+		})
+	}
+}
+
+// TestConfTunnelQKDKeyMaxBytesRefused pins the permanent drop: QKDKeyMaxBytes
+// is refused by name on both conf shapes, with the retired note explaining why
+// a cap knob can never bind (the adapter hard-caps a key at 32 bytes).
+func TestConfTunnelQKDKeyMaxBytesRefused(t *testing.T) {
+	cases := []struct {
+		name string
+		conf string
+		load func(string) (any, error)
+	}{
+		{
+			name: "client refused",
+			conf: qkdClientHead + "[Tunnel]\nQKDKeyMaxBytes = 65536\n",
+			load: func(path string) (any, error) { return LoadClientConf(path) },
+		},
+		{
+			name: "server refused",
+			conf: qkdServerHead + "[Tunnel]\nQKDKeyMaxBytes = 65536\n",
+			load: func(path string) (any, error) { return LoadServerConf(path) },
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			path := writeConf(t, "qkd-cap.conf", tc.conf)
+			_, err := tc.load(path)
+			if err == nil {
+				t.Fatal("load = nil error, want refusal naming QKDKeyMaxBytes")
+			}
+			for _, sub := range []string{"conf:", "QKDKeyMaxBytes", "unknown key", "32 bytes"} {
+				if !strings.Contains(err.Error(), sub) {
+					t.Errorf("error %q does not contain %q", err.Error(), sub)
+				}
+			}
+		})
+	}
+}
+
+// TestConfTunnelQKDUnknownKeyRefused pins that an unknown QKD-shaped key is
+// fatal by name rather than silently accepted: the intake is fail-closed, so a
+// typo or an older key must not ride through a valid conf.
+func TestConfTunnelQKDUnknownKeyRefused(t *testing.T) {
+	path := writeConf(t, "qkd-unknown.conf", qkdClientHead+"[Tunnel]\nQKDExtraThing = x\n")
+	_, err := LoadClientConf(path)
+	if err == nil {
+		t.Fatal("load = nil error, want unknown-key refusal")
+	}
+	for _, sub := range []string{"conf:", "unknown key QKDExtraThing in [Tunnel]"} {
+		if !strings.Contains(err.Error(), sub) {
+			t.Errorf("error %q does not contain %q", err.Error(), sub)
+		}
+	}
+}
+
+// TestConfTunnelQKDKnobBounds pins the bounded knobs: the exact defaults load,
+// the bounds refuse zero, negatives, values below the floor, and absurd values
+// above the ceiling, while the boundary values themselves load.
+func TestConfTunnelQKDKnobBounds(t *testing.T) {
+	cases := []struct {
+		name    string
+		conf    string
+		want    time.Duration
+		wantErr []string
+	}{
+		{
+			name: "poll exact default loads",
+			conf: qkdClientHead + "[Tunnel]\nQKDSource = file\nQKDFile = k\nQKDPollInterval = 250ms\n",
+			want: 250 * time.Millisecond,
+		},
+		{
+			name: "deadline exact default loads",
+			conf: qkdClientHead + "[Tunnel]\nQKDSource = file\nQKDFile = k\nQKDFetchDeadline = 2s\n",
+			want: 2 * time.Second,
+		},
+		{
+			name:    "poll zero refused",
+			conf:    qkdClientHead + "[Tunnel]\nQKDSource = file\nQKDFile = k\nQKDPollInterval = 0\n",
+			wantErr: []string{"conf:", "QKDPollInterval", "1ms..30s"},
+		},
+		{
+			name:    "poll negative refused",
+			conf:    qkdClientHead + "[Tunnel]\nQKDSource = file\nQKDFile = k\nQKDPollInterval = -1s\n",
+			wantErr: []string{"conf:", "QKDPollInterval", "must be non-negative"},
+		},
+		{
+			name:    "poll below floor refused",
+			conf:    qkdClientHead + "[Tunnel]\nQKDSource = file\nQKDFile = k\nQKDPollInterval = 500us\n",
+			wantErr: []string{"conf:", "QKDPollInterval", "1ms..30s"},
+		},
+		{
+			name:    "poll absurd ceiling refused",
+			conf:    qkdClientHead + "[Tunnel]\nQKDSource = file\nQKDFile = k\nQKDPollInterval = 1h\n",
+			wantErr: []string{"conf:", "QKDPollInterval", "1ms..30s"},
+		},
+		{
+			name: "poll floor boundary loads",
+			conf: qkdClientHead + "[Tunnel]\nQKDSource = file\nQKDFile = k\nQKDPollInterval = 1ms\n",
+			want: time.Millisecond,
+		},
+		{
+			name: "poll ceiling boundary loads",
+			conf: qkdClientHead + "[Tunnel]\nQKDSource = file\nQKDFile = k\nQKDPollInterval = 30s\n",
+			want: 30 * time.Second,
+		},
+		{
+			name:    "deadline zero refused",
+			conf:    qkdClientHead + "[Tunnel]\nQKDSource = file\nQKDFile = k\nQKDFetchDeadline = 0\n",
+			wantErr: []string{"conf:", "QKDFetchDeadline", "1ms..30s"},
+		},
+		{
+			name:    "deadline negative refused",
+			conf:    qkdClientHead + "[Tunnel]\nQKDSource = file\nQKDFile = k\nQKDFetchDeadline = -5s\n",
+			wantErr: []string{"conf:", "QKDFetchDeadline", "must be non-negative"},
+		},
+		{
+			name:    "deadline absurd ceiling refused",
+			conf:    qkdClientHead + "[Tunnel]\nQKDSource = file\nQKDFile = k\nQKDFetchDeadline = 60s\n",
+			wantErr: []string{"conf:", "QKDFetchDeadline", "1ms..30s"},
+		},
+		{
+			name: "deadline ceiling boundary loads",
+			conf: qkdClientHead + "[Tunnel]\nQKDSource = file\nQKDFile = k\nQKDFetchDeadline = 30s\n",
+			want: 30 * time.Second,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			path := writeConf(t, "qkd-knobs.conf", tc.conf)
+			v, err := LoadClientConf(path)
+			if len(tc.wantErr) > 0 {
+				if err == nil {
+					t.Fatalf("load = nil error, want error containing %q", tc.wantErr)
+				}
+				for _, sub := range tc.wantErr {
+					if !strings.Contains(err.Error(), sub) {
+						t.Errorf("error %q does not contain %q", err.Error(), sub)
+					}
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("load: %v", err)
+			}
+			qkd := tunnelQKD(t, v)
+			var got time.Duration
+			if strings.Contains(tc.conf, "QKDPollInterval") {
+				got = qkd.PollInterval
+			} else {
+				got = qkd.FetchDeadline
+			}
+			if got != tc.want {
+				t.Errorf("knob = %s, want %s", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestConfTunnelQKDFailModeVocabulary pins the failure-mode surface: the
+// default is fail-closed, degrade loads only as an explicit named value on a
+// conf that carries a source, and an out-of-set value is refused by name.
+func TestConfTunnelQKDFailModeVocabulary(t *testing.T) {
+	clientLoad := func(path string) (any, error) { return LoadClientConf(path) }
+
+	cases := []struct {
+		name    string
+		conf    string
+		want    string
+		wantSet bool
+		wantErr []string
+	}{
+		{
+			name: "default fail-closed",
+			conf: qkdClientHead,
+			want: QKDFailClosed,
+		},
+		{
+			name:    "explicit degrade loads with a source",
+			conf:    qkdClientHead + "[Tunnel]\nQKDSource = file\nQKDFile = k\nQKDFailMode = degrade\n",
+			want:    QKDFailDegrade,
+			wantSet: true,
+		},
+		{
+			name:    "explicit fail-closed loads with a source",
+			conf:    qkdClientHead + "[Tunnel]\nQKDSource = file\nQKDFile = k\nQKDFailMode = fail-closed\n",
+			want:    QKDFailClosed,
+			wantSet: true,
+		},
+		{
+			name:    "out-of-set refused by name",
+			conf:    qkdClientHead + "[Tunnel]\nQKDSource = file\nQKDFile = k\nQKDFailMode = ignore\n",
+			wantErr: []string{"conf:", "QKDFailMode", `"ignore"`},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			path := writeConf(t, "qkd-failmode.conf", tc.conf)
+			v, err := clientLoad(path)
+			if len(tc.wantErr) > 0 {
+				if err == nil {
+					t.Fatalf("load = nil error, want error containing %q", tc.wantErr)
+				}
+				for _, sub := range tc.wantErr {
+					if !strings.Contains(err.Error(), sub) {
+						t.Errorf("error %q does not contain %q", err.Error(), sub)
+					}
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("load: %v", err)
+			}
+			qkd := tunnelQKD(t, v)
+			if qkd.FailMode != tc.want {
+				t.Errorf("FailMode = %q, want %q", qkd.FailMode, tc.want)
+			}
+			if qkd.FailModeSet != tc.wantSet {
+				t.Errorf("FailModeSet = %v, want %v", qkd.FailModeSet, tc.wantSet)
+			}
+		})
+	}
+}
+
+// TestConfTunnelQKDRoleGating pins the role split: a client conf refuses the
+// listening-side sources and a server conf refuses the connecting-side source,
+// each refusal naming the source and pointing at the other side's route.
+func TestConfTunnelQKDRoleGating(t *testing.T) {
+	cases := []struct {
+		name    string
+		conf    string
+		load    func(string) (any, error)
+		wantErr []string
+	}{
+		{
+			name:    "client refuses api",
+			conf:    qkdClientHead + "[Tunnel]\nQKDSource = api\nQKDAPI = https://kme.example/id\n",
+			load:    func(path string) (any, error) { return LoadClientConf(path) },
+			wantErr: []string{"conf:", "listening-side source"},
+		},
+		{
+			name:    "client refuses channel",
+			conf:    qkdClientHead + "[Tunnel]\nQKDSource = channel\nQKDChannel = /run/qkd/channel\n",
+			load:    func(path string) (any, error) { return LoadClientConf(path) },
+			wantErr: []string{"conf:", "listening-side source"},
+		},
+		{
+			name:    "server refuses file",
+			conf:    qkdServerHead + "[Tunnel]\nQKDSource = file\nQKDFile = k\n",
+			load:    func(path string) (any, error) { return LoadServerConf(path) },
+			wantErr: []string{"conf:", "connecting-side source"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			path := writeConf(t, "qkd-role.conf", tc.conf)
+			_, err := tc.load(path)
+			if err == nil {
+				t.Fatalf("load = nil error, want error containing %q", tc.wantErr)
+			}
+			for _, sub := range tc.wantErr {
+				if !strings.Contains(err.Error(), sub) {
+					t.Errorf("error %q does not contain %q", err.Error(), sub)
+				}
+			}
+		})
+	}
+}
+
+// TestConfQKDDefaultsMatchSeedlayer pins that the conf-side defaults are the
+// session-path defaults: the bounded knobs in conf and the constants the QKD
+// session code ships are one pair of numbers, not two drifting copies.
+func TestConfQKDDefaultsMatchSeedlayer(t *testing.T) {
+	if DefaultQKDPollInterval != seedlayer.DefaultQKDPollInterval {
+		t.Errorf("conf poll default %s != seedlayer %s", DefaultQKDPollInterval, seedlayer.DefaultQKDPollInterval)
+	}
+	if DefaultQKDFetchDeadline != seedlayer.DefaultQKDFetchDeadline {
+		t.Errorf("conf deadline default %s != seedlayer %s", DefaultQKDFetchDeadline, seedlayer.DefaultQKDFetchDeadline)
+	}
 }

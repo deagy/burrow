@@ -324,9 +324,15 @@ func TestGoldenOversizeRingRefusal(t *testing.T) {
 // derivation, so widening any of them reddens this pin.
 func TestConfExperimentalUnlockScope(t *testing.T) {
 	// [Tunnel] key table is exactly {writetimeout, reconnect, experimental}
-	// (conf.go:745-749): Experimental is the only opt-in, and no other unlock
-	// key can ride in without reddening this pin.
-	wantTunnel := map[string]bool{"writetimeout": true, "reconnect": true, "experimental": true}
+	// plus the ruled QKD session-key surface (owner's ruling of 2026-12-09):
+	// Experimental is still the only unlock key, and no other unlock key can
+	// ride in without reddening this pin. The QKD keys are a credential and
+	// knob surface, not unlocks.
+	wantTunnel := map[string]bool{
+		"writetimeout": true, "reconnect": true, "experimental": true,
+		"qkdsource": true, "qkdfile": true, "qkdapi": true, "qkdchannel": true,
+		"qkdfailmode": true, "qkdpollinterval": true, "qkdfetchdeadline": true,
+	}
 	if len(tunnelKeys) != len(wantTunnel) {
 		t.Errorf("tunnelKeys has %d keys, want %d: %v", len(tunnelKeys), len(wantTunnel), tunnelKeys)
 	}

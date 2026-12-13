@@ -39,6 +39,7 @@ func newUpCommand(ctx context.Context, stdin io.Reader, stdout, stderr io.Writer
 	var suite string
 	var allowSuites []string
 	var minimumSecurity string
+	var qkdFile, qkdAPI, qkdChannel string
 	cmd := &cobra.Command{
 		Use:   "up CONF",
 		Short: "Bring up a burrow VPN from a conf file",
@@ -57,7 +58,14 @@ SIGINT/SIGTERM trigger the same drain and teardown.
 session slot) and prints the exact command sequence with resolved values to
 stdout; for a server conf it prints the device commands from the conf values
 without binding. It opens no device, runs no command, runs no hook, and
-changes nothing.`,
+changes nothing.
+
+The QKD flags reconcile with the conf's [Tunnel] QKD keys on an equal-or-fatal
+rule: a flag alone adopts its mode, the conf alone keeps its mode, and when
+both are set they must agree — a disagreement is fatal rather than silently
+won by either side. --qkd-file is a connecting-side key ([Server] conf);
+--qkd-api and --qkd-channel are listening-side keys ([Daemon] conf) and are
+mutually exclusive.`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return runUp(ctx, stdin, args[0], dryRun,
@@ -72,6 +80,14 @@ changes nothing.`,
 					MinSecSet:   cmd.Flags().Changed("minimum-security"),
 				},
 				cmd.Root().PersistentFlags().Changed("auth-timeout"),
+				qkdFlagOptions{
+					file:       qkdFile,
+					fileSet:    cmd.Flags().Changed("qkd-file"),
+					api:        qkdAPI,
+					apiSet:     cmd.Flags().Changed("qkd-api"),
+					channel:    qkdChannel,
+					channelSet: cmd.Flags().Changed("qkd-channel"),
+				},
 				stdout, stderr)
 		},
 	}
@@ -81,6 +97,9 @@ changes nothing.`,
 	cmd.Flags().StringVar(&suite, "suite", "", "key-agreement suite for client sessions (ml-kem default, hybrid; [Server] conf)")
 	cmd.Flags().StringArrayVar(&allowSuites, "allow-suite", nil, "admit an extra key-agreement suite for daemon sessions (repeatable; ml-kem|hybrid; [Daemon] conf)")
 	cmd.Flags().StringVar(&minimumSecurity, "minimum-security", "", "refuse daemon sessions whose agreed suite is below this (ml-kem|hybrid; [Daemon] conf)")
+	cmd.Flags().StringVar(&qkdFile, "qkd-file", "", "mint the session key from this key-material file for client sessions ([Server] conf); reconciled with [Tunnel] QKDFile on an equal-or-fatal rule")
+	cmd.Flags().StringVar(&qkdAPI, "qkd-api", "", "fetch the session key from this KME endpoint by key ID for daemon sessions ([Daemon] conf); reconciled with [Tunnel] QKDAPI on an equal-or-fatal rule")
+	cmd.Flags().StringVar(&qkdChannel, "qkd-channel", "", "use this key channel instead of a KME endpoint for daemon sessions ([Daemon] conf); reconciled with [Tunnel] QKDChannel on an equal-or-fatal rule; mutually exclusive with --qkd-api")
 	return cmd
 }
 
@@ -148,7 +167,7 @@ func confModeFromSections(path string, sections []*conf.IniSection) (string, err
 // runUp parses the conf, decides the mode, and runs the matching flow with
 // the production seams: iface.ExecRunner on stderr (a dry-run prints to stdout),
 // the real device opener, and the production egress resolver.
-func runUp(ctx context.Context, stdin io.Reader, path string, dryRun bool, rc runner.ReconnectFlag, ctcf runner.ClientToClientFlag, sf runner.SuiteFlag, authTimeoutSet bool, stdout, stderr io.Writer) error {
+func runUp(ctx context.Context, stdin io.Reader, path string, dryRun bool, rc runner.ReconnectFlag, ctcf runner.ClientToClientFlag, sf runner.SuiteFlag, authTimeoutSet bool, qkd qkdFlagOptions, stdout, stderr io.Writer) error {
 	// The up client ends up holding the full client session (identity seed,
 	// derived tunnel keys), so it takes the same startup posture the daemon
 	// and dial take, before the conf — and through it the identity files —
@@ -184,6 +203,12 @@ func runUp(ctx context.Context, stdin io.Reader, path string, dryRun bool, rc ru
 		if sf.AllowSet || sf.MinSecSet {
 			return fmt.Errorf("burrow: --allow-suite and --minimum-security require a [Daemon] conf")
 		}
+		// The listening-side QKD sources have no meaning for a client role:
+		// this side mints its key from a file, so the flags are refused
+		// rather than accepted inert, like --client-to-client above.
+		if qkd.apiSet || qkd.channelSet {
+			return fmt.Errorf("burrow: --qkd-api and --qkd-channel require a [Daemon] conf")
+		}
 		if err := validateSuiteFlags(sf.Suite, nil, ""); err != nil {
 			return err
 		}
@@ -203,6 +228,15 @@ func runUp(ctx context.Context, stdin io.Reader, path string, dryRun bool, rc ru
 		// Reconcile --suite with [Server] Suite on the same rule, then map
 		// the effective value to its wire identity for the FIPS gate below.
 		if err := sf.ResolveClient(path, cc.Auth); err != nil {
+			return err
+		}
+		// Reconcile --qkd-file with [Tunnel] QKDSource/QKDFile on the same
+		// equal-or-fatal rule, then validate the effective posture before
+		// anything dials. The up client role is authenticated by construction.
+		if err := resolveUpClientQKD(path, &cc.Shared.QKD, qkd.file, qkd.fileSet); err != nil {
+			return err
+		}
+		if err := validateQKDFlags("dial", &cc.Shared.QKD, true, false); err != nil {
 			return err
 		}
 		suiteID, err := conf.SuiteID(cc.Auth.Suite)
@@ -277,6 +311,13 @@ func runUp(ctx context.Context, stdin io.Reader, path string, dryRun bool, rc ru
 		if sf.SuiteSet {
 			return fmt.Errorf("burrow: --suite requires a client role (dial with auth, or up with a [Server] conf)")
 		}
+		// The connecting-side QKD source has no meaning for a daemon role:
+		// this side fetches the key by ID, so the flag is refused here, like
+		// --suite above (and [Tunnel] QKDSource = file inside a [Daemon] conf
+		// is refused by the parser).
+		if qkd.fileSet {
+			return fmt.Errorf("burrow: --qkd-file requires a [Server] conf")
+		}
 		if err := validateSuiteFlags("", sf.AllowSuites, sf.MinSecurity); err != nil {
 			return err
 		}
@@ -295,6 +336,16 @@ func runUp(ctx context.Context, stdin io.Reader, path string, dryRun bool, rc ru
 		// is refused at start-up naming suite and mode, exactly as the
 		// serve flag path refuses it.
 		if err := sf.ResolveDaemon(path, sc.Auth); err != nil {
+			return err
+		}
+		// Reconcile --qkd-api/--qkd-channel with [Tunnel] QKDSource/QKDAPI/
+		// QKDChannel on the same equal-or-fatal rule, then validate the
+		// effective QKD posture before the daemon binds. The up server role is
+		// daemon-authenticated by construction.
+		if err := resolveUpServerQKD(path, &sc.Shared.QKD, qkd.api, qkd.channel, qkd.apiSet, qkd.channelSet); err != nil {
+			return err
+		}
+		if err := validateQKDFlags("serve", &sc.Shared.QKD, true, true); err != nil {
 			return err
 		}
 		allowedSuites, err := conf.AllowedSuiteIDs(sc.Auth.AllowedSuites)

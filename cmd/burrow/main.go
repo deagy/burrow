@@ -365,7 +365,13 @@ concurrent sessions (0 means unlimited), and --shutdown-timeout bounds how long
 the daemon waits for the active sessions to drain before it force-closes them.
 
 --status-socket binds a Unix control socket that answers "burrow status": every
-connection to it receives one JSON status document and EOF. It requires --daemon.`,
+connection to it receives one JSON status document and EOF. It requires --daemon.
+
+--qkd-api fetches the session key from the named KME endpoint by key ID;
+--qkd-channel names a key channel instead of a KME endpoint. Both are
+listening-side sources for an authenticated daemon session (the connecting
+side mints its key from a file instead, with dial --qkd-file), they are
+mutually exclusive, and QKD mode defaults off.`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			shared.PolicySet = cmd.Root().PersistentFlags().Changed("policy")
@@ -374,6 +380,20 @@ connection to it receives one JSON status document and EOF. It requires --daemon
 			tf.QueueSet = cmd.Flags().Changed("tun-queue")
 			lf.RekeyMaxSet = cmd.Flags().Changed("rekey-max")
 			lf.IdleSet = cmd.Flags().Changed("idle-timeout")
+			// The listening-side QKD flags name the fetch route. Both at
+			// once is refused as mutually exclusive: one conf source names
+			// one route, and the conf parser enforces the same coherence.
+			if cmd.Flags().Changed("qkd-api") && cmd.Flags().Changed("qkd-channel") {
+				return fmt.Errorf("burrow: --qkd-api and --qkd-channel are mutually exclusive")
+			}
+			if cmd.Flags().Changed("qkd-api") {
+				shared.QKD.Source = conf.QKDSourceAPI
+				shared.QKD.SourceSet = true
+			}
+			if cmd.Flags().Changed("qkd-channel") {
+				shared.QKD.Source = conf.QKDSourceChannel
+				shared.QKD.SourceSet = true
+			}
 			return runTunnel(ctx, "serve", shared, ep, df, af, tf, lf, stdin, stdout, stderr, stdioMulti)
 		},
 	}
@@ -397,6 +417,8 @@ connection to it receives one JSON status document and EOF. It requires --daemon
 	fl.StringVar(&tf.DownCmd, "down-cmd", "", "shell command run before the TUN closes (needs --tun)")
 	fl.StringArrayVar(&af.AllowedSuites, "allow-suite", nil, "admit an extra key-agreement suite for daemon sessions (repeatable; ml-kem|hybrid; requires --daemon)")
 	fl.StringVar(&af.MinimumSecurity, "minimum-security", "", "refuse daemon sessions whose agreed suite is below this (ml-kem|hybrid; requires --daemon)")
+	fl.StringVar(&shared.QKD.API, "qkd-api", "", "fetch the session key from this KME endpoint by key ID (authenticated daemon sessions; mutually exclusive with --qkd-channel)")
+	fl.StringVar(&shared.QKD.Channel, "qkd-channel", "", "use this key channel instead of a KME endpoint (authenticated daemon sessions; mutually exclusive with --qkd-api)")
 	return cmd
 }
 
@@ -424,7 +446,11 @@ pinned public key, and a dial without it is refused unless --insecure-unpinned
 declares the path trusted. Within one process the first session's server
 identity fingerprint is the pin for every later attempt, so a reconnect that
 presents a different server ends the client instead of tunnelling onto a
-different machine. Legacy seed flags are rejected with an authenticated dial.`,
+different machine. Legacy seed flags are rejected with an authenticated dial.
+
+--qkd-file mints the session key from that key-material file and carries the
+key ID in the authenticated exchange; the listening side fetches by key ID
+instead (serve --qkd-api or --qkd-channel). QKD mode defaults off.`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			shared.PolicySet = cmd.Root().PersistentFlags().Changed("policy")
@@ -434,6 +460,14 @@ different machine. Legacy seed flags are rejected with an authenticated dial.`,
 			lf.KeepaliveSet = cmd.Flags().Changed("keepalive")
 			lf.DeadSet = cmd.Flags().Changed("dead-timeout")
 			shared.ReconnectSet = cmd.Flags().Changed("reconnect")
+			// The connecting-side QKD flag names the mint route: with it the
+			// dial mints its session key from the named file. The mode stays
+			// off when the flag is absent, the ruled default.
+			if cmd.Flags().Changed("qkd-file") {
+				shared.QKD.Source = conf.QKDSourceFile
+				shared.QKD.FileSet = true
+				shared.QKD.SourceSet = true
+			}
 			// SIGHUP joins the cancel set only for the client TUN path: the
 			// flag-path dial holds a device and applies no routes, so its
 			// teardown is the device itself plus its hooks.
@@ -462,6 +496,7 @@ different machine. Legacy seed flags are rejected with an authenticated dial.`,
 	fl.StringVar(&tf.UpCmd, "up-cmd", "", "shell command run after the TUN opens and before traffic (needs --tun)")
 	fl.StringVar(&tf.DownCmd, "down-cmd", "", "shell command run before the TUN closes (needs --tun)")
 	fl.StringVar(&af.Suite, "suite", "", "key-agreement suite for an authenticated dial (ml-kem default, hybrid)")
+	fl.StringVar(&shared.QKD.File, "qkd-file", "", "mint the session key from this key-material file for an authenticated dial (the listening side fetches by key ID instead; QKD mode defaults off)")
 	return cmd
 }
 
@@ -604,6 +639,15 @@ func runTunnel(ctx context.Context, mode string, shared *conf.Tunnel, ep *conf.E
 	// as an unknown flag, and the conf path refuses [Tunnel] Reconnect on a
 	// [Daemon] conf.
 	if err := (runner.ReconnectFlag{Budget: shared.Reconnect, Set: shared.ReconnectSet}).Validate(mode, auth); err != nil {
+		return err
+	}
+	// The QKD posture is validated in the same place and with the same
+	// fail-closed stance: the mode is refused on the wrong side, a credential
+	// is refused without its source, and a listening-side source is refused
+	// without --daemon (a one-shot serve has no peer to fetch a key for). The
+	// conf path enforces the same coherence at load time; this guard covers
+	// the flag path, which bypasses conf loading entirely.
+	if err := validateQKDFlags(mode, &shared.QKD, auth, df != nil && df.Daemon); err != nil {
 		return err
 	}
 

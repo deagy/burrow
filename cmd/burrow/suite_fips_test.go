@@ -72,27 +72,21 @@ func TestSuiteFIPSStartupRefusals(t *testing.T) {
 			name: "up client conf suite hybrid",
 			run: func(t *testing.T, ctx context.Context) error {
 				path := writeSuiteClientConf(t, dir, addr, alice.seedPath, sk.pubPath, "Suite = hybrid")
-				return runUp(ctx, strings.NewReader(""), path, true,
-					runner.ReconnectFlag{}, runner.ClientToClientFlag{}, runner.SuiteFlag{}, false,
-					&safeBuffer{}, &safeBuffer{})
+				return runUp(ctx, strings.NewReader(""), path, true, runner.ReconnectFlag{}, runner.ClientToClientFlag{}, runner.SuiteFlag{}, false, qkdFlagOptions{}, &safeBuffer{}, &safeBuffer{})
 			},
 		},
 		{
 			name: "up daemon conf allow-suite hybrid",
 			run: func(t *testing.T, ctx context.Context) error {
 				path := writeUpServerConf(t, dir, addr, clientsPath, sk.seedPath, "AllowedSuites = hybrid")
-				return runUp(ctx, strings.NewReader(""), path, true,
-					runner.ReconnectFlag{}, runner.ClientToClientFlag{}, runner.SuiteFlag{}, false,
-					&safeBuffer{}, &safeBuffer{})
+				return runUp(ctx, strings.NewReader(""), path, true, runner.ReconnectFlag{}, runner.ClientToClientFlag{}, runner.SuiteFlag{}, false, qkdFlagOptions{}, &safeBuffer{}, &safeBuffer{})
 			},
 		},
 		{
 			name: "up daemon conf minimum-security hybrid",
 			run: func(t *testing.T, ctx context.Context) error {
 				path := writeUpServerConf(t, dir, addr, clientsPath, sk.seedPath, "MinimumSecurity = hybrid")
-				return runUp(ctx, strings.NewReader(""), path, true,
-					runner.ReconnectFlag{}, runner.ClientToClientFlag{}, runner.SuiteFlag{}, false,
-					&safeBuffer{}, &safeBuffer{})
+				return runUp(ctx, strings.NewReader(""), path, true, runner.ReconnectFlag{}, runner.ClientToClientFlag{}, runner.SuiteFlag{}, false, qkdFlagOptions{}, &safeBuffer{}, &safeBuffer{})
 			},
 		},
 	}
@@ -131,22 +125,16 @@ func TestSuiteFIPSStartupRefusals(t *testing.T) {
 		withFIPSMode(t, true)
 		mlkemClient := writeSuiteClientConf(t, dir, addr, alice.seedPath, sk.pubPath, "Suite = ml-kem")
 		notRefused(t, "ml-kem client conf under fips140-only",
-			runUp(ctx, strings.NewReader(""), mlkemClient, true,
-				runner.ReconnectFlag{}, runner.ClientToClientFlag{}, runner.SuiteFlag{}, false,
-				&safeBuffer{}, &safeBuffer{}))
+			runUp(ctx, strings.NewReader(""), mlkemClient, true, runner.ReconnectFlag{}, runner.ClientToClientFlag{}, runner.SuiteFlag{}, false, qkdFlagOptions{}, &safeBuffer{}, &safeBuffer{}))
 		mlkemDaemon := writeUpServerConf(t, dir, addr, clientsPath, sk.seedPath,
 			"AllowedSuites = ml-kem", "MinimumSecurity = ml-kem")
 		notRefused(t, "ml-kem daemon conf under fips140-only",
-			runUp(ctx, strings.NewReader(""), mlkemDaemon, true,
-				runner.ReconnectFlag{}, runner.ClientToClientFlag{}, runner.SuiteFlag{}, false,
-				&safeBuffer{}, &safeBuffer{}))
+			runUp(ctx, strings.NewReader(""), mlkemDaemon, true, runner.ReconnectFlag{}, runner.ClientToClientFlag{}, runner.SuiteFlag{}, false, qkdFlagOptions{}, &safeBuffer{}, &safeBuffer{}))
 
 		withFIPSMode(t, false)
 		hybridClient := writeSuiteClientConf(t, dir, addr, alice.seedPath, sk.pubPath, "Suite = hybrid")
 		notRefused(t, "hybrid client conf without fips140-only",
-			runUp(ctx, strings.NewReader(""), hybridClient, true,
-				runner.ReconnectFlag{}, runner.ClientToClientFlag{}, runner.SuiteFlag{}, false,
-				&safeBuffer{}, &safeBuffer{}))
+			runUp(ctx, strings.NewReader(""), hybridClient, true, runner.ReconnectFlag{}, runner.ClientToClientFlag{}, runner.SuiteFlag{}, false, qkdFlagOptions{}, &safeBuffer{}, &safeBuffer{}))
 	})
 }
 

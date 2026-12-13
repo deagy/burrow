@@ -50,9 +50,7 @@ func TestSuiteFloorWithoutAdmittedHybridRefusedAtStartup(t *testing.T) {
 			name: "up daemon conf MinimumSecurity hybrid alone",
 			run: func(t *testing.T, ctx context.Context) error {
 				path := writeUpServerConf(t, dir, addr, clientsPath, sk.seedPath, "MinimumSecurity = hybrid")
-				return runUp(ctx, strings.NewReader(""), path, true,
-					runner.ReconnectFlag{}, runner.ClientToClientFlag{}, runner.SuiteFlag{}, false,
-					&safeBuffer{}, &safeBuffer{})
+				return runUp(ctx, strings.NewReader(""), path, true, runner.ReconnectFlag{}, runner.ClientToClientFlag{}, runner.SuiteFlag{}, false, qkdFlagOptions{}, &safeBuffer{}, &safeBuffer{})
 			},
 		},
 		{
@@ -60,9 +58,7 @@ func TestSuiteFloorWithoutAdmittedHybridRefusedAtStartup(t *testing.T) {
 			run: func(t *testing.T, ctx context.Context) error {
 				path := writeUpServerConf(t, dir, addr, clientsPath, sk.seedPath,
 					"AllowedSuites = ml-kem", "MinimumSecurity = hybrid")
-				return runUp(ctx, strings.NewReader(""), path, true,
-					runner.ReconnectFlag{}, runner.ClientToClientFlag{}, runner.SuiteFlag{}, false,
-					&safeBuffer{}, &safeBuffer{})
+				return runUp(ctx, strings.NewReader(""), path, true, runner.ReconnectFlag{}, runner.ClientToClientFlag{}, runner.SuiteFlag{}, false, qkdFlagOptions{}, &safeBuffer{}, &safeBuffer{})
 			},
 		},
 	}
@@ -108,15 +104,11 @@ func TestSuiteFloorWithoutAdmittedHybridRefusedAtStartup(t *testing.T) {
 		floorWithHybrid := writeUpServerConf(t, dir, addr, clientsPath, sk.seedPath,
 			"MinimumSecurity = hybrid", "AllowedSuites = hybrid")
 		notRefused(t, "up daemon conf hybrid floor with admitting allowlist",
-			runUp(ctx, strings.NewReader(""), floorWithHybrid, true,
-				runner.ReconnectFlag{}, runner.ClientToClientFlag{}, runner.SuiteFlag{}, false,
-				&safeBuffer{}, &safeBuffer{}))
+			runUp(ctx, strings.NewReader(""), floorWithHybrid, true, runner.ReconnectFlag{}, runner.ClientToClientFlag{}, runner.SuiteFlag{}, false, qkdFlagOptions{}, &safeBuffer{}, &safeBuffer{}))
 
 		mlkemDaemon := writeUpServerConf(t, dir, addr, clientsPath, sk.seedPath,
 			"AllowedSuites = ml-kem", "MinimumSecurity = ml-kem")
 		notRefused(t, "up daemon conf ml-kem posture",
-			runUp(ctx, strings.NewReader(""), mlkemDaemon, true,
-				runner.ReconnectFlag{}, runner.ClientToClientFlag{}, runner.SuiteFlag{}, false,
-				&safeBuffer{}, &safeBuffer{}))
+			runUp(ctx, strings.NewReader(""), mlkemDaemon, true, runner.ReconnectFlag{}, runner.ClientToClientFlag{}, runner.SuiteFlag{}, false, qkdFlagOptions{}, &safeBuffer{}, &safeBuffer{}))
 	})
 }
