@@ -1151,6 +1151,47 @@ func TestServerEstablishTruncatedFlight3IntakePriced(t *testing.T) {
 	}
 }
 
+// TestServerEstablishHybridFlight3IntakePriced prices the hybrid suite's
+// widest refused arrival: an unknown client declaring suite 0x02 is read
+// whole at the contract's hybrid flight-3 width (ML-KEM-1024 ciphertext +
+// x25519 public value + signature pair = 6291 bytes) before the membership
+// lookup refuses it, and nothing beyond the fixed width is ever consumed —
+// the server's total intake is bounded at the hybrid width no matter how
+// much junk the peer keeps sending (contract §3). The suite must be on the
+// server's allowlist for the arrival to reach the flight read at all, and
+// the fips-mode gate is pinned open so the intake pricing is deterministic
+// under both `go test` and `make fips`.
+func TestServerEstablishHybridFlight3IntakePriced(t *testing.T) {
+	saved := fipsOnlyMode
+	t.Cleanup(func() { fipsOnlyMode = saved })
+	fipsOnlyMode = func() bool { return false }
+	katSkipIfMLDSAUnavailable(t)
+	skipWithoutX25519(t)
+
+	clientID := bytes.Repeat([]byte{0x61}, maxClientIDLen)
+	flight3 := bytes.Repeat([]byte{0xAA}, kemCiphertextSize+x25519KeySize+sigPairSize)
+	junk := bytes.Repeat([]byte{0xEE}, 4096)
+	arrival := append([]byte{versionV4, suiteIDHybrid, byte(len(clientID))}, clientID...)
+	arrival = append(arrival, modeStdio)
+	arrival = append(arrival, flight3...)
+	arrival = append(arrival, junk...)
+	wire := &scriptedIntakeWire{r: bytes.NewReader(arrival)}
+	cfg := intakeServerConfig(t)
+	cfg.AllowedSuites = []byte{suiteIDHybrid}
+	if _, err := ServerEstablish(context.Background(), wire, cfg); err == nil {
+		t.Fatal("server admitted an unknown hybrid client, want the identity sentinel")
+	} else if !errors.Is(err, ErrIdentity) {
+		t.Fatalf("error = %v, want ErrIdentity", err)
+	}
+	wantReads := 2 + 1 + len(clientID) + 1 + kemCiphertextSize + x25519KeySize + sigPairSize
+	if wire.reads != wantReads {
+		t.Errorf("server consumed %d bytes, want exactly %d (header + length + id + mode + hybrid flight-3 width)", wire.reads, wantReads)
+	}
+	if wire.r.Len() != len(junk) {
+		t.Errorf("%d bytes unread, want all %d trailing bytes left on the wire", wire.r.Len(), len(junk))
+	}
+}
+
 // TestV4SuiteMethodLabels pins the method label to the observed suite: 0x01
 // keeps the historical "mlkem-1024" name byte-for-byte, and 0x02 names both
 // shared inputs that joined its session seed (contract §1, §5).
