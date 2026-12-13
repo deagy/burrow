@@ -178,3 +178,34 @@ short, in plain words:
 - Compliance is a **posture claim, not a certification**: no FIPS 140 or
   CNSA module validation is asserted; `make fips` gates that the `aesgcm`
   policy stays operable under `GODEBUG=fips140=only`.
+
+## QKD session path: what it adds and what it cannot claim
+
+The optional QKD session path carries ETSI GS QKD 014 key material on the
+authenticated session path: the connecting side mints one key and presents its
+canonical key ID in flight 3 under its own signature pair, the daemon fetches
+that key by ID only after the signature verifies, and both sides mix the
+fetched key last into the session keying material under the label
+`burrow:session:v4:qkd` (`PRDs/pq-wire-contract-2026-12-09.md` §3.6, §5).
+
+What it adds: an independent physical-layer entropy contributor beside the
+ML-KEM-1024 exchange, so a KEM break alone no longer compromises the session
+seed. What it does not add: a post-quantum claim of its own. The session's
+post-quantum strength comes from the ML-KEM-1024 exchange and the hybrid
+identities; a QKD key alone is never called post-quantum.
+
+The mode is optional and gated on real hardware for its full claims: a
+deployment without QKD hardware runs unchanged — the path adds a mode, never a
+requirement — and everything provable against a simulated ETSI peer and the
+`seedlayer.KME` mock interface is proven. What remains unproven without
+hardware is stated as unproven, never silently claimed: real KME mint/fetch
+latency and availability behavior; vendor mTLS certificate chains and CA
+pinning against real KMEs; real KME key-lifecycle semantics (expiration,
+revocation, re-mint); any QSE governance claim.
+
+Two attribution rules hold for this surface. The fixed key width is burrow's
+adapter choice under the owner's ruling of 2026-12-09 — the ETSI GS QKD 014
+standard permits longer keys — and no document may attribute the cap to the
+standard. And the key reaches the system over HTTPS with a TLS 1.2 floor to
+trusted key management entities, so no document may attribute the key's secrecy
+to physics alone (contract §5).

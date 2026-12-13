@@ -119,7 +119,10 @@ mode that left them empty was removed in the same phase.
 `pkg/seedlayer/*.go`. An optional layer above the tunnel that derives a 32-byte shared
 seed from a QKD key (ETSI 014 via an injectable `KME` interface), an ML-KEM-1024
 shared secret, or a hybrid of both, and records provenance without ever exposing
-the seed. The API, the one-key-per-session rule, and the
+the seed. The same package carries the session-path QKD orchestration
+(`sessionqkd.go`): fetch-after-verification for authenticated daemon sessions and
+the daemon-scoped consumed-ID store that refuses a replayed key ID before the KME
+is contacted — distinct from the one-shot `seed-source` derivation. The API, the one-key-per-session rule, and the
 SHA-384 fingerprint key pin — a pin, not an authenticator: the out-of-band key and
 ciphertext channel carries no integrity tag of its own, an accepted-low boundary
 recorded in the 2026-11-18 full-codebase review and re-affirmed by the one-handshake round.
@@ -131,7 +134,8 @@ recorded in the 2026-11-18 full-codebase review and re-affirmed by the one-hands
 key per call, requires a UUID key ID, and fails closed on any deviation. A
 cleartext `http://` base URL is refused unless `Config.InsecureHTTP` is set, and a
 redirect that would land on `http://` from an `https://` request is refused the same
-way as a downgrade.
+way as a downgrade. It backs `seed-source --source qkd` and, on the session path,
+the daemon's api fetch route that retrieves a client-minted key by ID.
 `seedlayer` keeps its own interface and `etsi` satisfies it structurally, so
 the two packages stay decoupled.
 
@@ -155,7 +159,11 @@ per session, so two sessions never share a seed. Under suite `0x02` the handshak
 accompanied by an X25519 shared secret in the fixed order and assembly specified by
 `PRDs/pq-wire-contract-2026-12-09.md` §5, and chained rekeys extend that assembly with the
 previous session seed; the X25519 member hedges a classical break of ML-KEM — it is not a
-second quantum backstop.
+second quantum backstop. The hello's suite-flag byte can additionally carry the QKD demand
+(contract §3.6): a QKD-sourced session derives under `burrow:session:v4:qkd` with the
+fetched key appended last (contract §5), and the daemon fetches the client-minted key only
+after the client's flight-3 signature verifies; a demand against a server that does not
+serve QKD is refused by name, never cleared and carried on.
 
 - `Session` — `ClientID`, `Seed` (32 bytes), `Method` (`"mlkem-1024"`), and
   `ServerKeyFingerprint` (SHA-384 hex of the ephemeral server key). The packet-plane work adds `Mode` (`"stdio"` or `"packet"`).
@@ -291,7 +299,9 @@ goroutines), `netinfo.go` (the network-info record codec), `reconnect.go` (the b
 reconnect), `keyring_holder.go` (the SIGHUP-reloadable client key ring), `tun_hook.go`
 (the TUN device seam and `--up-cmd`/`--down-cmd` hooks), `server_keygen.go`, `stamp.go`,
 `client_to_client.go`, `status_server.go` (the status-socket document build and serve),
-and the platform seams `hookproc_unix.go`/`hookproc_other.go` (hook process-group attr
+`qkd_server.go` (the daemon's QKD server posture — the options the composition layer
+hands the auth exchange, the start-up validation, the seed-layer units, and the fetch
+hook that runs after the client's flight-3 signature verifies), and the platform seams `hookproc_unix.go`/`hookproc_other.go` (hook process-group attr
 and group kill), `status_flock_unix.go`/`status_flock_other.go` (the status-socket
 exclusive flock), `status_umask_unix.go`/`status_umask_other.go` (socket-mode hide and
 restore around the bind window). `compat.go` is the runner-side seam the split created:
@@ -389,7 +399,10 @@ logic (file moves only, same package for the CLI half, no new interfaces):
 `main.go` (the Cobra root command, the shared `tunnelFlags`, `runContext`), `serve.go` (the
 one-shot listening side), `dial.go` (the connecting side — the legacy stdio dial and the
 authenticated dial — and the client packet plane), `up.go` (`burrow up` / `burrow down`),
-`status.go` (`burrow status`), `seed_source.go` (`seed-source`), `keygen.go`, `identity_keygen.go`,
+`status.go` (`burrow status`), `seed_source.go` (`seed-source`), `qkd.go` (the
+session-path QKD flag surface — flag validation, the up reconciliation, the check
+posture report, and the daemon server-options build), `qkdfile.go` (the client
+key-file loader), `keygen.go`, `identity_keygen.go`,
 `server_keygen.go` (the three generators), `helpers_test.go`, `status_unix_test.go`,
 `main_linux_test.go`, `main_unix_test.go`, `main_test.go`, `keypair.go`,
 `client_to_client_test.go`, `dial_test.go`, `keygen_test.go`, `identity_keygen_test.go` (in
@@ -399,7 +412,7 @@ authenticated dial — and the client packet plane), `up.go` (`burrow up` / `bur
 `installCoreDumpPosture`)
 — each with its own `*_test.go`. The daemon runtime, the client-side session machinery and the
 packet-plane helpers live in the `internal/` support packages (listed above), not in this package.
-The `etsi` package backs `seed-source`. The CLI is a Cobra tree
+The `etsi` package backs `seed-source` and the daemon's api fetch route on the session path. The CLI is a Cobra tree
 with eleven subcommands: `burrow serve`, `burrow dial`, `burrow seed-source`,
 `burrow keygen`, `burrow identity-keygen`, `burrow server-keygen`,
 `burrow up`/`burrow down`, `burrow status`, `burrow preflight`, and
@@ -690,27 +703,28 @@ The chronological per-phase build ledger lives in `CHANGELOG.md` (one entry per
 phase, each pointing back at its spec); the full record is not repeated here. Current state:
 
 - **Current phase.** burrow ships the tunnel, the authenticated daemon, the packet plane
-  (IPv4+IPv6), the `up`/`down` automated interface setup, and the status socket. The
+  (IPv4+IPv6), the `up`/`down` automated interface setup, the status socket, and the
+  optional QKD session path (an authenticated session can carry ETSI GS QKD 014 key
+  material; see `USAGE.md`, "QKD session path"). The
   post-quantum activation is landed: authenticated sessions speak v4 on both stages —
   declared suite `0x01` by default (ML-KEM-1024 with ML-DSA-87 + Ed25519 hybrid identities),
   or the opt-in hybrid suite `0x02` (ML-KEM-1024 plus X25519) within the daemon's admission
   policy — and the v2/v3
-  migration machinery is retired. Before that, Phase AF
-  landed 2026-12-08 (AF1–AF7; the phase closed 2026-12-09) as a behavior-only round:
-  health-timeout eviction retires a session raw (the client observes a truncation and
+  migration machinery is retired. Before that, the behavior-only round of 2026-12-08
+  (closed 2026-12-09) landed: health-timeout eviction retires a session raw (the client observes a truncation and
   reconnects per its posture or exits non-zero, instead of the old clean EOF), netconf
   lines always carry their duration, `down` tears endpoint pins down by resolved address
   with the blackhole halves first, and the data-key binding refuses cipher substitution
-  (the rule the v4 flow keeps). No byte-format change landed anywhere in Phase AF; the
+  (the rule the v4 flow keeps). No byte-format change landed anywhere in that round; the
   incompatible change of this cycle is the post-quantum v4 wire itself, shipped with the
   upgrade and rollback notes in `UPGRADING.md`, including the hybrid-suite (`0x02`) rollback
-  order. The Phase AF entry is
+  order. The entry for that round is
   recorded in the `CHANGELOG.md` ledger.
 - **Layout.** `pkg/` (library), `internal/` (conf/iface/runner/daemon/plat/secretfile/testutil), `cmd/burrow` (CLI).
   See `CHANGELOG.md` for the dated per-phase record of what shipped when and which
   specs each phase closed.
 - **Verification.** `gofmt` clean, `go vet` clean, `go test -race -count=1 ./...` green,
-  `make fuzz` green (nine targets), the CI wire-freeze gate and citation-grep gate clean.
+  `make fuzz` green (twelve targets), the CI wire-freeze gate and citation-grep gate clean.
   The per-phase history of gate runs is in `CHANGELOG.md`.
 
 ### Known limits (not bugs, by design)

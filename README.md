@@ -97,6 +97,18 @@ in `USAGE.md`. Key rotation itself is a no-restart drill with overlapping genera
 "Rotating a client identity with overlap" and "Rotating a server identity with overlap"
 in `USAGE.md`.
 
+An authenticated session can additionally carry ETSI GS QKD 014 key material on the
+session path: an optional mode, never a requirement — a deployment without QKD
+hardware runs unchanged — gated on real hardware for its full claims. The connecting
+side mints one key (`dial --qkd-file`) and carries its canonical key ID in flight 3
+under its own signature pair; the daemon fetches its copy by that ID only after the
+signature verifies (`serve --daemon --qkd-api`), and both sides mix the fetched key
+last into the session keying material under the label `burrow:session:v4:qkd`
+(`PRDs/pq-wire-contract-2026-12-09.md` §3.6, §5). The mode is off by default,
+fail-closed by default, and a QKD key alone is never called post-quantum — the
+session's post-quantum strength comes from the ML-KEM-1024 exchange and the hybrid
+identities. See "QKD session path" in `USAGE.md`.
+
 ## Exit codes and session end truth
 
 Every client session end classifies one of three ways (see "Key rotation and

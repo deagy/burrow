@@ -2,8 +2,8 @@
 type: usage-guide
 project: burrow
 created: 2026-11-16
-updated: 2026-12-09
-status: current through Phase AF
+updated: 2026-12-12
+status: current as of 2026-12-12
 tags: ["#burrow", "#usage", "#cli", "#qkd", "#pqc", "#tunnel"]
 ---
 
@@ -105,7 +105,7 @@ Both sides need the same policy and the same seed. `serve` listens, `dial` conne
 | PQC shared secret | `burrow seed-source --source pqc` | ML-KEM-1024 |
 | Hybrid | `burrow seed-source --source hybrid` | QKD + PQC through HKDF |
 
-`serve` and `dial` never fetch QKD or PQC material themselves. They read a seed file produced by `seed-source`. That is the one-shot stdio path: an authenticated session (`serve --daemon`, or a `dial` with an identity) takes its seed from the per-session exchange and rejects `--seed`, `--seed-file`, and `SEED_ENV` outright.
+On the one-shot stdio path, `serve` and `dial` never fetch QKD or PQC material themselves. They read a seed file produced by `seed-source`. That is the one-shot stdio path: an authenticated session (`serve --daemon`, or a `dial` with an identity) takes its seed from the per-session exchange and rejects `--seed`, `--seed-file`, and `SEED_ENV` outright. An authenticated session can additionally run the optional QKD session path (see [QKD session path](#qkd-session-path)): the connecting side mints its key from a key file (`dial --qkd-file`) and the daemon fetches it by key ID (`serve --qkd-api`). That path is independent of the one-shot `seed-source` surface above — it carries QKD material inside an authenticated exchange, not a seed file.
 
 ## Choose a policy
 
@@ -297,7 +297,7 @@ All three keygens — `identity-keygen`, `server-keygen`, and `keygen` — refus
 
 ### Per-session key
 
-Each session runs an ephemeral ML-KEM-1024 exchange: the server sends a fresh encapsulation key and a 32-byte challenge, the client encapsulates and signs with its hybrid pair, and both derive a fresh 32-byte session seed with HKDF-SHA-384 under the info label `burrow:session:v4`. The derivation is domain-separated per protocol version, so sessions under different version labels can never share a seed or a handshake key from the same shared secret. On suite `0x02` (the opt-in hybrid) the seed's input keying material is the ML-KEM-1024 handshake secret followed by the X25519 shared secret in the fixed order, with no separators, specified by [`PRDs/pq-wire-contract-2026-12-09.md`](./PRDs/pq-wire-contract-2026-12-09.md) §5 — the same assembly, extended with the previous session seed, feeds every chained rekey of a hybrid session. The X25519 member is a hedge against a classical break of ML-KEM, not a second quantum backstop. There is no static ML-KEM key file; the server discards its ephemeral keypair per session. Two sessions never share a seed.
+Each session runs an ephemeral ML-KEM-1024 exchange: the server sends a fresh encapsulation key and a 32-byte challenge, the client encapsulates and signs with its hybrid pair, and both derive a fresh 32-byte session seed with HKDF-SHA-384 under the info label `burrow:session:v4`. The derivation is domain-separated per protocol version, so sessions under different version labels can never share a seed or a handshake key from the same shared secret. On suite `0x02` (the opt-in hybrid) the seed's input keying material is the ML-KEM-1024 handshake secret followed by the X25519 shared secret in the fixed order, with no separators, specified by [`PRDs/pq-wire-contract-2026-12-09.md`](./PRDs/pq-wire-contract-2026-12-09.md) §5 — the same assembly, extended with the previous session seed, feeds every chained rekey of a hybrid session. The X25519 member is a hedge against a classical break of ML-KEM, not a second quantum backstop. There is no static ML-KEM key file; the server discards its ephemeral keypair per session. Two sessions never share a seed. A QKD-sourced session derives under a distinct label (`burrow:session:v4:qkd`) with the fetched QKD key appended last (contract §5); see [QKD session path](#qkd-session-path).
 
 ### Server identity
 
@@ -389,6 +389,51 @@ Client:
 An unknown client ID, a bad signature, a tampered ciphertext, or a malformed field fails closed. The daemon keeps serving, and a rejected client does not consume a `--max-clients` slot. Session logs carry the session ID, client ID, method `mlkem-1024`, and the SHA-384 fingerprint of the ephemeral server key, plus one `server identity=...` line per session; they never carry the seed. The per-session evidence record adds `client_id`.
 
 The server's identity is verified before the tunnel handshake: a pinned client (and every conf-path client) refuses a session whose server proof does not match its pin (see [Server identity](#server-identity)). A flag-path `dial` without `--server-key` still has no server authentication beyond self-consistency and the unpinned log line. Revoking a client is a key-ring edit plus `SIGHUP`: the reload authenticates new sessions against the new ring and force-closes the live sessions of a removed client or of a client whose `public_key` was replaced — revocation takes effect at reload time, not on the client's next connection (see [Reloading the key ring with SIGHUP](#reloading-the-key-ring-with-sighup)). There is still no revocation protocol and no per-client expiry.
+
+## QKD session path
+
+An authenticated session can additionally carry ETSI GS QKD 014 key material on the session path: an optional mode, demanded on the hello's suite-flag byte ([`PRDs/pq-wire-contract-2026-12-09.md`](./PRDs/pq-wire-contract-2026-12-09.md) §3.6), agreed before any key material moves. The mode is optional — a deployment without QKD hardware runs unchanged; it adds a mode, never a requirement — and it is gated on real hardware for its full claims. What remains unproven without hardware is stated below, never silently claimed.
+
+The one-key model (contract §3.6): the connecting side mints one key from its key file and carries the canonical UUID key ID in flight 3 under its own signature pair; the daemon fetches its own copy of that key from the key management entity by that ID, and only after the client's flight-3 signature verifies — a corrupted signature costs zero KME requests. Both sides then mix the fetched key last into the session keying material under the label `burrow:session:v4:qkd` (contract §5), so a KEM break alone no longer compromises the session seed, and the existing mutual key confirmation proves both ends hold the same key before any traffic flows. There is no mid-session re-fetch: one key set per session lifetime.
+
+### Flags
+
+| Side | Flag | Meaning |
+|---|---|---|
+| `dial` | `--qkd-file PATH` | mint the session key from the key-material file; the key ID rides flight 3 under the client's signature |
+| `serve --daemon` | `--qkd-api URL` | fetch the client-minted key by ID from the named KME endpoint |
+| `serve --daemon` | `--qkd-channel NAME` | name a key channel instead of a KME endpoint — passes flag validation, but is refused at start-up by name: only the api source has a daemon fetch route |
+
+The sources are role-gated and validated before any socket opens: a file source on the listening side, or an api/channel source on the connecting side, is refused; a credential without its source is refused by name; a listening-side source requires `--daemon` (a one-shot serve has no peer to fetch a key for). QKD mode defaults off. The key file carries the canonical UUID key ID and the key material together in the contract §3.6 flight-3 framing (one length byte, the ID, the material); a wrong width, a wrong length byte, or an unreadable file is a named local error before any byte leaves.
+
+### Conf keys
+
+The `[Tunnel]` section carries the same surface for conf-path runs (see [The conf file](#the-conf-file)):
+
+| Key | Values | Notes |
+|---|---|---|
+| `QKDSource` | `off` \| `file` \| `api` \| `channel` | default `off`; role-gated — `file` is a connecting-side source, `api`/`channel` listening-side |
+| `QKDFile` / `QKDAPI` / `QKDChannel` | path / URL / name | the credential for the named source; refused when the source does not match it, and refused with the mode off |
+| `QKDFailMode` | `fail-closed` \| `degrade` | default `fail-closed`; `degrade` is an explicit opt-out |
+| `QKDPollInterval` / `QKDFetchDeadline` | Go durations | bounded around the defaults (250 ms / 2 s; bounds 1 ms–30 s); values outside the bounds refuse by name |
+
+The daemon fetches under the secure application entity name `burrow-peer` — a documented constant; the conf surface has no SAE key yet. `up` reconciles its `--qkd-*` flags against the loaded conf on the equal-or-fatal rule the house applies to `--reconnect`: flag-only adopts the flag, conf-only keeps the conf, both set must agree, and a disagreement is fatal rather than silently won by either side.
+
+### Failure behaviour
+
+Fail-closed is the default on both sides: a dial whose key file cannot be read refuses locally before any byte leaves; a daemon whose fetch fails refuses the session. `degrade` is an explicit, client-side-only choice — the dial proceeds plain and prints `burrow: QKD degrade: <cause>; proceeding without a QKD-sourced session key` to stderr, recording the fact on the session outcome; the server treats the failure mode as inert. A client that demands QKD against a server that does not serve it is refused by name (`burrow: QKD not served`), never cleared and carried on.
+
+The daemon keeps a file-backed consumed-ID store (`qkd-consumed.ids`) beside its own state files: a replayed key ID is refused by name before the KME is contacted, and the store survives a restart, so a replayed ID is refused across sessions. Refusals log one aggregate line per source and reason — `qkd reason=consumed-id`, `qkd reason=key-size`, or `qkd reason=fetch-failure` — with the key ID deliberately excluded from the subject.
+
+### Observation
+
+`burrow check` reports the QKD posture of a conf offline: the source mode, the credential's presence (never its contents), the bounded knobs, and the failure mode; an api source states the endpoint it would fetch from without probing it (`state=not-probed`). `burrow status` prints one `qkd: channel=<source> key_id=<id> failures=<n>` line — daemon-scope facts of the posture itself, absent entirely when the posture is off — and the status document gains `qkd_channel`, `qkd_key_id`, and `qkd_failures` as additive fields at version 2 (absent when off; an older reader sees them as unknown keys and never rejects the document).
+
+### What the key does and does not claim
+
+The QKD key is an independent physical-layer entropy contributor to the session keying material, mixed through the contract §5 derivation alongside the KEM output — a KEM break alone no longer compromises the session seed. It is not a post-quantum claim on its own: the session's post-quantum strength comes from the ML-KEM-1024 exchange and the hybrid identities, and the QKD key adds an independent contributor beside them. The fixed key width is burrow's adapter choice under the owner's ruling of 2026-12-09 — the ETSI GS QKD 014 standard permits longer keys — and no document may attribute the cap to the standard. The key reaches the system over HTTPS with a TLS 1.2 floor to trusted key management entities, so no document may attribute the key's secrecy to physics alone (contract §5).
+
+What remains unproven without hardware, stated as unproven, never silently claimed: real KME mint/fetch latency and availability behavior; vendor mTLS certificate chains and CA pinning against real KMEs; real KME key-lifecycle semantics (expiration, revocation, re-mint); any QSE governance claim.
 
 ## VPN / packet plane
 
@@ -615,6 +660,15 @@ ServerKey = /etc/burrow/server.key.pub
 # Client reconnect budget (integer 0..1000), same meaning and default (0 = off)
 # as --reconnect. Must equal --reconnect when the flag is also given.
 # Reconnect = 10
+# QKD session path (optional; default off). file is a connecting-side source;
+# api and channel are listening-side sources and are refused in a client conf.
+# The credential key must match the source, and any QKD key written with the
+# mode off is refused (see "QKD session path").
+# QKDSource = file
+# QKDFile = /etc/burrow/client-qkd.key
+# QKDFailMode = fail-closed   # fail-closed | degrade; degrade is client-side only
+# QKDPollInterval = 250ms     # bounded 1ms..30s
+# QKDFetchDeadline = 2s       # bounded 1ms..30s
 ```
 
 Server (daemon) conf — the authenticated daemon, configured device included:
@@ -686,9 +740,14 @@ StatusSocket = /run/burrow/burrow.sock
 # otp/plain opt-in (bool); default false; an explicit otp/plain Policy is
 # refused without it.
 # Experimental = true
+# QKD session path (optional; default off). api and channel are listening-side
+# sources; file is a connecting-side source and is refused in a [Daemon] conf.
+# The credential key must match the source (see "QKD session path").
+# QKDSource = api
+# QKDAPI = https://alicekme
 ```
 
-The optional `[Tunnel]` section carries transport tuning shared by both sides; most confs have no `[Tunnel]` section at all. Its keys are `WriteTimeout`: the per-frame write deadline on the tunnel connection — the control-plane writes of the rekey exchange and the ping/rekey-ask sends are bounded by it too — a Go duration with the same meaning as the `--write-timeout` flag and the same default `0` — no per-frame write deadline; `Experimental`: the otp/plain opt-in, a bool with the same meaning as the `--experimental` flag and the same default (`false`) — an explicit `otp`/`plain` `Policy` in a conf is refused unless this is `true` —; and `Reconnect`: the client reconnect budget, an integer `0..1000` with the same meaning and the same default (`0` = off) as the `--reconnect` flag. `Reconnect` is a client key: a `[Daemon]` conf that sets it is refused — `conf: <path>: [Tunnel] Reconnect is a client key; the listening side never reconnects` — and when `up` is given both the flag and the key they must be equal, or the run fails before dialing with `burrow: --reconnect 5 conflicts with [Tunnel] Reconnect 2 in <path>`. A bad value is fatal before anything opens, like every other value: `conf: /etc/burrow/server.conf:14: WriteTimeout "banana": time: invalid duration "banana"`. An unknown or duplicate key inside `[Tunnel]` is fatal under the same rule as in any other section.
+The optional `[Tunnel]` section carries transport tuning shared by both sides; most confs have no `[Tunnel]` section at all. Its keys are `WriteTimeout`: the per-frame write deadline on the tunnel connection — the control-plane writes of the rekey exchange and the ping/rekey-ask sends are bounded by it too — a Go duration with the same meaning as the `--write-timeout` flag and the same default `0` — no per-frame write deadline; `Experimental`: the otp/plain opt-in, a bool with the same meaning as the `--experimental` flag and the same default (`false`) — an explicit `otp`/`plain` `Policy` in a conf is refused unless this is `true` —; and `Reconnect`: the client reconnect budget, an integer `0..1000` with the same meaning and the same default (`0` = off) as the `--reconnect` flag. `Reconnect` is a client key: a `[Daemon]` conf that sets it is refused — `conf: <path>: [Tunnel] Reconnect is a client key; the listening side never reconnects` — and when `up` is given both the flag and the key they must be equal, or the run fails before dialing with `burrow: --reconnect 5 conflicts with [Tunnel] Reconnect 2 in <path>`. A bad value is fatal before anything opens, like every other value: `conf: /etc/burrow/server.conf:14: WriteTimeout "banana": time: invalid duration "banana"`. An unknown or duplicate key inside `[Tunnel]` is fatal under the same rule as in any other section. The section also carries the optional QKD session-key surface — `QKDSource` and its credential keys, `QKDFailMode`, and the two bounded interaction knobs — role-gated like `Reconnect`: see [QKD session path](#qkd-session-path).
 
 ### Running as root: conf and secret governance
 
@@ -1340,7 +1399,7 @@ Zero disables a timeout. `--dial-timeout` bounds the pool attempt, not the sessi
 - `aesgcm` is the CNSA 2.0 key-establishment/symmetric profile, partial: the HMAC-SHA256 tunnel-key expansion — and in authenticated sessions the ML-DSA-87/Ed25519 hybrid signatures — are outside the CNSA 2.0 claim. `otp` and `plain` are not CNSA 2.0.
 - A port pool defeats a one-port sniffer only. It is obscurity, not secrecy.
 - A live `Conn` never hops ports mid-session.
-- QKD keys are one per session and zeroized after the seed is derived.
+- QKD keys are one per session. On the `seed-source` path the seed material is zeroized once the tunnel seed is derived; on the session path the assembled derivation input is erased, and the caller's key slices — the client's key-file material and the daemon's fetched material — are left to their owners: burrow does not zeroize them.
 - v4 server identity: a pinned client verifies the server's hybrid identity proof (ML-DSA-87 + Ed25519 signatures over the server-tagged v4 transcript) and the presented identity bundle against its pin, before the tunnel handshake, and fails closed on mismatch; an unpinned `dial` only checks self-consistency and logs `server identity=unpinned fingerprint=...` — treat it as unauthenticated.
 - The evidence record and logs name the source, method, key ID, and fingerprint. They never name the seed.
 - The daemon's status socket is unauthenticated apart from its `0600` mode: anyone who can open it — same uid, or root — reads client ids, peer addresses, and traffic counters. It never exposes seed or key material; the key-ring `sha256` is a change marker, not a secret.
