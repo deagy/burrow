@@ -311,6 +311,19 @@ jobs:
         #     from them, so the wire shape is untouched. The package's own
         #     assertions moved by addition only, with no pinned string deleted
         #     (pkg/seedlayer/seedlayer.go, seedlayer_test.go).
+        #   - the wire codec now carries the QKD negotiation grammar: the demand
+        #     bit rides both flights inside the signed transcript, the 37-byte
+        #     key-id field exists on flight 3 exactly when demanded, and a
+        #     one-sided demand is refused by name with one new frozen refusal
+        #     golden; plain (non-QKD) flight bytes are byte-identical and every
+        #     existing golden digest is unchanged
+        #     (pkg/auth/wire_v4.go, pkg/auth/auth_v4.go, pkg/auth/auth.go,
+        #     pkg/auth/refusal_record.go, pkg/auth/qkd_wire_test.go,
+        #     pkg/auth/qkd_negotiation_test.go,
+        #     pkg/auth/testdata/goldens/01-qkd-c2s-1.hex,
+        #     pkg/auth/testdata/goldens/01-qkd-s2c-2.hex,
+        #     pkg/auth/testdata/goldens/01-qkd-c2s-3.hex,
+        #     pkg/auth/testdata/goldens/qkd-not-served-refusal.txt).
         # Zero golden deletions across the range, checked as its own step. A
         # landing that touches ANY wire file outside this list turns this step
         # red until the reason is recorded in the phase spec and the list
@@ -326,6 +339,7 @@ jobs:
             pkg/auth/auth_v4_test.go pkg/auth/refusal_record.go \
             pkg/auth/refusal_goldens_link_test.go pkg/auth/refusal_record_test.go \
             pkg/auth/suite_selection_test.go \
+            pkg/auth/qkd_negotiation_test.go pkg/auth/qkd_wire_test.go \
             pkg/auth/keyring.go pkg/auth/fuzz_keyring_test.go \
             pkg/auth/keyring_v3_test.go \
             pkg/auth/testdata/fuzz/FuzzKeyRing/v3-inactive-accepted.txt \
@@ -352,6 +366,10 @@ jobs:
             pkg/auth/testdata/goldens/02-presented-c2s-3.hex \
             pkg/auth/testdata/goldens/02-presented-s2c-2.hex \
             pkg/auth/testdata/goldens/02-presented-s2c-4.hex \
+            pkg/auth/testdata/goldens/01-qkd-c2s-1.hex \
+            pkg/auth/testdata/goldens/01-qkd-c2s-3.hex \
+            pkg/auth/testdata/goldens/01-qkd-s2c-2.hex \
+            pkg/auth/testdata/goldens/qkd-not-served-refusal.txt \
             pkg/tunnel/conn.go \
             pkg/tunnel/rekey.go pkg/tunnel/rekey_test.go \
             pkg/tunnel/rekey_goldens_test.go \

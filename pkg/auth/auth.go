@@ -241,6 +241,14 @@ type ClientConfig struct {
 	// is not an approved algorithm there); any other value fails config
 	// validation naming the value.
 	Suite byte
+
+	// QKD asks for a QKD-sourced session key: the client sets the QKD demand
+	// bit (suite_flags bit 6, contract §3.6) on its hello, carries the minted
+	// qkd_key_id on flight 3 under its own signature, and both bits ride in the
+	// signed transcript. A server that does not serve QKD refuses the demand by
+	// name; this client never retries without the bit. This track ships the
+	// negotiation grammar only — no conf key, no KME wiring yet.
+	QKD bool
 }
 
 // ServerConfig configures the server side of the exchange.
@@ -270,6 +278,14 @@ type ServerConfig struct {
 	// 0x02. An out-of-set value fails config validation naming the value; a
 	// suite below the floor is a terminal refusal naming the policy.
 	MinimumSecurity string
+
+	// QKD is whether this server serves QKD-sourced session keys. A hello
+	// demanding the QKD bit (suite_flags bit 6, contract §3.6) against a server
+	// with this off is refused by name with a contract §8 record — the demand
+	// is refused, never silently cleared. When on, the bit is echoed exactly as
+	// demanded and both bits ride in the signed transcript. This track ships
+	// the negotiation grammar only; the KME wiring lands in a later phase.
+	QKD bool
 }
 
 // ClientEstablish performs the client side of the v4 exchange on the suite

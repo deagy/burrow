@@ -9,7 +9,10 @@
 // selection lands, a live hello asking for 0x02 is refused by name, and in
 // a fips140-only build that refusal additionally names the mode (contract
 // §1), decided from crypto/fips140.Enforced once per decision. The QKD
-// demand bit belongs to a later phase and is refused by name everywhere.
+// demand bit is negotiated grammar (contract §3.6): the codec carries it on
+// the flights and the key-id field it opens; whether a session RUNS with it
+// is the admission path's decision (serverAdmitQKD), and a one-sided demand
+// is refused by name, never silently cleared.
 //
 // The codec is the live flight path's parser and encoder (auth_v4.go), and
 // the same material the golden-pinned KATs digest.
@@ -58,7 +61,12 @@ const (
 	//     codec's grammar and the admission policy agree); refused by name
 	//     on suite 0x01, and an echo that clears a demanded bit is a
 	//     protocol death, never a silent clear.
-	//   bit6 0x40 QKD demand — refused by name, not yet implemented.
+	//   bit6 0x40 QKD demand — a demand, not a preference (contract §1):
+	//     the client sets it on the hello, the server echoes it exactly as
+	//     accepted, and both bits ride inside the signed transcript, so an
+	//     on-path attacker cannot flip either without breaking both
+	//     signatures. A peer that does not serve QKD refuses the hello by
+	//     name; it does not clear the bit and carry on.
 	//   bit5 0x20 reserved, MUST be zero; a hello carrying it is refused.
 	suiteFlagPresentationRequest = 0x80
 	suiteFlagChainingRequest     = 0x10
@@ -76,6 +84,21 @@ const (
 	// x25519KeySize X: one x25519 public value, carried by suite 0x02's
 	// flights 2 and 3 and by neither flight of suite 0x01 (contract §2/§3).
 	x25519KeySize = 32
+
+	// qkdKeyIDLenByte is the qkd_key_id field's length byte: the field is
+	// id_len[1] || id[36] = 37 bytes wide (contract §3.6), and the length
+	// byte is always 0x24 — a peer that sends anything else is refused by
+	// name before the id bytes are consumed.
+	qkdKeyIDLenByte = 0x24
+
+	// qkdKeyIDLen is the key-id width: 36 bytes of lowercase UUID ASCII with
+	// hyphens, the same form pkg/etsi validates (contract §3.6).
+	qkdKeyIDLen = 36
+
+	// qkdKeyIDFieldWidth is the whole field's width on flight 3: the length
+	// byte plus the id (contract §3.6/§6 — a QKD session adds exactly these
+	// 37 bytes to flight 3).
+	qkdKeyIDFieldWidth = 1 + qkdKeyIDLen
 )
 
 // fipsOnlyMode reports whether this build runs under GOFIPS140 enforcement
@@ -172,6 +195,47 @@ func (e *ErrSuiteNotAllowed) WireReason() string {
 	}
 }
 
+// qkdNotServedRefusalText is the wire-visible ≤32-byte reason a v4 server
+// writes when a hello demands the QKD bit against a server that does not
+// serve QKD (contract §1/§8): the demand is refused by name, never cleared
+// and carried on. Pinned byte for byte by its golden, exactly as the version
+// and suite texts are.
+const qkdNotServedRefusalText = "burrow: QKD not served"
+
+// ErrQKDNotServed reports a hello carrying the QKD demand bit against a
+// server that does not serve QKD (contract §1/§3.6): there is no downgrade
+// and no silent clear — the demand is terminal. Unwrap ties it to
+// ErrProtocol; WireReason carries the exact contract §8 text written on the
+// stream, which the client reads as an understood refusal that charges zero
+// reconnect attempts (contract §8).
+type ErrQKDNotServed struct {
+	Demanded byte // the demanded bit (suiteFlagQKDRequest)
+}
+
+func (e *ErrQKDNotServed) Error() string {
+	// Sprintf, not %w: wrapping is carried by Unwrap, and this names the
+	// demanded bit without vet's complaint.
+	return fmt.Sprintf("%s: hello demanded QKD bit 0x%02x, this server does not serve QKD", ErrProtocol.Error(), e.Demanded)
+}
+
+func (e *ErrQKDNotServed) Unwrap() error { return ErrProtocol }
+
+func (e *ErrQKDNotServed) WireReason() string { return qkdNotServedRefusalText }
+
+// serverAdmitQKD applies the two-ended rule to the QKD demand bit (contract
+// §3.6): a hello that demands it against a server that does not serve QKD is
+// refused by name — the bit is never silently cleared and carried on, because
+// both bits ride inside the signed transcript and a cleared demand would open
+// a divergent session. A server that does serve QKD echoes the bit exactly as
+// accepted; nothing here mints or fetches key material (that is a later
+// track's work).
+func serverAdmitQKD(cfg ServerConfig, suiteFlags byte) error {
+	if suiteFlags&suiteFlagQKDRequest != 0 && !cfg.QKD {
+		return &ErrQKDNotServed{Demanded: suiteFlagQKDRequest}
+	}
+	return nil
+}
+
 // serverAdmitSuite applies the operator's admission policy to a suite the
 // build already supports: the configured allowlist admits suite 0x01 always
 // (an allowlist can never lock out the mandatory suite) plus any listed
@@ -195,9 +259,11 @@ func serverAdmitSuite(cfg ServerConfig, suite byte) error {
 
 // validateV4SuiteFlags checks a suite_flags byte against the contract's
 // suite table and this build's supported set. Unknown suite ids, the
-// reserved bit, the chaining bit outside suite 0x02, and the QKD bit are all
-// refused by name; the presentation-request bit is allowed (it selects the
-// presented mode). Suite 0x02 passes here when the build supports it —
+// reserved bit, and the chaining bit outside suite 0x02 are all refused by
+// name; the presentation-request bit is allowed (it selects the presented
+// mode), and the QKD bit is allowed here too — whether a session RUNS with
+// it is the admission path's decision (serverAdmitQKD), not the codec's.
+// Suite 0x02 passes here when the build supports it —
 // whether this server ADMITS it is the operator policy layer's decision
 // (serverAdmitSuite), and a fips140-only build refuses it with a typed error
 // naming the mode before any policy runs.
@@ -217,9 +283,6 @@ func validateV4SuiteFlags(flags byte) error {
 	if flags&suiteFlagChainingRequest != 0 && flags&suiteIDMask != suiteIDHybrid {
 		return fmt.Errorf("%w: suite flags 0x%02x carry chaining demand 0x%02x, suite 0x%02x only", ErrProtocol, flags, suiteFlagChainingRequest, suiteIDHybrid)
 	}
-	if flags&suiteFlagQKDRequest != 0 {
-		return fmt.Errorf("%w: suite flags 0x%02x carry QKD demand 0x%02x, not implemented", ErrProtocol, flags, suiteFlagQKDRequest)
-	}
 	return nil
 }
 
@@ -227,8 +290,10 @@ func validateV4SuiteFlags(flags byte) error {
 // suite_flags byte: it decides which flights the codec can parse, not which
 // sessions this process runs. It accepts the two suite ids whose layouts it
 // understands — 0x01 (X = 0) and 0x02 (X = 32) — and refuses everything
-// else by name: unknown suite ids, the reserved bit, the chaining bit on
-// suite 0x01 (chaining is a suite 0x02 property), and the QKD bit. It never
+// else by name: unknown suite ids, the reserved bit, and the chaining bit on
+// suite 0x01 (chaining is a suite 0x02 property). The QKD bit is grammar the
+// codec carries (contract §3.6); whether a session runs with it is the
+// admission path's decision. It never
 // consults the FIPS mode: whether suite 0x02 may RUN is the admission
 // policy's decision, and a mode-dependent parser would make codec bytes
 // mode-dependent.
@@ -243,9 +308,6 @@ func validateV4SuiteFlagsCodec(flags byte) error {
 	}
 	if flags&suiteFlagChainingRequest != 0 && flags&suiteIDMask == suiteIDMLKEM1024 {
 		return fmt.Errorf("%w: suite flags 0x%02x carry chaining demand 0x%02x, suite 0x%02x only", ErrProtocol, flags, suiteFlagChainingRequest, suiteIDHybrid)
-	}
-	if flags&suiteFlagQKDRequest != 0 {
-		return fmt.Errorf("%w: suite flags 0x%02x carry QKD demand 0x%02x, not implemented", ErrProtocol, flags, suiteFlagQKDRequest)
 	}
 	return nil
 }
@@ -272,9 +334,15 @@ func v4Flight2Width(flags byte, bundlePresent bool) int {
 }
 
 // v4Flight3Width is the flight-3 width for a suite: kemCT[1568] ||
-// xPub_client[X] || clientSig[4691] (contract §3).
+// xPub_client[X] || qkd_key_id[37]† || clientSig[4691] (contract §3,
+// §3.6). The key-id field rides exactly when bit 6 is set in the flags, so
+// a QKD session adds exactly these 37 bytes to flight 3 (contract §6).
 func v4Flight3Width(flags byte) int {
-	return kemCiphertextSize + suiteXWidth(flags) + sigPairSize
+	n := kemCiphertextSize + suiteXWidth(flags) + sigPairSize
+	if flags&suiteFlagQKDRequest != 0 {
+		n += qkdKeyIDFieldWidth
+	}
+	return n
 }
 
 // v4Hello is the decoded flight 1 (client → server): version byte is
@@ -302,11 +370,15 @@ type v4ServerReply struct {
 // v4ClientReply is the decoded flight 3 (client → server). For suite 0x01
 // the layout is kemCT[1568] || clientSig[4691] — no xPub_client field
 // (X = 0); for suite 0x02 it is kemCT[1568] || xPub_client[32] ||
-// clientSig[4691] (contract §3). Flight 3 carries no suite byte, so the
-// caller supplies the suite flags to the codec.
+// clientSig[4691] (contract §3). When bit 6 is set in the suite flags, the
+// qkd_key_id field — id_len[1] || id[36], exactly 37 bytes — rides between
+// the x25519 field and the signature pair (contract §3.6), present exactly
+// when the bit is set. Flight 3 carries no suite byte, so the caller
+// supplies the suite flags to the codec.
 type v4ClientReply struct {
 	KemCiphertext    []byte
 	XClientPublicKey []byte // nil for suite 0x01 (X = 0)
+	QKDKeyID         []byte // nil when bit 6 clear; canonical lowercase UUID when set
 	ClientSig        []byte
 }
 
@@ -449,8 +521,9 @@ func parseV4ServerReply(buf []byte) (v4ServerReply, error) {
 }
 
 // parseV4ClientReply decodes a flight-3 buffer: kemCT[1568] ||
-// xPub_client[X] || clientSig[4691] (contract §3; X = 0 for suite 0x01,
-// X = 32 for suite 0x02). Flight 3 carries no suite byte — the caller
+// xPub_client[X] || qkd_key_id[37]† || clientSig[4691] (contract §3, §3.6;
+// X = 0 for suite 0x01, X = 32 for suite 0x02; † present exactly when bit
+// 6 is set in the flags). Flight 3 carries no suite byte — the caller
 // supplies the negotiated suite flags, as it supplies flight 4's bundle
 // presence for the same reason: the layout was fixed at step 2.
 func parseV4ClientReply(buf []byte, suiteFlags byte) (v4ClientReply, error) {
@@ -471,6 +544,27 @@ func parseV4ClientReply(buf []byte, suiteFlags byte) (v4ClientReply, error) {
 		}
 		r.XClientPublicKey = xPub
 	}
+	if suiteFlags&suiteFlagQKDRequest != 0 {
+		// The length byte is refused BEFORE the id bytes are read, so a
+		// hostile length cannot make the reader consume unbounded bytes.
+		// The flight buffer itself is priced whole by the caller, so the
+		// consumed-count evidence stays bounded (contract §3.6).
+		lenByte, err := c.readByte("qkd key id length")
+		if err != nil {
+			return r, err
+		}
+		if lenByte != qkdKeyIDLenByte {
+			return r, fmt.Errorf("%w: qkd key id length byte 0x%02x, want 0x%02x", ErrProtocol, lenByte, qkdKeyIDLenByte)
+		}
+		id, err := c.readFixed("qkd key id", qkdKeyIDLen)
+		if err != nil {
+			return r, err
+		}
+		if err := validateCanonicalQKDKeyID(id); err != nil {
+			return r, err
+		}
+		r.QKDKeyID = id
+	}
 	sig, err := c.readFixed("client signature pair", sigPairSize)
 	if err != nil {
 		return r, err
@@ -480,6 +574,37 @@ func parseV4ClientReply(buf []byte, suiteFlags byte) (v4ClientReply, error) {
 		return r, err
 	}
 	return r, nil
+}
+
+// validateCanonicalQKDKeyID checks a qkd_key_id field's shape (contract
+// §3.6): exactly 36 bytes, hyphens at positions 8/13/18/23, lowercase hex
+// elsewhere — the canonical UUID form pkg/etsi's dec_keys?key_ID= grammar
+// carries. Uppercase hex is refused rather than folded: the field ships
+// exactly as minted, and a validator that accepted both cases would let a
+// peer re-encode a width the minting side never produced. The refusal names
+// the offending value (the field is the client's own mint, so quoting it
+// identifies nothing private).
+func validateCanonicalQKDKeyID(id []byte) error {
+	if len(id) != qkdKeyIDLen {
+		return fmt.Errorf("%w: qkd key id %q must be %d bytes", ErrProtocol, string(id), qkdKeyIDLen)
+	}
+	for i, c := range id {
+		switch i {
+		case 8, 13, 18, 23:
+			if c != '-' {
+				return fmt.Errorf("%w: qkd key id %q carries no hyphen at position %d", ErrProtocol, string(id), i)
+			}
+		default:
+			if !isLowerHexByte(c) {
+				return fmt.Errorf("%w: qkd key id %q carries non-lowercase-hex byte 0x%02x at position %d", ErrProtocol, string(id), c, i)
+			}
+		}
+	}
+	return nil
+}
+
+func isLowerHexByte(c byte) bool {
+	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')
 }
 
 // parseV4ServerFinal decodes a flight-4 buffer: serverSig[4691] ||
@@ -595,8 +720,8 @@ func encodeV4ServerReply(r v4ServerReply) ([]byte, error) {
 
 // encodeV4ClientReply emits flight 3: kemCT[1568] || xPub_client[X] ||
 // clientSig[4691] (contract §3). Flight 3 carries no suite byte; the caller
-// supplies the negotiated suite flags, and the x25519 public key must be
-// present exactly when that suite carries one.
+// supplies the negotiated suite flags, and the x25519 public key and the
+// qkd key id must each be present exactly when the suite flags demand them.
 func encodeV4ClientReply(r v4ClientReply, suiteFlags byte) ([]byte, error) {
 	if err := validateV4SuiteFlagsCodec(suiteFlags); err != nil {
 		return nil, err
@@ -613,6 +738,20 @@ func encodeV4ClientReply(r v4ClientReply, suiteFlags byte) ([]byte, error) {
 	case xw > 0 && len(r.XClientPublicKey) != xw:
 		return nil, fmt.Errorf("%w: client x25519 public key must be %d bytes", ErrKey, xw)
 	}
+	qkdPresent := suiteFlags&suiteFlagQKDRequest != 0
+	switch {
+	case qkdPresent && r.QKDKeyID == nil:
+		return nil, fmt.Errorf("%w: suite flags 0x%02x demand the qkd key id, but it is nil", ErrProtocol, suiteFlags&suiteIDMask)
+	case !qkdPresent && r.QKDKeyID != nil:
+		return nil, fmt.Errorf("%w: suite flags 0x%02x refuse the qkd key id, but one was supplied", ErrProtocol, suiteFlags&suiteIDMask)
+	case qkdPresent && len(r.QKDKeyID) != qkdKeyIDLen:
+		return nil, fmt.Errorf("%w: qkd key id must be %d bytes", ErrKey, qkdKeyIDLen)
+	}
+	if qkdPresent {
+		if err := validateCanonicalQKDKeyID(r.QKDKeyID); err != nil {
+			return nil, err
+		}
+	}
 	if len(r.ClientSig) != sigPairSize {
 		return nil, fmt.Errorf("%w: client signature pair must be %d bytes", ErrKey, sigPairSize)
 	}
@@ -620,6 +759,10 @@ func encodeV4ClientReply(r v4ClientReply, suiteFlags byte) ([]byte, error) {
 	out = append(out, r.KemCiphertext...)
 	if xw > 0 {
 		out = append(out, r.XClientPublicKey...)
+	}
+	if qkdPresent {
+		out = append(out, qkdKeyIDLenByte)
+		out = append(out, r.QKDKeyID...)
 	}
 	out = append(out, r.ClientSig...)
 	return out, nil

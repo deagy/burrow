@@ -1016,8 +1016,10 @@ func TestClientEstablishInjectedRefusalRecordEndsTheAttempt(t *testing.T) {
 
 // TestServerEstablishSuiteRefusalIntakePriced prices the suite-field
 // refusals: every hostile suite byte — unknown id, reserved bit, chaining
-// demand, QKD demand — is refused by name after exactly the two header bytes
-// are consumed, before the client ID length is even read (contract §1, §3).
+// demand — is refused by name after exactly the two header bytes are
+// consumed, before the client ID length is even read (contract §1, §3).
+// The QKD demand bit is negotiated grammar rather than a suite-field
+// refusal; its one-sided refusal is priced in the QKD negotiation tests.
 func TestServerEstablishSuiteRefusalIntakePriced(t *testing.T) {
 	cases := []struct {
 		name       string
@@ -1027,7 +1029,6 @@ func TestServerEstablishSuiteRefusalIntakePriced(t *testing.T) {
 		{"suite 0x02 off the default allowlist", 0x02, "suite 0x02 not admitted by this server's allowlist policy"},
 		{"reserved bit", suiteIDMLKEM1024 | suiteFlagReservedMask, "reserved bit 0x20"},
 		{"chaining demand", suiteIDMLKEM1024 | suiteFlagChainingRequest, "chaining demand 0x10"},
-		{"QKD demand", suiteIDMLKEM1024 | suiteFlagQKDRequest, "QKD demand 0x40"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

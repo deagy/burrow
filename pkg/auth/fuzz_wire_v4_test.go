@@ -53,9 +53,10 @@ func FuzzWireV4(f *testing.F) {
 	serverFinalPresented := append(append([]byte(nil), serverSig...), bundle...)
 
 	// Flight 1: valid in both presentation modes for both declared suites,
-	// plus every refusal the grammar makes (bad version, suite outside the
-	// codec set, reserved/QKD bits, chaining with 0x01, ID length 0,
-	// unknown mode, trailing byte, truncated).
+	// plus the QKD-demand grammar seed, plus every refusal the grammar
+	// makes (bad version, suite outside the codec set, reserved bit,
+	// chaining with 0x01, ID length 0, unknown mode, trailing byte,
+	// truncated).
 	f.Add(helloPinned)
 	f.Add(helloPresented)
 	f.Add(helloPinned[:len(helloPinned)-1])
@@ -86,15 +87,19 @@ func FuzzWireV4(f *testing.F) {
 	f.Add(v4FuzzServerReply(0x82, kemPub, xServer[:x25519KeySize-1], nil))
 	f.Add(v4FuzzServerReply(0x82, kemPub, nil, nil))
 
-	// Flight 3: valid under both grammars, trailing byte, truncated, and
-	// each grammar's width under the other grammar (a 0x02-width buffer
-	// offered to the 0x01 grammar must refuse, and vice versa).
+	// Flight 3: valid under both grammars, the QKD grammar with its key id
+	// field, trailing byte, truncated, and each grammar's width under the
+	// other grammar (a 0x02-width buffer offered to the 0x01 grammar must
+	// refuse, and vice versa; a QKD field offered to a plain grammar must
+	// refuse too, and a plain buffer offered to the QKD grammar).
 	f.Add(clientReply)
 	f.Add(append(append([]byte(nil), clientReply...), 0xAA))
 	f.Add(clientReply[:len(clientReply)-1])
 	f.Add(v4FuzzClientReply(kemCT, xClient, clientSig))
 	f.Add(v4FuzzClientReply(kemCT, xClient[:x25519KeySize-1], clientSig))
 	f.Add(v4FuzzClientReply(kemCT, xClient, clientSig[:sigPairSize-1]))
+	f.Add(v4FuzzClientReplyQKD(kemCT, nil, []byte(v4FixtureQKDKeyID), clientSig))
+	f.Add(v4FuzzClientReplyQKD(kemCT, xClient, []byte(v4FixtureQKDKeyID), clientSig))
 
 	// Flight 4: valid omitted and valid presented, trailing byte, truncated.
 	// The bundle's presence is caller-supplied (contract §3 ‡ ties it to
@@ -121,9 +126,10 @@ func FuzzWireV4(f *testing.F) {
 				return err
 			})
 		}
-		// Flight 3 carries no suite byte: try both declared grammars. The
-		// width rule means at most one can accept any single buffer.
-		for _, suiteFlags := range [2]byte{suiteIDMLKEM1024, suiteIDHybrid} {
+		// Flight 3 carries no suite byte: try both declared grammars, plus
+		// the QKD grammar. The width rule means at most one grammar can
+		// accept any single buffer.
+		for _, suiteFlags := range [3]byte{suiteIDMLKEM1024, suiteIDHybrid, suiteIDMLKEM1024 | suiteFlagQKDRequest} {
 			cr, err := parseV4ClientReply(data, suiteFlags)
 			if err != nil {
 				continue
@@ -189,11 +195,26 @@ func v4FuzzClientReply(kemCT, carriedX, clientSig []byte) []byte {
 	return append(b, clientSig...)
 }
 
+// v4FuzzClientReplyQKD builds a flight-3 buffer for the QKD grammar:
+// kemCT || xPub || qkd_key_id || clientSig (contract §3, §3.6), where the
+// key-id field is id_len[1] || id[36]. As with flight 2, agreement between
+// the carried fields and the grammar the parser will use is the shape under
+// test, not a constraint of this builder.
+func v4FuzzClientReplyQKD(kemCT, carriedX, qkdKeyID, clientSig []byte) []byte {
+	b := append([]byte(nil), kemCT...)
+	b = append(b, carriedX...)
+	b = append(b, byte(len(qkdKeyID)))
+	b = append(b, qkdKeyID...)
+	return append(b, clientSig...)
+}
+
 // assertV4HelloFields checks that a successful flight-1 parse consumed exactly
 // the contract's fields: the id_len byte equals the parsed ID length, the ID
 // is within 1..64 bytes, the mode is one the grammar admits, the suite flags
-// carry a declared suite (0x01 or 0x02) with only the presentation bit and —
-// for 0x02 — the chaining demand allowed, and no reserved or QKD demand.
+// carry a declared suite (0x01 or 0x02) with the presentation bit and — for
+// 0x02 — the chaining demand allowed, and no reserved bit. The QKD demand
+// bit is grammar the codec carries (contract §3.6): a hello carrying it
+// parses with the bit intact.
 func assertV4HelloFields(t *testing.T, data []byte, h v4Hello) {
 	t.Helper()
 	if l := len(h.ClientID); l < minClientIDLen || l > maxClientIDLen {
@@ -209,8 +230,8 @@ func assertV4HelloFields(t *testing.T, data []byte, h v4Hello) {
 	if suite != suiteIDMLKEM1024 && suite != suiteIDHybrid {
 		t.Fatalf("parsed suite flags 0x%02x carry suite 0x%02x, want 0x01 or 0x02", h.SuiteFlags, suite)
 	}
-	if h.SuiteFlags&(suiteFlagReservedMask|suiteFlagQKDRequest) != 0 {
-		t.Fatalf("parsed suite flags 0x%02x carry a refused demand bit", h.SuiteFlags)
+	if h.SuiteFlags&suiteFlagReservedMask != 0 {
+		t.Fatalf("parsed suite flags 0x%02x carry the reserved bit", h.SuiteFlags)
 	}
 	if suite == suiteIDMLKEM1024 && h.SuiteFlags&suiteFlagChainingRequest != 0 {
 		t.Fatalf("parsed suite flags 0x%02x carry the chaining demand for suite 0x01", h.SuiteFlags)
@@ -243,8 +264,8 @@ func assertV4ServerReplyFields(t *testing.T, r v4ServerReply) {
 	if suite != suiteIDMLKEM1024 && suite != suiteIDHybrid {
 		t.Fatalf("parsed echo 0x%02x carries suite 0x%02x, want 0x01 or 0x02", r.SuiteFlagsEcho, suite)
 	}
-	if r.SuiteFlagsEcho&(suiteFlagReservedMask|suiteFlagQKDRequest) != 0 {
-		t.Fatalf("parsed echo 0x%02x carries a refused demand bit", r.SuiteFlagsEcho)
+	if r.SuiteFlagsEcho&suiteFlagReservedMask != 0 {
+		t.Fatalf("parsed echo 0x%02x carries the reserved bit", r.SuiteFlagsEcho)
 	}
 	if suite == suiteIDMLKEM1024 && r.SuiteFlagsEcho&suiteFlagChainingRequest != 0 {
 		t.Fatalf("parsed echo 0x%02x carries the chaining demand for suite 0x01", r.SuiteFlagsEcho)
@@ -259,7 +280,9 @@ func assertV4ServerReplyFields(t *testing.T, r v4ServerReply) {
 
 // assertV4ClientReplyFields checks the flight-3 contract figures under the
 // grammar the parse used: the ciphertext is 1568 bytes, the signature pair
-// 4691, and the x25519 public key follows the suite width rule.
+// 4691, the x25519 public key follows the suite width rule, and the qkd
+// key id follows the QKD-bit rule — present exactly when bit 6 is set, a
+// canonical 36-byte lowercase UUID.
 func assertV4ClientReplyFields(t *testing.T, r v4ClientReply, suiteFlags byte) {
 	t.Helper()
 	if len(r.KemCiphertext) != kemCiphertextSize {
@@ -273,6 +296,13 @@ func assertV4ClientReplyFields(t *testing.T, r v4ClientReply, suiteFlags byte) {
 		t.Fatalf("suite 0x02 grammar parsed a %d-byte client x25519 public key, want %d", len(r.XClientPublicKey), x25519KeySize)
 	case xWidth == 0 && r.XClientPublicKey != nil:
 		t.Fatal("suite 0x01 grammar must not carry a client x25519 public key")
+	}
+	if suiteFlags&suiteFlagQKDRequest != 0 {
+		if err := validateCanonicalQKDKeyID(r.QKDKeyID); err != nil {
+			t.Fatalf("QKD grammar parsed an invalid qkd key id: %v", err)
+		}
+	} else if r.QKDKeyID != nil {
+		t.Fatal("plain grammar must not carry a qkd key id")
 	}
 }
 

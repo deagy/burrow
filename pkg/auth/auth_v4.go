@@ -186,19 +186,22 @@ func verifyV4SignaturePair(mlPub *mldsa.PublicKey, edPub ed25519.PublicKey, mess
 //
 //	T = suite_flags ‖ suite_flags_echo ‖ mode ‖ clientID ‖ challenge
 //	  ‖ kemPub_server ‖ kemCT_client ‖ xPub_server ‖ xPub_client
-//	  ‖ serverIdentityBinding
+//	  ‖ qkd_key_id† ‖ serverIdentityBinding
 //
 // The two x25519 public values are members for exactly the suites that carry
 // them on the wire: the function takes the negotiated flags and refuses,
 // rather than silently omitting, a suite-0x02 call missing either value and a
 // suite-0x01 call that supplies one, because a call site that forgot the
 // argument would otherwise shorten T unnoticed and both peers would still
-// agree. No qkd_key_id (added by a later QKD phase), and explicitly not the
-// tunnel nonces, the session seed, or anything derived from either.
-// The presentation discriminator rides twice: suite_flags and
-// suite_flags_echo are both members, so an on-path attacker cannot flip any
-// bit without breaking both signatures (contract §1).
-func v4TranscriptMessage(suiteFlags, echo, mode byte, clientID string, challenge, kemPublicKey, kemCiphertext, xServerPublicKey, xClientPublicKey, serverIdentityBinding []byte) ([]byte, error) {
+// agree. The qkd_key_id member (†) rides exactly when the ECHO carries the
+// QKD demand bit: the builder refuses an echo that demands the member without
+// the value and one that clears the bit with a value supplied, so neither a
+// forgotten argument nor a flipped echo bit can shorten or extend T silently
+// (contract §4). Explicitly not the tunnel nonces, the session seed, or
+// anything derived from either. The presentation discriminator rides twice:
+// suite_flags and suite_flags_echo are both members, so an on-path attacker
+// cannot flip any bit without breaking both signatures (contract §1).
+func v4TranscriptMessage(suiteFlags, echo, mode byte, clientID string, challenge, kemPublicKey, kemCiphertext, xServerPublicKey, xClientPublicKey, qkdKeyID, serverIdentityBinding []byte) ([]byte, error) {
 	xWidth := suiteXWidth(suiteFlags)
 	for _, f := range []struct {
 		name string
@@ -209,7 +212,22 @@ func v4TranscriptMessage(suiteFlags, echo, mode byte, clientID string, challenge
 				ErrProtocol, f.name, len(f.b), suiteFlags&suiteIDMask, xWidth)
 		}
 	}
-	msg := make([]byte, 0, 3+len(clientID)+len(challenge)+len(kemPublicKey)+len(kemCiphertext)+2*xWidth+len(serverIdentityBinding))
+	qkdPresent := echo&suiteFlagQKDRequest != 0
+	switch {
+	case qkdPresent && len(qkdKeyID) == 0:
+		return nil, fmt.Errorf("%w: transcript qkd key id is missing, echo 0x%02x carries the QKD demand bit 0x%02x", ErrProtocol, echo, suiteFlagQKDRequest)
+	case !qkdPresent && len(qkdKeyID) != 0:
+		return nil, fmt.Errorf("%w: transcript qkd key id is %d bytes, echo 0x%02x clears the QKD demand bit 0x%02x", ErrProtocol, len(qkdKeyID), echo, suiteFlagQKDRequest)
+	case qkdPresent:
+		if err := validateCanonicalQKDKeyID(qkdKeyID); err != nil {
+			return nil, err
+		}
+	}
+	n := 3 + len(clientID) + len(challenge) + len(kemPublicKey) + len(kemCiphertext) + 2*xWidth + len(serverIdentityBinding)
+	if qkdPresent {
+		n += qkdKeyIDLen
+	}
+	msg := make([]byte, 0, n)
 	msg = append(msg, suiteFlags, echo, mode)
 	msg = append(msg, clientID...)
 	msg = append(msg, challenge...)
@@ -217,6 +235,9 @@ func v4TranscriptMessage(suiteFlags, echo, mode byte, clientID string, challenge
 	msg = append(msg, kemCiphertext...)
 	msg = append(msg, xServerPublicKey...)
 	msg = append(msg, xClientPublicKey...)
+	if qkdPresent {
+		msg = append(msg, qkdKeyID...)
+	}
 	msg = append(msg, serverIdentityBinding...)
 	return msg, nil
 }
@@ -273,6 +294,23 @@ func v4IdentityBinding(bundle []byte, presented bool) []byte {
 	return sum[:]
 }
 
+// mintV4QKDKeyID mints the session's qkd_key_id: 16 random bytes shaped into
+// the canonical UUID form (version 4, variant bits set) and rendered as
+// lowercase hex with hyphens — the encoding contract §3.6 rules and pkg/etsi's
+// key-id grammar carries. This track ships the negotiation grammar only: the
+// mint is local randomness; a later phase wires the mint and fetch to the KME
+// path. The result always satisfies validateCanonicalQKDKeyID.
+func mintV4QKDKeyID() ([]byte, error) {
+	var raw [16]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return nil, fmt.Errorf("%w: generate qkd key id: %v", ErrKey, err)
+	}
+	raw[6] = (raw[6] & 0x0f) | 0x40 // version 4
+	raw[8] = (raw[8] & 0x3f) | 0x80 // variant
+	id := fmt.Sprintf("%08x-%04x-%04x-%04x-%012x", raw[0:4], raw[4:6], raw[6:8], raw[8:10], raw[10:16])
+	return []byte(id), nil
+}
+
 // clientEstablishV4 performs the v4 client half for the suite named by
 // cfg.Suite (default 0x01; 0x02 the hybrid suite). The caller
 // (ClientEstablish) has already validated the config and applied the deadline.
@@ -302,6 +340,19 @@ func clientEstablishV4(rw io.ReadWriter, cfg ClientConfig, modeByte byte, mode s
 	}
 	if fullPin && len(cfg.ServerBundlePins) == 1 {
 		suiteFlags |= suiteFlagPresentationRequest
+	}
+	// The QKD demand bit rides the hello exactly when the client asks for a
+	// QKD-sourced session key (contract §3.6). A server that does not serve
+	// QKD refuses the demand by name rather than clearing it, and the minted
+	// key id rides flight 3 under the client signature.
+	var qkdKeyID []byte
+	if cfg.QKD {
+		suiteFlags |= suiteFlagQKDRequest
+		minted, err := mintV4QKDKeyID()
+		if err != nil {
+			return nil, fmt.Errorf("auth: mint v4 qkd key id: %w", err)
+		}
+		qkdKeyID = minted
 	}
 	flight1, err := encodeV4Hello(v4Hello{SuiteFlags: suiteFlags, ClientID: []byte(cfg.ClientID), Mode: mode})
 	if err != nil {
@@ -479,7 +530,18 @@ func clientEstablishV4(rw io.ReadWriter, cfg ClientConfig, modeByte byte, mode s
 		defer zeroizeKey(xSS)
 		xPubCli = xPriv.PublicKey().Bytes()
 	}
-	transcript, err := v4TranscriptMessage(suiteFlags, reply.SuiteFlagsEcho, modeByte, cfg.ClientID, reply.Challenge, reply.KemPublicKey, kemCiphertext, reply.XServerPublicKey, xPubCli, v4IdentityBinding(identityBundle, presented))
+	// The transcript's qkd_key_id member rides exactly when the ECHO carries
+	// the demand bit (contract §4): the client keys the member on what it
+	// RECEIVED, not on what it declared, so a flipped echo bit changes T and
+	// both signatures catch it — there is no parallel echo check beside the
+	// signature. A server that accepted the demand echoes the bit exactly
+	// (admission refuses rather than clears), so in an honest exchange the
+	// echo equals the declared flags and the member rides as minted.
+	transcriptQKDKeyID := qkdKeyID
+	if reply.SuiteFlagsEcho&suiteFlagQKDRequest == 0 {
+		transcriptQKDKeyID = nil
+	}
+	transcript, err := v4TranscriptMessage(suiteFlags, reply.SuiteFlagsEcho, modeByte, cfg.ClientID, reply.Challenge, reply.KemPublicKey, kemCiphertext, reply.XServerPublicKey, xPubCli, transcriptQKDKeyID, v4IdentityBinding(identityBundle, presented))
 	if err != nil {
 		return nil, err
 	}
@@ -491,9 +553,10 @@ func clientEstablishV4(rw io.ReadWriter, cfg ClientConfig, modeByte byte, mode s
 
 	// Step 5: send ciphertext and signature flight as one flight. Flight 3
 	// carries no suite byte of its own, so the caller supplies the declared
-	// flags that decide whether the x25519 public field is present (contract
-	// §3); the codec refuses a width/policy mismatch rather than guessing.
-	flight3, err := encodeV4ClientReply(v4ClientReply{KemCiphertext: kemCiphertext, XClientPublicKey: xPubCli, ClientSig: clientSig}, suiteFlags)
+	// flags that decide whether the x25519 public field and the qkd key id
+	// field are present (contract §3, §3.6); the codec refuses a
+	// width/policy mismatch rather than guessing.
+	flight3, err := encodeV4ClientReply(v4ClientReply{KemCiphertext: kemCiphertext, XClientPublicKey: xPubCli, QKDKeyID: qkdKeyID, ClientSig: clientSig}, suiteFlags)
 	if err != nil {
 		return nil, fmt.Errorf("auth: encode v4 client reply: %w", err)
 	}
@@ -656,6 +719,20 @@ func serverEstablishV4(rw io.ReadWriter, cfg ServerConfig, suiteFlags byte) (*Se
 		return nil, err
 	}
 
+	// The QKD demand is refused by name against a server that does not serve
+	// QKD (contract §1/§3.6): the demand is refused, never cleared and carried
+	// on, and the refusal rides the same contract §8 record path — the v4
+	// client reads it as an understood refusal, charging zero reconnect
+	// attempts. This runs before any hello byte is read: the decision rides
+	// the header's suite-flag byte alone.
+	if err := serverAdmitQKD(cfg, suiteFlags); err != nil {
+		var notServed *ErrQKDNotServed
+		if errors.As(err, &notServed) {
+			writeRefusalRecord(rw, notServed.WireReason())
+		}
+		return nil, err
+	}
+
 	// Step 1: assemble the hello starting from the suite-flag byte the
 	// version dispatch already consumed, then read the ID length, the ID, and
 	// the mode. The suite field, not the version byte, is what a refusal
@@ -701,10 +778,11 @@ func serverEstablishV4(rw io.ReadWriter, cfg ServerConfig, suiteFlags byte) (*Se
 
 	// Step 2: presentation (contract §3 †). The bundle travels exactly when
 	// the client did not assert a pin; the echo keeps bit 7 as the hello
-	// carried it (bits 6/5 were refused by admission, and bit 4 rides back
-	// exactly as demanded — a demanded chaining bit is echoed, never cleared,
-	// because a client treats a silent clear as a protocol death; clearing
-	// bit 7 here would refuse an omission the build has no reason to refuse).
+	// carried it (bit 5 was refused by admission, and bits 4 and 6 ride back
+	// exactly as demanded when this server serves them — a demanded bit is
+	// echoed, never cleared, because a client treats a silent clear as a
+	// protocol death; clearing bit 7 here would refuse an omission the build
+	// has no reason to refuse).
 	presented := hello.SuiteFlags&suiteFlagPresentationRequest == 0
 	echo := hello.SuiteFlags
 
@@ -783,7 +861,7 @@ func serverEstablishV4(rw io.ReadWriter, cfg ServerConfig, suiteFlags byte) (*Se
 	// discarding one would pass a session where that signature is broken
 	// (contract §2), and the refusal names WHICH scheme failed.
 	serverBinding := v4IdentityBinding(identity.bundle, presented)
-	transcript, err := v4TranscriptMessage(hello.SuiteFlags, echo, wireMode(hello.Mode), string(hello.ClientID), challenge, kemPublicKey, clientReply.KemCiphertext, xPubSrv, clientReply.XClientPublicKey, serverBinding)
+	transcript, err := v4TranscriptMessage(hello.SuiteFlags, echo, wireMode(hello.Mode), string(hello.ClientID), challenge, kemPublicKey, clientReply.KemCiphertext, xPubSrv, clientReply.XClientPublicKey, clientReply.QKDKeyID, serverBinding)
 	if err != nil {
 		return nil, err
 	}

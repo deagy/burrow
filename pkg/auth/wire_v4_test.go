@@ -86,6 +86,12 @@ var v4GoldenFiles = []string{
 	"02-presented-c2s-3.hex",
 	"02-pinned-s2c-4.hex",
 	"02-presented-s2c-4.hex",
+	// QKD-direction fixtures (contract §3.6): the suite-0x01 grammar with
+	// bit 6 demanded and echoed, plus the flight-3 qkd_key_id field. Additive
+	// only — every pre-QKD fixture above stays byte-identical.
+	"01-qkd-c2s-1.hex",
+	"01-qkd-s2c-2.hex",
+	"01-qkd-c2s-3.hex",
 }
 
 // v4GoldenDigests pins each golden fixture by the SHA-256 of its exact bytes
@@ -113,6 +119,10 @@ var v4GoldenDigests = map[string]string{
 	"02-presented-c2s-3.hex": "e29e6cc485193aac83294ac81fcd9695581b89c6fe81567dfe47d130b9a4bca1",
 	"02-presented-s2c-2.hex": "ff5118f485b01830351c43c8f34b33b887e840ad61422c4093ba60ccf0e09822",
 	"02-presented-s2c-4.hex": "8d41787fd3ffacd71da32dfda9f0c45deff65157536c1a884fb91220dbe046d3",
+	// QKD-direction fixtures: additive digests for the §3.6 grammar files.
+	"01-qkd-c2s-1.hex": "4118980f01fc8deaa2ed0360b810aa0273f17504f3c76b0ab2a71d99906a69eb",
+	"01-qkd-s2c-2.hex": "3dfcd86fe80e312f0b4af8a77f10c0a66a96673082785026b55d867df9d56d1a",
+	"01-qkd-c2s-3.hex": "3a7775540f17c3eafe29a330d0e16096746685891fe1f1c43f12972d5c3f5e6a",
 }
 
 func v4ReadGolden(t *testing.T, file string) []byte {
@@ -568,6 +578,107 @@ func v4GoldenCases() []v4GoldenCase {
 				}
 			},
 		},
+		// QKD-direction fixtures (contract §3.6): the suite-0x01 grammar with
+		// bit 6 demanded (flight 1), echoed (flight 2), and the flight-3
+		// qkd_key_id field — length byte 0x24 plus the 36-byte lowercase UUID
+		// — riding under the client signature. Additive only: every plain-path
+		// fixture above stays byte-identical, and these regenerate through the
+		// same codec the negotiation drives.
+		{
+			file: "01-qkd-c2s-1.hex", size: 4 + v4FixtureIDLen,
+			encode: func() ([]byte, error) {
+				return encodeV4Hello(v4Hello{SuiteFlags: suiteIDMLKEM1024 | suiteFlagQKDRequest, ClientID: v4FixtureClientID, Mode: "stdio"})
+			},
+			verify: func(t *testing.T, buf []byte) {
+				h, err := parseV4Hello(buf)
+				if err != nil {
+					t.Fatalf("parseV4Hello: %v", err)
+				}
+				if h.SuiteFlags != suiteIDMLKEM1024|suiteFlagQKDRequest {
+					t.Errorf("suite flags = 0x%02x, want 0x%02x", h.SuiteFlags, suiteIDMLKEM1024|suiteFlagQKDRequest)
+				}
+				if !bytes.Equal(h.ClientID, v4FixtureClientID) {
+					t.Errorf("client ID = %q, want %q", h.ClientID, v4FixtureClientID)
+				}
+				if h.Mode != "stdio" {
+					t.Errorf("mode = %q, want stdio", h.Mode)
+				}
+				rt, err := encodeV4Hello(h)
+				if err != nil {
+					t.Fatalf("round-trip encodeV4Hello: %v", err)
+				}
+				if !bytes.Equal(rt, buf) {
+					t.Error("round trip differs from golden")
+				}
+			},
+		},
+		{
+			file: "01-qkd-s2c-2.hex", size: 1 + kemPublicKeySize + challengeSize + bundleSize,
+			encode: func() ([]byte, error) {
+				return encodeV4ServerReply(v4ServerReply{
+					SuiteFlagsEcho: suiteIDMLKEM1024 | suiteFlagQKDRequest, KemPublicKey: kemPub,
+					Challenge: v4FixtureChallenge, ServerBundle: bundle,
+				})
+			},
+			verify: func(t *testing.T, buf []byte) {
+				r, err := parseV4ServerReply(buf)
+				if err != nil {
+					t.Fatalf("parseV4ServerReply: %v", err)
+				}
+				if r.SuiteFlagsEcho != suiteIDMLKEM1024|suiteFlagQKDRequest {
+					t.Errorf("echo = 0x%02x, want 0x%02x", r.SuiteFlagsEcho, suiteIDMLKEM1024|suiteFlagQKDRequest)
+				}
+				if !bytes.Equal(r.KemPublicKey, kemPub) {
+					t.Error("kem public key differs from fill")
+				}
+				if !bytes.Equal(r.Challenge, v4FixtureChallenge) {
+					t.Error("challenge differs from fixture")
+				}
+				if r.ServerBundle == nil {
+					t.Fatal("presented mode must carry the server bundle")
+				}
+				if !bytes.Equal(r.ServerBundle, bundle) {
+					t.Error("server bundle differs from fill")
+				}
+				rt, err := encodeV4ServerReply(r)
+				if err != nil {
+					t.Fatalf("round-trip encodeV4ServerReply: %v", err)
+				}
+				if !bytes.Equal(rt, buf) {
+					t.Error("round trip differs from golden")
+				}
+			},
+		},
+		{
+			file: "01-qkd-c2s-3.hex", size: kemCiphertextSize + qkdKeyIDFieldWidth + sigPairSize,
+			encode: func() ([]byte, error) {
+				return encodeV4ClientReply(v4ClientReply{
+					KemCiphertext: kemCT, QKDKeyID: []byte(v4FixtureQKDKeyID), ClientSig: clientSig,
+				}, suiteIDMLKEM1024|suiteFlagQKDRequest)
+			},
+			verify: func(t *testing.T, buf []byte) {
+				r, err := parseV4ClientReply(buf, suiteIDMLKEM1024|suiteFlagQKDRequest)
+				if err != nil {
+					t.Fatalf("parseV4ClientReply: %v", err)
+				}
+				if !bytes.Equal(r.KemCiphertext, kemCT) {
+					t.Error("kem ciphertext differs from fill")
+				}
+				if string(r.QKDKeyID) != v4FixtureQKDKeyID {
+					t.Errorf("qkd key id = %q, want %q", string(r.QKDKeyID), v4FixtureQKDKeyID)
+				}
+				if !bytes.Equal(r.ClientSig, clientSig) {
+					t.Error("client signature differs from fill")
+				}
+				rt, err := encodeV4ClientReply(r, suiteIDMLKEM1024|suiteFlagQKDRequest)
+				if err != nil {
+					t.Fatalf("round-trip encodeV4ClientReply: %v", err)
+				}
+				if !bytes.Equal(rt, buf) {
+					t.Error("round trip differs from golden")
+				}
+			},
+		},
 	}
 }
 
@@ -622,7 +733,7 @@ func TestV4GoldenFileSet(t *testing.T) {
 
 // TestV4HelloFieldStrictness pins flight-1 parse and encode refusals with
 // the same strictness the v3 path uses: wrong version refused by name,
-// suite outside the codec grammar refused by name, reserved/chaining/QKD
+// suite outside the codec grammar refused by name, reserved/chaining
 // bits refused, ID length outside 1..64 refused, unknown mode refused,
 // trailing bytes refused, truncated buffer refused. The codec accepts the
 // 0x01 and 0x02 suite grammar here; whether 0x02 is admitted on a live
@@ -657,7 +768,6 @@ func TestV4HelloFieldStrictness(t *testing.T) {
 		{"suite 0x0F", valid(0x0F), "suite 0x0f outside the codec suite set, want 0x01 or 0x02"},
 		{"reserved bit", valid(0x21), "reserved bit 0x20"},
 		{"chaining demand vs 0x01", valid(0x11), "chaining demand 0x10, suite 0x02 only"},
-		{"QKD demand", valid(0x41), "QKD demand 0x40"},
 		{"ID length 0", []byte{versionV4, 0x01, 0x00, modeStdio}, "client ID length 0, want 1..64"},
 		{"ID length 65", []byte{versionV4, 0x01, 0x41, modeStdio}, "client ID length 65, want 1..64"},
 		{"unknown mode", append([]byte{versionV4, 0x01, byte(v4FixtureIDLen)}, append(v4FixtureClientID, 0x02)...), "unknown mode byte 0x02"},
@@ -678,6 +788,20 @@ func TestV4HelloFieldStrictness(t *testing.T) {
 			}
 		})
 	}
+
+	// The QKD demand bit is grammar the codec carries (contract §3.6):
+	// a hello demanding it parses with the bit intact. Whether this
+	// server RUNS a QKD session is the admission path's decision, not
+	// the codec's — acceptance and admission stay pinned apart.
+	t.Run("QKD demand is accepted grammar", func(t *testing.T) {
+		h, err := parseV4Hello(valid(0x41))
+		if err != nil {
+			t.Fatalf("parseV4Hello refused QKD demand 0x41: %v", err)
+		}
+		if h.SuiteFlags != 0x41 {
+			t.Errorf("suite flags = 0x%02x, want 0x41", h.SuiteFlags)
+		}
+	})
 
 	// Encode-side refusals mirror the parse-side bounds.
 	t.Run("encode bad suite flags", func(t *testing.T) {

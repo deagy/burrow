@@ -52,6 +52,7 @@ var (
 	_ = [refusalReasonMax - len(suiteFIPSRefusalText)]struct{}{}
 	_ = [refusalReasonMax - len(suiteNotAllowedRefusalText)]struct{}{}
 	_ = [refusalReasonMax - len(suiteBelowMinimumRefusalText)]struct{}{}
+	_ = [refusalReasonMax - len(qkdNotServedRefusalText)]struct{}{}
 )
 
 // refusalReasonIsPrintable reports whether b is within the cap and made only of
@@ -177,6 +178,11 @@ func classifyRefusalReason(reason string) error {
 		// server will not run the requested suite, terminally, with zero
 		// reconnect charge (contract §8).
 		return ErrRefusalSuite
+	case qkdNotServedRefusalText:
+		// The QKD refusal names the DEMAND, not the suite: the suite itself
+		// is fine, so it keeps the family sentinel — an understood, terminal
+		// refusal that charges nothing (contract §8).
+		return ErrPeerRefusal
 	default:
 		return ErrPeerRefusal
 	}

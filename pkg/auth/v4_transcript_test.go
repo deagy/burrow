@@ -29,6 +29,7 @@ type v4TranscriptFixture struct {
 	kemCT         []byte
 	xServerPublic []byte
 	xClientPublic []byte
+	qkdKeyID      []byte
 }
 
 func v4DefaultFixture() v4TranscriptFixture {
@@ -59,7 +60,7 @@ func v4HybridFixture() v4TranscriptFixture {
 // so the builder's refusal is a test failure rather than a silent short T.
 func (f v4TranscriptFixture) transcript(t *testing.T, binding []byte) []byte {
 	t.Helper()
-	msg, err := v4TranscriptMessage(f.suiteFlags, f.echo, f.mode, f.clientID, f.challenge, f.kemPublic, f.kemCT, f.xServerPublic, f.xClientPublic, binding)
+	msg, err := v4TranscriptMessage(f.suiteFlags, f.echo, f.mode, f.clientID, f.challenge, f.kemPublic, f.kemCT, f.xServerPublic, f.xClientPublic, f.qkdKeyID, binding)
 	if err != nil {
 		t.Fatalf("v4TranscriptMessage: %v", err)
 	}
@@ -207,7 +208,12 @@ func TestV4TranscriptFieldMutations(t *testing.T) {
 			return f.transcript(t, b)
 		}},
 		{"echo QKD bit set", func(f *v4TranscriptFixture, b []byte) []byte {
+			// The echo's bit 6 pulls the qkd_key_id member into T (contract
+			// §4): the mutation carries one, so the mutated T is a well-formed
+			// transcript that simply differs from the signed one — the
+			// membership the signature has to catch.
 			f.echo |= suiteFlagQKDRequest
+			f.qkdKeyID = []byte(v4FixtureQKDKeyID)
 			return f.transcript(t, b)
 		}},
 		{"echo suite nibble flipped", func(f *v4TranscriptFixture, b []byte) []byte {
@@ -421,7 +427,7 @@ func TestV4TranscriptSuiteWidthInvariant(t *testing.T) {
 	hybrid := v4HybridFixture()
 	binding := bytes.Repeat([]byte{0x7A}, sha512.Size384)
 	build := func(f v4TranscriptFixture) ([]byte, error) {
-		return v4TranscriptMessage(f.suiteFlags, f.echo, f.mode, f.clientID, f.challenge, f.kemPublic, f.kemCT, f.xServerPublic, f.xClientPublic, binding)
+		return v4TranscriptMessage(f.suiteFlags, f.echo, f.mode, f.clientID, f.challenge, f.kemPublic, f.kemCT, f.xServerPublic, f.xClientPublic, f.qkdKeyID, binding)
 	}
 
 	plain, err := build(base)

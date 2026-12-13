@@ -17,16 +17,17 @@ import (
 func refusalTestClientSeed() []byte { return bytes.Repeat([]byte{0x2a}, ed25519.SeedSize) }
 
 // frozenRefusalTexts are the reasons this build ships (contract §8): the version
-// refusal and the three suite refusals (fips140 capability, operator allowlist,
-// minimum-security floor). All are golden-pinned elsewhere; here they are the
-// record's payload fixtures, so the cap and the classification are tested on the
-// real strings rather than stand-ins.
+// refusal, the three suite refusals (fips140 capability, operator allowlist,
+// minimum-security floor), and the QKD demand refusal. All are golden-pinned
+// elsewhere; here they are the record's payload fixtures, so the cap and the
+// classification are tested on the real strings rather than stand-ins.
 func frozenRefusalTexts() []string {
 	return []string{
 		protocolVersionRefusalText,
 		suiteFIPSRefusalText,
 		suiteNotAllowedRefusalText,
 		suiteBelowMinimumRefusalText,
+		qkdNotServedRefusalText,
 	}
 }
 
@@ -290,5 +291,34 @@ func TestSuiteRefusalRecordsAreTheSuiteClass(t *testing.T) {
 		if !bytes.Contains([]byte(err.Error()), []byte(golden)) {
 			t.Errorf("error %q does not carry the server's reason %q", err.Error(), golden)
 		}
+	}
+}
+
+// TestQKDRefusalRecordIsAFamilyRefusal pins the QKD demand refusal's class:
+// the suite itself is fine — the DEMAND is what this server refuses — so the
+// record is an understood refusal in the family sentinel, not the suite class
+// and not the version class. Understood means terminal and zero reconnect
+// charge (contract §8); the name rides in the reason text.
+func TestQKDRefusalRecordIsAFamilyRefusal(t *testing.T) {
+	rec, ok := encodeRefusalRecord(qkdNotServedRefusalText)
+	if !ok {
+		t.Fatalf("reason %q cannot be framed", qkdNotServedRefusalText)
+	}
+	_, err := ClientEstablish(context.Background(), &scriptedWire{r: bytes.NewReader(rec)}, ClientConfig{
+		ClientID:       v4FixtureClientIDStr,
+		PrivateKeySeed: refusalTestClientSeed(),
+	})
+	var refusal *PeerRefusal
+	if !errors.As(err, &refusal) {
+		t.Fatalf("client error = %v (%T), want a peer refusal", err, err)
+	}
+	if refusal.Reason != qkdNotServedRefusalText {
+		t.Errorf("refusal reason = %q, want %q", refusal.Reason, qkdNotServedRefusalText)
+	}
+	if !errors.Is(err, ErrPeerRefusal) {
+		t.Errorf("refusal = %v, want the refusal family", err)
+	}
+	if errors.Is(err, ErrRefusalSuite) || errors.Is(err, ErrRefusalVersion) {
+		t.Errorf("refusal = %v, want no suite or version class for a refused demand", err)
 	}
 }
