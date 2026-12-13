@@ -343,6 +343,14 @@ jobs:
         #     (pkg/etsi/etsi.go, pkg/etsi/etsi_peer_test.go,
         #     pkg/auth/fuzz_v4qkdwire_test.go,
         #     pkg/auth/testdata/fuzz/FuzzV4QKDWire/).
+        #   - the two QKD fetch and key-size refusal texts became golden-bound:
+        #     two new frozen refusal goldens and one link test binding each
+        #     golden byte-for-byte to the emitter that writes it on the wire.
+        #     Addition-only — no existing golden moved, no wire byte changed,
+        #     and the link test reads code constants, it never rewrites one
+        #     (pkg/auth/qkd_refusal_goldens_test.go,
+        #     pkg/auth/testdata/goldens/qkd-key-fetch-failed-refusal.txt,
+        #     pkg/auth/testdata/goldens/qkd-key-size-refusal.txt).
         # Zero golden deletions across the range, checked as its own step. A
         # landing that touches ANY wire file outside this list turns this step
         # red until the reason is recorded in the phase spec and the list
@@ -389,6 +397,9 @@ jobs:
             pkg/auth/testdata/goldens/01-qkd-c2s-3.hex \
             pkg/auth/testdata/goldens/01-qkd-s2c-2.hex \
             pkg/auth/testdata/goldens/qkd-not-served-refusal.txt \
+            pkg/auth/qkd_refusal_goldens_test.go \
+            pkg/auth/testdata/goldens/qkd-key-fetch-failed-refusal.txt \
+            pkg/auth/testdata/goldens/qkd-key-size-refusal.txt \
             pkg/tunnel/conn.go \
             pkg/tunnel/rekey.go pkg/tunnel/rekey_test.go \
             pkg/tunnel/rekey_goldens_test.go \
