@@ -324,6 +324,15 @@ jobs:
         #     pkg/auth/testdata/goldens/01-qkd-s2c-2.hex,
         #     pkg/auth/testdata/goldens/01-qkd-c2s-3.hex,
         #     pkg/auth/testdata/goldens/qkd-not-served-refusal.txt).
+        #   - the seed layer gained the QKD session-path orchestration: a
+        #     daemon-scoped consumed-id store (bounded, FIFO-evicted,
+        #     file-persisted) and a fetch-after-verification entry whose
+        #     derivation mixes the QKD key last under the contract §5 label.
+        #     The store is an in-process/daemon-state artifact and the mixing
+        #     reuses the existing HKDF helper; no wire byte is produced or
+        #     consumed by either file, and every existing golden is unchanged
+        #     (pkg/seedlayer/consumedid.go, pkg/seedlayer/sessionqkd.go,
+        #     pkg/seedlayer/qkd_test.go).
         # Zero golden deletions across the range, checked as its own step. A
         # landing that touches ANY wire file outside this list turns this step
         # red until the reason is recorded in the phase spec and the list
@@ -388,7 +397,8 @@ jobs:
             pkg/tunnel/testdata/goldens/rekey-02-seed-emax.hex \
             pkg/tunnel/testdata/goldens/rekey-02-proofi-e1.hex \
             pkg/tunnel/testdata/goldens/rekey-02-proofr-e1.hex \
-            pkg/seedlayer/seedlayer.go pkg/seedlayer/seedlayer_test.go"
+            pkg/seedlayer/seedlayer.go pkg/seedlayer/seedlayer_test.go \
+            pkg/seedlayer/consumedid.go pkg/seedlayer/sessionqkd.go pkg/seedlayer/qkd_test.go"
 
 
 

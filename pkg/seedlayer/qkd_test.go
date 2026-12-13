@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -577,4 +578,401 @@ func TestQKDConfigCleartextEndpoint(t *testing.T) {
 			t.Fatalf("seed = %+v, want the requested seed", seed)
 		}
 	})
+}
+
+// blockingKME is a KME that never answers until its context ends, which is how
+// the fetch deadline is pinned.
+type blockingKME struct {
+	mu       sync.Mutex
+	calls    int
+	deadline bool
+}
+
+// FetchKey records the call and blocks until the context ends.
+func (m *blockingKME) FetchKey(ctx context.Context, keyID string) ([]byte, error) {
+	m.mu.Lock()
+	m.calls++
+	if _, ok := ctx.Deadline(); ok {
+		m.deadline = true
+	}
+	m.mu.Unlock()
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+// callCount reports how many times the KME was contacted.
+func (m *blockingKME) callCount() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.calls
+}
+
+// hadDeadline reports whether the KME saw a deadline on its context.
+func (m *blockingKME) hadDeadline() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.deadline
+}
+
+// TestQKDFetchAfterVerificationZeroFetchesOnUnverifiedSignature pins the
+// fetch-after-verification property of the one-key model: a client whose flight-3
+// signature did not verify is refused by name before the KME is contacted, so a
+// forged key ID costs zero fetches and consumes nothing. A verified signature
+// fetches exactly once and consumes the key ID in the daemon's store.
+func TestQKDFetchAfterVerificationZeroFetchesOnUnverifiedSignature(t *testing.T) {
+	const keyID = "9d2f1c3a-5b6e-4f70-8a1b-2c3d4e5f6a7b"
+	kme := &mockKME{material: bytes.Repeat([]byte{0xC1}, SeedLen)}
+	store, err := NewConsumedIDStore(filepath.Join(t.TempDir(), "consumed.txt"), 0)
+	if err != nil {
+		t.Fatalf("NewConsumedIDStore: %v", err)
+	}
+	session := NewSession()
+	cfg := QKDConfig{KeyID: keyID, SAEID: "sae-verified"}
+
+	// The unverified signal is refused by name, before any network work.
+	seed, err := session.QKDSeedVerified(context.Background(), cfg, kme, store, false)
+	if err == nil {
+		t.Fatal("expected the named refusal for an unverified client signature")
+	}
+	if !errors.Is(err, ErrQKDFetchUnverified) {
+		t.Fatalf("err = %v, want ErrQKDFetchUnverified", err)
+	}
+	if seed != nil {
+		t.Fatalf("expected no seed, got %+v", seed)
+	}
+	if got := kme.callCount(); got != 0 {
+		t.Errorf("kme called %d times, want 0: a corrupted client signature must cost zero fetches", got)
+	}
+	if store.Len() != 0 {
+		t.Errorf("store holds %d ids, want 0: an unverified refusal must not consume the key id", store.Len())
+	}
+
+	// The verified signal fetches once and consumes the id.
+	seed, err = session.QKDSeedVerified(context.Background(), cfg, kme, store, true)
+	if err != nil {
+		t.Fatalf("QKDSeedVerified with a verified signature: %v", err)
+	}
+	if seed == nil {
+		t.Fatal("QKDSeedVerified returned no seed")
+	}
+	if got := kme.callCount(); got != 1 {
+		t.Errorf("kme called %d times, want 1", got)
+	}
+	if !store.IsConsumed(keyID) {
+		t.Error("the verified fetch must consume the key id in the daemon's store")
+	}
+}
+
+// TestQKDKeyNeverReusedAcrossSessions pins the daemon-scoped consumed-ID store
+// of contract §3.6: one key per session, enforced across sessions and across a
+// restart. Scope (per daemon), bound, eviction rule, and behaviour after restart
+// are each asserted. A consumed ID presented again is refused by name, before
+// the KME is contacted.
+func TestQKDKeyNeverReusedAcrossSessions(t *testing.T) {
+	const (
+		canonical = "6f1c2f3e-4a5b-4c6d-8e9f-0a1b2c3d4e5f"
+		variant   = "6F1C2F3E-4A5B-4C6D-8E9F-0A1B2C3D4E5F"
+	)
+	dir := t.TempDir()
+	path := filepath.Join(dir, "consumed-ids.txt")
+
+	store, err := NewConsumedIDStore(path, 0)
+	if err != nil {
+		t.Fatalf("NewConsumedIDStore: %v", err)
+	}
+	key := bytes.Repeat([]byte{0xD7}, SeedLen)
+
+	// Scope: the first session of the daemon consumes the key.
+	kme := &mockKME{material: key}
+	if _, err := NewSession().QKDSeedVerified(context.Background(), QKDConfig{KeyID: canonical}, kme, store, true); err != nil {
+		t.Fatalf("first session QKDSeedVerified: %v", err)
+	}
+	if got := kme.callCount(); got != 1 {
+		t.Fatalf("kme called %d times, want 1", got)
+	}
+
+	// A second session presenting the same consumed ID is refused by name, and
+	// the refusal happens before the KME is contacted.
+	refused := &mockKME{material: key}
+	if _, err := NewSession().QKDSeedVerified(context.Background(), QKDConfig{KeyID: canonical}, refused, store, true); err == nil {
+		t.Fatal("expected the consumed key id to be refused across sessions")
+	} else if !errors.Is(err, ErrConsumedID) {
+		t.Fatalf("err = %v, want the named consumed-id refusal", err)
+	}
+	if got := refused.callCount(); got != 0 {
+		t.Errorf("kme called %d times, want 0: a consumed id must be refused before the fetch", got)
+	}
+
+	// The other case of the same UUID is the same key: RFC 9562 makes the hex
+	// fields case-insensitive, so the store remembers the canonical spelling.
+	variantKME := &mockKME{material: key}
+	if _, err := NewSession().QKDSeedVerified(context.Background(), QKDConfig{KeyID: variant}, variantKME, store, true); err == nil {
+		t.Fatal("the other spelling of a consumed uuid was accepted as a new key")
+	} else if !errors.Is(err, ErrConsumedID) {
+		t.Fatalf("err = %v, want the named consumed-id refusal", err)
+	}
+	if got := variantKME.callCount(); got != 0 {
+		t.Errorf("kme called %d times, want 0: the canonical refusal must precede the fetch", got)
+	}
+
+	// Behaviour after restart: the store is file-backed, so a restarted daemon
+	// loads the consumed IDs and the replay window does not reopen. An empty
+	// store after restart would be exactly the replay window §3.6 forbids.
+	restarted, err := NewConsumedIDStore(path, 0)
+	if err != nil {
+		t.Fatalf("NewConsumedIDStore after restart: %v", err)
+	}
+	if !restarted.IsConsumed(canonical) || !restarted.IsConsumed(variant) {
+		t.Error("a restarted store must still hold the consumed id in canonical form")
+	}
+	restartKME := &mockKME{material: key}
+	if _, err := NewSession().QKDSeedVerified(context.Background(), QKDConfig{KeyID: canonical}, restartKME, restarted, true); err == nil {
+		t.Fatal("a consumed id was accepted after a restart")
+	} else if !errors.Is(err, ErrConsumedID) {
+		t.Fatalf("err = %v, want the named consumed-id refusal", err)
+	}
+	if got := restartKME.callCount(); got != 0 {
+		t.Errorf("kme called %d times, want 0: the post-restart refusal must precede the fetch", got)
+	}
+
+	// Bound and eviction: the store holds at most Capacity ids; when full, the
+	// oldest is evicted to make room for the newest (the stated FIFO rule).
+	bounded, err := NewConsumedIDStore(filepath.Join(dir, "bounded.txt"), 2)
+	if err != nil {
+		t.Fatalf("NewConsumedIDStore with capacity: %v", err)
+	}
+	if bounded.Capacity() != 2 {
+		t.Fatalf("capacity = %d, want 2", bounded.Capacity())
+	}
+	const (
+		id1 = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+		id2 = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
+		id3 = "cccccccc-cccc-cccc-cccc-cccccccccccc"
+	)
+	for _, id := range []string{id1, id2, id3} {
+		if err := bounded.Consume(id); err != nil {
+			t.Fatalf("Consume(%q): %v", id, err)
+		}
+	}
+	if bounded.Len() != 2 {
+		t.Errorf("store holds %d ids, want the bound of 2: an unbounded set is a memory leak", bounded.Len())
+	}
+	if bounded.IsConsumed(id1) {
+		t.Error("the oldest id must be evicted when the store is full")
+	}
+	if !bounded.IsConsumed(id2) || !bounded.IsConsumed(id3) {
+		t.Error("the two newest ids must still be held")
+	}
+	// The eviction rule is stated, not hidden: beyond the bound, an evicted id
+	// may be presented again, which is the bounded-memory trade §3.6 accepts.
+	if err := bounded.Consume(id1); err != nil {
+		t.Errorf("an evicted id presented again must be accepted within the bound: %v", err)
+	}
+	if bounded.Len() != 2 || !bounded.IsConsumed(id1) {
+		t.Errorf("after re-consuming the evicted id: len = %d, id1 held = %v", bounded.Len(), bounded.IsConsumed(id1))
+	}
+}
+
+// TestQKDSessionMixPutsQKDInputLast pins the contract §5 mixing shape: the QKD
+// input goes LAST, after the suite's own contributions, through the single
+// shared HKDF helper with the §5 label, SHA-384 fixed, and a nil salt. The
+// ordering is load-bearing (SP 800-56C: the approved secret stays first), and
+// the 32-byte law is unchanged: short material rejected, long material
+// normalized.
+func TestQKDSessionMixPutsQKDInputLast(t *testing.T) {
+	kemSS := bytes.Repeat([]byte{0x11}, 32)
+	xSS := bytes.Repeat([]byte{0x22}, 32)
+	qkdKey := bytes.Repeat([]byte{0x33}, SeedLen)
+
+	got, err := MixSessionSeed(kemSS, xSS, qkdKey)
+	if err != nil {
+		t.Fatalf("MixSessionSeed: %v", err)
+	}
+	if len(got) != SeedLen {
+		t.Fatalf("seed length = %d, want %d", len(got), SeedLen)
+	}
+
+	// The §5 shape: ikm = kemSS ‖ xSS ‖ qkdKey, label burrow:session:v4:qkd,
+	// SHA-384, nil salt — through the shared HKDF helper.
+	ikmLast := make([]byte, 0, len(kemSS)+len(xSS)+SeedLen)
+	ikmLast = append(ikmLast, kemSS...)
+	ikmLast = append(ikmLast, xSS...)
+	ikmLast = append(ikmLast, qkdKey...)
+	want, err := deriveBytes(HashSHA384, ikmLast, sessionQKDInfo)
+	if err != nil {
+		t.Fatalf("deriveBytes: %v", err)
+	}
+	if !bytes.Equal(got, want) {
+		t.Error("MixSessionSeed must append the qkd input last through the shared hkdf helper with the §5 label")
+	}
+
+	// The ordering assertion: QKD first derives different bytes. If the qkd
+	// input were mixed first, this equality would hold and the position would
+	// be cosmetic rather than load-bearing.
+	ikmFirst := make([]byte, 0, len(kemSS)+len(xSS)+SeedLen)
+	ikmFirst = append(ikmFirst, qkdKey...)
+	ikmFirst = append(ikmFirst, kemSS...)
+	ikmFirst = append(ikmFirst, xSS...)
+	firstBytes, err := deriveBytes(HashSHA384, ikmFirst, sessionQKDInfo)
+	if err != nil {
+		t.Fatalf("deriveBytes: %v", err)
+	}
+	if bytes.Equal(got, firstBytes) {
+		t.Error("qkd-first and qkd-last derivations must differ: the ordering pins qkd last")
+	}
+
+	// Suite 0x01 carries no X25519 contribution: an empty xSS is the 0x01 shape.
+	got01, err := MixSessionSeed(kemSS, nil, qkdKey)
+	if err != nil {
+		t.Fatalf("MixSessionSeed without xSS: %v", err)
+	}
+	ikm01 := make([]byte, 0, len(kemSS)+SeedLen)
+	ikm01 = append(ikm01, kemSS...)
+	ikm01 = append(ikm01, qkdKey...)
+	want01, err := deriveBytes(HashSHA384, ikm01, sessionQKDInfo)
+	if err != nil {
+		t.Fatalf("deriveBytes: %v", err)
+	}
+	if !bytes.Equal(got01, want01) {
+		t.Error("the 0x01 shape must mix kemSS then qkdKey, with no xSS")
+	}
+
+	// The 32-byte law is unchanged: short QKD material is rejected.
+	if _, err := MixSessionSeed(kemSS, xSS, bytes.Repeat([]byte{0x44}, 16)); err == nil {
+		t.Fatal("expected ErrShortMaterial for qkd material shorter than 32 bytes")
+	} else if !errors.Is(err, ErrShortMaterial) {
+		t.Fatalf("err = %v, want ErrShortMaterial", err)
+	}
+
+	// Longer QKD material is normalized down to the 32-byte law before it is
+	// appended, so the output stays exactly SeedLen bytes.
+	long, err := MixSessionSeed(kemSS, xSS, bytes.Repeat([]byte{0x55}, 64))
+	if err != nil {
+		t.Fatalf("MixSessionSeed with long qkd material: %v", err)
+	}
+	if len(long) != SeedLen {
+		t.Errorf("seed length = %d, want %d: the 32-byte law is unchanged", len(long), SeedLen)
+	}
+}
+
+// TestQKDSessionMixNotHybridSeed pins that HybridSeed is not on the session
+// path: for identical inputs, the §5 chain derivation and the hybrid
+// derivation differ — the hybrid puts the QKD half first and labels with the
+// seed-layer label, while the session mix puts the QKD input last under the §5
+// label. A session seed produced by the §5 seam is therefore not a hybrid seed.
+func TestQKDSessionMixNotHybridSeed(t *testing.T) {
+	qkdKey := bytes.Repeat([]byte{0x77}, SeedLen)
+	pqcSS := bytes.Repeat([]byte{0x88}, 32)
+
+	qkdSeed := &Seed{Bytes: append([]byte(nil), qkdKey...), Method: MethodQKD, KeyID: "mix-witness-key"}
+	pqcSeed := &Seed{Bytes: append([]byte(nil), pqcSS...), Method: MethodPQC}
+
+	hybrid, err := HybridSeed(context.Background(), HybridConfig{}, qkdSeed, pqcSeed)
+	if err != nil {
+		t.Fatalf("HybridSeed: %v", err)
+	}
+	sessionMix, err := MixSessionSeed(pqcSS, nil, qkdKey)
+	if err != nil {
+		t.Fatalf("MixSessionSeed: %v", err)
+	}
+	if bytes.Equal(sessionMix, hybrid.Bytes) {
+		t.Error("the session-path mix must not equal the hybrid derivation: HybridSeed is not on this path")
+	}
+}
+
+// TestQKDAsymmetricFetchNamedRefusal pins the fail-closed asymmetric path: one
+// end's KME down means the fetch fails with the cause named, no seed is
+// produced, the KME counter increments (the request reached the KME and was
+// refused, not skipped), and the consumed-id store holds the key even when the
+// fetch failed — the fail-closed claim semantics of the session guard.
+func TestQKDAsymmetricFetchNamedRefusal(t *testing.T) {
+	const keyID = "a1b2c3d4-e5f6-4708-9a1b-2c3d4e5f6a7b"
+	kme := &mockKME{err: errors.New("kme pool empty")}
+	store, err := NewConsumedIDStore(filepath.Join(t.TempDir(), "asym.txt"), 0)
+	if err != nil {
+		t.Fatalf("NewConsumedIDStore: %v", err)
+	}
+
+	seed, err := NewSession().QKDSeedVerified(context.Background(), QKDConfig{KeyID: keyID}, kme, store, true)
+	if err == nil {
+		t.Fatal("expected the fetch failure to reach the caller")
+	}
+	if !strings.Contains(err.Error(), "pool empty") {
+		t.Fatalf("the kme failure must be named, not swallowed: %v", err)
+	}
+	if seed != nil {
+		t.Fatalf("expected no seed, got %+v", seed)
+	}
+	if got := kme.callCount(); got != 1 {
+		t.Errorf("kme called %d times, want 1: the asymmetric fetch must increment the counter", got)
+	}
+	if !store.IsConsumed(keyID) {
+		t.Error("the consumed-id store must hold the key id even when the fetch failed")
+	}
+}
+
+// TestQKDFetchDeadlineBoundary pins the owner's bounded knobs: the ruled poll
+// interval and fetch deadline are shipped as documented defaults, and cfg.Timeout
+// bounds a single fetch — a KME that never answers is refused when the deadline
+// ends, and the KME saw the deadline on its context.
+func TestQKDFetchDeadlineBoundary(t *testing.T) {
+	if DefaultQKDPollInterval != 250*time.Millisecond {
+		t.Errorf("poll interval = %v, want the ruled 250ms", DefaultQKDPollInterval)
+	}
+	if DefaultQKDFetchDeadline != 2*time.Second {
+		t.Errorf("fetch deadline = %v, want the ruled 2s", DefaultQKDFetchDeadline)
+	}
+
+	store, err := NewConsumedIDStore(filepath.Join(t.TempDir(), "deadline.txt"), 0)
+	if err != nil {
+		t.Fatalf("NewConsumedIDStore: %v", err)
+	}
+	kme := &blockingKME{}
+	seed, err := NewSession().QKDSeedVerified(context.Background(), QKDConfig{
+		KeyID:   "deadline-key-1",
+		Timeout: 50 * time.Millisecond,
+	}, kme, store, true)
+	if err == nil {
+		t.Fatal("expected the fetch deadline to refuse the fetch")
+	}
+	if seed != nil {
+		t.Fatalf("expected no seed, got %+v", seed)
+	}
+	if !kme.hadDeadline() {
+		t.Error("the kme must see a deadline on its context")
+	}
+	if got := kme.callCount(); got != 1 {
+		t.Errorf("kme called %d times, want 1", got)
+	}
+}
+
+// TestQKDVerifiedRequiresStoreAndSession pins the caller errors of the
+// orchestration seam: a nil consumed-id store and a nil session are refused
+// before the KME is contacted, because without them the daemon-scoped guard and
+// the per-session guard — and with them the replay defence — are absent.
+func TestQKDVerifiedRequiresStoreAndSession(t *testing.T) {
+	kme := &mockKME{material: bytes.Repeat([]byte{0x99}, SeedLen)}
+	cfg := QKDConfig{KeyID: "requires-store-1"}
+
+	if _, err := NewSession().QKDSeedVerified(context.Background(), cfg, kme, nil, true); err == nil {
+		t.Fatal("expected an error for a nil consumed-id store")
+	}
+	if got := kme.callCount(); got != 0 {
+		t.Errorf("kme called %d times, want 0: a nil store must be refused before the fetch", got)
+	}
+
+	store, err := NewConsumedIDStore(filepath.Join(t.TempDir(), "nil-session.txt"), 0)
+	if err != nil {
+		t.Fatalf("NewConsumedIDStore: %v", err)
+	}
+	var nilSession *Session
+	if _, err := nilSession.QKDSeedVerified(context.Background(), cfg, kme, store, true); err == nil {
+		t.Fatal("expected an error for a nil session")
+	}
+	if got := kme.callCount(); got != 0 {
+		t.Errorf("kme called %d times, want 0: a nil session must be refused before the fetch", got)
+	}
+	if store.Len() != 0 {
+		t.Errorf("store holds %d ids, want 0: a nil session must be refused before the consume", store.Len())
+	}
 }
