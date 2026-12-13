@@ -132,7 +132,10 @@ fmt:
 # so a revert fails the aesgcm suites here, not just a compliance check. auth and
 # expand run here to lock the posture: a non-approved primitive in either package
 # fails this gate, and pkg/auth stops being policy-neutral the moment the v4
-# suites land in it. The hybrid suites land the real client/server pairings
+# suites land in it. The QKD session path adds two more packages that must stay
+# policy-neutral under enforcement -- pkg/etsi handles fetched key material at
+# the adapter boundary and pkg/seedlayer mixes it into the session seed -- so
+# both run here too. The hybrid suites land the real client/server pairings
 # further out -- internal/runner carries the establish-and-aggregate wiring and
 # cmd/burrow carries the end-to-end stdio pairing matrix -- so those packages
 # run here too: the posture the pairing cells exercise must be the posture the
@@ -148,7 +151,7 @@ fips:
 		echo "fips: crypto/fips140.WithoutEnforcement call sites found; the tree must never opt out of enforcement"; \
 		exit 1; \
 	fi
-	GOFIPS140=$(FIPS_MODULE) GODEBUG=fips140=only go test -race ./pkg/tunnel/ ./pkg/auth/ ./pkg/expand/ ./internal/runner/ ./cmd/burrow/
+	GOFIPS140=$(FIPS_MODULE) GODEBUG=fips140=only go test -race ./pkg/tunnel/ ./pkg/auth/ ./pkg/expand/ ./pkg/etsi/ ./pkg/seedlayer/ ./internal/runner/ ./cmd/burrow/
 
 # fips-artifact asserts the shipped binary rather than the test process: it
 # builds the CLI with the module pin, then reads the build settings the
@@ -183,6 +186,7 @@ fuzz:
 	go test -fuzz=FuzzKeyRing$$ -fuzztime=10s ./pkg/auth
 	go test -fuzz=FuzzKeyRingV2 -fuzztime=10s ./pkg/auth
 	go test -fuzz=FuzzWireV4 -fuzztime=10s ./pkg/auth
+	go test -fuzz=FuzzV4QKDWire -fuzztime=10s ./pkg/auth
 	go test -fuzz=FuzzETSIKeyResponse -fuzztime=10s ./pkg/etsi
 
 # Portability matrix. `go build` proves the shipped CLI compiles

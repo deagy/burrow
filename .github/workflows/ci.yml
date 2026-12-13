@@ -333,6 +333,16 @@ jobs:
         #     consumed by either file, and every existing golden is unchanged
         #     (pkg/seedlayer/consumedid.go, pkg/seedlayer/sessionqkd.go,
         #     pkg/seedlayer/qkd_test.go).
+        #   - the ETSI adapter's wrong-size key-material refusal became a named
+        #     error (ErrKeySize) so callers can branch on it, with the previous
+        #     message text kept verbatim; a fuzz target drives the amended
+        #     flight-3 QKD grammar (FuzzV4QKDWire) with an eight-file seed
+        #     corpus of refusal shapes. Both are read-side additions: the codec
+        #     reads the same bytes it already wrote, produces nothing new, and
+        #     no golden moves or changes
+        #     (pkg/etsi/etsi.go, pkg/etsi/etsi_peer_test.go,
+        #     pkg/auth/fuzz_v4qkdwire_test.go,
+        #     pkg/auth/testdata/fuzz/FuzzV4QKDWire/).
         # Zero golden deletions across the range, checked as its own step. A
         # landing that touches ANY wire file outside this list turns this step
         # red until the reason is recorded in the phase spec and the list
@@ -398,7 +408,17 @@ jobs:
             pkg/tunnel/testdata/goldens/rekey-02-proofi-e1.hex \
             pkg/tunnel/testdata/goldens/rekey-02-proofr-e1.hex \
             pkg/seedlayer/seedlayer.go pkg/seedlayer/seedlayer_test.go \
-            pkg/seedlayer/consumedid.go pkg/seedlayer/sessionqkd.go pkg/seedlayer/qkd_test.go"
+            pkg/seedlayer/consumedid.go pkg/seedlayer/sessionqkd.go pkg/seedlayer/qkd_test.go \
+            pkg/etsi/etsi.go pkg/etsi/etsi_peer_test.go \
+            pkg/auth/fuzz_v4qkdwire_test.go \
+            pkg/auth/testdata/fuzz/FuzzV4QKDWire/qkd-valid-canonical-id.txt \
+            pkg/auth/testdata/fuzz/FuzzV4QKDWire/qkd-valid-hybrid.txt \
+            pkg/auth/testdata/fuzz/FuzzV4QKDWire/qkd-len-byte-0x10.txt \
+            pkg/auth/testdata/fuzz/FuzzV4QKDWire/qkd-len-byte-0x00.txt \
+            pkg/auth/testdata/fuzz/FuzzV4QKDWire/qkd-id-misplaced-hyphen.txt \
+            pkg/auth/testdata/fuzz/FuzzV4QKDWire/qkd-id-uppercase.txt \
+            pkg/auth/testdata/fuzz/FuzzV4QKDWire/qkd-id-truncated.txt \
+            pkg/auth/testdata/fuzz/FuzzV4QKDWire/qkd-empty-payload.txt"
 
 
 

@@ -638,15 +638,15 @@ go test -race ./...     # full suite under the race detector
 go vet ./...            # static analysis
 gofmt -l .              # list unformatted files (empty == clean)
 make lint               # golangci-lint with staticcheck enabled inside it per .golangci.yml (the static half of the gate)
-make fuzz               # eleven fuzz targets: FuzzExpand (./pkg/expand), FuzzPacketRoute
+make fuzz               # twelve fuzz targets: FuzzExpand (./pkg/expand), FuzzPacketRoute
                         # (./pkg/packet), FuzzTunnelRoundTrip and FuzzControlFrame (./pkg/tunnel),
                         # FuzzConf (internal/conf), FuzzHybridSeed (./pkg/seedlayer),
-                        # FuzzNetinfoRecord (internal/runner), FuzzKeyRing, FuzzKeyRingV2 and FuzzWireV4
-                        # (./pkg/auth), and FuzzETSIKeyResponse (./pkg/etsi)
+                        # FuzzNetinfoRecord (internal/runner), FuzzKeyRing, FuzzKeyRingV2,
+                        # FuzzWireV4 and FuzzV4QKDWire (./pkg/auth), and FuzzETSIKeyResponse (./pkg/etsi)
 ```
 
 The fuzz target set and corpus are generated claims. The tree holds a
-seed corpus of 502 files (pinned by TestFuzzSurface), and that test re-counts
+seed corpus of 510 files (pinned by TestFuzzSurface), and that test re-counts
 the Makefile, the tree and `testdata/fuzz/` on every run, failing if any of
 them — or this file, or README.md — disagrees.
 
@@ -676,7 +676,7 @@ linux/amd64."
 | `vet` | `go vet ./...` |
 | `fmt` | `gofmt -w .` — the writing half |
 | `fmt-check` | `gofmt -l .`; exits 1 listing any unformatted file — the gate half `all` runs |
-| `fuzz` | eleven fuzz targets, 10 s each: `FuzzExpand` (./pkg/expand), `FuzzPacketRoute` (./pkg/packet), `FuzzTunnelRoundTrip` and `FuzzControlFrame` (`./pkg/tunnel`), `FuzzConf` (`internal/conf`, added during post-review hardening), `FuzzHybridSeed` (`./pkg/seedlayer`), `FuzzNetinfoRecord` (`internal/runner`), `FuzzKeyRing`, `FuzzKeyRingV2` and `FuzzWireV4` (`./pkg/auth`) and `FuzzETSIKeyResponse` (`./pkg/etsi`) |
+| `fuzz` | twelve fuzz targets, 10 s each: `FuzzExpand` (./pkg/expand), `FuzzPacketRoute` (./pkg/packet), `FuzzTunnelRoundTrip` and `FuzzControlFrame` (`./pkg/tunnel`), `FuzzConf` (`internal/conf`, added during post-review hardening), `FuzzHybridSeed` (`./pkg/seedlayer`), `FuzzNetinfoRecord` (`internal/runner`), `FuzzKeyRing`, `FuzzKeyRingV2`, `FuzzWireV4` and `FuzzV4QKDWire` (`./pkg/auth`) and `FuzzETSIKeyResponse` (`./pkg/etsi`) |
 | `lint` | `golangci-lint run ./...` with staticcheck enabled inside it per `.golangci.yml`; the standalone staticcheck binary was removed from the gate (`ci.yml` documents it) so CI and the local gate run one command |
 | `fips` | `GODEBUG=fips140=only go test -race ./pkg/tunnel/ ./pkg/auth/ ./pkg/expand/` — FIPS 140-only mode; `cipher.NewGCM` (caller-supplied IV) is refused outright in this mode, so a revert fails the aesgcm suites here, and auth/expand are locked into the posture |
 | `dist` | three `CGO_ENABLED=0` stamped builds: `dist/burrow-$(VERSION)-linux-amd64`, `-linux-arm64`, `-windows-amd64.exe` |

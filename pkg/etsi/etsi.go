@@ -64,6 +64,14 @@ const maxBodyBytes = 1 << 20
 // here is written to logs, to the terminal, and into evidence records.
 var ErrKeyID = errors.New("etsi: key response holds a key id that is not a uuid")
 
+// ErrKeySize means a KME key response carried key material whose length is
+// not the fixed 32 bytes this path admits. The cap is ours, not an ETSI
+// limit (the owner's ruling of 2026-12-09), so a KME answering with more —
+// or less — material is refused by name. It is a named value so a caller can
+// branch on it with errors.Is; the wrapped refusal still names the byte count
+// that failed, and the error never carries key material.
+var ErrKeySize = errors.New("etsi: key material size is not the fixed length")
+
 // Config configures a key management entity client.
 //
 // BaseURL is the local KME, for example https://alicekme. LocalSAE is this
@@ -652,7 +660,7 @@ func decodeKeyResponse(r io.Reader) (*Key, error) {
 		return nil, fmt.Errorf("etsi: decode key material: %w", err)
 	}
 	if len(material) != KeyLen {
-		return nil, fmt.Errorf("etsi: key material is %d bytes, want %d", len(material), KeyLen)
+		return nil, fmt.Errorf("%w: key material is %d bytes, want %d", ErrKeySize, len(material), KeyLen)
 	}
 	// The ID is handed back in canonical form, so every consumer — the seed, the
 	// reuse guard, the evidence record — sees one spelling of one key.
