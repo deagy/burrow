@@ -69,6 +69,14 @@ type QKDServerOptions struct {
 	// management entity. Required: a posture without an adapter cannot serve a
 	// demanded key and is a named startup refusal.
 	KME seedlayer.KME
+
+	// Source names the configured QKD source the composition layer resolved
+	// (the off|file|api|channel vocabulary of the conf surface). It is what the
+	// status document reports as the daemon's qkd_channel: the field is only
+	// absent when the posture itself is off. Required: a posture without a
+	// named source would render an absent channel on a live QKD daemon, which
+	// is a malformed posture and a named startup refusal.
+	Source string
 }
 
 // validate refuses a malformed posture by name before anything binds. It is
@@ -86,6 +94,9 @@ func (o *QKDServerOptions) validate() error {
 	}
 	if o.FailMode != "" && o.FailMode != conf.QKDFailClosed && o.FailMode != conf.QKDFailDegrade {
 		return fmt.Errorf("burrow: QKD FailMode %q is not one of %s|%s", o.FailMode, conf.QKDFailClosed, conf.QKDFailDegrade)
+	}
+	if o.Source == "" {
+		return errors.New("burrow: QKD server options require a named source")
 	}
 	return nil
 }

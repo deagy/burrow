@@ -239,6 +239,28 @@ func (r *DaemonRunner) noteVersionedRefusal(remote, subject string) {
 	}
 }
 
+// noteQKDRefusal hands a refused demanded-QKD session to the same bounded
+// queue and aggregation law as a version/suite refusal — one aggregate line
+// per (source, reason), never one line per retry — WITHOUT touching the
+// global refusal counter: QKD refusals carry their own daemon-scoped counter
+// (the status document's qkd_failures field) instead, so the version/suite
+// counter keeps its exact meaning for readers that assert on it. The subject
+// names the refusal reason (fetch failure, consumed-ID reuse, wrong key size)
+// so each reason aggregates under its own bucket. With no queue (a hand-built
+// runner) the event is written inline, exactly as noteVersionedRefusal does.
+func (r *DaemonRunner) noteQKDRefusal(remote, subject string) {
+	if r.refusalEvents == nil {
+		now := time.Now().UTC().Format(time.RFC3339Nano)
+		r.Logf("peer source=%s %s refused x1, first=%s, last=%s\n", sourceKey(remote), subject, now, now)
+		return
+	}
+	select {
+	case r.refusalEvents <- refusalEvent{source: sourceKey(remote), subject: subject, at: time.Now()}:
+	default:
+		r.refusalsDropped.Add(1)
+	}
+}
+
 // defaultRefusalAggregateFlushInterval bounds how long a (source, subject)
 // bucket may accumulate before the drainer flushes its line and DELETES the
 // bucket. The aggregate map is keyed on every distinct (source, subject) pair

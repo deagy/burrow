@@ -237,6 +237,9 @@ func buildQKDServerOptions(qkd *conf.QKD, statusSocket, evidenceFile, serverKeyF
 		PollInterval:   qkd.PollInterval,
 		ConsumedIDFile: qkdConsumedIDPath(statusSocket, evidenceFile, serverKeyFile),
 		KME:            kme,
+		// Only the api source has a daemon fetch route, so the posture this
+		// function can build always names api as its source.
+		Source: string(conf.QKDSourceAPI),
 	}, nil
 }
 

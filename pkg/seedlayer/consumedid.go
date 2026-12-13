@@ -156,6 +156,20 @@ func (s *ConsumedIDStore) Path() string {
 	return s.path
 }
 
+// Last reports the most recently consumed canonical key ID, or the empty
+// string when no ID has been consumed. The order slice is oldest-first and
+// Consume appends, so the final entry is always the newest consumption —
+// including a consumption whose fetch then failed, because recording happens
+// before the fetch runs.
+func (s *ConsumedIDStore) Last() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.order) == 0 {
+		return ""
+	}
+	return s.order[len(s.order)-1]
+}
+
 // persist rewrites the backing file atomically: the whole bounded set is written
 // to a temp file beside it, then renamed over the original. A crash mid-write
 // leaves the previous state intact rather than a half-written store.

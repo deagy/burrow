@@ -56,11 +56,14 @@ func qkdFixtureMaterial() []byte {
 // ETSI adapter fetches from, counts every fetch, and records the IDs it was
 // asked for. failStatus > 0 answers that status instead of a key, which is
 // the unreachable-KME failure the fail-closed posture must refuse by name.
+// keyWidth > 0 serves the fixture material truncated to that width, the
+// short-material refusal the fail-closed posture must refuse by name.
 type mockKME struct {
 	mu         sync.Mutex
 	fetches    int
 	requested  []string
 	failStatus int
+	keyWidth   int
 }
 
 func (m *mockKME) serve(t *testing.T) *httptest.Server {
@@ -71,14 +74,19 @@ func (m *mockKME) serve(t *testing.T) *httptest.Server {
 		m.fetches++
 		m.requested = append(m.requested, id)
 		fail := m.failStatus
+		width := m.keyWidth
 		m.mu.Unlock()
 		if fail > 0 {
 			http.Error(w, "mock KME failure", fail)
 			return
 		}
+		material := qkdFixtureMaterial()
+		if width > 0 && width < len(material) {
+			material = material[:width]
+		}
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = fmt.Fprintf(w, `{"keys":[{"key_ID":%q,"key":%q}]}`, id,
-			base64.StdEncoding.EncodeToString(qkdFixtureMaterial()))
+			base64.StdEncoding.EncodeToString(material))
 	}))
 	t.Cleanup(srv.Close)
 	return srv
@@ -163,8 +171,10 @@ type qkdDaemon struct {
 // startQKDDaemon runs the runner's authenticated daemon in-process on the
 // given reserved address and gates on its serving banner. A daemon that exits
 // before the banner is a start-up failure, reported here rather than as a
-// confusing client-side error later.
-func startQKDDaemon(t *testing.T, addr, ringPath, serverKeyFile string, qkdOpts *runner.QKDServerOptions) *qkdDaemon {
+// confusing client-side error later. statusSocket names the status socket the
+// daemon serves the document on ("" leaves the status surface off); the
+// callers that observe the document pass a path under t.TempDir().
+func startQKDDaemon(t *testing.T, addr, ringPath, serverKeyFile string, qkdOpts *runner.QKDServerOptions, statusSocket string) *qkdDaemon {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	dlog := &safeBuffer{}
@@ -173,7 +183,7 @@ func startQKDDaemon(t *testing.T, addr, ringPath, serverKeyFile string, qkdOpts 
 	go func() {
 		done <- runner.ServeDaemonAuth(ctx, addr, nil, "aesgcm", "tcp", 1400,
 			2*time.Second, 2*time.Second, ringPath, serverKeyFile, 10*time.Second,
-			filepath.Join(filepath.Dir(ringPath), "evidence.jsonl"), 4, 5*time.Second, "", nil, "",
+			filepath.Join(filepath.Dir(ringPath), "evidence.jsonl"), 4, 5*time.Second, statusSocket, nil, "",
 			nil, nil, strings.NewReader(""), io.Discard, dlog, false, false, qkdOpts)
 		close(exited)
 	}()
@@ -218,6 +228,7 @@ func qkdServerOptionsFor(baseURL string, kme seedlayer.KME, consumedIDFile strin
 		PollInterval:   seedlayer.DefaultQKDPollInterval,
 		ConsumedIDFile: consumedIDFile,
 		KME:            kme,
+		Source:         string(conf.QKDSourceAPI),
 	}
 }
 
@@ -240,7 +251,7 @@ func TestQKDSessionEstablishesAndFetchObserved(t *testing.T) {
 	keyPath := writeQKDClientFile(t, dir, qkdFixtureKeyID, qkdFixtureMaterial())
 	consumedPath := filepath.Join(dir, "qkd-consumed.ids")
 	d := startQKDDaemon(t, reserveAddr(t, qkdSessionPortBase), ringPath, sk.seedPath,
-		qkdServerOptionsFor(kmeSrv.URL, kme, consumedPath))
+		qkdServerOptionsFor(kmeSrv.URL, kme, consumedPath), "")
 
 	clog, err := dialQKDClient(t, d.addr, alice, sk, &conf.QKD{
 		Source:   conf.QKDSourceFile,
@@ -298,7 +309,7 @@ func TestQKDSessionCorruptSignatureCostsZeroFetches(t *testing.T) {
 	keyPath := writeQKDClientFile(t, dir, qkdFixtureKeyID, qkdFixtureMaterial())
 	consumedPath := filepath.Join(dir, "qkd-consumed.ids")
 	d := startQKDDaemon(t, reserveAddr(t, qkdSessionPortBase), ringPath, sk.seedPath,
-		qkdServerOptionsFor(kmeSrv.URL, kme, consumedPath))
+		qkdServerOptionsFor(kmeSrv.URL, kme, consumedPath), "")
 
 	// The dial presents alice's ID but signs with the impostor's seed.
 	clog := &safeBuffer{}
@@ -344,7 +355,7 @@ func TestQKDSessionConsumedIDReuseRefused(t *testing.T) {
 
 	// The first daemon: the first dial establishes and consumes the ID.
 	d1 := startQKDDaemon(t, reserveAddr(t, qkdSessionPortBase), ringPath, sk.seedPath,
-		qkdServerOptionsFor(kmeSrv.URL, kme, consumedPath))
+		qkdServerOptionsFor(kmeSrv.URL, kme, consumedPath), "")
 	if clog, err := dialQKDClient(t, d1.addr, alice, sk, &conf.QKD{Source: conf.QKDSourceFile, File: keyPath, FailMode: conf.QKDFailClosed}); err != nil {
 		t.Fatalf("first dialAuth = %v, want established\n%s", err, clog.String())
 	}
@@ -357,30 +368,35 @@ func TestQKDSessionConsumedIDReuseRefused(t *testing.T) {
 	if err == nil {
 		t.Fatal("replay dialAuth = nil, want a consumed-ID refusal")
 	}
-	if !strings.Contains(d1.log.String(), "already consumed") {
-		t.Fatalf("daemon log lacks the consumed-ID cause:\n%s", d1.log.String())
-	}
 	if fetches, _ := mock.counts(); fetches != 1 {
 		t.Fatalf("KME fetches after replay = %d, want 1 (refusal runs before the KME)", fetches)
 	}
 	if recs := qkdEvidenceRecords(t, d1.evidenceFile); len(recs) != 1 {
 		t.Fatalf("evidence records = %+v, want only the first dial's record", recs)
 	}
+	// The refusal aggregates through the bounded queue: one line per
+	// (source, reason), written at retirement. Cancel and wait for the
+	// aggregate line rather than racing the 30 s periodic prune.
+	d1.cancel()
+	waitForLog(t, 5*time.Second, "the consumed-ID aggregate refusal line", d1.log, func(s string) bool {
+		return strings.Contains(s, "qkd reason=consumed-id refused x1")
+	})
 
 	// The restart: a second daemon sharing the same backing file refuses the
 	// replayed ID too — the store persisted it before the first session ran.
 	d2 := startQKDDaemon(t, reserveAddr(t, qkdSessionPortBase), ringPath, sk.seedPath,
-		qkdServerOptionsFor(kmeSrv.URL, kme, consumedPath))
+		qkdServerOptionsFor(kmeSrv.URL, kme, consumedPath), "")
 	_, err = dialQKDClient(t, d2.addr, alice, sk, &conf.QKD{Source: conf.QKDSourceFile, File: keyPath, FailMode: conf.QKDFailClosed})
 	if err == nil {
 		t.Fatal("post-restart dialAuth = nil, want a consumed-ID refusal")
 	}
-	if !strings.Contains(d2.log.String(), "already consumed") {
-		t.Fatalf("restarted daemon log lacks the consumed-ID cause:\n%s", d2.log.String())
-	}
 	if fetches, _ := mock.counts(); fetches != 1 {
 		t.Fatalf("KME fetches after restart replay = %d, want 1", fetches)
 	}
+	d2.cancel()
+	waitForLog(t, 5*time.Second, "the restarted daemon's consumed-ID aggregate refusal line", d2.log, func(s string) bool {
+		return strings.Contains(s, "qkd reason=consumed-id refused x1")
+	})
 }
 
 // TestQKDSessionFailClosedFetchErrorRefusesSession is the fail-closed witness:
@@ -402,21 +418,24 @@ func TestQKDSessionFailClosedFetchErrorRefusesSession(t *testing.T) {
 	keyPath := writeQKDClientFile(t, dir, qkdFixtureKeyID, qkdFixtureMaterial())
 	consumedPath := filepath.Join(dir, "qkd-consumed.ids")
 	d := startQKDDaemon(t, reserveAddr(t, qkdSessionPortBase), ringPath, sk.seedPath,
-		qkdServerOptionsFor(kmeSrv.URL, kme, consumedPath))
+		qkdServerOptionsFor(kmeSrv.URL, kme, consumedPath), "")
 
 	_, err := dialQKDClient(t, d.addr, alice, sk, &conf.QKD{Source: conf.QKDSourceFile, File: keyPath, FailMode: conf.QKDFailClosed})
 	if err == nil {
 		t.Fatal("dialAuth = nil, want a fetch-failure refusal")
 	}
 
-	// The daemon's refusal line names the fetch failure; the fetch counter
-	// shows the KME WAS contacted (the signature verified first).
-	if !strings.Contains(d.log.String(), "fetch failed") {
-		t.Fatalf("daemon log lacks the fetch-failure refusal:\n%s", d.log.String())
-	}
+	// The fetch counter shows the KME WAS contacted (the signature verified
+	// first). The daemon's refusal aggregates through the bounded queue: one
+	// line per (source, reason), written at retirement — cancel and wait for
+	// the aggregate line rather than racing the 30 s periodic prune.
 	if fetches, _ := mock.counts(); fetches != 1 {
 		t.Fatalf("KME fetches = %d, want 1 (signature verified before the fetch)", fetches)
 	}
+	d.cancel()
+	waitForLog(t, 5*time.Second, "the fetch-failure aggregate refusal line", d.log, func(s string) bool {
+		return strings.Contains(s, "qkd reason=fetch-failure refused x1")
+	})
 
 	// No admitted session, observed: no evidence record for the refused dial.
 	if recs := qkdEvidenceRecords(t, d.evidenceFile); len(recs) != 0 {
@@ -437,7 +456,7 @@ func TestQKDSessionDegradeKeepsPlainSessionAndRecords(t *testing.T) {
 	sk := makeTestServerKey(t, filepath.Join(dir, "server"))
 
 	// A plain daemon: no QKD posture at all.
-	d := startQKDDaemon(t, reserveAddr(t, qkdSessionPortBase), ringPath, sk.seedPath, nil)
+	d := startQKDDaemon(t, reserveAddr(t, qkdSessionPortBase), ringPath, sk.seedPath, nil, "")
 
 	// The degrade client: file source, explicit degrade, missing key file.
 	// The preflight cannot load the source, and the explicit degrade keeps
@@ -571,7 +590,7 @@ func TestQKDPlainPairUnaffectedAgainstQKDDaemon(t *testing.T) {
 
 	consumedPath := filepath.Join(dir, "qkd-consumed.ids")
 	d := startQKDDaemon(t, reserveAddr(t, qkdSessionPortBase), ringPath, sk.seedPath,
-		qkdServerOptionsFor(kmeSrv.URL, kme, consumedPath))
+		qkdServerOptionsFor(kmeSrv.URL, kme, consumedPath), "")
 
 	// The plain dial: nil QKD source — the posture before this surface.
 	clog, err := dialQKDClient(t, d.addr, alice, sk, nil)

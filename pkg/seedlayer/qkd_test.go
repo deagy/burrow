@@ -773,6 +773,43 @@ func TestQKDKeyNeverReusedAcrossSessions(t *testing.T) {
 	}
 }
 
+// TestQKDConsumedIDStoreLastNamesTheNewestConsumption pins the latest-ID
+// accessor the status document's qkd_key_id field reads from: Last reports
+// the most recently consumed canonical ID, empty before any consumption, and
+// still names an ID whose fetch then failed — recording happens before the
+// fetch runs, so the claim survives a refused fetch.
+func TestQKDConsumedIDStoreLastNamesTheNewestConsumption(t *testing.T) {
+	store, err := NewConsumedIDStore(filepath.Join(t.TempDir(), "last.txt"), 0)
+	if err != nil {
+		t.Fatalf("NewConsumedIDStore: %v", err)
+	}
+	if got := store.Last(); got != "" {
+		t.Errorf("Last on an empty store = %q, want the empty string", got)
+	}
+	const first = "dddddddd-dddd-dddd-dddd-dddddddddddd"
+	const second = "eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee"
+	if err := store.Consume(first); err != nil {
+		t.Fatalf("Consume(%q): %v", first, err)
+	}
+	if got := store.Last(); got != first {
+		t.Errorf("Last after one consumption = %q, want %q", got, first)
+	}
+	if err := store.Consume(second); err != nil {
+		t.Fatalf("Consume(%q): %v", second, err)
+	}
+	if got := store.Last(); got != second {
+		t.Errorf("Last after two consumptions = %q, want the newest %q", got, second)
+	}
+	// The canonical spelling: a differently-cased presentation of the same
+	// UUID is refused, and Last keeps the canonical form of the newest ID.
+	if err := store.Consume(strings.ToUpper(second)); err == nil {
+		t.Error("a replayed ID in another spelling must be refused")
+	}
+	if got := store.Last(); got != second {
+		t.Errorf("Last after a refused replay = %q, want the canonical %q", got, second)
+	}
+}
+
 // TestQKDSessionMixPutsQKDInputLast pins the contract §5 mixing shape: the QKD
 // input goes LAST, after the suite's own contributions, through the single
 // shared HKDF helper with the §5 label, SHA-384 fixed, and a nil salt. The

@@ -30,6 +30,7 @@ import (
 	"github.com/deagy/burrow/internal/conf"
 	"github.com/deagy/burrow/internal/daemon"
 	"github.com/deagy/burrow/pkg/auth"
+	"github.com/deagy/burrow/pkg/etsi"
 	"github.com/deagy/burrow/pkg/packet"
 	"github.com/deagy/burrow/pkg/seedlayer"
 	"github.com/deagy/burrow/pkg/tunnel"
@@ -661,9 +662,12 @@ func (r *DaemonRunner) establishAuthSession(hw *helloConn, ring *auth.KeyRing, i
 		var suiteErr *auth.ErrSuiteFIPS
 		var notAllowed *auth.ErrSuiteNotAllowed
 		// The QKD fetch-step refusals are counted at daemon scope: every
-		// demanded session the fetch step refused (fetch failure or wrong
-		// material width) bumps the counter, and the per-connection rejected
-		// line below carries the typed error naming the cause. A corrupt
+		// demanded session the fetch step refused (fetch failure, consumed-ID
+		// reuse, or wrong material width) bumps the counter that the status
+		// document reports as qkd_failures. They aggregate through the same
+		// bounded queue as the version/suite refusals below — one line per
+		// (source, reason), never one line per retry — so a stale peer's
+		// reconnect budget cannot flood the log with per-retry lines. A corrupt
 		// client signature never reaches this step at all — pkg/auth refuses
 		// it before the fetch hook runs, so it costs zero KME requests.
 		var fetchErr *auth.ErrQKDKeyFetch
@@ -678,6 +682,28 @@ func (r *DaemonRunner) establishAuthSession(hw *helloConn, ring *auth.KeyRing, i
 			r.noteVersionedRefusal(remote, fmt.Sprintf("suite=0x%02x policy=fips140-mode", suiteErr.Suite))
 		case errors.As(err, &notAllowed):
 			r.noteVersionedRefusal(remote, fmt.Sprintf("suite=0x%02x policy=%s", notAllowed.Suite, notAllowed.Policy))
+		case fetchErr != nil:
+			// The fetch hook's error rides inside ErrQKDKeyFetch.Err, and the
+			// wrapper unwraps to the protocol error only, so the reason is read
+			// off the inner error directly. Each reason names its own subject so
+			// a flood of one reason aggregates under one bucket; the wrapper's
+			// KeyID is deliberately NOT part of the subject — per-key subjects
+			// would grow the aggregate map with every distinct key.
+			switch {
+			case errors.Is(fetchErr.Err, seedlayer.ErrConsumedID):
+				r.noteQKDRefusal(remote, "qkd reason=consumed-id")
+			case errors.Is(fetchErr.Err, seedlayer.ErrShortMaterial),
+				errors.Is(fetchErr.Err, etsi.ErrKeySize):
+				// The adapter enforces the fixed width before seedlayer sees
+				// the material, so the production wrong-width refusal is the
+				// adapter's named size error; a KME implementation that lets
+				// short material through reaches deriveSeedBytes instead.
+				r.noteQKDRefusal(remote, "qkd reason=key-size")
+			default:
+				r.noteQKDRefusal(remote, "qkd reason=fetch-failure")
+			}
+		case sizeErr != nil:
+			r.noteQKDRefusal(remote, "qkd reason=key-size")
 		default:
 			r.Logf("session=%s remote=%s policy=%s state=rejected err=%v\n", id, remote, r.Policy, err)
 		}

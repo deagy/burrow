@@ -13,8 +13,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/deagy/burrow/internal/conf"
 	"github.com/deagy/burrow/internal/daemon"
 	"github.com/deagy/burrow/pkg/auth"
+	"github.com/deagy/burrow/pkg/seedlayer"
 )
 
 // ai6BoundedRing writes a one-client ring whose single key carries the named
@@ -333,24 +335,46 @@ func TestAI6RevokedFloodAggregatesOneLinePerSourceAndReason(t *testing.T) {
 // TestAI6FiveLifecycleNamesStayDistinct guards the name-collision failure: the
 // ephemeral KEM fingerprint, the server identity fingerprint, the client
 // identity fingerprint, the ring selector, and the QKD key ID are five
-// different things that all render as hex. One live session plus one ring
-// supplies four real values; they must be pairwise distinct and each must
-// appear only under its own name. The QKD key ID deliberately has no slot in
-// the status document (its surfaces are the seed-source command and the seed
-// layer), so its distinctness is guarded by the absence assertion here and by
-// the separately-named flag its own surface exposes.
+// different things that all render as identifier-shaped strings. One live
+// session plus one ring supplies four real values; the QKD posture supplies
+// the fifth, the most recently consumed key ID. They must be pairwise
+// distinct and each must appear only under its own name. The QKD key ID has
+// its own slot in the status document — qkd_key_id — per the owner's ruling
+// of 2026-12-09, so the guard is now the explicit own-name rendering check
+// below plus the bare key_id ban: a second, unnamed home for the key ID is
+// how the names collide.
 func TestAI6FiveLifecycleNamesStayDistinct(t *testing.T) {
 	d := ai3Start(t, "load", time.Hour)
 	_, row := ai3Live(t, d)
+	// The QKD posture with one consumed ID: the document reports the channel
+	// and the latest consumed key ID. The fixture ID is a dashed UUID, so it
+	// is pairwise distinct from the hex fingerprints and the hex selector.
+	const qkdFixtureKeyID = "f47ac10b-58cc-4372-a567-0e02b2c3d479"
+	d.r.QKD = &QKDServerOptions{Source: string(conf.QKDSourceAPI)}
+	store, err := seedlayer.NewConsumedIDStore(filepath.Join(filepath.Dir(d.ringPath), "qkd-consumed.ids"), 0)
+	if err != nil {
+		t.Fatalf("consumed-id store: %v", err)
+	}
+	if err := store.Consume(qkdFixtureKeyID); err != nil {
+		t.Fatalf("consume fixture key id: %v", err)
+	}
+	d.r.qkdStore = store
 	snap := d.r.BuildStatusSnapshot(StatusMeta{})
 	if len(snap.Keys) == 0 {
 		t.Fatal("no per-key rows in the snapshot")
+	}
+	if snap.QKDChannel != string(conf.QKDSourceAPI) {
+		t.Fatalf("qkd_channel = %q, want the configured source", snap.QKDChannel)
+	}
+	if snap.QKDKeyID != qkdFixtureKeyID {
+		t.Fatalf("qkd_key_id = %q, want the latest consumed ID", snap.QKDKeyID)
 	}
 	names := map[string]string{
 		"kem_fingerprint":             row.KemFingerprint,
 		"server_identity_fingerprint": row.ServerIdentityFingerprint,
 		"client_identity_fingerprint": row.ClientIdentityFingerprint,
 		"selector":                    snap.Keys[0].Selector,
+		"qkd_key_id":                  qkdFixtureKeyID,
 	}
 	for name, v := range names {
 		if v == "" {
@@ -368,9 +392,13 @@ func TestAI6FiveLifecycleNamesStayDistinct(t *testing.T) {
 	if err != nil {
 		t.Fatalf("marshal: %v", err)
 	}
-	for _, forbidden := range []string{`"key_id"`, `"qkd`, `"keyid"`} {
+	// The bare key_id slot stays forbidden: the ruled field is qkd_key_id,
+	// under its own name, and an unnamed key_id slot is the collision this
+	// test exists to prevent. ("qkd_key_id" does not contain the quoted bare
+	// token, so the ban still holds with the ruled field present.)
+	for _, forbidden := range []string{`"key_id"`, `"keyid"`} {
 		if strings.Contains(strings.ToLower(string(body)), forbidden) {
-			t.Errorf("status document grew a QKD key ID slot (%s): it belongs to the seed layer, and a second home for it is how the names collide", forbidden)
+			t.Errorf("status document grew a bare key ID slot (%s): the QKD key ID belongs under its own name, qkd_key_id", forbidden)
 		}
 	}
 	// And each value appears under exactly its own name in the document.

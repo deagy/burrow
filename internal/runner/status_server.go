@@ -252,6 +252,48 @@ type StatusSnapshot struct {
 	// field declared, hence last in the object). Version policy: additive at
 	// StatusVersion 2.
 	Keys []StatusRingKey `json:"keys,omitempty"`
+	// QKDChannel names the configured QKD source the daemon's posture was
+	// resolved from (the off|file|api|channel vocabulary of the conf
+	// surface). Scope: daemon — a posture fact, present with zero live
+	// sessions. Absence semantics: absent (never empty) when the QKD posture
+	// is off; a daemon that serves QKD always names its source. Rendering:
+	// the channel on the status header's qkd line, verbatim here. Bound: one
+	// source name. Order position: after keys. Version policy: additive at
+	// StatusVersion 2, which stays 2. Consumer contract (the owner's ruling
+	// of 2026-12-09): a reader of an older build meets this document at the
+	// version it already knows — table mode reads the fields it knows and
+	// ignores the rest; --json passes the bytes through verbatim, so an old
+	// consumer sees the new fields as unknown keys and never rejects the
+	// document. Only a version the reader does not know trips the table
+	// mode's refusal with its unreadable-document wording; additive fields
+	// at a known version do not.
+	QKDChannel string `json:"qkd_channel,omitempty"`
+	// QKDKeyID names the most recently consumed QKD key ID, in canonical
+	// form. Scope: daemon — it outlives every session the daemon served and
+	// persists across a restart through the store's backing file. Absence
+	// semantics: absent (never empty) before the first consumption and while
+	// the QKD posture is off; a daemon that has consumed at least one ID
+	// always names the latest. Consumption precedes the fetch, so an ID
+	// whose fetch was then refused is still named here — the claim is the
+	// fact this field reports, not a success signal. Rendering: the key ID
+	// on the status header's qkd line, verbatim here. Bound: one canonical
+	// key ID. Order position: after qkd_channel. Version policy: additive at
+	// StatusVersion 2, which stays 2; the same consumer contract as
+	// qkd_channel applies.
+	QKDKeyID string `json:"qkd_key_id,omitempty"`
+	// QKDFailures counts the daemon-side QKD session refusals the fetch step
+	// produced: a failed fetch, a consumed-ID reuse, or wrong key material
+	// width. Scope: daemon — cumulative across every session served, present
+	// with zero live sessions; zero is the honest count of a daemon that has
+	// served QKD without a single refusal. Absence semantics: absent (nil)
+	// when the QKD posture is off; on a QKD-serving daemon the pointer is
+	// present even at zero, so presence itself is unambiguous. Rendering:
+	// the failure count on the status header's qkd line, verbatim here.
+	// Bound: a counter. Order position: after qkd_key_id — the last field
+	// declared, hence last in the object. Version policy: additive at
+	// StatusVersion 2, which stays 2; the same consumer contract as
+	// qkd_channel applies.
+	QKDFailures *int64 `json:"qkd_failures,omitempty"`
 }
 
 // StatusMeta carries the daemon-level facts the status document reports
@@ -357,6 +399,22 @@ func (r *DaemonRunner) BuildStatusSnapshot(meta StatusMeta) StatusSnapshot {
 		// an offline check runs — present with zero live sessions, absent
 		// only when there is no ring at all.
 		snap.Keys = RingKeyVerdicts(ring, now, r.expiryWarn())
+	}
+	// The QKD posture fields are daemon-scope facts of the posture itself:
+	// present with zero live sessions, absent only when QKD is off. The
+	// failure count rides the daemon's own counter, which every refused
+	// demanded session bumps at the fetch step; the latest key ID comes from
+	// the store, which names the newest consumption even when that
+	// consumption's fetch was refused.
+	if r.QKD != nil {
+		snap.QKDChannel = r.QKD.Source
+		if r.qkdStore != nil {
+			if id := r.qkdStore.Last(); id != "" {
+				snap.QKDKeyID = id
+			}
+		}
+		failures := r.QKDFetchFailures.Load()
+		snap.QKDFailures = &failures
 	}
 	// The daemon-scope fingerprint is the CURRENT signing generation, not
 	// the startup one: after a hot swap the holder is the truth operators

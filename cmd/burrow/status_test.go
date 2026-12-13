@@ -466,6 +466,33 @@ func TestStatusDocumentGolden(t *testing.T) {
 			t.Errorf("no-ring document:\n got %s\nwant %s", got, bwant)
 		}
 	})
+
+	t.Run("with a QKD posture the qkd fields are appended last", func(t *testing.T) {
+		qkd := &runner.DaemonRunner{
+			Registry:  daemon.NewRegistry(0),
+			Policy:    "plain",
+			StartedAt: now,
+		}
+		qkd.QKD = &runner.QKDServerOptions{Source: string(conf.QKDSourceAPI)}
+		qkd.QKDFetchFailures.Add(1)
+		qkdMeta := runner.StatusMeta{Listening: "127.0.0.1:20603", MaxClients: 0}
+		qraw, err := json.Marshal(qkd.BuildStatusSnapshot(qkdMeta))
+		if err != nil {
+			t.Fatalf("encode snapshot: %v", err)
+		}
+		// The qkd fields are appended after every field the document already
+		// had, and the key ID is absent: this runner consumed nothing, so
+		// there is no latest ID to name. The failure count rides the
+		// daemon's own counter.
+		qwant := `{"version":2,"fingerprint":"","listening":"127.0.0.1:20603","handshake":"v4","policy":"plain",` +
+			`"maxClients":0,"clients":0,"startedAt":"<TIME>","uptimeSeconds":<UP>,` +
+			`"keyring":null,"sessions":[],"refusals":0,"refusals_dropped":0,"accept_retries":<RETRIES>,` +
+			`"daemon_clock":"<CLOCK>","max_seen_clock":"<CLOCK>","clock_backward_steps":0,"revocation_enforce":"load","expiry_warn_seconds":2592000,"expiring_within_30d":0,` +
+			`"qkd_channel":"api","qkd_failures":1}`
+		if got := normalizeStatusDocument(qraw); got != qwant {
+			t.Errorf("QKD posture document:\n got %s\nwant %s", got, qwant)
+		}
+	})
 }
 
 // --- burrow status CLI ------------------------------------------------------
@@ -516,6 +543,38 @@ func TestStatusCommandGolden(t *testing.T) {
 			"CLIENT  ID  PLANE  STATE  REMOTE  AGE  REKEYS  SENT  RECV  DROPPED\n"
 		if stdout.String() != want {
 			t.Errorf("status table without a ring:\n got %q\nwant %q", stdout.String(), want)
+		}
+	})
+
+	t.Run("table transcript with a QKD posture", func(t *testing.T) {
+		sock := statusSocketPath(t, "status.sock")
+		serveStatusForTest(t, sock, func() runner.StatusSnapshot {
+			snap := cannedStatusSnapshot()
+			snap.QKDChannel = string(conf.QKDSourceAPI)
+			snap.QKDKeyID = "f47ac10b-58cc-4372-a567-0e02b2c3d479"
+			failures := int64(1)
+			snap.QKDFailures = &failures
+			return snap
+		})
+
+		var stdout, stderr bytes.Buffer
+		if err := runContext(context.Background(), []string{"status", sock}, strings.NewReader(""), &stdout, &stderr); err != nil {
+			t.Fatalf("status: %v (stderr %s)", err, stderr.String())
+		}
+		// The qkd line sits between the identity line and the session table:
+		// it names the configured source, the latest consumed key ID, and the
+		// daemon-side refusal count — all daemon facts, printed with the
+		// sessions below them.
+		want := "" +
+			"burrow daemon 127.0.0.1:20600 handshake=v4 policy=aesgcm clients=2/64 uptime=1h16m7s fingerprint=" + strings.Repeat("ab", 48) + "\n" +
+			"keyring: /etc/burrow/clients.json (5 clients, sha256 " + strings.Repeat("cd", 32) + ")\n" +
+			"identity: enforce= clock=- max_seen_clock=- backward_steps=0 expiry_warn=- expiring_soon=0 keyring_bytes=0\n" +
+			"qkd: channel=api key_id=f47ac10b-58cc-4372-a567-0e02b2c3d479 failures=1\n" +
+			"CLIENT  ID  PLANE    STATE   REMOTE             AGE   REKEYS  SENT  RECV  DROPPED\n" +
+			"alice   s3  packets  active  203.0.113.7:52112  2m3s  1       120   98    2\n" +
+			"-       s5  stdio    active  203.0.113.9:40123  40s   0       -     -     -\n"
+		if stdout.String() != want {
+			t.Errorf("status table with a QKD posture:\n got %q\nwant %q", stdout.String(), want)
 		}
 	})
 

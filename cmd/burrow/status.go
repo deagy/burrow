@@ -159,6 +159,19 @@ func renderStatus(w io.Writer, snap runner.StatusSnapshot) error {
 	if snap.KeyRingLoadError != "" {
 		_, _ = fmt.Fprintf(tw, "keyring load error: %s\n", snap.KeyRingLoadError)
 	}
+	// The QKD posture line: daemon-scope facts of the QKD posture itself,
+	// printed with zero live sessions. Absent entirely when the posture is
+	// off, so an off daemon's table keeps its exact previous form. An absent
+	// key ID (nothing consumed yet) renders as "-".
+	if snap.QKDChannel != "" {
+		keyID := dash(snap.QKDKeyID)
+		failures := int64(0)
+		if snap.QKDFailures != nil {
+			failures = *snap.QKDFailures
+		}
+		_, _ = fmt.Fprintf(tw, "qkd: channel=%s key_id=%s failures=%d\n",
+			snap.QKDChannel, keyID, failures)
+	}
 	_, _ = fmt.Fprint(tw, "CLIENT\tID\tPLANE\tSTATE\tREMOTE\tAGE\tREKEYS\tSENT\tRECV\tDROPPED\n")
 	for _, s := range snap.Sessions {
 		client := s.Client
