@@ -78,7 +78,7 @@ func RequireRingTunIPs(keyRing *auth.KeyRing, what string) error {
 // authenticated stream in the tunnel Conn and serves it like a daemon session.
 func ServeDaemonAuth(ctx context.Context, addr string, pool []string, policy, netName string, mtu int,
 	readTimeout, writeTimeout time.Duration, clientKeyFile, serverKeyFile string, authTimeout time.Duration,
-	evidenceFile string, maxClients int, shutdownTimeout time.Duration, statusSocket string, allowedSuites []byte, minimumSecurity string, tf *conf.Tun, lf *conf.Lifecycle, stdin io.Reader, stdout, stderr io.Writer, clientToClient, stdioMulti bool) (retErr error) {
+	evidenceFile string, maxClients int, shutdownTimeout time.Duration, statusSocket string, allowedSuites []byte, minimumSecurity string, tf *conf.Tun, lf *conf.Lifecycle, stdin io.Reader, stdout, stderr io.Writer, clientToClient, stdioMulti bool, qkd *QKDServerOptions) (retErr error) {
 	// The daemon owns a cancellation of its own: a server plane death
 	// cancels this context so the normal drain sequence runs, while signals
 	// cancel the parent and take the same path.
@@ -167,6 +167,26 @@ func ServeDaemonAuth(ctx context.Context, addr string, pool []string, policy, ne
 	// the status document — and a live session's authenticated identity is
 	// fixed at its handshake no matter what the holder becomes afterwards.
 	serverIdentity := NewServerIdentityHolder(serverKeySeed, serverBundle, serverKeyFile, seedBytes)
+	// The QKD server posture resolves at startup, before anything binds: a
+	// malformed posture (no adapter, no backing file, an out-of-set failure
+	// answer) is a named startup refusal, and the consumed-ID store loads its
+	// persisted IDs here — an unreadable store file refuses the daemon rather
+	// than silently reopening the replay window. Nil options leave the posture
+	// off, exactly as before this surface.
+	var qkdStore *seedlayer.ConsumedIDStore
+	var qkdSession *seedlayer.Session
+	var qkdFetch func(ctx context.Context, keyID string) ([]byte, error)
+	if qkd != nil {
+		if err := qkd.validate(); err != nil {
+			return err
+		}
+		qkdStore, err = seedlayer.NewConsumedIDStore(qkd.ConsumedIDFile, qkd.Capacity)
+		if err != nil {
+			return err
+		}
+		qkdSession = seedlayer.NewSession()
+		qkdFetch = newQKDFetch(qkd, qkdSession, qkdStore)
+	}
 	packetMode := tf != nil && tf.Name != ""
 	if packetMode {
 		// Step 1: every client needs a tun_ip, checked before anything binds.
@@ -198,23 +218,29 @@ func ServeDaemonAuth(ctx context.Context, addr string, pool []string, policy, ne
 		// values this build can honor.
 		AllowedSuites:   allowedSuites,
 		MinimumSecurity: minimumSecurity,
-		ReadTimeout:     readTimeout,
-		WriteTimeout:    writeTimeout,
-		KeyRing:         NewKeyRingHolder(keyRing, clientKeyFile, ringSHA),
-		ServerKeySeed:   serverKeySeed,
-		ServerIdentity:  serverIdentity,
-		ServerKeyFile:   serverKeyFile,
-		AuthTimeout:     authTimeout,
-		Admission:       NewHandshakeAdmission(maxClients),
-		StdioMulti:      stdioMulti,
-		EvidenceFile:    evidenceFile,
-		Lf:              lf,
-		StatusSocket:    statusSocket,
-		StartedAt:       time.Now(),
-		Ctx:             ctx,
-		Stdin:           &lockedReader{r: stdin},
-		Stdout:          &lockedWriter{w: stdout},
-		Log:             &lockedWriter{w: stderr},
+		// The QKD server posture resolved at startup above: nil options leave
+		// it off; the store, session, and fetch hook exist only when set.
+		QKD:            qkd,
+		qkdStore:       qkdStore,
+		qkdSession:     qkdSession,
+		qkdFetch:       qkdFetch,
+		ReadTimeout:    readTimeout,
+		WriteTimeout:   writeTimeout,
+		KeyRing:        NewKeyRingHolder(keyRing, clientKeyFile, ringSHA),
+		ServerKeySeed:  serverKeySeed,
+		ServerIdentity: serverIdentity,
+		ServerKeyFile:  serverKeyFile,
+		AuthTimeout:    authTimeout,
+		Admission:      NewHandshakeAdmission(maxClients),
+		StdioMulti:     stdioMulti,
+		EvidenceFile:   evidenceFile,
+		Lf:             lf,
+		StatusSocket:   statusSocket,
+		StartedAt:      time.Now(),
+		Ctx:            ctx,
+		Stdin:          &lockedReader{r: stdin},
+		Stdout:         &lockedWriter{w: stdout},
+		Log:            &lockedWriter{w: stderr},
 	}
 
 	// pw records a server TUN plane death. Non-packet modes
@@ -594,7 +620,7 @@ func (r *DaemonRunner) establishAuthSession(hw *helloConn, ring *auth.KeyRing, i
 		r.untrack(id)
 		return nil, errIdentityRevoked
 	}
-	sess, err := auth.ServerEstablish(r.Ctx, stream, auth.ServerConfig{
+	cfg := auth.ServerConfig{
 		KeyRing:              ring,
 		KeyRingV2:            ring.KeyRingV2(),
 		Timeout:              0, // the deadlines are the helloConn's concern
@@ -605,7 +631,17 @@ func (r *DaemonRunner) establishAuthSession(hw *helloConn, ring *auth.KeyRing, i
 		// an empty floor are the ML-KEM-only posture, unchanged.
 		AllowedSuites:   r.AllowedSuites,
 		MinimumSecurity: r.MinimumSecurity,
-	})
+	}
+	// The QKD server posture rides into the exchange when set: the daemon
+	// serves the demand bit and fetches each demanded key by the client's
+	// signed ID after the client signature verifies. Nil options leave the
+	// posture off: a demanding hello is refused by name at admission, exactly
+	// as before this surface.
+	if r.QKD != nil {
+		cfg.QKD = true
+		cfg.QKDFetch = r.qkdFetch
+	}
+	sess, err := auth.ServerEstablish(r.Ctx, stream, cfg)
 	if err != nil {
 		r.untrack(id)
 		if hw.timedOut {
@@ -624,6 +660,17 @@ func (r *DaemonRunner) establishAuthSession(hw *helloConn, ring *auth.KeyRing, i
 		var versionErr *auth.ErrProtocolVersion
 		var suiteErr *auth.ErrSuiteFIPS
 		var notAllowed *auth.ErrSuiteNotAllowed
+		// The QKD fetch-step refusals are counted at daemon scope: every
+		// demanded session the fetch step refused (fetch failure or wrong
+		// material width) bumps the counter, and the per-connection rejected
+		// line below carries the typed error naming the cause. A corrupt
+		// client signature never reaches this step at all — pkg/auth refuses
+		// it before the fetch hook runs, so it costs zero KME requests.
+		var fetchErr *auth.ErrQKDKeyFetch
+		var sizeErr *auth.ErrQKDKeySize
+		if errors.As(err, &fetchErr) || errors.As(err, &sizeErr) {
+			r.QKDFetchFailures.Add(1)
+		}
 		switch {
 		case errors.As(err, &versionErr):
 			r.noteVersionedRefusal(remote, fmt.Sprintf("version=%d", versionErr.Version))

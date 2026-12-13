@@ -114,6 +114,15 @@ type EstablishSpec struct {
 	// session actually agreed on (sess.Suite) is what pins the tunnel's
 	// rekey derivation below — never this field.
 	Suite byte
+	// QKDKeyID and QKDKey are the client's QKD source pair, loaded from its
+	// configured file before the dial: the ID names the key at the server's
+	// key management entity and the material is mixed into the session seed
+	// LAST (contract §5). Both are set exactly together when the dial asks for
+	// a QKD-sourced session; nil/empty is the plain posture. The caller has
+	// already resolved the conf's fail-closed/degrade answer at this point —
+	// this seam carries the loaded pair, nothing else.
+	QKDKeyID string
+	QKDKey   []byte
 }
 
 // EstablishClientSession runs the shared establish sequence and records the
@@ -146,6 +155,11 @@ func EstablishClientSession(spec EstablishSpec, out *runner.SessionOutcome) (c *
 		ServerBundlePins:       spec.ServerBundlePins,
 		TrustedFingerprintPins: spec.TrustedFingerprintPins,
 		Suite:                  spec.Suite,
+		// The QKD demand rides exactly when the caller loaded a source pair;
+		// an empty pair is the plain posture (no demand bit, no material).
+		QKD:      spec.QKDKeyID != "",
+		QKDKeyID: spec.QKDKeyID,
+		QKDKey:   spec.QKDKey,
 	})
 	if stopAuthCancel != nil {
 		stopAuthCancel()

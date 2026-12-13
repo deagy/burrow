@@ -1822,7 +1822,7 @@ func TestDialAuthSignalRacedHandshakeCleanExit(t *testing.T) {
 	go func() {
 		done <- dialAuthSession(loop, nil, false, alice.seed, nil, nil, ctx, addr, nil,
 			5*time.Second, "aesgcm", "tcp", 1400, 0, 0, "alice", 0, 5*time.Second,
-			&conf.Tun{}, &conf.Lifecycle{}, strings.NewReader(""), io.Discard, &stderr)
+			&conf.Tun{}, &conf.Lifecycle{}, "", nil, false, strings.NewReader(""), io.Discard, &stderr)
 	}()
 	<-accepted
 	time.Sleep(300 * time.Millisecond) // let the client reach the stalled handshake

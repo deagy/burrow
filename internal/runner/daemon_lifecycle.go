@@ -20,6 +20,7 @@ import (
 	"github.com/deagy/burrow/internal/conf"
 	"github.com/deagy/burrow/internal/daemon"
 	"github.com/deagy/burrow/pkg/packet"
+	"github.com/deagy/burrow/pkg/seedlayer"
 	"github.com/deagy/burrow/pkg/tunnel"
 )
 
@@ -135,8 +136,33 @@ type DaemonRunner struct {
 	// can honor.
 	AllowedSuites   []byte
 	MinimumSecurity string
-	ReadTimeout     time.Duration
-	WriteTimeout    time.Duration
+
+	// QKD is the daemon's QKD server posture: nil is off (no QKD demand is
+	// served; a demanding hello is refused by name at admission), non-nil
+	// serves the demand and fetches each demanded key by the client's signed
+	// ID after the client signature verifies. Set by the composition layer
+	// from the QKD conf/flags surface; nothing here parses configuration.
+	QKD *QKDServerOptions
+	// qkdStore is the daemon-scoped consumed-ID store, built once at startup
+	// when QKD is set: every key ID the daemon has consumed persists across a
+	// restart, so a replayed ID is refused by name before the KME is
+	// contacted. nil when QKD is off.
+	qkdStore *seedlayer.ConsumedIDStore
+	// qkdSession is the daemon-scoped seed-layer session: one claim per key
+	// ID for the life of the daemon, the in-memory half of the single-use
+	// guard (the store above is the durable half). nil when QKD is off.
+	qkdSession *seedlayer.Session
+	// qkdFetch is the fetch hook handed to auth.ServerEstablish when QKD is
+	// set (qkd_server.go's newQKDFetch); nil otherwise.
+	qkdFetch func(ctx context.Context, keyID string) ([]byte, error)
+	// QKDFetchFailures counts every demanded-QKD session this daemon refused
+	// at the fetch step: a fetch failure or fetched material of the wrong
+	// width. It is a daemon-scope fact — true with zero live sessions — and
+	// exists for the later status landing; nothing renders it yet.
+	QKDFetchFailures atomic.Int64
+
+	ReadTimeout  time.Duration
+	WriteTimeout time.Duration
 
 	// daemon state: the pinned key-ring holder (ring, path, and
 	// accepted-bytes hash as one swap unit, see keyring_holder.go), the

@@ -1326,7 +1326,7 @@ func serveWithDownHook(t *testing.T, downCmd string) (dev *blockingReadTun, log 
 		done <- ServeDaemonAuth(ctx, addr, nil, "aesgcm", "tcp", 1420,
 			time.Second, time.Second, clients, seedPath, time.Second,
 			"", 4, time.Second, "", nil, "", &conf.Tun{Name: "srv0", DownCmd: downCmd}, nil,
-			strings.NewReader(""), io.Discard, logged, false, false)
+			strings.NewReader(""), io.Discard, logged, false, false, nil)
 	}()
 	waitFor(t, 5*time.Second, "the daemon banner", func() bool {
 		return strings.Contains(logged.String(), "daemon serving on "+addr)

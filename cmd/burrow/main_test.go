@@ -4587,7 +4587,7 @@ func TestDialAuthCancellation(t *testing.T) {
 	go func() {
 		done <- dialAuthSession(loop, nil, false, alice.seed, nil, nil, ctx, addr, nil,
 			5*time.Second, "aesgcm", "tcp", 1400, 0, 0, "alice", 0, 0,
-			&conf.Tun{}, &conf.Lifecycle{}, strings.NewReader(""), io.Discard, io.Discard)
+			&conf.Tun{}, &conf.Lifecycle{}, "", nil, false, strings.NewReader(""), io.Discard, io.Discard)
 	}()
 	<-accepted
 	time.Sleep(100 * time.Millisecond) // the exchange is stalled in its read

@@ -29,6 +29,7 @@ package auth
 
 import (
 	"bytes"
+	"context"
 	"crypto/ecdh"
 	"crypto/ed25519"
 	"crypto/hkdf"
@@ -39,6 +40,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+
+	"github.com/deagy/burrow/internal/hybrid"
 )
 
 // The v4 domain-separation labels (contract §4/§5). Both signatures cover one
@@ -49,6 +52,17 @@ const (
 	authInfoV4Client = "burrow:auth:v4:client"
 	authInfoV4Server = "burrow:auth:v4:server"
 	sessionInfoV4    = "burrow:session:v4"
+	// sessionQKDInfoV4 is the label a QKD-sourced session derives under: the
+	// QKD contribution is appended LAST to the suite's shared material and the
+	// whole runs under this label instead of the plain v4 one (contract §5,
+	// owner's ruling of 2026-12-09), so removing the QKD key changes every
+	// derived key.
+	sessionQKDInfoV4 = "burrow:session:v4:qkd"
+	// qkdMaterialNormInfo is the label the >seedSize QKD material is
+	// normalized under before it is appended. It mirrors the seed layer's
+	// normalization (same sha512.New384, nil salt, same label), so both sides
+	// of an exchange normalize a longer key identically.
+	qkdMaterialNormInfo = "burrow:seed-layer:v1"
 )
 
 // v4Identity is one party's derived v4 signing material: the two identity
@@ -246,16 +260,19 @@ func v4TranscriptMessage(suiteFlags, echo, mode byte, clientID string, challenge
 // shared material under the v4 label (contract §5): suite 0x01 uses the
 // ML-KEM shared secret alone, suite 0x02 the fixed-order concatenation
 // kem_shared_secret ‖ x25519_shared_secret with no separators, salt and
-// length unchanged. A later QKD phase appends its own contribution last;
-// nothing else may be folded in here, and no test may claim that substituting
-// one contribution proves the contributions are independent — only that both
-// change the output. The input widths must match what the negotiated suite
-// carries on the wire: 0x01 takes no x25519 secret and 0x02 takes exactly 32
-// bytes, and a mismatch is refused rather than truncated, because a peer that
-// negotiated one suite and derived with another's material would otherwise
-// agree on a seed nobody authenticated. Both inputs are zeroized on every
-// path that consumes them.
-func deriveV4SessionSeed(suiteFlags byte, kemSharedSecret, xSharedSecret []byte) ([]byte, error) {
+// length unchanged. When qkdKey is non-nil the QKD contribution is appended
+// LAST (owner's ruling of 2026-12-09) and the whole derives under the QKD
+// label instead: material shorter than the seed width is refused, exactly the
+// width is appended as-is, and longer material is HKDF-normalized first so
+// both sides of an exchange agree byte for byte. Nothing else may be folded in
+// here, and no test may claim that substituting one contribution proves the
+// contributions are independent — only that both change the output. The input
+// widths must match what the negotiated suite carries on the wire: 0x01 takes
+// no x25519 secret and 0x02 takes exactly 32 bytes, and a mismatch is refused
+// rather than truncated, because a peer that negotiated one suite and derived
+// with another's material would otherwise agree on a seed nobody authenticated.
+// Every input is zeroized on every path that consumes it.
+func deriveV4SessionSeed(suiteFlags byte, kemSharedSecret, xSharedSecret, qkdKey []byte) ([]byte, error) {
 	if len(kemSharedSecret) != seedSize {
 		return nil, fmt.Errorf("%w: KEM shared secret must be %d bytes, got %d", ErrKey, seedSize, len(kemSharedSecret))
 	}
@@ -264,12 +281,51 @@ func deriveV4SessionSeed(suiteFlags byte, kemSharedSecret, xSharedSecret []byte)
 		return nil, fmt.Errorf("%w: x25519 shared secret is %d bytes, suite 0x%02x carries %d",
 			ErrKey, len(xSharedSecret), suiteFlags, xWidth)
 	}
+	if qkdKey != nil {
+		normalized, err := normalizeQKDKey(qkdKey)
+		if err != nil {
+			return nil, err
+		}
+		ikm := make([]byte, 0, len(kemSharedSecret)+len(xSharedSecret)+len(normalized))
+		ikm = append(ikm, kemSharedSecret...)
+		ikm = append(ikm, xSharedSecret...)
+		ikm = append(ikm, normalized...)
+		zeroizeKey(kemSharedSecret)
+		zeroizeKey(xSharedSecret)
+		// The QKD material itself is the caller's: deriveSeedWithInfo erases
+		// the assembled ikm (which carries the normalized contribution), so
+		// the caller's slice is left for its owner to decide about.
+		return deriveSeedWithInfo(ikm, sessionQKDInfoV4)
+	}
 	ikm := make([]byte, 0, len(kemSharedSecret)+len(xSharedSecret))
 	ikm = append(ikm, kemSharedSecret...)
 	ikm = append(ikm, xSharedSecret...)
 	zeroizeKey(kemSharedSecret)
 	zeroizeKey(xSharedSecret)
 	return deriveSeedWithInfo(ikm, sessionInfoV4)
+}
+
+// normalizeQKDKey brings QKD key material to the session seed width before it
+// is appended last: exactly seedSize bytes pass through as a copy, longer
+// material is HKDF-normalized under the seed layer's own label (the same
+// sha512.New384 hash, nil salt, same info string, so both sides normalize
+// identically), and shorter material is refused by name rather than padded —
+// a padded key would agree on a seed nobody authenticated.
+func normalizeQKDKey(qkdKey []byte) ([]byte, error) {
+	switch {
+	case len(qkdKey) < seedSize:
+		return nil, fmt.Errorf("%w: QKD key material must be at least %d bytes, got %d", ErrKey, seedSize, len(qkdKey))
+	case len(qkdKey) == seedSize:
+		out := make([]byte, seedSize)
+		copy(out, qkdKey)
+		return out, nil
+	default:
+		normalized, err := hybrid.Derive(qkdKey, nil, qkdMaterialNormInfo, nil)
+		if err != nil {
+			return nil, fmt.Errorf("%w: hkdf: %v", ErrKey, err)
+		}
+		return normalized, nil
+	}
 }
 
 // v4SignedMessage prefixes T with the role's domain tag (contract §4): both
@@ -297,9 +353,11 @@ func v4IdentityBinding(bundle []byte, presented bool) []byte {
 // mintV4QKDKeyID mints the session's qkd_key_id: 16 random bytes shaped into
 // the canonical UUID form (version 4, variant bits set) and rendered as
 // lowercase hex with hyphens — the encoding contract §3.6 rules and pkg/etsi's
-// key-id grammar carries. This track ships the negotiation grammar only: the
-// mint is local randomness; a later phase wires the mint and fetch to the KME
-// path. The result always satisfies validateCanonicalQKDKeyID.
+// key-id grammar carries. It is the fallback for a QKD demand with no
+// configured key ID: the negotiated grammar alone. A client that holds a real
+// key (QKDKeyID set) carries that ID instead, because the server fetches the
+// material by it and a locally minted ID would not exist at the server's key
+// management entity. The result always satisfies validateCanonicalQKDKeyID.
 func mintV4QKDKeyID() ([]byte, error) {
 	var raw [16]byte
 	if _, err := rand.Read(raw[:]); err != nil {
@@ -343,16 +401,22 @@ func clientEstablishV4(rw io.ReadWriter, cfg ClientConfig, modeByte byte, mode s
 	}
 	// The QKD demand bit rides the hello exactly when the client asks for a
 	// QKD-sourced session key (contract §3.6). A server that does not serve
-	// QKD refuses the demand by name rather than clearing it, and the minted
-	// key id rides flight 3 under the client signature.
+	// QKD refuses the demand by name rather than clearing it, and the key id
+	// rides flight 3 under the client signature. A configured key ID is
+	// carried as-is — it names a real key at the server's key management
+	// entity; with none configured the client mints a fresh random ID.
 	var qkdKeyID []byte
 	if cfg.QKD {
 		suiteFlags |= suiteFlagQKDRequest
-		minted, err := mintV4QKDKeyID()
-		if err != nil {
-			return nil, fmt.Errorf("auth: mint v4 qkd key id: %w", err)
+		if cfg.QKDKeyID != "" {
+			qkdKeyID = []byte(cfg.QKDKeyID)
+		} else {
+			minted, err := mintV4QKDKeyID()
+			if err != nil {
+				return nil, fmt.Errorf("auth: mint v4 qkd key id: %w", err)
+			}
+			qkdKeyID = minted
 		}
-		qkdKeyID = minted
 	}
 	flight1, err := encodeV4Hello(v4Hello{SuiteFlags: suiteFlags, ClientID: []byte(cfg.ClientID), Mode: mode})
 	if err != nil {
@@ -608,8 +672,16 @@ func clientEstablishV4(rw io.ReadWriter, cfg ClientConfig, modeByte byte, mode s
 	// Step 7: derive the session seed under the v4 label, so a shared secret
 	// never yields the same seed under v2, v3, or v4 (contract §5). The
 	// declared flags decide whether the x25519 secret joins the input: it
-	// does for suite 0x02, and the derivation refuses any other pairing.
-	seed, err := deriveV4SessionSeed(suiteFlags, sharedSecret, xSS)
+	// does for suite 0x02, and the derivation refuses any other pairing. The
+	// QKD key rides LAST and only when the server's echo carries the QKD
+	// demand bit: the client keys its contribution on what it RECEIVED, the
+	// same rule the transcript member above follows, so a server that refused
+	// the demand leaves this client deriving plain.
+	qkdKey := cfg.QKDKey
+	if reply.SuiteFlagsEcho&suiteFlagQKDRequest == 0 {
+		qkdKey = nil
+	}
+	seed, err := deriveV4SessionSeed(suiteFlags, sharedSecret, xSS, qkdKey)
 	if err != nil {
 		return nil, err
 	}
@@ -689,7 +761,9 @@ func fingerprintSetMatches(fingerprints []string, presented []byte) bool {
 // 0x01, or 0x02 when the build supports it and operator policy admits it. The
 // caller (ServerEstablish) has already validated the config, consumed the
 // version byte, and applied the deadline; rw starts at the hello's second byte.
-func serverEstablishV4(rw io.ReadWriter, cfg ServerConfig, suiteFlags byte) (*Session, error) {
+// The caller's context bounds the exchange, including a QKD fetch
+// (cfg.QKDFetch) that runs after the client signature verifies.
+func serverEstablishV4(ctx context.Context, rw io.ReadWriter, cfg ServerConfig, suiteFlags byte) (*Session, error) {
 	// The suite field, not the version byte, is what a suite refusal names.
 	// Validate it before reading the rest of the hello or doing any key work:
 	// a fips140-only build asked for suite 0x02 writes the contract §8
@@ -878,6 +952,33 @@ func serverEstablishV4(rw io.ReadWriter, cfg ServerConfig, suiteFlags byte) (*Se
 		return nil, fmt.Errorf("%w: client signature verification failed (Ed25519)", ErrIdentity)
 	}
 
+	// Step 4-QKD: fetch the demanded key material AFTER both client
+	// signatures verify and BEFORE the server's flight 4 is written
+	// (owner's ruling of 2026-12-09). Fetch-after-verification is the
+	// security property of the one-key model: a client that can forge a key
+	// ID but not a signature must not be able to make this server spend key
+	// management entity requests, so a corrupt signature costs zero fetches
+	// and the fetch itself runs only here. A fetch failure refuses the
+	// session with the named contract §8 record and no flight 4 — never a
+	// silent downgrade, because the client holds the same material and a
+	// divergent derivation would fail the tunnel handshake anyway. With no
+	// fetch hook configured, an echoed demand still negotiates without
+	// fetched material (the negotiation grammar alone).
+	var qkdMaterial []byte
+	if echo&suiteFlagQKDRequest != 0 && cfg.QKDFetch != nil {
+		qkdMaterial, err = cfg.QKDFetch(ctx, string(clientReply.QKDKeyID))
+		if err != nil {
+			refusal := &ErrQKDKeyFetch{KeyID: string(clientReply.QKDKeyID), Err: err}
+			writeRefusalRecord(rw, refusal.WireReason())
+			return nil, refusal
+		}
+		if len(qkdMaterial) != seedSize {
+			refusal := &ErrQKDKeySize{Got: len(qkdMaterial)}
+			writeRefusalRecord(rw, refusal.WireReason())
+			return nil, refusal
+		}
+	}
+
 	// Step 4a: prove the server's identity to the client: the signature pair
 	// over the server-tagged transcript, then — per ‡ — the same bundle step 2
 	// presented, written only after both client signatures verified.
@@ -927,7 +1028,9 @@ func serverEstablishV4(rw io.ReadWriter, cfg ServerConfig, suiteFlags byte) (*Se
 		}
 		defer zeroizeKey(xSS)
 	}
-	seed, err := deriveV4SessionSeed(hello.SuiteFlags, sharedSecret, xSS)
+	// The fetched QKD material rides LAST under the QKD label when it was
+	// fetched after signature verification above.
+	seed, err := deriveV4SessionSeed(hello.SuiteFlags, sharedSecret, xSS, qkdMaterial)
 	if err != nil {
 		return nil, err
 	}

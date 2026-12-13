@@ -43,8 +43,37 @@ import (
 // engine adds no line and changes no exit.
 func dialAuth(ctx context.Context, addr string, pool []string, dialTimeout time.Duration, policy, netName string, mtu int,
 	readTimeout, writeTimeout time.Duration, clientID, identityFile, serverKeyFile string, insecureUnpinned bool, suite byte, authTimeout time.Duration, tf *conf.Tun,
-	lf *conf.Lifecycle, reconnect int, stdin io.Reader, stdout, stderr io.Writer) error {
+	lf *conf.Lifecycle, qkd *conf.QKD, reconnect int, stdin io.Reader, stdout, stderr io.Writer) error {
 	packetMode := tf != nil && tf.Name != ""
+	// The connecting side's QKD source: the key file carries the ID and the
+	// material together (an ID minted here would not exist at the server's
+	// key management entity). Fail-closed — the default — refuses the dial
+	// locally before any byte leaves; degrade, the explicit opt-out, proceeds
+	// plain and records the fact on the session outcome. The source is
+	// resolved once for the process: every attempt carries the same pair.
+	var qkdKeyID string
+	var qkdKey []byte
+	qkdDegraded := false
+	if qkd != nil {
+		switch qkd.Source {
+		case conf.QKDSourceOff, "":
+			// The plain posture: no demand bit, no material.
+		case conf.QKDSourceFile:
+			id, key, err := loadQKDClientFile(qkd.File)
+			if err != nil {
+				if qkd.FailMode == conf.QKDFailDegrade {
+					_, _ = fmt.Fprintf(stderr, "burrow: QKD degrade: %v; proceeding without a QKD-sourced session key\n", err)
+					qkdDegraded = true
+				} else {
+					return fmt.Errorf("burrow: QKD fail-closed: %v", err)
+				}
+			} else {
+				qkdKeyID, qkdKey = id, key
+			}
+		default:
+			return fmt.Errorf("burrow: QKD source %q is not a connecting-side source; the dial carries its key from a file", qkd.Source)
+		}
+	}
 	rp := runner.NewReconnectPolicy(reconnect, stderr)
 	loop := runner.NewReconnectLoop(ctx, rp, clientID, stderr)
 	// An authenticated dial verifies the server's identity but, without a pin,
@@ -172,7 +201,7 @@ func dialAuth(ctx context.Context, addr string, pool []string, dialTimeout time.
 		baselineMu.Unlock()
 		out := dialAuthSession(loop, relay, packetMode, identitySeed, gen.Element, &local,
 			ctx, addr, pool, dialTimeout, policy, netName, mtu, readTimeout, writeTimeout,
-			clientID, suite, authTimeout, tf, lf, stdin, stdout, stderr)
+			clientID, suite, authTimeout, tf, lf, qkdKeyID, qkdKey, qkdDegraded, stdin, stdout, stderr)
 		// Publish the session's first-use write-back only when no reload landed
 		// during it: a mid-session reload reset the baseline, and the stale
 		// write-back must not resurrect it.
@@ -202,10 +231,16 @@ func dialAuthSession(loop *runner.ReconnectLoop, relay *runner.StdioRelay, packe
 	addr string, pool []string, dialTimeout time.Duration,
 	policy, netName string, mtu int, readTimeout, writeTimeout time.Duration,
 	clientID string, suite byte, authTimeout time.Duration, tf *conf.Tun, lf *conf.Lifecycle,
+	qkdKeyID string, qkdKey []byte, qkdDegraded bool,
 	stdin io.Reader, stdout, stderr io.Writer) (out runner.SessionOutcome) {
 	// An operator signal outranks every other end observation:
 	// this path's process context is cancelled only by SIGINT/SIGTERM.
 	defer func() { out.Signal = ctx.Err() != nil }()
+
+	// The degrade fact rides on this session's outcome: the caller resolved
+	// the source and chose to proceed plain under the explicit degrade, so
+	// the session records that it ran without a QKD-sourced key.
+	out.QKDDegraded = qkdDegraded
 
 	// --net is validated before anything dials, exactly as the inline switch
 	// refused it: a local refusal, zero bytes on the wire.
@@ -248,7 +283,12 @@ func dialAuthSession(loop *runner.ReconnectLoop, relay *runner.StdioRelay, packe
 		// The suite the operator selected for this dial (0 = the build's
 		// ml-kem default); the exchange offers it and the session records
 		// what both peers agreed on.
-		Suite:        suite,
+		Suite: suite,
+		// The QKD source pair the caller loaded: empty is the plain posture,
+		// the pair rides the demand bit and the material mixed into the
+		// session seed LAST.
+		QKDKeyID:     qkdKeyID,
+		QKDKey:       qkdKey,
 		AuthTimeout:  authTimeout,
 		Mode:         map[bool]string{true: "packet", false: ""}[packetMode],
 		Policy:       policy,

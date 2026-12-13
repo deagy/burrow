@@ -222,13 +222,56 @@ func (e *ErrQKDNotServed) Unwrap() error { return ErrProtocol }
 
 func (e *ErrQKDNotServed) WireReason() string { return qkdNotServedRefusalText }
 
+// qkdKeyFetchRefusalText is the wire-visible ≤32-byte reason a v4 server
+// writes when the fetch of a demanded QKD key fails at the key management
+// entity (contract §8): the session refuses by name, never degrades silently.
+const qkdKeyFetchRefusalText = "burrow: QKD key fetch failed"
+
+// ErrQKDKeyFetch reports a demanded QKD session whose key material could not
+// be fetched from the server's key management entity. The fetch runs only
+// after the client's flight-3 signature verifies, so a corrupt signature costs
+// zero KME requests; a verified signature with an unfetchable key refuses the
+// session with this named error and a contract §8 record, never a downgrade.
+type ErrQKDKeyFetch struct {
+	KeyID string // the key ID the client carried on flight 3
+	Err   error  // the underlying fetch failure
+}
+
+func (e *ErrQKDKeyFetch) Error() string {
+	return fmt.Sprintf("%s: QKD key %q fetch failed: %v", ErrProtocol.Error(), e.KeyID, e.Err)
+}
+
+func (e *ErrQKDKeyFetch) Unwrap() error { return ErrProtocol }
+
+func (e *ErrQKDKeyFetch) WireReason() string { return qkdKeyFetchRefusalText }
+
+// qkdKeySizeRefusalText is the wire-visible ≤32-byte reason a v4 server writes
+// when the fetched QKD key material is not exactly the session seed width.
+const qkdKeySizeRefusalText = "burrow: QKD key size"
+
+// ErrQKDKeySize reports a demanded QKD session whose fetched key material is
+// not exactly seedSize bytes. The width is refused, never truncated or padded:
+// a peer that agreed on one width and derived with another would otherwise
+// derive a seed nobody authenticated.
+type ErrQKDKeySize struct {
+	Got int // the width the fetch returned
+}
+
+func (e *ErrQKDKeySize) Error() string {
+	return fmt.Sprintf("%s: QKD key material must be %d bytes, got %d", ErrProtocol.Error(), seedSize, e.Got)
+}
+
+func (e *ErrQKDKeySize) Unwrap() error { return ErrProtocol }
+
+func (e *ErrQKDKeySize) WireReason() string { return qkdKeySizeRefusalText }
+
 // serverAdmitQKD applies the two-ended rule to the QKD demand bit (contract
 // §3.6): a hello that demands it against a server that does not serve QKD is
 // refused by name — the bit is never silently cleared and carried on, because
 // both bits ride inside the signed transcript and a cleared demand would open
 // a divergent session. A server that does serve QKD echoes the bit exactly as
-// accepted; nothing here mints or fetches key material (that is a later
-// track's work).
+// accepted. The fetch of the key material itself rides on ServerConfig.QKDFetch
+// and runs only after the client's signature verifies.
 func serverAdmitQKD(cfg ServerConfig, suiteFlags byte) error {
 	if suiteFlags&suiteFlagQKDRequest != 0 && !cfg.QKD {
 		return &ErrQKDNotServed{Demanded: suiteFlagQKDRequest}

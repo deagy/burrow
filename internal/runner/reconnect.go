@@ -475,6 +475,14 @@ type SessionOutcome struct {
 	Signal bool
 	// stage is where the session ended.
 	Stage sessionStage
+	// QKDDegraded reports a client session that ran plain because its QKD
+	// source degraded: the conf's explicit degrade answer let a missing or
+	// unreadable key file drop the QKD demand instead of refusing the dial,
+	// and the session established without the demand bit. The fact is
+	// recorded here — a named field on the runner, for the later status
+	// landing — and nothing renders it yet. False on every session that did
+	// not take the degrade path.
+	QKDDegraded bool
 }
 
 // isReconnectState reports whether a recorded lifecycle reason is a state the

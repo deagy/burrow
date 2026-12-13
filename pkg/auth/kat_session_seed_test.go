@@ -66,7 +66,7 @@ func mustV4SessionSeed(t *testing.T, suiteFlags byte, kemSharedSecret, xSharedSe
 	t.Helper()
 	kem := append([]byte(nil), kemSharedSecret...)
 	x := append([]byte(nil), xSharedSecret...)
-	seed, err := deriveV4SessionSeed(suiteFlags, kem, x)
+	seed, err := deriveV4SessionSeed(suiteFlags, kem, x, nil)
 	if err != nil {
 		t.Fatalf("deriveV4SessionSeed(suite 0x%02x): %v", suiteFlags, err)
 	}
@@ -191,7 +191,7 @@ func TestSessionSeedSuiteContradictionsRefused(t *testing.T) {
 		{"absent KEM secret", suiteIDHybrid, nil, xSS},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			seed, err := deriveV4SessionSeed(test.suiteFlags, test.kemSS, test.xSS)
+			seed, err := deriveV4SessionSeed(test.suiteFlags, test.kemSS, test.xSS, nil)
 			if err == nil {
 				t.Fatalf("derived %x from a suite/secret mismatch", seed)
 			}

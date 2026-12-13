@@ -243,12 +243,29 @@ type ClientConfig struct {
 	Suite byte
 
 	// QKD asks for a QKD-sourced session key: the client sets the QKD demand
-	// bit (suite_flags bit 6, contract §3.6) on its hello, carries the minted
-	// qkd_key_id on flight 3 under its own signature, and both bits ride in the
-	// signed transcript. A server that does not serve QKD refuses the demand by
-	// name; this client never retries without the bit. This track ships the
-	// negotiation grammar only — no conf key, no KME wiring yet.
+	// bit (suite_flags bit 6, contract §3.6) on its hello, carries the
+	// qkd_key_id on flight 3 under its own signature, and both bits ride in
+	// the signed transcript. A server that does not serve QKD refuses the
+	// demand by name; this client never retries without the bit.
 	QKD bool
+
+	// QKDKeyID is the canonical UUID key ID this client carries on flight 3.
+	// It names a key that exists at the server's key management entity: the
+	// server fetches the material by this ID after verifying this client's
+	// signature (fetch-after-verification, contract §3.6). It is optional:
+	// when unset the client mints a fresh random ID locally and holds no key
+	// material — the negotiation grammar alone. When set it must come with
+	// QKDKey (the pair is validated before any byte leaves).
+	QKDKeyID string
+
+	// QKDKey is the 32-byte key material mixed into the session seed LAST
+	// (contract §5), under the label "burrow:session:v4:qkd", exactly when
+	// the server's echo carries the QKD demand bit. Both sides hold it: the
+	// client from its configured source, the server by fetching it from its
+	// key management entity under the ID the client signed. It is optional;
+	// when set it must come with QKDKeyID, and a shorter material is refused
+	// before any byte leaves, a longer one is HKDF-normalized at derivation.
+	QKDKey []byte
 }
 
 // ServerConfig configures the server side of the exchange.
@@ -283,9 +300,19 @@ type ServerConfig struct {
 	// demanding the QKD bit (suite_flags bit 6, contract §3.6) against a server
 	// with this off is refused by name with a contract §8 record — the demand
 	// is refused, never silently cleared. When on, the bit is echoed exactly as
-	// demanded and both bits ride in the signed transcript. This track ships
-	// the negotiation grammar only; the KME wiring lands in a later phase.
+	// demanded and both bits ride in the signed transcript.
 	QKD bool
+
+	// QKDFetch fetches the key material for a demanded QKD session from the
+	// server's key management entity, by the key ID the client carried on
+	// flight 3 under its own signature. It runs AFTER the client signature
+	// verifies and BEFORE the server's flight 4 is written: a fetch failure
+	// refuses the session with a named contract §8 record and no flight 4, so
+	// a client that forges an ID but cannot sign costs zero KME requests.
+	// When nil, a QKD demand that is echoed still negotiates without fetched
+	// material — the negotiation grammar alone. The hook must return exactly
+	// seedSize bytes; anything else is a named refusal.
+	QKDFetch func(ctx context.Context, keyID string) ([]byte, error)
 }
 
 // ClientEstablish performs the client side of the v4 exchange on the suite
@@ -339,6 +366,23 @@ func ClientEstablish(ctx context.Context, rw io.ReadWriter, cfg ClientConfig) (*
 		// cannot operate the hybrid suite, so the dial is not even attempted
 		// and there is no fallback (contract §1).
 		return nil, &ErrSuiteFIPS{Suite: cfg.Suite}
+	}
+	if cfg.QKD && (cfg.QKDKeyID != "" || cfg.QKDKey != nil) {
+		// A configured key rides as a pair: the ID names the real key at the
+		// server's key management entity, the material is what both sides
+		// mix. Half a pair is a config error; a full pair is validated here
+		// so the refusal names the cause before any byte leaves.
+		if cfg.QKDKeyID == "" || cfg.QKDKey == nil {
+			return nil, fmt.Errorf("%w: QKD key ID and key material must be set together", ErrConfig)
+		}
+		if err := validateCanonicalQKDKeyID([]byte(cfg.QKDKeyID)); err != nil {
+			return nil, fmt.Errorf("%w: QKD key ID: %v", ErrConfig, err)
+		}
+		if len(cfg.QKDKey) != seedSize {
+			return nil, fmt.Errorf("%w: QKD key material must be %d bytes, got %d", ErrConfig, seedSize, len(cfg.QKDKey))
+		}
+	} else if !cfg.QKD && (cfg.QKDKeyID != "" || cfg.QKDKey != nil) {
+		return nil, fmt.Errorf("%w: QKD key ID or key material set without the QKD demand", ErrConfig)
 	}
 
 	clearDeadline := applyDeadline(rw, cfg.Timeout)
@@ -432,8 +476,10 @@ func ServerEstablish(ctx context.Context, rw io.ReadWriter, cfg ServerConfig) (*
 		return nil, &ErrProtocolVersion{Version: header[0]}
 	}
 	// The header's second byte is the v4 suite-flag byte; the four-flight
-	// path continues from there.
-	sess, err := serverEstablishV4(counted, cfg, header[1])
+	// path continues from there. The caller's context rides into the exchange
+	// so a QKD fetch (ServerConfig.QKDFetch) runs under the same cancellation
+	// and deadline as the rest of the handshake.
+	sess, err := serverEstablishV4(ctx, counted, cfg, header[1])
 	if sess != nil {
 		sess.HandshakeBytes = counted.total()
 	}

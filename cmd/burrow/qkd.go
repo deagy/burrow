@@ -4,17 +4,21 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 
 	"github.com/deagy/burrow/internal/conf"
+	"github.com/deagy/burrow/internal/runner"
+	"github.com/deagy/burrow/pkg/etsi"
 )
 
 // qkd.go holds the flag-side QKD surface for the session path: the --qkd-*
 // flags on dial, serve, and up, their reconciliation with the [Tunnel] QKD
-// conf keys, and the start-up validation that refuses an impossible posture
-// before any socket opens. The conf parser (internal/conf) fills the same
-// conf.QKD fields these flags write, so the conf path and the flag path
-// converge on one shape; the live-session consumption seam in internal/runner
-// is not yet wired (the runner entry points take no QKD parameters).
+// conf keys, the start-up validation that refuses an impossible posture
+// before any socket opens, and the daemon's server-options build that hands
+// the live consumption seam in internal/runner its KME adapter, fetch bounds,
+// and consumed-ID backing file. The conf parser (internal/conf) fills the
+// same conf.QKD fields these flags write, so the conf path and the flag path
+// converge on one shape.
 //
 // Provenance: the owner's ruling of 2026-12-09 — QKD mode defaults off, the
 // failure mode defaults fail-closed, degrade is only an explicit named conf
@@ -200,4 +204,53 @@ func reportQKDPosture(path string, qkd *conf.QKD, stdout io.Writer) error {
 		return err
 	}
 	return nil
+}
+
+// qkdServerPeerSAE names the secure application entity whose keys this daemon
+// fetches from its key management entity. The conf surface has no SAE key yet,
+// so the name is a documented constant: it must match the entity the KME's
+// dec_keys route serves keys for.
+const qkdServerPeerSAE = "burrow-peer"
+
+// buildQKDServerOptions reconciles the daemon's QKD source into the runner's
+// server options: api mode fetches a client-minted key by ID from the KME
+// endpoint, under the conf's bounded fetch deadline and poll interval, with a
+// file-backed consumed-ID store beside the daemon's own state files. Any other
+// listening-side source is refused by name at start-up — the channel route has
+// no fetch adapter yet. An unset source reads as off, the ruled default, and
+// hands the runner nil (the plain posture).
+func buildQKDServerOptions(qkd *conf.QKD, statusSocket, evidenceFile, serverKeyFile string) (*runner.QKDServerOptions, error) {
+	if qkd == nil || qkd.Source == "" || qkd.Source == conf.QKDSourceOff {
+		return nil, nil
+	}
+	if qkd.Source != conf.QKDSourceAPI {
+		return nil, fmt.Errorf("burrow: QKD source %q has no daemon fetch route; the daemon fetches a client-minted key by ID from a KME endpoint (api)", qkd.Source)
+	}
+	kme, err := etsi.New(etsi.Config{BaseURL: qkd.API, PeerSAE: qkdServerPeerSAE})
+	if err != nil {
+		return nil, fmt.Errorf("burrow: QKD KME endpoint %s: %w", qkd.API, err)
+	}
+	return &runner.QKDServerOptions{
+		Endpoint:       qkd.API,
+		FailMode:       qkd.FailMode,
+		FetchDeadline:  qkd.FetchDeadline,
+		PollInterval:   qkd.PollInterval,
+		ConsumedIDFile: qkdConsumedIDPath(statusSocket, evidenceFile, serverKeyFile),
+		KME:            kme,
+	}, nil
+}
+
+// qkdConsumedIDPath is the consumed-ID store's backing file, beside the
+// daemon's own state files (the first of the status socket, the evidence file,
+// and the server key file that names a path): the store survives a restart, so
+// a replayed key ID is refused across sessions. The daemon's start-up already
+// requires a server key file, so this always names a directory; an empty
+// result is refused by the runner's option validation by name.
+func qkdConsumedIDPath(statusSocket, evidenceFile, serverKeyFile string) string {
+	for _, p := range []string{statusSocket, evidenceFile, serverKeyFile} {
+		if p != "" {
+			return filepath.Join(filepath.Dir(p), "qkd-consumed.ids")
+		}
+	}
+	return ""
 }

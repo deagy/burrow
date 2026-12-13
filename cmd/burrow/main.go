@@ -885,16 +885,24 @@ func runTunnel(ctx context.Context, mode string, shared *conf.Tunnel, ep *conf.E
 			if err := refuseHybridFloorWithoutHybrid(af.MinimumSecurity, allowedSuites); err != nil {
 				return err
 			}
+			// The daemon's QKD posture reconciles before any socket opens: an
+			// api source hands the runner its KME adapter, fetch bounds, and
+			// consumed-ID backing file; any other listening-side source is
+			// refused by name at start-up.
+			qkdOpts, err := buildQKDServerOptions(&shared.QKD, df.StatusSocket, shared.EvidenceFile, af.ServerKeyFile)
+			if err != nil {
+				return err
+			}
 			return runner.ServeDaemonAuth(ctx, ep.Addr, pool, policy, shared.Net, shared.Mtu,
 				shared.ReadTimeout, shared.WriteTimeout, af.ClientKeyFile, af.ServerKeyFile, shared.AuthTimeout,
-				shared.EvidenceFile, df.MaxClients, df.ShutdownTimeout, df.StatusSocket, allowedSuites, af.MinimumSecurity, tf, lf, stdin, stdout, stderr, df.ClientToClient, stdioMulti)
+				shared.EvidenceFile, df.MaxClients, df.ShutdownTimeout, df.StatusSocket, allowedSuites, af.MinimumSecurity, tf, lf, stdin, stdout, stderr, df.ClientToClient, stdioMulti, qkdOpts)
 		}
 		return serve(ctx, ep.Addr, pool, shared.Policy, shared.Net, shared.Mtu, shared.ReadTimeout, shared.WriteTimeout, seed, stdin, stdout, stderr)
 	case "dial":
 		if auth {
 			return dialAuth(ctx, ep.Addr, pool, shared.DialTimeout, policy, shared.Net, shared.Mtu,
 				shared.ReadTimeout, shared.WriteTimeout, af.ClientID, af.IdentityFile, af.ServerKey, af.InsecureUnpinned, suiteID,
-				shared.AuthTimeout, tf, lf, shared.Reconnect, stdin, stdout, stderr)
+				shared.AuthTimeout, tf, lf, &shared.QKD, shared.Reconnect, stdin, stdout, stderr)
 		}
 		return dial(ctx, ep.Addr, pool, shared.DialTimeout, shared.Policy, shared.Net, shared.Mtu, shared.ReadTimeout, shared.WriteTimeout, seed, stdin, stdout, stderr)
 	default:

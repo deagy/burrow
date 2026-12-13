@@ -2966,7 +2966,7 @@ func TestAnchorFIFORefusedAtStartupAndReload(t *testing.T) {
 		go func() {
 			done <- runner.ServeDaemonAuth(ctx, "127.0.0.1:9", nil, "aesgcm", "tcp", 1420,
 				time.Second, time.Second, fifo, "", time.Second,
-				"", 4, time.Second, "", nil, "", nil, nil, strings.NewReader(""), io.Discard, &safeBuffer{}, false, false)
+				"", 4, time.Second, "", nil, "", nil, nil, strings.NewReader(""), io.Discard, &safeBuffer{}, false, false, nil)
 		}()
 		select {
 		case err := <-done:
@@ -3025,7 +3025,7 @@ func TestDialRefusesLooseIdentityAsRoot(t *testing.T) {
 	stderr := &safeBuffer{}
 	err := dialAuth(context.Background(), "127.0.0.1:9", nil, 50*time.Millisecond,
 		"aesgcm", "tcp", 1420, 50*time.Millisecond, 50*time.Millisecond,
-		"alice", alice.seedPath, "", true, 0, time.Second, nil, nil, 0,
+		"alice", alice.seedPath, "", true, 0, time.Second, nil, nil, nil, 0,
 		strings.NewReader(""), io.Discard, stderr)
 	if err == nil || !strings.Contains(err.Error(), "readable by group or other; refusing to use it") {
 		t.Fatalf("dialAuth = %v, want the private-seed refusal", err)
