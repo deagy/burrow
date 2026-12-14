@@ -89,6 +89,14 @@ type EstablishSpec struct {
 	// session as a local (terminal) stage. The flag path uses it for the
 	// --mtu budget; nil means nothing to validate.
 	ValidateConn func(c *tunnel.Conn) error
+	// SeedCapture, when non-nil, receives a copy of the authenticated session's
+	// fresh per-session seed BEFORE auth.Zeroize consumes it (owner's ruling of
+	// 2026-12-13): the seed dies with the Zeroize call, so a caller that needs
+	// it after establishment — the ESP epoch seed of the packet-plane clients —
+	// must take its copy at this seam. Both packet-plane clients set it: the
+	// flag-path dial and the conf up path. Sessions on any other plane leave it
+	// unset and their behavior is unchanged.
+	SeedCapture func(seed []byte)
 	// SeenFingerprint is the flag path's cross-session pin: the identity the
 	// FIRST session verifies is the pin for every later attempt of the process,
 	// and an attempt presenting a different server ends the client instead of
@@ -199,6 +207,9 @@ func EstablishClientSession(spec EstablishSpec, out *runner.SessionOutcome) (c *
 	// tunnel server requires and the one-shot stdio server (v3 hello only)
 	// refuses. The data keys are unchanged from v3 (contract §5).
 	c.SetHandshakeV4(true)
+	if spec.SeedCapture != nil && sess != nil {
+		spec.SeedCapture(append([]byte(nil), sess.Seed...))
+	}
 	auth.Zeroize(sess)
 	if err != nil {
 		_ = nc.Close()

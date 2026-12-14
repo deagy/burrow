@@ -210,7 +210,7 @@ func startQKDDaemon(t *testing.T, addr, ringPath, serverKeyFile string, qkdOpts 
 func dialQKDClient(t *testing.T, addr string, alice testIdentity, sk testServerKey, qkd *conf.QKD) (*safeBuffer, error) {
 	t.Helper()
 	clog := &safeBuffer{}
-	err := dialAuth(context.Background(), addr, nil, 5*time.Second, "aesgcm", "tcp", 1400,
+	err := dialAuth(context.Background(), addr, nil, 5*time.Second, "aesgcm", "tcp", "", 1400,
 		2*time.Second, 2*time.Second, "alice", alice.seedPath, sk.pubPath, false, 0,
 		10*time.Second, nil, nil, qkd, 0, strings.NewReader(""), io.Discard, clog)
 	return clog, err
@@ -313,7 +313,7 @@ func TestQKDSessionCorruptSignatureCostsZeroFetches(t *testing.T) {
 
 	// The dial presents alice's ID but signs with the impostor's seed.
 	clog := &safeBuffer{}
-	err := dialAuth(context.Background(), d.addr, nil, 5*time.Second, "aesgcm", "tcp", 1400,
+	err := dialAuth(context.Background(), d.addr, nil, 5*time.Second, "aesgcm", "tcp", "", 1400,
 		2*time.Second, 2*time.Second, "alice", impostor.seedPath, sk.pubPath, false, 0,
 		10*time.Second, nil, nil, &conf.QKD{Source: conf.QKDSourceFile, File: keyPath, FailMode: conf.QKDFailClosed},
 		0, strings.NewReader(""), io.Discard, clog)
@@ -489,7 +489,7 @@ func TestQKDSessionDegradeKeepsPlainSessionAndRecords(t *testing.T) {
 	defer cancel()
 	loop := runner.NewReconnectLoop(ctx, &runner.ReconnectPolicy{}, "alice", io.Discard)
 	out := dialAuthSession(loop, nil, false, alice.seed, sk.pub, nil, ctx, "127.0.0.1:9", nil,
-		5*time.Second, "aesgcm", "tcp", 1400, 2*time.Second, 2*time.Second,
+		5*time.Second, "aesgcm", "tcp", "", 1400, 2*time.Second, 2*time.Second,
 		"alice", 0, 10*time.Second, nil, nil, "", nil, true,
 		strings.NewReader(""), io.Discard, io.Discard)
 	if !out.QKDDegraded {

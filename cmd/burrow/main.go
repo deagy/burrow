@@ -909,7 +909,7 @@ func runTunnel(ctx context.Context, mode string, shared *conf.Tunnel, ep *conf.E
 		return serve(ctx, ep.Addr, pool, shared.Policy, shared.Net, shared.Mtu, shared.ReadTimeout, shared.WriteTimeout, seed, stdin, stdout, stderr)
 	case "dial":
 		if auth {
-			return dialAuth(ctx, ep.Addr, pool, shared.DialTimeout, policy, shared.Net, shared.Mtu,
+			return dialAuth(ctx, ep.Addr, pool, shared.DialTimeout, policy, shared.Net, shared.DataPlane, shared.Mtu,
 				shared.ReadTimeout, shared.WriteTimeout, af.ClientID, af.IdentityFile, af.ServerKey, af.InsecureUnpinned, suiteID,
 				shared.AuthTimeout, tf, lf, &shared.QKD, shared.Reconnect, stdin, stdout, stderr)
 		}

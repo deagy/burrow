@@ -54,6 +54,7 @@ const (
 	exitHonestyPortBase      = 23100 // exit-shape honesty suites
 	admissionOrderPortBase   = 23200 // admission-order suites
 	afPortBase               = 23300 // health-timeout eviction reconnect suite
+	espE2EPortBase           = 24200 // ESP end-to-end kernel witness suite
 )
 
 // reserveCounter drives reserveAddr. One counter serves every range: the ranges

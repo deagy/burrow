@@ -41,7 +41,7 @@ import (
 // returns its error unchanged, byte-identically to every run without the
 // feature: the loop is consulted only after that session ends, and a disabled
 // engine adds no line and changes no exit.
-func dialAuth(ctx context.Context, addr string, pool []string, dialTimeout time.Duration, policy, netName string, mtu int,
+func dialAuth(ctx context.Context, addr string, pool []string, dialTimeout time.Duration, policy, netName, dataPlane string, mtu int,
 	readTimeout, writeTimeout time.Duration, clientID, identityFile, serverKeyFile string, insecureUnpinned bool, suite byte, authTimeout time.Duration, tf *conf.Tun,
 	lf *conf.Lifecycle, qkd *conf.QKD, reconnect int, stdin io.Reader, stdout, stderr io.Writer) error {
 	packetMode := tf != nil && tf.Name != ""
@@ -200,7 +200,7 @@ func dialAuth(ctx context.Context, addr string, pool []string, dialTimeout time.
 		local := seenFingerprint
 		baselineMu.Unlock()
 		out := dialAuthSession(loop, relay, packetMode, identitySeed, gen.Element, &local,
-			ctx, addr, pool, dialTimeout, policy, netName, mtu, readTimeout, writeTimeout,
+			ctx, addr, pool, dialTimeout, policy, netName, dataPlane, mtu, readTimeout, writeTimeout,
 			clientID, suite, authTimeout, tf, lf, qkdKeyID, qkdKey, qkdDegraded, stdin, stdout, stderr)
 		// Publish the session's first-use write-back only when no reload landed
 		// during it: a mid-session reload reset the baseline, and the stale
@@ -229,7 +229,7 @@ func dialAuth(ctx context.Context, addr string, pool []string, dialTimeout time.
 func dialAuthSession(loop *runner.ReconnectLoop, relay *runner.StdioRelay, packetMode bool,
 	identitySeed, serverPublicKey []byte, seenFingerprint *string, ctx context.Context,
 	addr string, pool []string, dialTimeout time.Duration,
-	policy, netName string, mtu int, readTimeout, writeTimeout time.Duration,
+	policy, netName, dataPlane string, mtu int, readTimeout, writeTimeout time.Duration,
 	clientID string, suite byte, authTimeout time.Duration, tf *conf.Tun, lf *conf.Lifecycle,
 	qkdKeyID string, qkdKey []byte, qkdDegraded bool,
 	stdin io.Reader, stdout, stderr io.Writer) (out runner.SessionOutcome) {
@@ -256,6 +256,10 @@ func dialAuthSession(loop *runner.ReconnectLoop, relay *runner.StdioRelay, packe
 	// cross-session fingerprint pin are flag-path-only (the asymmetry is
 	// intentional — the up path pins per-attempt through [Server].ServerKey, so
 	// a changed identity fails auth outright there and needs no in-process pin).
+	// The epoch seed for the ESP data-plane handoff is captured from the
+	// established session before zeroization (owner's ruling of 2026-12-13);
+	// only the packet plane consumes it.
+	var espSeed []byte
 	c, stopCancel, sessClientID, ok := iface.EstablishClientSession(iface.EstablishSpec{
 		Ctx: ctx,
 		Dial: func(dctx context.Context) (net.Conn, error) {
@@ -297,6 +301,14 @@ func dialAuthSession(loop *runner.ReconnectLoop, relay *runner.StdioRelay, packe
 		Pool:         pool,
 		ReadTimeout:  readTimeout,
 		WriteTimeout: writeTimeout,
+		// The epoch seed seam: the packet plane captures it for the ESP client
+		// handoff before the session zeroizes it; every other mode leaves it
+		// unset (owner's ruling of 2026-12-13).
+		SeedCapture: func(seed []byte) {
+			if packetMode {
+				espSeed = seed
+			}
+		},
 		ValidateConn: func(c *tunnel.Conn) error {
 			maxMTU := tunnel.MaxFrame - c.Overhead()
 			if packetMode {
@@ -335,6 +347,15 @@ func dialAuthSession(loop *runner.ReconnectLoop, relay *runner.StdioRelay, packe
 	// Reconnect: every session consumes the record its own server just wrote —
 	// the addresses of a rebuilt session always come from the NEW record.
 	var rec runner.NetinfoRecord
+	// stream is what the packet plane reads from and writes to: the Conn
+	// itself in every posture — a userspace session streams its frames
+	// straight from the Conn, and an esp-mode session has already consumed
+	// the inner-address record before the pumps start. innerRec is the
+	// daemon's inner-address record when the client's conf declared the ESP
+	// plane; espPlane is the installed client kernel plane.
+	var stream io.ReadWriter
+	var innerRec *runner.InnerAddrRecord
+	var espPlane *runner.ESPClientPlane
 	if packetMode {
 		out.Stage = runner.StageRecord
 		var rerr error
@@ -344,6 +365,53 @@ func dialAuthSession(loop *runner.ReconnectLoop, relay *runner.StdioRelay, packe
 			return out
 		}
 		_, _ = fmt.Fprint(stderr, iface.FormatNetinfoLine(clientID, rec))
+
+		// The client's data-plane posture is the one its own conf declares
+		// (owner's ruling of 2026-12-13): [Tunnel].DataPlane = esp demands the
+		// inner-address record — an ESP-data-plane daemon writes it right after
+		// netinfo — and every deviation ends the dial with a named error and
+		// zero kernel objects, never a silent userspace fallback. The
+		// userspace posture (the default: no conf, or DataPlane = userspace)
+		// does not read a record byte at all — the stream is the Conn itself
+		// and the dial pays no startup latency from the record deadline.
+		stream = c
+		if dataPlane == conf.DataPlaneESP {
+			// Collision note (esp mode only): the packet codec's 2-byte length
+			// prefix carries 0x03 as its high byte for 768..1023-byte frames,
+			// so a first byte of 0x03 could also be a data frame's prefix; the
+			// record body then fails to decode and the dial ends with the named
+			// invalid-record failure rather than misrouting traffic.
+			var perr error
+			innerRec, perr = runner.RequireInnerAddrRecord(c, readTimeout)
+			if perr != nil {
+				out.Err = perr
+				return out
+			}
+		}
+		if innerRec != nil {
+			// The handoff runs BEFORE the session context exists: the keying
+			// exchange rides the raw ctx, and the cleanup defer below covers
+			// every exit path — cancellation, EOF, errors (owner's ruling of
+			// 2026-12-13).
+			plane, herr := runner.ESPClientHandoff(ctx, runner.ESPClientHandoffSpec{
+				Ctx:           ctx,
+				Conn:          c,
+				ClientInnerV4: rec.TunIP,
+				ClientInnerV6: rec.Tun6,
+				ServerInnerV4: innerRec.ServerV4,
+				ServerInnerV6: innerRec.ServerV6,
+				EpochSeed:     espSeed,
+				Logf: func(format string, args ...any) {
+					_, _ = fmt.Fprintf(stderr, format, args...)
+				},
+			})
+			if herr != nil {
+				out.Err = herr
+				return out
+			}
+			defer func() { _ = plane.Cleanup() }()
+			espPlane = plane
+		}
 	}
 	sctx, cancelSession := context.WithCancel(ctx)
 	defer cancelSession()
@@ -358,7 +426,14 @@ func dialAuthSession(loop *runner.ReconnectLoop, relay *runner.StdioRelay, packe
 		// plane is about to run: that is what the pinned ok line reports.
 		loop.Active(rec)
 		out.Stage = runner.StageSession
-		out.Err = runPacketClient(sctx, c, mtu, tf, stderr, sessClientID, lc)
+		if espPlane != nil {
+			// ESP mode: the kernel data plane carries packets through the
+			// client's xfrm objects; the userspace pumps go inert and the
+			// sealed control stream is drained for control dispatch only.
+			out.Err = runPacketClientESP(sctx, c, tf, stderr, sessClientID, lc)
+		} else {
+			out.Err = runPacketClient(sctx, c, stream, mtu, tf, stderr, sessClientID, lc)
+		}
 		out.Reason = lc.Reason()
 		// A --down-cmd that failed while the session itself ended clean is a
 		// local teardown fault, not something a redial can repair: it is
@@ -538,8 +613,10 @@ var errDownHook = errors.New("down hook")
 // runPacketClient is the client packet plane: open the TUN, run --up-cmd, move
 // packets until the session ends, run --down-cmd, then close both ends. It
 // never touches stdin or stdout. The lifecycle carries the end
-// classification (lifecycle reason vs truncation vs clean).
-func runPacketClient(ctx context.Context, c *tunnel.Conn, mtu int, tf *conf.Tun, stderr io.Writer, clientID string, lc *runner.ClientLifecycle) error {
+// classification (lifecycle reason vs truncation vs clean). stream is the
+// packet plane's read/write end: the Conn itself, or a pushback wrapper
+// holding one peeked byte so the userspace stream is byte-identical.
+func runPacketClient(ctx context.Context, c *tunnel.Conn, stream io.ReadWriter, mtu int, tf *conf.Tun, stderr io.Writer, clientID string, lc *runner.ClientLifecycle) error {
 	dev, err := runner.OpenTunDevice(tf.Name)
 	if err != nil {
 		return err
@@ -552,7 +629,7 @@ func runPacketClient(ctx context.Context, c *tunnel.Conn, mtu int, tf *conf.Tun,
 			return err
 		}
 	}
-	st := packet.NewStream(c)
+	st := packet.NewStream(stream)
 	st.SetMTU(mtu)
 	// The forwarder's close stops packet I/O but keeps the link
 	// (runner.IoStopCloser), so --down-cmd runs while the interface still exists and
@@ -569,6 +646,67 @@ func runPacketClient(ctx context.Context, c *tunnel.Conn, mtu int, tf *conf.Tun,
 		}
 	}
 	if cerr := dev.Close(); cerr != nil { // log, never drop (idempotent re-close after ForwardClient)
+		_, _ = fmt.Fprintf(stderr, "burrow: tun close: err=%v\n", cerr)
+	}
+	iface.CloseLogged(c, stderr)
+	end := runner.ClientSessionEnd(clientID, lc.Reason(), ctx.Err(), ferr, stderr)
+	if hookErr != nil {
+		return errors.Join(end, hookErr)
+	}
+	return end
+}
+
+// runPacketClientESP is the client packet plane under the ESP data plane: the
+// kernel carries packets through the client's xfrm objects, so no packet bytes
+// are pumped through the conn and the TUN stays configured as today. The
+// sealed control stream is still drained — tunnel.Conn dispatches control
+// frames only inside Read, so the lifecycle's pings get their pongs and rekey
+// replies dispatch, and liveness rides LastActivity — and the drain's end is
+// the session's end. Everything else mirrors runPacketClient's tail exactly.
+func runPacketClientESP(ctx context.Context, c *tunnel.Conn, tf *conf.Tun, stderr io.Writer, clientID string, lc *runner.ClientLifecycle) error {
+	dev, err := runner.OpenTunDevice(tf.Name)
+	if err != nil {
+		return err
+	}
+	if tf.UpCmd != "" {
+		if err := runner.RunHook(stderr, "up", tf.UpCmd, dev.Name()); err != nil {
+			if cerr := dev.Close(); cerr != nil { // log, never drop
+				_, _ = fmt.Fprintf(stderr, "burrow: tun close: err=%v\n", cerr)
+			}
+			return err
+		}
+	}
+	var drainErr error
+	drainDone := make(chan struct{})
+	go func() {
+		defer close(drainDone)
+		buf := make([]byte, 2048)
+		for {
+			if _, rerr := c.Read(buf); rerr != nil {
+				drainErr = rerr
+				return
+			}
+		}
+	}()
+	var ferr error
+	select {
+	case <-drainDone:
+		// The close happens-after the drain's write, so reading drainErr here
+		// is race-free: the drain's end is the session's transport end.
+		ferr = drainErr
+	case <-ctx.Done():
+		// Cancellation ends the session clean, mirroring ForwardClient's
+		// post-cancel end; the lifecycle reason carries the classification.
+		// The drain goroutine outlives this function only until CloseLogged
+		// below closes the conn, which wakes its blocked read.
+	}
+	var hookErr error
+	if tf.DownCmd != "" {
+		if err := runner.RunHook(stderr, "down", tf.DownCmd, dev.Name()); err != nil {
+			hookErr = fmt.Errorf("burrow: %w: %w", errDownHook, err)
+		}
+	}
+	if cerr := dev.Close(); cerr != nil { // log, never drop
 		_, _ = fmt.Fprintf(stderr, "burrow: tun close: err=%v\n", cerr)
 	}
 	iface.CloseLogged(c, stderr)

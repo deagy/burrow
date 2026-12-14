@@ -3024,7 +3024,7 @@ func TestDialRefusesLooseIdentityAsRoot(t *testing.T) {
 
 	stderr := &safeBuffer{}
 	err := dialAuth(context.Background(), "127.0.0.1:9", nil, 50*time.Millisecond,
-		"aesgcm", "tcp", 1420, 50*time.Millisecond, 50*time.Millisecond,
+		"aesgcm", "tcp", "", 1420, 50*time.Millisecond, 50*time.Millisecond,
 		"alice", alice.seedPath, "", true, 0, time.Second, nil, nil, nil, 0,
 		strings.NewReader(""), io.Discard, stderr)
 	if err == nil || !strings.Contains(err.Error(), "readable by group or other; refusing to use it") {

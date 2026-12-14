@@ -259,13 +259,20 @@ type upSession struct {
 	// Both are nil when no pin source is set (InsecureUnpinned).
 	serverBundlePins       [][]byte
 	trustedFingerprintPins []string
-	run                    NetconfRunner
-	openDev                func(string) (runner.TunDevice, error)
-	resolveEgress          egressResolver
-	gap                    *gapGuard
-	dryRun                 bool
-	stdout                 io.Writer
-	stderr                 io.Writer
+
+	// espSeed is the epoch seed this session captured at its establish seam
+	// for the ESP client handoff, and espPlane is the installed client kernel
+	// plane. Both stay unset unless the conf declares DataPlane = esp.
+	espSeed  []byte
+	espPlane *runner.ESPClientPlane
+
+	run           NetconfRunner
+	openDev       func(string) (runner.TunDevice, error)
+	resolveEgress egressResolver
+	gap           *gapGuard
+	dryRun        bool
+	stdout        io.Writer
+	stderr        io.Writer
 
 	// out is the session end the reconnect trigger table reads. The outer
 	// deferred copy in upClientSession reads it back last, after teardown has
@@ -664,6 +671,23 @@ func upClientSession(loop *runner.ReconnectLoop, ctx context.Context, cc *conf.C
 	if !ok {
 		return out
 	}
+	// The ESP data-plane phase: when the client's conf declares DataPlane =
+	// esp, the daemon's inner-address record is REQUIRED — it rides the same
+	// establishment flush right after netinfo — and the handoff installs the
+	// client's kernel plane before the device phase runs. Record absence or
+	// invalidity is a named failure with zero kernel objects; a handoff
+	// failure is named by the handoff itself (owner's ruling of 2026-12-13).
+	// The cleanup defer covers every exit path below. Dry-run mutates nothing,
+	// so the kernel plane is never installed there.
+	if s.cc.Shared.DataPlane == conf.DataPlaneESP && !s.dryRun {
+		plane, herr := s.espHandoff(c, rec)
+		if herr != nil {
+			s.out.Err = herr
+			return out
+		}
+		defer func() { _ = plane.Cleanup() }()
+		s.espPlane = plane
+	}
 	p, ok := s.buildPlan(c, rec)
 	if !ok {
 		return out
@@ -836,6 +860,13 @@ func (s *upSession) establish(authTimeout time.Duration) (c *tunnel.Conn, stopCa
 		ReadTimeout:            s.cc.Shared.ReadTimeout,
 		WriteTimeout:           s.cc.Shared.WriteTimeout,
 		Stderr:                 s.stderr,
+		// The epoch seed seam: this conf client always runs the packet plane,
+		// so the capture feeds the ESP handoff when the conf declares it;
+		// sessions on any other plane leave the seed unused (owner's ruling
+		// of 2026-12-13).
+		SeedCapture: func(seed []byte) {
+			s.espSeed = seed
+		},
 	}, &s.out)
 	if !ok {
 		return nil, nil, false
@@ -860,6 +891,34 @@ func (s *upSession) readRecord(c *tunnel.Conn) (runner.NetinfoRecord, bool) {
 	s.out.Stage = runner.StageLocal
 	_, _ = fmt.Fprint(s.stderr, FormatNetinfoLine(s.cc.Auth.ClientID, rec))
 	return rec, true
+}
+
+// espHandoff is the ESP data-plane phase of an esp-declared conf session: it
+// reads the daemon's inner-address record (required — absence or invalidity is
+// a named failure with zero kernel objects and no silent userspace fallback),
+// then installs the client's kernel plane through runner.ESPClientHandoff. The
+// caller defers the plane's cleanup so every exit path tears it down.
+func (s *upSession) espHandoff(c *tunnel.Conn, rec runner.NetinfoRecord) (*runner.ESPClientPlane, error) {
+	innerRec, perr := runner.RequireInnerAddrRecord(c, s.cc.Shared.ReadTimeout)
+	if perr != nil {
+		return nil, perr
+	}
+	plane, herr := runner.ESPClientHandoff(s.ctx, runner.ESPClientHandoffSpec{
+		Ctx:           s.ctx,
+		Conn:          c,
+		ClientInnerV4: rec.TunIP,
+		ClientInnerV6: rec.Tun6,
+		ServerInnerV4: innerRec.ServerV4,
+		ServerInnerV6: innerRec.ServerV6,
+		EpochSeed:     s.espSeed,
+		Logf: func(format string, args ...any) {
+			_, _ = fmt.Fprintf(s.stderr, format, args...)
+		},
+	})
+	if herr != nil {
+		return nil, herr
+	}
+	return plane, nil
 }
 
 // buildPlan is the plan phase: validate the record against the conf (the v4
@@ -1382,15 +1441,57 @@ func (s *upSession) runPump(c *tunnel.Conn, rec runner.NetinfoRecord, mtu int) {
 	// previous session.
 	s.loop.Active(rec)
 	s.out.Stage = runner.StageSession
-	st := packet.NewStream(c)
-	st.SetMTU(mtu)
-	// The forwarder's close stops packet I/O but keeps the link
-	// (runner.IoStopCloser), so the session teardown can run --down-cmd and the
-	// route/address undo against a live interface before the device close
-	// destroys it.
-	ferr := packet.ForwardClient(sctx, runner.IoStopCloser{TunDevice: s.dev}, st)
-	s.out.Err = runner.ClientSessionEnd(s.cc.Auth.ClientID, s.lc.Reason(), sctx.Err(), ferr, s.stderr)
+	if s.espPlane != nil {
+		// ESP mode: the kernel data plane carries packets through the
+		// client's xfrm objects, so no packet bytes are pumped through the
+		// conn and the device stays configured as today. The sealed control
+		// stream is still drained — tunnel.Conn dispatches control frames
+		// only inside Read, so the lifecycle's pings get their pongs and
+		// rekey replies dispatch, and liveness rides LastActivity — and the
+		// drain's end is the session's end. The device, hooks, and conn close
+		// stay owned by the session's deferred teardown.
+		s.out.Err = s.runEspDrain(sctx, c)
+	} else {
+		st := packet.NewStream(c)
+		st.SetMTU(mtu)
+		// The forwarder's close stops packet I/O but keeps the link
+		// (runner.IoStopCloser), so the session teardown can run --down-cmd and the
+		// route/address undo against a live interface before the device close
+		// destroys it.
+		ferr := packet.ForwardClient(sctx, runner.IoStopCloser{TunDevice: s.dev}, st)
+		s.out.Err = runner.ClientSessionEnd(s.cc.Auth.ClientID, s.lc.Reason(), sctx.Err(), ferr, s.stderr)
+	}
 	s.out.Reason = s.lc.Reason()
+}
+
+// runEspDrain is the ESP data-plane pump phase: the drain's end is the
+// session's transport end, classified exactly like the userspace forwarder's
+// (the lifecycle reason carries it, and a user cancel ends clean).
+func (s *upSession) runEspDrain(sctx context.Context, c *tunnel.Conn) error {
+	var drainErr error
+	drainDone := make(chan struct{})
+	go func() {
+		defer close(drainDone)
+		buf := make([]byte, 2048)
+		for {
+			if _, rerr := c.Read(buf); rerr != nil {
+				drainErr = rerr
+				return
+			}
+		}
+	}()
+	select {
+	case <-drainDone:
+		// The close happens-after the drain's write, so reading drainErr here
+		// is race-free: the drain's end is the session's transport end.
+		return runner.ClientSessionEnd(s.cc.Auth.ClientID, s.lc.Reason(), sctx.Err(), drainErr, s.stderr)
+	case <-sctx.Done():
+		// Cancellation ends the session clean, mirroring ForwardClient's
+		// post-cancel end; the lifecycle reason carries the classification.
+		// The drain goroutine outlives this call only until the session's
+		// deferred conn close wakes its blocked read.
+		return runner.ClientSessionEnd(s.cc.Auth.ClientID, s.lc.Reason(), sctx.Err(), nil, s.stderr)
+	}
 }
 
 // dialUpConn dials the conf's endpoint or port pool with the same raw-dial

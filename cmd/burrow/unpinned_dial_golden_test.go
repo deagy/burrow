@@ -34,7 +34,7 @@ func TestUnpinnedDialRefusalGoldenBindsTheEmitter(t *testing.T) {
 	// The gate is the first statement of dialAuth, before any dereference of
 	// the tunnel or lifecycle config, so the zero-value call below reaches it
 	// and stops there.
-	err := dialAuth(context.Background(), "", nil, 0, "aesgcm", "tcp", 0, 0, 0,
+	err := dialAuth(context.Background(), "", nil, 0, "aesgcm", "tcp", "", 0, 0, 0,
 		"alice", "", "", false, 0, 0, nil, nil, nil, 0, nil, io.Discard, io.Discard)
 	if err == nil {
 		t.Fatal("unpinned dial: dialAuth returned no error, want the pinned-identity refusal")
