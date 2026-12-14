@@ -395,5 +395,32 @@ versioning). Per-packet overhead, worst case IPv4 tunnel + ESP-in-UDP + GCM-128:
 | ESN (off for this amendment) | 0 |
 | **Worst case** | **≈ 52 B plus padding** |
 
-The sealed keying record (SPI, SA key material, lifetimes, replay window) is a control-channel payload, byte-frozen
-by golden once landed; its shape is specified in the phase spec and is not restated here.
+The sealed keying record is a control-channel payload that carries IDs only -- the sender's outbound SPI and its kind
+(announce or confirm); SA key material, lifetimes, and the replay window are derived or installed locally and never
+travel on the wire. Its exact byte layout is pinned in §9.1 below and byte-frozen by golden.
+
+### 9.1 Sealed keying record -- exact byte layout
+
+Pinned per the owner's ruling of 2026-12-13. A fixed 8-octet sealed control-channel payload, encoded and decoded
+inside `pkg/tunnel` (`espkey.go`), byte-frozen by golden (`pkg/tunnel/testdata/goldens/esp-key-*.hex`):
+
+| Byte | Field | Width | Rule |
+|---|---|---|---|
+| 0 | version | 1 B | `0x01`; any other value is hard-rejected (mirrors the netinfo record's version discipline) |
+| 1 | kind | 1 B | `0x01` announce or `0x02` confirm; any other value is hard-rejected |
+| 2-3 | reserved | 2 B | MUST-BE-ZERO; nonzero is hard-rejected |
+| 4-7 | SPI | 4 B | uint32, big-endian; the sender's outbound SA security parameter index |
+
+Semantics: each side generates its own outbound SPI and sends an announce carrying it; the peer answers a confirm
+carrying its own outbound SPI. Ownership selectors (reqid, mark, interface id) are LOCAL to each end and deliberately
+never travel -- the kernel's XFRM state carries them, not the wire. The record rides inside already-encrypted frames,
+so key material never appears on it: SA keys are derived locally from the session seed and installed into the kernel,
+and the wire carries only the IDs that bind them. Random SPI generation stays with the caller; the codec holds no
+randomness.
+
+Why width 8 is provably unambiguous:
+
+| Comparison | Disjointness |
+|---|---|
+| Tunneled IP packets | The TUN carries only IPv4 and IPv6. A minimum IPv4 packet is 20 octets and a minimum IPv6 packet is 40 -- neither has width 8 -- and every IP packet begins with version nibble 4 or 6, never `0x01`, so no packet decodes as a record and no record reads as a packet header |
+| netinfo record (28 B frozen) | Widths differ (8 vs 28) and version bytes differ (`0x01` vs `0x02`) -- the two records are disjoint on both axes |
