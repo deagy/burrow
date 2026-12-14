@@ -363,3 +363,37 @@ whether the client verified anything, so the daemon's obligation is disclosure, 
 `pinned=true|false` in its startup line and in status. `internal/conf/conf.go:983-989,1130-1135` is where the client
 requirement for `ServerKey` lives today. Neither side may inherit `[Tunnel] Experimental`, which already governs the
 `otp` and `plain` cipher policies (`internal/conf/conf.go:748,782`).
+
+## 9. Amendment 2026-12-13 (owner ruling) -- kernel ESP data plane
+
+Recorded per the owner's ruling of 2026-12-13, before any code. One row per §7-frozen surface stating its fate, plus
+the pinned ESP suite. Kernel-owned ESP bytes are **outside** this contract's byte authority: the contract governs
+burrow's own wire surfaces, not what the kernel writes on the wire.
+
+| §7 surface | Fate |
+|---|---|
+| Frame format (`opData=0x00` and friends) | UNCHANGED -- ESP replaces the record frame on the data plane; the opcode byte itself does not move |
+| netinfo (28 B frozen record) | UNCHANGED -- SPI + key material travel in a new sealed control-channel keying record, not netinfo |
+| Rekey opcodes | UNCHANGED -- control plane stays TCP-sealed |
+| §3 auth flight bytes | UNCHANGED -- the sealed keying record rides inside the sealed control channel; zero new flight bytes |
+| §5 derivation | UNAMENDED -- AK adds a parallel third derivation (ESP SA keys from the session seed); control-plane keys unchanged |
+| §6 handshake byte totals | UNCHANGED -- they total the auth exchange only; ESP per-packet overhead is a new surface §6 does not govern, pinned here instead |
+| §1 no-negotiation rule | PRESERVED -- ESP capability is fail-closed inferred via the sealed keying record, never negotiated |
+| §8 population | EXTENDS the daemon-only ruling -- mixed-version named-refuse on both ends, zero reconnect charge |
+
+**Pinned ESP suite.** AES-256-GCM with `rfc4106(gcm16)` (ICV 128-bit, overriding the kernel's 64-bit default), ESN
+off with a legacy replay window of 32 packets, random 32-bit SPIs (ownership carried by reqid/mark, not SPI
+versioning). Per-packet overhead, worst case IPv4 tunnel + ESP-in-UDP + GCM-128:
+
+| Component | Bytes |
+|---|---|
+| ESP header (SPI 4 B + seq 4 B) | 8 |
+| GCM ICV | 16 |
+| Outer IPv4 header (tunnel mode) | 20 |
+| UDP header (ESP-in-UDP, port 4500) | 8 |
+| Encap marker | 8 |
+| ESN (off for this amendment) | 0 |
+| **Worst case** | **≈ 52 B plus padding** |
+
+The sealed keying record (SPI, SA key material, lifetimes, replay window) is a control-channel payload, byte-frozen
+by golden once landed; its shape is specified in the phase spec and is not restated here.
