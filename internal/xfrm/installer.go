@@ -3,6 +3,7 @@ package xfrm
 import (
 	"fmt"
 	"net"
+	"net/netip"
 
 	"github.com/vishvananda/netlink"
 	"github.com/vishvananda/netlink/nl"
@@ -60,6 +61,13 @@ type PolicySpec struct {
 	ReqID  int
 	Mark   int
 	Attach AttachSpec
+	// InSrc and InDst override the IN side's selectors when set: the
+	// isolation ruling binds inbound traffic to the peer's assigned inner
+	// address only (owner's ruling of 2026-12-13), while the OUT side rides
+	// from this end's own endpoint toward the peer. Nil leaves the IN side
+	// on the shared Src/Dst pair, so existing callers keep their behavior.
+	InSrc *net.IPNet
+	InDst *net.IPNet
 }
 
 // Installer installs and removes kernel XFRM state for burrow's security
@@ -151,7 +159,12 @@ func saFromMaterial(mat SAMaterial) (*netlink.XfrmState, error) {
 		Spi:          int(mat.SPI),
 		Reqid:        mat.ReqID,
 		ReplayWindow: int(window),
-		Mark:         &netlink.XfrmMark{Value: uint32(mat.Mark)},
+		Mark:         ownershipMark(mat.Mark),
+		Src:          outerAddr(mat.Src),
+		Dst:          outerAddr(mat.Dst),
+		// Zero stays unbound: netlink serializes the XFRMA_IF_ID attribute
+		// only when Ifid is non-zero, so no unset guard is needed here.
+		Ifid: int(mat.Ifid),
 		Aead: &netlink.XfrmStateAlgo{
 			Name: espAEADName,
 			Key:  mat.KeyMaterial,
@@ -181,7 +194,7 @@ func (inst *Installer) InstallPolicy(spec PolicySpec) error {
 		Dst:     spec.Dst,
 		Proto:   netlink.XFRM_PROTO_ESP,
 		Dir:     netlink.XFRM_DIR_OUT,
-		Mark:    &netlink.XfrmMark{Value: uint32(spec.Mark)},
+		Mark:    ownershipMark(spec.Mark),
 		Ifindex: spec.Attach.IFIndex,
 		Ifid:    spec.Attach.IFID,
 		Tmpls: []netlink.XfrmPolicyTmpl{
@@ -192,12 +205,21 @@ func (inst *Installer) InstallPolicy(spec PolicySpec) error {
 			},
 		},
 	}
+	// The IN side binds the peer's assigned inner address when the spec
+	// carries the override; otherwise it keeps the shared pair.
+	inSrc, inDst := spec.Src, spec.Dst
+	if spec.InSrc != nil {
+		inSrc = spec.InSrc
+	}
+	if spec.InDst != nil {
+		inDst = spec.InDst
+	}
 	in := &netlink.XfrmPolicy{
-		Src:     spec.Src,
-		Dst:     spec.Dst,
+		Src:     inSrc,
+		Dst:     inDst,
 		Proto:   netlink.XFRM_PROTO_ESP,
 		Dir:     netlink.XFRM_DIR_IN,
-		Mark:    &netlink.XfrmMark{Value: uint32(spec.Mark)},
+		Mark:    ownershipMark(spec.Mark),
 		Ifindex: spec.Attach.IFIndex,
 		Ifid:    spec.Attach.IFID,
 	}
@@ -292,4 +314,27 @@ func markValue(mark *netlink.XfrmMark) int {
 		return 0
 	}
 	return int(mark.Value)
+}
+
+// ownershipMark builds the ownership-token mark with the full 32-bit mask: the
+// tokens must match exactly, and a partial mask would collide with foreign
+// objects sharing the masked bits (owner's ruling of 2026-12-13). netlink
+// would default a zero mask to the full one on the wire; setting it explicitly
+// keeps the encoding self-documenting and the read-back exact.
+func ownershipMark(mark int) *netlink.XfrmMark {
+	return &netlink.XfrmMark{Value: uint32(mark), Mask: 0xffffffff}
+}
+
+// outerAddr encodes one outer address for the netlink state, returning nil
+// when the Addr is unset so the SA stays address-agnostic.
+func outerAddr(addr netip.Addr) net.IP {
+	if !addr.IsValid() {
+		return nil
+	}
+	if addr.Is4() {
+		v4 := addr.As4()
+		return net.IP(v4[:])
+	}
+	v6 := addr.As16()
+	return net.IP(v6[:])
 }

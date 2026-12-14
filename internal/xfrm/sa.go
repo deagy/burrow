@@ -4,6 +4,8 @@
 // in pkg/auth beside the session's other key derivations.
 package xfrm
 
+import "net/netip"
+
 // Direction is one ESP SA's traffic direction. The values are internal
 // markers only — nothing on the wire carries them: the derivation
 // domain-separates the two directions by its label (the c2s/s2c label pattern
@@ -36,6 +38,12 @@ const DefaultReplayWindow uint32 = 32
 // derivation fills only what the keying plane decides (SPI, direction, key
 // material, replay window).
 type SAMaterial struct {
+	// Src and Dst are the SA's outer peer addresses: the endpoints the tunnel
+	// rides between. A zero Addr is unset and encodes as no address pair,
+	// leaving the SA address-agnostic; both ends of one session share the
+	// pair, so the inbound side installs it swapped.
+	Src netip.Addr
+	Dst netip.Addr
 	// SPI is the 32-bit security parameter index: random per SA, never
 	// sequential or predictable, so rekey timing stays invisible to an
 	// on-path observer.
@@ -56,4 +64,8 @@ type SAMaterial struct {
 	SoftLifetimeSeconds uint32
 	// HardLifetimeSeconds is the hard expiry the installer sets.
 	HardLifetimeSeconds uint32
+	// Ifid is the xfrm-interface ID the SA binds to. Zero means unbound:
+	// netlink serializes the attribute only when it is non-zero, so an unset
+	// binding needs no guard.
+	Ifid uint32
 }

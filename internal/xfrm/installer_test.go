@@ -2,6 +2,8 @@ package xfrm
 
 import (
 	"errors"
+	"net"
+	"net/netip"
 	"os"
 	"strings"
 	"syscall"
@@ -189,6 +191,88 @@ func TestSAMaterialEncoding(t *testing.T) {
 			if !strings.Contains(err.Error(), "direction") {
 				t.Errorf("error = %q, want it to name the direction", err)
 			}
+		}
+	})
+
+	t.Run("outer addresses encode when set", func(t *testing.T) {
+		// The preceding refusal loop leaves the shared material on a bad
+		// direction; restore it before encoding again.
+		mat.Direction = DirectionC2S
+		mat.Src = netip.AddrFrom4([4]byte{10, 98, 0, 1})
+		mat.Dst = netip.AddrFrom4([4]byte{10, 98, 0, 2})
+		st, err := saFromMaterial(mat)
+		if err != nil {
+			t.Fatalf("saFromMaterial: %v", err)
+		}
+		if st.Src == nil || !st.Src.Equal(net.IP{10, 98, 0, 1}) {
+			t.Errorf("Src = %v, want 10.98.0.1", st.Src)
+		}
+		if st.Dst == nil || !st.Dst.Equal(net.IP{10, 98, 0, 2}) {
+			t.Errorf("Dst = %v, want 10.98.0.2", st.Dst)
+		}
+	})
+
+	t.Run("unset outer addresses stay nil", func(t *testing.T) {
+		mat.Src = netip.Addr{}
+		mat.Dst = netip.Addr{}
+		st, err := saFromMaterial(mat)
+		if err != nil {
+			t.Fatalf("saFromMaterial: %v", err)
+		}
+		if st.Src != nil {
+			t.Errorf("Src = %v, want nil (unset stays address-agnostic)", st.Src)
+		}
+		if st.Dst != nil {
+			t.Errorf("Dst = %v, want nil (unset stays address-agnostic)", st.Dst)
+		}
+	})
+
+	t.Run("v6 outer address encodes as sixteen bytes", func(t *testing.T) {
+		var six [16]byte
+		six[0] = 0xfd
+		six[15] = 1
+		mat.Src = netip.AddrFrom16(six)
+		st, err := saFromMaterial(mat)
+		if err != nil {
+			t.Fatalf("saFromMaterial: %v", err)
+		}
+		if len(st.Src) != 16 {
+			t.Errorf("Src width = %d bytes, want 16 (v6 encodes whole)", len(st.Src))
+		}
+	})
+
+	t.Run("ifid encodes when non-zero", func(t *testing.T) {
+		mat.Ifid = 42
+		st, err := saFromMaterial(mat)
+		if err != nil {
+			t.Fatalf("saFromMaterial: %v", err)
+		}
+		if st.Ifid != 42 {
+			t.Errorf("Ifid = %d, want 42", st.Ifid)
+		}
+	})
+
+	t.Run("zero ifid stays unbound", func(t *testing.T) {
+		mat.Ifid = 0
+		st, err := saFromMaterial(mat)
+		if err != nil {
+			t.Fatalf("saFromMaterial: %v", err)
+		}
+		if st.Ifid != 0 {
+			t.Errorf("Ifid = %d, want 0 (zero stays unbound)", st.Ifid)
+		}
+	})
+
+	t.Run("mark mask is exact", func(t *testing.T) {
+		st, err := saFromMaterial(mat)
+		if err != nil {
+			t.Fatalf("saFromMaterial: %v", err)
+		}
+		if st.Mark == nil {
+			t.Fatal("Mark is nil, want the exact-match mark")
+		}
+		if st.Mark.Mask != 0xffffffff {
+			t.Errorf("Mark.Mask = %#08x, want 0xffffffff (ownership tokens match exactly)", st.Mark.Mask)
 		}
 	})
 }
