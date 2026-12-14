@@ -43,6 +43,7 @@ import (
 	"github.com/deagy/burrow/pkg/auth"
 	"github.com/deagy/burrow/pkg/tunnel"
 
+	"github.com/deagy/burrow/internal/conf"
 	"github.com/deagy/burrow/internal/xfrm"
 )
 
@@ -627,6 +628,21 @@ func (r *DaemonRunner) espHandoff(nc net.Conn, c *tunnel.Conn, sctx context.Cont
 	serverInnerV4 := r.DeviceAddr
 	serverInnerV6 := r.DeviceAddr6
 
+	// The lifetime invariant is validated before any kernel object is installed
+	// (owner's ruling of 2026-12-13): a daemon whose conf drives rekeys slower
+	// than the hard lifetime allows reprogramming in time is refused by name,
+	// so the handoff never installs SAs it cannot rekey before the kernel
+	// expires them. The cadence is the daemon lifecycle's RekeyMax; a nil or
+	// zero lifecycle means the default cadence (conf.DefaultRekeyMax).
+	cadence := conf.DefaultRekeyMax
+	if r.Lf != nil && r.Lf.RekeyMax > 0 {
+		cadence = r.Lf.RekeyMax
+	}
+	if err := ValidateSALifetimes(time.Duration(espHardLifetimeSeconds)*time.Second, cadence, espRekeyGraceWindow); err != nil {
+		r.ESPRefusals.Add(1)
+		return nil, err
+	}
+
 	block, err := inst.takeBlock()
 	if err != nil {
 		r.ESPRefusals.Add(1)
@@ -690,6 +706,24 @@ func (r *DaemonRunner) espHandoff(nc net.Conn, c *tunnel.Conn, sctx context.Cont
 	// sealed-tunnel epoch commit (owner's ruling of 2026-12-13). It starts
 	// after the exchange and the inner routes, so the initial install is done
 	// and the peer is registered before any watcher I/O can run.
+	//
+	// The kernel XFRM multicast hints (EXPIRE, ACQUIRE) feed the watcher's
+	// reconcile: EXPIRE is a hint reconciled with GETSA (a missed EXPIRE never
+	// leaves a silent blackhole — the local timers are PRIMARY), and ACQUIRE
+	// bursts are rate-limited per window and named. A subscribe fault degrades
+	// to timer-only expiry handling by name; it never fails the handoff. The
+	// daemon cannot seal an exchange alone (the peer commits the epoch), so its
+	// ask path is the rekey ask frame (tunnel.Conn.RekeyAsk); the sa-expired
+	// end is named in the logs only — the daemon does not cancel its own
+	// session on an expiry it cannot rescue.
+	sub, serr := xfrm.Subscribe()
+	if serr != nil {
+		r.Logf("session=%s esp: subscribe xfrm multicast: err=%v (timer-only expiry handling)\n", id, serr)
+	}
+	var events <-chan xfrm.Event
+	if sub != nil {
+		events = sub.Events()
+	}
 	watcher, werr := startESPRekeyWatcher(espRekeySpec{
 		Ctx:                 sctx,
 		Conn:                c,
@@ -710,9 +744,15 @@ func (r *DaemonRunner) espHandoff(nc net.Conn, c *tunnel.Conn, sctx context.Cont
 		HardLifetimeSeconds: espHardLifetimeSeconds,
 		OwnSPI:              sess.OwnSPI,
 		PeerSPI:             sess.PeerSPI,
+		Session:             sess,
+		Events:              events,
+		AskRekey:            func(ctx context.Context) error { return c.RekeyAsk() },
 		Logf:                func(format string, args ...any) { r.Logf(format, args...) },
 	})
 	if werr != nil {
+		if sub != nil {
+			sub.Close()
+		}
 		_ = sess.Teardown()
 		inst.deleteInnerRoutes(clientInnerV4, clientInnerV6, serverInnerV4, serverInnerV6)
 		release()
@@ -721,8 +761,13 @@ func (r *DaemonRunner) espHandoff(nc net.Conn, c *tunnel.Conn, sctx context.Cont
 	}
 
 	cleanup := func() {
-		// Stop the watcher FIRST so no install can race the teardown deletion.
+		// Stop the watcher FIRST so no install can race the teardown deletion,
+		// then close the multicast subscription so no hint can arrive after
+		// the session is gone.
 		watcher.stop()
+		if sub != nil {
+			sub.Close()
+		}
 		inst.removePeer(block)
 		inst.deleteInnerRoutes(clientInnerV4, clientInnerV6, serverInnerV4, serverInnerV6)
 		if err := sess.Teardown(); err != nil {

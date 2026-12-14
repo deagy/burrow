@@ -403,6 +403,13 @@ func dialAuthSession(loop *runner.ReconnectLoop, relay *runner.StdioRelay, packe
 			// exchange rides the raw ctx, and the cleanup defer below covers
 			// every exit path — cancellation, EOF, errors (owner's ruling of
 			// 2026-12-13).
+			// The lifetime invariant is checked against this client's conf
+			// cadence before any kernel object is installed (owner's ruling
+			// of 2026-12-13); a zero cadence means the default cadence.
+			cadence := conf.DefaultRekey
+			if lf != nil && lf.Rekey > 0 {
+				cadence = lf.Rekey
+			}
 			plane, herr := runner.ESPClientHandoff(ctx, runner.ESPClientHandoffSpec{
 				Ctx:           ctx,
 				Conn:          c,
@@ -411,6 +418,10 @@ func dialAuthSession(loop *runner.ReconnectLoop, relay *runner.StdioRelay, packe
 				ServerInnerV4: innerRec.ServerV4,
 				ServerInnerV6: innerRec.ServerV6,
 				EpochSeed:     espSeed,
+				RekeyCadence:  cadence,
+				// The watcher's ask path is the client's own sealed rekey
+				// exchange (rekeyMu-serialized; ErrRekeyInProgress is benign).
+				AskRekey: func(ctx context.Context) error { return c.Rekey(ctx) },
 				Logf: func(format string, args ...any) {
 					_, _ = fmt.Fprintf(stderr, format, args...)
 				},
@@ -716,6 +727,14 @@ func runPacketClientESP(ctx context.Context, c *tunnel.Conn, tf *conf.Tun, stder
 		// The close happens-after the drain's write, so reading drainErr here
 		// is race-free: the drain's end is the session's transport end.
 		ferr = drainErr
+	case <-espPlane.SaExpired():
+		// The kernel ESP state expired and reprogramming could not rescue it:
+		// the session ends by the named sa-expired class, recorded on the
+		// lifecycle so the reconnect engine charges and retries it. The
+		// drain ends when CloseLogged below closes the conn; the reason wins
+		// the classification in ClientSessionEnd.
+		_, _ = fmt.Fprintf(stderr, "burrow: ESP session ended by sa-expired: kernel SA state expired and reprogramming could not rescue it\n")
+		lc.RecordEnd("sa-expired")
 	case <-ctx.Done():
 		// Cancellation ends the session clean, mirroring ForwardClient's
 		// post-cancel end; the lifecycle reason carries the classification.

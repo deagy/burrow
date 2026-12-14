@@ -36,6 +36,17 @@ type fakeESPInstaller struct {
 	outUpdates []int
 	// saOneDeletes records each targeted DeleteSAOne identity (reqid + spi).
 	saOneDeletes []recordedSAOneDelete
+	// stateStats programs the cumulative counters StateGetOne/StateGetOwned
+	// report, keyed by reqid. Tests pre-program it to witness the stats-loss
+	// mitigation: the read-back before a delete returns these counters.
+	stateStats map[int]xfrm.SAStats
+	// stateReadErr injects a read fault into StateGetOne/StateGetOwned, so a
+	// reconcile or record site can be witnessed under a kernel read fault.
+	stateReadErr error
+	// stateGetOneCalls and stateGetOwnedCalls count the read-back calls, so a
+	// test can witness that the counters were read before the delete.
+	stateGetOneCalls   int
+	stateGetOwnedCalls int
 	// failAt is the 1-based install call that refuses: SA calls first, then
 	// policy calls, then OUT-policy updates. Zero means every install succeeds.
 	failAt int
@@ -129,6 +140,40 @@ func (f *fakeESPInstaller) DeleteSAOne(sel xfrm.Selector, reqid int, spi uint32)
 	defer f.mu.Unlock()
 	f.saOneDeletes = append(f.saOneDeletes, recordedSAOneDelete{reqid: reqid, spi: spi})
 	return nil
+}
+
+// StateGetOne is the fake read-back: an identity whose counters were programmed
+// in stateStats returns them; anything else is not found (ErrStateNotFound),
+// mirroring the kernel's enumerate-and-match discipline. stateReadErr injects a
+// read fault for reconcile witnesses.
+func (f *fakeESPInstaller) StateGetOne(sel xfrm.Selector, reqid int, spi uint32) (xfrm.SAStats, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.stateGetOneCalls++
+	if f.stateReadErr != nil {
+		return xfrm.SAStats{}, f.stateReadErr
+	}
+	st, ok := f.stateStats[reqid]
+	if !ok || st.SPI != spi {
+		return xfrm.SAStats{}, xfrm.ErrStateNotFound
+	}
+	return st, nil
+}
+
+// StateGetOwned returns every programmed SA's counters, in map order (tests
+// must not depend on the order). Used to witness the teardown stats site.
+func (f *fakeESPInstaller) StateGetOwned(sel xfrm.Selector) ([]xfrm.SAStats, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.stateGetOwnedCalls++
+	if f.stateReadErr != nil {
+		return nil, f.stateReadErr
+	}
+	out := make([]xfrm.SAStats, 0, len(f.stateStats))
+	for _, st := range f.stateStats {
+		out = append(out, st)
+	}
+	return out, nil
 }
 
 // espPeer runs the peer side of one exchange on the other end of a pipe: it

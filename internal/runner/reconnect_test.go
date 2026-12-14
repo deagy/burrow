@@ -425,11 +425,14 @@ func TestReconnectLinesCarryNoKeyMaterial(t *testing.T) {
 // machine's device or stdout. The last three are the refusals the server named
 // by record: terminal, and never charged — refused-suite and unsupported-version
 // for the reasons this build names, refused for an understood record whose
-// reason is beyond this build's names (contract §8).
+// reason is beyond this build's names (contract §8). The final entry,
+// sa-expired, is the kernel SA lifetime/expiry failure class: a session that
+// ended because its ESP state expired and reprogramming could not rescue it —
+// reconnectable, never a refusal.
 func TestReconnectStatesVocabulary(t *testing.T) {
 	want := []string{"rekey-failed", "liveness-timeout", "truncated", "connect-failed",
 		"device-failure", "local-failure", "rejected", "evicted",
-		"unsupported-version", "refused-suite", "refused"}
+		"unsupported-version", "refused-suite", "refused", "sa-expired"}
 	if got := strings.Join(reconnectStates, ","); got != strings.Join(want, ",") {
 		t.Errorf("reconnect states = %s, want %s", got, strings.Join(want, ","))
 	}

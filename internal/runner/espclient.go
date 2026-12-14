@@ -27,11 +27,13 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"sync"
 	"time"
 
 	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
 
+	"github.com/deagy/burrow/internal/conf"
 	"github.com/deagy/burrow/internal/xfrm"
 	"github.com/deagy/burrow/pkg/tunnel"
 )
@@ -134,6 +136,15 @@ type ESPClientHandoffSpec struct {
 	// carries the client's direction-key derivation (owner's ruling of
 	// 2026-12-13).
 	EpochSeed []byte
+	// RekeyCadence is the conf cadence that drives this client's rekeys (the
+	// lifecycle's rekey timer). ValidateSALifetimes checks the lifetime
+	// invariant against it before any kernel object is installed; zero means
+	// the default cadence (conf.DefaultRekey).
+	RekeyCadence time.Duration
+	// AskRekey triggers the client's own sealed rekey exchange when the watcher
+	// acts on a soft expiry or hard expiry reconcile (*tunnel.Conn.Rekey). Nil
+	// means no ask path: the timers still fire and are named.
+	AskRekey func(ctx context.Context) error
 	// Logf, when non-nil, receives best-effort cleanup complaints.
 	Logf func(format string, args ...any)
 }
@@ -166,6 +177,15 @@ type ESPClientPlane struct {
 	// nil when the control stream does not carry the key-state snapshot (test
 	// fakes), in which case the plane runs without a rekey lane.
 	watcher *espRekeyWatcher
+	// subscription carries the kernel XFRM multicast hints (EXPIRE, ACQUIRE)
+	// the watcher reconciles; nil when no rekey watcher started. Cleanup closes
+	// it after the watcher stops.
+	subscription *xfrm.Subscription
+	// saExpired is closed once when the watcher reports that the ESP state
+	// expired and reprogramming could not rescue it. The session loop selects
+	// on it, names the sa-expired class, and records it on the lifecycle. It
+	// is never closed by Cleanup — the end is an observation, not a teardown.
+	saExpired chan struct{}
 }
 
 // Recs returns the record channel the peer's keying records are dispatched to.
@@ -173,6 +193,13 @@ type ESPClientPlane struct {
 // DispatchESPKeyRecord; nil when no rekey watcher started.
 func (h *ESPClientPlane) Recs() chan tunnel.ESPKeyRecord {
 	return h.recs
+}
+
+// SaExpired returns the channel closed once when the kernel ESP state expired
+// and reprogramming could not rescue it. The session loop selects on it to
+// name the sa-expired class and record it on the lifecycle.
+func (h *ESPClientPlane) SaExpired() chan struct{} {
+	return h.saExpired
 }
 
 // ESPClientHandoff runs the client-side handoff: reconcile stale state in the
@@ -206,6 +233,19 @@ func ESPClientHandoff(ctx context.Context, spec ESPClientHandoffSpec) (*ESPClien
 
 	fail := func(step string, err error) (*ESPClientPlane, error) {
 		return nil, fmt.Errorf("burrow: ESP client handoff: %s: %w", step, err)
+	}
+
+	// The lifetime invariant is validated before any kernel object is installed
+	// (owner's ruling of 2026-12-13): a conf that drives rekeys slower than the
+	// hard lifetime allows reprogramming in time is refused by name, so the
+	// handoff never installs SAs it cannot rekey before the kernel expires
+	// them. A zero cadence means the default cadence (conf.DefaultRekey).
+	cadence := spec.RekeyCadence
+	if cadence <= 0 {
+		cadence = conf.DefaultRekey
+	}
+	if err := ValidateSALifetimes(time.Duration(espHardLifetimeSeconds)*time.Second, cadence, espRekeyGraceWindow); err != nil {
+		return nil, err
 	}
 
 	installer, err := xfrm.NewInstaller()
@@ -320,9 +360,30 @@ func ESPClientHandoff(ctx context.Context, spec ESPClientHandoffSpec) (*ESPClien
 	// before any watcher I/O can run. The watcher needs the key-state snapshot
 	// (KeyState) on the control stream; a stream without it — the test fakes —
 	// runs the plane without a rekey lane rather than failing the handoff.
+	//
+	// The kernel XFRM multicast hints (EXPIRE, ACQUIRE) feed the watcher's
+	// reconcile: EXPIRE is a hint reconciled with GETSA (a missed EXPIRE never
+	// leaves a silent blackhole — the local timers are PRIMARY), and ACQUIRE
+	// bursts are rate-limited per window and named. A subscribe fault degrades
+	// to timer-only expiry handling by name; it never fails the handoff.
 	recs := make(chan tunnel.ESPKeyRecord, espRekeyRecsCap)
+	saExpired := make(chan struct{})
+	var expireOnce sync.Once
 	var watcher *espRekeyWatcher
+	var subscription *xfrm.Subscription
 	if ksConn, ok := spec.Conn.(espKeyStateConn); ok {
+		sub, serr := xfrm.Subscribe()
+		if serr != nil {
+			if spec.Logf != nil {
+				spec.Logf("esp client: subscribe xfrm multicast: err=%v (timer-only expiry handling)\n", serr)
+			}
+		} else {
+			subscription = sub
+		}
+		var events <-chan xfrm.Event
+		if subscription != nil {
+			events = subscription.Events()
+		}
 		w, werr := startESPRekeyWatcher(espRekeySpec{
 			Ctx:                 spec.Ctx,
 			Conn:                ksConn,
@@ -343,9 +404,16 @@ func ESPClientHandoff(ctx context.Context, spec ESPClientHandoffSpec) (*ESPClien
 			HardLifetimeSeconds: espHardLifetimeSeconds,
 			OwnSPI:              sess.OwnSPI,
 			PeerSPI:             sess.PeerSPI,
+			Session:             sess,
+			Events:              events,
+			AskRekey:            spec.AskRekey,
+			SaExpired:           func() { expireOnce.Do(func() { close(saExpired) }) },
 			Logf:                spec.Logf,
 		})
 		if werr != nil {
+			if subscription != nil {
+				subscription.Close()
+			}
 			if terr := sess.Teardown(); terr != nil && spec.Logf != nil {
 				spec.Logf("esp client cleanup: teardown: %v\n", terr)
 			}
@@ -369,6 +437,8 @@ func ESPClientHandoff(ctx context.Context, spec ESPClientHandoffSpec) (*ESPClien
 		serverInner6: spec.ServerInnerV6,
 		recs:         recs,
 		watcher:      watcher,
+		subscription: subscription,
+		saExpired:    saExpired,
 	}, nil
 }
 
@@ -381,9 +451,13 @@ func ESPClientHandoff(ctx context.Context, spec ESPClientHandoffSpec) (*ESPClien
 func (h *ESPClientPlane) Cleanup() error {
 	var errs []error
 	// Stop the rekey watcher FIRST so no install can race the teardown
-	// deletion (the same ordering law the daemon handoff follows).
+	// deletion (the same ordering law the daemon handoff follows), then close
+	// the multicast subscription so no hint can arrive after the plane is gone.
 	if h.watcher != nil {
 		h.watcher.stop()
+	}
+	if h.subscription != nil {
+		h.subscription.Close()
 	}
 	deleteClientInnerRoutes(h.routeH, h.ifaceIdx, h.clientInner, h.clientInner6, h.serverInner, h.serverInner6)
 	if err := h.Session.Teardown(); err != nil {

@@ -921,6 +921,10 @@ func (s *upSession) espHandoff(c *tunnel.Conn, rec runner.NetinfoRecord) (*runne
 		ServerInnerV4: innerRec.ServerV4,
 		ServerInnerV6: innerRec.ServerV6,
 		EpochSeed:     s.espSeed,
+		RekeyCadence:  s.cc.Life.Rekey,
+		// The watcher's ask path is the client's own sealed rekey exchange
+		// (rekeyMu-serialized; ErrRekeyInProgress is benign).
+		AskRekey: func(ctx context.Context) error { return c.Rekey(ctx) },
 		Logf: func(format string, args ...any) {
 			_, _ = fmt.Fprintf(s.stderr, format, args...)
 		},
@@ -1504,6 +1508,14 @@ func (s *upSession) runEspDrain(sctx context.Context, c *tunnel.Conn) error {
 		// The close happens-after the drain's write, so reading drainErr here
 		// is race-free: the drain's end is the session's transport end.
 		return runner.ClientSessionEnd(s.cc.Auth.ClientID, s.lc.Reason(), sctx.Err(), drainErr, s.stderr)
+	case <-s.espPlane.SaExpired():
+		// The kernel ESP state expired and reprogramming could not rescue it:
+		// the session ends by the named sa-expired class, recorded on the
+		// lifecycle so the reconnect engine charges and retries it. The reason
+		// wins the classification in ClientSessionEnd.
+		_, _ = fmt.Fprintf(s.stderr, "burrow: ESP session ended by sa-expired: kernel SA state expired and reprogramming could not rescue it\n")
+		s.lc.RecordEnd("sa-expired")
+		return runner.ClientSessionEnd(s.cc.Auth.ClientID, s.lc.Reason(), sctx.Err(), nil, s.stderr)
 	case <-sctx.Done():
 		// Cancellation ends the session clean, mirroring ForwardClient's
 		// post-cancel end; the lifecycle reason carries the classification.

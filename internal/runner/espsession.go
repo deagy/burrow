@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"sync"
 
 	"github.com/deagy/burrow/internal/xfrm"
 	"github.com/deagy/burrow/pkg/auth"
@@ -51,7 +52,9 @@ const (
 // what was installed. UpdateOutPolicy and DeleteSAOne serve the lossless rekey
 // lane: the OUT policy template reqid switches in place, and a single SA is
 // deleted by exact identity during the grace window (owner's ruling of
-// 2026-12-13).
+// 2026-12-13). StateGetOne and StateGetOwned are the stats-loss mitigation:
+// the session reads each deleted SA's cumulative kernel counters before the
+// delete, so deleting an SA never loses its accumulated counts.
 type ESPInstaller interface {
 	InstallSA(mat xfrm.SAMaterial) error
 	InstallPolicy(spec xfrm.PolicySpec) error
@@ -59,6 +62,8 @@ type ESPInstaller interface {
 	DeletePolicy(sel xfrm.Selector) error
 	UpdateOutPolicy(spec xfrm.PolicySpec) error
 	DeleteSAOne(sel xfrm.Selector, reqid int, spi uint32) error
+	StateGetOne(sel xfrm.Selector, reqid int, spi uint32) (xfrm.SAStats, error)
+	StateGetOwned(sel xfrm.Selector) ([]xfrm.SAStats, error)
 }
 
 // ESPSessionError names the step of the exchange that failed, mirroring
@@ -139,6 +144,12 @@ type ESPSessionSpec struct {
 // under. Teardown deletes by selector; nothing else is needed to erase the
 // session. The key material is erased after install (see RunESPSession), so
 // the session holds no clear keys.
+//
+// The session also keeps cumulative per-session SA counters: every delete site
+// reads the deleted SA's kernel counters before the delete and accumulates
+// them here, so deleting an SA does not lose its accumulated counts (owner's
+// ruling of 2026-12-13). The counters are read-only observations for
+// diagnostics; full /status observability naming is a later step.
 type ESPSession struct {
 	Role     ESPRole
 	OwnSPI   uint32
@@ -147,13 +158,79 @@ type ESPSession struct {
 	Selector xfrm.Selector
 
 	installer ESPInstaller
+
+	// statsMu guards the cumulative counters against concurrent readers and
+	// delete sites recording.
+	statsMu sync.Mutex
+	// cumBytes, cumPackets, cumReplayWindow, cumReplay, cumFailed are the
+	// cumulative kernel counters across every SA this session deleted.
+	cumBytes        uint64
+	cumPackets      uint64
+	cumReplayWindow uint32
+	cumReplay       uint32
+	cumFailed       uint32
+}
+
+// SAStatsCumulative is the session's accumulated kernel counters across every
+// SA it deleted. The field names keep the kernel's own counter names (see
+// xfrm.SAStats): Bytes and Packets are cumulative processed totals,
+// ReplayWindow counts frames seen inside the replay window, Replay counts
+// replay events, Failed counts integrity-check failures.
+type SAStatsCumulative struct {
+	Bytes        uint64
+	Packets      uint64
+	ReplayWindow uint32
+	Replay       uint32
+	Failed       uint32
+}
+
+// CumulativeSAStats returns the accumulated kernel counters across every SA
+// this session deleted.
+func (s *ESPSession) CumulativeSAStats() SAStatsCumulative {
+	s.statsMu.Lock()
+	defer s.statsMu.Unlock()
+	return SAStatsCumulative{
+		Bytes:        s.cumBytes,
+		Packets:      s.cumPackets,
+		ReplayWindow: s.cumReplayWindow,
+		Replay:       s.cumReplay,
+		Failed:       s.cumFailed,
+	}
+}
+
+// RecordSAStats accumulates one SA's kernel counters into the session's
+// cumulative totals. Delete sites call it BEFORE deleting the SA so the counts
+// survive the delete.
+func (s *ESPSession) RecordSAStats(st xfrm.SAStats) {
+	s.statsMu.Lock()
+	defer s.statsMu.Unlock()
+	s.cumBytes += st.Bytes
+	s.cumPackets += st.Packets
+	s.cumReplayWindow += st.ReplayWindow
+	s.cumReplay += st.Replay
+	s.cumFailed += st.Failed
+}
+
+// recordOwnedStats reads every SA the selector carries and accumulates their
+// counters. It is best-effort: a read fault or an empty range leaves the
+// cumulative totals untouched, never failing the teardown itself.
+func (s *ESPSession) recordOwnedStats() {
+	stats, err := s.installer.StateGetOwned(s.Selector)
+	if err != nil {
+		return
+	}
+	for _, st := range stats {
+		s.RecordSAStats(st)
+	}
 }
 
 // Teardown deletes every SA and policy the session installed, by selector
 // only — never a flush (owner's ruling of 2026-12-13): foreign state outside
 // the range survives untouched. Idempotent: deleting an empty range is a
-// no-op, so calling it twice is safe.
+// no-op, so calling it twice is safe. The session reads the SAs' cumulative
+// kernel counters BEFORE the delete, so deleting never loses the counts.
 func (s *ESPSession) Teardown() error {
+	s.recordOwnedStats()
 	if err := s.installer.DeleteSA(s.Selector); err != nil {
 		return fmt.Errorf("esp session: teardown delete SAs: %w", err)
 	}

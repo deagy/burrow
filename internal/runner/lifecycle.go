@@ -126,6 +126,20 @@ func (l *ClientLifecycle) Reason() string {
 	return l.reason
 }
 
+// RecordEnd records one externally named session end (the ESP data plane's
+// sa-expired class, for example). It is first-recorded-wins: an end already
+// recorded is never overwritten, so the first named end keeps its class even
+// if the lifecycle would later record another reason. The lifecycle's own
+// timer/ask/liveness paths keep using setReason (last-wins) — they are the
+// lifecycle's own ends, not external observations.
+func (l *ClientLifecycle) RecordEnd(reason string) {
+	l.mu.Lock()
+	if l.reason == "" {
+		l.reason = reason
+	}
+	l.mu.Unlock()
+}
+
 // clientSessionEnd classifies a client packet-plane session end into the
 // four documented classes (see USAGE "Key rotation and liveness"):
 //

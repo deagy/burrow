@@ -63,6 +63,16 @@ const (
 	// espRekeyRecsCap is the record channel capacity: serialized exchanges with
 	// at most three records each, so a cap of 32 never overflows in practice.
 	espRekeyRecsCap = 32
+	// espAcquireWindow bounds one ACQUIRE rate-limiting window: XFRM_MSG_ACQUIRE
+	// bursts are counted per window and reported as ONE named summary line with
+	// the suppressed count, so a storm neither floods the log nor spins CPU.
+	// EXPIRE events are NOT rate-limited — each one is actionable.
+	espAcquireWindow = time.Second
+	// espExpiryRescueTimeout bounds the wait for an epoch advance after a hard
+	// expiry found the SA gone: the ask goes out, and if the peer commits a new
+	// epoch within this bound the reprogram rescues the session; past the bound
+	// the session ends by the named sa-expired class.
+	espExpiryRescueTimeout = 10 * time.Second
 )
 
 // espKeyStateConn is the surface the rekey watcher needs from the sealed
@@ -120,6 +130,28 @@ type espRekeySpec struct {
 	GraceWindow     time.Duration
 	PeerSyncTimeout time.Duration
 	SwitchedTimeout time.Duration
+	// Session is the installed ESP session the watcher serves: its delete sites
+	// record each deleted SA's cumulative kernel counters before the delete, so
+	// deleting an SA never loses the counts. Nil in unit tests and in any
+	// caller that keeps no cumulative counters.
+	Session *ESPSession
+	// Events carries the kernel XFRM multicast hints (EXPIRE and ACQUIRE) the
+	// watcher reconciles against GETSA. Nil means timer-only operation; a
+	// closed channel is treated as nil so the select never spins.
+	Events <-chan xfrm.Event
+	// AskRekey triggers the peer-side rekey: the daemon sends the rekey ask
+	// frame (tunnel.Conn.RekeyAsk), the client runs its own sealed exchange
+	// (tunnel.Conn.Rekey). The watcher calls it on soft expiry, EXPIRE hints,
+	// and hard expiry; ErrRekeyInProgress is benign (a rekey is already in
+	// flight). Nil means no ask path: the timers still fire and are named.
+	AskRekey func(ctx context.Context) error
+	// SaExpired, when non-nil, is called once when the session ends because the
+	// ESP state expired and reprogramming could not rescue it. The caller names
+	// the sa-expired class; the watcher itself never tears the session down.
+	SaExpired func()
+	// ExpiryRescueTimeout overrides espExpiryRescueTimeout for tests; zero means
+	// use the default. Production code leaves it unset.
+	ExpiryRescueTimeout time.Duration
 	// Logf, when non-nil, receives best-effort rekey failure notes.
 	Logf func(format string, args ...any)
 }
@@ -177,6 +209,12 @@ func (s espRekeySpec) validate() error {
 // espRekeyWatcher reprograms the kernel SA pair behind one ESP session whenever
 // the sealed tunnel commits a new rekey epoch. It is a single goroutine: polls
 // the Conn's key state, and on each epoch advance runs one serialized exchange.
+//
+// Local expiry timers are PRIMARY (owner's ruling of 2026-12-13): each ESP
+// session arms soft and hard timers from the installed SAs' lifetimes, so a
+// missed EXPIRE multicast never leaves a silent hard-expiry blackhole. The
+// EXPIRE multicast is a hint reconciled with GETSA; the ACQUIRE multicast is
+// rate-limited per window and named as one summary line.
 type espRekeyWatcher struct {
 	spec espRekeySpec
 	// done is closed by stop; the watcher selects on it so cleanup can end the
@@ -191,6 +229,16 @@ type espRekeyWatcher struct {
 	liveIdx int
 	// lastEpoch is the last epoch the watcher reprogrammed for.
 	lastEpoch uint32
+	// rescueDeadline is the bounded wait for an epoch advance after a hard
+	// expiry found the SA gone; zero means no rescue is pending. A successful
+	// reprogram clears it; past the deadline the session ends sa-expired.
+	rescueDeadline time.Time
+	// acquireSeen counts the ACQUIRE events seen in the current rate-limiting
+	// window; the window ticker reports them as one named summary line.
+	acquireSeen int
+	// specMu guards the spec seams run() mutates (nil-ing the event source
+	// after a closed subscription) against observers reading them.
+	specMu sync.Mutex
 }
 
 // startESPRekeyWatcher starts the rekey watcher for one ESP session and returns
@@ -224,19 +272,81 @@ func (w *espRekeyWatcher) stop() {
 }
 
 // run is the watcher goroutine: poll the key state, reprogram on each epoch
-// advance. A named failure (peer-sync timeout, empty seed, wrong kind) is logged
-// and the watcher keeps polling — it never tears the session down itself.
+// advance, and act on the local expiry timers and kernel multicast hints. A
+// named failure (peer-sync timeout, empty seed, wrong kind) is logged and the
+// watcher keeps polling — it never tears the session down itself.
 func (w *espRekeyWatcher) run() {
 	defer close(w.finished)
 	tick := time.NewTicker(espRekeyPollInterval)
 	defer tick.Stop()
+	// Local expiry timers are PRIMARY: each ESP session arms soft and hard
+	// timers from the installed SAs' lifetimes, so a missed EXPIRE multicast
+	// never leaves a silent hard-expiry blackhole. They re-arm after a
+	// successful reprogram so they track the NEW pair's kernel lifetimes.
+	softLifetime := time.Duration(w.spec.SoftLifetimeSeconds) * time.Second
+	hardLifetime := time.Duration(w.spec.HardLifetimeSeconds) * time.Second
+	softTimer := time.NewTimer(softLifetime)
+	hardTimer := time.NewTimer(hardLifetime)
+	defer func() { softTimer.Stop(); hardTimer.Stop() }()
+	// The ACQUIRE rate-limiting window: one named summary line per window with
+	// the suppressed count, so a storm neither floods the log nor spins CPU.
+	acquireTick := time.NewTicker(espAcquireWindow)
+	defer acquireTick.Stop()
 	for {
 		select {
 		case <-w.done:
 			return
 		case <-w.spec.Ctx.Done():
 			return
+		case <-softTimer.C:
+			// Soft expiry: act on it BEFORE hard expiry — an early rekey,
+			// never a teardown. Re-arm for the next soft-lifetime cycle.
+			w.askRekey("soft-expiry")
+			softTimer.Reset(softLifetime)
+		case <-hardTimer.C:
+			// Hard expiry: reconcile with GETSA before the kernel blackholes
+			// traffic. Re-arm for the next hard-lifetime cycle.
+			w.reconcileHardExpiry()
+			hardTimer.Reset(hardLifetime)
+		case ev, ok := <-w.spec.Events:
+			if !ok {
+				// Closed subscription: stop selecting on it so the loop
+				// never spins on a closed channel.
+				w.specMu.Lock()
+				w.spec.Events = nil
+				w.specMu.Unlock()
+				continue
+			}
+			if !w.ownsEvent(ev) {
+				continue
+			}
+			switch ev.Kind {
+			case xfrm.EventExpire:
+				if ev.Hard {
+					w.reconcileHardExpiry()
+				} else {
+					// Soft expiry hint: early rekey, never teardown.
+					w.askRekey("expire-hint-soft")
+				}
+			case xfrm.EventAcquire:
+				// Rate-limited: counted per window, one named summary line.
+				w.acquireSeen++
+			}
+		case <-acquireTick.C:
+			if w.acquireSeen > 0 {
+				if w.spec.Logf != nil {
+					w.spec.Logf("esp rekey: state=acquire-storm suppressed=%d\n", w.acquireSeen)
+				}
+				w.acquireSeen = 0
+			}
 		case <-tick.C:
+			// A pending rescue deadline that passed means the peer never
+			// committed a new epoch after the hard expiry: the session ends
+			// by the named sa-expired class.
+			if !w.rescueDeadline.IsZero() && !time.Now().Before(w.rescueDeadline) {
+				w.rescueDeadline = time.Time{}
+				w.saExpired(fmt.Errorf("esp rekey: SA hard-expired and no rekey epoch arrived within %s", w.expiryRescueTimeout()))
+			}
 			epoch, seed := w.spec.Conn.KeyState()
 			if epoch <= w.lastEpoch {
 				continue
@@ -257,6 +367,13 @@ func (w *espRekeyWatcher) run() {
 			}
 			if err != nil {
 				w.note("reprogram", err)
+			} else {
+				// A successful reprogram rescued the session: clear any
+				// pending rescue deadline and re-arm the expiry timers so
+				// they track the NEW pair's kernel lifetimes.
+				w.rescueDeadline = time.Time{}
+				softTimer.Reset(softLifetime)
+				hardTimer.Reset(hardLifetime)
 			}
 			w.lastEpoch = epoch
 		}
@@ -269,6 +386,115 @@ func (w *espRekeyWatcher) note(step string, err error) {
 	if w.spec.Logf != nil {
 		w.spec.Logf("esp rekey: state=rekey-failed step=%s err=%v\n", step, err)
 	}
+}
+
+// askRekey triggers the peer-side rekey on the given step. ErrRekeyInProgress
+// is benign: a rekey is already in flight and the sealed exchange will commit
+// the epoch anyway. Other errors are named as non-class lines (the watcher
+// never tears the session down itself).
+func (w *espRekeyWatcher) askRekey(step string) {
+	if w.spec.AskRekey == nil {
+		return
+	}
+	if err := w.spec.AskRekey(w.spec.Ctx); err != nil {
+		if errors.Is(err, tunnel.ErrRekeyInProgress) {
+			return // benign: already rekeying
+		}
+		if w.spec.Logf != nil {
+			w.spec.Logf("esp rekey: step=%s ask rekey: err=%v\n", step, err)
+		}
+	}
+}
+
+// reconcileHardExpiry reconciles a hard expiry — the local hard timer or an
+// EXPIRE(hard) multicast hint — with GETSA before the kernel blackholes
+// traffic (owner's ruling of 2026-12-13): the SA alive means the peer rekeys
+// now; the SA gone means the kernel hard-expired and deleted it, so an ask
+// goes out plus a bounded wait for the epoch advance — past the bound the
+// session ends by the named sa-expired class. A read fault is named and asks
+// anyway (fail-safe toward a rekey), without a rescue deadline.
+func (w *espRekeyWatcher) reconcileHardExpiry() {
+	outReqID := w.spec.Selector.Lo + 2*w.liveIdx
+	_, err := w.spec.Installer.StateGetOne(w.spec.Selector, outReqID, w.spec.OwnSPI)
+	switch {
+	case err == nil:
+		// SA alive: the peer rekeys now (a missed multicast, or an early hint).
+		w.askRekey("hard-expiry-reconcile")
+	case errors.Is(err, xfrm.ErrStateNotFound):
+		// SA gone: hard expiry deleted it. Ask + bounded wait for the epoch
+		// advance; past the bound the session ends sa-expired.
+		w.askRekey("hard-expiry-rescue")
+		w.rescueDeadline = time.Now().Add(w.expiryRescueTimeout())
+	default:
+		// Read fault: named non-class line, ask anyway, no rescue deadline.
+		if w.spec.Logf != nil {
+			w.spec.Logf("esp rekey: step=hard-expiry-reconcile state read: err=%v\n", err)
+		}
+		w.askRekey("hard-expiry-reconcile")
+	}
+}
+
+// ownsEvent reports whether a kernel event identifies one of this session's
+// SAs: the reqid falls inside the ownership range and the SPI matches the
+// current own or peer SPI. Events carry no if_id, so reqid+SPI is the best
+// identification available; foreign events are ignored.
+func (w *espRekeyWatcher) ownsEvent(ev xfrm.Event) bool {
+	if ev.ReqID < w.spec.Selector.Lo || ev.ReqID > w.spec.Selector.Hi {
+		return false
+	}
+	return ev.SPI == w.spec.OwnSPI || ev.SPI == w.spec.PeerSPI
+}
+
+// saExpired names the session end caused by ESP state expiry that
+// reprogramming could not rescue, and calls the SaExpired seam. The watcher
+// never tears the session down itself; the caller owns the session end.
+func (w *espRekeyWatcher) saExpired(err error) {
+	if w.spec.Logf != nil {
+		w.spec.Logf("esp rekey: state=sa-expired err=%v\n", err)
+	}
+	if w.spec.SaExpired != nil {
+		w.spec.SaExpired()
+	}
+}
+
+// expiryRescueTimeout returns the bound for waiting on an epoch advance after
+// a hard expiry found the SA gone: the override when a test set one, the
+// production constant otherwise.
+func (w *espRekeyWatcher) expiryRescueTimeout() time.Duration {
+	if w.spec.ExpiryRescueTimeout > 0 {
+		return w.spec.ExpiryRescueTimeout
+	}
+	return espExpiryRescueTimeout
+}
+
+// eventsNil reports whether the watcher has nilled its event source because
+// the multicast subscription closed: the select no longer reads from it, so
+// the loop never spins on a closed channel.
+func (w *espRekeyWatcher) eventsNil() bool {
+	w.specMu.Lock()
+	defer w.specMu.Unlock()
+	return w.spec.Events == nil
+}
+
+// recordDeletedStats reads one SA's cumulative kernel counters before a delete
+// and accumulates them into the session, so deleting an SA does not lose the
+// counts (owner's ruling of 2026-12-13). Not-found is silent (nothing to
+// record); a read fault is a named non-class line and never fails the rekey.
+func (w *espRekeyWatcher) recordDeletedStats(reqid int, spi uint32, step string) {
+	if w.spec.Session == nil {
+		return
+	}
+	stats, err := w.spec.Installer.StateGetOne(w.spec.Selector, reqid, spi)
+	if err != nil {
+		if errors.Is(err, xfrm.ErrStateNotFound) {
+			return // nothing to record
+		}
+		if w.spec.Logf != nil {
+			w.spec.Logf("esp rekey: step=%s stats read: err=%v\n", step, err)
+		}
+		return
+	}
+	w.spec.Session.RecordSAStats(stats)
 }
 
 // peerSyncTimeout returns the bound for waiting on the peer's announce/confirm:
@@ -414,8 +640,12 @@ func (w *espRekeyWatcher) reprogram(epoch uint32, seed []byte) error {
 
 	// Delete the old pair by exact identity (reqid + spi + if_id), not by
 	// selector: a selector-scoped delete would remove BOTH pairs during grace.
+	// Read each old SA's cumulative kernel counters BEFORE the delete, so the
+	// delete does not lose the counts (owner's ruling of 2026-12-13).
 	oldOutReqID := w.spec.Selector.Lo + 2*w.liveIdx
 	oldInReqID := w.spec.Selector.Lo + 2*w.liveIdx + 1
+	w.recordDeletedStats(oldOutReqID, w.spec.OwnSPI, "old OUT SA")
+	w.recordDeletedStats(oldInReqID, w.spec.PeerSPI, "old IN SA")
 	if err := w.spec.Installer.DeleteSAOne(w.spec.Selector, oldOutReqID, w.spec.OwnSPI); err != nil {
 		w.note("delete old OUT SA", err)
 	}

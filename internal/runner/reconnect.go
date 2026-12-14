@@ -101,6 +101,13 @@ const (
 // was understood but its reason is from beyond this build's names — which is the
 // whole difference between a turn-away that costs a reconnect and one that costs
 // nothing (contract §8). A close this side could not read stays "rejected".
+//
+// The final entry, sa-expired, is the kernel SA lifetime/expiry failure class:
+// a session that ended because its ESP state expired and reprogramming could
+// not rescue it (the local hard-expiry timer + GETSA reconcile found the SA
+// gone and no epoch arrived within the rescue bound). It is reconnectable like
+// the rest of this vocabulary — never a refusal — and is named here so the
+// reconnect engine charges and retries it instead of dropping it unnamed.
 var reconnectStates = []string{
 	"rekey-failed",
 	"liveness-timeout",
@@ -113,6 +120,7 @@ var reconnectStates = []string{
 	"unsupported-version",
 	"refused-suite",
 	"refused",
+	"sa-expired",
 }
 
 // refusalStates are the named-refusal states, and the set is what the
