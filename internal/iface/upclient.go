@@ -842,6 +842,16 @@ func (s *upSession) establish(authTimeout time.Duration) (c *tunnel.Conn, stopCa
 		s.out.Err = err
 		return nil, nil, false
 	}
+	// The ESP data plane pins the sealed hybrid suite at establishment (the
+	// owner's ruling of 2026-12-14): the ESP rekey track derives every
+	// chained epoch through the hybrid chain, so this hello declares hybrid
+	// regardless of [Auth].Suite. The daemon admits it and the negotiated
+	// session records 0x02; a daemon that does not admit hybrid refuses the
+	// session by name (fail closed). The userspace plane never reaches this
+	// line: its DataPlane value is not conf.DataPlaneESP.
+	if s.cc.Shared.DataPlane == conf.DataPlaneESP {
+		suiteID = 0x02 // the sealed hybrid suite byte (conf.SuiteHybrid)
+	}
 	c, stopCancel, _, ok = EstablishClientSession(EstablishSpec{
 		Ctx:                    s.ctx,
 		Dial:                   s.dial,
@@ -1474,9 +1484,18 @@ func (s *upSession) runEspDrain(sctx context.Context, c *tunnel.Conn) error {
 		defer close(drainDone)
 		buf := make([]byte, 2048)
 		for {
-			if _, rerr := c.Read(buf); rerr != nil {
+			n, rerr := c.Read(buf)
+			if rerr != nil {
 				drainErr = rerr
 				return
+			}
+			// The ESP rekey lane: the daemon's keying records ride the sealed
+			// stream as DATA frames; decode each frame and dispatch valid
+			// records to the plane's watcher (owner's ruling of 2026-12-13). A
+			// frame that is not a record is discarded defensively (the kernel
+			// carries data, so no lawful packet frame can arrive here).
+			if rec, derr := tunnel.DecodeESPKeyRecord(buf[:n]); derr == nil {
+				runner.DispatchESPKeyRecord(s.espPlane.Recs(), rec)
 			}
 		}
 	}()

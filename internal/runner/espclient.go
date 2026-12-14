@@ -33,6 +33,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/deagy/burrow/internal/xfrm"
+	"github.com/deagy/burrow/pkg/tunnel"
 )
 
 const (
@@ -157,6 +158,21 @@ type ESPClientPlane struct {
 	clientInner6 netip.Addr
 	serverInner  netip.Addr
 	serverInner6 netip.Addr
+
+	// recs carries the peer's future keying records to the rekey watcher. The
+	// client drains intercept records inline and dispatch them here.
+	recs chan tunnel.ESPKeyRecord
+	// watcher reprograms the kernel SA pair on each sealed-tunnel epoch commit;
+	// nil when the control stream does not carry the key-state snapshot (test
+	// fakes), in which case the plane runs without a rekey lane.
+	watcher *espRekeyWatcher
+}
+
+// Recs returns the record channel the peer's keying records are dispatched to.
+// Callers intercept records on the sealed stream and hand them here with
+// DispatchESPKeyRecord; nil when no rekey watcher started.
+func (h *ESPClientPlane) Recs() chan tunnel.ESPKeyRecord {
+	return h.recs
 }
 
 // ESPClientHandoff runs the client-side handoff: reconcile stale state in the
@@ -298,6 +314,48 @@ func ESPClientHandoff(ctx context.Context, spec ESPClientHandoffSpec) (*ESPClien
 		return nil, fmt.Errorf("burrow: ESP client handoff: inner routes: %w", err)
 	}
 
+	// The rekey watcher reprograms this client's kernel SA pair on each
+	// sealed-tunnel epoch commit (owner's ruling of 2026-12-13). It starts
+	// after the exchange and the inner routes, so the initial install is done
+	// before any watcher I/O can run. The watcher needs the key-state snapshot
+	// (KeyState) on the control stream; a stream without it — the test fakes —
+	// runs the plane without a rekey lane rather than failing the handoff.
+	recs := make(chan tunnel.ESPKeyRecord, espRekeyRecsCap)
+	var watcher *espRekeyWatcher
+	if ksConn, ok := spec.Conn.(espKeyStateConn); ok {
+		w, werr := startESPRekeyWatcher(espRekeySpec{
+			Ctx:                 spec.Ctx,
+			Conn:                ksConn,
+			Recs:                recs,
+			Installer:           installer,
+			Role:                ESPRoleClient,
+			OuterLocal:          outerLocal,
+			OuterRemote:         outerRemote,
+			ClientInnerV4:       spec.ClientInnerV4,
+			ClientInnerV6:       spec.ClientInnerV6,
+			ServerInnerV4:       spec.ServerInnerV4,
+			ServerInnerV6:       spec.ServerInnerV6,
+			Attach:              xfrm.AttachSpec{IFID: ifID},
+			Selector:            reconSel,
+			EncapSport:          espEncapPort,
+			EncapDstPort:        espEncapPort,
+			SoftLifetimeSeconds: espSoftLifetimeSeconds,
+			HardLifetimeSeconds: espHardLifetimeSeconds,
+			OwnSPI:              sess.OwnSPI,
+			PeerSPI:             sess.PeerSPI,
+			Logf:                spec.Logf,
+		})
+		if werr != nil {
+			if terr := sess.Teardown(); terr != nil && spec.Logf != nil {
+				spec.Logf("esp client cleanup: teardown: %v\n", terr)
+			}
+			_ = unix.Close(fd)
+			closeClientPartial(routeH, installer, ifaceName)
+			return nil, fmt.Errorf("burrow: ESP client handoff: rekey watcher: %w", werr)
+		}
+		watcher = w
+	}
+
 	return &ESPClientPlane{
 		Session:      sess,
 		ifaceName:    ifaceName,
@@ -309,6 +367,8 @@ func ESPClientHandoff(ctx context.Context, spec ESPClientHandoffSpec) (*ESPClien
 		clientInner6: spec.ClientInnerV6,
 		serverInner:  spec.ServerInnerV4,
 		serverInner6: spec.ServerInnerV6,
+		recs:         recs,
+		watcher:      watcher,
 	}, nil
 }
 
@@ -320,6 +380,11 @@ func ESPClientHandoff(ctx context.Context, spec ESPClientHandoffSpec) (*ESPClien
 // SA outside the band survives untouched.
 func (h *ESPClientPlane) Cleanup() error {
 	var errs []error
+	// Stop the rekey watcher FIRST so no install can race the teardown
+	// deletion (the same ordering law the daemon handoff follows).
+	if h.watcher != nil {
+		h.watcher.stop()
+	}
 	deleteClientInnerRoutes(h.routeH, h.ifaceIdx, h.clientInner, h.clientInner6, h.serverInner, h.serverInner6)
 	if err := h.Session.Teardown(); err != nil {
 		errs = append(errs, fmt.Errorf("esp client handoff: teardown: %w", err))

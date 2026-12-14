@@ -401,3 +401,146 @@ func TestProbeRoundTripZeroResidue(t *testing.T) {
 		t.Errorf("SAD holds %d SAs after the probe, want 0 (zero scratch residue)", len(after))
 	}
 }
+
+// TestUpdateOutPolicySwitchesReqidInPlace witnesses the rekey lane's outbound
+// switch at the kernel seam: an installed OUT policy whose template points at
+// the old outbound reqid is switched in place to a new reqid via
+// XFRM_MSG_UPDPOLICY. The update REPLACES the policy — exactly one OUT policy
+// remains, carrying the new template reqid — rather than adding a second one,
+// and the IN policy is untouched (its template keeps the old inbound reqid).
+// This is the no-cleartext-egress guarantee: there is never a moment without a
+// matching OUT policy (owner's ruling of 2026-12-13: no cleartext egress).
+func TestUpdateOutPolicySwitchesReqidInPlace(t *testing.T) {
+	h := xfrmRootHandle(t)
+	defer h.Close()
+	inst := &Installer{handle: h}
+
+	src := mustIPNet(t, "10.200.1.1/32")
+	dst := mustIPNet(t, "10.200.1.2/32")
+	outerLocal := netip.MustParseAddr("10.98.0.1")
+	outerRemote := netip.MustParseAddr("10.98.0.2")
+
+	spec := PolicySpec{
+		Src:         src,
+		Dst:         dst,
+		ReqID:       100,
+		InReqID:     101,
+		OuterLocal:  outerLocal,
+		OuterRemote: outerRemote,
+		Attach:      AttachSpec{}, // IFID 0: a pure policy test, no interface binding.
+	}
+	if err := inst.InstallPolicy(spec); err != nil {
+		t.Fatalf("install policy pair: %v", err)
+	}
+
+	// Switch the OUT template to a new reqid in place; the inbound side stays.
+	spec.ReqID = 200
+	if err := inst.UpdateOutPolicy(spec); err != nil {
+		t.Fatalf("UpdateOutPolicy: %v", err)
+	}
+
+	pols, err := h.XfrmPolicyList(nl.FAMILY_ALL)
+	if err != nil {
+		t.Fatalf("XfrmPolicyList: %v", err)
+	}
+	var outCount, inCount int
+	var outReqid, inReqid int
+	for i := range pols {
+		p := &pols[i]
+		// Count only the policies this test installed (match the selector pair).
+		if p.Src == nil || p.Dst == nil || p.Src.String() != src.String() || p.Dst.String() != dst.String() {
+			continue
+		}
+		switch p.Dir {
+		case netlink.XFRM_DIR_OUT:
+			outCount++
+			if len(p.Tmpls) > 0 {
+				outReqid = p.Tmpls[0].Reqid
+			}
+		case netlink.XFRM_DIR_IN:
+			inCount++
+			if len(p.Tmpls) > 0 {
+				inReqid = p.Tmpls[0].Reqid
+			}
+		}
+	}
+	if outCount != 1 {
+		t.Errorf("OUT policies matching the selector = %d, want 1 (the update must replace, not duplicate)", outCount)
+	}
+	if outReqid != 200 {
+		t.Errorf("OUT template reqid = %d, want 200 (switched in place to the new outbound SA)", outReqid)
+	}
+	if inCount != 1 {
+		t.Errorf("IN policies matching the selector = %d, want 1 (the inbound policy is untouched)", inCount)
+	}
+	if inReqid != 101 {
+		t.Errorf("IN template reqid = %d, want 101 (unchanged during the grace window)", inReqid)
+	}
+}
+
+// TestDeleteSAOneTargetsExactlyOneSA witnesses the rekey lane's targeted delete:
+// with the old and new pair both live inside the selector range, DeleteSAOne
+// removes exactly the old SA (by reqid + spi + if_id) and leaves the new one
+// alive — a selector-scoped DeleteSA would have removed both during the grace
+// window. A second DeleteSAOne for the same identity is a no-op (not-found is
+// not an error), so the grace-end deletion stays idempotent.
+func TestDeleteSAOneTargetsExactlyOneSA(t *testing.T) {
+	h := xfrmRootHandle(t)
+	defer h.Close()
+	inst := &Installer{handle: h}
+
+	outerLocal := netip.MustParseAddr("10.98.0.1")
+	outerRemote := netip.MustParseAddr("10.98.0.2")
+
+	oldMat := SAMaterial{
+		SPI:                 0xAAAA,
+		Direction:           DirectionC2S,
+		KeyMaterial:         scratchKey(),
+		ReqID:               50,
+		Src:                 outerLocal,
+		Dst:                 outerRemote,
+		ReplayWindow:        DefaultReplayWindow,
+		SoftLifetimeSeconds: 3600,
+		HardLifetimeSeconds: 7200,
+		Ifid:                7,
+	}
+	newMat := SAMaterial{
+		SPI:                 0xBBBB,
+		Direction:           DirectionC2S,
+		KeyMaterial:         scratchKey(),
+		ReqID:               52,
+		Src:                 outerLocal,
+		Dst:                 outerRemote,
+		ReplayWindow:        DefaultReplayWindow,
+		SoftLifetimeSeconds: 3600,
+		HardLifetimeSeconds: 7200,
+		Ifid:                7,
+	}
+	if err := inst.InstallSA(oldMat); err != nil {
+		t.Fatalf("install old SA: %v", err)
+	}
+	if err := inst.InstallSA(newMat); err != nil {
+		t.Fatalf("install new SA: %v", err)
+	}
+
+	sel := Selector{Lo: 50, Hi: 53, IfID: 7}
+	if err := inst.DeleteSAOne(sel, 50, 0xAAAA); err != nil {
+		t.Fatalf("DeleteSAOne old: %v", err)
+	}
+
+	owned, err := inst.ListSAs(sel)
+	if err != nil {
+		t.Fatalf("ListSAs: %v", err)
+	}
+	if len(owned) != 1 {
+		t.Fatalf("owned SAs = %d, want 1 (only the new SA remains)", len(owned))
+	}
+	if owned[0].Spi != int(0xBBBB) || owned[0].Reqid != 52 {
+		t.Errorf("remaining SA = spi %#08x reqid %d, want spi 0xBBBB reqid 52 (the new pair survived)", owned[0].Spi, owned[0].Reqid)
+	}
+
+	// Idempotent: deleting the already-gone old identity is not an error.
+	if err := inst.DeleteSAOne(sel, 50, 0xAAAA); err != nil {
+		t.Errorf("DeleteSAOne on a missing SA = %v, want nil (not-found is not an error)", err)
+	}
+}

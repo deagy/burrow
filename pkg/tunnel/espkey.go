@@ -15,19 +15,23 @@ import (
 //
 // Semantics (the owner's ruling of 2026-12-13): each side generates its own
 // outbound SPI and sends an announce carrying it; the peer answers a confirm
-// carrying its own outbound SPI. The ownership selectors (reqid, mark,
-// interface id) are LOCAL to each end and deliberately never travel: the
-// kernel's XFRM state carries them, not the wire. The record rides inside the
-// session's already-encrypted frames, so key material never appears on it — the
-// SA keys are derived locally from the session seed and installed into the
-// kernel, and the wire carries only the IDs that bind them. Random SPI
-// generation stays with the caller: this codec holds no randomness and erases
-// nothing.
+// carrying its own outbound SPI. Once both ends have installed the new pair
+// and flipped their outbound policy, each side sends a switched record
+// carrying the SPI it switched to: one end's own switch plus the peer's
+// switched record is the both-ends-switched signal that lets that end delete
+// the old SA pair. The ownership selectors (reqid, mark, interface id) are
+// LOCAL to each end and deliberately never travel: the kernel's XFRM state
+// carries them, not the wire. The record rides inside the session's
+// already-encrypted frames, so key material never appears on it — the SA keys
+// are derived locally from the session seed and installed into the kernel,
+// and the wire carries only the IDs that bind them. Random SPI generation
+// stays with the caller: this codec holds no randomness and erases nothing.
 //
 // Layout (8 bytes):
 //
 //	 0 version   1 byte   0x01; anything else ends the session (hard-reject)
-//	 1 kind      1 byte   0x01 announce, 0x02 confirm; anything else hard-rejected
+//	 1 kind      1 byte   0x01 announce, 0x02 confirm, 0x03 switched;
+//	                     anything else hard-rejected
 //	 2 reserved  2 bytes  MUST-BE-ZERO; nonzero hard-rejected
 //	 4 spi       4 bytes  BE uint32, the sender's outbound SA SPI
 //
@@ -52,6 +56,12 @@ const (
 	// ESPKeyKindConfirm is the peer's answer to an announce, carrying the
 	// answering side's own outbound SPI.
 	ESPKeyKindConfirm byte = 0x02
+	// ESPKeyKindSwitched carries the sender's new outbound SPI after that
+	// end has flipped its outbound policy to it: sent once both ends have
+	// installed the new pair. One end's own switch plus the peer's switched
+	// record is the both-ends-switched signal that lets that end delete the
+	// old SA pair; until then the old pair stays live.
+	ESPKeyKindSwitched byte = 0x03
 )
 
 // ESP key record errors. Each names what was wrong; the tests match them with
@@ -85,9 +95,9 @@ func EncodeESPKeyRecord(rec ESPKeyRecord) ([]byte, error) {
 	if rec.Version != ESPKeyVersion {
 		return nil, fmt.Errorf("%w: got %d, want %d", ErrESPKeyVersion, rec.Version, ESPKeyVersion)
 	}
-	if rec.Kind != ESPKeyKindAnnounce && rec.Kind != ESPKeyKindConfirm {
-		return nil, fmt.Errorf("%w: got %d, want announce (%d) or confirm (%d)",
-			ErrESPKeyKind, rec.Kind, ESPKeyKindAnnounce, ESPKeyKindConfirm)
+	if rec.Kind != ESPKeyKindAnnounce && rec.Kind != ESPKeyKindConfirm && rec.Kind != ESPKeyKindSwitched {
+		return nil, fmt.Errorf("%w: got %d, want announce (%d), confirm (%d) or switched (%d)",
+			ErrESPKeyKind, rec.Kind, ESPKeyKindAnnounce, ESPKeyKindConfirm, ESPKeyKindSwitched)
 	}
 	var buf [ESPKeyLen]byte
 	buf[0] = rec.Version
@@ -109,9 +119,9 @@ func DecodeESPKeyRecord(b []byte) (ESPKeyRecord, error) {
 	if rec.Version != ESPKeyVersion {
 		return ESPKeyRecord{}, fmt.Errorf("%w: got %d, want %d", ErrESPKeyVersion, rec.Version, ESPKeyVersion)
 	}
-	if rec.Kind != ESPKeyKindAnnounce && rec.Kind != ESPKeyKindConfirm {
-		return ESPKeyRecord{}, fmt.Errorf("%w: got %d, want announce (%d) or confirm (%d)",
-			ErrESPKeyKind, rec.Kind, ESPKeyKindAnnounce, ESPKeyKindConfirm)
+	if rec.Kind != ESPKeyKindAnnounce && rec.Kind != ESPKeyKindConfirm && rec.Kind != ESPKeyKindSwitched {
+		return ESPKeyRecord{}, fmt.Errorf("%w: got %d, want announce (%d), confirm (%d) or switched (%d)",
+			ErrESPKeyKind, rec.Kind, ESPKeyKindAnnounce, ESPKeyKindConfirm, ESPKeyKindSwitched)
 	}
 	if b[2] != 0 || b[3] != 0 {
 		return ESPKeyRecord{}, fmt.Errorf("%w: got %02x%02x", ErrESPKeyReserved, b[2], b[3])

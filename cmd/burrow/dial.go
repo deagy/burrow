@@ -260,6 +260,16 @@ func dialAuthSession(loop *runner.ReconnectLoop, relay *runner.StdioRelay, packe
 	// established session before zeroization (owner's ruling of 2026-12-13);
 	// only the packet plane consumes it.
 	var espSeed []byte
+	// The ESP data plane pins the sealed hybrid suite at establishment (the
+	// owner's ruling of 2026-12-14): the ESP rekey track derives every
+	// chained epoch through the hybrid chain, so this hello declares hybrid
+	// regardless of the operator's suite selection. The daemon admits it and
+	// the negotiated session records 0x02; a daemon that does not admit
+	// hybrid refuses the session by name (fail closed). The userspace plane
+	// never reaches this line: its dataPlane value is not conf.DataPlaneESP.
+	if dataPlane == conf.DataPlaneESP {
+		suite = 0x02 // the sealed hybrid suite byte (conf.SuiteHybrid)
+	}
 	c, stopCancel, sessClientID, ok := iface.EstablishClientSession(iface.EstablishSpec{
 		Ctx: ctx,
 		Dial: func(dctx context.Context) (net.Conn, error) {
@@ -430,7 +440,7 @@ func dialAuthSession(loop *runner.ReconnectLoop, relay *runner.StdioRelay, packe
 			// ESP mode: the kernel data plane carries packets through the
 			// client's xfrm objects; the userspace pumps go inert and the
 			// sealed control stream is drained for control dispatch only.
-			out.Err = runPacketClientESP(sctx, c, tf, stderr, sessClientID, lc)
+			out.Err = runPacketClientESP(sctx, c, tf, stderr, sessClientID, lc, espPlane)
 		} else {
 			out.Err = runPacketClient(sctx, c, stream, mtu, tf, stderr, sessClientID, lc)
 		}
@@ -662,8 +672,11 @@ func runPacketClient(ctx context.Context, c *tunnel.Conn, stream io.ReadWriter, 
 // sealed control stream is still drained — tunnel.Conn dispatches control
 // frames only inside Read, so the lifecycle's pings get their pongs and rekey
 // replies dispatch, and liveness rides LastActivity — and the drain's end is
-// the session's end. Everything else mirrors runPacketClient's tail exactly.
-func runPacketClientESP(ctx context.Context, c *tunnel.Conn, tf *conf.Tun, stderr io.Writer, clientID string, lc *runner.ClientLifecycle) error {
+// the session's end. The peer's future keying records ride the same sealed
+// stream: each DATA frame is decoded as one ESP key record and dispatched to
+// the plane's rekey watcher (owner's ruling of 2026-12-13); anything else is
+// discarded defensively. Everything else mirrors runPacketClient's tail exactly.
+func runPacketClientESP(ctx context.Context, c *tunnel.Conn, tf *conf.Tun, stderr io.Writer, clientID string, lc *runner.ClientLifecycle, espPlane *runner.ESPClientPlane) error {
 	dev, err := runner.OpenTunDevice(tf.Name)
 	if err != nil {
 		return err
@@ -682,9 +695,18 @@ func runPacketClientESP(ctx context.Context, c *tunnel.Conn, tf *conf.Tun, stder
 		defer close(drainDone)
 		buf := make([]byte, 2048)
 		for {
-			if _, rerr := c.Read(buf); rerr != nil {
+			n, rerr := c.Read(buf)
+			if rerr != nil {
 				drainErr = rerr
 				return
+			}
+			// The ESP rekey lane: the daemon's keying records ride the sealed
+			// stream as DATA frames; decode each frame and dispatch valid
+			// records to the plane's watcher. A frame that is not a record is
+			// discarded defensively (the kernel carries data, so no lawful
+			// packet frame can arrive here).
+			if rec, derr := tunnel.DecodeESPKeyRecord(buf[:n]); derr == nil {
+				runner.DispatchESPKeyRecord(espPlane.Recs(), rec)
 			}
 		}
 	}()

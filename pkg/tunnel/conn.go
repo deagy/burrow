@@ -325,12 +325,16 @@ type Conn struct {
 
 	// rekeyChainSeed holds the seed of the session's current chained epoch:
 	// the value the NEXT rekey mixes into its derivation as the final IKM
-	// contribution. It is nil until the session's first chained adoption —
-	// the epoch-0 chain root is the session seed itself, owned in c.seed and
-	// retired by that first adoption, which fills this slot in the same hand
-	// — and it is erased in place when the following epoch adopts its seed, so
-	// at most one superseded epoch secret is ever alive. Guarded by rekeyMu,
-	// like the state machine whose adoption events replace it.
+	// contribution. On a hybrid session pinned while the session seed is
+	// alive, SetRekeySuite publishes the epoch-0 chain root here at pin time
+	// (publishEpochZeroChainRoot), so the root survives the SetSeed(nil)
+	// that production runs right after Handshake; on a 0x01 session, or a
+	// hybrid pin taken with no seed held, the slot stays nil until the
+	// session's first chained adoption fills it — and the first adoption
+	// replaces whatever the slot held (the published root, or nothing) and
+	// erases the replaced value in the same hand, so at most one superseded
+	// epoch secret is ever alive. Guarded by rekeyMu, like the state machine
+	// whose adoption events replace it.
 	rekeyChainSeed []byte
 
 	// handshakeDone and userTraffic gate SetRekeyBinder and Rekey.
@@ -572,6 +576,14 @@ func (c *Conn) handshakeV4Value() bool {
 // before Handshake, like SetHandshakeV4 — because both planes must agree on
 // the rekey message widths before the first rekey frame is read, and any
 // suite other than these two is refused rather than defaulted.
+//
+// Pinning 0x02 while the session seed is alive also publishes the epoch-0
+// chain root into the chain slot (publishEpochZeroChainRoot): production
+// erases the owned seed right after Handshake, and the first chained
+// derivation must still chain from the epoch-0 root, so the slot — not the
+// soon-to-be-erased seed field — has to hold it from pin time on. A 0x01
+// pin never chains and publishes nothing; a pin taken while the seed is
+// already gone publishes nothing either, leaving the pre-fix behavior.
 func (c *Conn) SetRekeySuite(suite byte) error {
 	switch suite {
 	case rekeySuiteIDMLKEM, rekeySuiteIDHybrid:
@@ -581,7 +593,43 @@ func (c *Conn) SetRekeySuite(suite byte) error {
 	c.configMu.Lock()
 	c.rekeySuiteFlags = suite
 	c.configMu.Unlock()
+	if suite == rekeySuiteIDHybrid {
+		c.publishEpochZeroChainRoot()
+	}
 	return nil
+}
+
+// publishEpochZeroChainRoot copies the epoch-0 chain root — the session seed
+// currently owned in c.seed — into the chain slot when a hybrid suite is
+// pinned while the seed is still alive. This is the pre-existing-bug fix for
+// the 2026-12-11 epoch-0 chain-root design: production installs the session
+// seed at construction, pins the suite here, and erases the seed with
+// SetSeed(nil) right after Handshake, so the first chained derivation's
+// seed_N contribution had to survive in the slot that outlives the seed
+// field. The published value is a fresh copy the slot owns, so SetSeed(nil)
+// and retireOwnedSeed erase the seed field without touching it, and the
+// first adoption replaces the published root and erases it in the same hand
+// exactly as an adopted epoch's seed is replaced. The read and the write take
+// their locks sequentially, never nested: SetRekeySuite is configuration —
+// it runs before Handshake, where no derivation can be in flight — and
+// nesting configMu under rekeyMu would invert the lock order every other
+// path holds. The slot is published only while it is empty, so a session
+// that already adopted a chained epoch keeps its adopted seed.
+func (c *Conn) publishEpochZeroChainRoot() {
+	root := c.seedValue()
+	if len(root) == 0 {
+		return
+	}
+	c.rekeyMu.Lock()
+	if len(c.rekeyChainSeed) == 0 {
+		c.rekeyChainSeed = root
+	} else {
+		// The slot already holds an adopted epoch's seed: the unused root
+		// copy is erased here rather than dropped, so no unused secret keeps
+		// its bytes.
+		zeroize(root)
+	}
+	c.rekeyMu.Unlock()
 }
 
 // rekeySuite reports the suite this session's rekeys run under. The zero

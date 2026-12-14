@@ -578,7 +578,7 @@ func (r *DaemonRunner) StopESP() {
 // ESPInstallFailures; every other refusal counts as ESPRefusals. An ESP-mode
 // daemon never silently runs a userspace plane for a client that does not
 // complete the exchange — it refuses by name.
-func (r *DaemonRunner) espHandoff(nc net.Conn, c *tunnel.Conn, sctx context.Context, id, clientID string, ring *auth.KeyRing, espSeed []byte) (func(), error) {
+func (r *DaemonRunner) espHandoff(nc net.Conn, c *tunnel.Conn, sctx context.Context, id, clientID string, ring *auth.KeyRing, espSeed []byte, recs <-chan tunnel.ESPKeyRecord) (func(), error) {
 	inst := r.esp
 	if inst == nil {
 		return nil, errors.New("burrow: ESP data plane runtime not started")
@@ -646,7 +646,7 @@ func (r *DaemonRunner) espHandoff(nc net.Conn, c *tunnel.Conn, sctx context.Cont
 	spec := ESPSessionSpec{
 		Role:                ESPRoleServer,
 		EpochSeed:           espSeed,
-		Epoch:               0, // epoch stays 0 until the rekey track lands
+		Epoch:               0, // the initial install rides epoch 0; the rekey watcher reprograms on each later commit
 		OuterLocal:          outerLocal,
 		OuterRemote:         outerRemote,
 		ClientInnerV4:       clientInnerV4,
@@ -686,7 +686,43 @@ func (r *DaemonRunner) espHandoff(nc net.Conn, c *tunnel.Conn, sctx context.Cont
 	}
 	inst.registerPeer(block, outerRemote)
 
+	// The rekey watcher reprograms this session's kernel SA pair on each
+	// sealed-tunnel epoch commit (owner's ruling of 2026-12-13). It starts
+	// after the exchange and the inner routes, so the initial install is done
+	// and the peer is registered before any watcher I/O can run.
+	watcher, werr := startESPRekeyWatcher(espRekeySpec{
+		Ctx:                 sctx,
+		Conn:                c,
+		Recs:                recs,
+		Installer:           inst.installer,
+		Role:                ESPRoleServer,
+		OuterLocal:          outerLocal,
+		OuterRemote:         outerRemote,
+		ClientInnerV4:       clientInnerV4,
+		ClientInnerV6:       clientInnerV6,
+		ServerInnerV4:       serverInnerV4,
+		ServerInnerV6:       serverInnerV6,
+		Attach:              xfrm.AttachSpec{IFID: inst.ifID},
+		Selector:            spec.Selector,
+		EncapSport:          espEncapPort,
+		EncapDstPort:        espEncapPort,
+		SoftLifetimeSeconds: espSoftLifetimeSeconds,
+		HardLifetimeSeconds: espHardLifetimeSeconds,
+		OwnSPI:              sess.OwnSPI,
+		PeerSPI:             sess.PeerSPI,
+		Logf:                func(format string, args ...any) { r.Logf(format, args...) },
+	})
+	if werr != nil {
+		_ = sess.Teardown()
+		inst.deleteInnerRoutes(clientInnerV4, clientInnerV6, serverInnerV4, serverInnerV6)
+		release()
+		r.ESPRefusals.Add(1)
+		return nil, fmt.Errorf("burrow: ESP data plane: rekey watcher: %w", werr)
+	}
+
 	cleanup := func() {
+		// Stop the watcher FIRST so no install can race the teardown deletion.
+		watcher.stop()
 		inst.removePeer(block)
 		inst.deleteInnerRoutes(clientInnerV4, clientInnerV6, serverInnerV4, serverInnerV6)
 		if err := sess.Teardown(); err != nil {

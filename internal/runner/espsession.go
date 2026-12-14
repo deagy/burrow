@@ -44,15 +44,21 @@ const (
 	ESPRoleServer ESPRole = 2
 )
 
-// ESPInstaller is the install seam the keying exchange consumes: the four
-// methods RunESPSession needs from the kernel XFRM plane. *xfrm.Installer
-// satisfies it directly — same method names and signatures — so no adapter is
-// needed; unit tests inject a fake that records what was installed.
+// ESPInstaller is the install seam the keying exchange consumes: the methods
+// RunESPSession and the rekey reprogramming watcher need from the kernel XFRM
+// plane. *xfrm.Installer satisfies it directly — same method names and
+// signatures — so no adapter is needed; unit tests inject a fake that records
+// what was installed. UpdateOutPolicy and DeleteSAOne serve the lossless rekey
+// lane: the OUT policy template reqid switches in place, and a single SA is
+// deleted by exact identity during the grace window (owner's ruling of
+// 2026-12-13).
 type ESPInstaller interface {
 	InstallSA(mat xfrm.SAMaterial) error
 	InstallPolicy(spec xfrm.PolicySpec) error
 	DeleteSA(sel xfrm.Selector) error
 	DeletePolicy(sel xfrm.Selector) error
+	UpdateOutPolicy(spec xfrm.PolicySpec) error
+	DeleteSAOne(sel xfrm.Selector, reqid int, spi uint32) error
 }
 
 // ESPSessionError names the step of the exchange that failed, mirroring
@@ -520,6 +526,8 @@ func espKeyName(kind byte) string {
 		return "announce"
 	case tunnel.ESPKeyKindConfirm:
 		return "confirm"
+	case tunnel.ESPKeyKindSwitched:
+		return "switched"
 	default:
 		return fmt.Sprintf("unknown (%d)", kind)
 	}

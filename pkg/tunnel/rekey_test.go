@@ -2482,22 +2482,25 @@ func TestRekeyHybridSuiteRoundTripChained(t *testing.T) {
 		t.Skip("x25519 is not available in fips140-only mode")
 	}
 	c1, c2 := newPair(t, "aesgcm")
-	if err := c1.SetRekeySuite(rekeySuiteIDHybrid); err != nil {
-		t.Fatalf("client SetRekeySuite: %v", err)
-	}
-	if err := c2.SetRekeySuite(rekeySuiteIDHybrid); err != nil {
-		t.Fatalf("server SetRekeySuite: %v", err)
-	}
 	// The wire-plane session seed is the derivation's fixed width — 32 bytes
 	// — and it is also the chain root of a session's first chained epoch.
 	// The generic pair helper's convenience seed is shorter than any real
-	// session seed, so replace it with a realistic one before the handshake.
+	// session seed, so replace it with a realistic one BEFORE the suite is
+	// pinned: production installs the seed at construction and pins the suite
+	// while the seed is alive, and SetRekeySuite publishes the epoch-0 root
+	// into the chain slot from whatever seed it finds.
 	seed := make([]byte, rekeySeedSize)
 	if _, err := rand.Read(seed); err != nil {
 		t.Fatal(err)
 	}
 	c1.SetSeed(seed)
 	c2.SetSeed(seed)
+	if err := c1.SetRekeySuite(rekeySuiteIDHybrid); err != nil {
+		t.Fatalf("client SetRekeySuite: %v", err)
+	}
+	if err := c2.SetRekeySuite(rekeySuiteIDHybrid); err != nil {
+		t.Fatalf("server SetRekeySuite: %v", err)
+	}
 	handshake(t, c1, c2)
 	echo := echoServe(t, c2)
 	clientOut := make(chan pumpResult, 1)
@@ -2649,12 +2652,14 @@ func TestRekeyHybridIKMErasureWitness(t *testing.T) {
 }
 
 // TestRekeyFirstAdoptionRetiresEpochZeroSeed pins the epoch-0 seed's lifetime
-// on both suites. On a hybrid session the first chained adoption takes the
-// chain over, and the owned session seed it chained from is retired in the
-// same hand — the held backing arrays must read all zero on both planes after
-// the adoption, while the chain slot holds the adopted epoch seed. The 0x01
-// control pins the other half: a 0x01 session never chains, so its seed stays
-// exactly as alive after a rekey as before it.
+// on both suites. On a hybrid session the session seed is erased right after
+// the handshake exactly as production does (SetSeed(nil)), and the epoch-0
+// chain root it published into the chain slot at pin time is replaced — and
+// erased in place — by the first chained adoption; the held backing arrays
+// must read all zero on both planes after the adoption, while the chain slot
+// holds the adopted epoch seed. The 0x01 control pins the other half: a 0x01
+// session never chains and publishes nothing, so its seed stays exactly as
+// alive after a rekey as before it.
 func TestRekeyFirstAdoptionRetiresEpochZeroSeed(t *testing.T) {
 	randBytes := func(n int) []byte {
 		b := make([]byte, n)
@@ -2677,21 +2682,27 @@ func TestRekeyFirstAdoptionRetiresEpochZeroSeed(t *testing.T) {
 			t.Skip("x25519 is not available in fips140-only mode")
 		}
 		c1, c2 := newPair(t, "aesgcm")
+		seed := randBytes(rekeySeedSize)
+		c1.SetSeed(seed)
+		c2.SetSeed(seed)
 		if err := c1.SetRekeySuite(rekeySuiteIDHybrid); err != nil {
 			t.Fatalf("client SetRekeySuite: %v", err)
 		}
 		if err := c2.SetRekeySuite(rekeySuiteIDHybrid); err != nil {
 			t.Fatalf("server SetRekeySuite: %v", err)
 		}
-		seed := randBytes(rekeySeedSize)
-		c1.SetSeed(seed)
-		c2.SetSeed(seed)
 		epoch0Client, epoch0Server := holdSeed(c1), holdSeed(c2)
 		if len(epoch0Client) != rekeySeedSize || allZero(epoch0Client) ||
 			len(epoch0Server) != rekeySeedSize || allZero(epoch0Server) {
 			t.Fatal("the staged epoch-0 seed is missing before the handshake")
 		}
 		handshake(t, c1, c2)
+		// Production erases the owned session seed right after the handshake
+		// (SetSeed(nil) on both planes); that erase is what empties the held
+		// epoch-0 arrays. The chain slot keeps the published root until the
+		// first adoption replaces and erases it in place.
+		c1.SetSeed(nil)
+		c2.SetSeed(nil)
 		echo := echoServe(t, c2)
 		clientOut := make(chan pumpResult, 1)
 		pumpReads(c1, clientOut)
@@ -2700,14 +2711,11 @@ func TestRekeyFirstAdoptionRetiresEpochZeroSeed(t *testing.T) {
 		if _, err := c1.Write(payload); err != nil {
 			t.Fatalf("write: %v", err)
 		}
-		// The first chained adoption happens here. The initiator retires its
-		// epoch-0 seed inline (this goroutine), so its array can be asserted
-		// now; the responder retires its own copy inside its read goroutine
-		// when it processes the confirmation, with no happens-before edge to
-		// this goroutine until the echo round trip completes. Asserting the
-		// responder's array before that drain both races and can spuriously
-		// observe the pre-zero bytes under load, so the responder-side
-		// assertion waits for <-echo below.
+		// The first chained adoption happens here. Both planes' owned epoch-0
+		// seeds were already erased by the production-shaped SetSeed(nil)
+		// above, in this goroutine, so both arrays are safe to assert now;
+		// the responder-side assertion still waits for <-echo below because
+		// the responder's chain-slot replacement happens in its read goroutine.
 		if err := c1.Rekey(context.Background()); err != nil {
 			t.Fatalf("hybrid Rekey: %v", err)
 		}
@@ -2822,6 +2830,155 @@ func TestRekeyFirstAdoptionRetiresEpochZeroSeed(t *testing.T) {
 	})
 }
 
+// TestRekeyFirstDerivationSurvivesSeedErase is the regression witness for the
+// pre-existing bug fixed under the owner's ruling of 2026-12-14: the epoch-0
+// chain root is the session seed itself, owned in c.seed and erased by
+// SetSeed(nil) right after the handshake exactly as production does — so the
+// first chained derivation had no chain input left to consume and the hybrid
+// derivation refused. The fix publishes the epoch-0 root into the chain slot
+// at SetRekeySuite negotiation, while the seed is still alive (pkg/tunnel
+// publishEpochZeroChainRoot). This test runs the production shape on both
+// planes: seed staged, suite pinned, handshake, owned seed erased — then the
+// first rekey must COMPLETE (epoch advances on both ends, new keys adopted)
+// and its derivation input bytes must be exactly the session seed the AH3
+// goldens pin. If the publish is reverted, Rekey fails at the derivation and
+// this test goes red.
+func TestRekeyFirstDerivationSurvivesSeedErase(t *testing.T) {
+	if fips140.Enforced() {
+		t.Skip("x25519 is not available in fips140-only mode")
+	}
+	c1, c2 := newPair(t, "aesgcm")
+	// Production order: the seed is installed at construction, the suite is
+	// pinned while the seed is alive, the handshake runs, and the owned seed
+	// is erased right after — SetSeed(nil) on both planes, exactly the shape
+	// newSessionConn/openPacketSession (daemon) and EstablishClientSession
+	// (client) produce.
+	seed := make([]byte, rekeySeedSize)
+	if _, err := rand.Read(seed); err != nil {
+		t.Fatal(err)
+	}
+	c1.SetSeed(seed)
+	c2.SetSeed(seed)
+	if err := c1.SetRekeySuite(rekeySuiteIDHybrid); err != nil {
+		t.Fatalf("client SetRekeySuite: %v", err)
+	}
+	if err := c2.SetRekeySuite(rekeySuiteIDHybrid); err != nil {
+		t.Fatalf("server SetRekeySuite: %v", err)
+	}
+	handshake(t, c1, c2)
+	c1.SetSeed(nil)
+	c2.SetSeed(nil)
+
+	// The owned seed is gone, but the published epoch-0 root survives in the
+	// chain slot — that is the whole point of the fix.
+	ep0, root := c1.KeyState()
+	if ep0 != 0 {
+		t.Fatalf("pre-rekey KeyState epoch = %d, want 0", ep0)
+	}
+	if len(root) != rekeySeedSize || !bytes.Equal(root, seed) {
+		t.Fatalf("the published epoch-0 root is not the session seed (%d bytes)", len(root))
+	}
+
+	echo := echoServe(t, c2)
+	clientOut := make(chan pumpResult, 1)
+	pumpReads(c1, clientOut)
+
+	payload := make([]byte, 1250)
+	if _, err := rand.Read(payload); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c1.Write(payload); err != nil {
+		t.Fatalf("write after seed erase: %v", err)
+	}
+
+	// Capture the hybrid IKMs of the FIRST derivation on both sides: the last
+	// rekeySeedSize bytes are the chain contribution, and they must be exactly
+	// the session seed — the input bytes the AH3 goldens pin.
+	ikms := make(chan []byte, 4)
+	deriveIKMTrap = func(b []byte) { ikms <- append([]byte(nil), b...) }
+	t.Cleanup(func() { deriveIKMTrap = nil })
+
+	if err := c1.Rekey(context.Background()); err != nil {
+		t.Fatalf("first hybrid rekey after the seed erase: %v — the epoch-0 chain root did not survive SetSeed(nil)", err)
+	}
+	waitFor(t, rawPeerWait, "client epoch 1", func() bool { return c1.KeyEpoch() == 1 })
+	waitFor(t, rawPeerWait, "server epoch 1", func() bool { return c2.KeyEpoch() == 1 })
+
+	for i := 0; i < 2; i++ {
+		var ikm []byte
+		select {
+		case ikm = <-ikms:
+		case <-time.After(rawPeerWait):
+			t.Fatalf("only %d of 2 first-derivation hybrid IKMs reached the seam within %s", i, rawPeerWait)
+		}
+		if len(ikm) < rekeySeedSize {
+			t.Fatalf("hybrid IKM width = %d, too narrow to carry the chain contribution", len(ikm))
+		}
+		prev := ikm[len(ikm)-rekeySeedSize:]
+		if !bytes.Equal(prev, seed) {
+			t.Fatal("the first derivation's chain input is not the session seed the goldens pin")
+		}
+	}
+
+	// New keys adopted on both ends: epoch 1, a non-zero 32-byte chain seed,
+	// the two sides agreeing, and the seed a valid ESP data-key input.
+	ep1c, seed1c := c1.KeyState()
+	ep1s, seed1s := c2.KeyState()
+	if ep1c != 1 || ep1s != 1 {
+		t.Fatalf("epochs at KeyState = %d/%d, want 1/1", ep1c, ep1s)
+	}
+	if len(seed1c) != rekeySeedSize || len(seed1s) != rekeySeedSize ||
+		allZero(seed1c) || allZero(seed1s) {
+		t.Fatal("epoch-1 chain seed missing on one side")
+	}
+	if !bytes.Equal(seed1c, seed1s) {
+		t.Fatal("sides disagree on the epoch-1 seed after the first rekey")
+	}
+
+	// The chain survives past the first derivation: a second rekey advances
+	// the epoch and produces a fresh, distinct seed.
+	if err := c1.Rekey(context.Background()); err != nil {
+		t.Fatalf("second hybrid rekey: %v", err)
+	}
+	waitFor(t, rawPeerWait, "client epoch 2", func() bool { return c1.KeyEpoch() == 2 })
+	waitFor(t, rawPeerWait, "server epoch 2", func() bool { return c2.KeyEpoch() == 2 })
+	ep2c, seed2c := c1.KeyState()
+	ep2s, seed2s := c2.KeyState()
+	if ep2c != 2 || ep2s != 2 {
+		t.Fatalf("epochs at KeyState = %d/%d, want 2/2", ep2c, ep2s)
+	}
+	if bytes.Equal(seed1c, seed2c) || !bytes.Equal(seed2c, seed2s) {
+		t.Fatal("the second rekey did not chain a fresh seed both sides agree on")
+	}
+
+	// The data plane stayed intact across the erase and both rekeys.
+	if err := c1.CloseWrite(); err != nil {
+		t.Fatalf("client CloseWrite: %v", err)
+	}
+	res := <-echo
+	if !bytes.Equal(res.buf, payload) {
+		t.Fatal("the echo payload does not match after the seed erase and rekeys")
+	}
+	if err := c2.Close(); err != nil {
+		t.Errorf("server close: %v", err)
+	}
+	cres := <-clientOut
+	if cres.err != nil &&
+		!errors.Is(cres.err, io.ErrClosedPipe) &&
+		!errors.Is(cres.err, ErrTransportClosed) {
+		t.Fatalf("client read: %v", cres.err)
+	}
+	if err := c1.CloseTransport(); err != nil {
+		t.Fatalf("client CloseTransport: %v", err)
+	}
+	if err := c2.CloseTransport(); err != nil {
+		t.Fatalf("server CloseTransport: %v", err)
+	}
+
+	// Caller-owned-copy discipline: erase everything this test derived from.
+	zeroize(seed, root, seed1c, seed1s, seed2c, seed2s)
+}
+
 // TestRekeyUnderBothSuitesInOneBuild runs the suite split a shipped binary
 // must survive: ONE test binary holds two live tunnel sessions at the same
 // time — one default 0x01, one 0x02 negotiated through the hybrid knobs — and
@@ -2837,21 +2994,23 @@ func TestRekeyUnderBothSuitesInOneBuild(t *testing.T) {
 
 	mlkemC1, mlkemC2 := newPair(t, "aesgcm")
 	hybridC1, hybridC2 := newPair(t, "aesgcm")
-	// The hybrid pair takes its suite and its 32-byte epoch-0 seed before the
-	// handshake, exactly as a negotiated 0x02 session stages them; the 0x01
-	// pair keeps the plain defaults.
-	if err := hybridC1.SetRekeySuite(rekeySuiteIDHybrid); err != nil {
-		t.Fatalf("hybrid client SetRekeySuite: %v", err)
-	}
-	if err := hybridC2.SetRekeySuite(rekeySuiteIDHybrid); err != nil {
-		t.Fatalf("hybrid server SetRekeySuite: %v", err)
-	}
+	// The hybrid pair stages its 32-byte epoch-0 seed and takes its suite
+	// before the handshake in production order — seed first, then the pin,
+	// which publishes the seed as the epoch-0 chain root — exactly as a
+	// negotiated 0x02 session stages them; the 0x01 pair keeps the plain
+	// defaults.
 	hybridSeed := make([]byte, rekeySeedSize)
 	if _, err := rand.Read(hybridSeed); err != nil {
 		t.Fatal(err)
 	}
 	hybridC1.SetSeed(hybridSeed)
 	hybridC2.SetSeed(hybridSeed)
+	if err := hybridC1.SetRekeySuite(rekeySuiteIDHybrid); err != nil {
+		t.Fatalf("hybrid client SetRekeySuite: %v", err)
+	}
+	if err := hybridC2.SetRekeySuite(rekeySuiteIDHybrid); err != nil {
+		t.Fatalf("hybrid server SetRekeySuite: %v", err)
+	}
 
 	// runPlane drives one complete session: handshake, traffic, one rekey,
 	// post-rekey traffic, and the close. It returns an error instead of

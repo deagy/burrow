@@ -647,6 +647,35 @@ func (c *Conn) KeyEpoch() uint32 {
 	return c.rekeyEpoch
 }
 
+// KeyState snapshots the key state that keys the CURRENTLY ACTIVE epoch: the
+// epoch number and the chain seed of that epoch, taken under one rekeyMu hold
+// so the pair is always consistent. Both commit points publish the epoch and
+// the chain seed atomically in the same critical section, so no observer can
+// ever read a torn epoch/seed pair — an observer that sees epoch N+1 also
+// necessarily sees the seed of N+1.
+//
+// The returned seed is a CALLER-OWNED COPY, handed out the way seedValue
+// hands out the session seed: fresh bytes the caller must zeroize after it
+// has derived from them (the ESP SA keys are the consumer that owes the
+// erasure). Conn keeps ownership of its own slot and erases it on transport
+// death exactly as before.
+//
+// Production pins the sealed hybrid mode (suite 0x02) on both ends, under
+// which the chain seed survives every commit and always keys the epoch in
+// force. An empty seed with a nonzero epoch is reachable only pre-first-
+// commit or on a mode without the chained seed — suite 0x01 never fills the
+// slot — and callers must treat that as a named failure rather than fall
+// back to any older material.
+func (c *Conn) KeyState() (epoch uint32, seed []byte) {
+	c.rekeyMu.Lock()
+	epoch = c.rekeyEpoch
+	if c.rekeyChainSeed != nil {
+		seed = append([]byte(nil), c.rekeyChainSeed...)
+	}
+	c.rekeyMu.Unlock()
+	return epoch, seed
+}
+
 // LastKeyChange reports when the session keys last rotated (zero time before
 // the first completed rekey).
 func (c *Conn) LastKeyChange() time.Time {
@@ -1741,11 +1770,15 @@ func (c *Conn) retireOwnedSeed() {
 // demands of a chained contribution. Every handout is a fresh copy, so the
 // adoption that replaces c.rekeyChainSeed can erase the value it replaced
 // without racing a reader still deriving from the old one. The session-seed
-// fallback is only reachable while the chain slot is empty, and on a hybrid
-// session the first chained adoption retires the seed (retireOwnedSeed) in
-// the same hand that fills the slot, so the fallback never reads a retired
-// value; a 0x01 session never fills the slot and keeps its seed until
-// teardown.
+// fallback is only reachable while the chain slot is empty: on a hybrid
+// session pinned while the seed is alive, SetRekeySuite published the
+// epoch-0 root into the slot at pin time (publishEpochZeroChainRoot), so the
+// fallback is unreachable for that session and the root survives the
+// SetSeed(nil) production runs after Handshake; on a hybrid session pinned
+// with no seed held, or a 0x01 session, the slot stays empty and the first
+// chained adoption retires the seed (retireOwnedSeed) in the same hand that
+// fills the slot, so the fallback never reads a retired value; a 0x01
+// session never fills the slot and keeps its seed until teardown.
 func (c *Conn) rekeyPrevSeed() []byte {
 	c.rekeyMu.Lock()
 	prev := append([]byte(nil), c.rekeyChainSeed...)

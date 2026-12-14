@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/netip"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -22,14 +23,30 @@ import (
 // material is a copy: the exchange erases its own slices after install, so a
 // recording that shared them would read zeros after the run.
 type fakeESPInstaller struct {
+	// mu guards the recorded state: the rekey gating test reads the fake from
+	// another goroutine while the exchange is parked mid-run.
+	mu                sync.Mutex
 	sas               []xfrm.SAMaterial
 	policies          []recordedPolicy
 	deleteSACalls     int
 	deletePolicyCalls int
+	// outUpdates records the reqid of each UpdateOutPolicy call in order, so a
+	// test can witness that the OUT policy template never moved before the
+	// peer's confirm arrived.
+	outUpdates []int
+	// saOneDeletes records each targeted DeleteSAOne identity (reqid + spi).
+	saOneDeletes []recordedSAOneDelete
 	// failAt is the 1-based install call that refuses: SA calls first, then
-	// policy calls. Zero means every install succeeds.
+	// policy calls, then OUT-policy updates. Zero means every install succeeds.
 	failAt int
 	calls  int
+}
+
+// recordedSAOneDelete is one targeted deletion: the exact SA identity
+// (reqid + spi) the rekey lane removed.
+type recordedSAOneDelete struct {
+	reqid int
+	spi   uint32
 }
 
 // recordedPolicy is one side of an installed policy pair. The seam installs
@@ -45,6 +62,8 @@ type recordedPolicy struct {
 }
 
 func (f *fakeESPInstaller) InstallSA(mat xfrm.SAMaterial) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.calls++
 	if f.failAt != 0 && f.calls == f.failAt {
 		return errors.New("fake: install refused")
@@ -56,6 +75,8 @@ func (f *fakeESPInstaller) InstallSA(mat xfrm.SAMaterial) error {
 }
 
 func (f *fakeESPInstaller) InstallPolicy(spec xfrm.PolicySpec) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.calls++
 	if f.failAt != 0 && f.calls == f.failAt {
 		return errors.New("fake: install refused")
@@ -73,12 +94,40 @@ func (f *fakeESPInstaller) InstallPolicy(spec xfrm.PolicySpec) error {
 }
 
 func (f *fakeESPInstaller) DeleteSA(sel xfrm.Selector) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.deleteSACalls++
 	return nil
 }
 
 func (f *fakeESPInstaller) DeletePolicy(sel xfrm.Selector) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.deletePolicyCalls++
+	return nil
+}
+
+// UpdateOutPolicy records the reqid of the OUT-template switch. It honors
+// failAt like the other install calls, so a refusal can be injected in call
+// order. The initial exchange never calls it, so existing tests are unaffected.
+func (f *fakeESPInstaller) UpdateOutPolicy(spec xfrm.PolicySpec) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls++
+	if f.failAt != 0 && f.calls == f.failAt {
+		return errors.New("fake: update refused")
+	}
+	f.outUpdates = append(f.outUpdates, spec.ReqID)
+	return nil
+}
+
+// DeleteSAOne records the exact identity the rekey lane deleted. Deletions are
+// best-effort in production, so the fake always succeeds; failure injection is
+// confined to installs.
+func (f *fakeESPInstaller) DeleteSAOne(sel xfrm.Selector, reqid int, spi uint32) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.saOneDeletes = append(f.saOneDeletes, recordedSAOneDelete{reqid: reqid, spi: spi})
 	return nil
 }
 

@@ -36,6 +36,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -194,7 +195,17 @@ func espE2EServerConf(t *testing.T, w *espE2EWitness, espMode bool) string {
 	t.Helper()
 	var b strings.Builder
 	fmt.Fprintf(&b, "[Interface]\nTun = %s\nAddress = %s/32\n\n", w.srvTun, espE2EServerInner)
-	fmt.Fprintf(&b, "[Daemon]\nListen = %s\nClientKeyFile = %s\nServerKeyFile = %s\nStatusSocket = %s\nShutdownTimeout = 1s\n\n", w.daemonAddr, w.clientsPath, w.sk.seedPath, w.statusPath)
+	// A userspace daemon admits the sealed hybrid suite deliberately: an
+	// ESP-posture client pins hybrid at establishment, and the default
+	// allowlist (ml-kem only) would refuse such a client at the handshake,
+	// before the layer this matrix witnesses — the named inner-address-record
+	// refusal — is ever reached. The suite-refusal path has its own golden.
+	// An ESP daemon admits hybrid through its own data-plane posture.
+	daemonExtra := ""
+	if !espMode {
+		daemonExtra = "AllowedSuites = hybrid\n"
+	}
+	fmt.Fprintf(&b, "[Daemon]\nListen = %s\nClientKeyFile = %s\nServerKeyFile = %s\nStatusSocket = %s\nShutdownTimeout = 1s\n%s\n", w.daemonAddr, w.clientsPath, w.sk.seedPath, w.statusPath, daemonExtra)
 	if espMode {
 		b.WriteString("[Tunnel]\nDataPlane = esp\n")
 	}
@@ -730,6 +741,14 @@ type espE2ESniffer struct {
 	fd          int
 	esPFrames   atomic.Int64
 	plainFrames atomic.Int64
+	// start is when the recv loop began; frame-log entries carry the elapsed
+	// offset so a dump can be placed on the test timeline.
+	start time.Time
+	// mu guards log; log records every counted ESP frame with direction, SPI,
+	// and length — the ground truth a frame-count failure needs, because the
+	// bare counters cannot say WHICH frames rode the wire.
+	mu  sync.Mutex
+	log []string
 }
 
 // espE2EStartSniffer opens an AF_PACKET socket bound to ifIdx inside ns and
@@ -740,7 +759,7 @@ type espE2ESniffer struct {
 // bind settles, then owns Close when the case is done observing.
 func espE2EStartSniffer(t *testing.T, ns netns.NsHandle, ifIdx int) *espE2ESniffer {
 	t.Helper()
-	s := &espE2ESniffer{}
+	s := &espE2ESniffer{start: time.Now()}
 	fdCh := make(chan int, 1)
 	go func() {
 		runtime.LockOSThread()
@@ -817,6 +836,19 @@ func espE2EStartSniffer(t *testing.T, ns netns.NsHandle, ifIdx int) *espE2ESniff
 			spi := uint32(payload[0])<<24 | uint32(payload[1])<<16 | uint32(payload[2])<<8 | uint32(payload[3])
 			if spi != 0 {
 				s.esPFrames.Add(1)
+				// Direction by outer source address: the request direction
+				// rides client outer -> daemon outer, the reply direction
+				// rides daemon outer -> client outer.
+				src := net.IP(ip[12:16])
+				dir := "other"
+				if src.Equal(net.ParseIP(espE2EClientOuter)) {
+					dir = "c2d"
+				} else if src.Equal(net.ParseIP(espE2EDaemonOuter)) {
+					dir = "d2c"
+				}
+				s.mu.Lock()
+				s.log = append(s.log, fmt.Sprintf("esp frame +%s dir=%s spi=%#08x len=%d", time.Since(s.start).Round(time.Millisecond), dir, spi, len(payload)))
+				s.mu.Unlock()
 			}
 		}
 	}()
@@ -831,6 +863,45 @@ func espE2EStartSniffer(t *testing.T, ns netns.NsHandle, ifIdx int) *espE2ESniff
 // Close closes the sniffer fd; the recv loop exits on EBADF.
 func (s *espE2ESniffer) Close() {
 	_ = unix.Close(s.fd)
+}
+
+// frameLog returns the recorded ESP-frame inventory (a copy), oldest first.
+func (s *espE2ESniffer) frameLog() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]string, len(s.log))
+	copy(out, s.log)
+	return out
+}
+
+// espE2EFramesSettle waits until the sniffer's ESP frame count stops changing
+// across consecutive polls, then returns it. The sniffer counts frames
+// asynchronously: capturing the count right after a ping returns could race
+// the reply frame (the ping's own reply gate passes on delivery to the client,
+// while the sniffer may not have drained the transmit-side frame yet), and an
+// undercounted or overcounted baseline would make the final accounting drift
+// forever. Three stable reads 100ms apart mean every frame the traffic put
+// on the wire has been counted.
+func espE2EFramesSettle(t *testing.T, s *espE2ESniffer, timeout time.Duration) int64 {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	last := int64(-1)
+	stable := 0
+	for time.Now().Before(deadline) {
+		got := s.esPFrames.Load()
+		if got == last {
+			stable++
+			if stable >= 3 {
+				return got
+			}
+		} else {
+			last = got
+			stable = 0
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	t.Fatalf("the ESP frame count never settled within %s (last = %d): frames kept arriving, so the accounting baseline would drift", timeout, last)
+	return 0
 }
 
 // espE2EHTONS is the htons the socket layer needs.
@@ -1319,6 +1390,24 @@ func TestESPE2EClientKillDeferredTeardown(t *testing.T) {
 	clientSel := xfrm.Selector{Lo: runner.ESPClientBandLo, Hi: runner.ESPClientBandHi, IfID: localPort}
 	espE2EWaitXfrmLink(t, w.clientNS, fmt.Sprintf("burrow-c%d", localPort), localPort)
 
+	// The kill must find the client's security associations already installed:
+	// the handoff creates the xfrm interface before the keying exchange and the
+	// SA installs, so a kill taken at link existence races the install and a
+	// kill that lands early proves nothing about deferred state. Wait for the
+	// client's own pair, then kill.
+	espE2EUntil(t, "the client's own SA pair to exist before the kill", 30*time.Second, w.clientNS, func() (bool, error) {
+		inst, err := xfrm.NewInstaller()
+		if err != nil {
+			return false, fmt.Errorf("open installer: %w", err)
+		}
+		defer inst.Close()
+		states, err := inst.ListSAs(clientSel)
+		if err != nil {
+			return false, fmt.Errorf("list client SAs: %w", err)
+		}
+		return len(states) == 2, nil
+	})
+
 	// SIGKILL the client: its deferred cleanup never runs, and the daemon sees
 	// the transport die and unwinds its own kernel objects.
 	if err := client.cmd.Process.Signal(syscall.SIGKILL); err != nil {
@@ -1431,7 +1520,7 @@ func TestESPE2EESPClientUserspaceDaemonRefusal(t *testing.T) {
 		t.Fatalf("client never exited after the record-absent refusal")
 	}
 	if got := client.stderr.String(); !strings.Contains(got, "inner address record absent") {
-		t.Fatalf("client stderr does not name the absent record: %s", got)
+		t.Fatalf("client stderr does not name the absent record: %s\nSTDERR=%q\nSTDOUT=%q", got, client.stderr.String(), client.stdout.String())
 	}
 
 	// Zero kernel objects in the client namespace: the refusal happened before

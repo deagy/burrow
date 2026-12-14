@@ -435,14 +435,31 @@ func StartClientLifecycle(ctx context.Context, cancel context.CancelFunc, c *tun
 // but a session configured with a shorter threshold must be checked often
 // enough for the ask, the 2x eviction, and the idle eviction to be timely.
 // Production hour-scale policies therefore tick at 15s exactly; short test
-// scales tick at their threshold, floored to keep the loop from spinning.
+// scales tick BELOW their driving threshold, floored to keep the loop from
+// spinning.
+//
+// The shave exists because the ask and eviction decisions compare ages with
+// strict > against thresholds the tick itself can land on exactly: with
+// tick == threshold, every crossing happens on the sub-millisecond scheduling
+// jitter of one tick, so each decision is a coin toss — an ask that misses
+// its crossing leaves the age to grow past the 2x eviction horizon before the
+// next tick can act (observed in the AK3a kernel witness at RekeyMax = 2s:
+// asks landed on exact 2s multiples, one missed, and the session was evicted
+// rekey-timeout at 4s instead of rotating again). Three quarters of the
+// driving threshold can never divide it exactly (k * 3d/4 == d only for
+// k = 4/3, not an integer), so key ages cross the ask threshold BETWEEN ticks
+// with margin and the strict comparisons are deterministic.
 func monitorTick(lf *conf.Lifecycle) time.Duration {
-	tick := monitorTickCeiling
-	if lf.RekeyMax > 0 && lf.RekeyMax < tick {
-		tick = lf.RekeyMax
+	drive := monitorTickCeiling
+	if lf.RekeyMax > 0 && lf.RekeyMax < drive {
+		drive = lf.RekeyMax
 	}
-	if lf.IdleTimeout > 0 && lf.IdleTimeout < tick {
-		tick = lf.IdleTimeout
+	if lf.IdleTimeout > 0 && lf.IdleTimeout < drive {
+		drive = lf.IdleTimeout
+	}
+	tick := drive
+	if drive < monitorTickCeiling {
+		tick = drive * 3 / 4
 	}
 	if tick < minMonitorTick {
 		tick = minMonitorTick

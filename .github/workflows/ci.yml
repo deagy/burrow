@@ -359,6 +359,14 @@ jobs:
         #     (pkg/tunnel/espkey.go, pkg/tunnel/espkey_test.go,
         #     pkg/tunnel/testdata/goldens/esp-key-announce.hex,
         #     pkg/tunnel/testdata/goldens/esp-key-confirm.hex).
+        #   - the sealed ESP keying record grew its third kind, switched, after
+        #     the owner's ruling of 2026-12-13: one new frozen golden pinning
+        #     the switched frame byte-for-byte. Addition-only — the record
+        #     width, the two existing goldens, and every existing frame byte are
+        #     unchanged, and the record still rides inside already-encrypted
+        #     frames carrying IDs only (pkg/tunnel/testdata/goldens/
+        #     esp-key-switched.hex; espkey.go and espkey_test.go were admitted
+        #     above for the same codec).
         # Zero golden deletions across the range, checked as its own step. A
         # landing that touches ANY wire file outside this list turns this step
         # red until the reason is recorded in the phase spec and the list
@@ -412,6 +420,7 @@ jobs:
             pkg/tunnel/espkey_test.go \
             pkg/tunnel/testdata/goldens/esp-key-announce.hex \
             pkg/tunnel/testdata/goldens/esp-key-confirm.hex \
+            pkg/tunnel/testdata/goldens/esp-key-switched.hex \
             pkg/tunnel/conn.go \
             pkg/tunnel/rekey.go pkg/tunnel/rekey_test.go \
             pkg/tunnel/rekey_goldens_test.go \

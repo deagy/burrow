@@ -407,12 +407,15 @@ inside `pkg/tunnel` (`espkey.go`), byte-frozen by golden (`pkg/tunnel/testdata/g
 | Byte | Field | Width | Rule |
 |---|---|---|---|
 | 0 | version | 1 B | `0x01`; any other value is hard-rejected (mirrors the netinfo record's version discipline) |
-| 1 | kind | 1 B | `0x01` announce or `0x02` confirm; any other value is hard-rejected |
+| 1 | kind | 1 B | `0x01` announce, `0x02` confirm, or `0x03` switched; any other value is hard-rejected |
 | 2-3 | reserved | 2 B | MUST-BE-ZERO; nonzero is hard-rejected |
 | 4-7 | SPI | 4 B | uint32, big-endian; the sender's outbound SA security parameter index |
 
 Semantics: each side generates its own outbound SPI and sends an announce carrying it; the peer answers a confirm
-carrying its own outbound SPI. Ownership selectors (reqid, mark, interface id) are LOCAL to each end and deliberately
+carrying its own outbound SPI. After both ends have installed the new pair and flipped their outbound policy, each
+side sends a switched record carrying the SPI it switched to (the owner's ruling of 2026-12-13): one end's own switch
+plus the peer's switched record is the both-ends-switched signal that lets that end delete the old SA pair, and until
+then the old pair stays live. Ownership selectors (reqid, mark, interface id) are LOCAL to each end and deliberately
 never travel -- the kernel's XFRM state carries them, not the wire. The record rides inside already-encrypted frames,
 so key material never appears on it: SA keys are derived locally from the session seed and installed into the kernel,
 and the wire carries only the IDs that bind them. Random SPI generation stays with the caller; the codec holds no

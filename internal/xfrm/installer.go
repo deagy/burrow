@@ -361,6 +361,74 @@ func (inst *Installer) DeletePolicy(sel Selector) error {
 	return nil
 }
 
+// UpdateOutPolicy switches the outbound policy's template in place: the same
+// selector, direction, and if_id stay, and the template's reqid moves to the new
+// outbound SA's reqid via XFRM_MSG_UPDPOLICY. The update replaces the policy
+// atomically — there is no delete-then-add window in which outbound traffic
+// could egress without a matching policy (owner's ruling of 2026-12-13: no
+// cleartext egress during the switch). This is the rekey lane's outbound switch; the
+// inbound policy is untouched and keeps its template reqid for the grace window
+// (inbound ESP decapsulation selects the SA by SPI, so both the old and the new
+// inbound SAs stay acceptable while the old pair is still alive).
+//
+// The method reads only the outbound-side fields of the spec — Src, Dst, ReqID
+// (the NEW outbound reqid the template points at), OuterLocal, OuterRemote, and
+// Attach.IFID. InReqID, InSrc, and InDst are ignored: the inbound policy is a
+// separate kernel object (Dir IN) and this call never touches it.
+func (inst *Installer) UpdateOutPolicy(spec PolicySpec) error {
+	out := &netlink.XfrmPolicy{
+		Src: spec.Src,
+		Dst: spec.Dst,
+		// Proto and Ifindex stay unset and Mark stays nil for the same kernel
+		// law reasons InstallPolicy documents: the selector's proto and ifindex
+		// must be zero to match the inner flows, and the interface scrubs the
+		// mark so a marked policy can never match.
+		Dir:  netlink.XFRM_DIR_OUT,
+		Ifid: spec.Attach.IFID,
+		Tmpls: []netlink.XfrmPolicyTmpl{
+			{
+				Proto: netlink.XFRM_PROTO_ESP,
+				Mode:  netlink.XFRM_MODE_TUNNEL,
+				Reqid: spec.ReqID,
+				// The template keeps its outer endpoints: the SA resolves by
+				// exact address, exactly as the install-time OUT template does.
+				Src: outerAddr(spec.OuterLocal),
+				Dst: outerAddr(spec.OuterRemote),
+			},
+		},
+	}
+	if err := inst.handle.XfrmPolicyUpdate(out); err != nil {
+		return fmt.Errorf("xfrm: update OUT policy reqid %d if_id %d: %w", spec.ReqID, spec.Attach.IFID, err)
+	}
+	return nil
+}
+
+// DeleteSAOne removes exactly one kernel SA — the rekey lane's targeted delete.
+// A selector-scoped DeleteSA would remove BOTH the old and the new pair during
+// the grace window (both reqids fall inside the selector range), so the rekey
+// lane deletes the old pair by its exact identity instead. The enumeration
+// mirrors DeleteSA's discipline: find the object whose reqid, spi, and if_id all
+// match, then delete it by its full kernel identity. Not-found is not an error:
+// the rekey lane treats a missing old SA as already gone, so the grace-end
+// deletion stays idempotent best-effort, exactly as rollbackESPInstall.
+func (inst *Installer) DeleteSAOne(sel Selector, reqid int, spi uint32) error {
+	states, err := inst.handle.XfrmStateList(nl.FAMILY_ALL)
+	if err != nil {
+		return fmt.Errorf("xfrm: enumerate SAs for targeted delete reqid %d spi %#08x: %w", reqid, spi, err)
+	}
+	for i := range states {
+		st := &states[i]
+		if st.Reqid != reqid || uint32(st.Spi) != spi || !sel.ownsIfid(st.Ifid) {
+			continue
+		}
+		if err := inst.handle.XfrmStateDel(st); err != nil {
+			return fmt.Errorf("xfrm: delete SA spi %#08x reqid %d: %w", st.Spi, st.Reqid, err)
+		}
+		return nil
+	}
+	return nil
+}
+
 // selectorOwnsSA reports whether an SA carries the selector's ownership tokens:
 // its reqid inside the range AND its if_id under the selector's interface
 // scoping. Reqids are unique per instance and the ranges are disjoint, and

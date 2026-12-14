@@ -528,6 +528,7 @@ func (r *DaemonRunner) HandlerAuth(nc net.Conn) error {
 	var ss *packet.ServerSession
 	var stream *packet.Stream
 	var ew *endRW
+	var recReader *espRecordReader
 	// Both ends compose the same rekey binder from the authenticated session
 	// identity: pinned server key fingerprint, client id, and plane mode. The
 	// binder is key material and is never logged. It is set on the Conn after
@@ -537,7 +538,7 @@ func (r *DaemonRunner) HandlerAuth(nc net.Conn) error {
 		// Returns the session with its address claim RESERVED (no pumps
 		// running yet): activation waits for the admission decisions below
 		// The admission contract.
-		ss, stream, ew, err = r.openPacketSession(c, id, remote, sess.ClientID, binder, ring)
+		ss, stream, ew, recReader, err = r.openPacketSession(c, id, remote, sess.ClientID, binder, ring)
 		if err != nil {
 			return err
 		}
@@ -553,7 +554,10 @@ func (r *DaemonRunner) HandlerAuth(nc net.Conn) error {
 	// one of them. ESP applies only to the packet plane; stdio sessions have
 	// no TUN plane to hand off.
 	if r.ESPMode && ss != nil {
-		espCleanup, espErr := r.espHandoff(nc, c, sctx, id, sess.ClientID, ring, espSeed)
+		// The ESP-mode adapter was built inside openPacketSession (the packet
+		// plane always runs when ESP applies), so its record channel carries
+		// the peer's future keying records to the rekey watcher.
+		espCleanup, espErr := r.espHandoff(nc, c, sctx, id, sess.ClientID, ring, espSeed, recReader.recs)
 		if espErr != nil {
 			// Mirror the admission failure disposal exactly: the reserved slot
 			// goes back, the address claim is released, the transport closes
@@ -692,6 +696,27 @@ func (r *DaemonRunner) establishAuthSession(hw *helloConn, ring *auth.KeyRing, i
 		r.untrack(id)
 		return nil, errIdentityRevoked
 	}
+	// The ESP data plane's rekey track derives every chained epoch through
+	// the sealed hybrid suite, so this daemon admits hybrid even when the
+	// operator's [Suite] posture does not list it (the owner's ruling of
+	// 2026-12-14). The copy keeps the runner's own slice untouched. A client
+	// that does not offer hybrid still negotiates ml-kem, and that session's
+	// ESP rekey hits the named fail-closed path; a fips-only build refuses
+	// hybrid by name in validateV4SuiteFlags before admission ever runs.
+	allowedSuites := append([]byte(nil), r.AllowedSuites...)
+	if r.ESPMode {
+		espHybrid := byte(0x02) // the sealed hybrid suite byte (conf.SuiteHybrid)
+		seen := false
+		for _, allowed := range allowedSuites {
+			if allowed == espHybrid {
+				seen = true
+				break
+			}
+		}
+		if !seen {
+			allowedSuites = append(allowedSuites, espHybrid)
+		}
+	}
 	cfg := auth.ServerConfig{
 		KeyRing:              ring,
 		KeyRingV2:            ring.KeyRingV2(),
@@ -701,7 +726,7 @@ func (r *DaemonRunner) establishAuthSession(hw *helloConn, ring *auth.KeyRing, i
 		// The daemon's suite admission posture: extra suites beyond the one
 		// every build runs, and the minimum-security floor. An empty list and
 		// an empty floor are the ML-KEM-only posture, unchanged.
-		AllowedSuites:   r.AllowedSuites,
+		AllowedSuites:   allowedSuites,
 		MinimumSecurity: r.MinimumSecurity,
 	}
 	// The QKD server posture rides into the exchange when set: the daemon
@@ -1206,8 +1231,8 @@ func (r *DaemonRunner) captureHookAssignments(id, clientID string, ring *auth.Ke
 // The ring is the session's key-ring snapshot, threaded in from handlerAuth so
 // the tun_ip/tun6_ip lookups read the same generation the session
 // authenticated against, not whatever the holder holds now.
-func (r *DaemonRunner) openPacketSession(c *tunnel.Conn, id, remote, clientID string, binder []byte, ring *auth.KeyRing) (*packet.ServerSession, *packet.Stream, *endRW, error) {
-	fail := func(err error, extra string) (*packet.ServerSession, *packet.Stream, *endRW, error) {
+func (r *DaemonRunner) openPacketSession(c *tunnel.Conn, id, remote, clientID string, binder []byte, ring *auth.KeyRing) (*packet.ServerSession, *packet.Stream, *endRW, *espRecordReader, error) {
+	fail := func(err error, extra string) (*packet.ServerSession, *packet.Stream, *endRW, *espRecordReader, error) {
 		// Every exit from here is a session that never reaches the registry, so
 		// the admission slot it reserved (if it got that far) goes back to the
 		// daemon. Idempotent: the pre-reservation failures below release
@@ -1227,7 +1252,7 @@ func (r *DaemonRunner) openPacketSession(c *tunnel.Conn, id, remote, clientID st
 		} else {
 			r.Logf("session=%s client=%s remote=%s plane=packets state=rejected%s err=%v\n", id, clientID, remote, extra, err)
 		}
-		return nil, nil, nil, err
+		return nil, nil, nil, nil, err
 	}
 	tunIP, ok := ring.TunIP(clientID)
 	if !ok {
@@ -1337,10 +1362,22 @@ func (r *DaemonRunner) openPacketSession(c *tunnel.Conn, id, remote, clientID st
 		return fail(fmt.Errorf("netinfo record: %w", err), "")
 	}
 
-	ew := newEndRW(c)
+	// The ESP data plane's rekey lane intercepts the sealed control stream:
+	// the kernel carries all packets, so every frame on the userspace stream
+	// is a keying record, and the adapter dispatches them to the watcher's
+	// record channel (owner's ruling of 2026-12-13). The userspace plane is
+	// byte-identical: endRW wraps the Conn directly, no adapter, no watcher.
+	var recReader *espRecordReader
+	var rw io.ReadWriter = c
+	if r.ESPMode {
+		recReader = newESPRecordReader(c, func(format string, args ...any) { r.Logf(format, args...) })
+		rw = recReader
+	}
+
+	ew := newEndRW(rw)
 	stream := packet.NewStream(ew)
 	stream.SetMTU(r.Mtu)
-	return ss, stream, ew, nil
+	return ss, stream, ew, recReader, nil
 }
 
 // runSession runs the per-connection stdio logic of a daemon session:
