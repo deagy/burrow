@@ -73,6 +73,12 @@ type Tunnel struct {
 	// --qkd-api/--qkd-channel on serve) writes the same fields so one shape
 	// carries both paths.
 	QKD QKD
+	// DataPlane names the [Tunnel] data-plane mode for daemon sessions (the
+	// owner's ruling of 2026-12-13): userspace (the default — DATA frames
+	// ride the sealed session) or esp (the kernel ESP data plane). stdio
+	// sessions do not read it. The conf parsers fill it; there is no flag
+	// for it.
+	DataPlane string
 }
 
 // QKD holds the [Tunnel] QKD session-key surface, per the owner's ruling of
@@ -275,6 +281,17 @@ const (
 	QKDSourceChannel = "channel"
 	QKDFailClosed    = "fail-closed"
 	QKDFailDegrade   = "degrade"
+)
+
+// DataPlane* names the ruled [Tunnel] data-plane vocabulary (the owner's
+// ruling of 2026-12-13): DataPlane selects how DATA flows in a daemon
+// session — userspace is the default (DATA frames ride the sealed session),
+// esp moves DATA forwarding into the kernel's ESP data plane after the
+// session establishes. stdio sessions do not read the key. Values outside
+// the set are refused by name at the line that carried them, like QKDSource.
+const (
+	DataPlaneUserspace = "userspace"
+	DataPlaneESP       = "esp"
 )
 
 // Default packets MTU is the --mtu applied in packet mode when the flag is unset.
@@ -914,15 +931,18 @@ var (
 	// that are identical on a client (dial) and a server (serve) conf. It holds
 	// WriteTimeout — the per-frame write deadline that --write-timeout
 	// already sets on the flag path, now reachable from conf — and Reconnect,
-	// the client-side reconnect budget --reconnect feeds. The QKD keys are the
-	// session-key surface (the owner's ruling of 2026-12-09): source selection,
-	// the per-source credential keys, the failure answer, and the two bounded
-	// interaction knobs. QKDKeyMaxBytes is NOT in this set — it is retired
-	// (see retiredKeys) and stays fatal by name.
+	// the client-side reconnect budget --reconnect feeds. DataPlane is the
+	// data-plane mode for daemon sessions (the owner's ruling of
+	// 2026-12-13): userspace or esp, userspace by default. The QKD keys are
+	// the session-key surface (the owner's ruling of 2026-12-09): source
+	// selection, the per-source credential keys, the failure answer, and the
+	// two bounded interaction knobs. QKDKeyMaxBytes is NOT in this set — it is
+	// retired (see retiredKeys) and stays fatal by name.
 	tunnelKeys = map[string]bool{
 		"writetimeout":     true,
 		"reconnect":        true,
 		"experimental":     true,
+		"dataplane":        true,
 		"qkdsource":        true,
 		"qkdfile":          true,
 		"qkdapi":           true,
@@ -946,6 +966,11 @@ var (
 // key: ServerConfFromSections refuses it on a [Daemon] conf rather than accept
 // a knob the listening side would ignore.
 //
+// DataPlane names the data-plane mode for daemon sessions (the owner's ruling
+// of 2026-12-13): userspace by default, esp from the ruled set. An out-of-set
+// value refuses by name at the line that carried it, like QKDSource. stdio
+// sessions do not read it, so there is no role gating here.
+//
 // The QKD session-key surface (the owner's ruling of 2026-12-09) is parsed by
 // applyQKDSection: source selection, the per-source credential keys, the
 // failure answer, and the two bounded interaction knobs, with coherence and
@@ -956,10 +981,13 @@ func applyTunnelSection(path string, cs *confSections, shared *Tunnel) error {
 	if !ok {
 		// The QKD defaults apply whether or not [Tunnel] is present: the mode
 		// stays off, the failure answer stays fail-closed, and the bounded knobs
-		// stay at the session-path defaults. The other [Tunnel] keys keep their
-		// flag defaults (WriteTimeout 0, Reconnect 0, Experimental false), which
-		// are the struct's zero values, so nothing else needs setting here.
+		// stay at the session-path defaults. DataPlane stays userspace, the
+		// default data-plane mode (the owner's ruling of 2026-12-13). The other
+		// [Tunnel] keys keep their flag defaults (WriteTimeout 0, Reconnect 0,
+		// Experimental false), which are the struct's zero values, so nothing
+		// else needs setting here.
 		applyQKDDefaults(&shared.QKD)
+		shared.DataPlane = DataPlaneUserspace
 		return nil
 	}
 	if err := checkKeys(path, tun, tunnelKeys, "Tunnel"); err != nil {
@@ -993,6 +1021,19 @@ func applyTunnelSection(path string, cs *confSections, shared *Tunnel) error {
 		}
 		shared.Reconnect = rec
 		shared.ReconnectSet = true
+	}
+	// DataPlane names the data-plane mode for daemon sessions (the owner's
+	// ruling of 2026-12-13): userspace by default, esp moves DATA forwarding
+	// into the kernel's ESP data plane. stdio sessions do not read it, so
+	// there is no role gating here; the consumers gate on the session kind.
+	shared.DataPlane = DataPlaneUserspace
+	if dp, dpLine, hasDP := tunSec.optional("DataPlane"); hasDP {
+		switch dp {
+		case DataPlaneUserspace, DataPlaneESP:
+			shared.DataPlane = dp
+		default:
+			return fmt.Errorf("conf: %s:%d: DataPlane must be userspace or esp, got %q", path, dpLine, dp)
+		}
 	}
 	// QKD session-key surface (the owner's ruling of 2026-12-09): source
 	// selection, the per-source credential keys, the failure answer, and the

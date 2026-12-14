@@ -9,6 +9,7 @@ import (
 	"net/netip"
 	"os"
 	"runtime"
+	"sync"
 	"testing"
 
 	"github.com/deagy/burrow/internal/xfrm"
@@ -43,13 +44,22 @@ func espRootKey() []byte {
 }
 
 // TestESPKeyingExchangeRootWitness runs the full keying exchange against the
-// real kernel XFRM plane inside a dedicated namespace: a client-role end and a
-// server-role end, each with its own real installer and its own ownership
-// range, exchanging announce/confirm records over a TCP pair on loopback. It
-// reads both ends back through the selector-filtered lists — the SPIs, the
-// RFC 4106 AEAD shape, the ownership tokens, the if_id bindings, and the IN
-// policies bound to the peer's assigned inner address only — then tears both
-// sessions down and witnesses that a foreign SA outside both ranges survives.
+// real kernel XFRM plane in two dedicated namespaces — one per end — joined by
+// a veth pair: a client-role end and a server-role end, each with its own real
+// installer and its own ownership range, exchanging announce/confirm records
+// over a TCP pair on loopback. It reads both ends back through the
+// selector-filtered lists — the SPIs, the RFC 4106 AEAD shape, the ownership
+// tokens, the if_id bindings, and the IN policies bound to the peer's assigned
+// inner address only — then tears both sessions down and witnesses that a
+// foreign SA outside both ranges survives.
+//
+// Two namespaces, not one: the kernel's NEWSA dedup rule (family+spi+proto+
+// daddr with mark compatibility) makes the mirrored SA pair of the two ends —
+// the client's outbound and the server's inbound share the same outer tuple
+// and SPI — collide inside a single namespace, and the mark-free shape kernel
+// law forces under the xfrm-interface topology cannot distinguish them. Each
+// end therefore lives in its own namespace, mirroring the real two-host
+// deployment.
 //
 // The pair is TCP, not net.Pipe: net.Pipe is synchronous and unbuffered, so
 // two send-first exchanges would deadlock on it (each write blocks until the
@@ -65,66 +75,166 @@ func TestESPKeyingExchangeRootWitness(t *testing.T) {
 		runtime.UnlockOSThread()
 		espSkipOrFatalOnRootAxis(t, "saving the original namespace")
 	}
-	rnd := make([]byte, 4)
-	if _, err := rand.Read(rnd); err != nil {
+	rndA := make([]byte, 4)
+	rndB := make([]byte, 4)
+	if _, err := rand.Read(rndA); err != nil {
 		runtime.UnlockOSThread()
-		espSkipOrFatalOnRootAxis(t, "naming the namespace")
+		espSkipOrFatalOnRootAxis(t, "naming the namespaces")
 	}
-	name := "burrow-esp-" + hex.EncodeToString(rnd)
-	ns, err := netns.NewNamed(name)
-	if err != nil {
-		netns.Set(origNS)
+	if _, err := rand.Read(rndB); err != nil {
 		runtime.UnlockOSThread()
-		espSkipOrFatalOnRootAxis(t, "creating the namespace")
+		espSkipOrFatalOnRootAxis(t, "naming the namespaces")
+	}
+	nameA := "burrow-esp-a-" + hex.EncodeToString(rndA)
+	nameB := "burrow-esp-b-" + hex.EncodeToString(rndB)
+	// NewNamed unshares the calling thread into the new namespace, so each
+	// creation is followed by a return to the original namespace: the two
+	// namespaces end up siblings of the original, not nested.
+	nsA, err := netns.NewNamed(nameA)
+	if err != nil {
+		_ = netns.Set(origNS)
+		runtime.UnlockOSThread()
+		espSkipOrFatalOnRootAxis(t, "creating the client namespace")
+	}
+	if err := netns.Set(origNS); err != nil {
+		_ = netns.DeleteNamed(nameA)
+		runtime.UnlockOSThread()
+		espSkipOrFatalOnRootAxis(t, "leaving the client namespace")
+	}
+	nsB, err := netns.NewNamed(nameB)
+	if err != nil {
+		_ = netns.DeleteNamed(nameA)
+		_ = netns.Set(origNS)
+		runtime.UnlockOSThread()
+		espSkipOrFatalOnRootAxis(t, "creating the server namespace")
+	}
+	if err := netns.Set(origNS); err != nil {
+		_ = netns.DeleteNamed(nameA)
+		_ = netns.DeleteNamed(nameB)
+		runtime.UnlockOSThread()
+		espSkipOrFatalOnRootAxis(t, "leaving the server namespace")
 	}
 	t.Cleanup(func() {
-		ns.Close()
-		netns.DeleteNamed(name)
-		netns.Set(origNS)
+		_ = nsA.Close()
+		_ = nsB.Close()
+		_ = netns.DeleteNamed(nameA)
+		_ = netns.DeleteNamed(nameB)
+		_ = netns.Set(origNS)
 		runtime.UnlockOSThread()
 	})
-	if err := netns.Set(ns); err != nil {
-		espSkipOrFatalOnRootAxis(t, "entering the namespace")
+
+	// A veth pair joins the two namespaces: created in the original
+	// namespace, then each end moved into its own.
+	hOrig, err := netlink.NewHandle()
+	if err != nil {
+		espSkipOrFatalOnRootAxis(t, "opening the netlink handle")
+	}
+	defer hOrig.Close()
+	vaName := "bva" + hex.EncodeToString(rndA)
+	vbName := "bvb" + hex.EncodeToString(rndB)
+	if err := hOrig.LinkAdd(&netlink.Veth{
+		LinkAttrs: netlink.LinkAttrs{Name: vaName},
+		PeerName:  vbName,
+	}); err != nil {
+		espSkipOrFatalOnRootAxis(t, fmt.Sprintf("creating the veth pair: %v", err))
+	}
+	va, err := hOrig.LinkByName(vaName)
+	if err != nil {
+		espSkipOrFatalOnRootAxis(t, fmt.Sprintf("resolving the first veth end: %v", err))
+	}
+	if err := hOrig.LinkSetNsFd(va, int(nsA)); err != nil {
+		espSkipOrFatalOnRootAxis(t, fmt.Sprintf("moving the first veth end: %v", err))
+	}
+	vb, err := hOrig.LinkByName(vbName)
+	if err != nil {
+		espSkipOrFatalOnRootAxis(t, fmt.Sprintf("resolving the second veth end: %v", err))
+	}
+	if err := hOrig.LinkSetNsFd(vb, int(nsB)); err != nil {
+		espSkipOrFatalOnRootAxis(t, fmt.Sprintf("moving the second veth end: %v", err))
 	}
 
-	// One handle covers the route family (loopback) and the XFRM family (the
-	// foreign SA seed and the full enumeration below): NewHandle with no
-	// families opens every family the netlink package supports.
-	h, err := netlink.NewHandle()
-	if err != nil {
-		espSkipOrFatalOnRootAxis(t, "opening the netlink handle in the namespace")
+	// Each end is prepared inside its own namespace: address its veth end,
+	// bring it up, and open the installer — the installer's netlink handle
+	// binds to the namespace current at construction, so every install,
+	// enumeration, and deletion that follows goes to that end's namespace.
+	type espEndSpec struct {
+		ns   netns.NsHandle
+		link string
+		ip   string
 	}
-	defer h.Close()
+	type espEndResult struct {
+		h    *netlink.Handle
+		inst *xfrm.Installer
+		err  error
+	}
+	ends := []espEndSpec{
+		{ns: nsA, link: vaName, ip: "10.98.0.1"},
+		{ns: nsB, link: vbName, ip: "10.98.0.2"},
+	}
+	endResults := make([]espEndResult, len(ends))
+	var wg sync.WaitGroup
+	for i, e := range ends {
+		wg.Add(1)
+		go func(i int, e espEndSpec) {
+			defer wg.Done()
+			runtime.LockOSThread()
+			defer runtime.UnlockOSThread()
+			if err := netns.Set(e.ns); err != nil {
+				endResults[i] = espEndResult{err: fmt.Errorf("entering the namespace: %w", err)}
+				return
+			}
+			h, err := netlink.NewHandle()
+			if err != nil {
+				endResults[i] = espEndResult{err: fmt.Errorf("opening the netlink handle: %w", err)}
+				return
+			}
+			link, err := h.LinkByName(e.link)
+			if err != nil {
+				h.Close()
+				endResults[i] = espEndResult{err: fmt.Errorf("finding the veth end: %w", err)}
+				return
+			}
+			addr := &netlink.Addr{IPNet: &net.IPNet{IP: net.ParseIP(e.ip), Mask: net.CIDRMask(24, 32)}}
+			if err := h.AddrAdd(link, addr); err != nil {
+				h.Close()
+				endResults[i] = espEndResult{err: fmt.Errorf("addressing the veth end: %w", err)}
+				return
+			}
+			if err := h.LinkSetUp(link); err != nil {
+				h.Close()
+				endResults[i] = espEndResult{err: fmt.Errorf("bringing the veth end up: %w", err)}
+				return
+			}
+			inst, err := xfrm.NewInstaller()
+			if err != nil {
+				h.Close()
+				endResults[i] = espEndResult{err: fmt.Errorf("opening the installer: %w", err)}
+				return
+			}
+			endResults[i] = espEndResult{h: h, inst: inst}
+		}(i, e)
+	}
+	wg.Wait()
+	for i, r := range endResults {
+		if r.err != nil {
+			espSkipOrFatalOnRootAxis(t, fmt.Sprintf("preparing end %d: %v", i, r.err))
+		}
+		defer r.h.Close()
+	}
+	clientEnd := endResults[0]
+	serverEnd := endResults[1]
 
-	lo, err := h.LinkByName("lo")
-	if err != nil {
-		espSkipOrFatalOnRootAxis(t, "finding loopback in the namespace")
-	}
-	if err := h.LinkSetUp(lo); err != nil {
-		espSkipOrFatalOnRootAxis(t, "bringing loopback up")
-	}
-
-	clientInst, err := xfrm.NewInstaller()
-	if err != nil {
-		espSkipOrFatalOnRootAxis(t, fmt.Sprintf("opening the client installer: %v", err))
-	}
-	serverInst, err := xfrm.NewInstaller()
-	if err != nil {
-		espSkipOrFatalOnRootAxis(t, fmt.Sprintf("opening the server installer: %v", err))
-	}
-
-	// The foreign SA is seeded before the exchange and sits outside both
+	// The foreign SA is seeded on the server end and sits outside both
 	// ownership ranges: both teardowns must leave it untouched.
 	foreign := xfrm.SAMaterial{
 		SPI:                 0x99990001,
 		Direction:           xfrm.DirectionC2S,
 		KeyMaterial:         espRootKey(),
 		ReqID:               900,
-		Mark:                901,
 		SoftLifetimeSeconds: 3600,
 		HardLifetimeSeconds: 7200,
 	}
-	if err := clientInst.InstallSA(foreign); err != nil {
+	if err := serverEnd.inst.InstallSA(foreign); err != nil {
 		espSkipOrFatalOnRootAxis(t, fmt.Sprintf("seeding the foreign SA: %v", err))
 	}
 
@@ -132,17 +242,17 @@ func TestESPKeyingExchangeRootWitness(t *testing.T) {
 	if err != nil {
 		espSkipOrFatalOnRootAxis(t, fmt.Sprintf("listening on loopback: %v", err))
 	}
-	defer ln.Close()
+	defer func() { _ = ln.Close() }()
 	clientConn, err := net.Dial("tcp", ln.Addr().String())
 	if err != nil {
 		espSkipOrFatalOnRootAxis(t, fmt.Sprintf("dialing loopback: %v", err))
 	}
-	defer clientConn.Close()
+	defer func() { _ = clientConn.Close() }()
 	serverConn, err := ln.Accept()
 	if err != nil {
 		espSkipOrFatalOnRootAxis(t, fmt.Sprintf("accepting loopback: %v", err))
 	}
-	defer serverConn.Close()
+	defer func() { _ = serverConn.Close() }()
 
 	seed := make([]byte, 32)
 	for i := range seed {
@@ -159,11 +269,10 @@ func TestESPKeyingExchangeRootWitness(t *testing.T) {
 		ServerInnerV4:       netip.MustParseAddr("10.98.1.2"),
 		Attach:              attach,
 		Selector:            xfrm.Selector{Lo: 100, Hi: 150},
-		MarkBase:            100,
 		SoftLifetimeSeconds: 3600,
 		HardLifetimeSeconds: 7200,
 		Conn:                clientConn,
-		Installer:           clientInst,
+		Installer:           clientEnd.inst,
 	}
 	serverSpec := ESPSessionSpec{
 		Role:                ESPRoleServer,
@@ -175,11 +284,10 @@ func TestESPKeyingExchangeRootWitness(t *testing.T) {
 		ServerInnerV4:       netip.MustParseAddr("10.98.1.2"),
 		Attach:              attach,
 		Selector:            xfrm.Selector{Lo: 200, Hi: 250},
-		MarkBase:            200,
 		SoftLifetimeSeconds: 3600,
 		HardLifetimeSeconds: 7200,
 		Conn:                serverConn,
-		Installer:           serverInst,
+		Installer:           serverEnd.inst,
 	}
 
 	type result struct {
@@ -214,11 +322,11 @@ func TestESPKeyingExchangeRootWitness(t *testing.T) {
 		t.Errorf("server peer SPI = %#08x, want the client's own SPI %#08x", serverRes.sess.PeerSPI, clientRes.sess.OwnSPI)
 	}
 
-	espWitnessReadback(t, clientInst, clientSpec.Selector, clientRes.sess, "10.98.0.1", "10.98.0.2", "10.98.1.1", "10.98.1.2")
-	espWitnessReadback(t, serverInst, serverSpec.Selector, serverRes.sess, "10.98.0.2", "10.98.0.1", "10.98.1.2", "10.98.1.1")
+	espWitnessReadback(t, clientEnd.inst, clientSpec.Selector, clientRes.sess, "10.98.0.1", "10.98.0.2", "10.98.1.1", "10.98.1.2", 42)
+	espWitnessReadback(t, serverEnd.inst, serverSpec.Selector, serverRes.sess, "10.98.0.2", "10.98.0.1", "10.98.1.2", "10.98.1.1", 42)
 
 	// The foreign SA survives the exchange: it sits outside both ranges.
-	espWitnessForeignSurvives(t, h)
+	espWitnessForeignSurvives(t, serverEnd.h)
 
 	if err := clientRes.sess.Teardown(); err != nil {
 		t.Fatalf("client teardown: %v", err)
@@ -226,28 +334,28 @@ func TestESPKeyingExchangeRootWitness(t *testing.T) {
 	if err := serverRes.sess.Teardown(); err != nil {
 		t.Fatalf("server teardown: %v", err)
 	}
-	sasA, err := clientInst.ListSAs(clientSpec.Selector)
+	sasA, err := clientEnd.inst.ListSAs(clientSpec.Selector)
 	if err != nil {
 		t.Fatalf("list client SAs after teardown: %v", err)
 	}
 	if len(sasA) != 0 {
 		t.Errorf("client SAD after teardown = %d SAs, want 0", len(sasA))
 	}
-	polsA, err := clientInst.ListPolicies(clientSpec.Selector)
+	polsA, err := clientEnd.inst.ListPolicies(clientSpec.Selector)
 	if err != nil {
 		t.Fatalf("list client policies after teardown: %v", err)
 	}
 	if len(polsA) != 0 {
 		t.Errorf("client policy table after teardown = %d policies, want 0", len(polsA))
 	}
-	sasB, err := serverInst.ListSAs(serverSpec.Selector)
+	sasB, err := serverEnd.inst.ListSAs(serverSpec.Selector)
 	if err != nil {
 		t.Fatalf("list server SAs after teardown: %v", err)
 	}
 	if len(sasB) != 0 {
 		t.Errorf("server SAD after teardown = %d SAs, want 0", len(sasB))
 	}
-	polsB, err := serverInst.ListPolicies(serverSpec.Selector)
+	polsB, err := serverEnd.inst.ListPolicies(serverSpec.Selector)
 	if err != nil {
 		t.Fatalf("list server policies after teardown: %v", err)
 	}
@@ -256,16 +364,17 @@ func TestESPKeyingExchangeRootWitness(t *testing.T) {
 	}
 	// The foreign SA survives both teardowns: deletion is by selector only,
 	// never a flush (owner's ruling of 2026-12-13).
-	espWitnessForeignSurvives(t, h)
+	espWitnessForeignSurvives(t, serverEnd.h)
 }
 
 // espWitnessReadback reads one end back through the selector-filtered lists:
 // two SAs (the outbound on the own SPI with the own outer pair, the inbound on
 // the peer SPI with the pair swapped), the RFC 4106 AEAD shape with the
-// explicit 128-bit ICV and the if_id binding, the ownership tokens, and the
-// policy pair whose IN side binds the peer's assigned inner address only (the
-// spoof/isolation ruling).
-func espWitnessReadback(t *testing.T, inst *xfrm.Installer, sel xfrm.Selector, sess *ESPSession, outSrc, outDst, ownInner, peerInner string) {
+// explicit 128-bit ICV and the if_id binding, the mark-free shape kernel law
+// forces under the xfrm-interface topology, and the policy pair whose OUT side
+// rides the template to the outbound SA with its outer endpoints and whose IN
+// side matches the inbound SA by reqid (the spoof/isolation ruling).
+func espWitnessReadback(t *testing.T, inst *xfrm.Installer, sel xfrm.Selector, sess *ESPSession, outSrc, outDst, ownInner, peerInner string, wantIfID int) {
 	t.Helper()
 	states, err := inst.ListSAs(sel)
 	if err != nil {
@@ -293,11 +402,18 @@ func espWitnessReadback(t *testing.T, inst *xfrm.Installer, sel xfrm.Selector, s
 		if st.ReplayWindow != int(xfrm.DefaultReplayWindow) {
 			t.Errorf("SA spi %#08x replay window = %d, want %d", st.Spi, st.ReplayWindow, xfrm.DefaultReplayWindow)
 		}
-		if st.Ifid != 42 {
-			t.Errorf("SA spi %#08x if_id = %d, want 42", st.Spi, st.Ifid)
+		if st.Ifid != wantIfID {
+			t.Errorf("SA spi %#08x if_id = %d, want %d", st.Spi, st.Ifid, wantIfID)
 		}
-		if st.Mark == nil || st.Mark.Value != uint32(sess.Mark+(st.Reqid-sel.Lo)) {
-			t.Errorf("SA spi %#08x reqid/mark = %d/%v, want the ownership tokens", st.Spi, st.Reqid, st.Mark)
+		// Mark-free shape: kernel law forces it under the xfrm-interface
+		// topology, so the read-back SA carries no mark.
+		if st.Mark != nil {
+			t.Errorf("SA spi %#08x Mark = %v, want nil (mark-free shape, kernel law)", st.Spi, st.Mark)
+		}
+		// The reqid is the ownership token: outbound on sel.Lo, inbound on
+		// sel.Lo+1.
+		if st.Reqid != sel.Lo && st.Reqid != sel.Lo+1 {
+			t.Errorf("SA spi %#08x reqid = %d, want %d or %d", st.Spi, st.Reqid, sel.Lo, sel.Lo+1)
 		}
 	}
 	if !spiSeen[sess.OwnSPI] || !spiSeen[sess.PeerSPI] {
@@ -312,19 +428,35 @@ func espWitnessReadback(t *testing.T, inst *xfrm.Installer, sel xfrm.Selector, s
 		t.Fatalf("policy table under selector [%d, %d] = %d policies, want 2 (the OUT and IN sides)", sel.Lo, sel.Hi, len(policies))
 	}
 	for _, pol := range policies {
-		if pol.Mark == nil || pol.Mark.Value != uint32(sess.Mark+2) {
-			t.Errorf("policy mark = %v, want the policy-pair token %d", pol.Mark, sess.Mark+2)
+		// Mark-free shape: kernel law forces it under the xfrm-interface
+		// topology.
+		if pol.Mark != nil {
+			t.Errorf("policy mark = %v, want nil (mark-free shape, kernel law)", pol.Mark)
 		}
-		if pol.Ifid != 42 || pol.Ifindex != 7 {
-			t.Errorf("policy if_id/ifindex = %d/%d, want 42/7", pol.Ifid, pol.Ifindex)
+		if pol.Ifid != wantIfID {
+			t.Errorf("policy if_id = %d, want %d", pol.Ifid, wantIfID)
 		}
-		if len(pol.Tmpls) == 1 {
-			// The OUT side rides the template to the outbound SA.
-			if pol.Tmpls[0].Proto != netlink.XFRM_PROTO_ESP || pol.Tmpls[0].Mode != netlink.XFRM_MODE_TUNNEL {
-				t.Errorf("OUT template = %+v, want ESP in tunnel mode", pol.Tmpls[0])
-			}
-			if pol.Tmpls[0].Reqid != sel.Lo {
-				t.Errorf("OUT template reqid = %d, want %d (the outbound SA)", pol.Tmpls[0].Reqid, sel.Lo)
+		// The selector ifindex stays unset: netlink serializes it into the
+		// selector, and the selector's ifindex must be zero to match the
+		// interface flows (owner's ruling of 2026-12-13, kernel-law
+		// verified).
+		if pol.Ifindex != 0 {
+			t.Errorf("policy Ifindex = %d, want 0 (unset selector ifindex, kernel law)", pol.Ifindex)
+		}
+		if len(pol.Tmpls) != 1 {
+			t.Fatalf("policy carries %d templates, want exactly 1 (the OUT and IN sides each ride one)", len(pol.Tmpls))
+		}
+		tmpl := pol.Tmpls[0]
+		if tmpl.Proto != netlink.XFRM_PROTO_ESP || tmpl.Mode != netlink.XFRM_MODE_TUNNEL {
+			t.Errorf("template = %+v, want ESP in tunnel mode", tmpl)
+		}
+		switch tmpl.Reqid {
+		case sel.Lo:
+			// The OUT side rides the template to the outbound SA and
+			// carries its outer endpoints: tunnel-mode templates resolve
+			// their SA by exact address.
+			if !tmpl.Src.Equal(net.ParseIP(outSrc)) || !tmpl.Dst.Equal(net.ParseIP(outDst)) {
+				t.Errorf("OUT template endpoints = %v -> %v, want %v -> %v", tmpl.Src, tmpl.Dst, outSrc, outDst)
 			}
 			if pol.Src == nil || pol.Src.String() != ownInner+"/32" {
 				t.Errorf("OUT src = %v, want %s/32 (this end's own inner endpoint)", pol.Src, ownInner)
@@ -332,23 +464,24 @@ func espWitnessReadback(t *testing.T, inst *xfrm.Installer, sel xfrm.Selector, s
 			if pol.Dst == nil || pol.Dst.String() != peerInner+"/32" {
 				t.Errorf("OUT dst = %v, want %s/32 (the peer's inner endpoint)", pol.Dst, peerInner)
 			}
-		} else if len(pol.Tmpls) == 0 {
-			// The IN side binds the peer's assigned inner address only.
+		case sel.Lo + 1:
+			// The IN side matches the inbound SA by reqid with no
+			// endpoints and binds the peer's assigned inner address only.
 			if pol.Src == nil || pol.Src.String() != peerInner+"/32" {
 				t.Errorf("IN src = %v, want the peer's assigned address only: %s/32", pol.Src, peerInner)
 			}
 			if pol.Dst == nil || pol.Dst.String() != ownInner+"/32" {
 				t.Errorf("IN dst = %v, want %s/32 (this end's own inner endpoint)", pol.Dst, ownInner)
 			}
-		} else {
-			t.Errorf("policy carries %d templates, want the OUT side's one or the IN side's none", len(pol.Tmpls))
+		default:
+			t.Errorf("template reqid = %d, want %d (OUT) or %d (IN)", tmpl.Reqid, sel.Lo, sel.Lo+1)
 		}
 	}
 }
 
-// espWitnessForeignSurvives proves the foreign SA (reqid 900, mark 901,
-// outside both ownership ranges) is still in the SAD: deletion by selector
-// leaves foreign state untouched.
+// espWitnessForeignSurvives proves the foreign SA (reqid 900, outside both
+// ownership ranges) is still in the SAD: deletion by selector leaves foreign
+// state untouched.
 func espWitnessForeignSurvives(t *testing.T, h *netlink.Handle) {
 	t.Helper()
 	states, err := h.XfrmStateList(nl.FAMILY_ALL)

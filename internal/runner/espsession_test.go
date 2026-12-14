@@ -162,8 +162,9 @@ func espPeer(t *testing.T, other net.Conn, announceSPI uint32, announceKind byte
 }
 
 // espTestSpec is the shared spec for the unit tests: dummy outer and inner
-// addresses, a 32-octet seed, one ownership range with room for both SA
-// reqids and the policy marks.
+// addresses, a 32-octet seed, and one ownership range with room for both SA
+// reqids. Encap ports stay unset: the unit tests witness the bare-ESP shape,
+// and the encap socket is witnessed separately.
 func espTestSpec(role ESPRole, conn io.ReadWriter, inst ESPInstaller) ESPSessionSpec {
 	seed := make([]byte, 32)
 	for i := range seed {
@@ -178,7 +179,6 @@ func espTestSpec(role ESPRole, conn io.ReadWriter, inst ESPInstaller) ESPSession
 		ClientInnerV4:       netip.MustParseAddr("10.98.1.1"),
 		ServerInnerV4:       netip.MustParseAddr("10.98.1.2"),
 		Selector:            xfrm.Selector{Lo: 100, Hi: 150},
-		MarkBase:            100,
 		SoftLifetimeSeconds: 3600,
 		HardLifetimeSeconds: 7200,
 		Conn:                conn,
@@ -215,17 +215,18 @@ func espNetIP(addr netip.Addr) net.IP {
 
 // TestESPSessionHappyPath runs the full exchange for both roles over a pipe
 // pair with a fake installer and witnesses exactly what the seam saw: the
-// outbound SA with the own SPI, own-direction key, outer addresses, and
-// ownership tokens; the inbound SA with the peer SPI, peer-direction key, and
-// swapped addresses; the two policies of the pair; and the confirm record
-// going out before the exchange returned.
+// outbound SA with the own SPI, own-direction key, outer addresses, and reqid;
+// the inbound SA with the peer SPI, peer-direction key, and swapped addresses;
+// the two policies of the pair with their inbound reqid and outer endpoints;
+// and the confirm record going out before the exchange returned. Every SA
+// stays mark-free: kernel law forces it under the xfrm-interface topology.
 func TestESPSessionHappyPath(t *testing.T) {
 	peerSPI := uint32(0xABCD0001)
 	for _, role := range []ESPRole{ESPRoleClient, ESPRoleServer} {
 		t.Run(fmt.Sprintf("role %d", role), func(t *testing.T) {
 			localConn, peerConn := net.Pipe()
-			defer localConn.Close()
-			defer peerConn.Close()
+			defer func() { _ = localConn.Close() }()
+			defer func() { _ = peerConn.Close() }()
 			fake := &fakeESPInstaller{}
 			spec := espTestSpec(role, localConn, fake)
 			peerDone := espPeer(t, peerConn, peerSPI, tunnel.ESPKeyKindAnnounce, true)
@@ -244,8 +245,8 @@ func TestESPSessionHappyPath(t *testing.T) {
 			if sess.PeerSPI != peerSPI {
 				t.Errorf("PeerSPI = %#08x, want %#08x (the peer's announced SPI)", sess.PeerSPI, peerSPI)
 			}
-			if sess.ReqID != spec.Selector.Lo || sess.Mark != spec.MarkBase {
-				t.Errorf("session identity ReqID/Mark = %d/%d, want %d/%d", sess.ReqID, sess.Mark, spec.Selector.Lo, spec.MarkBase)
+			if sess.ReqID != spec.Selector.Lo {
+				t.Errorf("session identity ReqID = %d, want %d", sess.ReqID, spec.Selector.Lo)
 			}
 
 			if len(fake.sas) != 2 {
@@ -258,8 +259,14 @@ func TestESPSessionHappyPath(t *testing.T) {
 			if out.Src != spec.OuterLocal || out.Dst != spec.OuterRemote {
 				t.Errorf("outbound SA addrs = %v/%v, want %v/%v", out.Src, out.Dst, spec.OuterLocal, spec.OuterRemote)
 			}
-			if out.ReqID != spec.Selector.Lo || out.Mark != spec.MarkBase {
-				t.Errorf("outbound SA tokens = %d/%d, want %d/%d", out.ReqID, out.Mark, spec.Selector.Lo, spec.MarkBase)
+			if out.ReqID != spec.Selector.Lo {
+				t.Errorf("outbound SA ReqID = %d, want %d", out.ReqID, spec.Selector.Lo)
+			}
+			// Mark-free shape: the derivation contract zero-fills the mark
+			// and the installer never serializes it (kernel law under the
+			// xfrm-interface topology).
+			if out.Mark != 0 {
+				t.Errorf("outbound SA Mark = %d, want 0 (mark-free shape)", out.Mark)
 			}
 			in := fake.sas[1]
 			if in.SPI != peerSPI {
@@ -268,8 +275,11 @@ func TestESPSessionHappyPath(t *testing.T) {
 			if in.Src != spec.OuterRemote || in.Dst != spec.OuterLocal {
 				t.Errorf("inbound SA addrs = %v/%v, want the pair swapped: %v/%v", in.Src, in.Dst, spec.OuterRemote, spec.OuterLocal)
 			}
-			if in.ReqID != spec.Selector.Lo+1 || in.Mark != spec.MarkBase+1 {
-				t.Errorf("inbound SA tokens = %d/%d, want %d/%d", in.ReqID, in.Mark, spec.Selector.Lo+1, spec.MarkBase+1)
+			if in.ReqID != spec.Selector.Lo+1 {
+				t.Errorf("inbound SA ReqID = %d, want %d", in.ReqID, spec.Selector.Lo+1)
+			}
+			if in.Mark != 0 {
+				t.Errorf("inbound SA Mark = %d, want 0 (mark-free shape)", in.Mark)
 			}
 
 			if len(fake.policies) != 2 {
@@ -283,8 +293,16 @@ func TestESPSessionHappyPath(t *testing.T) {
 				if p.spec.ReqID != spec.Selector.Lo {
 					t.Errorf("policy %s tmpl ReqID = %d, want %d (the outbound SA's reqid)", p.dir, p.spec.ReqID, spec.Selector.Lo)
 				}
-				if p.spec.Mark != spec.MarkBase+2 {
-					t.Errorf("policy %s mark = %d, want %d", p.dir, p.spec.Mark, spec.MarkBase+2)
+				// The IN template points at the inbound SA's reqid:
+				// tunnel-mode decapsulation requires it (owner's ruling of
+				// 2026-12-13, kernel-law verified).
+				if p.spec.InReqID != spec.Selector.Lo+1 {
+					t.Errorf("policy %s InReqID = %d, want %d (the inbound SA's reqid)", p.dir, p.spec.InReqID, spec.Selector.Lo+1)
+				}
+				// The OUT template carries the outer endpoints: tunnel-mode
+				// templates resolve their SA by exact address.
+				if p.spec.OuterLocal != spec.OuterLocal || p.spec.OuterRemote != spec.OuterRemote {
+					t.Errorf("policy %s outer endpoints = %v/%v, want %v/%v", p.dir, p.spec.OuterLocal, p.spec.OuterRemote, spec.OuterLocal, spec.OuterRemote)
 				}
 			}
 			// The selectors bind host routes on the assigned addresses: the
@@ -321,8 +339,8 @@ func TestESPSessionSPIPairing(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			localConn, peerConn := net.Pipe()
-			defer localConn.Close()
-			defer peerConn.Close()
+			defer func() { _ = localConn.Close() }()
+			defer func() { _ = peerConn.Close() }()
 			fake := &fakeESPInstaller{}
 			spec := espTestSpec(tc.role, localConn, fake)
 			peerDone := espPeer(t, peerConn, peerSPI, tunnel.ESPKeyKindAnnounce, true)
@@ -367,8 +385,8 @@ func TestESPSessionSPIPairing(t *testing.T) {
 // it silently.
 func TestESPSessionPeerAnnounceWrongKind(t *testing.T) {
 	localConn, peerConn := net.Pipe()
-	defer localConn.Close()
-	defer peerConn.Close()
+	defer func() { _ = localConn.Close() }()
+	defer func() { _ = peerConn.Close() }()
 	fake := &fakeESPInstaller{}
 	spec := espTestSpec(ESPRoleClient, localConn, fake)
 	peerDone := espPeer(t, peerConn, 0xABCD0001, tunnel.ESPKeyKindConfirm, false)
@@ -400,8 +418,8 @@ func TestESPSessionPeerAnnounceWrongKind(t *testing.T) {
 // exchange refuses at the announce-read step.
 func TestESPSessionShortRead(t *testing.T) {
 	localConn, peerConn := net.Pipe()
-	defer localConn.Close()
-	defer peerConn.Close()
+	defer func() { _ = localConn.Close() }()
+	defer func() { _ = peerConn.Close() }()
 	fake := &fakeESPInstaller{}
 	spec := espTestSpec(ESPRoleClient, localConn, fake)
 
@@ -446,8 +464,8 @@ func TestESPSessionShortRead(t *testing.T) {
 // never a flush).
 func TestESPSessionInstallFailureRollback(t *testing.T) {
 	localConn, peerConn := net.Pipe()
-	defer localConn.Close()
-	defer peerConn.Close()
+	defer func() { _ = localConn.Close() }()
+	defer func() { _ = peerConn.Close() }()
 	fake := &fakeESPInstaller{failAt: 3} // both SAs go in, the first policy refuses
 	spec := espTestSpec(ESPRoleClient, localConn, fake)
 	peerDone := espPeer(t, peerConn, 0xABCD0001, tunnel.ESPKeyKindAnnounce, false)
@@ -479,8 +497,8 @@ func TestESPSessionInstallFailureRollback(t *testing.T) {
 // Unwrap: the exchange never silently re-derives or falls back.
 func TestESPSessionDeriveRefusalPropagates(t *testing.T) {
 	localConn, peerConn := net.Pipe()
-	defer localConn.Close()
-	defer peerConn.Close()
+	defer func() { _ = localConn.Close() }()
+	defer func() { _ = peerConn.Close() }()
 	fake := &fakeESPInstaller{}
 	spec := espTestSpec(ESPRoleClient, localConn, fake)
 	spec.EpochSeed = spec.EpochSeed[:16] // wrong width: the derivation refuses it
@@ -513,8 +531,8 @@ func TestESPSessionDeriveRefusalPropagates(t *testing.T) {
 // second teardown is safe (deleting an empty range is a no-op).
 func TestESPSessionTeardownDeleteBySelector(t *testing.T) {
 	localConn, peerConn := net.Pipe()
-	defer localConn.Close()
-	defer peerConn.Close()
+	defer func() { _ = localConn.Close() }()
+	defer func() { _ = peerConn.Close() }()
 	fake := &fakeESPInstaller{}
 	spec := espTestSpec(ESPRoleServer, localConn, fake)
 	peerDone := espPeer(t, peerConn, 0xABCD0001, tunnel.ESPKeyKindAnnounce, true)

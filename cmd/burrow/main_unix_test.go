@@ -2966,7 +2966,7 @@ func TestAnchorFIFORefusedAtStartupAndReload(t *testing.T) {
 		go func() {
 			done <- runner.ServeDaemonAuth(ctx, "127.0.0.1:9", nil, "aesgcm", "tcp", 1420,
 				time.Second, time.Second, fifo, "", time.Second,
-				"", 4, time.Second, "", nil, "", nil, nil, strings.NewReader(""), io.Discard, &safeBuffer{}, false, false, nil)
+				"", 4, time.Second, "", nil, "", nil, nil, strings.NewReader(""), io.Discard, &safeBuffer{}, false, false, nil, nil)
 		}()
 		select {
 		case err := <-done:

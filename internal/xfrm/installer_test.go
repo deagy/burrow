@@ -72,18 +72,23 @@ func TestRootAxisActions(t *testing.T) {
 
 // TestSAMaterialEncoding pins the pure encoding of SAMaterial into the netlink
 // state: the AEAD name and explicit 128-bit ICV, the 36-octet key blob width,
-// the reqid/mark/spi pass-through, the replay-window default, and the
-// lifetimes. The kernel-side acceptance is witnessed separately under root.
+// the reqid/spi pass-through, the replay-window default, the lifetimes, and
+// the mark-free shape — kernel law forces it under the xfrm-interface
+// topology, so a material carrying a mark encodes without one. The encap
+// template rides only when both ports are set. The kernel-side acceptance is
+// witnessed separately under root.
 func TestSAMaterialEncoding(t *testing.T) {
 	key := make([]byte, espKeyMaterialSize)
 	for i := range key {
 		key[i] = byte(i)
 	}
 	mat := SAMaterial{
-		SPI:                 0x1234,
-		Direction:           DirectionC2S,
-		KeyMaterial:         key,
-		ReqID:               150,
+		SPI:         0x1234,
+		Direction:   DirectionC2S,
+		KeyMaterial: key,
+		ReqID:       150,
+		// The derivation contract zero-fills Mark, but the installer must
+		// stay mark-free even if a caller sets one: kernel law forces it.
 		Mark:                151,
 		ReplayWindow:        0,
 		SoftLifetimeSeconds: 3600,
@@ -129,11 +134,10 @@ func TestSAMaterialEncoding(t *testing.T) {
 		if st.Reqid != 150 {
 			t.Errorf("Reqid = %d, want 150", st.Reqid)
 		}
-		if st.Mark == nil {
-			t.Fatal("Mark is nil, want a mark carrying 151")
-		}
-		if st.Mark.Value != uint32(151) {
-			t.Errorf("Mark.Value = %d, want 151", st.Mark.Value)
+		// Mark-free shape: kernel law forces it under the xfrm-interface
+		// topology, so even a material carrying a mark encodes without one.
+		if st.Mark != nil {
+			t.Errorf("Mark = %v, want nil (mark-free shape, kernel law)", st.Mark)
 		}
 		if st.Aead == nil {
 			t.Fatal("Aead is nil, want the RFC 4106 AEAD")
@@ -263,96 +267,127 @@ func TestSAMaterialEncoding(t *testing.T) {
 		}
 	})
 
-	t.Run("mark mask is exact", func(t *testing.T) {
+	t.Run("encap template rides when both ports set", func(t *testing.T) {
+		mat.EncapSport = 4500
+		mat.EncapDstPort = 4500
 		st, err := saFromMaterial(mat)
 		if err != nil {
 			t.Fatalf("saFromMaterial: %v", err)
 		}
-		if st.Mark == nil {
-			t.Fatal("Mark is nil, want the exact-match mark")
+		if st.Encap == nil {
+			t.Fatal("Encap is nil, want the espinudp template")
 		}
-		if st.Mark.Mask != 0xffffffff {
-			t.Errorf("Mark.Mask = %#08x, want 0xffffffff (ownership tokens match exactly)", st.Mark.Mask)
+		if st.Encap.Type != netlink.XFRM_ENCAP_ESPINUDP {
+			t.Errorf("Encap.Type = %d, want %d", st.Encap.Type, netlink.XFRM_ENCAP_ESPINUDP)
+		}
+		if st.Encap.SrcPort != 4500 || st.Encap.DstPort != 4500 {
+			t.Errorf("Encap ports = %d/%d, want 4500/4500", st.Encap.SrcPort, st.Encap.DstPort)
+		}
+	})
+
+	t.Run("half-set encap ports refused", func(t *testing.T) {
+		mat.EncapSport = 4500
+		mat.EncapDstPort = 0
+		_, err := saFromMaterial(mat)
+		if err == nil {
+			t.Fatal("half-set encap ports accepted, want an error")
+		}
+		if !strings.Contains(err.Error(), "encap ports") {
+			t.Errorf("error = %q, want it to name the encap ports", err)
+		}
+		mat.EncapSport = 0
+		mat.EncapDstPort = 4500
+		_, err = saFromMaterial(mat)
+		if err == nil {
+			t.Fatal("half-set encap ports (dport only) accepted, want an error")
+		}
+	})
+
+	t.Run("unset encap ports stay bare", func(t *testing.T) {
+		mat.EncapSport = 0
+		mat.EncapDstPort = 0
+		st, err := saFromMaterial(mat)
+		if err != nil {
+			t.Fatalf("saFromMaterial: %v", err)
+		}
+		if st.Encap != nil {
+			t.Errorf("Encap = %v, want nil (unset ports install bare ESP)", st.Encap)
 		}
 	})
 }
 
 // TestSelectorOwnership pins the ownership matching both deletion paths use:
-// an SA is ours when either of its tokens falls inside the range; a policy is
-// ours when it carries our mark and, if it carries templates, points at least
-// one of them at one of our reqids.
+// an SA is ours when its reqid falls inside the range AND its if_id matches
+// the selector's interface scoping; a policy is ours when its if_id matches
+// and at least one of its templates points at one of our reqids. The AND is
+// exact: a foreign object whose reqid happens to fall inside the range but
+// carries a different if_id survives untouched.
 func TestSelectorOwnership(t *testing.T) {
-	sel := Selector{Lo: 100, Hi: 200}
+	openSel := Selector{Lo: 100, Hi: 200}
+	scopedSel := Selector{Lo: 100, Hi: 200, IfID: 7}
 
-	t.Run("SA reqid inside", func(t *testing.T) {
-		st := &netlink.XfrmState{Reqid: 150}
-		if !selectorOwnsSA(sel, st) {
-			t.Error("SA with reqid 150 inside [100, 200] not owned, want owned")
+	t.Run("SA reqid inside open selector", func(t *testing.T) {
+		st := &netlink.XfrmState{Reqid: 150, Ifid: 9}
+		if !selectorOwnsSA(openSel, st) {
+			t.Error("SA with reqid 150 inside [100, 200] not owned under the open selector, want owned")
 		}
 	})
 
-	t.Run("SA mark inside alone", func(t *testing.T) {
-		st := &netlink.XfrmState{Reqid: 0, Mark: &netlink.XfrmMark{Value: 151}}
-		if !selectorOwnsSA(sel, st) {
-			t.Error("SA with mark 151 inside [100, 200] not owned, want owned")
+	t.Run("SA reqid inside but if_id mismatch survives", func(t *testing.T) {
+		st := &netlink.XfrmState{Reqid: 150, Ifid: 8}
+		if selectorOwnsSA(scopedSel, st) {
+			t.Error("SA with reqid 150 but if_id 8 owned under if_id 7 selector, want not owned (foreign survives)")
 		}
 	})
 
-	t.Run("SA both tokens outside", func(t *testing.T) {
-		st := &netlink.XfrmState{Reqid: 900, Mark: &netlink.XfrmMark{Value: 901}}
-		if selectorOwnsSA(sel, st) {
-			t.Error("SA with reqid 900 and mark 901 owned, want not owned")
+	t.Run("SA reqid inside matching if_id owned", func(t *testing.T) {
+		st := &netlink.XfrmState{Reqid: 150, Ifid: 7}
+		if !selectorOwnsSA(scopedSel, st) {
+			t.Error("SA with reqid 150 and if_id 7 not owned under the matching selector, want owned")
 		}
 	})
 
-	t.Run("SA nil mark outside reqid", func(t *testing.T) {
-		st := &netlink.XfrmState{Reqid: 900}
-		if selectorOwnsSA(sel, st) {
-			t.Error("SA with reqid 900 and nil mark owned, want not owned")
+	t.Run("SA reqid outside range", func(t *testing.T) {
+		st := &netlink.XfrmState{Reqid: 900, Ifid: 7}
+		if selectorOwnsSA(scopedSel, st) {
+			t.Error("SA with reqid 900 owned, want not owned")
 		}
 	})
 
-	t.Run("policy mark inside with matching tmpl", func(t *testing.T) {
+	t.Run("policy tmpl reqid inside with matching if_id owned", func(t *testing.T) {
 		pol := &netlink.XfrmPolicy{
-			Mark:  &netlink.XfrmMark{Value: 151},
+			Ifid:  7,
 			Tmpls: []netlink.XfrmPolicyTmpl{{Reqid: 150}},
 		}
-		if !selectorOwnsPolicy(sel, pol) {
-			t.Error("policy with mark 151 and tmpl reqid 150 not owned, want owned")
+		if !selectorOwnsPolicy(scopedSel, pol) {
+			t.Error("policy with tmpl reqid 150 and if_id 7 not owned, want owned")
 		}
 	})
 
-	t.Run("policy mark inside with no tmpl rides the mark alone", func(t *testing.T) {
-		pol := &netlink.XfrmPolicy{Mark: &netlink.XfrmMark{Value: 151}}
-		if !selectorOwnsPolicy(sel, pol) {
-			t.Error("templateless policy with mark 151 not owned, want owned")
-		}
-	})
-
-	t.Run("policy mark outside", func(t *testing.T) {
+	t.Run("policy tmpl reqid inside but if_id mismatch survives", func(t *testing.T) {
 		pol := &netlink.XfrmPolicy{
-			Mark:  &netlink.XfrmMark{Value: 901},
+			Ifid:  8,
 			Tmpls: []netlink.XfrmPolicyTmpl{{Reqid: 150}},
 		}
-		if selectorOwnsPolicy(sel, pol) {
-			t.Error("policy with mark 901 owned, want not owned")
+		if selectorOwnsPolicy(scopedSel, pol) {
+			t.Error("policy with tmpl reqid 150 but if_id 8 owned under if_id 7 selector, want not owned (foreign survives)")
 		}
 	})
 
-	t.Run("policy mark inside tmpl reqid outside", func(t *testing.T) {
+	t.Run("policy tmpl reqid outside range", func(t *testing.T) {
 		pol := &netlink.XfrmPolicy{
-			Mark:  &netlink.XfrmMark{Value: 151},
+			Ifid:  7,
 			Tmpls: []netlink.XfrmPolicyTmpl{{Reqid: 900}},
 		}
-		if selectorOwnsPolicy(sel, pol) {
-			t.Error("policy with mark 151 but tmpl reqid 900 owned, want not owned")
+		if selectorOwnsPolicy(scopedSel, pol) {
+			t.Error("policy with tmpl reqid 900 owned, want not owned")
 		}
 	})
 
-	t.Run("policy nil mark", func(t *testing.T) {
-		pol := &netlink.XfrmPolicy{Tmpls: []netlink.XfrmPolicyTmpl{{Reqid: 150}}}
-		if selectorOwnsPolicy(sel, pol) {
-			t.Error("policy with nil mark owned, want not owned")
+	t.Run("templateless policy is foreign by construction", func(t *testing.T) {
+		pol := &netlink.XfrmPolicy{Ifid: 7}
+		if selectorOwnsPolicy(scopedSel, pol) {
+			t.Error("templateless policy owned, want not owned (both installed sides always carry a template)")
 		}
 	})
 }

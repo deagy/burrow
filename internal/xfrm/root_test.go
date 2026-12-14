@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"net"
+	"net/netip"
 	"os"
 	"runtime"
 	"testing"
@@ -38,14 +39,14 @@ func xfrmRootHandle(t *testing.T) *netlink.Handle {
 	name := "burrow-xfrm-" + hex.EncodeToString(rnd)
 	ns, err := netns.NewNamed(name)
 	if err != nil {
-		netns.Set(origNS)
+		_ = netns.Set(origNS)
 		runtime.UnlockOSThread()
 		skipOrFatalOnRootAxis(t, "creating the namespace")
 	}
 	t.Cleanup(func() {
-		ns.Close()
-		netns.DeleteNamed(name)
-		netns.Set(origNS)
+		_ = ns.Close()
+		_ = netns.DeleteNamed(name)
+		_ = netns.Set(origNS)
 		runtime.UnlockOSThread()
 	})
 	if err := netns.Set(ns); err != nil {
@@ -82,18 +83,22 @@ func scratchKey() []byte {
 // TestInstallSAAndPolicyReadback installs one SA and one policy pair in a
 // dedicated namespace and reads both back through the selector-filtered
 // lists: the AEAD name, the 36-octet key width, the explicit 128-bit ICV, the
-// replay window default, the reqid/mark ownership tokens, the lifetimes, and
-// the OUT template / IN filter shapes with their IF_ID bindings.
+// replay window default, the reqid ownership token, the lifetimes, the mark-
+// free shape kernel law forces under the xfrm-interface topology, and the OUT
+// template with its outer endpoints / IN template with its inbound reqid,
+// both carrying their IF_ID bindings.
 func TestInstallSAAndPolicyReadback(t *testing.T) {
 	h := xfrmRootHandle(t)
 	defer h.Close()
 	inst := &Installer{handle: h}
 
 	mat := SAMaterial{
-		SPI:                 0x1234,
-		Direction:           DirectionC2S,
-		KeyMaterial:         scratchKey(),
-		ReqID:               150,
+		SPI:         0x1234,
+		Direction:   DirectionC2S,
+		KeyMaterial: scratchKey(),
+		ReqID:       150,
+		// The derivation contract zero-fills Mark; the installer must stay
+		// mark-free even if a caller sets one, so the read-back proves it.
 		Mark:                151,
 		ReplayWindow:        0,
 		SoftLifetimeSeconds: 3600,
@@ -104,11 +109,13 @@ func TestInstallSAAndPolicyReadback(t *testing.T) {
 	}
 
 	spec := PolicySpec{
-		Src:    mustIPNet(t, "10.99.0.0/24"),
-		Dst:    mustIPNet(t, "10.99.1.0/24"),
-		ReqID:  150,
-		Mark:   151,
-		Attach: AttachSpec{IFIndex: 7, IFID: 42},
+		Src:         mustIPNet(t, "10.99.0.0/24"),
+		Dst:         mustIPNet(t, "10.99.1.0/24"),
+		ReqID:       150,
+		InReqID:     151,
+		OuterLocal:  netip.AddrFrom4([4]byte{10, 98, 0, 1}),
+		OuterRemote: netip.AddrFrom4([4]byte{10, 98, 0, 2}),
+		Attach:      AttachSpec{IFIndex: 7, IFID: 42},
 	}
 	if err := inst.InstallPolicy(spec); err != nil {
 		t.Fatalf("InstallPolicy: %v", err)
@@ -146,11 +153,11 @@ func TestInstallSAAndPolicyReadback(t *testing.T) {
 		if st.Reqid != 150 {
 			t.Errorf("Reqid = %d, want 150", st.Reqid)
 		}
-		if st.Mark == nil {
-			t.Fatal("read-back SA carries no mark")
-		}
-		if st.Mark.Value != uint32(151) {
-			t.Errorf("Mark.Value = %d, want 151", st.Mark.Value)
+		// Mark-free shape: kernel law forces it under the xfrm-interface
+		// topology, so the read-back SA carries no mark even though the
+		// material carried one.
+		if st.Mark != nil {
+			t.Errorf("read-back SA Mark = %v, want nil (mark-free shape, kernel law)", st.Mark)
 		}
 		if st.Limits.TimeSoft != uint64(3600) {
 			t.Errorf("TimeSoft = %d, want 3600", st.Limits.TimeSoft)
@@ -184,8 +191,12 @@ func TestInstallSAAndPolicyReadback(t *testing.T) {
 			t.Fatal("the IN side of the pair is missing")
 		}
 
-		if out.Proto != netlink.XFRM_PROTO_ESP {
-			t.Errorf("OUT Proto = %d, want %d", out.Proto, netlink.XFRM_PROTO_ESP)
+		// Selector proto stays unset: netlink serializes it into the
+		// selector, and the selector's proto must be zero to match the
+		// inner flows and the interface flows (owner's ruling of
+		// 2026-12-13, kernel-law verified).
+		if out.Proto != 0 {
+			t.Errorf("OUT Proto = %d, want 0 (unset selector proto, kernel law)", out.Proto)
 		}
 		if len(out.Tmpls) != 1 {
 			t.Fatalf("OUT templates = %d, want 1", len(out.Tmpls))
@@ -199,33 +210,53 @@ func TestInstallSAAndPolicyReadback(t *testing.T) {
 		if out.Tmpls[0].Reqid != 150 {
 			t.Errorf("OUT tmpl Reqid = %d, want 150", out.Tmpls[0].Reqid)
 		}
-		if out.Mark == nil {
-			t.Fatal("OUT policy carries no mark")
+		// The OUT template carries its outer endpoints: tunnel-mode
+		// templates resolve their SA by exact address (owner's ruling of
+		// 2026-12-13, kernel-law verified).
+		if !out.Tmpls[0].Src.Equal(net.IPv4(10, 98, 0, 1)) {
+			t.Errorf("OUT tmpl Src = %v, want 10.98.0.1", out.Tmpls[0].Src)
 		}
-		if out.Mark.Value != uint32(151) {
-			t.Errorf("OUT Mark.Value = %d, want 151", out.Mark.Value)
+		if !out.Tmpls[0].Dst.Equal(net.IPv4(10, 98, 0, 2)) {
+			t.Errorf("OUT tmpl Dst = %v, want 10.98.0.2", out.Tmpls[0].Dst)
 		}
-		if out.Ifindex != 7 {
-			t.Errorf("OUT Ifindex = %d, want 7", out.Ifindex)
+		// Mark-free shape: kernel law forces it under the xfrm-interface
+		// topology.
+		if out.Mark != nil {
+			t.Errorf("OUT policy Mark = %v, want nil (mark-free shape, kernel law)", out.Mark)
+		}
+		// Ifindex stays unset: netlink serializes it into the selector, and
+		// the selector's ifindex must be zero to match the interface flows.
+		if out.Ifindex != 0 {
+			t.Errorf("OUT Ifindex = %d, want 0 (unset selector ifindex, kernel law)", out.Ifindex)
 		}
 		if out.Ifid != 42 {
 			t.Errorf("OUT Ifid = %d, want 42", out.Ifid)
 		}
 
-		if in.Proto != netlink.XFRM_PROTO_ESP {
-			t.Errorf("IN Proto = %d, want %d", in.Proto, netlink.XFRM_PROTO_ESP)
+		// Selector proto stays unset on the IN side too.
+		if in.Proto != 0 {
+			t.Errorf("IN Proto = %d, want 0 (unset selector proto, kernel law)", in.Proto)
 		}
-		if len(in.Tmpls) != 0 {
-			t.Errorf("IN templates = %d, want 0 (the IN side is the filter, no template)", len(in.Tmpls))
+		// The IN side carries the template matching the inbound SA:
+		// tunnel-mode decapsulation requires it (owner's ruling of
+		// 2026-12-13, kernel-law verified). It carries no endpoints.
+		if len(in.Tmpls) != 1 {
+			t.Fatalf("IN templates = %d, want 1 (the IN side matches the inbound SA)", len(in.Tmpls))
 		}
-		if in.Mark == nil {
-			t.Fatal("IN policy carries no mark")
+		if in.Tmpls[0].Proto != netlink.XFRM_PROTO_ESP {
+			t.Errorf("IN tmpl Proto = %d, want %d", in.Tmpls[0].Proto, netlink.XFRM_PROTO_ESP)
 		}
-		if in.Mark.Value != uint32(151) {
-			t.Errorf("IN Mark.Value = %d, want 151", in.Mark.Value)
+		if in.Tmpls[0].Mode != netlink.XFRM_MODE_TUNNEL {
+			t.Errorf("IN tmpl Mode = %d, want %d", in.Tmpls[0].Mode, netlink.XFRM_MODE_TUNNEL)
 		}
-		if in.Ifindex != 7 {
-			t.Errorf("IN Ifindex = %d, want 7", in.Ifindex)
+		if in.Tmpls[0].Reqid != 151 {
+			t.Errorf("IN tmpl Reqid = %d, want 151 (the inbound SA's reqid)", in.Tmpls[0].Reqid)
+		}
+		if in.Mark != nil {
+			t.Errorf("IN policy Mark = %v, want nil (mark-free shape, kernel law)", in.Mark)
+		}
+		if in.Ifindex != 0 {
+			t.Errorf("IN Ifindex = %d, want 0 (unset selector ifindex, kernel law)", in.Ifindex)
 		}
 		if in.Ifid != 42 {
 			t.Errorf("IN Ifid = %d, want 42", in.Ifid)
@@ -233,11 +264,14 @@ func TestInstallSAAndPolicyReadback(t *testing.T) {
 	})
 }
 
-// TestDeleteSABySelectorForeignSurvives pre-seeds a foreign SA whose reqid and
-// mark sit outside the instance range, installs an SA inside the range, and
-// runs the delete-by-selector reconciliation: the foreign SA survives and the
-// instance's own SA is gone. This is the witness that deletion never reaches
-// past the selector (owner's ruling of 2026-12-13).
+// TestDeleteSABySelectorForeignSurvives pre-seeds two foreign SAs — one whose
+// reqid sits outside the instance range and one whose reqid sits inside the
+// range but carries a different if_id — installs an SA inside the range under
+// the instance's if_id, and runs the delete-by-selector reconciliation: both
+// foreign SAs survive and the instance's own SA is gone. This is the witness
+// that deletion never reaches past the selector (owner's ruling of
+// 2026-12-13): ownership is reqid AND if_id, so an in-range foreign object
+// under a different interface survives.
 func TestDeleteSABySelectorForeignSurvives(t *testing.T) {
 	h := xfrmRootHandle(t)
 	defer h.Close()
@@ -259,6 +293,24 @@ func TestDeleteSABySelectorForeignSurvives(t *testing.T) {
 		t.Fatalf("seed foreign SA: %v", err)
 	}
 
+	// The in-range foreign: reqid inside [100, 200] but if_id 99, while the
+	// instance's selector scopes if_id 7. The AND leaves it behind.
+	foreignInRange := &netlink.XfrmState{
+		Proto: netlink.XFRM_PROTO_ESP,
+		Mode:  netlink.XFRM_MODE_TUNNEL,
+		Spi:   0x8888,
+		Reqid: 150,
+		Ifid:  99,
+		Aead: &netlink.XfrmStateAlgo{
+			Name:   espAEADName,
+			Key:    scratchKey(),
+			ICVLen: 128,
+		},
+	}
+	if err := h.XfrmStateAdd(foreignInRange); err != nil {
+		t.Fatalf("seed in-range foreign SA: %v", err)
+	}
+
 	mat := SAMaterial{
 		SPI:                 0x1234,
 		Direction:           DirectionS2C,
@@ -268,32 +320,45 @@ func TestDeleteSABySelectorForeignSurvives(t *testing.T) {
 		ReplayWindow:        DefaultReplayWindow,
 		SoftLifetimeSeconds: 3600,
 		HardLifetimeSeconds: 7200,
+		Ifid:                7,
 	}
 	if err := inst.InstallSA(mat); err != nil {
 		t.Fatalf("InstallSA: %v", err)
 	}
 
-	sel := Selector{Lo: 100, Hi: 200}
+	sel := Selector{Lo: 100, Hi: 200, IfID: 7}
 	if err := inst.DeleteSA(sel); err != nil {
 		t.Fatalf("DeleteSA: %v", err)
 	}
 
-	t.Run("the foreign SA survives", func(t *testing.T) {
+	t.Run("the foreign SAs survive", func(t *testing.T) {
 		all, err := h.XfrmStateList(nl.FAMILY_ALL)
 		if err != nil {
 			t.Fatalf("XfrmStateList: %v", err)
 		}
-		if len(all) != 1 {
-			t.Fatalf("SAD holds %d SAs, want 1 (only the foreign SA remains)", len(all))
+		if len(all) != 2 {
+			t.Fatalf("SAD holds %d SAs, want 2 (only the foreign SAs remain)", len(all))
 		}
-		if all[0].Reqid != 900 {
-			t.Errorf("surviving SA Reqid = %d, want 900", all[0].Reqid)
+		var seenOutOfRange, seenInRange bool
+		for i := range all {
+			switch all[i].Reqid {
+			case 900:
+				seenOutOfRange = true
+				if all[i].Mark == nil || all[i].Mark.Value != uint32(901) {
+					t.Errorf("out-of-range foreign SA mark = %v, want the foreign 901", all[i].Mark)
+				}
+			case 150:
+				seenInRange = true
+				if all[i].Ifid != 99 {
+					t.Errorf("in-range foreign SA Ifid = %d, want 99 (it survived under the different interface)", all[i].Ifid)
+				}
+			}
 		}
-		if all[0].Mark == nil {
-			t.Fatal("surviving SA carries no mark")
+		if !seenOutOfRange {
+			t.Error("the out-of-range foreign SA did not survive")
 		}
-		if all[0].Mark.Value != uint32(901) {
-			t.Errorf("surviving SA Mark.Value = %d, want 901", all[0].Mark.Value)
+		if !seenInRange {
+			t.Error("the in-range foreign SA did not survive (the AND left it behind)")
 		}
 	})
 

@@ -893,9 +893,18 @@ func runTunnel(ctx context.Context, mode string, shared *conf.Tunnel, ep *conf.E
 			if err != nil {
 				return err
 			}
+			// DataPlane=esp makes the daemon probe the kernel's XFRM plane
+			// once at start-up, before any socket opens: a kernel without the
+			// plane is refused by name here rather than at the first session
+			// (owner's ruling of 2026-12-13). Any other data plane leaves the
+			// daemon on the userspace path with no probe.
+			var espOpts *runner.ESPDaemonOptions
+			if shared.DataPlane == conf.DataPlaneESP {
+				espOpts = &runner.ESPDaemonOptions{}
+			}
 			return runner.ServeDaemonAuth(ctx, ep.Addr, pool, policy, shared.Net, shared.Mtu,
 				shared.ReadTimeout, shared.WriteTimeout, af.ClientKeyFile, af.ServerKeyFile, shared.AuthTimeout,
-				shared.EvidenceFile, df.MaxClients, df.ShutdownTimeout, df.StatusSocket, allowedSuites, af.MinimumSecurity, tf, lf, stdin, stdout, stderr, df.ClientToClient, stdioMulti, qkdOpts)
+				shared.EvidenceFile, df.MaxClients, df.ShutdownTimeout, df.StatusSocket, allowedSuites, af.MinimumSecurity, tf, lf, stdin, stdout, stderr, df.ClientToClient, stdioMulti, qkdOpts, espOpts)
 		}
 		return serve(ctx, ep.Addr, pool, shared.Policy, shared.Net, shared.Mtu, shared.ReadTimeout, shared.WriteTimeout, seed, stdin, stdout, stderr)
 	case "dial":

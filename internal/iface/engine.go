@@ -758,6 +758,26 @@ func UpServer(ctx context.Context, stdin io.Reader, sc *conf.Server, stdout, std
 	if len(pool) > 0 {
 		listening = strings.Join(pool, ",")
 	}
+	// The ESP data-plane pass-through (owner's ruling of 2026-12-13): when
+	// [Tunnel] DataPlane is "esp", the daemon probes the kernel once before
+	// anything binds, refuses by name when the kernel cannot carry the plane,
+	// and starts its ESP instance from the primary listening address — the
+	// same fail-closed startup the flag path runs. The conf path carries the
+	// interface address, so per-session ESP exchanges have their inner pair.
+	if sc.Shared.DataPlane == conf.DataPlaneESP {
+		if err := runner.ESPStartupGate(dlog); err != nil {
+			return err
+		}
+		dr.ESPMode = true
+		first := ep.Addr
+		if len(pool) > 0 {
+			first = pool[0]
+		}
+		if err := dr.StartESP(ctx, first); err != nil {
+			return err
+		}
+		defer dr.StopESP()
+	}
 	statusShutdown, err := runner.StartDaemonServices(ctx, dr, sc.Life, runner.StatusMeta{
 		Listening:   listening,
 		Fingerprint: serverKeyFingerprint,

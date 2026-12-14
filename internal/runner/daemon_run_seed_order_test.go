@@ -24,7 +24,7 @@ func serveArgs(ctx context.Context, clients, seed string) error {
 	err := ServeDaemonAuth(ctx, "127.0.0.1:9", nil, "aesgcm", "tcp", 1420,
 		time.Second, time.Second, clients, seed, time.Second, "", 4,
 		time.Second, "", nil, "", nil, nil, strings.NewReader(""), io.Discard, io.Discard,
-		false, false, nil)
+		false, false, nil, nil)
 	return err
 }
 

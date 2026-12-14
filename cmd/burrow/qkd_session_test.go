@@ -184,7 +184,7 @@ func startQKDDaemon(t *testing.T, addr, ringPath, serverKeyFile string, qkdOpts 
 		done <- runner.ServeDaemonAuth(ctx, addr, nil, "aesgcm", "tcp", 1400,
 			2*time.Second, 2*time.Second, ringPath, serverKeyFile, 10*time.Second,
 			filepath.Join(filepath.Dir(ringPath), "evidence.jsonl"), 4, 5*time.Second, statusSocket, nil, "",
-			nil, nil, strings.NewReader(""), io.Discard, dlog, false, false, qkdOpts)
+			nil, nil, strings.NewReader(""), io.Discard, dlog, false, false, qkdOpts, nil)
 		close(exited)
 	}()
 	waitDaemonBanner(t, exited, dlog)

@@ -172,6 +172,14 @@ func renderStatus(w io.Writer, snap runner.StatusSnapshot) error {
 		_, _ = fmt.Fprintf(tw, "qkd: channel=%s key_id=%s failures=%d\n",
 			snap.QKDChannel, keyID, failures)
 	}
+	// The ESP posture line: daemon-scope counters of the kernel ESP data
+	// plane (the owner's ruling of 2026-12-13), printed with zero live
+	// sessions. Absent entirely while the posture is off, so a userspace
+	// daemon's table keeps its exact previous form.
+	if snap.ESPRefusals != nil && snap.ESPInstallFailures != nil {
+		_, _ = fmt.Fprintf(tw, "esp: refusals=%d install_failures=%d\n",
+			*snap.ESPRefusals, *snap.ESPInstallFailures)
+	}
 	_, _ = fmt.Fprint(tw, "CLIENT\tID\tPLANE\tSTATE\tREMOTE\tAGE\tREKEYS\tSENT\tRECV\tDROPPED\n")
 	for _, s := range snap.Sessions {
 		client := s.Client

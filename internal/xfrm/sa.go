@@ -31,10 +31,10 @@ const DefaultReplayWindow uint32 = 32
 //
 // KeyMaterial is caller-owned: it holds the session's key material in clear,
 // so the installer must erase it once the kernel SA has consumed it, exactly
-// as the tunnel package erases the roots it expands. ReqID and Mark are the
-// per-instance ownership selectors the installer assigns (every SA and policy
-// carries a unique one, and deletion is by selector only); the lifetimes are
-// the soft and hard expiry seconds. All of those fields start zero: the
+// as the tunnel package erases the roots it expands. ReqID and Ifid are the
+// per-instance ownership tokens the installer assigns (ownership rides reqid
+// plus the xfrm-interface ID, and deletion is by selector only); the lifetimes
+// are the soft and hard expiry seconds. All of those fields start zero: the
 // derivation fills only what the keying plane decides (SPI, direction, key
 // material, replay window).
 type SAMaterial struct {
@@ -56,8 +56,19 @@ type SAMaterial struct {
 	KeyMaterial []byte
 	// ReqID is the installer-assigned unique request identifier.
 	ReqID int
-	// Mark is the installer-assigned unique firewall mark.
+	// Mark is the firewall mark the derivation contract fills with zero. The
+	// installer no longer serializes it: the kernel's xfrm-interface topology
+	// scrubs skb->mark to zero, so a marked SA or policy could never match an
+	// interface flow, and kernel law forces mark-free objects (owner's ruling
+	// of 2026-12-13). The field stays in the material shape because the
+	// derivation fills it and pkg/auth's contract pins it at zero.
 	Mark int
+	// EncapSport and EncapDstPort are the ESP-in-UDP encapsulation ports:
+	// when both are set the SA carries the espinudp encap template and the
+	// kernel wraps outbound ESP in UDP between them (the NAT-T shape the
+	// encap socket decapsulates). Zero on either leaves the SA as bare ESP.
+	EncapSport   uint16
+	EncapDstPort uint16
 	// ReplayWindow is the anti-replay window width (DefaultReplayWindow).
 	ReplayWindow uint32
 	// SoftLifetimeSeconds is the soft expiry the installer sets.

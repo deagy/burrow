@@ -1825,6 +1825,118 @@ func TestConfTunnelQKDSourceValues(t *testing.T) {
 	}
 }
 
+// tunnelDataPlane extracts the data-plane mode from a loaded conf, whichever
+// shape it is.
+func tunnelDataPlane(t *testing.T, v any) string {
+	t.Helper()
+	switch cc := v.(type) {
+	case *Client:
+		return cc.Shared.DataPlane
+	case *Server:
+		return cc.Shared.DataPlane
+	default:
+		t.Fatalf("unexpected conf type %T", v)
+		return ""
+	}
+}
+
+// TestConfTunnelDataPlane pins the ruled data-plane vocabulary (the owner's
+// ruling of 2026-12-13): userspace is the default on both conf shapes whether
+// [Tunnel] is absent or carries no DataPlane key, both ruled values load, an
+// out-of-set value is refused by name at the line that carried it, and a
+// duplicate is refused by the key machinery. stdio sessions do not read the
+// key, so there is no role gating: both shapes accept it.
+func TestConfTunnelDataPlane(t *testing.T) {
+	clientLoad := func(path string) (any, error) { return LoadClientConf(path) }
+	serverLoad := func(path string) (any, error) { return LoadServerConf(path) }
+
+	cases := []struct {
+		name    string
+		conf    string
+		load    func(string) (any, error)
+		want    string
+		wantErr []string
+	}{
+		{
+			name: "client absent section stays userspace",
+			conf: qkdClientHead,
+			load: clientLoad,
+			want: DataPlaneUserspace,
+		},
+		{
+			name: "server absent section stays userspace",
+			conf: qkdServerHead,
+			load: serverLoad,
+			want: DataPlaneUserspace,
+		},
+		{
+			name: "client section without the key stays userspace",
+			conf: qkdClientHead + "[Tunnel]\nReconnect = 2\n",
+			load: clientLoad,
+			want: DataPlaneUserspace,
+		},
+		{
+			name: "server section without the key stays userspace",
+			conf: qkdServerHead + "[Tunnel]\nWriteTimeout = 5s\n",
+			load: serverLoad,
+			want: DataPlaneUserspace,
+		},
+		{
+			name: "client explicit userspace loads",
+			conf: qkdClientHead + "[Tunnel]\nDataPlane = userspace\n",
+			load: clientLoad,
+			want: DataPlaneUserspace,
+		},
+		{
+			name: "client esp loads",
+			conf: qkdClientHead + "[Tunnel]\nDataPlane = esp\n",
+			load: clientLoad,
+			want: DataPlaneESP,
+		},
+		{
+			name: "server esp loads",
+			conf: qkdServerHead + "[Tunnel]\nDataPlane = esp\n",
+			load: serverLoad,
+			want: DataPlaneESP,
+		},
+		{
+			name:    "out-of-set value refused by name",
+			conf:    qkdClientHead + "[Tunnel]\nDataPlane = banana\n",
+			load:    clientLoad,
+			wantErr: []string{"conf:", "DataPlane", `"banana"`},
+		},
+		{
+			name:    "duplicate refused",
+			conf:    qkdClientHead + "[Tunnel]\nDataPlane = esp\nDataPlane = userspace\n",
+			load:    clientLoad,
+			wantErr: []string{"conf:", "duplicate key DataPlane"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			path := writeConf(t, "dataplane.conf", tc.conf)
+			v, err := tc.load(path)
+			if len(tc.wantErr) > 0 {
+				if err == nil {
+					t.Fatalf("load = nil error, want error containing %q", tc.wantErr)
+				}
+				for _, sub := range tc.wantErr {
+					if !strings.Contains(err.Error(), sub) {
+						t.Errorf("error %q does not contain %q", err.Error(), sub)
+					}
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("load: %v", err)
+			}
+			if got := tunnelDataPlane(t, v); got != tc.want {
+				t.Errorf("DataPlane = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
 // TestConfTunnelQKDCredentialCoherence pins the fail-closed intake: a source
 // requires its own credential, a credential that does not match the source is
 // refused by name, and any QKD key set with the source off or absent is refused

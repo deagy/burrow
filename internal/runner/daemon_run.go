@@ -79,7 +79,7 @@ func RequireRingTunIPs(keyRing *auth.KeyRing, what string) error {
 // authenticated stream in the tunnel Conn and serves it like a daemon session.
 func ServeDaemonAuth(ctx context.Context, addr string, pool []string, policy, netName string, mtu int,
 	readTimeout, writeTimeout time.Duration, clientKeyFile, serverKeyFile string, authTimeout time.Duration,
-	evidenceFile string, maxClients int, shutdownTimeout time.Duration, statusSocket string, allowedSuites []byte, minimumSecurity string, tf *conf.Tun, lf *conf.Lifecycle, stdin io.Reader, stdout, stderr io.Writer, clientToClient, stdioMulti bool, qkd *QKDServerOptions) (retErr error) {
+	evidenceFile string, maxClients int, shutdownTimeout time.Duration, statusSocket string, allowedSuites []byte, minimumSecurity string, tf *conf.Tun, lf *conf.Lifecycle, stdin io.Reader, stdout, stderr io.Writer, clientToClient, stdioMulti bool, qkd *QKDServerOptions, esp *ESPDaemonOptions) (retErr error) {
 	// The daemon owns a cancellation of its own: a server plane death
 	// cancels this context so the normal drain sequence runs, while signals
 	// cancel the parent and take the same path.
@@ -188,6 +188,14 @@ func ServeDaemonAuth(ctx context.Context, addr string, pool []string, policy, ne
 		qkdSession = seedlayer.NewSession()
 		qkdFetch = newQKDFetch(qkd, qkdSession, qkdStore)
 	}
+	// The ESP data-plane posture resolves at startup too, before anything
+	// binds: an esp daemon probes the kernel once and refuses by name when
+	// the kernel cannot carry the plane (the owner's ruling of 2026-12-13).
+	// Nil options leave the userspace posture off, exactly as before this
+	// surface.
+	if err := espStartupGate(esp, stderr); err != nil {
+		return err
+	}
 	packetMode := tf != nil && tf.Name != ""
 	if packetMode {
 		// Step 1: every client needs a tun_ip, checked before anything binds.
@@ -221,10 +229,14 @@ func ServeDaemonAuth(ctx context.Context, addr string, pool []string, policy, ne
 		MinimumSecurity: minimumSecurity,
 		// The QKD server posture resolved at startup above: nil options leave
 		// it off; the store, session, and fetch hook exist only when set.
-		QKD:            qkd,
-		qkdStore:       qkdStore,
-		qkdSession:     qkdSession,
-		qkdFetch:       qkdFetch,
+		QKD:        qkd,
+		qkdStore:   qkdStore,
+		qkdSession: qkdSession,
+		qkdFetch:   qkdFetch,
+		// The ESP data-plane posture resolved at startup above: nil options
+		// leave the userspace posture off, and while it is off the status
+		// document carries no ESP fields at all.
+		ESPMode:        esp != nil,
 		ReadTimeout:    readTimeout,
 		WriteTimeout:   writeTimeout,
 		KeyRing:        NewKeyRingHolder(keyRing, clientKeyFile, ringSHA),
@@ -312,6 +324,24 @@ func ServeDaemonAuth(ctx context.Context, addr string, pool []string, policy, ne
 	listening := addr
 	if len(pool) > 0 {
 		listening = strings.Join(pool, ",")
+	}
+	// The ESP instance starts after the listening address resolves and
+	// before the services bind: the capability probe already ran above, this
+	// builds the ownership range, the startup reconciliation, the xfrm
+	// interface, and the encap socket — fail-closed, so any step failure
+	// refuses the daemon by name instead of serving a half-built plane. The
+	// pool case derives the instance from the primary address (owner's ruling
+	// of 2026-12-13). A unix listener is refused by the port law: the ESP data
+	// plane requires a TCP transport whose 4-tuple becomes the SA outer pair.
+	if esp != nil {
+		first := addr
+		if len(pool) > 0 {
+			first = pool[0]
+		}
+		if err := r.StartESP(ctx, first); err != nil {
+			return err
+		}
+		defer r.StopESP()
 	}
 	// The shared daemon-startup constructor installs the SIGHUP key-ring
 	// watcher (reloads from clientKeyFile, swaps the holder unit on success,
@@ -419,6 +449,15 @@ func (r *DaemonRunner) HandlerAuth(nc net.Conn) error {
 		return err
 	}
 
+	// The ESP epoch seed is the authenticated session's fresh per-session
+	// seed, captured NOW: newSessionConn below zeroizes the session (the
+	// seed dies with it), so the copy must precede that call (owner's
+	// ruling of 2026-12-13). Epoch stays 0 until the rekey track lands.
+	var espSeed []byte
+	if r.ESPMode {
+		espSeed = append([]byte(nil), sess.Seed...)
+	}
+
 	// The eviction hook registers NOW, at auth
 	// success, not at admission. A session that authenticated against this
 	// ring snapshot and is admitted only after a reload lands was previously
@@ -502,6 +541,38 @@ func (r *DaemonRunner) HandlerAuth(nc net.Conn) error {
 		if err != nil {
 			return err
 		}
+	}
+
+	// The ESP data-plane handoff (owner's ruling of 2026-12-13): after the
+	// handshake succeeds and the packet session reserves its claim, but
+	// before admission — race-free. The sealed TCP conn stays the control
+	// channel; DATA forwarding moves to the kernel via the installed SAs and
+	// policies. The cleanup defers here so every session-end class (EOF,
+	// revoke, truncation, SIGTERM, eviction) unwinds the kernel objects:
+	// HandlerAuth returns on every one of them, so the defer runs on every
+	// one of them. ESP applies only to the packet plane; stdio sessions have
+	// no TUN plane to hand off.
+	if r.ESPMode && ss != nil {
+		espCleanup, espErr := r.espHandoff(nc, c, sctx, id, sess.ClientID, ring, espSeed)
+		if espErr != nil {
+			// Mirror the admission failure disposal exactly: the reserved slot
+			// goes back, the address claim is released, the transport closes
+			// RAW (no authenticated EOF — the client has not received its
+			// announce yet, so a clean-end frame would read as a
+			// server-instructed terminal end), the session untracks, and the
+			// rejected line names the refusal. An ESP-mode daemon never
+			// silently runs a userspace plane for this client: the refusal is
+			// named and the daemon-scope counters took the hit inside the
+			// handoff.
+			r.releaseClientSlot(id)
+			ss.Release()
+			espErr = errors.Join(espErr, c.CloseTransport())
+			r.untrack(id)
+			r.Logf("session=%s client=%s remote=%s policy=%s auth=%s fingerprint=%s state=esp-refused err=%v\n",
+				id, sess.ClientID, remote, r.Policy, sess.Method, sess.ServerKeyFingerprint, espErr)
+			return espErr
+		}
+		defer espCleanup()
 	}
 
 	if err := r.admitAndRecordSession(id, remote, sess, c, ss, releaseHandshake); err != nil {

@@ -21,15 +21,27 @@ const espAEADName = "rfc4106(gcm(aes))"
 // rather than letting the kernel answer with a crypto-initialization failure.
 const espKeyMaterialSize = 36
 
-// Selector is the per-instance ownership range: every reqid and mark this
-// instance assigns falls inside [Lo, Hi], inclusive. Reconciliation and
-// deletion work through this range alone (owner's ruling of 2026-12-13): an
-// object is ours when it carries one of our ownership tokens, so a selector
-// widened past the range would reach foreign objects and delete them — the
-// ranges stay disjoint per instance and are never widened at runtime.
+// Selector is the per-instance ownership range: every reqid this instance
+// assigns falls inside [Lo, Hi], inclusive, and IfID scopes the range to one
+// xfrm interface. Reconciliation and deletion work through this range alone
+// (owner's ruling of 2026-12-13): an object is ours when its reqid falls in
+// the range AND its if_id matches the selector's, so a selector widened past
+// the range would reach foreign objects and delete them — the ranges stay
+// disjoint per instance and are never widened at runtime.
+//
+// Ownership rides reqid plus if_id because kernel law forces mark-free SAs
+// and policies under the xfrm-interface topology: the interface scrubs
+// skb->mark to zero, so a policy match (flowi_mark & mark.m == mark.v) can
+// never carry a non-zero mark value, and the SA lookup with a zero policy
+// mark forces the SA's own mark value to zero as well.
 type Selector struct {
 	Lo int
 	Hi int
+	// IfID is the xfrm-interface ID the owned objects carry. Zero leaves the
+	// if_id check open (test and address-agnostic selectors); production
+	// selectors carry the instance's interface ID, so two instances whose
+	// reqid ranges could collide still cannot reach each other's objects.
+	IfID int
 }
 
 // ownsReqid reports whether reqid falls inside the selector range.
@@ -37,9 +49,10 @@ func (s Selector) ownsReqid(reqid int) bool {
 	return reqid >= s.Lo && reqid <= s.Hi
 }
 
-// ownsMark reports whether mark falls inside the selector range.
-func (s Selector) ownsMark(mark int) bool {
-	return mark >= s.Lo && mark <= s.Hi
+// ownsIfid reports whether an object's if_id falls under the selector's
+// interface scoping. A zero selector IfID leaves the check open.
+func (s Selector) ownsIfid(ifid int) bool {
+	return s.IfID == 0 || ifid == s.IfID
 }
 
 // AttachSpec is the xfrm-interface binding a policy pair attaches to, per the
@@ -53,14 +66,29 @@ type AttachSpec struct {
 }
 
 // PolicySpec is one peer's policy pair: the selectors the pair covers, the
-// reqid the templates point at, the ownership mark both policies carry, and
-// the xfrm-interface attach binding.
+// reqids the templates point at, the outer endpoints the OUT template rides,
+// and the xfrm-interface attach binding. Kernel law forces both policies
+// mark-free under the xfrm-interface topology (owner's ruling of
+// 2026-12-13): the interface scrubs skb->mark, so ownership rides reqid plus
+// the interface ID instead of a mark token.
 type PolicySpec struct {
-	Src    *net.IPNet
-	Dst    *net.IPNet
-	ReqID  int
-	Mark   int
-	Attach AttachSpec
+	Src *net.IPNet
+	Dst *net.IPNet
+	// ReqID is the outbound SA's reqid the OUT template points at.
+	ReqID int
+	// InReqID is the inbound SA's reqid the IN template points at. Tunnel-mode
+	// decapsulation requires an IN policy whose template matches the inbound
+	// SA (proto, mode, reqid): without it the kernel rejects the reinjected
+	// inner packet for carrying a non-transport security path with no matching
+	// policy (owner's ruling of 2026-12-13, kernel-law verified).
+	InReqID int
+	// OuterLocal and OuterRemote are the outer endpoints the OUT template
+	// carries. Tunnel-mode templates must resolve their SA by exact address,
+	// so a template without endpoints never finds the SA and the policy falls
+	// to a dummy bundle (owner's ruling of 2026-12-13, kernel-law verified).
+	OuterLocal  netip.Addr
+	OuterRemote netip.Addr
+	Attach      AttachSpec
 	// InSrc and InDst override the IN side's selectors when set: the
 	// isolation ruling binds inbound traffic to the peer's assigned inner
 	// address only (owner's ruling of 2026-12-13), while the OUT side rides
@@ -88,21 +116,31 @@ type PolicySpec struct {
 //	                        ESN bool
 //	netlink.XfrmStateAlgo:  Name string; Key []byte; ICVLen int
 //	netlink.XfrmStateEncap: Type EncapType; SrcPort, DstPort int;
-//	                        OriginalAddress net.IP — pinned surface for the
-//	                        optional ESP-in-UDP shape this track leaves unset
+//	                        OriginalAddress net.IP — set when the material
+//	                        carries encap ports; OriginalAddress stays nil,
+//	                        which marshals as the unspecified address
 //	netlink.XfrmPolicy:     Dst, Src *net.IPNet; Proto Proto; Dir Dir;
 //	                        Mark *XfrmMark; Tmpls []XfrmPolicyTmpl;
 //	                        Ifindex int; Ifid int
-//	netlink.XfrmPolicyTmpl: Proto Proto; Mode Mode; Reqid int
+//	netlink.XfrmPolicyTmpl: Proto Proto; Mode Mode; Reqid int; Src, Dst net.IP
+//
+// The mark-free shape is kernel law, not a preference (owner's ruling of
+// 2026-12-13): the xfrm interface scrubs skb->mark to zero on both the TX and
+// the reinjected RX path, so a policy with a non-zero mark value could never
+// match an interface flow, and the SA lookup with a zero policy mark forces
+// the SA's own mark value to zero. State.Mark and Policy.Mark therefore stay
+// nil, and Policy.Proto and Policy.Ifindex stay unset: netlink serializes
+// them into the selector, and the selector's proto and ifindex must be zero
+// to match the inner flows and the interface flows this topology carries.
 //
 // Handle methods used: XfrmStateAdd/XfrmStateGet/XfrmStateDel/XfrmStateList
 // and XfrmPolicyAdd/XfrmPolicyDel/XfrmPolicyList. DELSA and DELPOLICY match an
 // object by its full identity — family, addresses, proto, spi for an SA;
-// selector, direction, mark for a policy — never by reqid, so deletion by
-// ownership selector enumerates first and deletes each matched object by its
-// identity. The flush methods exist on the handle but are never called: every
-// deletion is selector-scoped so foreign state survives (owner's ruling of
-// 2026-12-13).
+// selector, direction, if_id, and mark for a policy (the stored mark being
+// the mark-free {0, 0}) — never by reqid, so deletion by ownership selector
+// enumerates first and deletes each matched object by its identity. The flush
+// methods exist on the handle but are never called: every deletion is
+// selector-scoped so foreign state survives (owner's ruling of 2026-12-13).
 type Installer struct {
 	handle *netlink.Handle
 }
@@ -118,10 +156,22 @@ func NewInstaller() (*Installer, error) {
 	return &Installer{handle: h}, nil
 }
 
+// Close releases the installer's netlink handle. The daemon calls it when its
+// ESP instance stops so the handle does not linger past shutdown.
+func (inst *Installer) Close() {
+	if inst == nil || inst.handle == nil {
+		return
+	}
+	inst.handle.Close()
+}
+
 // InstallSA installs one security association as XFRM_MSG_NEWSA: proto esp,
 // mode tunnel, the RFC 4106 AEAD with its 36-octet key blob and the ICV length
-// set explicitly, plus the material's reqid, mark, replay window (defaulting
-// to DefaultReplayWindow when zero), and soft/hard lifetimes.
+// set explicitly, plus the material's reqid, replay window (defaulting to
+// DefaultReplayWindow when zero), soft/hard lifetimes, the xfrm-interface ID,
+// and — when the material carries encap ports — the espinudp encap template.
+// The SA stays mark-free: kernel law forces it under the xfrm-interface
+// topology (owner's ruling of 2026-12-13).
 //
 // The ICV length is set explicitly to 128 bits per the owner's ruling of
 // 2026-12-13; relying on any kernel default is not allowed. KeyMaterial is
@@ -149,19 +199,25 @@ func saFromMaterial(mat SAMaterial) (*netlink.XfrmState, error) {
 	if mat.Direction != DirectionC2S && mat.Direction != DirectionS2C {
 		return nil, fmt.Errorf("xfrm: SA direction %d outside the derived directions", mat.Direction)
 	}
+	if (mat.EncapSport == 0) != (mat.EncapDstPort == 0) {
+		return nil, fmt.Errorf("xfrm: encap ports must both be set or both unset: sport %d dport %d", mat.EncapSport, mat.EncapDstPort)
+	}
 	window := mat.ReplayWindow
 	if window == 0 {
 		window = DefaultReplayWindow
 	}
-	return &netlink.XfrmState{
+	state := &netlink.XfrmState{
 		Proto:        netlink.XFRM_PROTO_ESP,
 		Mode:         netlink.XFRM_MODE_TUNNEL,
 		Spi:          int(mat.SPI),
 		Reqid:        mat.ReqID,
 		ReplayWindow: int(window),
-		Mark:         ownershipMark(mat.Mark),
-		Src:          outerAddr(mat.Src),
-		Dst:          outerAddr(mat.Dst),
+		// Mark stays nil: kernel law forces mark-free SAs under the
+		// xfrm-interface topology (owner's ruling of 2026-12-13). The
+		// material's Mark field stays zero-filled by the derivation
+		// contract and is never serialized.
+		Src: outerAddr(mat.Src),
+		Dst: outerAddr(mat.Dst),
 		// Zero stays unbound: netlink serializes the XFRMA_IF_ID attribute
 		// only when Ifid is non-zero, so no unset guard is needed here.
 		Ifid: int(mat.Ifid),
@@ -176,32 +232,53 @@ func saFromMaterial(mat SAMaterial) (*netlink.XfrmState, error) {
 			TimeSoft: uint64(mat.SoftLifetimeSeconds),
 			TimeHard: uint64(mat.HardLifetimeSeconds),
 		},
-	}, nil
+	}
+	// The encap template rides only when both ports are set: it tells the
+	// kernel to wrap outbound ESP in UDP between them, the NAT-T shape the
+	// encap socket decapsulates. OriginalAddress stays nil, which marshals as
+	// the unspecified address — the shape the kernel-law probe proved.
+	if mat.EncapSport != 0 && mat.EncapDstPort != 0 {
+		state.Encap = &netlink.XfrmStateEncap{
+			Type:    netlink.XFRM_ENCAP_ESPINUDP,
+			SrcPort: int(mat.EncapSport),
+			DstPort: int(mat.EncapDstPort),
+		}
+	}
+	return state, nil
 }
 
-// InstallPolicy installs one peer's paired OUT and IN policies, both carrying
-// the ownership mark and the xfrm-interface attach binding (owner's ruling of
-// 2026-12-13). The OUT side carries the template pointing at the SA's reqid;
-// the IN side is the filter — no template, the ingress transform binding is
-// the data-plane track's concern.
+// InstallPolicy installs one peer's paired OUT and IN policies, both mark-free
+// and carrying the xfrm-interface attach binding (owner's ruling of
+// 2026-12-13). The OUT side carries the template pointing at the outbound SA's
+// reqid with the outer endpoints; the IN side carries the template matching
+// the inbound SA by proto, mode, and reqid — tunnel-mode decapsulation
+// requires it (owner's ruling of 2026-12-13, kernel-law verified).
 //
 // The pair installs atomically per peer: if the IN side fails after the OUT
 // side went in, the OUT side is removed again so no half-installed pair is
 // left behind.
 func (inst *Installer) InstallPolicy(spec PolicySpec) error {
 	out := &netlink.XfrmPolicy{
-		Src:     spec.Src,
-		Dst:     spec.Dst,
-		Proto:   netlink.XFRM_PROTO_ESP,
-		Dir:     netlink.XFRM_DIR_OUT,
-		Mark:    ownershipMark(spec.Mark),
-		Ifindex: spec.Attach.IFIndex,
-		Ifid:    spec.Attach.IFID,
+		Src: spec.Src,
+		Dst: spec.Dst,
+		// Proto and Ifindex stay unset: netlink serializes them into the
+		// selector, and the selector's proto and ifindex must be zero to
+		// match the inner flows and the interface flows (owner's ruling of
+		// 2026-12-13, kernel-law verified). Mark stays nil: the interface
+		// scrubs skb->mark, so a marked policy can never match.
+		Dir:  netlink.XFRM_DIR_OUT,
+		Ifid: spec.Attach.IFID,
 		Tmpls: []netlink.XfrmPolicyTmpl{
 			{
 				Proto: netlink.XFRM_PROTO_ESP,
 				Mode:  netlink.XFRM_MODE_TUNNEL,
 				Reqid: spec.ReqID,
+				// Tunnel-mode templates must carry their endpoints: the SA
+				// resolves by exact address, and a template without them
+				// falls to a dummy bundle with zero counters (owner's
+				// ruling of 2026-12-13, kernel-law verified).
+				Src: outerAddr(spec.OuterLocal),
+				Dst: outerAddr(spec.OuterRemote),
 			},
 		},
 	}
@@ -215,29 +292,39 @@ func (inst *Installer) InstallPolicy(spec PolicySpec) error {
 		inDst = spec.InDst
 	}
 	in := &netlink.XfrmPolicy{
-		Src:     inSrc,
-		Dst:     inDst,
-		Proto:   netlink.XFRM_PROTO_ESP,
-		Dir:     netlink.XFRM_DIR_IN,
-		Mark:    ownershipMark(spec.Mark),
-		Ifindex: spec.Attach.IFIndex,
-		Ifid:    spec.Attach.IFID,
+		Src:  inSrc,
+		Dst:  inDst,
+		Dir:  netlink.XFRM_DIR_IN,
+		Ifid: spec.Attach.IFID,
+		Tmpls: []netlink.XfrmPolicyTmpl{
+			{
+				Proto: netlink.XFRM_PROTO_ESP,
+				Mode:  netlink.XFRM_MODE_TUNNEL,
+				Reqid: spec.InReqID,
+				// The IN template carries no endpoints: tunnel-mode decap
+				// matches the inbound SA by proto, mode, and reqid alone,
+				// and the address comparison dispatches on the packet
+				// family with zero endpoints skipping the check (owner's
+				// ruling of 2026-12-13, kernel-law verified).
+			},
+		},
 	}
 	if err := inst.handle.XfrmPolicyAdd(out); err != nil {
-		return fmt.Errorf("xfrm: install OUT policy mark %d reqid %d: %w", spec.Mark, spec.ReqID, err)
+		return fmt.Errorf("xfrm: install OUT policy reqid %d if_id %d: %w", spec.ReqID, spec.Attach.IFID, err)
 	}
 	if err := inst.handle.XfrmPolicyAdd(in); err != nil {
 		// Roll the OUT side back so a failed pair leaves no half state.
 		_ = inst.handle.XfrmPolicyDel(out)
-		return fmt.Errorf("xfrm: install IN policy mark %d: %w", spec.Mark, err)
+		return fmt.Errorf("xfrm: install IN policy reqid %d if_id %d: %w", spec.InReqID, spec.Attach.IFID, err)
 	}
 	return nil
 }
 
 // DeleteSA removes every kernel SA the selector owns: enumerate the full SAD,
-// keep the objects whose reqid or mark falls inside the range, and delete each
-// by its full identity. Never a flush — foreign state outside the range
-// survives untouched (owner's ruling of 2026-12-13).
+// keep the objects whose reqid falls inside the range and whose if_id matches
+// the selector's interface scoping, and delete each by its full identity.
+// Never a flush — foreign state outside the range survives untouched (owner's
+// ruling of 2026-12-13).
 func (inst *Installer) DeleteSA(sel Selector) error {
 	states, err := inst.handle.XfrmStateList(nl.FAMILY_ALL)
 	if err != nil {
@@ -268,37 +355,30 @@ func (inst *Installer) DeletePolicy(sel Selector) error {
 			continue
 		}
 		if err := inst.handle.XfrmPolicyDel(pol); err != nil {
-			return fmt.Errorf("xfrm: delete policy dir %s mark %d: %w", pol.Dir, markValue(pol.Mark), err)
+			return fmt.Errorf("xfrm: delete policy dir %s reqid-scoped if_id %d: %w", pol.Dir, pol.Ifid, err)
 		}
 	}
 	return nil
 }
 
-// selectorOwnsSA reports whether an SA carries one of the selector's
-// ownership tokens. Reqids and marks are unique per instance and the ranges
-// are disjoint, so in a healthy system both tokens agree; the OR also catches
-// a leftover object whose other token was never assigned, which a strict AND
-// would leave behind forever.
+// selectorOwnsSA reports whether an SA carries the selector's ownership tokens:
+// its reqid inside the range AND its if_id under the selector's interface
+// scoping. Reqids are unique per instance and the ranges are disjoint, and
+// each instance's objects carry that instance's interface ID, so the AND is
+// exact: a foreign SA whose reqid happens to fall inside the range but carries
+// a different if_id survives untouched.
 func selectorOwnsSA(sel Selector, st *netlink.XfrmState) bool {
-	if sel.ownsReqid(st.Reqid) {
-		return true
-	}
-	if st.Mark != nil && sel.ownsMark(int(st.Mark.Value)) {
-		return true
-	}
-	return false
+	return sel.ownsReqid(st.Reqid) && sel.ownsIfid(st.Ifid)
 }
 
-// selectorOwnsPolicy reports whether a policy carries the selector's mark and,
-// when it carries templates, points at least one of them at one of the
-// selector's reqids. The IN filter side carries no templates, so it rides the
-// mark alone.
+// selectorOwnsPolicy reports whether a policy carries the selector's interface
+// scoping and points at least one of its templates at one of the selector's
+// reqids. Both installed policy sides always carry a template (the OUT side
+// points at the outbound SA, the IN side at the inbound SA), so a policy with
+// no templates is foreign by construction.
 func selectorOwnsPolicy(sel Selector, pol *netlink.XfrmPolicy) bool {
-	if pol.Mark == nil || !sel.ownsMark(int(pol.Mark.Value)) {
+	if !sel.ownsIfid(pol.Ifid) {
 		return false
-	}
-	if len(pol.Tmpls) == 0 {
-		return true
 	}
 	for _, tmpl := range pol.Tmpls {
 		if sel.ownsReqid(tmpl.Reqid) {
@@ -306,23 +386,6 @@ func selectorOwnsPolicy(sel Selector, pol *netlink.XfrmPolicy) bool {
 		}
 	}
 	return false
-}
-
-// markValue reads the mark value off a possibly-nil mark pointer.
-func markValue(mark *netlink.XfrmMark) int {
-	if mark == nil {
-		return 0
-	}
-	return int(mark.Value)
-}
-
-// ownershipMark builds the ownership-token mark with the full 32-bit mask: the
-// tokens must match exactly, and a partial mask would collide with foreign
-// objects sharing the masked bits (owner's ruling of 2026-12-13). netlink
-// would default a zero mask to the full one on the wire; setting it explicitly
-// keeps the encoding self-documenting and the read-back exact.
-func ownershipMark(mark int) *netlink.XfrmMark {
-	return &netlink.XfrmMark{Value: uint32(mark), Mask: 0xffffffff}
 }
 
 // outerAddr encodes one outer address for the netlink state, returning nil

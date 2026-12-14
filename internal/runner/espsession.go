@@ -78,8 +78,8 @@ var errESPKeyClosed = errors.New("esp session: stream closed before keying recor
 // ESPSessionSpec is everything one exchange needs: the role, the fresh
 // per-session epoch seed and epoch that carry the key derivation, the outer
 // peer addresses the SAs ride between, the inner endpoints for the policy
-// selectors, the ownership tokens, the lifetimes, the sealed control stream,
-// and the installer seam.
+// selectors, the ownership range, the encap ports, the lifetimes, the sealed
+// control stream, and the installer seam.
 //
 // The inner endpoints mirror netinfo.go's assigned-address fields:
 // ClientInnerV4/ClientInnerV6 are the client's assigned inner addresses;
@@ -112,10 +112,13 @@ type ESPSessionSpec struct {
 	// Selector is the ownership range every token this exchange assigns falls
 	// inside; deletion works through it alone, never a flush.
 	Selector xfrm.Selector
-	// MarkBase seeds the mark numbering: the outbound SA takes MarkBase, the
-	// inbound SA MarkBase+1, the v4 policy pair MarkBase+2, and the v6 pair
-	// (when installed) MarkBase+3.
-	MarkBase int
+	// EncapSport and EncapDstPort are the UDP ports the espinudp encap rides:
+	// both SAs carry them as sport and destination port, and the encap socket
+	// binds the same pair. Zero leaves both unset, which installs bare ESP
+	// with no encap template (the unit-test shape); production sets the
+	// 4500/4500 convention the NAT-T drain witnesses.
+	EncapSport   uint16
+	EncapDstPort uint16
 	// SoftLifetimeSeconds and HardLifetimeSeconds are the SA lifetimes.
 	SoftLifetimeSeconds uint32
 	HardLifetimeSeconds uint32
@@ -126,16 +129,15 @@ type ESPSessionSpec struct {
 }
 
 // ESPSession is the installed identity of one completed exchange: the two
-// SPIs, the outbound SA's ownership tokens, and the selector everything was
-// installed under. Teardown deletes by selector; nothing else is needed to
-// erase the session. The key material is erased after install (see
-// RunESPSession), so the session holds no clear keys.
+// SPIs, the outbound SA's reqid, and the selector everything was installed
+// under. Teardown deletes by selector; nothing else is needed to erase the
+// session. The key material is erased after install (see RunESPSession), so
+// the session holds no clear keys.
 type ESPSession struct {
 	Role     ESPRole
 	OwnSPI   uint32
 	PeerSPI  uint32
 	ReqID    int
-	Mark     int
 	Selector xfrm.Selector
 
 	installer ESPInstaller
@@ -265,7 +267,6 @@ func RunESPSession(ctx context.Context, spec ESPSessionSpec) (*ESPSession, error
 		OwnSPI:    ownSPI,
 		PeerSPI:   peerSPI,
 		ReqID:     spec.Selector.Lo,
-		Mark:      spec.MarkBase,
 		Selector:  spec.Selector,
 		installer: spec.Installer,
 	}, nil
@@ -365,19 +366,15 @@ func validateESPSessionSpec(spec ESPSessionSpec) error {
 	if spec.Selector.Lo > spec.Selector.Hi {
 		return fmt.Errorf("selector range [%d, %d] is empty", spec.Selector.Lo, spec.Selector.Hi)
 	}
-	// Two reqids (outbound and inbound SA) and the policy marks must all fall
-	// inside the ownership range, so deletion by selector reaches every token.
+	// The two SA reqids (outbound and inbound) must both fall inside the
+	// ownership range, so deletion by selector reaches every token.
 	if spec.Selector.Lo+1 > spec.Selector.Hi {
 		return fmt.Errorf("selector range [%d, %d] cannot carry the two SA reqids", spec.Selector.Lo, spec.Selector.Hi)
 	}
-	if spec.MarkBase < spec.Selector.Lo {
-		return fmt.Errorf("mark base %d outside selector range [%d, %d]", spec.MarkBase, spec.Selector.Lo, spec.Selector.Hi)
-	}
-	if spec.MarkBase+2 > spec.Selector.Hi {
-		return fmt.Errorf("mark base %d plus the v4 policy pair does not fit selector range [%d, %d]", spec.MarkBase, spec.Selector.Lo, spec.Selector.Hi)
-	}
-	if clientV6 && spec.MarkBase+3 > spec.Selector.Hi {
-		return fmt.Errorf("mark base %d plus the v6 policy pair does not fit selector range [%d, %d]", spec.MarkBase, spec.Selector.Lo, spec.Selector.Hi)
+	// Encap ports ride together or not at all: half-set ports would install
+	// bare ESP while the encap socket waits for a wrapped shape.
+	if (spec.EncapSport == 0) != (spec.EncapDstPort == 0) {
+		return fmt.Errorf("encap ports must both be set or both unset: sport %d dport %d", spec.EncapSport, spec.EncapDstPort)
 	}
 	if spec.SoftLifetimeSeconds == 0 || spec.HardLifetimeSeconds == 0 {
 		return fmt.Errorf("lifetimes must be non-zero: soft %d hard %d", spec.SoftLifetimeSeconds, spec.HardLifetimeSeconds)
@@ -397,8 +394,12 @@ func installESPState(spec ESPSessionSpec, ownMat, peerMat xfrm.SAMaterial) error
 	out.Src = spec.OuterLocal
 	out.Dst = spec.OuterRemote
 	out.ReqID = spec.Selector.Lo
-	out.Mark = spec.MarkBase
+	// Mark stays zero-filled by the derivation contract and is never
+	// serialized: kernel law forces mark-free SAs under the xfrm-interface
+	// topology (owner's ruling of 2026-12-13).
 	out.Ifid = uint32(spec.Attach.IFID)
+	out.EncapSport = spec.EncapSport
+	out.EncapDstPort = spec.EncapDstPort
 	out.SoftLifetimeSeconds = spec.SoftLifetimeSeconds
 	out.HardLifetimeSeconds = spec.HardLifetimeSeconds
 
@@ -406,8 +407,9 @@ func installESPState(spec ESPSessionSpec, ownMat, peerMat xfrm.SAMaterial) error
 	in.Src = spec.OuterRemote
 	in.Dst = spec.OuterLocal
 	in.ReqID = spec.Selector.Lo + 1
-	in.Mark = spec.MarkBase + 1
 	in.Ifid = uint32(spec.Attach.IFID)
+	in.EncapSport = spec.EncapSport
+	in.EncapDstPort = spec.EncapDstPort
 	in.SoftLifetimeSeconds = spec.SoftLifetimeSeconds
 	in.HardLifetimeSeconds = spec.HardLifetimeSeconds
 
@@ -425,28 +427,35 @@ func installESPState(spec ESPSessionSpec, ownMat, peerMat xfrm.SAMaterial) error
 		// The IN side binds the peer's assigned inner address only: the
 		// isolation ruling drops a client claiming another's inner source
 		// (owner's ruling of 2026-12-13).
-		InSrc:  innerIPNet(peerV4),
-		InDst:  innerIPNet(ownV4),
-		ReqID:  spec.Selector.Lo,
-		Mark:   spec.MarkBase + 2,
-		Attach: spec.Attach,
+		InSrc: innerIPNet(peerV4),
+		InDst: innerIPNet(ownV4),
+		ReqID: spec.Selector.Lo,
+		// The IN template points at the inbound SA's reqid: tunnel-mode
+		// decapsulation requires a matching policy (owner's ruling of
+		// 2026-12-13, kernel-law verified).
+		InReqID:     spec.Selector.Lo + 1,
+		OuterLocal:  spec.OuterLocal,
+		OuterRemote: spec.OuterRemote,
+		Attach:      spec.Attach,
 	}
 	if err := spec.Installer.InstallPolicy(v4Pair); err != nil {
 		return err
 	}
 
-	// The v6 pair rides only when both ends carry the v6 stack; its mark
-	// takes the next token so every installed object carries a unique one.
+	// The v6 pair rides only when both ends carry the v6 stack; it carries
+	// the same reqids and endpoints, distinguished by its inner selectors.
 	if spec.ClientInnerV6.IsValid() && spec.ServerInnerV6.IsValid() {
 		ownV6, peerV6 := espInnerPair(spec, true)
 		v6Pair := xfrm.PolicySpec{
-			Src:    innerIPNet(ownV6),
-			Dst:    innerIPNet(peerV6),
-			InSrc:  innerIPNet(peerV6),
-			InDst:  innerIPNet(ownV6),
-			ReqID:  spec.Selector.Lo,
-			Mark:   spec.MarkBase + 3,
-			Attach: spec.Attach,
+			Src:         innerIPNet(ownV6),
+			Dst:         innerIPNet(peerV6),
+			InSrc:       innerIPNet(peerV6),
+			InDst:       innerIPNet(ownV6),
+			ReqID:       spec.Selector.Lo,
+			InReqID:     spec.Selector.Lo + 1,
+			OuterLocal:  spec.OuterLocal,
+			OuterRemote: spec.OuterRemote,
+			Attach:      spec.Attach,
 		}
 		if err := spec.Installer.InstallPolicy(v6Pair); err != nil {
 			return err

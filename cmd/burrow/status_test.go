@@ -493,6 +493,60 @@ func TestStatusDocumentGolden(t *testing.T) {
 			t.Errorf("QKD posture document:\n got %s\nwant %s", got, qwant)
 		}
 	})
+
+	t.Run("with an ESP posture the esp fields are appended last", func(t *testing.T) {
+		esp := &runner.DaemonRunner{
+			Registry:  daemon.NewRegistry(0),
+			Policy:    "plain",
+			StartedAt: now,
+		}
+		esp.ESPMode = true
+		esp.ESPRefusals.Add(2)
+		esp.ESPInstallFailures.Add(1)
+		espMeta := runner.StatusMeta{Listening: "127.0.0.1:20604", MaxClients: 0}
+		eraw, err := json.Marshal(esp.BuildStatusSnapshot(espMeta))
+		if err != nil {
+			t.Fatalf("encode snapshot: %v", err)
+		}
+		// The esp fields are appended after every field the document already
+		// had (the owner's ruling of 2026-12-13). The no-ring document above
+		// pins the other half of the rule: while the posture is off the keys
+		// are absent entirely.
+		ewant := `{"version":2,"fingerprint":"","listening":"127.0.0.1:20604","handshake":"v4","policy":"plain",` +
+			`"maxClients":0,"clients":0,"startedAt":"<TIME>","uptimeSeconds":<UP>,` +
+			`"keyring":null,"sessions":[],"refusals":0,"refusals_dropped":0,"accept_retries":<RETRIES>,` +
+			`"daemon_clock":"<CLOCK>","max_seen_clock":"<CLOCK>","clock_backward_steps":0,"revocation_enforce":"load","expiry_warn_seconds":2592000,"expiring_within_30d":0,` +
+			`"esp_refusals":2,"esp_install_failures":1}`
+		if got := normalizeStatusDocument(eraw); got != ewant {
+			t.Errorf("ESP posture document:\n got %s\nwant %s", got, ewant)
+		}
+	})
+
+	t.Run("an ESP posture with zero counts stays present", func(t *testing.T) {
+		// The zero-session case the ruling documents: an ESP daemon that has
+		// served nothing (or served without a single refusal) still reports
+		// both counters — presence itself is unambiguous, zero is the honest
+		// count.
+		esp := &runner.DaemonRunner{
+			Registry:  daemon.NewRegistry(0),
+			Policy:    "plain",
+			StartedAt: now,
+		}
+		esp.ESPMode = true
+		espMeta := runner.StatusMeta{Listening: "127.0.0.1:20605", MaxClients: 0}
+		eraw, err := json.Marshal(esp.BuildStatusSnapshot(espMeta))
+		if err != nil {
+			t.Fatalf("encode snapshot: %v", err)
+		}
+		ewant := `{"version":2,"fingerprint":"","listening":"127.0.0.1:20605","handshake":"v4","policy":"plain",` +
+			`"maxClients":0,"clients":0,"startedAt":"<TIME>","uptimeSeconds":<UP>,` +
+			`"keyring":null,"sessions":[],"refusals":0,"refusals_dropped":0,"accept_retries":<RETRIES>,` +
+			`"daemon_clock":"<CLOCK>","max_seen_clock":"<CLOCK>","clock_backward_steps":0,"revocation_enforce":"load","expiry_warn_seconds":2592000,"expiring_within_30d":0,` +
+			`"esp_refusals":0,"esp_install_failures":0}`
+		if got := normalizeStatusDocument(eraw); got != ewant {
+			t.Errorf("ESP zero-count document:\n got %s\nwant %s", got, ewant)
+		}
+	})
 }
 
 // --- burrow status CLI ------------------------------------------------------
@@ -575,6 +629,38 @@ func TestStatusCommandGolden(t *testing.T) {
 			"-       s5  stdio    active  203.0.113.9:40123  40s   0       -     -     -\n"
 		if stdout.String() != want {
 			t.Errorf("status table with a QKD posture:\n got %q\nwant %q", stdout.String(), want)
+		}
+	})
+
+	t.Run("table transcript with an ESP posture", func(t *testing.T) {
+		sock := statusSocketPath(t, "status.sock")
+		serveStatusForTest(t, sock, func() runner.StatusSnapshot {
+			snap := cannedStatusSnapshot()
+			refusals := uint64(2)
+			installFailures := uint64(1)
+			snap.ESPRefusals = &refusals
+			snap.ESPInstallFailures = &installFailures
+			return snap
+		})
+
+		var stdout, stderr bytes.Buffer
+		if err := runContext(context.Background(), []string{"status", sock}, strings.NewReader(""), &stdout, &stderr); err != nil {
+			t.Fatalf("status: %v (stderr %s)", err, stderr.String())
+		}
+		// The esp line sits between the identity line and the session table:
+		// it names the two daemon-scope counters of the kernel ESP data plane
+		// (the owner's ruling of 2026-12-13) — printed with the sessions
+		// below them.
+		want := "" +
+			"burrow daemon 127.0.0.1:20600 handshake=v4 policy=aesgcm clients=2/64 uptime=1h16m7s fingerprint=" + strings.Repeat("ab", 48) + "\n" +
+			"keyring: /etc/burrow/clients.json (5 clients, sha256 " + strings.Repeat("cd", 32) + ")\n" +
+			"identity: enforce= clock=- max_seen_clock=- backward_steps=0 expiry_warn=- expiring_soon=0 keyring_bytes=0\n" +
+			"esp: refusals=2 install_failures=1\n" +
+			"CLIENT  ID  PLANE    STATE   REMOTE             AGE   REKEYS  SENT  RECV  DROPPED\n" +
+			"alice   s3  packets  active  203.0.113.7:52112  2m3s  1       120   98    2\n" +
+			"-       s5  stdio    active  203.0.113.9:40123  40s   0       -     -     -\n"
+		if stdout.String() != want {
+			t.Errorf("status table with an ESP posture:\n got %q\nwant %q", stdout.String(), want)
 		}
 	})
 

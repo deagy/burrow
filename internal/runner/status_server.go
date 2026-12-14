@@ -294,6 +294,25 @@ type StatusSnapshot struct {
 	// StatusVersion 2, which stays 2; the same consumer contract as
 	// qkd_channel applies.
 	QKDFailures *int64 `json:"qkd_failures,omitempty"`
+	// ESPRefusals counts the daemon-side ESP session refusals the data plane
+	// produced: a named refusal at the keying exchange or an ownership-range
+	// exhaustion (the owner's ruling of 2026-12-13). Scope: daemon —
+	// cumulative across every session served, present with zero live
+	// sessions; zero is the honest count of an ESP daemon that engaged
+	// without a single refusal. Absence semantics: absent (nil) when the
+	// daemon never engaged the ESP data plane (the userspace posture); on an
+	// ESP-serving daemon the pointer is present even at zero, so presence
+	// itself is unambiguous. Rendering: the refusal count on the status
+	// header's esp line, verbatim here. Bound: a counter. Order position:
+	// after qkd_failures. Version policy: additive at StatusVersion 2, which
+	// stays 2; the same consumer contract as qkd_channel applies.
+	ESPRefusals *uint64 `json:"esp_refusals,omitempty"`
+	// ESPInstallFailures counts the kernel install failures the ESP data plane
+	// produced: a refused SA or policy install at the keying exchange. Same
+	// scope, absence semantics, rendering, and version policy as
+	// ESPRefusals; order position: after esp_refusals — the last field
+	// declared, hence last in the object.
+	ESPInstallFailures *uint64 `json:"esp_install_failures,omitempty"`
 }
 
 // StatusMeta carries the daemon-level facts the status document reports
@@ -415,6 +434,17 @@ func (r *DaemonRunner) BuildStatusSnapshot(meta StatusMeta) StatusSnapshot {
 		}
 		failures := r.QKDFetchFailures.Load()
 		snap.QKDFailures = &failures
+	}
+	// The ESP counters are daemon-scope facts of the data-plane posture
+	// itself: present with zero live sessions, absent only when the daemon
+	// never engaged the ESP data plane (the userspace posture). Both ride the
+	// daemon's own atomics; zero is the honest count of an ESP daemon that
+	// engaged without a refusal or an install failure.
+	if r.ESPMode {
+		refusals := r.ESPRefusals.Load()
+		installFailures := r.ESPInstallFailures.Load()
+		snap.ESPRefusals = &refusals
+		snap.ESPInstallFailures = &installFailures
 	}
 	// The daemon-scope fingerprint is the CURRENT signing generation, not
 	// the startup one: after a hot swap the holder is the truth operators

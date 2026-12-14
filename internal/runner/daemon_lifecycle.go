@@ -161,6 +161,28 @@ type DaemonRunner struct {
 	// exists for the later status landing; nothing renders it yet.
 	QKDFetchFailures atomic.Int64
 
+	// ESPMode records that this daemon serves the kernel ESP data plane (the
+	// owner's ruling of 2026-12-13): set by the composition layer from the
+	// [Tunnel] DataPlane conf surface; nothing here parses configuration.
+	// False is the userspace posture, and while it is false the status
+	// document carries no ESP fields at all.
+	ESPMode bool
+	// ESPRefusals counts every session this daemon refused on the ESP data
+	// plane: a named refusal at the keying exchange or an ownership-range
+	// exhaustion. It is a daemon-scope fact — cumulative across every session
+	// served, true with zero live sessions — and rides the status snapshot
+	// builder (status_server.go), present only while ESPMode is set.
+	ESPRefusals atomic.Uint64
+	// ESPInstallFailures counts every kernel install failure the ESP data
+	// plane produced: a refused SA or policy install at the keying exchange.
+	// Same scope and posture as ESPRefusals.
+	ESPInstallFailures atomic.Uint64
+	// esp is the daemon's ESP data-plane runtime instance (esp_runtime.go):
+	// the ownership range, the xfrm interface, and the encap socket. Set by
+	// StartESP at daemon startup, cleared by StopESP; nil is the userspace
+	// posture and every ESP session refuses by name against it.
+	esp *espInstance
+
 	ReadTimeout  time.Duration
 	WriteTimeout time.Duration
 
