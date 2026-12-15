@@ -1,3 +1,5 @@
+//go:build linux
+
 package runner
 
 // esp_runtime_test.go pins the daemon-side ESP runtime's pure decision

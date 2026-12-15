@@ -405,10 +405,17 @@ func TestESPPathDeadOuterDropRootWitness(t *testing.T) {
 	t.Cleanup(func() {
 		// Registered second, runs before the namespace cleanup: erase the
 		// client plane (probe first, per the Stop ordering) and close every
-		// descriptor the witness opened.
-		if err := netns.Set(nsClient); err == nil {
-			_ = clientRes.plane.Cleanup()
-			_ = netns.Set(origNS)
+		// descriptor the witness opened. The test goroutine is unpinned at
+		// cleanup time, so pin this thread, and restore its own namespace
+		// before unlocking: a thread pooled inside a namespace this test
+		// deletes poisons every later test scheduled onto it.
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+		if ownNS, err := netns.Get(); err == nil {
+			defer func() { _ = netns.Set(ownNS) }()
+			if err := netns.Set(nsClient); err == nil {
+				_ = clientRes.plane.Cleanup()
+			}
 		}
 		_ = unix.Close(daemonRes.encapFd)
 		_ = daemonRes.listener.Close()
@@ -423,7 +430,7 @@ func TestESPPathDeadOuterDropRootWitness(t *testing.T) {
 	sel := xfrm.Selector{Lo: ESPClientBandLo, Hi: ESPClientBandHi, IfID: clientControlPort}
 	readStats := func() ESPSessionStats {
 		var v ESPSessionStats
-		espPathDeadInClientNS(t, origNS, nsClient, func() {
+		espPathDeadInClientNS(t, nsClient, func() {
 			v = espStatsView(clientRes.plane.installer, sel, clientRes.plane.Session)
 		})
 		return v
@@ -457,7 +464,7 @@ func TestESPPathDeadOuterDropRootWitness(t *testing.T) {
 	r.TrackSession("espw1", "packets", func() packet.Stats { return packet.Stats{} }, nil)
 	r.TrackESPStats("espw1", func() ESPSessionStats { return readStats() })
 	var snap StatusSnapshot
-	espPathDeadInClientNS(t, origNS, nsClient, func() {
+	espPathDeadInClientNS(t, nsClient, func() {
 		snap = r.BuildStatusSnapshot(StatusMeta{Listening: fmt.Sprintf("10.98.0.2:%d", daemonPort)})
 	})
 	if snap.Version != StatusVersion {
@@ -511,7 +518,7 @@ func TestESPPathDeadOuterDropRootWitness(t *testing.T) {
 	// dropped at the postrouting hook, after xfrm encapsulation. The rule
 	// touches UDP/4500 only: the TCP control channel (ports 24500 and 24510)
 	// is untouched.
-	espPathDeadInClientNS(t, origNS, nsClient, func() {
+	espPathDeadInClientNS(t, nsClient, func() {
 		for _, args := range [][]string{
 			{"add", "table", "ip", "wt"},
 			{"add", "chain", "ip", "wt", "postrouting", "{ type filter hook postrouting priority 0; policy accept; }"},
@@ -525,9 +532,15 @@ func TestESPPathDeadOuterDropRootWitness(t *testing.T) {
 	})
 	t.Cleanup(func() {
 		// Registered third, runs first: the drop table goes before the planes.
-		if err := netns.Set(nsClient); err == nil {
-			_ = exec.Command(nftPath, "delete", "table", "ip", "wt").Run()
-			_ = netns.Set(origNS)
+		// Pinned switch with own-namespace restore before unlock — see the
+		// plane-cleanup note on pooled threads inside deleted namespaces.
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+		if ownNS, err := netns.Get(); err == nil {
+			defer func() { _ = netns.Set(ownNS) }()
+			if err := netns.Set(nsClient); err == nil {
+				_ = exec.Command(nftPath, "delete", "table", "ip", "wt").Run()
+			}
 		}
 	})
 
@@ -577,20 +590,26 @@ type espPathDeadWitnessResult struct {
 	controlArrived chan struct{}
 }
 
-// espPathDeadInClientNS runs fn on the locked test thread inside the client
-// namespace, then restores the original namespace. Every kernel read, rule and
-// erase in this witness is namespace-bound: the installer, the counter reads,
-// the drop rules and the plane teardown must all run inside the client
-// namespace.
-func espPathDeadInClientNS(t *testing.T, origNS, nsClient netns.NsHandle, fn func()) {
+// espPathDeadInClientNS runs fn inside the client namespace, then restores the
+// caller's own namespace. Every kernel read, rule and erase in this witness is
+// namespace-bound: the installer, the counter reads, the drop rules and the
+// plane teardown must all run inside the client namespace. The helper pins its
+// own thread and restores before unlocking — safe under an already-locked
+// caller (thread locks count), and clean under an unpinned one, because no
+// thread is ever returned to the pool inside a namespace this test deletes.
+func espPathDeadInClientNS(t *testing.T, nsClient netns.NsHandle, fn func()) {
 	t.Helper()
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	ownNS, err := netns.Get()
+	if err != nil {
+		t.Fatalf("saving the current namespace: %v", err)
+	}
+	defer func() { _ = netns.Set(ownNS) }()
 	if err := netns.Set(nsClient); err != nil {
 		t.Fatalf("entering the client namespace: %v", err)
 	}
 	fn()
-	if err := netns.Set(origNS); err != nil {
-		t.Fatalf("leaving the client namespace: %v", err)
-	}
 }
 
 // espPathDeadNftPath resolves the nft binary. The witness runs under a PATH

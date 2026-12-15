@@ -1,3 +1,5 @@
+//go:build linux
+
 package runner
 
 // esp_runtime_root_test.go is the root-axis witness battery for the ESP
@@ -571,6 +573,10 @@ func TestESPDataPathPingRootWitness(t *testing.T) {
 	go func() {
 		runtime.LockOSThread()
 		defer runtime.UnlockOSThread()
+		// Restore the original namespace before the deferred unlock: a
+		// thread pooled while still inside a test namespace that the
+		// test then deletes poisons every later test scheduled onto it.
+		defer func() { _ = netns.Set(origNS) }()
 		if err := netns.Set(nsClient); err != nil {
 			clientDone <- endResult{err: fmt.Errorf("entering the client namespace: %w", err)}
 			return
@@ -729,6 +735,8 @@ func TestESPDataPathPingRootWitness(t *testing.T) {
 	go func() {
 		runtime.LockOSThread()
 		defer runtime.UnlockOSThread()
+		// Restore before unlocking: see the client-end note.
+		defer func() { _ = netns.Set(origNS) }()
 		if err := netns.Set(nsDaemon); err != nil {
 			daemonDone <- endResult{err: fmt.Errorf("entering the daemon namespace: %w", err)}
 			return

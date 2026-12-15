@@ -19,7 +19,7 @@ const espLifetimeMargin = 30 * time.Second
 // the margin, so a rekey can always be programmed BEFORE the kernel
 // hard-expires the SA and blackholes traffic. A daemon whose conf drives rekeys
 // slower than that cannot reprogram in time and is refused by name (owner's
-// ruling of 2026-12-13; SPEC-AK AK3).
+// ruling of 2026-12-13).
 //
 // hardLifetime is the SA hard lifetime, rekeyCadence is the conf cadence that
 // drives rekeys, and graceWindow is the grace window the old pair stays alive

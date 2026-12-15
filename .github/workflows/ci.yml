@@ -11,10 +11,13 @@
 #               fips + fuzz
 #               (the unrooted subset: the root-gated tests skip here, with the
 #               reason logged)
-#   root-axis   the rooted packages (`cmd/burrow`, `internal/iface`, `pkg/tun`,
-#               `pkg/packet` under sudo; iface joined when the gap-repin root
+#   root-axis   the rooted packages (`cmd/burrow`, `internal/iface`,
+#               `internal/runner`, `internal/xfrm`, `pkg/tun`, `pkg/packet`
+#               under sudo; iface joined when the gap-repin root
 #               scenario moved there with the December decomposition — without
-#               it that test would run its root path nowhere in CI) with
+#               it that test would run its root path nowhere in CI; xfrm
+#               joined with the kernel-ESP landing, whose root axis had run
+#               on the dev witness host only) with
 #               BURROW_REQUIRE_ROOT=1, so the root axis FAILS when it
 #               did not run instead of skipping green: non-execution must be
 #               red.
@@ -149,16 +152,17 @@ jobs:
         # that touched the module, so a landing of the preparation phase's size
         # (17 tracks) arrived as 43 split commits. Bump N only when a landing
         # legitimately grows past this bound, and record the measurement that
-        # bears on it: this landing measures 1 split commit -- one wire-grammar
-        # track landed as one commit with its review rounds folded into it,
-        # which is the shape the bound exists to police. N stays 56 rather
+        # bears on it: this landing measures 14 split commits -- the
+        # kernel-ESP phase landed as thirteen module-touching commits plus
+        # this gate landing, the shape the bound exists to police. N stays 56
+        # rather
         # than shrinking to 1: the bound is a ceiling on one landing, not a
         # report on this one, and a landing that silently carried two phases
         # of the preparation phase's size would still measure past
         # it. Drift beyond one landing is what this check exists to catch.
         run: |
           set -euo pipefail
-          BASE=cc25fa9c
+          BASE=96af70d4
           N=56
           git merge-base --is-ancestor "$BASE" HEAD || { echo "BASE $BASE is not an ancestor of HEAD" >&2; exit 1; }
           depth="$(git rev-list --count "$BASE"..HEAD)"
@@ -174,7 +178,7 @@ jobs:
         # is an assertion, not a file that may be refreshed away.
         run: |
           set -euo pipefail
-          BASE=cc25fa9c
+          BASE=96af70d4
           deleted="$(git diff --name-only --diff-filter=D "$BASE"..HEAD -- \
             pkg/tunnel/testdata pkg/auth/testdata pkg/packet/testdata \
             pkg/seedlayer/testdata pkg/tun/testdata pkg/otp/testdata \
@@ -189,9 +193,9 @@ jobs:
       - name: wire-freeze (pkg/ wire packages)
         # The wire packages must not change without an explicit, justified
         # phase-spec exception. This job runs on the module mirror, so BASE
-        # pins the mirror ref of the previous accepted landing: cc25fa9c is
+        # pins the mirror ref of the previous accepted landing: 96af70d4 is
         # that tip on deagy/burrow main, and this landing advances the pin from
-        # 91af2e6e to it. Each landing advances the pin to the
+        # cc25fa9c to it. Each landing advances the pin to the
         # landing before it, which is what keeps the depth bound above
         # meaningful: the check covers this landing in full. Earlier landings
         # stay enforced because each was gated against its own pin, and the
@@ -367,13 +371,25 @@ jobs:
         #     frames carrying IDs only (pkg/tunnel/testdata/goldens/
         #     esp-key-switched.hex; espkey.go and espkey_test.go were admitted
         #     above for the same codec).
+        #   - the ESP SA keying plane derives the kernel SA key pair by HKDF
+        #     over the epoch seed with the contract's label, epoch, and SPI as
+        #     info, and the two new goldens pin the first-epoch client-to-server
+        #     and server-to-client slices byte for byte; no handshake byte is
+        #     involved — the derivation consumes keys a completed handshake
+        #     already produced (pkg/auth/esp_sa_key.go, esp_sa_key_test.go,
+        #     testdata/goldens/esp-key-c2s-e1.hex, testdata/goldens/
+        #     esp-key-s2c-e1.hex).
+        #   - the epoch-and-seed snapshot seam a rekey reprogramming reads is
+        #     covered by a purely additive test file: it adds no wire bytes and
+        #     changes none, it pins that the snapshot is a caller-owned copy
+        #     taken under the rekey lock (pkg/tunnel/keystate_test.go).
         # Zero golden deletions across the range, checked as its own step. A
         # landing that touches ANY wire file outside this list turns this step
         # red until the reason is recorded in the phase spec and the list
         # advances in the same landing.
         run: |
           set -euo pipefail
-          make wire-freeze BASE=cc25fa9c JUSTIFIED="\
+          make wire-freeze BASE=96af70d4 JUSTIFIED="\
             pkg/auth/auth.go \
             pkg/auth/auth_v4.go pkg/auth/fuzz_wire_v4_test.go \
             pkg/auth/kat_session_seed_test.go pkg/auth/v4_transcript_test.go \
@@ -450,7 +466,11 @@ jobs:
             pkg/auth/testdata/fuzz/FuzzV4QKDWire/qkd-id-misplaced-hyphen.txt \
             pkg/auth/testdata/fuzz/FuzzV4QKDWire/qkd-id-uppercase.txt \
             pkg/auth/testdata/fuzz/FuzzV4QKDWire/qkd-id-truncated.txt \
-            pkg/auth/testdata/fuzz/FuzzV4QKDWire/qkd-empty-payload.txt"
+            pkg/auth/testdata/fuzz/FuzzV4QKDWire/qkd-empty-payload.txt \
+            pkg/auth/esp_sa_key.go pkg/auth/esp_sa_key_test.go \
+            pkg/auth/testdata/goldens/esp-key-c2s-e1.hex \
+            pkg/auth/testdata/goldens/esp-key-s2c-e1.hex \
+            pkg/tunnel/keystate_test.go"
 
 
 
@@ -583,7 +603,11 @@ jobs:
   root-axis:
     name: rooted packages (TUN + real ip) — red if it did not run
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # 45, not the pre-kernel-ESP 30: the ESP witnesses (the six-cell
+    # end-to-end roster, the rekey kernel witness, the expiry and outer-drop
+    # witnesses) run under -race on this axis for the first time with the
+    # kernel-ESP landing, and the old budget predated them entirely.
+    timeout-minutes: 45
     steps:
       - name: Check out the module
         uses: actions/checkout@v4
@@ -605,6 +629,49 @@ jobs:
         run: |
           sudo modprobe tun || true
           ls -l /dev/net/tun || echo "preflight: /dev/net/tun absent (rooted tests will fail, not skip)"
+
+      - name: XFRM kernel-axis preflight probe (host facts; tests are the gate)
+        # Records the runner kernel's XFRM surface so any kernel-axis failure
+        # is read against the host that ran it — the CI image kernel was never
+        # probed during development, every witness fact in the tree is
+        # dev-host-observed. Informational by design: the kernel-axis lane
+        # below FAILS instead of skipping when XFRM is unavailable
+        # (BURROW_REQUIRE_ROOT=1), so a missing xfrm_user here predicts red
+        # below, and that is intended — a kernel that cannot do IPsec must not
+        # report green for the ESP plane. /proc/net/xfrm_stat presence answers
+        # whether CONFIG_XFRM_STATISTICS is set (one witness pins kernel
+        # counters through that file), and nft presence is recorded because
+        # the outer-drop witness substitutes nft rules for tc qdisc kinds that
+        # were absent on the dev witness host.
+        run: |
+          set -uo pipefail
+          echo "runner kernel: $(uname -r) $(uname -m)"
+          sudo modprobe xfrm_user || echo "preflight: modprobe xfrm_user failed"
+          sudo modprobe xfrm_algo || echo "preflight: modprobe xfrm_algo failed"
+          sudo modprobe esp4     || echo "preflight: modprobe esp4 failed"
+          if ip xfrm state >/dev/null 2>&1; then
+            echo "preflight: xfrm netlink answers (ip xfrm state ok)"
+          else
+            echo "preflight: xfrm netlink UNAVAILABLE (kernel-axis lane will fail, not skip)"
+          fi
+          if [ -r /proc/net/xfrm_stat ]; then
+            echo "preflight: /proc/net/xfrm_stat present"
+          else
+            echo "preflight: /proc/net/xfrm_stat ABSENT (CONFIG_XFRM_STATISTICS not set on this kernel)"
+          fi
+          if [ -e /proc/sys/crypto/fips_enabled ]; then
+            echo "preflight: /proc/sys/crypto/fips_enabled = $(cat /proc/sys/crypto/fips_enabled)"
+          else
+            echo "preflight: /proc/sys/crypto/fips_enabled absent"
+          fi
+          command -v nft >/dev/null 2>&1 && echo "preflight: nft present" || echo "preflight: nft absent"
+          cfg="/boot/config-$(uname -r)"
+          if [ -r "$cfg" ]; then
+            grep -E '^(CONFIG_XFRM|CONFIG_INET_ESP|CONFIG_CRYPTO_GCM|CONFIG_CRYPTO_RFC4106)' "$cfg" || \
+              echo "preflight: no XFRM/ESP crypto config lines matched in $cfg"
+          else
+            echo "preflight: $cfg unreadable (config not shipped on this image)"
+          fi
 
       - name: systemd unit verify (systemd-analyze verify)
         # The shipped unit is only useful if systemd can parse and verify it:
@@ -634,7 +701,7 @@ jobs:
           echo "systemd-analyze verify passed: $unit"
           echo "$out"
 
-      - name: rooted cmd/burrow + internal/iface + internal/runner + pkg/tun + pkg/packet with fail-on-not-run
+      - name: rooted cmd/burrow + internal/iface + internal/runner + internal/xfrm + pkg/tun + pkg/packet with fail-on-not-run
         # The exact house gate command plus
         # BURROW_REQUIRE_ROOT=1: ENOENT — which the rooted suite would otherwise
         # report as an honest skip — fails the job, because on this axis a
@@ -644,6 +711,9 @@ jobs:
         # fixtures did not fail for root at all (root bypasses DAC bits), so the
         # package's failure reporting had never once executed on this axis, and
         # one such fixture hung the lane for the full timeout once it did run.
+        # internal/xfrm joined with the kernel-ESP landing: its scratch
+        # install/read/delete root axis had existed since the XFRM wrapper
+        # landed but had run only on the dev witness host, never in CI.
         run: |
           sudo -n env PATH="$PATH" BURROW_REQUIRE_ROOT=1 \
-            go test -race -timeout 900s -count=1 ./cmd/burrow/ ./internal/iface/ ./internal/runner/ ./pkg/tun/ ./pkg/packet/
+            go test -race -timeout 900s -count=1 ./cmd/burrow/ ./internal/iface/ ./internal/runner/ ./internal/xfrm/ ./pkg/tun/ ./pkg/packet/

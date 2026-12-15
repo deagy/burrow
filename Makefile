@@ -15,9 +15,11 @@
 #                 go test -fuzz=FuzzConf -fuzztime=10s ./internal/conf
 #                 go test -fuzz=FuzzHybridSeed -fuzztime=10s ./pkg/seedlayer
 #                 go test -fuzz=FuzzNetinfoRecord -fuzztime=10s ./internal/runner
+#                 go test -fuzz=FuzzEspDrainClassifier -fuzztime=10s ./internal/runner
 #                 go test -fuzz=FuzzKeyRing$ -fuzztime=10s ./pkg/auth
 #                 go test -fuzz=FuzzKeyRingV2 -fuzztime=10s ./pkg/auth
 #                 go test -fuzz=FuzzWireV4 -fuzztime=10s ./pkg/auth
+#                 go test -fuzz=FuzzV4QKDWire -fuzztime=10s ./pkg/auth
 #                 go test -fuzz=FuzzETSIKeyResponse -fuzztime=10s ./pkg/etsi
 #                 Every target seeds from its committed corpus under
 #                 testdata/fuzz/<Target>/, so runs deepen the
@@ -184,6 +186,7 @@ fuzz:
 	go test -fuzz=FuzzConf -fuzztime=10s ./internal/conf
 	go test -fuzz=FuzzHybridSeed -fuzztime=10s ./pkg/seedlayer
 	go test -fuzz=FuzzNetinfoRecord -fuzztime=10s ./internal/runner
+	go test -fuzz=FuzzEspDrainClassifier -fuzztime=10s ./internal/runner
 	go test -fuzz=FuzzKeyRing$$ -fuzztime=10s ./pkg/auth
 	go test -fuzz=FuzzKeyRingV2 -fuzztime=10s ./pkg/auth
 	go test -fuzz=FuzzWireV4 -fuzztime=10s ./pkg/auth

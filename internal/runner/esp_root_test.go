@@ -1,3 +1,5 @@
+//go:build linux
+
 package runner
 
 import (
@@ -179,6 +181,11 @@ func TestESPKeyingExchangeRootWitness(t *testing.T) {
 			defer wg.Done()
 			runtime.LockOSThread()
 			defer runtime.UnlockOSThread()
+			// A thread returned to the pool while still inside a test
+			// namespace — one this test then deletes — keeps serving
+			// socket calls from that (dead) namespace and poisons every
+			// later test scheduled on it. Restore before unlocking.
+			defer func() { _ = netns.Set(origNS) }()
 			if err := netns.Set(e.ns); err != nil {
 				endResults[i] = espEndResult{err: fmt.Errorf("entering the namespace: %w", err)}
 				return

@@ -1,3 +1,5 @@
+//go:build linux
+
 package xfrm
 
 import (
@@ -8,8 +10,11 @@ import (
 
 // probeScratchSPI is the SPI the probe's scratch SA carries. SPIs below 256
 // are reserved, so a high value keeps the scratch out of collision range with
-// any real SA in the namespace being probed.
-const probeScratchSPI = 0xfffffffe
+// any real SA in the namespace being probed. Typed uint32 (owner's ruling of
+// 2026-12-14): the wire field is uint32, and 0xfffffffe does not fit a 32-bit
+// int as a constant — Probe converts it through a variable so the kernel sees
+// the same SPI on every platform.
+const probeScratchSPI uint32 = 0xfffffffe
 
 // ProbeError names the step of the probe that failed: NEWSA, GETSA, READBACK,
 // or DELSA. The typed error is what callers branch on — a nil Probe means the
@@ -39,10 +44,15 @@ func (e *ProbeError) Unwrap() error { return e.Err }
 // swallowed, because a lingering scratch SA is exactly what reconciliation
 // would have to clean up later.
 func Probe(h *netlink.Handle) error {
+	// netlink's Spi field is int; the typed uint32 constant assigns into a
+	// variable first, so the int conversion below is a runtime conversion
+	// (no 32-bit constant overflow) and netlink marshals it back to uint32
+	// on the wire — the kernel sees the same scratch SPI everywhere.
+	scratchSpi := probeScratchSPI
 	scratch := &netlink.XfrmState{
 		Proto: netlink.XFRM_PROTO_ESP,
 		Mode:  netlink.XFRM_MODE_TUNNEL,
-		Spi:   probeScratchSPI,
+		Spi:   int(scratchSpi),
 		Aead: &netlink.XfrmStateAlgo{
 			Name: espAEADName,
 			// The scratch blob is not secret — all zeroes; the kernel

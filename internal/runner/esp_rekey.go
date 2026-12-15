@@ -34,10 +34,7 @@ import (
 	"net/netip"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
-
-	"golang.org/x/sys/unix"
 
 	"github.com/deagy/burrow/internal/xfrm"
 	"github.com/deagy/burrow/pkg/auth"
@@ -772,10 +769,10 @@ func (w *espRekeyWatcher) removeNewPair(outReqID, inReqID int, ownSPI, peerSPI u
 
 // nameInstall names an install failure. EEXIST is NEVER success: it is named as
 // an install failure rather than treated as "already there". The installer wraps
-// netlink errors with %w, so errors.As reaches the underlying errno.
+// netlink errors with %w, so the isExistErr seam (linux-only errno check)
+// reaches the underlying errno.
 func (w *espRekeyWatcher) nameInstall(step string, err error) error {
-	var errno syscall.Errno
-	if errors.As(err, &errno) && errno == unix.EEXIST {
+	if isExistErr(err) {
 		return fmt.Errorf("esp rekey: %s: EEXIST (object already exists): %w", step, err)
 	}
 	return fmt.Errorf("esp rekey: %s: %w", step, err)

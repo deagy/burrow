@@ -1,3 +1,5 @@
+//go:build linux
+
 package main
 
 // ESP end-to-end kernel witnesses: the client-side data-plane handoff (the

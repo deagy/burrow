@@ -8,7 +8,7 @@ The encryption, handshake and wire formats are in `pkg/tunnel`; the seed→bytes
 is in `pkg/expand` (below).
 
 The library packages (`pkg/expand`, `pkg/otp`, `pkg/tunnel`, `internal/daemon`, `pkg/seedlayer`, `pkg/etsi`, `pkg/auth`, `pkg/tun`, `pkg/packet`) and the
-internal support packages (`internal/conf`, `internal/hybrid`, `internal/iface`, `internal/runner`, `internal/plat`, `internal/secretfile`, `internal/testutil`) are stdlib-only.
+internal support packages (`internal/conf`, `internal/hybrid`, `internal/iface`, `internal/runner`, `internal/xfrm`, `internal/plat`, `internal/secretfile`, `internal/testutil`) are stdlib-only — except `internal/xfrm`, the kernel-XFRM control surface, which is pinned to `github.com/vishvananda/netlink` v1.3.1 (with `netns` and `golang.org/x/sys/unix`) and is Linux-only, like the kernel-ESP data path it drives.
 The CLI (`cmd/burrow`) uses Cobra, a deliberate CLI-only dependency exception.
 
 This README covers the `burrow` tunnel/VPN product end to end. The library packages live under `pkg/` —
@@ -264,12 +264,12 @@ make fips   # GOFIPS140=$(FIPS_MODULE) GODEBUG=fips140=only go test -race ./pkg/
             # — the aesgcm policy must run under FIPS 140-only mode, not merely claim to;
             # GOFIPS140 selects the pinned module (v1.26.0), GODEBUG makes it enforce;
             # the gate witnesses the library packages, not the daemon's kernel-ESP data path
-make fuzz   # twelve fuzz targets: FuzzExpand (./pkg/expand), FuzzPacketRoute (./pkg/packet),
+make fuzz   # thirteen fuzz targets: FuzzExpand (./pkg/expand), FuzzPacketRoute (./pkg/packet),
             # FuzzTunnelRoundTrip and FuzzControlFrame (./pkg/tunnel), FuzzConf (internal/conf),
-            # FuzzHybridSeed (./pkg/seedlayer), FuzzNetinfoRecord (internal/runner),
+            # FuzzHybridSeed (./pkg/seedlayer), FuzzNetinfoRecord and FuzzEspDrainClassifier (internal/runner),
             # FuzzKeyRing, FuzzKeyRingV2, FuzzWireV4 and FuzzV4QKDWire (./pkg/auth), FuzzETSIKeyResponse (./pkg/etsi).
             # Target count and corpus size are generated claims:
-            # seed corpus of 510 files (pinned by TestFuzzSurface)
+            # seed corpus of 514 files (pinned by TestFuzzSurface)
 ```
 
 CI (`.github/workflows/ci.yml`) runs `gofmt`, `go vet`, `make lint`, the

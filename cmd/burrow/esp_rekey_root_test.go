@@ -1,3 +1,5 @@
+//go:build linux
+
 package main
 
 // Root witness for the ESP data-plane rekey lane (owner's ruling of

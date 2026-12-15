@@ -1,3 +1,5 @@
+//go:build linux
+
 package runner
 
 // esp_daemon_test.go pins the daemon-side ESP startup gate through the live
@@ -105,6 +107,16 @@ func TestESPStartupGateEnforcedBeforeBind(t *testing.T) {
 			if ns != 0 {
 				runtime.LockOSThread()
 				defer runtime.UnlockOSThread()
+				// Restore this goroutine's own namespace before the
+				// deferred unlock: a thread pooled while still inside a
+				// test namespace that the test then deletes poisons
+				// every later test scheduled onto it.
+				ownNS, nsErr := netns.Get()
+				if nsErr != nil {
+					errCh <- nsErr
+					return
+				}
+				defer func() { _ = netns.Set(ownNS) }()
 				if err := netns.Set(ns); err != nil {
 					errCh <- err
 					return

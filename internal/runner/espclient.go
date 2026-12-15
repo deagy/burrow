@@ -31,7 +31,6 @@ import (
 	"time"
 
 	"github.com/vishvananda/netlink"
-	"golang.org/x/sys/unix"
 
 	"github.com/deagy/burrow/internal/conf"
 	"github.com/deagy/burrow/internal/xfrm"
@@ -357,7 +356,7 @@ func ESPClientHandoff(ctx context.Context, spec ESPClientHandoffSpec) (*ESPClien
 		Installer:           installer,
 	})
 	if err != nil {
-		_ = unix.Close(fd)
+		_ = closeEncapFd(fd)
 		closeClientPartial(routeH, installer, ifaceName)
 		return nil, err // named by the exchange itself (ESPSessionError)
 	}
@@ -369,7 +368,7 @@ func ESPClientHandoff(ctx context.Context, spec ESPClientHandoffSpec) (*ESPClien
 		if terr := sess.Teardown(); terr != nil && spec.Logf != nil {
 			spec.Logf("esp client cleanup: teardown: %v\n", terr)
 		}
-		_ = unix.Close(fd)
+		_ = closeEncapFd(fd)
 		closeClientPartial(routeH, installer, ifaceName)
 		return nil, fmt.Errorf("burrow: ESP client handoff: inner routes: %w", err)
 	}
@@ -437,7 +436,7 @@ func ESPClientHandoff(ctx context.Context, spec ESPClientHandoffSpec) (*ESPClien
 			if terr := sess.Teardown(); terr != nil && spec.Logf != nil {
 				spec.Logf("esp client cleanup: teardown: %v\n", terr)
 			}
-			_ = unix.Close(fd)
+			_ = closeEncapFd(fd)
 			closeClientPartial(routeH, installer, ifaceName)
 			return nil, fmt.Errorf("burrow: ESP client handoff: rekey watcher: %w", werr)
 		}
@@ -531,7 +530,7 @@ func (h *ESPClientPlane) Cleanup() error {
 	if err := h.Session.Teardown(); err != nil {
 		errs = append(errs, fmt.Errorf("esp client handoff: teardown: %w", err))
 	}
-	if err := unix.Close(h.encapFd); err != nil {
+	if err := closeEncapFd(h.encapFd); err != nil {
 		errs = append(errs, fmt.Errorf("esp client handoff: close encap socket: %w", err))
 	}
 	if link, err := h.routeH.LinkByName(h.ifaceName); err == nil {

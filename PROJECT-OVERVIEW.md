@@ -392,6 +392,23 @@ duplicates the two packages carried (`MakeIdentity`, `WriteClientsFile`,
 exported fields through a thin per-package view type rather than copying the fixtures
 again.
 
+### `internal/xfrm` — the kernel-XFRM control surface
+
+`internal/xfrm/*.go`. The netlink control surface the kernel-ESP data path is
+programmed through: `sa.go` holds the SA-material types the install consumes (no
+dependencies, no netlink); `installer.go` installs and reprograms the session's
+SA pair and policies on its xfrmi interface with add-or-fail semantics,
+exact-identity delete during the rekey grace window, and GETSA read-back;
+`monitor.go` subscribes to the kernel's EXPIRE/ACQUIRE multicast groups and
+types the events the expiry watchers reconcile against; `enumerate.go` lists
+the session's own states and policies; `stats.go` reads the per-SA counters the
+kernel carries inline on state lists (the source behind the cumulative
+counters that survive an SA delete); `probe.go` answers the startup capability
+question before the daemon binds, so an unsupported kernel is a named refusal
+rather than a half-started daemon. Pinned to `github.com/vishvananda/netlink`
+v1.3.1 (with `netns` and `golang.org/x/sys/unix`) — the deliberate
+kernel-interface dependency exception, named in `README.md` — and Linux-only.
+
 ### `cmd/burrow` — stdio and packet-plane CLI on Cobra
 
 One package, split by ownership so the CLI is thin and the support packages carry the
@@ -651,25 +668,27 @@ go test -race ./...     # full suite under the race detector
 go vet ./...            # static analysis
 gofmt -l .              # list unformatted files (empty == clean)
 make lint               # golangci-lint with staticcheck enabled inside it per .golangci.yml (the static half of the gate)
-make fuzz               # twelve fuzz targets: FuzzExpand (./pkg/expand), FuzzPacketRoute
+make fuzz               # thirteen fuzz targets: FuzzExpand (./pkg/expand), FuzzPacketRoute
                         # (./pkg/packet), FuzzTunnelRoundTrip and FuzzControlFrame (./pkg/tunnel),
                         # FuzzConf (internal/conf), FuzzHybridSeed (./pkg/seedlayer),
-                        # FuzzNetinfoRecord (internal/runner), FuzzKeyRing, FuzzKeyRingV2,
+                        # FuzzNetinfoRecord and FuzzEspDrainClassifier (internal/runner), FuzzKeyRing, FuzzKeyRingV2,
                         # FuzzWireV4 and FuzzV4QKDWire (./pkg/auth), and FuzzETSIKeyResponse (./pkg/etsi)
 ```
 
 The fuzz target set and corpus are generated claims. The tree holds a
-seed corpus of 510 files (pinned by TestFuzzSurface), and that test re-counts
+seed corpus of 514 files (pinned by TestFuzzSurface), and that test re-counts
 the Makefile, the tree and `testdata/fuzz/` on every run, failing if any of
 them — or this file, or README.md — disagrees.
 
 **What the platform matrix actually proves.** Behavior is *tested* on exactly
 one platform: linux/amd64 (ubuntu-latest). That single runner executes the
-race suite, the fuzz targets, and the rooted quartet (`cmd/burrow`,
-`internal/iface`, `pkg/tun`, `pkg/packet` under sudo with
+race suite, the fuzz targets, and the rooted six-package wave (`cmd/burrow`,
+`internal/iface`, `internal/runner`, `internal/xfrm`, `pkg/tun`, `pkg/packet` under sudo with
 `BURROW_REQUIRE_ROOT=1`, which turns non-execution red; `internal/iface` joined
 when the gap-repin root scenario moved there with the December decomposition —
-without it that test would run its root path nowhere in CI). Every other
+without it that test would run its root path nowhere in CI; `internal/runner`
+and `internal/xfrm` joined with the kernel-ESP data plane, whose namespace and
+XFRM witnesses live in them). Every other
 platform entry proves *compilation and vet only*: `make cross` builds
 windows/386, windows/amd64, and windows/arm64 (vet runs on the first two) and
 builds — never tests — linux/ppc64le, s390x, mips64le, arm, and 386. `pkg/tun` is
@@ -689,7 +708,7 @@ linux/amd64."
 | `vet` | `go vet ./...` |
 | `fmt` | `gofmt -w .` — the writing half |
 | `fmt-check` | `gofmt -l .`; exits 1 listing any unformatted file — the gate half `all` runs |
-| `fuzz` | twelve fuzz targets, 10 s each: `FuzzExpand` (./pkg/expand), `FuzzPacketRoute` (./pkg/packet), `FuzzTunnelRoundTrip` and `FuzzControlFrame` (`./pkg/tunnel`), `FuzzConf` (`internal/conf`, added during post-review hardening), `FuzzHybridSeed` (`./pkg/seedlayer`), `FuzzNetinfoRecord` (`internal/runner`), `FuzzKeyRing`, `FuzzKeyRingV2`, `FuzzWireV4` and `FuzzV4QKDWire` (`./pkg/auth`) and `FuzzETSIKeyResponse` (`./pkg/etsi`) |
+| `fuzz` | thirteen fuzz targets, 10 s each: `FuzzExpand` (./pkg/expand), `FuzzPacketRoute` (./pkg/packet), `FuzzTunnelRoundTrip` and `FuzzControlFrame` (`./pkg/tunnel`), `FuzzConf` (`internal/conf`, added during post-review hardening), `FuzzHybridSeed` (`./pkg/seedlayer`), `FuzzNetinfoRecord` and `FuzzEspDrainClassifier` (`internal/runner`), `FuzzKeyRing`, `FuzzKeyRingV2`, `FuzzWireV4` and `FuzzV4QKDWire` (`./pkg/auth`) and `FuzzETSIKeyResponse` (`./pkg/etsi`) |
 | `lint` | `golangci-lint run ./...` with staticcheck enabled inside it per `.golangci.yml`; the standalone staticcheck binary was removed from the gate (`ci.yml` documents it) so CI and the local gate run one command |
 | `fips` | `GODEBUG=fips140=only go test -race ./pkg/tunnel/ ./pkg/auth/ ./pkg/expand/` — FIPS 140-only mode; `cipher.NewGCM` (caller-supplied IV) is refused outright in this mode, so a revert fails the aesgcm suites here, and auth/expand are locked into the posture |
 | `dist` | three `CGO_ENABLED=0` stamped builds: `dist/burrow-$(VERSION)-linux-amd64`, `-linux-arm64`, `-windows-amd64.exe` |
@@ -720,11 +739,11 @@ phase, each pointing back at its spec); the full record is not repeated here. Cu
   upgrade and rollback notes in `UPGRADING.md`, including the hybrid-suite (`0x02`) rollback
   order. The entry for that round is
   recorded in the `CHANGELOG.md` ledger.
-- **Layout.** `pkg/` (library), `internal/` (conf/iface/runner/daemon/plat/secretfile/testutil), `cmd/burrow` (CLI).
+- **Layout.** `pkg/` (library), `internal/` (conf/iface/runner/daemon/xfrm/plat/secretfile/testutil), `cmd/burrow` (CLI).
   See `CHANGELOG.md` for the dated per-phase record of what shipped when and which
   specs each phase closed.
 - **Verification.** `gofmt` clean, `go vet` clean, `go test -race -count=1 ./...` green,
-  `make fuzz` green (twelve targets), the CI wire-freeze gate and citation-grep gate clean.
+  `make fuzz` green (thirteen targets), the CI wire-freeze gate and citation-grep gate clean.
   The per-phase history of gate runs is in `CHANGELOG.md`.
 
 ### Known limits (not bugs, by design)
