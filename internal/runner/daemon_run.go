@@ -29,6 +29,7 @@ import (
 
 	"github.com/deagy/burrow/internal/conf"
 	"github.com/deagy/burrow/internal/daemon"
+	"github.com/deagy/burrow/internal/xfrm"
 	"github.com/deagy/burrow/pkg/auth"
 	"github.com/deagy/burrow/pkg/etsi"
 	"github.com/deagy/burrow/pkg/packet"
@@ -254,6 +255,14 @@ func ServeDaemonAuth(ctx context.Context, addr string, pool []string, policy, ne
 		Stdin:          &lockedReader{r: stdin},
 		Stdout:         &lockedWriter{w: stdout},
 		Log:            &lockedWriter{w: stderr},
+	}
+
+	// The ESP outer-MTU override reaches the per-session budget rule (owner's
+	// ruling of 2026-12-15): nil options leave it unset, and each ESP session's
+	// budget then falls back to the live outer route lookup to its outer peer.
+	if esp != nil {
+		r.ESPOuterMTU = esp.ESPOuterMTU
+		r.ESPOuterMTUSet = esp.ESPOuterMTUSet
 	}
 
 	// pw records a server TUN plane death. Non-packet modes
@@ -509,7 +518,7 @@ func (r *DaemonRunner) HandlerAuth(nc net.Conn) error {
 	// recheck hit does — the handler never suppresses its own close line.
 	r.checkIdentityAtAuth(id, sess.ClientID, ring)
 
-	c, err := r.newSessionConn(nc, sess, id, remote)
+	c, effectiveMTU, err := r.newSessionConn(nc, sess, id, remote)
 	if err != nil {
 		return err
 	}
@@ -538,7 +547,7 @@ func (r *DaemonRunner) HandlerAuth(nc net.Conn) error {
 		// Returns the session with its address claim RESERVED (no pumps
 		// running yet): activation waits for the admission decisions below
 		// The admission contract.
-		ss, stream, ew, recReader, err = r.openPacketSession(c, id, remote, sess.ClientID, binder, ring)
+		ss, stream, ew, recReader, err = r.openPacketSession(c, id, remote, sess.ClientID, binder, ring, effectiveMTU)
 		if err != nil {
 			return err
 		}
@@ -808,20 +817,74 @@ func (r *DaemonRunner) establishAuthSession(hw *helloConn, ring *auth.KeyRing, i
 	return sess, nil
 }
 
+// The two named daemon-side ESP-budget floor refusals (owner's ruling of
+// 2026-12-15): an ESP session whose locally computed budget lands under the
+// device floor refuses — never clamps — and the named error tells which
+// source produced the budget: the live outer route lookup to the session's
+// outer peer, or the configured esp_outer_mtu override. They are the daemon
+// counterparts of the client's two (internal/iface), and the floor itself is
+// arbitrated by conf.ValidateDeviceMTU, whose sentinel text quotes the
+// breached floor.
+var (
+	// ErrDaemonESPBudgetBelowFloorLive names a refusal where the ESP budget
+	// computed from the live outer route lookup to the session's outer peer is
+	// below the device floor: the outer path is genuinely too small for the
+	// ESP overhead.
+	ErrDaemonESPBudgetBelowFloorLive = errors.New("ESP budget from the live outer route is below the device floor")
+	// ErrDaemonESPBudgetBelowFloorOverride names a refusal where the configured
+	// esp_outer_mtu override yields an ESP budget below the device floor: the
+	// operator named an outer path the kernel cannot carry the session on.
+	ErrDaemonESPBudgetBelowFloorOverride = errors.New("configured esp_outer_mtu yields an ESP budget below the device floor")
+)
+
+// espSessionBudget resolves the ESP outer-MTU budget for one session (owner's
+// ruling of 2026-12-15): the configured esp_outer_mtu override when set, else
+// the live outer route lookup to the session's outer peer. The outer peer is
+// the TCP remote's host — the ESP data plane requires a TCP transport whose
+// 4-tuple becomes the SA outer pair — so remote is always present at this
+// seam. UDP-encap is on by default, so the budget is the encap tuple. Errors
+// are named refusals; the caller rejects the session with them. The override
+// path is pure computation and unit-testable without a kernel; the live path
+// reads the routing table and is witnessed on the root axis.
+func (r *DaemonRunner) espSessionBudget(remote string) (budget, outerMTU int, outerIP net.IP, override bool, err error) {
+	host, _, herr := net.SplitHostPort(remote)
+	if herr != nil {
+		return 0, 0, nil, false, fmt.Errorf("ESP outer peer address %q is unusable: %w", remote, herr)
+	}
+	outerIP = net.ParseIP(host)
+	if outerIP == nil {
+		return 0, 0, nil, false, fmt.Errorf("ESP outer peer address %q is unusable", host)
+	}
+	if r.ESPOuterMTUSet {
+		override = true
+		outerMTU = r.ESPOuterMTU
+	} else {
+		routeMTU, rerr := xfrm.OuterRouteMTU(outerIP)
+		if rerr != nil {
+			return 0, 0, nil, false, fmt.Errorf("ESP outer route lookup to %s failed: %w", outerIP, rerr)
+		}
+		outerMTU = routeMTU
+	}
+	budget = xfrm.MTUBudget(outerMTU, outerIP.To4() == nil, true)
+	return budget, outerMTU, outerIP, override, nil
+}
+
 // newSessionConn is the tunnel transport of an authenticated session: the Conn
 // built from the session seed, the v4 hello byte that declares the session kind
-// on the wire, and the MTU bound the transport's actual overhead imposes. The
-// auth session is zeroized as soon as the seed is in the cipher. A failure
-// closes the transport and logs the rejected line here; the caller retires the
-// error.
-func (r *DaemonRunner) newSessionConn(nc net.Conn, sess *auth.Session, id, remote string) (*tunnel.Conn, error) {
+// on the wire, the MTU bound the transport's actual overhead imposes, and the
+// effective per-session assignment MTU: the configured --mtu in the userspace
+// posture, or — under the kernel ESP data plane — min(configured --mtu, the
+// ESP outer-MTU budget) (owner's ruling of 2026-12-15). The auth session is
+// zeroized as soon as the seed is in the cipher. A failure closes the
+// transport and logs the rejected line here; the caller retires the error.
+func (r *DaemonRunner) newSessionConn(nc net.Conn, sess *auth.Session, id, remote string) (*tunnel.Conn, int, error) {
 	c, err := tunnel.NewConnWithPolicy(nc, tunnel.NewPolicy(), r.Policy, sess.Seed, false)
 	// Copy the seed into the cipher before zeroizing the auth session.
 	auth.Zeroize(sess)
 	if err != nil {
 		r.untrack(id)
 		r.Logf("session=%s remote=%s policy=%s state=rejected err=%v\n", id, remote, r.Policy, err)
-		return nil, err
+		return nil, 0, err
 	}
 	// Every authenticated daemon session speaks the v4 tunnel hello in both
 	// directions (the data-key derivation is unchanged); the one-shot stdio
@@ -836,7 +899,7 @@ func (r *DaemonRunner) newSessionConn(nc net.Conn, sess *auth.Session, id, remot
 		serr = errors.Join(serr, c.Close()) // a failed close is logged, not dropped
 		r.untrack(id)
 		r.Logf("session=%s remote=%s policy=%s state=rejected err=%v\n", id, remote, r.Policy, serr)
-		return nil, serr
+		return nil, 0, serr
 	}
 
 	maxMTU := tunnel.MaxFrame - c.Overhead()
@@ -849,9 +912,54 @@ func (r *DaemonRunner) newSessionConn(nc net.Conn, sess *auth.Session, id, remot
 		err = errors.Join(err, c.Close()) // a failed close is logged, not dropped
 		r.untrack(id)
 		r.Logf("session=%s remote=%s policy=%s state=rejected err=%v\n", id, remote, r.Policy, err)
-		return nil, err
+		return nil, 0, err
 	}
-	return c, nil
+
+	// The ESP outer-MTU budget (owner's ruling of 2026-12-15): under the
+	// kernel ESP data plane the session's assignment MTU is bounded by the
+	// ESP overhead on the outer path to this session's peer — the same
+	// local-budget rule the client applies (internal/iface). The effective
+	// assignment MTU handed to the packet session is min(configured --mtu,
+	// budget): the daemon never applies a device MTU itself, so the clamp
+	// lands on the per-session assignment (the netinfo record and the
+	// userspace stream cap), not on a device. A budget under the device floor
+	// refuses by name — never clamps — and the session-log line names the
+	// budget's source, mirroring the client's lines. The userspace posture is
+	// untouched: the effective MTU stays the configured --mtu, byte for byte.
+	effectiveMTU := r.Mtu
+	if r.ESPMode {
+		budget, outerMTU, outerIP, override, berr := r.espSessionBudget(remote)
+		if berr != nil {
+			err = errors.Join(berr, c.Close()) // a failed close is logged, not dropped
+			r.untrack(id)
+			r.Logf("session=%s remote=%s policy=%s state=rejected err=%v\n", id, remote, r.Policy, err)
+			return nil, 0, err
+		}
+		sentinel := ErrDaemonESPBudgetBelowFloorLive
+		source := "the live outer route"
+		if override {
+			sentinel = ErrDaemonESPBudgetBelowFloorOverride
+			source = fmt.Sprintf("the configured esp_outer_mtu override (%d)", outerMTU)
+		}
+		if ferr := conf.ValidateDeviceMTU(budget, false); ferr != nil {
+			err = fmt.Errorf("burrow: ESP budget %d from %s breaches the device floor: %w: %w", budget, source, sentinel, ferr)
+			err = errors.Join(err, c.Close()) // a failed close is logged, not dropped
+			r.untrack(id)
+			r.Logf("session=%s remote=%s policy=%s state=rejected err=%v\n", id, remote, r.Policy, err)
+			return nil, 0, err
+		}
+		if override {
+			r.Logf("session=%s remote=%s policy=%s esp budget %d computed from configured esp_outer_mtu %d\n",
+				id, remote, r.Policy, budget, outerMTU)
+		} else {
+			r.Logf("session=%s remote=%s policy=%s esp budget %d computed from the live outer route to %s (route MTU %d)\n",
+				id, remote, r.Policy, budget, outerIP, outerMTU)
+		}
+		if budget < effectiveMTU {
+			effectiveMTU = budget
+		}
+	}
+	return c, effectiveMTU, nil
 }
 
 // sessionSeedInput names the seed inputs the admission consumed for the
@@ -1231,7 +1339,11 @@ func (r *DaemonRunner) captureHookAssignments(id, clientID string, ring *auth.Ke
 // The ring is the session's key-ring snapshot, threaded in from handlerAuth so
 // the tun_ip/tun6_ip lookups read the same generation the session
 // authenticated against, not whatever the holder holds now.
-func (r *DaemonRunner) openPacketSession(c *tunnel.Conn, id, remote, clientID string, binder []byte, ring *auth.KeyRing) (*packet.ServerSession, *packet.Stream, *endRW, *espRecordReader, error) {
+// effectiveMTU is the per-session assignment MTU newSessionConn resolved: the
+// configured --mtu in the userspace posture, or min(configured --mtu, the ESP
+// outer-MTU budget) under the kernel ESP data plane (owner's ruling of
+// 2026-12-15) — the assignment record and the userspace stream cap carry it.
+func (r *DaemonRunner) openPacketSession(c *tunnel.Conn, id, remote, clientID string, binder []byte, ring *auth.KeyRing, effectiveMTU int) (*packet.ServerSession, *packet.Stream, *endRW, *espRecordReader, error) {
 	fail := func(err error, extra string) (*packet.ServerSession, *packet.Stream, *endRW, *espRecordReader, error) {
 		// Every exit from here is a session that never reaches the registry, so
 		// the admission slot it reserved (if it got that far) goes back to the
@@ -1354,7 +1466,7 @@ func (r *DaemonRunner) openPacketSession(c *tunnel.Conn, id, remote, clientID st
 		}
 		return fail(err, "")
 	}
-	if err := WriteNetinfoRecord(c, tunIP, tun6, r.Prefix, prefix6, r.Mtu); err != nil {
+	if err := WriteNetinfoRecord(c, tunIP, tun6, r.Prefix, prefix6, effectiveMTU); err != nil {
 		// The record never reached the client, so the claim it was written for
 		// is given back before the close: no pumps ever ran — Release, not
 		// Detach.
@@ -1376,7 +1488,7 @@ func (r *DaemonRunner) openPacketSession(c *tunnel.Conn, id, remote, clientID st
 
 	ew := newEndRW(rw)
 	stream := packet.NewStream(ew)
-	stream.SetMTU(r.Mtu)
+	stream.SetMTU(effectiveMTU)
 	return ss, stream, ew, recReader, nil
 }
 

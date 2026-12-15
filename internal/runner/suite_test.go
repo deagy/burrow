@@ -165,7 +165,7 @@ func TestNewSessionConnSuiteMapping(t *testing.T) {
 			var buf bytes.Buffer
 			r := &DaemonRunner{Policy: "aesgcm", Log: NewLockedWriter(&buf)}
 			sess := &auth.Session{Seed: make([]byte, 32), Suite: tc.suite}
-			c, err := r.newSessionConn(nc, sess, "s1", "198.51.100.7:1234")
+			c, _, err := r.newSessionConn(nc, sess, "s1", "198.51.100.7:1234")
 			if tc.wantErr == "" {
 				if err != nil {
 					t.Fatalf("newSessionConn: %v, want nil", err)

@@ -516,7 +516,7 @@ func TestStatusDocumentGolden(t *testing.T) {
 			`"maxClients":0,"clients":0,"startedAt":"<TIME>","uptimeSeconds":<UP>,` +
 			`"keyring":null,"sessions":[],"refusals":0,"refusals_dropped":0,"accept_retries":<RETRIES>,` +
 			`"daemon_clock":"<CLOCK>","max_seen_clock":"<CLOCK>","clock_backward_steps":0,"revocation_enforce":"load","expiry_warn_seconds":2592000,"expiring_within_30d":0,` +
-			`"esp_refusals":2,"esp_install_failures":1}`
+			`"esp_refusals":2,"esp_install_failures":1,"esp_oversize_drops":0,"esp_cum_oversize_drops":0}`
 		if got := normalizeStatusDocument(eraw); got != ewant {
 			t.Errorf("ESP posture document:\n got %s\nwant %s", got, ewant)
 		}
@@ -542,7 +542,7 @@ func TestStatusDocumentGolden(t *testing.T) {
 			`"maxClients":0,"clients":0,"startedAt":"<TIME>","uptimeSeconds":<UP>,` +
 			`"keyring":null,"sessions":[],"refusals":0,"refusals_dropped":0,"accept_retries":<RETRIES>,` +
 			`"daemon_clock":"<CLOCK>","max_seen_clock":"<CLOCK>","clock_backward_steps":0,"revocation_enforce":"load","expiry_warn_seconds":2592000,"expiring_within_30d":0,` +
-			`"esp_refusals":0,"esp_install_failures":0}`
+			`"esp_refusals":0,"esp_install_failures":0,"esp_oversize_drops":0,"esp_cum_oversize_drops":0}`
 		if got := normalizeStatusDocument(eraw); got != ewant {
 			t.Errorf("ESP zero-count document:\n got %s\nwant %s", got, ewant)
 		}
@@ -599,7 +599,7 @@ func TestStatusESPPerSACountersAdditive(t *testing.T) {
 		`{"id":"esp1","client":"dave","remote":"203.0.113.20:41000","plane":"packets","policy":"plain","state":"active","auth":"mlkem-1024","startedAt":"<TIME>","ageSeconds":<AGE>,"rekeys":0,"sent":7,"recv":5,"dropped":1,"suite":"","sig_alg":"","kem_fingerprint":"","server_identity_fingerprint":"","client_identity_fingerprint":"","pinned":false,"handshake_bytes":0,"esp_bytes":1024,"esp_packets":9,"esp_replay_window":3,"esp_replay":1,"esp_failed":2,"esp_cum_bytes":4096,"esp_cum_packets":33,"esp_cum_replay_window":11,"esp_cum_replay":4,"esp_cum_failed":6}` +
 		`],"refusals":0,"refusals_dropped":0,"accept_retries":<RETRIES>,` +
 		`"daemon_clock":"<CLOCK>","max_seen_clock":"<CLOCK>","clock_backward_steps":0,"revocation_enforce":"load","expiry_warn_seconds":2592000,"expiring_within_30d":0,` +
-		`"esp_refusals":0,"esp_install_failures":0}`
+		`"esp_refusals":0,"esp_install_failures":0,"esp_oversize_drops":0,"esp_cum_oversize_drops":0}`
 	if got := normalizeStatusDocument(raw); got != want {
 		t.Errorf("ESP per-SA counter document:\n got %s\nwant %s", got, want)
 	}

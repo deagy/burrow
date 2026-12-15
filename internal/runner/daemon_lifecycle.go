@@ -19,6 +19,7 @@ import (
 
 	"github.com/deagy/burrow/internal/conf"
 	"github.com/deagy/burrow/internal/daemon"
+	"github.com/deagy/burrow/internal/xfrm"
 	"github.com/deagy/burrow/pkg/packet"
 	"github.com/deagy/burrow/pkg/seedlayer"
 	"github.com/deagy/burrow/pkg/tunnel"
@@ -167,6 +168,13 @@ type DaemonRunner struct {
 	// False is the userspace posture, and while it is false the status
 	// document carries no ESP fields at all.
 	ESPMode bool
+	// ESPOuterMTU and ESPOuterMTUSet carry the configured esp_outer_mtu
+	// override for the per-session ESP budget rule (owner's ruling of
+	// 2026-12-15): set by the composition layer from the [Tunnel] conf
+	// surface; nothing here parses configuration. Unset leaves each ESP
+	// session's budget to the live outer route lookup to its outer peer.
+	ESPOuterMTU    int
+	ESPOuterMTUSet bool
 	// ESPRefusals counts every session this daemon refused on the ESP data
 	// plane: a named refusal at the keying exchange or an ownership-range
 	// exhaustion. It is a daemon-scope fact — cumulative across every session
@@ -177,6 +185,31 @@ type DaemonRunner struct {
 	// plane produced: a refused SA or policy install at the keying exchange.
 	// Same scope and posture as ESPRefusals.
 	ESPInstallFailures atomic.Uint64
+	// ESPOversizeDrops is the live oversize-drop delta since the previous
+	// status snapshot: outbound packets whose post-encapsulation size exceeds
+	// the outer path MTU, observed through the netns-scoped /proc/net/xfrm_stat
+	// oversize counter (owner's ruling of 2026-12-15). The published value is
+	// what the status sampler (sampleESPOversize below) computed from the last
+	// two raw readings; a read error publishes nothing new, so the field keeps
+	// its previous value — zero until the first successful sample. Same scope
+	// and posture as ESPRefusals.
+	ESPOversizeDrops atomic.Uint64
+	// ESPCumOversizeDrops is the cumulative oversize-drop total since the
+	// sampler's first observation of the daemon's netns counter: the running
+	// total behind ESPOversizeDrops. When the netns counter resets (a new
+	// namespace or a kernel reload), the cumulative restarts from the reset
+	// reading rather than carrying a stale baseline. Same scope and posture as
+	// ESPRefusals.
+	ESPCumOversizeDrops atomic.Uint64
+	// The sampler state guarding the two published atomics above: the raw
+	// counter readings behind them, under one mutex so concurrent snapshots
+	// cannot interleave a seed with a delta. espFirstSampled records whether
+	// the daemon has observed the counter at all; until then the published
+	// values stay zero and honest.
+	espStatMu       sync.Mutex
+	espStartRaw     uint64
+	espLastRaw      uint64
+	espFirstSampled bool
 	// esp is the daemon's ESP data-plane runtime instance (esp_runtime.go):
 	// the ownership range, the xfrm interface, and the encap socket. Set by
 	// StartESP at daemon startup, cleared by StopESP; nil is the userspace
@@ -395,6 +428,55 @@ type DaemonRunner struct {
 	// hub is the daemon-owned single reader of stdin. nil on a
 	// hand-built runner; runSession then falls back to the raw shared stdin.
 	hub *stdinHub
+}
+
+// espOversizeSample is the pure sampler step of the oversize-counter
+// observation (owner's ruling of 2026-12-15): given the sampler's prior state
+// and one fresh raw counter reading, it returns the values to publish — the
+// live delta since the previous snapshot and the cumulative total since the
+// first observation — plus the next state. The first sample seeds both raw
+// baselines from the reading and publishes zeros: nothing has been observed
+// since daemon start yet. A reading below the last baseline is a netns counter
+// reset (a new namespace or a kernel reload): the live delta saturates at zero
+// and the cumulative restarts from the reset reading, so a stale baseline can
+// never inflate the total.
+func espOversizeSample(firstSampled bool, startRaw, lastRaw, raw uint64) (live, cum uint64, nextStart, nextLast uint64, nextFirst bool) {
+	if !firstSampled {
+		return 0, 0, raw, raw, true
+	}
+	if raw < lastRaw {
+		// The netns counter reset: restart both baselines from the reset
+		// reading and publish zeros for this window.
+		return 0, 0, raw, raw, true
+	}
+	live = raw - lastRaw
+	cum = raw - startRaw // startRaw <= raw holds: the reset above restarts it
+	return live, cum, startRaw, raw, true
+}
+
+// sampleESPOversize reads the daemon's own netns xfrm_stat oversize counter and
+// publishes the ruled delta/cumulative pair onto the two atomics. The plain
+// /proc/net/xfrm_stat path is correct here: the shipped ESP runtime lives in
+// the daemon's own network namespace, so the daemon reads its own counters.
+// Read errors — a non-root dev host, an odd kernel without the pinned counter
+// — publish nothing new and leave the atomics untouched: the status document
+// keeps its previous values, which stay honest because the fields mean
+// burrow-observed drops. The snapshot never fails on a read error, and nothing
+// here logs per snapshot.
+func (r *DaemonRunner) sampleESPOversize() {
+	stats, err := xfrm.ReadXfrmStatOversize("/proc/net/xfrm_stat")
+	if err != nil {
+		return
+	}
+	raw := stats.Total()
+	r.espStatMu.Lock()
+	defer r.espStatMu.Unlock()
+	live, cum, nextStart, nextLast, nextFirst := espOversizeSample(r.espFirstSampled, r.espStartRaw, r.espLastRaw, raw)
+	r.espStartRaw = nextStart
+	r.espLastRaw = nextLast
+	r.espFirstSampled = nextFirst
+	r.ESPOversizeDrops.Store(live)
+	r.ESPCumOversizeDrops.Store(cum)
 }
 
 // startDaemonServices is the shared daemon-startup constructor every daemon

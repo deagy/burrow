@@ -79,6 +79,14 @@ type Tunnel struct {
 	// sessions do not read it. The conf parsers fill it; there is no flag
 	// for it.
 	DataPlane string
+	// ESPOuterMTU optionally overrides the outer path MTU the ESP budget is
+	// computed from (the owner's ruling of 2026-12-15). When set, the local
+	// budget uses this value instead of the live route lookup to the outer
+	// peer; when unset, the budget comes from the kernel FIB route at real
+	// session open. ESPOuterMTUSet records whether it was given (conf or
+	// flag), so an explicit value is distinguishable from the unset default.
+	ESPOuterMTU    int
+	ESPOuterMTUSet bool
 }
 
 // QKD holds the [Tunnel] QKD session-key surface, per the owner's ruling of
@@ -939,10 +947,14 @@ var (
 	// two bounded interaction knobs. QKDKeyMaxBytes is NOT in this set — it is
 	// retired (see retiredKeys) and stays fatal by name.
 	tunnelKeys = map[string]bool{
-		"writetimeout":     true,
-		"reconnect":        true,
-		"experimental":     true,
-		"dataplane":        true,
+		"writetimeout": true,
+		"reconnect":    true,
+		"experimental": true,
+		"dataplane":    true,
+		// esp_outer_mtu optionally overrides the outer path MTU the ESP budget
+		// is computed from (the owner's ruling of 2026-12-15). Validated
+		// 68..65535 at parse time with a named error.
+		"esp_outer_mtu":    true,
 		"qkdsource":        true,
 		"qkdfile":          true,
 		"qkdapi":           true,
@@ -1034,6 +1046,18 @@ func applyTunnelSection(path string, cs *confSections, shared *Tunnel) error {
 		default:
 			return fmt.Errorf("conf: %s:%d: DataPlane must be userspace or esp, got %q", path, dpLine, dp)
 		}
+	}
+	// esp_outer_mtu optionally overrides the outer path MTU the ESP budget is
+	// computed from (the owner's ruling of 2026-12-15). Validated against the
+	// link-MTU bounds at parse time with a named error, mirroring Reconnect.
+	if eom, present, line, err := tunSec.integer("esp_outer_mtu", 0); err != nil {
+		return err
+	} else if present {
+		if eom < minDeviceMTU || eom > maxDeviceMTU {
+			return fmt.Errorf("conf: %s:%d: esp_outer_mtu must be %d..%d, got %d", path, line, minDeviceMTU, maxDeviceMTU, eom)
+		}
+		shared.ESPOuterMTU = eom
+		shared.ESPOuterMTUSet = true
 	}
 	// QKD session-key surface (the owner's ruling of 2026-12-09): source
 	// selection, the per-source credential keys, the failure answer, and the

@@ -241,3 +241,30 @@ type SAStats struct {
 	Replay       uint32
 	Failed       uint32
 }
+
+// OuterRouteMTU is a stub: there is no kernel routing table to query here. It
+// returns the zero MTU paired with errUnsupported, mirroring the linux
+// outermmtu_linux.go signature so caller code type-checks on non-linux platforms.
+func OuterRouteMTU(dst net.IP) (int, error) {
+	return 0, unsupportedError()
+}
+
+// ErrXfrmStatCounterMissing mirrors the linux xfrmstat_linux.go sentinel so
+// errors.Is compiles on non-linux platforms.
+var ErrXfrmStatCounterMissing = errors.New("xfrm stat oversize counter missing")
+
+// XfrmOversizeStats mirrors the linux xfrmstat_linux.go struct so caller code
+// type-checks on non-linux platforms.
+type XfrmOversizeStats struct {
+	ModeError uint64
+}
+
+// Total mirrors the linux XfrmOversizeStats.Total method.
+func (s XfrmOversizeStats) Total() uint64 { return s.ModeError }
+
+// ReadXfrmStatOversize is a stub: there is no kernel xfrm_stat file here. It
+// returns the zero stats paired with errUnsupported, mirroring the linux
+// xfrmstat_linux.go signature so caller code type-checks on non-linux platforms.
+func ReadXfrmStatOversize(path string) (XfrmOversizeStats, error) {
+	return XfrmOversizeStats{}, unsupportedError()
+}

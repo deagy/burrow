@@ -231,6 +231,7 @@ func newRootCommand(ctx context.Context, stdin io.Reader, stdout, stderr io.Writ
 	fl.StringVar(&shared.SeedHex, "seed", "", "hex-encoded shared seed (legacy; prefer --seed-file or SEED_ENV)")
 	fl.StringVar(&shared.SeedFile, "seed-file", "", "path to a file holding the raw shared seed (overrides --seed)")
 	fl.IntVar(&shared.Mtu, "mtu", 0, "per-frame plaintext cap in bytes (0 = no explicit cap; io.Copy chunking)")
+	fl.IntVar(&shared.ESPOuterMTU, "esp-outer-mtu", 0, "override the outer path MTU the ESP budget is computed from (ESP data plane; 0 = live route lookup at session open)")
 	fl.StringVar(&shared.Net, "net", "tcp", "transport: tcp or unix")
 	fl.DurationVar(&shared.ReadTimeout, "read-timeout", 0, "per-frame read deadline (0 = disabled)")
 	fl.DurationVar(&shared.WriteTimeout, "write-timeout", 0, "per-frame write deadline (0 = disabled)")
@@ -282,7 +283,7 @@ func newRootCommand(ctx context.Context, stdin io.Reader, stdout, stderr io.Writ
 // order. They are registered on the root command, so every subcommand accepts
 // them; on up, down, status and the keygens they are inert.
 var rootPersistentFlagNames = []string{
-	"policy", "seed", "seed-file", "mtu", "net", "read-timeout", "write-timeout",
+	"policy", "seed", "seed-file", "mtu", "esp-outer-mtu", "net", "read-timeout", "write-timeout",
 	"dial-timeout", "evidence-file", "experimental", "auth-timeout",
 }
 
@@ -292,6 +293,7 @@ var rootPersistentFlagNames = []string{
 var rootPersistentFlagConf = map[string]string{
 	"policy":        "[Server].Policy or [Daemon].Policy",
 	"mtu":           "[Interface].MTU",
+	"esp-outer-mtu": "[Tunnel].esp_outer_mtu",
 	"write-timeout": "[Tunnel].WriteTimeout",
 }
 
@@ -376,6 +378,7 @@ mutually exclusive, and QKD mode defaults off.`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			shared.PolicySet = cmd.Root().PersistentFlags().Changed("policy")
 			shared.MtuSet = cmd.Root().PersistentFlags().Changed("mtu")
+			shared.ESPOuterMTUSet = cmd.Root().PersistentFlags().Changed("esp-outer-mtu")
 			shared.AuthTimeoutSet = cmd.Root().PersistentFlags().Changed("auth-timeout")
 			tf.QueueSet = cmd.Flags().Changed("tun-queue")
 			lf.RekeyMaxSet = cmd.Flags().Changed("rekey-max")
@@ -455,6 +458,7 @@ instead (serve --qkd-api or --qkd-channel). QKD mode defaults off.`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			shared.PolicySet = cmd.Root().PersistentFlags().Changed("policy")
 			shared.MtuSet = cmd.Root().PersistentFlags().Changed("mtu")
+			shared.ESPOuterMTUSet = cmd.Root().PersistentFlags().Changed("esp-outer-mtu")
 			shared.AuthTimeoutSet = cmd.Root().PersistentFlags().Changed("auth-timeout")
 			lf.RekeySet = cmd.Flags().Changed("rekey")
 			lf.KeepaliveSet = cmd.Flags().Changed("keepalive")
@@ -900,7 +904,14 @@ func runTunnel(ctx context.Context, mode string, shared *conf.Tunnel, ep *conf.E
 			// daemon on the userspace path with no probe.
 			var espOpts *runner.ESPDaemonOptions
 			if shared.DataPlane == conf.DataPlaneESP {
-				espOpts = &runner.ESPDaemonOptions{}
+				// The configured esp_outer_mtu override reaches the daemon's
+				// per-session ESP budget rule (owner's ruling of 2026-12-15);
+				// unset leaves each session's budget to the live outer route
+				// lookup to its outer peer.
+				espOpts = &runner.ESPDaemonOptions{
+					ESPOuterMTU:    shared.ESPOuterMTU,
+					ESPOuterMTUSet: shared.ESPOuterMTUSet,
+				}
 			}
 			return runner.ServeDaemonAuth(ctx, ep.Addr, pool, policy, shared.Net, shared.Mtu,
 				shared.ReadTimeout, shared.WriteTimeout, af.ClientKeyFile, af.ServerKeyFile, shared.AuthTimeout,

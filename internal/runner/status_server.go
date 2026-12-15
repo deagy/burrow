@@ -340,9 +340,24 @@ type StatusSnapshot struct {
 	// ESPInstallFailures counts the kernel install failures the ESP data plane
 	// produced: a refused SA or policy install at the keying exchange. Same
 	// scope, absence semantics, rendering, and version policy as
-	// ESPRefusals; order position: after esp_refusals — the last field
-	// declared, hence last in the object.
+	// ESPRefusals; order position: after esp_refusals.
 	ESPInstallFailures *uint64 `json:"esp_install_failures,omitempty"`
+	// ESPOversizeDrops is the live oversize-drop delta since the previous
+	// status snapshot: outbound packets whose post-encapsulation size exceeds
+	// the outer path MTU, observed through the netns-scoped /proc/net/xfrm_stat
+	// oversize counter (the owner's ruling of 2026-12-15). The sampler in
+	// daemon_lifecycle.go computes it from the daemon's own netns readings on
+	// every snapshot; a read error publishes nothing new and the value keeps
+	// its previous state. Same scope, absence semantics, rendering, and version
+	// policy as ESPRefusals; order position: after esp_install_failures.
+	ESPOversizeDrops *uint64 `json:"esp_oversize_drops,omitempty"`
+	// ESPCumOversizeDrops is the cumulative oversize-drop total since the
+	// sampler's first observation of the daemon's netns counter — the running
+	// total behind ESPOversizeDrops, restarting from the reset reading when
+	// the netns counter resets. Same scope, absence semantics, rendering, and
+	// version policy as ESPRefusals; order position: after esp_oversize_drops
+	// — the last field declared, hence last in the object.
+	ESPCumOversizeDrops *uint64 `json:"esp_cum_oversize_drops,omitempty"`
 }
 
 // StatusMeta carries the daemon-level facts the status document reports
@@ -541,10 +556,21 @@ func (r *DaemonRunner) BuildStatusSnapshot(meta StatusMeta) StatusSnapshot {
 	// daemon's own atomics; zero is the honest count of an ESP daemon that
 	// engaged without a refusal or an install failure.
 	if r.ESPMode {
+		// Sample the daemon's own netns oversize counter before publishing:
+		// the live delta and cumulative total are computed from the last two
+		// raw readings (sampleESPOversize in daemon_lifecycle.go). A read
+		// error publishes nothing new and leaves the atomics untouched, so
+		// the document keeps its previous values — honest zeros until the
+		// first successful sample.
+		r.sampleESPOversize()
 		refusals := r.ESPRefusals.Load()
 		installFailures := r.ESPInstallFailures.Load()
+		oversizeDrops := r.ESPOversizeDrops.Load()
+		cumOversizeDrops := r.ESPCumOversizeDrops.Load()
 		snap.ESPRefusals = &refusals
 		snap.ESPInstallFailures = &installFailures
+		snap.ESPOversizeDrops = &oversizeDrops
+		snap.ESPCumOversizeDrops = &cumOversizeDrops
 	}
 	// The daemon-scope fingerprint is the CURRENT signing generation, not
 	// the startup one: after a hot swap the holder is the truth operators

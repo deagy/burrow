@@ -27,15 +27,23 @@ import (
 const ESPUnavailableMsg = "burrow: ESP unavailable"
 
 // ESPDaemonOptions is the daemon-side ESP posture handed to ServeDaemonAuth
-// by the composition layer. It carries only what startup needs today: the
-// capability probe. The per-session install seam, the ownership range, and
-// the encap socket land with the handoff wiring.
+// by the composition layer. It carries what startup needs today: the
+// capability probe, and the configured esp_outer_mtu override the per-session
+// ESP budget is computed from (owner's ruling of 2026-12-15). The per-session
+// install seam, the ownership range, and the encap socket land with the
+// handoff wiring.
 type ESPDaemonOptions struct {
 	// Probe runs the kernel capability check once at startup. Nil runs the
 	// real probe: a fresh netlink handle and xfrm.Probe's scratch round-trip
 	// (NEWSA, GETSA, read-back, DELSA) under CAP_NET_ADMIN. Tests inject a
 	// func so the gate is deterministic on hosts whose kernel posture varies.
 	Probe func() error
+	// ESPOuterMTU and ESPOuterMTUSet carry the configured esp_outer_mtu
+	// override: when set, each ESP session's budget computes from it instead
+	// of the live outer route lookup to the session's outer peer. Unset
+	// leaves the budget to the route lookup.
+	ESPOuterMTU    int
+	ESPOuterMTUSet bool
 }
 
 // probe runs the capability check: the injected seam when set, otherwise the

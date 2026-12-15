@@ -8,6 +8,7 @@ package iface
 import (
 	"context"
 	"crypto/ed25519"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -22,6 +23,7 @@ import (
 	"github.com/deagy/burrow/internal/conf"
 	"github.com/deagy/burrow/internal/plat"
 	"github.com/deagy/burrow/internal/runner"
+	"github.com/deagy/burrow/internal/xfrm"
 	"github.com/deagy/burrow/pkg/auth"
 	"github.com/deagy/burrow/pkg/packet"
 	"github.com/deagy/burrow/pkg/tunnel"
@@ -935,6 +937,23 @@ func (s *upSession) espHandoff(c *tunnel.Conn, rec runner.NetinfoRecord) (*runne
 	return plane, nil
 }
 
+// The two named ESP-budget floor refusals (owner's ruling of 2026-12-15): a
+// kernel-ESP session whose locally computed budget lands under the device
+// floor refuses — never clamps — and the named error tells which source
+// produced the budget: the live outer route lookup, or the configured
+// esp_outer_mtu override. The floor itself is arbitrated by
+// conf.ValidateDeviceMTU, whose sentinel text quotes the breached floor.
+var (
+	// ErrESPBudgetBelowFloorLive names a refusal where the ESP budget computed
+	// from the live outer route lookup to the outer peer is below the device
+	// floor: the outer path is genuinely too small for the ESP overhead.
+	ErrESPBudgetBelowFloorLive = errors.New("ESP budget from the live outer route is below the device floor")
+	// ErrESPBudgetBelowFloorOverride names a refusal where the configured
+	// esp_outer_mtu override yields an ESP budget below the device floor: the
+	// operator named an outer path the kernel cannot carry the session on.
+	ErrESPBudgetBelowFloorOverride = errors.New("configured esp_outer_mtu yields an ESP budget below the device floor")
+)
+
 // buildPlan is the plan phase: validate the record against the conf (the v4
 // and v6 mismatch rules, the MTU budget and floors — all before any command
 // runs), resolve the route sets, compute the endpoint guard, probe the
@@ -985,6 +1004,79 @@ func (s *upSession) buildPlan(c *tunnel.Conn, rec runner.NetinfoRecord) (upPlan,
 		s.out.Err = fmt.Errorf("burrow: assigned mtu %d exceeds %d for policy %q (MaxFrame %d - overhead %d)",
 			mtu, maxMTU, s.cc.Shared.Policy, tunnel.MaxFrame, c.Overhead())
 		return p, false
+	}
+	// The kernel-ESP budget (owner's ruling of 2026-12-15): an ESP session's
+	// device MTU is bounded by the outer path. The TUN device carries the ESP
+	// overhead — header, ICV, pad trailer, the outer IP header, and UDP
+	// encapsulation — out of the outer path MTU, so each peer computes its
+	// budget locally from the outer route to the outer peer address (the
+	// transport's remote, same source the kernel plane rides), or from the
+	// configured esp_outer_mtu override when one is set. The lookup runs only
+	// at a real open: dry-run never consults live netlink, so its pins stay
+	// deterministic. A budget under the device floor refuses by name —
+	// quoting the computed budget and the floor — rather than clamping, and
+	// the named sentinel says which source produced it. The budget caps the
+	// device MTU here; the userspace codec path keeps its own frame cap.
+	if s.cc.Shared.DataPlane == conf.DataPlaneESP && !s.dryRun {
+		outerHost := ""
+		if ra := c.RemoteAddr(); ra != nil {
+			if h, _, perr := net.SplitHostPort(ra.String()); perr == nil {
+				outerHost = h
+			}
+		}
+		if outerHost == "" {
+			fallback := s.ep.Addr
+			if fallback == "" {
+				fallback = s.pool[0]
+			}
+			if h, _, perr := net.SplitHostPort(fallback); perr == nil {
+				outerHost = h
+			}
+		}
+		outerIP := net.ParseIP(outerHost)
+		if outerIP == nil {
+			s.out.Err = fmt.Errorf("up: ESP outer peer address %q is unusable", outerHost)
+			return p, false
+		}
+		var outerMTU int
+		override := s.cc.Shared.ESPOuterMTUSet
+		if override {
+			outerMTU = s.cc.Shared.ESPOuterMTU
+		} else {
+			routeMTU, rerr := xfrm.OuterRouteMTU(outerIP)
+			if rerr != nil {
+				s.out.Err = fmt.Errorf("up: ESP outer route lookup to %s failed: %w", outerIP, rerr)
+				return p, false
+			}
+			outerMTU = routeMTU
+		}
+		budget := xfrm.MTUBudget(outerMTU, outerIP.To4() == nil, true)
+		if ferr := conf.ValidateDeviceMTU(budget, rec.Tun6.IsValid()); ferr != nil {
+			sentinel := ErrESPBudgetBelowFloorLive
+			source := "the live outer route"
+			if override {
+				sentinel = ErrESPBudgetBelowFloorOverride
+				source = fmt.Sprintf("the configured esp_outer_mtu override (%d)", outerMTU)
+			}
+			s.out.Err = fmt.Errorf("up: ESP budget %d from %s breaches the device floor: %w: %w",
+				budget, source, sentinel, ferr)
+			return p, false
+		}
+		// The honored budget is reported in the session log line, in the same
+		// stderr idiom the neighbor pins use (the endpoint-pin and netinfo
+		// lines): the override source names the configured value, the live
+		// source names the outer peer and the route MTU it measured. The line
+		// only lands once the budget clears the floor — a refused budget is
+		// already reported by the named error above — and dry-run never
+		// reaches here, so its pins stay silent.
+		if override {
+			_, _ = fmt.Fprintf(s.stderr, "up: ESP budget %d computed from configured esp_outer_mtu %d\n", budget, outerMTU)
+		} else {
+			_, _ = fmt.Fprintf(s.stderr, "up: ESP budget %d computed from the live outer route to %s (route MTU %d)\n", budget, outerIP, outerMTU)
+		}
+		if budget < p.mtu {
+			p.mtu = budget
+		}
 	}
 	// The record's MTU is the MTU this client is about to put on its own
 	// device, so the floors the server applies to its device apply here too,
