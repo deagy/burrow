@@ -383,6 +383,11 @@ jobs:
         #     covered by a purely additive test file: it adds no wire bytes and
         #     changes none, it pins that the snapshot is a caller-owned copy
         #     taken under the rekey lock (pkg/tunnel/keystate_test.go).
+        #   - the fuzz-surface census test gained the thirteenth target's
+        #     count and corpus totals: it is a census over the Makefile and
+        #     the docs, it carries no wire bytes and pins none (the drain
+        #     classifier it counts lives in internal/runner)
+        #     (pkg/expand/fuzz_surface_test.go).
         # Zero golden deletions across the range, checked as its own step. A
         # landing that touches ANY wire file outside this list turns this step
         # red until the reason is recorded in the phase spec and the list
@@ -470,7 +475,8 @@ jobs:
             pkg/auth/esp_sa_key.go pkg/auth/esp_sa_key_test.go \
             pkg/auth/testdata/goldens/esp-key-c2s-e1.hex \
             pkg/auth/testdata/goldens/esp-key-s2c-e1.hex \
-            pkg/tunnel/keystate_test.go"
+            pkg/tunnel/keystate_test.go \
+            pkg/expand/fuzz_surface_test.go"
 
 
 
