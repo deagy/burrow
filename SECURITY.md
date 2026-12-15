@@ -39,12 +39,23 @@ identity. Within that:
   break of ML-KEM — not a second quantum backstop — and is admitted only within the
   daemon's allowlist and minimum-security policy, refused by name in FIPS 140-only
   builds at start-up.
-  Every session re-keys its data cipher to keys extracted with the handshake
-  nonces as salt (`pkg/tunnel/datakey_v3.go`, the binding the v4 flow keeps),
-  so a frame recorded from one session on a static seed fails authentication in
-  the next session on that seed. Library
+  Every userspace session re-keys its data cipher to keys extracted with the
+  handshake nonces as salt (`pkg/tunnel/datakey_v3.go`, the binding the v4 flow
+  keeps), so a frame recorded from one session on a static seed fails
+  authentication in the next session on that seed. An optional kernel-ESP data
+  plane — `[Tunnel] DataPlane = esp` on the conf path, daemon packet sessions
+  only; stdio never reads it — carries TUN traffic in kernel XFRM state instead:
+  AES-256-GCM in the RFC 4106 gcm16 form (the suite the wire contract §9 pins),
+  per-SA direction keys derived from the fresh per-session epoch seed under the
+  domain-separated labels `burrow:esp:v1:key:c2s` / `burrow:esp:v1:key:s2c`
+  (`pkg/auth/esp_sa_key.go`), each SA carrying a fresh random SPI. An ESP session
+  pins the sealed hybrid suite `0x02` at establishment regardless of the
+  operator's suite selection (`cmd/burrow/dial.go`), and a daemon that does not
+  admit hybrid refuses the session by name. Library
   packages use the standard library only; `make fips` gates that the `aesgcm`
-  policy stays operable under `GODEBUG=fips140=only`.
+  policy stays operable under `GODEBUG=fips140=only` — it witnesses the library
+  packages, not the daemon's kernel-ESP data path, which sits outside the Go FIPS
+  module's scope.
   The daemon's terminal refusals reach a client as cleartext refusal records
   (wire contract §8) — unauthenticated in-band signalling — and treating an
   understood refusal class as terminal with zero reconnect charge is deliberate
@@ -54,7 +65,14 @@ identity. Within that:
 - **Fail closed by default.** An unknown client id, a bad signature, a tampered
   ciphertext, a malformed field, an unexpected frame from either direction, and
   a peer that dies without an authenticated close all end the session with a
-  non-zero exit. Conf and key-ring parsing refuse unknown keys, unknown
+  non-zero exit. One qualification for the kernel-ESP data plane: a tampered or
+  replayed TUN frame is dropped by the kernel XFRM stack and counted
+  (`esp_failed`/`esp_replay`) rather than ending the session — the plane is
+  lossy and the TCP control channel keeps reliability — while auth-stage and
+  control-channel faults still end the session. An ESP session also ends under
+  two named classes: `sa-expired` (the kernel state expired and reprogramming
+  could not rescue it) and `esp-path-dead` (the in-band echo probe found the
+  data path dead). Conf and key-ring parsing refuse unknown keys, unknown
   sections, and duplicate keys instead of ignoring them. An explicit `otp` or
   `plain` policy on an authenticated session is refused on both the flag path
   (`--experimental`) and the conf path (`[Tunnel] Experimental = true`) — the
@@ -122,7 +140,9 @@ handling as any other issue, with the fix landing on the current tip.
   `0600` (or that require writing one), including a root-compromised host.
 - Traffic analysis over the tunnel: packet sizes and timing are not padded, and
   the packet plane does not hide which client a packet belongs to beyond the
-  tunnel boundary.
+  tunnel boundary. On an ESP session an on-path observer additionally sees ESP
+  packets on UDP/4500 (or protocol 50) with the SPI and sequence number in the
+  clear — sizes are still not padded.
 - Side-channel resistance on general-purpose hardware; nothing here has been
   evaluated against local cache or power measurement.
 - Replay of a whole, captured handshake over the static-seed one-shot
@@ -140,7 +160,11 @@ handling as any other issue, with the fix landing on the current tip.
   later session on that seed — the cross-session splice stays accepted design
   only for sessions that never run the handshake at all, ciphers built
   directly on a seed (`TestAEADCrossSessionReplay` pins both
-  directions). Authenticated sessions (the identity exchange) are not covered
+  directions). On an ESP session the same cross-session property holds by a
+  different mechanism: the fresh per-session epoch seed, per-SA direction keys
+  derived under domain-separated labels with a fresh random SPI, and a fresh
+  per-SA kernel replay state — so a frame recorded from one session fails to
+  open in another. Authenticated sessions (the identity exchange) are not covered
   here. A long-lived server identity key
   is a rotation responsibility of the operator, and rotation is a documented
   no-restart drill with overlapping generations (see
@@ -150,12 +174,17 @@ handling as any other issue, with the fix landing on the current tip.
 
 The shipped default `aesgcm` session on suite `0x01` composes CNSA 2.0
 pieces: ML-KEM-1024 key establishment, AES-256-GCM, SHA-384 identity
-digests, and ML-DSA-87 identity signatures hybridized with Ed25519. The
-evidence record each session writes states its own posture from what that
-session actually observed — negotiated suite, cipher policy, identity
-verification and pin assertion, seed input, toolchain — and the claim is
-worded no stronger than that record. Where this phase deliberately stops
-short, in plain words:
+digests, and ML-DSA-87 identity signatures hybridized with Ed25519. An ESP
+session runs the sealed hybrid suite `0x02` instead — pinned at establishment —
+and its kernel data plane sits outside the Go FIPS module (see the kernel-ESP
+section below). The evidence record each session writes states its own posture
+from what that session actually observed — negotiated suite, cipher policy,
+identity verification and pin assertion, seed input, toolchain — and the claim
+is worded no stronger than that record. The record carries observed userspace
+evidence only: it holds no kernel-side observation fields (no GETSA read-back,
+kernel release, kernel `fips_enabled`, or lockdown state), so the kernel data
+plane's posture is stated as uncertified, never observed. Where this phase
+deliberately stops short, in plain words:
 
 - `SIGUSR1` reload is **client-side only**. The daemon does not install a
   `SIGUSR1` handler (the Go default would kill it); the daemon's reload
@@ -176,8 +205,45 @@ short, in plain words:
   (`RestartPreventExitStatus=2`) plus a recipe test that reads it — not by
   running systemd in the test suite.
 - Compliance is a **posture claim, not a certification**: no FIPS 140 or
-  CNSA module validation is asserted; `make fips` gates that the `aesgcm`
-  policy stays operable under `GODEBUG=fips140=only`.
+  CNSA module validation is asserted. `make fips` gates that the `aesgcm`
+  policy stays operable under `GODEBUG=fips140=only` across the library
+  packages; it does not witness the daemon's kernel-ESP data path, which sits
+  outside the Go FIPS module's scope. Kernel ESP is stated as **uncertified**:
+  no FIPS 140 validation exists in-tree for kernel AES-GCM ESP. Deployment
+  evidence that the kernel carries ESP is a `modprobe`/`modinfo` check that
+  `CONFIG_XFRM_ESP`/`CONFIG_INET_ESP` are present — presence evidence, not a
+  certification claim. Any "kernel crypto = FIPS" statement is
+  vendor-module-scoped and unverified.
+
+## Kernel-ESP data plane: what it adds and what it cannot claim
+
+The optional kernel-ESP data plane — `[Tunnel] DataPlane = esp` on the conf
+path, daemon packet sessions only; stdio never reads it — carries TUN traffic in
+kernel XFRM state over UDP/4500 instead of the userspace sealing path. The TCP
+control channel (auth, rekey, liveness) stays on TCP and keeps reliability; the
+data plane does not: ESP/UDP gives datagram semantics, so drops are lost and
+reordering beyond the replay window is rejected. Per-packet overhead is pinned in
+the wire contract §9 and is not restated here.
+
+What it adds: a standards-shaped data plane (RFC 4303 ESP, RFC 4106 AES-GCM) an
+auditor can observe with standard tooling. What it does not add: any reliability
+above ESP, any kernel FIPS certification, or any hardware claim.
+
+Auditability and key exposure, stated honestly: `ip xfrm state` shows the
+installed config and counters but **leaks live keys** to root/CAP_NET_ADMIN
+readers — read the config and counters via `burrow status` (which carries the
+`esp_*` counters, never key material) instead, or run `ip xfrm state` only under
+kernel lockdown, which redacts the AEAD dumps. Kernel-installed SA key material
+lives outside burrow's userspace zeroization discipline: it is readable by any
+process with CAP_NET_ADMIN, exposure extends to `/proc/kcore` and vmcore, and no
+kernel-side zeroization is proven. The privilege posture is narrowed to
+**capabilities**: XFRM netlink requires CAP_NET_ADMIN. Kernel SAs do not survive
+reboot — traffic blackholes (or flows clear under default-allow) until the
+daemon re-installs.
+
+What remains unproven without hardware is stated as unproven, never silently
+claimed: kernel XFRM/ESP behavior on real hardware (offload engines);
+kernel-version variance; ESP-in-kernel vs ESP-in-userspace differences.
 
 ## QKD session path: what it adds and what it cannot claim
 

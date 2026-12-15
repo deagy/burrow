@@ -33,7 +33,8 @@
 #                 as a manual act, ran nowhere automatically, and was already
 #                 false at HEAD.
 #   make fips     GOFIPS140=$(FIPS_MODULE) GODEBUG=fips140=only go test -race
-#                 ./pkg/tunnel/ ./pkg/auth/ ./pkg/expand/
+#                 ./pkg/tunnel/ ./pkg/auth/ ./pkg/expand/ ./pkg/etsi/
+#                 ./pkg/seedlayer/ ./internal/runner/ ./cmd/burrow/
 #                 The aesgcm policy must stay operable in FIPS 140-only mode:
 #                 this target is the gate that keeps the arbitrary-IV GCM
 #                 construction (cipher.NewGCM, refused in that mode) from

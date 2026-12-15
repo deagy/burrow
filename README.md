@@ -35,7 +35,12 @@ ML-KEM; it is not a quantum backstop.
 `burrow serve --daemon --tun NAME` and `burrow dial --tun NAME`
 run the packet plane: IPv4 and IPv6 packets move between a Linux TUN interface and
 the encrypted tunnel, and the server routes them to clients by destination address in the
-packet's own family. TUN is Linux-only, and the `tun` and `packet` packages are stdlib-only.
+packet's own family. An optional kernel-ESP data plane — `[Tunnel] DataPlane = esp`
+on the conf path, daemon packet sessions only; stdio never reads it — carries TUN
+traffic in kernel XFRM state over UDP/4500 instead of the userspace sealing path;
+the default stays `userspace`, and an ESP-incapable peer is refused by name, never
+silently re-run in userspace. TUN is Linux-only, and the `tun` and `packet` packages
+are stdlib-only.
 Addressing, routes, and NAT stay with the operator on the flag path; see the VPN section of
 `USAGE.md`.
 
@@ -47,7 +52,10 @@ initiating a rekey and each rotation a fresh sealed ML-KEM-1024 exchange (on sui
 the rotation also carries the X25519 member and chains on the previous session seed —
 `PRDs/pq-wire-contract-2026-12-09.md` §5); simultaneous
 initiation terminates the session (see the simultaneous-initiation guard in
-`pkg/tunnel/rekey_test.go`);
+`pkg/tunnel/rekey_test.go`); on an ESP session the same rotation reprograms the
+kernel SAs — a fresh epoch-chain derivation under the domain-separated labels and
+a fresh random SPI per SA (`internal/runner/esp_rekey.go`) — while the TCP control
+channel keeps the exchange itself;
 a failed rekey closes the session and recovery is always a fresh one — either a supervisor
 that restarts `dial`, or the opt-in bounded reconnect budget (`--reconnect` /
 `[Tunnel] Reconnect`) that re-establishes fresh sessions in-process (see
@@ -119,7 +127,10 @@ liveness" in `USAGE.md`):
 - **Lifecycle end** — rekey failure or liveness timeout: exit 1 naming the
   recorded reason (`state=rekey-failed`, `state=liveness-timeout`); the packet
   plane also names a device that went away under a live session
-  (`state=device-failure`).
+  (`state=device-failure`). An ESP session adds two named reconnectable ends:
+  `sa-expired` (the kernel SA state expired and reprogramming could not rescue
+  it) and `esp-path-dead` (the in-band echo probe found the data path dead while
+  the TCP control channel stayed healthy).
 - **Clean** — the peer's authenticated EOF frame, or an operator signal that
   stopped a healthy session (including a signal whose own teardown closed the
   device): exit 0. A teardown that *fails* on an otherwise-clean session
@@ -249,9 +260,10 @@ b, _ := expand.Expand([]byte("seed"), 32)
 go vet ./...
 go test -race ./...
 make lint   # golangci-lint run ./... — staticcheck runs inside it per .golangci.yml (the static half of the gate)
-make fips   # GOFIPS140=$(FIPS_MODULE) GODEBUG=fips140=only go test -race ./pkg/tunnel/ ./pkg/auth/ ./pkg/expand/
+make fips   # GOFIPS140=$(FIPS_MODULE) GODEBUG=fips140=only go test -race ./pkg/tunnel/ ./pkg/auth/ ./pkg/expand/ ./pkg/etsi/ ./pkg/seedlayer/ ./internal/runner/ ./cmd/burrow/
             # — the aesgcm policy must run under FIPS 140-only mode, not merely claim to;
-            # GOFIPS140 selects the pinned module (v1.26.0), GODEBUG makes it enforce
+            # GOFIPS140 selects the pinned module (v1.26.0), GODEBUG makes it enforce;
+            # the gate witnesses the library packages, not the daemon's kernel-ESP data path
 make fuzz   # twelve fuzz targets: FuzzExpand (./pkg/expand), FuzzPacketRoute (./pkg/packet),
             # FuzzTunnelRoundTrip and FuzzControlFrame (./pkg/tunnel), FuzzConf (internal/conf),
             # FuzzHybridSeed (./pkg/seedlayer), FuzzNetinfoRecord (internal/runner),
