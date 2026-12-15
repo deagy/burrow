@@ -186,6 +186,19 @@ type ESPClientPlane struct {
 	// on it, names the sa-expired class, and records it on the lifecycle. It
 	// is never closed by Cleanup — the end is an observation, not a teardown.
 	saExpired chan struct{}
+	// probe is the in-band inner-address echo probe that observes the ESP data
+	// path's liveness (esp_path.go); nil when no probe started (a v6-only inner
+	// pair, or a socket fault degraded by name). Cleanup closes its socket.
+	probe *icmpEchoProbe
+	// probeStop is closed by Cleanup so the probe goroutine exits before the
+	// plane's kernel objects are erased — the probe's I/O must not race
+	// teardown.
+	probeStop chan struct{}
+	// espPathDead is closed once when the probe declares the ESP data path dead
+	// (three consecutive misses). The session loop selects on it, names the
+	// esp-path-dead class, and records it on the lifecycle. It is never closed
+	// by Cleanup — the end is an observation, not a teardown.
+	espPathDead chan struct{}
 }
 
 // Recs returns the record channel the peer's keying records are dispatched to.
@@ -200,6 +213,13 @@ func (h *ESPClientPlane) Recs() chan tunnel.ESPKeyRecord {
 // name the sa-expired class and record it on the lifecycle.
 func (h *ESPClientPlane) SaExpired() chan struct{} {
 	return h.saExpired
+}
+
+// EspPathDead returns the channel closed once when the in-band echo probe
+// declares the ESP data path dead (three consecutive misses). The session loop
+// selects on it to name the esp-path-dead class and record it on the lifecycle.
+func (h *ESPClientPlane) EspPathDead() chan struct{} {
+	return h.espPathDead
 }
 
 // ESPClientHandoff runs the client-side handoff: reconcile stale state in the
@@ -424,6 +444,42 @@ func ESPClientHandoff(ctx context.Context, spec ESPClientHandoffSpec) (*ESPClien
 		watcher = w
 	}
 
+	// The in-band inner-address echo probe observes the ESP data path's
+	// liveness (esp_path.go, owner's ruling of 2026-12-14): TCP control-channel
+	// liveness says nothing about the kernel data plane, so the probe rides the
+	// full round-trip — encrypt, encap, UDP/4500 out, peer decap, reply back —
+	// and names esp-path-dead when the path stops answering. It starts after the
+	// exchange and the inner routes, so the path is installed before any probe
+	// I/O runs. A v6-only inner pair has no v4 probe target, and a socket fault
+	// degrades to no probe by name; neither fails the handoff.
+	//
+	// The rekey-in-progress seam (owner's ruling of 2026-12-14 follow-up): the
+	// rekey watcher owns the planned-rekey lifecycle and exposes the flag via
+	// its accessor; the probe consults it so misses during a planned rekey
+	// reprogramming never count toward the dead decision. A client without a
+	// rekey lane (no key-state stream) passes nil, and the probe counts misses
+	// normally.
+	espPathDead := make(chan struct{})
+	probeStop := make(chan struct{})
+	var pathDeadOnce sync.Once
+	var probe *icmpEchoProbe
+	if spec.ClientInnerV4.IsValid() && spec.ServerInnerV4.IsValid() {
+		p, perr := openICMPEchoProbe(spec.ClientInnerV4, spec.ServerInnerV4)
+		if perr != nil {
+			if spec.Logf != nil {
+				spec.Logf("esp client: open ESP path probe: err=%v (no data-path liveness)\n", perr)
+			}
+		} else {
+			probe = p
+			var rekeyActive func() bool
+			if watcher != nil {
+				rekeyActive = watcher.rekeyInProgress
+			}
+			go runESPPathProbe(spec.Ctx, probeStop, probe,
+				func() { pathDeadOnce.Do(func() { close(espPathDead) }) }, rekeyActive, spec.Logf)
+		}
+	}
+
 	return &ESPClientPlane{
 		Session:      sess,
 		ifaceName:    ifaceName,
@@ -439,6 +495,9 @@ func ESPClientHandoff(ctx context.Context, spec ESPClientHandoffSpec) (*ESPClien
 		watcher:      watcher,
 		subscription: subscription,
 		saExpired:    saExpired,
+		probe:        probe,
+		probeStop:    probeStop,
+		espPathDead:  espPathDead,
 	}, nil
 }
 
@@ -450,9 +509,18 @@ func ESPClientHandoff(ctx context.Context, spec ESPClientHandoffSpec) (*ESPClien
 // SA outside the band survives untouched.
 func (h *ESPClientPlane) Cleanup() error {
 	var errs []error
-	// Stop the rekey watcher FIRST so no install can race the teardown
-	// deletion (the same ordering law the daemon handoff follows), then close
-	// the multicast subscription so no hint can arrive after the plane is gone.
+	// Stop the echo probe FIRST so its socket I/O cannot race the teardown
+	// deletion, then stop the rekey watcher so no install can race it either
+	// (the same ordering law the daemon handoff follows), then close the
+	// multicast subscription so no hint can arrive after the plane is gone.
+	if h.probeStop != nil {
+		close(h.probeStop)
+	}
+	if h.probe != nil {
+		if err := h.probe.close(); err != nil {
+			errs = append(errs, fmt.Errorf("esp client handoff: close path probe: %w", err))
+		}
+	}
 	if h.watcher != nil {
 		h.watcher.stop()
 	}

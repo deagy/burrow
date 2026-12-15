@@ -31,6 +31,7 @@ import (
 	"time"
 
 	"github.com/deagy/burrow/internal/plat"
+	"github.com/deagy/burrow/internal/xfrm"
 	"github.com/deagy/burrow/pkg/auth"
 	"github.com/deagy/burrow/pkg/packet"
 	"github.com/deagy/burrow/pkg/tunnel"
@@ -141,6 +142,35 @@ type StatusSession struct {
 	// countdown here, because no duration exists to count. Bound: a Go
 	// duration string, under 24 characters.
 	EnforceAfter string `json:"enforce_after,omitempty"`
+	// The ESP per-SA counters are the kernel XFRM statistics of this session's
+	// data plane (owner's ruling of 2026-12-14), sourced from the kernel rather
+	// than from userspace packet.Stats — so sent/recv/dropped keep their
+	// userspace source and StatusVersion stays 2. Two sources are surfaced:
+	//
+	//   - the live counters (esp_bytes … esp_failed) are the sum of the kernel's
+	//     currently-installed owned SA pair, read at snapshot time via
+	//     StateGetOwned; they move with live traffic and reset when the SA pair
+	//     is rekeyed or torn down;
+	//   - the cumulative counters (esp_cum_bytes … esp_cum_failed) accumulate
+	//     across every SA this session deleted, the stats-loss mitigation the
+	//     session records before each delete (espsession.go), so deleting an SA
+	//     never loses its accumulated counts.
+	//
+	// Replay-window naming is faithful to the kernel's meaning: esp_replay_window
+	// counts frames seen inside the replay window and moves per data packet, not
+	// per loss event. All ten keys are absent on non-ESP rows (omitempty) and
+	// present — even at zero — on ESP rows. Field order here is the wire order
+	// encoding/json emits, so these are appended after enforce_after.
+	ESPBytes        *uint64 `json:"esp_bytes,omitempty"`
+	ESPPackets      *uint64 `json:"esp_packets,omitempty"`
+	ESPReplayWindow *uint32 `json:"esp_replay_window,omitempty"`
+	ESPReplay       *uint32 `json:"esp_replay,omitempty"`
+	ESPFailed       *uint32 `json:"esp_failed,omitempty"`
+	ESPCumBytes     *uint64 `json:"esp_cum_bytes,omitempty"`
+	ESPCumPackets   *uint64 `json:"esp_cum_packets,omitempty"`
+	ESPCumReplayWin *uint32 `json:"esp_cum_replay_window,omitempty"`
+	ESPCumReplay    *uint32 `json:"esp_cum_replay,omitempty"`
+	ESPCumFailed    *uint32 `json:"esp_cum_failed,omitempty"`
 }
 
 // StatusSnapshot is the schema document. The field order here is the
@@ -363,6 +393,76 @@ func (r *DaemonRunner) UntrackSession(id string) {
 	delete(r.live, id)
 }
 
+// ESPSessionStats is one session's kernel XFRM per-SA counters, both sources
+// folded into one value for the status row: the live counters of the installed
+// owned SA pair and the cumulative counters across every deleted SA. The field
+// names keep the kernel's own counter names (xfrm.SAStats).
+type ESPSessionStats struct {
+	LiveBytes        uint64
+	LivePackets      uint64
+	LiveReplayWindow uint32
+	LiveReplay       uint32
+	LiveFailed       uint32
+	CumBytes         uint64
+	CumPackets       uint64
+	CumReplayWindow  uint32
+	CumReplay        uint32
+	CumFailed        uint32
+}
+
+// espStatsView folds the two kernel sources into one ESPSessionStats: the live
+// counters are the sum of every SA the selector currently carries (StateGetOwned),
+// and the cumulative counters come from the session's stats-loss mitigation
+// (CumulativeSAStats). It is best-effort observation: a kernel read fault leaves
+// the live counters at zero, never failing the snapshot itself.
+func espStatsView(installer ESPInstaller, sel xfrm.Selector, sess *ESPSession) ESPSessionStats {
+	var view ESPSessionStats
+	if installer != nil {
+		if stats, err := installer.StateGetOwned(sel); err == nil {
+			for _, st := range stats {
+				view.LiveBytes += st.Bytes
+				view.LivePackets += st.Packets
+				view.LiveReplayWindow += st.ReplayWindow
+				view.LiveReplay += st.Replay
+				view.LiveFailed += st.Failed
+			}
+		}
+	}
+	if sess != nil {
+		cum := sess.CumulativeSAStats()
+		view.CumBytes = cum.Bytes
+		view.CumPackets = cum.Packets
+		view.CumReplayWindow = cum.ReplayWindow
+		view.CumReplay = cum.Replay
+		view.CumFailed = cum.Failed
+	}
+	return view
+}
+
+// TrackESPStats registers a live session's kernel per-SA counter accessor
+// alongside the track/untrack lifecycle. The accessor closure is captured from
+// locals by the caller, so reading it at snapshot time cannot race with the
+// session goroutine that owns the installer and session. This is a NEW seam:
+// TrackSession's four-argument signature is untouched, so the existing pinned
+// tests keep passing.
+func (r *DaemonRunner) TrackESPStats(id string, read func() ESPSessionStats) {
+	r.espStatsMu.Lock()
+	defer r.espStatsMu.Unlock()
+	if r.espStats == nil {
+		r.espStats = make(map[string]func() ESPSessionStats)
+	}
+	r.espStats[id] = read
+}
+
+// UntrackESPStats forgets a finished session's kernel counter accessor. It runs
+// in the same exit paths that untrack the connection and remove the Registry
+// entry.
+func (r *DaemonRunner) UntrackESPStats(id string) {
+	r.espStatsMu.Lock()
+	defer r.espStatsMu.Unlock()
+	delete(r.espStats, id)
+}
+
 // BuildStatusSnapshot joins the Registry with the live-session tracker. Only
 // sessions the tracker knows about are listed, and each one reads its identity,
 // state and timing from the Registry, so a draining session is visible during
@@ -511,6 +611,27 @@ func (r *DaemonRunner) BuildStatusSnapshot(meta StatusMeta) StatusSnapshot {
 		// Per-session enforcement countdown (rekey_gate.go): absent unless
 		// this session's identity has a pending next-rekey enforcement.
 		row.EnforceAfter = r.gateFor(e.ID).status(now)
+		// The ESP per-SA counters ride the kernel XFRM statistics of this
+		// session's data plane (status_server.go espStatsView): present on ESP
+		// rows — even at zero — and absent on non-ESP rows, where no accessor
+		// was registered. sent/recv/dropped above keep their userspace source,
+		// so StatusVersion stays 2.
+		r.espStatsMu.Lock()
+		read := r.espStats[e.ID]
+		r.espStatsMu.Unlock()
+		if read != nil {
+			v := read()
+			row.ESPBytes = &v.LiveBytes
+			row.ESPPackets = &v.LivePackets
+			row.ESPReplayWindow = &v.LiveReplayWindow
+			row.ESPReplay = &v.LiveReplay
+			row.ESPFailed = &v.LiveFailed
+			row.ESPCumBytes = &v.CumBytes
+			row.ESPCumPackets = &v.CumPackets
+			row.ESPCumReplayWin = &v.CumReplayWindow
+			row.ESPCumReplay = &v.CumReplay
+			row.ESPCumFailed = &v.CumFailed
+		}
 		rows = append(rows, timedRow{row: row, start: sess.StartedAt})
 	}
 	sort.SliceStable(rows, func(i, j int) bool {

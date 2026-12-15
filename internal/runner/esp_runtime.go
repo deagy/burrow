@@ -760,10 +760,22 @@ func (r *DaemonRunner) espHandoff(nc net.Conn, c *tunnel.Conn, sctx context.Cont
 		return nil, fmt.Errorf("burrow: ESP data plane: rekey watcher: %w", werr)
 	}
 
+	// The ESP per-SA counters ride the kernel XFRM statistics of this session's
+	// installed SA pair and its stats-loss mitigation (status_server.go
+	// espStatsView). Registration happens after the install and the watcher are
+	// done, so the accessor reads a fully-installed plane; cleanup untracks it
+	// first so no snapshot can read an accessor whose session is being torn
+	// down.
+	r.TrackESPStats(id, func() ESPSessionStats {
+		return espStatsView(inst.installer, spec.Selector, sess)
+	})
+
 	cleanup := func() {
-		// Stop the watcher FIRST so no install can race the teardown deletion,
-		// then close the multicast subscription so no hint can arrive after
-		// the session is gone.
+		// Untrack the ESP counters FIRST so no snapshot reads an accessor whose
+		// session is being torn down, then stop the watcher so no install can
+		// race the teardown deletion, then close the multicast subscription so
+		// no hint can arrive after the session is gone.
+		r.UntrackESPStats(id)
 		watcher.stop()
 		if sub != nil {
 			sub.Close()

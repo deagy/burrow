@@ -33,6 +33,7 @@ import (
 	"fmt"
 	"net/netip"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -236,6 +237,16 @@ type espRekeyWatcher struct {
 	// acquireSeen counts the ACQUIRE events seen in the current rate-limiting
 	// window; the window ticker reports them as one named summary line.
 	acquireSeen int
+	// rekeyActive is the shared "rekey in progress" signal (owner's ruling of
+	// 2026-12-14 follow-up): set when the ask goes out or a reprogram cycle
+	// starts, cleared when the cycle finishes on EVERY exit path (defer in
+	// reprogram). A planned rekey reprogramming can leave echo replies absent
+	// for seconds around the SA switch — routine churn, not death — so the
+	// client-side data-path liveness probe consults it (via the accessor
+	// below, wired in espclient.go) and suppresses miss-counting while it is
+	// set. The watcher owns the flag because the watcher owns the rekey
+	// lifecycle; the daemon side runs no probe and never reads it.
+	rekeyActive atomic.Bool
 	// specMu guards the spec seams run() mutates (nil-ing the event source
 	// after a closed subscription) against observers reading them.
 	specMu sync.Mutex
@@ -269,6 +280,16 @@ func (w *espRekeyWatcher) stop() {
 		close(w.done)
 	}
 	<-w.finished
+}
+
+// rekeyInProgress reports whether a planned rekey is underway on this end: the
+// ask has gone out or a reprogram cycle is running. The data-path liveness
+// probe (esp_path.go) consults it so planned churn never false-positives the
+// dead decision; espclient.go wires this accessor into the probe as the seam
+// between the watcher that owns the rekey lifecycle and the probe that must not
+// count churn misses.
+func (w *espRekeyWatcher) rekeyInProgress() bool {
+	return w.rekeyActive.Load()
 }
 
 // run is the watcher goroutine: poll the key state, reprogram on each epoch
@@ -396,10 +417,17 @@ func (w *espRekeyWatcher) askRekey(step string) {
 	if w.spec.AskRekey == nil {
 		return
 	}
+	// The rekey-in-progress signal goes up with the ask: from here until the
+	// reprogram cycle finishes, planned churn may leave echo replies absent,
+	// so the data-path liveness probe suppresses miss-counting (esp_path.go).
+	w.rekeyActive.Store(true)
 	if err := w.spec.AskRekey(w.spec.Ctx); err != nil {
 		if errors.Is(err, tunnel.ErrRekeyInProgress) {
-			return // benign: already rekeying
+			return // benign: already rekeying; the in-flight cycle clears the flag
 		}
+		// The ask did not take: no planned churn is underway, so the flag goes
+		// back down and the probe counts misses again.
+		w.rekeyActive.Store(false)
 		if w.spec.Logf != nil {
 			w.spec.Logf("esp rekey: step=%s ask rekey: err=%v\n", step, err)
 		}
@@ -528,6 +556,13 @@ func (w *espRekeyWatcher) graceWindow() time.Duration {
 // returns nil on success (old pair deleted, OUT policy switched) or a named
 // error on failure (old pair kept, new pair removed).
 func (w *espRekeyWatcher) reprogram(epoch uint32, seed []byte) error {
+	// The rekey-in-progress signal covers the whole cycle: every exit path
+	// below — success, named failure, grace interrupted by stop or ctx —
+	// clears it via defer, so planned churn never leaks into the data-path
+	// liveness decision (esp_path.go).
+	w.rekeyActive.Store(true)
+	defer w.rekeyActive.Store(false)
+
 	// 1. Fresh random SPI for the new outbound SA; SPI 0 is refused.
 	newOwnSPI, err := generateESPSPI()
 	if err != nil {

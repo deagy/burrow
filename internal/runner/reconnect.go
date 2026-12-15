@@ -108,6 +108,14 @@ const (
 // gone and no epoch arrived within the rescue bound). It is reconnectable like
 // the rest of this vocabulary — never a refusal — and is named here so the
 // reconnect engine charges and retries it instead of dropping it unnamed.
+//
+// The last entry, esp-path-dead, is the kernel ESP data-path liveness failure
+// class: a session that ended because the in-band inner-address echo probe
+// declared the data path dead (three consecutive misses — esp_path.go). TCP
+// control-channel liveness says nothing about the ESP path, so this class names
+// the data plane dying while the control channel stayed healthy. It is
+// reconnectable like the rest of this vocabulary — never a refusal — and is
+// named here so the reconnect engine charges and retries it.
 var reconnectStates = []string{
 	"rekey-failed",
 	"liveness-timeout",
@@ -121,6 +129,7 @@ var reconnectStates = []string{
 	"refused-suite",
 	"refused",
 	"sa-expired",
+	"esp-path-dead",
 }
 
 // refusalStates are the named-refusal states, and the set is what the

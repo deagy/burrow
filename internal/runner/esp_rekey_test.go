@@ -10,6 +10,7 @@ package runner
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/netip"
 	"strings"
@@ -597,4 +598,216 @@ func TestESPRekeyGraceWindowKeepsOldPairAlive(t *testing.T) {
 			t.Errorf("delete[%d] = %+v, want %+v", i, got, want)
 		}
 	}
+}
+
+// TestESPRekeyFlagSetDuringReprogramAndClearedOnEveryExitPath witnesses the
+// rekey-in-progress signal (owner's ruling of 2026-12-14 follow-up) across
+// every reprogram exit path: the flag is set for the whole cycle — observable
+// mid-exchange, while the pair is parked on the peer's confirm — and the defer
+// clears it on success, on a named failure (EEXIST refusal, wrong-kind
+// refusal), and when the grace window is interrupted by stop or context
+// cancellation. A mutation that drops the set or the defer turns these red.
+func TestESPRekeyFlagSetDuringReprogramAndClearedOnEveryExitPath(t *testing.T) {
+	t.Run("set during the cycle and cleared on success", func(t *testing.T) {
+		conn := &fakeRekeyConn{}
+		fake := &fakeESPInstaller{}
+		recs := make(chan tunnel.ESPKeyRecord, 8)
+		spec := espRekeyTestSpec(ESPRoleClient, conn, fake, recs)
+		w := newRekeyTestWatcher(spec)
+		defer close(w.done)
+
+		if w.rekeyInProgress() {
+			t.Fatal("flag must start down before any rekey cycle")
+		}
+		errCh := make(chan error, 1)
+		go func() { errCh <- w.reprogram(1, espRekeySeed(3)) }()
+		recs <- tunnel.ESPKeyRecord{Version: tunnel.ESPKeyVersion, Kind: tunnel.ESPKeyKindAnnounce, SPI: uint32(0xAAAA0001)}
+
+		// Mid-exchange: the new pair is installed and the exchange is parked
+		// on the peer's confirm read — the flag must be UP.
+		espRekeyWaitFor(t, "new SA pair installed and confirm sent", func() bool {
+			fake.mu.Lock()
+			nSas := len(fake.sas)
+			fake.mu.Unlock()
+			return nSas == 2 && len(conn.written()) >= 2
+		})
+		if !w.rekeyInProgress() {
+			t.Fatal("flag must be up while a reprogram cycle is running")
+		}
+
+		recs <- tunnel.ESPKeyRecord{Version: tunnel.ESPKeyVersion, Kind: tunnel.ESPKeyKindConfirm, SPI: uint32(0xAAAA0001)}
+		recs <- tunnel.ESPKeyRecord{Version: tunnel.ESPKeyVersion, Kind: tunnel.ESPKeyKindSwitched, SPI: uint32(0xAAAA0001)}
+		select {
+		case err := <-errCh:
+			if err != nil {
+				t.Fatalf("reprogram: %v", err)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("reprogram did not complete")
+		}
+		if w.rekeyInProgress() {
+			t.Fatal("flag must be cleared when the cycle finishes successfully")
+		}
+	})
+
+	t.Run("cleared on EEXIST refusal", func(t *testing.T) {
+		conn := &fakeRekeyConn{}
+		fake := &fakeESPInstaller{}
+		recs := make(chan tunnel.ESPKeyRecord, 8)
+		spec := espRekeyTestSpec(ESPRoleClient, conn, &eexistESPInstaller{fake}, recs)
+		w := newRekeyTestWatcher(spec)
+		defer close(w.done)
+
+		recs <- tunnel.ESPKeyRecord{Version: tunnel.ESPKeyVersion, Kind: tunnel.ESPKeyKindAnnounce, SPI: uint32(0xAAAA0001)}
+		err := w.reprogram(1, espRekeySeed(3))
+		if err == nil {
+			t.Fatal("EEXIST refusal must fail the cycle")
+		}
+		if !errors.Is(err, syscall.EEXIST) {
+			t.Fatalf("error = %v, want it to name EEXIST", err)
+		}
+		if w.rekeyInProgress() {
+			t.Fatal("flag must be cleared when the cycle fails")
+		}
+	})
+
+	t.Run("cleared on wrong-kind refusal", func(t *testing.T) {
+		conn := &fakeRekeyConn{}
+		fake := &fakeESPInstaller{}
+		recs := make(chan tunnel.ESPKeyRecord, 8)
+		spec := espRekeyTestSpec(ESPRoleClient, conn, fake, recs)
+		w := newRekeyTestWatcher(spec)
+		defer close(w.done)
+
+		// The peer's confirm slot carries a switched record: the kind gate
+		// refuses the cycle.
+		recs <- tunnel.ESPKeyRecord{Version: tunnel.ESPKeyVersion, Kind: tunnel.ESPKeyKindAnnounce, SPI: uint32(0xAAAA0001)}
+		recs <- tunnel.ESPKeyRecord{Version: tunnel.ESPKeyVersion, Kind: tunnel.ESPKeyKindSwitched, SPI: uint32(0xAAAA0001)}
+		err := w.reprogram(1, espRekeySeed(3))
+		if err == nil {
+			t.Fatal("wrong-kind confirm must fail the cycle")
+		}
+		if w.rekeyInProgress() {
+			t.Fatal("flag must be cleared when the cycle fails")
+		}
+	})
+
+	t.Run("cleared when the cycle is interrupted by stop", func(t *testing.T) {
+		conn := &fakeRekeyConn{}
+		fake := &fakeESPInstaller{}
+		recs := make(chan tunnel.ESPKeyRecord, 8)
+		spec := espRekeyTestSpec(ESPRoleClient, conn, fake, recs)
+		spec.GraceWindow = 2 * time.Second // the grace window stays open for the interrupt
+		w := newRekeyTestWatcher(spec)
+
+		recs <- tunnel.ESPKeyRecord{Version: tunnel.ESPKeyVersion, Kind: tunnel.ESPKeyKindAnnounce, SPI: uint32(0xAAAA0001)}
+		recs <- tunnel.ESPKeyRecord{Version: tunnel.ESPKeyVersion, Kind: tunnel.ESPKeyKindConfirm, SPI: uint32(0xAAAA0001)}
+		recs <- tunnel.ESPKeyRecord{Version: tunnel.ESPKeyVersion, Kind: tunnel.ESPKeyKindSwitched, SPI: uint32(0xAAAA0001)}
+		errCh := make(chan error, 1)
+		go func() { errCh <- w.reprogram(1, espRekeySeed(3)) }()
+
+		// Let the cycle run until the switched record has gone out and the OUT
+		// policy moved — the exchange is in its final stretch (peer-switched
+		// read, then the grace window) — then stop the session mid-cycle.
+		espRekeyWaitFor(t, "switched record sent and OUT policy moved", func() bool {
+			fake.mu.Lock()
+			nUpdates := len(fake.outUpdates)
+			fake.mu.Unlock()
+			return nUpdates >= 1 && len(conn.written()) >= 3
+		})
+		close(w.done)
+		select {
+		case err := <-errCh:
+			_ = err
+		case <-time.After(10 * time.Second):
+			t.Fatal("reprogram did not exit after stop")
+		}
+		if w.rekeyInProgress() {
+			t.Fatal("flag must be cleared when the cycle exits on stop — every exit path clears it")
+		}
+	})
+
+	t.Run("cleared when the cycle is interrupted by context cancellation", func(t *testing.T) {
+		conn := &fakeRekeyConn{}
+		fake := &fakeESPInstaller{}
+		recs := make(chan tunnel.ESPKeyRecord, 8)
+		spec := espRekeyTestSpec(ESPRoleClient, conn, fake, recs)
+		spec.GraceWindow = 2 * time.Second // the grace window stays open for the interrupt
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		spec.Ctx = ctx
+		w := newRekeyTestWatcher(spec)
+
+		recs <- tunnel.ESPKeyRecord{Version: tunnel.ESPKeyVersion, Kind: tunnel.ESPKeyKindAnnounce, SPI: uint32(0xAAAA0001)}
+		recs <- tunnel.ESPKeyRecord{Version: tunnel.ESPKeyVersion, Kind: tunnel.ESPKeyKindConfirm, SPI: uint32(0xAAAA0001)}
+		recs <- tunnel.ESPKeyRecord{Version: tunnel.ESPKeyVersion, Kind: tunnel.ESPKeyKindSwitched, SPI: uint32(0xAAAA0001)}
+		errCh := make(chan error, 1)
+		go func() { errCh <- w.reprogram(1, espRekeySeed(3)) }()
+
+		espRekeyWaitFor(t, "switched record sent and OUT policy moved", func() bool {
+			fake.mu.Lock()
+			nUpdates := len(fake.outUpdates)
+			fake.mu.Unlock()
+			return nUpdates >= 1 && len(conn.written()) >= 3
+		})
+		cancel() // the context dies mid-cycle
+		select {
+		case err := <-errCh:
+			_ = err
+		case <-time.After(10 * time.Second):
+			t.Fatal("reprogram did not exit after context cancellation")
+		}
+		if w.rekeyInProgress() {
+			t.Fatal("flag must be cleared when the cycle exits on context cancellation — every exit path clears it")
+		}
+	})
+}
+
+// TestESPRekeyAskFlagLifecycle witnesses the ask-side of the signal: a
+// successful ask raises the flag (the cycle that follows clears it), the benign
+// ErrRekeyInProgress keeps it up (the in-flight cycle owns the clear), a failed
+// ask lowers it again (no planned churn is underway), and an end without an ask
+// lane leaves it untouched.
+func TestESPRekeyAskFlagLifecycle(t *testing.T) {
+	newAskWatcher := func(ask func(context.Context) error) *espRekeyWatcher {
+		conn := &fakeRekeyConn{}
+		fake := &fakeESPInstaller{}
+		recs := make(chan tunnel.ESPKeyRecord, 8)
+		spec := espRekeyTestSpec(ESPRoleClient, conn, fake, recs)
+		spec.AskRekey = ask
+		w := newRekeyTestWatcher(spec)
+		return w
+	}
+
+	t.Run("successful ask raises the flag", func(t *testing.T) {
+		w := newAskWatcher(func(context.Context) error { return nil })
+		w.askRekey("soft-expiry")
+		if !w.rekeyInProgress() {
+			t.Fatal("a successful ask must raise the rekey-in-progress flag")
+		}
+	})
+
+	t.Run("benign in-progress ask keeps the flag up", func(t *testing.T) {
+		w := newAskWatcher(func(context.Context) error { return tunnel.ErrRekeyInProgress })
+		w.askRekey("expire-hint-soft")
+		if !w.rekeyInProgress() {
+			t.Fatal("ErrRekeyInProgress is benign: the in-flight cycle owns the clear, the flag stays up")
+		}
+	})
+
+	t.Run("failed ask lowers the flag", func(t *testing.T) {
+		w := newAskWatcher(func(context.Context) error { return errors.New("ask failed") })
+		w.askRekey("hard-expiry-rescue")
+		if w.rekeyInProgress() {
+			t.Fatal("a failed ask means no planned churn is underway: the flag must go down")
+		}
+	})
+
+	t.Run("no ask lane leaves the flag untouched", func(t *testing.T) {
+		w := newAskWatcher(nil)
+		w.askRekey("soft-expiry")
+		if w.rekeyInProgress() {
+			t.Fatal("an end without an ask lane never raises the flag")
+		}
+	})
 }

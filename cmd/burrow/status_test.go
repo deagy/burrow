@@ -549,6 +549,88 @@ func TestStatusDocumentGolden(t *testing.T) {
 	})
 }
 
+// TestStatusESPPerSACountersAdditive pins the ESP per-SA counters as strictly
+// additive (owner's ruling of 2026-12-14): the kernel XFRM statistics of a
+// session's data plane ride the NEW esp_* / esp_cum_* keys on the session row,
+// while sent/recv/dropped keep their userspace packet.Stats source, so
+// StatusVersion stays 2. The fake kernel source below stands in for the real
+// StateGetOwned + CumulativeSAStats read; the exact-string equality pins the
+// field order (the esp keys are appended after the enforce_after slot — absent
+// here because no enforcement is pending, so they follow handshake_bytes
+// directly), the version, and both counter sources.
+func TestStatusESPPerSACountersAdditive(t *testing.T) {
+	now := time.Now()
+	r := &runner.DaemonRunner{
+		Registry:  daemon.NewRegistry(0),
+		Policy:    "plain",
+		StartedAt: now,
+	}
+	r.ESPMode = true
+	// BuildStatusSnapshot lists only sessions the tracker knows AND that the
+	// registry holds, so the row must be registered in both.
+	if err := r.Registry.Add(&daemon.Session{
+		ID: "esp1", RemoteAddr: "203.0.113.20:41000", Policy: "plain", ClientID: "dave",
+		AuthMethod: "mlkem-1024", StartedAt: now.Add(-5 * time.Second), State: daemon.StateActive,
+	}); err != nil {
+		t.Fatalf("register esp1: %v", err)
+	}
+	// sent/recv/dropped keep the userspace packet.Stats source.
+	r.TrackSession("esp1", "packets", func() packet.Stats {
+		return packet.Stats{Sent: 7, Recv: 5, Dropped: 1}
+	}, nil)
+	// The new esp_* keys carry the kernel per-SA counters from a fake source:
+	// the live installed-SA sum and the cumulative-across-deleted-SAs totals.
+	r.TrackESPStats("esp1", func() runner.ESPSessionStats {
+		return runner.ESPSessionStats{
+			LiveBytes: 1024, LivePackets: 9, LiveReplayWindow: 3, LiveReplay: 1, LiveFailed: 2,
+			CumBytes: 4096, CumPackets: 33, CumReplayWindow: 11, CumReplay: 4, CumFailed: 6,
+		}
+	})
+
+	meta := runner.StatusMeta{Listening: "127.0.0.1:20606", MaxClients: 0}
+	raw, err := json.Marshal(r.BuildStatusSnapshot(meta))
+	if err != nil {
+		t.Fatalf("encode snapshot: %v", err)
+	}
+	want := `{"version":2,` +
+		`"fingerprint":"","listening":"127.0.0.1:20606","handshake":"v4","policy":"plain",` +
+		`"maxClients":0,"clients":1,"startedAt":"<TIME>","uptimeSeconds":<UP>,` +
+		`"keyring":null,"sessions":[` +
+		`{"id":"esp1","client":"dave","remote":"203.0.113.20:41000","plane":"packets","policy":"plain","state":"active","auth":"mlkem-1024","startedAt":"<TIME>","ageSeconds":<AGE>,"rekeys":0,"sent":7,"recv":5,"dropped":1,"suite":"","sig_alg":"","kem_fingerprint":"","server_identity_fingerprint":"","client_identity_fingerprint":"","pinned":false,"handshake_bytes":0,"esp_bytes":1024,"esp_packets":9,"esp_replay_window":3,"esp_replay":1,"esp_failed":2,"esp_cum_bytes":4096,"esp_cum_packets":33,"esp_cum_replay_window":11,"esp_cum_replay":4,"esp_cum_failed":6}` +
+		`],"refusals":0,"refusals_dropped":0,"accept_retries":<RETRIES>,` +
+		`"daemon_clock":"<CLOCK>","max_seen_clock":"<CLOCK>","clock_backward_steps":0,"revocation_enforce":"load","expiry_warn_seconds":2592000,"expiring_within_30d":0,` +
+		`"esp_refusals":0,"esp_install_failures":0}`
+	if got := normalizeStatusDocument(raw); got != want {
+		t.Errorf("ESP per-SA counter document:\n got %s\nwant %s", got, want)
+	}
+
+	// The parsed snapshot carries the same values, and StatusVersion is still 2:
+	// the kernel counters are additive, not a meaning change to sent/recv/dropped.
+	snap := parseStatusDocument(t, raw)
+	if snap.Version != 2 {
+		t.Errorf("version = %d, want 2 (additive growth keeps version 2)", snap.Version)
+	}
+	if len(snap.Sessions) != 1 {
+		t.Fatalf("sessions = %d, want 1", len(snap.Sessions))
+	}
+	row := snap.Sessions[0]
+	if row.Sent == nil || *row.Sent != 7 || row.Recv == nil || *row.Recv != 5 || row.Dropped == nil || *row.Dropped != 1 {
+		t.Errorf("sent/recv/dropped = %v/%v/%v, want 7/5/1 (userspace packet.Stats source kept)", row.Sent, row.Recv, row.Dropped)
+	}
+	if row.ESPBytes == nil || *row.ESPBytes != 1024 || row.ESPPackets == nil || *row.ESPPackets != 9 {
+		t.Errorf("esp_bytes/esp_packets = %v/%v, want 1024/9 (kernel live counters)", row.ESPBytes, row.ESPPackets)
+	}
+	if row.ESPReplayWindow == nil || *row.ESPReplayWindow != 3 || row.ESPReplay == nil || *row.ESPReplay != 1 || row.ESPFailed == nil || *row.ESPFailed != 2 {
+		t.Errorf("esp_replay_window/esp_replay/esp_failed = %v/%v/%v, want 3/1/2", row.ESPReplayWindow, row.ESPReplay, row.ESPFailed)
+	}
+	if row.ESPCumBytes == nil || *row.ESPCumBytes != 4096 || row.ESPCumPackets == nil || *row.ESPCumPackets != 33 {
+		t.Errorf("esp_cum_bytes/esp_cum_packets = %v/%v, want 4096/33 (kernel cumulative counters)", row.ESPCumBytes, row.ESPCumPackets)
+	}
+	if row.ESPCumReplayWin == nil || *row.ESPCumReplayWin != 11 || row.ESPCumReplay == nil || *row.ESPCumReplay != 4 || row.ESPCumFailed == nil || *row.ESPCumFailed != 6 {
+		t.Errorf("esp_cum_replay_window/esp_cum_replay/esp_cum_failed = %v/%v/%v, want 11/4/6", row.ESPCumReplayWin, row.ESPCumReplay, row.ESPCumFailed)
+	}
+}
+
 // --- burrow status CLI ------------------------------------------------------
 
 // TestStatusCommandGolden pins the CLI: the tabwriter transcript, the

@@ -735,6 +735,14 @@ func runPacketClientESP(ctx context.Context, c *tunnel.Conn, tf *conf.Tun, stder
 		// the classification in ClientSessionEnd.
 		_, _ = fmt.Fprintf(stderr, "burrow: ESP session ended by sa-expired: kernel SA state expired and reprogramming could not rescue it\n")
 		lc.RecordEnd("sa-expired")
+	case <-espPlane.EspPathDead():
+		// The in-band echo probe declared the ESP data path dead (three
+		// consecutive misses): the session ends by the named esp-path-dead
+		// class, recorded on the lifecycle so the reconnect engine charges and
+		// retries it. The drain ends when CloseLogged below closes the conn;
+		// the reason wins the classification in ClientSessionEnd.
+		_, _ = fmt.Fprintf(stderr, "burrow: ESP session ended by esp-path-dead: the ESP data path stopped answering the inner-address echo probe\n")
+		lc.RecordEnd("esp-path-dead")
 	case <-ctx.Done():
 		// Cancellation ends the session clean, mirroring ForwardClient's
 		// post-cancel end; the lifecycle reason carries the classification.

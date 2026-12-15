@@ -358,6 +358,11 @@ type DaemonRunner struct {
 	// and counter accessors the frozen registry does not carry.
 	liveMu sync.Mutex
 	live   map[string]liveSession
+	// espStatsMu guards the cmd-local ESP per-SA counter tracker: the
+	// per-session kernel XFRM statistics accessors the status row joins
+	// (status_server.go). It is a leaf, like liveMu and gateMu.
+	espStatsMu sync.Mutex
+	espStats   map[string]func() ESPSessionStats
 
 	// packetSrv is non-nil in packet mode (--tun); sessions then use the packet
 	// data plane instead of stdio.
