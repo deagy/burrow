@@ -562,11 +562,19 @@ func (r *DaemonRunner) HandlerAuth(nc net.Conn) error {
 	// HandlerAuth returns on every one of them, so the defer runs on every
 	// one of them. ESP applies only to the packet plane; stdio sessions have
 	// no TUN plane to hand off.
+	// The kernel-observed data path snapshot, nil unless this session ran on
+	// the kernel ESP plane and its read-back succeeded. It rides into the
+	// admission record below.
+	var kdp *kernelDataPath
 	if r.ESPMode && ss != nil {
 		// The ESP-mode adapter was built inside openPacketSession (the packet
 		// plane always runs when ESP applies), so its record channel carries
-		// the peer's future keying records to the rekey watcher.
-		espCleanup, espErr := r.espHandoff(nc, c, sctx, id, sess.ClientID, ring, espSeed, recReader.recs)
+		// the peer's future keying records to the rekey watcher. The second
+		// return is the kernel-observed data path snapshot for this session,
+		// read from the kernel at record time; it rides into the admission
+		// record below, and a nil snapshot (a degraded read-back) leaves the
+		// compliance record without a kernel clause.
+		espCleanup, espKdp, espErr := r.espHandoff(nc, c, sctx, id, sess.ClientID, ring, espSeed, recReader.recs)
 		if espErr != nil {
 			// Mirror the admission failure disposal exactly: the reserved slot
 			// goes back, the address claim is released, the transport closes
@@ -585,10 +593,11 @@ func (r *DaemonRunner) HandlerAuth(nc net.Conn) error {
 				id, sess.ClientID, remote, r.Policy, sess.Method, sess.ServerKeyFingerprint, espErr)
 			return espErr
 		}
+		kdp = espKdp
 		defer espCleanup()
 	}
 
-	if err := r.admitAndRecordSession(id, remote, sess, c, ss, releaseHandshake); err != nil {
+	if err := r.admitAndRecordSession(id, remote, sess, c, ss, releaseHandshake, kdp); err != nil {
 		return err
 	}
 
@@ -983,8 +992,12 @@ func sessionSeedInput(suite string) string {
 // line. Every refusal is disposed of here — the reservation given back, the
 // address claim released, the transport closed RAW so a client holding its
 // assignment record sees a truncation and retries — and the caller retires the
-// error. It returns nil once the session is admitted and recorded.
-func (r *DaemonRunner) admitAndRecordSession(id, remote string, sess *auth.Session, c *tunnel.Conn, ss *packet.ServerSession, releaseHandshake func()) error {
+// error. It returns nil once the session is admitted and recorded. The kernel
+// data path snapshot is the kernel-observed data path of a kernel-ESP session
+// (nil for every other session class); it populates the compliance record's
+// kernel observation fields, and a nil snapshot leaves them empty so the
+// profile carries no kernel clause.
+func (r *DaemonRunner) admitAndRecordSession(id, remote string, sess *auth.Session, c *tunnel.Conn, ss *packet.ServerSession, releaseHandshake func(), kdp *kernelDataPath) error {
 	session := &daemon.Session{
 		ID:         id,
 		RemoteAddr: remote,
@@ -1058,6 +1071,22 @@ func (r *DaemonRunner) admitAndRecordSession(id, remote string, sess *auth.Sessi
 		X25519Ephemeral:  sess.X25519Ephemeral,
 		SeedInput:        sessionSeedInput(sess.Suite),
 		FIPSModeEnforced: fips140.Enforced(),
+	}
+	// The kernel data path observation rides only on a kernel-ESP session:
+	// the snapshot espHandoff read from the kernel at record time — the
+	// installed SA's configured fields, the kernel release, and the two kernel
+	// knobs. A nil snapshot (a userspace session, a seed-source run, or a
+	// degraded read-back) leaves every kernel field empty, and the profile
+	// carries no kernel clause. The module FIPS mode above and the kernel FIPS
+	// knob below stay two separate observations.
+	if kdp != nil {
+		obs.KernelSAAlgo = kdp.SAAlgo
+		obs.KernelSAKeyBytes = kdp.SAKeyBytes
+		obs.KernelSAICVBits = kdp.SAICVBits
+		obs.KernelSAReplayWindow = kdp.SAReplayWindow
+		obs.KernelRelease = kdp.Release
+		obs.KernelCryptoFIPS = kdp.CryptoFIPS
+		obs.KernelLockdown = kdp.Lockdown
 	}
 	if err := r.appendSessionEvidence(seedlayer.Record{
 		Source:            "session",

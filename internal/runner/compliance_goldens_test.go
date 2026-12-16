@@ -182,3 +182,51 @@ func TestComplianceProfileNegativeClauses(t *testing.T) {
 		}
 	}
 }
+
+// TestComplianceProfileKernelDataPathGolden pins the kernel-observed data path
+// clause shape as a golden on a synthetic observation, so it runs everywhere —
+// no root, no real kernel, no host claim. The clause carries the kernel's own
+// read-back values: the AEAD algorithm name, the decoded key width, the ICV
+// truncation length, the configured replay window, the kernel release, and the
+// two kernel knobs — inserted after the module FIPS clause and before the
+// closing parenthesis. The synthetic kernel release is obviously not a host
+// claim, so the golden is stable on any build. Mutation: change any value the
+// observation carries — algorithm, key bytes, ICV bits, replay window, release,
+// or either knob — and this golden reddens.
+func TestComplianceProfileKernelDataPathGolden(t *testing.T) {
+	obs := sessionObservation("aesgcm", true)
+	// The kernel-observed data path fields ride only on a kernel-ESP session.
+	// These synthetic values pin the clause's shape: the AEAD algorithm name,
+	// the 36-octet RFC 4106 blob that decodes to a 256-bit key, the 128-bit ICV
+	// truncation length, the configured 32 replay window, an obviously synthetic
+	// kernel release, and two synthetic knob values. The emitter records them
+	// verbatim-whatever-it-is; it never asserts they equal any expected shape.
+	obs.KernelSAAlgo = "rfc4106(gcm(aes))"
+	obs.KernelSAKeyBytes = 36
+	obs.KernelSAICVBits = 128
+	obs.KernelSAReplayWindow = 32
+	obs.KernelRelease = "0.0.0-synthetic"
+	obs.KernelCryptoFIPS = "0"
+	obs.KernelLockdown = "none"
+
+	got := ComplianceProfile(obs)
+	want := readGolden(t, "compliance-session-kernel-data-path.txt")
+	if got != want {
+		t.Errorf("kernel data path profile =\n  %q\nwant golden\n  %q", got, want)
+	}
+}
+
+// TestComplianceProfileUserspaceEmitsNoKernelClause is the userspace witness:
+// a session observation carrying no kernel fields emits no kernel data path
+// clause at all. The existing goldens pin this shape and pass byte-for-byte
+// unedited — that is the standing witness — and this explicit assertion reddens
+// if a regression ever leaks a kernel clause into a userspace profile.
+func TestComplianceProfileUserspaceEmitsNoKernelClause(t *testing.T) {
+	userspace := ComplianceProfile(sessionObservation("aesgcm", true))
+	if strings.Contains(userspace, "kernel data path observed") {
+		t.Errorf("userspace profile emits a kernel data path clause it never observed: %q", userspace)
+	}
+	if strings.Contains(userspace, "on kernel ") {
+		t.Errorf("userspace profile names a kernel release it never observed: %q", userspace)
+	}
+}

@@ -145,17 +145,79 @@ type PolicySpec struct {
 // selector-scoped so foreign state survives (owner's ruling of 2026-12-13).
 type Installer struct {
 	handle *netlink.Handle
+
+	// SAReadback is the kernel's configured-field readback of one security
+	// association: the AEAD algorithm name, the key blob length, the ICV length,
+	// the configured replay window, and the ESN flag — all as the kernel reports
+	// them on GETSA, never as this process configured them. It is a function
+	// field, not an interface, so a test can inject a fake readback and prove the
+	// compliance profile's kernel-observation clause is driven by what the kernel
+	// returns rather than by a template. NewInstaller wires it to the real
+	// configured-field readback; see saReadbackConfigured below.
+	SAReadback SAReadbackFunc
+}
+
+// XfrmStateReadback is one security association's configured-field state as the
+// kernel reports it on readback. The fields mirror the netlink GETSA surface:
+// Algo is the AEAD algorithm name, KeyBytes the key blob length in octets,
+// ICVBits the ICV truncation length in bits, ReplayWindow the configured replay
+// window (NOT the kernel statistics copy, which is always zero), and ESN whether
+// extended sequence numbers are enabled. These are observed values recorded
+// verbatim — a caller must never assert they equal some expected shape.
+type XfrmStateReadback struct {
+	Algo         string
+	KeyBytes     int
+	ICVBits      int
+	ReplayWindow int
+	ESN          bool
+}
+
+// SAReadbackFunc reads one security association's configured-field state back
+// from the kernel by selector, reqid, and SPI. It returns ErrStateNotFound when
+// the selector does not carry the SA, matching StateGetOne's contract.
+type SAReadbackFunc func(sel Selector, reqid int, spi uint32) (*XfrmStateReadback, error)
+
+// saReadbackConfigured is the default real readback wired by NewInstaller. It
+// mirrors StateGetOne's match (reqid, SPI, selector owns the ifid) but returns
+// the CONFIGURED fields — algorithm name, key blob length, ICV length, replay
+// window, ESN — rather than the kernel statistics copy. The replay window here
+// is the configured field, which round-trips; the statistics copy is always
+// zero and must not be used for the observed window.
+func saReadbackConfigured(inst *Installer) SAReadbackFunc {
+	return func(sel Selector, reqid int, spi uint32) (*XfrmStateReadback, error) {
+		states, err := inst.handle.XfrmStateList(netlink.FAMILY_ALL)
+		if err != nil {
+			return nil, fmt.Errorf("xfrm: list states for readback: %w", err)
+		}
+		for i := range states {
+			st := &states[i]
+			if st.Reqid != reqid || uint32(st.Spi) != spi || !sel.ownsIfid(st.Ifid) {
+				continue
+			}
+			out := &XfrmStateReadback{ReplayWindow: st.ReplayWindow, ESN: st.ESN}
+			if st.Aead != nil {
+				out.Algo = st.Aead.Name
+				out.KeyBytes = len(st.Aead.Key)
+				out.ICVBits = st.Aead.ICVLen
+			}
+			return out, nil
+		}
+		return nil, ErrStateNotFound
+	}
 }
 
 // NewInstaller opens a netlink handle bound to the current network namespace.
 // The caller must hold CAP_NET_ADMIN for the install calls to succeed; socket
-// creation itself needs no privilege.
+// creation itself needs no privilege. It wires SAReadback to the real
+// configured-field readback.
 func NewInstaller() (*Installer, error) {
 	h, err := netlink.NewHandle(unix.NETLINK_XFRM)
 	if err != nil {
 		return nil, fmt.Errorf("xfrm: open netlink handle: %w", err)
 	}
-	return &Installer{handle: h}, nil
+	inst := &Installer{handle: h}
+	inst.SAReadback = saReadbackConfigured(inst)
+	return inst, nil
 }
 
 // Close releases the installer's netlink handle. The daemon calls it when its

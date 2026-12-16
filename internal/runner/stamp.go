@@ -218,6 +218,45 @@ type ComplianceObservation struct {
 	// about the module build or a validated snapshot: a build without a
 	// pinned module still reports enforced here when FIPS mode is on.
 	FIPSModeEnforced bool
+	// KernelSAAlgo is the AEAD algorithm name the kernel reported for the
+	// session's security association on read-back ("rfc4106(gcm(aes))" on a
+	// kernel-ESP session). It is recorded verbatim-whatever-it-is, never
+	// asserted equal to any expected value, and empty for a userspace session
+	// or a seed-source run (no kernel security association to read back).
+	KernelSAAlgo string
+	// KernelSAKeyBytes is the length in octets of the kernel's key blob for
+	// the session's security association. The RFC 4106 blob is exactly 36
+	// octets — a 32-octet AES-256 key followed by a 4-octet GCM salt — so a
+	// 36-octet blob decodes to a 256-bit key; the profile text carries that
+	// decoded width. Recorded verbatim-whatever-it-is, never asserted equal
+	// host-wide, and zero for a userspace session or seed-source run.
+	KernelSAKeyBytes int
+	// KernelSAICVBits is the integrity-check-value truncation length in bits
+	// the kernel reported for the session's security association (128 on a
+	// kernel-ESP session). Recorded verbatim-whatever-it-is, never asserted
+	// equal, and zero for a userspace session or seed-source run.
+	KernelSAICVBits int
+	// KernelSAReplayWindow is the configured replay window the kernel reported
+	// for the session's security association on read-back. This is the
+	// CONFIGURED window field, not the kernel's statistics copy (which always
+	// reads zero). Recorded verbatim-whatever-it-is, never asserted equal, and
+	// zero for a userspace session or seed-source run.
+	KernelSAReplayWindow int
+	// KernelRelease is the kernel release string ("uname -r") observed at
+	// record time on a kernel-ESP session. Recorded verbatim, never asserted
+	// equal host-wide, and empty for a userspace session or seed-source run.
+	KernelRelease string
+	// KernelCryptoFIPS is the contents of /proc/sys/crypto/fips_enabled on a
+	// kernel-ESP session, or the literal "absent" when that file does not
+	// exist. Recorded verbatim, and empty for a userspace session or
+	// seed-source run. This is the KERNEL's FIPS observation, separate from
+	// FIPSModeEnforced above (the Go module's); the two never imply each other.
+	KernelCryptoFIPS string
+	// KernelLockdown is the contents of /sys/kernel/security/lockdown on a
+	// kernel-ESP session, or the literal "absent" when that file does not
+	// exist. Recorded verbatim, and empty for a userspace session or
+	// seed-source run.
+	KernelLockdown string
 }
 
 // ComplianceProfile names the compliance profile of one run from what the run
@@ -293,6 +332,15 @@ func ComplianceProfile(obs ComplianceObservation) string {
 		observed = append(observed, "FIPS 140-3 mode enforced")
 	} else {
 		observed = append(observed, "FIPS 140-3 mode not enforced")
+	}
+	// The kernel data path is a SEPARATE observation from the module FIPS mode
+	// above: it reports what the kernel's own security association and kernel
+	// knobs actually were at record time, never letting either FIPS observation
+	// imply the other. It is emitted only for a kernel-ESP session (one that
+	// carries a kernel release observed from the kernel itself); a userspace
+	// session or a seed-source run emits no kernel clause at all.
+	if obs.KernelRelease != "" {
+		observed = append(observed, kernelDataPathClause(obs))
 	}
 	tail := strings.Join(observed, ", ")
 	if obs.Operation == "seed-source" {
@@ -393,6 +441,45 @@ func peerIdentityClause(obs ComplianceObservation) []string {
 	default:
 		return []string{"no peer identity"}
 	}
+}
+
+// kernelSASaltOctets is the size of the GCM salt that trails the AES key in an
+// RFC 4106 AEAD key blob. The kernel's rfc4106 setkey parses a 36-octet blob as
+// the 32-octet AES-256 key first and the 4-octet salt last, so the key width is
+// the blob length minus these four octets, times eight.
+const kernelSASaltOctets = 4
+
+// kernelSAKeyBits decodes the kernel's observed key-blob length into the key's
+// width in bits. A 36-octet RFC 4106 blob carries a 32-octet AES-256 key (256
+// bits) plus a 4-octet GCM salt, so the key width is (blob - salt) * 8. The
+// decode is defensive: a blob too small to carry the salt yields zero rather
+// than a negative width.
+func kernelSAKeyBits(keyBytes int) int {
+	if keyBytes <= kernelSASaltOctets {
+		return 0
+	}
+	return (keyBytes - kernelSASaltOctets) * 8
+}
+
+// kernelDataPathClause renders the observed kernel data path of a kernel-ESP
+// session. Every value is the kernel's own read-back at record time, recorded
+// verbatim-whatever-it-is and never asserted equal to any expected value; the
+// replay window is the kernel's CONFIGURED window field, not its statistics
+// copy (which always reads zero). "esn off" is a literal because the production
+// shape never installs an extended sequence number. The kernel-fips and lockdown
+// values are the kernel's own knobs and stay separate from the Go module's FIPS
+// mode, so neither observation implies the other.
+func kernelDataPathClause(obs ComplianceObservation) string {
+	return fmt.Sprintf(
+		"kernel data path observed: %s key %d-bit icv %d-bit replay window %d esn off on kernel %s, kernel-fips %s, lockdown %s",
+		obs.KernelSAAlgo,
+		kernelSAKeyBits(obs.KernelSAKeyBytes),
+		obs.KernelSAICVBits,
+		obs.KernelSAReplayWindow,
+		obs.KernelRelease,
+		obs.KernelCryptoFIPS,
+		obs.KernelLockdown,
+	)
 }
 
 // complianceKAClaim names the observed suite's key-agreement contribution as

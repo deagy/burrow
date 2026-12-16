@@ -33,8 +33,11 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"os"
 	"strconv"
+	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/vishvananda/netlink"
@@ -480,6 +483,85 @@ func (r *DaemonRunner) StopESP() {
 	}
 }
 
+// kernelDataPath is the kernel's observed data path for one kernel-ESP
+// session, read at record time. Every value comes from a kernel read — the
+// installed security association's configured fields through the installer's
+// read-back seam, the kernel release, and the two kernel knobs — never from
+// this process's configuration. A nil snapshot means no kernel observation was
+// recorded (a userspace session, a seed-source run, or a degraded read-back),
+// so the compliance profile carries no kernel clause for that session.
+type kernelDataPath struct {
+	SAAlgo         string
+	SAKeyBytes     int
+	SAICVBits      int
+	SAReplayWindow int
+	Release        string
+	CryptoFIPS     string
+	Lockdown       string
+}
+
+// buildKernelDataPath reads the kernel's observed data path for one installed
+// session. The security association's configured fields come through the
+// installer's read-back seam; the kernel release is the uname release; the two
+// kernel knobs fall back to the literal "absent" when their file is missing or
+// unreadable. A read-back fault or a kernel-release fault is returned, not
+// swallowed — the caller decides whether to degrade the observation.
+func buildKernelDataPath(installer *xfrm.Installer, sel xfrm.Selector, reqid int, spi uint32) (*kernelDataPath, error) {
+	rb, err := installer.SAReadback(sel, reqid, spi)
+	if err != nil {
+		return nil, fmt.Errorf("burrow: ESP data path read-back: %w", err)
+	}
+	release, err := kernelRelease()
+	if err != nil {
+		return nil, fmt.Errorf("burrow: ESP data path kernel release: %w", err)
+	}
+	return &kernelDataPath{
+		SAAlgo:         rb.Algo,
+		SAKeyBytes:     rb.KeyBytes,
+		SAICVBits:      rb.ICVBits,
+		SAReplayWindow: rb.ReplayWindow,
+		Release:        release,
+		CryptoFIPS:     readKernelKnob("/proc/sys/crypto/fips_enabled"),
+		Lockdown:       readKernelKnob("/sys/kernel/security/lockdown"),
+	}, nil
+}
+
+// kernelRelease returns the kernel release string, the same value uname -r
+// reports. It is a hard kernel read: a fault is returned, never swallowed.
+func kernelRelease() (string, error) {
+	var un syscall.Utsname
+	if err := syscall.Uname(&un); err != nil {
+		return "", err
+	}
+	return utsNameField(un.Release), nil
+}
+
+// utsNameField converts a NUL-terminated C character array from the uname
+// struct into a Go string.
+func utsNameField(arr [65]int8) string {
+	out := make([]byte, 0, len(arr))
+	for _, b := range arr {
+		if b == 0 {
+			break
+		}
+		out = append(out, byte(b))
+	}
+	return string(out)
+}
+
+// readKernelKnob reads one kernel knob file and returns its trimmed contents,
+// or the literal "absent" when the file is missing or unreadable. The knob is
+// an observation: a missing or unreadable knob is reported as absent rather
+// than failing the session, so the compliance record always carries the knob's
+// observed state.
+func readKernelKnob(path string) string {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return "absent"
+	}
+	return strings.TrimSpace(string(data))
+}
+
 // espHandoff is the daemon-side ESP exchange (owner's ruling of 2026-12-13):
 // after the handshake succeeds and the packet session reserves its claim, but
 // before admission — race-free. The sealed TCP conn stays the control channel;
@@ -502,29 +584,36 @@ func (r *DaemonRunner) StopESP() {
 // ESPInstallFailures; every other refusal counts as ESPRefusals. An ESP-mode
 // daemon never silently runs a userspace plane for a client that does not
 // complete the exchange — it refuses by name.
-func (r *DaemonRunner) espHandoff(nc net.Conn, c *tunnel.Conn, sctx context.Context, id, clientID string, ring *auth.KeyRing, espSeed []byte, recs <-chan tunnel.ESPKeyRecord) (func(), error) {
+//
+// The second return is the kernel-observed data path snapshot for this
+// session, read at record time from the kernel itself (the installed SA's
+// configured fields through the installer's read-back seam, the kernel
+// release, and the two kernel knobs). It is nil when no kernel observation
+// could be recorded — a degraded read-back — so the caller's compliance
+// record carries no kernel clause for that session.
+func (r *DaemonRunner) espHandoff(nc net.Conn, c *tunnel.Conn, sctx context.Context, id, clientID string, ring *auth.KeyRing, espSeed []byte, recs <-chan tunnel.ESPKeyRecord) (func(), *kernelDataPath, error) {
 	inst := r.esp
 	if inst == nil {
-		return nil, errors.New("burrow: ESP data plane runtime not started")
+		return nil, nil, errors.New("burrow: ESP data plane runtime not started")
 	}
 
 	// The outer pair IS the TCP 4-tuple: a non-TCP transport has no 4-tuple
 	// to bind, so it is a named refusal.
 	tcpLocal, ok := nc.LocalAddr().(*net.TCPAddr)
 	if !ok {
-		return nil, fmt.Errorf("burrow: ESP data plane requires a TCP transport (local %T)", nc.LocalAddr())
+		return nil, nil, fmt.Errorf("burrow: ESP data plane requires a TCP transport (local %T)", nc.LocalAddr())
 	}
 	tcpRemote, ok := nc.RemoteAddr().(*net.TCPAddr)
 	if !ok {
-		return nil, fmt.Errorf("burrow: ESP data plane requires a TCP transport (remote %T)", nc.RemoteAddr())
+		return nil, nil, fmt.Errorf("burrow: ESP data plane requires a TCP transport (remote %T)", nc.RemoteAddr())
 	}
 	outerLocal, ok := netip.AddrFromSlice(tcpLocal.IP)
 	if !ok {
-		return nil, fmt.Errorf("burrow: ESP data plane: local outer address %s is unusable", tcpLocal.IP)
+		return nil, nil, fmt.Errorf("burrow: ESP data plane: local outer address %s is unusable", tcpLocal.IP)
 	}
 	outerRemote, ok := netip.AddrFromSlice(tcpRemote.IP)
 	if !ok {
-		return nil, fmt.Errorf("burrow: ESP data plane: remote outer address %s is unusable", tcpRemote.IP)
+		return nil, nil, fmt.Errorf("burrow: ESP data plane: remote outer address %s is unusable", tcpRemote.IP)
 	}
 
 	// The inner pair: the client's assigned addresses from the auth-time ring
@@ -533,11 +622,11 @@ func (r *DaemonRunner) espHandoff(nc net.Conn, c *tunnel.Conn, sctx context.Cont
 	// path carries no interface address), is a named per-session refusal —
 	// never a silent userspace plane (owner's ruling of 2026-12-13).
 	if ring == nil {
-		return nil, errors.New("burrow: ESP data plane: no key ring for inner-address assignment")
+		return nil, nil, errors.New("burrow: ESP data plane: no key ring for inner-address assignment")
 	}
 	clientInnerV4, ok := ring.TunIP(clientID)
 	if !ok {
-		return nil, fmt.Errorf("burrow: ESP data plane: client %s has no assigned inner address", clientID)
+		return nil, nil, fmt.Errorf("burrow: ESP data plane: client %s has no assigned inner address", clientID)
 	}
 	var clientInnerV6 netip.Addr
 	if r.Tun6 {
@@ -546,7 +635,7 @@ func (r *DaemonRunner) espHandoff(nc net.Conn, c *tunnel.Conn, sctx context.Cont
 		}
 	}
 	if !r.DeviceAddr.IsValid() {
-		return nil, errors.New("burrow: ESP data plane: daemon has no inner address (set the interface address)")
+		return nil, nil, errors.New("burrow: ESP data plane: daemon has no inner address (set the interface address)")
 	}
 	serverInnerV4 := r.DeviceAddr
 	serverInnerV6 := r.DeviceAddr6
@@ -563,13 +652,13 @@ func (r *DaemonRunner) espHandoff(nc net.Conn, c *tunnel.Conn, sctx context.Cont
 	}
 	if err := ValidateSALifetimes(time.Duration(espHardLifetimeSeconds)*time.Second, cadence, espRekeyGraceWindow); err != nil {
 		r.ESPRefusals.Add(1)
-		return nil, err
+		return nil, nil, err
 	}
 
 	block, err := inst.takeBlock()
 	if err != nil {
 		r.ESPRefusals.Add(1)
-		return nil, fmt.Errorf("burrow: ESP data plane: %v", err)
+		return nil, nil, fmt.Errorf("burrow: ESP data plane: %v", err)
 	}
 	release := func() { inst.releaseBlock(block) }
 
@@ -579,7 +668,7 @@ func (r *DaemonRunner) espHandoff(nc net.Conn, c *tunnel.Conn, sctx context.Cont
 	if err := WriteInnerAddrRecord(c, serverInnerV4, serverInnerV6); err != nil {
 		release()
 		r.ESPRefusals.Add(1)
-		return nil, fmt.Errorf("burrow: ESP data plane: write inner-address record: %w", err)
+		return nil, nil, fmt.Errorf("burrow: ESP data plane: write inner-address record: %w", err)
 	}
 
 	spec := ESPSessionSpec{
@@ -610,7 +699,23 @@ func (r *DaemonRunner) espHandoff(nc net.Conn, c *tunnel.Conn, sctx context.Cont
 		} else {
 			r.ESPRefusals.Add(1)
 		}
-		return nil, err
+		return nil, nil, err
+	}
+
+	// The kernel-observed data path is read at record time (owner's ruling
+	// of 2026-12-15): the installed SA's configured fields come through the
+	// installer's read-back seam, the kernel release is the uname release,
+	// and the two kernel knobs fall back to the literal "absent". The read
+	// happens right after the install succeeds and before the rekey watcher
+	// starts, so no reprogram can race it. A read-back fault or a kernel-
+	// release fault degrades to no kernel observation — the session keeps
+	// running (a working session is never torn down over an observation),
+	// and the compliance record carries no kernel clause for it.
+	var kdp *kernelDataPath
+	if snap, serr := buildKernelDataPath(inst.installer, sess.Selector, sess.ReqID, sess.OwnSPI); serr != nil {
+		r.Logf("session=%s esp: kernel data path observation degraded: err=%v\n", id, serr)
+	} else {
+		kdp = snap
 	}
 
 	// The per-session inner routes complete the daemon-side handoff: the
@@ -621,7 +726,7 @@ func (r *DaemonRunner) espHandoff(nc net.Conn, c *tunnel.Conn, sctx context.Cont
 		_ = sess.Teardown()
 		release()
 		r.ESPInstallFailures.Add(1)
-		return nil, fmt.Errorf("burrow: ESP data plane: %w", err)
+		return nil, nil, fmt.Errorf("burrow: ESP data plane: %w", err)
 	}
 	inst.registerPeer(block, outerRemote)
 
@@ -680,7 +785,7 @@ func (r *DaemonRunner) espHandoff(nc net.Conn, c *tunnel.Conn, sctx context.Cont
 		inst.deleteInnerRoutes(clientInnerV4, clientInnerV6, serverInnerV4, serverInnerV6)
 		release()
 		r.ESPRefusals.Add(1)
-		return nil, fmt.Errorf("burrow: ESP data plane: rekey watcher: %w", werr)
+		return nil, nil, fmt.Errorf("burrow: ESP data plane: rekey watcher: %w", werr)
 	}
 
 	// The ESP per-SA counters ride the kernel XFRM statistics of this session's
@@ -710,5 +815,5 @@ func (r *DaemonRunner) espHandoff(nc net.Conn, c *tunnel.Conn, sctx context.Cont
 		}
 		release()
 	}
-	return cleanup, nil
+	return cleanup, kdp, nil
 }
