@@ -161,11 +161,15 @@ func TestESPReconciliationRootWitness(t *testing.T) {
 	}
 	defer seeder.Close()
 
-	// Seed the plane with four objects: one owned SA and one owned policy pair
+	// Seed the plane with the decoy set: one owned SA and one owned policy pair
 	// inside the instance's range (stale burrow state from a previous run), a
-	// foreign SA outside the range, and a near-miss SA whose reqid falls inside
-	// the range but carries a different if_id — plus a near-miss policy with
-	// the same shape. Reconciliation must delete exactly the owned pair.
+	// foreign SA outside the range, a near-miss SA whose reqid falls inside the
+	// range but carries a different if_id — plus a near-miss policy with the
+	// same shape — and the delete-exactness decoy (iii): an SA and a policy
+	// carrying burrow's own tokens (reqid inside the range AND the matching
+	// if_id) on foreign selector addresses. Ownership ANDs reqid with if_id and
+	// never consults addresses, so the (iii) objects are burrow-owned and
+	// reconciliation must delete them; the token-lacking (i)/(ii) survive.
 	ownedSA := xfrm.SAMaterial{
 		Src:                 netip.MustParseAddr("10.98.0.1"),
 		Dst:                 netip.MustParseAddr("10.98.0.2"),
@@ -233,6 +237,38 @@ func TestESPReconciliationRootWitness(t *testing.T) {
 	if err := seeder.InstallPolicy(nearMissPolicy); err != nil {
 		espSkipOrFatalOnRootAxis(t, fmt.Sprintf("seeding the near-miss policy: %v", err))
 	}
+	// Decoy (iii): burrow's own tokens on foreign selector addresses. The
+	// reqid is inside the instance's range and the if_id matches the instance,
+	// so ownership claims it regardless of the addresses it carries — the
+	// addresses are never consulted.
+	decaySA := xfrm.SAMaterial{
+		Src:                 netip.MustParseAddr("10.98.0.7"),
+		Dst:                 netip.MustParseAddr("10.98.0.6"),
+		SPI:                 0x88880003,
+		Direction:           xfrm.DirectionC2S,
+		KeyMaterial:         espRootKey(),
+		ReqID:               base + 5,
+		SoftLifetimeSeconds: 3600,
+		HardLifetimeSeconds: 7200,
+		Ifid:                uint32(port),
+	}
+	if err := seeder.InstallSA(decaySA); err != nil {
+		espSkipOrFatalOnRootAxis(t, fmt.Sprintf("seeding the decoy-(iii) SA: %v", err))
+	}
+	decayPolicy := xfrm.PolicySpec{
+		Src:         espHostNet("10.98.1.7"),
+		Dst:         espHostNet("10.98.1.6"),
+		ReqID:       base + 5,
+		InReqID:     base + 6,
+		OuterLocal:  netip.MustParseAddr("10.98.0.7"),
+		OuterRemote: netip.MustParseAddr("10.98.0.6"),
+		Attach:      xfrm.AttachSpec{IFID: port},
+		InSrc:       espHostNet("10.98.1.6"),
+		InDst:       espHostNet("10.98.1.7"),
+	}
+	if err := seeder.InstallPolicy(decayPolicy); err != nil {
+		espSkipOrFatalOnRootAxis(t, fmt.Sprintf("seeding the decoy-(iii) policy: %v", err))
+	}
 
 	// Precondition: the owned objects are visible under the reconciliation
 	// selector before the instance builds — the deletion must not be vacuous.
@@ -241,20 +277,23 @@ func TestESPReconciliationRootWitness(t *testing.T) {
 	if err != nil {
 		espSkipOrFatalOnRootAxis(t, fmt.Sprintf("listing SAs before reconciliation: %v", err))
 	}
-	if len(sasBefore) != 1 {
-		espSkipOrFatalOnRootAxis(t, fmt.Sprintf("SAD under the reconciliation range = %d SAs before, want 1 (the owned seed)", len(sasBefore)))
+	if len(sasBefore) != 2 {
+		espSkipOrFatalOnRootAxis(t, fmt.Sprintf("SAD under the reconciliation range = %d SAs before, want 2 (the owned seed and the decoy-(iii) seed)", len(sasBefore)))
 	}
 	polsBefore, err := seeder.ListPolicies(reconSel)
 	if err != nil {
 		espSkipOrFatalOnRootAxis(t, fmt.Sprintf("listing policies before reconciliation: %v", err))
 	}
-	if len(polsBefore) != 2 {
-		espSkipOrFatalOnRootAxis(t, fmt.Sprintf("policy table under the reconciliation range = %d policies before, want 2 (the owned OUT and IN sides)", len(polsBefore)))
+	if len(polsBefore) != 4 {
+		espSkipOrFatalOnRootAxis(t, fmt.Sprintf("policy table under the reconciliation range = %d policies before, want 4 (the owned OUT and IN sides plus the decoy-(iii) OUT and IN sides)", len(polsBefore)))
 	}
 
 	// Build the instance: its startup reconciliation must delete the owned SA
-	// and both owned policy sides, and leave the foreign and near-miss objects
-	// alone (deletion is selector-scoped with AND semantics, never a flush).
+	// and both owned policy sides AND the decoy-(iii) SA and policy pair (their
+	// tokens — reqid in range, if_id matching — make them burrow-owned whatever
+	// their foreign addresses say), and leave the token-lacking foreign and
+	// near-miss objects alone (deletion is selector-scoped with AND semantics,
+	// never a flush).
 	inst, err := newESPInstance(context.Background(), fmt.Sprintf("127.0.0.1:%d", port), func(string, ...any) {})
 	if err != nil {
 		espSkipOrFatalOnRootAxis(t, fmt.Sprintf("building the instance: %v", err))
@@ -278,7 +317,9 @@ func TestESPReconciliationRootWitness(t *testing.T) {
 		t.Errorf("policy table under the reconciliation range after startup = %d policies, want 0 (stale owned state deleted)", len(polsAfter))
 	}
 
-	// Raw enumeration: the foreign SA and both near-miss objects survived.
+	// Raw enumeration: the foreign SA and both near-miss objects survived, and
+	// the decoy-(iii) pair died with the owned state — ownership never
+	// consults the addresses they carry.
 	states, err := h.XfrmStateList(nl.FAMILY_ALL)
 	if err != nil {
 		t.Fatalf("enumerate SAD after reconciliation: %v", err)
@@ -286,14 +327,17 @@ func TestESPReconciliationRootWitness(t *testing.T) {
 	seenForeign := false
 	seenNearMiss := false
 	seenOwned := false
+	seenDecay := false
 	for _, st := range states {
 		switch {
 		case st.Reqid == 900:
 			seenForeign = true
 		case st.Reqid == base+7 && st.Ifid == 99:
 			seenNearMiss = true
-		case st.Reqid == base+5 && st.Ifid == port:
+		case st.Reqid == base+5 && st.Ifid == port && st.Spi == 0x88880001:
 			seenOwned = true
+		case st.Reqid == base+5 && st.Ifid == port && st.Spi == 0x88880003:
+			seenDecay = true
 		}
 	}
 	if !seenForeign {
@@ -305,21 +349,37 @@ func TestESPReconciliationRootWitness(t *testing.T) {
 	if seenOwned {
 		t.Error("owned SA (reqid in range, if_id matching) survived reconciliation: stale burrow state must be deleted before serving")
 	}
+	if seenDecay {
+		t.Error("decoy-(iii) SA (reqid in range, if_id matching, foreign addresses 10.98.0.7/10.98.0.6) survived reconciliation: ownership ANDs reqid with if_id and never consults addresses, so this burrow-owned object must die")
+	}
 	polsAll, err := h.XfrmPolicyList(nl.FAMILY_ALL)
 	if err != nil {
 		t.Fatalf("enumerate policy table after reconciliation: %v", err)
 	}
 	seenNearMissPolicy := false
 	seenOwnedPolicy := false
+	seenDecayPolicy := false
 	for _, pol := range polsAll {
 		if pol.Ifid == 99 {
 			seenNearMissPolicy = true
 		}
-		if pol.Ifid == port {
-			for _, tmpl := range pol.Tmpls {
-				if tmpl.Reqid >= base && tmpl.Reqid <= base+espInstanceWidth-1 {
-					seenOwnedPolicy = true
-				}
+		if pol.Ifid != port || pol.Dst == nil {
+			continue
+		}
+		// The owned pair and the decoy-(iii) pair share burrow's tokens
+		// (reqid in range, if_id matching); they are told apart only by the
+		// inner destination each carries. Ownership consults neither, so both
+		// must die — the split here is purely to name (iii) explicitly.
+		dst := pol.Dst.String()
+		for _, tmpl := range pol.Tmpls {
+			if tmpl.Reqid < base || tmpl.Reqid > base+espInstanceWidth-1 {
+				continue
+			}
+			switch dst {
+			case "10.98.1.2/32", "10.98.1.1/32":
+				seenOwnedPolicy = true
+			case "10.98.1.6/32", "10.98.1.7/32":
+				seenDecayPolicy = true
 			}
 		}
 	}
@@ -327,7 +387,10 @@ func TestESPReconciliationRootWitness(t *testing.T) {
 		t.Error("near-miss policy (if_id 99) did not survive reconciliation: the selector's if_id scoping must keep it foreign")
 	}
 	if seenOwnedPolicy {
-		t.Error("owned policy survived reconciliation: stale burrow policies must be deleted before serving")
+		t.Error("owned policy side survived reconciliation: stale burrow policies must be deleted before serving")
+	}
+	if seenDecayPolicy {
+		t.Error("decoy-(iii) policy (reqid in range, if_id matching, foreign inner destinations 10.98.1.6/32 and 10.98.1.7/32) survived reconciliation: ownership never consults addresses, so this burrow-owned object must die")
 	}
 
 	// The instance's interface exists while it serves, and Stop is idempotent.

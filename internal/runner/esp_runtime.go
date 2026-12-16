@@ -178,6 +178,31 @@ func newESPInstance(ctx context.Context, addr string, logf func(format string, a
 		return fail("reconcile stale policies", err)
 	}
 
+	// Crash-restart leftover reconciliation: a killed daemon leaves its xfrm
+	// interface alive in the kernel (only a clean Stop deletes it), so
+	// reopening on the same port would hit LinkAdd EEXIST. The name law ties
+	// ifaceName to the listening port and if_id is the port itself, so any
+	// pre-existing link under that name is evidence: a *Xfrmi carrying this
+	// instance's if_id is burrow's own leftover from a crashed instance — it
+	// gets deleted here so the fresh LinkAdd below binds a new carrier (the
+	// crashed instance's carrier binding must not survive). Anything else —
+	// wrong link type or wrong if_id — is a foreign object: fail closed with
+	// a named refusal and never delete it.
+	if existing, lerr := routeH.LinkByName(inst.ifaceName); lerr == nil {
+		xfExisting, ok := existing.(*netlink.Xfrmi)
+		if !ok || xfExisting.Ifid != uint32(inst.ifID) {
+			return fail("reuse xfrm interface "+inst.ifaceName, errors.New("pre-existing link is not this instance's xfrm interface"))
+		}
+		if derr := routeH.LinkDel(xfExisting); derr != nil {
+			return fail("delete crashed leftover xfrm interface "+inst.ifaceName, derr)
+		}
+	} else {
+		var notFound netlink.LinkNotFoundError
+		if !errors.As(lerr, &notFound) {
+			return fail("inspect pre-existing xfrm interface "+inst.ifaceName, lerr)
+		}
+	}
+
 	// The xfrm interface carrier: when the listen host is a concrete IP, its
 	// route's link becomes the interface's carrier (ParentIndex); otherwise —
 	// wildcard bind or unresolvable host — the interface is if_id-only. Both
