@@ -33,11 +33,8 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
-	"os"
 	"strconv"
-	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/vishvananda/netlink"
@@ -498,68 +495,6 @@ type kernelDataPath struct {
 	Release        string
 	CryptoFIPS     string
 	Lockdown       string
-}
-
-// buildKernelDataPath reads the kernel's observed data path for one installed
-// session. The security association's configured fields come through the
-// installer's read-back seam; the kernel release is the uname release; the two
-// kernel knobs fall back to the literal "absent" when their file is missing or
-// unreadable. A read-back fault or a kernel-release fault is returned, not
-// swallowed — the caller decides whether to degrade the observation.
-func buildKernelDataPath(installer *xfrm.Installer, sel xfrm.Selector, reqid int, spi uint32) (*kernelDataPath, error) {
-	rb, err := installer.SAReadback(sel, reqid, spi)
-	if err != nil {
-		return nil, fmt.Errorf("burrow: ESP data path read-back: %w", err)
-	}
-	release, err := kernelRelease()
-	if err != nil {
-		return nil, fmt.Errorf("burrow: ESP data path kernel release: %w", err)
-	}
-	return &kernelDataPath{
-		SAAlgo:         rb.Algo,
-		SAKeyBytes:     rb.KeyBytes,
-		SAICVBits:      rb.ICVBits,
-		SAReplayWindow: rb.ReplayWindow,
-		Release:        release,
-		CryptoFIPS:     readKernelKnob("/proc/sys/crypto/fips_enabled"),
-		Lockdown:       readKernelKnob("/sys/kernel/security/lockdown"),
-	}, nil
-}
-
-// kernelRelease returns the kernel release string, the same value uname -r
-// reports. It is a hard kernel read: a fault is returned, never swallowed.
-func kernelRelease() (string, error) {
-	var un syscall.Utsname
-	if err := syscall.Uname(&un); err != nil {
-		return "", err
-	}
-	return utsNameField(un.Release), nil
-}
-
-// utsNameField converts a NUL-terminated C character array from the uname
-// struct into a Go string.
-func utsNameField(arr [65]int8) string {
-	out := make([]byte, 0, len(arr))
-	for _, b := range arr {
-		if b == 0 {
-			break
-		}
-		out = append(out, byte(b))
-	}
-	return string(out)
-}
-
-// readKernelKnob reads one kernel knob file and returns its trimmed contents,
-// or the literal "absent" when the file is missing or unreadable. The knob is
-// an observation: a missing or unreadable knob is reported as absent rather
-// than failing the session, so the compliance record always carries the knob's
-// observed state.
-func readKernelKnob(path string) string {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return "absent"
-	}
-	return strings.TrimSpace(string(data))
 }
 
 // espHandoff is the daemon-side ESP exchange (owner's ruling of 2026-12-13):

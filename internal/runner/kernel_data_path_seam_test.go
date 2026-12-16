@@ -1,3 +1,5 @@
+//go:build linux
+
 package runner
 
 // kernel_data_path_seam_test.go proves the compliance profile's kernel-observed

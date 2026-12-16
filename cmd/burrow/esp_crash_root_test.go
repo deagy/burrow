@@ -244,37 +244,57 @@ func espCrashAssertForeignIdentical(t *testing.T, ns netns.NsHandle, want espCra
 // espCrashAssertFreshSPIs proves the re-established session's SAs under sel
 // carry fresh random SPIs, disjoint from every SPI in the pre-crash set: the
 // restart ran a new keying exchange, so the old session's SPIs are gone and
-// the new ones cannot collide with them (random 32-bit draws).
+// the new ones cannot collide with them (random 32-bit draws). The count read
+// is a bounded poll: espE2EWaitXfrmLink above waits for the CLIENT-side xfrm
+// link, but the daemon installs its SA pair only after that link appears, so
+// on a loaded runner the SAD count races the daemon's install. Retry the
+// selector read every ~500ms up to 30s and report the count failure only on
+// timeout; once the count condition holds, the freshness and SPI-disjointness
+// assertions run immediately.
 func espCrashAssertFreshSPIs(t *testing.T, ns netns.NsHandle, sel xfrm.Selector, stale []espCrashSAIdentity) {
 	t.Helper()
 	staleSPIs := make(map[int]bool, len(stale))
 	for _, id := range stale {
 		staleSPIs[id.Spi] = true
 	}
-	if err := espE2EInNS(t, ns, func() error {
-		inst, err := xfrm.NewInstaller()
-		if err != nil {
-			return fmt.Errorf("open installer: %w", err)
-		}
-		defer inst.Close()
-		states, err := inst.ListSAs(sel)
-		if err != nil {
-			return fmt.Errorf("list SAs for selector [%d, %d]: %w", sel.Lo, sel.Hi, err)
-		}
-		if len(states) != 2 {
-			return fmt.Errorf("SAD under selector [%d, %d] after re-establishment = %d SAs, want 2 (outbound and inbound)", sel.Lo, sel.Hi, len(states))
-		}
-		for _, st := range states {
-			if st.Spi == 0 {
-				return fmt.Errorf("re-established SA carries SPI 0: every installed SA carries a random nonzero SPI")
+	deadline := time.Now().Add(30 * time.Second)
+	var lastCount int
+	for {
+		count := -1
+		if err := espE2EInNS(t, ns, func() error {
+			inst, err := xfrm.NewInstaller()
+			if err != nil {
+				return fmt.Errorf("open installer: %w", err)
 			}
-			if staleSPIs[st.Spi] {
-				return fmt.Errorf("re-established SA spi %#08x collides with a pre-crash SPI: the restart must run a fresh keying exchange", st.Spi)
+			defer inst.Close()
+			states, err := inst.ListSAs(sel)
+			if err != nil {
+				return fmt.Errorf("list SAs for selector [%d, %d]: %w", sel.Lo, sel.Hi, err)
 			}
+			count = len(states)
+			if count != 2 {
+				return nil // the daemon has not finished installing its pair yet: keep polling
+			}
+			for _, st := range states {
+				if st.Spi == 0 {
+					return fmt.Errorf("re-established SA carries SPI 0: every installed SA carries a random nonzero SPI")
+				}
+				if staleSPIs[st.Spi] {
+					return fmt.Errorf("re-established SA spi %#08x collides with a pre-crash SPI: the restart must run a fresh keying exchange", st.Spi)
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatalf("%v", err)
 		}
-		return nil
-	}); err != nil {
-		t.Fatalf("%v", err)
+		lastCount = count
+		if count == 2 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("SAD under selector [%d, %d] after re-establishment = %d SAs, want 2 (outbound and inbound)", sel.Lo, sel.Hi, lastCount)
+		}
+		time.Sleep(500 * time.Millisecond)
 	}
 }
 
