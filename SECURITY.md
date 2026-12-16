@@ -181,10 +181,14 @@ section below). The evidence record each session writes states its own posture
 from what that session actually observed — negotiated suite, cipher policy,
 identity verification and pin assertion, seed input, toolchain — and the claim
 is worded no stronger than that record. The record carries observed userspace
-evidence only: it holds no kernel-side observation fields (no GETSA read-back,
-kernel release, kernel `fips_enabled`, or lockdown state), so the kernel data
-plane's posture is stated as uncertified, never observed. Where this phase
-deliberately stops short, in plain words:
+evidence, and on an ESP session additionally carries a kernel data path clause —
+algorithm, key bits, ICV bits, replay window, ESN off, kernel release, the kernel
+FIPS knob, and lockdown state — every value the kernel's own read-back at record
+time, recorded verbatim-whatever-the-kernel-reports and never asserted equal to
+any expected kernel. The `kernel-fips` and lockdown values are separate kernel-knob
+observations, distinct from the Go-module FIPS mode; the wording never lets one
+imply the other. Where a kernel knob file does not exist the value is the literal
+`absent`. Where this phase deliberately stops short, in plain words:
 
 - `SIGUSR1` reload is **client-side only**. The daemon does not install a
   `SIGUSR1` handler (the Go default would kill it); the daemon's reload
@@ -213,7 +217,11 @@ deliberately stops short, in plain words:
   evidence that the kernel carries ESP is a `modprobe`/`modinfo` check that
   `CONFIG_XFRM_ESP`/`CONFIG_INET_ESP` are present — presence evidence, not a
   certification claim. Any "kernel crypto = FIPS" statement is
-  vendor-module-scoped and unverified.
+  vendor-module-scoped and unverified. The compliance record's `kernel-fips`
+  value is a separate kernel-knob observation (`/proc/sys/crypto/fips_enabled`),
+  recorded verbatim, or the literal `absent` when the knob file does not exist;
+  it never implies the Go-module FIPS observation, and the Go-module observation
+  never implies the kernel's.
 
 ## Kernel-ESP data plane: what it adds and what it cannot claim
 
@@ -221,9 +229,10 @@ The optional kernel-ESP data plane — `[Tunnel] DataPlane = esp` on the conf
 path, daemon packet sessions only; stdio never reads it — carries TUN traffic in
 kernel XFRM state over UDP/4500 instead of the userspace sealing path. The TCP
 control channel (auth, rekey, liveness) stays on TCP and keeps reliability; the
-data plane does not: ESP/UDP gives datagram semantics, so drops are lost and
-reordering beyond the replay window is rejected. Per-packet overhead is pinned in
-the wire contract §9 and is not restated here.
+data plane does not: ESP/UDP gives datagram semantics, so drops are lost. The
+kernel anti-replay window is 32; replayed packets are observably dropped and ESN
+is off; reorder tolerance above the 32-window is not claimed. Per-packet overhead
+is pinned in the wire contract §9 and is not restated here.
 
 What it adds: a standards-shaped data plane (RFC 4303 ESP, RFC 4106 AES-GCM) an
 auditor can observe with standard tooling. What it does not add: any reliability
@@ -237,9 +246,14 @@ kernel lockdown, which redacts the AEAD dumps. Kernel-installed SA key material
 lives outside burrow's userspace zeroization discipline: it is readable by any
 process with CAP_NET_ADMIN, exposure extends to `/proc/kcore` and vmcore, and no
 kernel-side zeroization is proven. The privilege posture is narrowed to
-**capabilities**: XFRM netlink requires CAP_NET_ADMIN. Kernel SAs do not survive
-reboot — traffic blackholes (or flows clear under default-allow) until the
-daemon re-installs.
+**capabilities**: XFRM netlink requires CAP_NET_ADMIN. A crashed daemon leaves its
+kernel objects alive; on restart, reconciliation deletes stale burrow-range
+objects by ownership (reqid and if_id) and refuses foreign objects, never
+deleting them. A leftover burrow interface from the crashed instance is deleted on
+reopen so a fresh carrier binds, and the re-established session carries fresh
+SPIs. When one end's kernel state is lost while its link and socket stay alive,
+the peer's in-band liveness probe names the `esp-path-dead` end within the dead
+timeout; reconnect rebuilds both sides.
 
 What remains unproven without hardware is stated as unproven, never silently
 claimed: kernel XFRM/ESP behavior on real hardware (offload engines);

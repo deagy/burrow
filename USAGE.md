@@ -529,6 +529,50 @@ A session with no spoofed packets keeps the close line unchanged; one with any a
 
 If drops from a full queue climb under bursty traffic, raise `--tun-queue`. The session key rotates during the session (see [Key rotation and liveness](#key-rotation-and-liveness)); the close line also carries `rekeys=<n>`, the number of completed key rotations, and `duration=<n>s`, the session's whole lifetime in seconds including the handshake (every session close line on every plane ends with it).
 
+### Kernel-ESP data plane
+
+`[Tunnel] DataPlane = esp` on the conf path moves packet-session TUN traffic into kernel XFRM state over UDP/4500 instead of the userspace sealing path. stdio never reads it. The default stays `userspace`, and an ESP-incapable peer is refused by name (`burrow: ESP unavailable`), never silently re-run in userspace. Requires `CAP_NET_ADMIN` and kernel ESP (`CONFIG_XFRM_ESP`/`CONFIG_INET_ESP`).
+
+#### MTU budget
+
+ESP encapsulation adds bytes to every frame, so the tunnel MTU cannot be the full outer path MTU. Each peer computes its own budget locally from a netlink FIB route lookup to the outer peer address:
+
+```
+TUN MTU = outer path MTU − (8B ESP header + 16B ICV + 16B pad budget + outer IP 20B IPv4 / 40B IPv6 + UDP 8B + 8B marker when UDP-encap + ESN 0)
+```
+
+The pad term is the kernel's observed bound for `rfc4106(gcm(aes))` (16B, the cipher's block-size alignment). RFC 4303's theoretical worst case of 257B is the protocol's outer bound and is documented but not budgeted. On the default topology (outer path MTU 1500) the budgets are:
+
+| Shape | Budget |
+|---|---|
+| IPv4, UDP-encap | 1424 |
+| IPv4, no encap | 1440 |
+| IPv6, UDP-encap | 1404 |
+| IPv6, no encap | 1420 |
+
+The effective MTU is the configured `--mtu` bounded by this budget. On the client it lands on the TUN device; on the daemon it lands on the per-session assignment (the netinfo record and the userspace stream cap). The xfrm interface itself carries no MTU. A budget below the device floor is refused by name, never clamped.
+
+The budget is computed at session open and reopen only. There is no live listener on outer-link MTU changes, so a budget does not recompute when the outer path MTU changes mid-session; it recomputes at the next open or reopen.
+
+#### Outer-MTU override
+
+For paths a route lookup cannot see (tunnels under tunnels), the outer path MTU can be overridden. Both forms feed the same override setting:
+
+- Conf key `[Tunnel] esp_outer_mtu` (integer, validated 68..65535).
+- Flag `--esp-outer-mtu` (root persistent flag; `0` = live route lookup at session open).
+
+A configured override that yields a budget below the device floor is refused by name, never clamped.
+
+#### Anti-replay and ESN
+
+The kernel anti-replay window is 32. Replayed packets are observably dropped: the inner delivery count stays unchanged, the kernel's `XfrmInStateSeqError` counter advances by one, and the per-SA replay statistic advances by one. ESN is off. Reorder tolerance above the 32-window is not claimed.
+
+#### Crash and asymmetric state loss
+
+A daemon process crash leaves its kernel objects alive; the kernel does not delete them when the process dies. On restart, reconciliation deletes stale burrow-range objects by ownership (reqid AND if_id); foreign objects are refused and never deleted. A leftover burrow xfrm interface from the crashed instance is deleted on reopen so a fresh carrier binds; a foreign link under that name is refused and never deleted. The re-established session carries fresh random SPIs, disjoint from the pre-crash set.
+
+When one end's kernel state is lost while its link and socket stay alive (an asymmetric reboot), the peer's in-band liveness probe fails and names the `esp-path-dead` end within the dead timeout. Reconnect rebuilds both sides through shipped mechanisms alone.
+
 ### Manual recipe
 
 Server:
@@ -1167,7 +1211,7 @@ The session-truth keys are **always emitted on every row** — consumers can bin
 
 ### Scraping and alerting
 
-The socket is a one-shot server: every connection gets exactly one newline-terminated JSON document and EOF, so the idiomatic consumer is a per-poll `burrow status --json /run/burrow.sock | jq ...` in a cron/systemd timer/monitoring agent, never an opened stream. Each poll is independent and carries a whole snapshot: do not diff the previous document to infer liveness — each one is complete. Available headline fields: `version` (always `2`), `listening`, `handshake` (`v4`), `policy`, `maxClients` (`0` = unlimited), `clients` (current registry count), `startedAt`/`uptimeSeconds`, `keyring` (path, clients, sha256 of the accepted bytes — or `null`), `sessions[]`, and the refusal counters `refusals` (every connection the daemon turned away: pre-auth budget and hello-deadline refusals) and `refusals_dropped` (refusal lines that did not reach the daemon's bounded refuse queue — the silent-drop count). A non-zero `refusals_dropped` means the daemon turned away more peers than the refuse log recorded: the `refusals` total is counted at refusal time and stays exact, while some per-peer detail lines (who, when, why) never reached the log — treat the totals as authoritative and the detail as under-reported; nothing on the peer side needs remedying, but sustained growth across polls means the refuse queue's bound deserves a look, plus `accept_retries` (temporary accept retries across every tunnel serve loop since process start). On an ESP-serving daemon the document also carries `esp_refusals` (daemon-side ESP session refusals — a named refusal at the keying exchange or an ownership-range exhaustion) and `esp_install_failures` (kernel install failures at the keying exchange): both cumulative across every session served, present with zero live sessions and present even at zero on an ESP daemon, absent when the daemon never engaged ESP (the userspace posture). Per-session counters `sent`/`recv`/`dropped` are per-session, not cumulative: a row re-appears with a fresh counter set when the session is re-established, and there is no history — a session that existed between two polls and is gone by the next does not leave residue. `state` is `active` or `draining`; a stale `active` row after the daemon should have exited means the socket is stale or the daemon is hung — check the lock file, the journal, and the process, and do not alert on the counters themselves. Note also that `status` exits 1 (not a partial document) on a transport failure or an unreadable answer — a cron job should treat exit 1 as the alert trigger, not parse stdout.
+The socket is a one-shot server: every connection gets exactly one newline-terminated JSON document and EOF, so the idiomatic consumer is a per-poll `burrow status --json /run/burrow.sock | jq ...` in a cron/systemd timer/monitoring agent, never an opened stream. Each poll is independent and carries a whole snapshot: do not diff the previous document to infer liveness — each one is complete. Available headline fields: `version` (always `2`), `listening`, `handshake` (`v4`), `policy`, `maxClients` (`0` = unlimited), `clients` (current registry count), `startedAt`/`uptimeSeconds`, `keyring` (path, clients, sha256 of the accepted bytes — or `null`), `sessions[]`, and the refusal counters `refusals` (every connection the daemon turned away: pre-auth budget and hello-deadline refusals) and `refusals_dropped` (refusal lines that did not reach the daemon's bounded refuse queue — the silent-drop count). A non-zero `refusals_dropped` means the daemon turned away more peers than the refuse log recorded: the `refusals` total is counted at refusal time and stays exact, while some per-peer detail lines (who, when, why) never reached the log — treat the totals as authoritative and the detail as under-reported; nothing on the peer side needs remedying, but sustained growth across polls means the refuse queue's bound deserves a look, plus `accept_retries` (temporary accept retries across every tunnel serve loop since process start). On an ESP-serving daemon the document also carries `esp_refusals` (daemon-side ESP session refusals — a named refusal at the keying exchange or an ownership-range exhaustion) and `esp_install_failures` (kernel install failures at the keying exchange): both cumulative across every session served, present with zero live sessions and present even at zero on an ESP daemon, absent when the daemon never engaged ESP (the userspace posture). The document also carries `esp_oversize_drops` and `esp_cum_oversize_drops`, the oversize-drop counters: outbound packets whose post-encapsulation size exceeds the outer path MTU, observed through the netns-scoped `/proc/net/xfrm_stat` oversize counter. `esp_oversize_drops` is the live delta since the previous snapshot; `esp_cum_oversize_drops` is the cumulative total since the sampler's first observation, restarting from the reset reading when the netns counter resets. Both carry the same absence semantics: present even at zero on an ESP daemon, absent when the daemon never engaged ESP. Per-session counters `sent`/`recv`/`dropped` are per-session, not cumulative: a row re-appears with a fresh counter set when the session is re-established, and there is no history — a session that existed between two polls and is gone by the next does not leave residue. `state` is `active` or `draining`; a stale `active` row after the daemon should have exited means the socket is stale or the daemon is hung — check the lock file, the journal, and the process, and do not alert on the counters themselves. Note also that `status` exits 1 (not a partial document) on a transport failure or an unreadable answer — a cron job should treat exit 1 as the alert trigger, not parse stdout.
 
 Security: the socket is unauthenticated apart from its `0600` mode. Anything that can open it — same uid, or root — sees client ids, peer addresses, and traffic counters. There is no access control beyond the file mode.
 
@@ -1396,7 +1440,7 @@ Both halves are required. A missing QKD or PQC half is an error; the source neve
 }
 ```
 
-The record never carries seed material. `compliance_profile` is built per run from what the run actually did, never from the configured policy alone: a claim head — `CNSA 2.0 key-establishment/symmetric` for an `aesgcm` tunnel session, `non-CNSA` for `otp`, `none` for `plain`, and `no cipher operation performed` for a standalone seed-source run, which performs no cipher and shows its policy only as `configured cipher policy X` — qualified by a `partial:` list and an `observed:` tail that names what that run actually saw (the operation, the negotiated suite, the cipher policy, the peer-identity status, the seed inputs with the record-layer derivation rewritten to follow the policy in force, the FIPS mode). The `aesgcm` head is deliberately qualified: the key establishment (ML-KEM-1024) and the symmetric cipher (AES-256-GCM) are CNSA 2.0, but the HMAC-SHA256 tunnel-key expansion is not, and in authenticated sessions the ML-DSA-87/Ed25519 hybrid signature pair is not either — so the record never claims full CNSA 2.0. The record carries observed userspace evidence only: it holds no kernel-side observation fields (no GETSA read-back, kernel release, kernel `fips_enabled`, or lockdown state), so on an ESP session the kernel data plane's posture is stated as uncertified, never observed.
+The record never carries seed material. `compliance_profile` is built per run from what the run actually did, never from the configured policy alone: a claim head — `CNSA 2.0 key-establishment/symmetric` for an `aesgcm` tunnel session, `non-CNSA` for `otp`, `none` for `plain`, and `no cipher operation performed` for a standalone seed-source run, which performs no cipher and shows its policy only as `configured cipher policy X` — qualified by a `partial:` list and an `observed:` tail that names what that run actually saw (the operation, the negotiated suite, the cipher policy, the peer-identity status, the seed inputs with the record-layer derivation rewritten to follow the policy in force, the FIPS mode). The `aesgcm` head is deliberately qualified: the key establishment (ML-KEM-1024) and the symmetric cipher (AES-256-GCM) are CNSA 2.0, but the HMAC-SHA256 tunnel-key expansion is not, and in authenticated sessions the ML-DSA-87/Ed25519 hybrid signature pair is not either — so the record never claims full CNSA 2.0. On an ESP session the record additionally carries a kernel data path clause, `kernel data path observed: <alg> key <kbits>-bit icv <n>-bit replay window <w> esn off on kernel <release>, kernel-fips <value>, lockdown <value>`. Every value is the kernel's own read-back at record time, recorded verbatim-whatever-the-kernel-reports and never asserted equal to any expected kernel. The `kernel-fips` and `lockdown` values are separate kernel-knob observations, distinct from the Go-module FIPS mode already named in the observed tail; the wording never lets one imply the other. When `/proc/sys/crypto/fips_enabled` or `/sys/kernel/security/lockdown` does not exist, the value is the literal `absent`.
 
 ## Timeouts
 
